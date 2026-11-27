@@ -50,6 +50,7 @@ where
         "CSSTransition",
         "ScrollTimeline",
         "ViewTimeline",
+        "TimelineTrigger",
     );
 }
 
@@ -455,9 +456,16 @@ fn with_css_runs<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Option<Objec
                     None => s.null(),
                 },
                 match &run.trigger {
-                    Some((actions, source, decl)) => s
-                        .array(&[s.string(actions), crate::node::wrap_node(s, page, *source)?.value(), s.string(decl)])?
-                        .value(),
+                    Some((actions, resolved, paused)) => {
+                        let (source, decl) = match resolved {
+                            Some((source, decl)) => {
+                                let items: Vec<_> = decl.iter().map(|item| s.string(item)).collect();
+                                (crate::node::wrap_node(s, page, *source)?.value(), s.array(&items)?.value())
+                            }
+                            None => (s.null(), s.null()),
+                        };
+                        s.array(&[s.string(actions), source, decl, s.boolean(*paused)])?.value()
+                    }
                     None => s.null(),
                 },
                 s.string(&run.keyframe_easing),
