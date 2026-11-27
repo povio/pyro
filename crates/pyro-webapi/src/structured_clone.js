@@ -16,7 +16,7 @@
 // mode 9 detaches the original. Mode 3 also copies an ImageBitmap.
 // Mode 12 prepares transfer of AudioData, mode 13 revalidates that it is
 // still open, and mode 14 closes the sender after successful serialization.
-((guard, fail, DOMExceptionC) => {
+((guard, fail, DOMExceptionC, wasmModules) => {
     const host = (value, mode, extra, attachment) => guard(value, mode, extra, attachment);
     const O = Object, A = Array, M = Map, S = Set, D = Date, R = RegExp, TE = TypeError;
     const AB = ArrayBuffer, U8 = Uint8Array, DV = DataView;
@@ -263,6 +263,21 @@
                 // Apply this at the point of traversal, before any general clone support.
                 if (forStorage && (kind === '[object WebAssembly.Module]' || kind === '[object SharedArrayBuffer]'))
                     fail('Object cannot be serialized for storage');
+                // A WebAssembly.Module is serializable within its agent cluster (HTML "serializable
+                // objects"): the copy is a new module of the same bytes. The message then stays
+                // serialized until it is delivered (`clusterBound`), where deserializing it checks
+                // that the receiver is in the sender's cluster (else `messageerror`).
+                if (kind === '[object WebAssembly.Module]') {
+                    let moduleBytes = wasmModules === undefined ? undefined : wasmModules.bytesOf(source);
+                    // (A module of the poster's realm, when this runs in the receiver's.)
+                    if (moduleBytes === undefined) moduleBytes = host(source, 24);
+                    if (moduleBytes === undefined) fail('Object type is not supported');
+                    // (Counted with the buffers: the copy holds the bytes again.)
+                    bytes += moduleBytes.length;
+                    if (bytes > 64 * 1024 * 1024) fail('Clone buffer limit exceeded', true);
+                    if (clusterBound) put(clusterBound, 0, true);
+                    return remember(source, wasmModules.make(new U8(moduleBytes)));
+                }
                 if (kind === '[object Date]') return remember(source, new D(call(dateTime, source)));
                 if (kind === '[object RegExp]') {
                     let text = '';
@@ -429,5 +444,7 @@
         if (!arguments.length) throw new TE('structuredClone requires a value');
         return clone(value, options, undefined);
     }
+    // The recorded WebAssembly modules, for the wire format of the realm (structured_clone.rs `wire_functions`).
+    if (wasmModules !== undefined) define(clone, 'wasmModules', {value: wasmModules});
     return [structuredClone, clone];
 })

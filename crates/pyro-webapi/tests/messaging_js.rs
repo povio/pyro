@@ -360,3 +360,33 @@ fn audio_data_wire_message_preserves_pcm_identity_and_checks_recipient_and_stora
          receivedSample.a.timestamp, out.join(',')].join('|')
     "#), "true|true|7|31,42");
 }
+
+#[test]
+fn wasm_module_wire_message_is_deliverable_only_within_its_agent_cluster() {
+    let sender = env();
+    let same = Env::with_engine("http://messaging.test/", sender.engine.clone());
+    let other_origin = Env::with_engine("http://messaging.test/", sender.engine.clone());
+    let other_group = Env::with_engine("http://messaging.test/", sender.engine.clone());
+    let group = pyro_webapi::AgentClusterGroup::default();
+    sender.page.set_window_agent_cluster(group, "http://messaging.test".into());
+    same.page.set_window_agent_cluster(group, "http://messaging.test".into());
+    other_origin.page.set_window_agent_cluster(group, "http://other.test".into());
+    other_group.page.set_window_agent_cluster(pyro_webapi::AgentClusterGroup::default(), "http://messaging.test".into());
+
+    sender.eval("globalThis.module = new WebAssembly.Module(new Uint8Array([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0]))");
+    let s = sender.realm.scope().unwrap();
+    // A module is never stored (history, IndexedDB, notifications).
+    let value = s.eval("globalThis.moduleGraph = {m: module}", None, 1).unwrap();
+    let stored = pyro_webapi::serialize_for_storage(&s, value).err().expect("a module must not be stored");
+    assert_eq!(stored.to_value(&s).as_object().unwrap().get_atom("name").unwrap().to_string().unwrap(), "DataCloneError");
+    let wire = pyro_webapi::serialize_message(&s, value, s.undefined()).unwrap();
+    for receiver in [&other_origin, &other_group] {
+        let rs = receiver.realm.scope().unwrap();
+        let rejected = pyro_webapi::deserialize_message(&rs, &wire).err().expect("different agent cluster");
+        assert_eq!(rejected.to_value(&rs).as_object().unwrap().get_atom("name").unwrap().to_string().unwrap(), "DataCloneError");
+    }
+    let rs = same.realm.scope().unwrap();
+    let received = pyro_webapi::deserialize_message(&rs, &wire).unwrap();
+    rs.global().set_atom("receivedGraph", received).unwrap();
+    assert_eq!(same.eval("[receivedGraph.m instanceof WebAssembly.Module, receivedGraph.m !== globalThis.module].join('|')"), "true|true");
+}

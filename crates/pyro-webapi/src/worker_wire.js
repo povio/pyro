@@ -28,12 +28,14 @@
 // state the same way, and host(value, 8) is 'V' for a live one. `host(value, 0)` also describes a
 // FileSystemHandle as ['O', index] (the locator travels beside the text);
 // `host(index, 18)` makes the handle of a decoded 'O' tree (DataCloneError
-// unless the receiver is a secure context of the handle's origin).
+// unless the receiver is a secure context of the handle's origin). host(bytes, 23) stores the bytes of a
+// WebAssembly.Module (an 'M' record), host(index, 12) then answering an ArrayBuffer of them
+// that `wasmModules.make` (install.js) compiles in the receiving realm.
 // Blob bytes travel beside the text, shared, not copied. Transferred
 // MessagePorts travel beside it too: `encode` returns them in transfer-list
 // order, then the ports of the transferred streams, with the count of the
 // former; the caller detaches them, and `decode` receives their new ports.
-((fail, host, DOMExceptionC) => {
+((fail, host, DOMExceptionC, wasmModules) => {
     const O = Object, A = Array, M = Map, S = Set, D = Date, R = RegExp;
     const AB = ArrayBuffer, DV = DataView, U8 = Uint8Array, TE = TypeError;
     const errors = {Error, EvalError, RangeError, ReferenceError, SyntaxError, TypeError, URIError};
@@ -199,6 +201,15 @@
             if (resource !== undefined) return '["Q",' + resource + ']';
             const kind = call(objectTag, source);
             switch (kind) {
+                // A WebAssembly.Module: the bytes it was made from travel with the sender's agent
+                // cluster (host(bytes, 23)); a receiver of another cluster cannot deserialize it.
+                case '[object WebAssembly.Module]': {
+                    let moduleBytes = wasmModules === undefined ? undefined : wasmModules.bytesOf(source);
+                    // (A module of the poster's realm, when this runs in the receiver's.)
+                    if (moduleBytes === undefined) moduleBytes = host(source, 24);
+                    if (moduleBytes === undefined) fail('Object type is not supported');
+                    return '["M",' + host(moduleBytes, 23) + ']';
+                }
                 case '[object DOMPoint]': case '[object DOMPointReadOnly]':
                 case '[object DOMRect]': case '[object DOMRectReadOnly]':
                 case '[object DOMMatrix]': case '[object DOMMatrixReadOnly]': case '[object DOMQuad]': {
@@ -389,6 +400,10 @@
                 case 'C': return remember(id, host(tree[1], 10));
                 case 'O': return remember(id, host(tree[1], 18));
                 case 'Q': return remember(id, host(tree[1], 12));
+                case 'M': {
+                    if (wasmModules === undefined) fail('Object type is not supported');
+                    return remember(id, wasmModules.make(host(tree[1], 12)));
+                }
                 case 'I': return remember(id, host(tree, 14, node(tree[4])));
                 case 'S': {
                     const streamPorts = [ports[tree[2]]];

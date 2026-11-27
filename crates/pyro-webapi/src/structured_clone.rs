@@ -110,6 +110,8 @@ pub(crate) fn install(s: &Scope<'_>, page: &crate::page::PageDom, factory: pyro_
                 // A DOMException of the poster's realm during clone_into's second pass: `[name, message]` read by
                 // that realm's own accessors (the receiver's do not know its slots), else undefined.
                 23 => dom_exception_parts(s, value),
+                // The recorded bytes of a WebAssembly.Module of another realm of this VM.
+                24 => module_bytes_of_other_realm(s, value),
                 5 => prepare_stream_transfer(s, value),
                 6 => complete_stream_transfer(s, value, args.get(2)).map(|()| s.undefined()),
                 _ => crate::message_channel::complete_transfer(s, value, args.get(2)).map(|()| s.undefined()),
@@ -210,6 +212,22 @@ fn with_stream_realm<'s, T>(
         }
         None => Ok(None),
     }
+}
+
+/// The bytes install.js recorded for the WebAssembly.Module `value`, asked of the realm that made it:
+/// `window.postMessage` and `MessagePort.postMessage` run in the receiver's realm, so a module of
+/// the poster's (another realm of the VM) is not in the running realm's record. Undefined when it
+/// is not a recorded module.
+fn module_bytes_of_other_realm<'s>(s: &Scope<'s>, value: pyro_js::Value<'s>) -> JsResult<pyro_js::Value<'s>> {
+    let Some(realm) = value.as_object().and_then(|object| s.object_realm(object)) else { return Ok(s.undefined()) };
+    let scope = realm.scope()?;
+    let page = crate::target::page_of(&scope)?;
+    let clone = page.structured_clones.borrow().get(&scope.realm_id()).map(|p| p.get(&scope));
+    let Some(clone) = clone.and_then(|c| c.as_object()) else { return Ok(s.undefined()) };
+    let Some(modules) = clone.get_atom("wasmModules")?.as_object() else { return Ok(s.undefined()) };
+    let Some(bytes_of) = modules.get_atom("bytesOf")?.as_object() else { return Ok(s.undefined()) };
+    let bytes = bytes_of.call(None, &[scope.rehome(value)])?;
+    Ok(Persistent::new(&scope, bytes).get(s))
 }
 
 /// Read geometry slots in the source realm and construct copies in the receiving realm.
@@ -413,6 +431,10 @@ enum CodecResource {
     Chunk(crate::encoded_chunks::EncodedChunk),
     Audio(crate::audio_data::AudioResource),
     Frame(FrameResource),
+    /// The bytes of a WebAssembly.Module (install.js `wasmStreaming`'s tracker made it from them)
+    /// and the agent cluster that serialized it: only that cluster can deserialize it
+    /// (WebAssembly Web API "serialization": a module crosses agent clusters never).
+    Module { bytes: bytes::Bytes, cluster: crate::page::AgentCluster },
 }
 
 /// A VideoFrame's state (video_frame.js `exportFrame`): JSON metadata and the pixel bytes, with the agent
@@ -485,6 +507,8 @@ impl CodecResource {
             Self::Chunk(chunk) => crate::encoded_chunks::wrap(s, chunk),
             Self::Audio(frame) => crate::audio_data::wrap(s, frame),
             Self::Frame(frame) => frame.import(s),
+            // The bytes, as a Uint8Array nothing else holds: `wasmModules.make` compiles them.
+            Self::Module { bytes, .. } => crate::encoding::uint8_array(s, bytes),
         }
     }
 
@@ -493,6 +517,7 @@ impl CodecResource {
             Self::Chunk(chunk) => chunk.readable_in(page),
             Self::Audio(frame) => frame.readable_in(page),
             Self::Frame(frame) => frame.cluster == page.agent_cluster(),
+            Self::Module { cluster, .. } => *cluster == page.agent_cluster(),
         }
     }
 
@@ -501,7 +526,13 @@ impl CodecResource {
             Self::Chunk(chunk) => chunk.byte_length(),
             Self::Audio(frame) => frame.byte_length(),
             Self::Frame(frame) => frame.data.len() + frame.meta.len(),
+            Self::Module { bytes, .. } => bytes.len(),
         }
+    }
+
+    /// Whether deserializing it needs WebCodecs exposed in the receiving realm.
+    fn needs_webcodecs(&self) -> bool {
+        !matches!(self, Self::Module { .. })
     }
 }
 
@@ -708,6 +739,19 @@ fn wire_host<'s>(s: &Scope<'s>, args: &pyro_js::Args<'s>) -> JsResult<pyro_js::V
                 .ok_or_else(|| JsError::dom("DataCloneError", "Malformed message"))?;
             crate::opfs::clone_handle(s, &handle)
         }
+        // The bytes (a Uint8Array) of a WebAssembly.Module of this realm: stored beside the text
+        // with the sender's agent cluster; host(index, 12) gives them back to the receiver.
+        23 => {
+            let bytes = crate::encoding::buffer_source_bytes(s, value)?
+                .ok_or_else(|| JsError::dom("DataCloneError", "Invalid WebAssembly.Module"))?;
+            let cluster = crate::target::page_of(s)?.agent_cluster();
+            let index = WIRE_CODECS.with_borrow_mut(|codecs| {
+                codecs.push(CodecResource::Module { bytes: bytes::Bytes::from(bytes), cluster });
+                codecs.len() - 1
+            });
+            Ok(s.number(index as f64))
+        }
+        24 => module_bytes_of_other_realm(s, value),
         15 => geometry_parts(s, value),
         16 => crate::canvas::MODULE.helper(s, &crate::target::page_of(s)?, "geometryFromParts", &[value, args.get(2)]),
         13 => crate::canvas::MODULE.helper(s, &crate::target::page_of(s)?, "imageInfo", &[value]),
@@ -741,10 +785,16 @@ fn wire_functions<'s>(s: &Scope<'s>) -> JsResult<(pyro_js::Object<'s>, pyro_js::
             let dom_exception = s.dom_exception().ok_or(JsError::ContextDestroyed)?;
             let factory =
                 s.eval(include_str!("worker_wire.js"), Some("pyro://internal/worker-wire.js"), 1)?;
+            // The realm's recorded WebAssembly modules (install.js), which the clone function carries.
+            let clone = page.structured_clones.borrow().get(&s.realm_id()).map(|p| p.get(s)).and_then(|f| f.as_object());
+            let modules = match clone {
+                Some(clone) => clone.get_atom("wasmModules")?,
+                None => s.undefined(),
+            };
             let pair = factory
                 .as_object()
                 .expect("wire factory")
-                .call(None, &[fail_root.get(s), host_root.get(s), dom_exception.value()])?;
+                .call(None, &[fail_root.get(s), host_root.get(s), dom_exception.value(), modules])?;
             page.worker_wire.borrow_mut().insert(s.realm_id(), Persistent::new(s, pair));
             pair
         }
@@ -837,8 +887,9 @@ pub(crate) fn decode_with_ports<'s>(
     // Reject an incompatible recipient before claiming any transferred ports.
     if !message.codecs.is_empty() {
         let page = crate::target::page_of(s)?;
-        if !crate::encoded_chunks::exposed_in(s) || message.codecs.iter().any(|resource| !resource.readable_in(&page)) {
-            return Err(JsError::dom("DataCloneError", "WebCodecs resources are not available to the receiving agent cluster"));
+        let exposed = crate::encoded_chunks::exposed_in(s);
+        if message.codecs.iter().any(|resource| (resource.needs_webcodecs() && !exposed) || !resource.readable_in(&page)) {
+            return Err(JsError::dom("DataCloneError", "Serialized resources are not available to the receiving agent cluster"));
         }
     }
     let (_, decode) = wire_functions(s)?;
