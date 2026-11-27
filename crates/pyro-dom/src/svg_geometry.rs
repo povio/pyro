@@ -1062,6 +1062,33 @@ fn text_cell_hittable(computed: &style::properties::ComputedValues) -> bool {
     fill || stroke
 }
 
+/// The resolved value `getComputedStyle` reports for the `width` or `height` of a `rect`, `image` or
+/// `foreignObject` (SVG 2 geometry.html "Sizing"): the used size, `auto` being 0 and a percentage or
+/// `calc()` resolved against the nearest viewport. None: the computed value stands.
+pub fn resolved_geometry_value(
+    dom: &Dom,
+    layout: &crate::layout::Layout,
+    el: NodeId,
+    name: &str,
+    declared: Option<&str>,
+) -> Option<String> {
+    let tag = local_name(dom, el)?;
+    if !matches!(name, "width" | "height") || !matches!(tag.as_str(), "rect" | "image" | "foreignObject") {
+        return None;
+    }
+    let value = declared.map(str::trim).filter(|v| !v.is_empty() && *v != "auto");
+    let Some(value) = value else { return Some("0px".to_owned()) };
+    let context = length_context(dom, layout, el);
+    let (px, percent) = crate::computed::resolve_len(value, &context)?;
+    let size = if percent == 0.0 {
+        px
+    } else {
+        let (width, height) = user_viewport(dom, layout, el)?;
+        px + percent * if name == "height" { height } else { width } / 100.0
+    };
+    Some(format!("{}px", crate::computed::fmt_num(size.max(0.0))))
+}
+
 /// The SVG elements from `el` up to the outermost one (`el` first): below the first ancestor that
 /// is not in the SVG namespace (an HTML parent of an inline `<svg>`, `foreignObject` content).
 fn svg_chain(dom: &Dom, el: NodeId) -> Vec<NodeId> {

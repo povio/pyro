@@ -2488,6 +2488,26 @@ impl Node {
                 }
             }
 
+            // SVG 2 geometry properties (https://svgwg.org/svg2-draft/geometry.html): `cx`, `cy`, `r`,
+            // `rx`, `ry`, `x`, `y`, `width` and `height` are CSS properties with presentation
+            // attributes on the elements they apply to, a bare number a length in user units.
+            // (An `<svg>`'s and a `<foreignObject>`'s `width` and `height` are mapped above.)
+            if elem.name.ns == ns!(svg) && attr.name.ns == ns!() {
+                let geometry = matches!(
+                    (&**tag, &**name),
+                    ("circle", "cx" | "cy" | "r")
+                        | ("ellipse", "cx" | "cy" | "rx" | "ry")
+                        | ("rect", "x" | "y" | "width" | "height" | "rx" | "ry")
+                        | ("image", "x" | "y" | "width" | "height")
+                        | ("foreignObject", "x" | "y")
+                );
+                if geometry {
+                    for declaration in parse_svg_presentation_attr(&**name, value) {
+                        push_style(declaration);
+                    }
+                }
+            }
+
             if *name == local_name!("lang") {
                 if attr.name.ns == ns!(xml) {
                     lang = Some(value);

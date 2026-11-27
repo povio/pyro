@@ -6984,6 +6984,11 @@ impl Layout {
                     return format!("{}px", crate::computed::fmt_num(f64::from(size)));
                 }
             }
+            // SVG 2 geometry: a `rect`, `image` or `foreignObject` reports its used size (a percentage
+            // resolved against the viewport, `auto` as 0).
+            if let Some(value) = crate::svg_geometry::resolved_geometry_value(dom, self, el, name, declared.as_deref()) {
+                return value;
+            }
             // A non-replaced inline box has no used width or height: the computed value stands (CSSOM
             // resolved value: the property does not apply; WPT cssom `getComputedStyle-resolved-min-max-clamping`).
             if self.style.computed_display(dom, el).as_deref() == Some("inline") {
