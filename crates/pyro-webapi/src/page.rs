@@ -156,6 +156,10 @@ pub struct PageDom {
     agent_cluster: RefCell<AgentCluster>,
     /// HTML "sticky activation": the user interacted with the document.
     sticky_activation: Cell<bool>,
+    /// Activation that automation granted without any input (a CDP evaluation with `userGesture`,
+    /// [`PageDom::notify_user_activation`]). Chrome keeps it out of the DOM: `navigator.userActivation`
+    /// does not see it, only the autoplay policy does (`has_sticky_activation`).
+    automation_activation: Cell<bool>,
     flushing_iframes: Cell<bool>,
     /// The document's render-blocking element set (see `render_blocking`).
     pub(crate) render_blocking: crate::render_blocking::RenderBlocking,
@@ -1254,6 +1258,7 @@ impl PageDom {
             storage_access_granted: Cell::new(false),
             agent_cluster: RefCell::new(AgentCluster { group: AgentClusterGroup::default(), origin: "".into() }),
             sticky_activation: Cell::new(false),
+            automation_activation: Cell::new(false),
             flushing_iframes: Cell::new(false),
             render_blocking: Default::default(),
             connected_iframes: RefCell::new(FxHashSet::default()),
@@ -2033,13 +2038,13 @@ impl PageDom {
         self.muted_scripts.borrow().contains(url)
     }
 
-    /// HTML "activation notification": trusted user input reached the
-    /// document (or a CDP evaluation ran with `userGesture`). Media may then
-    /// play unmuted.
+    /// Automation activation (a CDP evaluation ran with `userGesture`): media may then play
+    /// unmuted, but the DOM-visible sticky activation (`navigator.userActivation.hasBeenActive`)
+    /// stays as it was, as in Chrome, where the gesture is a scoped `UserGestureIndicator` only.
     pub fn notify_user_activation(&self) {
-        self.sticky_activation.set(true);
+        self.automation_activation.set(true);
         for peer in self.hooks().map(|h| h.activation_peers()).unwrap_or_default() {
-            peer.sticky_activation.set(true);
+            peer.automation_activation.set(true);
         }
     }
     /// CDP reports an evaluation with userGesture as a gesture source when
@@ -2060,8 +2065,14 @@ impl PageDom {
         self.has_transient_activation() || self.debugger_gesture.get()
     }
 
-    /// HTML "sticky activation".
+    /// Sticky activation for the autoplay policy: real input or an automation gesture.
     pub fn has_sticky_activation(&self) -> bool {
+        self.sticky_activation.get() || self.automation_activation.get()
+    }
+
+    /// HTML "sticky activation" as the DOM sees it (`navigator.userActivation.hasBeenActive`):
+    /// trusted input only.
+    pub fn has_dom_sticky_activation(&self) -> bool {
         self.sticky_activation.get()
     }
 
