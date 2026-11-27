@@ -1087,9 +1087,16 @@ fn animation_shorthand(lists: &TimingLists) -> String {
             if duration != "0s" || delay != "0s" {
                 parts.push(duration);
             }
+            let name = lists.item(AnimationName, i);
+            // A name that is also a keyword of another longhand reads back as that longhand's
+            // value, so the longhand's own value is written before it (`ease ease`, `none
+            // forwards`, `normal normal`, `1 infinite`, `running running`): the first keyword
+            // fills the first longhand it fits (WPT css-animations `computed-style-animation-parsing`).
+            let same = |keywords: &[&str]| name != "none" && keywords.iter().any(|k| k.eq_ignore_ascii_case(name));
+            const TIMING_KEYWORDS: [&str; 7] = ["ease", "ease-in", "ease-out", "ease-in-out", "linear", "step-start", "step-end"];
             for (longhand, value) in [(AnimationTimingFunction, "ease")] {
                 let v = lists.item(longhand, i);
-                if v != value {
+                if v != value || same(&TIMING_KEYWORDS) {
                     parts.push(shown_easing(v));
                 }
             }
@@ -1098,11 +1105,16 @@ fn animation_shorthand(lists: &TimingLists) -> String {
             }
             for longhand in [AnimationIterationCount, AnimationDirection, AnimationFillMode, AnimationPlayState] {
                 let v = lists.item(longhand, i);
-                if v != longhand.initial() {
+                let keywords: &[&str] = match longhand {
+                    AnimationIterationCount => &["infinite"],
+                    AnimationDirection => &DIRECTIONS,
+                    AnimationFillMode => &FILLS,
+                    _ => &["running", "paused"],
+                };
+                if v != longhand.initial() || same(keywords) {
                     parts.push(v.to_owned());
                 }
             }
-            let name = lists.item(AnimationName, i);
             if name != "none" {
                 parts.push(shown(AnimationName, name));
             }
