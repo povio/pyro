@@ -51,8 +51,8 @@ pub use self::angle::Angle;
 pub use self::animation::{
     AnimationComposition, AnimationDirection, AnimationDuration, AnimationFillMode,
     AnimationIterationCount, AnimationName, AnimationPlayState, AnimationRangeEnd,
-    AnimationRangeStart, AnimationTimeline, InterestDelay, ScrollAxis, TimelineName,
-    TransitionBehavior,
+    AnimationRangeStart, AnimationTimeline, AnimationTrigger, InterestDelay, ScrollAxis, TimelineName,
+    TransitionBehavior, TriggerActiveRangeEnd, TriggerActiveRangeStart,
     TransitionProperty, ViewTimelineInset, ViewTransitionClass, ViewTransitionName,
 };
 pub use self::background::{

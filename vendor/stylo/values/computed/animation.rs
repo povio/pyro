@@ -16,7 +16,7 @@ use thin_vec::ThinVec;
 
 pub use crate::values::specified::animation::{
     AnimationComposition, AnimationDirection, AnimationFillMode, AnimationName, AnimationPlayState,
-    ScrollAxis, TimelineName, TransitionBehavior, TransitionProperty, ViewTransitionClass,
+    AnimationTrigger, ScrollAxis, TimelineName, TransitionBehavior, TransitionProperty, ViewTransitionClass,
     ViewTransitionName,
 };
 
@@ -141,6 +141,28 @@ impl AnimationRangeEnd {
     /// The `normal` value.
     pub fn normal() -> Self {
         Self(generics::GenericAnimationRangeValue::normal(
+            LengthPercentage::hundred_percent(),
+        ))
+    }
+}
+
+/// A computed value for the `timeline-trigger-active-range-start` property.
+pub type TriggerActiveRangeStart = generics::GenericTriggerActiveRangeStart<LengthPercentage>;
+impl TriggerActiveRangeStart {
+    /// The `auto` value.
+    pub fn auto() -> Self {
+        Self(generics::GenericAnimationRangeValue::auto(
+            LengthPercentage::zero_percent(),
+        ))
+    }
+}
+
+/// A computed value for the `timeline-trigger-active-range-end` property.
+pub type TriggerActiveRangeEnd = generics::GenericTriggerActiveRangeEnd<LengthPercentage>;
+impl TriggerActiveRangeEnd {
+    /// The `auto` value.
+    pub fn auto() -> Self {
+        Self(generics::GenericAnimationRangeValue::auto(
             LengthPercentage::hundred_percent(),
         ))
     }

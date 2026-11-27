@@ -450,6 +450,24 @@ spec = "https://drafts.csswg.org/scroll-animations-1/#animation-range"
 gecko_pref = "layout.css.scroll-driven-animations.enabled"
 servo_pref = "layout.css.scroll-driven-animations.enabled"
 
+[timeline-trigger-activation-range]
+sub_properties = ["timeline-trigger-activation-range-start", "timeline-trigger-activation-range-end"]
+spec = "https://drafts.csswg.org/css-animations-2/#timeline-trigger-activation-range"
+gecko_pref = "layout.css.scroll-driven-animations.enabled"
+servo_pref = "layout.css.scroll-driven-animations.enabled"
+
+[timeline-trigger-active-range]
+sub_properties = ["timeline-trigger-active-range-start", "timeline-trigger-active-range-end"]
+spec = "https://drafts.csswg.org/css-animations-2/#timeline-trigger-active-range"
+gecko_pref = "layout.css.scroll-driven-animations.enabled"
+servo_pref = "layout.css.scroll-driven-animations.enabled"
+
+[timeline-trigger]
+sub_properties = ["timeline-trigger-name", "timeline-trigger-source", "timeline-trigger-activation-range-start", "timeline-trigger-activation-range-end", "timeline-trigger-active-range-start", "timeline-trigger-active-range-end"]
+spec = "https://drafts.csswg.org/css-animations-2/#timeline-trigger"
+gecko_pref = "layout.css.scroll-driven-animations.enabled"
+servo_pref = "layout.css.scroll-driven-animations.enabled"
+
 [list-style]
 sub_properties = ["list-style-position", "list-style-image", "list-style-type"]
 spec = "https://drafts.csswg.org/css-lists/#propdef-list-style"

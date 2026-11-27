@@ -2083,6 +2083,369 @@ pub mod animation_range {
     }
 }
 
+// pyro: timeline triggers (css-animations-2): `timeline-trigger-activation-range`, the same
+// shape as `animation-range` (an omitted end is the start's range name at 100%, else `normal`).
+pub mod timeline_trigger_activation_range {
+    pub use crate::properties::generated::shorthands::timeline_trigger_activation_range::*;
+
+    use super::*;
+    use crate::properties::longhands::{
+        timeline_trigger_activation_range_end, timeline_trigger_activation_range_start,
+    };
+    use crate::values::specified::LengthPercentage;
+
+    pub fn parse_value(
+        context: &ParserContext,
+        input: &mut Parser,
+    ) -> Result<Longhands, ParseError> {
+        let mut starts = Vec::with_capacity(1);
+        let mut ends = Vec::with_capacity(1);
+        input.parse_comma_separated(|input| {
+            let start = timeline_trigger_activation_range_start::single_value::parse(context, input)?;
+            let end = input
+                .try_parse(|i| timeline_trigger_activation_range_end::single_value::parse(context, i))
+                .unwrap_or_else(|_| {
+                    use crate::values::generics::animation::AnimationRangeEnd;
+                    use crate::values::specified::animation::{
+                        AnimationRangeValue, TimelineRangeName,
+                    };
+
+                    let name = if start.0.name.is_none() {
+                        TimelineRangeName::Normal
+                    } else {
+                        start.0.name
+                    };
+                    AnimationRangeEnd(AnimationRangeValue::new(
+                        name,
+                        LengthPercentage::hundred_percent(),
+                    ))
+                });
+
+            starts.push(start);
+            ends.push(end);
+            Ok(())
+        })?;
+
+        Ok(expanded! {
+            timeline_trigger_activation_range_start: timeline_trigger_activation_range_start::SpecifiedValue(starts.into()),
+            timeline_trigger_activation_range_end: timeline_trigger_activation_range_end::SpecifiedValue(ends.into()),
+        })
+    }
+
+    impl<'a> ToCss for LonghandsToSerialize<'a> {
+        fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
+        where
+            W: fmt::Write,
+        {
+            use crate::values::specified::length::EqualsPercentage;
+            let starts = &self.timeline_trigger_activation_range_start.0;
+            let ends = &self.timeline_trigger_activation_range_end.0;
+            if starts.len() != ends.len() {
+                return Ok(());
+            }
+
+            for (i, (start, end)) in std::iter::zip(starts.iter(), ends.iter()).enumerate() {
+                if i != 0 {
+                    dest.write_str(", ")?;
+                }
+                start.to_css(dest)?;
+                let can_omit_end = (start.0.name == end.0.name && end.0.lp.equals_percentage(1.0))
+                    || (start.0.name.is_none() && end.0.name.is_normal());
+                if !can_omit_end {
+                    dest.write_char(' ')?;
+                    end.to_css(dest)?;
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+// pyro: `timeline-trigger-active-range`: like `animation-range`, with `auto` (the initial end) as
+// what an omitted end stands for after `auto`, `normal` or a bare length-percentage.
+pub mod timeline_trigger_active_range {
+    pub use crate::properties::generated::shorthands::timeline_trigger_active_range::*;
+
+    use super::*;
+    use crate::properties::longhands::{
+        timeline_trigger_active_range_end, timeline_trigger_active_range_start,
+    };
+    use crate::values::specified::LengthPercentage;
+
+    pub fn parse_value(
+        context: &ParserContext,
+        input: &mut Parser,
+    ) -> Result<Longhands, ParseError> {
+        let mut starts = Vec::with_capacity(1);
+        let mut ends = Vec::with_capacity(1);
+        input.parse_comma_separated(|input| {
+            let start = timeline_trigger_active_range_start::single_value::parse(context, input)?;
+            let end = input
+                .try_parse(|i| timeline_trigger_active_range_end::single_value::parse(context, i))
+                .unwrap_or_else(|_| {
+                    use crate::values::generics::animation::TriggerActiveRangeEnd;
+                    use crate::values::specified::animation::{
+                        AnimationRangeValue, TimelineRangeName,
+                    };
+
+                    // A named start gives the same name at 100%; anything else the initial `auto`.
+                    let name = match start.0.name {
+                        TimelineRangeName::Auto
+                        | TimelineRangeName::Normal
+                        | TimelineRangeName::None => TimelineRangeName::Auto,
+                        name => name,
+                    };
+                    TriggerActiveRangeEnd(AnimationRangeValue::new(
+                        name,
+                        LengthPercentage::hundred_percent(),
+                    ))
+                });
+
+            starts.push(start);
+            ends.push(end);
+            Ok(())
+        })?;
+
+        Ok(expanded! {
+            timeline_trigger_active_range_start: timeline_trigger_active_range_start::SpecifiedValue(starts.into()),
+            timeline_trigger_active_range_end: timeline_trigger_active_range_end::SpecifiedValue(ends.into()),
+        })
+    }
+
+    impl<'a> ToCss for LonghandsToSerialize<'a> {
+        fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
+        where
+            W: fmt::Write,
+        {
+            use crate::values::specified::animation::TimelineRangeName;
+            use crate::values::specified::length::EqualsPercentage;
+            let starts = &self.timeline_trigger_active_range_start.0;
+            let ends = &self.timeline_trigger_active_range_end.0;
+            if starts.len() != ends.len() {
+                return Ok(());
+            }
+
+            for (i, (start, end)) in std::iter::zip(starts.iter(), ends.iter()).enumerate() {
+                if i != 0 {
+                    dest.write_str(", ")?;
+                }
+                start.to_css(dest)?;
+                // pyro: Chrome leaves out a trailing `auto` end whatever the start (WPT
+                // timeline-trigger-active-range-shorthand), and the end a named start implies.
+                let can_omit_end = end.0.name == TimelineRangeName::Auto
+                    || (!matches!(start.0.name, TimelineRangeName::Normal | TimelineRangeName::None)
+                        && start.0.name == end.0.name
+                        && end.0.lp.equals_percentage(1.0));
+                if !can_omit_end {
+                    dest.write_char(' ')?;
+                    end.to_css(dest)?;
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+// pyro: `timeline-trigger`: `<name> [<source> [<activation-range> [/ <active-range>]?]?]?`, a comma
+// list. The name may be left out when the source is a `scroll()`/`view()` function.
+pub mod timeline_trigger {
+    pub use crate::properties::generated::shorthands::timeline_trigger::*;
+
+    use super::*;
+    use crate::properties::longhands::{
+        timeline_trigger_activation_range_end, timeline_trigger_activation_range_start,
+        timeline_trigger_active_range_end, timeline_trigger_active_range_start,
+        timeline_trigger_name, timeline_trigger_source,
+    };
+    use crate::values::specified::animation::TimelineRangeName;
+    use crate::values::specified::LengthPercentage;
+
+    pub fn parse_value(
+        context: &ParserContext,
+        input: &mut Parser,
+    ) -> Result<Longhands, ParseError> {
+        let mut names = Vec::with_capacity(1);
+        let mut sources = Vec::with_capacity(1);
+        let mut activation_starts = Vec::with_capacity(1);
+        let mut activation_ends = Vec::with_capacity(1);
+        let mut active_starts = Vec::with_capacity(1);
+        let mut active_ends = Vec::with_capacity(1);
+        input.parse_comma_separated(|input| {
+            use crate::values::generics::animation::{
+                AnimationRangeEnd, TriggerActiveRangeEnd,
+            };
+            use crate::values::specified::animation::AnimationRangeValue;
+
+            let state = input.state();
+            let function_first = matches!(input.next(), Ok(&cssparser::Token::Function(_)));
+            input.reset(&state);
+            let name = if function_first {
+                timeline_trigger_name::single_value::get_initial_specified_value()
+            } else {
+                timeline_trigger_name::single_value::parse(context, input)?
+            };
+            let source = input
+                .try_parse(|i| timeline_trigger_source::single_value::parse(context, i))
+                .unwrap_or_else(|_| timeline_trigger_source::single_value::get_initial_specified_value());
+
+            let (activation_start, activation_end) = match input
+                .try_parse(|i| timeline_trigger_activation_range_start::single_value::parse(context, i))
+            {
+                Ok(start) => {
+                    let end = input
+                        .try_parse(|i| timeline_trigger_activation_range_end::single_value::parse(context, i))
+                        .unwrap_or_else(|_| {
+                            if start.0.name.is_none() {
+                                timeline_trigger_activation_range_end::single_value::get_initial_specified_value()
+                            } else {
+                                AnimationRangeEnd(AnimationRangeValue::new(
+                                    start.0.name,
+                                    LengthPercentage::hundred_percent(),
+                                ))
+                            }
+                        });
+                    (start, end)
+                },
+                Err(_) => (
+                    timeline_trigger_activation_range_start::single_value::get_initial_specified_value(),
+                    timeline_trigger_activation_range_end::single_value::get_initial_specified_value(),
+                ),
+            };
+
+            let (active_start, active_end) = if input.try_parse(|i| i.expect_delim('/')).is_ok() {
+                let start = timeline_trigger_active_range_start::single_value::parse(context, input)?;
+                let end = input
+                    .try_parse(|i| timeline_trigger_active_range_end::single_value::parse(context, i))
+                    .unwrap_or_else(|_| match start.0.name {
+                        TimelineRangeName::Auto | TimelineRangeName::Normal | TimelineRangeName::None => {
+                            timeline_trigger_active_range_end::single_value::get_initial_specified_value()
+                        },
+                        name => TriggerActiveRangeEnd(AnimationRangeValue::new(
+                            name,
+                            LengthPercentage::hundred_percent(),
+                        )),
+                    });
+                (start, end)
+            } else {
+                (
+                    timeline_trigger_active_range_start::single_value::get_initial_specified_value(),
+                    timeline_trigger_active_range_end::single_value::get_initial_specified_value(),
+                )
+            };
+
+            names.push(name);
+            sources.push(source);
+            activation_starts.push(activation_start);
+            activation_ends.push(activation_end);
+            active_starts.push(active_start);
+            active_ends.push(active_end);
+            Ok(())
+        })?;
+
+        Ok(expanded! {
+            timeline_trigger_name: timeline_trigger_name::SpecifiedValue(names.into()),
+            timeline_trigger_source: timeline_trigger_source::SpecifiedValue(sources.into()),
+            timeline_trigger_activation_range_start: timeline_trigger_activation_range_start::SpecifiedValue(activation_starts.into()),
+            timeline_trigger_activation_range_end: timeline_trigger_activation_range_end::SpecifiedValue(activation_ends.into()),
+            timeline_trigger_active_range_start: timeline_trigger_active_range_start::SpecifiedValue(active_starts.into()),
+            timeline_trigger_active_range_end: timeline_trigger_active_range_end::SpecifiedValue(active_ends.into()),
+        })
+    }
+
+    impl<'a> ToCss for LonghandsToSerialize<'a> {
+        fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
+        where
+            W: fmt::Write,
+        {
+            use crate::values::specified::length::EqualsPercentage;
+            let names = &self.timeline_trigger_name.0;
+            let sources = &self.timeline_trigger_source.0;
+            let activation_starts = &self.timeline_trigger_activation_range_start.0;
+            let activation_ends = &self.timeline_trigger_activation_range_end.0;
+            let active_starts = &self.timeline_trigger_active_range_start.0;
+            let active_ends = &self.timeline_trigger_active_range_end.0;
+            let len = names.len();
+            if sources.len() != len
+                || activation_starts.len() != len
+                || activation_ends.len() != len
+                || active_starts.len() != len
+                || active_ends.len() != len
+            {
+                return Ok(());
+            }
+
+            for i in 0..len {
+                if i != 0 {
+                    dest.write_str(", ")?;
+                }
+                let name = &names[i];
+                let source = &sources[i];
+                let activation_start = &activation_starts[i];
+                let activation_end = &activation_ends[i];
+                let active_start = &active_starts[i];
+                let active_end = &active_ends[i];
+
+                let activation_initial =
+                    activation_start.0.name.is_normal() && activation_end.0.name.is_normal();
+                let active_initial = active_start.0.name == TimelineRangeName::Auto
+                    && active_end.0.name == TimelineRangeName::Auto;
+                let source_is_function = matches!(
+                    source,
+                    specified::AnimationTimeline::Scroll(..) | specified::AnimationTimeline::View(..)
+                );
+                let show_name = !(name.value.is_none() && source_is_function);
+                let show_activation = !activation_initial || !active_initial;
+                let show_source = !source.is_auto() || show_activation;
+
+                let mut wrote = false;
+                if show_name {
+                    name.to_css(dest)?;
+                    wrote = true;
+                }
+                if show_source {
+                    if wrote {
+                        dest.write_char(' ')?;
+                    }
+                    source.to_css(dest)?;
+                    wrote = true;
+                }
+                if show_activation && !activation_initial {
+                    if wrote {
+                        dest.write_char(' ')?;
+                    }
+                    activation_start.to_css(dest)?;
+                    let can_omit_end = (activation_start.0.name == activation_end.0.name
+                        && activation_end.0.lp.equals_percentage(1.0))
+                        || (activation_start.0.name.is_none() && activation_end.0.name.is_normal());
+                    if !can_omit_end {
+                        dest.write_char(' ')?;
+                        activation_end.to_css(dest)?;
+                    }
+                    wrote = true;
+                }
+                if !active_initial {
+                    if wrote {
+                        dest.write_char(' ')?;
+                    }
+                    dest.write_str("/ ")?;
+                    active_start.to_css(dest)?;
+                    let can_omit_end = active_end.0.name == TimelineRangeName::Auto
+                        || (!matches!(
+                            active_start.0.name,
+                            TimelineRangeName::Normal | TimelineRangeName::None
+                        ) && active_start.0.name == active_end.0.name
+                            && active_end.0.lp.equals_percentage(1.0));
+                    if !can_omit_end {
+                        dest.write_char(' ')?;
+                        active_end.to_css(dest)?;
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
 pub mod transition {
     pub use crate::properties::generated::shorthands::transition::*;
 
