@@ -970,7 +970,13 @@
     }
     updateTiming(timing) {
       const st = brand(effects, this, 'an AnimationEffect');
-      st.timing = updateTimingFrom(st.timing, timing, false);
+      const next = updateTimingFrom(st.timing, timing, false);
+      // An animation on a progress-based timeline repeats within a finite range: no infinite
+      // iteration count (Chromium; WPT scroll-animations `scroll-timelines/effect-updateTiming`).
+      if (st.animation && progressBased(st.animation) && next.iterations === Infinity) {
+        throw new TypeError("Failed to execute 'updateTiming' on 'AnimationEffect': iterations cannot be Infinity on a progress-based timeline.");
+      }
+      st.timing = next;
       if (st.animation) {
         st.animation.scripted = true;
         // (CSS no longer sets the timing properties script set: CSS Animations 2 § 4.2.)
@@ -1261,6 +1267,7 @@
 
   function cancelPending(a) {
     a.pending = null;
+    a.pauseAligned = false;
     a.pendingGen++;
   }
 
@@ -1331,11 +1338,13 @@
   function progressChanged() {
     if (progressQueued) return;
     progressQueued = true;
-    // After the next frame: a scroll moves the timelines then (their times hold still until it).
-    const later = fn => (requestFrame !== null ? apply(requestFrame, globalThis, [() => schedule(0, fn)]) : schedule(16, fn));
-    later(() => {
+    // At the scroll event, which the frame dispatches before its animation frame callbacks: the
+    // timelines take the scroll position then and the animations on them update with it
+    // ("update animations and send events"; a frame callback sees a finished animation running
+    // again after scrolling back, WPT scroll-animations `scroll-timelines/scroll-animation`).
+    const now = fn => fn();
+    now(() => {
       progressQueued = false;
-      // (A frame passed since the scroll: scroll timelines take its scroll position.)
       pushScroll();
       for (const a of [...progressWatched]) {
         if (a.pending !== null) {
@@ -1388,6 +1397,11 @@
   function runPendingPause(a) {
     const ready = timelineTime(a.timeline);
     if (a.startTime !== null && a.holdTime === null) a.holdTime = (ready - a.startTime) * a.rate;
+    else if (a.startTime === null && a.holdTime === null && a.pauseAligned && progressBased(a)) {
+      const range = rangeOffsets(a) || [0, 100];
+      a.holdTime = (ready - (a.rate >= 0 ? range[0] : range[1])) * a.rate;
+    }
+    a.pauseAligned = false;
     applyPendingRate(a);
     a.startTime = null;
     a.pending = null;
@@ -1431,8 +1445,14 @@
     if (a.pending === 'pause') return;
     if (playStateOf(a) === 'paused') return;
     let seek = null;
+    let align = false;
     if (currentTimeOf(a) === null) {
-      if (a.rate >= 0) seek = 0;
+      if (progressBased(a) && timelineTime(a.timeline) === null) {
+        // On an inactive progress-based timeline the animation has no time yet: the pending
+        // pause gives it the timeline's when it becomes active (Web Animations 2, auto-aligned
+        // start time).
+        align = true;
+      } else if (a.rate >= 0) seek = 0;
       else {
         if (endOf(a) === Infinity) throw invalidState('Cannot pause reversed Animation with infinite target effect end.');
         seek = endOf(a);
@@ -1446,6 +1466,7 @@
     }
     if (!hasPendingReady) a.ready = deferred();
     schedulePending(a, 'pause');
+    a.pauseAligned = align;
     track(a);
     updateFinished(a, false, false);
   }
@@ -1761,6 +1782,13 @@
       if (v !== null && !timelines.has(v)) throw new TypeError("The provided value is not of type 'AnimationTimeline'.");
       override(a, 'timeline');
       if (v === a.timeline) return;
+      // Web Animations 2 "setting the timeline of an animation": to or from a progress-based
+      // timeline the animation's times are converted (a time becomes a progress, an
+      // auto-aligned start time follows the timeline), as CSS sets it (`setTimelineOf`).
+      if (progressBased(a) || timelines.get(v)?.scroll === true) {
+        setTimelineOf(a, v);
+        return;
+      }
       const previous = playStateOf(a);
       const ct = currentTimeOf(a);
       a.timeline = v;
@@ -1824,6 +1852,20 @@
       a.scripted = true;
       const rate = toDouble(v, 'playbackRate');
       a.pendingRate = null;
+      // A running animation on a progress-based timeline keeps its (auto-aligned) start time: its
+      // current time scales with the rate, and a reversal reflects the start time within the
+      // attachment range (Web Animations 2; WPT scroll-animations `scroll-timelines/
+      // setting-playback-rate`).
+      if (progressBased(a) && a.startTime !== null && a.holdTime === null && a.pending === null) {
+        if (a.rate !== 0 && rate !== 0 && (a.rate < 0) !== (rate < 0)) {
+          const range = rangeOffsets(a) || [0, 100];
+          a.startTime = range[0] + range[1] - a.startTime;
+        }
+        a.rate = rate;
+        track(a);
+        updateFinished(a, false, false);
+        return;
+      }
       const previous = currentTimeOf(a);
       a.rate = rate;
       if (previous !== null) seekTo(a, previous);

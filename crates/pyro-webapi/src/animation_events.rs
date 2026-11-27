@@ -727,7 +727,6 @@ fn update(page: &Rc<PageDom>, defer: bool) {
                     scripted_changed = true;
                     any_trigger |= animation.trigger.is_some();
                 }
-                let timing = known.timing.as_mut().unwrap();
                 // pyro: new times change the run, which goes on from its start (CSS Animations 1
                 // § 3), its events planned again.
                 if !known.timing.as_ref().unwrap().same_times(&animation) {
