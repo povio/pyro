@@ -158,7 +158,8 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     native.set_atom(
         "release",
         s.function("release", |s, _, _| {
-            release_document(&crate::target::page_of(s)?);
+            let page = crate::target::page_of(s)?;
+            release_document(&page);
             Ok(s.undefined())
         })?
         .value(),
