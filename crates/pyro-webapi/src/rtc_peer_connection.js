@@ -1960,7 +1960,32 @@
       fire(t.ice, new EventC('gatheringstatechange'));
     }
     fire(P.obj, new EventC('icegatheringstatechange'));
-    if (state === 'complete') checkIceFailed(P);
+    if (state === 'complete') {
+      // The local description now says there are no more candidates (JSEP 3.5.2: a=end-of-candidates).
+      for (const d of [P.pendingLocal, P.currentLocal]) {
+        if (!d) continue;
+        d.sdp = withEndOfCandidates(d.sdp);
+        d.obj = null;
+      }
+      checkIceFailed(P);
+    }
+  };
+  const END = 'a=end-of-candidates';
+  const stripEnd = (sdp) => sdp.split('\r\n').filter((l) => l !== END).join('\r\n');
+  const withEndOfCandidates = (sdp) => {
+    const out = [];
+    let live = false;
+    const lines = stripEnd(sdp).split('\r\n');
+    const flush = () => { if (live) out.push(END); live = false; };
+    for (const l of lines) {
+      if (l.startsWith('m=')) {
+        flush();
+        live = !/^m=\S+ 0 /.test(l);
+      }
+      if (l === '' ) { flush(); }
+      out.push(l);
+    }
+    return out.join('\r\n');
   };
   // ICE has nothing to check when gathering is complete without a single local candidate (this realm binds no
   // network interface for WebRTC) and the peer said it has no more candidates: no candidate pair can ever exist, so
@@ -2146,7 +2171,7 @@
     const last = type === 'offer' ? P.lastOffer : P.lastAnswer;
     if (!last) throw dom(`Failed to set local ${type} sdp: no ${type} was created.`, 'InvalidModificationError');
     const parsed = parseSdp(desc.sdp, type);
-    if (!sameLayout(parsed, last.plan) || desc.sdp !== last.sdp) {
+    if (!sameLayout(parsed, last.plan) || stripEnd(desc.sdp) !== last.sdp) {
       throw dom(`Failed to set local ${type} sdp: The description does not match the last created ${type}.`, 'InvalidModificationError');
     }
     if (type === 'offer' && !P.snap) P.snap = snapshot(P);
@@ -2196,6 +2221,7 @@
     }
     if (setSignaling(P, next)) fire(P.obj, new EventC('signalingstatechange'));
     if (plan.some((e) => !e.rejected)) gatherAfter(P);
+    checkIceFailed(P);
     return undefined;
   };
   // After an answer is applied (either side): rejected sections and stopped transceivers go.
@@ -2329,6 +2355,7 @@
     P.canTrickle = parsed.session.iceLite ? false : parsed.session.iceOptions ? parsed.session.iceOptions.includes('trickle')
       : parsed.sections.some((s) => s.iceOptions && s.iceOptions.includes('trickle'));
     if (setSignaling(P, next)) fire(P.obj, new EventC('signalingstatechange'));
+    checkIceFailed(P);
     fireTrackEvents(P, events);
     // Legacy: `addstream` once for each stream a track event announced first.
     for (const ev of events) {
@@ -2584,6 +2611,12 @@
         const remote = P.pendingRemote || P.currentRemote;
         if (!remote) throw dom("Failed to execute 'addIceCandidate' on 'RTCPeerConnection': The remote description was null", 'InvalidStateError');
         const secs = remote.parsed.sections;
+        if (init.candidate === '' && init.sdpMid === null && init.sdpMLineIndex === null && init.usernameFragment === null) {
+          // addIceCandidate(null) or an empty init: end-of-candidates for the whole description.
+          P.remoteEnd = true;
+          checkIceFailed(P);
+          return undefined;
+        }
         let sec = null;
         let i = -1;
         if (init.sdpMid !== null) {
