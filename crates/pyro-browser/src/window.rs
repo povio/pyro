@@ -932,6 +932,13 @@ pub(crate) fn request_frame(realm: &Realm) {
     schedule_animation_frame(&scope, window, &mut frame);
 }
 
+/// Whether an `requestAnimationFrame` callback of the realm's window waits for its next frame.
+pub(crate) fn animation_frame_pending(realm: &Realm) -> bool {
+    let Ok(scope) = realm.scope() else { return false };
+    let Some(w) = scope.global_data::<Window>() else { return false };
+    w.animation.try_borrow().is_ok_and(|frame| !frame.callbacks.is_empty())
+}
+
 /// Runs a rendering update of the realm's window soon for the performance-entry modules
 /// (`pyro_webapi::perf::timeline::request_rendering`): a plain frame timer, never one of the
 /// client-activity eager frames, and none when a frame is already waiting.

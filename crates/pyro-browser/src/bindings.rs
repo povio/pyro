@@ -630,6 +630,15 @@ impl PageHooks for Hooks {
         }
     }
 
+    fn animation_frame_pending(&self) -> bool {
+        let Some(host) = self.frames.upgrade() else { return false };
+        if !host.matches(self.page, &self.loader) {
+            return false;
+        }
+        let Some(realm) = host.frame(self.page).and_then(|f| f.main_realm().cloned()) else { return false };
+        crate::window::animation_frame_pending(&realm)
+    }
+
     fn request_rendering_frame(&self) {
         if let Some(host) = self.frames.upgrade() {
             if host.matches(self.page, &self.loader) {

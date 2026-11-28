@@ -343,8 +343,14 @@ fn is_svg_without_css_box(dom: &pyro_dom::Dom, id: NodeId) -> bool {
     if element.name.ns != svg {
         return false;
     }
+    // (An `svg` in a `foreignObject` starts a CSS box of its own again.)
     let outermost = &*element.name.local == "svg"
-        && dom.parent_element(id).ok().flatten().and_then(|p| dom.element(p).ok()).is_none_or(|p| p.name.ns != svg);
+        && dom
+            .parent_element(id)
+            .ok()
+            .flatten()
+            .and_then(|p| dom.element(p).ok())
+            .is_none_or(|p| p.name.ns != svg || &*p.name.local == "foreignObject");
     !outermost
 }
 
@@ -561,7 +567,7 @@ pub fn rendering_step(page: &Rc<PageDom>) {
     }
     // A heavy document is not laid out again by every frame: its checkpoint pacing gathers it.
     let too_soon = page.resizes.frame_gather_after.get().is_some_and(|after| after > Instant::now());
-    if too_soon && !owed {
+    if too_soon && !owed && !page.resizes.queued.get() {
         after_task(page);
         return;
     }
@@ -596,7 +602,8 @@ pub(crate) fn after_task(page: &PageDom) {
         gather(page, &owner, None);
         let cost = started.elapsed();
         page.resizes.next_gather.set(Some(Instant::now() + (cost * 2).max(Duration::from_millis(16))));
-        page.resizes.frame_gather_after.set(Some(Instant::now() + cost * 2));
+        // (Only a heavy gather holds the frames' off: a light one is cheaper than the wait.)
+        page.resizes.frame_gather_after.set((cost * 2 > Duration::from_millis(8)).then(|| Instant::now() + cost * 2));
     }
     let pending =
         page.resizes.observers.borrow().iter().filter_map(Weak::upgrade).any(|o| !o.records.borrow().is_empty());
@@ -610,11 +617,20 @@ pub(crate) fn after_task(page: &PageDom) {
         if let Some(hooks) = page.hooks() {
             page.resizes.queued.set(true);
             let weak = Rc::downgrade(&owner);
-            hooks.post_task(Box::new(move || {
+            let deliver: Box<dyn FnOnce()> = Box::new(move || {
                 if let Some(page) = weak.upgrade() {
                     notify(&page)
                 }
-            }));
+            });
+            // Animation frame callbacks run before the observers' step of the update (HTML "update
+            // the rendering"): when one waits for the next frame, that frame delivers (its step runs
+            // `notify`), and this task is only the fallback for a frame that never comes (WPT
+            // css-sizing contain-intrinsic-size/auto-008).
+            if hooks.animation_frame_pending() {
+                hooks.post_delayed_task(Duration::from_millis(50), deliver);
+            } else {
+                hooks.post_task(deliver);
+            }
         }
     }
 }

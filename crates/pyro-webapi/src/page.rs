@@ -968,6 +968,10 @@ pub trait PageHooks {
     /// `requestVideoFrameCallback` callbacks run with it,
     /// [`crate::media::run_video_frame_callbacks`]).
     fn request_animation_frame(&self) {}
+    /// Whether an animation frame callback of the document waits for its next frame.
+    fn animation_frame_pending(&self) -> bool {
+        false
+    }
     /// Runs a rendering update of the document soon, for the entry types of
     /// `perf/` (`perf::timeline::request_rendering`): a plain frame timer, not
     /// one of the client-activity eager frames. Defaults to a frame.

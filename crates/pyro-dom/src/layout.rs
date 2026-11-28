@@ -2562,8 +2562,12 @@ impl Layout {
         let mut svg = dom.parent_element(el).ok().flatten()?;
         // An outermost `<svg>` is a CSS box; a nested one has none and is its viewport in the parent's
         // user space.
-        if dom.element(el).ok()?.name.local == local_name!("svg") && dom.element(svg).ok()?.name.ns != markup5ever::ns!(svg) {
-            return None;
+        if dom.element(el).ok()?.name.local == local_name!("svg") {
+            let parent = dom.element(svg).ok()?;
+            // (An `svg` in a `foreignObject` is a CSS box again.)
+            if parent.name.ns != markup5ever::ns!(svg) || parent.name.local == local_name!("foreignObject") {
+                return None;
+            }
         }
         let (b, origin) = loop {
             let e = dom.element(svg).ok()?;
