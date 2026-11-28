@@ -311,6 +311,7 @@
   const OID_EC_PUBLIC_KEY = [0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
   const OID_P256 = [0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
   const OID_CN = [0x06, 0x03, 0x55, 0x04, 0x03];
+  const OID_RSA_SHA256 = [0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b];
   const utc = (ms) => {
     const d = new Date(ms);
     const p = (n) => (n < 10 ? '0' : '') + n;
@@ -318,17 +319,33 @@
     return der(0x17, Array.from(s, (c) => c.charCodeAt(0)));
   };
   // A self-signed X.509 v3 certificate over a fresh P-256 key (what WebRTC offers a peer to pin).
-  const makeCertificate = (expiresMs) => {
-    const [priv, pub] = native.p256Generate().split(':');
+  const makeCertificate = (expiresMs, rsaBits) => {
     const now = MathC.floor(Date.now() / 1000) * 1000;
     const name = der(0x30, der(0x31, der(0x30, OID_CN, der(0x0c, Array.from('WebRTC', (c) => c.charCodeAt(0))))));
-    const sigAlg = der(0x30, OID_ECDSA_SHA256);
-    const spki = der(0x30, der(0x30, OID_EC_PUBLIC_KEY, OID_P256), der(0x03, [0], fromHex(pub)));
+    let priv;
+    let spki;
+    let sigAlg;
+    if (rsaBits) {
+      const [p8, pub] = native.rsaGenerate(rsaBits).split(':');
+      priv = p8;
+      spki = fromHex(pub);
+      sigAlg = der(0x30, OID_RSA_SHA256, [0x05, 0x00]);
+    } else {
+      const [p, pub] = native.p256Generate().split(':');
+      priv = p;
+      spki = der(0x30, der(0x30, OID_EC_PUBLIC_KEY, OID_P256), der(0x03, [0], fromHex(pub)));
+      sigAlg = der(0x30, OID_ECDSA_SHA256);
+    }
     const tbs = der(0x30, [0xa0, 0x03, 0x02, 0x01, 0x02], derInt(fromHex(randomHex(8))), sigAlg, name,
       der(0x30, utc(now - 3600 * 1000), utc(expiresMs)), name, spki);
-    const sig = fromHex(native.p256Sign(priv, toHex(tbs)));
-    const sigDer = der(0x30, derInt(sig.slice(0, 32)), derInt(sig.slice(32, 64)));
-    const cert = der(0x30, tbs, sigAlg, der(0x03, [0], sigDer));
+    let sigBits;
+    if (rsaBits) {
+      sigBits = fromHex(native.rsaSign(priv, toHex(tbs)));
+    } else {
+      const sig = fromHex(native.p256Sign(priv, toHex(tbs)));
+      sigBits = der(0x30, derInt(sig.slice(0, 32)), derInt(sig.slice(32, 64)));
+    }
+    const cert = der(0x30, tbs, sigAlg, der(0x03, [0], sigBits));
     return { priv, der: toHex(cert), fingerprint: fingerprintOf(toHex(cert)), expires: expiresMs };
   };
   const fingerprintOf = (certHex) => native.sha256(certHex).toUpperCase().replace(/../g, '$&:').slice(0, -1);
@@ -357,19 +374,28 @@
       let alg = algorithm;
       if (typeof alg === 'string') alg = { name: alg };
       if (!isObj(alg)) throw new TypeErrorC("Failed to execute 'generateCertificate' on 'RTCPeerConnection': The provided value is not of type 'AlgorithmIdentifier'.");
-      const name = String(alg.name);
-      const known = ['ECDSA', 'RSASSA-PKCS1-V1_5'];
-      if (!known.includes(name.toUpperCase())) throw dom(`The ${name} algorithm is not supported.`, 'NotSupportedError');
-      if (name.toUpperCase() !== 'ECDSA') throw dom(`The ${name} algorithm is not supported for certificates.`, 'NotSupportedError');
-      if (String(alg.namedCurve) !== 'P-256') throw dom('Only the P-256 curve is supported.', 'NotSupportedError');
+      const name = String(alg.name).toUpperCase();
+      let rsaBits = 0;
+      if (name === 'ECDSA') {
+        if (String(alg.namedCurve) !== 'P-256') throw dom('Only the P-256 curve is supported.', 'NotSupportedError');
+      } else if (name === 'RSASSA-PKCS1-V1_5') {
+        // RSASSA-PKCS1-v1_5 with SHA-256 and exponent 65537 (WebRTC 4.10); the modulus is 1024..4096 bits.
+        const bits = +alg.modulusLength;
+        const e = alg.publicExponent;
+        const eBytes = e instanceof Uint8Array || ArrayBuffer.isView(e) ? Array.from(new Uint8Array(e.buffer, e.byteOffset, e.byteLength)) : [];
+        if (!(bits >= 1024 && bits <= 4096 && bits % 8 === 0) || eBytes.join(',') !== '1,0,1') throw dom('The RSA parameters are not supported for certificates.', 'NotSupportedError');
+        if (String(isObj(alg.hash) ? alg.hash.name : alg.hash).toUpperCase() !== 'SHA-256') throw dom('Only SHA-256 is supported for certificates.', 'NotSupportedError');
+        rsaBits = String(bits);
+      } else {
+        throw dom(`The ${alg.name} algorithm is not supported.`, 'NotSupportedError');
+      }
       let lifetime = 30 * 24 * 3600 * 1000;
       if (alg.expires !== undefined) {
         const e = +alg.expires;
         if (!isFinite(e) || e < 0) throw new TypeErrorC("Failed to execute 'generateCertificate' on 'RTCPeerConnection': Invalid 'expires' value.");
         lifetime = MathC.min(e, MAX_CERT_LIFETIME);
-        if (lifetime === 0) throw dom('The certificate lifetime must be positive.', 'NotSupportedError');
       }
-      return PromiseC.resolve(new RTCCertificate(token, makeCertificate(Date.now() + lifetime)));
+      return PromiseC.resolve(new RTCCertificate(token, makeCertificate(Date.now() + lifetime, rsaBits)));
     } catch (e) {
       return PromiseC.reject(e);
     }
@@ -1032,6 +1058,14 @@
         return PromiseC.reject(e);
       }
     }
+    getStats() {
+      try {
+        const S = getSender(this, 'getStats');
+        return PromiseC.resolve().then(() => gatherStats(S.P, S.t));
+      } catch (e) {
+        return PromiseC.reject(e);
+      }
+    }
     replaceTrack(withTrack) {
       let S;
       try {
@@ -1121,6 +1155,14 @@
         rtcp: { reducedSize: T.currentCodecs.length > 0 && !!T.reducedSize },
         codecs: T.currentCodecs.map((c) => codecParam(T.kind, c)),
       };
+    }
+    getStats() {
+      try {
+        const R = getReceiver(this, 'getStats');
+        return PromiseC.resolve().then(() => gatherStats(R.P, R.t));
+      } catch (e) {
+        return PromiseC.reject(e);
+      }
     }
     getContributingSources() { getReceiver(this, 'getContributingSources'); return []; }
     getSynchronizationSources() { getReceiver(this, 'getSynchronizationSources'); return []; }
@@ -1795,6 +1837,7 @@
     if (!t) {
       const ice = new RTCIceTransport(token);
       iceTransports.get(ice).gathering = P.gathering;
+      iceTransports.get(ice).role = P.iceRole;
       t = { ice, dtls: new RTCDtlsTransport(token, ice) };
       P.transports.set(mid, t);
     }
@@ -1892,6 +1935,11 @@
       if (P.closed) break;
       fire(P.obj, new RTCTrackEvent('track', { receiver: ev.R.obj, track: ev.R.track, streams: ev.streams, transceiver: ev.T.obj }));
     }
+  };
+  // The ICE role of this connection (JSEP 3.4.1: the offerer controls); transports made later get it too.
+  const setIceRole = (P, role) => {
+    P.iceRole = role;
+    for (const t of P.transports.values()) iceTransports.get(t.ice).role = role;
   };
   const setGathering = (P, state) => {
     P.gathering = state;
@@ -2079,6 +2127,7 @@
     }
     if (type === 'offer') {
       bindTransports(P, plan, P.config.bundlePolicy === 'max-bundle' ? bundleOf(parsed) : null, false);
+      setIceRole(P, 'controlling');
       P.pendingLocal = { type, sdp: desc.sdp, parsed, plan };
       if (last.restart) {
         P.restartedCreds = true;
@@ -2088,6 +2137,8 @@
       // answer or pranswer: the negotiated directions and codecs take effect now.
       const remote = P.pendingRemote;
       bindTransports(P, plan, bundleOf(parsed), true);
+      const own = parsed.sections.find((x) => x.port !== 0);
+      if (own && (own.setup || parsed.session.setup)) P.dtlsRole = (own.setup || parsed.session.setup) === 'active' ? 'client' : 'server';
       for (const e of plan) {
         if (!e.T) continue;
         const T = e.T;
@@ -2184,6 +2235,7 @@
     const desc = { type, sdp: init.sdp, parsed };
     if (type === 'offer') {
       P.pendingRemote = desc;
+      setIceRole(P, 'controlled');
       P.mlines = associateRemote(P, parsed, type, []);
       parsed.sections.forEach((s, i) => {
         const e = P.mlines[i];
@@ -2207,6 +2259,8 @@
       P.pendingRemote = desc;
       const plan = P.pendingLocal.plan;
       bindTransports(P, plan, bundleOf(parsed), true);
+      const theirs = parsed.sections.find((x) => x.port !== 0);
+      if (theirs && (theirs.setup || parsed.session.setup)) P.dtlsRole = (theirs.setup || parsed.session.setup) === 'active' ? 'server' : 'client';
       parsed.sections.forEach((s, i) => {
         learnPayloads(P, s);
         const e = plan[i];
@@ -2284,6 +2338,58 @@
   const OFFER_STATES = ['stable', 'have-local-offer', 'have-remote-pranswer'];
   const descObj = (d) => (d ? d.obj || (d.obj = makeDesc(d.type, d.sdp)) : null);
   const pendingOrCurrent = (a, b) => descObj(a || b);
+  // ---- Statistics: what exists without a transport (WebRTC Statistics 8) ---------------------------
+  const reports = new WeakMap();
+  class RTCStatsReport {
+    constructor(t, map) {
+      if (t !== token) throw illegal('RTCStatsReport');
+      reports.set(this, map);
+    }
+    get size() { return repOf(this, 'size').size; }
+    get(k) { return repOf(this, 'get').get(String(k)); }
+    has(k) { return repOf(this, 'has').has(String(k)); }
+    keys() { return repOf(this, 'keys').keys(); }
+    values() { return repOf(this, 'values').values(); }
+    entries() { return repOf(this, 'entries').entries(); }
+    forEach(cb, thisArg) {
+      const m = repOf(this, 'forEach');
+      if (typeof cb !== 'function') throw new TypeErrorC("Failed to execute 'forEach' on 'RTCStatsReport': The callback provided as parameter 1 is not a function.");
+      for (const [k, v] of m) cb.call(thisArg, v, k, this);
+    }
+    [Symbol.iterator]() { return repOf(this, 'entries').entries(); }
+  }
+  const repOf = (o, what) => {
+    const i = reports.get(o);
+    if (!i) throw invocation(what, 'RTCStatsReport');
+    return i;
+  };
+  idl(RTCStatsReport, 'RTCStatsReport');
+  const base64 = (hex) => {
+    try { return btoa(String.fromCharCode(...fromHex(hex))); } catch (_) { return ''; }
+  };
+  // `scope`: null for the whole connection, else a transceiver's {sender|receiver} selection.
+  const gatherStats = (P, T) => {
+    const ts = performance.now();
+    const m = new Map();
+    const put = (o) => m.set(o.id, o);
+    const cert = P.cert;
+    const certId = cert ? 'CF' + cert.fingerprint.replace(/:/g, '') : null;
+    if (cert) put({ id: certId, timestamp: ts, type: 'certificate', fingerprint: cert.fingerprint, fingerprintAlgorithm: 'sha-256', base64Certificate: base64(cert.der) });
+    for (const [mid, t] of P.transports) {
+      const ice = iceTransports.get(t.ice);
+      const dtls = dtlsTransports.get(t.dtls);
+      if (T && T.dtls !== t.dtls) continue;
+      const o = {
+        id: 'T' + mid, timestamp: ts, type: 'transport', bytesSent: 0, bytesReceived: 0, packetsSent: 0, packetsReceived: 0,
+        iceRole: ice.role, iceLocalUsernameFragment: P.ufrag, dtlsState: dtls.state, iceState: ice.state,
+        selectedCandidatePairChanges: 0, dtlsRole: P.dtlsRole,
+      };
+      if (certId) o.localCertificateId = certId;
+      put(o);
+    }
+    if (!T) put({ id: 'P', timestamp: ts, type: 'peer-connection', dataChannelsOpened: 0, dataChannelsClosed: P.dcClosed });
+    return new RTCStatsReport(token, m);
+  };
   class RTCPeerConnection extends EventTargetC {
     constructor(configuration = {}) {
       super();
@@ -2294,7 +2400,7 @@
         lastOffer: null, lastAnswer: null, chain: [], nnFlag: false, nnAfterChain: false, ufrag: null, pwd: null, cert: null, ptMap: new Map(),
         ptUsed: new Map(), mlines: [], seq: 1, dataSeq: config.alwaysNegotiateDataChannels ? 0 : null, midCounter: 0, sctp: null, snap: null, canTrickle: null,
         cname: randomToken(16), sessId: String(MathC.floor(MathC.random() * 2 ** 52) + 2 ** 40), sessVer: 2, gatherGen: 0, restartPending: false,
-        restartedCreds: false, remoteMids: null, recyclable: null, remoteCandidates: [], announcedStreams: new WeakSet(), transports: new Map(), dataDtls: null, answerRestart: false,
+        restartedCreds: false, remoteMids: null, recyclable: null, remoteCandidates: [], announcedStreams: new WeakSet(), transports: new Map(), dataDtls: null, answerRestart: false, dcClosed: 0, iceRole: 'unknown', dtlsRole: 'unknown',
       };
       P.remoteMids = () => remoteMidsOf(P);
       P.recyclable = (i) => recyclable(P, i);
@@ -2462,6 +2568,22 @@
       if (P.closed) return;
       P.restartPending = true;
       updateNegotiationNeeded(P);
+    }
+    getStats(selector = null) {
+      let P;
+      try {
+        P = getPc(this, 'getStats');
+        if (selector !== null && selector !== undefined && !isTrackObj(selector)) throw new TypeErrorC("Failed to execute 'getStats' on 'RTCPeerConnection': The provided value is not of type 'MediaStreamTrack'.");
+      } catch (e) {
+        return PromiseC.reject(e);
+      }
+      let T = null;
+      if (selector) {
+        const hits = P.transceivers.filter((x) => x.sender.track === selector || x.receiver.track === selector);
+        if (!hits.length) return PromiseC.reject(dom('There is no sender or receiver for the track.', 'InvalidAccessError'));
+        T = hits[0];
+      }
+      return PromiseC.resolve().then(() => gatherStats(P, T));
     }
     getConfiguration() { return showConfiguration(getPc(this, 'getConfiguration').config); }
     setConfiguration(configuration = {}) {
@@ -2660,6 +2782,6 @@
   return {
     RTCPeerConnection, RTCSessionDescription, RTCIceCandidate, RTCRtpSender, RTCRtpReceiver, RTCRtpTransceiver, RTCDtlsTransport,
     RTCIceTransport, RTCSctpTransport, RTCDataChannel, RTCDataChannelEvent, RTCTrackEvent, RTCPeerConnectionIceEvent,
-    RTCPeerConnectionIceErrorEvent, RTCError, RTCErrorEvent, RTCCertificate, RTCDTMFSender, RTCDTMFToneChangeEvent, MediaStreamEvent,
+    RTCPeerConnectionIceErrorEvent, RTCError, RTCErrorEvent, RTCCertificate, RTCDTMFSender, RTCDTMFToneChangeEvent, MediaStreamEvent, RTCStatsReport,
   };
 });

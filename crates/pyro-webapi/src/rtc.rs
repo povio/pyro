@@ -50,6 +50,7 @@ where
         "RTCDTMFSender",
         "RTCDTMFToneChangeEvent",
         "MediaStreamEvent",
+        "RTCStatsReport",
     );
 }
 
@@ -94,6 +95,19 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         Ok(s.string(&to_hex(digest.as_slice())))
     })?;
     native.set_atom("sha256", sha.value())?;
+    // rsaGenerate(bits): "<pkcs8 hex>:<spki hex>" of a new RSA key (the exponent is 65537).
+    let rsa_generate = s.function("rsaGenerate", |s, _, a| {
+        let bits = a.get(0).to_number()? as u32;
+        let (private, public) = crate::crypto_subtle::rsa_certificate_key(bits)?;
+        Ok(s.string(&format!("{}:{}", to_hex(&private), to_hex(&public))))
+    })?;
+    native.set_atom("rsaGenerate", rsa_generate.value())?;
+    // rsaSign(pkcs8Hex, messageHex): RSASSA-PKCS1-v1_5 / SHA-256 signature in hex.
+    let rsa_sign = s.function("rsaSign", |s, _, a| {
+        let signature = crate::crypto_subtle::rsa_certificate_sign(&from_hex(&a.get(0).to_string()?), &from_hex(&a.get(1).to_string()?))?;
+        Ok(s.string(&to_hex(&signature)))
+    })?;
+    native.set_atom("rsaSign", rsa_sign.value())?;
     // mediaStream(): this realm's media stream module (media_stream.js): remote tracks and streams are its.
     let media = s.function("mediaStream", |s, _, _| {
         let page = crate::target::page_of(s)?;

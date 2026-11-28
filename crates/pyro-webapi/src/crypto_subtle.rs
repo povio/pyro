@@ -557,6 +557,18 @@ fn okp_public_of(kind: &str, private: &[u8]) -> JsResult<Vec<u8>> {
 
 // ----- RSA (rsa.rs) -------------------------------------------------------
 
+/// A new RSA key pair for an RTCPeerConnection certificate (rtc.rs): the private key as PKCS #8 and the
+/// public key as SPKI DER, public exponent 65537.
+pub(crate) fn rsa_certificate_key(bits: u32) -> JsResult<(Vec<u8>, Vec<u8>)> {
+    let key = rsa::PrivateKey::generate(bits, &[1, 0, 1])?;
+    Ok((key.to_pkcs8()?, key.public().to_spki()?))
+}
+
+/// RSASSA-PKCS1-v1_5 with SHA-256 over `data` by a PKCS #8 key (the signature of that certificate).
+pub(crate) fn rsa_certificate_sign(pkcs8: &[u8], data: &[u8]) -> JsResult<Vec<u8>> {
+    rsa::sign("PKCS1", Hash::Sha256, 0, &rsa_private(pkcs8)?, data)
+}
+
 fn rsa_private(der: &[u8]) -> JsResult<RsaPrivateKey> {
     RsaPrivateKey::from_pkcs8(der)
 }
