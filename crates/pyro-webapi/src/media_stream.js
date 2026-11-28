@@ -23,7 +23,7 @@
 // a beeping microphone whose frames and samples are computed here.
 // `native.active()` tells whether the realm's document is fully active, `native.fakeDevices()`
 // whether the embedder enabled the fake devices, `native.elementKinds(el)` what a media element
-// has loaded (bit 0 audio, bit 1 video, bit 2 metadata loaded).
+// has loaded (bit 0 audio, bit 1 video, bit 2 metadata loaded, bit 3 its video is tainted).
 (function (native) {
   'use strict';
   const token = Symbol('pyro');
@@ -721,8 +721,9 @@
   };
 
   class MediaStreamTrack extends EventTargetC {
-    constructor(t) {
-      if (t !== token) throw illegal('MediaStreamTrack');
+    // (No declared parameters: the interface object's length is 0, as for an interface without a constructor.)
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('MediaStreamTrack');
       super();
     }
     get kind() { return trackOf(this, 'kind').kind; }
@@ -852,10 +853,10 @@
   const trackSource = (track) => trackOf(track, 'trackSource').source;
 
   class CanvasCaptureMediaStreamTrack extends MediaStreamTrack {
-    constructor(t, extra) {
-      if (t !== token) throw illegal('CanvasCaptureMediaStreamTrack');
-      super(t);
-      canvasOf.set(this, extra);
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('CanvasCaptureMediaStreamTrack');
+      super(token);
+      canvasOf.set(this, args[1]);
     }
     get canvas() {
       if (!canvasOf.has(this)) throw invocation('canvas', 'CanvasCaptureMediaStreamTrack');
@@ -967,17 +968,20 @@
         return s;
       },
       frameRate: frameRate === undefined ? NATIVE_FPS : frameRate,
-      // The canvas as it is now (a snapshot: what drawing into it did so far).
+      // The canvas as it is now (a snapshot: what drawing into it did so far). A canvas nothing was drawn on
+      // has produced no frame (a getImageData() of it is no frame either, Chrome): nothing to show yet.
       pullFrame: () => {
-        if (!canvas.width || !canvas.height) return null;
+        if (!canvas.width || !canvas.height || !native.canvasDrawn(canvas)) return null;
         return createImageBitmap(canvas);
       },
     };
     return source;
   };
 
-  const elementSource = (el, kind) => {
+  const elementSource = (el, kind, tainted) => {
     const crossOrigin = () => {
+      // The response's own verdict (CORS, redirects) first; the URL's origin as well, for what it cannot tell.
+      if (tainted) return true;
       try {
         const src = el.currentSrc;
         if (!src || src.startsWith('blob:') || src.startsWith('data:')) return false;
@@ -1049,7 +1053,7 @@
       if (!(kinds & 4) || el.ended) return;
       for (const [kind, bit] of [['video', 2], ['audio', 1]]) {
         if (!(kinds & bit) || live[kind]) continue;
-        const source = elementSource(el, kind);
+        const source = elementSource(el, kind, !!(kinds & 8));
         const track = createTrack(MediaStreamTrack, kind, source, { muted: source.crossOrigin || !!source.noSamples });
         live[kind] = track;
         uaAddTrack(stream, track);
@@ -1059,9 +1063,25 @@
     el.addEventListener('ended', drop);
     el.addEventListener('emptied', drop);
     el.addEventListener('error', drop);
+    // HTML: a media element that is playing is not garbage collected, whatever the page still references
+    // (its events, and the tracks that follow them, must go on). The page may hold only the stream.
+    const keep = { el, stream };
+    const hold = () => playingCaptures.add(keep);
+    const release = () => playingCaptures.delete(keep);
+    el.addEventListener('play', hold);
+    el.addEventListener('playing', hold);
+    el.addEventListener('pause', () => {
+      if (!el.ended) release();
+    });
+    // (After the removetrack events the ended event leads to: a page listening only for those is not left to the GC.)
+    el.addEventListener('ended', () => task(() => task(() => task(() => { if (el.paused) release(); }))));
+    el.addEventListener('emptied', release);
+    el.addEventListener('error', release);
+    if (!el.paused) hold();
     sync();
     return stream;
   };
+  const playingCaptures = new Set();
 
   // Fake camera: a moving test pattern with a frame counter, drawn per request from the track's
   // own timeline (frame index = elapsed time x native rate).
@@ -1504,9 +1524,9 @@
   };
 
   class BrowserCaptureMediaStreamTrack extends MediaStreamTrack {
-    constructor(t, extra) {
-      if (t !== token) throw illegal('BrowserCaptureMediaStreamTrack');
-      super(t);
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('BrowserCaptureMediaStreamTrack');
+      super(token);
     }
     cropTo(cropTarget) {
       try {

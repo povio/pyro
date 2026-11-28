@@ -63,6 +63,13 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     // displayFrame(element | null): the page painted for a display capture (`getDisplayMedia()`).
     let display = s.function("displayFrame", |s, _, a| display_frame(s, a.get(0)))?;
     native.set_atom("displayFrame", display.value())?;
+    // canvasDrawn(canvas): whether anything was drawn on the canvas's 2D surface (a canvas read but never drawn on
+    // has no bitmap, so `captureStream()` has no frame of it).
+    let drawn = s.function("canvasDrawn", |s, _, a| {
+        let n = s.unwrap::<crate::node::Node>(a.get(0)).ok_or_else(|| JsError::Type("The provided value is not of type 'HTMLCanvasElement'.".into()))?;
+        Ok(s.boolean(n.page().canvas_has_pixels(n.id)))
+    })?;
+    native.set_atom("canvasDrawn", drawn.value())?;
     // consumeActivation(): HTML "consume user activation" if the document has transient activation; whether it had.
     let activation = s.function("consumeActivation", |s, _, _| {
         let page = crate::target::page_of(s)?;

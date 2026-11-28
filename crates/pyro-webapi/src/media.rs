@@ -1913,7 +1913,9 @@ pub(crate) fn mse_time_ranges<'s>(s: &Scope<'s>, flat: Value<'s>) -> JsResult<Va
 }
 
 /// What `captureStream()` (media_stream.js) can capture from a media element now: bit 0 an audio
-/// track, bit 1 a video track, bit 2 the metadata is loaded.
+/// track, bit 1 a video track, bit 2 the metadata is loaded, bit 3 the video may not be read back (the
+/// response is of another origin without CORS, the same test that taints a canvas `drawImage` draws it on:
+/// the capture must then be black and muted).
 pub(crate) fn capture_kinds<'s>(s: &Scope<'s>, element: Value<'s>) -> JsResult<Value<'s>> {
     let n = s.unwrap::<crate::node::Node>(element).ok_or_else(|| JsError::Type("The provided value is not of type 'HTMLMediaElement'.".into()))?;
     let kinds = peek(n.page(), n.id, |st| {
@@ -1921,7 +1923,8 @@ pub(crate) fn capture_kinds<'s>(s: &Scope<'s>, element: Value<'s>) -> JsResult<V
             return 0u32;
         }
         let video = st.video != (0, 0);
-        4 | u32::from(st.audio) | (u32::from(video) << 1)
+        let tainted = st.frames.as_ref().is_some_and(|f| !f.clean);
+        4 | u32::from(st.audio) | (u32::from(video) << 1) | (u32::from(tainted) << 3)
     });
     Ok(s.number(f64::from(kinds)))
 }

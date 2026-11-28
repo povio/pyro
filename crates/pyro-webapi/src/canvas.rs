@@ -3344,6 +3344,17 @@ impl PageDom {
         list.push((canvas, surface, space, RefCell::new(None)));
     }
 
+    /// Whether the 2D surface of `canvas` has a bitmap (something was drawn on it or written to it): reading a
+    /// canvas nothing was drawn on allocates none. A canvas with an offscreen placeholder shows its commits.
+    pub(crate) fn canvas_has_pixels(&self, canvas: NodeId) -> bool {
+        if self.canvas_placeholders.borrow().iter().any(|(c, _)| *c == canvas) {
+            return true;
+        }
+        self.canvas_surfaces.borrow().iter().any(|(c, surface, _, _)| {
+            *c == canvas && surface.upgrade().is_some_and(|s| s.try_borrow().is_ok_and(|s| s.is_allocated()))
+        })
+    }
+
     /// The bitmaps of this document's canvases that were drawn on, for
     /// painting them (a screenshot), in sRGB: a canvas of another color space
     /// (`colorSpace: "display-p3"`) shows its values converted, as Chromium

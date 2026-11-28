@@ -452,6 +452,8 @@ fn matroska(body: &[u8]) -> Probe {
         return Err(ProbeError::Unrecognized);
     }
     let doc_type = elements(header).find(|(id, _)| *id == DOC_TYPE).map(|(_, v)| v).unwrap_or(b"matroska");
+    // EBML strings may be padded with NULs (WPT's media/white.webm has "webm\0"; Chrome's demuxer accepts it).
+    let doc_type = doc_type.strip_suffix(&[0u8]).unwrap_or(doc_type);
     let webm = match doc_type {
         b"webm" => true,
         b"matroska" => false,
