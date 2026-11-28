@@ -1850,6 +1850,17 @@ impl Layout {
         }
     }
 
+    /// pyro: `el`'s border box as laid out with no CSS transform on it or on a box it sits in
+    /// (document coordinates, its untransformed size), and whether the transforms in effect only
+    /// translate. `None` when no transform applies, or `el` has no CSS box. Layout Instability
+    /// compares boxes in this space, so a transform change is no shift while a box that moved
+    /// inside a transformed one is.
+    pub fn untransformed_border_rect(&self, dom: &Dom, el: NodeId) -> Option<(Rect, bool)> {
+        let [x, y] = self.layout_box(dom, el)?.layout_origin?;
+        let quads = self.box_quads(dom, el)?;
+        Some((Rect { x, y, width: quads.width, height: quads.height }, !quads.transformed))
+    }
+
     /// A text node's line-box rect (the union of its words) in client
     /// coordinates; `None` when it is not laid out. Range geometry over text
     /// uses it (Chromium reports text boxes, even inside a `display:
