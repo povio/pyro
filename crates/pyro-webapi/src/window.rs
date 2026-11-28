@@ -506,6 +506,10 @@ fn window_resize<'s>(s: &Scope<'s>, page: &Rc<PageDom>, a: &pyro_js::Args<'s>, n
     if !page.is_script_sizable_window() {
         return Ok(s.undefined());
     }
+    // Document Picture-in-Picture: the page may resize its window only while it has a user activation.
+    if page.is_document_pip() && !page.has_transient_activation() {
+        return Err(JsError::dom("NotAllowedError", format!("Failed to execute '{name}' on 'Window': Resizing a Picture-in-Picture window requires a user gesture.")));
+    }
     let device = page.device_viewport();
     let screen = (device.screen_width.unwrap_or(device.width), device.screen_height.unwrap_or(device.height));
     let (width, height) = if by { (i64::from(device.width) + i64::from(x), i64::from(device.height) + i64::from(y)) } else { (i64::from(x), i64::from(y)) };
@@ -517,7 +521,8 @@ fn window_resize<'s>(s: &Scope<'s>, page: &Rc<PageDom>, a: &pyro_js::Args<'s>, n
 
 fn window_move<'s>(s: &Scope<'s>, page: &Rc<PageDom>, a: &pyro_js::Args<'s>, name: &str, by: bool) -> JsResult<Value<'s>> {
     let (x, y) = window_long_pair(a, name)?;
-    if !page.is_script_sizable_window() {
+    // A Picture-in-Picture window stays where the browser put it.
+    if !page.is_script_sizable_window() || page.is_document_pip() {
         return Ok(s.undefined());
     }
     let device = page.device_viewport();
@@ -1411,7 +1416,7 @@ pub(crate) fn element_popup_ticket(
 /// into a new top-level traversable). Only the document's own origin is
 /// copied: the namespace does not expose other origins' areas, and a popup
 /// starts there anyway. An opaque-origin document has no area to copy.
-fn copy_session_storage(s: &Scope<'_>, page: &Rc<PageDom>) -> crate::storage::StorageNamespace {
+pub(crate) fn copy_session_storage(s: &Scope<'_>, page: &Rc<PageDom>) -> crate::storage::StorageNamespace {
     let copy = (|| -> JsResult<Option<crate::storage::StorageNamespace>> {
         let Some(origin) = crate::storage::tuple_origin(s, page) else { return Ok(None) };
         let storage = crate::storage::window_storage(s, page, true)?;

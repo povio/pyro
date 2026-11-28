@@ -323,6 +323,11 @@ pub struct PageDom {
     /// Named popups this document opened (`window.open(url, name)`): a
     /// later open with the same name reuses the popup while it is open.
     pub(crate) popups: RefCell<Vec<(String, Rc<crate::popup::PopupState>)>>,
+    /// Document Picture-in-Picture: this document is a Picture-in-Picture window's.
+    document_pip: Cell<bool>,
+    /// The top-level document this one shares user activation with: a Picture-in-Picture window's opener,
+    /// or the Picture-in-Picture window an opener has open ([`PageDom::link_document_pip`]).
+    pip_peer: RefCell<std::rc::Weak<PageDom>>,
     /// Messages this document's scripts posted (`postMessage` to any window) whose delivery task
     /// has not run yet: its `load` waits for them, as HTML queues `load` as a task after them.
     pub(crate) outgoing_messages: std::cell::Cell<u32>,
@@ -1300,6 +1305,8 @@ impl PageDom {
             storage_handles: RefCell::new(Vec::new()),
             blob_storage_access: Cell::new(false),
             popups: RefCell::new(Vec::new()),
+            document_pip: Cell::new(false),
+            pip_peer: RefCell::new(std::rc::Weak::new()),
             outgoing_messages: std::cell::Cell::new(0),
             blob_urls: RefCell::new(FxHashMap::default()),
             referrer: Default::default(),
@@ -1688,6 +1695,7 @@ impl PageDom {
         // Reports the document queued in this task still go out (`reporting_store`).
         crate::csp_report::flush_pending(self);
         if !self.detached.replace(true) {
+            crate::popup::close_document_pips(self);
             self.release_activity();
         }
         crate::custom::release_document(self);
@@ -1711,6 +1719,8 @@ impl PageDom {
         if self.disposed.get() || self.detached.replace(true) {
             return;
         }
+        // Its Document Picture-in-Picture windows close with it.
+        crate::popup::close_document_pips(self);
         self.release_activity();
     }
 
@@ -2032,10 +2042,25 @@ impl PageDom {
         crate::bounce_tracking::input_activated(self);
         // History-action activation of the close watcher manager (`close_watcher.rs`).
         self.popover.watchers.activate();
-        for peer in self.hooks().map(|h| h.activation_peers()).unwrap_or_default() {
+        let peers = self.hooks().map(|h| h.activation_peers()).unwrap_or_default();
+        for peer in &peers {
             peer.sticky_activation.set(true);
             peer.input_activation.set(now);
             peer.popover.watchers.activate();
+        }
+        // A Picture-in-Picture window and its opener share their user activation: an activation of one
+        // (or of a frame in it) reaches the other's top-level document, and a window's frames too.
+        let linked = self.pip_peer.borrow().upgrade().into_iter().chain(peers.iter().filter_map(|p| p.pip_peer.borrow().upgrade()));
+        for target in linked.collect::<Vec<_>>() {
+            let mut reached = vec![target.clone()];
+            if target.is_document_pip() {
+                reached.extend(target.hooks().map(|h| h.activation_peers()).unwrap_or_default());
+            }
+            for doc in reached {
+                doc.sticky_activation.set(true);
+                doc.input_activation.set(now);
+                doc.popover.watchers.activate();
+            }
         }
     }
     /// HTML "transient activation": trusted input within the last five seconds.
@@ -2047,8 +2072,18 @@ impl PageDom {
     /// frame cannot spend the same activation again.
     pub fn consume_transient_activation(&self) {
         self.input_activation.set(None);
-        for other in self.hooks().map(|h| h.frame_tree()).unwrap_or_default() {
+        let tree = self.hooks().map(|h| h.frame_tree()).unwrap_or_default();
+        for other in &tree {
             other.input_activation.set(None);
+        }
+        // Consumed in a Picture-in-Picture window, it is consumed in its opener's frame tree, and the other
+        // way round.
+        let linked = self.pip_peer.borrow().upgrade().into_iter().chain(tree.iter().filter_map(|p| p.pip_peer.borrow().upgrade()));
+        for target in linked.collect::<Vec<_>>() {
+            target.input_activation.set(None);
+            for other in target.hooks().map(|h| h.frame_tree()).unwrap_or_default() {
+                other.input_activation.set(None);
+            }
         }
     }
 
@@ -3425,7 +3460,19 @@ impl PageDom {
     pub fn messages_delay_load(&self) -> bool {
         self.outgoing_messages.get() > 0
     }
+    /// Whether this document is a Document Picture-in-Picture window's (`popup::open_document_pip`).
+    pub fn is_document_pip(&self) -> bool {
+        self.document_pip.get()
+    }
+    /// Makes `pip` the Document Picture-in-Picture window of `opener`: the two share user activation.
+    pub(crate) fn link_document_pip(opener: &Rc<PageDom>, pip: &Rc<PageDom>) {
+        pip.document_pip.set(true);
+        *pip.pip_peer.borrow_mut() = Rc::downgrade(opener);
+        *opener.pip_peer.borrow_mut() = Rc::downgrade(pip);
+    }
     pub(crate) fn popup_command(&self, popup: Rc<crate::popup::PopupState>, command: crate::popup::PopupCommand) {
+        // (A Picture-in-Picture window closes rather than navigate: `popup::document_pip_command`.)
+        let command = crate::popup::document_pip_command(&popup, command);
         if let Some(h) = self.hooks() {
             h.popup_command(popup, command);
         }

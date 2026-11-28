@@ -5,6 +5,10 @@
 //! gives it what only the engine has: the video's readiness and size, the window's transient activation, the
 //! permissions policy and the element's DOM state.
 //!
+//! The same module serves Document Picture-in-Picture (https://wicg.github.io/document-picture-in-picture/):
+//! `documentPictureInPicture.requestWindow()` opens a popup of the opener (`popup::open_document_pip`), which
+//! shares the opener's user activation (`PageDom::link_document_pip`).
+//!
 //! pyro has no window system to float a video in: like headless Chrome, a request made with a user gesture by a
 //! video that has a picture succeeds, and the page sees the document's state change.
 
@@ -25,12 +29,22 @@ pub(crate) static MODULE: LazyModule = LazyModule {
     natives: Some(natives),
 };
 
-/// `PictureInPictureWindow` and `PictureInPictureEvent` on a window global.
+/// `PictureInPictureWindow`, `PictureInPictureEvent` and (secure contexts only, `crate::secure_context`) the
+/// Document Picture-in-Picture interfaces on a window global.
 pub(crate) fn define_globals<W: JsClass>(def: &mut ClassDef<W>)
 where
     W::Data: WindowHost,
 {
-    lazy_globals!(def, MODULE, "PictureInPictureWindow", "PictureInPictureEvent");
+    lazy_globals!(
+        def,
+        MODULE,
+        "PictureInPictureWindow",
+        "PictureInPictureEvent",
+        "DocumentPictureInPicture",
+        "DocumentPictureInPictureEvent"
+    );
+    // `[SecureContext] readonly attribute DocumentPictureInPicture documentPictureInPicture`: the realm's one object.
+    def.global_getter("documentPictureInPicture", |s, w| MODULE.module(s, WindowHost::page(w))?.get_atom("documentPictureInPicture"));
 }
 
 /// The members of `HTMLVideoElement`.
@@ -105,6 +119,23 @@ fn node_of<'s>(s: &Scope<'s>, value: Value<'s>) -> JsResult<impl std::ops::Deref
     s.unwrap::<crate::node::Node>(value).ok_or_else(|| JsError::Type("The provided value is not of type 'HTMLVideoElement'.".into()))
 }
 
+/// `native.fire(target, event)` of pip.js: dispatches `event` (an `Event` made in
+/// the module) as a trusted one, at a node or at an `EventTarget` the module made.
+pub(crate) fn fire<'s>(s: &Scope<'s>, a: &pyro_js::Args<'s>) -> JsResult<Value<'s>> {
+    let event = s.unwrap::<crate::event::Event>(a.get(1)).ok_or(JsError::ContextDestroyed)?.clone();
+    event.state.borrow_mut().is_trusted = true;
+    if let Some(n) = s.unwrap::<crate::node::Node>(a.get(0)) {
+        let page = n.page().clone();
+        if let Some(key) = crate::input::key_of(&page, n.id) {
+            crate::target::fire(&page, key, &event);
+        }
+    } else {
+        let target = s.unwrap::<crate::target::EventTarget>(a.get(0)).ok_or(JsError::ContextDestroyed)?;
+        crate::target::fire(&target.page, target.key, &event);
+    }
+    Ok(s.undefined())
+}
+
 fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     let native = s.object();
     crate::video_decoder::install_queue_tasks(s, &native)?;
@@ -153,24 +184,38 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         })?
         .value(),
     )?;
-    // A trusted event at a node or at an EventTarget made in pip.js.
+    // Document Picture-in-Picture: this window may open one (a top-level window that is not itself one).
     native.set_atom(
-        "fire",
-        s.function("fire", |s, _, a| {
-            let event = s.unwrap::<crate::event::Event>(a.get(1)).ok_or(JsError::ContextDestroyed)?.clone();
-            event.state.borrow_mut().is_trusted = true;
-            if let Some(n) = s.unwrap::<crate::node::Node>(a.get(0)) {
-                let page = n.page().clone();
-                if let Some(key) = crate::input::key_of(&page, n.id) {
-                    crate::target::fire(&page, key, &event);
-                }
-            } else {
-                let target = s.unwrap::<crate::target::EventTarget>(a.get(0)).ok_or(JsError::ContextDestroyed)?;
-                crate::target::fire(&target.page, target.key, &event);
-            }
+        "topLevel",
+        s.function("topLevel", |s, _, _| {
+            let page = crate::target::page_of(s)?;
+            Ok(s.boolean(matches!(page.container(), crate::page::FrameContainer::Top) && !page.is_document_pip()))
+        })?
+        .value(),
+    )?;
+    native.set_atom(
+        "pageActivation",
+        s.function("pageActivation", |s, _, _| Ok(s.boolean(crate::target::page_of(s)?.has_transient_activation())))?.value(),
+    )?;
+    native.set_atom(
+        "pageConsume",
+        s.function("pageConsume", |s, _, _| {
+            crate::target::page_of(s)?.consume_transient_activation();
             Ok(s.undefined())
         })?
         .value(),
     )?;
+    // The opener's WindowProxy for a new Picture-in-Picture window of the requested size (0: the browser's).
+    native.set_atom(
+        "open",
+        s.function("open", |s, _, a| {
+            let page = crate::target::page_of(s)?;
+            let size = |v: Value<'_>| v.to_number().map(|n| if n.is_finite() && n > 0.0 { n.min(f64::from(u32::MAX)) as u32 } else { 0 });
+            crate::popup::open_document_pip(s, &page, size(a.get(0))?, size(a.get(1))?)
+        })?
+        .value(),
+    )?;
+    // A trusted event at a node or at an EventTarget made in pip.js.
+    native.set_atom("fire", s.function("fire", |s, _, a| fire(s, &a))?.value())?;
     Ok(native)
 }

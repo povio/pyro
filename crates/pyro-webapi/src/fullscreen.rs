@@ -20,7 +20,9 @@ use crate::page::{FrameContainer, PageDom, PageHooks};
 /// allows `fullscreen`), as the browser decided when it made the document
 /// ([`allowed_in_frame`] for a child frame's; always for a top-level one).
 pub(crate) fn enabled(page: &PageDom) -> bool {
-    crate::permissions_policy::feature_allowed(page, "fullscreen")
+    // A Document Picture-in-Picture window cannot be made fullscreen (its opener can: WPT
+    // document-picture-in-picture/pip-fullscreen).
+    !page.is_document_pip() && crate::permissions_policy::feature_allowed(page, "fullscreen")
 }
 
 /// Permissions Policy "define an inherited policy for feature in container at origin" for

@@ -229,7 +229,7 @@ pub use page::{AgentClusterGroup, AvailableImage, FrameContainer,
     RemotePoster,
 };
 pub use popup::{
-    coop_reporting_active, coop_reporting_documents, navigate_named_popup, note_window_access, popup_window_proxy, PopupCommand,
+    coop_reporting_active, coop_reporting_documents, document_pip_pages, navigate_named_popup, note_window_access, popup_window_proxy, PopupCommand,
     PopupState, PopupTicket, ACCESS_NOTE,
 };
 pub use render_blocking::RenderBlocker;
