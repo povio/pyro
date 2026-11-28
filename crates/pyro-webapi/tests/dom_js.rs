@@ -54,9 +54,20 @@ pub(crate) fn env(html: &str) -> Env {
 }
 
 pub(crate) fn env_at(url: &str, html: &str) -> Env {
-    pyro_layout::install(std::sync::Arc::new(NoFetch));
     let engine = Engine::new().expect("engine");
     register(&engine);
+    let (page, main) = page_in(&engine, url, html);
+    Env { engine, page, main }
+}
+
+/// Another document (page and realm) on `env`'s engine: a thread has one engine, so a test that needs several
+/// documents makes them here, not with a second `env_at`.
+pub(crate) fn page_on(env: &Env, url: &str, html: &str) -> (Rc<PageDom>, Realm) {
+    page_in(&env.engine, url, html)
+}
+
+fn page_in(engine: &Engine, url: &str, html: &str) -> (Rc<PageDom>, Realm) {
+    pyro_layout::install(std::sync::Arc::new(NoFetch));
     let window_class = engine.register::<TestWindow>();
     let dom: DomRef = Rc::new(RefCell::new(Dom::new()));
     dom.borrow_mut().set_resource_tracking(true);
@@ -68,8 +79,8 @@ pub(crate) fn env_at(url: &str, html: &str) -> Env {
     vp.height = 900;
     page.set_viewport(vp);
     page.layout.borrow_mut().style_mut().discover_style_elements(&page.dom.borrow());
-    let main = new_realm(&engine, window_class, &page, "");
-    Env { engine, page, main }
+    let main = new_realm(engine, window_class, &page, "");
+    (page, main)
 }
 
 fn new_realm(engine: &Engine, class: pyro_js::ClassId, page: &Rc<PageDom>, name: &str) -> Realm {
@@ -8253,21 +8264,21 @@ fn origin_values_use_native_records_and_preserve_opaque_identity() {
 #[test]
 fn blob_urls_of_an_opaque_origin_navigate_only_for_that_origin() {
     let a = env_at("data:text/html,a", "<body></body>");
-    let b = env_at("data:text/html,b", "<body></body>");
-    let popup = env_at("about:blank", "<body></body>");
+    let (b_page, _b_main) = page_on(&a, "data:text/html,b", "<body></body>");
+    let (popup_page, _popup_main) = page_on(&a, "about:blank", "<body></body>");
     let services = Rc::new(ContextServices::default());
-    for page in [&a.page, &b.page, &popup.page] {
+    for page in [&a.page, &b_page, &popup_page] {
         page.set_context_services(services.clone());
     }
     a.page.set_opaque_origin_token(1);
-    b.page.set_opaque_origin_token(2);
-    popup.page.set_opaque_origin_token(1);
+    b_page.set_opaque_origin_token(2);
+    popup_page.set_opaque_origin_token(1);
     let url = eval(&a.main, "URL.createObjectURL(new Blob(['x']))");
     assert!(url.starts_with("blob:null/"), "{url}");
     assert!(a.page.blob_url_for_navigation(&url, "null", true).is_some(), "the creator navigates");
-    assert!(popup.page.blob_url_for_navigation(&url, "null", true).is_some(), "its popup shares the origin");
-    assert!(b.page.blob_url_for_navigation(&url, "null", true).is_none(), "another opaque origin does not");
-    assert!(b.page.blob_url(&url).is_none(), "nor does it fetch it");
+    assert!(popup_page.blob_url_for_navigation(&url, "null", true).is_some(), "its popup shares the origin");
+    assert!(b_page.blob_url_for_navigation(&url, "null", true).is_none(), "another opaque origin does not");
+    assert!(b_page.blob_url(&url).is_none(), "nor does it fetch it");
     // A tuple origin's URL still needs the URL's own origin.
     assert!(a.page.blob_url_for_navigation("blob:https://x.test/none", "https://x.test", true).is_none());
 }
