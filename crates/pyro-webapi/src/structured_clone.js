@@ -34,6 +34,10 @@
     const flagLetters = ['d','g','i','m','s','u','v','y'];
     const flagGetters = flags.map(name => descriptor(R.prototype, name)?.get);
     const getter = (proto, key) => descriptor(proto, key)?.get;
+    const inheritedGetter = (object, key) => {
+        for (let p = prototype(object); p !== null; p = prototype(p)) { const g = descriptor(p, key)?.get; if (g) return g; }
+        throw new TE('no getter');
+    };
     const abLength = getter(AB.prototype, 'byteLength'), abResizable = getter(AB.prototype, 'resizable');
     const abMax = getter(AB.prototype, 'maxByteLength'), abTransfer = AB.prototype.transfer;
     const domName = getter(DOMExceptionC.prototype, 'name'), domMessage = getter(DOMExceptionC.prototype, 'message');
@@ -269,7 +273,15 @@
                 if (kind === '[object DOMException]') {
                     let name, message;
                     try { name = call(domName, source); message = call(domMessage, source); }
-                    catch (_) { fail('Object type is not supported'); }
+                    catch (_) {
+                        // A DOMException of another realm (the second pass of a cross-realm postMessage clones the
+                        // poster's copy into the receiver): this realm's accessors do not know its slots, but the
+                        // accessors on its own prototype chain do.
+                        try {
+                            name = call(inheritedGetter(source, 'name'), source);
+                            message = call(inheritedGetter(source, 'message'), source);
+                        } catch (_) { fail('Object type is not supported'); }
+                    }
                     return errorParts(source, remember(source, new DOMExceptionC(message, name)));
                 }
                 // A QuotaExceededError (a DOMException subclass) is serializable with its message,
