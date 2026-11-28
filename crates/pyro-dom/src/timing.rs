@@ -373,6 +373,12 @@ pub struct TimingRules {
     keyframes: FxHashSet<String>,
     /// The longhands each `@keyframes` rule declares, by name.
     keyframe_longhands: rustc_hash::FxHashMap<String, FxHashSet<&'static str>>,
+    /// The trees (the document, or a shadow root) whose sheets define each `@keyframes` name
+    /// (`parse_scoped`): a name is tree-scoped (css-scoping-1 § 3.3), seen by the rules of its
+    /// own tree and of the trees inside it. A name of an unscoped parse has no entry.
+    keyframe_scopes: rustc_hash::FxHashMap<String, Vec<NodeId>>,
+    /// The `@keyframes` names the sheet being parsed defines (moved into `keyframe_scopes`).
+    sheet_keyframes: Vec<String>,
     /// `var()` declarations as substituted, parsed: by property and text
     /// (`None`: invalid at computed-value time).
     substituted: std::cell::RefCell<rustc_hash::FxHashMap<(&'static str, String), Option<Rc<Vec<(Longhand, Value)>>>>>,
@@ -442,9 +448,16 @@ impl TimingRules {
         for (scope, text) in sheets {
             if mentions(text) || contains_ignore_case(text, "keyframes") {
                 let first = out.rules.len();
+                out.sheet_keyframes.clear();
                 rule_list(&mut Parser::new(text), text, viewport, &mut out);
                 for rule in &mut out.rules[first..] {
                     rule.scope = Some(scope);
+                }
+                for name in std::mem::take(&mut out.sheet_keyframes) {
+                    let scopes = out.keyframe_scopes.entry(name).or_default();
+                    if !scopes.contains(&scope) {
+                        scopes.push(scope);
+                    }
                 }
             }
         }
@@ -458,6 +471,30 @@ impl TimingRules {
 
     pub fn has_keyframes(&self, name: &str) -> bool {
         self.keyframes.contains(name)
+    }
+
+    /// Whether `@keyframes` `name` is visible to `el`: defined in the tree `el` is in or in a tree
+    /// that tree is inside (a shadow tree's own names do not reach the document, the document's
+    /// reach its shadow trees).
+    fn keyframes_visible(&self, dom: &Dom, el: NodeId, name: &str) -> bool {
+        if !self.keyframes.contains(name) {
+            return false;
+        }
+        let Some(scopes) = self.keyframe_scopes.get(name) else { return true };
+        let Ok(idx) = dom.check(el) else { return true };
+        // (A shadow host also sees its own shadow tree's names: its `:host` rules are that tree's.)
+        if dom.shadow_root(el).ok().flatten().is_some_and(|shadow| scopes.contains(&shadow)) {
+            return true;
+        }
+        let mut tree = dom.id_of(dom.root_idx(idx));
+        loop {
+            if scopes.contains(&tree) {
+                return true;
+            }
+            let Some(host) = dom.fragment_host(tree).ok().flatten() else { return false };
+            let Ok(host) = dom.check(host) else { return false };
+            tree = dom.id_of(dom.root_idx(host));
+        }
     }
 
     /// Whether any rule declares an animation or transition property: the
@@ -885,7 +922,7 @@ impl TimingRules {
                 }
                 let mut parser = Parser::new(name);
                 let Ok(name) = parser.expect_ident_or_string() else { continue };
-                if !self.has_keyframes(name) {
+                if !self.keyframes_visible(dom, el, name) {
                     continue;
                 }
                 let easing = lists.item(Longhand::AnimationTimingFunction, i);
@@ -1409,6 +1446,7 @@ fn rule_list(p: &mut Parser<'_>, src: &str, viewport: &Viewport, out: &mut Timin
                     let mut inner = TimingRules::default();
                     rule_list(n, src, viewport, &mut inner);
                     out.keyframes.extend(inner.keyframes);
+                    out.sheet_keyframes.extend(inner.sheet_keyframes);
                     for (name, longhands) in inner.keyframe_longhands {
                         out.keyframe_longhands.entry(name).or_default().extend(longhands);
                     }
@@ -1417,6 +1455,7 @@ fn rule_list(p: &mut Parser<'_>, src: &str, viewport: &Viewport, out: &mut Timin
                     let name = prelude.trim_matches(|c| c == '"' || c == '\'');
                     if !name.is_empty() {
                         out.keyframes.insert(name.to_owned());
+                        out.sheet_keyframes.push(name.to_owned());
                         let longhands = keyframe_longhands(n, src);
                         out.keyframe_longhands.entry(name.to_owned()).or_default().extend(longhands);
                     }
