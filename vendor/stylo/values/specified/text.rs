@@ -32,13 +32,13 @@ impl Parse for TextFit {
     fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
         use crate::values::generics::text::{TextFitKind, TextFitTarget};
         let kind = TextFitKind::parse(input)?;
-        let parsed_target = input.try_parse(TextFitTarget::parse).ok();
-        let explicit_target = parsed_target.is_some();
-        let target = parsed_target.unwrap_or(TextFitTarget::Consistent);
+        let target = input
+            .try_parse(TextFitTarget::parse_keyword)
+            .unwrap_or(TextFitTarget::Consistent);
         let limit = input
             .try_parse(|i| crate::values::specified::Percentage::parse_non_negative(context, i))
             .ok();
-        Ok(Self { kind, target, limit, explicit_target })
+        Ok(Self { kind, target, limit })
     }
 }
 
@@ -1504,7 +1504,7 @@ impl Parse for WordSpaceTransform {
         let mut value = Self::NONE;
         let mut first_is_phrase = false;
         let mut count = 0;
-        while let Ok(flag) = input.try_parse(|i: &mut Parser<'_, '_>| -> Result<Self, ParseError> {
+        while let Ok(flag) = input.try_parse(|i: &mut Parser<'_>| -> Result<Self, ParseError> {
             try_match_ident_ignore_ascii_case! { i,
                 "space" => Ok(Self::SPACE),
                 "ideographic-space" => Ok(Self::IDEOGRAPHIC_SPACE),
@@ -1631,7 +1631,7 @@ impl Parse for HangingPunctuation {
         // The kinds in the order written, then the missing ones in grammar order, to find the index.
         let mut written = [3u8; 3];
         let mut count = 0;
-        while let Ok(flag) = input.try_parse(|i: &mut Parser<'_, '_>| -> Result<Self, ParseError> {
+        while let Ok(flag) = input.try_parse(|i: &mut Parser<'_>| -> Result<Self, ParseError> {
             try_match_ident_ignore_ascii_case! { i,
                 "first" => Ok(Self::FIRST),
                 "force-end" => Ok(Self::FORCE_END),

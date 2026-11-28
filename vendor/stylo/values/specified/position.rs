@@ -2264,7 +2264,7 @@ pub enum ObjectFit {
 
 impl Parse for ObjectFit {
     // fill | none | [ contain | cover ] || scale-down. `contain scale-down` is `scale-down`.
-    fn parse<'i, 't>(_: &ParserContext, input: &mut Parser<'i, 't>) -> Result<Self, ParseError<'i>> {
+    fn parse(_: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
         let first = try_match_ident_ignore_ascii_case! { input,
             "fill" => return Ok(ObjectFit::Fill),
             "none" => return Ok(ObjectFit::None),
@@ -2273,7 +2273,7 @@ impl Parse for ObjectFit {
             "scale-down" => ObjectFit::ScaleDown,
         };
         // The other half of `[contain | cover] || scale-down`, in either order.
-        let second = input.try_parse(|input: &mut Parser<'_, '_>| -> Result<ObjectFit, ParseError> {
+        let second = input.try_parse(|input: &mut Parser<'_>| -> Result<ObjectFit, ParseError> {
             try_match_ident_ignore_ascii_case! { input,
                 "contain" => Ok(ObjectFit::Contain),
                 "cover" => Ok(ObjectFit::Cover),
