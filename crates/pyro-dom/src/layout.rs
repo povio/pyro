@@ -196,6 +196,12 @@ fn round_layout_unit(v: f64) -> f64 {
 /// container at an index (`::column` snap areas).
 type SnapBox = (NodeId, Option<usize>);
 
+/// pyro: the second field of a [`SnapBox`] for an element's `::before` and `::after` boxes (no
+/// column has an index this high): a scroller that moves between the two snapped to a different
+/// target, which its snap events report (WPT css-scroll-snap `snap-events-with-pseudo-target`).
+const SNAP_BEFORE: usize = usize::MAX - 1;
+const SNAP_AFTER: usize = usize::MAX;
+
 /// pyro: a snap event's snap target for the box `target` of `scroller`: retargeted against it
 /// (CSS Scroll Snap 2 § 5.1), so an area in a shadow tree reports its host.
 fn snap_event_target(dom: &Dom, scroller: NodeId, mut target: NodeId) -> NodeId {
@@ -394,6 +400,10 @@ pub struct Layout {
     /// pyro: the box each scroller (`None`: the viewport) last snapped to on each axis (x, y), to
     /// snap to again after layout changes (CSS Scroll Snap 1 § 6.2.3).
     snapped: FxHashMap<Option<NodeId>, [Option<SnapBox>; 2]>,
+    /// pyro: the boxes aligned with each snapped box on each axis when the scroller last snapped
+    /// ([`Self::snap_positions`] leaves them in `last_peers`), for [`Self::resnap`] to prefer one.
+    snap_peers: FxHashMap<Option<NodeId>, [Vec<SnapBox>; 2]>,
+    last_peers: RefCell<[Vec<SnapBox>; 2]>,
     /// pyro: the scrollers (`None`: the viewport) a smooth scroll is moving
     /// ([`Self::set_smooth_scrolling`]): they neither re-snap nor snap while it runs, which would
     /// pull each step back to the snap position it leaves.
@@ -401,7 +411,7 @@ pub struct Layout {
     /// pyro: the elements each scroller's snap events last reported it snapped to on each axis
     /// (x, y), to fire `scrollsnapchanging` / `scrollsnapchange` when they change
     /// ([`Self::take_snap_changes`]).
-    reported_snaps: FxHashMap<Option<NodeId>, [Option<NodeId>; 2]>,
+    reported_snaps: FxHashMap<Option<NodeId>, [Option<SnapBox>; 2]>,
     /// pyro: the DOM version the unsnapped mandatory snap containers were last snapped at
     /// ([`Self::snap_unsnapped`]).
     unsnapped_checked: Option<u64>,
@@ -710,6 +720,8 @@ impl Layout {
             scroll_anchors: FxHashMap::default(),
             scroll_anchor_carry: FxHashMap::default(),
             snapped: FxHashMap::default(),
+            snap_peers: FxHashMap::default(),
+            last_peers: RefCell::default(),
             snapped_generation: 0,
             snap_suspended: false,
             snapped_pushed_at: std::cell::Cell::new(None),
@@ -4172,7 +4184,10 @@ impl Layout {
     fn store_snap(&mut self, scroller: Option<NodeId>, chosen: Option<[Option<SnapBox>; 2]>) {
         let changed = match chosen {
             Some(chosen) => self.snapped.insert(scroller, chosen) != Some(chosen),
-            None => self.snapped.remove(&scroller).is_some(),
+            None => {
+                self.snap_peers.remove(&scroller);
+                self.snapped.remove(&scroller).is_some()
+            }
         };
         if changed {
             self.snapped_generation += 1;
@@ -4431,6 +4446,13 @@ impl Layout {
             }
         }
         self.store_snap(scroller, chosen.iter().any(Option::is_some).then_some(chosen));
+        if chosen.iter().any(Option::is_some) {
+            let fresh = self.last_peers.take();
+            let kept = self.snap_peers.remove(&scroller).unwrap_or_default();
+            // (An axis a directional scroll did not move keeps its target, and its peers.)
+            let peers = [0, 1].map(|axis| if dir.is_some_and(|d| d[axis] == 0) { kept[axis].clone() } else { fresh[axis].clone() });
+            self.snap_peers.insert(scroller, peers);
+        }
         (x, y)
     }
 
@@ -4510,7 +4532,8 @@ impl Layout {
         let (pt, pr, pb, pl) = (pad("top", height), pad("right", width), pad("bottom", height), pad("left", width));
         let mut best: [Option<(f64, SnapBox)>; 2] = [None, None];
         // Every box's snap position on each axis, to break ties (below).
-        let mut all: Vec<(NodeId, [Option<f64>; 2])> = Vec::new();
+        let mut all: Vec<(SnapBox, [Option<f64>; 2])> = Vec::new();
+        let mut peer_positions: Vec<(SnapBox, [Option<f64>; 2])> = Vec::new();
         let ranges = if let Some(container) = scroller {
             [Axis::Width, Axis::Height].map(|axis| {
                 let extent = self.scroll_extent(dom, container, axis).unwrap_or(i32::MAX as f64).floor();
@@ -4535,10 +4558,12 @@ impl Layout {
         // `scroll-snap-stop: always` positions on each axis.
         let mut stops: [Vec<(f64, SnapBox)>; 2] = [Vec::new(), Vec::new()];
         let mut areas = Vec::new();
-        let Ok(nodes) = dom.descendants(scroller.unwrap_or(doc)) else { return unchanged };
+        // (The flat tree: an area in a shadow tree is retargeted to its host by a snap event, CSS
+        // Scroll Snap 2 § 5.1, and the first in flat tree order wins a tie, § 6.2.3.)
+        let nodes = flat_tree_nodes(dom, scroller.unwrap_or(doc));
         // One snap area: its box `r` (client coordinates) grown by its `scroll-margin`s `margins`
         // (top, right, bottom, left) and aligned as `align` says.
-        let mut push_area = |id: NodeId, r: Rect, margins: [f64; 4], align: &str, always: bool, own: [bool; 2]| {
+        let mut push_area = |id: SnapBox, r: Rect, margins: [f64; 4], align: &str, always: bool, own: [bool; 2]| {
             let [margin_top, margin_right, margin_bottom, margin_left] = margins;
             let (top, bottom) = (r.y - origin_y - margin_top, r.y + r.height - origin_y + margin_bottom);
             let (left, right) = (r.x - origin_x - margin_left, r.x + r.width - origin_x + margin_right);
@@ -4596,23 +4621,35 @@ impl Layout {
             // "single-axis scroll containers"; WPT css-scroll-snap `single-axis-*`). The root element
             // and a body whose overflow went to the viewport end the walk at the viewport.
             // (The scroller's own pseudo-elements are its snap areas.)
+            // An absolutely (fixed) positioned box is scrolled only by the scroll containers from its
+            // containing block up: one between them does not move it (CSS Scroll Snap 1 § 6.1; WPT
+            // css-scroll-snap `snap-after-relayout/multiple-aligned-targets/prefer-first-in-tree-order`).
+            let out_of_flow = self.position_of(dom, id);
             let owns_axis = |overflow: &str| {
-                let mut cur = dom.parent_element(id).ok().flatten();
+                let mut cur = flat_parent_element(dom, id);
+                let mut skipping = matches!(out_of_flow, Position::Absolute | Position::Fixed);
                 loop {
+                    if let (true, Some(p)) = (skipping, cur) {
+                        let c = self.computed(dom, p);
+                        if if out_of_flow == Position::Fixed { c.contains_fixed } else { c.contains_absolute } {
+                            skipping = false;
+                        } else {
+                            cur = flat_parent_element(dom, p);
+                            continue;
+                        }
+                    }
                     match cur {
                         None => break scroller.is_none(),
                         // (The scroller owns the axes it scrolls on; a clipped one is the next scroller's.)
-                        Some(p) if Some(p) == scroller => {
-                            break !matches!(value(p, overflow).as_str(), "" | "visible" | "clip")
-                        }
-                        Some(p) if self.is_root_container(dom, p) || dom.parent_element(p).ok().flatten().is_none() => {
+                        Some(p) if Some(p) == scroller => break value(p, overflow) != "clip",
+                        Some(p) if self.is_root_container(dom, p) || flat_parent_element(dom, p).is_none() => {
                             break scroller.is_none()
                         }
                         Some(p) => {
                             if !matches!(value(p, overflow).as_str(), "" | "visible" | "clip") {
                                 break false;
                             }
-                            cur = dom.parent_element(p).ok().flatten();
+                            cur = flat_parent_element(dom, p);
                         }
                     }
                 }
@@ -4625,7 +4662,7 @@ impl Layout {
                 let r = self.bounding_client_rect(dom, id);
                 let margin = |side: &str| px(&value(id, &format!("scroll-margin-{side}")), 0.0);
                 let always = dir.is_some() && value(id, "scroll-snap-stop") == "always";
-                push_area(id, r, [margin("top"), margin("right"), margin("bottom"), margin("left")], &align, always, own);
+                push_area((id, None), r, [margin("top"), margin("right"), margin("bottom"), margin("left")], &align, always, own);
             }
             for (b, pseudo, align) in pseudo_boxes {
                 let (dx, dy) = self.ancestor_scroll_offset(dom, id);
@@ -4635,15 +4672,18 @@ impl Layout {
                 let r = Rect { x: b.x - sx - dx, y: b.y - sy - dy, width: b.width, height: b.height };
                 let margin = |side: &str| px(&self.computed_pseudo_style_value(dom, id, &pseudo, &format!("scroll-margin-{side}")), 0.0);
                 let always = dir.is_some() && self.computed_pseudo_style_value(dom, id, &pseudo, "scroll-snap-stop") == "always";
-                push_area(id, r, [margin("top"), margin("right"), margin("bottom"), margin("left")], &align, always, own);
+                push_area((id, Some(if matches!(pseudo, style::selector_parser::PseudoElement::Before) { SNAP_BEFORE } else { SNAP_AFTER })), r, [margin("top"), margin("right"), margin("bottom"), margin("left")], &align, always, own);
             }
         }
-        for &(id, candidates, covering, spans, bounds, align, always) in &areas {
+        for &(sb, candidates, covering, spans, bounds, align, always) in &areas {
             let mut mine = [None, None];
+            let mut position_of_area = [None, None];
             for axis in 0..2 {
-                if only.is_some_and(|o| o[axis].is_some_and(|b| b != (id, None))) || still(axis) {
+                if still(axis) {
                     continue;
                 }
+                // (A re-snap to one box still notes where the others are, for the peers below.)
+                let not_only = only.is_some_and(|o| o[axis].is_some_and(|b| b != sb));
                 let (Some(mut c), Some(t)) = (candidates[axis], target[axis]) else { continue };
                 // A scroller that snaps one axis snaps to the areas visible on the other at the scroll
                 // offset it ends at, not to a nearer one out of sight (CSS Scroll Snap 1 § 6.1; WPT
@@ -4689,21 +4729,26 @@ impl Layout {
                     c = t.clamp(spans[axis].0, spans[axis].1);
                 }
                 let c = reachable(axis, c);
+                position_of_area[axis] = Some(c);
+                if not_only {
+                    continue;
+                }
                 mine[axis] = Some(c);
                 if let (true, Some(p)) = (always, candidates[axis]) {
-                    stops[axis].push((reachable(axis, p), (id, None)));
+                    stops[axis].push((reachable(axis, p), sb));
                 }
                 if !ahead(axis, c) {
                     if fallback[axis].is_none_or(|(f, _)| (c - from[axis]).abs() < (f - from[axis]).abs()) {
-                        fallback[axis] = Some((c, (id, None)));
+                        fallback[axis] = Some((c, sb));
                     }
                     continue;
                 }
                 if best[axis].is_none_or(|(b, _)| (c - t).abs() < (b - t).abs()) {
-                    best[axis] = Some((c, (id, None)));
+                    best[axis] = Some((c, sb));
                 }
             }
-            all.push((id, mine));
+            all.push((sb, mine));
+            peer_positions.push((sb, position_of_area));
         }
         // pyro: the columns of a multi-column scroll container are snap areas when its `::column`
         // has a `scroll-snap-align` (CSS Multicol 2 § 4; WPT css-overflow
@@ -4759,15 +4804,15 @@ impl Layout {
             let goal = [target[0].unwrap_or(from[0]), target[1].unwrap_or(from[1])];
             let mut by_direction: Option<(f64, [f64; 2], SnapBox)> = None;
             let mut nearest: Option<(f64, [f64; 2], SnapBox)> = None;
-            for &(id, candidates, _, _, _, _, _) in &areas {
+            for &(sb, candidates, _, _, _, _, _) in &areas {
                 let (Some(c0), Some(c1)) = (candidates[0], candidates[1]) else { continue };
-                if only_box.is_some_and(|b| b != (id, None)) {
+                if only_box.is_some_and(|b| b != sb) {
                     continue;
                 }
                 let point = [reachable(0, c0), reachable(1, c1)];
                 let distance = (point[0] - goal[0]).hypot(point[1] - goal[1]);
                 if nearest.is_none_or(|(d, _, _)| distance < d) {
-                    nearest = Some((distance, point, (id, None)));
+                    nearest = Some((distance, point, sb));
                 }
                 if let Some(d) = dir {
                     let (vx, vy) = (point[0] - from[0], point[1] - from[1]);
@@ -4776,7 +4821,7 @@ impl Layout {
                     if length > 0.0 && scroll_length > 0.0 {
                         let cosine = (vx * dx + vy * dy) / (length * scroll_length);
                         if cosine > 0.0 && by_direction.is_none_or(|(c, _, _)| cosine > c) {
-                            by_direction = Some((cosine, point, (id, None)));
+                            by_direction = Some((cosine, point, sb));
                         }
                     }
                 }
@@ -4819,14 +4864,14 @@ impl Layout {
                     let (fixed, aim) = if first == 0 { (bx, target_y) } else { (by, target_x) };
                     let (pad_start, pad_end, size) = if first == 0 { (pl, pr, width) } else { (pt, pb, height) };
                     let mut pick: Option<(f64, SnapBox)> = None;
-                    for &(id, points, _, _, bounds, _, _) in &areas {
+                    for &(sb, points, _, _, bounds, _, _) in &areas {
                         let Some(point) = points[second] else { continue };
                         if bounds[first].1 < fixed + pad_start || bounds[first].0 > fixed + size - pad_end {
                             continue;
                         }
                         let point = reachable(second, point);
                         if pick.is_none_or(|(p, _)| (point - aim).abs() < (p - aim).abs()) {
-                            pick = Some((point, (id, None)));
+                            pick = Some((point, sb));
                         }
                     }
                     if pick.is_some() {
@@ -4850,25 +4895,25 @@ impl Layout {
             for axis in 0..2 {
                 let other = 1 - axis;
                 let Some(p) = picked[axis] else { continue };
-                if best[axis].is_some_and(|(_, (_, column))| column.is_some()) {
+                if best[axis].is_some_and(|(_, (_, column))| column.is_some_and(|c| c < SNAP_BEFORE)) {
                     continue;
                 }
                 let close = |a: Option<f64>, b: f64| a.is_some_and(|a| (a - b).abs() < 0.5);
-                let aligned: Vec<NodeId> = all.iter().filter(|(_, c)| close(c[axis], p)).map(|(id, _)| *id).collect();
+                let aligned: Vec<SnapBox> = all.iter().filter(|(_, c)| close(c[axis], p)).map(|(id, _)| *id).collect();
                 if aligned.len() < 2 {
                     continue;
                 }
                 let cross = picked[other].or(target[other]).unwrap_or(from[other]);
                 let (pad_start, pad_end, size) = if other == 0 { (pl, pr, width) } else { (pt, pb, height) };
-                let in_view = |id: NodeId| {
+                let in_view = |id: SnapBox| {
                     areas.iter().find(|area| area.0 == id).is_some_and(|area| area.4[other].1 >= cross + pad_start && area.4[other].0 <= cross + size - pad_end)
                 };
-                let mut chosen: Option<((bool, bool, bool, bool), NodeId)> = None;
+                let mut chosen: Option<((bool, bool, bool, bool), SnapBox)> = None;
                 for &id in &aligned {
                     let key = (
-                        focused.is_some_and(|f| contains(id, f)) && in_view(id),
-                        url_target.is_some_and(|t| contains(id, t)) && in_view(id),
-                        !aligned.iter().any(|&inner| inner != id && contains(id, inner)),
+                        focused.is_some_and(|f| contains(id.0, f)) && in_view(id),
+                        url_target.is_some_and(|t| contains(id.0, t)) && in_view(id),
+                        !aligned.iter().any(|&inner| inner.0 != id.0 && contains(id.0, inner.0)),
                         picked[other].is_some_and(|q| all.iter().any(|(a, c)| *a == id && close(c[other], q))),
                     );
                     if chosen.is_none_or(|(best_key, _)| key > best_key) {
@@ -4876,7 +4921,7 @@ impl Layout {
                     }
                 }
                 if let Some((_, id)) = chosen {
-                    best[axis] = Some((p, (id, None)));
+                    best[axis] = Some((p, id));
                 }
             }
         }
@@ -4888,7 +4933,7 @@ impl Layout {
             }
             let close = |a: Option<f64>, b: f64| a.is_some_and(|a| (a - b).abs() < 0.5);
             if let Some((id, _)) = all.iter().find(|(_, c)| close(c[axis], p) && close(c[other], q)) {
-                best[axis] = Some((p, (*id, None)));
+                best[axis] = Some((p, *id));
             }
         }
         let mut chosen = none;
@@ -4901,6 +4946,15 @@ impl Layout {
         };
         let x = snap(0, tx, width);
         let y = snap(1, ty, height);
+        // The boxes aligned at the position each axis snapped to (CSS Scroll Snap 1 § 6.2.3: any of
+        // them may be preferred when the layout changes, one holding the focused element first).
+        let mut peers: [Vec<SnapBox>; 2] = [Vec::new(), Vec::new()];
+        for axis in 0..2 {
+            if let (Some(_), Some((p, _))) = (chosen[axis], best[axis]) {
+                peers[axis] = peer_positions.iter().filter(|(_, c)| c[axis].is_some_and(|c| (c - p).abs() < 0.5)).map(|(sb, _)| *sb).collect();
+            }
+        }
+        *self.last_peers.borrow_mut() = peers;
         (x, y, chosen)
     }
 
@@ -4926,7 +4980,31 @@ impl Layout {
                 None => self.window_scroll,
             };
             let (tx, ty) = (Some(current.0 as i64), Some(current.1 as i64));
-            let alive = targets.map(|t| t.filter(|(el, _)| dom.is_connected(*el).unwrap_or(false)));
+            let mut alive = targets.map(|t| t.filter(|(el, _)| dom.is_connected(*el).unwrap_or(false)));
+            // Of the boxes that were aligned where it snapped, the one holding the focused element
+            // is preferred, then the one holding the `:target` (CSS Scroll Snap 1 § 6.2.3; WPT
+            // css-scroll-snap `snap-after-relayout/resnap-to-focused`); the innermost of several.
+            if let Some(peers) = self.snap_peers.get(&scroller) {
+                let doc = self.style.document();
+                let preferred = [dom.focused(doc).ok().flatten(), dom.url_target_element(doc)];
+                for axis in 0..2 {
+                    if alive[axis].is_none() {
+                        continue;
+                    }
+                    for node in preferred.into_iter().flatten() {
+                        let holders: Vec<SnapBox> =
+                            peers[axis].iter().copied().filter(|(a, _)| dom.is_connected(*a).unwrap_or(false) && dom.contains(*a, node).unwrap_or(false)).collect();
+                        let innermost = holders
+                            .iter()
+                            .copied()
+                            .find(|(a, _)| !holders.iter().any(|(b, _)| b != a && dom.contains(*a, *b).unwrap_or(false)));
+                        if let Some(holder) = innermost {
+                            alive[axis] = Some(holder);
+                            break;
+                        }
+                    }
+                }
+            }
             let (mut x, mut y, mut chosen) = self.snap_positions(dom, scroller, current, tx, ty, Some(alive), None);
             // The box it snapped to has no snap position any more: the nearest one.
             if chosen[0].is_none() && chosen[1].is_none() {
@@ -4937,6 +5015,7 @@ impl Layout {
                 continue;
             }
             self.store_snap(scroller, Some(chosen));
+            self.snap_peers.insert(scroller, self.last_peers.take());
             let (x, y) = (x.unwrap_or(current.0 as i64), y.unwrap_or(current.1 as i64));
             match scroller {
                 Some(el) => {
@@ -4989,8 +5068,13 @@ impl Layout {
             return;
         }
         let Some(source) = self.synced_geometry_source(dom).cloned() else { return };
-        let mut containers: Vec<NodeId> =
-            source.mandatory_snap_containers().into_iter().filter_map(|key| node_of(dom, key)).collect();
+        // (The source lists every snapping container, for the initial snap; this one is for mandatory ones.)
+        let mut containers: Vec<NodeId> = source
+            .mandatory_snap_containers()
+            .into_iter()
+            .filter_map(|key| node_of(dom, key))
+            .filter(|&el| self.style.computed_value(dom, el, "scroll-snap-type").unwrap_or_default().ends_with("mandatory"))
+            .collect();
         containers.sort_by_key(|k| (k.idx, k.gen));
         containers.dedup();
         let doc = self.style.document();
@@ -5059,7 +5143,9 @@ impl Layout {
             if self.smooth_targets.contains(&scroller) {
                 continue;
             }
-            let now = self.snapped.get(&scroller).map_or([None, None], |t| t.map(|b| b.map(|(id, _)| id)));
+            // (By box, not element: ::before and ::after of one element are two targets, which a snap
+            // event reports though both name the element.)
+            let now = self.snapped.get(&scroller).copied().unwrap_or([None, None]);
             let before = self.reported_snaps.get(&scroller).copied().unwrap_or([None, None]);
             if now == before {
                 continue;
@@ -5076,7 +5162,7 @@ impl Layout {
             let mode = styled
                 .and_then(|el| self.style.stylo_style(dom, el).map(|style| style.writing_mode))
                 .unwrap_or_else(style::logical_geometry::WritingMode::horizontal_tb);
-            let [x, y] = now.map(|t| t.map(|id| snap_event_target(dom, scroller.unwrap_or(doc), id)));
+            let [x, y] = now.map(|t| t.map(|(id, _)| snap_event_target(dom, scroller.unwrap_or(doc), id)));
             changes.push((scroller, if mode.is_vertical() { [x, y] } else { [y, x] }));
         }
         changes
@@ -7373,6 +7459,30 @@ fn flat_parent_element(dom: &Dom, node: NodeId) -> Option<NodeId> {
             .filter(|&frag| dom.is_shadow_root(frag).unwrap_or(false))
             .and_then(|root| dom.fragment_host(root).ok().flatten()),
     }
+}
+
+/// pyro: `root` and its descendants in flat tree order: a shadow host's children are its shadow
+/// root's, a slot's its assigned nodes (its own children when it has none).
+fn flat_tree_nodes(dom: &Dom, root: NodeId) -> Vec<NodeId> {
+    let mut out = Vec::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        out.push(node);
+        let mut kids: Vec<NodeId> = match dom.shadow_root(node).ok().flatten() {
+            Some(shadow) => dom.children(shadow).map(|c| c.collect::<Vec<_>>()).unwrap_or_default(),
+            None => {
+                let assigned = if dom.element(node).is_ok_and(|e| &*e.name.local == "slot") {
+                    dom.assigned_nodes(node, false).unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                if assigned.is_empty() { dom.children(node).map(|c| c.collect::<Vec<_>>()).unwrap_or_default() } else { assigned }
+            }
+        };
+        kids.reverse();
+        stack.extend(kids);
+    }
+    out
 }
 
 fn start_scroll_offset(start: f64, _size: f64, _viewport: f64, current: i64) -> Option<i32> {
