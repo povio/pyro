@@ -3808,7 +3808,17 @@ impl Browser {
         // failed commit must not leave them for the next one).
         let nav = self.doc(page).map(|p| p.nav.clone());
         if let Some(nav) = &nav {
-            nav.set_incoming_fetch(resource.timing.take());
+            let mut incoming = resource.timing.take();
+            // A top-level navigation that joins a new browsing context group (COOP) does not
+            // expose its cross-origin redirects, whatever they opted in to: the timing would cross
+            // the group (WPT navigation-timing/response-start-after-coop-bcg-switch).
+            if page.child.is_none() && !resource.coop.is_empty() {
+                let switched = self.page(page.page).is_some_and(|p| p.frames.coop_requires_switch(&resource.coop));
+                if let Some(response) = incoming.as_mut().filter(|_| switched).and_then(|f| f.response.as_mut()) {
+                    response.redirects_exposed = false;
+                }
+            }
+            nav.set_incoming_fetch(incoming);
         }
         // CSP `sandbox` of the response (enforced, unless the page bypasses CSP): part of the
         // sandboxing flags that decide the document's origin at commit.
