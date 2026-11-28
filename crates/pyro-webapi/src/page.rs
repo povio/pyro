@@ -1635,7 +1635,11 @@ impl PageDom {
         if !entry.navigable_from(url_origin, || self.origin_key()) {
             return None;
         }
-        if !top_level && entry.partition != self.blob_partition() {
+        // A frame navigation stays within the storage key the new document of the frame will have: `self`
+        // is the embedding document, the new document is of the blob's origin below it (so a cross-site
+        // frame that replaces itself with its own blob URL, whose partition is that of a document of its
+        // origin below the top-level site, finds it).
+        if !top_level && entry.partition != self.blob_partition_of_child(url_origin) {
             return None;
         }
         Some((entry.bytes, entry.mime))
@@ -1660,6 +1664,18 @@ impl PageDom {
             return Some(format!("{key}#cross-site-ancestor"));
         }
         Some(key)
+    }
+
+    /// The blob partition a document of origin `child_origin` embedded by this document has (as
+    /// `blob_partition` of that document: the top-level site of this one, with the cross-site ancestor bit
+    /// unless the child is at the top-level site below a same-site chain only).
+    pub fn blob_partition_of_child(&self, child_origin: &str) -> Option<String> {
+        let top = self.storage_top_site()?;
+        let own_site = pyro_net::Url::parse(child_origin).ok().and_then(|url| pyro_net::cookies::partition_key(&url));
+        let same_site = own_site.is_some()
+            && own_site == self.cookie_partition_key()
+            && self.cookie_site_context() == pyro_net::cookies::SiteContext::SameSite;
+        Some(if same_site { top } else { format!("{top}#cross-site-ancestor") })
     }
 
     /// Number of live object URLs registered by the current document.
@@ -4397,3 +4413,4 @@ pub(crate) fn thread_leftover() -> Option<&'static str> {
         (!p.is_empty()).then_some("page::PENDING_FRAME_RESIZES")
     })
 }
+
