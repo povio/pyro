@@ -208,6 +208,7 @@
     if (c && (!Number.isFinite(c.latitude) || Math.abs(c.latitude) > 90 || !Number.isFinite(c.longitude) || Math.abs(c.longitude) > 180 || !(c.accuracy === undefined || c.accuracy >= 0))) throw bidiError('invalid coordinates');
   } });
   def('bidi.emulation.set_locale_override', { check: (p = {}) => { if (p.locale != null && typeof p.locale !== 'string') throw bidiError('locale must be a string'); } });
+  def('bidi.emulation.set_screen_orientation_override', { check: (p = {}) => { if (p.screenOrientation != null && (typeof p.screenOrientation !== 'object' || !['portrait', 'landscape'].includes(p.screenOrientation.natural) || typeof p.screenOrientation.type !== 'string')) throw bidiError('screenOrientation must have a natural orientation and a type'); } });
   def('bidi.emulation.set_touch_override', { check: (p = {}) => { if (p.maxTouchPoints != null && !(Number.isInteger(p.maxTouchPoints) && p.maxTouchPoints >= 1)) throw bidiError('maxTouchPoints must be an integer of at least 1'); } });
   def('bidi.emulation.set_media_features_override', { check: (p = {}) => { if (p.features != null && (typeof p.features !== 'object' || Array.isArray(p.features))) throw bidiError('features must be an object'); } });
 
