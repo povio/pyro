@@ -31,7 +31,7 @@ pub use engine::{
     ScriptCoverage, TerminateHandle, WrapperPropertyHook, RECYCLE_HEAP_SLACK,
 };
 pub use engine::{record_entries, recording_entries, take_entry_log};
-pub use engine::{entered_any, in_script, process_footprint, release_thread_memory, reset_entered, script_entry_turn, set_allocator_release, set_allocator_trim, set_coop_reporting, SettleSpan};
+pub use engine::{entered_any, in_script, process_footprint, release_thread_memory, reset_entered, script_entry_turn, set_allocator_release, set_allocator_trim, set_coop_reporting, terminations, SettleSpan};
 pub use error::{DomError, JsError, JsException, JsResult, Message};
 pub use interned::InternedId;
 pub use persistent::{HeldValue, Persistent, RootedVec};

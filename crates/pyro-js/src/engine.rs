@@ -1001,6 +1001,17 @@ pub(crate) fn engine_for_ctx(ctx: sys::JSContextRef) -> Option<Rc<EngineInner>> 
     (!e.is_shut_down() && e.group == group).then_some(e)
 }
 
+thread_local! {
+    /// How many times this thread's watchdog terminated running script.
+    static TERMINATIONS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// How many times the watchdog terminated script on this thread (a count, never reset): a caller
+/// that ran script compares it before and after to learn whether the script was cut short.
+pub fn terminations() -> u64 {
+    TERMINATIONS.with(Cell::get)
+}
+
 /// The thread's callback state, as a reference that outlives the call. The
 /// cells have no destructor and live as long as the thread, which the caller
 /// is on.
@@ -2282,6 +2293,7 @@ unsafe extern "C" fn should_terminate(ctx: sys::JSContextRef, data: *mut c_void)
     if state.requested.swap(false, Ordering::SeqCst) {
         state.ever.store(true, Ordering::SeqCst);
         callback_tls().terminating.set(true);
+        TERMINATIONS.with(|n| n.set(n.get().wrapping_add(1)));
         return true;
     }
     // JSC does not re-arm the limit after the callback declines; re-arming

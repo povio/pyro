@@ -2860,6 +2860,13 @@ fn sniff_unknown_document_mime(mime: &str, body: &[u8]) -> Option<&'static str> 
 }
 
 /// `scheme://host[:port]` of an absolute URL, or `"null"`.
+/// Whether a navigation whose response chain is `coop` (a hop per response, each with its origin)
+/// may lend its document the old state of an outbound view transition: the chain is proven to stay
+/// at `origin` (an empty list proves nothing) and the commit does not switch the browsing context group.
+pub(crate) fn view_transition_chain_allowed(coop: &[CoopResponse], origin: &str, group_switch: bool) -> bool {
+    !group_switch && !coop.is_empty() && coop.iter().all(|hop| hop.origin == origin)
+}
+
 pub(crate) fn origin_of(url: &str) -> String {
     match url::Url::parse(url) {
         Ok(u) => match u.origin() {
@@ -4073,8 +4080,18 @@ impl Browser {
         // A redirect chain that left the origin it ended at never lends its document an old view
         // transition state (Chrome: a "cross-origin redirect" navigation has none). The loader names
         // each hop's origin in `coop` (none for a local-scheme document, which has no redirects).
-        if resource.coop.iter().any(|hop| hop.origin != origin) {
+        // Positive evidence is required: a hop list that says nothing (a local or embedder-supplied
+        // resource) proves nothing, so it counts as crossing (it also leaves `pageswap`'s activation null).
+        let chain_proven = view_transition_chain_allowed(&resource.coop, &origin, false);
+        if !chain_proven {
             self.cross_origin_redirect_next = Some(page);
+        }
+        // A COOP browsing context group switch (computed here: the commit below cannot see it) never
+        // carries pixels across.
+        let group_switch = page.child.is_none()
+            && self.page(page.page).map(|p| p.frames.clone()).is_some_and(|host| host.coop_requires_switch(&resource.coop));
+        if group_switch {
+            self.view_transition_blocked_next = Some(page);
         }
         let committed = self.commit_document(page, opts, loader_id.clone(), &origin, history, unreachable);
         if let Some(nav) = &nav {
@@ -6983,5 +7000,31 @@ mod js_profiling_policy_tests {
         // One bad line spoils the lot.
         assert!(!allowed_in(&["js-profiling", "js-profiling-mode=unknown"]));
         assert!(!allowed_in(&["js-profiling", "x=\"unterminated"]));
+    }
+}
+
+#[cfg(test)]
+mod view_transition_chain_tests {
+    use super::{view_transition_chain_allowed, CoopResponse};
+
+    fn hop(origin: &str) -> CoopResponse {
+        CoopResponse { origin: origin.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn empty_hop_list_is_no_evidence_of_a_same_origin_chain() {
+        assert!(!view_transition_chain_allowed(&[], "http://a.test", false));
+    }
+
+    #[test]
+    fn a_chain_that_left_the_origin_hands_nothing_over() {
+        let chain = [hop("http://a.test"), hop("http://b.test"), hop("http://a.test")];
+        assert!(!view_transition_chain_allowed(&chain, "http://a.test", false));
+        assert!(view_transition_chain_allowed(&[hop("http://a.test"), hop("http://a.test")], "http://a.test", false));
+    }
+
+    #[test]
+    fn a_browsing_context_group_switch_hands_nothing_over() {
+        assert!(!view_transition_chain_allowed(&[hop("http://a.test")], "http://a.test", true));
     }
 }

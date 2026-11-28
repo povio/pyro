@@ -538,6 +538,7 @@ pub fn page_swap(
     }
     let window = page.window_target()?;
     let started = std::time::Instant::now();
+    let terminations = pyro_js::terminations();
     let transition = match (scope, outbound) {
         (Some(scope), Some(_)) => crate::view_transition::outbound_types(page)
             .and_then(|types| crate::view_transition::start_outbound(scope, page, &types)),
@@ -553,6 +554,11 @@ pub fn page_swap(
         fire(page, window, &ev);
     }
     let (scope, origin, transition) = (scope?, outbound?, transition?);
+    // A dispatch the watchdog cut short (a runaway listener) aborts the transition, as one that took too long.
+    if pyro_js::terminations() != terminations {
+        if std::env::var_os("PYRO_VT_DEBUG").is_some() { eprintln!("pyro: pageswap dispatch terminated, outbound view transition aborted"); }
+        return None;
+    }
     // The rendering update that follows `pageswap` runs its animation frame callbacks before the
     // old state is captured.
     before_capture();

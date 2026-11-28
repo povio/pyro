@@ -1018,6 +1018,11 @@ pub struct Browser {
     /// loader right before the commit, taken by `commit_document`): the navigation starts no
     /// cross-document view transition and its `pageswap` has no activation.
     cross_origin_redirect_next: Option<FrameKey>,
+    /// The frame whose next commit may NOT lend its document an old view transition state: its chain
+    /// is not proven to stay at the final origin (no hop list: a local or embedder-supplied
+    /// resource), or it switches the browsing context group (COOP). Set and taken like
+    /// `cross_origin_redirect_next`.
+    view_transition_blocked_next: Option<FrameKey>,
     /// The CSP `sandbox` flags the next document committed in this frame takes besides its
     /// response's (a `javascript:` result: those of the document it replaces, whose policies it
     /// has), taken by that commit.
@@ -1415,6 +1420,7 @@ impl BrowserThread {
             popup_allowlist_guards: Vec::new(),
             isolation_next: None,
             cross_origin_redirect_next: None,
+            view_transition_blocked_next: None,
             csp_sandbox_next: None,
             blank_initiator: None,
             document_rules: Default::default(),
@@ -2778,6 +2784,7 @@ impl Browser {
     /// the event carries it, and the old state it captured is returned for the new document.
     fn fire_page_swap(
         &mut self, frame: FrameKey, url: &str, history: HistoryHandling, origin: &str, cross_redirect: bool,
+        vt_blocked: bool,
     ) -> Option<pyro_webapi::lifecycle::Outbound> {
         if self.pageswap_fired.take() == Some(frame) {
             return None;
@@ -2794,7 +2801,19 @@ impl Browser {
             HistoryHandling::Reload => "reload",
         };
         // (A document that replaces its own about:blank or a reload keeps no old state to show.)
-        let transitions = same_origin && !local && history != HistoryHandling::Reload;
+        // Only a top-level document, or a frame whose ancestors all share its origin (a cross-origin
+        // parent must not make a child capture its pixels), and only along a chain that is proven
+        // same-origin and stays in the browsing context group (`vt_blocked`).
+        let family = frame.child.is_none() || self.page(frame.page).map(|p| p.frames.clone()).is_some_and(|host| {
+            let mut key = frame;
+            for _ in 0..64 {
+                if key.child.is_none() { return true; }
+                key = host.parent_key(key);
+                if self.doc(key).is_none_or(|d| d.main_frame.origin != old_origin) { return false; }
+            }
+            false
+        });
+        let transitions = same_origin && !local && history != HistoryHandling::Reload && !vt_blocked && family;
         let scope = realm.scope().ok();
         let outbound = pyro_webapi::lifecycle::page_swap(
             &dom,
@@ -2857,7 +2876,9 @@ impl Browser {
         let csp_sandbox = self.doc_mut(page).and_then(|mut p| p.committing_csp_sandbox.take());
         // `pageswap` at the document being replaced, then it (and its frames) unloads.
         let cross_redirect = self.cross_origin_redirect_next.take() == Some(page);
-        let outbound = self.fire_page_swap(page, &opts.url, history, origin, cross_redirect);
+        let vt_blocked = self.view_transition_blocked_next.take() == Some(page) || cross_redirect;
+        let old_isolation = self.doc(page).and_then(|d| d.main_frame.page_dom.as_ref().map(|d| d.document_isolation()));
+        let outbound = self.fire_page_swap(page, &opts.url, history, origin, cross_redirect, vt_blocked);
         let unload_start = clock::now();
         self.unload_documents(page);
         let unload_span = (unload_start, clock::now());
@@ -2939,15 +2960,6 @@ impl Browser {
         // Sub-resources of an external layout engine resolve against the
         // document's base (a srcdoc document inherits its parent's).
         page_dom.set_base_url(&base_url);
-        // The old state of an outbound view transition goes to a document of the same origin only
-        // (never an opaque one: a CSP-sandboxed response, a sandboxed frame's): its images are
-        // script-readable there, through the transition pseudo-elements' computed style and
-        // `getAnimations`.
-        if let Some(outbound) = outbound {
-            if actual_origin != "null" && !sandbox.opaque && actual_origin == outbound.origin() {
-                page_dom.set_inbound_transition(outbound);
-            }
-        }
         if let Some(previous) = self.doc(page).map(|p| p.main_frame.loader_id.clone()) {
             self.forget_network_activity(page, &previous);
         }
@@ -2964,6 +2976,15 @@ impl Browser {
             Some((key, policy)) if key == page => policy,
             _ => self.creator_isolation(page).unwrap_or(0),
         };
+        // The old state of an outbound view transition goes to a document of the same origin only
+        // (never an opaque one: a CSP-sandboxed response, a sandboxed frame's): its images are
+        // script-readable there, and never across a Document-Isolation-Policy change (another agent cluster), through the transition pseudo-elements' computed style and
+        // `getAnimations`.
+        if let Some(outbound) = outbound {
+            if actual_origin != "null" && !sandbox.opaque && actual_origin == outbound.origin() && old_isolation == Some(new_isolation) {
+                page_dom.set_inbound_transition(outbound);
+            }
+        }
         let (frame_id, mut old, scripts, nav, old_dom, initial_same_origin) = {
             let mut p = self.doc_mut(page).ok_or(JsError::Type("no such page".into()))?;
             p.main_frame.network_idle = NetworkIdle::default();

@@ -359,12 +359,35 @@ const INBOUND_WAIT: std::time::Duration = std::time::Duration::from_secs(4);
 /// transition, handed to the document the navigation commits (`PageDom::set_inbound_transition`).
 /// It holds the captured images (bounded by the old document's reservation, which it outlives).
 pub struct Outbound {
+    /// Counted in [`LIVE_OUTBOUND`] while it lives.
+    _live: LiveOutbound,
     old: Boxes,
     /// The old document's snapshot containing block.
     size: (u32, u32),
     /// The origin of the old document: only a document of this origin takes the state.
     origin: String,
     created: std::time::Instant,
+}
+
+/// Outbound states alive on this thread (this browser): their images are charged to no quota while
+/// they wait for the next document, so their number is capped instead.
+const MAX_LIVE_OUTBOUND: usize = 4;
+thread_local! {
+    static LIVE_OUTBOUND: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+struct LiveOutbound;
+
+impl LiveOutbound {
+    fn take() -> Option<Self> {
+        LIVE_OUTBOUND.with(|n| (n.get() < MAX_LIVE_OUTBOUND).then(|| { n.set(n.get() + 1); LiveOutbound }))
+    }
+}
+
+impl Drop for LiveOutbound {
+    fn drop(&mut self) {
+        LIVE_OUTBOUND.with(|n| n.set(n.get().saturating_sub(1)));
+    }
 }
 
 impl Outbound {
@@ -420,7 +443,9 @@ pub fn finish_outbound(
     if map.is_empty() { *captures = None; }
     // (The old document's reservation goes with `record`: the images stay, bounded by it.)
     let (old, size) = (record.old.clone(), record.size?);
-    Some(Outbound { old, size, origin: origin.to_owned(), created: started })
+    // The capture itself took time: a `pageswap` + capture past the wait still aborts.
+    if started.elapsed() > INBOUND_WAIT { return None; }
+    Some(Outbound { _live: LiveOutbound::take()?, old, size, origin: origin.to_owned(), created: started })
 }
 
 /// Installs `from` as the old state of the document's own transition (the scope's capture).
