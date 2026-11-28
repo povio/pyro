@@ -800,7 +800,8 @@ fn own_headers(received: &HeaderMap) -> HeaderMap {
         if own != value.as_bytes() {
             continue;
         }
-        // SAFETY: `own` holds the bytes of `value`, a valid header value.
+        // SAFETY: `own` holds the bytes of `value`, which hyper built from a parsed header (no NUL, CR or LF;
+        // vendor/httparse also lets other C0 controls through, which `HeaderValue::from_bytes` would refuse).
         let mut own = unsafe { HeaderValue::from_maybe_shared_unchecked(own) };
         own.set_sensitive(value.is_sensitive());
         *value = own;

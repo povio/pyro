@@ -1112,6 +1112,60 @@ fn a_version_1_certificate_loads_when_errors_are_ignored() {
     assert_eq!((k, b, e), (vec!["response 200".to_owned(), "finished".to_owned()], b"secure".to_vec(), None));
 }
 
+/// A plain-HTTP server that answers the first request of every connection with `response` as it stands.
+fn start_raw_server(response: &'static [u8]) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                let _ = stream.write_all(response);
+            });
+        }
+    });
+    port
+}
+
+/// Fetch "header value" forbids only NUL, LF and CR in a response's header value, and Chromium takes every other
+/// byte (WPT fetch/api/headers/header-values, xhr/getallresponseheaders): the vendored httparse accepts C0 controls
+/// and DEL in a response value. NUL, CR and LF must still fail the response, as must a control byte in a header name.
+#[test]
+fn response_header_values_keep_control_bytes_but_not_nul_cr_lf() {
+    let c = NetClient::new(NetConfig::default()).unwrap();
+    let get = |response: &'static [u8]| {
+        let port = start_raw_server(response);
+        let url = Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
+        collect(&c, Request::get(url, Destination::Fetch))
+    };
+
+    let (k, head, body, e) = get(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nX-A: \x0b\x0c\r\nX-B: a\x01b\x1fc\x7fd\r\nX-C: \x01\r\n\r\nok");
+    assert_eq!((k, e, body), (vec!["response 200".to_owned(), "finished".to_owned()], None, b"ok".to_vec()));
+    let head = head.unwrap();
+    // Only HTTP whitespace is trimmed, so a leading or trailing control byte survives.
+    assert_eq!(head.headers.get("x-a").unwrap().as_bytes(), b"\x0b\x0c");
+    assert_eq!(head.headers.get("x-b").unwrap().as_bytes(), b"a\x01b\x1fc\x7fd");
+    assert_eq!(head.headers.get("x-c").unwrap().as_bytes(), b"\x01");
+
+    // NUL, a bare CR and a CR or LF in the name are still network errors.
+    for response in [
+        &b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nX-A: a\0b\r\n\r\n"[..],
+        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nX-A: \0\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nX-A: a\rb\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nX\x01A: a\r\n\r\n",
+    ] {
+        let (_, _, _, e) = get(Box::leak(response.to_vec().into_boxed_slice()));
+        assert!(e.is_some(), "{:?} must fail", String::from_utf8_lossy(response));
+    }
+}
+
 fn header_lines(c: &NetClient, req: Request) -> Vec<String> {
     let (_, _, b, e) = collect(c, req);
     assert_eq!(e, None);

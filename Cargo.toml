@@ -214,6 +214,8 @@ blitz-html = { path = "vendor/blitz-html" }
 stylo_taffy = { path = "vendor/stylo_taffy" }
 # Taffy main with pyro's changes; see vendor/taffy/README.pyro.md.
 taffy = { path = "vendor/taffy" }
+# Response header values may hold C0 control bytes (Fetch "header value"); see vendor/httparse/README.pyro.md.
+httparse = { path = "vendor/httparse" }
 # Chromium's ascent for Times/Helvetica/Courier; see vendor/parley_engine/README.pyro.md.
 parley_engine = { path = "vendor/parley_engine" }
 # Built layouts reused for identical text and styles; see vendor/parley/README.pyro.md.

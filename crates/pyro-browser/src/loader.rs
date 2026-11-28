@@ -1053,8 +1053,16 @@ impl ResourceLoader for NetLoader {
                             .map(str::to_owned),
                         header_csp: {
                             let joined = |name: http::header::HeaderName| -> String {
-                                let values: Vec<&str> =
-                                    h.headers.get_all(name).iter().filter_map(|v| v.to_str().ok()).collect();
+                                // Decoded from the bytes, not `to_str`: a response header value may now
+                                // hold a C0 control byte (vendor/httparse), and `to_str` would drop the
+                                // whole policy for it, which fails open. The CSP parser ignores a bad
+                                // token and keeps the rest, like Chrome.
+                                let values: Vec<String> = h
+                                    .headers
+                                    .get_all(name)
+                                    .iter()
+                                    .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
+                                    .collect();
                                 values.join(",")
                             };
                             let enforce = joined(http::header::CONTENT_SECURITY_POLICY);
