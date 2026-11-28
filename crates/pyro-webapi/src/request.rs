@@ -417,7 +417,7 @@ fn construct<'s>(
     // keeps only CORS-safelisted ones.
     headers.retain(|(name, value)| !crate::fetch::forbidden_request_header(name, value));
     if fields.mode == "no-cors" {
-        headers.retain(|(name, value)| crate::headers::cors_safelisted(name, value));
+        headers.retain(|(name, value)| crate::headers::no_cors_safelisted(name, value));
     }
     // A script's ReadableStream that becomes the body (init's, or the input Request's).
     let mut stream_body: Option<Value<'s>> = None;
