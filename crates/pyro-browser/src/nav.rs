@@ -791,6 +791,7 @@ impl PageNav {
         let now = crate::clock::now();
         let fetch = self.incoming_fetch.take();
         let cross_origin_redirect = fetch.as_ref().and_then(|f| f.response.as_ref()).is_some_and(|r| r.timing.cross_origin_redirect);
+        let redirects_exposed = fetch.as_ref().and_then(|f| f.response.as_ref()).is_some_and(|r| r.redirects_exposed);
         let origin = fetch
             .as_ref()
             .and_then(|f| now.checked_sub(Instant::now().saturating_duration_since(f.start)))
@@ -798,12 +799,20 @@ impl PageNav {
         self.time_origin.set(origin);
         *self.fetch_timing.borrow_mut() = fetch.map(|f| {
             let mut entry = pyro_webapi::resource_timing::entry_of(&f, f.start, 0.0);
-            // Navigation Timing hides redirects through other origins.
-            if f.response.as_ref().is_some_and(|r| r.timing.cross_origin_redirect) {
+            // Navigation Timing hides redirects through other origins, unless each of them opted in
+            // to the destination origin.
+            if cross_origin_redirect && !redirects_exposed {
                 entry.redirect_start = 0.0;
                 entry.redirect_end = 0.0;
                 entry.redirect_count = 0;
                 entry.critical_ch_restart = 0.0;
+            } else if entry.redirect_count > 0 {
+                // The first request cannot start with the navigation (`startTime` 0): at the
+                // clock's 0.1 ms resolution it is at least one tick after, and the redirect ends
+                // after it starts.
+                entry.redirect_start = entry.redirect_start.max(0.1);
+                entry.redirect_end = entry.redirect_end.max(((entry.redirect_start + 0.1) * 10.0).round() / 10.0);
+                entry.fetch_start = entry.fetch_start.max(entry.redirect_end);
             }
             Rc::new(entry)
         });

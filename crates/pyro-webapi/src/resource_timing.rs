@@ -133,6 +133,11 @@ pub struct ReportedResponse {
     pub server_timing: Vec<crate::server_timing::Metric>,
     /// `contentEncoding` as Resource Timing exposes it (TAO-checked, see [`content_encoding`]).
     pub content_encoding: &'static str,
+    /// A navigation went through redirects of another origin and every one of them passed the
+    /// Timing-Allow-Origin check for the destination origin (Fetch "timing allow passed" with the
+    /// navigation's destination, HTML "create the navigation timing entry"): Navigation Timing then
+    /// exposes the redirect fields it hides otherwise.
+    pub redirects_exposed: bool,
 }
 
 /// Resource Timing's `contentEncoding` of a response's `Content-Encoding` header lines: the
@@ -194,6 +199,7 @@ impl ReportedResponse {
             } else {
                 ""
             },
+            redirects_exposed: false,
         }
     }
 }

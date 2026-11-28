@@ -907,6 +907,10 @@ impl ResourceLoader for NetLoader {
         let mut body: Vec<u8> = Vec::new();
         // A navigation's Cross-Origin-Opener-Policy per redirect response (the final one joins at the end).
         let mut coop_responses: Vec<CoopResponse> = Vec::new();
+        // Navigation Timing: each redirect response's origin and Timing-Allow-Origin list, checked
+        // against the destination origin once the final response is known.
+        let mut redirect_tao: Vec<(String, Vec<String>)> = Vec::new();
+        let no_referrer_navigation = req.referrer_policy == pyro_net::referrer::ReferrerPolicy::NoReferrer;
         // A navigation's referrer, followed across its redirects as the
         // client sends it: the last hop's is `document.referrer`.
         let mut chain =
@@ -931,6 +935,14 @@ impl ResourceLoader for NetLoader {
             pyro_net::ResponseEvent::Redirect { from, headers, .. } => {
                 if document {
                     coop_responses.push(coop_response(&headers, &from, true));
+                    let tao = headers
+                        .get_all("timing-allow-origin")
+                        .iter()
+                        .filter_map(|v| v.to_str().ok())
+                        .flat_map(|v| v.split(','))
+                        .map(|v| v.trim().to_owned())
+                        .collect();
+                    redirect_tao.push((from.origin().ascii_serialization(), tao));
                 }
                 if let Some(chain) = chain.as_mut() {
                     chain.redirect(&from, &headers);
@@ -1042,6 +1054,12 @@ impl ResourceLoader for NetLoader {
                     // The document's own timing is not cross-origin to
                     // it (an iframe's TAO check was for its parent).
                     response.timing.timing_allow_failed = false;
+                    // Redirects through other origins stay hidden unless every one of them opted in
+                    // to the destination origin (a no-referrer navigation never exposes them).
+                    let destination = h.url.origin().ascii_serialization();
+                    response.redirects_exposed = !no_referrer_navigation
+                        && !redirect_tao.is_empty()
+                        && redirect_tao.iter().all(|(from, tao)| *from == destination || tao.iter().any(|v| v == "*" || *v == destination));
                     Some(Box::new(pyro_webapi::resource_timing::FetchReport {
                         url,
                         initiator: pyro_webapi::resource_timing::Initiator::Other,
