@@ -184,6 +184,9 @@ struct MediaState {
     stream_frames: usize,
     /// The load (generation) whose HAVE_CURRENT_DATA waits for the stream's first frame.
     stream_wait: Option<u32>,
+    /// A MediaStream with a video track and no frame yet: the metadata (`media_ready`) waits for the first one,
+    /// as Chrome's player does (no `loadedmetadata`, readyState HAVE_NOTHING, before it).
+    stream_meta_wait: Option<(u32, MediaInfo)>,
 }
 
 /// A `<video>`'s resource, kept to decode frames from: the bytes until the
@@ -256,6 +259,7 @@ impl Default for MediaState {
             stream_frame: None,
             stream_frames: 0,
             stream_wait: None,
+            stream_meta_wait: None,
         }
     }
 }
@@ -1014,6 +1018,7 @@ fn load(page: &Rc<PageDom>, node: NodeId) {
         st.presented = None;
         st.stream_frame = None;
         st.stream_wait = None;
+        st.stream_meta_wait = None;
     });
     update_pin(page, node);
     // The show poster flag is set again: no cue stays active.
@@ -1426,6 +1431,13 @@ fn fetched(
 
 /// The metadata is known: the ready states follow, one task each.
 fn media_ready(page: &Rc<PageDom>, node: NodeId, generation: u32, info: MediaInfo) {
+    // A MediaStream's video track that has delivered no frame: the first one brings the metadata
+    // ([`set_stream_frame`] resumes here with that frame's size).
+    if peek(page, node, |st| st.stream.is_some_and(|i| i.video.is_some()) && st.stream_frame.is_none()) {
+        with(page, node, |st| st.stream_meta_wait = Some((generation, info)));
+        set_delaying(page, node, false);
+        return;
+    }
     let video = is_video(page, node);
     let size = if video { info.video.unwrap_or((0, 0)) } else { (0, 0) };
     if !fire(page, node, generation, "progress") {
@@ -1514,9 +1526,15 @@ pub(crate) fn set_stream_frame<'s>(
         if resized {
             st.video = (w, h);
         }
-        Some((resized, st.stream_wait.take(), st.generation))
+        Some((resized, st.stream_wait.take(), st.stream_meta_wait.take(), st.generation))
     });
-    let Some((resized, waiting, generation)) = stored else { return Ok(s.boolean(false)) };
+    let Some((resized, waiting, meta, generation)) = stored else { return Ok(s.boolean(false)) };
+    if let Some((wait_generation, info)) = meta {
+        if wait_generation == generation {
+            let info = MediaInfo { video: Some((w, h)), ..info };
+            queue(&page, node, generation, move |page| media_ready(page, node, generation, info));
+        }
+    }
     if resized {
         page.dom.borrow_mut().set_natural_size(node, Some((f64::from(w), f64::from(h))));
         queue_event(&page, node, generation, "resize");
@@ -2317,7 +2335,9 @@ pub(crate) fn define_video(def: &mut ClassDef<crate::html::HtmlVideoElement>) {
         Ok(s.undefined())
     });
     def.method("getVideoPlaybackQuality", 0, |s, n, _a| {
-        let total = peek(n.page(), n.id, |st| st.presented_frames);
+        // A MediaStream's frames are counted as the track delivered them (nothing else presents them when no
+        // requestVideoFrameCallback is waiting); other media counts the frames it presented.
+        let total = peek(n.page(), n.id, |st| if st.stream.is_some() { st.stream_frames as u32 } else { st.presented_frames });
         MODULE.helper(s, n.page(), "playbackQuality", &[s.number(now(n.page())), s.number(f64::from(total))])
     });
 }

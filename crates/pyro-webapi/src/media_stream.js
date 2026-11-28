@@ -1690,6 +1690,8 @@
     constructor(init) {
       if (arguments.length < 1) throw new TypeErrorC("Failed to construct 'MediaStreamTrackProcessor': 1 argument required, but only 0 present.");
       if (!isObj(init)) throw new TypeErrorC("Failed to construct 'MediaStreamTrackProcessor': The provided value is not of type 'MediaStreamTrackProcessorInit'.");
+      // Chrome also takes the track itself (the form Element Capture's tests use).
+      if (isTrack(init)) init = { track: init };
       const track = init.track;
       if (!isTrack(track)) throw new TypeErrorC("Failed to construct 'MediaStreamTrackProcessor': Failed to read the 'track' property from 'MediaStreamTrackProcessorInit': The provided value is not of type 'MediaStreamTrack'.");
       let max = 1;
