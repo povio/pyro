@@ -537,6 +537,7 @@ pub fn page_swap(
         return None;
     }
     let window = page.window_target()?;
+    let started = std::time::Instant::now();
     let transition = match (scope, outbound) {
         (Some(scope), Some(_)) => crate::view_transition::outbound_types(page)
             .and_then(|types| crate::view_transition::start_outbound(scope, page, &types)),
@@ -555,7 +556,7 @@ pub fn page_swap(
     // The rendering update that follows `pageswap` runs its animation frame callbacks before the
     // old state is captured.
     before_capture();
-    crate::view_transition::finish_outbound(scope, page, &transition, origin)
+    crate::view_transition::finish_outbound(scope, page, &transition, origin, started)
 }
 
 /// `popstate` at the window (history traversal / back-forward).

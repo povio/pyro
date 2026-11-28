@@ -407,7 +407,11 @@ pub fn start_outbound(s: &Scope<'_>, page: &Rc<PageDom>, types: &[String]) -> Op
 /// Captures the old state of the document once `pageswap`'s listeners ran (step "capture the old
 /// state"), and takes it from the document's captures for the next document. `None`: script skipped
 /// the transition, or the state cannot be captured.
-pub fn finish_outbound(s: &Scope<'_>, page: &Rc<PageDom>, transition: &pyro_js::Persistent, origin: &str) -> Option<Outbound> {
+pub fn finish_outbound(
+    s: &Scope<'_>, page: &Rc<PageDom>, transition: &pyro_js::Persistent, origin: &str, started: std::time::Instant,
+) -> Option<Outbound> {
+    // A `pageswap` that kept the thread for longer than the wait aborts the transition (Chrome; WPT `pageswap-long-delay`).
+    if started.elapsed() > INBOUND_WAIT { return None; }
     if !MODULE.helper(s, page, "captureOutbound", &[transition.get(s)]).ok()?.to_bool() { return None; }
     let key = pyro_dom::snapshot::render_key(page.document());
     let mut captures = page.transition_captures.borrow_mut();
@@ -416,7 +420,7 @@ pub fn finish_outbound(s: &Scope<'_>, page: &Rc<PageDom>, transition: &pyro_js::
     if map.is_empty() { *captures = None; }
     // (The old document's reservation goes with `record`: the images stay, bounded by it.)
     let (old, size) = (record.old.clone(), record.size?);
-    Some(Outbound { old, size, origin: origin.to_owned(), created: std::time::Instant::now() })
+    Some(Outbound { old, size, origin: origin.to_owned(), created: started })
 }
 
 /// Installs `from` as the old state of the document's own transition (the scope's capture).
