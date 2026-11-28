@@ -195,7 +195,12 @@ impl Procedure {
 impl Animate for i32 {
     #[inline]
     fn animate(&self, other: &Self, procedure: Procedure) -> Result<Self, ()> {
-        Ok(((*self as f64).animate(&(*other as f64), procedure)? + 0.5).floor() as i32)
+        // pyro: the control points of a `cubic-bezier()` are f32 (Chrome keeps doubles), so an eased
+        // progress that should put the value exactly half way (`14.5`) comes out a few hundred-millionths
+        // short and would round down. The value is taken to six decimals first, so a tie rounds up as in
+        // Chrome (WPT css-multicol animation/column-count-interpolation at -0.5, `orphans`).
+        let value = (*self as f64).animate(&(*other as f64), procedure)?;
+        Ok(((value * 1e6).round() / 1e6 + 0.5).floor() as i32)
     }
 }
 

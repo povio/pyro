@@ -294,6 +294,25 @@ pub(crate) fn transition_endpoint_css(
         Longhand(id) => Longhand(id.to_physical(style.writing_mode)),
         custom => custom,
     };
+    // pyro: a border width compares by its computed value, which a `none`/`hidden` style does not zero
+    // (only the resolved value `computed_value_to_string` gives is): `border-width: 30px` to `0` while the
+    // style changes from `none` to `solid` is a change (css-backgrounds-3 "border-width"; WPT
+    // css-backgrounds animations/border-width-transition-with-style-change).
+    if let Longhand(id) = physical {
+        use style::properties::LonghandId as L;
+        let border = style.get_border();
+        let width = match id {
+            L::BorderTopWidth => Some(border.border_top_width.0),
+            L::BorderRightWidth => Some(border.border_right_width.0),
+            L::BorderBottomWidth => Some(border.border_bottom_width.0),
+            L::BorderLeftWidth => Some(border.border_left_width.0),
+            _ => None,
+        };
+        if let Some(width) = width {
+            use style_traits::ToCss;
+            return style::values::computed::CSSPixelLength::from(width).to_css_string();
+        }
+    }
     let Some(inset) = bounded_transition_inset(physical, style) else {
         return style.computed_value_to_string(property);
     };
