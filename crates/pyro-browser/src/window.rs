@@ -415,8 +415,10 @@ impl JsClass for Window {
             "NavigationActivation",
             "NavigationPrecommitController"
         );
-        // [Replaceable], as in Chrome: assignment shadows it on the window.
-        def.accessor(
+        // [Replaceable], as in Chrome: assignment shadows it on the window. A [Global] interface's
+        // attributes are on the global itself, not on Window.prototype (idlharness: "The prototype
+        // object should not have a property"), hence a global accessor.
+        def.global_accessor(
             "performance",
             |s, w| Ok(performance_object(s, w)?.value()),
             |s, w, v| pyro_webapi::window::replace_window_attribute(s, &w.target.page, "performance", v),

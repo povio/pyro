@@ -1795,7 +1795,12 @@ impl JsClass for WorkerGlobalScope {
             crate::report_error::report_error(s, this, &a, "WorkerGlobalScope", false)
         });
         def.getter("crypto", |s, _g| crate::crypto::crypto_value(s));
-        def.getter("performance", |s, g| Ok(performance_of(s, g)?.value()));
+        // [Replaceable] (WindowOrWorkerGlobalScope): assignment shadows it with an own data property.
+        def.accessor(
+            "performance",
+            |s, g| Ok(performance_of(s, g)?.value()),
+            |s, g, value| crate::window::replace_window_attribute(s, &g.target.page, "performance", value),
+        );
         // Performance Timeline observers, made on the realm's first use.
         // The accessors sit on the global's prototype here; a read settles the
         // name (and once the other, see `observer_interface`) as own data.

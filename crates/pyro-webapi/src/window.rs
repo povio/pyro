@@ -201,12 +201,13 @@ where
     );
     def.global_getter("indexedDB", |s, w| crate::indexeddb::window_factory(s, w.page()));
     def.global_getter("cookieStore", |s, w| crate::cookie_store::member(s, w.page(), "cookieStore"));
-    def.getter("caches", |s, w| crate::cache_storage::caches(s, w.page()));
+    // `caches` and `crypto` (WindowOrWorkerGlobalScope) are on the window itself, not on Window.prototype.
+    def.global_getter("caches", |s, w| crate::cache_storage::caches(s, w.page()));
     def.getter("localStorage", |s, w| crate::storage::window_storage(s, w.page(), false));
     def.getter("sessionStorage", |s, w| crate::storage::window_storage(s, w.page(), true));
     def.getter("customElements", |s, w| crate::custom::registry(s, w.page()));
     def.getter("navigator", |s, w| navigator(s, w.page()));
-    def.getter("crypto", |s, _w| crate::crypto::crypto_value(s));
+    def.global_getter("crypto", |s, _w| crate::crypto::crypto_value(s));
     // [Replaceable]: assignment shadows it with an own data property.
     def.accessor(
         "clientInformation",
