@@ -585,9 +585,16 @@ impl Browser {
                 p.prerender.is_some() && p.pending_loader().is_none() && !p.nav.is_initial_blank() && p.main_frame.page_dom.is_some() && p.main_frame.url.starts_with("http")
             })
         };
+        // The navigation must come from the initiator's own document (its origin as the navigation
+        // names it): another same-origin document at the same URL, aiming at the tab by name, is not.
+        let from_initiator = |b: &Browser, e: &Entry| {
+            opts.initiator_origin.is_some()
+                && opts.initiator_origin == b.doc(FrameKey::from(e.initiator)).map(|d| d.main_frame.origin.clone())
+        };
         let matching = |b: &Browser, e: &Entry| {
             let initiator = b.page(e.initiator).map(|p| p.id);
-            e.context == context
+            from_initiator(b, e)
+                && e.context == context
                 && initiator.is_some()
                 && initiator == Some(page.page)
                 && e.initiator_url == source
@@ -656,9 +663,7 @@ impl Browser {
         // Any top-level navigation after the first one (the prerender request itself) cancels:
         // the tab would be labelled with the URL asked for and show another page.
         if page.child.is_none() && !self.page(page.page)?.nav.is_initial_blank() {
-            if let Some(id) = self.prerenders.entries.iter().find(|e| e.page == page.page).map(|e| e.id) {
-                self.prerender_discard(id);
-            }
+            self.prerender_discard_later(page.page);
             return Some(Err(JsError::ContextDestroyed));
         }
         let url = Url::parse(&opts.url).ok().filter(|u| matches!(u.scheme(), "http" | "https"))?;
@@ -666,9 +671,7 @@ impl Browser {
             return None;
         }
         if page.child.is_none() {
-            if let Some(id) = self.prerenders.entries.iter().find(|e| e.page == page.page).map(|e| e.id) {
-                self.prerender_discard(id);
-            }
+            self.prerender_discard_later(page.page);
             return Some(Err(JsError::ContextDestroyed));
         }
         let root = self.doc(FrameKey::from(page.page))?.main_frame.page_dom.clone()?;
@@ -683,6 +686,17 @@ impl Browser {
             // Not prerendering any more: navigate now.
             Some(_) => None,
         }
+    }
+
+    /// Discards the prerender whose page is `page` in a task of its own: the navigation that
+    /// asks for it may have been made by script of that very page, whose realms must not be
+    /// disposed under it.
+    fn prerender_discard_later(&mut self, page: PageId) {
+        self.sched.post(pyro_runtime::TaskSource::Navigation, move |b| {
+            if let Some(id) = b.prerenders.entries.iter().find(|e| e.page == page).map(|e| e.id) {
+                b.prerender_discard(id);
+            }
+        });
     }
 
     /// The guard of the first document request of the prerender page `page`.

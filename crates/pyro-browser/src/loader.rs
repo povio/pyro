@@ -1244,6 +1244,21 @@ impl ResourceLoader for NetLoader {
         // follows the redirect it answers with, asking the registration of each next URL): the
         // loader follows the hops itself. Without a worker for the first URL, the client follows
         // them until one enters a scope.
+        // A prerender's document and frame requests may not follow a redirect to another origin
+        // than its initiator's: the hop would carry credentials nobody asked for. The bound is on
+        // the request before the hop machinery copies it, so the loader-managed hops (a service
+        // worker scope, `advance_hop`) keep it as the client's own redirect following does.
+        if matches!(request.kind, ResourceKind::Document | ResourceKind::Iframe) {
+            let origin = browser.page(request.page).and_then(|p| p.prerender.as_ref()).map(|tag| tag.origin_text());
+            if let Some(origin) = origin {
+                req.prefetch_redirect_stop = Some(std::sync::Arc::new(pyro_net::PrefetchRedirectStop {
+                    site_bound: true,
+                    initiator_site: url::Url::parse(&origin).ok().and_then(|u| pyro_net::cookies::partition_key(&u)),
+                    initiator_origin: Some(origin),
+                    ..Default::default()
+                }));
+            }
+        }
         let hop_eligible = document && request.purpose.is_none() && part.is_none();
         let stop = if hop_eligible && service_worker.is_none() { navigation_redirect_stop(browser, request.page) } else { None };
         let mut hops: Option<std::sync::Arc<NavigationHops>> = None;
@@ -1468,6 +1483,10 @@ fn advance_hop(inner: &mut HopInner, head: pyro_net::ResponseHead) -> Hop {
     if inner.req.csp.as_ref().is_some_and(|csp| !csp.allows_redirect(&target)) {
         return fail(pyro_net::NetError::Blocked(pyro_net::csp::BLOCKED_BY_CSP.into()));
     }
+    // A prerender's bound (initiator origin and site) holds on the loader's hops too.
+    if inner.req.prefetch_redirect_stop.as_ref().is_some_and(|stop| stop.crosses_site(&from, &target)) {
+        return fail(pyro_net::NetError::Blocked("net::ERR_UNSAFE_REDIRECT".into()));
+    }
     inner.redirect_end = Some(std::time::Instant::now());
     let cross_origin = from.origin() != target.origin();
     inner.cross_origin |= cross_origin;
@@ -1519,7 +1538,17 @@ fn run_hop(browser: &mut Browser, hops: std::sync::Arc<NavigationHops>, head: py
                 }
                 None => {
                     req.redirect = pyro_net::RedirectMode::Follow;
-                    req.prefetch_redirect_stop = navigation_redirect_stop(browser, page);
+                    // (A prerender's bound stays with the scopes the client hands back at.)
+                    let bound = req.prefetch_redirect_stop.take().filter(|s| s.site_bound || s.initiator_origin.is_some());
+                    let mut stop = navigation_redirect_stop(browser, page);
+                    if let Some(bound) = bound {
+                        let mut merged = stop.as_deref().cloned().unwrap_or_default();
+                        merged.site_bound = bound.site_bound;
+                        merged.initiator_site = bound.initiator_site.clone();
+                        merged.initiator_origin = bound.initiator_origin.clone();
+                        stop = Some(std::sync::Arc::new(merged));
+                    }
+                    req.prefetch_redirect_stop = stop;
                     client.fetch_with_id(id, req, sink)
                 }
             }

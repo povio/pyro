@@ -139,3 +139,47 @@ fn an_initiator_whose_script_was_switched_off_starts_no_prerender() {
     assert_eq!(t.browser.prerender_stats().started, 0);
     assert_eq!(t.browser.pages.len(), 1);
 }
+
+#[test]
+fn a_prerendered_page_that_navigates_itself_is_discarded() {
+    let (mut t, _events, tab) = setup();
+    eval(&t, tab, RULE);
+    settle(&mut t);
+    let hidden = t.browser.pages.iter().map(|p| p.id).find(|id| *id != tab).unwrap();
+    // The page's own script navigates it (a same-origin URL: still no, after its first commit).
+    eval(&t, hidden, "location.href = 'https://app.test/other'; 'ok'");
+    settle(&mut t);
+    let stats = t.browser.prerender_stats();
+    assert_eq!((stats.started, stats.activated, stats.discarded), (1, 0, 1));
+    assert_eq!(t.browser.pages.len(), 1);
+    // The initiator's navigation to the URL is an ordinary one.
+    eval(&t, tab, "location.href = 'https://app.test/next'; 'ok'");
+    settle(&mut t);
+    assert_eq!(eval(&t, tab, "[document.prerendering, location.href].join()"), "false,https://app.test/next");
+    assert_eq!(t.browser.prerender_stats().activated, 0);
+}
+
+#[test]
+fn a_prerender_with_an_isolating_opener_policy_is_not_activated() {
+    let mut t = crate::browser_thread().unwrap();
+    let loader = Rc::new(StaticLoader::default());
+    for url in ["https://app.test/init", "https://app.test/next"] {
+        loader.insert(url, "text/html", "<title>t</title>", Duration::ZERO);
+    }
+    // The prerendered page asks to be isolated from what the tab shows: a browsing context group
+    // switch, so the navigation is an ordinary one.
+    loader.set_coop("https://app.test/next", "same-origin");
+    t.browser.set_loader(Some(loader));
+    let tab = t.browser.create_page().unwrap();
+    t.browser.navigate(tab, NavigateOpts::address_bar("https://app.test/init")).unwrap();
+    settle(&mut t);
+    eval(&t, tab, RULE);
+    settle(&mut t);
+    assert_eq!(t.browser.prerender_stats().started, 1);
+    eval(&t, tab, "location.href = 'https://app.test/next'; 'ok'");
+    settle(&mut t);
+    let stats = t.browser.prerender_stats();
+    assert_eq!((stats.activated, stats.discarded), (0, 1));
+    assert_eq!(t.browser.pages.len(), 1);
+    assert_eq!(eval(&t, tab, "location.href"), "https://app.test/next");
+}
