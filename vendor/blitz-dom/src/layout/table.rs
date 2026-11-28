@@ -1955,8 +1955,9 @@ pub(crate) fn build_table_context(doc: &mut BaseDocument, table_root_node_id: No
             // (Only a length width keeps a column: a percentage or `calc()` width does not, nor does
             // `0`: WPT css-tables `col-definite-size-001`, as Chrome.)
             || column_sizes.last().is_some_and(|column| {
-                let max = column.max.into_raw();
-                !(max.tag() == taffy::CompactLength::LENGTH_TAG && max.value() > 0.0)
+                let positive = |side: taffy::CompactLength| side.tag() == taffy::CompactLength::LENGTH_TAG && side.value() > 0.0;
+                // (A `min-width` is a length minimum: `col-definite-min-size-001`.)
+                !(positive(column.max.into_raw()) || positive(column.min.into_raw()))
             }))
     {
         column_sizes.pop();
