@@ -400,7 +400,9 @@ fn broadcast(source: &Source, key: Option<String>, old: Option<String>, new: Opt
         } else {
             target.local_storage.borrow().clone()
         };
-        if !ns.same(&namespace) || document_origin(&target).as_deref() != Some(source.origin.as_str()) {
+        // (`source.origin` is the storage key: a partitioned frame hears only its own partition.)
+        let key = document_origin(&target).map(|origin| partitioned_key(&target, &origin));
+        if !ns.same(&namespace) || key.as_deref() != Some(source.origin.as_str()) {
             continue;
         }
         let (key, old, new, url, session) = (key.clone(), old.clone(), new.clone(), url.clone(), source.session);
@@ -543,7 +545,24 @@ pub(crate) fn tuple_origin(s: &Scope<'_>, page: &PageDom) -> Option<String> {
 /// Origin key for origin-partitioned storage; opaque realms must not share a
 /// common "null" bucket, so they get SecurityError.
 pub(crate) fn storage_origin(s: &Scope<'_>, page: &PageDom) -> JsResult<String> {
-    tuple_origin(s, page).ok_or_else(|| JsError::dom("SecurityError", "Storage is unavailable for an opaque origin."))
+    tuple_origin(s, page)
+        .map(|origin| partitioned_key(page, &origin))
+        .ok_or_else(|| JsError::dom("SecurityError", "Storage is unavailable for an opaque origin."))
+}
+
+/// Storage Key (https://storage.spec.whatwg.org/#storage-key; storage partitioning, shipped since
+/// Chrome 115) of a document as the string the storage namespaces key their areas by: the origin
+/// alone for a document with a same-site ancestor chain (it shares the origin's first-party
+/// storage), else `origin^top-level-site`: a cross-site embedded frame (or a frame under one, an
+/// A-B-A embed's inner A) has a storage of its own for each top-level site, never the first-party
+/// one of its origin. (The Storage Access API's handle holds the unpartitioned key.)
+pub(crate) fn partitioned_key(page: &PageDom, origin: &str) -> String {
+    if page.cookie_site_context() == pyro_net::cookies::SiteContext::CrossSite {
+        if let Some(top) = page.cookie_partition_key() {
+            return format!("{origin}^{top}");
+        }
+    }
+    origin.to_owned()
 }
 
 /// Per-document ephemeral areas for an opaque-origin document (see module
@@ -588,6 +607,7 @@ impl OpaqueStorage {
 pub(crate) fn window_storage<'s>(s: &Scope<'s>, page: &Rc<PageDom>, session: bool) -> JsResult<Value<'s>> {
     let (area, source) = match tuple_origin(s, page) {
         Some(origin) => {
+            let origin = partitioned_key(page, &origin);
             let namespace = if session { &page.session_storage } else { &page.local_storage };
             let area = namespace.borrow().area(origin.clone());
             (area, Some(Source { page: Rc::downgrade(page), session, origin }))

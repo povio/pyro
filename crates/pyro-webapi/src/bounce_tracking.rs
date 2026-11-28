@@ -39,6 +39,8 @@ pub const ACTIVATION_LIFETIME: Duration = Duration::from_secs(45 * 24 * 60 * 60)
 
 /// The site (registrable domain, or the IP address) of an http(s) URL; `None` for other URLs.
 pub fn site_of_url(url: &str) -> Option<String> {
+    // A storage key of a partitioned frame is `origin^top-level-site` (`storage::partitioned_key`).
+    let url = url.split('^').next().unwrap_or(url);
     let url = url::Url::parse(url).ok()?;
     if !matches!(url.scheme(), "http" | "https") {
         return None;

@@ -128,7 +128,7 @@ pub(crate) fn handle_of(s: &Scope<'_>, value: Value<'_>) -> Option<Handle> {
 /// DataCloneError, which message delivery turns into `messageerror`).
 pub(crate) fn clone_handle<'s>(s: &Scope<'s>, handle: &Handle) -> JsResult<Value<'s>> {
     let page = crate::target::page_of(s)?;
-    let receiver = crate::storage::tuple_origin(s, &page);
+    let receiver = crate::storage::tuple_origin(s, &page).map(|origin| crate::storage::partitioned_key(&page, &origin));
     if !crate::secure_context::secure(s, &page) || receiver.as_deref() != Some(handle.origin()) {
         return Err(JsError::dom("DataCloneError", "The file system handle cannot be cloned into this context."));
     }

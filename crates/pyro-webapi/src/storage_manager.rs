@@ -100,10 +100,13 @@ fn module<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Object<'s>> {
             .ok_or_else(|| JsError::Type("Storage is unavailable for an opaque origin.".into()))?;
         let storage = page.local_storage.borrow();
         let catalog = storage.buckets();
-        let default_files = storage.opfs_usage(&key.origin);
-        let default_idb = storage.indexed_db().usage(&key.origin);
-        let default_caches = storage.caches().usage(&key.origin);
-        let default_usage = storage.usage(&key.origin) as u64 + default_files + default_idb + default_caches;
+        // Only the document's own storage key counts (a partitioned frame does not see the
+        // first-party usage of its origin).
+        let area = crate::storage::partitioned_key(&page, &key.origin);
+        let default_files = storage.opfs_usage(&area);
+        let default_idb = storage.indexed_db().usage(&area);
+        let default_caches = storage.caches().usage(&area);
+        let default_usage = storage.usage(&area) as u64 + default_files + default_idb + default_caches;
         drop(storage);
         let named = catalog.usage(&key);
         Ok(s.array(&[
