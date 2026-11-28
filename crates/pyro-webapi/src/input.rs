@@ -802,6 +802,39 @@ fn has_activation_behavior(dom: &Dom, el: NodeId) -> bool {
     }
 }
 
+/// An `a` or `area` (HTML), or an SVG or MathML `a`: whatever its `href` is.
+fn is_link_element(dom: &Dom, el: NodeId) -> bool {
+    match local(dom, el).as_deref() {
+        Some("a" | "area") => true,
+        Some(_) => false,
+        None => dom.element(el).is_ok_and(|e| &*e.name.local == "a"),
+    }
+}
+
+/// A link a click follows now: an `a`/`area` with an `href`, or an SVG or MathML link.
+fn is_live_link(dom: &Dom, el: NodeId) -> bool {
+    match local(dom, el).as_deref() {
+        Some("a" | "area") => dom.has_attribute(el, "href").unwrap_or(false),
+        Some(_) => false,
+        None => svg_link_href(dom, el).is_some(),
+    }
+}
+
+/// The first of `nodes` (an event path, innermost first) that is a live link.
+fn first_live_link(page: &Rc<PageDom>, nodes: &[NodeId]) -> Option<NodeId> {
+    let dom = page.dom.borrow();
+    let link = nodes.iter().copied().find(|&n| is_live_link(&dom, n));
+    link
+}
+
+/// A followed link's activation behavior; an editable link does not navigate (as Chrome's
+/// `IsLiveLink`).
+fn follow_link(page: &Rc<PageDom>, link: NodeId) {
+    if !crate::editing::is_editable(&page.dom.borrow(), link) {
+        follow_hyperlink(page, link);
+    }
+}
+
 /// An HTML submit button, enabled or not: `input` in the Submit or Image
 /// state, or a `button` that is neither a reset nor a plain button.
 fn is_submit_button(dom: &Dom, el: NodeId) -> bool {
@@ -891,8 +924,14 @@ fn dispatch_click(page: &Rc<PageDom>, target: NodeId, ev: &EventData, handled: b
         && matches!(ev.iface, EventInterface::MouseEvent | EventInterface::PointerEvent);
     let Some(key) = key_of(page, target) else { return true };
     if !is_click {
-        // (An auxclick at a child of a disabled control stops below it as a click does.)
-        let stop = if ev.state.borrow().is_trusted { disabled_control_of(page, target).and_then(|control| key_of(page, control)) } else { None };
+        // (A dblclick at a child of a disabled control stops below it as a click does; an
+        // auxclick is dispatched all the way: Chromium sends it to a disabled control and its
+        // ancestors, WPT disabled-elements/disabled-event-dispatch-additional.)
+        let stop = if ev.state.borrow().is_trusted && &*ev.state.borrow().ty != "auxclick" {
+            disabled_control_of(page, target).and_then(|control| key_of(page, control))
+        } else {
+            None
+        };
         return crate::target::fire_with(page, key, stop, ev, &mut |_| {});
     }
     let (bubbles, trusted) = {
@@ -905,44 +944,114 @@ fn dispatch_click(page: &Rc<PageDom>, target: NodeId, ev: &EventData, handled: b
     // only counts when the event bubbles. Its legacy-pre-activation behavior
     // runs before the first listener.
     let mut activation: Option<ActivationTarget> = None;
+    // The event path's elements as dispatched (a click's default actions walk it again after
+    // the listeners ran, for a link the click listeners gave an `href`).
+    let mut chain: Vec<NodeId> = Vec::new();
     // A trusted click on a child of a disabled form control stops below the control.
     let stop = if trusted { disabled_control_of(page, target).and_then(|control| key_of(page, control)) } else { None };
     let not_canceled = crate::target::fire_with(page, key, stop, ev, &mut |path| {
         if handled {
             return;
         }
-        let (el, rest) = {
+        let (pos, nodes) = {
             let dom = page.dom.borrow();
-            let mut items = path
+            let nodes: Vec<NodeId> = path
                 .iter()
                 .filter(|item| bubbles || item.at_target())
-                .filter_map(|item| dom.key_node(item.invocation_target));
-            let el = items.by_ref().find(|&el| {
+                .filter_map(|item| dom.key_node(item.invocation_target))
+                .collect();
+            let pos = nodes.iter().position(|&el| {
                 // A user's click is not dispatched at a disabled form control
                 // (HTML): it does not activate one it reaches either.
                 let skipped = trusted && dom.is_disabled(el).unwrap_or(false);
                 !skipped && has_activation_behavior(&dom, el)
             });
-            (el, items.collect::<Vec<_>>())
+            (pos, nodes)
         };
-        activation = el.map(|el| ActivationTarget { el, legacy: legacy_pre_activation(page, el), rest });
+        activation = pos.map(|i| ActivationTarget {
+            el: nodes[i],
+            legacy: legacy_pre_activation(page, nodes[i]),
+            rest: nodes[i + 1..].to_vec(),
+        });
+        chain = nodes;
     });
-    let Some(ActivationTarget { el, legacy, rest }) = activation else { return not_canceled };
+    let (el, legacy, rest) = match activation {
+        Some(ActivationTarget { el, legacy, rest }) => (Some(el), legacy, rest),
+        None => (None, LegacyPreActivation::None, Vec::new()),
+    };
     if !not_canceled {
-        legacy_canceled_activation(page, el, legacy);
+        if let Some(el) = el {
+            legacy_canceled_activation(page, el, legacy);
+        }
         return false;
+    }
+    // Chromium's default event handlers run after the listeners, on what the path is then: a
+    // link the listeners gave an `href` is followed though it had none when the click was
+    // dispatched (WPT the-button-element controls-inside-link-activation), and one that lost it
+    // is not. A control that handles the click (a form's submit or reset button, a checkbox)
+    // stops it there; every other one lets a link around it be followed.
+    // A pointer click on a details with no `<summary>`, in the first line (Chrome's UA default
+    // summary): it toggles `open` (WPT details-toggle-source "click details"). A keyboard or script
+    // click (pointer id -1) does not (`keyboard_click` does it for keys).
+    if trusted && el.is_none() && target_is_default_summary_hit(page, target, ev) {
+        let _ = page.dom.borrow_mut().toggle_attribute(target, "open", None);
+    }
+    let el_is_link = el.is_some_and(|el| is_link_element(&page.dom.borrow(), el));
+    // Where a link is looked for: the whole path when a link (or nothing) was the activation
+    // target, else what is after the control that did not handle the click.
+    let link_from_start = el.is_none() || el_is_link;
+    let start_link = if link_from_start { first_live_link(page, &chain) } else { None };
+    if el.is_none() && start_link.is_none() {
+        return true;
     }
     // The navigation the activation behavior starts is user-initiated (`NavigateEvent.userInitiated`)
     // when the click is the user's (trusted), not script's (`a.click()`).
     let outer = TRUSTED_ACTIVATION.with(|flag| flag.replace(trusted));
     // Soft Navigations: what a followed link or a submitted form starts descends from the click.
     let interaction = if trusted && crate::perf::softnav::ENABLED { crate::perf::softnav::activation_begin(page, ev) } else { None };
-    run_activation_behavior(page, el, legacy, target, ev, &rest);
+    match el {
+        Some(el) if !link_from_start => {
+            if !run_activation_behavior(page, el, legacy, target, ev, &rest) {
+                if let Some(link) = first_live_link(page, &rest) {
+                    follow_link(page, link);
+                }
+            }
+        }
+        // A link is the activation target (or none was when the click was dispatched): the first
+        // link that is one now, from the click's target up.
+        _ => {
+            if let Some(link) = start_link {
+                follow_link(page, link);
+            }
+        }
+    }
     if let Some(token) = interaction {
         crate::perf::softnav::activation_end(page, token);
     }
     TRUSTED_ACTIVATION.with(|flag| flag.set(outer));
     true
+}
+
+/// Whether the click `ev` hit the UA default summary of the `<details>` `target` has no summary
+/// child: the first line of its box (pyro does not lay the summary row out; the box of a closed
+/// details is that line, an open one's starts with it).
+fn target_is_default_summary_hit(page: &Rc<PageDom>, target: NodeId, ev: &EventData) -> bool {
+    if !page.dom.borrow().is_summaryless_details(target) {
+        return false;
+    }
+    let (y, positionless) = {
+        let f = ev.fields.borrow();
+        (f.client_y, f.pointer_id == -1)
+    };
+    if positionless || !matches!(ev.iface, EventInterface::MouseEvent | EventInterface::PointerEvent) {
+        return false;
+    }
+    let layout = page.layout();
+    let dom = page.dom.borrow();
+    let rect = layout.bounding_client_rect(&dom, target).layout_units();
+    let px = |name: &str| layout.computed_style_value(&dom, target, name).trim_end_matches("px").parse::<f64>().ok();
+    let line = px("line-height").or_else(|| px("font-size").map(|f| f * 1.2)).unwrap_or(18.0);
+    y >= rect.top() && y < rect.top() + line.max(1.0)
 }
 
 thread_local! {
@@ -957,7 +1066,10 @@ pub(crate) fn user_initiated_navigation() -> bool {
 }
 
 /// HTML activation behavior of `el`, the activation target of the click
-/// `ev` dispatched at `target`.
+/// `ev` dispatched at `target`. Whether it handled the click: false for a control that did
+/// nothing a link around it would not also do (a plain button, a `popovertarget` or command
+/// button, a text field, a submit button without a form: Chromium follows the link then, WPT
+/// the-button-element controls-inside-link-activation), true for the rest.
 fn run_activation_behavior(
     page: &Rc<PageDom>,
     el: NodeId,
@@ -965,20 +1077,21 @@ fn run_activation_behavior(
     target: NodeId,
     ev: &EventData,
     rest: &[NodeId],
-) {
+) -> bool {
     let Some(name) = local(&page.dom.borrow(), el) else {
         if svg_link_href(&page.dom.borrow(), el).is_some() {
             follow_hyperlink(page, el);
         }
-        return;
+        return true;
     };
     match name.as_str() {
         "input" => {
             let (ty, disabled, connected) = {
                 let dom = page.dom.borrow();
-                let Ok(ty) = dom.input_type(el) else { return };
+                let Ok(ty) = dom.input_type(el) else { return true };
                 (ty, dom.is_disabled(el).unwrap_or(false), dom.is_connected(el).unwrap_or(false))
             };
+            let mut handled = true;
             match ty {
                 // A checkbox or radio button need not be mutable; a detached
                 // one fires nothing.
@@ -995,17 +1108,21 @@ fn run_activation_behavior(
                     let form = page.dom.borrow().form_owner(el).ok().flatten();
                     if let Some(f) = form {
                         match image_button_coordinate(page, el, ev) {
-                            Some((x, y)) => crate::formdata::with_selected_coordinate(page, el, x, y, || {
+                            Some((xy, exact)) => crate::formdata::with_selected_coordinate(page, el, xy, exact, || {
                                 submit_form(page, f, Some(el), true)
                             }),
                             None => submit_form(page, f, Some(el), true),
                         }
+                    } else {
+                        handled = false;
                     }
                 }
                 InputType::Reset => {
                     let form = page.dom.borrow().form_owner(el).ok().flatten();
                     if let Some(f) = form {
                         reset_form_by_activation(page, f);
+                    } else {
+                        handled = false;
                     }
                 }
                 InputType::File => {
@@ -1014,11 +1131,13 @@ fn run_activation_behavior(
                         h.file_chooser(el, multiple);
                     }
                 }
-                _ => {}
+                // A button or a text field: nothing a link around it would not also do.
+                _ => handled = false,
             }
             if !disabled && matches!(ty, InputType::Submit | InputType::Image | InputType::Reset | InputType::Button) {
                 crate::popover::popover_target_activation(page, el, target);
             }
+            handled
         }
         "button" => {
             let (disabled, form, ty) = {
@@ -1030,30 +1149,40 @@ fn run_activation_behavior(
                 )
             };
             if disabled {
-                return;
+                return true;
             }
             // With a form owner, a submit or reset button does only that and
             // the Auto state (no valid `type`) does nothing; only
             // `type=button` goes on to its command.
             if let Some(f) = form {
                 match ty.as_deref() {
-                    Some("reset") => return reset_form_by_activation(page, f),
+                    Some("reset") => {
+                        reset_form_by_activation(page, f);
+                        return true;
+                    }
                     Some("button") => {}
                     _ if crate::popover::button_is_submit(&page.dom.borrow(), el) => {
-                        return submit_form(page, f, Some(el), true);
+                        submit_form(page, f, Some(el), true);
+                        return true;
                     }
-                    _ => return,
+                    _ => return true,
                 }
             }
-            // `commandfor`, else `popovertarget`.
+            // `commandfor`, else `popovertarget`; a link around the button is followed too.
             crate::popover::button_activation(page, el, target);
+            false
         }
         "geolocation" | "install" | "usermedia" | "camera" | "microphone" => {
-            crate::permission_element::activate(page, el, ev, target)
+            crate::permission_element::activate(page, el, ev, target);
+            // It handles the click (a permission request), whatever surrounds it.
+            true
         }
         // As Chrome's `IsLiveLink`: an editable link does not navigate.
-        "a" | "area" if crate::editing::is_editable(&page.dom.borrow(), el) => {}
-        "a" | "area" => follow_hyperlink(page, el),
+        "a" | "area" if crate::editing::is_editable(&page.dom.borrow(), el) => true,
+        "a" | "area" => {
+            follow_hyperlink(page, el);
+            true
+        }
         "label" => {
             let control = crate::html::labeled_control(&page.dom.borrow(), el);
             if let Some(c) = control {
@@ -1076,6 +1205,7 @@ fn run_activation_behavior(
                     page.pointer_modality.set(true);
                     focus_element(page, c);
                 }
+                true
             } else {
                 // No labeled control (now, after the listeners: one may have been given or taken
                 // during the click): as Chromium, the click activates the nearest ancestor with
@@ -1096,22 +1226,24 @@ fn run_activation_behavior(
                                 || !matches!(dom.input_type(rest[i]), Ok(InputType::Checkbox | InputType::Radio))
                         })
                 };
-                if let Some(i) = next {
-                    run_activation_behavior(page, rest[i], LegacyPreActivation::None, target, ev, &rest[i + 1..]);
+                match next {
+                    Some(i) => run_activation_behavior(page, rest[i], LegacyPreActivation::None, target, ev, &rest[i + 1..]),
+                    None => false,
                 }
             }
         }
         "summary" => {
             if !page.dom.borrow().is_details_summary(el) {
-                return;
+                return false;
             }
             let details = page.dom.borrow().parent(el).ok().flatten();
             // pyro-dom queues the `toggle` event of the attribute change.
             if let Some(d) = details {
                 let _ = page.dom.borrow_mut().toggle_attribute(d, "open", None);
             }
+            true
         }
-        _ => {}
+        _ => false,
     }
 }
 
@@ -1139,7 +1271,7 @@ fn radio_group_checked(dom: &Dom, el: NodeId) -> Vec<NodeId> {
 /// image's border box, floored, as Chrome computes it; (0, 0) for a click
 /// without a position (`click()` and keyboard activation, which set
 /// `pointerId` -1). `None` for every other submitter.
-fn image_button_coordinate(page: &Rc<PageDom>, el: NodeId, ev: &EventData) -> Option<(i64, i64)> {
+fn image_button_coordinate(page: &Rc<PageDom>, el: NodeId, ev: &EventData) -> Option<((i64, i64), (f64, f64))> {
     {
         let dom = page.dom.borrow();
         if local(&dom, el).as_deref() != Some("input") || dom.input_type(el).ok()? != InputType::Image {
@@ -1151,10 +1283,18 @@ fn image_button_coordinate(page: &Rc<PageDom>, el: NodeId, ev: &EventData) -> Op
         (f.client_x, f.client_y, f.pointer_id == -1)
     };
     if positionless || !matches!(ev.iface, EventInterface::MouseEvent | EventInterface::PointerEvent) {
-        return Some((0, 0));
+        return Some(((0, 0), (0.0, 0.0)));
     }
-    let rect = page.layout().bounding_client_rect(&page.dom.borrow(), el).layout_units();
-    Some(((client_x - rect.left()).floor() as i64, (client_y - rect.top()).floor() as i64))
+    let layout = page.layout();
+    let dom = page.dom.borrow();
+    let rect = layout.bounding_client_rect(&dom, el).layout_units();
+    // The exact pair is `offsetX`/`offsetY` (from the padding edge, as `event::mouse_offset`).
+    let raw = layout.bounding_client_rect(&dom, el);
+    let exact = (
+        client_x - raw.left() - layout.client_left(&dom, el),
+        client_y - raw.top() - layout.client_top(&dom, el),
+    );
+    Some((((client_x - rect.left()).floor() as i64, (client_y - rect.top()).floor() as i64), exact))
 }
 
 /// `HTMLElement.click()`: synthetic (untrusted) PointerEvent click. As in
@@ -4242,6 +4382,11 @@ fn dispatch_mouse_inner(
             } else {
                 touch.is_some() || fire_mouse(page, tkey, EventInterface::PointerEvent, "pointerdown", m, true, pseudo)
             };
+            // A press whose target a `pointerdown` listener removed is not part of a light dismiss
+            // (Chromium records the popover under the press after the event, and the node is gone).
+            if touch.is_none() && !chorded && !page.dom.borrow().is_connected(target).unwrap_or(false) {
+                crate::popover::light_dismiss_void(page);
+            }
             let (target, tkey) = live_target(page, target, tkey);
             let md = !pd
                 || fire_mouse(page, tkey, EventInterface::MouseEvent, "mousedown", m, true, pseudo);
@@ -4443,14 +4588,17 @@ fn dispatch_mouse_inner(
                 crate::pointer_capture::process_pending_capture(page, m);
             }
             let (target, tkey) = live_target(page, target, tkey);
-            if m.button != MouseButton::Right && locked.is_none() {
-                crate::popover::light_dismiss(page, target, m.x, m.y, false);
-            }
             // Only a canceled pointerdown holds back the mouseup (an app's
             // pointerup handler that calls preventDefault does not).
             // (No mouseup, no mouseup default handling: nor a pick.)
             let suppressed = if chorded { page.compat_mouse_suppressed.get() } else { page.compat_mouse_suppressed.replace(false) };
             let mouseup_ok = !suppressed && fire_mouse(page, tkey, EventInterface::MouseEvent, "mouseup", m, true, pseudo);
+            // Light dismiss runs once `mouseup` was dispatched, before the click (Chromium; WPT
+            // popovers light-dismiss-event-ordering), whatever the listeners did to the event.
+            if m.button != MouseButton::Right && locked.is_none() {
+                let (target, _) = live_target(page, target, tkey);
+                crate::popover::light_dismiss(page, target, m.x, m.y, false);
+            }
             // A release on an option of a customizable select's open picker picks it.
             if mouseup_ok && m.button == MouseButton::Left && !page.is_disposed() {
                 select_picker_option_release(page, target);
@@ -4465,9 +4613,10 @@ fn dispatch_mouse_inner(
                 Some(p) => common_ancestor(&page.dom.borrow(), p, target),
                 None => None,
             };
-            // No click (nor auxclick, dblclick) at a disabled form control; one inside it stops
-            // below the control (`dispatch_click`, `fire_mouse`).
-            let click_target = click_target.filter(|&ct| disabled_control_of(page, ct) != Some(ct));
+            // No click (nor dblclick) at a disabled form control; one inside it stops below the
+            // control (`dispatch_click`, `fire_mouse`). An auxclick (another button) goes to it.
+            let aux = !matches!(m.button, MouseButton::Left | MouseButton::None);
+            let click_target = click_target.filter(|&ct| aux || disabled_control_of(page, ct) != Some(ct));
             if let Some(ct) = click_target {
                 let name = match m.button {
                     MouseButton::Left | MouseButton::None => "click",

@@ -2224,6 +2224,7 @@ impl PageDom {
                 for el in changed {
                     let hide = || {
                         let _ = crate::popover::hide_showing_popover(&page, el, true, true, None);
+                        crate::popover::detach_pending_toggle(&page, el);
                     };
                     // beforetoggle runs script synchronously. A setter in that listener
                     // must complete its own attribute change steps before returning.

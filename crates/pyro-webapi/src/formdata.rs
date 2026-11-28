@@ -37,14 +37,21 @@ thread_local! {
     /// the submission so that `new FormData(form, submitter)` in a `submit`
     /// handler, and the submission itself, see the click's coordinates; an
     /// image button that is not being activated submits (0, 0).
-    static SELECTED_COORDINATE: Cell<Option<(u64, NodeId, i64, i64)>> = const { Cell::new(None) };
+    static SELECTED_COORDINATE: Cell<Option<(u64, NodeId, i64, i64, f64, f64)>> = const { Cell::new(None) };
 }
 
 /// Runs `f` (a form submission from the image button `el`) with `el`'s
-/// selected coordinate set to (`x`, `y`); nested submissions restore the
-/// outer coordinate afterwards.
-pub(crate) fn with_selected_coordinate<R>(page: &PageDom, el: NodeId, x: i64, y: i64, f: impl FnOnce() -> R) -> R {
-    let outer = SELECTED_COORDINATE.with(|c| c.replace(Some((page.id(), el, x, y))));
+/// selected coordinate set to (`x`, `y`), and `exact` (the click's `offsetX`/`offsetY`, which a
+/// `method=dialog` submission reports as it is); nested submissions restore the outer coordinate
+/// afterwards.
+pub(crate) fn with_selected_coordinate<R>(
+    page: &PageDom,
+    el: NodeId,
+    (x, y): (i64, i64),
+    exact: (f64, f64),
+    f: impl FnOnce() -> R,
+) -> R {
+    let outer = SELECTED_COORDINATE.with(|c| c.replace(Some((page.id(), el, x, y, exact.0, exact.1))));
     let result = f();
     SELECTED_COORDINATE.with(|c| c.set(outer));
     result
@@ -54,8 +61,16 @@ pub(crate) fn with_selected_coordinate<R>(page: &PageDom, el: NodeId, x: i64, y:
 /// unless it is the button being activated.
 fn selected_coordinate(page: &PageDom, el: NodeId) -> (i64, i64) {
     SELECTED_COORDINATE.with(|c| match c.get() {
-        Some((p, e, x, y)) if p == page.id() && e == el => (x, y),
+        Some((p, e, x, y, ..)) if p == page.id() && e == el => (x, y),
         _ => (0, 0),
+    })
+}
+
+/// [`selected_coordinate`] as the click's own `offsetX`/`offsetY` (fractions kept).
+fn exact_coordinate(page: &PageDom, el: NodeId) -> (f64, f64) {
+    SELECTED_COORDINATE.with(|c| match c.get() {
+        Some((p, e, _, _, x, y)) if p == page.id() && e == el => (x, y),
+        _ => (0.0, 0.0),
     })
 }
 
@@ -381,13 +396,18 @@ pub(crate) fn is_dialog_method(dom: &Dom, form: NodeId, submitter: Option<NodeId
 /// button's selected coordinate as "x,y", else the submitter's value
 /// attribute (None: null, the return value is kept).
 pub(crate) fn dialog_result(page: &PageDom, submitter: Option<NodeId>) -> Option<String> {
-    let s = submitter?;
+    // No submitter (`form.submit()`, `requestSubmit()`): Chromium closes with an empty result, which
+    // replaces the returnValue (WPT dialog-form-submission), unlike a button without a value.
+    let Some(s) = submitter else { return Some(String::new()) };
     let dom = page.dom.borrow();
     let image = dom.element(s).is_ok_and(|e| e.is_html() && *e.local_name() == *"input")
         && dom.input_type(s).ok() == Some(InputType::Image);
     if image {
-        let (x, y) = selected_coordinate(page, s);
-        return Some(format!("{x},{y}"));
+        // A dialog's result is the click's offsets as `offsetX`/`offsetY` give them, not the
+        // whole numbers a form's `x`/`y` entries carry (Chromium; WPT dialog-form-submission);
+        // `+ 0.0` turns a negative zero into 0.
+        let (x, y) = exact_coordinate(page, s);
+        return Some(format!("{},{}", x + 0.0, y + 0.0));
     }
     dom.get_attribute(s, "value").ok().flatten().map(str::to_owned)
 }
