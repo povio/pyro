@@ -3181,6 +3181,10 @@ impl Layout {
         if let Some(owner) = self.scroll_button_owner_at(dom, x, y) {
             return Some(owner);
         }
+        // pyro: so does a running view transition's pseudo-element, which paints over the page.
+        if let Some(owner) = self.transition_pseudo_owner_at(dom, x, y) {
+            return Some(owner);
+        }
         if let Some(index) = self.hit_index_for(dom, false) {
             return self.hit_test_indexed(dom, &index, x, y, None);
         }
@@ -3221,7 +3225,23 @@ impl Layout {
             out.retain(|&el| el != owner);
             out.insert(0, owner);
         }
+        if let Some(owner) = self.transition_pseudo_owner_at(dom, x, y) {
+            out.retain(|&el| el != owner);
+            out.insert(0, owner);
+        }
         out
+    }
+
+    /// pyro: the originating element of the view-transition pseudo-element a running transition
+    /// paints over viewport point (`x`, `y`) ([`GeometrySource::transition_pseudo_owner_at`]): a
+    /// pseudo-element's box is no element's, so the element boxes this hit test reads cannot see it
+    /// (WPT css-view-transitions `hit-test-pseudo-element-element-from-point`, `scoped/hit-test-vt-overlay`).
+    /// `None` at once when no transition is running.
+    fn transition_pseudo_owner_at(&self, dom: &Dom, x: f64, y: f64) -> Option<NodeId> {
+        let source = self.synced_geometry_source(dom)?;
+        let (sx, sy) = (self.window_scroll.0 as f64, self.window_scroll.1 as f64);
+        let key = source.transition_pseudo_owner_at(x + sx, y + sy)?;
+        crate::geometry::node_of(dom, key).filter(|&owner| !self.style.is_inert(dom, owner))
     }
 
     /// pyro: the originating element of the `::scroll-button()` the engine paints on top at
@@ -3542,8 +3562,21 @@ impl Layout {
         let inside = |r: &Rect| (ignore_x || (x >= r.x && x < r.x + r.width)) && y >= r.y && y < r.y + r.height;
         let mut best: Option<(Rc<[PaintEntry]>, NodeId)> = None;
         let mut best_depth: Option<(u64, f64)> = None;
+        // pyro: the elements a running view transition paints as pseudo-elements instead of
+        // themselves are not painted, so not hit, nor is what they contain (none: no transition).
+        let unpainted: Vec<NodeId> = self
+            .external
+            .as_ref()
+            .map(|source| source.transition_hidden_elements())
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|key| node_of(dom, key))
+            .collect();
         for el in candidates {
             let Some(b) = result.get(el) else { continue };
+            if !unpainted.is_empty() && unpainted.iter().any(|&hidden| dom.shadow_including_contains(hidden, el)) {
+                continue;
+            }
             if b.rect.width <= 0.0 && b.rect.height <= 0.0 {
                 continue;
             }
@@ -6569,6 +6602,17 @@ impl Layout {
         }
         if name == "content" && pseudo.is_before_or_after() && value == "normal" {
             return "none".into();
+        }
+        // A view-transition pseudo-element whose size is `auto` (`::view-transition` fills the
+        // viewport by its insets) resolves to the used size of its box, like an element's
+        // (cssom § resolved value; WPT css-view-transitions `finished-promise-defers-cleanup`).
+        // A declared size keeps its computed value (the sampled animation's).
+        if value == "auto" && (name == "width" || name == "height")
+            && (pseudo.transition_argument().is_some() || *pseudo == style::selector_parser::PseudoElement::ViewTransition)
+        {
+            if let Some(used) = self.synced_geometry_source(dom).and_then(|source| source.transition_pseudo_used_size(crate::snapshot::render_key(el), pseudo, &name)) {
+                return used;
+            }
         }
         value
     }

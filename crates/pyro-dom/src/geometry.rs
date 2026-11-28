@@ -1142,6 +1142,25 @@ pub trait GeometrySource {
     fn may_have_generated_before_after(&self) -> bool {
         true
     }
+    /// The element a hit at document point (`x`, `y`) lands on through the pseudo-elements of a
+    /// running view transition (their originating element), `None` when it is over none of them.
+    fn transition_pseudo_owner_at(&self, _x: f64, _y: f64) -> Option<u64> {
+        None
+    }
+    /// The elements running view transitions paint as pseudo-elements instead of themselves.
+    fn transition_hidden_elements(&self) -> Vec<u64> {
+        Vec::new()
+    }
+    /// The used `width` / `height` of the box of a view-transition pseudo-element of the transition
+    /// rooted at element `key` (`None`: not one, or no such box; the computed value answers).
+    fn transition_pseudo_used_size(
+        &self,
+        _key: u64,
+        _pseudo: &style::selector_parser::PseudoElement,
+        _property: &str,
+    ) -> Option<String> {
+        None
+    }
 }
 
 /// An element's boxes (document coordinates; viewport ones inside a fixed

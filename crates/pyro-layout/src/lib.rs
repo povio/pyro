@@ -1482,6 +1482,23 @@ impl GeometrySource for BlitzGeometry {
         RENDERER.with(|r| r.try_borrow().ok()?.as_ref()?.generated_alt_text(self.page, key, before))
     }
 
+    fn transition_pseudo_owner_at(&self, x: f64, y: f64) -> Option<u64> {
+        RENDERER.with(|r| r.try_borrow_mut().ok()?.as_mut()?.transition_pseudo_owner_at(self.page, x, y))
+    }
+
+    fn transition_hidden_elements(&self) -> Vec<u64> {
+        RENDERER.with(|r| r.try_borrow().ok().and_then(|r| Some(r.as_ref()?.transition_hidden_elements(self.page))).unwrap_or_default())
+    }
+
+    fn transition_pseudo_used_size(
+        &self,
+        key: u64,
+        pseudo: &style::selector_parser::PseudoElement,
+        property: &str,
+    ) -> Option<String> {
+        RENDERER.with(|r| r.try_borrow().ok()?.as_ref()?.transition_pseudo_used_size(self.page, key, pseudo, property))
+    }
+
     fn may_have_generated_before_after(&self) -> bool {
         RENDERER.with(|r| {
             r.try_borrow()

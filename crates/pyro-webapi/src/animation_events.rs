@@ -2021,13 +2021,13 @@ fn schedule(page: &Rc<PageDom>, planned: Vec<Planned>, defer: bool) {
         }
         let delay = event.after;
         if delay.is_zero() && !defer {
-            fire(page, &event);
+            deliver(page, event);
             continue;
         }
         let weak = Rc::downgrade(page);
         let task: Box<dyn FnOnce()> = Box::new(move || {
             if let Some(page) = weak.upgrade() {
-                fire(&page, &event);
+                deliver(&page, event);
             }
         });
         if delay.is_zero() {
@@ -2036,6 +2036,28 @@ fn schedule(page: &Rc<PageDom>, planned: Vec<Planned>, defer: bool) {
             page.post_delayed_task(delay, task);
         }
     }
+}
+
+/// [`fire`], but not while a view transition suppresses the document's rendering: "update animations
+/// and send events" is a step of "update the rendering" (HTML), which a suppressed document does
+/// not run (css-view-transitions-1 "rendering suppression"; WPT css-view-transitions
+/// `no-css-animation-while-render-blocked`). The event waits a frame at a time and fires once the
+/// transition's update callback is done (a transition ends its suppression at 4 s at the latest);
+/// events held back keep the order they were planned in (equal delays run in order).
+fn deliver(page: &Rc<PageDom>, event: Planned) {
+    if page.is_disposed() || !page.view_transition_suppressed() {
+        fire(page, &event);
+        return;
+    }
+    let weak = Rc::downgrade(page);
+    page.post_delayed_task(
+        FRAME,
+        Box::new(move || {
+            if let Some(page) = weak.upgrade() {
+                deliver(&page, event);
+            }
+        }),
+    );
 }
 
 /// Dispatches one event at its element, unless its timeline was canceled or

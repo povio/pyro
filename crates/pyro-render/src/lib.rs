@@ -2833,6 +2833,37 @@ impl Renderer {
         m.doc.generated_alt_text(m.node(key)?, before)
     }
 
+    /// The key of the element a hit at document point (`x`, `y`) of `page` lands on through a
+    /// running view transition's pseudo-elements (`BaseDocument::transition_pseudo_hit`).
+    pub fn transition_pseudo_owner_at(&mut self, page: u64, x: f64, y: f64) -> Option<u64> {
+        let m = self.mirrors.get_mut(&page)?;
+        let owner = m.doc.transition_pseudo_hit(x as f32, y as f32)?;
+        m.key_of(owner)
+    }
+
+    /// The keys of the elements `page`'s running view transitions paint as pseudo-elements instead
+    /// of themselves (`BaseDocument::transition_hidden_elements`).
+    pub fn transition_hidden_elements(&self, page: u64) -> Vec<u64> {
+        let Some(m) = self.mirrors.get(&page) else { return Vec::new() };
+        m.doc.transition_hidden_elements().into_iter().filter_map(|id| m.key_of(id)).collect()
+    }
+
+    /// The used `width` / `height` of a view-transition pseudo-element of the transition rooted at
+    /// the element keyed `key` (`BaseDocument::transition_box_used_size`).
+    pub fn transition_pseudo_used_size(
+        &self,
+        page: u64,
+        key: u64,
+        pseudo: &style::selector_parser::PseudoElement,
+        property: &str,
+    ) -> Option<String> {
+        if pseudo.transition_argument().is_none() && *pseudo != style::selector_parser::PseudoElement::ViewTransition {
+            return None;
+        }
+        let m = self.mirrors.get(&page)?;
+        m.doc.transition_box_used_size(m.node(key)?, pseudo, property)
+    }
+
     /// `false` while no element of `page`'s persistent document has been
     /// styled with a generated `::before` / `::after`: then
     /// [`Renderer::element_pseudo_style`] with `generated_only` answers

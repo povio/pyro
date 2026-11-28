@@ -37,7 +37,7 @@ use crate::layout::replaced::is_replaced_element;
 use crate::local_name;
 
 /// Serialize a used length (in CSS pixels) the way stylo serializes computed lengths
-fn format_px(px: f32) -> String {
+pub(crate) fn format_px(px: f32) -> String {
     CSSPixelLength::new(px).to_css_string()
 }
 
