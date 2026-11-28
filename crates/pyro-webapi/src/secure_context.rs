@@ -108,7 +108,7 @@ pub(crate) fn hide_if_insecure(s: &Scope<'_>, page: &PageDom) -> JsResult<()> {
     // `PointerEvent.getCoalescedEvents()` and `onpointerrawupdate` are `[SecureContext]` too.
     for (interface, members) in [
         ("PointerEvent", &["getCoalescedEvents"][..]),
-        ("HTMLMediaElement", &["mediaKeys", "setMediaKeys"][..]),
+        ("HTMLMediaElement", &["mediaKeys", "setMediaKeys", "sinkId", "setSinkId"][..]),
         ("Window", &["onpointerrawupdate"][..]),
         ("Document", &["onpointerrawupdate"][..]),
         ("HTMLElement", &["onpointerrawupdate"][..]),

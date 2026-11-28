@@ -2951,6 +2951,8 @@
   handler(AudioContext, 'sinkchange');
   handler(AudioContext, 'error');
   webidl(AudioContext, 'AudioContext');
+  // [SecureContext] (Web Audio § AudioContext): not exposed to an insecure document.
+  if (!secureContext) { delete AudioContext.prototype.sinkId; delete AudioContext.prototype.setSinkId; }
   function localOutputTimestamp(self) {
     const c = contexts.get(self);
     if (c === undefined || c.offline) return undefined;
