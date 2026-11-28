@@ -3192,6 +3192,14 @@ fn install_classes(scope: &Scope<'_>) -> JsResult<()> {
         .flat_map(|c| reg.classes[*c as usize].def.accessors.iter().map(move |a| (*c, a)))
         .filter_map(|(c, a)| Some((c, a.name, a.slot.filter(|_| a.pure)?, a.set.is_some())))
         .collect();
+    // The lazily made interface objects (`global_value_accessor`) of the global's classes, with their
+    // slots (see the installation after `installGlobal`).
+    let global_values: Vec<(ClassId, &'static str, u16)> = global_chain
+        .iter()
+        .flatten()
+        .flat_map(|c| reg.classes[*c as usize].def.accessors.iter().map(move |a| (*c, a)))
+        .filter_map(|(c, a)| Some((c, a.name, a.slot.filter(|_| a.value)?)))
+        .collect();
     drop(reg);
     *realm.protos.borrow_mut() = protos;
     *realm.interfaces.borrow_mut() = Some(interfaces);
@@ -3291,6 +3299,25 @@ fn install_classes(scope: &Scope<'_>) -> JsResult<()> {
                     let mut exc = ptr::null();
                     sys::JSObjectDeleteProperty(scope.ctx, target, n.as_raw(), &mut exc);
                     install(scope.ctx, target, n.as_raw(), getter, setter, sys::kJSPropertyAttributeNone);
+                }
+            }
+        }
+        // WebIDL: an interface object is a data property of the global. `install_members_raw` makes
+        // the global's own class's lazy interface objects that way (a custom value, patch 0034), but
+        // `installGlobal` copied those of its parent classes as accessors of functions: a worker
+        // global's class (DedicatedWorkerGlobalScope) holds almost none, its parent
+        // WorkerGlobalScope all of them, so `Object.getOwnPropertyDescriptor(self,
+        // "ReadableStreamDefaultReader").get` existed in workers. They are installed on the global's
+        // object as custom values over the copies; the leaf class's own are done below, after.
+        if let (Some(install), false) = (sys::spi::get().set_custom_value, target.is_null()) {
+            for (_, name, slot) in global_values.iter().filter(|e| e.0 != gid) {
+                let n = JsString::new(name);
+                let getter = Some(crate::accessors::GETTERS[usize::from(*slot)]);
+                // SAFETY: the live global behind this realm's proxy; the copy is configurable.
+                unsafe {
+                    let mut exc = ptr::null();
+                    sys::JSObjectDeleteProperty(scope.ctx, target, n.as_raw(), &mut exc);
+                    install(scope.ctx, target, n.as_raw(), getter, None, sys::kJSPropertyAttributeDontEnum);
                 }
             }
         }
