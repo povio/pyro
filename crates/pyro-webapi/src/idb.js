@@ -21,6 +21,9 @@
   const AB = ArrayBuffer, U8 = Uint8Array, DV = DataView, isView = AB.isView;
   const getter = (proto, key) => descriptor(proto, key).get;
   const abLength = getter(AB.prototype, 'byteLength');
+  // A SharedArrayBuffer is a buffer source for a key (IndexedDB "convert a value to a key" step: a buffer source, shared or not);
+  // the global exists only in a cross-origin isolated realm.
+  const sabLength = typeof SharedArrayBuffer === 'function' ? getter(SharedArrayBuffer.prototype, 'byteLength') : undefined;
   const typedProto = getPrototypeOf(U8.prototype);
   const typedBuffer = getter(typedProto, 'buffer'), typedOffset = getter(typedProto, 'byteOffset');
   const typedBytes = getter(typedProto, 'byteLength');
@@ -91,8 +94,13 @@
       buffer = v;
       offset = 0;
     } catch (_) {
-      if (!isView(v)) return null;
-      try {
+      if (sabLength) {
+        try { length = apply(sabLength, v, []); buffer = v; offset = 0; } catch (_) { /* not a SharedArrayBuffer */ }
+      }
+      if (buffer !== undefined) {
+        // a SharedArrayBuffer: read below
+      } else if (!isView(v)) return null;
+      else try {
         buffer = apply(typedBuffer, v, []);
         offset = apply(typedOffset, v, []);
         length = apply(typedBytes, v, []);

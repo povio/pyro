@@ -157,7 +157,7 @@ const SHARED_CHECK: &str = r"(() => {
   };
 })()";
 
-fn is_shared_buffer(s: &Scope<'_>, v: Value<'_>) -> JsResult<bool> {
+pub(crate) fn is_shared_buffer(s: &Scope<'_>, v: Value<'_>) -> JsResult<bool> {
     let check = s.agent_value("crypto.shared", SHARED_CHECK)?.as_object().ok_or_else(unavailable)?;
     Ok(check.call(None, &[v])?.to_bool())
 }

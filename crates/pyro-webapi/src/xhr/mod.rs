@@ -600,6 +600,11 @@ impl Xhr {
                 // xhr/send-usp, xhr/setrequestheader-content-type).
                 (Bytes::from(params.serialize()), "application/x-www-form-urlencoded;charset=UTF-8".into(), true)
             } else if let Some(bytes) = crate::encoding::buffer_source_bytes(s, body)? {
+                // `send(BodyInit)`: a BufferSource here is neither [AllowShared] nor [AllowResizable] in WebIDL,
+                // so a SharedArrayBuffer or a view over one is a TypeError (WPT xhr/send-data-sharedarraybuffer).
+                if crate::crypto::is_shared_buffer(s, body)? {
+                    return Err(JsError::Type("The provided BufferSource must not be backed by a SharedArrayBuffer".into()));
+                }
                 (Bytes::from(bytes), String::new(), false)
             } else {
                 (Bytes::from(dom_string(body)?), "text/plain;charset=UTF-8".into(), true)
