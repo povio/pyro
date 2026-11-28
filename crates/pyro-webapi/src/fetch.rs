@@ -797,6 +797,12 @@ pub(crate) fn parse_request<'s>(
     request.origin = Some(s.realm().origin().unwrap_or_else(|| {
         page.document_url_parsed().map(|u| u.origin().ascii_serialization()).unwrap_or_else(|| "null".into())
     }));
+    // A navigation request script re-issues (a service worker's `fetch(event.request)`) is started by that script:
+    // the net layer takes a navigation's initiator from `initiator_origin` alone (Device Bound Session Credentials'
+    // allowed refresh initiators), and without one it would count as the browser's own.
+    if matches!(request.destination, Destination::Document | Destination::Iframe) {
+        request.initiator_origin = request.origin.clone();
+    }
     let context = page.fetch_state.context.borrow();
     request.frame_id = context.frame_id.clone();
     request.loader_id = context.loader_id.clone();
