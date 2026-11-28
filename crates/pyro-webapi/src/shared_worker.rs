@@ -465,14 +465,14 @@ pub(crate) fn construct<'s>(
                 // handle's worker (of the first-party key) has its creator's.
                 start.storage_access = false;
                 start.blob_access = false;
-                // A handle's worker is of the first-party key, so it runs in the first-party context too
-                // (its cookies are the origin's site's, at a same-site context, and its storage and blob
-                // URLs those of the first-party key): not the embedded creator's partition, which
-                // first-party clients joining the worker would otherwise share. (Its CSP and
-                // cross-origin embedder policy stay the creator's: a blob script inherits them.)
+                // A handle's worker is of the first-party key, so its cookie jar and storage are the first-party
+                // ones, not the embedded creator's partition, which first-party clients joining the worker would
+                // otherwise share. It stays a cross-site context (`sameSiteCookies: "none"`: only SameSite=None
+                // cookies, which is what Chrome gives it and the WPT shared-worker page expects). Its CSP and
+                // cross-origin embedder policy stay the creator's: a blob script inherits them.
                 if unpartitioned {
                     start.cookie_partition_key = crate::storage_access::first_party_partition(&page);
-                    start.cookie_site_context = pyro_net::cookies::SiteContext::SameSite;
+                    start.cookie_site_context = pyro_net::cookies::SiteContext::CrossSite;
                     start.storage_top = None;
                     start.storage_top_id = 0;
                 }
