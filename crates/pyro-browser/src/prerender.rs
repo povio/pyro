@@ -200,7 +200,7 @@ impl Browser {
             let tags: Vec<Option<String>> = candidates
                 .iter()
                 .filter(|c| without_fragment(c.url.clone()) == without_fragment(candidate.url.clone()))
-                .map(|c| c.tag.clone())
+                .flat_map(|c| c.tags())
                 .collect();
             self.start_prerender_of(page, candidate, tag_header(&tags));
         }
@@ -294,6 +294,9 @@ impl Browser {
         self.prerenders.stats.started += 1;
         if let Some(state) = self.page_mut(p) {
             state.prerender = Some(PrerenderTag { id, tags: RefCell::new(tags) });
+            // The initiator made this page: a prefetch it asked for first answers the prerender's
+            // navigation (`claim_prefetch` takes a popup's creator for the page that asked).
+            state.popup_creator = Some(page.page);
             state.viewport = viewport.clone();
             state.native_viewport = native;
             state.frames.settings.borrow_mut().viewport = viewport;

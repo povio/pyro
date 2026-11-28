@@ -397,7 +397,8 @@ pub(crate) fn clear_site_data(headers: &HeaderMap) -> ClearSiteData {
     for t in headers.get_all(CLEAR_SITE_DATA).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(',')) {
         match t.trim() {
             "\"cache\"" => (out.cache, out.prefetch_cache) = (true, true),
-            "\"prefetchCache\"" => out.prefetch_cache = true,
+            // (`"prerenderCache"` also drops the origin's prefetches: the stricter reading, one flag.)
+            "\"prefetchCache\"" | "\"prerenderCache\"" => out.prefetch_cache = true,
             "\"cookies\"" => out.cookies = true,
             "\"storage\"" => out.storage = true,
             "\"*\"" => (out.cache, out.cookies, out.prefetch_cache, out.storage) = (true, true, true, true),

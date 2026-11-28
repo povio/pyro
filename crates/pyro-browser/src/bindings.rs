@@ -1699,6 +1699,11 @@ pub(crate) fn create(
     // pyro: its iframes showing responsively embedded documents take their content's size.
     bindings.set_responsive_frames_source(Some(crate::responsive_frames::source(host, page)));
     bindings.set_nested_frame(page.child.is_some());
+    // HTML "prerendering": the documents of a prerendering page's frames, the initial about:blank
+    // ones included, are prerendering too.
+    if page.child.is_some() && host.page_dom(host.parent_key(page)).is_some_and(|parent| parent.is_prerendering()) {
+        bindings.set_prerendering(true);
+    }
     bindings.set_opaque_origin(frame.sandbox.opaque);
     // CSP `'self'` in a sandboxed document: its precursor origin, the one it would have without
     // the sandbox (Chrome): its URL's for a fetched document, else (about:blank, about:srcdoc)
