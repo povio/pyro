@@ -613,6 +613,8 @@
     source.tracks.delete(st);
     if (source.tracks.size === 0 && typeof source.stop === 'function') source.stop();
     if (!byUser) fire(st.object, new EventC('ended'));
+    // Processors reading the track close their streams.
+    if (st.watchers) for (const f of st.watchers.splice(0)) f();
   };
 
   class MediaStreamTrackEvent extends EventC {
@@ -768,6 +770,7 @@
       const cs = tracks.get(c);
       cs.crop = st.crop;
       cs.restrict = st.restrict;
+      if (generators.has(this)) generators.set(c, generators.get(this));
       return c;
     }
     getCapabilities() {
@@ -824,8 +827,9 @@
     return null;
   };
 
-  const createTrack = (Cls, kind, source, init) => {
-    const t = new Cls(token, init.extra);
+  const createTrack = (Cls, kind, source, init) => registerTrack(new Cls(token, init.extra), Cls, kind, source, init);
+  // The state of track object `t` (made by createTrack, or by a constructor the page calls).
+  const registerTrack = (t, Cls, kind, source, init) => {
     const st = {
       object: t, cls: Cls, kind, id: uuid(), label: init.label !== undefined ? init.label : source.label || '',
       enabled: init.enabled !== undefined ? init.enabled : true, muted: !!init.muted,
@@ -1635,6 +1639,272 @@
     }
   };
 
+  // ---- Insertable streams: MediaStreamTrackProcessor, MediaStreamTrackGenerator -------------------
+  // Processor: a ReadableStream of VideoFrame / AudioData pulled from a track. It pulls only while a read
+  // is pending (no queue, no timer of its own while nobody reads), at the track's frame rate for video
+  // and in 10 ms chunks for audio, and closes when the track ends.
+  // Generator: a MediaStreamTrack whose frames are what its WritableStream is given: video frames reach
+  // consumers (a <video> showing the track, a canvas, a processor) as bitmaps, audio samples as a
+  // bounded buffer every reader of the track reads at its own position.
+  const sleep = (ms) => new PromiseC((res) => setTimeoutC(res, ms));
+  const AUDIO_CHUNK_MS = 10;
+  const trackEndWatchers = (st, f) => {
+    (st.watchers || (st.watchers = [])).push(f);
+  };
+  class MediaStreamTrackProcessor {
+    constructor(init) {
+      if (arguments.length < 1) throw new TypeErrorC("Failed to construct 'MediaStreamTrackProcessor': 1 argument required, but only 0 present.");
+      if (!isObj(init)) throw new TypeErrorC("Failed to construct 'MediaStreamTrackProcessor': The provided value is not of type 'MediaStreamTrackProcessorInit'.");
+      const track = init.track;
+      if (!isTrack(track)) throw new TypeErrorC("Failed to construct 'MediaStreamTrackProcessor': Failed to read the 'track' property from 'MediaStreamTrackProcessorInit': The provided value is not of type 'MediaStreamTrack'.");
+      let max = 1;
+      if (init.maxBufferSize !== undefined) {
+        const n = +init.maxBufferSize;
+        if (!(n >= 0 && n <= 65535)) throw new TypeErrorC("Failed to construct 'MediaStreamTrackProcessor': Failed to read the 'maxBufferSize' property from 'MediaStreamTrackProcessorInit': Value is outside the 'unsigned short' value range.");
+        max = MathC.max(1, MathC.trunc(n));
+      }
+      processors.set(this, { track, readable: null, maxBufferSize: max });
+    }
+    get readable() {
+      const p = processors.get(this);
+      if (!p) throw invocation('readable', 'MediaStreamTrackProcessor');
+      if (!p.readable) p.readable = processorStream(tracks.get(p.track));
+      return p.readable;
+    }
+  }
+  const processors = new WeakMap();
+  idl(MediaStreamTrackProcessor, 'MediaStreamTrackProcessor');
+  const processorStream = (st) => {
+    let ctrl = null;
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      try {
+        ctrl.close();
+      } catch (e) {
+        /* already closed or errored */
+      }
+    };
+    trackEndWatchers(st, finish);
+    const t0 = perfNow();
+    let last = null;
+    let reader = null;
+    let seen = 0;
+    const pullVideo = async () => {
+      for (;;) {
+        if (done) return;
+        if (st.readyState !== 'live') return finish();
+        const gap = 1000 / (st.settings.frameRate || st.source.frameRate || NATIVE_FPS);
+        if (last !== null && perfNow() - last < gap) await sleep(MathC.max(1, last + gap - perfNow()));
+        if (done) return;
+        if (st.readyState !== 'live') return finish();
+        let p = null;
+        if (!st.muted) {
+          if (st.source.pullAfter) {
+            const next = st.source.pullAfter(seen);
+            if (next) {
+              seen = next.seq;
+              p = st.enabled ? next.bitmap : blackFrame(st.settings.width || 1, st.settings.height || 1);
+            }
+          } else if (!st.enabled) p = blackFrame(st.settings.width || 1, st.settings.height || 1);
+          else if (st.source.pullFrame) p = st.source.pullFrame(st.settings, st);
+        }
+        last = perfNow();
+        if (!p) {
+          // Nothing to show right now (muted, no frame written yet, a restricted element that is gone).
+          await sleep(MathC.max(1, gap));
+          continue;
+        }
+        let bitmap = null;
+        try {
+          bitmap = await p;
+        } catch (e) {
+          continue;
+        }
+        if (!bitmap) continue;
+        const VF = globalThis.VideoFrame;
+        let frame;
+        try {
+          frame = new VF(bitmap, { timestamp: MathC.round((perfNow() - t0) * 1000) });
+        } finally {
+          if (bitmap.close) bitmap.close();
+        }
+        if (done || st.readyState !== 'live') {
+          frame.close();
+          return finish();
+        }
+        ctrl.enqueue(frame);
+        return;
+      }
+    };
+    const pullAudioChunk = async () => {
+      if (reader === null) reader = audioReader(st.object);
+      const rate = st.source.sampleRate || st.settings.sampleRate || AUDIO_RATE;
+      const count = MathC.max(1, MathC.round((rate * AUDIO_CHUNK_MS) / 1000));
+      for (;;) {
+        if (done) return;
+        if (st.readyState !== 'live') return finish();
+        if (last !== null && perfNow() - last < AUDIO_CHUNK_MS) await sleep(MathC.max(1, last + AUDIO_CHUNK_MS - perfNow()));
+        if (done) return;
+        if (st.readyState !== 'live') return finish();
+        last = perfNow();
+        const planes = reader(count, rate);
+        if (!planes || !planes.length) {
+          await sleep(AUDIO_CHUNK_MS);
+          continue;
+        }
+        const frames = planes[0].length;
+        const data = new Float32Array(frames * planes.length);
+        planes.forEach((ch, i) => data.set(ch, i * frames));
+        ctrl.enqueue(new AudioData({
+          format: 'f32-planar', sampleRate: rate, numberOfFrames: frames, numberOfChannels: planes.length,
+          timestamp: MathC.round((perfNow() - t0) * 1000), data,
+        }));
+        return;
+      }
+    };
+    return new ReadableStream({
+      start(c) {
+        ctrl = c;
+        if (st.readyState !== 'live') finish();
+      },
+      pull() {
+        return st.kind === 'video' ? pullVideo() : pullAudioChunk();
+      },
+      cancel() {
+        done = true;
+      },
+    }, { highWaterMark: 0 });
+  };
+
+  const generators = new WeakMap(); // MediaStreamTrackGenerator -> { writable }
+  const FRAME_LOG = 8;
+  const STREAM_BUFFER_FRAMES = 96000;
+  // The source of a generator track. Video: the last frames written (as bitmaps, closed as they age out);
+  // audio: a bounded buffer of samples.
+  const generatorSource = (kind) => {
+    const source = {
+      kind, label: '', tracks: new Set(), generated: true,
+      capabilities: () => ({}),
+      settings: () => ({}),
+      frameRate: NATIVE_FPS,
+    };
+    if (kind === 'video') {
+      source.log = [];
+      source.seq = 0;
+      // The latest frame, as its own bitmap.
+      source.pullFrame = () => {
+        const newest = source.log[source.log.length - 1];
+        return newest ? createImageBitmap(newest.bitmap) : null;
+      };
+      // The frame written after sequence number `seen`, if any, as a bitmap of its own (a processor takes
+      // every written frame once; a <video> or grabFrame() takes the newest).
+      source.pullAfter = (seen) => {
+        const next = source.log.find((e) => e.seq > seen);
+        return next ? { seq: next.seq, bitmap: createImageBitmap(next.bitmap) } : null;
+      };
+      source.stop = () => {
+        for (const e of source.log.splice(0)) e.bitmap.close();
+      };
+    } else {
+      source.sampleRate = AUDIO_RATE;
+      source.chunks = [];
+      source.head = 0;
+      source.cursor = () => ({ pos: source.head });
+      source.pullAudio = (count, cursor) => {
+        const oldest = source.head - source.chunks.reduce((n, c) => n + c.channels[0].length, 0);
+        if (cursor.pos < oldest) cursor.pos = oldest;
+        const have = Math.min(count, source.head - cursor.pos);
+        if (have <= 0) return null;
+        const channels = source.chunks[0].channels.length;
+        const out = [];
+        for (let ch = 0; ch < channels; ch++) out.push(new Float32Array(count));
+        let at = oldest;
+        for (const c of source.chunks) {
+          const len = c.channels[0].length;
+          const from = MathC.max(cursor.pos, at);
+          const to = MathC.min(cursor.pos + have, at + len);
+          for (let ch = 0; ch < channels; ch++) {
+            if (to > from) out[ch].set(c.channels[MathC.min(ch, c.channels.length - 1)].subarray(from - at, to - at), from - cursor.pos);
+          }
+          at += len;
+        }
+        cursor.pos += have;
+        return out;
+      };
+    }
+    return source;
+  };
+  class MediaStreamTrackGenerator extends MediaStreamTrack {
+    constructor(init) {
+      if (init === token) {
+        // A clone (createTrack): the source and the writable are shared with the original.
+        super(token);
+        return;
+      }
+      if (arguments.length < 1) throw new TypeErrorC("Failed to construct 'MediaStreamTrackGenerator': 1 argument required, but only 0 present.");
+      // The legacy constructor takes the kind itself or {kind}.
+      const kind = typeof init === 'string' ? init : isObj(init) ? init.kind : undefined;
+      if (kind !== 'audio' && kind !== 'video') {
+        throw new TypeErrorC("Failed to construct 'MediaStreamTrackGenerator': The provided kind is not 'audio' or 'video'.");
+      }
+      super(token);
+      const source = generatorSource(kind);
+      registerTrack(this, MediaStreamTrackGenerator, kind, source, {});
+      const st = tracks.get(this);
+      const wrong = () => new TypeErrorC(`The chunk is not a ${kind === 'video' ? 'VideoFrame' : 'AudioData'}.`);
+      generators.set(this, {
+        writable: new WritableStream({
+          async write(chunk) {
+            const Want = kind === 'video' ? globalThis.VideoFrame : globalThis.AudioData;
+            if (!isObj(chunk) || typeof Want !== 'function' || !(chunk instanceof Want)) throw wrong();
+            try {
+              if (st.readyState !== 'live') return;
+              if (kind === 'video') {
+                let bitmap;
+                try {
+                  bitmap = await createImageBitmap(chunk);
+                } catch (e) {
+                  const canvas = new OffscreenCanvas(MathC.max(1, chunk.displayWidth), MathC.max(1, chunk.displayHeight));
+                  canvas.getContext('2d').drawImage(chunk, 0, 0);
+                  bitmap = canvas.transferToImageBitmap();
+                }
+                const log = source.log;
+                log.push({ seq: ++source.seq, bitmap });
+                while (log.length > FRAME_LOG) log.shift().bitmap.close();
+                st.settings = { width: bitmap.width, height: bitmap.height, aspectRatio: bitmap.height ? bitmap.width / bitmap.height : 0 };
+              } else {
+                const planes = chunk.numberOfChannels;
+                const channels = [];
+                for (let ch = 0; ch < planes; ch++) {
+                  const plane = new Float32Array(chunk.numberOfFrames);
+                  chunk.copyTo(plane, { planeIndex: ch, format: 'f32-planar' });
+                  channels.push(plane);
+                }
+                if (source.chunks.length === 0) source.sampleRate = chunk.sampleRate;
+                source.chunks.push({ channels });
+                source.head += chunk.numberOfFrames;
+                let total = source.chunks.reduce((n, c) => n + c.channels[0].length, 0);
+                while (total > STREAM_BUFFER_FRAMES && source.chunks.length > 1) total -= source.chunks.shift().channels[0].length;
+                st.settings = { sampleRate: source.sampleRate, channelCount: planes };
+              }
+            } finally {
+              // The generator takes ownership of what is written.
+              chunk.close();
+            }
+          },
+        }),
+      });
+    }
+    get writable() {
+      const g = generators.get(this);
+      if (!g) throw invocation('writable', 'MediaStreamTrackGenerator');
+      return g.writable;
+    }
+  }
+  idl(MediaStreamTrackGenerator, 'MediaStreamTrackGenerator');
+
   // ---- ImageCapture ---------------------------------------------------------------------------
   const captures = new WeakMap();
   const capturerOf = (c, what) => {
@@ -1683,6 +1953,8 @@
       try {
         const st = tracks.get(capturerOf(this, 'getPhotoSettings').track);
         if (st.readyState !== 'live') throw new DOMExceptionC('The associated Track is in an invalid state.', 'InvalidStateError');
+        // A generated track has no photo settings to report: an empty PhotoSettings (Chrome).
+        if (st.source.generated) return resolve({});
         if (!photoSupport(st)) throw new DOMExceptionC('Photo settings are not available for this track.', 'NotSupportedError');
         return resolve({ fillLightMode: 'off', imageHeight: st.settings.height, imageWidth: st.settings.width, redEyeReduction: false });
       } catch (e) {
@@ -1696,6 +1968,8 @@
           throw new TypeErrorC("Failed to execute 'takePhoto' on 'ImageCapture': The provided value is not of type 'PhotoSettings'.");
         }
         if (st.readyState !== 'live') throw new DOMExceptionC('The associated Track is in an invalid state.', 'InvalidStateError');
+        // No camera behind a generated track: the platform cannot take the photo.
+        if (st.source.generated) throw new DOMExceptionC('takePhoto() failed: the track has no photo source.', 'UnknownError');
         if (!photoSupport(st)) throw new DOMExceptionC('takePhoto() is not supported by this track.', 'NotSupportedError');
         const w = (photoSettings && photoSettings.imageWidth) || st.settings.width;
         const h = (photoSettings && photoSettings.imageHeight) || st.settings.height;
@@ -1827,6 +2101,7 @@
     MediaStreamTrackVideoStats, MediaStreamTrackAudioStats,
     MediaDeviceInfo, InputDeviceInfo, ImageCapture,
     CaptureController, CropTarget, RestrictionTarget, BrowserCaptureMediaStreamTrack, getDisplayMedia,
+    MediaStreamTrackProcessor, MediaStreamTrackGenerator,
     captureCanvas, captureElement, getUserMedia, enumerate, supportedConstraints, streamInfo, attachElement,
     makeTrack, trackSource, outputDeviceIds, mediaSinkId, mediaSetSinkId,
   };

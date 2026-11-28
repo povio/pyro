@@ -37,6 +37,8 @@ where
         "CropTarget",
         "RestrictionTarget",
         "BrowserCaptureMediaStreamTrack",
+        "MediaStreamTrackProcessor",
+        "MediaStreamTrackGenerator",
     );
 }
 
