@@ -318,10 +318,14 @@ pub fn set_window_hidden(page: &Rc<PageDom>, hidden: bool) {
         return;
     }
     page.set_window_hidden_state(hidden);
-    if page.scripting_disabled() || page.window_target().is_none() {
-        return;
+    if !page.scripting_disabled() && page.window_target().is_some() {
+        crate::input::fire_simple(page, page.document(), "visibilitychange", true, false);
     }
-    crate::input::fire_simple(page, page.document(), "visibilitychange", true, false);
+    // Generic Sensor "focused area and visibility": a reading withheld from the hidden document is delivered
+    // when it is visible again, and the sensors stop receiving when it hides. `state_changed` posts a task, so a
+    // delivered `reading` event is queued after the `visibilitychange` event fired above (the spec's
+    // "update the visibility state" runs the event, then the sensors' "visible" steps).
+    crate::sensors::state_changed(page);
 }
 
 /// The events of a document whose frame was removed from its parent (its iframe left the document),

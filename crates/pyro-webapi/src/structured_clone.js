@@ -240,15 +240,25 @@
             } else {
                 // Do not run Symbol.toStringTag getters or proxy prototype traps.
                 // Ordinary records with custom tags are outside this bounded subset.
-                let prototypeDepth = 0;
+                let prototypeDepth = 0, plainTagged = false;
                 for (let p = source; p !== null; p = prototype(p)) {
                     if (++prototypeDepth > 512) fail('Clone prototype depth limit exceeded', true);
                     if (!guard(p)) fail('Proxy or host prototype is not supported', true);
                     const ownTag = descriptor(p, tag);
-                    if (ownTag && (p === source || descriptor(ownTag, 'get') || descriptor(ownTag, 'set')))
+                    if (ownTag && (p === source || descriptor(ownTag, 'get') || descriptor(ownTag, 'set'))) {
+                        // HTML StructuredSerializeInternal clones an ordinary object's own enumerable string-keyed
+                        // properties and never looks at Symbol.toStringTag (a symbol key is skipped like any other):
+                        // `{x: 1, [Symbol.toStringTag]: 'Accelerometer'}` is a plain record (the Generic Sensor
+                        // tests post such an object). Only a data tag on an object whose prototype is the root
+                        // Object.prototype (of any realm) or null qualifies: the tag cannot then hide an
+                        // exotic or platform object, whose brand `Object.prototype.toString` would have given.
+                        const proto = prototype(source);
+                        if (p === source && !descriptor(ownTag, 'get') && !descriptor(ownTag, 'set') &&
+                            (proto === null || (guard(proto) && prototype(proto) === null))) { plainTagged = true; continue; }
                         fail('Custom object tags are not supported', true);
+                    }
                 }
-                const kind = call(objectTag, source);
+                const kind = plainTagged ? '[object Object]' : call(objectTag, source);
                 // Modules and shared buffers cannot be serialized for storage.
                 // Apply this at the point of traversal, before any general clone support.
                 if (forStorage && (kind === '[object WebAssembly.Module]' || kind === '[object SharedArrayBuffer]'))
