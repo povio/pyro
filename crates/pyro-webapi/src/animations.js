@@ -1657,7 +1657,9 @@
 
   function cancel(a) {
     // (A canceled animation is not attached to its trigger any more.)
-    if (a.trigger) unbindTrigger(a);
+    // CSS does not bind it again: a style change that re-applies `animation-trigger` leaves the
+    // canceled animation alone (only a new animation object attaches; `cssFollow`).
+    if (a.trigger) { if (a.trigger.css) a.triggerCancelled = true; unbindTrigger(a); }
     if (playStateOf(a) !== 'idle') {
       if (a.pending !== null) {
         cancelPending(a);
@@ -2631,7 +2633,7 @@
     const bound = wanted
       ? cssBound && a.triggerKey === JSON.stringify([wanted[0], wanted[2]]) && a.triggerSource === wanted[1]
       : !cssBound;
-    if (!bound) {
+    if (!bound && !a.triggerCancelled) {
       if (wanted) {
         armTrigger(a, wanted, null, false);
       } else if (cssBound) {
