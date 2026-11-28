@@ -1945,19 +1945,24 @@ impl PageDom {
     /// latest navigation from now on ([`PageDom::navigation_started`]): it
     /// supersedes those started before it, and one started before its task
     /// runs supersedes it.
-    pub(crate) fn plan_form_navigation(self: &Rc<Self>, form: NodeId, request: NavigationRequest) {
+    pub(crate) fn plan_form_navigation(self: &Rc<Self>, form: NodeId, request: NavigationRequest, fired_event: bool) {
         // Only a submission that asks this frame for another document: see `navigate`.
         let started = self.starts_document_navigation(&request).then(|| self.note_navigation_started());
         let seq = self.planned_navigation_seq.get().wrapping_add(1);
         self.planned_navigation_seq.set(seq);
         {
-            // HTML "plan to navigate" replaces the form's planned navigation. Chrome keeps one
-            // per target navigable (its navigation scheduler is the target frame's): one form
-            // submitted to several frames in a row navigates all of them (WPT
+            // HTML "plan to navigate" replaces the form's planned navigation. As in Chrome, a
+            // submission that went through the submit algorithm (`fired_event`: a submit button,
+            // `requestSubmit()`) replaces all of the form's, whatever their targets (WPT
+            // form-double-submit: the default action's navigation to another frame supersedes
+            // an earlier `submit()`'s), while `submit()` replaces those to its own target: one
+            // form submitted to several frames in a row navigates all of them (WPT
             // form-double-submit-multiple-targets), and each `_blank` opens a window of its own.
             let target = planned_target(request.target.as_deref());
             let mut planned = self.planned_navigations.borrow_mut();
-            if target.as_deref() != Some("_blank") {
+            if fired_event {
+                planned.retain(|(f, _, _)| *f != form);
+            } else if target.as_deref() != Some("_blank") {
                 planned.retain(|(f, t, _)| *f != form || *t != target);
             }
             planned.push((form, target, seq));

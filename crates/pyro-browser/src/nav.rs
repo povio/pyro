@@ -1328,6 +1328,13 @@ impl PageNav {
     /// document's URL but for a fragment it has, the URL changes at once, in
     /// place when it is the same URL, and `hashchange` is queued. Returns
     /// false for any other URL, which is a navigation to load.
+    /// Whether a GET navigation to `url` is a fragment navigation of this document
+    /// ([`PageNav::navigate_to_fragment_from`] would take it), without taking it.
+    pub(crate) fn is_fragment_navigation(&self, url: &str) -> bool {
+        let (Ok(current), Ok(target)) = (Url::parse(&self.url()), Url::parse(url)) else { return false };
+        target.fragment().is_some() && same_document_except_fragment(&current, &target)
+    }
+
     pub(crate) fn navigate_to_fragment_from(&self, url: &str, source: &NavigateSource) -> bool {
         let (Ok(current), Ok(mut target)) = (Url::parse(&self.url()), Url::parse(url)) else { return false };
         if target.fragment().is_none() || !same_document_except_fragment(&current, &target) {

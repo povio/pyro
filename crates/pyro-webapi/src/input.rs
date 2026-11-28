@@ -1406,7 +1406,7 @@ pub fn submit_form(page: &Rc<PageDom>, form: NodeId, submitter: Option<NodeId>, 
     } else if proceed {
         let req = crate::formdata::form_submission(page, form, submitter);
         if let Some(req) = req {
-            page.plan_form_navigation(form, req);
+            page.plan_form_navigation(form, req, request);
         }
     }
     if guarded {

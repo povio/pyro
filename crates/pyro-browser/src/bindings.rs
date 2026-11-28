@@ -1073,7 +1073,13 @@ impl Hooks {
         if let (Some(name), Some(host)) = (request.target.as_deref(), self.frames.upgrade()) {
             if !request.url.get(..11).is_some_and(|scheme| scheme.eq_ignore_ascii_case("javascript:")) {
                 if let Some(key) = host.named_frame(page, name).filter(|key| *key != page) {
-                    if let Some(dom) = host.page_dom(key) {
+                    // A fragment navigation of that frame's document sets no ongoing navigation
+                    // (HTML "navigate"): a link to `#` whose click submitted a form to the frame
+                    // leaves the planned submission alone (WPT anchor-fragment-form-submit-withpath).
+                    let fragment = request.method == "GET"
+                        && request.body.is_none()
+                        && host.nav(key).is_some_and(|nav| nav.is_fragment_navigation(&request.url));
+                    if let Some(dom) = host.page_dom(key).filter(|_| !fragment) {
                         target_started = Some((key, dom.note_navigation_started()));
                     }
                 }
