@@ -1,9 +1,9 @@
 // Network Information and Save-Data for one realm, window or worker (https://wicg.github.io/netinfo/,
 // https://wicg.github.io/savedata/): `navigator.connection`. A headless browser has no radio to
 // ask and no data-saver setting, so the connection is what desktop Chrome reports when it has no
-// measurement: effectiveType "4g", rtt 100, downlink 1.6 (Mbit/s), saveData false. Like desktop
-// Chrome it has no `type` and no `downlinkMax` (the IDL has them; Chrome ships them on Android and
-// ChromeOS only). The values never change, so `change` is never fired.
+// measurement: effectiveType "4g", rtt 100, downlink 1.6 (Mbit/s), saveData false; and, which Chrome
+// leaves out on desktop, the spec's answers for a connection of unknown kind: type "unknown",
+// downlinkMax Infinity. The values never change, so `change` is never fired.
 (function () {
   'use strict';
   const token = Symbol('pyro');
@@ -27,7 +27,11 @@
       super();
       slots.set(this, { handler: null, listener: null });
     }
+    // The spec's values for a connection the user agent cannot tell the kind of: "unknown" and an unbounded
+    // maximum downlink (desktop Chrome leaves both attributes out, the IDL has them).
+    get type() { state(this); return 'unknown'; }
     get effectiveType() { state(this); return '4g'; }
+    get downlinkMax() { state(this); return Infinity; }
     get downlink() { state(this); return 1.6; }
     get rtt() { state(this); return 100; }
     get saveData() { state(this); return false; }

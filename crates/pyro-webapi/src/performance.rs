@@ -175,7 +175,9 @@ fn entry_json<'s>(s: &Scope<'s>, e: &PerformanceEntryData, detail: bool) -> JsRe
         o.set("redirectCount", s.number(redirect_count(n)))?;
         // Pyro has no back/forward cache: a document is never "not restored".
         o.set("notRestoredReasons", s.null())?;
-        o.set("confidence", confidence_json(s)?)?;
+        // The default toJSON operation reads the attribute: the [SameObject] PerformanceTimingConfidence itself
+        // (idlharness: "instanceof PerformanceTimingConfidence"); JSON.stringify then calls its own toJSON.
+        o.set("confidence", confidence(s)?)?;
     }
     Ok(o.value())
 }
