@@ -137,9 +137,26 @@ pub(crate) struct SensorHub {
     sensors: FxHashMap<&'static str, VirtualSensor>,
     next_client: u64,
     pages: Vec<Weak<PageDom>>,
+    /// The timestamp each document gave a reading (document, sensor, counter): a reading has one, however many
+    /// sensor objects (and times) read it. Derived from two clocks, one coarsened to 0.1 ms, it would differ by a
+    /// step between two reads of the same reading (the specification: "readings delivered by a shared platform
+    /// sensor are immediately accessible to all sensors" compares their timestamps for equality).
+    stamps: Vec<(Weak<PageDom>, &'static str, u64, f64)>,
 }
 
 impl SensorHub {
+    /// The timestamp of reading `seq` of `ty` in `page`'s clock, made by `make` the first time it is asked for.
+    fn stamp(&mut self, page: &Rc<PageDom>, ty: &'static str, seq: u64, make: impl FnOnce() -> f64) -> f64 {
+        if let Some(entry) = self.stamps.iter().find(|e| same_page(&e.0, page) && e.1 == ty && e.2 == seq) {
+            return entry.3;
+        }
+        // Older readings of this sensor in this document, and documents that are gone, are not asked for again.
+        self.stamps.retain(|e| e.0.strong_count() > 0 && !(same_page(&e.0, page) && e.1 == ty));
+        let value = make();
+        self.stamps.push((Rc::downgrade(page), ty, seq, value));
+        value
+    }
+
     fn create(&mut self, ty: &str, available: bool, min: Option<f64>, max: Option<f64>) -> Result<(), String> {
         let ty = canonical(ty).ok_or_else(|| format!("Invalid sensor type: {ty}"))?;
         if self.sensors.contains_key(ty) {
@@ -148,6 +165,8 @@ impl SensorHub {
         if min.is_some_and(|m| !m.is_finite() || m < 0.0) || max.is_some_and(|m| !m.is_finite() || m < 0.0) {
             return Err("Sampling frequencies must be finite and not negative".into());
         }
+        // Its counter starts again: no timestamp of an earlier sensor of this type may be read for it.
+        self.stamps.retain(|e| e.1 != ty);
         let max_frequency = max.unwrap_or(DEFAULT_MAX_FREQUENCY);
         let min_frequency = min.unwrap_or(DEFAULT_MIN_FREQUENCY).min(max_frequency);
         if min.is_some_and(|m| m > max_frequency) {
@@ -172,6 +191,7 @@ impl SensorHub {
     fn remove(&mut self, ty: &str) {
         if let Some(ty) = canonical(ty) {
             self.sensors.remove(ty);
+            self.stamps.retain(|e| e.1 != ty);
         }
     }
 
@@ -358,6 +378,12 @@ fn permissions(sensor: &str) -> &'static [&'static str] {
 
 fn permitted(page: &PageDom, sensor: &str) -> bool {
     permissions(sensor).iter().all(|name| crate::navigator_extras::permission_state(page, name) != PermissionSetting::Denied)
+}
+
+/// When a reading made at `at` happened on `page`'s clock, in the steps of 100 microseconds that clock has.
+fn reading_time(page: &PageDom, at: Instant) -> f64 {
+    let age = at.elapsed().as_secs_f64() * 1000.0;
+    (((crate::event::page_now_ms(page) - age).max(0.0)) * 10.0).round() / 10.0
 }
 
 fn same_page(weak: &Weak<PageDom>, page: &Rc<PageDom>) -> bool {
@@ -818,10 +844,14 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         if !may_deliver(&page) {
             return Ok(s.undefined());
         }
-        let Some((seq, at, values)) = page.context_services().sensors.borrow().read(&ty) else { return Ok(s.undefined()) };
+        let services = page.context_services();
+        let mut hub = services.sensors.borrow_mut();
+        let Some((seq, at, values)) = hub.read(&ty) else { return Ok(s.undefined()) };
         // The reading's own time on this document's clock, in the steps of 100 microseconds that clock has.
-        let age = at.elapsed().as_secs_f64() * 1000.0;
-        let timestamp = (((crate::event::page_now_ms(&page) - age).max(0.0)) * 10.0).round() / 10.0;
+        let timestamp = match canonical(&ty) {
+            Some(name) => hub.stamp(&page, name, seq, || reading_time(&page, at)),
+            None => reading_time(&page, at),
+        };
         let mut items = vec![s.number(seq as f64), s.number(timestamp)];
         items.extend(values.into_iter().map(|v| s.number(v)));
         Ok(s.array(&items)?.value())
