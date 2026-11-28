@@ -743,6 +743,7 @@ impl<'a> Builder<'a> {
             lang: None,
             variant_caps: "normal",
             kerning: true,
+            rtl: None,
         };
         let whole: String = chars.iter().map(|(_, c)| *c).collect();
         let full = layout_with_faces(&whole, &style, key, &faces);

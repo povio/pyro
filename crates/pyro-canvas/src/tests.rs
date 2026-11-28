@@ -267,6 +267,7 @@ fn hostile_geometry_finishes() {
             lang: None,
             variant_caps: "normal",
             kerning: true,
+            rtl: None,
         },
     );
     st.transform = Affine::scale(1e200);
@@ -301,6 +302,7 @@ fn text_has_ink_and_metrics() {
         lang: None,
         variant_caps: "normal",
         kerning: true,
+        rtl: None,
     };
     let layout = text::layout("Hello", &style);
     assert!(layout.width > 30.0 && layout.width < 80.0, "{}", layout.width);

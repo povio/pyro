@@ -52,6 +52,9 @@ use crate::page::PageDom;
 use crate::util::*;
 use crate::window::WindowHost;
 
+/// Text clusters, hit testing, ShapedText and drawing parts of a line (canvas/text_api.rs).
+mod text_api;
+
 const CONTEXT_2D: &str = "__lpCanvas2d";
 /// The hidden slot of a `<canvas>` wrapper holding its `ImageBitmapRenderingContext`.
 const BITMAP_RENDERER: &str = "__lpCanvasBitmapRenderer";
@@ -210,6 +213,7 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         Ok(s.string(&document_language(&page).unwrap_or_default()))
     })?;
     natives.set_atom("inheritedLang", inherited.value())?;
+    text_api::install(s, &natives)?;
     let offscreen = s.function("offscreenContext", |s, _this, a| {
         let page = crate::target::page_of(s)?;
         let (w, h) = (a.get(1).to_number()?, a.get(2).to_number()?);
@@ -1797,6 +1801,8 @@ fn layout_text(c: &ContextData, text: &str, state: &State) -> pyro_canvas::text:
         lang: lang.as_deref(),
         variant_caps: font.variant_caps,
         kerning: state.font_kerning != "none",
+        // fillText and measureText keep reading the paragraph direction from the text.
+        rtl: None,
     };
     let (key, faces) = canvas_web_faces(page, &font.family);
     pyro_canvas::text::layout_with_faces(text, &style, key, &faces)
@@ -2621,11 +2627,13 @@ impl ContextData {
                 -shift,
                 ideographic_baseline(&layout) - shift,
             ];
+            let snap = text_api::snapshot(s, c, &text, &state, is_rtl(c, &state))?;
             drop(state);
             let values: Vec<Value<'_>> = values.iter().map(|v| s.number(*v)).collect();
             let array = s.array(&values)?;
-            module_helper(s, c, "textMetrics", &[array.value()])
+            module_helper(s, c, "textMetrics", &[array.value(), snap])
         });
+        text_api::define(def);
         def.method("save", 0, |s, c, _a| {
             let state = c.state.borrow().clone();
             c.stack.borrow_mut().push(state);

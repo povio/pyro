@@ -1031,11 +1031,306 @@
     'actualBoundingBoxAscent', 'actualBoundingBoxDescent', 'emHeightAscent', 'emHeightDescent', 'hangingBaseline',
     'alphabeticBaseline', 'ideographicBaseline',
   ];
+  // ---- Text clusters, hit testing and ShapedText (canvas text API) ---------------------
+  // A measurement keeps `snap`, what canvas.rs `text_snapshot` made of the text and the context's
+  // text state when it was taken: [text, family, size, weight, italic, letterSpacing, wordSpacing,
+  // lang, variantCaps, kerning, rtl (the resolved direction), align (resolved to left|center|right),
+  // baseline, font, textAlign as set]. The text is
+  // shaped again (`natives.textAnalysis`) the first time one of the methods below needs the
+  // clusters of the line, so measureText on its own costs what it did.
+  const snapshots = new WeakMap();
+  const analyses = new WeakMap();
+  const clusterParts = new WeakMap();
+  const shapedTexts = new WeakMap();
+  const TEXT_ALIGNS = ['start', 'end', 'left', 'right', 'center'];
+  const TEXT_BASELINES = ['top', 'hanging', 'middle', 'alphabetic', 'ideographic', 'bottom'];
+  // The line of a snapshot: its clusters in visual order (`visual`, each with its index `vi`) and
+  // in logical order (`logical`), the font's ascent and descent and the baselines, and `dx`, where
+  // the line starts relative to the point its alignment names.
+  function analysis(snap) {
+    let a = analyses.get(snap);
+    if (a) return a;
+    const v = natives.textAnalysis(snap);
+    const visual = [];
+    for (let i = 0, n = v[5]; i < n; i++) {
+      const o = 6 + i * 10;
+      visual.push({ vi: i, start: v[o], end: v[o + 1], x: v[o + 2], width: v[o + 3], rtl: v[o + 4] !== 0, run: v[o + 5],
+        ink: v[o + 6] === v[o + 6] ? [v[o + 6], v[o + 7], v[o + 8], v[o + 9]] : null });
+    }
+    const frac = snap[11] === 'center' ? 0.5 : snap[11] === 'right' ? 1 : 0;
+    a = { snap, width: v[0], ascent: v[1], descent: v[2], hanging: v[3], ideographic: v[4], visual,
+      logical: visual.slice().sort((p, q) => p.start - q.start), length: snap[0].length, dx: -v[0] * frac };
+    analyses.set(snap, a);
+    return a;
+  }
+  // How far below the alphabetic baseline baseline `b` is (canvas.rs `baseline_shift`).
+  function baselineShift(a, b) {
+    switch (b) {
+      case 'top': return a.ascent;
+      case 'hanging': return a.hanging;
+      case 'middle': return (a.ascent - a.descent) / 2;
+      case 'ideographic': return a.ideographic;
+      case 'bottom': return -a.descent;
+      default: return 0;
+    }
+  }
+  function alignFraction(snap, align) {
+    if (align === 'center') return 0.5;
+    if (align === 'right') return 1;
+    if (align === 'start') return snap[10] ? 1 : 0;
+    if (align === 'end') return snap[10] ? 0 : 1;
+    return 0;
+  }
+  // Web IDL [EnforceRange] unsigned long.
+  function ulong(value, what) {
+    const n = +value;
+    if (!isFinite(n)) throw new TypeErrorC(`${what} is not a finite number.`);
+    const t = MathC.trunc(n);
+    if (t < 0 || t > 4294967295) throw new TypeErrorC(`${what} is outside the range of an unsigned long.`);
+    return t;
+  }
+  // The `start` and `end` of a call: both missing for the whole text where `optional`; an
+  // IndexSizeError when they name text the line lacks (a selection may start at its end).
+  function indexRange(a, args, method, optional, selection) {
+    if (!optional && args.length < 2) throw new TypeErrorC(`Failed to execute '${method}': 2 arguments required, but only ${args.length} present.`);
+    if (optional && args[0] === undefined && args[1] === undefined) return [0, a.length];
+    const start = args[0] === undefined ? 0 : ulong(args[0], 'start');
+    const end = args[1] === undefined ? a.length : ulong(args[1], 'end');
+    if (end > a.length || (selection ? start > a.length : start > end)) {
+      throw domError('IndexSizeError', `Failed to execute '${method}': The provided index is out of range.`);
+    }
+    return [start, end];
+  }
+  function overlapping(a, start, end) {
+    return a.logical.filter((c) => c.start < end && c.end > start);
+  }
+  function inkRect(list) {
+    let r = null;
+    for (const c of list) {
+      if (!c.ink) continue;
+      r = r ? [MathC.min(r[0], c.ink[0]), MathC.min(r[1], c.ink[1]), MathC.max(r[2], c.ink[2]), MathC.max(r[3], c.ink[3])] : c.ink.slice();
+    }
+    return r;
+  }
+  // The caret at UTF-16 offset `i`, as an x on the line.
+  function caretX(a, i) {
+    for (const c of a.visual) if (c.start === i && c.end > c.start) return c.rtl ? c.x + c.width : c.x;
+    for (const c of a.visual) if (c.end === i && c.end > c.start) return c.rtl ? c.x : c.x + c.width;
+    for (const c of a.visual) if (c.start < i && i < c.end) return c.x;
+    return 0;
+  }
+  // The offset of the caret nearest to `x` on the line (the middle of a cluster belongs to its
+  // leading side); beyond the line, the caret at the edge of its first or last cluster.
+  function indexAt(a, x) {
+    const v = a.visual;
+    if (!v.length) return 0;
+    const first = v[0], last = v[v.length - 1];
+    if (x < first.x) return first.rtl ? first.end : first.start;
+    if (x >= last.x + last.width) return last.rtl ? last.start : last.end;
+    for (const c of v) {
+      if (x < c.x + c.width) return ((x - c.x <= c.width / 2) !== c.rtl) ? c.start : c.end;
+    }
+    return last.rtl ? last.start : last.end;
+  }
+  function boundingBox(a, start, end) {
+    const r = inkRect(start === 0 && end === a.length ? a.logical : overlapping(a, start, end));
+    const shift = baselineShift(a, a.snap[12]);
+    return r ? new DOMRect(a.dx + r[0], r[1] + shift, r[2] - r[0], r[3] - r[1]) : new DOMRect(a.dx, shift, 0, 0);
+  }
+  // The rectangles of a selection of the text: one per visually contiguous stretch, as high as the
+  // font's ascent and descent. A selection that ends before it starts is the empty one at its end.
+  function selectionRects(a, args, method) {
+    const [s, e] = indexRange(a, args, method, false, true);
+    const start = MathC.min(s, e);
+    const top = baselineShift(a, a.snap[12]) - a.ascent;
+    const height = a.ascent + a.descent;
+    if (start === e) return [new DOMRect(a.dx + caretX(a, e), top, 0, height)];
+    const stretches = [];
+    for (const c of overlapping(a, start, e).sort((p, q) => p.x - q.x)) {
+      const last = stretches[stretches.length - 1];
+      // A rectangle for each stretch of one direction (a bidi run), as a Range's are.
+      if (last && last.rtl === c.rtl && MathC.abs(last.right - c.x) < 0.01) last.right = c.x + c.width;
+      else stretches.push({ rtl: c.rtl, left: c.x, right: c.x + c.width });
+    }
+    return stretches.map((r) => new DOMRect(a.dx + r.left, top, r.right - r.left, height));
+  }
+  // The values of the TextMetrics of the clusters `list` taken as a text of their own.
+  function rangeMetrics(a, list) {
+    const snap = a.snap;
+    let width = 0, from = Infinity;
+    for (const c of list) { width += c.width; from = MathC.min(from, c.x); }
+    const dx = -width * (snap[11] === 'center' ? 0.5 : snap[11] === 'right' ? 1 : 0);
+    const ink = inkRect(list) || [from, 0, from, 0];
+    const shift = baselineShift(a, snap[12]);
+    return [width, -(dx + ink[0] - from), dx + ink[2] - from, a.ascent - shift, a.descent + shift, -ink[1] - shift, ink[3] + shift,
+      a.ascent - shift, a.descent + shift, a.hanging - shift, -shift, a.ideographic - shift];
+  }
+  function dictionary(value, what) {
+    if (value === undefined || value === null) return {};
+    if (typeof value !== 'object' && typeof value !== 'function') throw new TypeErrorC(`${what} is not an object.`);
+    return value;
+  }
+  function enumMember(value, list, type) {
+    const v = String(value);
+    if (!list.includes(v)) throw new TypeErrorC(`The provided value '${v}' is not a valid enum value of type ${type}.`);
+    return v;
+  }
+  function partsOf(self, kind) {
+    const p = clusterParts.get(self);
+    if (!p || p.kind !== kind) throw new TypeErrorC('Illegal invocation');
+    return p;
+  }
+  // A cluster of `measureText(text).getTextClusters()`: where it is drawn from, in the alignment
+  // and baseline its position is for (x from the left edge of the text, y from its top).
+  class TextCluster {
+    constructor(token, parts) {
+      if (token !== secret) throw illegal();
+      clusterParts.set(this, parts);
+    }
+    get x() { return partsOf(this, 'cluster').x; }
+    get y() { return partsOf(this, 'cluster').y; }
+    get start() { return partsOf(this, 'cluster').c.start; }
+    get end() { return partsOf(this, 'cluster').c.end; }
+    get align() { return partsOf(this, 'cluster').align; }
+    get baseline() { return partsOf(this, 'cluster').baseline; }
+    get font() { return partsOf(this, 'cluster').font; }
+  }
+  webidl(TextCluster, 'TextCluster');
+  // Glyphs of a ShapedText placed by the alignment of the context at shapeText() time; a
+  // GlyphCluster is the run of one cluster.
+  class GlyphRun {
+    constructor(token, parts) {
+      if (token !== secret) throw illegal();
+      clusterParts.set(this, parts);
+    }
+    get x() { return partsOf(this, 'glyphs').x; }
+    get y() { return 0; }
+    get width() { return partsOf(this, 'glyphs').width; }
+    textMetrics() {
+      const p = partsOf(this, 'glyphs');
+      return new TextMetrics(secret, rangeMetrics(p.a, p.list), p.a.snap);
+    }
+  }
+  class GlyphCluster extends GlyphRun {
+    get start() { return partsOf(this, 'glyphs').list[0].start; }
+    get end() { return partsOf(this, 'glyphs').list[0].end; }
+  }
+  webidl(GlyphRun, 'GlyphRun');
+  webidl(GlyphCluster, 'GlyphCluster');
+  function shaped(self) {
+    const s = shapedTexts.get(self);
+    if (!s) throw new TypeErrorC('Illegal invocation');
+    return analysis(s);
+  }
+  class ShapedText {
+    constructor(token, snap) {
+      if (token !== secret) throw illegal();
+      shapedTexts.set(this, snap);
+    }
+    get width() { return shaped(this).width; }
+    glyphClusters(...args) {
+      const a = shaped(this);
+      const [start, end] = indexRange(a, args, 'glyphClusters', true);
+      return overlapping(a, start, end).map((c) => new GlyphCluster(secret,
+        { kind: 'glyphs', a, list: [c], x: a.dx + c.x, width: c.width }));
+    }
+    glyphRuns() {
+      const a = shaped(this);
+      const runs = new Map();
+      for (const c of a.visual) {
+        if (!runs.has(c.run)) runs.set(c.run, []);
+        runs.get(c.run).push(c);
+      }
+      return [...runs.values()].map((list) => new GlyphRun(secret,
+        { kind: 'glyphs', a, list, x: a.dx + list[0].x, width: list.reduce((w, c) => w + c.width, 0) }));
+    }
+    advanceToPosition(x) {
+      const a = shaped(this);
+      return indexAt(a, finite(x, 'x') - a.dx);
+    }
+    positionToAdvance(index) {
+      const a = shaped(this);
+      const i = ulong(index, 'index');
+      if (i > a.length) throw domError('IndexSizeError', `Failed to execute 'positionToAdvance': The provided index is out of range.`);
+      return a.dx + caretX(a, i);
+    }
+    actualBoundingBox(...args) {
+      const a = shaped(this);
+      const [start, end] = indexRange(a, args, 'actualBoundingBox', false);
+      return boundingBox(a, start, end);
+    }
+    selectionRects(...args) { return selectionRects(shaped(this), args, 'selectionRects'); }
+  }
+  webidl(ShapedText, 'ShapedText');
+  function measured(self) {
+    const snap = snapshots.get(self);
+    if (!snap) throw new TypeErrorC('Illegal invocation');
+    return analysis(snap);
+  }
   class TextMetrics {
-    constructor(token, values) {
+    constructor(token, values, snap) {
       if (token !== secret) throw illegal();
       metrics.set(this, values);
+      snapshots.set(this, snap);
     }
+    getActualBoundingBox(...args) {
+      const a = measured(this);
+      const [start, end] = indexRange(a, args, 'getActualBoundingBox', false);
+      return boundingBox(a, start, end);
+    }
+    getSelectionRects(...args) { return selectionRects(measured(this), args, 'getSelectionRects'); }
+    getIndexFromOffset(offset) {
+      if (arguments.length < 1) throw new TypeErrorC(`Failed to execute 'getIndexFromOffset': 1 argument required, but only 0 present.`);
+      const a = measured(this);
+      return indexAt(a, finite(offset, 'offset') - a.dx);
+    }
+    getTextClusters(...args) {
+      const a = measured(this);
+      let start = 0, end = a.length, options;
+      if (args.length <= 1 && (args[0] === undefined || args[0] === null || typeof args[0] === 'object')) options = dictionary(args[0], 'options');
+      else {
+        [start, end] = indexRange(a, args, 'getTextClusters', true);
+        options = dictionary(args[2], 'options');
+      }
+      const snap = a.snap;
+      const align = options.align === undefined ? snap[14] : enumMember(options.align, TEXT_ALIGNS, 'CanvasTextAlign');
+      const baseline = options.baseline === undefined ? snap[12] : enumMember(options.baseline, TEXT_BASELINES, 'CanvasTextBaseline');
+      const font = options.font === undefined ? snap[13] : String(options.font);
+      const y = baselineShift(a, snap[12]) - baselineShift(a, baseline);
+      const fraction = alignFraction(snap, align);
+      return overlapping(a, start, end).map((c) => new TextCluster(secret,
+        { kind: 'cluster', a, c, x: a.dx + c.x + fraction * c.width, y, align, baseline, font }));
+    }
+  }
+  // What fillTextCluster, fillGlyphRun, fillGlyphRuns and their stroke forms draw (canvas.rs
+  // `draw_text_parts`), each part [snapshot, visual indexes of its clusters, the x of the start of
+  // the line and the y of its alphabetic baseline, maxWidth or 0]; null draws nothing.
+  function drawParts(kind, args) {
+    const x = +args[1], y = +args[2];
+    if (!isFinite(x) || !isFinite(y)) return null;
+    if (kind === 'cluster') {
+      const p = partsOf(args[0], 'cluster');
+      const o = dictionary(args[3], 'options');
+      const align = o.align === undefined ? p.align : enumMember(o.align, TEXT_ALIGNS, 'CanvasTextAlign');
+      const baseline = o.baseline === undefined ? p.baseline : enumMember(o.baseline, TEXT_BASELINES, 'CanvasTextBaseline');
+      const xe = o.x === undefined ? p.x : +o.x;
+      const ye = o.y === undefined ? p.y : +o.y;
+      const max = o.maxWidth === undefined ? 0 : +o.maxWidth;
+      if (!isFinite(xe) || !isFinite(ye) || (o.maxWidth !== undefined && !(max > 0 && isFinite(max)))) return null;
+      const a = p.a;
+      return [[a.snap, [p.c.vi], x + xe - alignFraction(a.snap, align) * p.c.width - p.c.x, y + ye + baselineShift(a, baseline), max]];
+    }
+    let list = [args[0]];
+    if (kind === 'runs') {
+      if (args[0] === null || args[0] === undefined || typeof args[0][Symbol.iterator] !== 'function') {
+        throw new TypeErrorC('The provided value cannot be converted to a sequence.');
+      }
+      list = [...args[0]];
+    }
+    return list.map((run) => {
+      const p = partsOf(run, 'glyphs');
+      return [p.a.snap, p.list.map((c) => c.vi), x + p.a.dx, y + baselineShift(p.a, p.a.snap[12]), 0];
+    });
   }
   METRICS.forEach((name, index) => {
     defineProperty(TextMetrics.prototype, name, {
@@ -1262,7 +1557,9 @@
     rendererImage,
     gradient(kind, args) { return new CanvasGradient(secret, kind, args); },
     pattern(repetition, image) { return new CanvasPattern(secret, repetition, image); },
-    textMetrics(values) { return new TextMetrics(secret, values); },
+    textMetrics(values, snap) { return new TextMetrics(secret, values, snap); },
+    shapedText(snap) { return new ShapedText(secret, snap); },
+    drawParts,
     imageData(width, height, settings) { return new ImageData(width, height, settings); },
     // createImageData: ImageDataSettings with the context's color space as
     // the default; the 8-bit copy of an ImageData's data (putImageData);

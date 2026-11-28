@@ -35,6 +35,9 @@ pub struct TextStyle<'a> {
     pub variant_caps: &'a str,
     /// Kerning applies (canvas `fontKerning` other than `none`).
     pub kerning: bool,
+    /// The paragraph's base direction (canvas `direction`): `Some(true)` right-to-left,
+    /// `Some(false)` left-to-right, `None` from the first strong character.
+    pub rtl: Option<bool>,
 }
 
 /// Glyphs of one font, positioned relative to the text's origin (the
@@ -62,6 +65,49 @@ pub struct TextLayout {
     pub ink: Option<Rect>,
     /// The primary font's baselines from its `BASE` table.
     pub baselines: Baselines,
+    /// The grapheme clusters of the line in visual order; only [`layout_with_clusters`] makes them.
+    pub clusters: Vec<ClusterBox>,
+}
+
+impl TextLayout {
+    /// The layout of only the glyphs of the clusters `which` (indexes into [`TextLayout::clusters`]),
+    /// each glyph where the whole line has it, for drawing a part of a line.
+    pub fn of_clusters(&self, which: &[usize]) -> TextLayout {
+        let mut picked: Vec<Vec<std::ops::Range<usize>>> = vec![Vec::new(); self.runs.len()];
+        for cluster in which.iter().filter_map(|&i| self.clusters.get(i)) {
+            if let Some(ranges) = picked.get_mut(cluster.run) {
+                ranges.push(cluster.glyphs.clone());
+            }
+        }
+        let mut out = TextLayout { ascent: self.ascent, descent: self.descent, ..TextLayout::default() };
+        for (run, ranges) in self.runs.iter().zip(picked) {
+            let glyphs: Vec<_> =
+                ranges.into_iter().flat_map(|r| run.glyphs.get(r).into_iter().flatten().copied()).collect();
+            if !glyphs.is_empty() {
+                out.runs.push(TextRun { glyphs, ..run.clone() });
+            }
+        }
+        out
+    }
+}
+
+/// One grapheme cluster of a shaped line (canvas text clusters, selection rectangles, hit
+/// testing).
+#[derive(Clone, Debug)]
+pub struct ClusterBox {
+    /// Its text as UTF-16 offsets into the text given to [`layout_with_clusters`].
+    pub start: usize,
+    pub end: usize,
+    /// Left edge and width on the line (px, from the line's start).
+    pub x: f64,
+    pub width: f64,
+    pub rtl: bool,
+    /// The glyph run (`TextLayout::runs`) it is in, and its glyphs in that run (none for a
+    /// continuation of a ligature, whose glyphs belong to its first cluster).
+    pub run: usize,
+    pub glyphs: std::ops::Range<usize>,
+    /// Ink bounds of its glyphs relative to the origin (y down), `None` without ink.
+    pub ink: Option<Rect>,
 }
 
 /// Baselines a font's `BASE` table gives (its horizontal axis, the default
@@ -146,51 +192,80 @@ fn prepare(text: &str) -> Cow<'_, str> {
 
 /// Shapes `text` as one line in `style`.
 pub fn layout(text: &str, style: &TextStyle<'_>) -> TextLayout {
-    let text = prepare(text);
-    CONTEXT.with(|cell| {
-        let mut cell = cell.borrow_mut();
-        let cx =
-            cell.get_or_insert_with(|| Context { fonts: crate::fonts::font_context(), layout: LayoutContext::new() });
-        line(cx, &text, style)
-    })
+    layout_in(text, style, 0, &[], false)
 }
 
 /// pyro: [`layout`] with a page's web faces besides the process's fonts. `key` names the face set
 /// (the caller changes it whenever `faces` change); the thread keeps the font collections of the
 /// last few sets. Without faces, exactly [`layout`].
 pub fn layout_with_faces(text: &str, style: &TextStyle<'_>, key: u64, faces: &[WebFace]) -> TextLayout {
-    if faces.is_empty() {
-        return layout(text, style);
-    }
-    let text = prepare(text);
-    FACED.with(|cell| {
-        let mut cell = cell.borrow_mut();
-        let at = match cell.iter().position(|(k, _)| *k == key) {
-            Some(at) => at,
-            None => {
-                if cell.len() >= FACED_CONTEXTS {
-                    cell.remove(0);
+    layout_in(text, style, key, faces, false)
+}
+
+/// pyro: [`layout_with_faces`] that also gives the grapheme clusters of the line
+/// ([`TextLayout::clusters`]), for the text clusters, hit testing and selection rectangles of
+/// canvas `TextMetrics`. Only this function pays for them.
+pub fn layout_with_clusters(text: &str, style: &TextStyle<'_>, key: u64, faces: &[WebFace]) -> TextLayout {
+    layout_in(text, style, key, faces, true)
+}
+
+fn layout_in(original: &str, style: &TextStyle<'_>, key: u64, faces: &[WebFace], clusters: bool) -> TextLayout {
+    let text = prepare(original);
+    let mut out = if faces.is_empty() {
+        CONTEXT.with(|cell| {
+            let mut cell = cell.borrow_mut();
+            let cx = cell
+                .get_or_insert_with(|| Context { fonts: crate::fonts::font_context(), layout: LayoutContext::new() });
+            line(cx, &text, style, clusters)
+        })
+    } else {
+        FACED.with(|cell| {
+            let mut cell = cell.borrow_mut();
+            let at = match cell.iter().position(|(k, _)| *k == key) {
+                Some(at) => at,
+                None => {
+                    if cell.len() >= FACED_CONTEXTS {
+                        cell.remove(0);
+                    }
+                    let mut fonts = crate::fonts::font_context();
+                    for face in faces {
+                        // As blitz-dom registers a document's `@font-face` fonts (document.rs).
+                        let info_override =
+                            parley::fontique::FontInfoOverride { family_name: Some(face.family.as_str()), ..Default::default() };
+                        fonts.collection.register_fonts(face.data.clone(), Some(info_override));
+                    }
+                    cell.push((key, Context { fonts, layout: LayoutContext::new() }));
+                    cell.len() - 1
                 }
-                let mut fonts = crate::fonts::font_context();
-                for face in faces {
-                    // As blitz-dom registers a document's `@font-face` fonts (document.rs).
-                    let info_override =
-                        parley::fontique::FontInfoOverride { family_name: Some(face.family.as_str()), ..Default::default() };
-                    fonts.collection.register_fonts(face.data.clone(), Some(info_override));
-                }
-                cell.push((key, Context { fonts, layout: LayoutContext::new() }));
-                cell.len() - 1
+            };
+            line(&mut cell[at].1, &text, style, clusters)
+        })
+    };
+    if clusters && original.contains('\0') {
+        // `prepare` drops U+0000: the offsets name the text the caller gave.
+        let mut map = Vec::new();
+        let mut at = 0;
+        for c in original.chars() {
+            if c != '\0' {
+                map.extend((0..c.len_utf16()).map(|k| at + k));
             }
-        };
-        line(&mut cell[at].1, &text, style)
-    })
+            at += c.len_utf16();
+        }
+        map.push(at);
+        let last = map.len() - 1;
+        for c in &mut out.clusters {
+            c.start = map[c.start.min(last)];
+            c.end = map[c.end.min(last)];
+        }
+    }
+    out
 }
 
 /// One prepared line in `cx`.
-fn line(cx: &mut Context, text: &str, style: &TextStyle<'_>) -> TextLayout {
+fn line(cx: &mut Context, text: &str, style: &TextStyle<'_>, clusters: bool) -> TextLayout {
     if text.is_empty() {
         // No glyphs: the metrics of the font a space would use.
-        let space = shape(cx, " ", style);
+        let space = shape(cx, " ", style, false);
         return TextLayout {
             ascent: space.ascent,
             descent: space.descent,
@@ -198,11 +273,11 @@ fn line(cx: &mut Context, text: &str, style: &TextStyle<'_>) -> TextLayout {
             ..TextLayout::default()
         };
     }
-    let mut out = shape(cx, text, style);
+    let mut out = shape(cx, text, style, clusters);
     if out.runs.is_empty() {
         // No glyphs (empty text): the metrics of the font a space
         // would use.
-        let space = shape(cx, " ", style);
+        let space = shape(cx, " ", style, false);
         out.ascent = space.ascent;
         out.descent = space.descent;
         out.baselines = space.baselines;
@@ -241,11 +316,14 @@ fn small_caps(text: &str, variant_caps: &str) -> Option<(String, Vec<std::ops::R
 /// The share of the size synthesized small caps are drawn at (Chromium).
 const SMALL_CAPS_SCALE: f32 = 0.7;
 
-fn shape(cx: &mut Context, text: &str, style: &TextStyle<'_>) -> TextLayout {
+fn shape(cx: &mut Context, text: &str, style: &TextStyle<'_>, want_clusters: bool) -> TextLayout {
     let size = if style.size.is_finite() && style.size > 0.0 { style.size.min(10_000.0) } else { 10.0 };
     let caps = small_caps(text, style.variant_caps);
     let text = caps.as_ref().map_or(text, |(t, _)| t.as_str());
     let mut builder = cx.layout.ranged_builder(&mut cx.fonts, text, 1.0, false);
+    if let Some(rtl) = style.rtl {
+        builder.set_base_direction(if rtl { parley::BaseDirection::Rtl } else { parley::BaseDirection::Ltr });
+    }
     builder.push_default(StyleProperty::FontFamily(FontFamily::Source(Cow::Borrowed(style.family))));
     builder.push_default(StyleProperty::FontSize(size));
     builder.push_default(StyleProperty::FontWeight(FontWeight::new(style.weight.clamp(1.0, 1000.0))));
@@ -294,9 +372,48 @@ fn shape(cx: &mut Context, text: &str, style: &TextStyle<'_>) -> TextLayout {
             (Some(a), Some(b)) => Some(a.union(b)),
             (a, b) => a.or(b),
         };
+        if want_clusters {
+            // The run's clusters left to right: each takes the next glyphs of the run (a
+            // continuation of a ligature none) and its advance of the line.
+            let utf16 = utf16_offsets(text);
+            let mut at = f64::from(glyph_run.offset());
+            let mut next = 0;
+            for cluster in run.visual_clusters() {
+                let bytes = cluster.text_range();
+                let advance = f64::from(cluster.advance());
+                let count = cluster.glyphs().count().min(glyphs.len() - next);
+                let own = next..next + count;
+                next += count;
+                out.clusters.push(ClusterBox {
+                    start: utf16[bytes.start.min(text.len())],
+                    end: utf16[bytes.end.min(text.len())],
+                    x: at,
+                    width: advance,
+                    rtl: cluster.is_rtl(),
+                    run: out.runs.len(),
+                    ink: ink_bounds(&font, run.font_size(), &coords, &glyphs[own.clone()]),
+                    glyphs: own,
+                });
+                at += advance;
+            }
+        }
         out.runs.push(TextRun { font, size: run.font_size(), coords, glyphs, skew: run.synthesis().skew() });
     }
     out
+}
+
+/// UTF-16 offset of every byte offset of `text` that starts a character (and of its end).
+fn utf16_offsets(text: &str) -> Vec<usize> {
+    let mut offsets = vec![0; text.len() + 1];
+    let mut at = 0;
+    for (i, c) in text.char_indices() {
+        for slot in &mut offsets[i..i + c.len_utf8()] {
+            *slot = at;
+        }
+        at += c.len_utf16();
+    }
+    offsets[text.len()] = at;
+    offsets
 }
 
 /// The hanging and ideographic baselines of `font`'s `BASE` table at `size`
