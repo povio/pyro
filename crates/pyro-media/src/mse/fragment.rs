@@ -48,14 +48,16 @@ pub(super) fn parse(data: &[u8], moof: u64, payload: u64, tracks: &BTreeMap<u32,
             Some(1) => u64at(tfdt, 4)?,
             _ => return Err(Error::Unsupported),
         };
-        // Chrome's MP4 parser holds every timestamp as whole microseconds (a TimeDelta truncated
-        // towards zero from ticks / timescale), so the buffered range of a frame at 296850/90000 s
-        // starts at 3.298333, the 6-digit position WPT's manifests give and seeks use. Exact
-        // seconds would start it 0.3 us later and leave that seek outside the range.
-        let scale = i128::from(info.track.timescale);
-        let edit = (info.edit * 1e6).round() as i128;
-        let micros = |ticks: i128| ((ticks * 1_000_000 / scale) + edit) as f64 / 1e6;
-        let duration_micros = |ticks: u32| (i128::from(ticks) * 1_000_000 / scale).max(1) as f64 / 1e6;
+        // Timestamps are whole microseconds, rounded to the nearest, as Chrome's MP4 parser holds
+        // them: the frame at 296850/90000 s starts at 3.298333, the 6-digit position WPT's manifests
+        // give and seeks use (exact seconds would start it 0.3 us later, outside that seek). A frame's
+        // end is quantized the same way and its duration is the difference, so `pts + duration` is
+        // within half a microsecond of the exact end (SourceBuffer-appendWindowEnd-rounding.html
+        // compares `buffered.end` with the exact sum to 1 us; truncating pts and duration apart
+        // misses it by 1.3 us).
+        let scale = info.track.timescale as f64;
+        let edit = (info.edit * 1e6).round();
+        let micros = |ticks: i128| (ticks as f64 * 1e6 / scale).round() + edit;
         let first = spans.len();
         let mut offset = base;
         let mut last_delta: Option<u32> = None;
@@ -99,11 +101,13 @@ pub(super) fn parse(data: &[u8], moof: u64, payload: u64, tracks: &BTreeMap<u32,
                 if length as usize > MAX_BOX {
                     return Err(Error::Quota);
                 }
+                let pts_ticks = i128::from(time) + i128::from(cto);
+                let pts = micros(pts_ticks);
                 let sample = Sample {
                     track_id: id,
-                    dts: micros(i128::from(time)),
-                    pts: micros(i128::from(time) + i128::from(cto)),
-                    duration: duration_micros(delta),
+                    dts: micros(i128::from(time)) / 1e6,
+                    pts: pts / 1e6,
+                    duration: ((micros(pts_ticks + i128::from(delta)) - pts) / 1e6).max(1e-6),
                     key: sf & 0x10000 == 0,
                     data: Bytes::new(),
                     enc: None,
