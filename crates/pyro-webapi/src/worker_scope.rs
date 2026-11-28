@@ -173,6 +173,7 @@ pub(crate) struct WorkerStart {
     /// The owner document's permissions policy: a worker is subject to it (Permissions Policy "create a
     /// permissions policy for a worker"; the script is same-origin with the owner for the features gated here).
     policy: crate::permissions_policy::PermissionsPolicy,
+    usb: crate::usb::UsbHub,
     /// `new Worker(url, {type: 'module'})`: the script is a module.
     pub(crate) module: bool,
     /// `WorkerOptions.credentials`: a module worker's main script and every
@@ -254,6 +255,7 @@ impl WorkerStart {
             storage_top: page.storage_top.get(),
             storage_top_id: page.storage_top_id(),
             policy: page.permissions_policy.borrow().clone(),
+            usb: page.context_services().usb.clone(),
             module: false,
             credentials: Credentials::SameOrigin,
             referrer: None,
@@ -319,6 +321,7 @@ impl WorkerStart {
             storage_top: None,
             storage_top_id: page.storage_top_id(),
             policy: Default::default(),
+            usb: page.context_services().usb.clone(),
             module,
             credentials: Credentials::SameOrigin,
             referrer: None,
@@ -910,7 +913,7 @@ fn set_up(event_loop: &EventLoop<WorkerLoop>, start: WorkerStart) -> JsResult<(W
     page.set_cookie_context(start.cookie_partition_key.clone(), cookie_site);
     page.set_anonymous(start.anonymous.clone());
     page.set_context_services(Rc::new(crate::navigator_extras::ContextServices::for_worker(
-        start.permissions.clone(), start.web_locks.clone(), start.pressure.clone(), start.blob_urls.clone(),
+        start.permissions.clone(), start.web_locks.clone(), start.pressure.clone(), start.blob_urls.clone(), start.usb.clone(),
     )));
     page.set_origin_key_override(start.blob_origin.clone());
     page.set_storage_access_granted(start.storage_access);

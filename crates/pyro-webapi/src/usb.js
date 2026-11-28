@@ -16,6 +16,7 @@
   const EventC = Event, EventTargetC = EventTarget, MapC = Map, WeakMapC = WeakMap, ArrayC = Array;
   const dispatchEvent = EventTarget.prototype.dispatchEvent;
   const setTimeoutC = globalThis.setTimeout;
+  const reportError = globalThis.reportError;
   // A task, as the Testing API's own timers are (never a synchronous call).
   const defer = (f) => apply(setTimeoutC, globalThis, [f, 0]);
   const jsonStringify = JSON.stringify, jsonParse = JSON.parse;
@@ -657,7 +658,7 @@
         const convertedExclusions = exclusions === undefined ? [] : exclusions.map((f) => convertFilter(f, what));
         if (exclusions !== undefined && exclusions.length === 0) throw new TypeErrorC(`${what}: exclusionFilters must contain at least one filter if present.`);
         // The chooser is the Testing API's `onrequestdevice`: with none installed, nothing is chosen.
-        const answer = U.service ? U.service.choose(converted, convertedExclusions) : PromiseC.resolve(null);
+        const answer = choose(U, converted, convertedExclusions);
         return answer.then((id) => {
           const device = id === null ? undefined : U.known.get(id);
           if (device === undefined) throw dom('NotFoundError', 'No device selected.');
@@ -671,7 +672,7 @@
   }
   if (!isWindow) delete USB.prototype.requestDevice; // `[Exposed=Window]`
 
-  // The fake devices a context's `navigator.usb.test` made available: the consumer side of one context (`U`).
+  // The fake devices of this context's `U` (the consumer side): a device the hub announced becomes a USBDevice here.
   function makeDevice(U, id, info) {
     constructing = true;
     let device;
@@ -681,16 +682,15 @@
       deviceBusy: false, interfaceBusy: new Set(), disconnected: false, forgotten: false, configurations: null };
     devices.set(device, D);
     D.configurations = O.freeze(info.configurations.map((c) => new USBConfiguration(device, c.configurationValue)));
+    // This context now has its own connection to the fake device (it is told when the connection goes away).
+    if (U.route) native.wrap(U.route, id);
     return device;
   }
   // A device was added: it becomes known, and `connect` fires where the document may use WebUSB.
   function deviceAdded(U, id, info) {
-    if (!native.active() || !native.allowed(false)) return;
-    let device = U.known.get(id);
-    if (device === undefined) {
-      device = makeDevice(U, id, info);
-      U.known.set(id, device);
-    }
+    if (U.known.has(id) || !native.active() || !native.allowed(false)) return;
+    const device = makeDevice(U, id, info);
+    U.known.set(id, device);
     dispatch(U.usb, new USBConnectionEvent('connect', { device }));
   }
   // The device is gone: closed and disconnected, then `disconnect` fires.
@@ -703,6 +703,37 @@
     U.known.delete(id);
     if (native.active() && native.allowed(false)) dispatch(U.usb, new USBConnectionEvent('disconnect', { device }));
   }
+  // What the hub tells this realm (usb.rs): a device was added or removed by any context of the browser context, or a
+  // context that had a USBDevice for a fake device this realm added went away.
+  function notice(U, kind, id, json) {
+    if (kind === 'added') deviceAdded(U, id, jsonParse(json));
+    else if (kind === 'removed') deviceRemoved(U, id);
+    else if (kind === 'closed') {
+      const fake = U.fakes.get(id);
+      if (fake !== undefined && typeof fake.onclose === 'function') {
+        try { apply(fake.onclose, fake, []); } catch (e) { reportError(e); }
+      }
+    }
+  }
+  // The chooser of `requestDevice` is the Testing API's `onrequestdevice` of this realm: the fake device it answers with
+  // (`respondWith`), or null when none is installed or it answers with nothing.
+  function choose(U, filters, exclusionFilters) {
+    return new PromiseC((resolve) => {
+      const test = U.test;
+      const handler = test === null ? undefined : test.onrequestdevice;
+      if (typeof handler !== 'function') { resolve(null); return; }
+      const event = {
+        filters, exclusionFilters,
+        respondWith: (value) => {
+          PromiseC.resolve(value).then((fake) => {
+            const id = fakeIds.get(fake);
+            resolve(id !== undefined && U.known.has(id) ? id : null);
+          }, () => resolve(null));
+        },
+      };
+      try { apply(handler, test, [event]); } catch (_) { resolve(null); }
+    });
+  }
 
   // ---- the WebUSB Testing API ------------------------------------------------------------------------------
   const fakeIds = new WeakMapC();
@@ -713,50 +744,8 @@
     disconnect() {
       // In a task, so a test never relies on the device being gone at once (and after the task that adds it).
       defer(() => {
-        const entry = fakeIds.get(this);
-        if (entry !== undefined) entry.service.remove(entry.id);
-      });
-    }
-  }
-
-  // The fake devices and the contexts that see them. A context that called `initialize()` owns one and sees its devices.
-  class Service {
-    constructor(owner) {
-      this.owner = owner;
-      this.nextId = 0;
-      this.devices = new MapC();    // id -> { info, fake }
-      this.consumers = new Set();   // each { added(id, info), removed(id) }
-    }
-    add(fake, init) {
-      const id = `${this.nextId++}`;
-      const info = normalize(init);
-      this.devices.set(id, { info, fake });
-      fakeIds.set(fake, { service: this, id });
-      for (const c of [...this.consumers]) c.added(id, info);
-    }
-    remove(id) {
-      if (!this.devices.delete(id)) return;
-      for (const c of [...this.consumers]) c.removed(id);
-    }
-    removeAll() {
-      for (const id of [...this.devices.keys()]) this.remove(id);
-    }
-    // The user's pick for a chooser request: the fake device `onrequestdevice` answers with, or null.
-    choose(filters, exclusionFilters) {
-      return new PromiseC((resolve) => {
-        const test = this.owner; // the realm's navigator.usb.test
-        const handler = test.onrequestdevice;
-        if (typeof handler !== 'function') { resolve(null); return; }
-        const event = {
-          filters, exclusionFilters,
-          respondWith: (value) => {
-            PromiseC.resolve(value).then((fake) => {
-              const entry = fakeIds.get(fake);
-              resolve(entry !== undefined && entry.service === this && this.devices.has(entry.id) ? entry.id : null);
-            }, () => resolve(null));
-          },
-        };
-        try { apply(handler, test, [event]); } catch (_) { resolve(null); }
+        const id = fakeIds.get(this);
+        if (id !== undefined) native.remove(id);
       });
     }
   }
@@ -786,30 +775,43 @@
     }
     initialize() {
       const U = brand(tests, this, () => new TypeErrorC('Illegal invocation'));
-      if (U.service === null) {
-        U.service = new Service(this);
-        U.service.consumers.add({
-          added: (id, info) => deviceAdded(U, id, info),
-          removed: (id) => deviceRemoved(U, id),
-        });
-      }
+      U.initialized = true;
       return PromiseC.resolve();
+    }
+    // Every context of the browser context sees the devices (the hub, usb.rs), so a context is attached once it has
+    // loaded: an iframe's `load` (when its document is not there yet) is what this waits for.
+    attachToContext(context) {
+      const U = brand(tests, this, () => new TypeErrorC('Illegal invocation'));
+      if (!U.initialized) throw new Error('Call initialize() before attachToContext().');
+      return new PromiseC((resolve) => {
+        let pending = false;
+        try {
+          if (typeof HTMLIFrameElement === 'function' && context instanceof HTMLIFrameElement) {
+            const doc = context.contentDocument;
+            pending = doc === null || doc.URL === 'about:blank' ? context.getAttribute('src') !== null && context.getAttribute('src') !== 'about:blank' : doc.readyState !== 'complete';
+          }
+        } catch (_) { pending = false; /* another origin: it has its document */ }
+        if (pending) context.addEventListener('load', () => resolve(), { once: true });
+        else defer(resolve);
+      });
     }
     addFakeDevice(deviceInit) {
       const U = brand(tests, this, () => new TypeErrorC('Illegal invocation'));
-      if (U.service === null) throw new Error('Call initialize() before addFakeDevice().');
-      const service = U.service;
+      if (!U.initialized) throw new Error('Call initialize() before addFakeDevice().');
       const fake = new FakeUSBDevice();
-      // In a timer, so a test never relies on the device being there at once.
-      defer(() => service.add(fake, deviceInit));
+      // In a task, so a test never relies on the device being there at once.
+      defer(() => {
+        const id = native.add(U.route, jsonStringify(normalize(deviceInit)));
+        fakeIds.set(fake, id);
+        U.fakes.set(id, fake);
+      });
       return fake;
     }
     reset() {
       const U = brand(tests, this, () => new TypeErrorC('Illegal invocation'));
-      if (U.service === null) throw new Error('Call initialize() before reset().');
-      const service = U.service;
+      if (!U.initialized) throw new Error('Call initialize() before reset().');
       return new PromiseC((resolve) => {
-        defer(() => { service.removeAll(); resolve(); });
+        defer(() => { native.removeAll(U.route); resolve(); });
       });
     }
   }
@@ -855,14 +857,20 @@
   }
 
   // ---- the realm's navigator.usb ---------------------------------------------------------------------------------
-  const U = { usb: null, known: new MapC(), service: null };
+  const U = { usb: null, known: new MapC(), test: null, route: 0, initialized: false, fakes: new MapC() };
   constructing = true;
   try { U.usb = new USB(); } finally { constructing = false; }
   usbs.set(U.usb, U);
   if (native.testApis()) {
     const test = new USBTest();
     tests.set(test, U);
+    U.test = test;
     define(U.usb, 'test', { value: test, writable: true, enumerable: true, configurable: true });
+    // Join the browser context's fake devices; those there already are this context's devices too (no `connect`).
+    U.route = native.register((kind, id, json) => notice(U, kind, id, json));
+    for (const [id, info] of jsonParse(native.list())) {
+      if (!U.known.has(id)) U.known.set(id, makeDevice(U, id, info));
+    }
   }
 
   return {

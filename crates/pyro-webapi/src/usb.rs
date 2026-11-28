@@ -12,12 +12,24 @@
 //! would on a real device. The test object exists only when the embedder turns test APIs on with
 //! `PYRO_TEST_APIS=1` in the environment (the way Chrome keeps its MojoJS test bindings off in production): a production
 //! page never sees `navigator.usb.test`.
+//!
+//! The fake devices live in a [`UsbHub`] of the browser context (`ContextServices::usb`), shared with its workers, so a
+//! device added by the test page is seen by the page's iframes and workers too (what Chrome's `attachToContext` does with
+//! Mojo pipes). Only the list of devices and the notices (a device was added, removed, or a context that had it
+//! went away) are shared; a `USBDevice`'s open/configured/claimed state is each context's own, as in Chrome, where every
+//! context has its own pipe to the device. Notices are delivered as tasks of the receiving context's event loop.
 
-use pyro_js::{ClassDef, JsClass, JsError, JsResult, Object, Scope, Value};
-use std::rc::Rc;
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::rc::{Rc, Weak};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::ThreadId;
+
+use pyro_js::{ClassDef, JsClass, JsError, JsResult, Object, Persistent, Scope, Value, WeakRealm};
+use rustc_hash::FxHashMap;
 
 use crate::lazy_module::LazyModule;
-use crate::page::PageDom;
+use crate::page::{PageDom, RemotePoster};
 use crate::window::WindowHost;
 
 pub(crate) static MODULE: LazyModule = LazyModule {
@@ -150,10 +162,277 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         })?
         .value(),
     )?;
+    // register(handler) -> route: the realm takes part in the context's fake devices; handler(kind, id, info) later
+    // gets 'added' (id, the device's JSON), 'removed' (id, JSON) and 'closed' (id: the fake device this realm added was
+    // closed by a context that went away).
+    native.set_atom(
+        "register",
+        s.function("register", |s, _, args| {
+            let page = crate::target::page_of(s)?;
+            let route = page.context_services().usb.register(page.remote_poster());
+            let id = route.id;
+            ROUTES.with(|routes| {
+                routes.borrow_mut().insert(
+                    id,
+                    Local {
+                        page_id: page.id(),
+                        page: Rc::downgrade(&page),
+                        realm: s.realm().downgrade(),
+                        handler: Rc::new(Persistent::new(s, args.get(0))),
+                    },
+                )
+            });
+            Ok(s.number(id as f64))
+        })?
+        .value(),
+    )?;
+    // add(route, json) -> id: a fake device, owned by the realm's route; every route is told.
+    native.set_atom(
+        "add",
+        s.function("add", |s, _, args| {
+            let page = crate::target::page_of(s)?;
+            let info: Arc<str> = args.get(1).to_string()?.into();
+            let (id, wake) = page.context_services().usb.add(args.get(0).to_number()? as u64, info);
+            dispatch(wake, true);
+            Ok(s.number(id as f64))
+        })?
+        .value(),
+    )?;
+    native.set_atom(
+        "remove",
+        s.function("remove", |s, _, args| {
+            let wake = crate::target::page_of(s)?.context_services().usb.remove(args.get(0).to_number()? as u64);
+            dispatch(wake, true);
+            Ok(s.undefined())
+        })?
+        .value(),
+    )?;
+    // removeAll(route): removes the devices that route added.
+    native.set_atom(
+        "removeAll",
+        s.function("removeAll", |s, _, args| {
+            let wake = crate::target::page_of(s)?.context_services().usb.remove_all(args.get(0).to_number()? as u64);
+            dispatch(wake, true);
+            Ok(s.undefined())
+        })?
+        .value(),
+    )?;
+    // list() -> JSON `[[id, info], ...]` of the devices there are now.
+    native.set_atom(
+        "list",
+        s.function("list", |s, _, _| Ok(s.string(&crate::target::page_of(s)?.context_services().usb.list_json())))?.value(),
+    )?;
+    // wrap(route, id): the realm made its `USBDevice` for the fake device `id` (its context now has a pipe to it).
+    native.set_atom(
+        "wrap",
+        s.function("wrap", |s, _, args| {
+            crate::target::page_of(s)?.context_services().usb.wrap(args.get(0).to_number()? as u64, args.get(1).to_number()? as u64);
+            Ok(s.undefined())
+        })?
+        .value(),
+    )?;
     // activation(): the document has transient user activation (`requestDevice` needs it; it is not consumed).
     native.set_atom(
         "activation",
         s.function("activation", |s, _, _| Ok(s.boolean(crate::target::page_of(s)?.has_transient_activation())))?.value(),
     )?;
     Ok(native)
+}
+
+// ---- the fake devices of a browser context ------------------------------------------------------------------
+
+/// What one route is told.
+enum Notice {
+    Added(u64, Arc<str>),
+    Removed(u64, Arc<str>),
+    /// The context that had made a `USBDevice` for the fake device went away: `FakeUSBDevice.onclose`.
+    Closed(u64),
+}
+
+/// A realm's connection to the hub. Notices wait in its inbox until the realm's thread takes them.
+pub(crate) struct Route {
+    id: u64,
+    thread: ThreadId,
+    poster: Option<RemotePoster>,
+    inbox: Mutex<VecDeque<Notice>>,
+}
+
+struct Device {
+    id: u64,
+    owner: u64,
+    info: Arc<str>,
+}
+
+#[derive(Default)]
+struct Inner {
+    next_device: u64,
+    next_route: u64,
+    devices: Vec<Device>,
+    routes: Vec<Arc<Route>>,
+    /// (route, device): the route's realm made a `USBDevice` for the device.
+    wrapped: Vec<(u64, u64)>,
+}
+
+/// The fake devices of a browser context, shared by its pages and workers (`ContextServices::usb`). Its methods give the
+/// routes to wake once the lock is released ([`dispatch`]); nothing here runs script.
+#[derive(Clone, Default)]
+pub struct UsbHub(Arc<Mutex<Inner>>);
+
+impl UsbHub {
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn register(&self, poster: Option<RemotePoster>) -> Arc<Route> {
+        let mut inner = self.lock();
+        inner.next_route += 1;
+        let route = Arc::new(Route { id: inner.next_route, thread: std::thread::current().id(), poster, inbox: Mutex::default() });
+        inner.routes.push(route.clone());
+        route
+    }
+
+    fn tell_all(inner: &Inner, notice: impl Fn() -> Notice) -> Vec<Arc<Route>> {
+        inner
+            .routes
+            .iter()
+            .map(|route| {
+                route.inbox.lock().unwrap_or_else(|e| e.into_inner()).push_back(notice());
+                route.clone()
+            })
+            .collect()
+    }
+
+    fn add(&self, owner: u64, info: Arc<str>) -> (u64, Vec<Arc<Route>>) {
+        let mut inner = self.lock();
+        inner.next_device += 1;
+        let id = inner.next_device;
+        inner.devices.push(Device { id, owner, info: info.clone() });
+        let wake = Self::tell_all(&inner, || Notice::Added(id, info.clone()));
+        (id, wake)
+    }
+
+    fn remove_locked(inner: &mut Inner, id: u64) -> Vec<Arc<Route>> {
+        let Some(at) = inner.devices.iter().position(|d| d.id == id) else { return Vec::new() };
+        let device = inner.devices.remove(at);
+        // The contexts' pipes to a removed device are closed by the removal itself, not by their going away.
+        inner.wrapped.retain(|&(_, d)| d != id);
+        Self::tell_all(inner, || Notice::Removed(id, device.info.clone()))
+    }
+
+    fn remove(&self, id: u64) -> Vec<Arc<Route>> {
+        Self::remove_locked(&mut self.lock(), id)
+    }
+
+    /// Removes the devices `owner` added (the Testing API's `reset()` is its own, not the context's).
+    fn remove_all(&self, owner: u64) -> Vec<Arc<Route>> {
+        let mut inner = self.lock();
+        let ids: Vec<u64> = inner.devices.iter().filter(|d| d.owner == owner).map(|d| d.id).collect();
+        ids.into_iter().flat_map(|id| Self::remove_locked(&mut inner, id)).collect()
+    }
+
+    fn wrap(&self, route: u64, id: u64) {
+        let mut inner = self.lock();
+        if inner.devices.iter().any(|d| d.id == id) && !inner.wrapped.contains(&(route, id)) {
+            inner.wrapped.push((route, id));
+        }
+    }
+
+    /// `[[id, info], ...]`: each info is the JSON the device was added with.
+    fn list_json(&self) -> String {
+        let inner = self.lock();
+        let items: Vec<String> = inner.devices.iter().map(|d| format!("[{},{}]", d.id, d.info)).collect();
+        format!("[{}]", items.join(","))
+    }
+
+    /// The route's context is gone: the devices it added go with it, and the owners of the devices it had made
+    /// `USBDevice`s for are told those were closed.
+    fn unregister(&self, route: u64) -> Vec<Arc<Route>> {
+        let mut inner = self.lock();
+        inner.routes.retain(|r| r.id != route);
+        let owned: Vec<u64> = inner.devices.iter().filter(|d| d.owner == route).map(|d| d.id).collect();
+        let mut wake: Vec<Arc<Route>> = owned.into_iter().flat_map(|id| Self::remove_locked(&mut inner, id)).collect();
+        let closed: Vec<u64> = inner.wrapped.iter().filter(|&&(r, _)| r == route).map(|&(_, d)| d).collect();
+        inner.wrapped.retain(|&(r, _)| r != route);
+        for id in closed {
+            let Some(owner) = inner.devices.iter().find(|d| d.id == id).map(|d| d.owner) else { continue };
+            if let Some(owner) = inner.routes.iter().find(|r| r.id == owner) {
+                owner.inbox.lock().unwrap_or_else(|e| e.into_inner()).push_back(Notice::Closed(id));
+                wake.push(owner.clone());
+            }
+        }
+        wake
+    }
+}
+
+/// A route's realm, on the thread that made it.
+struct Local {
+    page_id: u64,
+    page: Weak<PageDom>,
+    realm: WeakRealm,
+    handler: Rc<Persistent>,
+}
+
+thread_local! {
+    static ROUTES: RefCell<FxHashMap<u64, Local>> = RefCell::default();
+}
+
+/// Runs the routes' pending notice on their own threads: on this thread at once when `now` (the Testing API's calls, which
+/// run from a task of their own, tell their contexts in it, as Chrome's mock does) or as a task of the page's loop when
+/// not (a document going away must not run another one's script inside its teardown), through the route's poster on
+/// another thread.
+fn dispatch(wake: Vec<Arc<Route>>, now: bool) {
+    for route in wake {
+        if route.thread == std::thread::current().id() {
+            if now {
+                deliver(&route);
+                continue;
+            }
+            let page = ROUTES.with(|routes| routes.borrow().get(&route.id).and_then(|local| local.page.upgrade()));
+            if let Some(page) = page {
+                page.post_task(Box::new(move || deliver(&route)));
+            }
+        } else if let Some(post) = route.poster.clone() {
+            post(Box::new(move || deliver(&route)));
+        }
+    }
+}
+
+fn deliver(route: &Route) {
+    let Some(notice) = route.inbox.lock().unwrap_or_else(|e| e.into_inner()).pop_front() else { return };
+    let target = ROUTES.with(|routes| routes.borrow().get(&route.id).map(|local| (local.realm.clone(), local.handler.clone())));
+    let Some((realm, handler)) = target else { return };
+    let Some(realm) = realm.upgrade() else { return };
+    let Ok(s) = realm.scope() else { return };
+    let Some(handler) = handler.get(&s).as_object() else { return };
+    let args = match notice {
+        Notice::Added(id, info) => [s.string("added"), s.number(id as f64), s.string(&info)],
+        Notice::Removed(id, info) => [s.string("removed"), s.number(id as f64), s.string(&info)],
+        Notice::Closed(id) => [s.string("closed"), s.number(id as f64), s.string("")],
+    };
+    if let Err(error) = handler.call(None, &args) {
+        s.report_exception(&error);
+    }
+}
+
+/// The document `page` goes away: its routes leave the hub (see [`UsbHub::unregister`]).
+pub(crate) fn dispose(page: &PageDom) {
+    let ids: Vec<u64> = ROUTES.with(|routes| {
+        let routes = routes.borrow();
+        if routes.is_empty() {
+            return Vec::new();
+        }
+        routes.iter().filter(|(_, local)| local.page_id == page.id()).map(|(id, _)| *id).collect()
+    });
+    for id in ids {
+        let local = ROUTES.with(|routes| routes.borrow_mut().remove(&id));
+        if local.is_some() {
+            let wake = page.context_services().usb.unregister(id);
+            drop(local);
+            dispatch(wake, false);
+        }
+    }
+}
+
+pub(crate) fn thread_leftover() -> Option<&'static str> {
+    ROUTES.with(|routes| !routes.borrow().is_empty()).then_some("usb::ROUTES")
 }

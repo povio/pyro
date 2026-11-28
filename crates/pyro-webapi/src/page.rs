@@ -1833,6 +1833,7 @@ impl PageDom {
         crate::worker::dispose(self);
         crate::message_channel::dispose(self);
         crate::web_locks::dispose(self);
+        crate::usb::dispose(self);
         drop(self.paint_worklet.take());
         crate::audio_worklet::dispose(self);
         crate::service_worker::client_gone(self);

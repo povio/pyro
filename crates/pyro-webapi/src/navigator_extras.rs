@@ -245,6 +245,8 @@ pub struct ContextServices {
     pub(crate) payment_sheets: RefCell<Vec<crate::payment::Sheet>>,
     /// FedCM: login status, connected accounts, the dialog (`crate::fedcm`).
     pub(crate) fedcm: RefCell<crate::fedcm::State>,
+    /// The WebUSB Testing API's fake devices (`crate::usb`), shared with the context's workers.
+    pub(crate) usb: crate::usb::UsbHub,
     /// Bounce Tracking Mitigations: the sites its top-level navigations bounced through and the ones
     /// the user activated (`crate::bounce_tracking`).
     pub(crate) bounce: RefCell<crate::bounce_tracking::BounceTracker>,
@@ -273,8 +275,9 @@ impl ContextServices {
         web_locks: crate::web_locks::LockService,
         pressure: crate::pressure::PressureHub,
         blob_urls: crate::url::BlobUrlStore,
+        usb: crate::usb::UsbHub,
     ) -> Self {
-        Self { permissions, web_locks, pressure, blob_urls, ..Self::default() }
+        Self { permissions, web_locks, pressure, blob_urls, usb, ..Self::default() }
     }
 
     /// The context's pressure sources: what `PressureObserver` reads and `Emulation.setPressure*Override` drives.
