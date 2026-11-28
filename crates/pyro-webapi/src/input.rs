@@ -3841,6 +3841,61 @@ fn press_selects_text(dom: &Dom, target: NodeId) -> bool {
     true
 }
 
+/// The text of the selection of text control `el`, when it is not empty.
+fn control_selected_text(dom: &Dom, el: NodeId) -> Option<String> {
+    if !is_text_control(dom, el) {
+        return None;
+    }
+    let (start, end) = dom.selection(el).ok().filter(|(s, e)| s < e)?;
+    let value = dom.value(el).ok()?;
+    let units: Vec<u16> = value.encode_utf16().collect();
+    let text = units.get(start as usize..(end as usize).min(units.len()))?;
+    Some(String::from_utf16_lossy(text))
+}
+
+/// The text of the document selection when the point (`x`, `y`) on `target` is on a word inside it:
+/// what a drag from there carries. (Text controls keep their own selection: [`control_selection_drag`].)
+fn doc_selection_drag(page: &Rc<PageDom>, target: NodeId, x: f64, y: f64) -> Option<String> {
+    let (a, f) = crate::editing::selection(page)?;
+    let (start, end) = {
+        let dom = page.dom.borrow();
+        // (Editable content places its caret at the press: no selection is left to drag.)
+        if crate::editing::editing_host(&dom, target).is_some() || !press_selects_text(&dom, target) {
+            return None;
+        }
+        let (start, end) = if crate::range::compare_boundary_points_dom(&dom, a, f) <= 0 { (a, f) } else { (f, a) };
+        if start == end {
+            return None;
+        }
+        let layout = page.layout();
+        let (node, offset, on_text) = layout.caret_from_point(&dom, target, x, y, &|_| true)?;
+        let at = (node, offset);
+        if !on_text
+            || crate::range::compare_boundary_points_dom(&dom, start, at) > 0
+            || crate::range::compare_boundary_points_dom(&dom, at, end) > 0
+        {
+            return None;
+        }
+        (start, end)
+    };
+    let text = crate::edit_commands::selection_text(page, start, end);
+    (!text.is_empty()).then_some(text)
+}
+
+/// The text control a press at `m` on `target` lands on the selected text of: its selection is what
+/// a drag from there carries (`text/plain`), dragstart going to the control.
+fn control_selection_drag(page: &Rc<PageDom>, target: NodeId, m: &MouseInput) -> Option<NodeId> {
+    let dom = page.dom.borrow();
+    let (start, end) = dom.selection(target).ok().filter(|(s, e)| s < e)?;
+    control_selected_text(&dom, target)?;
+    let layout = page.layout();
+    layout
+        .value_range_rects(&dom, target, start, end)
+        .iter()
+        .any(|r| m.x >= r.x && m.x < r.x + r.width && m.y >= r.y && m.y < r.y + r.height)
+        .then_some(target)
+}
+
 /// Whether a press at `m` on `target` is on a word of the text of an editing host or a textarea that
 /// `source` (the draggable element the press would drag) is, or contains. A `draggable` element
 /// inside the host does not count: it is dragged as usual. An `<input>` is not part of this: Chrome
@@ -4230,6 +4285,16 @@ fn dispatch_mouse_inner(
             // instead of dragging the host, or an element around it, even when that is
             // `draggable` (Chrome; a press on its border or padding still drags).
             let source = source.filter(|&s| !press_on_editable_text(page, s, drag_hit, m));
+            // A press on the selected text of a text control drags that selection (Blink checks the
+            // selection before any `draggable` element), whatever its own `draggable` says.
+            // (A double or triple press and a shift press select, they do not drag.)
+            let source = if m.button == MouseButton::Left && pd && md && m.click_count <= 1 && !m.modifiers.shift {
+                control_selection_drag(page, drag_hit, m)
+                    .or_else(|| doc_selection_drag(page, drag_hit, m.x, m.y).map(|_| drag_hit))
+                    .or(source)
+            } else {
+                source
+            };
             page.drag_candidate.set(source.map(|s| (s, m.x, m.y)));
             // Default action of mousedown: focus the nearest focusable ancestor.
             if pd && md && !pseudo_focused {
@@ -4327,7 +4392,14 @@ fn dispatch_mouse_inner(
             if m.button == MouseButton::Left {
                 range_release(page);
             }
-            page.drag_candidate.set(None);
+            // A press on selected document text that did not become a drag is a click in it: the
+            // selection collapses to the caret there (it waited, for the drag, at the press).
+            if let Some((src, x0, y0)) = page.drag_candidate.take() {
+                let plain = drag_source(&page.dom.borrow(), src).is_none();
+                if plain && !page.is_disposed() && doc_selection_drag(page, src, x0, y0).is_some() {
+                    text_select_press(page, src, &MouseInput { x: x0, y: y0, ..m.clone() });
+                }
+            }
             page.text_drag.set(None);
             // A release while another button stays down is a `pointermove` carrying the released
             // button: no `pointerup`, the pointer capture stays, and the click goes with the last
@@ -5551,6 +5623,13 @@ fn start_drag(page: &Rc<PageDom>, pointer_target: NodeId, m: &MouseInput) -> Opt
     let mut defaults = link_items(page, source);
     if defaults.is_empty() {
         defaults = image_items(page, source);
+    }
+    if defaults.is_empty() {
+        // The selected text of a text control, or of the document, under the press.
+        let text = control_selected_text(&page.dom.borrow(), source).or_else(|| doc_selection_drag(page, source, x0, y0));
+        if let Some(text) = text {
+            defaults = vec![DragItem { mime_type: "text/plain".into(), data: text, title: None, base_url: None }];
+        }
     }
     let strings: Vec<_> = defaults.iter().map(|i| (i.mime_type.clone(), i.data.clone())).collect();
     let transfer = Rc::new(NativeTransfer::new(page, &strings, "uninitialized", Mode::ReadWrite)?);

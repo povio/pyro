@@ -355,6 +355,22 @@ impl EngineHost {
                 if let Some((source, data)) = native {
                     // The document that last had the drag over it (the source's, to begin with).
                     let was_over = self.pages.get_mut(&cmd.page).and_then(|state| state.native_drag_over.take());
+                    if kind != MouseKind::Pressed && kind != MouseKind::Wheel && source.is_disposed() {
+                        // The source document went away (a reload or navigation in `dragstart`): Chrome's drag
+                        // belongs to the tab and goes on. The document now under the pointer gets it as a drag
+                        // entering from outside, with the data the source left, and the drop lands there.
+                        let result = match kind {
+                            MouseKind::Moved => input::dispatch_drag(&page, DragKind::Over, mouse.x, mouse.y, &data, mouse.modifiers),
+                            _ => input::dispatch_drag(&page, DragKind::Drop, mouse.x, mouse.y, &data, mouse.modifiers),
+                        };
+                        if kind == MouseKind::Moved && result.is_ok() {
+                            if let Some(state) = self.pages.get_mut(&cmd.page) {
+                                state.native_drag = Some((page.clone(), data));
+                                state.native_drag_over = Some(page.clone());
+                            }
+                        }
+                        return Ok(Some(json!({})));
+                    }
                     if source.is_disposed() || kind == MouseKind::Pressed {
                         let _ = input::dispatch_drag(&source, DragKind::Cancel, mouse.x, mouse.y, &data, mouse.modifiers);
                         if let Some(over) = was_over.filter(|o| !Rc::ptr_eq(o, &source) && !o.is_disposed()) {
