@@ -2176,6 +2176,7 @@ impl JsClass for WorkerNavigator {
         def.getter("onLine", |s, _ua| Ok(s.boolean(true)));
         def.getter("language", |s, _ua| Ok(s.string("en-US")));
         def.getter("locks", |s, _ua| crate::web_locks::locks(s, &crate::target::page_of(s)?));
+        def.getter("usb", |s, _ua| crate::usb::usb(s, &crate::target::page_of(s)?));
         def.getter("storage", |s, _ua| crate::storage_manager::storage(s, &crate::target::page_of(s)?));
         def.getter("permissions", |s, _ua| crate::navigator_extras::member(s, &crate::target::page_of(s)?, "permissions"));
         def.getter("storageBuckets", |s, _ua| crate::storage_buckets::manager(s, &crate::target::page_of(s)?));
@@ -2363,6 +2364,7 @@ fn install(s: &Scope<'_>, page: &Rc<PageDom>, global: &str) -> JsResult<()> {
     if secure_worker(s) == Some(true) {
         crate::storage_manager::install_worker_file_system_globals(s)?;
         install_lock_interfaces(s)?;
+        crate::usb::install_worker(s)?;
         if s.global_data::<DedicatedWorkerGlobalScope>().is_some() {
             crate::audio_decoder::install_worker(s)?;
             crate::audio_encoder::install_worker(s)?;
@@ -2379,6 +2381,7 @@ fn install(s: &Scope<'_>, page: &Rc<PageDom>, global: &str) -> JsResult<()> {
     } else if let Some(class) = s.global().get_atom("WorkerNavigator")?.as_object() {
         if let Some(proto) = class.get_atom("prototype")?.as_object() {
             proto.delete("locks")?;
+            proto.delete("usb")?;
             proto.delete("storageBuckets")?;
             proto.delete("deviceMemory")?;
         }

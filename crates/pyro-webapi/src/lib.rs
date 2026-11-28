@@ -181,6 +181,7 @@ pub mod url;
 mod url_pattern;
 pub use url_pattern::{href_matches, PatternInput};
 pub mod url_search_params;
+mod usb;
 mod user_activation;
 pub mod util;
 pub mod validity;

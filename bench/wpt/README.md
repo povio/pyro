@@ -843,6 +843,11 @@ gaps (no `navigator.userActivation`; `mouseenter.composed` is true; no mouseover
 under a still pointer) and `uievents/mouse/cancel-mousedown-in-subframe.html` times out; `auxclick_event.html` passes
 since click counting. Six wai-aria/accname/html-aam pages: 46 of 52 subtests pass.
 
+Spec test APIs (`navigator.usb.test`, the WebUSB Testing API) are what Chrome's WPT runs get from
+`--enable-blink-features=MojoJS,MojoJSTest`: pyro exposes them only when its environment has `PYRO_TEST_APIS=1`, which
+`run.mjs` sets for the browser it starts. A browser launched without it (every production page) has no
+`navigator.usb.test`. The helpers (`webusb/resources/usb-helpers.js`) find the object and skip the Chromium polyfill.
+
 ## Crashtests
 
 A WPT crashtest is a page that once crashed a browser: it passes when the browser loads it, paints it and is still
