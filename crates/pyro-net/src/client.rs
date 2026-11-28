@@ -1547,7 +1547,13 @@ fn http_client(
     // HTTP/1 header names go out Title-Case (`Origin`, `Referer`, `X-Empty`), as Chrome writes them and as WPT's echo
     // handlers compare them (fetch/api/basic/request-headers-case, xhr/setrequestheader-*, xhr/open-referer). `http`
     // lowercases every `HeaderName`, so without this hyper writes `origin:`; HTTP/2 lowercases on the wire anyway.
-    Client::builder(TokioExecutor::new()).pool_idle_timeout(Duration::from_secs(30)).http1_title_case_headers(true).build(connector)
+    // hyper stops at 100 response headers ("message head is too large"); Chrome limits the head's bytes only, and WPT
+    // fetch/api/headers/header-values reads 254 echoed headers back. The head is still capped by the 400 KB buffer.
+    Client::builder(TokioExecutor::new())
+        .pool_idle_timeout(Duration::from_secs(30))
+        .http1_title_case_headers(true)
+        .http1_max_headers(1024)
+        .build(connector)
 }
 
 /// Every client of the process, for [`suspend_for_fork`].

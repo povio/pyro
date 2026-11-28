@@ -1166,6 +1166,25 @@ fn response_header_values_keep_control_bytes_but_not_nul_cr_lf() {
     }
 }
 
+/// hyper's default stops a response head at 100 headers; Chromium has no such limit and WPT
+/// fetch/api/headers/header-values reads 254 echoed headers.
+#[test]
+fn a_response_may_carry_more_than_a_hundred_headers() {
+    let mut head = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n".to_vec();
+    for i in 0..300 {
+        head.extend_from_slice(format!("X-H{i}: v{i}\r\n").as_bytes());
+    }
+    head.extend_from_slice(b"\r\n");
+    let port = start_raw_server(Box::leak(head.into_boxed_slice()));
+    let c = NetClient::new(NetConfig::default()).unwrap();
+    let url = Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
+    let (k, head, _, e) = collect(&c, Request::get(url, Destination::Fetch));
+    assert_eq!((k, e), (vec!["response 200".to_owned(), "finished".to_owned()], None));
+    let head = head.unwrap();
+    assert_eq!(head.headers.get("x-h299").unwrap().as_bytes(), b"v299");
+    assert_eq!(head.headers.len(), 301);
+}
+
 fn header_lines(c: &NetClient, req: Request) -> Vec<String> {
     let (_, _, b, e) = collect(c, req);
     assert_eq!(e, None);
