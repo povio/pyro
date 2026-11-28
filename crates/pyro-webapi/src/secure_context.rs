@@ -15,6 +15,7 @@ const GLOBALS: &[&str] = &[
     "MediaDevices", "MediaDeviceInfo", "InputDeviceInfo",
     "FontData", "queryLocalFonts",
     "MediaKeySystemAccess", "MediaKeys", "MediaKeySession", "MediaKeyStatusMap", "MediaKeyMessageEvent",
+    "PaymentRequest", "PaymentResponse", "PaymentRequestUpdateEvent", "PaymentMethodChangeEvent",
     "Credential",
     "CredentialsContainer",
     "PasswordCredential",

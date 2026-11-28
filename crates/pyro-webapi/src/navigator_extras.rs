@@ -239,6 +239,9 @@ pub struct ContextServices {
     pub(crate) webauthn: RefCell<crate::webauthn::State>,
     /// The virtual sensors (`crate::sensors`).
     pub(crate) sensors: RefCell<crate::sensors::SensorHub>,
+    /// The page id of the document whose payment request is showing, 0 when none is: the user agent's
+    /// "payment request is showing" flag, held for the whole context (`crate::payment`).
+    pub(crate) payment_showing: Cell<u64>,
     /// Bounce Tracking Mitigations: the sites its top-level navigations bounced through and the ones
     /// the user activated (`crate::bounce_tracking`).
     pub(crate) bounce: RefCell<crate::bounce_tracking::BounceTracker>,

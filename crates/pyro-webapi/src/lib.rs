@@ -81,6 +81,7 @@ mod font_access;
 mod media_capabilities;
 mod network_information;
 mod eme;
+mod payment;
 pub mod pressure;
 mod credentials;
 pub mod credentialless;
