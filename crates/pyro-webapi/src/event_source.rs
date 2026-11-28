@@ -186,8 +186,10 @@ fn start(
     let fatal_scheme = !matches!(url.scheme(), "http" | "https");
     let mut request = Request::get(url, Destination::EventSource);
     request.credentials = if with_credentials { Credentials::Include } else { Credentials::SameOrigin };
+    // "no-store": the network layer adds the `Cache-Control: no-cache` and `Pragma: no-cache` of Fetch's
+    // HTTP-network-or-cache fetch itself, after the CORS preflight decision; a header put in the list here
+    // would count as an author header and make every cross-origin connection preflight (and fail).
     request.cache = pyro_net::CacheMode::NoStore;
-    request.headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     if !last_event_id.is_empty() {
         // The id is UTF-8 (it never holds NUL, CR or LF).
         if let Ok(v) = HeaderValue::from_bytes(last_event_id.as_bytes()) {
@@ -318,6 +320,35 @@ fn pump(id: RequestId) {
 
 fn forget(id: RequestId) {
     SOURCES.with(|m| m.borrow_mut().remove(&id));
+}
+
+/// HTML "abort a document" (`window.stop()`): the document's fetches are cancelled and what they had
+/// delivered but not yet reported is discarded; an EventSource whose connection ends so fails it for good
+/// (an `error` event, `readyState` CLOSED, no reconnection), as in Chrome. The `error` is queued, not fired
+/// here: this runs inside the script that called `stop()`.
+pub(crate) fn stop_document(page: &Rc<PageDom>) {
+    let mine: Vec<(RequestId, Arc<Mutex<Queue>>)> = SOURCES.with(|m| {
+        m.borrow()
+            .iter()
+            .filter(|(_, source)| std::ptr::eq(source.page.as_ptr(), Rc::as_ptr(page)))
+            .map(|(id, source)| (*id, source.queue.clone()))
+            .collect()
+    });
+    let net = page.net.borrow().clone();
+    for (id, queue) in mine {
+        let post = {
+            let mut q = queue.lock().unwrap();
+            q.reports.clear();
+            q.reports.push(Report::Failed(true));
+            !std::mem::replace(&mut q.scheduled, true)
+        };
+        if post {
+            page.post_task(Box::new(move || pump(id)));
+        }
+        if let Some(net) = &net {
+            net.cancel(id);
+        }
+    }
 }
 
 /// Stops the connections of a document that goes away (`fetch::dispose`).

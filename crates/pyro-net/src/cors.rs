@@ -175,7 +175,11 @@ pub fn is_cors_request(req: &Request, _origin_url: Option<&Url>) -> bool {
 
 pub fn needs_preflight(req: &Request) -> bool {
     let simple_method = matches!(req.method, Method::GET | Method::HEAD | Method::POST);
-    !simple_method || !cors_unsafe_header_names(&req.headers).is_empty()
+    // Script cannot add a header to an EventSource request: what its list holds (`Last-Event-ID`, which
+    // only the stream's own `id` fields set, and the `Cache-Control`/`Pragma` of its no-store cache mode)
+    // is the user agent's, not "author request headers" that call for a preflight; Chrome sends none.
+    let user_agent_headers_only = req.destination == Destination::EventSource;
+    !simple_method || (!user_agent_headers_only && !cors_unsafe_header_names(&req.headers).is_empty())
 }
 
 pub fn preflight_request_headers(req: &Request, origin: &str) -> HeaderMap {
