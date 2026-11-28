@@ -687,6 +687,13 @@ pub const TARGET_BEFORE: ElementState = ElementState::DEVTOOLS_HIGHLIGHTED;
 /// pyro: the element state `:target-after` matches (a Gecko-only bit Servo never sets otherwise).
 pub const TARGET_AFTER: ElementState = ElementState::REVEALED;
 
+// pyro: interest invokers (html/semantics/interestfor). Two media bits Servo never sets stand for
+// the states (a block of its own, apart from the ones above).
+/// pyro: the element state `:interest-source` matches (an invoker that has interest).
+pub const INTEREST_SOURCE: ElementState = ElementState::BUFFERING;
+/// pyro: the element state `:interest-target` matches (the target of an invoker that has interest).
+pub const INTEREST_TARGET: ElementState = ElementState::STALLED;
+
 /// The type used for storing `:lang` arguments.
 pub type Lang = Box<str>;
 
@@ -750,6 +757,10 @@ pub enum NonTSPseudoClass {
     /// pyro: `:-pyro-active-view-transition-scope` (UA sheets only): an element whose
     /// element-scoped view transition is active (css-view-transitions-2).
     PyroActiveViewTransitionScope,
+    /// pyro: `:interest-source`, the invoker of an interest invoker pair that has interest.
+    InterestSource,
+    /// pyro: `:interest-target`, the target of an invoker that has interest.
+    InterestTarget,
     Open,
     Optional,
     OutOfRange,
@@ -869,6 +880,8 @@ impl ToCss for NonTSPseudoClass {
             Self::Optional => ":optional",
             Self::OutOfRange => ":out-of-range",
             Self::PlaceholderShown => ":placeholder-shown",
+            Self::InterestSource => ":interest-source",
+            Self::InterestTarget => ":interest-target",
             Self::PopoverOpen => ":popover-open",
             Self::ReadOnly => ":read-only",
             Self::ReadWrite => ":read-write",
@@ -922,6 +935,8 @@ impl NonTSPseudoClass {
             Self::Optional => ElementState::OPTIONAL_,
             Self::OutOfRange => ElementState::OUTOFRANGE,
             Self::PlaceholderShown => ElementState::PLACEHOLDER_SHOWN,
+            Self::InterestSource => INTEREST_SOURCE,
+            Self::InterestTarget => INTEREST_TARGET,
             Self::PopoverOpen => ElementState::POPOVER_OPEN,
             Self::ReadOnly => ElementState::READONLY,
             Self::ReadWrite => ElementState::READWRITE,
@@ -1058,6 +1073,8 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
             "out-of-range" => NonTSPseudoClass::OutOfRange,
             "placeholder-shown" => NonTSPseudoClass::PlaceholderShown,
             "popover-open" => NonTSPseudoClass::PopoverOpen,
+            "interest-source" => NonTSPseudoClass::InterestSource,
+            "interest-target" => NonTSPseudoClass::InterestTarget,
             "read-only" => NonTSPseudoClass::ReadOnly,
             "read-write" => NonTSPseudoClass::ReadWrite,
             "required" => NonTSPseudoClass::Required,

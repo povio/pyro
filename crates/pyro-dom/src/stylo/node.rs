@@ -508,6 +508,8 @@ impl<'a, C: CxSource<'a>> selectors::Element for SNode<'a, C> {
             N::MozTopmostModal => self.cx().dom.is_dialog_in_top_layer_idx(self.i()),
             N::PyroActiveViewTransitionScope => self.cx().dom.view_transition_scope_idx(self.i()).is_some(),
             N::PopoverOpen => self.cx().popovers.contains(&self.i()) || self.matches(PseudoClass::PopoverOpen),
+            N::InterestSource => self.matches(PseudoClass::InterestSource),
+            N::InterestTarget => self.matches(PseudoClass::InterestTarget),
             N::InRange => self.matches(PseudoClass::InRange),
             N::OutOfRange => self.matches(PseudoClass::OutOfRange),
             N::UserValid => self.matches(PseudoClass::UserValid),
@@ -688,6 +690,8 @@ impl<'a, C: CxSource<'a>> TElement for SNode<'a, C> {
         set(PseudoClass::OutOfRange, ElementState::OUTOFRANGE);
         set(PseudoClass::UserValid, ElementState::USER_VALID);
         set(PseudoClass::UserInvalid, ElementState::USER_INVALID);
+        set(PseudoClass::InterestSource, style::selector_parser::INTEREST_SOURCE);
+        set(PseudoClass::InterestTarget, style::selector_parser::INTEREST_TARGET);
         if self.cx().popovers.contains(&self.i()) || self.matches(PseudoClass::PopoverOpen) {
             s |= ElementState::POPOVER_OPEN;
         }

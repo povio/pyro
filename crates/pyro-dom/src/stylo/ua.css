@@ -902,6 +902,12 @@ canvas {
     user-select: none;
 }
 
+/* Interest invokers: hovering one should not select its text (WPT html/semantics/interestfor
+   interestfor-user-select). */
+button[interestfor] {
+    user-select: none;
+}
+
 /* HTML-in-Canvas (WICG html-in-canvas, Chrome's UA rules): the children of a canvas with
    content=drawable are laid out in flow, and every drawable element in it is an isolated
    group. Only such a canvas matches. */

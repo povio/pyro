@@ -83,6 +83,9 @@ pub(crate) struct TopLayer {
     /// The element that showed each showing popover (`popovertarget`,
     /// `commandfor`, `showPopover({source})`).
     invokers: FxHashMap<NodeId, NodeId>,
+    /// Interest invokers that have interest, each with its target (`:interest-source`,
+    /// `:interest-target`; [`Dom::set_interest`]).
+    interest: FxHashMap<NodeId, NodeId>,
     /// Elements no longer modal or showing that stay in `order` while an `overlay` transition
     /// runs (css-position-4 "remove from the top layer later"; [`Dom::keep_in_top_layer`]).
     pending: FxHashSet<NodeId>,
@@ -308,6 +311,58 @@ impl Dom {
         Ok(())
     }
 
+    /// Gives an interest invoker interest in its target (`Some`), or takes it away (`None`): the
+    /// invoker matches `:interest-source` and the target `:interest-target` meanwhile. The
+    /// bindings run the steps around it (`pyro-webapi/src/interest.rs`). One invoker has one
+    /// target at a time, a target can have several invokers interested.
+    pub fn set_interest(&mut self, invoker: NodeId, target: Option<NodeId>) -> DomResult<()> {
+        let ii = self.check(invoker)?;
+        let old = match target {
+            Some(t) => {
+                let ti = self.check(t)?;
+                let old = self.top_layer.interest.insert(invoker, t);
+                if old == Some(t) {
+                    return Ok(());
+                }
+                self.note(crate::dom::Change::State(ti));
+                old
+            }
+            None => self.top_layer.interest.remove(&invoker),
+        };
+        if let Some(old) = old.filter(|&o| Some(o) != target) {
+            if let Ok(oi) = self.check(old) {
+                self.note(crate::dom::Change::State(oi));
+            }
+        }
+        if old.is_some() || target.is_some() {
+            self.bump();
+            self.note(crate::dom::Change::State(ii));
+        }
+        Ok(())
+    }
+
+    /// The target `invoker` has interest in.
+    pub fn interest_target_of(&self, invoker: NodeId) -> Option<NodeId> {
+        self.top_layer.interest.get(&invoker).copied()
+    }
+
+    /// The invokers that have interest in `target`.
+    pub fn interest_sources_of(&self, target: NodeId) -> Vec<NodeId> {
+        self.top_layer.interest.iter().filter(|&(_, &t)| t == target).map(|(&s, _)| s).collect()
+    }
+
+    pub(crate) fn is_interest_source_idx(&self, idx: u32) -> bool {
+        !self.top_layer.interest.is_empty() && self.top_layer.interest.contains_key(&self.id_of(idx))
+    }
+
+    pub(crate) fn is_interest_target_idx(&self, idx: u32) -> bool {
+        // A handful of invokers have interest at a time.
+        !self.top_layer.interest.is_empty() && {
+            let id = self.id_of(idx);
+            self.top_layer.interest.values().any(|&t| t == id)
+        }
+    }
+
     /// Whether a select's picker is open.
     pub fn is_select_picker_open(&self, el: NodeId) -> bool {
         !self.top_layer.pickers.is_empty() && self.top_layer.pickers.contains(&el)
@@ -529,6 +584,7 @@ impl Dom {
             && self.top_layer.pending.is_empty()
             && self.top_layer.pickers.is_empty()
             && self.top_layer.fullscreen.is_empty()
+            && self.top_layer.interest.is_empty()
         {
             return;
         }
@@ -536,6 +592,15 @@ impl Dom {
         let mut hidden: Vec<NodeId> = Vec::new();
         for i in self.shadow_including_subtree(node) {
             let id = self.id_of(i);
+            // A removed invoker or target no longer has interest (no event; a handful of
+            // invokers have interest at a time, so this is a scan of those only).
+            if !self.top_layer.interest.is_empty() {
+                let before = self.top_layer.interest.len();
+                self.top_layer.interest.retain(|&s, &mut t| s != id && t != id);
+                if self.top_layer.interest.len() != before {
+                    self.bump();
+                }
+            }
             // Fullscreen "removing steps": a removed element is no longer fullscreen (its
             // document's fullscreen stack drops it when next read).
             if self.top_layer.fullscreen.contains(&id) {
@@ -618,6 +683,29 @@ impl Dom {
 mod tests {
     use super::*;
     use crate::node::DocumentKind;
+
+    #[test]
+    fn interest_state_is_set_replaced_and_dropped_with_its_nodes() {
+        let mut dom = Dom::new();
+        let doc = dom.create_document(DocumentKind::Html, "about:blank");
+        let first = dom.create_element(doc, "button").unwrap();
+        let second = dom.create_element(doc, "button").unwrap();
+        let target = dom.create_element(doc, "div").unwrap();
+        let other = dom.create_element(doc, "div").unwrap();
+        dom.set_interest(first, Some(target)).unwrap();
+        dom.set_interest(second, Some(target)).unwrap();
+        assert_eq!(dom.interest_target_of(first), Some(target));
+        assert_eq!(dom.interest_sources_of(target).len(), 2);
+        // An invoker has one target at a time.
+        dom.set_interest(first, Some(other)).unwrap();
+        assert_eq!(dom.interest_sources_of(target), vec![second]);
+        assert_eq!(dom.interest_sources_of(other), vec![first]);
+        dom.set_interest(second, None).unwrap();
+        assert_eq!(dom.interest_target_of(second), None);
+        // The removing steps drop the interest of a removed invoker.
+        dom.top_layer_before_remove(dom.check(first).unwrap());
+        assert_eq!(dom.interest_target_of(first), None);
+    }
 
     #[test]
     fn dropping_stale_popover_exposes_next_stack_entry() {

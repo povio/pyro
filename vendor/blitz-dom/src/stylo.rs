@@ -1275,6 +1275,13 @@ impl selectors::Element for BlitzNode<'_> {
             NonTSPseudoClass::PopoverOpen => {
                 self.element_state().contains(ElementState::POPOVER_OPEN)
             }
+            // pyro: interest invokers (the state pyro-dom gives the invoker and its target).
+            NonTSPseudoClass::InterestSource => {
+                self.element_state().contains(style::selector_parser::INTEREST_SOURCE)
+            }
+            NonTSPseudoClass::InterestTarget => {
+                self.element_state().contains(style::selector_parser::INTEREST_TARGET)
+            }
             NonTSPseudoClass::Required => self.element_state().contains(ElementState::REQUIRED),
             NonTSPseudoClass::UserInvalid => {
                 self.element_state().contains(ElementState::USER_INVALID)

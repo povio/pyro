@@ -315,6 +315,8 @@ pub fn focus_element_with_transition(page: &Rc<PageDom>, el: NodeId, token: &Foc
     }
     fire_focus_event(page, el, "focusin", true, focus_related);
     if live_document(page, doc, token) {
+        // Interest invokers: focus moved into (or out of) an invoker or its target.
+        crate::interest::focus_changed(page, prev, Some(el));
         for target in scrolled {
             let node = match target {
                 pyro_dom::layout::ScrollTarget::Viewport => None,
@@ -652,6 +654,9 @@ pub fn blur_document_with_transition(page: &Rc<PageDom>, token: &FocusTransition
     let prev = page.dom.borrow().focused(doc).ok().flatten();
     if let Some(prev) = prev {
         run_blur(page, doc, prev, None, token);
+        if live_document(page, doc, token) {
+            crate::interest::focus_changed(page, Some(prev), None);
+        }
     }
 }
 
@@ -1761,6 +1766,10 @@ fn default_key_action(page: &Rc<PageDom>, target: NodeId, k: &KeyInput) {
     // Escape in a filled search field clears it first (Chromium's
     // SearchInputType: `input`, then `search`); no close request follows.
     if k.key == "Escape" && clear_search_field(page, target) {
+        return;
+    }
+    // The lose interest hotkey: invokers with interest lose it at once (the key is then taken).
+    if k.key == "Escape" && crate::interest::lose_interest_hotkey(page) {
         return;
     }
     // A close request: the newest open dialog or auto popover closes.
@@ -3670,6 +3679,11 @@ fn dispatch_boundary_events(
             }
         }
     }
+    // Interest invokers (`interestfor`) gain interest from what the pointer entered and lose it
+    // when it left them and their targets; a touch tap is no hover.
+    if touch.is_none() {
+        crate::interest::hover_changed(page, &entered, Some(target));
+    }
 }
 
 /// The pointer left this document for another frame's content (CDP routes a mouse event to the innermost frame
@@ -3713,6 +3727,7 @@ pub fn pointer_left_document(page: &Rc<PageDom>, fallback: &MouseInput) {
             }
         }
     }
+    crate::interest::hover_changed(page, &[], None);
 }
 
 /// The pointer is over a child frame's content: in this (the parent) document it is over the frame's owner element
@@ -4189,7 +4204,8 @@ fn dispatch_mouse_inner(
                     Some(f) => {
                         page.pointer_modality.set(true);
                         page.sequential_start.set(None);
-                        focus_element_with_options(page, f, true)
+                        // A mouse focus is a click, not interest (`interest::focus_changed`).
+                        crate::interest::pointer_focus(page, |page| focus_element_with_options(page, f, true))
                     }
                     None => {
                         page.pointer_modality.set(false);

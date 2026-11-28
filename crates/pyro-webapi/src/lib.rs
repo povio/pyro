@@ -131,6 +131,7 @@ pub mod server_timing;
 mod pointer_capture;
 mod scrollbar_drag;
 mod popover;
+mod interest;
 mod popup;
 mod port_link;
 pub mod range;

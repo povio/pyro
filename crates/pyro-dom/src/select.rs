@@ -141,6 +141,9 @@ pub enum PseudoClass {
     Open,
     Modal,
     PopoverOpen,
+    /// An interest invoker that has interest, and its target (`Dom::set_interest`).
+    InterestSource,
+    InterestTarget,
     InRange,
     OutOfRange,
     UserValid,
@@ -200,6 +203,8 @@ impl ToCss for PseudoClass {
             Open => ":open",
             Modal => ":modal",
             PopoverOpen => ":popover-open",
+            InterestSource => ":interest-source",
+            InterestTarget => ":interest-target",
             InRange => ":in-range",
             OutOfRange => ":out-of-range",
             UserValid => ":user-valid",
@@ -302,6 +307,8 @@ impl<'i> selectors::parser::Parser<'i> for SelParser<'_> {
                 ("open", Open),
                 ("modal", Modal),
                 ("popover-open", PopoverOpen),
+                ("interest-source", InterestSource),
+                ("interest-target", InterestTarget),
                 ("in-range", InRange),
                 ("out-of-range", OutOfRange),
                 ("user-valid", UserValid),
@@ -1014,6 +1021,8 @@ impl Dom {
                     && self.is_modal_idx(idx)
             }
             PopoverOpen => self.is_popover_showing_idx(idx),
+            InterestSource => self.is_interest_source_idx(idx),
+            InterestTarget => self.is_interest_target_idx(idx),
         }
     }
 

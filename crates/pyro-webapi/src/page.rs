@@ -483,6 +483,8 @@ pub struct PageDom {
     dialog_returns: RefCell<FxHashMap<NodeId, String>>,
     /// Popovers, dialogs and invokers (`popover.rs`).
     pub(crate) popover: crate::popover::PopoverState,
+    /// Interest invokers (`interest.rs`): what has interest, and the delays pending.
+    pub(crate) interest: RefCell<crate::interest::InterestState>,
     /// `nonce` IDL values, keyed with the content attribute they were set
     /// over: a later attribute change wins, as it updates the internal slot.
     nonces: RefCell<FxHashMap<NodeId, (Option<String>, String)>>,
@@ -1340,6 +1342,7 @@ impl PageDom {
             mouse_capture: Cell::new(Default::default()),
             dialog_returns: RefCell::new(FxHashMap::default()),
             popover: Default::default(),
+            interest: Default::default(),
             nonces: RefCell::new(FxHashMap::default()),
             sheet_models: RefCell::new(FxHashMap::default()),
             sheet_flags: RefCell::new(FxHashMap::default()),

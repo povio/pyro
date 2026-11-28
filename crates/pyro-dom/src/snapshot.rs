@@ -1346,6 +1346,9 @@ impl Dom {
             && (control
                 || matches!(local, "form" | "fieldset" | "option" | "optgroup" | "details" | "dialog" | "progress")
                 || e.attr("popover").is_some()
+                // An interest invoker and its target (any element) carry their state.
+                || self.is_interest_source_idx(n)
+                || self.is_interest_target_idx(n)
                 || e.flags & crate::node::element_flags::FORM_ASSOCIATED != 0);
         let editable = e.attr("contenteditable").is_some();
         // An image button (`<input type=image>`) is laid out like `<img>`:
@@ -1396,6 +1399,8 @@ impl Dom {
             (Open, "open"),
             (Modal, "modal"),
             (PopoverOpen, "popover-open"),
+            (InterestSource, "interest-source"),
+            (InterestTarget, "interest-target"),
             (InRange, "in-range"),
             (OutOfRange, "out-of-range"),
             (UserValid, "user-valid"),

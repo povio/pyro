@@ -7,6 +7,7 @@
 use crate::Zero;
 use crate::derives::*;
 use crate::typed_om::{KeywordValue, ToTyped, TypedValue};
+use crate::values::animated::ToAnimatedZero;
 use crate::values::generics::length::GenericLengthPercentageOrAuto;
 use crate::values::specified::animation::{
     ScrollAxis, ScrollFunction, TimelineName, TimelineRangeName,
@@ -36,7 +37,9 @@ pub use self::GenericAnimationDuration as AnimationDuration;
 ///
 /// https://open-ui.org/components/interest-invokers.explainer/
 #[derive(
+    Animate,
     Clone,
+    ComputeSquaredDistance,
     Copy,
     Debug,
     MallocSizeOf,
@@ -61,6 +64,18 @@ impl<T> InterestDelay<T> {
     /// Returns the `normal` value.
     pub fn normal() -> Self {
         Self::Normal
+    }
+}
+
+/// `normal` has no zero to add to, a time has its own (the interpolation of two times is
+/// `Animate`d by the time; `normal` against a time is discrete).
+impl<T: ToAnimatedZero> ToAnimatedZero for InterestDelay<T> {
+    #[inline]
+    fn to_animated_zero(&self) -> Result<Self, ()> {
+        match *self {
+            Self::Normal => Err(()),
+            Self::Time(ref t) => Ok(Self::Time(t.to_animated_zero()?)),
+        }
     }
 }
 

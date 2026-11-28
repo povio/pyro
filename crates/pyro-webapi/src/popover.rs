@@ -637,6 +637,15 @@ pub(crate) fn hide_showing_popover(
         if !still_showing() {
             return Ok(());
         }
+    }
+    // Interest invokers whose target this is lose interest (`loseinterest` first, when events
+    // fire; a silent hide, as by the attribute changing during `beforetoggle`, fires none),
+    // while the popover still shows. Its listener may open a popover above this one, closed next.
+    crate::interest::popover_hiding(page, el, fire_events);
+    if !still_showing() {
+        return Ok(());
+    }
+    if fire_events {
         if let Some(stack) = stack.filter(|&stack| page.dom.borrow().popover_stack(stack).contains(&el)) {
             // A handler may have opened another popover above this one.
             close_stack_until(page, stack, Some(el), focus_previous, false);

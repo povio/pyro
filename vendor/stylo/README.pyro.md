@@ -38,8 +38,11 @@ crate (`diff -ruN`).
 
 - `properties/longhands.toml`, `properties/shorthands.toml`, `properties/shorthands.rs`, `values/*/animation.rs`:
   the interest invokers' `interest-delay-start` and `interest-delay-end` longhands (`normal | <time [0s,∞]>`,
-  initial `normal`, discretely animated) and the `interest-delay` shorthand (one or two values, the end copying
-  the start), as Chrome ships them (WPT html/semantics/interestfor). Upstream stylo has none.
+  initial `normal`, interpolated as times and clamped at 0s, `normal` against a time discrete) and the
+  `interest-delay` shorthand (one or two values, the end copying the start), as Chrome ships them
+  (WPT html/semantics/interestfor). Upstream stylo has none.
+- `servo/selector_parser.rs`: the `:interest-source` and `:interest-target` pseudo-classes (own block next to
+  `TARGET_CURRENT`: the Servo-unused media bits `BUFFERING` and `STALLED` stand for them).
 
 - `properties/longhands.toml`: `margin-trim` is parsed and computed for servo too (upstream: gecko
   only), with `rebuild_box` restyle damage. Taffy's block layout reads it through stylo_taffy
