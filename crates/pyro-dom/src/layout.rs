@@ -427,6 +427,9 @@ pub struct Layout {
     /// pyro: the scroll containers (`None`: the viewport) that took their initial scroll position
     /// from a `scroll-initial-target` ([`Self::scroll_to_initial_targets`]): once each.
     initially_targeted: rustc_hash::FxHashSet<Option<NodeId>>,
+    /// pyro: the scrollers a `scroll-initial-target` scrolled and no `scroll` event was queued for
+    /// yet ([`Self::take_initial_target_moves`]).
+    initial_target_moves: Vec<ScrollTarget>,
     /// pyro: the scroll offset script last gave an element on each axis in its CSS px (x, y), with
     /// the whole layout px it was kept as: read back while the offset is still that one, as a
     /// zoomed element's fractional offset ([`Self::css_scroll`]).
@@ -737,6 +740,7 @@ impl Layout {
             pseudo_scroll: FxHashMap::default(),
             viewport_initially_snapped: false,
             initially_targeted: Default::default(),
+            initial_target_moves: Vec::new(),
             css_scroll: FxHashMap::default(),
             initial_snap_checked: Default::default(),
             external,
@@ -5201,13 +5205,9 @@ impl Layout {
         while let Some(el) = current.filter(|&el| Some(el) != scroller) {
             for property in PROPERTIES {
                 let value = self.style.computed_value(dom, el, property).unwrap_or_default();
-                if *property == "position" {
-                    // Only a change between in-flow (static, relative, sticky) and out-of-flow
-                    // (absolute, fixed) positioning is a trigger (WPT `position-change-heuristic`).
-                    out.push_str(if matches!(value.trim(), "absolute" | "fixed") { "out-of-flow" } else { "in-flow" });
-                } else {
-                    out.push_str(&value);
-                }
+                // Any change of `position` of the anchor or an ancestor is a trigger, `relative` to
+                // `static` too (WPT css-scroll-anchoring `ancestor-change-heuristic`: layout5).
+                out.push_str(&value);
                 out.push('|');
             }
             current = dom.parent_element(el).ok().flatten();
@@ -5383,7 +5383,13 @@ impl Layout {
             if y0 >= top && y1 <= bottom && x0 >= left && x1 <= right {
                 return Some(child);
             }
-            if !clipped {
+            // A box that clips without scrolling (`overflow: hidden`) is searched too: its partly
+            // visible children can be the anchor (Chromium constrains the search to the clip, it
+            // does not stop there; WPT `position-change-heuristic-in-nested-scroll-box`). A scroll
+            // container or a paint-contained one is the anchor itself.
+            let scrolls = self.style.overflow_axes(dom, child);
+            let opaque = !propagated && (scrolls.x || scrolls.y || self.contains_paint(dom, child));
+            if !opaque {
                 let inside = positioned || self.forms_containing_block(dom, child, b);
                 if let Some(a) = self.anchor_in(dom, flow, child, port, inside, keep) {
                     return Some(a);
@@ -5677,6 +5683,7 @@ impl Layout {
                     // (It snaps from there: `element_scroll_to` lands on a snap position.)
                     if self.element_scroll_to(dom, node, left, top) {
                         self.initially_snapped.insert(node);
+                        self.initial_target_moves.push(ScrollTarget::Container(node));
                         moved = true;
                     }
                 }
@@ -5702,12 +5709,22 @@ impl Layout {
                     // (It snaps from there: `window_scroll_to` lands on a snap position.)
                     if self.window_scroll_to(dom, left, top) {
                         self.viewport_initially_snapped = true;
+                        self.initial_target_moves.push(ScrollTarget::Viewport);
                         moved = true;
                     }
                 }
             }
         }
         moved
+    }
+
+    /// pyro: the scrollers a `scroll-initial-target` scrolled since this was last asked, each once:
+    /// the scroll is a scroll like any, which fires `scroll` (CSS Scroll Snap 2 § 3; WPT
+    /// css-scroll-snap `scroll-initial-target-shadow-dom`).
+    pub fn take_initial_target_moves(&mut self) -> Vec<ScrollTarget> {
+        let mut moves = std::mem::take(&mut self.initial_target_moves);
+        moves.dedup();
+        moves
     }
 
     pub fn has_scroll_offsets(&self) -> bool {
@@ -6045,17 +6062,21 @@ impl Layout {
                 axes.y = axes.y || target.height.abs() <= self.client_height(dom, node);
             }
             if axes.x || axes.y {
-                let target = self.bounding_client_rect(dom, el);
+                // pyro: the target's `scroll-margin` grows it and the scroller's `scroll-padding`
+                // shrinks the part of the scrollport that counts as visible (CSS Scroll Snap 1 § 3, § 4;
+                // WPT css-scroll-snap `scroll-margin-focus`, `scroll-padding-focus`).
+                let target = self.scroll_margin_rect(dom, el);
                 let (x, width, y, height) = self.rect_in_scrollport(dom, node, target);
-                let x = x + self.client_left(dom, node);
-                let y = y + self.client_top(dom, node);
+                let (port_width, port_height) = (self.client_width(dom, node), self.client_height(dom, node));
+                let alignment = RevealAlignment::Logical { block: ScrollAlign::Nearest, inline: ScrollAlign::Nearest };
+                let [pad_left, pad_top, pad_right, pad_bottom] = self.reveal_scroll_padding(dom, alignment, Some(node), port_width, port_height);
                 let left = axes
                     .x
-                    .then(|| focus_scroll_offset(x, width, self.client_width(dom, node), self.scroll_left(node) as i64))
+                    .then(|| focus_scroll_offset(x, width, port_width, self.scroll_left(node) as i64, pad_left, pad_right))
                     .flatten();
                 let top = axes
                     .y
-                    .then(|| focus_scroll_offset(y, height, self.client_height(dom, node), self.scroll_top(node) as i64))
+                    .then(|| focus_scroll_offset(y, height, port_height, self.scroll_top(node) as i64, pad_top, pad_bottom))
                     .flatten();
                 if self.element_scroll_to(dom, node, left, top) {
                     moved.push(ScrollTarget::Container(node));
@@ -6063,11 +6084,13 @@ impl Layout {
             }
             parent = dom.parent_element(node).ok().flatten();
         }
-        let target = self.bounding_client_rect(dom, el);
-        let left =
-            focus_scroll_offset(target.left(), target.width, self.inner_width() as f64, self.window_scroll.0 as i64);
-        let top =
-            focus_scroll_offset(target.top(), target.height, self.inner_height() as f64, self.window_scroll.1 as i64);
+        let target = self.scroll_margin_rect(dom, el);
+        let root = dom.document_element(self.document()).ok().flatten();
+        let alignment = RevealAlignment::Logical { block: ScrollAlign::Nearest, inline: ScrollAlign::Nearest };
+        let [pad_left, pad_top, pad_right, pad_bottom] =
+            self.reveal_scroll_padding(dom, alignment, root, self.inner_width() as f64, self.inner_height() as f64);
+        let left = focus_scroll_offset(target.left(), target.width, self.inner_width() as f64, self.window_scroll.0 as i64, pad_left, pad_right);
+        let top = focus_scroll_offset(target.top(), target.height, self.inner_height() as f64, self.window_scroll.1 as i64, pad_top, pad_bottom);
         if self.window_scroll_to(dom, left, top) {
             moved.push(ScrollTarget::Viewport);
         }
@@ -7512,14 +7535,16 @@ fn center_if_needed_offset(start: f64, size: f64, viewport: f64, current: i64) -
 }
 
 // Focusing a box already visible on an axis must not perturb that scroll.
-fn focus_scroll_offset(start: f64, size: f64, viewport: f64, current: i64) -> Option<i32> {
-    if start >= 0.0 && start + size <= viewport {
+fn focus_scroll_offset(start: f64, size: f64, viewport: f64, current: i64, pad_start: f64, pad_end: f64) -> Option<i32> {
+    // (What counts as visible, and what is centered in, is the scrollport less its `scroll-padding`.)
+    let end = viewport - pad_end;
+    if start >= pad_start && start + size <= end {
         return None;
     }
-    if start <= 0.0 && start + size >= viewport {
+    if start <= pad_start && start + size >= end {
         return None;
     }
-    Some((current as f64 + start + size / 2.0 - viewport / 2.0).round().clamp(i32::MIN as f64, i32::MAX as f64) as i32)
+    Some((current as f64 + start + size / 2.0 - (pad_start + end) / 2.0).round().clamp(i32::MIN as f64, i32::MAX as f64) as i32)
 }
 
 /// frame/user_input.zig:612-615.

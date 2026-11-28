@@ -461,6 +461,21 @@ fn queue_layout_scroll(page: &Rc<PageDom>, target: Option<NodeId>, scrollend: bo
     );
 }
 
+/// pyro: queues `scroll` (and `scrollend`) for the scrollers a `scroll-initial-target` scrolled.
+fn deliver_initial_target_scrolls(page: &Rc<PageDom>) {
+    let moves = match page.layout.try_borrow_mut() {
+        Ok(mut layout) => layout.take_initial_target_moves(),
+        Err(_) => return,
+    };
+    for target in moves {
+        let node = match target {
+            pyro_dom::layout::ScrollTarget::Container(node) => Some(node),
+            pyro_dom::layout::ScrollTarget::Viewport => None,
+        };
+        queue_layout_scroll(page, node, true);
+    }
+}
+
 /// The scroll steps of a rendering update that runs ahead of the frame
 /// interval ([`PageDom::request_rendering_update`]): the re-clamp a DOM
 /// change owes, then the queued scroll events.
@@ -473,6 +488,7 @@ pub(crate) fn run_scroll_steps(page: &Rc<PageDom>) {
     if let (Ok(dom), Ok(mut layout)) = (page.dom.try_borrow(), page.layout.try_borrow_mut()) {
         layout.snap_initial_positions(&dom);
     }
+    deliver_initial_target_scrolls(page);
     let (checked, queued) = page.scroll_clamp.get();
     if queued {
         // The delayed task that was to do it finds nothing owed.
@@ -642,6 +658,7 @@ pub fn run_frame_scroll_steps(page: &Rc<PageDom>, deliver_scrolls: bool) {
     if let (Ok(dom), Ok(mut layout)) = (page.dom.try_borrow(), page.layout.try_borrow_mut()) {
         layout.snap_initial_positions(&dom);
     }
+    deliver_initial_target_scrolls(page);
     // pyro: what script changed since the offsets were last settled (a revert in a `scroll`
     // handler) is laid out and adjusted for (anchoring, clamping) before this frame's callbacks,
     // as Chromium's layout does; the delayed re-clamp would come after callbacks that wait two
@@ -820,6 +837,7 @@ pub(crate) fn clamp_scrolls(page: &Rc<PageDom>, now: bool) {
     if let (Ok(dom), Ok(mut layout)) = (page.dom.try_borrow(), page.layout.try_borrow_mut()) {
         layout.snap_initial_positions(&dom);
     }
+    deliver_initial_target_scrolls(page);
     // (A document with snap containers re-snaps unsnapped ones though nothing is scrolled.)
     if !page.layout.borrow().has_scroll_offsets() && !page.layout.borrow().snap_owed() {
         return;
