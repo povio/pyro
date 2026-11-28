@@ -289,7 +289,7 @@ impl CookieBlocking {
     }
 }
 
-fn default_path(url: &Url) -> String {
+pub(crate) fn default_path(url: &Url) -> String {
     let p = url.path();
     if !p.starts_with('/') {
         return "/".into();
@@ -300,7 +300,7 @@ fn default_path(url: &Url) -> String {
     }
 }
 
-fn domain_matches(host: &str, domain: &str) -> bool {
+pub(crate) fn domain_matches(host: &str, domain: &str) -> bool {
     host == domain || (!is_ip(host) && host.strip_suffix(domain).is_some_and(|prefix| prefix.ends_with('.')))
 }
 
@@ -308,7 +308,7 @@ fn domain_match(host: &str, c: &Cookie) -> bool {
     if c.host_only { host == c.domain } else { domain_matches(host, &c.domain) }
 }
 
-fn path_match(req: &str, cookie: &str) -> bool {
+pub(crate) fn path_match(req: &str, cookie: &str) -> bool {
     req == cookie
         || (req.starts_with(cookie) && (cookie.ends_with('/') || req.as_bytes().get(cookie.len()) == Some(&b'/')))
 }

@@ -34,6 +34,11 @@ mod compression;
 mod computed_properties;
 pub mod crypto;
 mod crypto_subtle;
+
+/// The key maker for Device Bound Session Credentials (`pyro_net::NetClient::set_dbsc_keys`).
+pub fn dbsc_keys() -> std::sync::Arc<dyn pyro_net::KeyFactory> {
+    std::sync::Arc::new(crypto_subtle::dbsc::SessionKeys)
+}
 pub mod css;
 pub mod csp;
 pub mod custom;

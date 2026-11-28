@@ -18,6 +18,7 @@ use rsa::{PrivateKey as RsaPrivateKey, PublicKey as RsaPublicKey};
 use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha384, Sha512};
 
+pub(crate) mod dbsc;
 mod keccak;
 mod ocb;
 pub(crate) mod public_key;
