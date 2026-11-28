@@ -1372,3 +1372,22 @@ pub(crate) fn register(engine: &pyro_js::Engine) {
     engine.register::<StaticRange>();
     engine.register::<Selection>();
 }
+
+#[cfg(test)]
+mod tests {
+    use super::without_opacity;
+
+    #[test]
+    fn copied_inline_styles_drop_opacity_only() {
+        assert_eq!(without_opacity("opacity: 0.5; color: red").as_deref(), Some("color: red;"));
+        assert_eq!(without_opacity("color: red; opacity: 0.5 !important").as_deref(), Some("color: red;"));
+        assert_eq!(without_opacity("opacity: 0.5").as_deref(), Some(""));
+        assert_eq!(without_opacity("color: red").as_deref(), None);
+        // A `;` inside a string or a url() does not end a declaration; `opacity` inside a value is no property.
+        assert_eq!(
+            without_opacity("background: url(\"a;opacity:1\"); opacity: 0").as_deref(),
+            Some("background: url(\"a;opacity:1\");")
+        );
+        assert_eq!(without_opacity("--opacity: 1; font-family: \"opacity\"").as_deref(), None);
+    }
+}
