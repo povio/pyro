@@ -2970,6 +2970,33 @@ fn resize_observer_entries_report_each_box_and_a_removed_target_as_empty() {
 }
 
 #[test]
+fn resize_observer_boxes_follow_the_targets_writing_mode_zoom_and_inline_box() {
+    // WPT resize-observer observe-012, zoom, observe-017: the sizes are inline then block in the
+    // target's writing mode, lengths are in its own `zoom` (but the device pixel box), and a
+    // non-replaced inline element is 0x0. (Chrome 158 gives the same.)
+    let e = env(
+        "<body style='margin:0'><div style='writing-mode:vertical-rl;width:100px;height:100px'><div id=a style='inline-size:50px;block-size:75px'></div></div>\
+         <div id=z style='zoom:2;width:100px;height:100px;border:5px solid;padding:5px;box-sizing:border-box'></div><span id=s>text</span></body>",
+    );
+    let tasks = Rc::new(ObserverTasks::default());
+    e.page.set_hooks(Some(tasks.clone()));
+    eval(
+        &e.main,
+        "window.seen=[]; const box = s => s[0].inlineSize + 'x' + s[0].blockSize;
+         window.ro = new ResizeObserver(l => { for (const en of l) { const r = en.contentRect;
+           seen.push(en.target.id + ':' + [r.x, r.y, r.width, r.height].join(',') + ':' + box(en.contentBoxSize) + ':' + box(en.borderBoxSize) + ':' + box(en.devicePixelContentBoxSize)) } });
+         for (const id of ['a', 'z', 's']) ro.observe(document.getElementById(id)); 'ok'",
+    );
+    e.page.after_task();
+    tasks.drain();
+    assert_eq!(
+        eval(&e.main, "seen.join(' ')"),
+        "a:0,0,75,50:50x75:50x75:50x75 z:5,5,80,80:80x80:100x100:160x160 s:0,0,0,0:0x0:0x0:0x0"
+    );
+    e.page.dispose();
+}
+
+#[test]
 fn element_metrics_are_whole_pixels_like_chromium() {
     // Gap 36: a chip label reported scrollWidth 44.7135000001 > clientWidth
     // 44.7135 and was taken for truncated. Chromium's scroll, client and
