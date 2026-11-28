@@ -2635,6 +2635,32 @@ impl<'s> Scope<'s> {
         obj == self.global_object_raw() || (!obj.is_null() && obj == self.realm.global_target.get())
     }
 
+    /// Payload header of the global object `obj` of ANOTHER live realm of this VM (a same-origin
+    /// frame's `contentWindow`, an accessible popup's window): the Window methods and attributes
+    /// are not limited to the realm they were made in (WebIDL: `this` may be any object that
+    /// implements Window, so `window.reportError.call(frame.contentWindow, e)` works on that
+    /// frame). Only global objects resolve: a cross-origin window is a stand-in, never a global.
+    /// Walks the VM's realms, so it is for the failure path of a receiver check only.
+    ///
+    /// # Safety
+    /// `obj` must be a live object on the stack of the running callback.
+    pub(crate) unsafe fn header_of_foreign_global(&self, obj: sys::JSObjectRef) -> Option<*mut Header> {
+        if obj.is_null() {
+            return None;
+        }
+        for other in self.realm.engine.live_realms() {
+            if Rc::ptr_eq(&other, self.realm) {
+                continue;
+            }
+            let (global, target) = (other.global_object.get(), other.global_target.get());
+            if obj == global || (!target.is_null() && obj == target) {
+                let h = other.global_payload.get();
+                return (!h.is_null()).then_some(h);
+            }
+        }
+        None
+    }
+
     /// The realm's global object (`JSContextGetGlobalObject`, cached).
     pub(crate) fn global_object_raw(&self) -> sys::JSObjectRef {
         let g = self.realm.global_object.get();
