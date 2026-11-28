@@ -11,7 +11,11 @@
 //! - `Clear-Site-Data` ("cache", "cookies", "clientHints", "*") from a top-level
 //!   document or a same-origin response clears the origin's set after the same response's `Accept-CH`.
 //!
-//! Not done: `<meta http-equiv="Accept-CH">`/`Delegate-CH`, `Critical-CH` restarts, delegation to
+//! - `Critical-CH` on a navigation response (a redirect's too) whose hints its origin has just
+//!   enabled and the request did not carry restarts the request once per origin
+//!   ([`Store::critical_restart`]); other requests and unsafe methods never restart.
+//!
+//! Not done: `<meta http-equiv="Accept-CH">`/`Delegate-CH`, delegation to
 //! other origins through Permissions-Policy, `Sec-CH-Width`, and the real viewport/DPR values.
 
 use std::collections::{HashMap, HashSet};
@@ -20,6 +24,7 @@ use http::{HeaderMap, HeaderName, HeaderValue};
 use url::Url;
 
 pub(crate) const ACCEPT_CH: HeaderName = HeaderName::from_static("accept-ch");
+pub(crate) const CRITICAL_CH: HeaderName = HeaderName::from_static("critical-ch");
 
 /// The hint headers a page can ask for, in the lowercase names `Accept-CH` lists them by.
 const KNOWN: &[&str] = &[
@@ -116,11 +121,21 @@ fn value(name: &str, ua: bool) -> Option<HeaderValue> {
 /// item, an empty item) gives the empty list, which clears the origin's set as every other
 /// empty header does. Unknown tokens are valid and ignored.
 pub(crate) fn parse_accept_ch(headers: &HeaderMap) -> Option<Vec<&'static str>> {
-    if !headers.contains_key(&ACCEPT_CH) {
+    parse_hint_list(headers, &ACCEPT_CH)
+}
+
+/// The hints a `Critical-CH` header set lists (same syntax as `Accept-CH`; an empty or malformed
+/// header names none).
+pub(crate) fn parse_critical_ch(headers: &HeaderMap) -> Vec<&'static str> {
+    parse_hint_list(headers, &CRITICAL_CH).unwrap_or_default()
+}
+
+fn parse_hint_list(headers: &HeaderMap, name: &HeaderName) -> Option<Vec<&'static str>> {
+    if !headers.contains_key(name) {
         return None;
     }
     let mut hints = Vec::new();
-    for v in headers.get_all(&ACCEPT_CH) {
+    for v in headers.get_all(name) {
         let Ok(text) = v.to_str() else { return Some(Vec::new()) };
         let text = text.trim();
         if text.is_empty() {
@@ -186,6 +201,36 @@ impl Store {
         }
     }
 
+    /// The hints `url`'s origin has asked for (a navigation to it carries them).
+    pub(crate) fn hints_of(&self, url: &Url) -> HashSet<&'static str> {
+        self.by_origin.get(&url.origin().ascii_serialization()).cloned().unwrap_or_default()
+    }
+
+    /// Client Hints Infrastructure, "Critical-CH": whether the navigation response (`headers`, of
+    /// `url`) that has just been through [`Store::response`] makes the user agent send the request
+    /// again. It does when the response names hints as critical that its origin now has
+    /// (`Accept-CH`, so the same response or an earlier one enabled them) and the request did not
+    /// carry: `before` is the origin's set when the request was made. A hint the agent cannot send
+    /// (a UA hint of an overridden agent, one its document's policy refuses) does not count, nor
+    /// does one of the low-entropy UA hints, which every request of the default agent has.
+    pub(crate) fn critical_restart(
+        &self,
+        url: &Url,
+        headers: &HeaderMap,
+        before: &HashSet<&'static str>,
+        ua: bool,
+        denied: &[String],
+    ) -> bool {
+        let Some(now) = self.by_origin.get(&url.origin().ascii_serialization()) else { return false };
+        parse_critical_ch(headers).into_iter().any(|name| {
+            now.contains(name)
+                && !before.contains(name)
+                && !(ua && matches!(name, "sec-ch-ua" | "sec-ch-ua-mobile" | "sec-ch-ua-platform"))
+                && !denied.iter().any(|f| *f == policy_feature(name))
+                && value(name, ua).is_some()
+        })
+    }
+
     /// Adds the hints `url`'s origin asked for to `h` (a header the request has keeps its value).
     pub(crate) fn add_to(&self, url: &Url, ua: bool, h: &mut HeaderMap) {
         self.add_to_unless(url, ua, &[], h)
@@ -226,6 +271,57 @@ mod tests {
         assert_eq!(parse_accept_ch(&headers(&["", "rtt", ""])), Some(vec![]));
         assert_eq!(parse_accept_ch(&headers(&["device memory"])), Some(vec![]));
         assert_eq!(parse_accept_ch(&headers(&["unknown-hint, rtt"])), Some(vec!["rtt"]));
+    }
+
+    fn response_headers(accept: &str, critical: &str) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.append(ACCEPT_CH, HeaderValue::from_str(accept).unwrap());
+        h.append(CRITICAL_CH, HeaderValue::from_str(critical).unwrap());
+        h
+    }
+
+    #[test]
+    fn critical_ch_restarts_for_newly_enabled_critical_hints_only() {
+        let url = Url::parse("https://a.test/x").unwrap();
+        let mut store = Store::default();
+        let before = store.hints_of(&url);
+        let h = response_headers("sec-ch-device-memory, device-memory", "sec-ch-device-memory, device-memory");
+        store.response(&url, &h, true, true);
+        assert!(store.critical_restart(&url, &h, &before, true, &[]));
+        // The request that restarted carried them: no second restart.
+        let again = store.hints_of(&url);
+        store.response(&url, &h, true, true);
+        assert!(!store.critical_restart(&url, &h, &again, true, &[]));
+        // Critical hints the response did not enable (a mismatch) do not restart.
+        let mut other = Store::default();
+        let m = response_headers("sec-ch-device-memory", "sec-ch-viewport-width");
+        other.response(&url, &m, true, true);
+        assert!(!other.critical_restart(&url, &m, &HashSet::new(), true, &[]));
+        // Neither does a hint the document's policy refuses, nor an overridden agent's UA hint.
+        let mut policy = Store::default();
+        let p = response_headers("sec-ch-device-memory", "sec-ch-device-memory");
+        policy.response(&url, &p, true, true);
+        assert!(!policy.critical_restart(&url, &p, &HashSet::new(), true, &["ch-device-memory".to_owned()]));
+        let mut ua = Store::default();
+        let u = response_headers("sec-ch-ua-arch", "sec-ch-ua-arch");
+        ua.response(&url, &u, true, true);
+        assert!(!ua.critical_restart(&url, &u, &HashSet::new(), false, &[]));
+        // A response that clears what it sets leaves nothing to restart for.
+        let mut cleared = Store::default();
+        let mut c = response_headers("sec-ch-device-memory", "sec-ch-device-memory");
+        c.insert(crate::dictionary::CLEAR_SITE_DATA, HeaderValue::from_static("\"cache\""));
+        cleared.response(&url, &c, true, true);
+        assert!(!cleared.critical_restart(&url, &c, &HashSet::new(), true, &[]));
+    }
+
+    #[test]
+    fn clear_site_data_storage_keeps_the_hints() {
+        let url = Url::parse("https://a.test/x").unwrap();
+        let mut store = Store::default();
+        let mut h = headers(&["sec-ch-device-memory"]);
+        h.insert(crate::dictionary::CLEAR_SITE_DATA, HeaderValue::from_static("\"storage\""));
+        store.response(&url, &h, true, true);
+        assert!(store.hints_of(&url).contains("sec-ch-device-memory"));
     }
 
     #[test]

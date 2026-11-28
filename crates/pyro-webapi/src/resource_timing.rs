@@ -211,6 +211,8 @@ pub struct ResourceEntry {
     pub redirect_end: f64,
     /// A service worker's `fetch` handling began (0: none saw the fetch).
     pub worker_start: f64,
+    /// A `Critical-CH` response made the agent send the navigation again (0: none did).
+    pub critical_ch_restart: f64,
     pub fetch_start: f64,
     pub domain_lookup_start: f64,
     pub domain_lookup_end: f64,
@@ -292,6 +294,12 @@ fn entry_with_clock(report: &FetchReport, ms: impl Fn(Instant) -> f64) -> Resour
         e.redirect_end = after(start, t.redirect_end);
         e.fetch_start = after(e.redirect_end, t.fetch_start);
         e.redirect_count = t.redirect_count;
+    }
+    // Client Hints Infrastructure: the restart happens after the navigation began and before the fetch it
+    // starts over (a clock tick apart at least, as the times are floored).
+    if let Some(restart) = t.critical_ch_restart {
+        e.critical_ch_restart = ms(restart).max(start + 0.1);
+        e.fetch_start = after(e.fetch_start.max(e.critical_ch_restart + 0.1), t.fetch_start);
     }
     e.response_status = if r.opaque { 0 } else { r.status };
     e.content_type = r.mime.clone();

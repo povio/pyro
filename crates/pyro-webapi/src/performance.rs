@@ -250,7 +250,7 @@ pub fn navigation_fields(n: &NavigationValues) -> [(&'static str, f64); 10] {
         ("loadEventStart", n.load_start),
         ("loadEventEnd", n.load_end),
         ("activationStart", 0.0),
-        ("criticalCHRestart", 0.0),
+        ("criticalCHRestart", n.fetch.as_ref().map_or(0.0, |f| f.critical_ch_restart)),
     ]
 }
 

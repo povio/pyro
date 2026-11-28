@@ -2331,6 +2331,9 @@ impl Io {
         let mut no_cors_opaque = false;
         let mut unconditional = false; // a 304 no longer matched its entry: refetch without validators
         let mut pause_response: Option<RequestInfo> = None; // set by `PauseResponse`: the final hop's response is paused
+        // Client Hints "Critical-CH": the origins whose response already restarted this navigation (one
+        // restart per origin, so a response that keeps naming hints the request lacks cannot loop).
+        let mut critical_restarts: Vec<String> = Vec::new();
 
         // Resource Timing's TAO check runs against the requesting document's
         // origin. An iframe's navigation is checked against its parent, as
@@ -2349,7 +2352,7 @@ impl Io {
                 // Authorization belongs to this response. Local or intercepted
                 // responses must not inherit a grant from a preceding hop.
                 t.timing_allow_checked = false;
-                t.fetch_start = if redirects == 0 { t.start } else { Some(Instant::now()) };
+                t.fetch_start = if redirects == 0 && critical_restarts.is_empty() { t.start } else { Some(Instant::now()) };
                 t.connection = None;
                 t.request_start = None;
                 t.response_start = None;
@@ -2744,6 +2747,9 @@ impl Io {
                         && self.shared.basic_auth.lock().unwrap().knows(&url)));
             // The credentials a retry sent: stored once the server accepts them.
             let mut basic_sent: Option<(String, HeaderValue)> = None;
+            // Client Hints "Critical-CH": the hints the origin had enabled when this navigation request was made.
+            let hints_before = (req.destination == Destination::Document)
+                .then(|| self.shared.client_hints.lock().unwrap().hints_of(&url));
             let resp = loop {
                 // Ordinary traffic does not need retry copies of the header map.
                 let sent = if auth_interceptor.is_some() || basic_retry {
@@ -2953,6 +2959,27 @@ impl Io {
                 req.destination == Destination::Document,
                 basic_tainting && req.destination != Destination::Iframe,
             );
+            // Client Hints "Critical-CH" (a navigation's response, a redirect's included, with a safe method): hints it
+            // names as critical that its origin has just enabled and the request lacked make the agent send the request
+            // again, once per origin, with them (the first response is dropped; its cookies were stored above).
+            if let (Some(before), true) = (&hints_before, matches!(method, Method::GET | Method::HEAD | Method::OPTIONS | Method::TRACE)) {
+                let origin = url.origin().ascii_serialization();
+                if !critical_restarts.contains(&origin) {
+                    let default_agent = req.defaults.user_agent.is_none()
+                        && self.shared.settings.lock().unwrap().user_agent.is_none()
+                        && req.defaults.client_hints.is_none();
+                    let denied = req.defaults.ch_denied.as_deref().map_or(&[][..], |v| v.as_slice());
+                    let restart = !req.defaults.no_accept_ch
+                        && self.shared.client_hints.lock().unwrap().critical_restart(&url, &resp_headers, before, default_agent, denied);
+                    if restart {
+                        critical_restarts.push(origin);
+                        crate::timing::note(|t| t.critical_ch_restart = Some(Instant::now()));
+                        drop(resp.into_body().collect().await);
+                        drop(permit);
+                        continue;
+                    }
+                }
+            }
             let response_time = wall_time();
             if !matches!(method, Method::GET | Method::HEAD | Method::OPTIONS | Method::TRACE)
                 && (status.is_success() || status.is_redirection())
