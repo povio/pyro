@@ -1054,12 +1054,14 @@ impl ResourceLoader for NetLoader {
                     // The document's own timing is not cross-origin to
                     // it (an iframe's TAO check was for its parent).
                     response.timing.timing_allow_failed = false;
-                    // Redirects through other origins stay hidden unless every one of them opted in
-                    // to the destination origin (a no-referrer navigation never exposes them).
+                    // Redirects through other origins stay hidden unless every hop of the chain (a
+                    // same-origin one too) opted in to the destination origin by name or `*` (WPT
+                    // nav2-test-redirect-chain-xserver-final-original-origin: a first hop without
+                    // the header hides the chain); a no-referrer navigation never exposes them.
                     let destination = h.url.origin().ascii_serialization();
                     response.redirects_exposed = !no_referrer_navigation
                         && !redirect_tao.is_empty()
-                        && redirect_tao.iter().all(|(from, tao)| *from == destination || tao.iter().any(|v| v == "*" || *v == destination));
+                        && redirect_tao.iter().all(|(_, tao)| tao.iter().any(|v| v == "*" || *v == destination));
                     Some(Box::new(pyro_webapi::resource_timing::FetchReport {
                         url,
                         initiator: pyro_webapi::resource_timing::Initiator::Other,
