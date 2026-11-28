@@ -535,7 +535,8 @@ pub(crate) fn extract_mime(value: &str) -> Option<Mime> {
 /// not hold, which includes every other document's, stays unresolved and the
 /// client fails it like a revoked one.
 pub(crate) fn attach_blob(page: &PageDom, request: &mut Request) {
-    if request.url.scheme() == "blob" {
+    // (A `Request` or an XHR's `open()` took the blob already: a later revoke does not undo it.)
+    if request.url.scheme() == "blob" && request.blob.is_none() {
         request.blob = page.blob_url(request.url.as_str()).map(|(bytes, mime)| pyro_net::BlobBody { bytes, mime });
     }
 }
@@ -584,6 +585,9 @@ pub(crate) fn parse_request<'s>(
     }
     url.set_fragment(None);
     let mut request = Request::get(url, Destination::Fetch);
+    if let Some(r) = &request_input {
+        request.blob = r.blob.clone();
+    }
     let method = string_option(s, init, "method", &default_string("method", "GET"))?;
     let upper = method.to_ascii_uppercase();
     if matches!(upper.as_str(), "CONNECT" | "TRACE" | "TRACK") {

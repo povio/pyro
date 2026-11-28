@@ -32,6 +32,9 @@ pub struct RequestData {
     pub(crate) keepalive: bool,
     /// Set only on a service worker's FetchEvent request; "" otherwise.
     pub(crate) destination: String,
+    /// A `blob:` URL's object, taken when the Request was made (Fetch "parse a URL" takes the URL's
+    /// blob URL entry): revoking the URL afterwards does not break a fetch of the Request.
+    pub(crate) blob: Option<pyro_net::BlobBody>,
     pub(crate) body: Rc<Body>,
     used: Rc<Cell<bool>>,
     /// `body` was read: its source holds this Request's body consumer.
@@ -223,6 +226,7 @@ struct Fields {
     integrity: String,
     keepalive: bool,
     destination: String,
+    blob: Option<pyro_net::BlobBody>,
 }
 impl Fields {
     fn copy(d: &RequestData) -> Fields {
@@ -238,6 +242,7 @@ impl Fields {
             integrity: d.integrity.clone(),
             keepalive: d.keepalive,
             destination: d.destination.clone(),
+            blob: d.blob.clone(),
         }
     }
 }
@@ -298,6 +303,10 @@ fn construct<'s>(
                     integrity: String::new(),
                     keepalive: false,
                     destination: String::new(),
+                    blob: (url.scheme() == "blob")
+                        .then(|| page.blob_url(url.as_str()))
+                        .flatten()
+                        .map(|(bytes, mime)| pyro_net::BlobBody { bytes, mime }),
                 },
                 Vec::new(),
                 None,
@@ -560,6 +569,7 @@ pub(crate) fn intercepted<'s>(s: &Scope<'s>, r: Intercepted) -> JsResult<Value<'
         integrity: r.integrity,
         keepalive: r.keepalive,
         destination: r.destination.into(),
+        blob: None,
     };
     wrap(s, None, fields, headers, r.body, mime.unwrap_or_default(), None)
 }
@@ -590,6 +600,7 @@ fn wrap<'s>(
         integrity: fields.integrity,
         keepalive: fields.keepalive,
         destination: fields.destination,
+        blob: fields.blob,
         body,
         used: Rc::new(Cell::new(false)),
         source_made: Cell::new(false),

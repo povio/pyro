@@ -157,6 +157,10 @@ pub(crate) struct WorkerStart {
     permissions: crate::navigator_extras::PermissionTable,
     web_locks: crate::web_locks::LockService,
     pressure: crate::pressure::PressureHub,
+    /// The owner's blob URL store (File API): the worker creates, resolves and revokes object URLs in it.
+    blob_urls: crate::url::BlobUrlStore,
+    /// A `blob:` worker's origin is its owner's, an opaque one included: the owner's `PageDom::origin_key`.
+    blob_origin: Option<String>,
     /// `new Worker(url, {type: 'module'})`: the script is a module.
     pub(crate) module: bool,
     /// `WorkerOptions.credentials`: a module worker's main script and every
@@ -198,6 +202,7 @@ impl WorkerStart {
         let net = page.net.borrow().clone()?;
         let poster = page.remote_poster()?;
         let script = (url.scheme() == "blob").then(|| page.blob_url(url.as_str()).map(|(bytes, _)| bytes)).flatten();
+        let blob_script = url.scheme() == "blob";
         // (A Document-Isolation-Policy's workers inherit it: nothing to check.)
         let owner_embedder = OwnerEmbedder::of(page, false);
         Some(WorkerStart {
@@ -230,6 +235,8 @@ impl WorkerStart {
             permissions: page.context_services().permissions.clone(),
             web_locks: page.context_services().web_locks.clone(),
             pressure: page.context_services().pressure().clone(),
+            blob_urls: page.context_services().blob_urls.clone(),
+            blob_origin: blob_script.then(|| page.origin_key()),
             module: false,
             credentials: Credentials::SameOrigin,
             referrer: None,
@@ -288,6 +295,8 @@ impl WorkerStart {
             permissions: page.context_services().permissions.clone(),
             web_locks: page.context_services().web_locks.clone(),
             pressure: page.context_services().pressure().clone(),
+            blob_urls: page.context_services().blob_urls.clone(),
+            blob_origin: None,
             module,
             credentials: Credentials::SameOrigin,
             referrer: None,
@@ -879,8 +888,9 @@ fn set_up(event_loop: &EventLoop<WorkerLoop>, start: WorkerStart) -> JsResult<(W
     page.set_cookie_context(start.cookie_partition_key.clone(), cookie_site);
     page.set_anonymous(start.anonymous.clone());
     page.set_context_services(Rc::new(crate::navigator_extras::ContextServices::for_worker(
-        start.permissions.clone(), start.web_locks.clone(), start.pressure.clone(),
+        start.permissions.clone(), start.web_locks.clone(), start.pressure.clone(), start.blob_urls.clone(),
     )));
+    page.set_origin_key_override(start.blob_origin.clone());
     // A controlled worker's requests go through its controller (`service_worker::route`).
     crate::service_worker::set_worker_control(&page, start.control.clone());
     // The worker's time origin: `performance.now()`, `Event.timeStamp` and

@@ -248,6 +248,8 @@ pub struct ContextServices {
     /// Bounce Tracking Mitigations: the sites its top-level navigations bounced through and the ones
     /// the user activated (`crate::bounce_tracking`).
     pub(crate) bounce: RefCell<crate::bounce_tracking::BounceTracker>,
+    /// File API "blob URL store": the context's object URLs, shared by its documents and workers.
+    pub(crate) blob_urls: crate::url::BlobUrlStore,
 }
 
 /// A position `navigator.geolocation` reports. CDP's optional coordinates are
@@ -264,8 +266,13 @@ pub struct GeolocationFix {
 }
 
 impl ContextServices {
-    pub(crate) fn for_worker(permissions: PermissionTable, web_locks: crate::web_locks::LockService, pressure: crate::pressure::PressureHub) -> Self {
-        Self { permissions, web_locks, pressure, ..Self::default() }
+    pub(crate) fn for_worker(
+        permissions: PermissionTable,
+        web_locks: crate::web_locks::LockService,
+        pressure: crate::pressure::PressureHub,
+        blob_urls: crate::url::BlobUrlStore,
+    ) -> Self {
+        Self { permissions, web_locks, pressure, blob_urls, ..Self::default() }
     }
 
     /// The context's pressure sources: what `PressureObserver` reads and `Emulation.setPressure*Override` drives.

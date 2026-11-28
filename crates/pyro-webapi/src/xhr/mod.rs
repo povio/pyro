@@ -555,6 +555,9 @@ impl Xhr {
         self.upload_total.set(0);
         let mut request = Request::get(url, Destination::Xhr);
         request.method = method;
+        // XHR open() step 8: the blob URL's entry is taken here, so a `revokeObjectURL()` before
+        // `send()` does not fail the request.
+        crate::fetch::attach_blob(&page, &mut request);
         *self.request.borrow_mut() = Some(request);
         if self.ready.replace(1) != 1 {
             self.fire("readystatechange", false, 0);
@@ -643,7 +646,6 @@ impl Xhr {
         request.frame_id = context.frame_id;
         request.loader_id = context.loader_id;
         page.apply_request_defaults(&mut request);
-        crate::fetch::attach_blob(&page, &mut request);
         request.max_body = Some(limits.max_body_bytes);
         // CSP `connect-src`: a blocked request fails as a network error (the client's).
         let check = pyro_net::csp::CspRequest::new(request.url.clone(), pyro_net::csp::RequestDest::Empty);

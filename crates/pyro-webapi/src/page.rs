@@ -320,9 +320,9 @@ pub struct PageDom {
     /// Messages this document's scripts posted (`postMessage` to any window) whose delivery task
     /// has not run yet: its `load` waits for them, as HTML queues `load` as a task after them.
     pub(crate) outgoing_messages: std::cell::Cell<u32>,
-    /// `URL.createObjectURL` store: blob URL -> (bytes, type). Owned by the
-    /// creating document; revocation, document replacement and disposal drop
-    /// the entries (and their bytes).
+    /// What this document keeps of its `URL.createObjectURL` URLs (the objects are in the
+    /// context's blob URL store, `ContextServices::blob_urls`); revocation, document
+    /// replacement and disposal drop them.
     pub(crate) blob_urls: RefCell<FxHashMap<String, crate::url::BlobUrlEntry>>,
     /// `document.referrer` and the `Referrer-Policy` header of the document's
     /// response, set by the embedder at commit (`crate::fetch`).
@@ -565,6 +565,9 @@ pub struct PageDom {
     /// The identity of the document's origin when it is opaque (the embedder's token, which an
     /// about:blank document shares with its creator); `None`: this document's own.
     opaque_origin_token: Cell<Option<u64>>,
+    /// A `blob:` worker's origin is its owner's (HTML "run a worker": the worker's origin is the
+    /// script URL's, a blob URL's being its creator's); set for an opaque one, which no URL says.
+    origin_key_override: RefCell<Option<String>>,
     /// HTML "planned navigation" of each form with one, per target (see
     /// [`planned_target`]): the number of its latest submission to it, whose queued task is the
     /// one that navigates.
@@ -1387,6 +1390,7 @@ impl PageDom {
             range_drag: RefCell::new(None),
             dispatching_load: Cell::new(false),
             opaque_origin_token: Cell::new(None),
+            origin_key_override: RefCell::new(None),
             planned_navigations: RefCell::new(Vec::new()),
             navigation_started: Cell::new(0),
             planned_navigation_seq: Cell::new(0),
@@ -1466,6 +1470,9 @@ impl PageDom {
     /// origin's serialization, or for an opaque origin `opaque:<identity>` (an opaque origin is equal
     /// only to itself, though every one serializes as "null").
     pub fn origin_key(&self) -> String {
+        if let Some(owner) = self.origin_key_override.borrow().as_ref() {
+            return owner.clone();
+        }
         match crate::storage::document_origin(self) {
             Some(origin) => origin,
             None => match self.opaque_origin_token.get() {
@@ -1473,6 +1480,9 @@ impl PageDom {
                 None => format!("opaque-document:{}", self.id()),
             },
         }
+    }
+    pub(crate) fn set_origin_key_override(&self, key: Option<String>) {
+        *self.origin_key_override.borrow_mut() = key;
     }
     /// Whether the window's `load` event is being dispatched right now.
     pub fn is_dispatching_load(&self) -> bool {
@@ -1521,14 +1531,54 @@ impl PageDom {
         self.this.clone()
     }
 
-    /// Bytes and type registered for a live `URL.createObjectURL` URL.
+    /// File API "obtain a blob object": the bytes and type of a live `URL.createObjectURL` URL
+    /// of the context's blob URL store that this document's origin and storage partition may
+    /// resolve (a frame of the same origin and top-level site, a worker, as well as the creator).
     pub fn blob_url(&self, url: &str) -> Option<(bytes::Bytes, String)> {
-        self.blob_urls.borrow().get(url).map(|entry| (entry.bytes.clone(), entry.mime.clone()))
+        let entry = self.context_services().blob_urls.get(url)?;
+        // The creating document needs no check; any other global's origin is read from its DOM,
+        // which a caller inside a DOM mutation cannot lend (that one resolves nothing).
+        if entry.owner != self.id()
+            && (self.dom.try_borrow().is_err()
+                || entry.origin != self.origin_key()
+                || !entry.may_resolve(&self.storage_partition_key(), self, url))
+        {
+            return None;
+        }
+        Some((entry.bytes, entry.mime))
+    }
+
+    /// File API "obtain a blob object" for a navigation to a blob URL, resolved from this
+    /// document (the embedder tries the documents of the navigating page's tree and opener
+    /// chain): the entry must be this document's origin's. A top-level navigation takes it
+    /// whatever top-level site made it (as Chrome does: the opened document is the creator's
+    /// origin, and a cross-site creator's `window.open` is `noopener`); a frame navigation
+    /// only within `requester`'s partition, the embedding document's `storage_partition_key`.
+    pub fn blob_url_for_navigation(
+        &self,
+        url: &str,
+        top_level: bool,
+        requester: &Option<String>,
+    ) -> Option<(bytes::Bytes, String)> {
+        let entry = self.context_services().blob_urls.get(url)?;
+        if !top_level && entry.partition != *requester {
+            return None;
+        }
+        if entry.owner != self.id() && (self.dom.try_borrow().is_err() || entry.origin != self.origin_key()) {
+            return None;
+        }
+        Some((entry.bytes, entry.mime))
     }
 
     /// Number of live object URLs registered by the current document.
     pub fn blob_url_count(&self) -> usize {
-        self.blob_urls.borrow().len()
+        self.context_services().blob_urls.count_owner(self.id())
+    }
+
+    /// Ends this document's object URLs (it is replaced, removed or ended).
+    fn revoke_blob_urls(&self) {
+        drop(self.blob_urls.take());
+        self.context_services().blob_urls.remove_owner(self.id());
     }
     pub(crate) fn window_chrome(&self) -> (bool, i32, i32) {
         self.window_chrome.get()
@@ -1700,7 +1750,7 @@ impl PageDom {
         self.pending_fragment.take();
         self.sequential_start.take();
         self.opaque_storage.clear();
-        drop(self.blob_urls.take());
+        self.revoke_blob_urls();
         drop(self.reflected_url_base.take());
         crate::custom::release_document(self);
         let windows = self.window_keys.take();
@@ -1731,7 +1781,7 @@ impl PageDom {
         self.opaque_storage.clear();
         // Object URLs belong to the replaced document.
         crate::media::mse_playback::clear_urls(self);
-        drop(self.blob_urls.take());
+        self.revoke_blob_urls();
         drop(self.reflected_url_base.take());
         let viewport = self.layout.borrow().viewport().clone();
         let mut layout = pyro_dom::layout::Layout::with_viewport(doc, viewport);

@@ -637,19 +637,11 @@ impl ResourceLoader for NetLoader {
         }
         req.credentials = request.effective_credentials();
         if req.url.scheme() == "blob" {
-            // HTML "resolve a blob URL": outside a navigation, only a document
-            // of the blob URL's own origin resolves it (a cross-origin frame's
-            // blob URL fails as a revoked one).
-            let navigation = matches!(request.kind, ResourceKind::Document | ResourceKind::Iframe);
-            let resolvable = navigation
-                || request
-                    .frame_id
-                    .as_deref()
-                    .and_then(|id| frame_origin(browser, request.page, id))
-                    .is_some_and(|origin| origin == origin_of(req.url.as_str()));
-            if resolvable {
-                req.blob = blob_body(browser, request.page, req.url.as_str());
-            }
+            // File API "blob URL store" lookup in the context's store (documents and workers
+            // share it): a navigation resolves it (a frame's only within its embedding
+            // document's top-level site), any other fetch only for a document of the URL's
+            // origin and top-level site; else it fails as a revoked URL.
+            req.blob = blob_body(browser, &request, req.url.as_str());
         }
         if !matches!(request.kind, ResourceKind::Document | ResourceKind::Iframe) {
             req.origin = Some(
@@ -2648,18 +2640,29 @@ pub(crate) fn resolve_url(base: &str, href: &str) -> Option<String> {
     url::Url::parse(base).ok()?.join(href).ok().map(String::from)
 }
 
-/// The object a `blob:` URL names, from the blob URL store of a document of
-/// `page` with the URL's origin: the requesting document's own, or a parent's
-/// or child's for a same-origin frame (a parent's blob as an iframe `src`), or, for a
-/// popup, its opener's (`window.open(blobURL)`: the popup is a page of its own, and the
-/// store the URL is in belongs to the document that made it).
-fn blob_body(browser: &Browser, page: PageId, url: &str) -> Option<pyro_net::BlobBody> {
+/// The object a `blob:` URL names (File API "obtain a blob object") for `request`, from the
+/// context's blob URL store (documents and workers share it). A fetch is resolved by the
+/// requesting document ([`pyro_webapi::PageDom::blob_url`]: its origin and top-level site must be
+/// the creator's). A navigation is tried from each document of the page's tree and, for a popup,
+/// of its opener's, which have the URL's origin ([`pyro_webapi::PageDom::blob_url_for_navigation`]).
+fn blob_body(browser: &Browser, request: &FetchRequest, url: &str) -> Option<pyro_net::BlobBody> {
+    let page = request.page;
     let host = browser.page(page)?.frames.clone();
+    let requester = requesting_document(browser, request);
+    let navigation = matches!(request.kind, ResourceKind::Document | ResourceKind::Iframe);
+    if !navigation {
+        // The requesting document, else the page's own top-level one.
+        let doc = requester.or_else(|| host.page_dom(crate::frames::FrameKey { page, child: None }))?;
+        let (bytes, mime) = doc.blob_url(url)?;
+        return Some(pyro_net::BlobBody { bytes, mime });
+    }
+    let top_level = request.kind == ResourceKind::Document;
+    let partition = requester.as_ref().and_then(|d| d.storage_partition_key());
     let origin = origin_of(url);
     let find = |host: &crate::frames::FrameHost| {
         host.keys().into_iter().find_map(|key| {
             let page_dom = browser.doc(key).filter(|d| d.main_frame.origin == origin)?.main_frame.page_dom.clone()?;
-            let (bytes, mime) = page_dom.blob_url(url)?;
+            let (bytes, mime) = page_dom.blob_url_for_navigation(url, top_level, &partition)?;
             Some(pyro_net::BlobBody { bytes, mime })
         })
     };
