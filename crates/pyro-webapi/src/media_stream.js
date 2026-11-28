@@ -2139,6 +2139,8 @@
     for (const t of streams.get(obj).tracks) {
       const st = tracks.get(t);
       if (st.readyState !== 'live') continue;
+      // A track whose source can never deliver data (a receiver without a transport) gives the element nothing.
+      if (st.source.noData) continue;
       if (st.kind === 'audio') audio++;
       else {
         video++;

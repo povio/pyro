@@ -1153,6 +1153,14 @@ fn select(page: &Rc<PageDom>, node: NodeId, generation: u32) {
     with(page, node, |st| st.network = NETWORK_LOADING);
     queue_event(page, node, generation, "loadstart");
     if let Some(object) = object {
+        // A MediaStream with no track that can deliver data (no tracks, ended ones, or the remote tracks of a
+        // connection that has no transport) has nothing to play: the element stays at HAVE_NOTHING with no
+        // metadata, as in Chrome, until it is given another stream.
+        if object.is_none() && peek(page, node, |st| st.stream.is_some_and(|i| !i.audio && i.video.is_none())) {
+            with(page, node, |st| st.network = NETWORK_IDLE);
+            set_delaying(page, node, false);
+            return;
+        }
         let resource = match object {
             Some(bytes) => Resource::Bytes(bytes),
             None => match peek(page, node, |st| st.stream) {

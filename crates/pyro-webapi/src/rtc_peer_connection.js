@@ -380,11 +380,12 @@
       if (name === 'ECDSA') {
         if (String(alg.namedCurve) !== 'P-256') throw dom('Only the P-256 curve is supported.', 'NotSupportedError');
       } else if (name === 'RSASSA-PKCS1-V1_5') {
-        // RSASSA-PKCS1-v1_5 with SHA-256 and exponent 65537 (WebRTC 4.10); the modulus is 1024..4096 bits.
+        // RSASSA-PKCS1-v1_5 with SHA-256 and exponent 65537 (WebRTC 4.10). The key is made synchronously: 2048 bits
+        // take 10-25 ms, 4096 over a second, so the modulus is limited to 1024..2048 bits (only 2048 is required).
         const bits = +alg.modulusLength;
         const e = alg.publicExponent;
         const eBytes = e instanceof Uint8Array || ArrayBuffer.isView(e) ? Array.from(new Uint8Array(e.buffer, e.byteOffset, e.byteLength)) : [];
-        if (!(bits >= 1024 && bits <= 4096 && bits % 8 === 0) || eBytes.join(',') !== '1,0,1') throw dom('The RSA parameters are not supported for certificates.', 'NotSupportedError');
+        if (!(bits >= 1024 && bits <= 2048 && bits % 8 === 0) || eBytes.join(',') !== '1,0,1') throw dom('The RSA parameters are not supported for certificates.', 'NotSupportedError');
         if (String(isObj(alg.hash) ? alg.hash.name : alg.hash).toUpperCase() !== 'SHA-256') throw dom('Only SHA-256 is supported for certificates.', 'NotSupportedError');
         rsaBits = String(bits);
       } else {
@@ -512,16 +513,21 @@
     if (sdpFmtpLine) c.sdpFmtpLine = sdpFmtpLine;
     return c;
   };
+  // The codecs this build can really handle, from what its WebCodecs can encode (send) and decode (receive)
+  // (pyro-media): H.264 both ways (OpenH264), AV1 decode only (rav1d), Opus both ways, G.711 decode only,
+  // no VP8/VP9/G.722/CN. `rtx` (a retransmission wrapper) goes with a real video codec; `telephone-event`
+  // (RFC 4733 digits) is a payload the DTMF sender and a receiver can form and read without a codec.
+  // `red` and `ulpfec` are not offered: nothing here would make redundancy packets.
+  const both = (c) => O.assign(c, { send: true, recv: true });
+  const rxOnly = (c) => O.assign(c, { send: false, recv: true });
   const AUDIO_CODECS = [
-    C('audio/opus', 48000, 2, 'minptime=10;useinbandfec=1'), C('audio/red', 48000, 2, '111/111'), C('audio/G722', 8000, 1),
-    C('audio/PCMU', 8000, 1), C('audio/PCMA', 8000, 1), C('audio/CN', 8000, 1), C('audio/telephone-event', 48000, 1),
-    C('audio/telephone-event', 8000, 1),
+    both(C('audio/opus', 48000, 2, 'minptime=10;useinbandfec=1')), rxOnly(C('audio/PCMU', 8000, 1)), rxOnly(C('audio/PCMA', 8000, 1)),
+    both(C('audio/telephone-event', 48000, 1)), both(C('audio/telephone-event', 8000, 1)),
   ];
-  const H264 = (profile, mode) => C('video/H264', 90000, 0, `level-asymmetry-allowed=1;packetization-mode=${mode};profile-level-id=${profile}`);
+  const H264 = (profile, mode) => both(C('video/H264', 90000, 0, `level-asymmetry-allowed=1;packetization-mode=${mode};profile-level-id=${profile}`));
   const VIDEO_CODECS = [
-    C('video/VP8', 90000), C('video/rtx', 90000), C('video/VP9', 90000, 0, 'profile-id=0'), C('video/VP9', 90000, 0, 'profile-id=2'),
-    C('video/AV1', 90000, 0, 'level-idx=5;profile=0;tier=0'), H264('42001f', 1), H264('42001f', 0), H264('42e01f', 1), H264('42e01f', 0),
-    H264('4d001f', 1), H264('4d001f', 0), H264('640032', 1), C('video/red', 90000), C('video/ulpfec', 90000),
+    rxOnly(C('video/AV1', 90000, 0, 'level-idx=5;profile=0;tier=0')), both(C('video/rtx', 90000)),
+    H264('42001f', 1), H264('42001f', 0), H264('42e01f', 1), H264('42e01f', 0), H264('4d001f', 1), H264('4d001f', 0), H264('640032', 1),
   ];
   const AUDIO_EXT = ['urn:ietf:params:rtp-hdrext:ssrc-audio-level', 'http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time',
     'http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01', 'urn:ietf:params:rtp-hdrext:sdes:mid'];
@@ -533,12 +539,13 @@
     'urn:ietf:params:rtp-hdrext:sdes:repaired-rtp-stream-id'];
   const SENDONLY_EXT = ['urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id', 'urn:ietf:params:rtp-hdrext:sdes:repaired-rtp-stream-id'];
   const codecsOf = (kind) => (kind === 'audio' ? AUDIO_CODECS : VIDEO_CODECS);
-  const copyCodec = (c) => O.assign({}, c);
-  const capabilities = (kind) => {
+  const copyCodec = (c) => ({ mimeType: c.mimeType, clockRate: c.clockRate, ...(c.channels ? { channels: c.channels } : {}), ...(c.sdpFmtpLine ? { sdpFmtpLine: c.sdpFmtpLine } : {}) });
+  // `dir`: 'send', 'recv' or null (either).
+  const capabilities = (kind, dir) => {
     kind = String(kind);
     if (kind !== 'audio' && kind !== 'video') return null;
     return {
-      codecs: codecsOf(kind).map(copyCodec),
+      codecs: codecsOf(kind).filter((c) => !dir || c[dir]).map(copyCodec),
       headerExtensions: (kind === 'audio' ? AUDIO_EXT : VIDEO_EXT).map((uri) => ({ uri })),
     };
   };
@@ -985,7 +992,7 @@
     get dtmf() { return getSender(this, 'dtmf').dtmf; }
     static getCapabilities(kind) {
       if (arguments.length < 1) throw new TypeErrorC("Failed to execute 'getCapabilities' on 'RTCRtpSender': 1 argument required, but only 0 present.");
-      return capabilities(kind);
+      return capabilities(kind, 'send');
     }
     getParameters() {
       const S = getSender(this, 'getParameters');
@@ -1120,7 +1127,8 @@
 
   const makeReceiver = (P, T, kind) => {
     const obj = new RTCRtpReceiver(token);
-    const source = { kind, label: '', tracks: new Set(), capabilities: () => ({}), settings: () => ({}) };
+    // noData: no RTP ever arrives, so the track is muted for good and an element playing it gets nothing.
+    const source = { kind, label: '', tracks: new Set(), capabilities: () => ({}), settings: () => ({}), noData: true };
     const track = ms().makeTrack(kind, source, { muted: true, label: '' });
     const R = { obj, P, t: T, track, jitterBufferTarget: null, playoutDelayHint: null, kind };
     receivers.set(obj, R);
@@ -1146,7 +1154,7 @@
     }
     static getCapabilities(kind) {
       if (arguments.length < 1) throw new TypeErrorC("Failed to execute 'getCapabilities' on 'RTCRtpReceiver': 1 argument required, but only 0 present.");
-      return capabilities(kind);
+      return capabilities(kind, 'recv');
     }
     getParameters() {
       const R = getReceiver(this, 'getParameters');
@@ -1342,8 +1350,14 @@
   });
   // The codec list of a section for an offer: the transceiver's preferences (or everything) with
   // payload types, `rtx` added for every primary video codec when the list has rtx.
+  // The codecs a section of `direction` can use: sending needs an encoder, receiving a decoder (RFC 8829 5.2.1).
+  const usable = (kind, list, direction) => list.filter((c) => {
+    const known = codecsOf(kind).find((k) => sameCodec(k, c));
+    if (!known) return true;
+    return (!sendOf(direction) || known.send) && (!recvOf(direction) || known.recv);
+  });
   const offerCodecs = (P, T) => {
-    const caps = T.codecPrefs.length ? T.codecPrefs : codecsOf(T.kind);
+    const caps = usable(T.kind, T.codecPrefs.length ? T.codecPrefs : codecsOf(T.kind), T.direction);
     const out = [];
     const wantRtx = caps.some((c) => c.mimeType.toLowerCase() === 'video/rtx');
     for (const cap of caps) {
@@ -1506,7 +1520,10 @@
       }
       const e = { mid, T, data: false, rejected: rejectedRemote || T.stopped || T.stopping, direction: 'inactive' };
       // Codecs: the local preference order restricted to what the remote listed (JSEP 5.3.1).
-      const local = T.codecPrefs.length ? T.codecPrefs : codecsOf(T.kind);
+      const theySend = sendOf(r.direction || 'sendrecv');
+      const theyRecv = recvOf(r.direction || 'sendrecv');
+      e.direction = mkDir(sendOf(T.direction) && theyRecv, recvOf(T.direction) && theySend);
+      const local = usable(T.kind, T.codecPrefs.length ? T.codecPrefs : codecsOf(T.kind), e.direction);
       const codecs = [];
       const wantRtx = local.some((c) => c.mimeType.toLowerCase() === 'video/rtx');
       for (const cap of local) {
@@ -1524,9 +1541,6 @@
       }
       e.codecs = codecs;
       if (!e.rejected && !codecs.some((c) => !['rtx', 'red', 'ulpfec', 'cn', 'telephone-event'].includes(c.name.toLowerCase()))) e.rejected = true;
-      const theySend = sendOf(r.direction || 'sendrecv');
-      const theyRecv = recvOf(r.direction || 'sendrecv');
-      e.direction = mkDir(sendOf(T.direction) && theyRecv, recvOf(T.direction) && theySend);
       e.exts = [];
       const prefs = headerExtPrefs(T);
       for (const x of r.extmaps) {
