@@ -1367,7 +1367,11 @@ impl PageDom {
             files: RefCell::new(FxHashMap::default()),
             file_generations: RefCell::new(FxHashMap::default()),
             file_generation: Cell::new(0),
-            layout: RefCell::new(pyro_dom::layout::Layout::new(document)),
+            layout: RefCell::new({
+                let mut layout = pyro_dom::layout::Layout::new(document);
+                layout.set_text_cells(Some(crate::svg_text::text_cells(this.clone())));
+                layout
+            }),
             frame_viewport: RefCell::new(None),
             responsive_frames: RefCell::new(None),
             responsive_frames_running: Cell::new(false),
@@ -1689,7 +1693,9 @@ impl PageDom {
         drop(self.blob_urls.take());
         drop(self.reflected_url_base.take());
         let viewport = self.layout.borrow().viewport().clone();
-        *self.layout.borrow_mut() = pyro_dom::layout::Layout::with_viewport(doc, viewport);
+        let mut layout = pyro_dom::layout::Layout::with_viewport(doc, viewport);
+        layout.set_text_cells(Some(crate::svg_text::text_cells(self.this.clone())));
+        *self.layout.borrow_mut() = layout;
     }
 
     /// Browser-owned sandbox policy. Explicit inspector/Realm evaluation is

@@ -373,6 +373,24 @@ fn svg_shapes_have_client_rects_from_their_bbox_like_chromium() {
     assert_eq!(p.layout.client_rects(&p.dom, p.id("r")).len(), 1, "getClientRects has the rect");
 }
 
+#[test]
+fn svg_hit_testing_enters_nested_viewports_and_clip_paths() {
+    // A nested <svg> places its content at (x, y); a clip-path naming a <clipPath> keeps only the
+    // clip's shapes; one naming nothing clips nothing (Chromium).
+    let html = "<!doctype html><body style=\"margin:0\"><svg id=s width=200 height=100 style=\"display:block\">\
+        <svg id=n x=-250000 width=500000 height=100><path id=big d=\"M 250005 10 l 19 0 l 3 3 l -3 3 l -19 0 z\"/></svg>\
+        <clipPath id=k><circle cx=150 cy=50 r=20 /></clipPath>\
+        <rect id=clipped x=100 y=0 width=100 height=100 clip-path=\"url(#k)\"/>\
+        <rect id=free x=0 y=60 width=20 height=20 clip-path=\"url(#missing)\"/></svg></body>";
+    let p = page(html);
+    let at = |x: f64, y: f64| p.layout.element_from_point(&p.dom, x, y);
+    assert_eq!(at(10.0, 13.0), Some(p.id("big")), "inside a nested viewport shifted by 250000");
+    assert_eq!(at(10.0, 30.0), Some(p.id("s")), "beside the path");
+    assert_eq!(at(150.0, 50.0), Some(p.id("clipped")), "inside the clip circle");
+    assert_eq!(at(105.0, 5.0), Some(p.id("s")), "the rect is clipped away there");
+    assert_eq!(at(10.0, 70.0), Some(p.id("free")), "a reference to nothing clips nothing");
+}
+
 // ----- Stage 2: flex -----------------------------------------------------------
 
 fn flex_check(name: &str, html: &str, expected: &[(&str, [f64; 8])]) {

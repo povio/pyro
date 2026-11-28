@@ -247,6 +247,35 @@ pub(crate) fn layout_of(page: &PageDom, dom: &Dom, layout: &Layout, el: NodeId) 
     built
 }
 
+/// What hit testing asks of the text layout: the character cells of a `<text>`
+/// (`pyro_dom::svg_geometry::TextCells`). Held by the page's `Layout`, so it keeps the page weakly.
+struct PageTextCells {
+    page: std::rc::Weak<PageDom>,
+}
+
+/// The [`PageTextCells`] of `page`, for `Layout::set_text_cells`.
+pub(crate) fn text_cells(page: std::rc::Weak<PageDom>) -> Rc<dyn pyro_dom::svg_geometry::TextCells> {
+    Rc::new(PageTextCells { page })
+}
+
+impl pyro_dom::svg_geometry::TextCells for PageTextCells {
+    fn cells(&self, dom: &Dom, layout: &Layout, text: NodeId) -> Vec<pyro_dom::svg_geometry::TextCell> {
+        let Some(page) = self.page.upgrade() else { return Vec::new() };
+        let laid = layout_of(&page, dom, layout, text);
+        let mut cells = Vec::new();
+        for (i, c) in laid.chars.iter().enumerate() {
+            if c.cont {
+                continue;
+            }
+            // The element holding the character's text node: a `tspan`'s style decides its cells.
+            let Some(owner) = dom.parent_element(c.node).ok().flatten() else { continue };
+            let r = laid.extent(i);
+            cells.push(pyro_dom::svg_geometry::TextCell { owner, rect: [r.x, r.y, r.width, r.height], origin: c.start, rotate: c.rotate });
+        }
+        cells
+    }
+}
+
 fn build_layout(page: &PageDom, dom: &Dom, layout: &Layout, root: NodeId) -> TextLayout {
     // A text that is not rendered has no characters.
     if layout.style().has_display_none(dom, root) {

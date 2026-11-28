@@ -656,6 +656,32 @@ fn transform_bounds(m: [f64; 6], b: Bounds) -> Bounds {
     out
 }
 
+/// One character cell of an SVG `<text>` for hit testing: the glyph box of a character in the text's
+/// user space, the element its text node is in (the `<text>`, a `<tspan>`, an `<a>`, a `<textPath>`:
+/// the one whose `pointer-events`, `visibility` and paint decide whether the cell is hit), and the
+/// character's origin and `rotate` (degrees) the box turns about.
+#[derive(Clone, Debug)]
+pub struct TextCell {
+    pub owner: NodeId,
+    /// `[x, y, width, height]`.
+    pub rect: [f64; 4],
+    pub origin: (f64, f64),
+    pub rotate: f64,
+}
+
+/// Where the characters of an SVG `<text>` are: the text layout lives with the shaper, above this
+/// crate.
+pub trait TextCells {
+    /// The cells of `text`'s characters, in document order (none for a text that is not rendered).
+    fn cells(&self, dom: &Dom, layout: &crate::layout::Layout, text: NodeId) -> Vec<TextCell>;
+}
+
+/// [`TextCells`] with the layout it is asked under.
+pub(crate) struct TextHit<'a> {
+    pub source: &'a dyn TextCells,
+    pub layout: &'a crate::layout::Layout,
+}
+
 /// Hit-test SVG graphics in reverse paint order. The caller has resolved
 /// the viewport's position among the surrounding CSS boxes.
 pub(crate) fn hit_test(
@@ -665,13 +691,14 @@ pub(crate) fn hit_test(
     viewport: (f64, f64),
     x: f64,
     y: f64,
+    text: Option<&TextHit<'_>>,
 ) -> Option<NodeId> {
     use kurbo::{Affine, Point};
     if x < 0. || y < 0. || x > viewport.0 || y > viewport.1 {
         return None;
     }
     let transform = view_box_transform(dom, svg, viewport).map(Affine::new).unwrap_or(Affine::IDENTITY);
-    hit_children(dom, style, svg, Point::new(x, y), transform, 0)
+    hit_children(dom, style, svg, Point::new(x, y), transform, 0, text)
 }
 
 fn hit_children(
@@ -681,6 +708,7 @@ fn hit_children(
     point: kurbo::Point,
     parent_transform: kurbo::Affine,
     depth: u8,
+    text: Option<&TextHit<'_>>,
 ) -> Option<NodeId> {
     if depth >= 64 {
         return None;
@@ -695,16 +723,21 @@ fn hit_children(
         let tag = &*element.name.local;
         if !matches!(
             tag,
-            "g" | "a" | "rect" | "circle" | "ellipse" | "line" | "polygon" | "polyline" | "path" | "text" | "image"
+            "g" | "a" | "svg" | "rect" | "circle" | "ellipse" | "line" | "polygon" | "polyline" | "path" | "text" | "image"
         ) {
             continue;
         }
         let Some(computed) = style.stylo_style(dom, el) else { continue };
-        // A clipped subtree needs its clip geometry to select a target.
-        // Leave it to the existing viewport hit until that geometry is available.
-        if computed.get_box().display.is_none()
-            || !matches!(computed.slow_clone_clip_path(), style::values::computed::basic_shape::ClipPath::None)
-        {
+        // A `clip-path` that names a `<clipPath>` clips by that element's shapes (below); another
+        // clip geometry (a basic shape, a geometry box) is not known here: leave it to the existing
+        // viewport hit until it is.
+        use style::values::computed::basic_shape::ClipPath;
+        let clip_url = match computed.slow_clone_clip_path() {
+            ClipPath::None => false,
+            ClipPath::Url(_) => true,
+            _ => continue,
+        };
+        if computed.get_box().display.is_none() {
             continue;
         }
         let transform = match dom.get_attribute(el, "transform").ok().flatten().and_then(parse_transform) {
@@ -715,11 +748,47 @@ fn hit_children(
         if !p.x.is_finite() || !p.y.is_finite() {
             continue;
         }
+        // The clip covers the element and what it contains (SVG 2: Masking, `clip-path`).
+        if clip_url && !inside_clip_path(dom, style, el, &computed, p) {
+            continue;
+        }
+        // A nested viewport (SVG 1.1 7.11): its content is placed at (x, y), mapped through its
+        // `viewBox` into its width and height, and clipped to that box unless `overflow` shows it.
+        let mut transform = transform;
+        if tag == "svg" {
+            let (x0, y0) = (num(dom, el, "x"), num(dom, el, "y"));
+            let size = attr(dom, el, "width").zip(attr(dom, el, "height"));
+            let overflow = computed.get_box();
+            use style::values::computed::Overflow;
+            let clips = overflow.overflow_x != Overflow::Visible || overflow.overflow_y != Overflow::Visible;
+            if let Some((w, h)) = size.filter(|_| clips) {
+                let q = p - kurbo::Vec2::new(x0, y0);
+                if q.x < 0. || q.y < 0. || q.x > w || q.y > h {
+                    continue;
+                }
+            }
+            let map = size.and_then(|size| view_box_transform(dom, el, size)).map(kurbo::Affine::new);
+            transform = transform * kurbo::Affine::translate((x0, y0)) * map.unwrap_or(kurbo::Affine::IDENTITY);
+            if let Some(hit) = hit_children(dom, style, el, point, transform, depth + 1, text) {
+                return Some(hit);
+            }
+            continue;
+        }
+        // The characters of a `<text>` are hit one by one, each under the style of the element that
+        // holds it (a `<tspan>` can paint where its `<text>` does not).
+        if tag == "text" {
+            if let Some(text) = text {
+                if let Some(hit) = hit_text(dom, style, &computed, el, p, text) {
+                    return Some(hit);
+                }
+                continue;
+            }
+        }
         // Non-graphics elements such as defs, clipPath and mask do not
         // participate in the viewport's painting order.
         let container = matches!(tag, "g" | "a");
         if container {
-            if let Some(hit) = hit_children(dom, style, el, point, transform, depth + 1) {
+            if let Some(hit) = hit_children(dom, style, el, point, transform, depth + 1, text) {
                 return Some(hit);
             }
         }
@@ -779,7 +848,7 @@ fn hit_children(
                     } else {
                         (path, p)
                     };
-                if path_hit(&kurbo::stroke(path.iter(), &outline, &Default::default(), 0.01), stroke_point, false) {
+                if path_hit_within(&kurbo::stroke(path.iter(), &outline, &Default::default(), 0.01), stroke_point, false, STROKE_SLACK) {
                     return Some(el);
                 }
             }
@@ -810,14 +879,148 @@ fn fill_hit(path: &kurbo::BezPath, p: kurbo::Point, evenodd: bool) -> bool {
 }
 
 fn path_hit(path: &kurbo::BezPath, p: kurbo::Point, evenodd: bool) -> bool {
+    path_hit_within(path, p, evenodd, 1e-6)
+}
+
+/// The distance a point may lie outside a stroke's outline and still be on it: the outline is built
+/// to within the tolerance `kurbo::stroke` is given (0.01), so a point on the stroke's true edge (a
+/// circle's inner edge at an integer radius, WPT `ellipse-hittest`) can be that far off the
+/// outline's.
+const STROKE_SLACK: f64 = 0.01;
+
+/// [`path_hit`] counting a point within `slack` of the path as on it.
+fn path_hit_within(path: &kurbo::BezPath, p: kurbo::Point, evenodd: bool, slack: f64) -> bool {
     use kurbo::{ParamCurveNearest, Shape};
     let bounds = path.bounding_box();
-    if p.x < bounds.x0 - 1e-6 || p.x > bounds.x1 + 1e-6 || p.y < bounds.y0 - 1e-6 || p.y > bounds.y1 + 1e-6 {
+    if p.x < bounds.x0 - slack || p.x > bounds.x1 + slack || p.y < bounds.y0 - slack || p.y > bounds.y1 + slack {
         return false;
     }
     let winding = path.winding(p);
     (if evenodd { winding % 2 != 0 } else { winding != 0 })
-        || path.segments().any(|s| s.nearest(p, 0.001).distance_sq < 1e-12)
+        || path.segments().any(|s| s.nearest(p, 0.001).distance_sq < slack * slack)
+}
+
+/// Whether `p` (in `el`'s user space) is inside the region its `clip-path: url(#id)` leaves: the union
+/// of the fill areas of the shapes of the `<clipPath>` (its `transform`, `clipPathUnits` and the
+/// shapes' `transform` and `clip-rule`). A reference to nothing, or to what is no `<clipPath>`, clips
+/// nothing: the element is drawn as it is (Chrome). A `clip-path` of the `<clipPath>` or of its
+/// shapes, `<use>` and `<text>` shapes are not read.
+fn inside_clip_path(dom: &Dom, style: &StyleEngine, el: NodeId, computed: &style::properties::ComputedValues, p: kurbo::Point) -> bool {
+    use kurbo::Affine;
+    let css = crate::stylo::serialize(computed, "clip-path").unwrap_or_default();
+    let Some(id) = css.rfind('#').map(|i| css[i + 1..].trim_end_matches(|c: char| matches!(c, ')' | '"' | '\'')).to_owned()) else {
+        return true;
+    };
+    let Ok(doc) = dom.node_document(el) else { return true };
+    let clip = dom
+        .get_element_by_id(doc, &id)
+        .ok()
+        .flatten()
+        .filter(|&c| local_name(dom, c).as_deref() == Some("clipPath"));
+    let Some(clip) = clip else { return true };
+    let mut local = dom
+        .get_attribute(clip, "transform")
+        .ok()
+        .flatten()
+        .and_then(parse_transform)
+        .map_or(Affine::IDENTITY, Affine::new);
+    if dom.get_attribute(clip, "clipPathUnits").ok().flatten().map(str::trim) == Some("objectBoundingBox") {
+        // The shapes' coordinates are fractions of the element's bounding box.
+        let Some(b) = bounds(dom, style, &Still, el, 0) else { return false };
+        let (w, h) = (b.max_x - b.min_x, b.max_y - b.min_y);
+        if w <= 0.0 || h <= 0.0 {
+            return false;
+        }
+        local = local * Affine::translate((b.min_x, b.min_y)) * Affine::scale_non_uniform(w, h);
+    }
+    let mut child = dom.last_child(clip).ok().flatten();
+    while let Some(c) = child {
+        child = dom.prev_sibling(c).ok().flatten();
+        let Some(tag) = local_name(dom, c) else { continue };
+        if !matches!(tag.as_str(), "rect" | "circle" | "ellipse" | "polygon" | "polyline" | "path") {
+            continue;
+        }
+        let Some(shape_style) = style.stylo_style(dom, c) else { continue };
+        if shape_style.get_box().display.is_none() {
+            continue;
+        }
+        let own = dom.get_attribute(c, "transform").ok().flatten().and_then(parse_transform).map_or(Affine::IDENTITY, Affine::new);
+        let total = local * own;
+        if total.determinant().abs() < 1e-12 {
+            continue;
+        }
+        let q = total.inverse() * p;
+        let Some(path) = shape_path(dom, c, &tag, false, |name| attr(dom, c, name)) else { continue };
+        if q.x.is_finite() && q.y.is_finite() && fill_hit(&path, q, crate::stylo::serialize(&shape_style, "clip-rule").as_deref() == Some("evenodd")) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The element of the `<text>` `el` whose character cell holds `p` (in the text's user space), the
+/// topmost (later in document order) first; for `pointer-events: bounding-box` the text itself where
+/// `p` is in the box of all its cells.
+fn hit_text(
+    dom: &Dom,
+    style: &StyleEngine,
+    computed: &style::properties::ComputedValues,
+    el: NodeId,
+    p: kurbo::Point,
+    text: &TextHit<'_>,
+) -> Option<NodeId> {
+    use style::computed_values::pointer_events::T as Pe;
+    let cells = text.source.cells(dom, text.layout, el);
+    for cell in cells.iter().rev() {
+        // The point in the (unrotated) frame of the character's origin.
+        let (dx, dy) = (p.x - cell.origin.0, p.y - cell.origin.1);
+        let (sin, cos) = (-cell.rotate).to_radians().sin_cos();
+        let (x, y) = (cell.origin.0 + dx * cos - dy * sin, cell.origin.1 + dx * sin + dy * cos);
+        let [rx, ry, rw, rh] = cell.rect;
+        if x < rx || x > rx + rw || y < ry || y > ry + rh {
+            continue;
+        }
+        if style.stylo_style(dom, cell.owner).is_some_and(|owner| text_cell_hittable(&owner)) {
+            return Some(cell.owner);
+        }
+    }
+    if computed.get_inherited_ui().pointer_events == Pe::BoundingBox {
+        let mut b: Option<Bounds> = None;
+        for cell in &cells {
+            let [x, y, w, h] = cell.rect;
+            let mut cb = Bounds::point(x, y);
+            cb.add(x + w, y + h);
+            b = Some(Bounds::union(b, cb));
+        }
+        if b.is_some_and(|b| p.x >= b.min_x && p.x <= b.max_x && p.y >= b.min_y && p.y <= b.max_y) {
+            return Some(el);
+        }
+    }
+    None
+}
+
+/// Whether a character cell is hit under the style of the element holding it: `pointer-events`,
+/// `visibility`, and the fill and stroke the value asks to be painted (the same rules as a shape's).
+fn text_cell_hittable(computed: &style::properties::ComputedValues) -> bool {
+    use style::computed_values::pointer_events::T as Pe;
+    use style::values::generics::svg::SVGPaintKind;
+    let pe = computed.get_inherited_ui().pointer_events;
+    if pe == Pe::None {
+        return false;
+    }
+    if pe == Pe::BoundingBox {
+        return true;
+    }
+    if matches!(pe, Pe::Auto | Pe::Visiblepainted | Pe::Visiblefill | Pe::Visiblestroke | Pe::Visible)
+        && computed.get_inherited_box().visibility != style::computed_values::visibility::T::Visible
+    {
+        return false;
+    }
+    let svg = computed.get_inherited_svg();
+    let painted = matches!(pe, Pe::Auto | Pe::Visiblepainted | Pe::Painted);
+    let fill = !matches!(pe, Pe::Stroke | Pe::Visiblestroke) && (!painted || !matches!(svg.fill.kind, SVGPaintKind::None));
+    let stroke = !matches!(pe, Pe::Fill | Pe::Visiblefill) && (!painted || !matches!(svg.stroke.kind, SVGPaintKind::None));
+    fill || stroke
 }
 
 /// The SVG elements from `el` up to the outermost one (`el` first): below the first ancestor that

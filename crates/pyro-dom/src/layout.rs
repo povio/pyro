@@ -406,6 +406,8 @@ pub struct Layout {
     initial_snap_checked: std::cell::Cell<Option<u64>>,
     /// The engine laying the document out.
     external: Option<Rc<dyn GeometrySource>>,
+    /// Where the characters of an SVG `<text>` are, for hit testing it ([`crate::svg_geometry::TextCells`]).
+    text_cells: Option<Rc<dyn crate::svg_geometry::TextCells>>,
     /// The observation stamp and viewport the engine was last synced at.
     external_synced: std::cell::Cell<Option<SyncedAt>>,
     /// Syncs so far (the whole document's geometry is read again after one).
@@ -708,6 +710,7 @@ impl Layout {
             css_scroll: FxHashMap::default(),
             initial_snap_checked: Default::default(),
             external,
+            text_cells: None,
             external_synced: std::cell::Cell::new(None),
             syncs: std::cell::Cell::new(0),
             result: RefCell::new(None),
@@ -726,6 +729,11 @@ impl Layout {
         if let Some(source) = self.external.as_ref().filter(|s| s.active()) {
             source.content_visibility_frame();
         }
+    }
+
+    /// pyro: the owner of the text layout (`svg_text`), which knows where an SVG text's glyphs are.
+    pub fn set_text_cells(&mut self, source: Option<Rc<dyn crate::svg_geometry::TextCells>>) {
+        self.text_cells = source;
     }
 
     pub fn set_geometry_source(&mut self, source: Option<Rc<dyn GeometrySource>>) {
@@ -3394,7 +3402,8 @@ impl Layout {
                         b.client_width - b.padding[LEFT] - b.padding[RIGHT],
                         b.client_height - b.padding[TOP] - b.padding[BOTTOM],
                     );
-                    crate::svg_geometry::hit_test(dom, &self.style, el, viewport, x - r.x - left, y - r.y - top)
+                    let text = self.text_cells.as_deref().map(|source| crate::svg_geometry::TextHit { source, layout: self });
+                    crate::svg_geometry::hit_test(dom, &self.style, el, viewport, x - r.x - left, y - r.y - top, text.as_ref())
                 } else {
                     None
                 };
