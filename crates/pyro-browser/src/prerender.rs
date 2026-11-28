@@ -411,6 +411,7 @@ impl Browser {
             cdp_request_id: None,
             referrer: Some(initiator_url.to_string()),
             referrer_policy: Some(policy),
+            initiator_origin: Some(frame.origin.clone()),
         };
         if self.navigate_frame_with_handling(FrameKey::from(p), opts, HistoryHandling::Push).is_err() {
             self.prerender_discard(id);
