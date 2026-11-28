@@ -1315,7 +1315,6 @@ mod tests {
             ("::search-text:current", "::search-text:current"),
             ("::search-text:not(:current)", "::search-text:not(:current)"),
             ("::part(a)::cue", "::part(a)::cue"),
-            ("::part(a):future", "::part(a):future"),
             ("span::-webkit-foo:hover", "span::-webkit-foo:hover"),
             ("::-WeBkIt-sOmEtHiNg", "::-webkit-something"),
             ("::-webkit-\\ escaped", "::-webkit-\\ escaped"),
@@ -1324,7 +1323,6 @@ mod tests {
         }
         for input in [
             "::search-text:hover",
-            "::search-text:past",
             "::search-text:current(*)",
             "::part(a):current",
             "::picker(select) *",

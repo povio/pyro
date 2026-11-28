@@ -779,8 +779,9 @@ pub enum NonTSPseudoClass {
     AnyLink,
     Autofill,
     Checked,
-    /// pyro: `:current` (Selectors 4 § 12.2): on its own, or as the state of `::search-text`
-    /// (the match find-in-page is on); it never matches (no find-in-page, no timeline).
+    /// pyro: `:current` (Selectors 4 § 12.2), on its own or as the state of `::search-text` (the
+    /// match find-in-page is on). Pyro has no find-in-page and no timeline whose current element
+    /// there could be: nothing is ever current, so it evaluates to false.
     Current,
     /// The :state` pseudo-class.
     CustomState(CustomState),
@@ -795,11 +796,6 @@ pub enum NonTSPseudoClass {
     FocusWithin,
     FocusVisible,
     Fullscreen,
-    /// pyro: `:future` and `:past` (the timeline states of WebVTT cues) and `:xr-overlay` parse as
-    /// Chrome's selector parser takes them and match nothing: no cue is rendered and no element is
-    /// the overlay of an immersive XR session. (`:playing`, `:paused` and `:picture-in-picture`
-    /// are left to the features whose state they match: media, Picture-in-Picture.)
-    Future,
     Hover,
     InRange,
     Indeterminate,
@@ -825,7 +821,6 @@ pub enum NonTSPseudoClass {
     Optional,
     OutOfRange,
     PictureInPicture,
-    Past,
     PlaceholderShown,
     PopoverOpen,
     ReadOnly,
@@ -848,7 +843,6 @@ pub enum NonTSPseudoClass {
     UserValid,
     Valid,
     Visited,
-    XrOverlay,
 }
 
 impl ::selectors::parser::NonTSPseudoClass for NonTSPseudoClass {
@@ -933,7 +927,6 @@ impl ToCss for NonTSPseudoClass {
             Self::FocusVisible => ":focus-visible",
             Self::FocusWithin => ":focus-within",
             Self::Fullscreen => ":fullscreen",
-            Self::Future => ":future",
             Self::Hover => ":hover",
             Self::InRange => ":in-range",
             Self::Indeterminate => ":indeterminate",
@@ -950,7 +943,6 @@ impl ToCss for NonTSPseudoClass {
             Self::Optional => ":optional",
             Self::OutOfRange => ":out-of-range",
             Self::PictureInPicture => ":picture-in-picture",
-            Self::Past => ":past",
             Self::PlaceholderShown => ":placeholder-shown",
             Self::InterestSource => ":interest-source",
             Self::InterestTarget => ":interest-target",
@@ -970,7 +962,6 @@ impl ToCss for NonTSPseudoClass {
             Self::UserValid => ":user-valid",
             Self::Valid => ":valid",
             Self::Visited => ":visited",
-            Self::XrOverlay => ":xr-overlay",
             Self::Lang(_) | Self::Dir(_) | Self::HasSlotted(_) => unreachable!(),
         })
     }
@@ -1026,9 +1017,6 @@ impl NonTSPseudoClass {
             Self::Valid => ElementState::VALID,
             Self::Visited => ElementState::VISITED,
             Self::Current
-            | Self::Future
-            | Self::Past
-            | Self::XrOverlay
             | Self::CustomState(_)
             | Self::ScrollbarVertical
             | Self::ScrollbarHorizontal
@@ -1143,7 +1131,6 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
             "focus-visible" => NonTSPseudoClass::FocusVisible,
             "focus-within" => NonTSPseudoClass::FocusWithin,
             "fullscreen" => NonTSPseudoClass::Fullscreen,
-            "future" => NonTSPseudoClass::Future,
             "hover" => NonTSPseudoClass::Hover,
             "in-range" => NonTSPseudoClass::InRange,
             "indeterminate" => NonTSPseudoClass::Indeterminate,
@@ -1154,7 +1141,6 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
             "optional" => NonTSPseudoClass::Optional,
             "out-of-range" => NonTSPseudoClass::OutOfRange,
             "picture-in-picture" => NonTSPseudoClass::PictureInPicture,
-            "past" => NonTSPseudoClass::Past,
             "placeholder-shown" => NonTSPseudoClass::PlaceholderShown,
             "popover-open" => NonTSPseudoClass::PopoverOpen,
             "interest-source" => NonTSPseudoClass::InterestSource,
@@ -1174,7 +1160,6 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
             "user-valid" => NonTSPseudoClass::UserValid,
             "valid" => NonTSPseudoClass::Valid,
             "visited" => NonTSPseudoClass::Visited,
-            "xr-overlay" => NonTSPseudoClass::XrOverlay,
             "-moz-inert" => {
                 if !self.in_user_agent_stylesheet() {
                     return Err(ParseError::custom(

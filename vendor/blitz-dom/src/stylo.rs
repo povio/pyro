@@ -1326,12 +1326,9 @@ impl selectors::Element for BlitzNode<'_> {
                     && context.relative_selector_anchor().is_none()
             }
             NonTSPseudoClass::Autofill => false,
-            // pyro: `:current` (of `::search-text`: no find-in-page), WebVTT's `:future`/`:past`,
-            // and `:xr-overlay`: nothing here is in these states.
-            NonTSPseudoClass::Current
-            | NonTSPseudoClass::Future
-            | NonTSPseudoClass::Past
-            | NonTSPseudoClass::XrOverlay => false,
+            // pyro: `:current` (of `::search-text`, or alone): there is no find-in-page and no
+            // timeline whose current element there could be, so nothing is.
+            NonTSPseudoClass::Current => false,
             NonTSPseudoClass::Default => self.element_state().contains(ElementState::DEFAULT),
 
             NonTSPseudoClass::InRange => self.element_state().contains(ElementState::INRANGE),
