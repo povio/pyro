@@ -21,6 +21,7 @@ mod extra_headers;
 mod fetch;
 mod file_urls;
 mod frame_focus;
+mod geometry_utils_frames;
 mod has_state;
 mod scope_move;
 mod history_rewrite;

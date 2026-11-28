@@ -90,6 +90,13 @@ fn describe<'s>(s: &Scope<'s>, value: Value<'s>) -> JsResult<Option<Target>> {
     Ok(Some(Target { page, id, pseudo: parts.get_index(1)?.to_number()? as u8 }))
 }
 
+/// Whether two documents can script each other (same origin, and the same agent cluster: documents
+/// of one origin under different Document-Isolation-Policies cannot, as `frames_same_origin`
+/// answers for frame access).
+fn same_origin(a: &PageDom, b: &PageDom) -> bool {
+    a.origin_key() == b.origin_key() && a.agent_cluster() == b.agent_cluster() && a.document_isolation() == b.document_isolation()
+}
+
 /// A map from a document's client coordinates to its parent's: `(u, v)` is placed at
 /// `o + u * a + v * b`.
 #[derive(Clone, Copy)]
@@ -207,8 +214,7 @@ fn info<'s>(s: &Scope<'s>, node: Value<'s>, other: Value<'s>) -> JsResult<Value<
             let Some((i, j)) = found else {
                 // Two frame trees: nothing relates them, and a page of another origin must not
                 // learn from the error that its node is in one.
-                let (a, b) = (node.page.origin_key(), other.as_ref().map(|o| o.page.origin_key()));
-                return Err(if b.as_deref() == Some(a.as_str()) {
+                return Err(if other.as_ref().is_some_and(|o| same_origin(&node.page, &o.page)) {
                     JsError::dom("NotFoundError", "The nodes are not in the same frame tree.")
                 } else {
                     JsError::dom("SecurityError", "Geometry across a cross-origin frame is not available.")
@@ -220,7 +226,7 @@ fn info<'s>(s: &Scope<'s>, node: Value<'s>, other: Value<'s>) -> JsResult<Value<
     // Same-origin hops only, on both paths (the other node's too: an answer would tell this
     // node's page where a cross-origin frame is).
     let origin_hops = |path: &[(Rc<PageDom>, Option<NodeId>)], upto: usize| {
-        path[..upto].iter().zip(&path[1..=upto]).all(|((child, _), (parent, _))| child.origin_key() == parent.origin_key())
+        path[..upto].iter().zip(&path[1..=upto]).all(|((child, _), (parent, _))| same_origin(child, parent))
     };
     if !origin_hops(&chain, own) || shared.is_some_and(|(j, path)| !origin_hops(path, j)) {
         return Err(JsError::dom("SecurityError", "Geometry across a cross-origin frame is not available."));
