@@ -1456,7 +1456,10 @@ fn run_navigation(b: &mut Browser, task: NavigationTask, stops: Option<u64>, mut
             // HTML "rules for choosing a navigable" (`_blank`): creating the new navigable
             // consumes the opener's transient user activation.
             if let Some(dom) = b.doc(page).and_then(|p| p.main_frame.page_dom.clone()) {
-                dom.consume_transient_activation();
+                // (A `window.open` consumed it in the call already: a user activation given since stays.)
+                if !dom.take_popup_activation_consumed() {
+                    dom.consume_transient_activation();
+                }
             }
             if let Some((realm, source)) = popup_script {
                 if let Ok(scope) = realm.scope() {
