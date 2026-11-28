@@ -2367,7 +2367,12 @@ fn install(s: &Scope<'_>, page: &Rc<PageDom>, global: &str) -> JsResult<()> {
     if secure_worker(s) == Some(true) {
         crate::storage_manager::install_worker_file_system_globals(s)?;
         install_lock_interfaces(s)?;
-        crate::usb::install_worker(s)?;
+        // WebUSB is `[Exposed=(Window,DedicatedWorker,SharedWorker)]`: a service worker has no `navigator.usb`.
+        if s.global_data::<DedicatedWorkerGlobalScope>().is_some() || s.global_data::<SharedWorkerGlobalScope>().is_some() {
+            crate::usb::install_worker(s)?;
+        } else if let Some(proto) = s.global().get_atom("WorkerNavigator")?.as_object().map(|c| c.get_atom("prototype")).transpose()?.and_then(|p| p.as_object()) {
+            proto.delete("usb")?;
+        }
         if s.global_data::<DedicatedWorkerGlobalScope>().is_some() {
             crate::audio_decoder::install_worker(s)?;
             crate::audio_encoder::install_worker(s)?;

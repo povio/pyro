@@ -776,7 +776,8 @@
     initialize() {
       const U = brand(tests, this, () => new TypeErrorC('Illegal invocation'));
       U.initialized = true;
-      return PromiseC.resolve();
+      // Ready once a task has passed, as the polyfill is (it waits for a `getDevices()` to cross to the backend).
+      return new PromiseC((resolve) => defer(resolve));
     }
     // Every context of the browser context sees the devices (the hub, usb.rs), so a context is attached once it has
     // loaded: an iframe's `load` (when its document is not there yet) is what this waits for.
@@ -819,9 +820,11 @@
   // ---- event handler attributes and the interface objects' shapes --------------------------------------------
   function handler(proto, type) {
     const handlers = new WeakMapC();
-    define(proto, 'on' + type, { enumerable: true, configurable: true,
-      get() { brand(usbs, this, () => new TypeErrorC('Illegal invocation')); const h = handlers.get(this); return h ? h.value : null; },
-      set(v) {
+    const name = 'on' + type;
+    // An object literal's computed accessors are named `get onconnect` / `set onconnect`, as WebIDL wants.
+    const accessors = {
+      get [name]() { brand(usbs, this, () => new TypeErrorC('Illegal invocation')); const h = handlers.get(this); return h ? h.value : null; },
+      set [name](v) {
         brand(usbs, this, () => new TypeErrorC('Illegal invocation'));
         const old = handlers.get(this);
         if (!isObject(v) || typeof v !== 'function') {
@@ -832,7 +835,10 @@
           handlers.set(this, entry);
           this.addEventListener(type, entry.fn);
         }
-      } });
+      },
+    };
+    const d = getDesc(accessors, name);
+    define(proto, name, { get: d.get, set: d.set, enumerable: true, configurable: true });
   }
   handler(USB.prototype, 'connect');
   handler(USB.prototype, 'disconnect');
