@@ -540,6 +540,8 @@ class Longhand(Property):
         return self.predefined_type.rsplit("::", 1)[-1] in {
             "AnimationRangeEnd",
             "AnimationRangeStart",
+            "TriggerActiveRangeEnd",
+            "TriggerActiveRangeStart",
             "BackgroundSize",
             "BaselineShift",
             "BorderCornerRadius",
