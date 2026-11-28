@@ -110,7 +110,7 @@ fn a_display_capture_is_black_where_the_page_may_not_read_back_and_never_shows_v
         ("/frame.html", "text/html", b"<!doctype html><body style='margin:0;background:#00ff00'><p>other origin</p>".to_vec()),
     ]);
     let main_html = "<!doctype html><style>\
-        body{margin:0;background:#fff}\
+        html{min-height:100vh}body{margin:0;background:#fff;min-height:100vh}\
         #block{position:absolute;left:0;top:0;width:60px;height:60px;background:#00f}\
         a#visit{position:absolute;left:100px;top:0;display:block;width:50px;height:50px}\
         a#visit:visited{background:#0f0}\
