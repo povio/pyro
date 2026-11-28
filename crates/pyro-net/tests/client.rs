@@ -175,6 +175,24 @@ fn start_server() -> Server {
                             b"ok",
                         ),
                         (_, "/cookie") => respond(&mut stream, "200 OK", &[], hv("cookie").as_bytes()),
+                        // Clear-Site-Data: a response that also sets a cookie, a redirect that carries the header
+                        // (only the final response counts) and a redirect to the clearing response.
+                        (_, "/csd") => respond(
+                            &mut stream,
+                            "200 OK",
+                            &[("Set-Cookie", "sid=1; Path=/".into()), ("Clear-Site-Data", "\"cookies\", \"storage\"".into())],
+                            b"ok",
+                        ),
+                        (_, "/csd-bare") => {
+                            respond(&mut stream, "200 OK", &[("Clear-Site-Data", "\"cookies\", \"storage\"".into())], b"ok")
+                        }
+                        (_, "/csd-redirect") => respond(
+                            &mut stream,
+                            "302 Found",
+                            &[("Location", "/plain".into()), ("Clear-Site-Data", "\"cookies\", \"storage\"".into())],
+                            b"",
+                        ),
+                        (_, "/to-csd") => respond(&mut stream, "302 Found", &[("Location", "/csd".into())], b""),
                         (_, "/no-referrer-redirect") => respond(
                             &mut stream,
                             "302 Found",
@@ -1494,4 +1512,88 @@ fn a_decision_made_inside_paused_never_calls_the_sink_inside_fetch() {
     let (k, _, b, _) = collect(&c, skipped);
     assert_eq!((k, b), (vec!["response 200".to_owned(), "finished".to_owned()], b"hello".to_vec()));
     assert_eq!(interceptor.paused_on.lock().unwrap().len(), 1);
+}
+
+/// Clear-Site-Data (`"cookies"`, `"storage"`) takes effect on a real navigation's response (also for the cookie
+/// that very response sets) and on nothing else: a speculation prefetch, a cross-site subresource and a redirect
+/// hop leave the cookies and call no storage sink.
+mod clear_site_data {
+    use super::*;
+
+    fn client_with_sink(s: &Server) -> (NetClient, Arc<Mutex<Vec<String>>>) {
+        let c = NetClient::new(NetConfig::default()).unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let seen = calls.clone();
+        c.set_clear_storage_sink(Some(Arc::new(move |origin: &str| seen.lock().unwrap().push(origin.to_owned()))));
+        c.cookies().lock().unwrap().set_from_header(&url(s, "/"), "a=1; Path=/", pyro_net::cookies::Access::Http, pyro_net::cookies::now_secs());
+        (c, calls)
+    }
+
+    fn jar(c: &NetClient, s: &Server) -> String {
+        c.cookies().lock().unwrap().header_for(&url(s, "/"), pyro_net::cookies::SiteContext::SameSite, pyro_net::cookies::now_secs()).unwrap_or_default()
+    }
+
+    #[test]
+    fn a_navigation_clears_cookies_including_its_own_and_calls_the_storage_sink() {
+        let s = start_server();
+        let (c, calls) = client_with_sink(&s);
+        let (_, _, _, e) = collect(&c, Request::get(url(&s, "/csd"), Destination::Document));
+        assert_eq!(e, None);
+        assert_eq!(jar(&c, &s), "", "the cookie of the same response goes too");
+        assert_eq!(*calls.lock().unwrap(), [format!("http://127.0.0.1:{}", s.port)]);
+    }
+
+    #[test]
+    fn only_the_final_hop_of_a_redirect_counts() {
+        let s = start_server();
+        let (c, calls) = client_with_sink(&s);
+        collect(&c, Request::get(url(&s, "/csd-redirect"), Destination::Document));
+        assert_eq!(jar(&c, &s), "a=1");
+        assert!(calls.lock().unwrap().is_empty());
+        collect(&c, Request::get(url(&s, "/to-csd"), Destination::Document));
+        assert_eq!(jar(&c, &s), "");
+        assert_eq!(calls.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_speculation_prefetch_clears_nothing() {
+        let s = start_server();
+        for cross_site in [true, false] {
+            let (c, calls) = client_with_sink(&s);
+            let mut r = Request::get(url(&s, "/csd-bare"), Destination::Document);
+            r.headers.insert("sec-purpose", "prefetch".parse().unwrap());
+            r.cross_site_prefetch = cross_site;
+            let (_, _, _, e) = collect(&c, r);
+            assert_eq!(e, None);
+            assert_eq!(jar(&c, &s), "a=1", "cross_site_prefetch={cross_site}");
+            assert!(calls.lock().unwrap().is_empty(), "cross_site_prefetch={cross_site}");
+        }
+    }
+
+    #[test]
+    fn a_cross_site_subresource_clears_no_unpartitioned_data() {
+        let s = start_server();
+        let (c, calls) = client_with_sink(&s);
+        let mut r = Request::get(url(&s, "/csd-bare"), Destination::Fetch);
+        r.mode = RequestMode::NoCors;
+        r.credentials = Credentials::Include;
+        r.origin = Some("http://other.test".into());
+        r.top_level_site = Some("http://other.test".into());
+        let (_, _, _, e) = collect(&c, r);
+        assert_eq!(e, None);
+        assert_eq!(jar(&c, &s), "a=1");
+        assert!(calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_credentialless_request_does_not_reach_the_contexts_storage() {
+        let s = start_server();
+        let (c, calls) = client_with_sink(&s);
+        let mut r = Request::get(url(&s, "/csd-bare"), Destination::Document);
+        r.defaults.ephemeral_cookies = Some(pyro_net::cookies::EphemeralCookies::default());
+        let (_, _, _, e) = collect(&c, r);
+        assert_eq!(e, None);
+        assert_eq!(jar(&c, &s), "a=1", "the persistent jar is not the request's");
+        assert!(calls.lock().unwrap().is_empty());
+    }
 }

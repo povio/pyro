@@ -153,14 +153,39 @@ fn is_sri_accept_signature(name: &str, value: &HeaderValue) -> bool {
         && value.to_str().is_ok_and(|v| v.starts_with("sig0=(\"unencoded-digest\";sf);keyid=\"") && v.ends_with("tag=\"ed25519-integrity\""))
 }
 
+/// Fetch: the most bytes the values of all CORS-safelisted request headers of a request may add up to.
+const MAX_SAFELISTED_BYTES: usize = 1024;
+
 /// Fetch "CORS-unsafe request-header names" of `headers`: those that need a
 /// preflight, lowercased and sorted.
+///
+/// Fetch step 2.4-2.5: the values of the safelisted headers together may not exceed 1024 bytes; past that
+/// every header counts as unsafe, safelisted or not (a script cannot spread a long payload over many
+/// safelisted headers to avoid a preflight).
 pub fn cors_unsafe_header_names(headers: &HeaderMap) -> Vec<String> {
+    let mut safelisted_bytes = 0usize;
     let mut names: Vec<String> = headers
         .iter()
-        .filter(|(n, v)| !is_cors_safelisted_header(n.as_str(), v) && !is_sri_accept_signature(n.as_str(), v))
+        .filter(|(n, v)| {
+            if is_sri_accept_signature(n.as_str(), v) {
+                return false;
+            }
+            let safe = is_cors_safelisted_header(n.as_str(), v);
+            if safe {
+                safelisted_bytes = safelisted_bytes.saturating_add(v.len());
+            }
+            !safe
+        })
         .map(|(n, _)| n.as_str().to_owned())
         .collect();
+    if safelisted_bytes > MAX_SAFELISTED_BYTES {
+        names.extend(
+            headers
+                .iter()
+                .filter(|(n, v)| is_cors_safelisted_header(n.as_str(), v) && !is_sri_accept_signature(n.as_str(), v))
+                .map(|(n, _)| n.as_str().to_owned()),
+        );
+    }
     names.sort();
     names.dedup();
     names
@@ -423,6 +448,28 @@ mod client_hint_tests {
 
     fn safe(name: &str, value: &str) -> bool {
         is_safelisted_header(name, &HeaderValue::from_str(value).unwrap())
+    }
+
+    #[test]
+    fn safelisted_values_over_1024_bytes_in_total_make_every_safelisted_header_unsafe() {
+        let long = |c: char| HeaderValue::from_str(&c.to_string().repeat(128)).unwrap();
+        let number = HeaderValue::from_str(&format!("2.{}", "0".repeat(126))).unwrap();
+        let mut h = HeaderMap::new();
+        h.insert(header::ACCEPT, long('a'));
+        h.insert(header::ACCEPT_LANGUAGE, long('b'));
+        h.insert(header::CONTENT_LANGUAGE, long('c'));
+        for name in ["device-memory", "dpr", "width", "viewport-width"] {
+            h.insert(header::HeaderName::from_static(name), number.clone());
+        }
+        // 7 x 128 = 896 bytes: within the limit, nothing needs a preflight.
+        assert!(cors_unsafe_header_names(&h).is_empty());
+        // Two more bring it to 1152: every one of them is unsafe now, and an unsafe header still is.
+        h.insert(header::HeaderName::from_static("rtt"), number.clone());
+        h.insert(header::HeaderName::from_static("downlink"), number);
+        h.insert(header::HeaderName::from_static("x-custom"), HeaderValue::from_static("1"));
+        let names = cors_unsafe_header_names(&h);
+        assert_eq!(names.len(), 10, "{names:?}");
+        assert!(names.contains(&"accept".to_owned()) && names.contains(&"x-custom".to_owned()));
     }
 
     #[test]

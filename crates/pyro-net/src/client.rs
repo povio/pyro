@@ -3238,12 +3238,17 @@ impl Io {
             // the origin has under credentials; a cookie-blocked third party has no access to them either).
             // The jar was written with this response's own Set-Cookie headers just above, so a cookie set by the
             // same response goes too, whatever the header order.
+            // Never for a speculation-rules prefetch (any `Sec-Purpose`, same-site or not, on any hop): nobody
+            // navigated to it, so a page that merely lists a victim's URL in a prefetch rule could otherwise make
+            // the victim's response wipe the victim's cookies and storage (`/logout` style endpoints).
             // A cross-site request (a third-party subresource or frame) is in a partition of its own in Chrome and
             // clears only that partition's data, never the origin's unpartitioned data (WPT
             // clear-site-data/no-cors-fetch-window): so it removes the cookies partitioned under its top-level
             // site, and no storage at all (web storage here is not partitioned, so there is nothing of the
             // partition to clear without taking the first party's).
             if (clear.cookies || clear.storage)
+                && !req.cross_site_prefetch
+                && !req.headers.contains_key(SEC_PURPOSE)
                 && crate::cookies::is_trustworthy(&url)
                 && includes_credentials(req.hop_credentials(basic_tainting), basic_tainting)
                 && !cookies_blocked(&req, &url)
@@ -3254,7 +3259,9 @@ impl Io {
                     let only = cross_site.then_some(partition.as_deref().unwrap_or(""));
                     jar_of(&req, &self.cookies).lock().unwrap().delete_for_host(&url, only);
                 }
-                if clear.storage && !cross_site {
+                // (A credentialless context keeps its cookies in an ephemeral jar and its storage in partitions
+                // this sink cannot name: it clears neither the persistent context's origin storage.)
+                if clear.storage && !cross_site && req.defaults.ephemeral_cookies.is_none() {
                     let sink = self.shared.clear_storage.lock().unwrap().clone();
                     if let Some(sink) = sink {
                         sink(&url.origin().ascii_serialization());
