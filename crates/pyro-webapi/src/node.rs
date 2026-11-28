@@ -1980,7 +1980,7 @@ impl JsClass for Document {
         // Picture-in-Picture (`crate::pip`): no browsing context, no Picture-in-Picture.
         def.getter("pictureInPictureEnabled", |s, n| Ok(s.boolean(crate::pip::enabled(n))));
         def.getter("pictureInPictureElement", |s, n| if n.id == n.page().document() { crate::pip::element_for(s, n.page(), n.id) } else { Ok(s.null()) });
-        def.method("exitPictureInPicture", 0, |s, n, _a| crate::pip::exit(s, n));
+        def.promise_method("exitPictureInPicture", 0, |s, n, _a| crate::pip::exit(s, n));
         // Pointer Lock API (`crate::pointer_lock`); `pointerLockElement` is null in a document without a browsing context.
         def.getter("pointerLockElement", |s, n| if n.id == n.page().document() { crate::pointer_lock::element_for(s, n.page(), n.id) } else { Ok(s.null()) });
         def.method("exitPointerLock", 0, |s, n, _a| {

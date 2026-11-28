@@ -48,26 +48,32 @@
     get height() { return need(this, 'height').height; }
   }
 
-  // `onresize`, as the handler attribute of an EventTarget made here.
-  {
+  // The event handler attribute `on<type>` of an EventTarget interface made here: accessors named as WebIDL
+  // names them (`get onresize`), registering one listener while a callback is set.
+  function handlerAttribute(proto, type, brand, interfaceName) {
     const handlers = new WeakMap();
-    define(PictureInPictureWindow.prototype, 'onresize', {
-      enumerable: true, configurable: true,
-      get() { need(this, 'onresize'); return handlers.get(this)?.value ?? null; },
-      set(v) {
-        need(this, 'onresize');
+    const name = 'on' + type;
+    const check = self => { if (!brand.has(self)) throw invocation(name, interfaceName); };
+    const d = get({
+      get [name]() { check(this); return handlers.get(this)?.value ?? null; },
+      set [name](v) {
+        check(this);
         const old = handlers.get(this);
         if (typeof v !== 'function' && !(v !== null && typeof v === 'object')) {
-          if (old) { apply(removeListener, this, ['resize', old.fn]); handlers.delete(this); }
+          if (old) { apply(removeListener, this, [type, old.fn]); handlers.delete(this); }
         } else if (old) old.value = v;
         else {
           const entry = { value: v, fn: e => (typeof entry.value === 'function' ? apply(entry.value, this, [e]) : undefined) };
           handlers.set(this, entry);
-          apply(addListener, this, ['resize', entry.fn]);
+          apply(addListener, this, [type, entry.fn]);
         }
       },
-    });
+    }, name);
+    d.enumerable = true;
+    d.configurable = true;
+    define(proto, name, d);
   }
+  handlerAttribute(PictureInPictureWindow.prototype, 'resize', windows, 'PictureInPictureWindow');
 
   const eventWindows = new WeakMap();
   class PictureInPictureEvent extends EventC {
@@ -291,25 +297,7 @@
       }
     }
   }
-  {
-    const handlers = new WeakMap();
-    define(DocumentPictureInPicture.prototype, 'onenter', {
-      enumerable: true, configurable: true,
-      get() { if (!dpip.has(this)) throw invocation('onenter', 'DocumentPictureInPicture'); return handlers.get(this)?.value ?? null; },
-      set(v) {
-        if (!dpip.has(this)) throw invocation('onenter', 'DocumentPictureInPicture');
-        const old = handlers.get(this);
-        if (typeof v !== 'function' && !(v !== null && typeof v === 'object')) {
-          if (old) { apply(removeListener, this, ['enter', old.fn]); handlers.delete(this); }
-        } else if (old) old.value = v;
-        else {
-          const entry = { value: v, fn: e => (typeof entry.value === 'function' ? apply(entry.value, this, [e]) : undefined) };
-          handlers.set(this, entry);
-          apply(addListener, this, ['enter', entry.fn]);
-        }
-      },
-    });
-  }
+  handlerAttribute(DocumentPictureInPicture.prototype, 'enter', dpip, 'DocumentPictureInPicture');
   const documentPictureInPicture = new DocumentPictureInPicture(token);
 
   for (const C of [PictureInPictureWindow, PictureInPictureEvent, DocumentPictureInPicture, DocumentPictureInPictureEvent]) {

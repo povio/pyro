@@ -1351,6 +1351,13 @@ pub(crate) fn window_open<'s>(s: &Scope<'s>, page: &Rc<PageDom>, a: &pyro_js::Ar
     if sandboxed {
         return Ok(s.null());
     }
+    // HTML "rules for choosing a navigable" (a new top-level traversable): creating it consumes the
+    // opener's transient activation, in this call (the embedder's own consumption comes later, in a task):
+    // a Picture-in-Picture window and its opener share their activation, which `window.open().close()` then
+    // spends in both (WPT document-picture-in-picture/propagate-user-activation-*).
+    if !same_context {
+        page.consume_transient_activation();
+    }
     match popup {
         Some(popup) => {
             if named {

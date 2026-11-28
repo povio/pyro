@@ -49,7 +49,8 @@ where
 
 /// The members of `HTMLVideoElement`.
 pub(crate) fn define_video(def: &mut ClassDef<crate::html::HtmlVideoElement>) {
-    def.method("requestPictureInPicture", 0, |s, n, _a| {
+    // (`promise_method`: a call on anything but a video rejects instead of throwing.)
+    def.promise_method("requestPictureInPicture", 0, |s, n, _a| {
         let element = crate::node::node_value(s, n.page(), Some(n.id))?;
         MODULE.helper(s, n.page(), "request", &[element])
     });
@@ -81,7 +82,13 @@ pub(crate) fn element_for<'s>(s: &Scope<'s>, page: &Rc<PageDom>, root: NodeId) -
     let found = {
         let dom = page.dom.borrow();
         let Some(el) = dom.picture_in_picture_element() else { return Ok(s.null()) };
-        dom.retarget_node(el, root).filter(|&c| dom.root_node(c, false).is_ok_and(|r| r == root))
+        dom.retarget_node(el, root).filter(|&c| {
+            let Ok(top) = dom.root_node(c, false) else { return false };
+            // A video need not be in the document to be in Picture-in-Picture (WPT picture-in-picture
+            // `enter-picture-in-picture`: `new` videos, never inserted): the document answers for what is in
+            // no shadow tree, as Chrome does; a shadow root only for what is in it.
+            top == root || (root == page.document() && !dom.is_shadow_root(top).unwrap_or(true) && dom.node_document(c).is_ok_and(|d| d == root))
+        })
     };
     match found {
         Some(id) => crate::node::node_value(s, page, Some(id)),
