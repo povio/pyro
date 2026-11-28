@@ -697,11 +697,14 @@ fn request_cookie_partition<'a>(request: &'a Request, url: &Url) -> Option<Cow<'
 /// its own URLs are not the embedder's (an embedder could probe what its frame loaded). A
 /// navigation's frame site is its target's. `None` when either is unknown (an opaque-origin
 /// document, a document the loader could not find): such a request is not cached.
-fn cache_partition(request: &Request, url: &Url) -> Option<String> {
+///
+/// `initiator_site`: the site of the request's origin as it was handed in (a CORS redirect to another
+/// origin taints `request.origin` to "null" for the later hops, which are still the same frame's).
+fn cache_partition(request: &Request, url: &Url, initiator_site: Option<&str>) -> Option<String> {
     let top = request_cookie_partition(request, url)?;
     let frame = match request.destination {
         Destination::Document | Destination::Iframe => crate::cookies::partition_key(url)?,
-        _ => crate::cookies::partition_key(&Url::parse(request.origin.as_deref()?).ok()?)?,
+        _ => initiator_site?.to_owned(),
     };
     Some(format!("{top}\n{frame}"))
 }
@@ -2309,6 +2312,8 @@ impl Io {
         mut staged: Option<Staged>,
     ) -> Result<(), NetError> {
         let origin_url = req.origin.as_deref().and_then(|o| Url::parse(o).ok());
+        // The requesting frame's site, before a cross-origin redirect taints `req.origin`.
+        let initiator_site = origin_url.as_ref().and_then(crate::cookies::partition_key);
         let max_body = req.max_body.unwrap_or(self.shared.config.max_body);
         if let Some(report) = req.defaults.corp_report.as_mut() {
             report.first_url.get_or_insert_with(|| req.url.clone());
@@ -2556,7 +2561,7 @@ impl Io {
             // Fetch "HTTP cache partitions": the top-level site and the requesting frame's site this
             // hop was made under (`cache_partition`). Without both the request neither reads nor
             // fills the cache: an unknown site must not be one bucket for every document that has none.
-            let partition = cache_partition(&req, &url);
+            let partition = cache_partition(&req, &url, initiator_site.as_deref());
             let cacheable = method == Method::GET
                 && partition.is_some()
                 && !req.cross_site_prefetch
