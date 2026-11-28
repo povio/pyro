@@ -47,6 +47,7 @@ impl PageHooks for Hooks {
     fn post_task(&self, task: Box<dyn FnOnce()>) {
         self.tasks.borrow_mut().push(task);
     }
+    fn navigate(&self, _: pyro_webapi::NavigationRequest) {}
 }
 
 struct Env {
