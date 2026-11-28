@@ -170,6 +170,9 @@ pub(crate) struct WorkerStart {
     /// worker's storage keys stand in for a top-level site the creator's top-level document has none of.
     pub(crate) storage_top: Option<u64>,
     pub(crate) storage_top_id: u64,
+    /// The owner document's permissions policy: a worker is subject to it (Permissions Policy "create a
+    /// permissions policy for a worker"; the script is same-origin with the owner for the features gated here).
+    policy: crate::permissions_policy::PermissionsPolicy,
     /// `new Worker(url, {type: 'module'})`: the script is a module.
     pub(crate) module: bool,
     /// `WorkerOptions.credentials`: a module worker's main script and every
@@ -250,6 +253,7 @@ impl WorkerStart {
             blob_access: page.blob_storage_access.get(),
             storage_top: page.storage_top.get(),
             storage_top_id: page.storage_top_id(),
+            policy: page.permissions_policy.borrow().clone(),
             module: false,
             credentials: Credentials::SameOrigin,
             referrer: None,
@@ -314,6 +318,7 @@ impl WorkerStart {
             blob_access: false,
             storage_top: None,
             storage_top_id: page.storage_top_id(),
+            policy: Default::default(),
             module,
             credentials: Credentials::SameOrigin,
             referrer: None,
@@ -923,6 +928,10 @@ fn set_up(event_loop: &EventLoop<WorkerLoop>, start: WorkerStart) -> JsResult<(W
     page.set_no_accept_ch(start.service.is_some());
     page.set_cache_disabled(start.cache_disabled);
     page.set_creator_insecure(start.insecure);
+    // Dedicated workers only: a shared worker is not tied to the document that happened to create it.
+    if !start.shared_worker {
+        page.set_permissions_policy(start.policy.clone());
+    }
     page.set_embedder_policy(start.embedder_policy);
     page.set_embedder_reporting(start.embedder_reporting.clone());
     page.set_storage_namespaces(
