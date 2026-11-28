@@ -165,25 +165,8 @@ impl ArbitraryDeclarationValue {
         } else {
             additional_delimiters | Delimiter::Comma | Delimiter::CurlyBracketBlock
         };
-        let mut value = Self::parse_internal(input, context, delimiters)?;
-        let slice = input.slice_from(start_position);
-        // pyro: a fallback ends at its last token: the whitespace (a newline before the closing
-        // parenthesis of a formatted `var(--x,\n  "a"\n)`) is no part of it (CSS Values 5
-        // § 2.2 trims <declaration-value> of a function argument; Chrome does as well; WPT
-        // css-conditional container-queries `custom-property-style-query-multiline-var`). Only
-        // without synthesized closing characters: they sit after the whitespace in `css`.
-        if context.missing_closing_characters.is_empty() {
-            let trimmed = slice.trim_end_matches(|c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c'));
-            let cut = slice.len() - trimmed.len();
-            if cut > 0
-                && !trimmed.ends_with('\\')
-                && let Some(end) = num::NonZeroUsize::new(value.end.get().saturating_sub(cut))
-                && end >= value.start
-            {
-                value.end = end;
-            }
-        }
-        Ok((value, slice))
+        let value = Self::parse_internal(input, context, delimiters)?;
+        Ok((value, input.slice_from(start_position)))
     }
 
     fn is_empty(&self) -> bool {
@@ -204,12 +187,31 @@ fn parse_optional_fallback_with_syntax(
     is_non_strict: bool,
 ) -> Result<Option<ArbitraryDeclarationValue>, ParseError> {
     if input.try_parse(|input| input.expect_comma()).is_ok() {
-        let (fallback, _) = ArbitraryDeclarationValue::parse_free_form(
+        let (mut fallback, slice) = ArbitraryDeclarationValue::parse_free_form(
             input,
             context,
             Delimiter::None,
             is_non_strict,
         )?;
+        // pyro: only a var()/env()/attr() fallback ends at its last token (not the values of
+        // if() and function arguments, which keep what they are given).
+        let value = &mut fallback;
+        // pyro: a fallback ends at its last token: the whitespace (a newline before the closing
+        // parenthesis of a formatted `var(--x,\n  "a"\n)`) is no part of it (CSS Values 5
+        // § 2.2 trims <declaration-value> of a function argument; Chrome does as well; WPT
+        // css-conditional container-queries `custom-property-style-query-multiline-var`). Only
+        // without synthesized closing characters: they sit after the whitespace in `css`.
+        if context.missing_closing_characters.is_empty() {
+            let trimmed = slice.trim_end_matches(|c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c'));
+            let cut = slice.len() - trimmed.len();
+            if cut > 0
+                && !trimmed.ends_with('\\')
+                && let Some(end) = num::NonZeroUsize::new(value.end.get().saturating_sub(cut))
+                && end >= value.start
+            {
+                value.end = end;
+            }
+        }
         Ok(Some(fallback))
     } else {
         let state = input.state();
