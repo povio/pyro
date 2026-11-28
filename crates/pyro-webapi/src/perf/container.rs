@@ -22,7 +22,10 @@
 //! too, unless an ignore intervenes (see above). Entries are buffered like Element Timing's
 //! (`observe({type: "container", buffered: true})`, 150).
 //!
-//! Not done: pseudo-element content (`::before`/`::after` text and images), a paint of a text node
+//! `::before`/`::after` paints below a root (a background image once loaded, text content) are
+//! found by [`pseudo_paints`] and attributed to the roots of their originating element.
+//!
+//! Not done: `content: url()` of a pseudo-element (the natural size of a CSS image is not kept), a paint of a text node
 //! below an inline `containertimingignore` element (the text candidate is its block container, so
 //! only that block's ancestors are looked at), shadow trees and subframes (each frame's document has
 //! its own roots and timeline: nothing crosses a frame boundary), SVG and canvas content (the
@@ -50,13 +53,13 @@ use std::rc::Rc;
 use pyro_dom::layout::Rect;
 use pyro_dom::{Dom, NodeId};
 use pyro_js::{ClassDef, IdentityKey, JsClass, JsResult, Persistent, Scope, Value};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::page::PageDom;
 use crate::performance::{PerformanceEntry, PerformanceEntryData};
 
 use super::element::{has_container_root, render_times, NodeRef};
-use super::scan::{self, Candidate, Kind};
+use super::scan::{self, first_url, visible_rect_from, Candidate, Kind};
 use super::timeline::{queue_entry, request_rendering, TimelineEntry};
 use super::FrameInfo;
 
@@ -68,6 +71,12 @@ pub const ENABLED: bool = true;
 
 /// The most disjoint rectangles kept per root (see the module docs, "Cost").
 const MAX_PIECES: usize = 256;
+
+/// The most elements below the roots whose `::before`/`::after` are looked at in one pass.
+const MAX_PSEUDO_ELEMENTS: usize = scan::SUBTREE_NODE_CAP;
+
+/// The most frames asked for to wait for a pseudo-element's background image (as the scan's walks).
+const MAX_PSEUDO_WAITS: u32 = 120;
 
 /// Registers the module's classes (`JsClass`es); called once per engine when ENABLED.
 pub fn register(engine: &pyro_js::Engine) {
@@ -156,6 +165,11 @@ pub(crate) struct ContainerState {
     roots: FxHashMap<NodeId, Root>,
     /// The scan whose paints were attributed last: the same scan again is the same frame's paints.
     last_scan: Option<Rc<scan::FrameScan>>,
+    /// The pseudo-element paints already reported: `(originating element, 1 ::before / 2 ::after, text)`.
+    pseudo_seen: FxHashSet<(NodeId, u8, bool)>,
+    /// Frames asked for while a pseudo-element's background image was still loading (bounded by
+    /// [`MAX_PSEUDO_WAITS`]; starts again with every new scan).
+    pseudo_waits: u32,
 }
 
 impl ContainerState {
@@ -283,26 +297,33 @@ pub fn on_frame(page: &Rc<PageDom>, frame: &FrameInfo) {
     }
     forget_detached_roots(page);
     let scan = scan::painted_candidates(page, frame);
-    let repeated = {
+    let (repeated, pseudo_pending) = {
         let mut state = page.timeline().container.borrow_mut();
         let repeated = state.last_scan.as_ref().is_some_and(|last| Rc::ptr_eq(last, &scan));
+        if !repeated {
+            state.pseudo_waits = 0;
+        }
         state.last_scan = Some(scan.clone());
-        repeated
+        (repeated, state.pseudo_waits > 0)
     };
-    if repeated {
-        // The same scan again (nothing changed since): its paints were attributed already.
+    // The same scan again (nothing changed since): its paints were attributed already, and the
+    // pseudo-elements are looked at again only while one waits for its image.
+    if repeated && !pseudo_pending {
         if scan.waiting && scan::stale(page) {
             request_rendering(page);
         }
         return;
     }
+    let (pseudo, pseudo_waiting) = pseudo_paints(page, frame, scan.viewport);
     // The roots each newly painted candidate belongs to (no layout here), grouped by root in the
     // order the roots are first met.
     let mut groups: Vec<(NodeId, String, Vec<&Candidate>)> = Vec::new();
     {
         let dom = page.dom.borrow();
         let mut slot: FxHashMap<NodeId, usize> = FxHashMap::default();
-        for c in scan.newly_painted(frame).filter(|c| matches!(c.kind, Kind::Text | Kind::Image | Kind::VideoPoster | Kind::BackgroundImage)) {
+        let scanned = if repeated { None } else { Some(scan.newly_painted(frame)) };
+        let kinds = |c: &&Candidate| matches!(c.kind, Kind::Text | Kind::Image | Kind::VideoPoster | Kind::BackgroundImage);
+        for c in scanned.into_iter().flatten().filter(kinds).chain(pseudo.iter()) {
             roots_of(&dom, c.node, |root, identifier| match slot.get(&root) {
                 Some(&i) => groups[i].2.push(c),
                 None => {
@@ -315,10 +336,132 @@ pub fn on_frame(page: &Rc<PageDom>, frame: &FrameInfo) {
     for (root, identifier, candidates) in groups {
         report_root(page, frame, root, identifier, &candidates);
     }
+    // A pseudo-element's image is on its way and nothing in the document will say so (a bounded
+    // number of frames: an image that never finishes does not keep asking).
+    let pseudo_ask = {
+        let mut state = page.timeline().container.borrow_mut();
+        if pseudo_waiting && state.pseudo_waits < MAX_PSEUDO_WAITS {
+            state.pseudo_waits += 1;
+            true
+        } else {
+            if !pseudo_waiting {
+                state.pseudo_waits = 0;
+            }
+            false
+        }
+    };
     // A CSS image or poster is on its way and nothing in the document will say so.
-    if scan.waiting && scan::stale(page) {
+    if pseudo_ask || (scan.waiting && scan::stale(page)) {
         request_rendering(page);
     }
+}
+
+/// The `::before` / `::after` paints below the roots that were not reported yet, as candidates of
+/// their originating element: a background image that finished loading (`::before { background:
+/// url() }`) and text content (`content: "text"`), each at the pseudo-element's box clipped like an
+/// element's. The scan does not see them (it reads elements' own styles and text nodes), so they
+/// are found here, for the elements below the roots only, and only while the document has a
+/// generated pseudo-element at all. The second answer: a background image is still loading.
+/// Not done: `content: url()` (the image's natural size is not kept for CSS images).
+fn pseudo_paints(page: &Rc<PageDom>, frame: &FrameInfo, viewport: (f64, f64)) -> (Vec<Candidate>, bool) {
+    let mut paints: Vec<Candidate> = Vec::new();
+    let mut waiting = false;
+    // (No borrow of the DOM is held while Resource Timing is brought up to date.)
+    let generated = {
+        let dom = page.dom.borrow();
+        let layout = page.layout();
+        layout.style().may_have_generated_before_after(&dom)
+    };
+    if !generated {
+        return (paints, false);
+    }
+    page.add_finished_fetches();
+    let finished: FxHashMap<String, f64> = page
+        .resource_timings()
+        .entries()
+        .iter()
+        .filter(|e| e.response_status < 400 && e.response_end > 0.0)
+        .map(|e| (e.name.clone(), e.response_end))
+        .collect();
+    let dom = page.dom.borrow();
+    let layout = page.layout();
+    let Some(source) = layout.synced_geometry_source(&dom).cloned() else { return (paints, false) };
+    let view = Rect { x: 0.0, y: 0.0, width: viewport.0, height: viewport.1 };
+    let shown = pyro_dom::style::CheckVisibilityOptions { check_visibility: true, check_opacity: true };
+    let (scroll_x, scroll_y) = (f64::from(layout.scroll_x()), f64::from(layout.scroll_y()));
+    let mut state = page.timeline().container.borrow_mut();
+    state.pseudo_seen.retain(|(node, _, _)| dom.is_alive(*node));
+    // The elements at and below the roots, each once.
+    let mut roots: Vec<NodeId> = Vec::new();
+    if let Ok(nodes) = dom.descendants(page.document()) {
+        roots.extend(nodes.filter(|&n| dom.element(n).is_ok() && dom.has_attribute(n, "containertiming").unwrap_or(false)));
+    }
+    let mut visited: FxHashSet<NodeId> = FxHashSet::default();
+    let mut budget = MAX_PSEUDO_ELEMENTS;
+    'roots: for root in roots {
+        let Ok(nodes) = dom.descendants(root) else { continue };
+        for el in nodes {
+            if dom.element(el).is_err() || !visited.insert(el) {
+                continue;
+            }
+            if budget == 0 {
+                break 'roots;
+            }
+            budget -= 1;
+            for (n, pseudo, which) in [
+                (1u8, pyro_dom::stylo::PseudoElement::Before, pyro_dom::style::PseudoElement::Before),
+                (2u8, pyro_dom::stylo::PseudoElement::After, pyro_dom::style::PseudoElement::After),
+            ] {
+                if layout.style().stylo_pseudo_style(&dom, el, &pseudo, true).is_none() {
+                    continue;
+                }
+                let image = first_url(&layout.computed_pseudo_style_value(&dom, el, &pseudo, "background-image"));
+                let text = layout.style().css_content(&dom, el, Some(which)).is_some_and(|t| !t.trim().is_empty());
+                if image.is_none() && !text {
+                    continue;
+                }
+                let Some(b) = source.element_box(pyro_dom::snapshot::pseudo_render_key(el, n)) else { continue };
+                if !(b.width > 0.0 && b.height > 0.0) || b.hidden || !layout.check_visibility(&dom, el, shown) {
+                    continue;
+                }
+                if layout.computed_pseudo_style_value(&dom, el, &pseudo, "visibility") != "visible" {
+                    continue;
+                }
+                let (dx, dy) = if b.fixed { (0.0, 0.0) } else { (scroll_x, scroll_y) };
+                let border_box = Rect { x: b.x - dx, y: b.y - dy, width: b.width, height: b.height };
+                let Some(visible) = visible_rect_from(&dom, &layout, Some(el), border_box, view) else { continue };
+                // (The same pseudo-element's text and image are two paints.)
+                let mut found: Vec<(bool, Option<String>, Option<f64>)> = Vec::new();
+                if let Some(url) = image {
+                    let url = crate::html::resolve_url(&dom, el, &url);
+                    match finished.get(&url).copied().or_else(|| url.starts_with("data:").then_some(0.0)) {
+                        Some(load_time) => found.push((false, Some(url), Some(load_time))),
+                        None => waiting = true,
+                    }
+                }
+                if text {
+                    found.push((true, None, None));
+                }
+                for (is_text, url, load_time) in found {
+                    if !state.pseudo_seen.insert((el, n, is_text)) {
+                        continue;
+                    }
+                    paints.push(Candidate {
+                        node: el,
+                        kind: if is_text { Kind::Text } else { Kind::BackgroundImage },
+                        url,
+                        natural: None,
+                        border_box,
+                        visible,
+                        area: visible.width * visible.height,
+                        load_time,
+                        first_painted: frame.presented,
+                    });
+                }
+            }
+        }
+    }
+    (paints, waiting)
 }
 
 /// Makes `root`'s entry for the paints `candidates` made in `frame`, when they cover new area.

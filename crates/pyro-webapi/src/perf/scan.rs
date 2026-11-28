@@ -824,7 +824,7 @@ fn paints_canvas(dom: &Dom, layout: &pyro_dom::layout::Layout, el: NodeId) -> bo
 }
 
 /// The first `url(...)` of a computed `background-image` (gradients have none).
-fn first_url(value: &str) -> Option<String> {
+pub(super) fn first_url(value: &str) -> Option<String> {
     let start = value.find("url(")? + 4;
     let rest = value[start..].trim_start();
     let (quote, rest) = match rest.chars().next()? {
@@ -895,7 +895,7 @@ fn clipping_parent(dom: &Dom, layout: &pyro_dom::layout::Layout, el: NodeId) -> 
 }
 
 /// [`visible_rect`] starting the clip chain at `start` (inclusive).
-fn visible_rect_from(dom: &Dom, layout: &pyro_dom::layout::Layout, start: Option<NodeId>, rect: Rect, view: Rect) -> Option<Rect> {
+pub(super) fn visible_rect_from(dom: &Dom, layout: &pyro_dom::layout::Layout, start: Option<NodeId>, rect: Rect, view: Rect) -> Option<Rect> {
     if !(rect.width > 0.0 && rect.height > 0.0) {
         return None;
     }
