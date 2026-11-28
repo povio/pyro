@@ -2166,6 +2166,7 @@ pub(crate) fn version(page: &PageDom) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use super::{add_rgba, parse_rgba, sample_colors};
     use super::{
         clock_ms, events_for, number_unit, parse_key_splines, parse_number_list, parse_point, parse_spec, resolve_all, Dynamic,
         Fired, Interval, Read, Restart, Spec, Timed,
