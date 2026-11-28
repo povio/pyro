@@ -1643,6 +1643,26 @@ fn report_error_and_cross_origin_isolated() {
 }
 
 #[test]
+fn shared_array_buffer_and_memory_measurement_need_cross_origin_isolation() {
+    // A document without COOP + COEP is not cross-origin isolated: no SharedArrayBuffer global, Atomics.wait
+    // does not block the document's thread, and the memory measurement refuses (Performance Measure Memory).
+    let (t, rec, page) = setup();
+    eval(
+        &t,
+        page,
+        "performance.measureUserAgentSpecificMemory().then(() => console.log('resolved'), e => console.log(e.name));
+         let wait; try { Atomics.wait(new Int32Array(new WebAssembly.Memory({initial: 1, maximum: 1, shared: true}).buffer), 0, 0, 1); wait = 'blocked'; } catch (e) { wait = e.name; }
+         console.log(typeof SharedArrayBuffer, crossOriginIsolated, wait);",
+    );
+    t.run_until_idle(Some(Instant::now() + Duration::from_secs(5)));
+    let log = rec.console.borrow().clone();
+    // (A JavaScriptCore without patch 0045 lets Atomics.wait block everywhere.)
+    let wait = if pyro_js::shared_buffers_available() { "TypeError" } else { "blocked" };
+    assert_eq!(log[0], format!("log:undefined false {wait}"), "{log:?}");
+    assert_eq!(log[1], "log:SecurityError", "{log:?}");
+}
+
+#[test]
 fn secure_context_follows_potentially_trustworthy_urls_of_the_frame_chain() {
     let (mut t, rec, page) = setup();
     let loader = Rc::new(StaticLoader::default());

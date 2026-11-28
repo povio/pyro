@@ -874,6 +874,10 @@ impl JsClass for WorkerPerformance {
         });
         def.method("clearMarks", 0, |s, p, a| p.user.clear(true, &a).map(|()| s.undefined()));
         def.method("clearMeasures", 0, |s, p, a| p.user.clear(false, &a).map(|()| s.undefined()));
+        // [SecureContext] Performance Measure Memory: the worker's own VM, in a cross-origin isolated worker.
+        def.promise_method("measureUserAgentSpecificMemory", 0, |s, p, _a| {
+            crate::perf::memory::in_worker(s, &p.target.page)
+        });
         def.pure_method("getEntries", 0, |s, p, _a| worker_entries(s, p, None, None));
         def.pure_method("getEntriesByName", 1, |s, p, a| {
             a.require(1, "Performance.getEntriesByName")?;

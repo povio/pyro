@@ -16,6 +16,7 @@ mod focus;
 mod frames;
 mod images;
 mod loader;
+mod memory_measurement;
 mod media;
 mod nav;
 mod network_idle;

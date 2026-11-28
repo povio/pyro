@@ -2257,6 +2257,20 @@ pub(crate) fn is_worker(s: &Scope<'_>) -> bool {
     s.global_data::<WorkerGlobalScope>().is_some()
 }
 
+/// The scope name and URL a worker global has in `performance.measureUserAgentSpecificMemory()`'s result.
+pub(crate) fn measurement_scope(s: &Scope<'_>) -> Option<(&'static str, String)> {
+    let scope = if s.global_data::<ServiceWorkerGlobalScope>().is_some() {
+        "ServiceWorkerGlobalScope"
+    } else if s.global_data::<SharedWorkerGlobalScope>().is_some() {
+        "SharedWorkerGlobalScope"
+    } else if s.global_data::<DedicatedWorkerGlobalScope>().is_some() {
+        "DedicatedWorkerGlobalScope"
+    } else {
+        return None;
+    };
+    s.global_data::<WorkerGlobalScope>().map(|g| (scope, g.url.to_string()))
+}
+
 pub(crate) fn secure_worker(s: &Scope<'_>) -> Option<bool> {
     s.global_data::<WorkerGlobalScope>().map(|g| g.secure)
 }

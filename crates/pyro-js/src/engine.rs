@@ -570,6 +570,67 @@ impl EngineInner {
         }
         self.coop_flag.get()
     }
+    /// What the VM's heap holds now ([`HeapCounts`]); `None` without the
+    /// statistics SPI. Walks the heap: not for a hot path.
+    pub(crate) fn heap_counts(&self) -> Option<HeapCounts> {
+        let stats = sys::spi::get().memory_usage_statistics?;
+        let root = self.root_ctx();
+        // SAFETY: the root context is alive and used by this thread only. The
+        // object is a plain one made in the root context, whose properties
+        // are data properties: reading them runs no script.
+        unsafe {
+            let object = stats(root);
+            if object.is_null() {
+                return None;
+            }
+            let read = |name: &str| -> Option<u64> {
+                let name = crate::string::JsString::new(name);
+                let mut exc = std::ptr::null();
+                let value = sys::JSObjectGetProperty(root, object, name.as_raw(), &mut exc);
+                if !exc.is_null() || value.is_null() {
+                    return None;
+                }
+                let number = sys::JSValueToNumber(root, value, &mut exc);
+                (exc.is_null() && number.is_finite() && number >= 0.0).then_some(number as u64)
+            };
+            // Cells alive by class name; a class without one is absent.
+            let types = {
+                let name = crate::string::JsString::new("objectTypeCounts");
+                let mut exc = std::ptr::null();
+                let value = sys::JSObjectGetProperty(root, object, name.as_raw(), &mut exc);
+                if !exc.is_null() || value.is_null() || !sys::JSValueIsObject(root, value) {
+                    return None;
+                }
+                sys::JSValueToObject(root, value, &mut exc)
+            };
+            if types.is_null() {
+                return None;
+            }
+            let alive = |class: &str| -> Option<u64> {
+                let name = crate::string::JsString::new(class);
+                let mut exc = std::ptr::null();
+                let value = sys::JSObjectGetProperty(root, types, name.as_raw(), &mut exc);
+                if !exc.is_null() || value.is_null() {
+                    return None;
+                }
+                if sys::JSValueIsUndefined(root, value) {
+                    return Some(0);
+                }
+                let number = sys::JSValueToNumber(root, value, &mut exc);
+                (exc.is_null() && number.is_finite() && number >= 0.0).then_some(number as u64)
+            };
+            Some(HeapCounts {
+                heap_size: read("heapSize")?,
+                protected: read("protectedObjectCount")?,
+                globals: read("globalObjectCount")?,
+                protected_globals: read("protectedGlobalObjectCount")?,
+                cached_code: alive("UnlinkedProgramCodeBlock")?
+                    + alive("UnlinkedEvalCodeBlock")?
+                    + alive("UnlinkedModuleProgramCodeBlock")?,
+            })
+        }
+    }
+
     pub(crate) fn root_ctx(&self) -> sys::JSContextRef {
         self.root as sys::JSContextRef
     }
@@ -1491,62 +1552,7 @@ impl Engine {
     /// What the VM's heap holds now ([`HeapCounts`]); `None` without the
     /// statistics SPI. Walks the heap: not for a hot path.
     pub fn heap_counts(&self) -> Option<HeapCounts> {
-        let stats = sys::spi::get().memory_usage_statistics?;
-        let root = self.inner.root_ctx();
-        // SAFETY: the root context is alive and used by this thread only. The
-        // object is a plain one made in the root context, whose properties
-        // are data properties: reading them runs no script.
-        unsafe {
-            let object = stats(root);
-            if object.is_null() {
-                return None;
-            }
-            let read = |name: &str| -> Option<u64> {
-                let name = crate::string::JsString::new(name);
-                let mut exc = std::ptr::null();
-                let value = sys::JSObjectGetProperty(root, object, name.as_raw(), &mut exc);
-                if !exc.is_null() || value.is_null() {
-                    return None;
-                }
-                let number = sys::JSValueToNumber(root, value, &mut exc);
-                (exc.is_null() && number.is_finite() && number >= 0.0).then_some(number as u64)
-            };
-            // Cells alive by class name; a class without one is absent.
-            let types = {
-                let name = crate::string::JsString::new("objectTypeCounts");
-                let mut exc = std::ptr::null();
-                let value = sys::JSObjectGetProperty(root, object, name.as_raw(), &mut exc);
-                if !exc.is_null() || value.is_null() || !sys::JSValueIsObject(root, value) {
-                    return None;
-                }
-                sys::JSValueToObject(root, value, &mut exc)
-            };
-            if types.is_null() {
-                return None;
-            }
-            let alive = |class: &str| -> Option<u64> {
-                let name = crate::string::JsString::new(class);
-                let mut exc = std::ptr::null();
-                let value = sys::JSObjectGetProperty(root, types, name.as_raw(), &mut exc);
-                if !exc.is_null() || value.is_null() {
-                    return None;
-                }
-                if sys::JSValueIsUndefined(root, value) {
-                    return Some(0);
-                }
-                let number = sys::JSValueToNumber(root, value, &mut exc);
-                (exc.is_null() && number.is_finite() && number >= 0.0).then_some(number as u64)
-            };
-            Some(HeapCounts {
-                heap_size: read("heapSize")?,
-                protected: read("protectedObjectCount")?,
-                globals: read("globalObjectCount")?,
-                protected_globals: read("protectedGlobalObjectCount")?,
-                cached_code: alive("UnlinkedProgramCodeBlock")?
-                    + alive("UnlinkedEvalCodeBlock")?
-                    + alive("UnlinkedModuleProgramCodeBlock")?,
-            })
-        }
+        self.inner.heap_counts()
     }
 
     /// JavaScriptCore's account of this VM's heap as JSON (a diagnostic):

@@ -356,6 +356,11 @@ impl WorkerHandle {
     }
 }
 
+/// The dedicated workers a document started and has not lost, for `performance.measureUserAgentSpecificMemory()`.
+pub fn dedicated_workers(page: &PageDom) -> Vec<WorkerHandle> {
+    page.workers.borrow().iter().map(|worker| WorkerHandle(HandleKind::Dedicated(worker.clone()))).collect()
+}
+
 /// A worker's lifecycle, for the embedder (`PageHooks::worker_event`).
 pub enum WorkerEvent {
     Created(WorkerHandle),

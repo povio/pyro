@@ -2954,6 +2954,10 @@ impl JsClass for Performance {
         });
         def.method("clearMarks", 0, |s, p, a| p.user.clear(true, &a).map(|()| s.undefined()));
         def.method("clearMeasures", 0, |s, p, a| p.user.clear(false, &a).map(|()| s.undefined()));
+        // [SecureContext] Performance Measure Memory: SecurityError unless cross-origin isolated.
+        def.promise_method("measureUserAgentSpecificMemory", 0, |s, p, _a| {
+            crate::memory_measurement::measure(s, &p.target.page)
+        });
         def.pure_method("getEntries", 0, |s, p, _a| timeline_entries(s, p, None, None));
         def.pure_method("getEntriesByName", 1, |s, p, a| {
             a.require(1, "Performance.getEntriesByName")?;

@@ -171,6 +171,7 @@ pub mod event;
 pub mod lcp;
 pub mod loaf;
 pub mod longtask;
+pub mod memory;
 pub mod paint;
 pub mod scan;
 pub mod script;

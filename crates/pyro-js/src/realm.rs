@@ -1416,6 +1416,13 @@ pub(crate) fn is_scope_realm(realm: &Weak<RealmInner>, scope: &Scope<'_>) -> boo
 }
 
 impl<'s> Scope<'s> {
+    /// Bytes of live objects in this VM's heap, extra memory (array buffers, strings) included: the whole
+    /// engine's, not this realm's (JavaScriptCore does not account per global). `None` without the
+    /// statistics SPI. Walks the heap: for a one-shot measurement, not a hot path.
+    pub fn heap_size(&self) -> Option<u64> {
+        self.realm.engine.heap_counts().map(|counts| counts.heap_size)
+    }
+
     /// Scope for a native callback (JSC is on the stack; not counted).
     pub(crate) fn new(ctx: sys::JSContextRef, realm: &'s Rc<RealmInner>) -> Scope<'s> {
         Scope { ctx, realm }
