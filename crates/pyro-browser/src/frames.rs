@@ -1178,6 +1178,21 @@ impl FrameHost {
         }
         out
     }
+    /// The frame `key` and its descendants are being removed: each aborts the Navigation API's
+    /// ongoing navigation now, while its document is still fully active (see `PageNav::navigation_detaching`).
+    pub(crate) fn abort_navigations_of_subtree(&self, key: FrameKey) {
+        let mut keys = Vec::new();
+        let mut stack = vec![key];
+        while let Some(k) = stack.pop() {
+            keys.push(k);
+            stack.extend(self.child_keys(k));
+        }
+        for k in keys {
+            if let Some(nav) = self.nav(k) {
+                nav.navigation_detaching();
+            }
+        }
+    }
     /// The lazy load check let the deferred iframe go: a queued attribute processing navigates it.
     pub(crate) fn approve_lazy_frame(&self, key: FrameKey, loader: LoaderId) {
         self.lazy_frames.borrow_mut().retain(|(k, _)| *k != key);

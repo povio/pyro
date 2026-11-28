@@ -213,6 +213,14 @@ fn autofocus_target(page: &Rc<PageDom>, el: NodeId) -> Option<(Rc<PageDom>, Node
 /// readyState=complete, then `load` and `pageshow` at the window (with
 /// `doc` as their target).
 pub fn load(page: &Rc<PageDom>, doc: NodeId) {
+    load_event(page, doc);
+    finish_load(page, doc);
+}
+
+/// [`load`] up to the window's `load` event: readyState "complete" and `load`. A frame's container
+/// gets its own `load` event next, and the document's `pageshow` follows that ([`finish_load`]; Chrome
+/// and WPT navigation-api/ordering-and-transition/navigate-cross-document-event-order).
+pub fn load_event(page: &Rc<PageDom>, doc: NodeId) {
     set_ready_state(page, doc, "complete");
     page.start_font_loads();
     if let Some(w) = window_key(page, doc) {
@@ -224,6 +232,12 @@ pub fn load(page: &Rc<PageDom>, doc: NodeId) {
         fire_for_document(page, w, doc, &ev);
         page.dispatching_load.set(outer);
         page.note_timing(|t| &mut t.load_end);
+    }
+}
+
+/// The rest of [`load`]: `pageshow`, the SMIL clock and the document counting as completely loaded.
+pub fn finish_load(page: &Rc<PageDom>, doc: NodeId) {
+    if let Some(w) = window_key(page, doc) {
         fire_for_document(page, w, doc, &page_transition_event(page, "pageshow"));
         // The SMIL clock of the document started with `load`: its animations begin.
         if doc == page.document() {

@@ -777,6 +777,11 @@ pub struct DownloadRequest {
     /// may revoke a blob URL right after `click()`. None for HTTP(S) URLs,
     /// which the embedder fetches.
     pub data: Option<(bytes::Bytes, String)>,
+    /// The link (`<a>` or `<area>`) that was activated: the Navigation API's `navigate` event for the
+    /// download names it as `sourceElement`.
+    pub source: Option<NodeId>,
+    /// The activation was a trusted click (`NavigateEvent.userInitiated`).
+    pub user_initiated: bool,
 }
 
 /// Posts a `Send` closure to run on the browser thread as a separate task.
@@ -1534,6 +1539,12 @@ impl PageDom {
 
     pub fn is_disposed(&self) -> bool {
         self.disposed.get()
+    }
+
+    /// Forgets the sequential focus navigation starting point (HTML: the Navigation API's focus
+    /// reset): with nothing focused, the next Tab starts from the top of the document.
+    pub fn clear_sequential_focus_start(&self) {
+        self.sequential_start.set(None);
     }
 
     /// HTML "fully active", as far as script of the document can tell: the

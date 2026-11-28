@@ -486,6 +486,27 @@ impl PageHooks for Hooks {
     }
 
     fn download(&self, request: pyro_webapi::DownloadRequest) {
+        // HTML "download the hyperlink" fires a cancelable `navigate` event (push, `downloadRequest` the
+        // attribute value) at the Navigation API: a `preventDefault()` cancels the download, an
+        // `intercept()` turns it into a same-document navigation that downloads nothing; otherwise the
+        // download goes on without `navigatesuccess` or `navigateerror`.
+        let host = self.frames.upgrade().filter(|host| host.matches(self.page, &self.loader));
+        if let Some((host, nav)) = host.as_ref().and_then(|host| Some((host, host.nav(self.page)?))) {
+            let source = crate::nav::NavigateSource {
+                element: request.source.and_then(|el| Some((host.frame(self.page)?.page_dom.clone()?, el))),
+                user_initiated: request.user_initiated,
+                download: Some(request.filename.clone()),
+                ..Default::default()
+            };
+            match nav.navigate_event_from("push", &request.url, &source) {
+                crate::nav::NavigateDecision::Cancel => return,
+                crate::nav::NavigateDecision::Intercept => {
+                    nav.commit_intercepted(&request.url, "push");
+                    return;
+                }
+                crate::nav::NavigateDecision::Proceed => {}
+            }
+        }
         let page = self.page;
         let loader = self.loader.clone();
         self.sched.post(TaskSource::Navigation, move |b| {
@@ -667,7 +688,12 @@ impl PageHooks for Hooks {
             return;
         }
         if let Some(key) = host.owner(node).filter(|k| *k == key) {
-            host.detach(key);
+            // The Navigation API's ongoing navigation of each removed document aborts while it is
+            // still fully active (its `event.signal` listeners run), before the frame goes.
+            host.abort_navigations_of_subtree(key);
+            if host.owner(node).filter(|k| *k == key).is_some() {
+                host.detach(key);
+            }
         }
     }
     fn iframe_attribute_changed(&self, node: pyro_dom::NodeId, attr: pyro_webapi::IframeAttribute) {
@@ -1208,6 +1234,7 @@ fn before_navigation(
         cross_origin: cross_origin_target,
         user_initiated: request.user_initiated,
         history_api: false,
+        download: None,
     };
     if get && nav.as_ref().is_some_and(|nav| nav.navigate_to_fragment_from(&request.url, &source)) {
         return None;
@@ -1221,7 +1248,9 @@ fn before_navigation(
         {
             // HTML "navigate" with history handling "auto": a navigation
             // to the document's own URL replaces its entry.
-            let kind = if request.replace || request.url == nav.url() { "replace" } else { "push" };
+            // (Chrome keeps a POST of the document's own URL a push: only a request without a body
+            // is converted, WPT navigate-form-userInitiated.)
+            let kind = if request.replace || (get && request.url == nav.url()) { "replace" } else { "push" };
             match nav.navigate_event_from(kind, &request.url, &source) {
                 crate::nav::NavigateDecision::Cancel => return None,
                 crate::nav::NavigateDecision::Intercept => {

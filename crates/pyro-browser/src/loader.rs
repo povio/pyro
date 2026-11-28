@@ -5327,8 +5327,16 @@ impl Browser {
         let frame = state.main_frame.clone();
         drop(state);
         self.sync_root(page.page);
+        // A frame's `pageshow` follows its container's `load` event (below), as in Chrome.
+        let container_load = frame.parent.is_some() && frame.owner.is_some();
         if let Some(dom) = &frame.page_dom {
-            pyro_webapi::lifecycle::load(dom, dom.document());
+            if container_load {
+                pyro_webapi::lifecycle::load_event(dom, dom.document());
+                // (Counted as completely loaded for the container's `load` handler, as before.)
+                dom.set_completely_loaded();
+            } else {
+                pyro_webapi::lifecycle::load(dom, dom.document());
+            }
             // The attempt after `load` is the last one: a text not found falls back to the element.
             pyro_webapi::highlights::try_fragment_scroll(dom, false);
             // HTML "update the rendering" reveals a document at its first rendering opportunity;
@@ -5345,6 +5353,9 @@ impl Browser {
         // Compression dictionaries wait for `load` (as Chromium's idle-priority fetches).
         self.start_dictionary_fetches(page);
         if !host.matches(page, &frame.loader_id) {
+            if let (true, Some(dom)) = (container_load, &frame.page_dom) {
+                pyro_webapi::lifecycle::finish_load(dom, dom.document());
+            }
             return;
         }
         self.emit(
@@ -5357,7 +5368,8 @@ impl Browser {
         );
         self.start_pending_refresh(page, frame.loader_id.clone());
         self.watch_network_idle(page, frame.loader_id);
-        if let Some(parent) = frame.parent.and_then(|id| host.key(&id)) {
+        let parent_key = frame.parent.as_ref().and_then(|id| host.key(id));
+        if let Some(parent) = parent_key {
             if let Some(owner) = frame.owner {
                 if let Some(dom) = host.frame(parent).and_then(|f| f.page_dom) {
                     let fire = || pyro_webapi::lifecycle::resource_loaded(&dom, owner, true);
@@ -5367,6 +5379,11 @@ impl Browser {
                     }
                 }
             }
+        }
+        if let (true, Some(dom)) = (container_load, &frame.page_dom) {
+            pyro_webapi::lifecycle::finish_load(dom, dom.document());
+        }
+        if let Some(parent) = parent_key {
             self.maybe_fire_load(parent);
         }
     }

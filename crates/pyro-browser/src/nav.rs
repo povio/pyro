@@ -366,6 +366,8 @@ pub(crate) struct NavigateSource {
     /// `history.pushState` / `replaceState`: HTML's "URL and history update steps" fire a
     /// `navigate` event that is never a `hashChange`.
     pub history_api: bool,
+    /// `NavigateEvent.downloadRequest`: a followed `download` link's attribute value.
+    pub download: Option<String>,
 }
 
 impl PageNav {
@@ -570,9 +572,20 @@ impl PageNav {
         self.navigation_stopped();
     }
 
-    /// `window.stop()` ran: the Navigation API aborts a navigation still waiting for its
-    /// `precommitHandler`s (navigation.js `hook('stop')`).
+    /// `window.stop()` ran: the Navigation API aborts its ongoing navigation, whether or not it
+    /// committed its handlers yet (navigation.js `hook('stop')`).
     fn navigation_stopped(&self) {
+        self.notify_navigation_hooks("stop");
+    }
+
+    /// The frame of this document is being removed (HTML "destroy a child navigable"): the Navigation API
+    /// aborts its ongoing navigation while the document is still fully active, so the abort
+    /// listeners of `event.signal` run (navigation.js `hook('detach')`).
+    pub(crate) fn navigation_detaching(&self) {
+        self.notify_navigation_hooks("detach");
+    }
+
+    fn notify_navigation_hooks(&self, kind: &str) {
         if self.navigation_hooks.borrow().is_empty() {
             return;
         }
@@ -580,7 +593,7 @@ impl PageNav {
             let Some(realm) = realm.upgrade() else { continue };
             let Ok(s) = realm.scope() else { continue };
             if let Some(f) = hook.get(&s).as_object() {
-                if let Err(e) = f.call(None, &[s.string("stop")]) {
+                if let Err(e) = f.call(None, &[s.string(kind)]) {
                     s.report_exception(&e);
                 }
             }
@@ -1669,6 +1682,7 @@ impl PageNav {
                 element,
                 s.boolean(source.user_initiated),
                 s.boolean(same_document),
+                source.download.as_deref().map_or(s.null(), |name| s.string(name)),
             ];
             match f.call(None, &args).and_then(|v| v.to_string()) {
                 Ok(answer) if answer == "cancel" => decision = NavigateDecision::Cancel,
@@ -1709,6 +1723,17 @@ impl PageNav {
         if navigation_type != "reload" {
             self.same_document(url, None, kind);
         }
+        // HTML "inner navigate event firing": an intercepted navigation is the navigable's ongoing one
+        // now, so a cross-document navigation still fetching for this frame is stopped (it must not
+        // replace the document later; WPT intercept-stops-ongoing-cross-document-navigation).
+        let (page, document) = (self.page, self.state.borrow().doc_seq);
+        let frame_id = self.frame_id.clone();
+        self.sched.post(TaskSource::Navigation, move |b| {
+            let Some(key) = b.page(page).and_then(|p| p.frames.key(&frame_id)) else { return };
+            if b.doc(key).is_some_and(|d| d.nav.state.borrow().doc_seq == document) {
+                b.stop_loading(key);
+            }
+        });
         self.navigation_committed(navigation_type);
     }
 
@@ -1866,6 +1891,23 @@ fn apply_traversal(
         return false;
     }
     let mut intercepted = false;
+    // A traversal to another document asks the documents it leaves (`beforeunload`) before its
+    // `navigate` event fires, as Chrome does (WPT navigate-navigation-back-cross-document): a
+    // listener of the event sees `beforeunload` already ran. Only worth doing early when a
+    // Navigation API listener exists to tell; the load then does not ask again
+    // (`take_before_unload_fired` in `navigate_frame_with_handling`), and an obsolete traversal
+    // below clears the marks.
+    let mut asked: Vec<Rc<pyro_webapi::PageDom>> = Vec::new();
+    if entry.doc != current_doc && !nav.navigation_hooks.borrow().is_empty() {
+        if let Some(own) = b.doc(page).and_then(|doc| doc.main_frame.page_dom.clone()) {
+            let below = b.page(page.page).map(|p| p.frames.subtree_documents(page)).unwrap_or_default();
+            asked.extend(std::iter::once(own.clone()).chain(below.into_iter().filter(|d| !Rc::ptr_eq(&own, d))));
+        }
+        for document in &asked {
+            pyro_webapi::lifecycle::before_unload(document);
+            document.mark_before_unload_fired(!document.is_disposed());
+        }
+    }
     if nav.state.borrow().doc_seq == current_doc && nav.state.borrow().entries.get(index) == Some(&entry) {
         // Only a same-document traversal can be canceled or intercepted.
         let same = entry.doc == current_doc;
@@ -1884,10 +1926,14 @@ fn apply_traversal(
         // Navigation can replace the document, or pushState can replace a
         // forward entry, while this task waits. Never apply an obsolete entry
         // or write an index that is no longer in the history list.
-        if state.doc_seq != current_doc || state.entries.get(index) != Some(&entry) {
-            return false;
-        }
-        if state.entries.get(state.index).is_some_and(|e| e.doc != current_doc) {
+        if state.doc_seq != current_doc
+            || state.entries.get(index) != Some(&entry)
+            || state.entries.get(state.index).is_some_and(|e| e.doc != current_doc)
+        {
+            drop(state);
+            for document in &asked {
+                document.take_before_unload_fired();
+            }
             return false;
         }
         if entry.doc != current_doc {
@@ -3117,6 +3163,20 @@ pub(crate) fn navigation_module<'s>(s: &Scope<'s>, nav: &Rc<PageNav>) -> JsResul
     // dispatchTrusted(target, event): the user agent's own event, `isTrusted` true.
     native!("dispatchTrusted", |s, _nav, a| {
         pyro_webapi::dispatch_trusted_event(s, a.get(0), a.get(1))?;
+        Ok(s.undefined())
+    });
+    // resetFocusStart(): HTML "potentially reset the focus" leaves no sequential focus navigation
+    // starting point, so the next Tab begins at the top of the document.
+    native!("resetFocusStart", |s, nav, _a| {
+        if let Some(page) = nav.page_dom.borrow().upgrade() {
+            page.clear_sequential_focus_start();
+        }
+        Ok(s.undefined())
+    });
+    // cancelEvent(event): the canceled flag of an event the Navigation API fired (a frame removed
+    // by a `navigate` listener cancels the event, cancelable or not).
+    native!("cancelEvent", |s, _nav, a| {
+        pyro_webapi::cancel_event(s, a.get(0));
         Ok(s.undefined())
     });
     // updateState(stateJSON, entryId?): the state of the current entry, or of the entry with that

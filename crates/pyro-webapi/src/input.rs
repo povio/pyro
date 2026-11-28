@@ -1282,7 +1282,13 @@ fn follow_hyperlink(page: &Rc<PageDom>, el: NodeId) {
                 if let Some(pings) = pings {
                     send_pings(page, pings, &url, None);
                 }
-                page.download(crate::page::DownloadRequest { url, filename, data });
+                page.download(crate::page::DownloadRequest {
+                    url,
+                    filename,
+                    data,
+                    source: Some(el),
+                    user_initiated: user_initiated_navigation(),
+                });
                 return;
             }
         }

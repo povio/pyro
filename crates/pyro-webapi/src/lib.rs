@@ -195,6 +195,13 @@ pub use event::{EventCore, EventData, EventInterface};
 pub fn dispatch_trusted_event(s: &Scope<'_>, receiver: Value<'_>, event: Value<'_>) -> JsResult<()> {
     cookie_store::events::dispatch_trusted(s, receiver, event)
 }
+/// Sets the canceled flag of `event` (an Event object), whether or not it is cancelable: the
+/// Navigation API cancels a `navigate` event whose frame its listener removed.
+pub fn cancel_event(s: &Scope<'_>, event: Value<'_>) {
+    if let Some(data) = s.unwrap::<event::Event>(event) {
+        data.state.borrow_mut().canceled = true;
+    }
+}
 pub use media_devices::set_fake_devices as set_fake_media_devices;
 pub use fetch::{FetchLimits, RequestContext};
 pub use file_reader::FileReaderLimits;
