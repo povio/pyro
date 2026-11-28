@@ -1397,3 +1397,53 @@ fn cross_site_aba_and_opaque_top_frames_do_not_share_first_party_storage() {
     assert_eq!(eval(&realm, "location.origin + ' ' + origin"), "https://other.test null");
     assert_eq!(eval(&realm, "try { localStorage.getItem('k'); 'no error' } catch (e) { e.name }"), "SecurityError");
 }
+
+#[test]
+fn a_removed_frame_that_observed_performance_or_used_navigation_is_freed() {
+    // A test runner's iframe per test file (Vitest browser mode), whose app reads `navigation`
+    // (React DOM 19 tracks transitions with its `navigate` events) or observes the performance
+    // timeline (Sentry's web vitals): the frame's `PageNav` held a `Persistent` of each realm's
+    // hook, and its `performance` one of each mark and measure; the realm reaches both again, so
+    // every removed frame stayed alive with all its script made, for the page's life (12 of 12
+    // before; `navigation` alone, or an observer and one mark, kept them all).
+    let mut t = crate::browser_thread().unwrap();
+    let loader = Rc::new(StaticLoader::default());
+    loader.insert("http://site.test/", "text/html", "<body>", Duration::ZERO);
+    loader.insert(
+        "http://site.test/child.html",
+        "text/html",
+        "<script>globalThis.big = new Array(1e5).fill(1);
+           navigation.addEventListener('navigate', () => {});
+           new PerformanceObserver(() => {}).observe({type: 'mark'});
+           new PerformanceObserver(() => {}).observe({type: 'resource'});
+           performance.mark('a'); performance.measure('b')</script>",
+        Duration::ZERO,
+    );
+    t.browser.set_loader(Some(loader));
+    let page = t.browser.create_page().unwrap();
+    t.browser.navigate(page, NavigateOpts::address_bar("http://site.test/")).unwrap();
+    settle(&mut t);
+    let root = main_realm(&t, page);
+    let mut weak = Vec::new();
+    for _ in 0..12 {
+        eval(&root, "globalThis.f = document.createElement('iframe'); f.src = '/child.html'; document.body.appendChild(f)");
+        settle(&mut t);
+        let child = t.browser.frames(page).into_iter().find(|f| f.parent.is_some()).unwrap();
+        let realm = t.browser.frame(page, &child.id).unwrap().main_realm().unwrap().clone();
+        assert_eq!(eval(&realm, "big.length"), "100000");
+        weak.push(realm.downgrade());
+        drop(realm);
+        eval(&root, "f.remove(); f = null");
+        t.browser.checkpoint();
+        t.browser.engine.collect_garbage_now();
+        t.browser.checkpoint();
+    }
+    settle(&mut t);
+    t.browser.checkpoint();
+    t.browser.engine.collect_garbage_now();
+    t.browser.checkpoint();
+    t.browser.engine.collect_garbage_now();
+    let alive = weak.iter().filter(|r| r.upgrade().is_some()).count();
+    assert_eq!(alive, 0, "removed frames' realms still alive");
+    assert_eq!(t.browser.engine.lingering_realms(), 0);
+}
