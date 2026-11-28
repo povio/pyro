@@ -13,6 +13,7 @@ const GLOBALS: &[&str] = &[
     "CryptoKey",
     "Lock",
     "MediaDevices", "MediaDeviceInfo", "InputDeviceInfo",
+    "FontData", "queryLocalFonts",
     "MediaKeySystemAccess", "MediaKeys", "MediaKeySession", "MediaKeyStatusMap", "MediaKeyMessageEvent",
     "Credential",
     "CredentialsContainer",

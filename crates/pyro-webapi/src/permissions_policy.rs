@@ -88,6 +88,7 @@ const FEATURES: &[(&str, DefaultAllowlist)] = {
         ("hid", SelfOrigin),
         ("idle-detection", SelfOrigin),
         ("keyboard-map", SelfOrigin),
+        ("local-fonts", SelfOrigin),
         ("magnetometer", SelfOrigin),
         ("media-playback-while-not-visible", Star),
         ("microphone", SelfOrigin),

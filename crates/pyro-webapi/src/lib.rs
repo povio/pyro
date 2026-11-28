@@ -76,6 +76,7 @@ mod media_stream;
 mod media_recorder;
 mod media_session;
 mod remote_playback;
+mod font_access;
 mod media_capabilities;
 mod eme;
 pub mod pressure;
