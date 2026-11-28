@@ -361,10 +361,17 @@ impl SelfAlignment {
             return Ok(SelfAlignment(value));
         }
 
-        // <overflow-position>? <self-position>
+        // <overflow-position>? [ normal | <self-position> ]
+        // (css-align-3: `safe normal` / `unsafe normal` are valid; the overflow
+        // keyword has no effect on `normal`.)
         let overflow_position = input
             .try_parse(parse_overflow_position)
             .unwrap_or(AlignFlags::empty());
+        if !overflow_position.is_empty() {
+            if input.try_parse(|i| i.expect_ident_matching("normal")).is_ok() {
+                return Ok(SelfAlignment(overflow_position | AlignFlags::NORMAL));
+            }
+        }
         let self_position = parse_self_position(input, axis, AllowAnchorCenter::Yes)?;
         Ok(SelfAlignment(overflow_position | self_position))
     }
@@ -488,10 +495,15 @@ impl ItemPlacement {
             }
         }
 
-        // <overflow-position>? <self-position>
+        // <overflow-position>? [ normal | <self-position> ] (see SelfAlignment::parse)
         let overflow = input
             .try_parse(parse_overflow_position)
             .unwrap_or(AlignFlags::empty());
+        if !overflow.is_empty() {
+            if input.try_parse(|i| i.expect_ident_matching("normal")).is_ok() {
+                return Ok(ItemPlacement(overflow | AlignFlags::NORMAL));
+            }
+        }
         let self_position = parse_self_position(input, axis, AllowAnchorCenter::No)?;
         Ok(ItemPlacement(self_position | overflow))
     }
