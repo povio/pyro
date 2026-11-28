@@ -3144,7 +3144,10 @@ fn enter_key(page: &Rc<PageDom>, target: NodeId) {
                 ImplicitSubmission::Nothing => {}
             }
         }
-        Some("a") | Some("button") => element_click(page, target),
+        // Enter on a link or a button: the user agent's simulated click is trusted, as `keyboard_click` makes it (HTML
+        // "activation behavior"; Chrome `DispatchSimulatedClick(kFromUserAgent)`). Event Timing sees it only so, and it
+        // takes the keydown's interaction id.
+        Some("a") | Some("button") => click_with_trust(page, target, true),
         Some("summary" | "details") => keyboard_click(page, target),
         _ => {}
     }

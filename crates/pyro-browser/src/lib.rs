@@ -1349,6 +1349,7 @@ impl BrowserThread {
         engine.register::<frames::CrossWindow>();
         engine.register::<frames::CrossLocation>();
         engine.register::<Window>();
+        engine.register::<window::IdleDeadline>();
         engine.register::<Location>();
         engine.register::<History>();
         engine.register::<Performance>();

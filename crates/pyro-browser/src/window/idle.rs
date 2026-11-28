@@ -1,13 +1,14 @@
 //! `requestIdleCallback` / `cancelIdleCallback` (w3c/requestidlecallback),
 //! Window only. A callback runs once the event loop has nothing else ready
 //! (an idle timer, which never delays other work), or when its `timeout`
-//! passes first. `IdleDeadline` is made in JS (idle.js) on a window's first
-//! idle callback or first read of the interface: a page that never asks
-//! for one pays nothing beyond the members.
+//! passes first. `IdleDeadline` is a host class (its brand is the interface, not one
+//! realm's private names: `timeRemaining` of another realm's interface works on it).
 
 use super::{Window, WindowData};
-use pyro_js::{Args, JsError, JsResult, Object, Persistent, Scope, Value, WeakRealm};
+use crate::nav::PageNav;
+use pyro_js::{Args, ClassDef, JsClass, JsError, JsResult, NoParent, Persistent, Scope, Value, WeakRealm};
 use pyro_runtime::TimerId;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 /// The longest idle period (the spec's 50 ms cap on `timeRemaining()`).
@@ -84,6 +85,12 @@ pub(super) fn request<'s>(s: &Scope<'s>, w: &WindowData, a: Args<'s>) -> JsResul
 }
 
 pub(super) fn cancel<'s>(s: &Scope<'s>, w: &WindowData, a: Args<'s>) -> JsResult<Value<'s>> {
+    // WebIDL: the `handle` argument is required.
+    if a.len() < 1 {
+        return Err(JsError::Type(
+            "Failed to execute 'cancelIdleCallback' on 'Window': 1 argument required, but only 0 present.".into(),
+        ));
+    }
     let handle = unsigned_long(a.get(0).to_number()?);
     if let Some(entry) = w.idle_callbacks.borrow_mut().remove(&handle) {
         clear(w, &entry);
@@ -156,13 +163,14 @@ fn run(realm: &WeakRealm, handle: u32, did_timeout: bool) {
         .idle_period_end
         .replace((!did_timeout).then(|| Instant::now() + Duration::from_secs_f64(length.max(0.0) / 1000.0)));
     let result = (|| {
-        let make = module(&scope, w)?.get("make")?;
-        let make = make.as_object().ok_or(JsError::ContextDestroyed)?;
-        let deadline = make.call(None, &[scope.number(now), scope.number(length), scope.boolean(did_timeout)])?;
+        let deadline = scope.wrap::<IdleDeadline>(
+            IdleDeadlineData { nav: w.nav().clone(), start: now, length, did_timeout },
+            None,
+        )?;
         let callback = entry.callback.get(&scope).as_object().ok_or(JsError::ContextDestroyed)?;
         // scheduler.yield() from an idle callback continues at background
         // priority (the callback's call ends with its microtask checkpoint).
-        pyro_webapi::with_idle_scheduling_state(&w.target.page, || callback.call(None, &[deadline]))
+        pyro_webapi::with_idle_scheduling_state(&w.target.page, || callback.call(None, &[deadline.value()]))
     })();
     w.idle_period_end.set(outer);
     if let Err(e) = result {
@@ -170,26 +178,32 @@ fn run(realm: &WeakRealm, handle: u32, did_timeout: bool) {
     }
 }
 
-/// This window's idle.js module, made on first use.
-fn module<'s>(s: &Scope<'s>, w: &WindowData) -> JsResult<Object<'s>> {
-    if let Some(module) = w.idle_module.borrow().as_ref().and_then(|m| m.get(s).as_object()) {
-        return Ok(module);
+/// `IdleDeadline`: the argument of one idle callback, for an idle period of `length` ms that began at
+/// `start` on its window's `performance.now()` clock.
+pub(crate) struct IdleDeadline;
+
+pub(crate) struct IdleDeadlineData {
+    /// The clock of the window the callback was requested in (the deadline's relevant global object, whichever
+    /// realm's `timeRemaining` is called on it).
+    nav: Rc<PageNav>,
+    start: f64,
+    length: f64,
+    did_timeout: bool,
+}
+
+impl JsClass for IdleDeadline {
+    const NAME: &'static str = "IdleDeadline";
+    type Data = IdleDeadlineData;
+    type Parent = NoParent;
+
+    fn define(def: &mut ClassDef<Self>) {
+        // length - elapsed, not (start + length) - now: the sum rounds, and a result a few ulps above the
+        // 50 ms cap breaks `timeRemaining() <= 50`.
+        def.method("timeRemaining", 0, |s, d, _a| {
+            let elapsed = d.nav.now_ms() - d.start;
+            let remaining = d.length - if elapsed > 0.0 { elapsed } else { 0.0 };
+            Ok(s.number(if remaining > 0.0 { remaining } else { 0.0 }))
+        });
+        def.getter("didTimeout", |s, d| Ok(s.boolean(d.did_timeout)));
     }
-    let make = s.eval(include_str!("idle.js"), Some("pyro://internal/idle.js"), 1)?;
-    let now = s.function("now", |s, _this, _a| Ok(s.number(s.global_data::<Window>().map_or(0.0, |w| w.now_ms()))))?;
-    let module = make.as_object().ok_or(JsError::ContextDestroyed)?.call(None, &[now.value()])?;
-    let module = module.as_object().ok_or(JsError::ContextDestroyed)?;
-    *w.idle_module.borrow_mut() = Some(Persistent::new(s, module.value()));
-    Ok(module)
-}
-
-/// `window.IdleDeadline`, made on its first read.
-pub(super) fn interface<'s>(s: &Scope<'s>, w: &WindowData) -> JsResult<Value<'s>> {
-    let value = module(s, w)?.get("IdleDeadline")?;
-    pyro_webapi::window::define_global_interface(s, &w.target.page, "IdleDeadline", value)?;
-    Ok(value)
-}
-
-pub(super) fn replace_interface<'s>(s: &Scope<'s>, w: &WindowData, value: Value<'s>) -> JsResult<()> {
-    pyro_webapi::window::define_global_interface(s, &w.target.page, "IdleDeadline", value)
 }

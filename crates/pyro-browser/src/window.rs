@@ -13,6 +13,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 mod idle;
+pub(crate) use idle::IdleDeadline;
 
 /// Frame interval without rendering. Upstream Lightpanda schedules each
 /// animation frame callback 5 ms out (`Window.requestAnimationFrame`).
@@ -113,8 +114,6 @@ pub struct WindowData {
     timer_nesting: Cell<u32>,
     /// Pending `requestIdleCallback`s by handle.
     idle_callbacks: RefCell<HashMap<u32, idle::IdleCallback>>,
-    /// idle.js (`IdleDeadline`), once made.
-    idle_module: RefCell<Option<Persistent>>,
     /// End of the idle period whose callback is running now, if any.
     idle_period_end: Cell<Option<Instant>>,
     /// Calls a timer callback whose nesting resets for microtasks, made on
@@ -168,7 +167,6 @@ impl WindowData {
             performance: Cell::new(None),
             timer_nesting: Cell::new(0),
             idle_callbacks: RefCell::new(HashMap::new()),
-            idle_module: RefCell::new(None),
             idle_period_end: Cell::new(None),
             nested_timer_call: RefCell::new(None),
         }
@@ -181,7 +179,6 @@ impl WindowData {
         self.target.hand_over(&to.target);
         *to.frame_definer.borrow_mut() = self.frame_definer.take();
         to.frame_index_count.set(self.frame_index_count.get());
-        *to.idle_module.borrow_mut() = self.idle_module.take();
         *to.nested_timer_call.borrow_mut() = self.nested_timer_call.take();
         to.next_handle.set(self.next_handle.get());
         to.next_frame_handle.set(self.next_frame_handle.get());
@@ -345,7 +342,6 @@ impl JsClass for Window {
         });
         def.method("requestIdleCallback", 1, idle::request);
         def.method("cancelIdleCallback", 1, idle::cancel);
-        def.accessor("IdleDeadline", idle::interface, idle::replace_interface);
         // HTML obsolete APIs: they do nothing.
         def.method("captureEvents", 0, |s, _w, _a| Ok(s.undefined()));
         def.getter("external", |s, w| pyro_webapi::window::external(s, &w.target.page));
@@ -1244,7 +1240,7 @@ pub(crate) fn cancel_timers(realm: &Realm) {
 }
 
 /// Drops what the window of a lingering realm (`Realm::linger`) roots in its
-/// own realm, besides its timers: the frame index definer, idle.js and the
+/// own realm, besides its timers: the frame index definer and the
 /// nested timer caller. Each would keep the realm's global alive from the
 /// global's own payload, which the collector cannot see through.
 pub(crate) fn release_roots(realm: &Realm) {
@@ -1256,7 +1252,6 @@ pub(crate) fn release_roots(realm: &Realm) {
     let Ok(scope) = realm.scope() else { return };
     if let Some(w) = scope.global_data::<Window>() {
         drop(w.frame_definer.borrow_mut().take());
-        drop(w.idle_module.borrow_mut().take());
         drop(w.nested_timer_call.borrow_mut().take());
     }
 }

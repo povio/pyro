@@ -290,6 +290,7 @@ impl JsClass for PerformancePaintTiming {
         // `startTime` is the paint time).
         def.getter("paintTime", |s, e| Ok(s.number(e.paint_time.unwrap_or(e.start))));
         def.getter("presentationTime", |s, e| Ok(e.presentation_time.map_or(s.null(), |t| s.number(t))));
+        def.method("toJSON", 0, |s, e, _a| entry_json(s, e, false));
     }
 }
 
