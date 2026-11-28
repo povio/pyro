@@ -12,10 +12,15 @@
 //! "Set SPC Transaction Mode" (`bench/wpt/td/spc.mjs`).
 //! `[SecureContext]`: `crate::secure_context` removes the interfaces from an insecure window.
 
-use pyro_js::{ClassDef, JsClass, JsResult, Object, Scope};
+use std::rc::{Rc, Weak};
+use std::time::{Duration, Instant};
+
+use pyro_js::{ClassDef, JsClass, JsError, JsResult, Object, Scope, Value};
+use serde_json::{json, Value as Json};
 
 use crate::lazy_module::{lazy_globals, LazyModule};
 use crate::navigator_extras::ContextServices;
+use crate::page::{FrameContainer, PageDom};
 use crate::window::WindowHost;
 
 pub(crate) static MODULE: LazyModule = LazyModule {
@@ -69,12 +74,86 @@ impl SpcMode {
     }
 }
 
-/// The document is gone: it no longer holds the "payment request is showing" flag (its payment sheet
-/// went with it). Also a payment request's end.
-pub(crate) fn release_document(page: &crate::page::PageDom) {
+/// How long a payment sheet is held: the user agent's "payment request is showing" flag does not
+/// outlast a minute, so a script that never completes (or never ends) a request cannot keep the
+/// page's other frames from showing theirs.
+const SHEET_LIFETIME: Duration = Duration::from_secs(60);
+
+/// A payment sheet showing for the top-level page `top`, taken by the document `owner`.
+pub(crate) struct Sheet {
+    top: u64,
+    owner: Weak<PageDom>,
+    until: Instant,
+}
+
+impl Sheet {
+    /// Still up: not expired, and its owner still fully active and visible (a sheet does not
+    /// outlive its document's navigation, removal, unload or minimized window).
+    fn live(&self, now: Instant) -> bool {
+        self.until > now && self.owner.upgrade().is_some_and(|owner| owner.is_fully_active() && !owner.is_hidden())
+    }
+}
+
+/// The top-level page of `page`'s frame tree, `None` when a document on the way is not fully active.
+fn top_of(page: &Rc<PageDom>) -> Option<Rc<PageDom>> {
+    let mut page = page.clone();
+    for _ in 0..64 {
+        if !page.is_fully_active() {
+            return None;
+        }
+        match page.container() {
+            FrameContainer::Frame(parent, _) => page = parent,
+            FrameContainer::Detached => return None,
+            FrameContainer::Top => return Some(page),
+        }
+    }
+    None
+}
+
+/// Takes the payment sheet of `page`'s top-level page for `page`: false when another request shows
+/// one there (a sheet of another top-level page, in this context or any other, is not in the way).
+fn claim_sheet(page: &Rc<PageDom>) -> bool {
+    let Some(top) = top_of(page) else { return false };
     let services = page.context_services();
-    if services.payment_showing.get() == page.id() {
-        services.payment_showing.set(0);
+    let now = Instant::now();
+    let mut sheets = services.payment_sheets.borrow_mut();
+    sheets.retain(|sheet| sheet.live(now));
+    if sheets.iter().any(|sheet| sheet.top == top.id()) {
+        return false;
+    }
+    sheets.push(Sheet { top: top.id(), owner: Rc::downgrade(page), until: now + SHEET_LIFETIME });
+    true
+}
+
+/// Whether `page` holds the sheet of its top-level page now.
+fn holds_sheet(page: &Rc<PageDom>) -> bool {
+    let Some(top) = top_of(page) else { return false };
+    let services = page.context_services();
+    let now = Instant::now();
+    let sheets = services.payment_sheets.borrow();
+    let held = sheets.iter().any(|sheet| sheet.top == top.id() && sheet.live(now) && sheet.owner.upgrade().is_some_and(|owner| Rc::ptr_eq(&owner, page)));
+    held
+}
+
+/// The document gives its sheet back (the request ended, or the document is gone, unloaded or disposed).
+pub(crate) fn release_document(page: &PageDom) {
+    let services = page.context_services();
+    let id = page.id();
+    services.payment_sheets.borrow_mut().retain(|sheet| sheet.owner.upgrade().is_some_and(|owner| owner.id() != id));
+}
+
+/// Why `show()` may not go on for this document, as the code payment.js maps to an error; empty if it may.
+fn refusal(s: &Scope<'_>, page: &Rc<PageDom>) -> &'static str {
+    if !page.is_fully_active() {
+        "inactive"
+    } else if !crate::permissions_policy::check_feature(s, page, "payment") {
+        "policy"
+    } else if page.is_hidden() {
+        "hidden"
+    } else if !page.has_transient_activation() {
+        "activation"
+    } else {
+        ""
     }
 }
 
@@ -92,23 +171,189 @@ impl ContextServices {
     }
 }
 
+const MAX_TEXT: usize = 1 << 16;
+const MAX_URL: usize = 1 << 21;
+const MAX_BYTES: usize = 1024;
+
+fn invalid(what: &str) -> JsError {
+    JsError::type_error(format!("secure-payment-confirmation: {what} is not valid."))
+}
+
+fn text(v: Value<'_>, cap: usize, what: &str) -> JsResult<String> {
+    let text = v.to_string()?;
+    if text.len() > cap {
+        return Err(invalid(what));
+    }
+    Ok(text)
+}
+
+fn optional_text(v: Value<'_>, cap: usize, what: &str) -> JsResult<Option<String>> {
+    if v.is_null() || v.is_undefined() {
+        return Ok(None);
+    }
+    text(v, cap, what).map(Some)
+}
+
+/// The elements of the JS array `v`, at most `max` of them.
+fn elements<'s>(v: Value<'s>, max: usize, what: &str) -> JsResult<Vec<Value<'s>>> {
+    let array = v.as_object().ok_or_else(|| invalid(what))?;
+    let length = array.get_atom("length")?.to_number()?;
+    if !(0.0..=max as f64).contains(&length) {
+        return Err(invalid(what));
+    }
+    (0..length as u32).map(|i| array.get_index(i)).collect()
+}
+
+fn byte_string(s: &Scope<'_>, v: Value<'_>, what: &str) -> JsResult<Vec<u8>> {
+    let bytes = crate::encoding::buffer_source_bytes(s, v)?.ok_or_else(|| invalid(what))?;
+    if bytes.is_empty() || bytes.len() > MAX_BYTES {
+        return Err(invalid(what));
+    }
+    Ok(bytes)
+}
+
+fn byte_strings(s: &Scope<'_>, v: Value<'_>, what: &str) -> JsResult<Vec<Vec<u8>>> {
+    let list = elements(v, MAX_BYTES, what)?;
+    if list.is_empty() {
+        return Err(invalid(what));
+    }
+    list.into_iter().map(|item| byte_string(s, item, what)).collect()
+}
+
+/// A domain name (an RP ID): no port, path or userinfo, no IP address, well-formed labels.
+fn valid_domain(name: &str) -> bool {
+    let Ok(url::Host::Domain(domain)) = url::Host::parse(name) else { return false };
+    let label_ok = |label: &str| !label.is_empty() && !label.starts_with('-') && !label.ends_with('-') && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    !domain.is_empty() && domain.split('.').all(label_ok)
+}
+
+/// `^[0-9]+(\.[0-9]+)?$`: a decimal monetary value that is not negative.
+fn decimal(value: &str) -> bool {
+    let (whole, fraction) = match value.split_once('.') {
+        Some((whole, fraction)) => (whole, Some(fraction)),
+        None => (value, None),
+    };
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    digits(whole) && fraction.is_none_or(digits)
+}
+
+/// An image URL of the confirmation dialog: https or data, or empty (an image that could not be shown).
+fn image_url(text: &str) -> bool {
+    text.is_empty() || url::Url::parse(text).is_ok_and(|u| matches!(u.scheme(), "https" | "data"))
+}
+
+fn not_allowed() -> JsError {
+    JsError::dom("NotAllowedError", "The operation either timed out or was not allowed.")
+}
+
+/// `spcAssert(rpId, challenge, credentialIds, payeeOrigin, payeeName, currency, value, icon, displayName,
+/// details, logos)`: the confirmation's assertion, made here from the request's own validated fields.
+/// The client data (`payment.get`, with the document's origin, its top-level origin and `crossOrigin`) is
+/// built here from the document, and the authenticator is asked here: the script that calls this only
+/// says what is being paid, never what the browser vouches for. Refused unless the embedder's automation
+/// accepted the dialog, the document is fully active and allowed the `payment` feature, and holds the
+/// payment sheet of its top-level page. Returns the `PublicKeyCredential`.
+fn spc_assert<'s>(s: &Scope<'s>, a: &pyro_js::Args<'s>) -> JsResult<Value<'s>> {
+    let page = crate::target::page_of(s)?;
+    if page.context_services().spc_mode.get() != SpcMode::AutoAccept {
+        return Err(not_allowed());
+    }
+    if !page.is_fully_active() || !crate::permissions_policy::check_feature(s, &page, "payment") {
+        return Err(JsError::dom("InvalidStateError", "The document may not confirm a payment."));
+    }
+    if !holds_sheet(&page) {
+        return Err(JsError::dom("InvalidStateError", "No payment request of this document is being shown."));
+    }
+    let rp_id = text(a.get(0), 1024, "rpId")?;
+    if !valid_domain(&rp_id) {
+        return Err(invalid("rpId"));
+    }
+    let challenge = byte_string(s, a.get(1), "challenge")?;
+    let ids = byte_strings(s, a.get(2), "credentialIds")?;
+    let payee_origin = optional_text(a.get(3), 2048, "payeeOrigin")?;
+    let payee_name = optional_text(a.get(4), MAX_TEXT, "payeeName")?;
+    if payee_origin.is_none() && payee_name.is_none() || payee_name.as_deref() == Some("") {
+        return Err(invalid("the payee"));
+    }
+    if let Some(origin) = &payee_origin {
+        let secure = url::Url::parse(origin).is_ok_and(|u| u.scheme() == "https" && u.origin().ascii_serialization() == *origin);
+        if !secure {
+            return Err(invalid("payeeOrigin"));
+        }
+    }
+    let currency = text(a.get(5), 3, "the currency")?;
+    let value = text(a.get(6), 1024, "the amount")?;
+    if currency.len() != 3 || !currency.bytes().all(|b| b.is_ascii_uppercase()) || !decimal(&value) {
+        return Err(invalid("the total"));
+    }
+    let icon = text(a.get(7), MAX_URL, "the icon")?;
+    let display_name = text(a.get(8), MAX_TEXT, "displayName")?;
+    let details = optional_text(a.get(9), MAX_TEXT, "details")?;
+    if !image_url(&icon) || display_name.is_empty() || details.as_deref() == Some("") {
+        return Err(invalid("the instrument"));
+    }
+    let logo_fields = elements(a.get(10), 2048, "paymentEntitiesLogos")?;
+    let mut logos = Vec::new();
+    for pair in logo_fields.chunks(2) {
+        let [url, label] = pair else { return Err(invalid("paymentEntitiesLogos")) };
+        let (url, label) = (text(*url, MAX_URL, "a logo url")?, text(*label, MAX_TEXT, "a logo label")?);
+        if !image_url(&url) || label.is_empty() {
+            return Err(invalid("paymentEntitiesLogos"));
+        }
+        logos.push(json!({ "url": url, "label": label }));
+    }
+    // What the browser vouches for: where the confirmation is made from.
+    let origin = crate::storage::tuple_origin(s, &page).ok_or_else(|| JsError::dom("SecurityError", "The origin of the document is opaque."))?;
+    let top = page
+        .hooks()
+        .and_then(|h| h.top_level_origin())
+        .ok_or_else(|| JsError::dom("SecurityError", "The origin of the top-level document is not known."))?;
+    let same = crate::credentials::same_origin_with_ancestors(&page, Some(origin.as_str()));
+    let mut instrument = json!({ "icon": icon, "displayName": display_name });
+    if let Some(details) = details {
+        instrument["details"] = Json::String(details);
+    }
+    let mut payment = json!({ "rpId": rp_id, "topOrigin": top, "total": { "currency": currency, "value": value }, "instrument": instrument });
+    if let Some(origin) = payee_origin {
+        payment["payeeOrigin"] = Json::String(origin);
+    }
+    if let Some(name) = payee_name {
+        payment["payeeName"] = Json::String(name);
+    }
+    if !logos.is_empty() {
+        payment["paymentEntitiesLogos"] = Json::Array(logos);
+    }
+    let client_data = crate::credentials::client_data("payment.get", &crate::webauthn::b64u(&challenge), &origin, !same, Some(&payment));
+    // The user is verified, and only a payment credential of this RP ID named by the request answers.
+    let request = json!({
+        "op": "get", "rpId": rp_id, "clientData": client_data,
+        "allow": ids.iter().map(|id| crate::webauthn::b64u(id)).collect::<Vec<_>>(),
+        "userVerification": "required", "extensions": {}, "immediate": true, "conditional": false, "payment": true,
+    });
+    let response = crate::webauthn::authenticate(&page, &request);
+    match response["status"].as_str() {
+        Some("ok") => {}
+        Some("error") => {
+            let name = response["name"].as_str().unwrap_or("NotAllowedError").to_owned();
+            return Err(JsError::dom_named(name, response["message"].as_str().unwrap_or_default().to_owned()));
+        }
+        // No authenticator can answer a confirmation nobody is waiting for.
+        _ => return Err(not_allowed()),
+    }
+    let out = s.object();
+    for key in ["id", "clientDataJSON", "authenticatorData", "signature", "attachment"] {
+        out.set_atom(key, s.string(response[key].as_str().unwrap_or_default()))?;
+    }
+    out.set_atom("userHandle", response["userHandle"].as_str().map_or_else(|| s.null(), |handle| s.string(handle)))?;
+    out.set_atom("extensions", s.object().value())?;
+    crate::credentials::MODULE.helper(s, &page, "assertionCredential", &[out.value()])
+}
+
 fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     let native = s.object();
     crate::video_decoder::install_queue_tasks(s, &native)?;
     // active() -> whether the realm's document is fully active.
     native.set_atom("active", s.function("active", |s, _, _| Ok(s.boolean(crate::target::page_of(s)?.is_fully_active())))?.value())?;
-    // hidden() -> `document.visibilityState` is "hidden".
-    native.set_atom("hidden", s.function("hidden", |s, _, _| Ok(s.boolean(crate::target::page_of(s)?.is_hidden())))?.value())?;
-    // activation() -> transient user activation; consume() -> HTML "consume user activation".
-    native.set_atom("activation", s.function("activation", |s, _, _| Ok(s.boolean(crate::target::page_of(s)?.has_transient_activation())))?.value())?;
-    native.set_atom(
-        "consume",
-        s.function("consume", |s, _, _| {
-            crate::target::page_of(s)?.consume_transient_activation();
-            Ok(s.undefined())
-        })?
-        .value(),
-    )?;
     // policy(feature) -> whether the document's permissions policy lets it use `feature` (a refusal is reported).
     native.set_atom(
         "policy",
@@ -118,16 +363,41 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         })?
         .value(),
     )?;
-    // origins() -> JSON {origin, top, same}: the document's origin (null when opaque), the top-level document's,
-    // and whether the document is same-origin with its ancestors (the client data's `crossOrigin` is the opposite).
+    // check() -> why show() may not go on ('inactive', 'policy', 'hidden', 'activation'), '' if it may.
     native.set_atom(
-        "origins",
-        s.function("origins", |s, _, _| {
+        "check",
+        s.function("check", |s, _, _| {
             let page = crate::target::page_of(s)?;
-            let origin = crate::storage::tuple_origin(s, &page);
-            let top = page.hooks().and_then(|h| h.top_level_origin()).or_else(|| origin.clone());
-            let same = crate::credentials::same_origin_with_ancestors(&page, origin.as_deref());
-            Ok(s.string(&serde_json::json!({ "origin": origin, "top": top, "same": same }).to_string()))
+            Ok(s.string(refusal(s, &page)))
+        })?
+        .value(),
+    )?;
+    // claim() -> the same codes after checking again; then it spends the user activation and answers 'showing'
+    // when the top-level page's payment sheet is taken, '' when this document took it.
+    native.set_atom(
+        "claim",
+        s.function("claim", |s, _, _| {
+            let page = crate::target::page_of(s)?;
+            let code = refusal(s, &page);
+            if !code.is_empty() {
+                return Ok(s.string(code));
+            }
+            // HTML "consume user activation" comes before the "payment request is showing" check.
+            page.consume_transient_activation();
+            if !claim_sheet(&page) {
+                return Ok(s.string("showing"));
+            }
+            Ok(s.string(""))
+        })?
+        .value(),
+    )?;
+    // release() gives this document's payment sheet back.
+    native.set_atom(
+        "release",
+        s.function("release", |s, _, _| {
+            let page = crate::target::page_of(s)?;
+            release_document(&page);
+            Ok(s.undefined())
         })?
         .value(),
     )?;
@@ -140,52 +410,19 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         })?
         .value(),
     )?;
-    // claim() -> whether this document took the user agent's "payment request is showing" flag (one payment
-    // sheet at a time in the browser context, whichever frame shows it); release() gives it back.
-    native.set_atom(
-        "claim",
-        s.function("claim", |s, _, _| {
-            let page = crate::target::page_of(s)?;
-            let services = page.context_services();
-            if services.payment_showing.get() != 0 {
-                return Ok(s.boolean(false));
-            }
-            services.payment_showing.set(page.id());
-            Ok(s.boolean(true))
-        })?
-        .value(),
-    )?;
-    native.set_atom(
-        "release",
-        s.function("release", |s, _, _| {
-            let page = crate::target::page_of(s)?;
-            release_document(&page);
-            Ok(s.undefined())
-        })?
-        .value(),
-    )?;
-    // hasCredential(rpId, idsJson) -> whether an authenticator holds a payment credential of `rpId` that one
-    // of the base64url IDs in `idsJson` names (SPC "steps to check if a payment can be made").
+    // hasCredential(rpId, credentialIds) -> whether an authenticator holds a payment credential of `rpId`
+    // that one of the IDs names (SPC "steps to check if a payment can be made").
     native.set_atom(
         "hasCredential",
         s.function("hasCredential", |s, _, a| {
             let page = crate::target::page_of(s)?;
-            let ids: Vec<String> = serde_json::from_str(&a.get(1).to_string()?).unwrap_or_default();
-            Ok(s.boolean(crate::webauthn::has_payment_credential(&page, &a.get(0).to_string()?, &ids)))
+            let rp_id = text(a.get(0), 1024, "rpId")?;
+            let ids = byte_strings(s, a.get(1), "credentialIds")?;
+            Ok(s.boolean(crate::webauthn::has_payment_credential(&page, &rp_id, &ids)))
         })?
         .value(),
     )?;
-    // spcGet(clientData, rpId, ids, timeout, signal) -> Promise<PublicKeyCredential>: the assertion of the
-    // context's virtual authenticators over `clientData`, made by the credentials module (credentials.js).
-    native.set_atom(
-        "spcGet",
-        s.function("spcGet", |s, _, a| {
-            let page = crate::target::page_of(s)?;
-            let args: Vec<pyro_js::Value<'_>> = (0..a.len()).map(|i| a.get(i)).collect();
-            crate::credentials::MODULE.helper(s, &page, "spcGet", &args)
-        })?
-        .value(),
-    )?;
+    native.set_atom("spcAssert", s.function("spcAssert", |s, _, a| spc_assert(s, &a))?.value())?;
     Ok(native)
 }
 
@@ -212,5 +449,21 @@ mod tests {
         assert!(services.set_spc_transaction_mode("autoAccept"));
         assert!(!services.set_spc_transaction_mode("autoaccept"));
         assert_eq!(services.spc_mode.get(), SpcMode::AutoAccept);
+    }
+
+    #[test]
+    fn the_confirmations_fields_are_checked_where_the_browser_signs_them() {
+        for value in ["0", "0.01", "1234567.890"] {
+            assert!(decimal(value), "{value}");
+        }
+        for value in ["", "-1", "1.", ".5", "1.2.3", "1e3", " 1", "1 ", "+1", "\u{661}"] {
+            assert!(!decimal(value), "{value}");
+        }
+        assert!(valid_domain("web-platform.test") && valid_domain("a.b.example") && valid_domain("localhost"));
+        for name in ["", "has space.example", "127.0.0.1", "example.com:443", "a..b", "-a.example", "example.com/path", "[::1]"] {
+            assert!(!valid_domain(name), "{name}");
+        }
+        assert!(image_url("") && image_url("https://example.test/i.png") && image_url("data:image/png;base64,AAAA"));
+        assert!(!image_url("http://example.test/i.png") && !image_url("javascript:1") && !image_url("thisisnotaurl"));
     }
 }

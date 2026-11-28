@@ -10,6 +10,7 @@
 use std::rc::Rc;
 
 use pyro_js::{JsError, JsResult, Object, Scope, Value};
+use serde_json::{json, Value as Json};
 
 use crate::lazy_module::LazyModule;
 use crate::page::{FrameContainer, PageDom};
@@ -175,6 +176,97 @@ fn valid_rp_id(host: &str, candidate: &str) -> Option<String> {
     (suffix && !public_suffix).then_some(candidate)
 }
 
+/// An authenticator-request refusal, in the shape `native.authenticate` answers with.
+fn refusal(name: &str, message: &str) -> Json {
+    json!({ "status": "error", "name": name, "message": message })
+}
+
+/// The client data JSON of a WebAuthn ceremony, built here and nowhere else: its `origin` and
+/// `crossOrigin` are the browser's facts about the calling document, never a script's claim.
+/// `payment`: Secure Payment Confirmation's `payment` member (`crate::payment`).
+pub(crate) fn client_data(kind: &str, challenge: &str, origin: &str, cross_origin: bool, payment: Option<&Json>) -> String {
+    let quote = |text: &str| Json::String(text.to_owned()).to_string();
+    let mut out = format!(
+        "{{\"type\":{},\"challenge\":{},\"origin\":{},\"crossOrigin\":{}",
+        quote(kind),
+        quote(challenge),
+        quote(origin),
+        cross_origin
+    );
+    if let Some(payment) = payment {
+        out.push_str(",\"payment\":");
+        out.push_str(&payment.to_string());
+    }
+    out.push('}');
+    out
+}
+
+/// The checks a ceremony request must pass on this side of the script boundary. The request is
+/// text a page's patched `JSON.stringify` may have rewritten, so the facts that make a credential
+/// trustworthy are decided here from the document, not read from it: the RP ID must be one the
+/// document's origin may use, the document's permissions policy must allow the ceremony, the client
+/// data is rebuilt from the challenge and the document's own origin, and only the payment
+/// confirmation (`crate::payment`, never this request path) may ask for a payment credential's
+/// assertion. A `payment` extension on a creation needs the `payment` policy and the settings of a
+/// payment credential.
+fn harden(s: &Scope<'_>, page: &Rc<PageDom>, request: &mut Json) -> Result<(), Json> {
+    let op = match request["op"].as_str() {
+        Some(op @ ("create" | "get")) => op.to_owned(),
+        _ => return Err(refusal("NotAllowedError", "The operation either timed out or was not allowed.")),
+    };
+    let Some(origin) = crate::storage::tuple_origin(s, page) else {
+        return Err(refusal("SecurityError", "The origin of the document is opaque."));
+    };
+    let host = url::Url::parse(&origin).ok().and_then(|u| match u.host() {
+        Some(url::Host::Domain(d)) => Some(d.to_owned()),
+        _ => None,
+    });
+    let Some(host) = host else {
+        return Err(refusal("SecurityError", "The origin of the document is not a valid domain."));
+    };
+    let rp_id = request["rpId"].as_str().unwrap_or_default().to_owned();
+    if valid_rp_id(&host, &rp_id).as_deref() != Some(rp_id.as_str()) {
+        return Err(refusal("SecurityError", "The relying party ID is not a registrable domain suffix of, nor equal to the current domain."));
+    }
+    let payment = op == "create" && request["extensions"]["payment"].as_bool() == Some(true);
+    if let Some(object) = request.as_object_mut() {
+        object.remove("payment");
+    }
+    if op == "get" {
+        if let Some(extensions) = request["extensions"].as_object_mut() {
+            extensions.remove("payment");
+        }
+    }
+    if payment {
+        let platform_credential = request["userVerification"].as_str() == Some("required")
+            && request["residentKey"].as_str().is_some_and(|k| k != "discouraged")
+            && request["attachment"].as_str() == Some("platform");
+        if !crate::permissions_policy::check_feature(s, page, "payment") || !platform_credential {
+            return Err(refusal("NotSupportedError", "A payment credential needs the payment feature, user verification, a discoverable credential and a platform authenticator."));
+        }
+    } else {
+        let (feature, what) = if op == "create" { ("publickey-credentials-create", "create") } else { ("publickey-credentials-get", "get") };
+        if !policy_allows(page, Some(origin.as_str()), feature, true) {
+            return Err(refusal("NotAllowedError", &format!("The '{feature}' feature is not enabled in this document, so {what}() is not allowed.")));
+        }
+    }
+    let challenge = request["challenge"].as_str().unwrap_or_default().to_owned();
+    if crate::webauthn::unb64(&challenge).is_none() {
+        return Err(refusal("TypeError", "The challenge is not valid."));
+    }
+    let kind = if op == "create" { "webauthn.create" } else { "webauthn.get" };
+    let same = same_origin_with_ancestors(page, Some(origin.as_str()));
+    // A cross-origin frame creates a credential only with (and spending) a user activation of its own.
+    if op == "create" && !same {
+        if !page.has_transient_activation() {
+            return Err(refusal("NotAllowedError", "A user activation is required to create a credential in a cross-origin iframe."));
+        }
+        page.consume_transient_activation();
+    }
+    request["clientData"] = Json::String(client_data(kind, &challenge, &origin, !same, None));
+    Ok(())
+}
+
 fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     let native = s.object();
     // active() -> whether the realm's document is fully active.
@@ -211,7 +303,10 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     // authenticate(requestJson) -> responseJSON: one authenticator operation (create or get).
     let authenticate = s.function("authenticate", |s, _, a| {
         let page = crate::target::page_of(s)?;
-        let request: serde_json::Value = serde_json::from_str(&a.get(0).to_string()?).map_err(|e| JsError::Type(e.to_string().into()))?;
+        let mut request: serde_json::Value = serde_json::from_str(&a.get(0).to_string()?).map_err(|e| JsError::Type(e.to_string().into()))?;
+        if let Err(refused) = harden(s, &page, &mut request) {
+            return Ok(s.string(&refused.to_string()));
+        }
         Ok(s.string(&crate::webauthn::authenticate(&page, &request).to_string()))
     })?;
     native.set_atom("authenticate", authenticate.value())?;
@@ -240,7 +335,24 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
 
 #[cfg(test)]
 mod tests {
-    use super::valid_rp_id;
+    use super::{client_data, valid_rp_id};
+
+    #[test]
+    fn client_data_names_the_documents_origin_and_escapes_what_it_is_given() {
+        assert_eq!(
+            client_data("webauthn.get", "AAAA", "https://a.example", false, None),
+            r#"{"type":"webauthn.get","challenge":"AAAA","origin":"https://a.example","crossOrigin":false}"#
+        );
+        let payment = serde_json::json!({ "rpId": "rp.example" });
+        let text = client_data("payment.get", "AA", "https://b.example", true, Some(&payment));
+        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!((parsed["type"].as_str(), parsed["origin"].as_str(), parsed["crossOrigin"].as_bool()), (Some("payment.get"), Some("https://b.example"), Some(true)));
+        assert_eq!(parsed["payment"]["rpId"], "rp.example");
+        // A quote in a value cannot end its string and add members.
+        let hostile = client_data("webauthn.get", "A\",\"origin\":\"https://evil.example", "https://a.example", false, None);
+        let parsed: serde_json::Value = serde_json::from_str(&hostile).unwrap();
+        assert_eq!(parsed["origin"], "https://a.example");
+    }
 
     #[test]
     fn rp_id_is_the_host_or_a_registrable_suffix_of_it() {

@@ -6,7 +6,7 @@
 // no handler serves is rejected with NotSupportedError, as Chrome does with no handlers installed, and
 // `canMakePayment()` / `hasEnrolledInstrument()` resolve false for it. A secure-payment-confirmation
 // request is served here: its transaction is an assertion of a virtual authenticator's payment credential
-// (credentials.js `spcGet`) over the payment client data, and what the person at the confirmation dialog
+// (native `spcAssert`, which builds the payment client data itself) and what the person at the confirmation dialog
 // does is the embedder's automation (native.spcMode(), CDP `Page.setSPCTransactionMode`). With no
 // automation mode nobody answers the dialog: the request waits for its timeout or abort().
 // The shipping and payer events are what a payment sheet raises; with none, none is fired, so
@@ -18,7 +18,7 @@
   const apply = Reflect.apply, define = O.defineProperty, get = O.getOwnPropertyDescriptor;
   const U8 = Uint8Array, EventC = Event, EventTargetC = EventTarget, JSONC = JSON, URLC = URL, RegExpC = RegExp;
   const ImageC = Image, createBitmap = createImageBitmap, AbortControllerC = AbortController;
-  const setTimeoutC = setTimeout, clearTimeoutC = clearTimeout, btoaC = btoa;
+  const setTimeoutC = setTimeout, clearTimeoutC = clearTimeout;
   const cryptoC = crypto, randomUUID = crypto.randomUUID;
   const abByteLength = get(ArrayBuffer.prototype, 'byteLength').get;
   const addListener = EventTarget.prototype.addEventListener;
@@ -179,7 +179,8 @@
   // The spec's "steps to validate payment method data": a TypeError for a member that is missing or
   // malformed, a RangeError for credential IDs that cannot name a credential.
   const MAX_ID_BYTES = 1024, MAX_CHALLENGE_BYTES = 1024;
-  const MAX_TIMEOUT = 3600000, DEFAULT_TIMEOUT = 300000;
+  const MAX_TIMEOUT = 3600000, DEFAULT_TIMEOUT = 300000, UNANSWERED_LIMIT = 60000;
+  const MAX_TEXT = 1 << 16;
   const NOT_DOMAIN = new RegExpC('[^0-9A-Za-z._\\u0080-\\uffff-]');
   const IP_LIKE = new RegExpC('^[0-9.]+$');
   // A domain name (an rpId): no port, path or userinfo, and not an IP address.
@@ -212,7 +213,7 @@
     if (challenge.length === 0 || challenge.length > MAX_CHALLENGE_BYTES) throw new TypeErrorC(`${what}: The challenge has an invalid length.`);
     const instrumentInit = requiredDict(required(d, 'instrument', what), what);
     const instrument = {
-      displayName: usv(required(instrumentInit, 'displayName', what), what, MAX_URL),
+      displayName: usv(required(instrumentInit, 'displayName', what), what, MAX_TEXT),
       icon: usv(required(instrumentInit, 'icon', what), what, MAX_URL),
       iconMustBeShown: instrumentInit.iconMustBeShown === undefined ? true : !!instrumentInit.iconMustBeShown,
     };
@@ -220,19 +221,19 @@
     if (instrument.icon === '') throw new TypeErrorC(`${what}: instrument.icon must not be empty.`);
     imageUrl(instrument.icon, what);
     if (instrumentInit.details !== undefined) {
-      instrument.details = usv(instrumentInit.details, what, MAX_URL);
+      instrument.details = usv(instrumentInit.details, what, MAX_TEXT);
       if (instrument.details === '') throw new TypeErrorC(`${what}: instrument.details must not be empty.`);
     }
-    const rpId = usv(required(d, 'rpId', what), what, MAX_URL);
+    const rpId = usv(required(d, 'rpId', what), what, MAX_TEXT);
     if (!validDomain(rpId)) throw new TypeErrorC(`${what}: rpId is not a valid domain.`);
     const out = { credentialIds, challenge, rpId, instrument, showOptOut: !!d.showOptOut };
     if (d.payeeOrigin !== undefined) {
-      const url = parsedUrl(usv(d.payeeOrigin, what, MAX_URL), what);
+      const url = parsedUrl(usv(d.payeeOrigin, what, MAX_TEXT), what);
       if (url.protocol !== 'https:') throw new TypeErrorC(`${what}: payeeOrigin must be a secure origin.`);
       out.payeeOrigin = url.origin;
     }
     if (d.payeeName !== undefined) {
-      out.payeeName = usv(d.payeeName, what, MAX_URL);
+      out.payeeName = usv(d.payeeName, what, MAX_TEXT);
       if (out.payeeName === '') throw new TypeErrorC(`${what}: payeeName must not be empty.`);
     }
     if (out.payeeOrigin === undefined && out.payeeName === undefined) throw new TypeErrorC(`${what}: One of payeeOrigin and payeeName is required.`);
@@ -243,7 +244,7 @@
     if (d.paymentEntitiesLogos !== undefined) {
       out.logos = sequence(d.paymentEntitiesLogos, (item) => {
         const logo = requiredDict(item, what);
-        const label = usv(required(logo, 'label', what), what, MAX_URL);
+        const label = usv(required(logo, 'label', what), what, MAX_TEXT);
         const url = usv(required(logo, 'url', what), what, MAX_URL);
         if (url === '') throw new TypeErrorC(`${what}: A payment entity logo url must not be empty.`);
         imageUrl(url, what);
@@ -325,14 +326,11 @@
     show(detailsPromise) {
       try {
         const r = state(requests, this);
-        if (!native.active()) throw dom('The document is not active.', 'InvalidStateError');
-        if (!native.policy('payment')) throw dom("The 'payment' feature is not allowed by permissions policy in this document.", 'SecurityError');
-        if (native.hidden()) throw dom('A payment request cannot be shown from a hidden document.', 'AbortError');
-        if (!native.activation()) throw dom('Must be handling a user gesture to show a payment request.', 'SecurityError');
+        refuse(native.check());
         if (r.phase !== 'created') throw dom('The payment request was already shown: show() can be called once.', 'InvalidStateError');
-        native.consume();
-        // One payment sheet at a time in the browser context, whichever frame shows it.
-        if (!native.claim()) throw dom('Another payment request is already showing.', 'AbortError');
+        // The client takes the sheet: it checks all of the above again, spends the user activation, and holds the
+        // one payment sheet a top-level page can show (for at most a minute, whichever script is running).
+        refuse(native.claim());
         r.holdsShowing = true;
         r.phase = 'interactive';
         let settle;
@@ -377,8 +375,20 @@
       const r = state(requests, self);
       if (!native.active()) throw dom('The document is not active.', 'InvalidStateError');
       if (r.phase !== 'created') throw dom('The payment request is not in the created state.', 'InvalidStateError');
-      return PromiseC.resolve(r.spc !== null && native.hasCredential(r.spc.rpId, JSONC.stringify(r.spc.credentialIds.map(base64url))));
+      return PromiseC.resolve(r.spc !== null && native.hasCredential(r.spc.rpId, r.spc.credentialIds));
     } catch (e) { return reject(e); }
+  }
+
+  // Throws the error a show() refusal code (native `check()` / `claim()`) stands for; '' is none.
+  function refuse(code) {
+    switch (code) {
+      case '': return;
+      case 'inactive': throw dom('The document is not active.', 'InvalidStateError');
+      case 'policy': throw dom("The 'payment' feature is not allowed by permissions policy in this document.", 'SecurityError');
+      case 'hidden': throw dom('A payment request cannot be shown from a hidden document.', 'AbortError');
+      case 'activation': throw dom('Must be handling a user gesture to show a payment request.', 'SecurityError');
+      default: throw dom('Another payment request is already showing.', 'AbortError');
+    }
   }
 
   // Ends an interactive request without a payment: the promise show() returned rejects with `error`, the
@@ -418,28 +428,19 @@
     });
   }
   const notAllowed = () => dom('The operation either timed out or was not allowed.', 'NotAllowedError');
-  const base64url = (bytes) => {
-    let s = '';
-    for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
-    return btoaC(s).replace(/=+$/, '').replace(/\+/g, '-').replace(/\//g, '_');
-  };
 
   async function transaction(r) {
     const spc = r.spc;
-    const timeout = spc.timeout === undefined ? DEFAULT_TIMEOUT : spc.timeout;
+    // With no automation answering the dialog (no mode), it is left up for a minute at most.
+    const timeout = Math.min(spc.timeout === undefined ? DEFAULT_TIMEOUT : spc.timeout, UNANSWERED_LIMIT);
     const controller = new AbortControllerC();
     r.controller = controller;
-    // The dialog's icon and logos are downloaded before it is shown. An icon that cannot be used refuses the
-    // request unless the page said it need not be shown; a logo that cannot is shown without its image.
+    // The dialog's icon is downloaded before it is shown. An icon that cannot be used refuses the request unless
+    // the page said it need not be shown (its logos that cannot be are shown without their image).
     let icon = spc.instrument.icon;
     if (!(await imageUsable(icon))) {
       if (spc.instrument.iconMustBeShown) throw dom('The payment instrument icon could not be downloaded or decoded.', 'NotSupportedError');
       icon = '';
-    }
-    let logos;
-    if (spc.logos !== undefined) {
-      logos = [];
-      for (const l of spc.logos) logos.push({ url: (await imageUsable(l.url)) ? l.url : '', label: l.label });
     }
     if (r.phase !== 'interactive') return;
     // The dialog. Nobody answers it unless the embedder's automation does.
@@ -457,24 +458,16 @@
     });
     try {
       if (mode !== 'autoAccept') { await expired; return; }
-      // Accepted: assert the payment credential over the payment client data.
-      const where = JSONC.parse(native.origins());
-      if (where.origin === null) throw dom('A payment confirmation needs a document whose origin is not opaque.', 'SecurityError');
-      const payment = { rpId: spc.rpId, topOrigin: where.top };
-      if (spc.payeeOrigin !== undefined) payment.payeeOrigin = spc.payeeOrigin;
-      if (spc.payeeName !== undefined) payment.payeeName = spc.payeeName;
-      payment.total = { currency: r.details.total.amount.currency, value: r.details.total.amount.value };
-      payment.instrument = { icon, displayName: spc.instrument.displayName };
-      if (spc.instrument.details !== undefined) payment.instrument.details = spc.instrument.details;
-      if (logos !== undefined) payment.paymentEntitiesLogos = logos;
-      const clientData = JSONC.stringify({
-        type: 'payment.get',
-        challenge: base64url(spc.challenge),
-        origin: where.origin,
-        crossOrigin: !where.same,
-        payment,
-      });
-      const credential = await PromiseC.race([native.spcGet(clientData, spc.rpId, spc.credentialIds, timeout, controller.signal), expired]);
+      // Accepted: the client asserts the payment credential. It builds the client data (the origin, the top-level
+      // origin, `crossOrigin`) and holds the authenticator itself, from the fields this request validated; nothing
+      // of this script's decides what is signed but the payment's own values.
+      const logos = [];
+      if (spc.logos !== undefined) for (const l of spc.logos) { const shown = await imageUsable(l.url); logos.push(shown ? l.url : '', l.label); }
+      if (r.phase !== 'interactive') return;
+      const total = r.details.total.amount;
+      const credential = native.spcAssert(spc.rpId, spc.challenge, spc.credentialIds,
+        spc.payeeOrigin === undefined ? null : spc.payeeOrigin, spc.payeeName === undefined ? null : spc.payeeName,
+        total.currency, total.value, icon, spc.instrument.displayName, spc.instrument.details === undefined ? null : spc.instrument.details, logos);
       if (credential === null || r.phase !== 'interactive') return;
       // The request is closed once the user accepted; the sheet, and the "showing" flag with it, stays
       // until the page completes the response.

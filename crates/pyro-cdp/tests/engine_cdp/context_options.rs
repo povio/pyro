@@ -333,3 +333,61 @@ fn generate_test_report_reaches_observers_and_the_endpoint_in_one_request() {
     }
     assert_eq!((site.hits("/report"), site.hits("/other")), (1, 1));
 }
+
+// ----- Secure Payment Confirmation: what the browser signs ----------------------
+
+/// A page that patches `JSON.parse` and `JSON.stringify` before its first PaymentRequest (so the lazily made
+/// payment module holds the patched ones) cannot change what the authenticator signs: the client data's
+/// origin, top-level origin, `crossOrigin`, payee and total are built by the browser.
+#[test]
+fn spc_client_data_is_the_browsers_even_when_the_page_patches_json() {
+    let site = Site::new(|_| ("200 OK", "Content-Type: text/html\r\n", b"<!doctype html><body>pay</body>"));
+    let mut h = Harness::new();
+    let port = site.origin.rsplit(':').next().unwrap().to_owned();
+    // `localhost` is a domain (an RP ID needs one) and a secure context.
+    let page = format!("http://localhost:{port}/page");
+    let origin = format!("http://localhost:{port}");
+    goto(&mut h, &page);
+    h.page("WebAuthn.enable", json!({}));
+    let added = h.page(
+        "WebAuthn.addVirtualAuthenticator",
+        json!({"options": {"protocol": "ctap2", "ctap2Version": "ctap2_1", "transport": "internal", "hasResidentKey": true,
+            "hasUserVerification": true, "isUserVerified": true, "automaticPresenceSimulation": true}}),
+    );
+    assert!(added.get("error").is_none(), "{added}");
+    assert_eq!(h.page("Page.setSPCTransactionMode", json!({"mode": "autoAccept"}))["result"], json!({}));
+    assert!(h.page("Page.setSPCTransactionMode", json!({"mode": "bogus"})).get("error").is_some());
+    let session = h.session.clone();
+    eval_on(
+        &mut h,
+        &session,
+        "(async () => { const c = await navigator.credentials.create({publicKey: {challenge: new Uint8Array(16), rp: {name: 'Acme'},
+            user: {id: new Uint8Array(16), name: 'u', displayName: 'U'}, pubKeyCredParams: [{type: 'public-key', alg: -7}],
+            authenticatorSelection: {userVerification: 'required', residentKey: 'required', authenticatorAttachment: 'platform'},
+            extensions: {payment: {isPayment: true}}}}); window.__id = c.rawId; window.__parse = JSON.parse; return true; })()",
+    );
+    eval_on(
+        &mut h,
+        &session,
+        "(() => { const p = JSON.parse, s = JSON.stringify;
+            JSON.stringify = function (v, ...r) { return s.call(this, v, ...r).split('localhost').join('evil.test'); };
+            JSON.parse = function (t, ...r) { return p.call(this, String(t).split('localhost').join('evil.test'), ...r); };
+            return true; })()",
+    );
+    let shown = h.page(
+        "Runtime.evaluate",
+        json!({"userGesture": true, "returnByValue": true, "awaitPromise": true, "expression":
+            "(async () => { const r = await new PaymentRequest([{supportedMethods: 'secure-payment-confirmation', data: {
+                credentialIds: [window.__id], challenge: new Uint8Array(16), rpId: 'localhost', payeeOrigin: 'https://merchant.com',
+                instrument: {displayName: 'Card', icon: 'data:image/png;base64,AA==', iconMustBeShown: false}}}],
+                {total: {label: 'T', amount: {currency: 'USD', value: '0.01'}}}).show();
+              const cd = window.__parse(new TextDecoder().decode(r.details.response.clientDataJSON));
+              await r.complete('success');
+              return [cd.type, cd.origin, cd.crossOrigin, cd.payment.topOrigin, cd.payment.rpId, cd.payment.payeeOrigin, cd.payment.total.currency, cd.payment.total.value]; })()"}),
+    );
+    assert!(shown["result"].get("exceptionDetails").is_none(), "{shown}");
+    assert_eq!(
+        shown["result"]["result"]["value"],
+        json!(["payment.get", origin, false, origin, "localhost", "https://merchant.com", "USD", "0.01"])
+    );
+}

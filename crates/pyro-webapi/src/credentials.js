@@ -3,7 +3,8 @@
 // AuthenticatorAttestationResponse and AuthenticatorAssertionResponse. The WebIDL argument conversion, the
 // client steps of create() / get() (RP ID, client data, timeout, abort, permissions policy, user activation,
 // extension inputs and outputs) and the credential objects are here; the authenticators are native
-// (webauthn/): `native.authenticate(requestJson)` answers {status: 'ok' | 'error' | 'pending', ...} with
+// (webauthn/): `native.authenticate(requestJson)` answers {status: 'ok' | 'error' | 'pending', ...} (the RP ID,
+// the permissions policy and the client data are checked and built on its native side: credentials.rs `harden`) with
 // bytes as base64url strings, and the client waits out a 'pending' request (no authenticator can answer it)
 // until its timeout or abort, as a browser waits for a security key nobody touches.
 //   native.active() -> fully active; native.frame() -> JSON {origin, host, same, policyGet, policyCreate,
@@ -354,8 +355,8 @@
     }
     if (!f.same) {
       // A cross-origin frame needs (and spends) a user activation of its own.
+      // (`native.authenticate` spends it and refuses without one: the client, not this script, enforces it.)
       if (!f.activation) throw notAllowed('A user activation is required to create a credential in a cross-origin iframe.');
-      native.consumeActivation();
     }
     const sel = pk.selection;
     const residentKey = ['required', 'preferred', 'discouraged'].includes(sel.residentKey) ? sel.residentKey : sel.requireResidentKey ? 'required' : 'discouraged';
@@ -368,6 +369,7 @@
       op: 'create',
       rpId,
       clientData: data,
+      challenge: encode(pk.challenge),
       user: { id: encode(pk.user.id), name: pk.user.name, displayName: pk.user.displayName },
       algs,
       exclude: pk.exclude.filter((d) => d.type === 'public-key').map((d) => encode(d.id)),
@@ -426,6 +428,7 @@
       op: 'get',
       rpId,
       clientData: data,
+      challenge: encode(pk.challenge),
       allow: pk.allow.length === 0 ? null : allow.map((d) => encode(d.id)),
       userVerification: ['required', 'discouraged'].includes(pk.userVerification) ? pk.userVerification : 'preferred',
       extensions: extensionsRequest(ext),
@@ -447,27 +450,6 @@
       userHandle: r.userHandle === null ? null : decode(r.userHandle),
     }),
   });
-  // The Secure Payment Confirmation assertion (payment.js, native `spcGet`): the payment credentials named by
-  // `ids` for `rpId` sign `clientData`, the payment client data the caller built. The user is verified.
-  // `navigator.credentials.get()` with the `payment` extension is refused: this is the only way to this
-  // request, and only the payment confirmation, after its dialog, calls it.
-  const spcGet = (clientData, rpId, ids, timeout, signal) => {
-    const request = {
-      op: 'get',
-      rpId,
-      clientData,
-      allow: ids.map((id) => encode(id)),
-      userVerification: 'required',
-      extensions: {},
-      immediate: false,
-      conditional: false,
-      payment: true,
-    };
-    // `immediate`: with no payment credential to assert, the confirmation fails at once (the dialog
-    // reports no matching credential), it does not wait for an authenticator that cannot answer.
-    return runRequest(request, signal, timeoutOf(timeout), assertionCredential, true);
-  };
-
   // ---- credential classes
 
   const credentialSlots = new WeakMap();
@@ -997,6 +979,6 @@
     AuthenticatorAttestationResponse,
     AuthenticatorAssertionResponse,
     credentials: new CredentialsContainer(token),
-    spcGet,
+    assertionCredential,
   };
 });

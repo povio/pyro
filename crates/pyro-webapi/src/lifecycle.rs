@@ -339,6 +339,8 @@ fn unload_document(page: &Rc<PageDom>, fire_unload: bool) {
     if page.is_disposed() || page.is_unloaded() || !page.start_unloading() {
         return;
     }
+    // A document that is going away shows no payment sheet (the top-level page's other frames may show theirs).
+    crate::payment::release_document(page);
     let window = page.window_target().filter(|_| !page.scripting_disabled());
     let Some(window) = window else { return page.set_hidden(true) };
     let doc = page.document();
