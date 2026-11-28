@@ -452,7 +452,9 @@ fn a_popup_of_a_sandboxed_frame_is_sandboxed_from_its_initial_document() {
     settle(&mut t);
     let child = t.browser.frames(a).into_iter().find(|f| f.parent.is_some()).unwrap();
     let realm = t.browser.frame(a, &child.id).unwrap().main_realm().unwrap().clone();
-    eval_in(&realm, "globalThis.w = window.open()");
+    // (The statement's value is the popup's WindowProxy, opaque to its opener: converting it to a string throws
+    // SecurityError. That is the property under test, so the script's value is `'opened'`, not the window.)
+    assert_eq!(eval_in(&realm, "globalThis.w = window.open(); 'opened'"), "opened");
     settle(&mut t);
     assert_eq!(events.popups().len(), 1, "the sandboxed frame may open a popup (allow-popups)");
     assert_ne!(popup_sandbox_bits(&events)[0], 0, "its request carries the sandbox flags");
@@ -468,7 +470,8 @@ fn a_popup_of_a_sandboxed_frame_is_sandboxed_from_its_initial_document() {
     );
     // Script of the popup itself opens sandboxed popups only.
     assert_eq!(eval(&t, popup, "origin"), "null");
-    eval(&t, popup, "globalThis.grand = window.open()");
+    // (As above: the value is not the cross-origin window, which has no string form for its opener.)
+    eval(&t, popup, "globalThis.grand = window.open(); 'opened'");
     settle(&mut t);
     assert_eq!(events.popups().len(), 2, "the popup opened one of its own");
     assert_ne!(popup_sandbox_bits(&events)[1], 0, "a popup of the initial document is sandboxed too");
