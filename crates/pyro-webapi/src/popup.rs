@@ -706,9 +706,11 @@ pub(crate) fn register(engine: &pyro_js::Engine) {
 /// of itself or of its opener). A headless browser has no window system: like any popup it is a page of the
 /// browser context whose size is the requested one. Returns the opener's WindowProxy for it.
 pub(crate) fn open_document_pip<'s>(s: &Scope<'s>, page: &Rc<PageDom>, width: u32, height: u32) -> JsResult<Value<'s>> {
-    // A sandbox without `allow-popups` has no auxiliary browsing contexts to give.
-    if page.popups_sandboxed() {
-        return Err(JsError::dom("NotAllowedError", "Failed to open the Picture-in-Picture window: popups are sandboxed."));
+    // A sandbox without `allow-popups` has no auxiliary browsing contexts to give, and a window with no
+    // opener (a credentialless document's, or one Cross-Origin-Opener-Policy forces `noopener` on) is not
+    // a Picture-in-Picture window of this one: `window.open`'s checks, stricter (it fails).
+    if page.popups_sandboxed() || page.is_credentialless() || page.hooks().is_some_and(|h| h.coop_forces_noopener()) {
+        return Err(JsError::dom("NotAllowedError", "Failed to open the Picture-in-Picture window."));
     }
     let features = crate::window_features::WindowFeatures::parse(&if width > 0 && height > 0 {
         format!("popup,width={width},height={height}")
@@ -771,7 +773,26 @@ pub(crate) fn close_document_pips(page: &PageDom) {
         page.popups.borrow().iter().filter(|(_, p)| p.document_pip.get() && !p.is_closed()).map(|(_, p)| p.clone()).collect();
     for popup in open {
         if !popup.closed.replace(true) {
-            page.popup_command(popup, PopupCommand::Close);
+            // Its own page closes it (the opener's page may be going away: a command through it could be
+            // dropped); without a page yet, the opener's command does.
+            match popup.page() {
+                Some(pip) => pip.close_window(),
+                None => page.popup_command(popup, PopupCommand::Close),
+            }
+        }
+    }
+}
+
+/// The document of a Picture-in-Picture window went away (the window navigated to another document, by any
+/// route: the opener's `location`, its own script, a link): the window closes ("close on navigate").
+/// A close the opener asked for has marked the popup closed already.
+pub(crate) fn document_pip_left(page: &PageDom) {
+    let Some(opener) = page.document_pip_opener() else { return };
+    let open: Vec<Rc<PopupState>> =
+        opener.popups.borrow().iter().filter(|(_, p)| p.document_pip.get() && !p.is_closed()).map(|(_, p)| p.clone()).collect();
+    for popup in open {
+        if !popup.closed.replace(true) {
+            opener.popup_command(popup, PopupCommand::Close);
         }
     }
 }

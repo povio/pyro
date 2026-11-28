@@ -81,7 +81,7 @@ pub(crate) fn enabled(n: &NodeData) -> bool {
 pub(crate) fn element_for<'s>(s: &Scope<'s>, page: &Rc<PageDom>, root: NodeId) -> JsResult<Value<'s>> {
     let found = {
         let dom = page.dom.borrow();
-        let Some(el) = dom.picture_in_picture_element() else { return Ok(s.null()) };
+        let Some(el) = dom.picture_in_picture_element(page.document()) else { return Ok(s.null()) };
         dom.retarget_node(el, root).filter(|&c| {
             let Ok(top) = dom.root_node(c, false) else { return false };
             // A video need not be in the document to be in Picture-in-Picture (WPT picture-in-picture
@@ -105,7 +105,7 @@ pub(crate) fn exit<'s>(s: &Scope<'s>, n: &NodeData) -> JsResult<Value<'s>> {
 /// Whether `node` is the document's Picture-in-Picture element: a video in Picture-in-Picture keeps playing when
 /// it is removed from the document (the HTML removing steps do not pause it).
 pub(crate) fn is_element(page: &PageDom, node: NodeId) -> bool {
-    page.dom.borrow().picture_in_picture_element() == Some(node)
+    page.dom.borrow().picture_in_picture_element(page.document()) == Some(node)
 }
 
 /// The `disablepictureinpicture` attribute of `node` changed: the element in Picture-in-Picture leaves when it
@@ -201,14 +201,14 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         .value(),
     )?;
     native.set_atom(
-        "pageActivation",
-        s.function("pageActivation", |s, _, _| Ok(s.boolean(crate::target::page_of(s)?.has_transient_activation())))?.value(),
-    )?;
-    native.set_atom(
-        "pageConsume",
-        s.function("pageConsume", |s, _, _| {
-            crate::target::page_of(s)?.consume_transient_activation();
-            Ok(s.undefined())
+        "takeActivation",
+        s.function("takeActivation", |s, _, _| {
+            let page = crate::target::page_of(s)?;
+            let active = page.has_transient_activation();
+            if active {
+                page.consume_transient_activation();
+            }
+            Ok(s.boolean(active))
         })?
         .value(),
     )?;

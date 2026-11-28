@@ -1696,6 +1696,7 @@ impl PageDom {
         crate::csp_report::flush_pending(self);
         if !self.detached.replace(true) {
             crate::popup::close_document_pips(self);
+            crate::popup::document_pip_left(self);
             self.release_activity();
         }
         crate::custom::release_document(self);
@@ -1719,8 +1720,10 @@ impl PageDom {
         if self.disposed.get() || self.detached.replace(true) {
             return;
         }
-        // Its Document Picture-in-Picture windows close with it.
+        // Its Document Picture-in-Picture windows close with it, and it closes its own window's opener's
+        // record of it when it is a Picture-in-Picture window's document that a navigation replaced.
         crate::popup::close_document_pips(self);
+        crate::popup::document_pip_left(self);
         self.release_activity();
     }
 
@@ -3463,6 +3466,13 @@ impl PageDom {
     /// Whether this document is a Document Picture-in-Picture window's (`popup::open_document_pip`).
     pub fn is_document_pip(&self) -> bool {
         self.document_pip.get()
+    }
+    /// The opener of this Picture-in-Picture window's document.
+    pub(crate) fn document_pip_opener(&self) -> Option<Rc<PageDom>> {
+        if !self.document_pip.get() {
+            return None;
+        }
+        self.pip_peer.borrow().upgrade()
     }
     /// Makes `pip` the Document Picture-in-Picture window of `opener`: the two share user activation.
     pub(crate) fn link_document_pip(opener: &Rc<PageDom>, pip: &Rc<PageDom>) {

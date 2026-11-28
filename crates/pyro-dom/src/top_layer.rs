@@ -59,9 +59,10 @@ pub(crate) struct TopLayer {
     /// Fullscreen elements a removal took out of fullscreen (their document at that time, the
     /// element), until the embedder queues the `fullscreenchange` the removing steps owe.
     removed_fullscreen: Vec<(NodeId, NodeId)>,
-    /// The element in Picture-in-Picture (`:picture-in-picture`; the embedder keeps the document's
-    /// state). It is not in the top layer: the window is the browser's, not the page's.
-    picture_in_picture: Option<NodeId>,
+    /// The element in Picture-in-Picture of each document (`:picture-in-picture`; the embedder keeps the
+    /// state): documents of one store (a page's frames) each have their own. It is not in the top layer: the
+    /// window is the browser's, not the page's.
+    picture_in_picture: rustc_hash::FxHashMap<NodeId, NodeId>,
     /// Popovers whose visibility state is "showing".
     popovers: FxHashSet<NodeId>,
     /// Showing elements whose popover attribute changed state during a DOM write.
@@ -205,32 +206,35 @@ impl Dom {
         !self.top_layer.fullscreen.is_empty() && self.top_layer.fullscreen.contains(&self.id_of(idx))
     }
 
-    /// Makes `el` the element `:picture-in-picture` matches, or (with `on` false) clears it when
-    /// it is that element (Picture-in-Picture: the video in the Picture-in-Picture window). Styles
-    /// that read the state start over.
+    /// Makes `el` the element `:picture-in-picture` matches in its document (which then has no other), or
+    /// (with `on` false) clears it when it is that element (Picture-in-Picture: the video in the
+    /// Picture-in-Picture window). Styles that read the state start over.
     pub fn set_picture_in_picture(&mut self, el: NodeId, on: bool) -> DomResult<()> {
         self.check(el)?;
-        let next = if on {
-            Some(el)
-        } else if self.top_layer.picture_in_picture == Some(el) {
-            None
+        let doc = self.node_document(el)?;
+        let changed = if on {
+            self.top_layer.picture_in_picture.insert(doc, el) != Some(el)
         } else {
-            return Ok(());
+            let before = self.top_layer.picture_in_picture.len();
+            self.top_layer.picture_in_picture.retain(|_, &mut v| v != el);
+            self.top_layer.picture_in_picture.len() != before
         };
-        if self.top_layer.picture_in_picture != next {
-            self.top_layer.picture_in_picture = next;
+        if changed {
             self.bump();
         }
         Ok(())
     }
 
-    /// The element in Picture-in-Picture, if any.
-    pub fn picture_in_picture_element(&self) -> Option<NodeId> {
-        self.top_layer.picture_in_picture
+    /// The element in Picture-in-Picture in `document`, if any.
+    pub fn picture_in_picture_element(&self, document: NodeId) -> Option<NodeId> {
+        self.top_layer.picture_in_picture.get(&document).copied()
     }
 
     pub(crate) fn is_picture_in_picture_idx(&self, idx: u32) -> bool {
-        self.top_layer.picture_in_picture.is_some_and(|el| el == self.id_of(idx))
+        !self.top_layer.picture_in_picture.is_empty() && {
+            let id = self.id_of(idx);
+            self.top_layer.picture_in_picture.values().any(|&el| el == id)
+        }
     }
 
     /// Whether the dialog was shown with `showModal()` and not closed since.
@@ -802,21 +806,27 @@ mod tests {
     }
 
     #[test]
-    fn one_element_is_in_picture_in_picture_and_clearing_another_keeps_it() {
+    fn each_document_has_its_own_picture_in_picture_element() {
         let mut dom = Dom::new();
         let doc = dom.create_document(DocumentKind::Html, "about:blank");
+        let other = dom.create_document(DocumentKind::Html, "about:blank");
         let first = dom.create_element(doc, "video").unwrap();
         let second = dom.create_element(doc, "video").unwrap();
-        assert_eq!(dom.picture_in_picture_element(), None);
+        let framed = dom.create_element(other, "video").unwrap();
+        assert_eq!(dom.picture_in_picture_element(doc), None);
         dom.set_picture_in_picture(first, true).unwrap();
-        assert_eq!(dom.picture_in_picture_element(), Some(first));
-        // Another element leaving it (it never was in) changes nothing.
+        dom.set_picture_in_picture(framed, true).unwrap();
+        assert_eq!(dom.picture_in_picture_element(doc), Some(first));
+        assert_eq!(dom.picture_in_picture_element(other), Some(framed));
+        // An element that is not in it leaving changes nothing.
         dom.set_picture_in_picture(second, false).unwrap();
-        assert_eq!(dom.picture_in_picture_element(), Some(first));
-        // A second element takes the place.
+        assert_eq!(dom.picture_in_picture_element(doc), Some(first));
+        // A second element takes the document's place, not the other document's.
         dom.set_picture_in_picture(second, true).unwrap();
-        assert_eq!(dom.picture_in_picture_element(), Some(second));
+        assert_eq!(dom.picture_in_picture_element(doc), Some(second));
+        assert_eq!(dom.picture_in_picture_element(other), Some(framed));
         dom.set_picture_in_picture(second, false).unwrap();
-        assert_eq!(dom.picture_in_picture_element(), None);
+        assert_eq!(dom.picture_in_picture_element(doc), None);
+        assert_eq!(dom.picture_in_picture_element(other), Some(framed));
     }
 }

@@ -22,7 +22,24 @@ use crate::page::{FrameContainer, PageDom, PageHooks};
 pub(crate) fn enabled(page: &PageDom) -> bool {
     // A Document Picture-in-Picture window cannot be made fullscreen (its opener can: WPT
     // document-picture-in-picture/pip-fullscreen).
-    !page.is_document_pip() && crate::permissions_policy::feature_allowed(page, "fullscreen")
+    !in_document_pip(page) && crate::permissions_policy::feature_allowed(page, "fullscreen")
+}
+
+/// Whether `page` is a Document Picture-in-Picture window's document or a frame inside one.
+fn in_document_pip(page: &PageDom) -> bool {
+    if page.is_document_pip() {
+        return true;
+    }
+    let mut container = page.container();
+    // (Bounded: a frame tree is never this deep.)
+    for _ in 0..64 {
+        let FrameContainer::Frame(parent, _) = container else { return false };
+        if parent.is_document_pip() {
+            return true;
+        }
+        container = parent.container();
+    }
+    false
 }
 
 /// Permissions Policy "define an inherited policy for feature in container at origin" for

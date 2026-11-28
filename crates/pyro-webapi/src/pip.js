@@ -12,7 +12,7 @@
 //   postTask(fn)         runs fn in a task of the document's event loop
 // and, for Document Picture-in-Picture (a popup of this document, pip.rs / popup.rs `open_document_pip`):
 //   topLevel()           this window is a top-level one that is not a Picture-in-Picture window itself
-//   pageActivation()     this window has transient activation;  pageConsume() spends it
+//   takeActivation()     this window has transient activation: true, and it is spent (one step)
 //   open(width, height)  the WindowProxy of a new Picture-in-Picture window (0: the browser's size)
 (function (native) {
   'use strict';
@@ -273,7 +273,9 @@
         if ((width === undefined) !== (height === undefined)) {
           throw new RangeError("Failed to execute 'requestWindow' on 'DocumentPictureInPicture': Both width and height must be specified.");
         }
-        if (!native.pageActivation()) {
+        // The check and the spending are one step, before anything page code can hook (the old window's
+        // `close`, the Storage lookups of the session copy): one activation opens one window.
+        if (!native.takeActivation()) {
           throw dom('Document Picture-in-Picture requires user activation.', 'NotAllowedError');
         }
         // One window at a time: the open one closes.
@@ -283,7 +285,6 @@
           session.window = null;
         }
         const win = native.open(width === undefined ? 0 : width, height === undefined ? 0 : height);
-        native.pageConsume();
         session.window = win;
         const self = this;
         // `enter` is a task of its own, after the promise's reactions (WPT returns-window-with-document
