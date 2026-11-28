@@ -279,11 +279,11 @@ impl JsClass for SharedWorker {
 /// same origin's top-level documents connect to too, and its script, when a blob URL, must be a
 /// first-party one).
 pub(crate) fn construct<'s>(
-    s: &Scope<'s>,
+    s: &pyro_js::Scope<'s>,
     nt: Option<pyro_js::Object<'s>>,
     a: &pyro_js::Args<'s>,
     unpartitioned: bool,
-) -> JsResult<pyro_js::Object<'s>> {
+) -> pyro_js::JsResult<pyro_js::Object<'s>> {
     a.require(1, "SharedWorker")?;
     let page = page_of(s)?;
     if page.is_disposed() {
@@ -422,11 +422,11 @@ pub(crate) fn construct<'s>(
     let key = WorkerKey {
         network_context,
         cross_site_ancestor: !unpartitioned && page.cookie_site_context() == pyro_net::cookies::SiteContext::CrossSite,
-        top_level_site: if unpartitioned {
+        top_level_site: (if unpartitioned {
             crate::storage_access::first_party_partition(&page)
         } else {
             page.storage_partition_key()
-        }
+        })
         .unwrap_or_else(|| format!("opaque-page:{}", page.id())),
         origin,
         url: resolved,
