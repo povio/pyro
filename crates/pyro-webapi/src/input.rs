@@ -4214,12 +4214,22 @@ fn dispatch_mouse_inner(
             // selection drag, and with Shift extends the selection; on a link Shift does not extend.
             let caret_only = matches!(m.button, MouseButton::Middle | MouseButton::Right) && pd && md;
             // A canceled mousedown prevents dragging, as in Chrome.
-            let source =
-                (m.button == MouseButton::Left && pd && md).then(|| drag_source(&page.dom.borrow(), target)).flatten();
+            // The drag source is what is under the press point once the `mousedown` listeners ran
+            // (Blink hit-tests the press position when the drag starts, not the event's target): a
+            // listener that moves the pressed node out of its draggable ancestor leaves the ancestor
+            // the source (WPT html/editing/dnd/platform/mousedown-move-inner-when-dragging-*).
+            let drag_hit = if locked.is_none() && !page.is_disposed() {
+                pointer_target(page, m.x, m.y, true).unwrap_or(target)
+            } else {
+                target
+            };
+            let source = (m.button == MouseButton::Left && pd && md)
+                .then(|| drag_source(&page.dom.borrow(), drag_hit))
+                .flatten();
             // A press on the text of an editing host places the caret and starts a selection
             // instead of dragging the host, or an element around it, even when that is
             // `draggable` (Chrome; a press on its border or padding still drags).
-            let source = source.filter(|&s| !press_on_editable_text(page, s, target, m));
+            let source = source.filter(|&s| !press_on_editable_text(page, s, drag_hit, m));
             page.drag_candidate.set(source.map(|s| (s, m.x, m.y)));
             // Default action of mousedown: focus the nearest focusable ancestor.
             if pd && md && !pseudo_focused {
@@ -5278,6 +5288,12 @@ pub struct DragData {
     pub from_source: bool,
 }
 
+/// Whether a press in `page` may still start a drag (it is on a draggable and the pointer has not
+/// moved far enough yet).
+pub fn drag_pending(page: &PageDom) -> bool {
+    page.drag_candidate.get().is_some()
+}
+
 /// CDP `Input.dispatchDragEvent` types.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum DragKind {
@@ -5689,12 +5705,26 @@ pub fn dispatch_drag_files(
     files: &[crate::file::FileEntry],
     modifiers: Modifiers,
 ) -> Result<(), String> {
+    drag_step(page, kind, x, y, data, files, modifiers).map(|_| ())
+}
+
+/// [`dispatch_drag_files`], reporting the operation a `Drop` carried out (`None` for any other
+/// kind, and for a drop nobody accepted).
+fn drag_step(
+    page: &Rc<PageDom>,
+    kind: DragKind,
+    x: f64,
+    y: f64,
+    data: &DragData,
+    files: &[crate::file::FileEntry],
+    modifiers: Modifiers,
+) -> Result<Option<&'static str>, String> {
     // (The drag the engine drives is a held left button: Chrome's drag events carry it until the
     // `dragend`, which `end_drag` sends without.)
     let m = MouseInput { x, y, modifiers, buttons: u16::from(data.from_source), ..MouseInput::default() };
     if page.drag.borrow().is_none() {
         match kind {
-            DragKind::Cancel => return Ok(()),
+            DragKind::Cancel => return Ok(None),
             DragKind::Drop => return Err("no drag in progress".into()),
             DragKind::Enter | DragKind::Over => {}
         }
@@ -5709,13 +5739,14 @@ pub fn dispatch_drag_files(
             if data.from_source && page.drag.borrow().as_ref().is_some_and(|s| s.only_dragover) {
                 update_drag(page, &m, data, files)?;
             }
-            Ok(())
+            Ok(None)
         }
         DragKind::Drop => {
             if page.drag.borrow().as_ref().is_some_and(|s| s.only_dragover) {
                 update_drag(page, &m, data, files)?;
             }
-            let Some(session) = page.drag.borrow_mut().take() else { return Ok(()) };
+            let Some(session) = page.drag.borrow_mut().take() else { return Ok(None) };
+            let mut dropped = None;
             match (session.operation, session.target) {
                 (Some(operation), Some(target)) => {
                     let transfer = NativeTransfer::with_files(
@@ -5729,6 +5760,7 @@ pub fn dispatch_drag_files(
                     transfer.set_drop_effect(operation);
                     fire_drag(page, target, "drop", &m, true, &transfer, Mode::ReadOnly, None);
                     end_drag(page, &session.source, &m, operation);
+                    dropped = Some(operation);
                 }
                 (_, target) => {
                     fire_source_drag(page, &session.source, &m);
@@ -5746,13 +5778,93 @@ pub fn dispatch_drag_files(
                     end_drag(page, &session.source, &m, "none");
                 }
             }
-            Ok(())
+            Ok(dropped)
         }
         DragKind::Cancel => {
             if let Some(session) = page.drag.borrow_mut().take() {
                 end_drag(page, &session.source, &m, "none");
             }
+            Ok(None)
+        }
+    }
+}
+
+/// The drag in `page` leaves its current drop target: `dragleave` there, and the next update
+/// enters afresh. The session stays (a drag entering from another document has no source and is
+/// dropped by [`dispatch_drag_leave`]).
+fn leave_drag_target(page: &Rc<PageDom>, data: &DragData, m: &MouseInput) {
+    let (source, target) = match page.drag.borrow().as_ref() {
+        Some(s) => (s.source.clone(), s.target),
+        None => return,
+    };
+    let Some(target) = target else { return };
+    if let Some(transfer) = NativeTransfer::with_files(
+        page,
+        &target_strings(data),
+        &[],
+        &target_effect_allowed(&source, data, false),
+        Mode::Protected,
+    ) {
+        transfer.set_drop_effect("none");
+        fire_drag(page, target, "dragleave", m, false, &transfer, Mode::Protected, None);
+    }
+    if let Some(s) = page.drag.borrow_mut().as_mut() {
+        s.target = None;
+        s.only_dragover = false;
+        s.operation = None;
+    }
+}
+
+/// An engine-driven drag whose pointer went on to another document (another frame of the page):
+/// `page` is told it left, as Chrome's per-frame drag controllers are (`dragleave` at its drop
+/// target). A document the drag only entered from elsewhere has nothing more to keep.
+pub fn dispatch_drag_leave(page: &Rc<PageDom>, x: f64, y: f64, data: &DragData, modifiers: Modifiers) {
+    let m = MouseInput { x, y, modifiers, buttons: u16::from(data.from_source), ..MouseInput::default() };
+    leave_drag_target(page, data, &m);
+    if page.drag.borrow().as_ref().is_some_and(|s| s.source.is_none()) {
+        *page.drag.borrow_mut() = None;
+    }
+}
+
+/// An engine-driven drag started in `source` whose pointer is over `over`, another document of the
+/// same page (a frame, or the page around one), at (`x`, `y`) in `over`'s viewport. Chrome runs one
+/// drag for the whole tab: `over` gets the drag as one entering from outside (a fresh DataTransfer
+/// from the drag's data), and `source` still gets its `dragend` with the operation `over` carried out.
+pub fn dispatch_drag_across(
+    source: &Rc<PageDom>,
+    over: &Rc<PageDom>,
+    kind: DragKind,
+    x: f64,
+    y: f64,
+    data: &DragData,
+    modifiers: Modifiers,
+) -> Result<(), String> {
+    // The same drag, as seen by a document it is not from: held button, the source's allowed operations.
+    let entering = DragData { from_source: true, ..data.clone() };
+    let m = MouseInput { x, y, modifiers, buttons: 1, ..MouseInput::default() };
+    // (Its own drop target hears the pointer leave it, whichever of the two comes next.)
+    leave_drag_target(source, data, &m);
+    match kind {
+        DragKind::Enter | DragKind::Over => {
+            // The source still hears its `drag` while the pointer is elsewhere.
+            let src = source.drag.borrow().as_ref().and_then(|s| s.source.clone());
+            fire_source_drag(source, &src, &m);
+            drag_step(over, kind, x, y, &entering, &[], modifiers).map(|_| ())
+        }
+        DragKind::Drop => {
+            if over.drag.borrow().is_none() {
+                drag_step(over, DragKind::Over, x, y, &entering, &[], modifiers)?;
+            }
+            let operation = drag_step(over, DragKind::Drop, x, y, &entering, &[], modifiers)?;
+            let session = source.drag.borrow_mut().take();
+            if let Some(session) = session {
+                end_drag(source, &session.source, &m, operation.unwrap_or("none"));
+            }
             Ok(())
+        }
+        DragKind::Cancel => {
+            dispatch_drag_leave(over, x, y, data, modifiers);
+            dispatch_drag(source, DragKind::Cancel, x, y, data, modifiers)
         }
     }
 }

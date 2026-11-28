@@ -331,9 +331,21 @@ impl EngineHost {
                     pen,
                     ..MouseInput::default()
                 };
+                // The left press's chain of documents (see `press_chain`): set by the press, spent by the release.
+                let press_chain = self.pages.get(&cmd.page).map(|state| state.press_chain.clone()).unwrap_or_default();
+                if p.button.as_deref() == Some("left") && matches!(kind, MouseKind::Pressed | MouseKind::Released) {
+                    if let Some(state) = self.pages.get_mut(&cmd.page) {
+                        state.press_chain = if kind == MouseKind::Pressed {
+                            frames.iter().map(|(d, _, _, owner)| (d.clone(), *owner)).collect()
+                        } else {
+                            Vec::new()
+                        };
+                    }
+                }
                 // The documents around the innermost one hear the pointer too: the frames it left see it go, the
                 // parents see it over the frame's element.
-                if kind != MouseKind::Wheel {
+                // (None while the engine drives a drag: Chrome sends the page no mouse or pointer events then.)
+                if kind != MouseKind::Wheel && self.pages.get(&cmd.page).is_none_or(|state| state.native_drag.is_none()) {
                     self.update_frame_hover(cmd.page, &frames, &mouse);
                 }
                 let intercept = self.pages.get(&cmd.page).is_some_and(|state| state.intercept_drags);
@@ -341,17 +353,39 @@ impl EngineHost {
                 // target under the pointer and the release drops (Chrome's own drag loop).
                 let native = self.pages.get_mut(&cmd.page).and_then(|state| state.native_drag.take());
                 if let Some((source, data)) = native {
+                    // The document that last had the drag over it (the source's, to begin with).
+                    let was_over = self.pages.get_mut(&cmd.page).and_then(|state| state.native_drag_over.take());
                     if source.is_disposed() || kind == MouseKind::Pressed {
                         let _ = input::dispatch_drag(&source, DragKind::Cancel, mouse.x, mouse.y, &data, mouse.modifiers);
+                        if let Some(over) = was_over.filter(|o| !Rc::ptr_eq(o, &source) && !o.is_disposed()) {
+                            input::dispatch_drag_leave(&over, mouse.x, mouse.y, &data, mouse.modifiers);
+                        }
                     } else {
+                        // The drag follows the pointer into other documents of the page (frames, or the
+                        // page around one): the one it left hears it leave, the one it is over gets it
+                        // as a drag entering from outside, and the source still ends it.
+                        if let Some(over) = was_over.filter(|o| !Rc::ptr_eq(o, &page) && !Rc::ptr_eq(o, &source) && !o.is_disposed()) {
+                            input::dispatch_drag_leave(&over, mouse.x, mouse.y, &data, mouse.modifiers);
+                        }
                         let result = match kind {
-                            MouseKind::Moved => input::dispatch_drag(&source, DragKind::Over, mouse.x, mouse.y, &data, mouse.modifiers),
-                            MouseKind::Released => input::dispatch_drag(&source, DragKind::Drop, mouse.x, mouse.y, &data, mouse.modifiers),
+                            MouseKind::Moved if Rc::ptr_eq(&page, &source) => {
+                                input::dispatch_drag(&source, DragKind::Over, mouse.x, mouse.y, &data, mouse.modifiers)
+                            }
+                            MouseKind::Moved => {
+                                input::dispatch_drag_across(&source, &page, DragKind::Over, mouse.x, mouse.y, &data, mouse.modifiers)
+                            }
+                            MouseKind::Released if Rc::ptr_eq(&page, &source) => {
+                                input::dispatch_drag(&source, DragKind::Drop, mouse.x, mouse.y, &data, mouse.modifiers)
+                            }
+                            MouseKind::Released => {
+                                input::dispatch_drag_across(&source, &page, DragKind::Drop, mouse.x, mouse.y, &data, mouse.modifiers)
+                            }
                             _ => Ok(()),
                         };
                         if kind != MouseKind::Released && result.is_ok() {
                             if let Some(state) = self.pages.get_mut(&cmd.page) {
                                 state.native_drag = Some((source, data));
+                                state.native_drag_over = Some(page.clone());
                             }
                         } else if kind == MouseKind::Released {
                             // (A drop that failed has nothing left to end.)
@@ -360,16 +394,43 @@ impl EngineHost {
                         return Ok(Some(json!({})));
                     }
                 }
+                // A move with the left button down goes on to the document the press landed in while it may
+                // still start a drag (Chrome captures the mouse to the pressed frame): the drag source
+                // lives there, wherever the pointer already is.
+                let mut drag_doc = page.clone();
+                let mut drag_mouse = mouse.clone();
+                if (kind == MouseKind::Moved && p.buttons & 1 != 0) || (kind == MouseKind::Released && p.button.as_deref() == Some("left")) {
+                    let chain = press_chain;
+                    if let Some((press, _)) = chain.last().filter(|(d, _)| !Rc::ptr_eq(d, &page) && input::drag_pending(d)) {
+                        // The pointer in the press document's viewport coordinates: down the chain's inverse transforms.
+                        let mut at = Some((p.x, p.y));
+                        for (doc, owner) in &chain[..chain.len() - 1] {
+                            at = at.and_then(|(x, y)| {
+                                super::dom::FrameTransform::of_owner(doc, (*owner)?)?.inverse_point(x, y)
+                            });
+                        }
+                        if let Some((x, y)) = at {
+                            drag_doc = press.clone();
+                            drag_mouse = MouseInput { x, y, ..mouse.clone() };
+                        }
+                    }
+                }
                 // Without interception a drag that starts is still started, and driven here.
-                let dragged = input::dispatch_mouse_intercepting_drags(&page, kind, &mouse, true)
+                let dragged = input::dispatch_mouse_intercepting_drags(&drag_doc, kind, &drag_mouse, true)
                     .map_err(CdpError::server)?;
                 if let Some(data) = dragged {
                     if intercept {
                         self.event("Input.dragIntercepted", &drag_data_json(&data), cmd.session_id);
                     } else {
-                        let _ = input::dispatch_drag(&page, DragKind::Enter, mouse.x, mouse.y, &data, mouse.modifiers);
+                        // The drag is over the document under the pointer, which may not be its source's.
+                        let _ = if Rc::ptr_eq(&drag_doc, &page) {
+                            input::dispatch_drag(&page, DragKind::Enter, mouse.x, mouse.y, &data, mouse.modifiers)
+                        } else {
+                            input::dispatch_drag_across(&drag_doc, &page, DragKind::Enter, mouse.x, mouse.y, &data, mouse.modifiers)
+                        };
                         if let Some(state) = self.pages.get_mut(&cmd.page) {
-                            state.native_drag = Some((page.clone(), data));
+                            state.native_drag = Some((drag_doc, data));
+                            state.native_drag_over = Some(page.clone());
                         }
                     }
                 }

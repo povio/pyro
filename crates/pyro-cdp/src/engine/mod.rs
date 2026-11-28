@@ -421,6 +421,14 @@ pub(crate) struct PageState {
     /// in Chrome): the source's document and the data. Moves feed it dragenter/dragover and the
     /// release drops it; no mouse or pointer events reach the page meanwhile.
     pub(crate) native_drag: Option<(Rc<pyro_webapi::PageDom>, pyro_webapi::input::DragData)>,
+    /// The document of the page that the engine-driven drag was last over (it can be a frame's, not
+    /// the source's): told when the pointer goes on to another one.
+    pub(crate) native_drag_over: Option<Rc<pyro_webapi::PageDom>>,
+    /// The documents the left button went down through, outermost (the page's) first, each with
+    /// the element of it that owns the next one: Chrome sends the moves and the release of a press
+    /// to the frame it landed in, so a drag that starts there is seen even when the pointer is
+    /// already over another frame at its first move. Empty while no left button is down.
+    pub(crate) press_chain: Vec<(Rc<pyro_webapi::PageDom>, Option<pyro_dom::NodeId>)>,
     /// Input.dispatchTouchEvent: the touches down, and the frame document
     /// the sequence's first touch landed in with its transforms to the page's
     /// viewport (all touches of a sequence go to that document).
@@ -712,6 +720,8 @@ impl EngineHost {
                 suppress_next_char: false,
                 intercept_drags: false,
                 native_drag: None,
+                native_drag_over: None,
+                press_chain: Vec::new(),
                 touches: Default::default(),
                 touch_document: None,
                 hover_documents: Vec::new(),
