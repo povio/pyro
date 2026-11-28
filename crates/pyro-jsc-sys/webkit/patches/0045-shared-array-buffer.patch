@@ -1,0 +1,165 @@
+Pyro patch 0045: SharedArrayBuffer per realm, its memory handles, and a switch for Atomics.wait.
+
+SharedArrayBuffer is exposed only to cross-origin isolated agents (HTML "cross-origin isolated
+capability"): JSGlobalContextExposeSharedArrayBuffer defines the global in one realm (JSC's own
+exposeSharedArrayBuffer, without its Options::allowSharedArrayBuffer gate, which the no-JIT option set
+clears). A message holding one is delivered only inside its agent cluster: structured clone
+has to put the shared memory into another realm's SharedArrayBuffer object, in the same VM or on
+another thread (a dedicated worker has a VM of its own). JSC has the pieces (SharedArrayBufferContents
+is ThreadSafeRefCounted, ArrayBuffer::shareWith, ArrayBuffer::create(ArrayBufferContents&&)) but no C
+API for them: JSObjectCopySharedArrayBufferHandle takes a handle on a SharedArrayBuffer's memory (the
+buffer of a shared WebAssembly.Memory and a growable buffer too), JSObjectMakeSharedArrayBufferFromHandle
+makes a new object over it in another global, JSSharedArrayBufferHandleClone and
+JSSharedArrayBufferHandleRelease copy and drop a handle from any thread.
+
+HTML's agent [[CanBlock]] is false for a document's thread and a service worker's, true for a dedicated
+or shared worker's: Atomics.wait throws a TypeError where it is false (WPT
+html/webappapis/scripting/processing-model-2/integration-with-the-javascript-agent-formalism/
+requires-failure). SimpleTypedArrayController decides it (a constructor flag, true for every VM);
+JSContextGroupSetAtomicsWaitAllowed changes it.
+
+diff --git a/Source/JavaScriptCore/API/JSFork.cpp b/Source/JavaScriptCore/API/JSFork.cpp
+--- a/Source/JavaScriptCore/API/JSFork.cpp
++++ b/Source/JavaScriptCore/API/JSFork.cpp
+@@ -6,6 +6,9 @@
+ #include "JSForkPrivate.h"
+ 
+ #include "APICast.h"
++#include "ArrayBuffer.h"
++#include "JSArrayBuffer.h"
++#include "SimpleTypedArrayController.h"
+ #include "Heap.h"
+ #include "IntlObject.h"
+ #include "JITWorklist.h"
+@@ -964,8 +967,70 @@
+     if (auto* proxy = dynamicDowncast<JSGlobalProxy>(globalObject->globalThis()); proxy && proxy->target() == globalObject)
+         proxy->setTarget(vm, globalObject);
+     return true;
++}
++
++void JSGlobalContextExposeSharedArrayBuffer(JSGlobalContextRef ctx)
++{
++    JSGlobalObject* globalObject = toJS(ctx);
++    VM& vm = globalObject->vm();
++    JSLockHolder locker(vm);
++    globalObject->exposeSharedArrayBuffer();
++}
++
++void JSContextGroupSetAtomicsWaitAllowed(JSContextGroupRef group, bool allowed)
++{
++    VM& vm = *toJS(group);
++    JSLockHolder locker(vm);
++    // Every VM of the C API makes a SimpleTypedArrayController (VM.cpp).
++    if (auto* controller = static_cast<SimpleTypedArrayController*>(vm.m_typedArrayController.get()))
++        controller->setAllowAtomicsWait(allowed);
+ }
+ 
++// Pyro patch 0045: a handle is an ArrayBufferContents that shares a SharedArrayBufferContents (a
++// ThreadSafeRefCounted), so it can be made on one thread and used or released on another.
++void* JSObjectCopySharedArrayBufferHandle(JSContextRef ctx, JSObjectRef object)
++{
++    JSGlobalObject* globalObject = toJS(ctx);
++    VM& vm = globalObject->vm();
++    JSLockHolder locker(vm);
++    auto* wrapper = dynamicDowncast<JSArrayBuffer>(toJS(object));
++    if (!wrapper || !wrapper->impl()->isShared())
++        return nullptr;
++    auto* contents = new ArrayBufferContents();
++    if (!wrapper->impl()->shareWith(*contents)) {
++        delete contents;
++        return nullptr;
++    }
++    return contents;
++}
++
++JSObjectRef JSObjectMakeSharedArrayBufferFromHandle(JSContextRef ctx, void* handle)
++{
++    if (!handle)
++        return nullptr;
++    JSGlobalObject* globalObject = toJS(ctx);
++    VM& vm = globalObject->vm();
++    JSLockHolder locker(vm);
++    ArrayBufferContents contents;
++    static_cast<ArrayBufferContents*>(handle)->shareWith(contents);
++    auto buffer = ArrayBuffer::create(WTF::move(contents));
++    return toRef(JSArrayBuffer::create(vm, globalObject->arrayBufferStructure(ArrayBufferSharingMode::Shared), WTF::move(buffer)));
++}
++
++void* JSSharedArrayBufferHandleClone(void* handle)
++{
++    if (!handle)
++        return nullptr;
++    auto* contents = new ArrayBufferContents();
++    static_cast<ArrayBufferContents*>(handle)->shareWith(*contents);
++    return contents;
++}
++
++void JSSharedArrayBufferHandleRelease(void* handle)
++{
++    delete static_cast<ArrayBufferContents*>(handle);
++}
++
+ void JSGlobalContextSetGlobalProxyRefusesPreventExtensions(JSGlobalContextRef ctx)
+ {
+     JSGlobalObject* globalObject = toJS(ctx);
+diff --git a/Source/JavaScriptCore/API/JSForkPrivate.h b/Source/JavaScriptCore/API/JSForkPrivate.h
+--- a/Source/JavaScriptCore/API/JSForkPrivate.h
++++ b/Source/JavaScriptCore/API/JSForkPrivate.h
+@@ -357,6 +357,29 @@
+ */
+ JS_EXPORT void JSObjectRefuseDeleteProperty(JSContextRef ctx);
+ 
++/* Pyro patch 0045: whether Atomics.wait may block the thread that runs `group`'s VM (HTML
++   [[CanBlock]] of the agent): false for a document's (the main thread of a browsing context)
++   and a service worker's, true for a dedicated or shared worker's. Atomics.wait throws a
++   TypeError where it is false. Call before script runs; the default is true. */
++JS_EXPORT void JSContextGroupSetAtomicsWaitAllowed(JSContextGroupRef group, bool allowed);
++
++/* Pyro patch 0045: defines the SharedArrayBuffer constructor on `ctx`'s global object (JavaScriptCore
++   runs with it off, the default), for a cross-origin isolated realm (HTML "cross-origin isolated
++   capability"). Call once, before the realm's script runs. */
++JS_EXPORT void JSGlobalContextExposeSharedArrayBuffer(JSGlobalContextRef ctx);
++
++/* Pyro patch 0045: handles on the memory of a SharedArrayBuffer (growable ones included, and
++   the buffer of a shared WebAssembly.Memory), for structured clone of a shared buffer between
++   realms and threads. A handle keeps the memory alive from any thread, outside any VM.
++   JSObjectCopySharedArrayBufferHandle returns NULL when `object` is not a SharedArrayBuffer.
++   JSObjectMakeSharedArrayBufferFromHandle makes a new SharedArrayBuffer object over the handle's
++   memory in `ctx`'s global (as many as asked; NULL on failure). The handle is released with
++   JSSharedArrayBufferHandleRelease from any thread, or copied with JSSharedArrayBufferHandleClone. */
++JS_EXPORT void* JSObjectCopySharedArrayBufferHandle(JSContextRef ctx, JSObjectRef object);
++JS_EXPORT JSObjectRef JSObjectMakeSharedArrayBufferFromHandle(JSContextRef ctx, void* handle);
++JS_EXPORT void* JSSharedArrayBufferHandleClone(void* handle);
++JS_EXPORT void JSSharedArrayBufferHandleRelease(void* handle);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/Source/JavaScriptCore/runtime/JSGlobalObject.cpp b/Source/JavaScriptCore/runtime/JSGlobalObject.cpp
+--- a/Source/JavaScriptCore/runtime/JSGlobalObject.cpp
++++ b/Source/JavaScriptCore/runtime/JSGlobalObject.cpp
+@@ -3869,7 +3869,10 @@
+ 
+ void JSGlobalObject::exposeSharedArrayBuffer()
+ {
+-    if (!Options::allowSharedArrayBuffer() || Options::useSharedArrayBuffer())
++    // Pyro patch 0045: not gated by Options::allowSharedArrayBuffer, which the no-JIT option set clears: the
++    // embedder decides per realm (JSGlobalContextExposeSharedArrayBuffer), and the buffer of a shared
++    // WebAssembly.Memory exists anyway.
++    if (Options::useSharedArrayBuffer())
+         return;
+     VM& vm = this->vm();
+     putDirect(vm, vm.propertyNames->SharedArrayBuffer, m_sharedArrayBufferStructure.constructor(this), static_cast<unsigned>(PropertyAttribute::DontEnum));
+diff --git a/Source/JavaScriptCore/runtime/SimpleTypedArrayController.h b/Source/JavaScriptCore/runtime/SimpleTypedArrayController.h
+--- a/Source/JavaScriptCore/runtime/SimpleTypedArrayController.h
++++ b/Source/JavaScriptCore/runtime/SimpleTypedArrayController.h
+@@ -54,6 +54,9 @@
+     JSArrayBuffer* toJS(JSGlobalObject*, JSGlobalObject*, ArrayBuffer&) final;
+     void registerWrapper(JSGlobalObject*, ArrayBuffer&, JSArrayBuffer&) final;
+     bool isAtomicsWaitAllowedOnCurrentThread() final;
++    // Pyro patch 0045: a VM's thread may or may not block (HTML [[CanBlock]]): a document's and a service worker's
++    // thread may not, a dedicated or shared worker's may. JSContextGroupSetAtomicsWaitAllowed.
++    void setAllowAtomicsWait(bool allowed) { m_allowAtomicsWait = allowed; }
+ 
+ private:
+     class JSArrayBufferOwner final : public WeakHandleOwner {
