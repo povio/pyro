@@ -1381,8 +1381,24 @@ impl Geometry {
             });
         }
         let (w, h) = (l.size.width as f64, l.size.height as f64);
+        // A box in a plane drawn through a perspective is where paint draws it (its corners
+        // through the homography, as `laid_out` bounds them), not where the 2D chain stands in.
+        let projected = self.projective(doc, id).and_then(|hm| {
+            let m = hm.0;
+            let mut q = [0.0; 8];
+            for (i, (x, y)) in [(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)].into_iter().enumerate() {
+                let z = m[6] * x + m[7] * y + m[8];
+                // (A corner behind the viewer has no place on screen.)
+                if z < 1e-6 {
+                    return None;
+                }
+                q[2 * i] = (m[0] * x + m[1] * y + m[2]) / z;
+                q[2 * i + 1] = (m[3] * x + m[4] * y + m[5]) / z;
+            }
+            Some(q)
+        });
         Some(BoxQuads {
-            border: quad(t, Rect::new(0.0, 0.0, w, h)),
+            border: projected.unwrap_or_else(|| quad(t, Rect::new(0.0, 0.0, w, h))),
             transformed: true,
             border_widths: [l.border.top, l.border.right, l.border.bottom, l.border.left].map(f64::from),
             padding: [l.padding.top, l.padding.right, l.padding.bottom, l.padding.left].map(f64::from),

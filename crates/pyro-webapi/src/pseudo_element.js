@@ -43,8 +43,14 @@
     }
     return handle(element, parent, kind, arg);
   }
+  let geometryNode;
   class CSSPseudoElement {
     #element; #parent; #type; #argument; #selector;
+    static {
+      // For the geometry module: a pseudo-element as [originating element, 1 (::before), 2
+      // (::after) or 3 (any other: no box of its own to measure)]; null for anything else.
+      geometryNode = o => #element in o ? [o.#element, o.#type === '::before' ? 1 : o.#type === '::after' ? 2 : 3] : null;
+    }
     constructor(key, element, parent, type, argument, selector) {
       if (key !== token) throw new TypeError('Illegal constructor');
       this.#element=element; this.#parent=parent; this.#type=type; this.#argument=argument; this.#selector=selector;
@@ -66,8 +72,22 @@
         return handle(this.#element, this, kind, arg);
       return null;
     }
+    // CSSOM View GeometryUtils.
+    getBoxQuads(...options) { return native.geometry('getBoxQuads', this, ...options); }
+    convertQuadFromNode(quad, from, ...options) {
+      if (arguments.length < 2) throw new TypeError("Failed to execute 'convertQuadFromNode' on 'CSSPseudoElement': 2 arguments required, but only " + arguments.length + ' present.');
+      return native.geometry('convertQuadFromNode', this, quad, from, ...options);
+    }
+    convertRectFromNode(rect, from, ...options) {
+      if (arguments.length < 2) throw new TypeError("Failed to execute 'convertRectFromNode' on 'CSSPseudoElement': 2 arguments required, but only " + arguments.length + ' present.');
+      return native.geometry('convertRectFromNode', this, rect, from, ...options);
+    }
+    convertPointFromNode(point, from, ...options) {
+      if (arguments.length < 2) throw new TypeError("Failed to execute 'convertPointFromNode' on 'CSSPseudoElement': 2 arguments required, but only " + arguments.length + ' present.');
+      return native.geometry('convertPointFromNode', this, point, from, ...options);
+    }
   }
-  for (const key of ['type','element','parent','selectorText','pseudo'])
+  for (const key of ['type','element','parent','selectorText','pseudo','getBoxQuads','convertQuadFromNode','convertRectFromNode','convertPointFromNode'])
     Object.defineProperty(CSSPseudoElement.prototype,key,{enumerable:true});
   Object.defineProperty(CSSPseudoElement.prototype,Symbol.toStringTag,{value:'CSSPseudoElement',configurable:true});
   Object.defineProperty(CSSPseudoElement,'length',{value:0});
@@ -75,5 +95,5 @@
     const object = handle(element, element, type, null);
     return nestedMarker ? handle(element, object, '::marker', null) : object;
   }
-  return {CSSPseudoElement,fromElement,fromHit};
+  return {CSSPseudoElement,fromElement,fromHit,geometryNode:o => geometryNode(o)};
 })

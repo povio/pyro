@@ -57,5 +57,8 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         Ok(s.array(&[s.string(&kind), argument.as_deref().map_or_else(|| s.null(), |v| s.string(v))])?.value())
     })?;
     api.set_atom("parse", parse.value())?;
+    // GeometryUtils on a pseudo-element (the geometry module's methods, with it as `this`).
+    let geometry = s.function("geometry", |s, _, args| crate::geometry_utils::invoke_from_pseudo(s, &args))?;
+    api.set_atom("geometry", geometry.value())?;
     Ok(api)
 }

@@ -943,6 +943,7 @@ impl JsClass for Text {
         def.getter("assignedSlot", assigned_slot);
         def.method("getHTML", 0, get_html);
         def.method("setHTMLUnsafe", 1, set_html_unsafe);
+        crate::geometry_utils::define(def);
     }
 }
 
@@ -2486,6 +2487,7 @@ impl JsClass for Document {
                 Ok(())
             },
         );
+        crate::geometry_utils::define(def);
         def.getter("activeViewTransition", crate::view_transition::active);
         def.method("startViewTransition", 0, |s, n, a| {
             let doc = wrap_node(s, n.page(), n.id)?.value();

@@ -57,6 +57,7 @@ pub mod fetch_later;
 pub mod file;
 pub mod file_reader;
 pub mod font_loading;
+mod geometry_utils;
 mod pseudo_element;
 pub mod typed_om;
 pub mod trusted_types;

@@ -169,6 +169,24 @@ pub enum Metric {
     OffsetHeight,
 }
 
+/// A box as GeometryUtils reads it ([`Layout::geometry_boxes`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct GeometryBoxes {
+    /// The border box as four points (x, y), clockwise from the top-left corner, in client
+    /// coordinates, after the element's transforms: one quad per line of an inline box or
+    /// column of a fragmented one.
+    pub quads: Vec<[f64; 8]>,
+    /// Border, padding and margin widths ([`TOP`], [`RIGHT`], [`BOTTOM`], [`LEFT`]) in the
+    /// element's own (untransformed) space.
+    pub border: [f64; 4],
+    pub padding: [f64; 4],
+    pub margin: [f64; 4],
+    /// The untransformed border box size.
+    pub size: (f64, f64),
+    /// An inline box: its start edges belong to its first quad and its end edges to its last.
+    pub inline: bool,
+}
+
 /// Chromium's `LayoutUnit::Round` (half up) of a length in layout units.
 fn round_layout_unit(v: f64) -> f64 {
     (layout_unit(v) + 0.5).floor()
@@ -2176,6 +2194,138 @@ impl Layout {
                 })
                 .collect(),
             _ => vec![rect],
+        }
+    }
+
+    /// The boxes of `el` for the GeometryUtils interface (CSSOM View `getBoxQuads`): its border
+    /// box as quads in client coordinates (one per line of an inline box, one per column
+    /// piece), with the edge widths that give the margin, padding and content boxes. `None`
+    /// when `el` generates no box. An element without a CSS box (SVG content) has the quad of
+    /// its bounding rect and no edges.
+    pub fn geometry_boxes(&self, dom: &Dom, el: NodeId) -> Option<GeometryBoxes> {
+        if let Some(q) = self.box_quads(dom, el) {
+            let display = self.computed_style_value(dom, el, "display");
+            let inline = display == "inline";
+            let mut margin = q.margin;
+            if inline {
+                // An inline box takes no vertical margin in layout; its margin box is still
+                // built from the computed values (WPT cssom-geometryutils-getBoxQuads-options).
+                let computed = |name: &str| self.computed_style_value(dom, el, name).trim_end_matches("px").parse::<f64>().unwrap_or(0.0);
+                margin[TOP] = computed("margin-top");
+                margin[BOTTOM] = computed("margin-bottom");
+            }
+            let quads = if q.fragments.is_empty() { vec![q.border] } else { q.fragments };
+            return Some(GeometryBoxes { quads, border: q.border_widths, padding: q.padding, margin, size: (q.width, q.height), inline });
+        }
+        // (`box_quads` synced the layout.) SVG content has the box of its bounding rect, in the
+        // layout units getBoundingClientRect reports (so a quad's bounds equal it exactly).
+        let svg = self.svg_client_rect(dom, el).filter(|_| self.is_visible(dom, el));
+        // So has an element the engine gives no quads (the contents of a `content-visibility:
+        // hidden` box, which getBoundingClientRect still reports): the box it reports, with
+        // the edges of the box it has.
+        let (r, b) = match svg {
+            Some(r) => (r, None),
+            None => {
+                if matches!(self.computed_style_value(dom, el, "display").as_str(), "none" | "contents" | "") {
+                    return None;
+                }
+                let b = self.layout_box(dom, el)?;
+                (self.client_rect(dom, el)?, Some(b))
+            }
+        };
+        let r = r.layout_units();
+        let (x1, y1, x2, y2) = (r.x, r.y, r.x + r.width, r.y + r.height);
+        Some(GeometryBoxes {
+            quads: vec![[x1, y1, x2, y1, x2, y2, x1, y2]],
+            border: b.as_ref().map_or([0.0; 4], |b| b.border),
+            padding: b.as_ref().map_or([0.0; 4], |b| b.padding),
+            margin: [0.0; 4],
+            size: (r.width, r.height),
+            inline: false,
+        })
+    }
+
+    /// [`Layout::geometry_boxes`] of `el`'s `::before` (`pseudo` 1) or `::after` (2) box: `None`
+    /// when it generates none (no `content`, `display: none`).
+    pub fn pseudo_geometry_boxes(&self, dom: &Dom, el: NodeId, pseudo: u8) -> Option<GeometryBoxes> {
+        self.sync_before_rect_query(dom);
+        if !self.is_visible(dom, el) || !matches!(pseudo, 1 | 2) {
+            return None;
+        }
+        let source = self.synced_geometry_source(dom)?;
+        let mut q = source.element_quads(crate::snapshot::pseudo_render_key(el, pseudo))?;
+        // The pseudo-element's box moves as `el`'s content does: by the scroll offsets of `el`
+        // and its ancestors, and the sticky shift of `el`.
+        let (mut dx, mut dy) = self.ancestor_scroll_offset(dom, el);
+        if let Some(&(x, y)) = self.element_scroll.get(&el) {
+            let (kx, ky) = self.scroller_scale(dom, el, (x, y));
+            dx += x as f64 * kx;
+            dy += y as f64 * ky;
+        }
+        let (kx, ky) = self.sticky_shift_lazy(dom, el);
+        let (sx, sy) = if q.fixed { (0.0, 0.0) } else { (self.window_scroll.0 as f64, self.window_scroll.1 as f64) };
+        let (ox, oy) = (kx - sx - dx, ky - sy - dy);
+        for quad in std::iter::once(&mut q.border).chain(q.fragments.iter_mut()) {
+            for i in 0..4 {
+                quad[2 * i] += ox;
+                quad[2 * i + 1] += oy;
+            }
+        }
+        let which = if pseudo == 1 { style::selector_parser::PseudoElement::Before } else { style::selector_parser::PseudoElement::After };
+        let inline = self.computed_pseudo_style_value(dom, el, &which, "display") == "inline";
+        let quads = if q.fragments.is_empty() { vec![q.border] } else { q.fragments };
+        Some(GeometryBoxes { quads, border: q.border_widths, padding: q.padding, margin: q.margin, size: (q.width, q.height), inline })
+    }
+
+    /// `Element.scrollParent()` (CSSOM View): the nearest scroll container of `el`'s containing
+    /// block chain that `el` is a shadow-including descendant of (a scroll container in a shadow
+    /// tree `el` is only slotted into is not one it can see), else the viewport, which
+    /// `scrolling_element` stands for. `None` for an element without a box, the root and the
+    /// scrolling element, and for a fixed box the viewport contains (it never scrolls with it).
+    pub fn scroll_parent(&self, dom: &Dom, el: NodeId, scrolling_element: Option<NodeId>) -> Option<NodeId> {
+        self.sync_before_rect_query(dom);
+        let no_box = |node: NodeId| matches!(self.computed_style_value(dom, node, "display").as_str(), "none" | "contents" | "");
+        if !self.is_visible(dom, el) || no_box(el) {
+            return None;
+        }
+        let root = dom.node_document(el).ok().and_then(|doc| dom.document_element(doc).ok().flatten());
+        if Some(el) == root || Some(el) == scrolling_element {
+            return None;
+        }
+        let mut current = el;
+        // (Bounded by the depth of the flat tree: each step goes to an ancestor.)
+        loop {
+            let position = self.computed_style_value(dom, current, "position");
+            let position = position.trim();
+            // The containing block: the nearest ancestor with a box, or for a fixed or absolute
+            // box the nearest one that contains such boxes.
+            let mut block = flat_parent_element(dom, current);
+            while let Some(candidate) = block {
+                let claims = |f: fn(&ComputedStyle) -> bool| self.style.computed(dom, candidate).is_some_and(|c| f(&c));
+                let contains = match position {
+                    "fixed" => claims(|c| c.contains_fixed),
+                    "absolute" => claims(|c| c.contains_absolute),
+                    _ => true,
+                };
+                if contains && !no_box(candidate) {
+                    break;
+                }
+                block = flat_parent_element(dom, candidate);
+            }
+            let Some(block) = block else {
+                // The viewport is the containing block (the initial one, for an absolute box).
+                return if position == "fixed" { None } else { scrolling_element };
+            };
+            if Some(block) == root {
+                return scrolling_element;
+            }
+            if Some(block) == scrolling_element {
+                return Some(block);
+            }
+            if self.is_scroll_container(dom, block) && dom.shadow_including_contains(block, el) {
+                return Some(block);
+            }
+            current = block;
         }
     }
 

@@ -1462,6 +1462,7 @@ pub(crate) fn wrap_new_html_element<'s>(
 pub(crate) fn define_element_extras(def: &mut ClassDef<Element>) {
     def.method("getBoundingClientRect", 0, |s, n, _a| crate::layout_api::bounding_rect(s, n));
     def.method("getClientRects", 0, |s, n, _a| crate::layout_api::client_rects(s, n));
+    crate::geometry_utils::define(def);
     // The scroll methods return promises (Chrome's `Promise<ScrollResult>`): a bad argument
     // rejects.
     def.promise_method("scrollIntoView", 0, |s, n, a| crate::layout_api::scroll_into_view(s, n, a));
@@ -1937,6 +1938,23 @@ impl JsClass for HtmlElement {
         def.accessor("innerText", crate::layout_api::inner_text, crate::layout_api::set_inner_text);
         def.accessor("outerText", crate::layout_api::inner_text, crate::layout_api::set_outer_text);
         def.getter("offsetParent", crate::layout_api::offset_parent);
+        // CSSOM View (the WPT tests call it as a method).
+        def.method("scrollParent", 0, |s, n, _a| {
+            let page = n.page();
+            crate::animation_events::layout_flush(page, n.id);
+            let parent = {
+                let layout = page.layout();
+                let dom = page.dom.borrow();
+                let doc = dom.node_document(n.id).js()?;
+                let scrolling = if dom.document_data(doc).js()?.quirks == pyro_dom::QuirksMode::Quirks {
+                    dom.body(doc).js()?
+                } else {
+                    dom.document_element(doc).js()?
+                };
+                layout.scroll_parent(&dom, n.id, scrolling)
+            };
+            crate::node::node_value(s, page, parent)
+        });
         def.getter("offsetTop", |s, n| crate::layout_api::metric(s, n, "offsetTop"));
         def.getter("offsetLeft", |s, n| crate::layout_api::metric(s, n, "offsetLeft"));
         def.getter("offsetWidth", |s, n| crate::layout_api::metric(s, n, "offsetWidth"));
