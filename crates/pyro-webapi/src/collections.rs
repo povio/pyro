@@ -3332,6 +3332,14 @@ impl LengthSpace<'_> {
 impl Space for LengthSpace<'_> {
     type V = Vec<(f64, u16)>;
     fn parse(&self, text: &str, _kind: Option<&str>) -> Option<Vec<(f64, u16)>> {
+        // A `calc()` of lengths and percentages (SVG 2 lets any `<length-percentage>` be one): it
+        // is one value however many spaces it has, in user units, its percentages resolved against
+        // the viewport (`by="calc(4% + 8px)"`, WPT `svglength-additive-by-8`).
+        if text.trim().get(..5).is_some_and(|head| head.eq_ignore_ascii_case("calc(")) {
+            let (px, percent) = pyro_dom::computed::resolve_len(text, &pyro_dom::computed::LengthContext::fonts(16.0, 16.0))?;
+            let user = if percent == 0.0 { px } else { px + percent * (self.factor)(2) };
+            return (percent == 0.0 || (self.factor)(2) != 0.0).then(|| vec![(user, 1)]);
+        }
         let lengths: Vec<(f64, u16)> = split_values(text.trim()).into_iter().map(parse_svg_length).collect::<Option<_>>()?;
         (!lengths.is_empty()).then_some(lengths)
     }
