@@ -4089,7 +4089,7 @@ impl Browser {
         // A COOP browsing context group switch (computed here: the commit below cannot see it) never
         // carries pixels across.
         let group_switch = page.child.is_none()
-            && self.page(page.page).map(|p| p.frames.clone()).is_some_and(|host| host.coop_requires_switch(&resource.coop));
+            && self.page(page.page).map(|p| p.frames.clone()).is_some_and(|host| host.coop_requires_switch(&resource.coop, coop_initial_blank));
         if group_switch {
             self.view_transition_blocked_next = Some(page);
         }
