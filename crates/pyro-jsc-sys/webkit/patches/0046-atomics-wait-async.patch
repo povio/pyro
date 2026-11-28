@@ -1,0 +1,42 @@
+Pyro patch 0046: Atomics.waitAsync in an embedder's VM, and its timeout.
+
+JavaScriptCore defines Atomics.waitAsync only for the default VM type, not for the C API's VMs
+(AtomicsObject.cpp), so an embedder had none. Its timeout also ran on RunLoop::currentSingleton() of the
+calling thread, a loop an embedder never runs (the JSCOnly generic RunLoop only runs when someone calls
+RunLoop::run), so a finite timeout never fired. The timeout now runs on a run loop of its own (created on
+the first finite waitAsync); timeoutAsyncWaiter is thread-safe and settles the promise through the VM's
+DeferredWorkTimer, which patch 0040 hands to the embedder to run on the VM's thread.
+
+diff --git a/Source/JavaScriptCore/runtime/AtomicsObject.cpp b/Source/JavaScriptCore/runtime/AtomicsObject.cpp
+index bd7482e3..7d8e8b59 100644
+--- a/Source/JavaScriptCore/runtime/AtomicsObject.cpp
++++ b/Source/JavaScriptCore/runtime/AtomicsObject.cpp
+@@ -92,8 +92,8 @@ void AtomicsObject::finishCreation(VM& vm, JSGlobalObject* globalObject)
+ 
+     JSC_NATIVE_INTRINSIC_FUNCTION_WITHOUT_TRANSITION("pause"_s, atomicsFuncPause, static_cast<unsigned>(PropertyAttribute::DontEnum), 0, ImplementationVisibility::Public, AtomicsPauseIntrinsic);
+ 
+-    if (vm.vmType == VM::VMType::Default)
+-        JSC_NATIVE_INTRINSIC_FUNCTION_WITHOUT_TRANSITION("waitAsync"_s, atomicsFuncWaitAsync, static_cast<unsigned>(PropertyAttribute::DontEnum), 4, ImplementationVisibility::Public, AtomicsWaitAsyncIntrinsic);
++    // Pyro patch 0046: also for the C API's VMs (an embedder's), not only the default VM type.
++    JSC_NATIVE_INTRINSIC_FUNCTION_WITHOUT_TRANSITION("waitAsync"_s, atomicsFuncWaitAsync, static_cast<unsigned>(PropertyAttribute::DontEnum), 4, ImplementationVisibility::Public, AtomicsWaitAsyncIntrinsic);
+     JSC_TO_STRING_TAG_WITHOUT_TRANSITION();
+ }
+ 
+diff --git a/Source/JavaScriptCore/runtime/WaiterListManager.cpp b/Source/JavaScriptCore/runtime/WaiterListManager.cpp
+index 75fbd338..955bae51 100644
+--- a/Source/JavaScriptCore/runtime/WaiterListManager.cpp
++++ b/Source/JavaScriptCore/runtime/WaiterListManager.cpp
+@@ -145,7 +145,12 @@ JSValue WaiterListManager::waitAsyncImpl(JSGlobalObject* globalObject, VM& vm, V
+             list->addLast(listLocker, waiter);
+ 
+             if (timeout != Seconds::infinity()) {
+-                Ref<RunLoop::DispatchTimer> timer = RunLoop::currentSingleton().scheduleTimer(timeout, [this, ptr, waiter = waiter.copyRef()]() mutable {
++                // Pyro patch 0046: on a run loop of its own, not the calling thread's: an embedder's VM thread
++                // never runs its WTF RunLoop, so a timeout scheduled there would never fire. timeoutAsyncWaiter
++                // works from any thread (the list lock, then DeferredWorkTimer::scheduleWorkSoonIfActive, which
++                // tells the embedder to run the VM's deferred work on its own thread).
++                static NeverDestroyed<Ref<RunLoop>> timerRunLoop = RunLoop::create("Atomics.waitAsync timeouts"_s);
++                Ref<RunLoop::DispatchTimer> timer = timerRunLoop.get()->scheduleTimer(timeout, [this, ptr, waiter = waiter.copyRef()]() mutable {
+                     timeoutAsyncWaiter(ptr, WTF::move(waiter));
+                 });
+                 waiter->setTimer(listLocker, WTF::move(timer));

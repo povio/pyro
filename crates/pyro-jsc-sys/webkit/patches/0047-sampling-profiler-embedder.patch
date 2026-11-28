@@ -1,0 +1,47 @@
+Pyro patch 0047: the sampling profiler samples the task that enabled it, and reports where a function starts.
+
+VM::enableSamplingProfiler starts the sampler thread, but the sampler only learns which thread to sample
+(the VM's JavaScript thread) at the next VM entry or JS lock acquisition, so the very task that
+enabled it (an embedder's JS Self-Profiling Profiler constructor, then the script that follows it in the
+same task) was never sampled. enableSamplingProfiler now notices the calling thread, which is
+the thread whose JSLock the C API call holds.
+
+stackTracesAsJSON (JSContextGroupTakeSamplesFromSamplingProfiler) gives each frame the sampled
+"line"/"column" inside the function but not where the function starts, which a ProfilerFrame needs. A frame of
+a function or script (not native, not WebAssembly) also gets "functionStartLine" and "functionStartColumn",
+1-based, from the executable's source range.
+
+diff --git a/Source/JavaScriptCore/runtime/SamplingProfiler.cpp b/Source/JavaScriptCore/runtime/SamplingProfiler.cpp
+index 8f36bd1a..d16acba5 100644
+--- a/Source/JavaScriptCore/runtime/SamplingProfiler.cpp
++++ b/Source/JavaScriptCore/runtime/SamplingProfiler.cpp
+@@ -1110,6 +1110,14 @@ Ref<JSON::Value> SamplingProfiler::stackTracesAsJSON()
+         result->setDouble("line"_s, stackFrame.semanticLocation.lineColumn.line);
+         result->setDouble("column"_s, stackFrame.semanticLocation.lineColumn.column);
+         result->setString("category"_s, tierName(stackFrame));
++        // Pyro patch 0047: where the function (or script) starts, 1-based, as the JS Self-Profiling
++        // ProfilerFrame's line and column are; "line" and "column" above are the sampled position inside it.
++        if (stackFrame.frameType == SamplingProfiler::FrameType::Executable && stackFrame.executable) {
++            if (auto* scriptExecutable = dynamicDowncast<ScriptExecutable>(stackFrame.executable)) {
++                result->setDouble("functionStartLine"_s, scriptExecutable->firstLine());
++                result->setDouble("functionStartColumn"_s, scriptExecutable->startColumn());
++            }
++        }
+         uint32_t flags = 0;
+         if (stackFrame.frameType == SamplingProfiler::FrameType::Executable && stackFrame.executable) {
+             if (auto* executable = dynamicDowncast<FunctionExecutable>(stackFrame.executable); executable && executable->isBuiltinFunction())
+diff --git a/Source/JavaScriptCore/runtime/VM.cpp b/Source/JavaScriptCore/runtime/VM.cpp
+index 92c4973c..de97ede4 100644
+--- a/Source/JavaScriptCore/runtime/VM.cpp
++++ b/Source/JavaScriptCore/runtime/VM.cpp
+@@ -745,6 +745,10 @@ void VM::enableSamplingProfiler()
+     RefPtr profiler = samplingProfiler();
+     if (!profiler)
+         profiler = &ensureSamplingProfiler(Stopwatch::create());
++    // Pyro patch 0047: the thread that enables the profiler is the one that runs this VM's script (the
++    // embedder's JS thread). Without this the sampler learns its thread at the next VM entry or lock
++    // acquisition, so the task that enabled it (a Profiler constructor's) went unsampled.
++    profiler->noticeCurrentThreadAsJSCExecutionThread();
+     profiler->start();
+ }
+ 
