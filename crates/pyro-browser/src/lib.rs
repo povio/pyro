@@ -1511,6 +1511,7 @@ impl Browser {
             let origin = origin.to_owned();
             let _ = handle.post(move |browser: &mut Browser| browser.clear_origin_storage(id, &origin));
         })));
+        client.set_dbsc_keys(Some(pyro_webapi::dbsc_keys()));
         if let Some(c) = self.contexts.iter_mut().find(|c| c.id == id) {
             c.loader = Some(Rc::new(NetLoader::new(client.clone())));
             c.net = Some(client);

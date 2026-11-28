@@ -40,6 +40,9 @@ use crate::zstd::Zstd;
 
 #[path = "websocket.rs"]
 pub mod websocket;
+// Device Bound Session Credentials' requests (registration, refresh); the state is `crate::dbsc`.
+#[path = "dbsc_io.rs"]
+mod dbsc_io;
 
 /// Consumer of one request's events; wrap it to post to the browser loop.
 ///
@@ -424,6 +427,10 @@ struct Shared {
     /// Where `Clear-Site-Data: "storage"` goes (called on the network thread with the serialized origin of the
     /// response; the embedder posts the clearing to wherever the storage lives).
     clear_storage: Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
+    /// Device Bound Session Credentials: this context's sessions and the key maker.
+    dbsc: Mutex<crate::dbsc::State>,
+    /// Whether `dbsc` holds a session: until then no request looks at it.
+    dbsc_active: std::sync::atomic::AtomicBool,
     epoch: Instant,
     /// `Security.setIgnoreCertificateErrors`: HTTPS requests skip certificate
     /// verification (handshake signatures are still checked).
@@ -653,22 +660,7 @@ impl Shared {
         // (`same_origin` is the hop's response tainting being "basic": `includes_credentials`.)
         let send_cookies = includes_credentials(req.hop_credentials(same_origin), same_origin);
         if send_cookies && !req.cross_site_prefetch && !h.contains_key(header::COOKIE) && !cookies_blocked(req, &req.url) {
-            let top = matches!(req.destination, Destination::Document);
-            let safe = matches!(req.method, Method::GET | Method::HEAD);
-            let ancestor = cookie_partition_cross_site(req, &req.url);
-            let ctx = if !top && (req.cross_site_ancestor || req.destination == Destination::Iframe && ancestor) {
-                SiteContext::CrossSite
-            } else if req.mode == RequestMode::Navigate && req.origin.is_none() {
-                SiteContext::SameSite
-            } else if req.origin.is_some() && origin_url.is_none() {
-                if top && safe {
-                    SiteContext::CrossSiteTopLevelSafe
-                } else {
-                    SiteContext::CrossSite
-                }
-            } else {
-                site_context(origin_url, &req.url, top, safe)
-            };
+            let (ctx, ancestor) = cookie_site_context(req, origin_url);
             let cookie = {
                 let mut jar = jar_of(req, cookies).lock().unwrap();
                 if jar.is_empty() {
@@ -755,6 +747,29 @@ fn jar_of<'a>(req: &'a Request, client: &'a Mutex<CookieJar>) -> &'a Mutex<Cooki
 /// every request of a context that set no rule.
 fn cookies_blocked(request: &Request, url: &Url) -> bool {
     request.defaults.cookie_blocking.as_ref().is_some_and(|b| b.blocks(url))
+}
+
+/// The SameSite context a request's cookies are chosen in, and whether it runs below a cross-site
+/// ancestor (the partition test): shared by the `Cookie` header and Device Bound Session
+/// Credentials' "is a bound cookie missing from this request".
+fn cookie_site_context(req: &Request, origin_url: Option<&Url>) -> (SiteContext, bool) {
+    let top = matches!(req.destination, Destination::Document);
+    let safe = matches!(req.method, Method::GET | Method::HEAD);
+    let ancestor = cookie_partition_cross_site(req, &req.url);
+    let ctx = if !top && (req.cross_site_ancestor || req.destination == Destination::Iframe && ancestor) {
+        SiteContext::CrossSite
+    } else if req.mode == RequestMode::Navigate && req.origin.is_none() {
+        SiteContext::SameSite
+    } else if req.origin.is_some() && origin_url.is_none() {
+        if top && safe {
+            SiteContext::CrossSiteTopLevelSafe
+        } else {
+            SiteContext::CrossSite
+        }
+    } else {
+        site_context(origin_url, &req.url, top, safe)
+    };
+    (ctx, ancestor)
 }
 
 fn cookie_partition_cross_site(request: &Request, url: &Url) -> bool {
@@ -900,6 +915,8 @@ impl NetClient {
             client_hints: Mutex::default(),
             prefetch_clears: Mutex::default(),
             clear_storage: Mutex::default(),
+            dbsc: Mutex::default(),
+            dbsc_active: std::sync::atomic::AtomicBool::new(false),
             epoch: Instant::now(),
             ignore_certificate_errors: std::sync::atomic::AtomicBool::new(false),
             proxy,
@@ -1035,6 +1052,11 @@ impl NetClient {
     /// the network thread, before the response reaches its consumer; `None`: the type is ignored.
     pub fn set_clear_storage_sink(&self, sink: Option<Arc<dyn Fn(&str) + Send + Sync>>) {
         *self.inner.shared.clear_storage.lock().unwrap() = sink;
+    }
+    /// Where the key pairs of Device Bound Session Credentials come from; `None` (the default):
+    /// `Secure-Session-Registration` is ignored.
+    pub fn set_dbsc_keys(&self, keys: Option<Arc<dyn crate::dbsc::KeyFactory>>) {
+        self.inner.shared.dbsc.lock().unwrap_or_else(|e| e.into_inner()).keys = keys;
     }
     /// Network.clearBrowserCache: drops every HTTP cache entry of this context.
     pub fn clear_http_cache(&self) {
@@ -2470,6 +2492,36 @@ impl Io {
                     None,
                 ),
             };
+            // Device Bound Session Credentials: a session whose bound cookie is missing holds this
+            // request until its refresh ran (§8.5), then the cookies are chosen again.
+            if decided.is_none()
+                && self.shared.dbsc_active.load(Ordering::Relaxed)
+                && matches!(req.url.scheme(), "http" | "https")
+                && includes_credentials(req.hop_credentials(basic_tainting), basic_tainting)
+                && !req.cross_site_prefetch
+                && req.defaults.ephemeral_cookies.is_none()
+                && !req.headers.contains_key(header::COOKIE)
+                && !cookies_blocked(&req, &req.url)
+                && self.dbsc_refresh_hop(&req, origin_url.as_ref()).await
+            {
+                let fresh = self.shared.build_headers(
+                    &self.cookies,
+                    &req,
+                    referrer.referrer.as_ref(),
+                    origin_url.as_ref(),
+                    cors_cross,
+                    site,
+                    basic_tainting,
+                );
+                match fresh.get(header::COOKIE) {
+                    Some(v) => {
+                        headers.insert(header::COOKIE, v.clone());
+                    }
+                    None => {
+                        headers.remove(header::COOKIE);
+                    }
+                }
+            }
             let cache_mode = self.shared.cache_mode(&req, &mut headers);
             // The request as sent, made for each consumer (the observers here,
             // an interceptor below) instead of copied for both up front.
@@ -3013,7 +3065,11 @@ impl Io {
             }
             // pyro: the same decision as the cookies sent (`includes_credentials`): a tainted hop
             // (a no-cors chain that went through another origin) neither sends nor stores.
-            self.store_cookies(&req, &url, &resp_headers, includes_credentials(req.hop_credentials(basic_tainting), basic_tainting));
+            let stores_cookies = includes_credentials(req.hop_credentials(basic_tainting), basic_tainting);
+            self.store_cookies(&req, &url, &resp_headers, stores_cookies);
+            // Device Bound Session Credentials: a registration, a pushed challenge, or the end of
+            // sessions (`Clear-Site-Data`) in this response.
+            self.dbsc_response(&req, &url, &resp_headers, stores_cookies).await;
             // Network Error Logging: this exchange (each redirect hop and each revalidation is one) is reported
             // when a policy of the origin asks for it; its `Report-To` and `NEL` headers count first. A response
             // the HTTP cache serves never gets here.
@@ -3305,6 +3361,11 @@ impl Io {
                 }
                 // (A credentialless context keeps its cookies in an ephemeral jar and its storage in partitions
                 // this sink cannot name: it clears neither the persistent context's origin storage.)
+                // Device Bound Session Credentials end with the data they protect, under the same conditions
+                // as the origin's own (not a third-party partition's, not a credentialless context's).
+                if !cross_site && req.defaults.ephemeral_cookies.is_none() && self.shared.dbsc_active.load(Ordering::Relaxed) {
+                    self.dbsc_end_sessions(&url, clear.cookies, clear.storage);
+                }
                 if clear.storage && !cross_site && req.defaults.ephemeral_cookies.is_none() {
                     let sink = self.shared.clear_storage.lock().unwrap().clone();
                     if let Some(sink) = sink {

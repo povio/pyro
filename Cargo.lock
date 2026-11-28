@@ -2963,6 +2963,7 @@ dependencies = [
  "rustc-hash 2.1.3",
  "rustls",
  "ruzstd",
+ "serde_json",
  "sha1",
  "sha2",
  "tokio",

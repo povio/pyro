@@ -7,6 +7,7 @@ mod client_hints;
 pub use client_hints::{ClientHintsMeta, HintDelegation};
 mod dictionary;
 pub mod client;
+pub mod dbsc;
 pub mod connection_allowlist;
 pub mod cookies;
 pub mod cors;
@@ -40,6 +41,7 @@ pub use client::{
     NetSettings, PausedRequest, PausedResponse, RequestCanceller, RequestInfo, ResponseDecision, ResponseSink,
 };
 pub use cookies::CookieJar;
+pub use dbsc::{KeyFactory, SessionKey};
 pub use nel::{NelBody, NelReport, ReportingSink};
 /// HTTP types used by Request/ResponseHead for native consumers.
 pub use http;
