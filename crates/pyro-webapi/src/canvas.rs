@@ -1801,8 +1801,10 @@ fn layout_text(c: &ContextData, text: &str, state: &State) -> pyro_canvas::text:
         lang: lang.as_deref(),
         variant_caps: font.variant_caps,
         kerning: state.font_kerning != "none",
-        // fillText and measureText keep reading the paragraph direction from the text.
-        rtl: None,
+        // The paragraph direction is the context's `direction` (a canvas's CSS one when
+        // `inherit`), not the first strong character's: Chromium's canvas text, and what the
+        // clusters of `TextMetrics` (text_api.rs) are shaped with, so both agree with measureText.
+        rtl: Some(is_rtl(c, state)),
     };
     let (key, faces) = canvas_web_faces(page, &font.family);
     pyro_canvas::text::layout_with_faces(text, &style, key, &faces)
