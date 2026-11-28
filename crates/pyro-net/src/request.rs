@@ -251,6 +251,9 @@ pub struct RequestDefaults {
     /// The requesting document's `<meta http-equiv="Accept-CH">` / `"Delegate-CH"` elements (its parser's):
     /// the hints they enable for this request (`None`: the document has none).
     pub ch_meta: Option<std::sync::Arc<crate::client_hints::ClientHintsMeta>>,
+    /// The requesting top-level document's `Permissions-Policy` delegation of client hints to other
+    /// origins (`ch-device-memory=*`); `None`: its header names none.
+    pub ch_delegation: Option<std::sync::Arc<crate::client_hints::HintDelegation>>,
 }
 
 #[derive(Clone, Debug)]

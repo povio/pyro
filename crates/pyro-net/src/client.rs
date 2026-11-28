@@ -555,6 +555,13 @@ impl Shared {
                 let denied = req.defaults.ch_denied.as_deref().map_or(&[][..], |v| v.as_slice());
                 self.client_hints.lock().unwrap().add_to_unless(&req.url, default_agent, denied, &mut h);
             }
+            // Another origin's request: the hints the requesting top-level document's own `Permissions-Policy`
+            // header delegates to it (a document that names no `ch-*` feature delegates nothing).
+            if let Some(delegation) = req.defaults.ch_delegation.as_deref() {
+                if !same_origin && req.destination != Destination::Document && !req.cross_site_prefetch && !req.defaults.no_accept_ch {
+                    self.client_hints.lock().unwrap().add_delegated(&req.url, delegation, default_agent, &mut h);
+                }
+            }
             // The document's own `<meta http-equiv="Accept-CH">` / `"Delegate-CH"` elements: its requests, not a
             // navigation's, which a meta cannot reach.
             if let Some(meta) = req.defaults.ch_meta.as_deref() {

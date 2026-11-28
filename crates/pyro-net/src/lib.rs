@@ -4,7 +4,7 @@
 mod auth;
 mod cache;
 mod client_hints;
-pub use client_hints::ClientHintsMeta;
+pub use client_hints::{ClientHintsMeta, HintDelegation};
 mod dictionary;
 pub mod client;
 pub mod connection_allowlist;

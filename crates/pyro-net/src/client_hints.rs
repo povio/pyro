@@ -265,6 +265,30 @@ impl Store {
         })
     }
 
+    /// Client Hints delegation: adds to `h` the hints the requesting top-level document's origin asked
+    /// for (`delegation.top_origin`) that its `Permissions-Policy` header allows for a request to `url`'s
+    /// (other) origin. A hint whose feature the header does not name, or names for other origins, is not sent.
+    pub(crate) fn add_delegated(
+        &self,
+        url: &Url,
+        delegation: &HintDelegation,
+        ua: bool,
+        h: &mut HeaderMap,
+    ) {
+        let target = url.origin().ascii_serialization();
+        if target == delegation.top_origin {
+            return;
+        }
+        let Some(hints) = self.by_origin.get(&delegation.top_origin) else { return };
+        for &name in hints {
+            if delegation.allows(&policy_feature(name), &target) {
+                if let Some(v) = value(name, ua) {
+                    h.entry(HeaderName::from_static(name)).or_insert(v);
+                }
+            }
+        }
+    }
+
     /// Adds the hints `url`'s origin asked for to `h` (a header the request has keeps its value).
     pub(crate) fn add_to(&self, url: &Url, ua: bool, h: &mut HeaderMap) {
         self.add_to_unless(url, ua, &[], h)
@@ -282,6 +306,23 @@ impl Store {
                 h.entry(HeaderName::from_static(name)).or_insert(v);
             }
         }
+    }
+}
+
+/// The Client Hints a top-level document's `Permissions-Policy` header delegates to other origins
+/// (`ch-device-memory=*`, `ch-dpr=("https://b.test")`): the origin whose `Accept-CH` set the document's
+/// requests draw on, and per `ch-*` feature the origins (or all) allowed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HintDelegation {
+    /// The document's serialized origin.
+    pub top_origin: String,
+    /// `(feature, everyone, origins)`.
+    pub features: Vec<(String, bool, Vec<String>)>,
+}
+
+impl HintDelegation {
+    fn allows(&self, feature: &str, target: &str) -> bool {
+        self.features.iter().any(|(f, star, origins)| f == feature && (*star || origins.iter().any(|o| o == target)))
     }
 }
 
@@ -445,6 +486,31 @@ mod tests {
         assert!(h.is_empty());
         meta.add_to(&b, Some("https://a.test"), false, false, true, &[], &mut h);
         assert!(h.contains_key("sec-ch-viewport-width") && !h.contains_key("downlink") && !h.contains_key("sec-ch-dpr"));
+    }
+
+    #[test]
+    fn permissions_policy_delegates_the_top_origins_hints() {
+        let top = Url::parse("https://a.test/x").unwrap();
+        let mut store = Store::default();
+        store.response(&top, &headers(&["sec-ch-device-memory, sec-ch-dpr"]), true, true);
+        let delegation = HintDelegation {
+            top_origin: "https://a.test".to_owned(),
+            features: vec![
+                ("ch-device-memory".to_owned(), true, Vec::new()),
+                ("ch-dpr".to_owned(), false, vec!["https://c.test".to_owned()]),
+            ],
+        };
+        let b = Url::parse("https://b.test/y").unwrap();
+        let mut h = HeaderMap::new();
+        store.add_delegated(&b, &delegation, true, &mut h);
+        assert!(h.contains_key("sec-ch-device-memory") && !h.contains_key("sec-ch-dpr"));
+        let mut h = HeaderMap::new();
+        store.add_delegated(&Url::parse("https://c.test/").unwrap(), &delegation, true, &mut h);
+        assert!(h.contains_key("sec-ch-dpr"));
+        // The top origin itself is the Accept-CH path's, not delegation's.
+        let mut h = HeaderMap::new();
+        store.add_delegated(&top, &delegation, true, &mut h);
+        assert!(h.is_empty());
     }
 
     #[test]

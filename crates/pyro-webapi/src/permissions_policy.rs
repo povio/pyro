@@ -454,6 +454,24 @@ pub(crate) fn denied_client_hints(page: &PageDom) -> Option<std::sync::Arc<Vec<S
     (!denied.is_empty()).then(|| std::sync::Arc::new(denied))
 }
 
+/// The Client Hints this top-level document's `Permissions-Policy` header delegates to other origins
+/// (`ch-device-memory=*`, `ch-dpr=("https://b.test")`), for its requests to them (`None`: the header
+/// names no `ch-*` feature, a nested frame's policy is its container's business, or the origin is opaque).
+pub fn client_hint_delegation(page: &PageDom) -> Option<std::sync::Arc<pyro_net::HintDelegation>> {
+    let policy = page.permissions_policy.borrow();
+    if !policy.declared.keys().any(|k| k.starts_with("ch-")) || page.is_nested_frame() {
+        return None;
+    }
+    let top_origin = policy.origin.clone()?;
+    let features: Vec<(String, bool, Vec<String>)> = policy
+        .declared
+        .iter()
+        .filter(|(name, _)| name.starts_with("ch-") && !policy.disabled.iter().any(|d| d == &name.as_str()))
+        .map(|(name, d)| (name.clone(), d.allowlist.star, d.allowlist.origins.clone()))
+        .collect();
+    Some(std::sync::Arc::new(pyro_net::HintDelegation { top_origin, features }))
+}
+
 /// [`feature_allowed`] for a use of `feature` by script of the realm `s` of `page`: also queues
 /// the `permissions-policy-violation` report when the use is refused (`disposition: "enforce"`),
 /// or would be by the report-only policy (`"report"`).

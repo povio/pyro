@@ -33,6 +33,7 @@ impl UserAgentOverride {
             no_accept_ch: false,
             ch_denied: None,
             ch_meta: None,
+            ch_delegation: None,
         })
     }
 }
@@ -212,6 +213,7 @@ impl PageDom {
             no_accept_ch: identity.no_accept_ch,
             ch_denied: crate::permissions_policy::denied_client_hints(self),
             ch_meta: self.client_hints_meta(),
+            ch_delegation: crate::permissions_policy::client_hint_delegation(self),
             ..identity.defaults.clone()
         };
         drop(identity);

@@ -590,6 +590,7 @@ impl ResourceLoader for NetLoader {
                     }
                     // Its `<meta http-equiv="Accept-CH">` / `"Delegate-CH"` hints, for this request.
                     req.defaults.ch_meta = d.client_hints_meta();
+                    req.defaults.ch_delegation = pyro_webapi::permissions_policy::client_hint_delegation(d);
                 }
                 // A credentialless document's requests (and its frames' navigations) use the
                 // cookie jar of its anonymous partition, never the normal one. Taken from the frame
