@@ -984,7 +984,7 @@ diff -ruN a/device/mod.rs b/device/mod.rs
          self.used_root_font_size.store(true, Ordering::Relaxed);
 diff -ruN a/device/servo.rs b/device/servo.rs
 --- a/device/servo.rs	2026-11-14 22:08:19
-+++ b/device/servo.rs	2026-11-28 18:09:30
++++ b/device/servo.rs	2026-11-28 20:05:28
 @@ -33,12 +33,37 @@
  use parking_lot::RwLock;
  use servo_arc::Arc;
@@ -2953,7 +2953,7 @@ diff -ruN a/properties/helpers.mako.rs b/properties/helpers.mako.rs
                  self.${shorthand.sub_properties[i].ident},
 diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 --- a/properties/longhands.toml	2026-11-11 19:55:57
-+++ b/properties/longhands.toml	2026-11-27 22:59:03
++++ b/properties/longhands.toml	2026-11-28 20:48:00
 @@ -129,7 +129,6 @@
  type = "ColorOrAuto"
  initial = "generics::color::ColorOrAuto::Auto"
@@ -3678,7 +3678,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +type = "InterestDelay"
 +initial = "computed::InterestDelay::normal()"
 +struct = "ui"
-+animation_type = "discrete"
++animation_type = "normal"
 +spec = "https://open-ui.org/components/interest-invokers.explainer/"
  affects = ""
  
@@ -3686,7 +3686,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +type = "InterestDelay"
 +initial = "computed::InterestDelay::normal()"
 +struct = "ui"
-+animation_type = "discrete"
++animation_type = "normal"
 +spec = "https://open-ui.org/components/interest-invokers.explainer/"
 +affects = ""
 +
@@ -7017,7 +7017,7 @@ diff -ruN a/rule_cache.rs b/rule_cache.rs
              .entry(rules)
 diff -ruN a/servo/media_features.rs b/servo/media_features.rs
 --- a/servo/media_features.rs	2026-11-11 19:55:57
-+++ b/servo/media_features.rs	2026-11-28 18:09:30
++++ b/servo/media_features.rs	2026-11-28 20:05:28
 @@ -7,8 +7,12 @@
  use crate::derives::*;
  use crate::queries::feature::{AllowsRanges, Evaluator, FeatureFlags, QueryFeatureDescription};
@@ -7548,7 +7548,7 @@ diff -ruN a/servo/restyle_damage.rs b/servo/restyle_damage.rs
          !self.transform.0.is_empty()
 diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
 --- a/servo/selector_parser.rs	2026-11-11 19:55:57
-+++ b/servo/selector_parser.rs	2026-11-28 18:58:51
++++ b/servo/selector_parser.rs	2026-11-28 20:48:01
 @@ -24,7 +24,6 @@
  use selectors::attr::{AttrSelectorOperation, CaseSensitivity, NamespaceConstraint};
  use selectors::parser::SelectorParseErrorKind;
@@ -7876,12 +7876,10 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
          result
      }
  
-@@ -166,8 +400,58 @@
-     #[inline]
-     pub fn is_marker(&self) -> bool {
+@@ -168,6 +402,56 @@
          *self == PseudoElement::Marker
-+    }
-+
+     }
+ 
 +    /// pyro: whether this pseudo-element is `::scroll-marker`.
 +    #[inline]
 +    pub fn is_scroll_marker(&self) -> bool {
@@ -7921,8 +7919,8 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
 +        } else {
 +            self.clone()
 +        }
-     }
- 
++    }
++
 +    /// State used when cascading a custom scrollbar for a physical axis.
 +    pub fn scrollbar_orientation(&self) -> Option<NonTSPseudoClass> {
 +        match self {
@@ -8029,10 +8027,11 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              || matches!(
                  self,
                  Self::Placeholder
-@@ -357,6 +679,14 @@
+@@ -356,7 +678,22 @@
+             )
      }
  }
- 
++
 +/// pyro: the element state `:target-current` matches. Servo has no state of its own for it; this
 +/// Gecko devtools bit is never set by Servo.
 +pub const TARGET_CURRENT: ElementState = ElementState::STYLEEDITOR_TRANSITIONING;
@@ -8040,11 +8039,18 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
 +pub const TARGET_BEFORE: ElementState = ElementState::DEVTOOLS_HIGHLIGHTED;
 +/// pyro: the element state `:target-after` matches (a Gecko-only bit Servo never sets otherwise).
 +pub const TARGET_AFTER: ElementState = ElementState::REVEALED;
+ 
++// pyro: interest invokers (html/semantics/interestfor). Two media bits Servo never sets stand for
++// the states (a block of its own, apart from the ones above).
++/// pyro: the element state `:interest-source` matches (an invoker that has interest).
++pub const INTEREST_SOURCE: ElementState = ElementState::BUFFERING;
++/// pyro: the element state `:interest-target` matches (the target of an invoker that has interest).
++pub const INTEREST_TARGET: ElementState = ElementState::STALLED;
 +
  /// The type used for storing `:lang` arguments.
  pub type Lang = Box<str>;
  
-@@ -364,6 +694,25 @@
+@@ -364,6 +701,25 @@
  #[derive(Clone, Debug, Eq, Hash, MallocSizeOf, PartialEq, ToCss, ToShmem)]
  pub struct CustomState(pub AtomIdent);
  
@@ -8070,7 +8076,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
  /// A non tree-structural pseudo-class.
  /// See https://drafts.csswg.org/selectors-4/#structural-pseudos
  #[derive(Clone, Debug, Eq, Hash, MallocSizeOf, PartialEq, ToShmem)]
-@@ -376,6 +725,9 @@
+@@ -376,6 +732,9 @@
      /// The :state` pseudo-class.
      CustomState(CustomState),
      Default,
@@ -8080,17 +8086,21 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
      Defined,
      Disabled,
      Enabled,
-@@ -395,6 +747,9 @@
+@@ -395,6 +754,13 @@
      MozMeterSubOptimum,
      MozMeterSubSubOptimum,
      MozTopmostModal,
 +    /// pyro: `:-pyro-active-view-transition-scope` (UA sheets only): an element whose
 +    /// element-scoped view transition is active (css-view-transitions-2).
 +    PyroActiveViewTransitionScope,
++    /// pyro: `:interest-source`, the invoker of an interest invoker pair that has interest.
++    InterestSource,
++    /// pyro: `:interest-target`, the target of an invoker that has interest.
++    InterestTarget,
      Open,
      Optional,
      OutOfRange,
-@@ -405,6 +760,17 @@
+@@ -405,6 +771,17 @@
      Required,
      ServoNonZeroBorder,
      Target,
@@ -8108,7 +8118,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
      UserInvalid,
      UserValid,
      Valid,
-@@ -417,11 +783,24 @@
+@@ -417,11 +794,24 @@
          matches!(*self, NonTSPseudoClass::Active | NonTSPseudoClass::Hover)
      }
  
@@ -8134,17 +8144,15 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
          )
      }
  
-@@ -439,8 +818,22 @@
-         if let Lang(ref lang) = *self {
-             dest.write_str(":lang(")?;
+@@ -441,6 +831,20 @@
              serialize_identifier(lang, dest)?;
-+            return dest.write_char(')');
-+        }
+             return dest.write_char(')');
+         }
 +        if let Dir(ref dir) = *self {
 +            dest.write_str(":dir(")?;
 +            serialize_identifier(dir, dest)?;
-             return dest.write_char(')');
-         }
++            return dest.write_char(')');
++        }
 +        if let HasSlotted(ref argument) = *self {
 +            dest.write_str(":has-slotted")?;
 +            if let Some(argument) = argument {
@@ -8157,7 +8165,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
  
          dest.write_str(match *self {
              Self::Active => ":active",
-@@ -471,6 +864,7 @@
+@@ -471,21 +875,29 @@
              Self::MozMeterSubOptimum => ":-moz-meter-sub-optimum",
              Self::MozMeterSubSubOptimum => ":-moz-meter-sub-sub-optimum",
              Self::MozTopmostModal => ":-moz-topmost-modal",
@@ -8165,7 +8173,12 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              Self::Open => ":open",
              Self::Optional => ":optional",
              Self::OutOfRange => ":out-of-range",
-@@ -481,11 +875,16 @@
+             Self::PlaceholderShown => ":placeholder-shown",
++            Self::InterestSource => ":interest-source",
++            Self::InterestTarget => ":interest-target",
+             Self::PopoverOpen => ":popover-open",
+             Self::ReadOnly => ":read-only",
+             Self::ReadWrite => ":read-write",
              Self::Required => ":required",
              Self::ServoNonZeroBorder => ":-servo-nonzero-border",
              Self::Target => ":target",
@@ -8183,7 +8196,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
          })
      }
  }
-@@ -518,6 +917,7 @@
+@@ -518,20 +930,32 @@
              Self::MozMeterSubOptimum => ElementState::SUB_OPTIMUM,
              Self::MozMeterSubSubOptimum => ElementState::SUB_SUB_OPTIMUM,
              Self::MozTopmostModal => ElementState::TOPMOST_MODAL,
@@ -8191,7 +8204,11 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              Self::Open => ElementState::OPEN,
              Self::Optional => ElementState::OPTIONAL_,
              Self::OutOfRange => ElementState::OUTOFRANGE,
-@@ -527,11 +927,20 @@
+             Self::PlaceholderShown => ElementState::PLACEHOLDER_SHOWN,
++            Self::InterestSource => INTEREST_SOURCE,
++            Self::InterestTarget => INTEREST_TARGET,
+             Self::PopoverOpen => ElementState::POPOVER_OPEN,
+             Self::ReadOnly => ElementState::READONLY,
              Self::ReadWrite => ElementState::READWRITE,
              Self::Required => ElementState::REQUIRED,
              Self::Target => ElementState::URLTARGET,
@@ -8213,7 +8230,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
                  ElementState::empty()
              },
          }
-@@ -567,6 +976,11 @@
+@@ -567,6 +991,11 @@
      /// The style of the originating element in order to evaluate @container
      /// size queries affecting pseudo-elements.
      pub originating_element_style: Option<&'a ComputedValues>,
@@ -8225,7 +8242,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
  }
  
  impl ::selectors::SelectorImpl for SelectorImpl {
-@@ -621,7 +1035,9 @@
+@@ -621,7 +1050,9 @@
          let pseudo_class = match_ignore_ascii_case! { &name,
              "active" => NonTSPseudoClass::Active,
              "any-link" => NonTSPseudoClass::AnyLink,
@@ -8236,7 +8253,13 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              "checked" => NonTSPseudoClass::Checked,
              "default" => NonTSPseudoClass::Default,
              "defined" => NonTSPseudoClass::Defined,
-@@ -646,6 +1062,12 @@
+@@ -642,10 +1073,18 @@
+             "out-of-range" => NonTSPseudoClass::OutOfRange,
+             "placeholder-shown" => NonTSPseudoClass::PlaceholderShown,
+             "popover-open" => NonTSPseudoClass::PopoverOpen,
++            "interest-source" => NonTSPseudoClass::InterestSource,
++            "interest-target" => NonTSPseudoClass::InterestTarget,
+             "read-only" => NonTSPseudoClass::ReadOnly,
              "read-write" => NonTSPseudoClass::ReadWrite,
              "required" => NonTSPseudoClass::Required,
              "target" => NonTSPseudoClass::Target,
@@ -8249,7 +8272,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              "user-invalid" => NonTSPseudoClass::UserInvalid,
              "user-valid" => NonTSPseudoClass::UserValid,
              "valid" => NonTSPseudoClass::Valid,
-@@ -669,6 +1091,14 @@
+@@ -669,6 +1108,14 @@
                  }
                  NonTSPseudoClass::MozTopmostModal
              },
@@ -8264,7 +8287,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              "-servo-nonzero-border" => {
                  if !self.in_user_agent_stylesheet() {
                      return Err(ParseError::custom(
-@@ -687,16 +1117,39 @@
+@@ -687,15 +1134,38 @@
          &self,
          name: &str,
          parser: &mut CssParser<'i>,
@@ -8281,7 +8304,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              "state" => {
                  let result = AtomIdent::from(parser.expect_ident()?.as_ref());
                  NonTSPseudoClass::CustomState(CustomState(result))
-             },
++            },
 +            "dir" => {
 +                NonTSPseudoClass::Dir(parser.expect_ident()?.to_ascii_lowercase().into())
 +            },
@@ -8302,11 +8325,10 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
 +                    return Err(ParseError::custom(SelectorParseErrorKind::UnexpectedIdent));
 +                }
 +                NonTSPseudoClass::HasSlotted(Some(HasSlottedArgument(list)))
-+            },
+             },
              _ => return Err(ParseError::custom(SelectorParseErrorKind::UnexpectedIdent)),
          };
- 
-@@ -714,8 +1167,26 @@
+@@ -714,8 +1184,26 @@
              "first-letter" => FirstLetter,
              "first-line" if crate::pref!("layout.css.first-line.enabled") => FirstLine,
              "marker" => Marker,
@@ -8333,7 +8355,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              "placeholder" => Placeholder,
              "-servo-text-control-inner-container" => {
                  if !self.in_user_agent_stylesheet() {
-@@ -776,6 +1247,43 @@
+@@ -776,6 +1264,43 @@
          Ok(pseudo_element)
      }
  
@@ -11271,7 +11293,7 @@ diff -ruN a/substitution/function.rs b/substitution/function.rs
 +}
 diff -ruN a/substitution/mod.rs b/substitution/mod.rs
 --- a/substitution/mod.rs	2026-11-11 19:55:57
-+++ b/substitution/mod.rs	2026-11-28 18:40:35
++++ b/substitution/mod.rs	2026-11-28 20:31:28
 @@ -7,6 +7,8 @@
  
  pub mod attr;
@@ -11325,14 +11347,30 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
          let end = num::NonZeroUsize::new(
              input.position().byte_index() - context.input_start.byte_index()
                  + context.missing_closing_characters.len(),
-@@ -148,8 +165,25 @@
-         } else {
-             additional_delimiters | Delimiter::Comma | Delimiter::CurlyBracketBlock
-         };
--        let value = Self::parse_internal(input, context, delimiters)?;
--        Ok((value, input.slice_from(start_position)))
-+        let mut value = Self::parse_internal(input, context, delimiters)?;
-+        let slice = input.slice_from(start_position);
+@@ -161,13 +178,40 @@
+     input: &mut Parser,
+     context: &mut SubstitutionParserContext,
+ ) -> Result<Option<ArbitraryDeclarationValue>, ParseError> {
++    parse_optional_fallback_with_syntax(input, context, true)
++}
++
++fn parse_optional_fallback_with_syntax(
++    input: &mut Parser,
++    context: &mut SubstitutionParserContext,
++    is_non_strict: bool,
++) -> Result<Option<ArbitraryDeclarationValue>, ParseError> {
+     if input.try_parse(|input| input.expect_comma()).is_ok() {
+-        let (fallback, _) = ArbitraryDeclarationValue::parse_free_form(
++        let (mut fallback, slice) = ArbitraryDeclarationValue::parse_free_form(
+             input,
+             context,
+             Delimiter::None,
+-            /* is_non_strict */ true,
++            is_non_strict,
+         )?;
++        // pyro: only a var()/env()/attr() fallback ends at its last token (not the values of
++        // if() and function arguments, which keep what they are given).
++        let value = &mut fallback;
 +        // pyro: a fallback ends at its last token: the whitespace (a newline before the closing
 +        // parenthesis of a formatted `var(--x,\n  "a"\n)`) is no part of it (CSS Values 5
 +        // § 2.2 trims <declaration-value> of a function argument; Chrome does as well; WPT
@@ -11349,33 +11387,10 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
 +                value.end = end;
 +            }
 +        }
-+        Ok((value, slice))
-     }
- 
-     fn is_empty(&self) -> bool {
-@@ -161,12 +195,20 @@
-     input: &mut Parser,
-     context: &mut SubstitutionParserContext,
- ) -> Result<Option<ArbitraryDeclarationValue>, ParseError> {
-+    parse_optional_fallback_with_syntax(input, context, true)
-+}
-+
-+fn parse_optional_fallback_with_syntax(
-+    input: &mut Parser,
-+    context: &mut SubstitutionParserContext,
-+    is_non_strict: bool,
-+) -> Result<Option<ArbitraryDeclarationValue>, ParseError> {
-     if input.try_parse(|input| input.expect_comma()).is_ok() {
-         let (fallback, _) = ArbitraryDeclarationValue::parse_free_form(
-             input,
-             context,
-             Delimiter::None,
--            /* is_non_strict */ true,
-+            is_non_strict,
-         )?;
          Ok(Some(fallback))
      } else {
-@@ -200,16 +242,29 @@
+         let state = input.state();
+@@ -200,16 +244,29 @@
      context: &mut SubstitutionParserContext,
      references: &mut References,
  ) -> Result<(TokenSerializationType, TokenSerializationType), ParseError> {
@@ -11405,7 +11420,7 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
          let prev_token_type = last_token_type;
          let serialization_type = token.serialization_type();
          last_token_type = serialization_type;
-@@ -270,12 +325,15 @@
+@@ -270,12 +327,15 @@
              },
              Token::Function(ref name) => {
                  let substitution_kind = SubstitutionFunctionKind::from_ident(name).ok();
@@ -11424,7 +11439,7 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
                          input.expect_exhausted()?;
                          input_end_position = Some(input.position());
                          Ok(function)
-@@ -289,7 +347,13 @@
+@@ -289,7 +349,13 @@
                      // Bubble up flags from our nested values, so we know what we might reference
                      // from the outer scope.
                      function.for_each_unparsed_value(|value| {
@@ -11439,7 +11454,7 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
                      });
                      prev_reference_index = Some(references.refs.len());
                      references.refs.push(SubstitutionFunctionReference {
-@@ -439,12 +503,18 @@
+@@ -439,12 +505,18 @@
  /// A substitution function along with the data specific to it.
  #[derive(Clone, Debug, MallocSizeOf, PartialEq, ToShmem)]
  pub enum SubstitutionFunction {
@@ -11458,7 +11473,7 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
  }
  
  impl SubstitutionFunction {
-@@ -456,7 +526,9 @@
+@@ -456,7 +528,9 @@
          context: &mut SubstitutionParserContext,
      ) -> Result<Self, ParseError> {
          Ok(match kind {
@@ -11469,7 +11484,7 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
              SubstitutionFunctionKind::Env => Self::Env(EnvFunction::parse(input, context)?),
              SubstitutionFunctionKind::Attr => Self::Attr(AttrFunction::parse(input, context)?),
          })
-@@ -466,7 +538,7 @@
+@@ -466,7 +540,7 @@
      #[inline]
      pub fn reference_flags(&self) -> ReferenceFlags {
          match self {
@@ -11478,7 +11493,7 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
              Self::Env(..) => ReferenceFlags::ENV,
              Self::Attr(..) => ReferenceFlags::ATTR,
          }
-@@ -478,7 +550,10 @@
+@@ -478,7 +552,10 @@
          context: &mut SubstitutionReplacementContext<'a, '_, '_, '_>,
      ) -> Result<Substitution<'a>, ()> {
          match self {
@@ -11490,7 +11505,7 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
              Self::Env(function) => function.replace(source, context),
              Self::Attr(function) => function.replace(source, context),
          }
-@@ -491,7 +566,9 @@
+@@ -491,7 +568,9 @@
          F: FnMut(&ArbitraryDeclarationValue),
      {
          match self {
@@ -11501,7 +11516,7 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
              Self::Env(function) => function.for_each_unparsed_value(f),
              Self::Attr(function) => function.for_each_unparsed_value(f),
          }
-@@ -545,6 +622,25 @@
+@@ -545,6 +624,25 @@
  }
  
  impl ReferenceFlags {
@@ -11527,7 +11542,7 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
      fn from_unit(value: &CowRcStr) -> Self {
          // For registered properties, any reference to font-relative dimensions
          // make it dependent on font-related properties.
-@@ -646,7 +742,7 @@
+@@ -646,7 +744,7 @@
      }
  
      #[inline(always)]
@@ -11536,7 +11551,7 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
          let mut taint = Self::default();
          taint.push(0, end);
          taint
-@@ -750,6 +846,15 @@
+@@ -750,6 +848,15 @@
      pub computed_context: &'b computed::Context<'c>,
      /// Tracks the attributes queried by `attr()`.
      pub attribute_tracker: &'b mut AttributeTracker<'t>,
@@ -11552,7 +11567,7 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
      /// The custom properties currently being resolved, for cycle detection.
      pub seen: SmallVec<[Name; 8]>,
  }
-@@ -770,6 +875,11 @@
+@@ -770,6 +877,11 @@
              computed_context,
              attribute_tracker,
              seen: SmallVec::new(),
@@ -11564,7 +11579,7 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
          }
      }
  
-@@ -849,6 +959,7 @@
+@@ -849,6 +961,7 @@
              }
  
              let substitution = reference.function.replace(source, self)?;
@@ -12401,13 +12416,33 @@ diff -ruN a/values/animated/transform.rs b/values/animated/transform.rs
      fn animate_mismatched_transforms(
 diff -ruN a/values/computed/animation.rs b/values/computed/animation.rs
 --- a/values/computed/animation.rs	2026-11-11 19:55:57
-+++ b/values/computed/animation.rs	2026-11-23 06:58:46
-@@ -23,6 +23,9 @@
++++ b/values/computed/animation.rs	2026-11-28 20:48:00
+@@ -23,6 +23,29 @@
  /// A computed value for the `animation-duration` property.
  pub type AnimationDuration = generics::GenericAnimationDuration<Time>;
  
 +/// A computed value for `interest-delay-start` and `interest-delay-end`.
 +pub type InterestDelay = generics::GenericInterestDelay<Time>;
++
++/// The delays animate as times (`normal` against a time is discrete) and an animated time stays
++/// in the property's `<time [0s,∞]>` range: an interpolation past the ends (a negative progress,
++/// an overshooting easing) clamps at 0s (WPT html/semantics/interestfor/interestfor-css-properties).
++impl crate::values::animated::ToAnimatedValue for InterestDelay {
++    type AnimatedValue = Self;
++
++    #[inline]
++    fn to_animated_value(self, _: &crate::values::animated::Context) -> Self {
++        self
++    }
++
++    #[inline]
++    fn from_animated_value(animated: Self) -> Self {
++        match animated {
++            Self::Time(ref t) if t.seconds() < 0. => Self::Time(Time::from_seconds(0.)),
++            other => other,
++        }
++    }
++}
 +
  impl AnimationDuration {
      /// Returns the amount of seconds this time represents.
@@ -13718,6 +13753,17 @@ diff -ruN a/values/computed/text.rs b/values/computed/text.rs
  /// A computed value for the `hyphenate-character` property.
  pub type HyphenateLimitChars = GenericHyphenateLimitChars<CSSInteger>;
  
+diff -ruN a/values/computed/time.rs b/values/computed/time.rs
+--- a/values/computed/time.rs	2026-11-11 19:55:57
++++ b/values/computed/time.rs	2026-11-28 20:48:00
+@@ -17,6 +17,7 @@
+ #[derive(
+     Animate,
+     Clone,
++    ComputeSquaredDistance,
+     Copy,
+     Debug,
+     Deserialize,
 diff -ruN a/values/computed/ui.rs b/values/computed/ui.rs
 --- a/values/computed/ui.rs	2026-11-11 19:55:57
 +++ b/values/computed/ui.rs	2026-11-19 11:59:16
@@ -13732,17 +13778,26 @@ diff -ruN a/values/computed/ui.rs b/values/computed/ui.rs
  
 diff -ruN a/values/generics/animation.rs b/values/generics/animation.rs
 --- a/values/generics/animation.rs	2026-11-11 19:55:57
-+++ b/values/generics/animation.rs	2026-11-23 06:58:46
-@@ -31,7 +31,51 @@
- }
++++ b/values/generics/animation.rs	2026-11-28 20:48:00
+@@ -7,6 +7,7 @@
+ use crate::Zero;
+ use crate::derives::*;
+ use crate::typed_om::{KeywordValue, ToTyped, TypedValue};
++use crate::values::animated::ToAnimatedZero;
+ use crate::values::generics::length::GenericLengthPercentageOrAuto;
+ use crate::values::specified::animation::{
+     ScrollAxis, ScrollFunction, TimelineName, TimelineRangeName,
+@@ -32,6 +33,64 @@
  
  pub use self::GenericAnimationDuration as AnimationDuration;
-+
+ 
 +/// The `interest-delay-start` and `interest-delay-end` properties: `normal | <time [0s,∞]>`.
 +///
 +/// https://open-ui.org/components/interest-invokers.explainer/
 +#[derive(
++    Animate,
 +    Clone,
++    ComputeSquaredDistance,
 +    Copy,
 +    Debug,
 +    MallocSizeOf,
@@ -13760,13 +13815,25 @@ diff -ruN a/values/generics/animation.rs b/values/generics/animation.rs
 +    /// The time value, <time [0s,∞]>.
 +    Time(T),
 +}
- 
++
 +pub use self::GenericInterestDelay as InterestDelay;
 +
 +impl<T> InterestDelay<T> {
 +    /// Returns the `normal` value.
 +    pub fn normal() -> Self {
 +        Self::Normal
++    }
++}
++
++/// `normal` has no zero to add to, a time has its own (the interpolation of two times is
++/// `Animate`d by the time; `normal` against a time is discrete).
++impl<T: ToAnimatedZero> ToAnimatedZero for InterestDelay<T> {
++    #[inline]
++    fn to_animated_zero(&self) -> Result<Self, ()> {
++        match *self {
++            Self::Normal => Err(()),
++            Self::Time(ref t) => Ok(Self::Time(t.to_animated_zero()?)),
++        }
 +    }
 +}
 +
@@ -17254,7 +17321,7 @@ diff -ruN a/values/specified/column.rs b/values/specified/column.rs
  #[derive(
 diff -ruN a/values/specified/counters.rs b/values/specified/counters.rs
 --- a/values/specified/counters.rs	2026-11-11 19:55:57
-+++ b/values/specified/counters.rs	2026-11-15 09:17:37
++++ b/values/specified/counters.rs	2026-11-28 20:05:29
 @@ -165,7 +165,7 @@
          let mut alt_start = None;
          loop {
