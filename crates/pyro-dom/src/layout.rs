@@ -5000,8 +5000,24 @@ impl Layout {
                         continue;
                     }
                     for node in preferred.into_iter().flatten() {
-                        let holders: Vec<SnapBox> =
-                            peers[axis].iter().copied().filter(|(a, _)| dom.is_connected(*a).unwrap_or(false) && dom.contains(*a, node).unwrap_or(false)).collect();
+                        // (One out of the snapport on the other axis cannot be the target a focus prefers.)
+                        let port = match scroller {
+                            Some(el) => {
+                                let r = self.bounding_client_rect(dom, el);
+                                [(r.left(), r.left() + r.width), (r.top(), r.top() + r.height)]
+                            }
+                            None => [(0.0, self.inner_width() as f64), (0.0, self.inner_height() as f64)],
+                        };
+                        let in_port = |a: NodeId| {
+                            let r = self.bounding_client_rect(dom, a);
+                            let (lo, hi) = if axis == 0 { (r.top(), r.top() + r.height) } else { (r.left(), r.left() + r.width) };
+                            hi >= port[1 - axis].0 && lo <= port[1 - axis].1
+                        };
+                        let holders: Vec<SnapBox> = peers[axis]
+                            .iter()
+                            .copied()
+                            .filter(|(a, _)| dom.is_connected(*a).unwrap_or(false) && dom.contains(*a, node).unwrap_or(false) && in_port(*a))
+                            .collect();
                         let innermost = holders
                             .iter()
                             .copied()
