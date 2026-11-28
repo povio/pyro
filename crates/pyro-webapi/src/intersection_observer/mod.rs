@@ -22,6 +22,8 @@ type Occluders = Option<(((u64, u64, u32, u32), u64), Rc<Vec<(NodeId, Vec<Rect>)
 #[derive(Default)]
 pub(crate) struct BindingState {
     occluders: RefCell<Occluders>,
+    /// Elements the occluder scan has read in all (diagnostics: `PageDom::intersection_occluder_scanned`).
+    occluder_scanned: Cell<u64>,
     owner: RefCell<Weak<PageDom>>,
     observers: RefCell<Vec<Weak<Observer>>>,
     // Active and pending observers must survive JS GC. Explicit page/realm
@@ -35,6 +37,9 @@ pub(crate) struct BindingState {
 impl BindingState {
     pub(crate) fn has_observers(&self) -> bool {
         !self.observers.borrow().is_empty()
+    }
+    pub(crate) fn occluder_scanned(&self) -> u64 {
+        self.occluder_scanned.get()
     }
 }
 struct NodeLease {

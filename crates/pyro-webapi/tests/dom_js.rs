@@ -2997,6 +2997,33 @@ fn resize_observer_boxes_follow_the_targets_writing_mode_zoom_and_inline_box() {
 }
 
 #[test]
+fn intersection_observer_v2_occluder_scan_is_bounded_and_idle_without_tracking() {
+    // 60,000 elements, one with a shadow: the scan of a tracking observer reads at most 20,000 of them
+    // per layout change, nothing without a tracking observer or while the layout stays as it was.
+    let mut html = String::from("<body style='margin:0'><div id=t style='width:50px;height:50px'></div>");
+    for _ in 0..60_000 {
+        html.push_str("<i></i>");
+    }
+    html.push_str("<div id=s style='width:10px;height:10px;box-shadow:0 0 0 5px red'></div></body>");
+    let e = env(&html);
+    let tasks = Rc::new(ObserverTasks::default());
+    e.page.set_hooks(Some(tasks.clone()));
+    eval(&e.main, "var t=document.getElementById('t'); new IntersectionObserver(()=>{}).observe(t); 'ok'");
+    e.page.after_task();
+    tasks.drain();
+    assert_eq!(e.page.intersection_occluder_scanned(), 0, "no tracking observer: no scan");
+    eval(&e.main, "new IntersectionObserver(()=>{}, {trackVisibility: true, delay: 100}).observe(t); 'ok'");
+    e.page.after_task();
+    tasks.drain();
+    let first = e.page.intersection_occluder_scanned();
+    assert!(first > 0 && first <= 20_000, "{first}");
+    e.page.after_task();
+    tasks.drain();
+    assert_eq!(e.page.intersection_occluder_scanned(), first, "an unchanged layout is not scanned again");
+    e.page.dispose();
+}
+
+#[test]
 fn element_metrics_are_whole_pixels_like_chromium() {
     // Gap 36: a chip label reported scrollWidth 44.7135000001 > clientWidth
     // 44.7135 and was taken for truncated. Chromium's scroll, client and

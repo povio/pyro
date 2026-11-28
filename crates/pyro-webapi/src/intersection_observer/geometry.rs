@@ -276,10 +276,10 @@ fn occluders(page: &PageDom, dom: &pyro_dom::Dom, layout: &pyro_dom::layout::Lay
     let (mut scanned, mut node) = (0, dom.first_child(doc).ok().flatten());
     while let Some(n) = node {
         if dom.element(n).is_ok() {
-            scanned += 1;
-            if scanned > OCCLUDER_SCAN || found.len() >= OCCLUDERS_KEPT {
+            if scanned >= OCCLUDER_SCAN || found.len() >= OCCLUDERS_KEPT {
                 break;
             }
+            scanned += 1;
             let rects = layout.shadow_rects(dom, n);
             if !rects.is_empty() {
                 found.push((n, rects));
@@ -302,6 +302,7 @@ fn occluders(page: &PageDom, dom: &pyro_dom::Dom, layout: &pyro_dom::layout::Lay
             }
         };
     }
+    page.intersections.occluder_scanned.set(page.intersections.occluder_scanned.get() + scanned as u64);
     let list = Rc::new(found);
     *page.intersections.occluders.borrow_mut() = Some((key, list.clone()));
     list

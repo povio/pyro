@@ -2985,6 +2985,12 @@ impl PageDom {
         self.resizes.pending_work_state()
     }
 
+    /// Elements IntersectionObserver v2's occluder scan has read so far (diagnostics/tests): none
+    /// without a `trackVisibility` observer, at most 20,000 per layout change with one.
+    pub fn intersection_occluder_scanned(&self) -> u64 {
+        self.intersections.occluder_scanned()
+    }
+
     /// Wrappers of active ResizeObservers kept alive (diagnostics/tests).
     pub fn resize_observer_pins(&self) -> usize {
         self.resizes.pins.borrow().len()
