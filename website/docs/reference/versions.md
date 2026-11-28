@@ -1,6 +1,6 @@
 # Changelog and versions
 
-Pyro ships as one npm package, `@povio/pyro`, that holds the SDK, the `pyro` CLI and the native browsers. Every release is cut from a Git tag; this page lists the channels, the platforms, how to pin a version and what changed in recent releases.
+Pyro ships as the npm package `@povio/pyro`, that holds the SDK and the `pyro` CLI, and one package per platform with the native browser, installed with it as optional dependencies. Every release is cut from a Git tag; this page lists the channels, the platforms, how to pin a version and what changed in recent releases.
 
 ## Package
 
@@ -43,10 +43,10 @@ npm view @povio/pyro dist-tags
 
 | Platform | Browser in the package | Fork mode |
 | --- | --- | --- |
-| macOS 14+ arm64 (Apple silicon) | `native/darwin-arm64`, patched JavaScriptCore | Yes |
-| macOS 14+ x64 (Intel) | `native/darwin-x64`, system JavaScriptCore | No |
-| Linux x64, glibc 2.39+ (Ubuntu 24.04, Debian 13, Fedora 40 or newer) | `native/linux-x64`, patched JavaScriptCore, ICU bundled in `lib/` | Yes |
-| Linux arm64, glibc 2.39+ | `native/linux-arm64`, patched JavaScriptCore, ICU bundled in `lib/` | Yes |
+| macOS 14+ arm64 (Apple silicon) | `@povio/pyro-darwin-arm64`, patched JavaScriptCore | Yes |
+| macOS 14+ x64 (Intel) | `@povio/pyro-darwin-x64`, system JavaScriptCore | No |
+| Linux x64, glibc 2.39+ (Ubuntu 24.04, Debian 13, Fedora 40 or newer) | `@povio/pyro-linux-x64`, patched JavaScriptCore, ICU bundled in `lib/` | Yes |
+| Linux arm64, glibc 2.39+ | `@povio/pyro-linux-arm64`, patched JavaScriptCore, ICU bundled in `lib/` | Yes |
 
 Linux builds ship since v0.0.27 (on npm since 0.0.28). Release Linux binaries have no source-line debug information. The Intel macOS binary is cross-compiled on Apple silicon and runs in CI in the npm smoke test, on GitHub's `macos-15-intel` runner.
 

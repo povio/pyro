@@ -17,19 +17,28 @@ Push a tag `vX.Y.Z` (or `vX.Y.Z-rc.N`) on the commit to release. The
 - exports the patched JavaScriptCore source (`scripts/release/jsc-source.sh`);
 - assembles, signs and checks the three archives (`scripts/release/assemble.sh`);
 - tests the client against the extracted ARM64 browsers;
-- publishes the npm package and creates the GitHub release with all six assets
-  and generated notes, then downloads them and verifies the checksums.
+- publishes the five npm packages (the four platform packages first, `@povio/pyro` last) and
+  creates the GitHub release with all six assets and generated notes, then
+  downloads them and verifies the checksums.
 
 A release candidate tag makes a GitHub prerelease and publishes to npm `next`.
 Linux release executables have debug information removed from staged copies
 before bundle tests; build outputs and runtime symbols are retained. Published
-Linux binaries therefore do not include source-line debug information. The
-combined npm tarball must fit the workflow's 185 MiB compressed-size budget. The
-registry takes the package in one base64-encoded request and has a size limit:
-it accepted 195,675,050 bytes (0.0.50-rc.6) and rejected 204,910,000 bytes with
-`413 Payload Too Large` (0.0.50-rc.8), so the budget stays under the largest
-size known to be accepted. To fit, the npm package's four browsers have no
-symbol table (macOS copies are signed again with the JIT entitlement), and the
+Linux binaries therefore do not include source-line debug information. The npm
+release is five packages: `@povio/pyro` (JavaScript only, about 0.5 MB) and
+`@povio/pyro-darwin-arm64`, `-darwin-x64`, `-linux-arm64`, `-linux-x64`, each
+holding one browser in the layout the monolithic package had under
+`native/<platform>-<arch>/` (`pyro`, and on Linux `lib/` with the ICU libraries
+beside it, found through the binary's `$ORIGIN/lib` rpath). `@povio/pyro` lists the four as
+`optionalDependencies` at exactly its own version, and its client resolves the
+browser from the installed one (`packages/pyro/src/binary.ts`). The registry takes a package in one
+base64-encoded request and has a size limit: it accepted 195,675,050 bytes
+(0.0.50-rc.6) and rejected 204,910,000 bytes with `413 Payload Too Large`
+(0.0.50-rc.8). Every tarball must stay under the workflow's 185 MiB ceiling, and
+each package has a budget of its own in the `package` job (measured sizes, gzip -9:
+darwin-arm64 40.1 MB, darwin-x64 35.2 MB, linux-arm64 55.3 MB, linux-x64 58.0 MB,
+thin 0.55 MB). The four browsers have no
+symbol table (macOS copies are signed again with the JIT entitlement), and every
 tarball is recompressed with `zopfli --i5` (gzip format, about 3% smaller than `gzip -9`). Each build job smoke-runs its stripped
 copy where the runner can execute it (`eval` in a page; on macOS also the
 signature and the allow-jit entitlement), so a broken copy fails the release
@@ -66,8 +75,9 @@ finds the build cached. macOS (`jsc.yml`) and each Linux architecture (`jsc-linu
 independent: neither platform waits for the other's JSC build. Tags still build stamped release binaries and run all
 package/archive checks; they do not reuse an unstamped CI browser.
 
-The npm package's arm64 browser is the fork build, with the patched
-JavaScriptCore linked into it; its Intel browser is the standard build. Every release archive's client therefore carries the fork browser, but
+The `@povio/pyro-darwin-arm64` browser is the fork build, with the patched
+JavaScriptCore linked into it (the PGO build of the `fork` job, as before); the
+Linux packages carry the PGO Linux builds; the `@povio/pyro-darwin-x64` browser is the standard build. Every release archive's client therefore carries the fork browser, but
 launches the browser of its own archive first.
 `lp-m1` has no Rosetta 2, so the cross-compiled Intel browser first runs in the
 npm smoke test, on GitHub's `macos-15-intel` runner (the one macOS job left on a
@@ -102,9 +112,9 @@ shim and timer integration, and is linked into the binary. Build the browser and
 its Cargo linker/signing configuration applies. Keep each completed build in a
 separate staging location before building another variant.
 
-Stage both standard macOS binaries in `packages/pyro/native/` as
-described in [NPM_PUBLISHING.md](NPM_PUBLISHING.md), then use
-`scripts/pack-test-client.sh OUT_DIR` once. Unpack that exact resulting TGZ as
+Use `scripts/pack-test-client.sh OUT_DIR` once; the client is the thin
+`@povio/pyro` package, which needs no staged browser (the archive's own browser
+sits beside it and is found first). Unpack that exact resulting TGZ as
 `pyro-client/` beside the browser in every platform archive. Keep `LICENSE`
 and `NOTICE` in each archive. Signing must affect staged copies, never the
 original build outputs.

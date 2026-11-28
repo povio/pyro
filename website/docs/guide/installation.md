@@ -1,6 +1,6 @@
 # Installation
 
-Pyro is one npm package, `@povio/pyro`. It contains the browser binaries, the `pyro` CLI and the TypeScript client. Installing it runs no install scripts and downloads nothing else.
+Pyro is one npm package, `@povio/pyro`. It contains the `pyro` CLI and the TypeScript client; the browser binary is in a per-platform package (`@povio/pyro-darwin-arm64`, `-darwin-x64`, `-linux-arm64`, `-linux-x64`) that your package manager installs with it, as an optional dependency, for the machine it runs on. Installing it runs no install scripts and downloads nothing from anywhere but the npm registry.
 
 ::: info Formerly Lightningpanda
 Pyro was called Lightningpanda up to version 0.0.33, published as `@povio/lightning-panda` with the `lightningpanda` command. The rename moved every name, with no aliases: class `Pyro`, `PYRO_*` environment variables, the `Pyro.*` CDP domain, `@povio/pyro/wright` and `pyro run` for Playwright tests. These docs use the new names. See [Versions](/reference/versions#renamed-from-lightningpanda) for the full mapping.
@@ -65,18 +65,47 @@ Other operating systems, including Windows, can use the client against a browser
 
 ## What is bundled
 
-The package carries one browser per platform under `native/`:
+One browser per platform, each in its own package, pinned to exactly the version of `@povio/pyro`:
 
-| Directory | Platform | JavaScriptCore | Fork mode |
+| Package | Platform | JavaScriptCore | Fork mode |
 | --- | --- | --- | --- |
-| `native/darwin-arm64/` | macOS, Apple silicon | patched build, linked into the binary | yes |
-| `native/darwin-x64/` | macOS, Intel | macOS system framework | no |
-| `native/linux-x64/` | Linux x64 | patched build, linked into the binary; its ICU libraries in `lib/` | yes |
-| `native/linux-arm64/` | Linux arm64 | patched build, linked into the binary; its ICU libraries in `lib/` | yes |
+| `@povio/pyro-darwin-arm64` | macOS, Apple silicon | patched build, linked into the binary | yes |
+| `@povio/pyro-darwin-x64` | macOS, Intel | macOS system framework | no |
+| `@povio/pyro-linux-x64` | Linux x64 (glibc) | patched build, linked into the binary; its ICU libraries in `lib/` | yes |
+| `@povio/pyro-linux-arm64` | Linux arm64 (glibc) | patched build, linked into the binary; its ICU libraries in `lib/` | yes |
+
+An install downloads only the package of its own platform (28 to 58 MB instead of all four).
 
 Every bundled browser is built with rendering enabled: layout, screenshots and PDF work out of the box. Fork mode (`serve --fork`) needs the patched JavaScriptCore, which is why the Intel macOS build does not have it. See [Fork mode](/guide/fork-mode).
 
-The package has no `os` restriction in `package.json`, so it installs everywhere. On an unsupported platform, launching a local browser fails with a clear error; connecting to a remote one still works.
+`@povio/pyro` itself has no `os` restriction, so it installs everywhere; the platform packages do, so they install only where they run. On an unsupported platform, launching a local browser fails with a clear error; connecting to a remote one still works.
+
+### Installing for another platform {#another-platform}
+
+The package manager picks the platform package by the machine that runs the install. That is wrong when the install happens somewhere else than the run: a Docker image built on a Mac for Linux, a `node_modules` baked on CI for a different server, a lockfile used on another OS. Ask for the target's package explicitly:
+
+::: code-group
+
+```sh [npm]
+npm install --os=linux --cpu=x64 --libc=glibc
+# or: npm_config_os=linux npm_config_cpu=x64 npm_config_libc=glibc npm install
+```
+
+```sh [bun]
+bun install --os=linux --cpu=x64
+```
+
+```json [pnpm (package.json)]
+{ "pnpm": { "supportedArchitectures": { "os": ["linux"], "cpu": ["x64"], "libc": ["glibc"] } } }
+```
+
+:::
+
+To have several platforms in one `node_modules`, give a list or `*` (`--os='*' --cpu='*'` with npm and Bun). Do not use `--omit=optional` or `--no-optional`: it leaves out the browser, and Pyro then fails with `the package @povio/pyro-<platform>-<arch> is not installed`. Installing on the machine that runs Pyro, with a lockfile that npm wrote on a current version (11 or newer is safest, since older npm versions dropped the other platforms' entries from a lockfile written on one platform), needs no flags.
+
+::: warning Upgrading from a version with the browsers inside `@povio/pyro`
+Before the per-platform packages, `node_modules/@povio/pyro/native/<platform>/pyro` held every browser. Scripts that read that path must use `node_modules/@povio/pyro-<platform>-<arch>/pyro` (the same layout: `lib/` beside it on Linux) or, better, `PYRO_BIN`. An install that omits optional dependencies, an offline mirror and a vendored `node_modules` must now include the platform package too.
+:::
 
 ## Verify the install
 
@@ -117,7 +146,8 @@ bunx pyro eval -e 'console.log(navigator.userAgent)'
 1. the `bin` option (`Pyro.launch({ bin })`, or `use: { pyro: { bin } }` in a Playwright config);
 2. the `PYRO_BIN` environment variable;
 3. a `pyro` binary next to the package folder, as in a GitHub release archive, where the client folder `pyro-client/` sits beside the browser;
-4. the bundled binary for the current platform and architecture.
+4. the `pyro` of the `@povio/pyro-<platform>-<arch>` package for the current platform and architecture;
+5. `native/<platform>-<arch>/pyro` inside `@povio/pyro` (a development build with the browser staged by hand; no release package has it).
 
 The CLI and `launch()` never fall back to another `pyro` on your `PATH`. Set `PYRO_BIN` to use a browser you built from source or downloaded separately:
 
@@ -126,7 +156,7 @@ PYRO_BIN=/opt/pyro/pyro bunx pyro run
 ```
 
 ::: warning Copying binaries on macOS
-The macOS binaries are signed ad hoc with the `com.apple.security.cs.allow-jit` entitlement. Without it, JavaScriptCore runs every script in its interpreter, which is much slower. Copying the file keeps the signature; re-signing it, or stripping it, removes the entitlement. Copy the whole `native/<platform>/` directory, including `lib/` on Linux. See [Platforms](/guide/platforms#the-jit-entitlement-on-macos) for how to re-sign.
+The macOS binaries are signed ad hoc with the `com.apple.security.cs.allow-jit` entitlement. Without it, JavaScriptCore runs every script in its interpreter, which is much slower. Copying the file keeps the signature; re-signing it, or stripping it, removes the entitlement. Copy the whole `@povio/pyro-<platform>-<arch>` directory, including `lib/` on Linux. See [Platforms](/guide/platforms#the-jit-entitlement-on-macos) for how to re-sign.
 :::
 
 ## Remote browsers

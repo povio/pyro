@@ -53,7 +53,7 @@ EOF
 codesign -f -s - --entitlements jit.entitlements path/to/pyro
 ```
 
-When you copy a browser out of the package, copy its whole `native/<platform>/` directory: the Linux builds load ICU libraries from the `lib/` directory next to the binary.
+When you copy a browser out of the package, copy its whole `node_modules/@povio/pyro-<platform>-<arch>/` directory: the Linux builds load ICU libraries from the `lib/` directory next to the binary.
 
 ## Windows
 

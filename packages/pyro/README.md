@@ -824,17 +824,44 @@ npx pyro serve --port 9222
 
 For release candidates, install `@povio/pyro@next`.
 
-The package bundles browsers for **macOS 14+ on Apple Silicon and Intel** and
-**Linux x64 and arm64 (glibc 2.39+, e.g. Ubuntu 24.04)**, with
-layout, screenshots and PDF rendering enabled. No Rust toolchain, install
-scripts or binary downloads are needed. The API supports Node.js 22+ and Bun;
+The browser comes as a per-platform package, installed with `@povio/pyro` as an
+optional dependency: `@povio/pyro-darwin-arm64`, `-darwin-x64`, `-linux-arm64`
+and `-linux-x64` (**macOS 14+ on Apple Silicon and Intel**, **Linux x64 and
+arm64 with glibc 2.39+, e.g. Ubuntu 24.04**), with layout, screenshots and PDF
+rendering enabled. Your package manager fetches only the one that matches the
+machine (28 to 58 MB). No Rust toolchain, install scripts or binary downloads
+from outside the npm registry are needed. The API supports Node.js 22+ and Bun;
 Bun loads TypeScript sources, while Node loads compiled JavaScript and types.
 On other operating systems, use `Pyro.connect()` with a remote
 browser. Installing/importing the client does not launch a local browser.
 
 `Pyro.launch()` selects `bin`, then `$PYRO_BIN`, then the
-browser beside the package in a release archive, then the bundled browser for
-the current architecture. The CLI also respects `$PYRO_BIN`.
+browser beside the package in a release archive, then the browser of the
+installed platform package for the current platform and architecture (then a
+`native/<platform>-<arch>/pyro` inside this package, which only a development
+build has). The CLI also respects `$PYRO_BIN`.
+
+**Do not omit optional dependencies.** `npm install --omit=optional`,
+`--no-optional` and `--ignore-optional` leave the browser out, and Pyro then
+stops with an error that names the missing `@povio/pyro-<platform>-<arch>`
+package. The same happens when `node_modules` or the lockfile comes from another
+platform: a macOS install copied into a Linux Docker image, or a `node_modules`
+baked on CI for a different server. Install on the machine that runs Pyro, or
+for another platform say which one:
+
+```sh
+npm install --os=linux --cpu=x64 --libc=glibc          # or npm_config_os=linux npm_config_cpu=x64 npm_config_libc=glibc
+bun install --os=linux --cpu=x64
+# pnpm: "pnpm": { "supportedArchitectures": { "os": ["linux"], "cpu": ["x64"], "libc": ["glibc"] } } in package.json
+```
+
+Migrating from a version that bundled the browsers (up to 0.0.x before the
+split): nothing changes for `import`, `npx pyro` or `Pyro.launch()`. Code that
+reads `node_modules/@povio/pyro/native/<platform>/pyro` must read
+`node_modules/@povio/pyro-<platform>-<arch>/pyro` (same layout, `lib/` beside it
+on Linux) or use `PYRO_BIN`. Offline mirrors and vendored `node_modules` need the
+platform packages too. Commit lockfiles written by a current npm (11 or newer):
+older versions could drop the other platforms' entries.
 
 On Apple silicon the bundled browser is the **fork-capable build** with its
 patched JavaScriptCore included, so `args: ['--fork']` works without a separate
