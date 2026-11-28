@@ -2273,6 +2273,11 @@ pub enum BreakBetween {
     Right,
     /// pyro: `column` (CSS Fragmentation 3), forces a column break.
     Column,
+    /// css-break-4 `recto`: a forced page break to a right page (the page side follows the root's
+    /// direction and writing mode), forcing the page break like `page` does here.
+    Recto,
+    /// css-break-4 `verso`: a forced page break to a left page.
+    Verso,
 }
 
 impl BreakBetween {
@@ -2288,9 +2293,12 @@ impl BreakBetween {
             BreakBetween::Auto | BreakBetween::Avoid | BreakBetween::Left | BreakBetween::Right => {
                 Ok(break_value)
             },
-            BreakBetween::Page | BreakBetween::AvoidPage | BreakBetween::AvoidColumn | BreakBetween::Column => {
-                Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError))
-            },
+            BreakBetween::Page
+            | BreakBetween::AvoidPage
+            | BreakBetween::AvoidColumn
+            | BreakBetween::Column
+            | BreakBetween::Recto
+            | BreakBetween::Verso => Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError)),
         }
     }
 
@@ -2307,7 +2315,12 @@ impl BreakBetween {
                 self.to_css(dest)
             },
             BreakBetween::Page => dest.write_str("always"),
-            BreakBetween::Always | BreakBetween::AvoidPage | BreakBetween::AvoidColumn | BreakBetween::Column => Ok(()),
+            BreakBetween::Always
+            | BreakBetween::AvoidPage
+            | BreakBetween::AvoidColumn
+            | BreakBetween::Column
+            | BreakBetween::Recto
+            | BreakBetween::Verso => Ok(()),
         }
     }
 }
