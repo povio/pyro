@@ -78,6 +78,12 @@ struct PreloadSlot {
     waiter: Option<crate::loader::FetchDone>,
     /// A request took the fetch (while pending); the entry leaves the table when it completes.
     consumed: bool,
+    /// Duplicate preloads of this shape (a `Link` header's and a `<link>`'s) that wait for the
+    /// outcome of this fetch instead of making their own.
+    followers: Vec<crate::loader::FetchDone>,
+    /// The document's service worker controller epoch when the fetch started: another controller
+    /// (`clients.claim()`) would have answered it differently, so the response is not reused.
+    epoch: u32,
 }
 
 impl Preloads {
@@ -739,12 +745,23 @@ impl Browser {
         );
         let shape = if kept && !self.preload_governed(page, &request) { crate::speculate::Shape::of(self, &request) } else { None };
         let Some(shape) = shape else { return self.fetch_document_resource(page, loader, request, finish) };
-        let slot = Rc::new(RefCell::new(PreloadSlot::default()));
+        let slot = Rc::new(RefCell::new(PreloadSlot { epoch: self.sw_epoch(page), ..PreloadSlot::default() }));
         {
             let Some(mut doc) = self.doc_mut(page) else { return None };
-            // A link of the same shape already preloads (or holds) it: this one is a plain fetch,
-            // answered from the HTTP cache or the other's response as the network allows.
-            if doc.preloads.fetched.len() >= MAX_PRELOADS || doc.preloads.fetched.contains_key(&shape) {
+            // A link of the same shape already preloads (or holds) it: this one waits for that
+            // fetch's outcome (or takes a copy of what it holds) instead of fetching again.
+            if let Some(first) = doc.preloads.fetched.get(&shape).cloned() {
+                let held = first.borrow().result.clone();
+                match held {
+                    Some(resource) => {
+                        drop(doc);
+                        self.scheduler().post(TaskSource::Networking, move |b| finish(b, Ok(resource)));
+                    }
+                    None => first.borrow_mut().followers.push(finish),
+                }
+                return None;
+            }
+            if doc.preloads.fetched.len() >= MAX_PRELOADS {
                 drop(doc);
                 return self.fetch_document_resource_with(page, loader, request, finish, false);
             }
@@ -772,7 +789,9 @@ impl Browser {
     fn preload_governed(&self, page: FrameKey, request: &FetchRequest) -> bool {
         let Some(bindings) = self.doc(page).and_then(|p| p.main_frame.page_dom.clone()) else { return true };
         let Some(list) = pyro_webapi::csp::policy_list(&bindings) else { return false };
-        if list.has_allowlist() {
+        // A policy that upgrades or blocks by scheme changes the request itself (a `<meta>` after
+        // the preload can add one): the loader applies it, so the preload's response is not used.
+        if list.has_allowlist() || pyro_webapi::csp::rewrites_requests(&bindings) {
             return true;
         }
         let Some(effective) = crate::loader::csp_dest(request).and_then(pyro_net::csp::effective_directive) else {
@@ -791,25 +810,35 @@ impl Browser {
         result: &Result<crate::Resource, String>,
     ) {
         let Some(slot) = slot.upgrade() else { return };
-        let waiter = slot.borrow_mut().waiter.take();
-        let consumed = slot.borrow().consumed;
-        let keep = match result {
-            Ok(r) if !consumed => self.doc(page).is_some_and(|d| d.preloads.fetched_bytes + r.body.len() <= MAX_PRELOADED_BYTES),
-            _ => false,
+        let (waiter, followers) = {
+            let mut s = slot.borrow_mut();
+            (s.waiter.take(), std::mem::take(&mut s.followers))
         };
+        let consumed = slot.borrow().consumed;
         if let Some(mut doc) = self.doc_mut(page) {
-            if keep {
-                if let Ok(r) = result {
+            // Dropped meanwhile (the controller changed): not in the table, nothing to keep.
+            let listed = doc.preloads.fetched.get(&shape).is_some_and(|s| Rc::ptr_eq(s, &slot));
+            let held = doc.preloads.fetched_bytes;
+            match result {
+                Ok(r) if listed && !consumed && held + r.body.len() <= MAX_PRELOADED_BYTES => {
                     doc.preloads.fetched_bytes += r.body.len();
                     slot.borrow_mut().result = Some(r.clone());
                 }
-            } else if doc.preloads.fetched.get(&shape).is_some_and(|s| Rc::ptr_eq(s, &slot)) {
-                doc.preloads.remove_fetched(&shape);
+                _ if listed => doc.preloads.remove_fetched(&shape),
+                _ => {}
             }
         }
         if let Some(waiter) = waiter {
             waiter(self, result.clone());
         }
+        for follower in followers {
+            follower(self, result.clone());
+        }
+    }
+
+    /// The service worker controller epoch of `page`'s document ([`pyro_webapi::PageDom::service_worker_epoch`]).
+    fn sw_epoch(&self, page: FrameKey) -> u32 {
+        self.doc(page).and_then(|d| d.main_frame.page_dom.as_ref().map(|b| b.service_worker_epoch())).unwrap_or(0)
     }
 
     /// A request of `page`'s document that a preload of the same shape answers: `Ok` with the
@@ -831,6 +860,14 @@ impl Browser {
         let Some(mut doc) = self.doc_mut(page) else { return Err(done) };
         let Some(slot) = doc.preloads.fetched.get(&shape).cloned() else { return Err(done) };
         if slot.borrow().consumed {
+            return Err(done);
+        }
+        // Another service worker controller since the fetch: its response is not this request's.
+        let epoch = doc.main_frame.page_dom.as_ref().map(|b| b.service_worker_epoch()).unwrap_or(0);
+        if slot.borrow().epoch != epoch {
+            let held = slot.borrow_mut().result.take().map_or(0, |r| r.body.len());
+            doc.preloads.fetched_bytes = doc.preloads.fetched_bytes.saturating_sub(held);
+            doc.preloads.remove_fetched(&shape);
             return Err(done);
         }
         let kept = slot.borrow_mut().result.take();

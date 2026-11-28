@@ -770,6 +770,7 @@ fn set_controller(client: &ClientInner, version: Option<Rc<Version>>) {
     *client.controller.borrow_mut() = version;
     if let Some(page) = client.page.upgrade() {
         page.sw_controlled.set(controlled);
+        page.sw_controller_epoch.set(page.sw_controller_epoch.get().wrapping_add(1));
     }
 }
 
@@ -810,6 +811,7 @@ pub(crate) fn document_created(page: &Rc<PageDom>) {
 pub(crate) fn client_gone(page: &PageDom) {
     let Some(client) = page.sw_client.take() else { return };
     page.sw_controlled.set(false);
+    page.sw_controller_epoch.set(page.sw_controller_epoch.get().wrapping_add(1));
     let controller = client.controller.take();
     drop(client);
     let Some(registration) = controller.and_then(|v| v.registration.upgrade()) else { return };
@@ -996,6 +998,11 @@ impl PageDom {
     /// A service worker controls this document (its requests go through the worker's `fetch` event).
     pub fn is_service_worker_controlled(&self) -> bool {
         self.sw_controlled.get()
+    }
+
+    /// How many times this document's service worker controller changed.
+    pub fn service_worker_epoch(&self) -> u32 {
+        self.sw_controller_epoch.get()
     }
 }
 

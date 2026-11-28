@@ -104,6 +104,8 @@ pub(crate) struct Shape {
     pub(crate) referer: Option<String>,
     pub(crate) policy: pyro_net::ReferrerPolicy,
     module: Option<ModuleType>,
+    /// The `Accept-Signature` the request sends (SRI signatures): another one is another request.
+    accept_signature: Option<String>,
 }
 
 impl Shape {
@@ -129,6 +131,7 @@ impl Shape {
             referrer_source: chain.referrer,
             policy: chain.policy,
             module: request.module,
+            accept_signature: request.accept_signature.clone(),
         })
     }
 }

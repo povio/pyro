@@ -235,6 +235,9 @@ pub struct PageDom {
     /// A service worker controls this document: its requests go there
     /// (`service_worker::route`). The one test uncontrolled requests pay.
     pub(crate) sw_controlled: Cell<bool>,
+    /// Counts the changes of this document's service worker controller (`clients.claim()`, an
+    /// activation): what a document kept from one controller's time must not outlive.
+    pub(crate) sw_controller_epoch: Cell<u32>,
     /// The document is shown in a child frame (a client's `frameType`).
     nested_frame: Cell<bool>,
     window_chrome: Cell<(bool, i32, i32)>,
@@ -1172,6 +1175,7 @@ impl PageDom {
             frame_sized: Cell::new(false),
             sw_client: RefCell::new(None),
             sw_controlled: Cell::new(false),
+            sw_controller_epoch: Cell::new(0),
             nested_frame: Cell::new(false),
             window_chrome: Cell::default(),
             frame_resize_queued: Cell::new(false),
