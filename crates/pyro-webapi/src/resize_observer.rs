@@ -2,21 +2,26 @@
 //! (lightpanda-io/browser @ 2ad38773, src/browser/webapi/ResizeObserver.zig):
 //! an observation's size is the element's faux-layout axis (`getElementAxis`)
 //! while connected and rendered, else 0x0; an entry is delivered when the
-//! size differs from the last reported one (initially 0x0, so observing a
-//! rendered element delivers an initial entry). Under the flow layout the
-//! entry has Chromium's boxes (content, border and device-pixel content box,
-//! `contentRect` at the padding offset) and the observed `box` decides what
-//! counts as a resize; a disconnected target delivers nothing and keeps its
-//! last size, as in Chromium. The faux layout reports one size for every box.
+//! size differs from the last reported one (none at first, so observing any
+//! target delivers an initial entry, 0x0 for one without a box). Under the
+//! flow layout the entry has Chromium's boxes (content, border and
+//! device-pixel content box, `contentRect` at the padding offset) in the
+//! target's own `zoom` and writing mode, and the observed `box` decides what
+//! counts as a resize; a disconnected target is 0x0, as in Chromium.
 //!
 //! Scheduling mirrors IntersectionObserver: `PageDom.after_task` re-measures
 //! only when the DOM/style/viewport/scroll stamp changed or a target was
 //! (un)observed, and queues callbacks as a separate `PageHooks.post_task`
-//! (no polling, no inline fallback). Active observers pin their wrapper until
-//! targets and pending records drain; realm/page disposal releases them.
-//! Gaps: no rendering-frame cadence, no loop-limit/"undelivered" error event,
-//! device pixels are the content box scaled and rounded (not snapped to the
-//! pixel grid), cross-PageDom targets are NotSupported.
+//! (no polling, no inline fallback). An animation frame runs the same steps at
+//! its "update the rendering" point (`rendering_step`). Delivery follows RO
+//! § 3.4: a round of callbacks is followed by a gather at depths below the
+//! shallowest target it delivered, until none is left; observations of shallower
+//! targets that stay active report the loop `error` event and wait for the next
+//! frame. Active observers pin their wrapper until targets and pending records
+//! drain; realm/page disposal releases them.
+//! Gaps: device pixels are the content box scaled and rounded (not snapped to
+//! the pixel grid), cross-PageDom targets are NotSupported, SVG sizes ignore
+//! the `transform` of the target (`getBBox()` is in its own user space).
 
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
@@ -102,6 +107,16 @@ pub(crate) struct BindingState {
     /// Rounds of callbacks delivered so far (input readiness waits for one
     /// round, not for observers that resize again in every round).
     deliveries: Cell<u64>,
+    /// A delivery loop ended with active observations of targets too shallow
+    /// to deliver (the `error` event reported it): the next rendering update
+    /// gathers them, whatever changed since.
+    deferred: Cell<bool>,
+    /// Loops in a row that ended so: a page whose callbacks never settle stops asking for frames
+    /// (its observations go on at the checkpoints' pacing).
+    deferred_streak: Cell<u32>,
+    /// When a rendering update may gather again: twice the last gather's cost on, so a frame does
+    /// not lay a heavy document out again and again (a task's checkpoint keeps its 16 ms floor).
+    frame_gather_after: Cell<Option<Instant>>,
 }
 impl BindingState {
     pub(crate) fn deliveries(&self) -> u64 {
@@ -181,10 +196,14 @@ enum ObservedBox {
 struct Observation {
     node: NodeLease,
     observed: ObservedBox,
-    last: (f64, f64),
+    /// The size last reported (logical, inline then block); none before the
+    /// first report, so a target is reported once even at 0x0 (a `display:
+    /// none` or inline one: WPT `notify` test11, `observe-017`).
+    last: Option<(f64, f64)>,
 }
 
-/// A target's boxes as an entry reports them.
+/// A target's boxes as an entry reports them: width and height as laid out
+/// (in CSS px of the target's own `zoom`, but for the device pixel box).
 #[derive(Copy, Clone, Default, PartialEq)]
 struct Sizes {
     /// `contentRect`'s origin: the padding's left and top.
@@ -192,15 +211,24 @@ struct Sizes {
     content: (f64, f64),
     border: (f64, f64),
     device_pixel_content: (f64, f64),
+    /// The target's `writing-mode` is vertical: its inline size is its height.
+    vertical: bool,
 }
 
 impl Sizes {
+    /// A box's `ResizeObserverSize`: inline then block size (CSS Writing Modes:
+    /// the physical width and height swapped in a vertical writing mode).
+    fn logical(&self, (width, height): (f64, f64)) -> (f64, f64) {
+        if self.vertical { (height, width) } else { (width, height) }
+    }
+    /// What an observation of `observed` compares: a writing mode change that
+    /// keeps the logical size reports nothing (WPT `observe-013`).
     fn of(&self, observed: ObservedBox) -> (f64, f64) {
-        match observed {
+        self.logical(match observed {
             ObservedBox::Content => self.content,
             ObservedBox::Border => self.border,
             ObservedBox::DevicePixelContent => self.device_pixel_content,
-        }
+        })
     }
 }
 
@@ -252,33 +280,113 @@ impl Observer {
 /// Under the flow layout, Chromium's boxes: the content box (the padding box,
 /// clientWidth/Height, less padding), the border box and the content box in
 /// device pixels. @povio/ui sizes its select popovers from contentRect, so the
-/// faux axis (5 px) clipped every option. None for a disconnected target
-/// (Gap 47: Chromium delivers no entry for it).
-fn measure(page: &PageDom, id: NodeId) -> Option<Sizes> {
+/// faux axis (5 px) clipped every option.
+/// A target that is not connected, not rendered or has no box (a non-replaced
+/// inline element) is 0x0 (RO § 2.1 "calculate box size"): a removed target is
+/// reported once as 0x0 and again when it is back (WPT `notify` test2; Chrome
+/// does so, which retires Gap 47's "no entry for a removed target").
+fn measure(page: &PageDom, id: NodeId) -> Sizes {
+    if is_svg_without_css_box(&page.dom.borrow(), id) {
+        return measure_svg(page, id);
+    }
     let dom = page.dom.borrow();
     let layout = page.layout();
-    if !dom.is_connected(id).unwrap_or(false) {
-        return None;
+    if !dom.is_connected(id).unwrap_or(false) || !layout.is_visible(&dom, id) || is_inline_without_box(&layout, &dom, id) {
+        return Sizes::default();
     }
-    if !layout.is_visible(&dom, id) {
-        return Some(Sizes::default());
-    }
-    let pad = |side: &str| {
-        layout
-            .style()
-            .used_value(&dom, id, &format!("padding-{side}"))
-            .and_then(|v| v.trim().strip_suffix("px").and_then(|n| n.parse::<f64>().ok()))
-            .unwrap_or(0.0)
-    };
-    let width = (layout.client_width(&dom, id) - pad("left") - pad("right")).max(0.0);
-    let height = (layout.client_height(&dom, id) - pad("top") - pad("bottom")).max(0.0);
+    // Layout px carry the target's `zoom`; the sizes script reads do not (CSSOM View: "remove the
+    // zoom"), but the device pixel box is the real one (WPT `zoom`, `observe-020`).
+    let zoom = layout.effective_zoom(&dom, id);
+    // Padding as laid out (a percentage resolved against the containing block, WPT `observe-018`).
+    let [top, right, bottom, left] = layout.padding_widths(&dom, id);
+    let width = (layout.client_width(&dom, id) - left - right).max(0.0);
+    let height = (layout.client_height(&dom, id) - top - bottom).max(0.0);
     let dpr = layout.device_pixel_ratio();
-    Some(Sizes {
-        origin: (pad("left"), pad("top")),
-        content: (width, height),
-        border: (layout.offset_width(&dom, id), layout.offset_height(&dom, id)),
+    let sizes = Sizes {
+        origin: (left / zoom, top / zoom),
+        content: (width / zoom, height / zoom),
+        border: (layout.offset_width(&dom, id) / zoom, layout.offset_height(&dom, id) / zoom),
         device_pixel_content: ((width * dpr).round(), (height * dpr).round()),
-    })
+        vertical: false,
+    };
+    Sizes { vertical: has_vertical_writing_mode(&layout, &dom, id), ..sizes }
+}
+
+/// CSS Writing Modes: the block axis is horizontal.
+fn has_vertical_writing_mode(layout: &pyro_dom::layout::Layout, dom: &pyro_dom::Dom, id: NodeId) -> bool {
+    layout
+        .style()
+        .computed_value(dom, id, "writing-mode")
+        .is_some_and(|mode| mode.starts_with("vertical") || mode.starts_with("sideways"))
+}
+
+/// A non-replaced `display: inline` element has no CSS box: 0x0 whatever its text measures
+/// (RO § 1 intro, WPT `observe-017`; Chromium's `LayoutInline` is not a `LayoutBox`).
+fn is_inline_without_box(layout: &pyro_dom::layout::Layout, dom: &pyro_dom::Dom, id: NodeId) -> bool {
+    if layout.style().computed_value(dom, id, "display").as_deref() != Some("inline") {
+        return false;
+    }
+    let replaced = dom.element(id).is_ok_and(|e| {
+        matches!(
+            &*e.name.local,
+            "img" | "video" | "canvas" | "iframe" | "embed" | "object" | "audio" | "input" | "textarea" | "select" | "svg" | "math"
+        )
+    });
+    !replaced
+}
+
+/// An SVG element other than the outermost `svg`: it has no CSS layout box, its size is its
+/// bounding box (RO § 2.1: an `SVGGraphicsElement` without a CSS layout box).
+fn is_svg_without_css_box(dom: &pyro_dom::Dom, id: NodeId) -> bool {
+    let svg = markup5ever::ns!(svg);
+    let Ok(element) = dom.element(id) else { return false };
+    if element.name.ns != svg {
+        return false;
+    }
+    let outermost = &*element.name.local == "svg"
+        && dom.parent_element(id).ok().flatten().and_then(|p| dom.element(p).ok()).is_none_or(|p| p.name.ns != svg);
+    !outermost
+}
+
+/// An SVG element's boxes: its `getBBox()` size for all three, `contentRect` at the origin
+/// (a text element's from its glyph cells, as `getBBox()` reads them).
+fn measure_svg(page: &PageDom, id: NodeId) -> Sizes {
+    // (What SMIL animation changes, sampled before the layout is borrowed.)
+    let animated = crate::collections::SmilGeometry::new(page);
+    let dom = page.dom.borrow();
+    let layout = page.layout();
+    if !dom.is_connected(id).unwrap_or(false) || !layout.is_visible(&dom, id) {
+        return Sizes::default();
+    }
+    let is_text = dom.element(id).is_ok_and(|e| matches!(&*e.name.local, "text" | "tspan"));
+    let text = is_text
+        .then(|| {
+            let text = crate::svg_text::layout_of(page, &dom, &layout, id);
+            let (from, to) = text.range(id);
+            text.bbox(from, to)
+        })
+        .flatten();
+    let bbox = text.unwrap_or_else(|| pyro_dom::svg_geometry::bbox_animated(&dom, layout.style(), id, &animated));
+    let size = (bbox.width.max(0.0), bbox.height.max(0.0));
+    let dpr = layout.device_pixel_ratio();
+    Sizes {
+        origin: (0.0, 0.0),
+        content: size,
+        border: size,
+        device_pixel_content: ((size.0 * dpr).round(), (size.1 * dpr).round()),
+        vertical: false,
+    }
+}
+
+/// The number of nodes above `id` in the shadow-including tree (RO § 3.4 "calculate depth").
+fn depth_of(dom: &pyro_dom::Dom, id: NodeId) -> usize {
+    let mut depth = 0;
+    let mut node = id;
+    while let Some(up) = dom.parent(node).ok().flatten().or_else(|| dom.fragment_host(node).ok().flatten()) {
+        depth += 1;
+        node = up;
+    }
+    depth
 }
 
 pub struct ResizeObserver;
@@ -341,7 +449,7 @@ impl JsClass for ResizeObserver {
             if !o.targets.borrow().iter().any(|t| t.node.id == id && t.observed == observed) {
                 o.targets.borrow_mut().retain(|t| t.node.id != id);
                 let node = NodeLease::new(&page, id)?;
-                o.targets.borrow_mut().push(Observation { node, observed, last: (0.0, 0.0) });
+                o.targets.borrow_mut().push(Observation { node, observed, last: None });
                 page.resizes.stamp.set(None);
                 o.reconcile(&page)?;
             }
@@ -378,12 +486,14 @@ impl JsClass for ResizeObserverEntry {
     fn define(def: &mut ClassDef<Self>) {
         def.getter("target", |s, d| Ok(crate::node::wrap_node(s, &d.target.page, d.target.id)?.value()));
         def.getter("contentRect", |s, d| {
-            let Sizes { origin: (x, y), content: (width, height), .. } = d.sizes;
+            // The rect is physical, as the sizes are logical (inline, block) below.
+            let (x, y) = d.sizes.origin;
+            let (width, height) = d.sizes.content;
             crate::canvas::rect_value(s, &d.target.page, true, Rect { x, y, width, height })
         });
-        def.getter("borderBoxSize", |s, d| sizes(s, d.sizes.border));
-        def.getter("contentBoxSize", |s, d| sizes(s, d.sizes.content));
-        def.getter("devicePixelContentBoxSize", |s, d| sizes(s, d.sizes.device_pixel_content));
+        def.getter("borderBoxSize", |s, d| sizes(s, d.sizes.logical(d.sizes.border)));
+        def.getter("contentBoxSize", |s, d| sizes(s, d.sizes.logical(d.sizes.content)));
+        def.getter("devicePixelContentBoxSize", |s, d| sizes(s, d.sizes.logical(d.sizes.device_pixel_content)));
     }
 }
 
@@ -433,12 +543,26 @@ pub(crate) fn request_update(page: &PageDom) {
     after_task(page);
 }
 
-/// pyro: the ResizeObserver step of a rendering update that goes on to HTML-in-Canvas `paint` events
-/// (HTML "update the rendering": the observers' gather and broadcast come before them): what changed
-/// since the last gather is gathered now, without the pacing a task checkpoint keeps, and delivered
-/// at once (the callbacks run before the caller's next step) instead of from a task of its own.
-pub(crate) fn rendering_step(page: &Rc<PageDom>) {
+/// pyro: the ResizeObserver step of a rendering update (an animation frame; HTML "update the
+/// rendering": after the animation frame callbacks and the style update, before the
+/// IntersectionObserver step and the HTML-in-Canvas `paint` events): what changed since the last
+/// gather is gathered now, without the pacing a task checkpoint keeps, and delivered at once (the
+/// callbacks run before the caller's next step) instead of from a task of its own. No work for a
+/// document without observers, or whose layout did not change.
+pub fn rendering_step(page: &Rc<PageDom>) {
     if page.is_disposed() || !page.resizes.has_observers() {
+        return;
+    }
+    // A loop that left shallow targets active owes them to this update, whatever else changed
+    // (their observations differ from their last report: the stamp says nothing about them).
+    let owed = page.resizes.deferred.replace(false);
+    if owed {
+        page.resizes.stamp.set(None);
+    }
+    // A heavy document is not laid out again by every frame: its checkpoint pacing gathers it.
+    let too_soon = page.resizes.frame_gather_after.get().is_some_and(|after| after > Instant::now());
+    if too_soon && !owed {
+        after_task(page);
         return;
     }
     request_update(page);
@@ -468,28 +592,11 @@ pub(crate) fn after_task(page: &PageDom) {
     }
     let started = Instant::now();
     if page.resizes.stamp.replace(Some(stamp)) != Some(stamp) {
-        let observers: Vec<_> = page.resizes.observers.borrow().iter().filter_map(Weak::upgrade).collect();
-        for observer in observers {
-            if !observer.live.get() {
-                continue;
-            }
-            for target in observer.targets.borrow_mut().iter_mut() {
-                let Some(sizes) = measure(page, target.node.id) else { continue };
-                let size = sizes.of(target.observed);
-                if size != target.last {
-                    target.last = size;
-                    if let Ok(node) = NodeLease::new(&owner, target.node.id) {
-                        let mut records = observer.records.borrow_mut();
-                        // Only the latest size per target is reported.
-                        records.retain(|r| r.target.id != target.node.id);
-                        records.push(Pending { target: node, sizes });
-                    }
-                }
-            }
-        }
-        page.resizes.observers.borrow_mut().retain(|o| o.strong_count() > 0);
+        page.resizes.deferred.set(false);
+        gather(page, &owner, None);
         let cost = started.elapsed();
         page.resizes.next_gather.set(Some(Instant::now() + (cost * 2).max(Duration::from_millis(16))));
+        page.resizes.frame_gather_after.set(Some(Instant::now() + cost * 2));
     }
     let pending =
         page.resizes.observers.borrow().iter().filter_map(Weak::upgrade).any(|o| !o.records.borrow().is_empty());
@@ -512,6 +619,46 @@ pub(crate) fn after_task(page: &PageDom) {
     }
 }
 
+/// RO § 3.4 "gather active resize observations at depth": every observation whose observed box
+/// differs from the one last reported becomes a record of its observer, unless its target is not
+/// deeper than `limit` (the shallowest target the loop delivered last): then the observation is
+/// skipped and stays active. Returns whether one was skipped.
+fn gather(page: &PageDom, owner: &Rc<PageDom>, limit: Option<usize>) -> bool {
+    let mut skipped = false;
+    let observers: Vec<_> = page.resizes.observers.borrow().iter().filter_map(Weak::upgrade).collect();
+    for observer in observers {
+        if !observer.live.get() {
+            continue;
+        }
+        for target in observer.targets.borrow_mut().iter_mut() {
+            let sizes = measure(page, target.node.id);
+            let size = sizes.of(target.observed);
+            if target.last == Some(size) {
+                continue;
+            }
+            if limit.is_some_and(|limit| depth_of(&page.dom.borrow(), target.node.id) <= limit) {
+                skipped = true;
+                continue;
+            }
+            target.last = Some(size);
+            if let Ok(node) = NodeLease::new(owner, target.node.id) {
+                let mut records = observer.records.borrow_mut();
+                // Only the latest size per target is reported.
+                records.retain(|r| r.target.id != target.node.id);
+                records.push(Pending { target: node, sizes });
+            }
+        }
+    }
+    page.resizes.observers.borrow_mut().retain(|o| o.strong_count() > 0);
+    skipped
+}
+
+/// HTML "update the rendering", the ResizeObserver steps: broadcast what was gathered, then gather
+/// again at the depth below the shallowest target just delivered, until no observation is deeper
+/// than that. A target a callback resized is delivered in the same loop only when it is deeper
+/// than every target of the round, so a callback that resizes its own target cannot loop (WPT
+/// `eventloop`). What is left active is skipped: the `error` event reports it and the next
+/// rendering update delivers it (`change-layout-in-error`).
 fn notify(page: &Rc<PageDom>) {
     page.resizes.queued.set(false);
     if page.is_disposed() {
@@ -521,6 +668,46 @@ fn notify(page: &Rc<PageDom>) {
     // Last remembered sizes are recorded immediately before ResizeObserver callbacks run (CSS
     // Sizing 4 § 5.1; WPT css-sizing `contain-intrinsic-size/auto-008`, `auto-001`).
     crate::layout_api::record_remembered_sizes(page);
+    let (mut skipped, mut gathered) = (false, false);
+    while let Some(depth) = broadcast(page) {
+        if page.is_disposed() {
+            return;
+        }
+        skipped = gather(page, page, Some(depth));
+        gathered = true;
+    }
+    if skipped {
+        // Pacing keeps the checkpoints' gathers behind the frame that was asked for.
+        page.resizes.deferred.set(true);
+        page.resizes.next_gather.set(Some(Instant::now() + Duration::from_millis(32)));
+        let streak = page.resizes.deferred_streak.get().saturating_add(1);
+        page.resizes.deferred_streak.set(streak);
+        if streak <= 20 {
+            if let Some(hooks) = page.hooks() {
+                hooks.request_rendering_frame();
+            }
+        }
+        report_loop_error(page);
+    } else if gathered && !page.is_disposed() {
+        page.resizes.deferred_streak.set(0);
+        // The callbacks' own changes are gathered: the checkpoint need not gather them again.
+        page.resizes.stamp.set(Some(observation_stamp(page)));
+    }
+}
+
+/// "Deliver resize loop error notification": an `error` event at the window, as Chromium's message
+/// (no console report: the loop is not an exception of a script).
+fn report_loop_error(page: &Rc<PageDom>) {
+    let Some(target) = page.window_target() else { return };
+    let event = crate::event::EventCore::trusted(page, crate::event::EventInterface::ErrorEvent, "error", false, true);
+    event.fields.borrow_mut().message = "ResizeObserver loop completed with undelivered notifications.".to_owned();
+    crate::target::fire(page, target, &event);
+}
+
+/// RO § 3.4 "broadcast active resize observations": runs the callback of every observer that has
+/// records. Returns the depth of the shallowest target delivered, none when nothing was.
+fn broadcast(page: &Rc<PageDom>) -> Option<usize> {
+    let mut shallowest = None;
     let observers: Vec<_> = page.resizes.observers.borrow().iter().filter_map(Weak::upgrade).collect();
     for observer in observers {
         if !observer.live.get() {
@@ -529,6 +716,13 @@ fn notify(page: &Rc<PageDom>) {
         let records = observer.records.take();
         if records.is_empty() {
             continue;
+        }
+        {
+            let dom = page.dom.borrow();
+            for record in &records {
+                let depth = depth_of(&dom, record.target.id);
+                shallowest = Some(shallowest.map_or(depth, |d: usize| d.min(depth)));
+            }
         }
         let Some(realm) = observer.realm.upgrade() else { continue };
         let Ok(s) = realm.scope() else { continue };
@@ -553,6 +747,7 @@ fn notify(page: &Rc<PageDom>) {
             }
         }
     }
+    shallowest
 }
 
 pub(crate) fn cancel_realm(page: &PageDom, realm: RealmId) {

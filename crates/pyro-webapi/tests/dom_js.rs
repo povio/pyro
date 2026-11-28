@@ -2867,11 +2867,11 @@ fn resize_observer_initial_changes_hidden_and_disconnect() {
     e.page.after_task();
     assert_eq!(eval(&e.main, "seen.length"), "0", "delivered as a separate task, not inline");
     tasks.drain();
-    assert_eq!(eval(&e.main, "seen.join()"), "t:100x40:100/40:true", "hidden 0x0 target has no initial entry");
+    assert_eq!(eval(&e.main, "seen.join()"), "t:100x40:100/40:true,z:0x0:0/0:true", "a hidden target is reported once as 0x0 (Chromium)");
     // No change -> no entry.
     e.page.after_task();
     tasks.drain();
-    assert_eq!(eval(&e.main, "seen.length"), "1");
+    assert_eq!(eval(&e.main, "seen.length"), "2");
     // Style change resizes; display:none reports 0x0; shown again reports its size.
     eval(&e.main, "t.style.width='250px'");
     e.page.after_task();
@@ -2882,14 +2882,14 @@ fn resize_observer_initial_changes_hidden_and_disconnect() {
     eval(&e.main, "z.style.display='block'; z.style.width='7px'; z.style.height='3px'");
     e.page.after_task();
     tasks.drain();
-    assert_eq!(eval(&e.main, "seen.slice(1).join()"), "t:250x40:250/40:true,t:0x0:0/0:true,z:7x3:7/3:true");
+    assert_eq!(eval(&e.main, "seen.slice(2).join()"), "t:250x40:250/40:true,t:0x0:0/0:true,z:7x3:7/3:true");
     eval(&e.main, "ro.unobserve(z); z.style.width='9px'");
     e.page.after_task();
     tasks.drain();
     eval(&e.main, "ro.disconnect(); t.style.display='block'");
     e.page.after_task();
     tasks.drain();
-    assert_eq!(eval(&e.main, "seen.length"), "4");
+    assert_eq!(eval(&e.main, "seen.length"), "5");
     assert_eq!(eval(&e.main, "try { new ResizeObserver(1) } catch (x) { x instanceof TypeError }"), "true");
     e.page.dispose();
 }
@@ -2929,10 +2929,9 @@ fn resize_observer_reports_the_flow_content_box() {
 }
 
 #[test]
-fn resize_observer_entries_report_each_box_and_skip_disconnected_targets() {
+fn resize_observer_entries_report_each_box_and_a_removed_target_as_empty() {
     // Gap 47: a 150px content-box div with 4px padding reported
-    // borderBoxSize 142 (Chromium 158), and a detached target that was never
-    // unobserved got an entry with contentRect.width 0.
+    // borderBoxSize 142 (Chromium 158).
     let e = env(
         "<body style='margin:0'><div id=a style='width:150px;height:20px;padding:4px 4px 2px;border:1px solid'></div><div id=b style='width:30px;height:10px'></div></body>",
     );
@@ -2958,11 +2957,15 @@ fn resize_observer_entries_report_each_box_and_skip_disconnected_targets() {
     e.page.after_task();
     tasks.drain();
     assert_eq!(eval(&e.main, "seen.join(' ')"), "b:1,1,30,10:30x10:32x12:30x10");
-    // A removed target that is still observed delivers nothing.
+    // A removed target that is still observed is 0x0 (reported once: Chromium, WPT `notify` test2),
+    // not the size it had when removed.
     assert_eq!(eval(&e.main, "seen.length = 0; a.style.width = '10px'; a.remove(); a.isConnected"), "false");
     e.page.after_task();
     tasks.drain();
-    assert_eq!(eval(&e.main, "seen.length"), "0");
+    assert_eq!(eval(&e.main, "seen.join(' ')"), "a:0,0,0,0:0x0:0x0:0x0");
+    e.page.after_task();
+    tasks.drain();
+    assert_eq!(eval(&e.main, "seen.length"), "1", "reported once");
     e.page.dispose();
 }
 

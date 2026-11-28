@@ -1277,6 +1277,13 @@ impl Layout {
         self.client_axis(dom, el, Axis::Height)
     }
 
+    /// `el`'s padding widths in layout px, as laid out ([`crate::geometry::TOP`], `RIGHT`, `BOTTOM`,
+    /// `LEFT`): percentages are already resolved against the containing block and `zoom` applied.
+    /// ResizeObserver takes its content box from the padding box with them; zeros without a box.
+    pub fn padding_widths(&self, dom: &Dom, el: NodeId) -> [f64; 4] {
+        self.layout_box(dom, el).map_or([0.0; 4], |b| b.padding)
+    }
+
     fn client_axis(&self, dom: &Dom, el: NodeId, axis: Axis) -> f64 {
         if !self.is_visible(dom, el) {
             return 0.0;

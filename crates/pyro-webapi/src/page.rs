@@ -3048,11 +3048,13 @@ impl PageDom {
         crate::message_channel::reconcile_ports(self);
         crate::mutation_observer::after_task(self);
         crate::svg_use::after_task(self);
-        crate::intersection_observer::after_task(self);
         // pyro: what a responsively embedded child document's content became sizes its iframe
         // before the observers gather.
         self.sync_responsive_frames();
+        // HTML "update the rendering": the ResizeObserver step comes before the IntersectionObserver
+        // one, so its notification task is queued first (WPT resize-observer `ordering`).
         crate::resize_observer::after_task(self);
+        crate::intersection_observer::after_task(self);
         self.frame_resize_after_task();
         self.visual_viewport_after_task();
         crate::layout_api::schedule_scroll_clamp(self);
