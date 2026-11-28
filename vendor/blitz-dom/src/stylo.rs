@@ -2721,6 +2721,20 @@ impl Node {
                 }
             }
 
+            // HTML § 15.3.9: a table's `border` attribute is the width of its four borders, in px:
+            // the rules for parsing a non-negative integer; an empty or invalid value is 1 (Chrome's
+            // `ParseBorderWidthAttribute`). Their style comes from the UA sheet
+            // (`table[border]:not([border^="0"])`: `outset`, and `inset` on the cells).
+            if *name == local_name!("border") && *tag == local_name!("table") && elem.name.ns == ns!(html) {
+                use style::values::specified::BorderSideWidth;
+                let px = style::servo::attr::parse_unsigned_integer(value.chars()).unwrap_or(1);
+                let width = BorderSideWidth::from_px(px as f32);
+                push_style(PropertyDeclaration::BorderTopWidth(width.clone()));
+                push_style(PropertyDeclaration::BorderRightWidth(width.clone()));
+                push_style(PropertyDeclaration::BorderBottomWidth(width.clone()));
+                push_style(PropertyDeclaration::BorderLeftWidth(width));
+            }
+
             // pyro: HTML § 15.4.1: an iframe whose `frameborder` parses (rules for parsing
             // integers) to zero, or not at all, has no border width. Its style stays the UA
             // sheet's `inset`.
