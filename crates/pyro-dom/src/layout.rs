@@ -430,6 +430,9 @@ pub struct Layout {
     /// pyro: the scrollers a `scroll-initial-target` scrolled and no `scroll` event was queued for
     /// yet ([`Self::take_initial_target_moves`]).
     initial_target_moves: Vec<ScrollTarget>,
+    /// pyro: each `scroll-initial-target` element as the last pass saw it: `None` without a box, else
+    /// its `scroll-snap-align`. A target that gets a box again, or another alignment, scrolls again.
+    initial_target_state: FxHashMap<NodeId, Option<String>>,
     /// pyro: the scroll offset script last gave an element on each axis in its CSS px (x, y), with
     /// the whole layout px it was kept as: read back while the offset is still that one, as a
     /// zoomed element's fractional offset ([`Self::css_scroll`]).
@@ -741,6 +744,7 @@ impl Layout {
             viewport_initially_snapped: false,
             initially_targeted: Default::default(),
             initial_target_moves: Vec::new(),
+            initial_target_state: FxHashMap::default(),
             css_scroll: FxHashMap::default(),
             initial_snap_checked: Default::default(),
             external,
@@ -5642,9 +5646,16 @@ impl Layout {
     /// (a script or user scroll before it keeps its own offset). Whether a scroll offset changed.
     fn scroll_to_initial_targets(&mut self, dom: &Dom, source: &Rc<dyn GeometrySource>) -> bool {
         let mut moved = false;
+        let mut targeted_now: Vec<Option<NodeId>> = Vec::new();
         for key in source.initial_scroll_targets() {
             let Some(el) = crate::geometry::node_of(dom, key) else { continue };
-            if !dom.is_connected(el).unwrap_or(false) || !self.is_visible(dom, el) || self.layout_box(dom, el).is_none() {
+            let boxed = dom.is_connected(el).unwrap_or(false) && self.is_visible(dom, el) && self.layout_box(dom, el).is_some();
+            // A target that had no box (`display: none`) and has one again, or that got another
+            // `scroll-snap-align`, is scrolled to once more (CSS Scroll Snap 2 § 3; WPT css-scroll-snap
+            // `scroll-initial-target-display-toggled`, `-aligns-with-snap-align`).
+            let state = boxed.then(|| self.style.computed_value(dom, el, "scroll-snap-align").unwrap_or_default());
+            let again = self.initial_target_state.insert(el, state.clone()).is_some_and(|before| before != state);
+            if !boxed {
                 continue;
             }
             let mut container = None;
@@ -5659,21 +5670,23 @@ impl Layout {
                 }
                 cur = flat_parent_element(dom, node);
             }
-            if self.initially_targeted.contains(&container) {
+            if targeted_now.contains(&container) || (!again && self.initially_targeted.contains(&container)) {
                 continue;
             }
+            targeted_now.push(container);
             let alignment = RevealAlignment::Logical { block: ScrollAlign::Start, inline: ScrollAlign::Start };
             let target = self.scroll_margin_rect(dom, el);
             match container {
                 Some(node) => {
                     // (An offset of zero is no scroll: a script read or a reveal that found nothing to do.)
-                    if self.element_scroll.get(&node).is_some_and(|&o| o != (0, 0)) {
+                    if !again && self.element_scroll.get(&node).is_some_and(|&o| o != (0, 0)) {
                         self.initially_targeted.insert(container);
                         continue;
                     }
                     let (offset_x, offset_y) =
                         alignment.offsets(|| self.style.stylo_style(dom, node).map(|style| style.writing_mode));
-                    let (offset_x, offset_y) = self.snap_aligned_offsets(dom, node, el, offset_x, offset_y);
+                    // (The target's own `scroll-snap-align` aligns it, though the container does not snap.)
+                    let (offset_x, offset_y) = self.snap_aligned_offsets(dom, node, el, offset_x, offset_y, true);
                     let (x, width, y, height) = self.rect_in_scrollport(dom, node, target);
                     let (port_width, port_height) = (self.client_width(dom, node), self.client_height(dom, node));
                     let [pl, pt, pr, pb] = self.reveal_scroll_padding(dom, alignment, Some(node), port_width, port_height);
@@ -5688,7 +5701,7 @@ impl Layout {
                     }
                 }
                 None => {
-                    if self.window_scroll != (0, 0) {
+                    if !again && self.window_scroll != (0, 0) {
                         self.initially_targeted.insert(None);
                         continue;
                     }
@@ -6479,9 +6492,14 @@ impl Layout {
         el: NodeId,
         offset_x: fn(f64, f64, f64, i64) -> Option<i32>,
         offset_y: fn(f64, f64, f64, i64) -> Option<i32>,
+        any_container: bool,
     ) -> (fn(f64, f64, f64, i64) -> Option<i32>, fn(f64, f64, f64, i64) -> Option<i32>) {
         let snap_type = self.style.computed_value(dom, container, "scroll-snap-type").unwrap_or_default();
-        let Some(axis) = snap_type.split_whitespace().next().filter(|axis| *axis != "none") else { return (offset_x, offset_y) };
+        let axis = match snap_type.split_whitespace().next().filter(|axis| *axis != "none") {
+            Some(axis) => axis,
+            None if any_container => "both",
+            None => return (offset_x, offset_y),
+        };
         let mode = self.style.stylo_style(dom, container).map_or_else(style::logical_geometry::WritingMode::horizontal_tb, |style| style.writing_mode);
         let (snap_x, snap_y) = snap_axes(axis, mode);
         let align = self.style.computed_value(dom, el, "scroll-snap-align").unwrap_or_default();
@@ -6613,7 +6631,7 @@ impl Layout {
                 // pyro: a snap area of a snapping container is scrolled to its snap position (its
                 // `scroll-snap-align` in place of the alignment asked for), as Chromium does (CSS
                 // Scroll Snap 1 § 4; WPT css-overflow `targeted-column-scroll-marker-selection-001`).
-                let (offset_x, offset_y) = if target_owns_snap_area { self.snap_aligned_offsets(dom, node, el, offset_x, offset_y) } else { (offset_x, offset_y) };
+                let (offset_x, offset_y) = if target_owns_snap_area { self.snap_aligned_offsets(dom, node, el, offset_x, offset_y, false) } else { (offset_x, offset_y) };
                 target_owns_snap_area = false;
                 let (port_width, port_height) = (self.client_width(dom, node), self.client_height(dom, node));
                 let [pl, pt, pr, pb] = self.reveal_scroll_padding(dom, alignment, Some(node), port_width, port_height);
