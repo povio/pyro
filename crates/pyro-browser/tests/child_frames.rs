@@ -1328,16 +1328,13 @@ fn cross_site_aba_and_opaque_top_frames_do_not_share_first_party_storage() {
         let middle_url = "https://other.test/middle";
         let aba_url = "https://app.example.test/leaf";
         loader.insert(first_party, "text/html", "<p>first party</p>", Duration::ZERO);
-        loader.insert(top_url, "text/html", &format!("<iframe src='{cross_url}'></iframe><iframe src='{middle_url}'></iframe>"), Duration::ZERO);
+        let top_html = format!("<iframe src='{cross_url}'></iframe><iframe src='{middle_url}'></iframe>");
+        loader.insert(top_url, "text/html", &top_html, Duration::ZERO);
         loader.insert(middle_url, "text/html", &format!("<iframe src='{aba_url}'></iframe>"), Duration::ZERO);
         for url in [cross_url, aba_url] {
             loader.insert(url, "text/html", "<p>frame</p>", Duration::ZERO);
         }
-        if opaque_top {
-            // A sandbox without allow-same-origin: the top-level document's origin is opaque, it has no site.
-            loader.set_csp(top_url, "sandbox allow-scripts");
-        }
-        t.browser.set_loader(Some(loader));
+        t.browser.set_loader(Some(loader.clone()));
         let fp = t.browser.create_page().unwrap();
         t.browser.navigate(fp, NavigateOpts::address_bar(first_party)).unwrap();
         settle(&mut t);
@@ -1345,7 +1342,19 @@ fn cross_site_aba_and_opaque_top_frames_do_not_share_first_party_storage() {
         eval(&fp_realm, "localStorage.setItem('k', 'first-party'); window.idb = indexedDB.open('first-party-db'); 'ok'");
         settle(&mut t);
         let page = t.browser.create_page().unwrap();
-        t.browser.navigate(page, NavigateOpts::address_bar(top_url)).unwrap();
+        // An opaque top with real-origin frames: a `data:` document typed in the address bar has an opaque origin
+        // (so no site), and its frames are not sandboxed (a CSP `sandbox` on the top would sandbox them too: they
+        // inherit the flags, are opaque themselves, and throw on `localStorage`, see the end of this test).
+        let top_address = if opaque_top {
+            let encoded = top_html.replace(' ', "%20").replace('<', "%3C").replace('>', "%3E").replace('\'', "%27");
+            let address = format!("data:text/html,{encoded}");
+            // (This loader serves what it is given, whatever the scheme.)
+            loader.insert(&address, "text/html", &top_html, Duration::ZERO);
+            address
+        } else {
+            top_url.to_owned()
+        };
+        t.browser.navigate(page, NavigateOpts::address_bar(top_address)).unwrap();
         settle(&mut t);
         if !opaque_top {
             // The first-party page of app.example.test (an opaque top has no storage to write).
@@ -1355,8 +1364,10 @@ fn cross_site_aba_and_opaque_top_frames_do_not_share_first_party_storage() {
         }
         let frames = t.browser.frames(page);
         for url in [cross_url, aba_url] {
-            let frame = frames.iter().find(|f| f.url == url).unwrap_or_else(|| panic!("{url} loaded"));
+            let frame = frames.iter().find(|f| f.url == url).unwrap_or_else(|| panic!("{url} loaded: {:?}", frames.iter().map(|f| f.url.clone()).collect::<Vec<_>>()));
             let realm = t.browser.frame(page, &frame.id).unwrap().main_realm().unwrap().clone();
+            // (A frame with its own, real origin: only its storage key is different.)
+            assert_eq!(eval(&realm, "location.origin"), url.rsplit_once('/').unwrap().0, "{url} opaque_top={opaque_top}");
             assert_eq!(eval(&realm, "String(localStorage.getItem('k'))"), "null", "{url} opaque_top={opaque_top}");
             eval(&realm, "localStorage.setItem('own', url = location.href); indexedDB.databases().then(d => { window.names = d.map(x => x.name).join(); }); 'ok'");
             settle(&mut t);
@@ -1368,4 +1379,21 @@ fn cross_site_aba_and_opaque_top_frames_do_not_share_first_party_storage() {
         settle(&mut t);
         assert_eq!(eval(&fp_realm, "window.names"), "first-party-db");
     }
+
+    // A top-level document with a CSP `sandbox` (no allow-same-origin): its frames inherit the sandboxing flags
+    // (HTML "determine the creation sandboxing flags"), so they are opaque too and have no `localStorage` at all.
+    let mut t = crate::browser_thread().unwrap();
+    let loader = Rc::new(StaticLoader::default());
+    loader.insert("https://app.example.test/page", "text/html", "<iframe src='https://other.test/cross'></iframe>", Duration::ZERO);
+    loader.insert("https://other.test/cross", "text/html", "<p>frame</p>", Duration::ZERO);
+    loader.set_csp("https://app.example.test/page", "sandbox allow-scripts");
+    t.browser.set_loader(Some(loader));
+    let page = t.browser.create_page().unwrap();
+    t.browser.navigate(page, NavigateOpts::address_bar("https://app.example.test/page")).unwrap();
+    settle(&mut t);
+    let frames = t.browser.frames(page);
+    let frame = frames.iter().find(|f| f.url == "https://other.test/cross").expect("the frame loaded");
+    let realm = t.browser.frame(page, &frame.id).unwrap().main_realm().unwrap().clone();
+    assert_eq!(eval(&realm, "location.origin + ' ' + origin"), "https://other.test null");
+    assert_eq!(eval(&realm, "try { localStorage.getItem('k'); 'no error' } catch (e) { e.name }"), "SecurityError");
 }
