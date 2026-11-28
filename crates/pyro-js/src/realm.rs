@@ -210,6 +210,36 @@ pub(crate) fn module_prefix(url: &str) -> String {
     format!("import.meta.url = {url};\n")
 }
 
+/// An inline module's text placed `lines` lines down, as the engine numbers a module's lines from
+/// 1 and the embedder wants them at the script's document line: `lines` newlines come first, the
+/// first of them behind a marker that says how many, so that a tool showing the script's text
+/// ([`inline_module_padding`]) leaves them out: the page's source is the script's own text.
+pub fn pad_inline_module(text: &str, lines: usize) -> String {
+    if lines == 0 {
+        return text.to_owned();
+    }
+    let marker = format!("{INLINE_MODULE_PADDING}{lines}*/");
+    let mut out = String::with_capacity(marker.len() + lines + text.len());
+    out.push_str(&marker);
+    out.extend(std::iter::repeat('\n').take(lines));
+    out.push_str(text);
+    out
+}
+
+const INLINE_MODULE_PADDING: &str = "/*pyro-pad:";
+
+/// The length in bytes (= UTF-16 units: all ASCII) of what [`pad_inline_module`] put before the
+/// script's own text; 0 when `text` has no such padding.
+pub fn inline_module_padding(text: &str) -> usize {
+    let Some(rest) = text.strip_prefix(INLINE_MODULE_PADDING) else { return 0 };
+    let Some((count, after)) = rest.split_once("*/") else { return 0 };
+    let Ok(lines) = count.parse::<usize>() else { return 0 };
+    if lines == 0 || !after.as_bytes().iter().take(lines).all(|b| *b == b'\n') || after.len() < lines {
+        return 0;
+    }
+    INLINE_MODULE_PADDING.len() + count.len() + 2 + lines
+}
+
 impl ModuleRequest {
     pub fn url(&self) -> &str {
         &self.url

@@ -6263,11 +6263,8 @@ fn eval_and_report(scope: &pyro_js::Scope<'_>, text: &str, url: &str, line: i32)
 /// that line stands for one of the blank ones. A script on the document's first line has none to
 /// give up and is numbered one line late.
 fn at_start_line(text: &str, start_line: u32) -> String {
-    let before = start_line.saturating_sub(2).min(1_000_000) as usize;
-    let mut out = String::with_capacity(before + text.len());
-    out.extend(std::iter::repeat('\n').take(before));
-    out.push_str(text);
-    out
+    // (The padding is marked, so that the CDP Debugger shows the script's own text.)
+    pyro_js::pad_inline_module(text, start_line.saturating_sub(2).min(1_000_000) as usize)
 }
 
 fn is_attachment(value: &str) -> bool {
@@ -6339,7 +6336,10 @@ mod inline_module_line_tests {
     /// script on document line N follows N - 2 blank lines (the first script line is then line N).
     #[test]
     fn an_inline_module_is_numbered_at_its_document_line() {
-        assert_eq!(at_start_line("a", 16), format!("{}a", "\n".repeat(14)));
+        let padded = at_start_line("a", 16);
+        assert_eq!(padded.matches('\n').count(), 14);
+        assert!(padded.ends_with("\na"));
+        assert_eq!(&padded[pyro_js::inline_module_padding(&padded)..], "a");
         assert_eq!(at_start_line("a", 2), "a");
         assert_eq!(at_start_line("a", 1), "a");
         assert_eq!(at_start_line("a", 0), "a");
