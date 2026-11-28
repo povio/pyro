@@ -8,7 +8,7 @@ use crate::Zero;
 use crate::derives::*;
 use std::fmt::{self, Write};
 use crate::values::computed::ToComputedValue;
-use style_traits::{CssWriter, ToCss};
+use style_traits::{CssWriter, ParseError, ToCss};
 
 /// Text inflation control: a keyword or a non-negative percentage.
 #[allow(missing_docs)]
@@ -155,14 +155,14 @@ pub enum TextFitTarget {
 }
 
 impl crate::parser::Parse for TextFitTarget {
-    fn parse(_: &crate::parser::ParserContext, input: &mut cssparser::Parser) -> Result<Self, style_traits::ParseError> {
+    fn parse(_: &crate::parser::ParserContext, input: &mut cssparser::Parser) -> Result<Self, ParseError> {
         TextFitTarget::parse_keyword(input)
     }
 }
 
 impl TextFitTarget {
     /// `consistent | per-line | per-line-all`; `consistent` is `ConsistentWritten`.
-    pub fn parse_keyword(input: &mut cssparser::Parser) -> Result<Self, style_traits::ParseError> {
+    pub fn parse_keyword(input: &mut cssparser::Parser) -> Result<Self, ParseError> {
         try_match_ident_ignore_ascii_case! { input,
             "consistent" => Ok(TextFitTarget::ConsistentWritten),
             "per-line" => Ok(TextFitTarget::PerLine),
