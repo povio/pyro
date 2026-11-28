@@ -5,6 +5,7 @@
 mod animation_events;
 mod adoption;
 mod attr_nodes;
+mod client_hint_metas;
 mod css_display;
 mod css_math;
 mod custom_reactions;
@@ -31,6 +32,7 @@ mod stylo_select;
 mod text_content;
 mod text_content_review;
 mod top_layer;
+mod touch_watch;
 mod tree;
 mod tree_scope;
 mod walk_summary;
