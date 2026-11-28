@@ -172,6 +172,8 @@
   def('run_bounce_tracking_mitigations');
   // WebDriver's Virtual Authenticators (td/webauthn.mjs).
   for (const name of ['add_virtual_authenticator', 'remove_virtual_authenticator', 'add_credential', 'get_credentials', 'remove_credential', 'remove_all_credentials', 'set_user_verified', 'set_credential_properties']) def(name);
+  // WebDriver's Set SPC Transaction Mode (td/spc.mjs).
+  def('set_spc_transaction_mode');
   def('create_virtual_sensor'); def('update_virtual_sensor'); def('remove_virtual_sensor'); def('get_virtual_sensor_information');
   // WebDriver's Device Posture commands (td/posture.mjs).
   def('set_device_posture'); def('clear_device_posture');

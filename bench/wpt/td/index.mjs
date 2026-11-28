@@ -34,8 +34,9 @@ import * as aria from './aria.mjs';
 import * as win from './window.mjs';
 import * as storageAccess from './storage_access.mjs';
 import * as bounce from './bounce.mjs';
+import * as spc from './spc.mjs';
 
-const GROUPS = [core, cookies, bidi, report, pressure, webauthn, sensors, posture, aria, win, storageAccess, bounce];
+const GROUPS = [core, cookies, bidi, report, pressure, webauthn, sensors, posture, aria, win, storageAccess, bounce, spc];
 
 export const commands = new Map();
 for (const g of GROUPS) {
