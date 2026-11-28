@@ -331,6 +331,11 @@ pub struct Request {
     /// layer does not check it (the page's fetch holds the response until it has), a service worker's
     /// `FetchEvent.request` shows it.
     pub integrity: String,
+    /// The serialized origin ("null" when opaque) of the document that started a navigation
+    /// (`Document` or `Iframe`), which has no `origin` of its own. `None`: nobody did (a typed or
+    /// automated navigation); Device Bound Session Credentials treat a nested navigation without one
+    /// as opaque and only a top-level one as the browser's.
+    pub initiator_origin: Option<String>,
     /// The request's keepalive flag (`Request.keepalive`), for a service worker's `FetchEvent.request`.
     pub keepalive: bool,
 }
@@ -487,6 +492,7 @@ impl Request {
             prefetch_redirect_stop: None,
             integrity: String::new(),
             keepalive: false,
+            initiator_origin: None,
         }
     }
 }

@@ -27,17 +27,17 @@ struct RefreshGuard<'a> {
     io: &'a Io,
     site: String,
     id: String,
-    ok: bool,
+    outcome: dbsc::Outcome,
 }
 
 impl Drop for RefreshGuard<'_> {
     fn drop(&mut self) {
-        self.io.dbsc_state().refreshed(&self.site, &self.id, self.ok);
+        self.io.dbsc_state().refreshed(&self.site, &self.id, self.outcome);
     }
 }
 
-/// Sessions kept per context.
-const MAX_SESSIONS: usize = 128;
+/// RSA key generation is seconds of CPU: one at a time in the process, whatever the server asks for.
+static KEYGEN: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
 struct Answer {
     status: StatusCode,
@@ -74,11 +74,16 @@ impl Io {
     async fn dbsc_refresh_sessions(&self, req: &Request, origin_url: Option<&Url>) -> bool {
         let (ctx, ancestor) = cookie_site_context(req, origin_url);
         let partition = request_cookie_partition(req, &req.url).map(Cow::into_owned);
-        let initiator = match (&req.origin, origin_url) {
-            (None, _) => Initiator::Browser,
-            (Some(_), Some(origin)) => Initiator::Origin(origin),
-            (Some(_), None) => Initiator::Opaque,
-        };
+        // Who started the request: its own origin, or for a navigation the document that started it; the
+        // browser only for a top-level navigation nobody started, never for a frame's load.
+        let initiator_url = req.initiator_origin.as_deref().and_then(|o| Url::parse(o).ok());
+        let initiator = dbsc::initiator_of(
+            req.origin.as_deref(),
+            origin_url,
+            req.initiator_origin.as_deref(),
+            initiator_url.as_ref(),
+            req.destination == Destination::Iframe,
+        );
         let mut deferred: Vec<(String, String)> = Vec::new();
         let mut waited = false;
         while deferred.len() < MAX_REFRESHES {
@@ -98,8 +103,23 @@ impl Io {
                 Some(dbsc::Pick::Refresh(due)) => {
                     deferred.push((due.site.clone(), due.id.clone()));
                     // Marks the refresh as failed if this future is dropped (the deadline, a cancelled request).
-                    let mut guard = RefreshGuard { io: self, site: due.site.clone(), id: due.id.clone(), ok: false };
-                    guard.ok = self.dbsc_refresh(req, origin_url, due).await;
+                    let mut guard = RefreshGuard {
+                        io: self,
+                        site: due.site.clone(),
+                        id: due.id.clone(),
+                        outcome: dbsc::Outcome::Failed,
+                    };
+                    if self.dbsc_refresh(req, origin_url, due).await {
+                        // The server said yes: the cookie it was asked for must be there now, or this
+                        // session is not helping and backs off like a failing one.
+                        let missing = {
+                            let state = self.dbsc_state();
+                            let mut jar = self.cookies.lock().unwrap_or_else(|e| e.into_inner());
+                            let found = state.still_missing(&guard.site, &guard.id, &req.url, &mut jar, ctx, ancestor, partition.as_deref());
+                            found
+                        };
+                        guard.outcome = if missing { dbsc::Outcome::NoCookie } else { dbsc::Outcome::Ok };
+                    }
                 }
             }
         }
@@ -192,6 +212,12 @@ impl Io {
         if endpoint.scheme() != "https" || !dbsc::same_site(&endpoint, url) {
             return true;
         }
+        // A site may start a handful of registrations at once and then one a second: each one is a key pair
+        // and a request the server asked for.
+        let site = endpoint.host_str().map(|h| crate::cookies::site_of(h).to_owned()).unwrap_or_default();
+        if !self.dbsc_state().allow_registration(&site) {
+            return true;
+        }
         let provider = (&registration.provider_session_id, &registration.provider_url, &registration.provider_key);
         let key = match provider {
             (Some(id), Some(provider_url), Some(thumbprint)) => {
@@ -232,8 +258,9 @@ impl Io {
             return true;
         }
         let mut state = self.dbsc_state();
-        if state.sessions.len() >= MAX_SESSIONS && state.find(&session.site, &session.id).is_none() {
-            state.sessions.remove(0);
+        // A site's own oldest session makes way at its cap; at the global cap a new one is refused.
+        if !state.make_room(&session.site, &session.id) {
+            return true;
         }
         state.put(session);
         state.cache_challenges(&endpoint, answer.ctx, &answer.headers);
@@ -245,8 +272,12 @@ impl Io {
     /// takes a while (RSA): off the I/O thread's task.
     async fn dbsc_new_key(&self, algs: &[String]) -> Option<Arc<dyn dbsc::SessionKey>> {
         let factory = self.dbsc_state().keys.clone()?;
-        for alg in algs {
+        // The server's order is not ours: ES256 (cheap) is used whenever it is offered, RSA only after it.
+        let mut order: Vec<&String> = algs.iter().collect();
+        order.sort_by_key(|alg| alg.as_str() != "ES256");
+        for alg in order {
             let (factory, alg) = (factory.clone(), alg.clone());
+            let _one_at_a_time = if alg == "RS256" { KEYGEN.acquire().await.ok() } else { None };
             if let Ok(Some(key)) = tokio::task::spawn_blocking(move || factory.generate(&alg)).await {
                 return Some(key);
             }
@@ -383,6 +414,17 @@ impl Io {
         proof: Option<&str>,
     ) -> Option<Answer> {
         let mut r = req.clone();
+        let refresh_origin;
+        let mut origin_url = origin_url;
+        if session_id.is_some() {
+            // A refresh is the user agent's own, first-party request to the session's site: whoever's
+            // request waits for it (a cross-site frame, another origin), its cookies, its `Set-Cookie`
+            // and its answer do not depend on them. Otherwise a third party could make it fail (a Lax
+            // refresh cookie left off) and end the session for everyone.
+            dbsc::make_first_party(&mut r, url);
+            refresh_origin = r.origin.as_deref().and_then(|o| Url::parse(o).ok());
+            origin_url = refresh_origin.as_ref();
+        }
         r.method = Method::POST;
         r.url = url.clone();
         r.headers = HeaderMap::new();
