@@ -133,11 +133,9 @@ pub enum TextFitKind {
     Eq,
     Hash,
     MallocSizeOf,
-    Parse,
     PartialEq,
     SpecifiedValueInfo,
     ToComputedValue,
-    ToCss,
     ToResolvedValue,
     ToShmem,
     ToTyped,
@@ -146,10 +144,44 @@ pub enum TextFitKind {
 pub enum TextFitTarget {
     /// `consistent`
     Consistent,
+    /// `consistent` as written: the specified value serializes it (`grow consistent` stays), as
+    /// Chromium does; the computed value is `Consistent`. (A variant, not a field, to keep the
+    /// size of `PropertyDeclaration`.)
+    ConsistentWritten,
     /// `per-line`
     PerLine,
     /// `per-line-all`
     PerLineAll,
+}
+
+impl crate::parser::Parse for TextFitTarget {
+    fn parse(_: &crate::parser::ParserContext, input: &mut cssparser::Parser) -> Result<Self, style_traits::ParseError> {
+        TextFitTarget::parse_keyword(input)
+    }
+}
+
+impl TextFitTarget {
+    /// `consistent | per-line | per-line-all`; `consistent` is `ConsistentWritten`.
+    pub fn parse_keyword(input: &mut cssparser::Parser) -> Result<Self, style_traits::ParseError> {
+        try_match_ident_ignore_ascii_case! { input,
+            "consistent" => Ok(TextFitTarget::ConsistentWritten),
+            "per-line" => Ok(TextFitTarget::PerLine),
+            "per-line-all" => Ok(TextFitTarget::PerLineAll),
+        }
+    }
+}
+
+impl ToCss for TextFitTarget {
+    fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
+    where
+        W: Write,
+    {
+        dest.write_str(match self {
+            TextFitTarget::Consistent | TextFitTarget::ConsistentWritten => "consistent",
+            TextFitTarget::PerLine => "per-line",
+            TextFitTarget::PerLineAll => "per-line-all",
+        })
+    }
 }
 
 /// pyro: a generic value for the `text-fit` property:
@@ -173,9 +205,6 @@ pub struct GenericTextFit<Percentage> {
     pub target: TextFitTarget,
     /// The limit on the scale factor (`100%` is 1).
     pub limit: Option<Percentage>,
-    /// Whether `consistent` was written: the initial target is still serialized as authored
-    /// (`grow consistent` stays, `grow` stays), the way Chromium does.
-    pub explicit_target: bool,
 }
 
 // Written by hand: the computed value forgets whether `consistent` was written
@@ -186,9 +215,11 @@ impl<Percentage: ToComputedValue> ToComputedValue for GenericTextFit<Percentage>
     fn to_computed_value(&self, context: &crate::values::computed::Context) -> Self::ComputedValue {
         GenericTextFit {
             kind: self.kind,
-            target: self.target,
+            target: match self.target {
+                TextFitTarget::ConsistentWritten => TextFitTarget::Consistent,
+                other => other,
+            },
             limit: self.limit.as_ref().map(|limit| limit.to_computed_value(context)),
-            explicit_target: false,
         }
     }
 
@@ -197,7 +228,6 @@ impl<Percentage: ToComputedValue> ToComputedValue for GenericTextFit<Percentage>
             kind: computed.kind,
             target: computed.target,
             limit: computed.limit.as_ref().map(Percentage::from_computed_value),
-            explicit_target: false,
         }
     }
 }
@@ -208,7 +238,7 @@ impl<Percentage: ToCss> ToCss for GenericTextFit<Percentage> {
         W: Write,
     {
         self.kind.to_css(dest)?;
-        if self.target != TextFitTarget::Consistent || self.explicit_target {
+        if self.target != TextFitTarget::Consistent {
             dest.write_char(' ')?;
             self.target.to_css(dest)?;
         }

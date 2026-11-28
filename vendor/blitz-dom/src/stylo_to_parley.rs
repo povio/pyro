@@ -672,7 +672,7 @@ pub(crate) fn text_fit(style: &style::properties::ComputedValues) -> Option<parl
         TextFitKind::Shrink => parley::TextFitKind::Shrink,
     };
     let target = match fit.target {
-        TextFitTarget::Consistent => parley::TextFitTarget::Consistent,
+        TextFitTarget::Consistent | TextFitTarget::ConsistentWritten => parley::TextFitTarget::Consistent,
         TextFitTarget::PerLine => parley::TextFitTarget::PerLine,
         TextFitTarget::PerLineAll => parley::TextFitTarget::PerLineAll,
     };
