@@ -2263,8 +2263,13 @@ impl<H: Host> Browser<H> {
         let keep_initial = target.keep_initial;
         self.host.set_initial_popup(page, false);
         // A kept initial document: clients (Playwright's `popup` event) wait
-        // for a commit, which the host announces for it.
-        if keep_initial && self.host.announce_initial_document(page, &url) {
+        // for a commit, which the host announces for it. When the opener's script already
+        // navigated the popup (`w.location.href = url` right after `window.open()`, which runs
+        // while the popup waits to be released), the document has left its initial about:blank
+        // and there is nothing to announce: navigating to the kept URL now would replace
+        // the document the script asked for, and the navigation would be lost.
+        if keep_initial {
+            self.host.announce_initial_document(page, &url);
             return;
         }
         // about:blank too: clients wait for the commit that replaces the ":" initial document.
