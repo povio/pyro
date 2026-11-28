@@ -7,7 +7,7 @@
 // A CryptoKey keeps its internal slots in a private field: type, extractable,
 // the key algorithm (`alg`, plain data), usages and the key material as bytes
 // (secret bytes; PKCS #8 or SPKI DER for EC and RSA keys; the 32 raw bytes
-// for Ed25519 and X25519). `cloneKey` copies them for structured clone.
+// for Ed25519, X25519, Ed448 and X448). `cloneKey` copies them for structured clone.
 ((N) => {
   'use strict';
   const token = Symbol('pyro');
@@ -177,7 +177,8 @@
   const CHACHA = 'ChaCha20-Poly1305';
   const AES = ['AES-CTR', 'AES-CBC', 'AES-GCM', 'AES-KW', 'AES-OCB'];
   const RSA = ['RSASSA-PKCS1-v1_5', 'RSA-PSS', 'RSA-OAEP'];
-  const ASYMMETRIC = [...RSA, 'ECDSA', 'ECDH', 'Ed25519', 'X25519'];
+  const ASYMMETRIC = [...RSA, 'ECDSA', 'ECDH', 'Ed25519', 'X25519', 'Ed448', 'X448'];
+  const isEdDSA = (name) => name === 'Ed25519' || name === 'Ed448';
   const SHA = ['SHA-1', 'SHA-256', 'SHA-384', 'SHA-512'];
   const KMAC = ['KMAC128', 'KMAC256'];
   const isKmac = (name) => name === 'KMAC128' || name === 'KMAC256';
@@ -192,7 +193,7 @@
     return out;
   };
   const cipher = { [CHACHA]: 'AeadParams', 'RSA-OAEP': 'RsaOaepParams', 'AES-CTR': 'AesCtrParams', 'AES-CBC': 'AesCbcParams', 'AES-GCM': 'AesGcmParams', 'AES-OCB': 'AeadParams' };
-  const signer = { 'RSASSA-PKCS1-v1_5': '', 'RSA-PSS': 'RsaPssParams', ECDSA: 'EcdsaParams', Ed25519: '', HMAC: '', ...map(KMAC, 'KmacParams') };
+  const signer = { 'RSASSA-PKCS1-v1_5': '', 'RSA-PSS': 'RsaPssParams', ECDSA: 'EcdsaParams', Ed25519: '', Ed448: 'Ed448Params', HMAC: '', ...map(KMAC, 'KmacParams') };
   const REGISTRY = {
     encrypt: cipher,
     decrypt: cipher,
@@ -200,12 +201,12 @@
     verify: signer,
     digest: { ...map(SHA, ''), ...XOF },
     generateKey: {
-      ...map(RSA, 'RsaHashedKeyGenParams'), ECDSA: 'EcKeyGenParams', ECDH: 'EcKeyGenParams', Ed25519: '', X25519: '',
+      ...map(RSA, 'RsaHashedKeyGenParams'), ECDSA: 'EcKeyGenParams', ECDH: 'EcKeyGenParams', Ed25519: '', X25519: '', Ed448: '', X448: '',
       [CHACHA]: '', ...map(AES, 'AesKeyGenParams'), HMAC: 'HmacKeyGenParams', ...map(KMAC, 'KmacKeyGenParams'),
     },
-    deriveBits: { ECDH: 'EcdhKeyDeriveParams', X25519: 'EcdhKeyDeriveParams', HKDF: 'HkdfParams', PBKDF2: 'Pbkdf2Params' },
+    deriveBits: { ECDH: 'EcdhKeyDeriveParams', X25519: 'EcdhKeyDeriveParams', X448: 'EcdhKeyDeriveParams', HKDF: 'HkdfParams', PBKDF2: 'Pbkdf2Params' },
     importKey: {
-      ...map(RSA, 'RsaHashedImportParams'), ECDSA: 'EcKeyImportParams', ECDH: 'EcKeyImportParams', Ed25519: '', X25519: '',
+      ...map(RSA, 'RsaHashedImportParams'), ECDSA: 'EcKeyImportParams', ECDH: 'EcKeyImportParams', Ed25519: '', X25519: '', Ed448: '', X448: '',
       [CHACHA]: '', ...map(AES, ''), HMAC: 'HmacImportParams', HKDF: '', PBKDF2: '', ...map(KMAC, 'KmacImportParams'),
     },
     exportKey: map([...ASYMMETRIC, ...AES, CHACHA, 'HMAC', ...KMAC], ''),
@@ -234,6 +235,7 @@
     EcKeyGenParams: [['namedCurve', STRING]],
     EcKeyImportParams: [['namedCurve', STRING]],
     EcdsaParams: [['hash', HASH]],
+    Ed448Params: [['context', BS_OPT]],
     EcdhKeyDeriveParams: [['public', KEY]],
     HkdfParams: [['hash', HASH], ['info', BS], ['salt', BS]],
     Pbkdf2Params: [['hash', HASH], ['iterations', ULONG], ['salt', BS]],
@@ -391,7 +393,7 @@
 
   const asymKind = (name) => {
     if (name === 'ECDSA' || name === 'ECDH') return 'EC';
-    if (name === 'Ed25519' || name === 'X25519') return name;
+    if (name === 'Ed25519' || name === 'X25519' || name === 'Ed448' || name === 'X448') return name;
     return 'RSA';
   };
   const SIGN_KEY = { public: ['verify'], private: ['sign'] };
@@ -399,7 +401,7 @@
   const DERIVE_KEY = { public: [], private: ['deriveKey', 'deriveBits'] };
   const pairUsages = (name) => {
     if (name === 'RSA-OAEP') return CRYPT_KEY;
-    if (name === 'ECDH' || name === 'X25519') return DERIVE_KEY;
+    if (name === 'ECDH' || name === 'X25519' || name === 'X448') return DERIVE_KEY;
     return SIGN_KEY;
   };
   const SECRET_USAGES = {
@@ -542,8 +544,8 @@
     }
     if (jwk.kty !== 'OKP') throw data("The JWK 'kty' member must be 'OKP'");
     if (jwk.crv !== name) throw data(`The JWK 'crv' member must be '${name}'`);
-    if (name === 'Ed25519' && jwk.alg !== undefined && jwk.alg !== 'Ed25519' && jwk.alg !== 'EdDSA') throw data("The JWK 'alg' member must be 'Ed25519' or 'EdDSA'");
-    jwkCommon(jwk, usages, extractable, name === 'Ed25519' ? 'sig' : 'enc');
+    if (isEdDSA(name) && jwk.alg !== undefined && jwk.alg !== name && jwk.alg !== 'EdDSA') throw data(`The JWK 'alg' member must be '${name}' or 'EdDSA'`);
+    jwkCommon(jwk, usages, extractable, isEdDSA(name) ? 'sig' : 'enc');
     return [jwk.d, jwk.x];
   }
 
@@ -627,7 +629,7 @@
       }
       return assign(jwk, { e: out[1], ext: k.extractable, key_ops: ops, kty: 'RSA', n: out[0] });
     }
-    const jwk = name === 'Ed25519' ? { alg: 'Ed25519', crv: name } : { crv: name };
+    const jwk = isEdDSA(name) ? { alg: name, crv: name } : { crv: name };
     if (k.type === 'private') jwk.d = out[0];
     return assign(jwk, { ext: k.extractable, key_ops: ops, kty: 'OKP', x: out[k.type === 'private' ? 1 : 0] });
   }
@@ -767,7 +769,7 @@
     if (isKmac(name)) return keccak(name, bytes, normalized.outputLength, k.material, normalized.customization);
     if (k.type !== 'private') throw access('Signing needs a private key');
     const hash = name === 'ECDSA' ? normalized.hash.name : k.alg.hash;
-    return N.signAsym(signKind(name), k.alg.namedCurve || '', hash, normalized.saltLength || 0, k.material, bytes);
+    return N.signAsym(signKind(name), k.alg.namedCurve || '', hash, normalized.saltLength || 0, k.material, bytes, normalized.context);
   }
   function verifyStep(normalized, k, signature, bytes) {
     const name = normalized.name;
@@ -775,7 +777,7 @@
     if (isKmac(name)) return keccak(name, bytes, normalized.outputLength, k.material, normalized.customization, 0, signature);
     if (k.type !== 'public') throw access('Verifying needs a public key');
     const hash = name === 'ECDSA' ? normalized.hash.name : k.alg.hash;
-    return N.verifyAsym(signKind(name), k.alg.namedCurve || '', hash, normalized.saltLength || 0, k.material, signature, bytes);
+    return N.verifyAsym(signKind(name), k.alg.namedCurve || '', hash, normalized.saltLength || 0, k.material, signature, bytes, normalized.context);
   }
 
   const truncateBits = (buffer, length) => {
@@ -855,7 +857,7 @@
       else {
         const peer = slotsOf(n.public);
         if (peer.type !== 'public' || peer.alg.name !== name) return false;
-        const bits = name === 'X25519' ? 256 : {'P-256': 256, 'P-384': 384, 'P-521': 528}[peer.alg.namedCurve];
+        const bits = name === 'X25519' ? 256 : name === 'X448' ? 448 : {'P-256': 256, 'P-384': 384, 'P-521': 528}[peer.alg.namedCurve];
         return length === null || length <= bits;
       }
     }

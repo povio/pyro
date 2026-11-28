@@ -3,7 +3,7 @@
 //! on a realm's first SubtleCrypto call or `CryptoKey` read) calls through a
 //! `natives` object. Nothing here keeps state: key material lives in the
 //! script's CryptoKey objects as bytes (raw secret bytes; PKCS #8 / SPKI DER
-//! for EC and RSA keys; the 32 raw bytes for Ed25519 and X25519), so a key is
+//! for EC and RSA keys; the raw bytes for Ed25519, X25519, Ed448 and X448), so a key is
 //! structured-cloned by copying those bytes.
 //!
 //! Errors carry the Web Crypto exception names: DataError for key data that
@@ -17,6 +17,7 @@ use pyro_js::{JsError, JsResult, Object, Scope, Value};
 use rsa::{PrivateKey as RsaPrivateKey, PublicKey as RsaPublicKey};
 use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha384, Sha512};
+use crypto_bigint::zeroize::Zeroizing;
 
 pub(crate) mod dbsc;
 mod keccak;
@@ -472,34 +473,60 @@ fn ecdsa_prehash(curve: &str, hash: Hash, data: &[u8]) -> Vec<u8> {
     padded
 }
 
-// ----- Ed25519 / X25519 ----------------------------------------------------
+// ----- Ed25519 / X25519 / Ed448 / X448 (the Secure Curves: raw key bytes, RFC 8410 DER) ---------
 
 use p256::pkcs8::der::Decode as _;
 use p256::pkcs8::ObjectIdentifier;
 
 const OID_ED25519: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.101.112");
 const OID_X25519: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.101.110");
+const OID_X448: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.101.111");
+const OID_ED448: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.101.113");
 
-fn okp_oid(kind: &str) -> ObjectIdentifier {
-    if kind == "Ed25519" {
-        OID_ED25519
-    } else {
-        OID_X25519
+/// Byte length of an OKP algorithm's private key and of its public key (the same for each:
+/// RFC 8032 and RFC 7748, Ed25519 and X25519 32, X448 56, Ed448 57).
+fn okp_len(kind: &str) -> usize {
+    match kind {
+        "Ed448" => 57,
+        "X448" => 56,
+        _ => 32,
     }
 }
 
-/// RFC 8410 SPKI of a 32-byte public key.
+/// The last arc of the algorithm's OID (1.3.101.x, RFC 8410).
+fn okp_arc(kind: &str) -> u8 {
+    match kind {
+        "Ed25519" => 0x70,
+        "X25519" => 0x6e,
+        "Ed448" => 0x71,
+        _ => 0x6f,
+    }
+}
+
+fn okp_oid(kind: &str) -> ObjectIdentifier {
+    match kind {
+        "Ed25519" => OID_ED25519,
+        "X25519" => OID_X25519,
+        "Ed448" => OID_ED448,
+        _ => OID_X448,
+    }
+}
+
+/// RFC 8410 SPKI of a public key (every length here keeps the DER lengths below 128).
 fn okp_spki(kind: &str, public: &[u8]) -> Vec<u8> {
-    let last = if kind == "Ed25519" { 0x70 } else { 0x6e };
-    let mut out = vec![0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, last, 0x03, 0x21, 0x00];
+    let n = public.len();
+    let mut out = vec![0x30, (10 + n) as u8, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, okp_arc(kind), 0x03, (n + 1) as u8, 0x00];
     out.extend_from_slice(public);
     out
 }
 
-/// RFC 8410 PKCS #8 (version 1, no public key) of a 32-byte private key.
+/// RFC 8410 PKCS #8 (version 1, no public key) of a private key.
 fn okp_pkcs8(kind: &str, private: &[u8]) -> Vec<u8> {
-    let last = if kind == "Ed25519" { 0x70 } else { 0x6e };
-    let mut out = vec![0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, last, 0x04, 0x22, 0x04, 0x20];
+    let n = private.len();
+    let mut out = vec![
+        0x30, (14 + n) as u8, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, okp_arc(kind), 0x04, (n + 2) as u8,
+        0x04, n as u8,
+    ];
     out.extend_from_slice(private);
     out
 }
@@ -513,7 +540,7 @@ fn okp_import_pkcs8(kind: &str, der: &[u8]) -> JsResult<Vec<u8>> {
     let key = p256::pkcs8::der::asn1::OctetStringRef::from_der(info.private_key)
         .map_err(|_| data_error("Invalid PKCS #8 key data"))?;
     let key = key.as_bytes();
-    if key.len() != 32 {
+    if key.len() != okp_len(kind) {
         return Err(data_error("Invalid private key length"));
     }
     Ok(key.to_vec())
@@ -531,21 +558,50 @@ fn okp_import_spki(kind: &str, der: &[u8]) -> JsResult<Vec<u8>> {
 }
 
 /// Only the length: as in Chromium, any 32 bytes import, and a point that does
-/// not decode (or has small order) fails at verification instead.
-fn okp_check_public(_kind: &str, key: &[u8]) -> JsResult<()> {
-    if key.len() != 32 {
+/// not decode (or has small order) fails at verification instead (Ed448 and X448 alike).
+fn okp_check_public(kind: &str, key: &[u8]) -> JsResult<()> {
+    if key.len() != okp_len(kind) {
         return Err(data_error("Invalid public key length"));
     }
     Ok(())
 }
 
 fn okp_public_of(kind: &str, private: &[u8]) -> JsResult<Vec<u8>> {
-    let bytes: [u8; 32] = private.try_into().map_err(|_| data_error("Invalid private key length"))?;
-    Ok(if kind == "Ed25519" {
-        ed25519_dalek::SigningKey::from_bytes(&bytes).verifying_key().to_bytes().to_vec()
-    } else {
-        x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(bytes)).to_bytes().to_vec()
+    if private.len() != okp_len(kind) {
+        return Err(data_error("Invalid private key length"));
+    }
+    Ok(match kind {
+        // The signing key expands the seed with SHAKE256 (RFC 8032 5.2.5) and zeroizes itself on drop.
+        "Ed448" => ed448_signing_key(private)?.verifying_key().to_bytes().to_vec(),
+        "X448" => x448::PublicKey::from(&x448_secret(private)?).as_bytes().to_vec(),
+        "Ed25519" => {
+            let bytes: [u8; 32] = private.try_into().map_err(|_| data_error("Invalid private key length"))?;
+            ed25519_dalek::SigningKey::from_bytes(&bytes).verifying_key().to_bytes().to_vec()
+        }
+        _ => {
+            let bytes: [u8; 32] = private.try_into().map_err(|_| data_error("Invalid private key length"))?;
+            x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(bytes)).to_bytes().to_vec()
+        }
     })
+}
+
+fn ed448_signing_key(seed: &[u8]) -> JsResult<ed448_goldilocks::SigningKey> {
+    ed448_goldilocks::SigningKey::try_from(seed).map_err(|_| data_error("Invalid Ed448 private key"))
+}
+
+/// The X448 private key: RFC 7748 clamping happens inside `StaticSecret` (on its own copy), the stored
+/// bytes stay as generated or imported, so they export unchanged.
+fn x448_secret(private: &[u8]) -> JsResult<x448::StaticSecret> {
+    let bytes = Zeroizing::new(<[u8; 56]>::try_from(private).map_err(|_| data_error("Invalid X448 private key"))?);
+    Ok(x448::StaticSecret::from(*bytes))
+}
+
+/// RFC 8032 5.2: a context is at most 255 bytes (the dom4 prefix has a one-byte length).
+fn ed448_context(context: &[u8]) -> JsResult<&[u8]> {
+    if context.len() > 255 {
+        return Err(operation_error("The Ed448 context must be at most 255 bytes"));
+    }
+    Ok(context)
 }
 
 // ----- RSA (rsa.rs) -------------------------------------------------------
@@ -612,23 +668,29 @@ fn import_asym<'s>(s: &Scope<'s>, kind: &str, curve: &str, format: &str, data: V
                 None => imported(s, false, &on_curve!(curve, import_jwk_public(&x, &y))?, None),
             }
         }
-        ("Ed25519" | "X25519", "pkcs8") => imported(s, true, &okp_import_pkcs8(kind, &bytes_arg(s, data)?)?, None),
-        ("Ed25519" | "X25519", "spki") => imported(s, false, &okp_import_spki(kind, &bytes_arg(s, data)?)?, None),
-        ("Ed25519" | "X25519", "raw") => {
+        ("Ed25519" | "X25519" | "Ed448" | "X448", "pkcs8") => {
+            imported(s, true, &okp_import_pkcs8(kind, &bytes_arg(s, data)?)?, None)
+        }
+        ("Ed25519" | "X25519" | "Ed448" | "X448", "spki") => {
+            imported(s, false, &okp_import_spki(kind, &bytes_arg(s, data)?)?, None)
+        }
+        ("Ed25519" | "X25519" | "Ed448" | "X448", "raw") => {
             let key = bytes_arg(s, data)?;
             okp_check_public(kind, &key)?;
             imported(s, false, &key, None)
         }
-        ("Ed25519" | "X25519", "jwk") => {
+        ("Ed25519" | "X25519" | "Ed448" | "X448", "jwk") => {
             let parts = jwk_parts(data, 2)?;
             let x = required(&parts[1], "x")?;
             okp_check_public(kind, &x)?;
             match &parts[0] {
                 Some(d) => {
-                    if d.len() != 32 || okp_public_of(kind, d)? != x {
+                    // `d` is the private key (a seed for Ed448): it must be its full length and give `x`.
+                    let d = Zeroizing::new(d.clone());
+                    if d.len() != okp_len(kind) || okp_public_of(kind, &d)? != x {
                         return Err(data_error("The JWK d member does not match x"));
                     }
-                    imported(s, true, d, None)
+                    imported(s, true, &d, None)
                 }
                 None => imported(s, false, &x, None),
             }
@@ -684,11 +746,13 @@ fn export_asym<'s>(
             let (d, x, y) = on_curve!(curve, jwk_private(material))?;
             strings(s, &[&d, &x, &y])
         }
-        ("Ed25519" | "X25519", "raw", false) => buffer(s, material),
-        ("Ed25519" | "X25519", "spki", false) => buffer(s, &okp_spki(kind, material)),
-        ("Ed25519" | "X25519", "pkcs8", true) => buffer(s, &okp_pkcs8(kind, material)),
-        ("Ed25519" | "X25519", "jwk", false) => strings(s, &[material]),
-        ("Ed25519" | "X25519", "jwk", true) => strings(s, &[material, &okp_public_of(kind, material)?]),
+        ("Ed25519" | "X25519" | "Ed448" | "X448", "raw", false) => buffer(s, material),
+        ("Ed25519" | "X25519" | "Ed448" | "X448", "spki", false) => buffer(s, &okp_spki(kind, material)),
+        ("Ed25519" | "X25519" | "Ed448" | "X448", "pkcs8", true) => buffer(s, &okp_pkcs8(kind, material)),
+        ("Ed25519" | "X25519" | "Ed448" | "X448", "jwk", false) => strings(s, &[material]),
+        ("Ed25519" | "X25519" | "Ed448" | "X448", "jwk", true) => {
+            strings(s, &[material, &okp_public_of(kind, material)?])
+        }
         ("RSA", "jwk", false) => {
             let key = rsa_public(material)?;
             strings(s, &[&key.n_bytes(), &key.e_bytes()])
@@ -707,11 +771,12 @@ fn export_asym<'s>(
 fn generate_asym<'s>(s: &Scope<'s>, kind: &str, curve: &str, bits: u32, exponent: &[u8]) -> JsResult<Value<'s>> {
     let (private, public) = match kind {
         "EC" => on_curve!(curve, generate())?,
-        "Ed25519" | "X25519" => {
-            let mut seed = [0u8; 32];
+        "Ed25519" | "X25519" | "Ed448" | "X448" => {
+            // Any random string of the key length is a valid Ed25519/Ed448 seed or X25519/X448 private key.
+            let mut seed = vec![0u8; okp_len(kind)];
             getrandom::fill(&mut seed).map_err(|e| operation_error(e.to_string()))?;
             let public = okp_public_of(kind, &seed)?;
-            (seed.to_vec(), public)
+            (seed, public)
         }
         "RSA" => {
             let key = RsaPrivateKey::generate(bits, exponent)?;
@@ -731,9 +796,24 @@ fn rsa_oaep(encrypt: bool, hash: Hash, label: &[u8], der: &[u8], data: &[u8]) ->
     }
 }
 
-fn sign_asym(kind: &str, curve: &str, hash: Hash, salt: usize, der: &[u8], data: &[u8]) -> JsResult<Vec<u8>> {
+fn sign_asym(
+    kind: &str,
+    curve: &str,
+    hash: Hash,
+    salt: usize,
+    der: &[u8],
+    data: &[u8],
+    context: &[u8],
+) -> JsResult<Vec<u8>> {
     match kind {
         "EC" => on_curve!(curve, sign(der, &ecdsa_prehash(curve, hash, data))),
+        // RFC 8032 5.2.6 with the Ed448Params context (empty when absent).
+        "Ed448" => {
+            let signature = ed448_signing_key(der)?
+                .sign_ctx(ed448_context(context)?, data)
+                .map_err(|_| operation_error("Ed448 signing failed"))?;
+            Ok(signature.to_bytes().to_vec())
+        }
         "Ed25519" => {
             use ed25519_dalek::Signer;
             let seed: [u8; 32] = der.try_into().map_err(|_| data_error("Invalid Ed25519 private key"))?;
@@ -752,9 +832,19 @@ fn verify_asym(
     der: &[u8],
     signature: &[u8],
     data: &[u8],
+    context: &[u8],
 ) -> JsResult<bool> {
     match kind {
         "EC" => on_curve!(curve, verify(der, &ecdsa_prehash(curve, hash, data), signature)),
+        // RFC 8032 5.2.7: a public key that does not decode (or is the identity), a malformed or
+        // non-canonical signature, and a wrong signature all verify as false.
+        "Ed448" => {
+            let public: [u8; 57] = der.try_into().map_err(|_| data_error("Invalid Ed448 public key"))?;
+            let context = ed448_context(context)?;
+            let Ok(key) = ed448_goldilocks::VerifyingKey::from_bytes(&public) else { return Ok(false) };
+            let Ok(signature) = ed448_goldilocks::Signature::from_slice(signature) else { return Ok(false) };
+            Ok(key.verify_ctx(&signature, context, data).is_ok())
+        }
         "Ed25519" => {
             let public: [u8; 32] = der.try_into().map_err(|_| data_error("Invalid Ed25519 public key"))?;
             let Ok(key) = ed25519_dalek::VerifyingKey::from_bytes(&public) else { return Ok(false) };
@@ -779,7 +869,27 @@ fn derive_asym(kind: &str, curve: &str, private: &[u8], public: &[u8]) -> JsResu
             }
             Ok(shared.as_bytes().to_vec())
         }
+        "X448" => {
+            let peer: [u8; 56] = public.try_into().map_err(|_| data_error("Invalid X448 public key"))?;
+            let peer = x448::PublicKey::from_bytes_unchecked(&peer).ok_or_else(|| data_error("Invalid X448 public key"))?;
+            let shared = x448_secret(private)?.diffie_hellman(&peer);
+            // RFC 7748 6.2: a small-order peer point gives the all-zero output; Web Crypto throws OperationError
+            // for it. The fold looks at every byte, so only "all zero or not" (public by this very error) leaks.
+            if shared.as_bytes().iter().fold(0u8, |all, byte| all | byte) == 0 {
+                return Err(operation_error("The X448 shared secret is all zeros"));
+            }
+            Ok(shared.as_bytes().to_vec())
+        }
         _ => Err(JsError::dom("NotSupportedError", "Unsupported algorithm")),
+    }
+}
+
+/// An optional BufferSource argument: empty when undefined.
+fn optional_bytes(s: &Scope<'_>, v: Value<'_>) -> JsResult<Vec<u8>> {
+    if v.is_undefined() {
+        Ok(Vec::new())
+    } else {
+        bytes_arg(s, v)
     }
 }
 
@@ -792,7 +902,7 @@ fn public_material(kind: &str, curve: &str, material: &[u8]) -> JsResult<Vec<u8>
     match kind {
         "EC" => on_curve!(curve, public_of(material)),
         "RSA" => rsa_private(material)?.public().to_spki(),
-        "Ed25519" | "X25519" => okp_public_of(kind, material),
+        "Ed25519" | "X25519" | "Ed448" | "X448" => okp_public_of(kind, material),
         _ => Err(operation_error("Unsupported public key type")),
     }
 }
@@ -957,8 +1067,9 @@ pub(crate) fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
             &str_arg(a.get(1))?,
             hash,
             u32_arg(a.get(3))? as usize,
-            &bytes_arg(s, a.get(4))?,
+            &Zeroizing::new(bytes_arg(s, a.get(4))?),
             &bytes_arg(s, a.get(5))?,
+            &optional_bytes(s, a.get(6))?,
         )?;
         buffer(s, &out)
     });
@@ -972,6 +1083,7 @@ pub(crate) fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
             &bytes_arg(s, a.get(4))?,
             &bytes_arg(s, a.get(5))?,
             &bytes_arg(s, a.get(6))?,
+            &optional_bytes(s, a.get(7))?,
         )?;
         Ok(s.boolean(ok))
     });
@@ -986,8 +1098,8 @@ pub(crate) fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         buffer(s, &out)
     });
     native!("deriveAsym", |s, a| {
-        let out =
-            derive_asym(&str_arg(a.get(0))?, &str_arg(a.get(1))?, &bytes_arg(s, a.get(2))?, &bytes_arg(s, a.get(3))?)?;
+        let private = Zeroizing::new(bytes_arg(s, a.get(2))?);
+        let out = Zeroizing::new(derive_asym(&str_arg(a.get(0))?, &str_arg(a.get(1))?, &private, &bytes_arg(s, a.get(3))?)?);
         buffer(s, &out)
     });
     Ok(n)
@@ -1074,10 +1186,10 @@ mod tests {
         for curve in ["P-256", "P-384", "P-521"] {
             let (private, public) = on_curve!(curve, generate()).unwrap();
             for hash in [Hash::Sha1, Hash::Sha256, Hash::Sha384, Hash::Sha512] {
-                let signature = sign_asym("EC", curve, hash, 0, &private, b"message").unwrap();
+                let signature = sign_asym("EC", curve, hash, 0, &private, b"message", b"").unwrap();
                 assert_eq!(signature.len(), 2 * field_size(curve));
-                assert!(verify_asym("EC", curve, hash, 0, &public, &signature, b"message").unwrap());
-                assert!(!verify_asym("EC", curve, hash, 0, &public, &signature, b"other").unwrap());
+                assert!(verify_asym("EC", curve, hash, 0, &public, &signature, b"message", b"").unwrap());
+                assert!(!verify_asym("EC", curve, hash, 0, &public, &signature, b"other", b"").unwrap());
             }
             let (other_private, other_public) = on_curve!(curve, generate()).unwrap();
             assert_eq!(
@@ -1089,14 +1201,94 @@ mod tests {
 
     #[test]
     fn okp_der_round_trips() {
-        for kind in ["Ed25519", "X25519"] {
-            let seed = [9u8; 32];
+        for kind in ["Ed25519", "X25519", "Ed448", "X448"] {
+            let seed = vec![9u8; okp_len(kind)];
             let public = okp_public_of(kind, &seed).unwrap();
             assert_eq!(okp_import_pkcs8(kind, &okp_pkcs8(kind, &seed)).unwrap(), seed);
             assert_eq!(okp_import_spki(kind, &okp_spki(kind, &public)).unwrap(), public);
             let other = if kind == "Ed25519" { "X25519" } else { "Ed25519" };
             assert!(okp_import_pkcs8(other, &okp_pkcs8(kind, &seed)).is_err());
         }
+        // The DER the WPT fixtures use for the 448 curves (RFC 8410 headers).
+        assert_eq!(okp_spki("Ed448", &[0; 57])[..12], [0x30, 0x43, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x71, 0x03, 0x3a, 0x00]);
+        assert_eq!(okp_spki("X448", &[0; 56])[..12], [0x30, 0x42, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x6f, 0x03, 0x39, 0x00]);
+        assert_eq!(okp_pkcs8("Ed448", &[0; 57])[..16], [0x30, 0x47, 2, 1, 0, 0x30, 5, 6, 3, 0x2b, 0x65, 0x71, 4, 0x3b, 4, 0x39]);
+        assert_eq!(okp_pkcs8("X448", &[0; 56])[..16], [0x30, 0x46, 2, 1, 0, 0x30, 5, 6, 3, 0x2b, 0x65, 0x6f, 4, 0x3a, 4, 0x38]);
+    }
+
+    #[test]
+    fn ed448_matches_rfc_8032_vectors() {
+        // RFC 8032 7.4: empty message, then one octet with an empty and a "foo" context.
+        let cases = [
+            ("6c82a562cb808d10d632be89c8513ebf6c929f34ddfa8c9f63c9960ef6e348a3528c8a3fcc2f044e39a3fc5b94492f8f032e7549a20098f95b",
+             "5fd7449b59b461fd2ce787ec616ad46a1da1342485a70e1f8a0ea75d80e96778edf124769b46c7061bd6783df1e50f6cd1fa1abeafe8256180",
+             "", "",
+             "533a37f6bbe457251f023c0d88f976ae2dfb504a843e34d2074fd823d41a591f2b233f034f628281f2fd7a22ddd47d7828c59bd0a21bfd3980ff0d2028d4b18a9df63e006c5d1c2d345b925d8dc00b4104852db99ac5c7cdda8530a113a0f4dbb61149f05a7363268c71d95808ff2e652600"),
+            ("c4eab05d357007c632f3dbb48489924d552b08fe0c353a0d4a1f00acda2c463afbea67c5e8d2877c5e3bc397a659949ef8021e954e0a12274e",
+             "43ba28f430cdff456ae531545f7ecd0ac834a55d9358c0372bfa0c6c6798c0866aea01eb00742802b8438ea4cb82169c235160627b4c3a9480",
+             "03", "",
+             "26b8f91727bd62897af15e41eb43c377efb9c610d48f2335cb0bd0087810f4352541b143c4b981b7e18f62de8ccdf633fc1bf037ab7cd779805e0dbcc0aae1cbcee1afb2e027df36bc04dcecbf154336c19f0af7e0a6472905e799f1953d2a0ff3348ab21aa4adafd1d234441cf807c03a00"),
+            ("c4eab05d357007c632f3dbb48489924d552b08fe0c353a0d4a1f00acda2c463afbea67c5e8d2877c5e3bc397a659949ef8021e954e0a12274e",
+             "43ba28f430cdff456ae531545f7ecd0ac834a55d9358c0372bfa0c6c6798c0866aea01eb00742802b8438ea4cb82169c235160627b4c3a9480",
+             "03", "666f6f",
+             "d4f8f6131770dd46f40867d6fd5d5055de43541f8c5e35abbcd001b32a89f7d2151f7647f11d8ca2ae279fb842d607217fce6e042f6815ea000c85741de5c8da1144a6a1aba7f96de42505d7a7298524fda538fccbbb754f578c1cad10d54d0d5428407e85dcbc98a49155c13764e66c3c00"),
+        ];
+        for (seed, public, message, context, signature) in cases {
+            let (seed, public, message, context, signature) = (hex(seed), hex(public), hex(message), hex(context), hex(signature));
+            assert_eq!(okp_public_of("Ed448", &seed).unwrap(), public);
+            let signed = sign_asym("Ed448", "", Hash::Sha256, 0, &seed, &message, &context).unwrap();
+            assert_eq!(signed, signature);
+            assert!(verify_asym("Ed448", "", Hash::Sha256, 0, &public, &signature, &message, &context).unwrap());
+            // A different context, message or signature does not verify; a malformed public key or
+            // signature is a plain false, not an error.
+            assert!(!verify_asym("Ed448", "", Hash::Sha256, 0, &public, &signature, &message, b"bar").unwrap());
+            assert!(!verify_asym("Ed448", "", Hash::Sha256, 0, &public, &signature, b"other", &context).unwrap());
+            assert!(!verify_asym("Ed448", "", Hash::Sha256, 0, &public, &signature[1..], &message, &context).unwrap());
+            assert!(!verify_asym("Ed448", "", Hash::Sha256, 0, &[0xff; 57], &signature, &message, &context).unwrap());
+        }
+        // A context of 256 bytes is an OperationError for both operations.
+        let seed = [1u8; 57];
+        assert!(sign_asym("Ed448", "", Hash::Sha256, 0, &seed, b"m", &[0; 256]).is_err());
+        assert!(sign_asym("Ed448", "", Hash::Sha256, 0, &seed, b"m", &[0; 255]).is_ok());
+    }
+
+    #[test]
+    fn x448_matches_rfc_7748_vectors() {
+        // RFC 7748 6.2: Alice's and Bob's keys and their shared secret.
+        let alice = hex("9a8f4925d1519f5775cf46b04b5800d4ee9ee8bae8bc5565d498c28dd9c9baf574a9419744897391006382a6f127ab1d9ac2d8c0a598726b");
+        let alice_public = hex("9b08f7cc31b7e3e67d22d5aea121074a273bd2b83de09c63faa73d2c22c5d9bbc836647241d953d40c5b12da88120d53177f80e532c41fa0");
+        let bob = hex("1c306a7ac2a0e2e0990b294470cba339e6453772b075811d8fad0d1d6927c120bb5ee8972b0d3e21374c9c921b09d1b0366f10b65173992d");
+        let bob_public = hex("3eb7a829b0cd20f5bcfc0b599b6feccf6da4627107bdb0d4f345b43027d8b972fc3e34fb4232a13ca706dcb57aec3dae07bdc1c67bf33609");
+        let shared = hex("07fff4181ac6cc95ec1c16a94a0f74d12da232ce40a77552281d282bb60c0b56fd2464c335543936521c24403085d59a449a5037514a879d");
+        assert_eq!(okp_public_of("X448", &alice).unwrap(), alice_public);
+        assert_eq!(okp_public_of("X448", &bob).unwrap(), bob_public);
+        assert_eq!(derive_asym("X448", "", &alice, &bob_public).unwrap(), shared);
+        assert_eq!(derive_asym("X448", "", &bob, &alice_public).unwrap(), shared);
+        // RFC 7748 5.2, first vector.
+        let scalar = hex("3d262fddf9ec8e88495266fea19a34d28882acef045104d0d1aae121700a779c984c24f8cdd78fbff44943eba368f54b29259a4f1c600ad3");
+        let point = hex("06fce640fa3487bfda5f6cf2d5263f8aad88334cbd07437f020f08f9814dc031ddbdc38c19c6da2583fa5429db94ada18aa7a7fb4ef8a086");
+        let expected = hex("ce3e4ff95a60dc6697da1db1d85e6afbdf79b50a2412d7546d5f239fe14fbaadeb445fc66a01b0779d98223961111e21766282f73dd96b6f");
+        assert_eq!(derive_asym("X448", "", &scalar, &point).unwrap(), expected);
+    }
+
+    #[test]
+    fn x448_small_order_points_have_no_shared_secret() {
+        // RFC 7748 6.2: u = 0, 1 and p - 1, and the non-canonical encodings p and p + 1 (= 0 and 1 mod p), all give zeros.
+        let private = [7u8; 56];
+        let mut one = vec![0u8; 56];
+        one[0] = 1;
+        // p = 2^448 - 2^224 - 1, little endian: every byte 0xff except byte 28.
+        let mut p = vec![0xffu8; 56];
+        p[28] = 0xfe;
+        let mut p_minus_1 = p.clone();
+        p_minus_1[0] = 0xfe;
+        // p + 1 = 2^448 - 2^224: the low 28 bytes are zero.
+        let mut p_plus_1 = vec![0xffu8; 56];
+        p_plus_1[..28].fill(0);
+        for point in [vec![0u8; 56], one, p_minus_1, p, p_plus_1] {
+            assert!(derive_asym("X448", "", &private, &point).is_err());
+        }
+        assert!(derive_asym("X448", "", &private, &[1; 55]).is_err());
     }
 
     #[test]
@@ -1105,14 +1297,14 @@ mod tests {
         let private = key.to_pkcs8().unwrap();
         let public = key.public().to_spki().unwrap();
         for scheme in ["PKCS1", "PSS"] {
-            let signature = sign_asym(scheme, "", Hash::Sha256, 32, &private, b"data").unwrap();
-            assert!(verify_asym(scheme, "", Hash::Sha256, 32, &public, &signature, b"data").unwrap());
-            assert!(!verify_asym(scheme, "", Hash::Sha256, 32, &public, &signature, b"datum").unwrap());
+            let signature = sign_asym(scheme, "", Hash::Sha256, 32, &private, b"data", b"").unwrap();
+            assert!(verify_asym(scheme, "", Hash::Sha256, 32, &public, &signature, b"data", b"").unwrap());
+            assert!(!verify_asym(scheme, "", Hash::Sha256, 32, &public, &signature, b"datum", b"").unwrap());
         }
         let c = rsa_oaep(true, Hash::Sha1, b"label", &public, b"secret").unwrap();
         assert_eq!(rsa_oaep(false, Hash::Sha1, b"label", &private, &c).unwrap(), b"secret");
         // A public key where a private key belongs (and the reverse) is a DataError.
-        assert!(sign_asym("PKCS1", "", Hash::Sha256, 0, &public, b"data").is_err());
+        assert!(sign_asym("PKCS1", "", Hash::Sha256, 0, &public, b"data", b"").is_err());
         assert!(rsa_oaep(true, Hash::Sha1, b"", &private, b"secret").is_err());
     }
 }

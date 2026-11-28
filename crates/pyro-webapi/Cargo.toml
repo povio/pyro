@@ -74,6 +74,10 @@ url = "2"
 urlpattern = "0.6.0"
 regress = "0.12"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
+# Ed448 (RFC 8032) and X448 (RFC 7748) for the Secure Curves of Web Crypto; RustCrypto, no unsafe, constant-time field and scalar code.
+# Only 0.14 pre-releases exist for the current elliptic-curve/signature traits (the last stable ed448-goldilocks is 0.9, 2023).
+ed448-goldilocks = { version = "=0.14.0-pre.15", default-features = false, features = ["signing"] }
+x448 = { version = "=0.14.0-pre.12", default-features = false, features = ["static_secrets"] }
 
 [[test]]
 name = "integration"
