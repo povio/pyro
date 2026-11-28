@@ -3134,9 +3134,18 @@ pub(crate) fn navigation_module<'s>(s: &Scope<'s>, nav: &Rc<PageNav>) -> JsResul
         let target = Url::parse(&a.get(0).to_string()?).map_err(|_| JsError::dom("SyntaxError", "Invalid URL"))?;
         let replace = a.get(1).to_bool();
         let state = a.opt(2).filter(|v| !v.is_undefined()).map(|v| v.to_string()).transpose()?;
+        // HTML "navigate": history handling "push" is never converted to "replace" for loading the
+        // document's own URL (only "auto" is): WPT navigate-history-push-same-url-cross-document.
+        let explicit_push = a.opt(3).is_some_and(|v| v.to_bool()) && !replace;
+        if explicit_push {
+            nav.keep_push_to_same_url();
+        }
         let outer = nav.navigation_api_call.replace(true);
         let same = navigate_to(&nav, target, replace);
         nav.navigation_api_call.set(outer);
+        if same && explicit_push {
+            nav.push_same_url.set(false);
+        }
         if same {
             nav.set_navigation_state(state);
         }

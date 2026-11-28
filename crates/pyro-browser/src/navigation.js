@@ -9,7 +9,8 @@
 //     once it committed in this document.
 //   entries() -> [currentIndex, [key, id, url, sameDocument, stateJSON]...]
 //   resolve(url) -> absolute URL (SyntaxError otherwise)
-//   navigate(url, replace, stateJSON) -> whether it stayed in the document
+//   navigate(url, replace, stateJSON, explicitPush) -> whether it stayed in the document (explicitPush: history
+//     "push" was asked for, so a cross-document load of the document's own URL is still a push)
 //   commit(url, type, stateJSON): an intercepted navigation's commit
 //     (JS drives the commit of a navigation with a `precommitHandler`: its `navigate` hook
 //     answers 'cancel' so that nothing happens natively, and this commits when the handlers
@@ -797,7 +798,7 @@
   });
 
   // Navigations this script starts: the event first, then the commit.
-  const start = (type, url, info, state) => {
+  const start = (type, url, info, state, explicitPush = false) => {
     const result = newResult();
     const target = new URLC(url);
     const here = new URLC(location.href);
@@ -816,7 +817,7 @@
       onCommit(type);
     } else if (type === 'reload') {
       native.reload();
-    } else if (native.navigate(url, type === 'replace', state)) {
+    } else if (native.navigate(url, type === 'replace', state, explicitPush)) {
       onCommit(type);
     }
     return apiResult(result);
@@ -946,7 +947,7 @@
         native.navigate(target, replace, state);
         return never();
       }
-      return start(replace ? 'replace' : 'push', target, options.info, state);
+      return start(replace ? 'replace' : 'push', target, options.info, state, history === 'push');
     }
     reload(options) {
       options = options ?? {};
