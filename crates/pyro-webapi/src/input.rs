@@ -5451,14 +5451,27 @@ fn accepted_operation(transfer: &NativeTransfer, mask: i64) -> Option<&'static s
     named.iter().find(|(name, _)| *name == drop_effect).and_then(|&(name, bit)| (ops & bit != 0).then_some(name))
 }
 
-fn drag_event(page: &Rc<PageDom>, ty: &str, m: &MouseInput, cancelable: bool, transfer: &NativeTransfer) -> EventData {
+fn drag_event(
+    page: &Rc<PageDom>,
+    ty: &str,
+    m: &MouseInput,
+    cancelable: bool,
+    transfer: &NativeTransfer,
+    related: Option<NodeId>,
+) -> EventData {
     let ev = mouse_event(page, EventInterface::DragEvent, ty, m, cancelable);
-    ev.fields.borrow_mut().data_transfer = Some(transfer.reference.clone());
+    {
+        let mut f = ev.fields.borrow_mut();
+        f.data_transfer = Some(transfer.reference.clone());
+        f.related_target = related.and_then(|r| key_of(page, r));
+    }
     ev
 }
 
 /// Fires `ty` on `target` with `transfer` in `mode`, disabling the store
-/// afterwards. Returns false if the event was canceled.
+/// afterwards. Returns false if the event was canceled. `related` is the event's
+/// `relatedTarget` (HTML: the previous drag target for `dragenter`, the new one for `dragleave`).
+#[allow(clippy::too_many_arguments)]
 fn fire_drag(
     page: &Rc<PageDom>,
     target: NodeId,
@@ -5467,10 +5480,11 @@ fn fire_drag(
     cancelable: bool,
     transfer: &NativeTransfer,
     mode: Mode,
+    related: Option<NodeId>,
 ) -> bool {
     let Some(key) = key_of(page, target) else { return true };
     transfer.set_mode(mode);
-    let not_canceled = fire(page, key, &drag_event(page, ty, m, cancelable, transfer));
+    let not_canceled = fire(page, key, &drag_event(page, ty, m, cancelable, transfer, related));
     transfer.set_mode(Mode::Disabled);
     not_canceled
 }
@@ -5512,7 +5526,7 @@ fn start_drag(page: &Rc<PageDom>, pointer_target: NodeId, m: &MouseInput) -> Opt
     let strings: Vec<_> = defaults.iter().map(|i| (i.mime_type.clone(), i.data.clone())).collect();
     let transfer = Rc::new(NativeTransfer::new(page, &strings, "uninitialized", Mode::ReadWrite)?);
     let doc = page.document();
-    if !fire_drag(page, source, "dragstart", m, true, &transfer, Mode::ReadWrite)
+    if !fire_drag(page, source, "dragstart", m, true, &transfer, Mode::ReadWrite, None)
         || page.is_disposed()
         || page.document() != doc
     {
@@ -5522,10 +5536,29 @@ fn start_drag(page: &Rc<PageDom>, pointer_target: NodeId, m: &MouseInput) -> Opt
     if let Some(key) = key_of(page, pointer_target) {
         let released = MouseInput { buttons: 0, ..m.clone() };
         fire(page, key, &mouse_event(page, EventInterface::PointerEvent, "pointercancel", &released, false));
+        // Pointer Events "suppressing a pointer event stream": the cancel is followed by
+        // `pointerout` and `pointerleave` (relatedTarget null) as for any pointer that ceases to
+        // exist over its target, `pointerleave` along the target's whole ancestor chain.
+        if !page.is_disposed() {
+            if !crate::target::unheard(page, "pointerout") {
+                fire(page, key, &mouse_event(page, EventInterface::PointerEvent, "pointerout", &released, true));
+            }
+            if !crate::target::unheard(page, "pointerleave") {
+                let chain = hover_chain(page, pointer_target);
+                for n in chain {
+                    if !page.dom.borrow().is_connected(n).unwrap_or(false) {
+                        continue;
+                    }
+                    if let Some(k) = key_of(page, n) {
+                        fire(page, k, &mouse_event(page, EventInterface::PointerEvent, "pointerleave", &released, false));
+                    }
+                }
+            }
+        }
     }
     page.take_press_target();
     let items = transfer
-        .strings()
+        .drag_strings()
         .into_iter()
         .map(|(mime_type, data)| {
             // Prefilled link entries keep Chrome's title/baseURL metadata.
@@ -5560,7 +5593,7 @@ fn target_strings(data: &DragData) -> Vec<(String, String)> {
 
 fn fire_source_drag(page: &Rc<PageDom>, source: &Option<(NodeId, Rc<NativeTransfer>)>, m: &MouseInput) {
     if let Some((node, transfer)) = source {
-        fire_drag(page, *node, "drag", m, true, transfer, Mode::Protected);
+        fire_drag(page, *node, "drag", m, true, transfer, Mode::Protected, None);
     }
 }
 
@@ -5597,11 +5630,11 @@ fn update_drag(
     if target != current {
         if let Some(t) = target {
             fire_source_drag(page, &source, m);
-            accepted = !fire_drag(page, t, "dragenter", m, true, &transfer, Mode::Protected);
+            accepted = !fire_drag(page, t, "dragenter", m, true, &transfer, Mode::Protected, current);
         }
         if let Some(c) = current {
             transfer.set_drop_effect("none");
-            fire_drag(page, c, "dragleave", m, false, &transfer, Mode::Protected);
+            fire_drag(page, c, "dragleave", m, false, &transfer, Mode::Protected, target);
         }
         if target.is_some() {
             only_dragover = true;
@@ -5610,7 +5643,7 @@ fn update_drag(
         if !only_dragover {
             fire_source_drag(page, &source, m);
         }
-        accepted = !fire_drag(page, t, "dragover", m, true, &transfer, Mode::Protected);
+        accepted = !fire_drag(page, t, "dragover", m, true, &transfer, Mode::Protected, None);
         only_dragover = false;
     }
     let operation =
@@ -5627,7 +5660,7 @@ fn end_drag(page: &Rc<PageDom>, source: &Option<(NodeId, Rc<NativeTransfer>)>, m
     if let Some((node, transfer)) = source {
         transfer.set_drop_effect(effect);
         let released = MouseInput { buttons: 0, ..m.clone() };
-        fire_drag(page, *node, "dragend", &released, false, transfer, Mode::Protected);
+        fire_drag(page, *node, "dragend", &released, false, transfer, Mode::Protected, None);
     }
 }
 
@@ -5694,7 +5727,7 @@ pub fn dispatch_drag_files(
                     )
                     .ok_or("no script context for the drag")?;
                     transfer.set_drop_effect(operation);
-                    fire_drag(page, target, "drop", &m, true, &transfer, Mode::ReadOnly);
+                    fire_drag(page, target, "drop", &m, true, &transfer, Mode::ReadOnly, None);
                     end_drag(page, &session.source, &m, operation);
                 }
                 (_, target) => {
@@ -5707,7 +5740,7 @@ pub fn dispatch_drag_files(
                             &target_effect_allowed(&session.source, data, false),
                             Mode::Protected,
                         ) {
-                            fire_drag(page, t, "dragleave", &m, false, &transfer, Mode::Protected);
+                            fire_drag(page, t, "dragleave", &m, false, &transfer, Mode::Protected, None);
                         }
                     }
                     end_drag(page, &session.source, &m, "none");

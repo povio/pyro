@@ -29,6 +29,9 @@ enum Kind {
 
 struct Entry {
     id: u64,
+    /// The identity under which this entry's `DataTransferItem` is exposed: one object per entry
+    /// while it is alive (an indexed property reads as the same object each time), made on first use.
+    item_key: Cell<Option<IdentityKey>>,
     /// The item's type string: the lowercased format for text, the MIME type for files.
     ty: String,
     kind: Kind,
@@ -55,9 +58,26 @@ struct Store {
     drop_effect_assigned: Cell<bool>,
     effect_allowed: RefCell<String>,
     mode: Cell<Mode>,
+    /// Counts the changes to the drag data store item list, so `types` returns the same
+    /// FrozenArray until one happens (HTML: "the same object ... if the list has not changed").
+    version: Cell<u64>,
 }
 
 impl Store {
+    fn changed(&self) {
+        self.version.set(self.version.get() + 1);
+    }
+
+    /// Removes the text entries `keep` rejects; the item list changes only if one went.
+    fn retain_text(&self, keep: impl Fn(&Entry) -> bool) {
+        let mut entries = self.entries.borrow_mut();
+        let before = entries.len();
+        entries.retain(|e| !matches!(e.kind, Kind::Text { .. }) || keep(e));
+        if entries.len() != before {
+            self.changed();
+        }
+    }
+
     fn writable(&self) -> bool {
         self.mode.get() == Mode::ReadWrite
     }
@@ -75,7 +95,8 @@ impl Store {
     fn push(&self, ty: String, kind: Kind) -> u64 {
         let id = self.next_id.get() + 1;
         self.next_id.set(id);
-        self.entries.borrow_mut().push(Entry { id, ty, kind });
+        self.entries.borrow_mut().push(Entry { id, item_key: Cell::new(None), ty, kind });
+        self.changed();
         id
     }
 
@@ -92,9 +113,14 @@ impl Store {
 /// The FileList `files` returned last and the file entry ids it was made from.
 const FILES_LIST: &str = "__lpDataTransferFiles";
 const FILES_KEY: &str = "__lpDataTransferFilesKey";
+/// The FrozenArray `types` returned last and the store version (and listing) it was made at.
+const TYPES_LIST: &str = "__lpDataTransferTypes";
+const TYPES_KEY: &str = "__lpDataTransferTypesKey";
 
-/// `setData`/`getData`/`clearData` format normalization.
+/// `setData`/`getData`/`clearData` format normalization: leading and trailing ASCII whitespace
+/// stripped (as Chrome does), lowercased, `text` and `url` mapped to their MIME types.
 fn normalize_format(format: &str) -> String {
+    let format = format.trim_matches(|c| matches!(c, ' ' | '\t' | '\n' | '\x0c' | '\r'));
     match format.to_ascii_lowercase().as_str() {
         "text" => "text/plain".into(),
         "url" => "text/uri-list".into(),
@@ -187,7 +213,14 @@ impl JsClass for DataTransfer {
             s.set_hidden(wrapper, "__lpDataTransferItems", root.get(s))?;
             Ok(list)
         });
-        def.getter("types", |s, d| {
+        // A FrozenArray: the same object until the store's item list changes.
+        def.getter_this("types", |s, d, this| {
+            let key = format!("{}:{}", d.store.version.get(), d.store.listed());
+            if let (Some(list), Some(k)) = (s.get_hidden(this, TYPES_LIST)?, s.get_hidden(this, TYPES_KEY)?) {
+                if k.as_string().is_some_and(|k| k == key) {
+                    return Ok(list);
+                }
+            }
             let entries = d.store.entries.borrow();
             let listed = d.store.listed();
             let mut types: Vec<Value<'_>> = entries
@@ -204,6 +237,8 @@ impl JsClass for DataTransfer {
             if let Some(f) = freeze.and_then(|f| f.as_object()) {
                 f.call(None, &[array.value()])?;
             }
+            s.set_hidden(this, TYPES_LIST, array.value())?;
+            s.set_hidden(this, TYPES_KEY, s.string(&key))?;
             Ok(array.value())
         });
         // The same FileList while the store's files stay the same.
@@ -241,7 +276,11 @@ impl JsClass for DataTransfer {
             Ok(list)
         });
         def.pure_method("getData", 1, |s, d, a| {
-            let format = normalize_format(&arg_string(&a, 0, "DataTransfer.getData")?);
+            let requested = arg_string(&a, 0, "DataTransfer.getData")?;
+            let format = normalize_format(&requested);
+            // Step "if format equals url": the convert-to-URL flag, set by the name `url` only
+            // (not by `text/uri-list`, which returns the list as it is).
+            let convert = requested.trim_matches(|c| matches!(c, ' ' | '\t' | '\n' | '\x0c' | '\r')).eq_ignore_ascii_case("url");
             if !d.store.readable() {
                 return Ok(s.string(""));
             }
@@ -251,7 +290,7 @@ impl JsClass for DataTransfer {
                 _ => None,
             });
             let data = data.unwrap_or_default();
-            if format == "text/uri-list" && a.get(0).as_string().is_some_and(|f| f.eq_ignore_ascii_case("url")) {
+            if convert {
                 // "url" returns the first URL in the list.
                 let first = data.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#'));
                 return Ok(s.string(first.unwrap_or("")));
@@ -265,7 +304,7 @@ impl JsClass for DataTransfer {
             if !d.store.writable() {
                 return Ok(s.undefined());
             }
-            d.store.entries.borrow_mut().retain(|e| !(matches!(e.kind, Kind::Text { .. }) && e.ty == format));
+            d.store.retain_text(|e| e.ty != format);
             d.store.push(format, Kind::Text { data });
             Ok(s.undefined())
         });
@@ -274,10 +313,7 @@ impl JsClass for DataTransfer {
             if !d.store.writable() {
                 return Ok(s.undefined());
             }
-            d.store
-                .entries
-                .borrow_mut()
-                .retain(|e| !matches!(e.kind, Kind::Text { .. }) || format.as_ref().is_some_and(|f| *f != e.ty));
+            d.store.retain_text(|e| format.as_ref().is_some_and(|f| *f != e.ty));
             Ok(s.undefined())
         });
         def.method("setDragImage", 3, |s, _d, a| {
@@ -291,8 +327,22 @@ pub struct ItemListData {
     store: Rc<Store>,
 }
 
+/// The item object of entry `id`: the same object for as long as it is alive, through the
+/// realm's identity map (the entry holds the key, so the list needs no reference to the wrapper).
 fn item_value<'s>(s: &Scope<'s>, store: &Rc<Store>, id: u64) -> JsResult<Value<'s>> {
-    Ok(s.wrap::<DataTransferItem>(ItemData { store: store.clone(), id }, None)?.value())
+    let existing = store.entries.borrow().iter().find(|e| e.id == id).and_then(|e| e.item_key.get());
+    let key = match existing {
+        Some(key) => key,
+        None => {
+            let page = page_of(s)?;
+            let key = page.event_identity(page.next_event_id());
+            if let Some(e) = store.entries.borrow().iter().find(|e| e.id == id) {
+                e.item_key.set(Some(key));
+            }
+            key
+        }
+    };
+    Ok(s.wrap::<DataTransferItem>(ItemData { store: store.clone(), id }, Some(key))?.value())
 }
 
 pub struct DataTransferItemList;
@@ -342,16 +392,21 @@ impl JsClass for DataTransferItemList {
             let mut entries = l.store.entries.borrow_mut();
             if i < entries.len() {
                 entries.remove(i);
+                drop(entries);
+                l.store.changed();
             }
             Ok(s.undefined())
         });
         def.method("clear", 0, |s, l, _a| {
-            if l.store.writable() {
+            if l.store.writable() && !l.store.entries.borrow().is_empty() {
                 l.store.entries.borrow_mut().clear();
+                l.store.changed();
             }
             Ok(s.undefined())
         });
-        def.indexed_iterable();
+        // `Symbol.iterator` only: the interface has an indexed getter and `length` but declares no
+        // `iterable<>`, so it has no `entries`, `keys`, `values` or `forEach`.
+        def.indexed_iterator();
     }
 }
 
@@ -494,6 +549,24 @@ impl NativeTransfer {
                 Kind::File { .. } => None,
             })
             .collect()
+    }
+
+    /// The strings a started drag carries: [`NativeTransfer::strings`], plus the name of the first
+    /// File script added in `dragstart` as `text/plain` when the script set no such entry. As in
+    /// Chrome (DragAndDropJSFileObjects off), a script's File is not carried as a file: the drop
+    /// target sees no `files`, only its name as text.
+    pub(crate) fn drag_strings(&self) -> Vec<(String, String)> {
+        let mut strings = self.strings();
+        if !strings.iter().any(|(ty, _)| ty == "text/plain") {
+            let name = self.store.entries.borrow().iter().find_map(|e| match &e.kind {
+                Kind::File { name, object: Some(_), .. } => Some(name.clone()),
+                _ => None,
+            });
+            if let Some(name) = name {
+                strings.push(("text/plain".into(), name));
+            }
+        }
+        strings
     }
 
     pub(crate) fn effect_allowed(&self) -> String {
