@@ -95,11 +95,12 @@ jobs:
           else
             tag="$PYRO"
             if [ "$tag" = main ]; then tag=$(gh release view -R "$GITHUB_REPOSITORY" --json tagName --jq .tagName); fi
-            # The npm package of the release: its darwin-arm64 binary (the fork build).
+            # The release's macOS arm64 fork archive: the browser of the npm package @povio/pyro-darwin-arm64
+            # (the npm tarballs are not release assets since the browsers moved to per-platform packages).
             mkdir -p release browser
-            gh release download "$tag" -R "$GITHUB_REPOSITORY" --pattern 'povio-pyro-*.tgz' -D release
-            tar -xzf release/povio-pyro-*.tgz -C release package/native/darwin-arm64/pyro
-            cp release/package/native/darwin-arm64/pyro browser/pyro
+            gh release download "$tag" -R "$GITHUB_REPOSITORY" --pattern 'pyro-rust-v*-macos-arm64-fork.tar.gz' -D release
+            tar -xzf release/pyro-rust-v*-macos-arm64-fork.tar.gz -C release
+            cp release/pyro-rust-v*-macos-arm64-fork/pyro browser/pyro
             echo "pyro: release $tag"
           fi
           browser/pyro version
