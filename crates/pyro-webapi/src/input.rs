@@ -3841,6 +3841,43 @@ fn press_selects_text(dom: &Dom, target: NodeId) -> bool {
     true
 }
 
+/// Whether a press at `m` on `target` is on a word of the text of an editing host or a textarea that
+/// `source` (the draggable element the press would drag) is, or contains. A `draggable` element
+/// inside the host does not count: it is dragged as usual. An `<input>` is not part of this: Chrome
+/// drags a draggable text input from its text as well (measured; WPT draggable_input_text fails there).
+fn press_on_editable_text(page: &Rc<PageDom>, source: NodeId, target: NodeId, m: &MouseInput) -> bool {
+    let dom = page.dom.borrow();
+    let textarea = {
+        let mut cur = Some(target);
+        let mut found = None;
+        while let Some(c) = cur {
+            if dom.element(c).is_ok_and(|e| e.is_html() && &*e.name.local == "textarea") {
+                found = Some(c);
+                break;
+            }
+            cur = dom.parent_element(c).ok().flatten();
+        }
+        found
+    };
+    if let Some(ta) = textarea {
+        if source != ta && !dom.contains(source, ta).unwrap_or(false) {
+            return false;
+        }
+        // The value is not a laid-out text node: its lines' boxes are the text.
+        let layout = page.layout();
+        return layout
+            .value_range_rects(&dom, ta, 0, u32::MAX)
+            .iter()
+            .any(|r| r.width > 0.0 && m.x >= r.x && m.x < r.x + r.width && m.y >= r.y && m.y < r.y + r.height);
+    }
+    let Some(host) = crate::editing::editing_host(&dom, target) else { return false };
+    if source != host && !dom.contains(source, host).unwrap_or(false) {
+        return false;
+    }
+    let layout = page.layout();
+    matches!(layout.caret_from_point(&dom, target, m.x, m.y, &|_| true), Some((_, _, true)))
+}
+
 /// The anchor of a native text selection drag: the caret at the press, its
 /// node's parent and index there (a removed anchor continues from that
 /// position, as a live range would), and whether `selectstart` let the
@@ -4179,6 +4216,10 @@ fn dispatch_mouse_inner(
             // A canceled mousedown prevents dragging, as in Chrome.
             let source =
                 (m.button == MouseButton::Left && pd && md).then(|| drag_source(&page.dom.borrow(), target)).flatten();
+            // A press on the text of an editing host places the caret and starts a selection
+            // instead of dragging the host, or an element around it, even when that is
+            // `draggable` (Chrome; a press on its border or padding still drags).
+            let source = source.filter(|&s| !press_on_editable_text(page, s, target, m));
             page.drag_candidate.set(source.map(|s| (s, m.x, m.y)));
             // Default action of mousedown: focus the nearest focusable ancestor.
             if pd && md && !pseudo_focused {
@@ -5268,8 +5309,27 @@ use crate::data_transfer::{Mode, NativeTransfer};
 /// found before the link around it.
 fn drag_source(dom: &Dom, target: NodeId) -> Option<NodeId> {
     let mut cur = Some(target);
+    let mut in_option = false;
     while let Some(c) = cur {
         if let Ok(e) = dom.element(c) {
+            if e.is_html() {
+                match &*e.name.local {
+                    "option" | "optgroup" => in_option = true,
+                    // Chrome never starts an element drag from a press in a drop-down select (its
+                    // press opens the picker), nor from an option of a list box (the press picks
+                    // it); only the border of a list box still drags an element (WPT
+                    // html/editing/dnd/interactiveelements/*select*, measured in Chrome).
+                    "select" => {
+                        let multiple = dom.has_attribute(c, "multiple").unwrap_or(false);
+                        let size = dom.get_attribute(c, "size").ok().flatten().and_then(|s| s.trim().parse::<u32>().ok());
+                        let listbox = multiple || size.is_some_and(|s| s > 1);
+                        if !listbox || in_option {
+                            return None;
+                        }
+                    }
+                    _ => {}
+                }
+            }
             let draggable = e.attr("draggable");
             if draggable.is_some_and(|d| d.eq_ignore_ascii_case("true")) {
                 return Some(c);
