@@ -61,3 +61,12 @@ pub(crate) fn signal(page: &Rc<PageDom>, request: &Value) -> Value {
     let mut state = services.webauthn.borrow_mut();
     state.signal(request)
 }
+
+/// Whether the context's authenticators hold a payment credential of `rp_id` named by one of `ids`
+/// (base64url): Secure Payment Confirmation's "can make payment".
+pub(crate) fn has_payment_credential(page: &Rc<PageDom>, rp_id: &str, ids: &[String]) -> bool {
+    let ids: Vec<Vec<u8>> = ids.iter().filter_map(|id| authenticator::unb64(id)).collect();
+    let services = page.context_services();
+    let state = services.webauthn.borrow();
+    state.has_payment_credential(rp_id, &ids)
+}

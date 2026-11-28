@@ -239,6 +239,8 @@ pub struct ContextServices {
     pub(crate) webauthn: RefCell<crate::webauthn::State>,
     /// The virtual sensors (`crate::sensors`).
     pub(crate) sensors: RefCell<crate::sensors::SensorHub>,
+    /// What the automation answers at the Secure Payment Confirmation dialog (`crate::payment`).
+    pub(crate) spc_mode: Cell<crate::payment::SpcMode>,
     /// The page id of the document whose payment request is showing, 0 when none is: the user agent's
     /// "payment request is showing" flag, held for the whole context (`crate::payment`).
     pub(crate) payment_showing: Cell<u64>,

@@ -318,6 +318,23 @@ impl EngineHost {
                 }
                 Ok(Some(json!({})))
             }
+            // Secure Payment Confirmation's automation (WebDriver's Set SPC Transaction Mode): what "the user" does at
+            // the confirmation dialog of the page's PaymentRequest.show(). Held by the browser context, which every
+            // frame of the page belongs to (`pyro_webapi::payment`).
+            "setSPCTransactionMode" => {
+                #[derive(Deserialize)]
+                struct P {
+                    mode: String,
+                }
+                let p = cmd.command.params::<P>()?;
+                let id = self.pages.get(&cmd.page).ok_or_else(|| CdpError::server("page is gone"))?.id;
+                let context = self.thread.browser.page(id).ok_or_else(|| CdpError::server("page is gone"))?.context;
+                let services = self.thread.browser.context_services(context).ok_or_else(|| CdpError::server("page is gone"))?;
+                if !services.set_spc_transaction_mode(&p.mode) {
+                    return Err(CdpError::invalid_params(format!("Invalid transaction mode '{}'", p.mode)));
+                }
+                Ok(Some(json!({})))
+            }
             // Reporting API "generate test report" (WebDriver's Generate Test Report command; the
             // page's `test_driver.generate_test_report`): a `test` report with `message`, queued
             // for the main frame's ReportingObservers and, as Chrome does, for the endpoint named

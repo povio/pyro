@@ -119,7 +119,7 @@ fn policy_allows(page: &Rc<PageDom>, own_origin: Option<&str>, feature: &str, de
 
 /// Whether the document and every ancestor are same-origin with it (the WebAuthn `crossOrigin`
 /// flag of the client data is the opposite).
-fn same_origin_with_ancestors(page: &Rc<PageDom>, own_origin: Option<&str>) -> bool {
+pub(crate) fn same_origin_with_ancestors(page: &Rc<PageDom>, own_origin: Option<&str>) -> bool {
     let Some(own) = own_origin else { return false };
     let mut current = page.clone();
     for _ in 0..64 {
@@ -221,6 +221,13 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         Ok(s.string(&crate::webauthn::platform(&page).to_string()))
     })?;
     native.set_atom("platform", platform.value())?;
+    // paymentAllowed() -> whether the document's permissions policy lets it use `payment`: what the
+    // Secure Payment Confirmation `payment` extension of create() needs (a refusal is reported).
+    let payment_allowed = s.function("paymentAllowed", |s, _, _| {
+        let page = crate::target::page_of(s)?;
+        Ok(s.boolean(crate::permissions_policy::check_feature(s, &page, "payment")))
+    })?;
+    native.set_atom("paymentAllowed", payment_allowed.value())?;
     // signal(requestJson) -> responseJSON: the Signal API calls on the context's authenticators.
     let signal = s.function("signal", |s, _, a| {
         let page = crate::target::page_of(s)?;

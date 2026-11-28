@@ -155,6 +155,9 @@ pub(crate) struct Credential {
     pub backup_state: bool,
     /// The credential's hmac-secret (CredRandom): what PRF evaluations key.
     pub secret: Vec<u8>,
+    /// Made with the `payment` extension (Secure Payment Confirmation): a credential only the payment
+    /// confirmation asserts for a third party's RP ID.
+    pub payment: bool,
 }
 
 impl Credential {
@@ -339,6 +342,11 @@ impl State {
             .map_or_else(|| failed("Could not find a Virtual Authenticator matching the ID"), Ok)
     }
 
+    /// Whether an authenticator holds a payment credential of `rp_id` that one of `ids` names.
+    pub(crate) fn has_payment_credential(&self, rp_id: &str, ids: &[Vec<u8>]) -> bool {
+        self.authenticators.iter().any(|a| a.credentials.iter().any(|c| c.payment && c.rp_id == rp_id && ids.contains(&c.id)))
+    }
+
     /// A user-verifying platform authenticator exists (`uvpaa`), and one that holds discoverable
     /// credentials for conditional mediation.
     pub(crate) fn platform(&self) -> Value {
@@ -415,6 +423,8 @@ impl State {
         let rp_id = req["rpId"].as_str().unwrap_or_default().to_owned();
         let allow = req["allow"].is_array().then(|| list_of(&req["allow"]));
         let user_verification = req["userVerification"].as_str().unwrap_or("preferred");
+        // A payment confirmation (Secure Payment Confirmation) asserts payment credentials only.
+        let payment = req["payment"].as_bool() == Some(true);
         let mut pending = false;
         let mut denied = false;
         let mut empty = false;
@@ -428,6 +438,7 @@ impl State {
             }
             let candidate = a.credentials.iter().position(|c| {
                 c.rp_id == rp_id
+                    && (!payment || c.payment)
                     && match &allow {
                         Some(ids) => ids.contains(&c.id),
                         None => c.resident,
@@ -669,6 +680,7 @@ impl Authenticator {
             backup_eligibility: credential["backupEligibility"].as_bool().unwrap_or(self.default_backup_eligibility),
             backup_state: credential["backupState"].as_bool().unwrap_or(self.default_backup_state),
             secret: random(32),
+            payment: false,
         });
         Ok(())
     }
@@ -699,6 +711,7 @@ impl Authenticator {
             backup_eligibility: self.default_backup_eligibility,
             backup_state: self.default_backup_state,
             secret: random(32),
+            payment: req["extensions"]["payment"].as_bool() == Some(true),
         };
         // Extensions: what the authenticator data carries, and what the client reports to the page.
         let mut authenticator_extensions: Vec<(Cbor, Cbor)> = Vec::new();
@@ -1049,5 +1062,27 @@ mod tests {
         assert!(s.command("addCredential", &json!({ "authenticatorId": id, "credential": max })).is_ok());
         let too_big = json!({ "authenticatorId": id, "credentialId": b64u(b"cred-2"), "signCount": u64::from(u32::MAX) + 1 });
         assert!(matches!(s.command("setCredentialProperties", &too_big), Err(CommandError::Invalid(_))));
+    }
+
+    #[test]
+    fn only_a_payment_credential_answers_a_payment_confirmation() {
+        let (mut s, _) = state(json!({ "protocol": "ctap2", "ctap2Version": "ctap2_1", "transport": "internal", "hasResidentKey": true, "hasUserVerification": true, "isUserVerified": true }));
+        let plain = s.make_credential(&create_request(json!({ "residentKey": "required", "userVerification": "required" })));
+        let paid = s.make_credential(&create_request(json!({ "residentKey": "required", "userVerification": "required", "extensions": { "payment": true } })));
+        assert_eq!((plain["status"].as_str(), paid["status"].as_str()), (Some("ok"), Some("ok")));
+        let (plain_id, paid_id) = (plain["id"].as_str().unwrap().to_owned(), paid["id"].as_str().unwrap().to_owned());
+        let ids = [unb64(&plain_id).unwrap(), unb64(&paid_id).unwrap()];
+        // The payment credential is the one the check finds, and it asserts with the user verified.
+        assert!(s.has_payment_credential("example.com", &ids[1..]));
+        assert!(!s.has_payment_credential("example.com", &ids[..1]));
+        assert!(!s.has_payment_credential("other.example", &ids[1..]));
+        let confirmed = s.get_assertion(&get_request(json!([paid_id]), json!({ "payment": true, "userVerification": "required" })));
+        assert_eq!(confirmed["status"], "ok", "{confirmed}");
+        let data = unb64(confirmed["authenticatorData"].as_str().unwrap()).unwrap();
+        assert_eq!(data[32] & FLAG_UV, FLAG_UV);
+        // A credential made without the extension is not asserted by a confirmation, though a plain request may.
+        let refused = s.get_assertion(&get_request(json!([plain_id]), json!({ "payment": true, "userVerification": "required" })));
+        assert_eq!(refused["name"], "NotAllowedError");
+        assert_eq!(s.get_assertion(&get_request(json!([plain_id]), json!({})))["status"], "ok");
     }
 }

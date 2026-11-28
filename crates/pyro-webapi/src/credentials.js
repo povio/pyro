@@ -151,7 +151,7 @@
       out.largeBlob = blob;
     }
     if (d.minPinLength !== undefined) out.minPinLength = !!d.minPinLength;
-    if (d.payment !== undefined) { dict(d.payment, 'payment'); out.payment = true; }
+    if (d.payment !== undefined) out.payment = { isPayment: !!dict(d.payment, 'payment').isPayment };
     if (d.prf !== undefined) {
       const p = dict(d.prf, 'prf');
       const prf = {};
@@ -244,6 +244,8 @@
     const out = {};
     for (const k of ['credProps', 'minPinLength', 'hmacCreateSecret', 'getCredBlob']) if (ext[k] !== undefined) out[k] = ext[k];
     if (ext.credBlob !== undefined) out.credBlob = encode(ext.credBlob);
+    // A payment credential (Secure Payment Confirmation): only the payment confirmation asserts it.
+    if (ext.payment !== undefined && ext.payment.isPayment) out.payment = true;
     if (ext.largeBlob !== undefined) {
       const lb = {};
       if (ext.largeBlob.support !== undefined) lb.support = ext.largeBlob.support;
@@ -326,7 +328,13 @@
 
   const createPublicKey = (pk, signal) => {
     const f = info();
-    if (!f.policyCreate) {
+    // Secure Payment Confirmation registration (`payment` extension, isPayment): the `payment` policy is what
+    // delegates it to a cross-origin frame, in place of `publickey-credentials-create`; a frame that lacks it
+    // is refused as an unsupported extension.
+    const payment = pk.extensions !== undefined && pk.extensions.payment !== undefined && pk.extensions.payment.isPayment;
+    if (payment) {
+      if (!native.paymentAllowed()) throw dom("The 'payment' feature is not enabled in this document. Permissions Policy may be used to delegate it to cross-origin child frames.", 'NotSupportedError');
+    } else if (!f.policyCreate) {
       throw notAllowed("The 'publickey-credentials-create' feature is not enabled in this document. Permissions Policy may be used to delegate Web Authentication capabilities to cross-origin child frames.");
     }
     const rpId = rpIdOf(pk.rp.id, f);
@@ -338,7 +346,6 @@
     if (pk.params.length === 0) algs = [-7, -257];
     const ext = pk.extensions || {};
     if (ext.appid !== undefined) throw dom("The 'appid' extension is only supported by get().", 'NotSupportedError');
-    if (ext.payment !== undefined) throw notAllowed("The 'payment' extension is not supported.");
     if (ext.largeBlob !== undefined && (ext.largeBlob.read !== undefined || ext.largeBlob.write !== undefined)) {
       throw dom("The 'largeBlob' read and write members are only supported by get().", 'NotSupportedError');
     }
@@ -352,6 +359,10 @@
     }
     const sel = pk.selection;
     const residentKey = ['required', 'preferred', 'discouraged'].includes(sel.residentKey) ? sel.residentKey : sel.requireResidentKey ? 'required' : 'discouraged';
+    // A payment credential is a user-verified, discoverable, platform credential.
+    if (payment && (sel.userVerification !== 'required' || residentKey === 'discouraged' || sel.attachment !== 'platform')) {
+      throw dom('A payment credential requires user verification, a discoverable credential and a platform authenticator.', 'NotSupportedError');
+    }
     const data = clientData('webauthn.create', pk.challenge, f);
     const request = {
       op: 'create',
@@ -421,18 +432,40 @@
       immediate,
       conditional: mediation === 'conditional',
     };
-    return runRequest(request, signal, timeoutOf(pk.timeout), (r) => new PublicKeyCredential(token, {
-      id: r.id,
-      rawId: decode(r.id),
-      attachment: r.attachment,
-      extensions: r.extensions,
-      response: new AuthenticatorAssertionResponse(token, {
-        clientDataJSON: decode(r.clientDataJSON),
-        authenticatorData: decode(r.authenticatorData),
-        signature: decode(r.signature),
-        userHandle: r.userHandle === null ? null : decode(r.userHandle),
-      }),
-    }), immediate);
+    return runRequest(request, signal, timeoutOf(pk.timeout), assertionCredential, immediate);
+  };
+  // The PublicKeyCredential of an authenticator's assertion response.
+  const assertionCredential = (r) => new PublicKeyCredential(token, {
+    id: r.id,
+    rawId: decode(r.id),
+    attachment: r.attachment,
+    extensions: r.extensions,
+    response: new AuthenticatorAssertionResponse(token, {
+      clientDataJSON: decode(r.clientDataJSON),
+      authenticatorData: decode(r.authenticatorData),
+      signature: decode(r.signature),
+      userHandle: r.userHandle === null ? null : decode(r.userHandle),
+    }),
+  });
+  // The Secure Payment Confirmation assertion (payment.js, native `spcGet`): the payment credentials named by
+  // `ids` for `rpId` sign `clientData`, the payment client data the caller built. The user is verified.
+  // `navigator.credentials.get()` with the `payment` extension is refused: this is the only way to this
+  // request, and only the payment confirmation, after its dialog, calls it.
+  const spcGet = (clientData, rpId, ids, timeout, signal) => {
+    const request = {
+      op: 'get',
+      rpId,
+      clientData,
+      allow: ids.map((id) => encode(id)),
+      userVerification: 'required',
+      extensions: {},
+      immediate: false,
+      conditional: false,
+      payment: true,
+    };
+    // `immediate`: with no payment credential to assert, the confirmation fails at once (the dialog
+    // reports no matching credential), it does not wait for an authenticator that cannot answer.
+    return runRequest(request, signal, timeoutOf(timeout), assertionCredential, true);
   };
 
   // ---- credential classes
@@ -964,5 +997,6 @@
     AuthenticatorAttestationResponse,
     AuthenticatorAssertionResponse,
     credentials: new CredentialsContainer(token),
+    spcGet,
   };
 });
