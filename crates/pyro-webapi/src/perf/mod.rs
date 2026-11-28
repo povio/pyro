@@ -403,7 +403,14 @@ pub fn ran_script(page: &PageDom) -> bool {
 
 /// A task of the event loop ended (`Browser::task_finished`).
 pub fn task_finished(page: &Rc<PageDom>, task: &TaskInfo) {
-    if longtask::ENABLED && task.end - task.start >= LONG_TASK_MS {
+    task_finished_with(page, task, true);
+}
+
+/// [`task_finished`], where `own_long_task` says whether a long task is the document's own entry
+/// (`self`): false when another frame of the tree is the one whose script made it, which the
+/// embedder reports with `longtask::on_foreign_task`.
+pub fn task_finished_with(page: &Rc<PageDom>, task: &TaskInfo, own_long_task: bool) {
+    if own_long_task && longtask::ENABLED && task.end - task.start >= LONG_TASK_MS {
         longtask::on_task(page, task);
     }
     if loaf::ENABLED {

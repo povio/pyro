@@ -97,6 +97,14 @@ pub(super) fn push_script(page: &PageDom, record: ScriptRecord) {
     }
 }
 
+/// Whether a script of 5 ms or more of `page`'s document started at or after `start` (its clock)
+/// and is still waiting for its frame: Long Tasks tell the frame whose script made a long task
+/// from the ones that only touched it (an iframe's `load` handler ran at the end of the child's
+/// parsing task).
+pub fn ran_long_script_since(page: &PageDom, start: f64) -> bool {
+    page.timeline().loaf.inner.borrow().scripts.iter().any(|r| r.start >= start - SCRIPT_EPSILON_MS)
+}
+
 /// A trusted UI event (pointer, mouse, key, input) was processed at `time_stamp` (its `timeStamp`):
 /// the open frame's `firstUIEventTimestamp` if it has none. Called from `perf/event.rs`.
 pub(super) fn note_ui_event(page: &PageDom, time_stamp: f64) {

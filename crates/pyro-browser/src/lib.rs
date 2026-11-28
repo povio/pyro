@@ -998,8 +998,9 @@ impl LoopState for Browser {
         for id in pages {
             let Some(host) = self.page(id).map(|p| p.frames.clone()) else { continue };
             // Long Tasks: the frames of this page whose script ran, when others may observe it.
-            let mut culprits: Vec<FrameKey> = Vec::new();
+            let mut culprits: Vec<(FrameKey, bool)> = Vec::new();
             let mut observers: Vec<FrameKey> = Vec::new();
+            let mut ran: Vec<(FrameKey, Rc<pyro_webapi::PageDom>, pyro_webapi::perf::TaskInfo)> = Vec::new();
             for key in host.keys() {
                 let Some(dom) = host.page_dom(key) else { continue };
                 // State only for the documents that ran script in this task.
@@ -1009,19 +1010,37 @@ impl LoopState for Browser {
                     }
                     continue;
                 }
-                if long && host.has_children() {
-                    culprits.push(key);
-                }
                 let Some(nav) = self.doc(key).map(|state| state.nav.clone()) else { continue };
                 let task = pyro_webapi::perf::TaskInfo { start: nav.time_at(start), end: nav.time_at(end), depth, nested_ms };
-                pyro_webapi::perf::task_finished(&dom, &task);
+                if long && host.has_children() {
+                    culprits.push((key, pyro_webapi::perf::loaf::ran_long_script_since(&dom, task.start)));
+                }
+                ran.push((key, dom, task));
+            }
+            // The one frame whose script made a long task (when several ran script: the only one
+            // that ran a script of 5 ms or more); the others only touched it.
+            let culprit = match culprits.as_slice() {
+                [(only, _)] => Some(*only),
+                many => {
+                    let long_ones: Vec<FrameKey> = many.iter().filter(|(_, long_script)| *long_script).map(|(k, _)| *k).collect();
+                    (long_ones.len() == 1).then(|| long_ones[0])
+                }
+            };
+            for (key, dom, task) in &ran {
+                let own = culprit.is_none_or(|c| c == *key);
+                pyro_webapi::perf::task_finished_with(dom, task, own);
+                // A frame that ran script, but not the culprit's, hears of the culprit like the
+                // frames that ran none.
+                if !own && depth <= 1 {
+                    let (name, container) = host.longtask_view(*key, culprit);
+                    pyro_webapi::perf::longtask::on_foreign_task(dom, task, name, container);
+                }
             }
             // A frame that ran no script of a long task hears of the frames that did (Long Tasks
             // "report long tasks": the culprit frame's relation to the observer is its name).
             if culprits.is_empty() || depth > 1 {
                 continue;
             }
-            let culprit = (culprits.len() == 1).then(|| culprits[0]);
             for key in observers {
                 let Some(dom) = host.page_dom(key) else { continue };
                 let Some(nav) = self.doc(key).map(|state| state.nav.clone()) else { continue };
