@@ -23,6 +23,9 @@ const MAX_STYLE_IMPORTS: usize = 64;
 struct Sheet {
     node: Rc<ResourceNode>,
     url: String,
+    /// What CSSOM `href` reports for the sheet: the link's `href` as the document resolves it
+    /// (its encoding applies), taken when the request starts.
+    shown_href: String,
     crossorigin: Option<String>,
     /// `integrity` metadata with a recognized hash (checked on completion).
     integrity: Option<String>,
@@ -140,8 +143,9 @@ impl Browser {
                     // `<base href>` aware; the referrer stays the frame's URL.
                     let base = crate::loader::node_base_url(&dom, node).unwrap_or_else(|| referrer.clone());
                     let url = url::Url::parse(&base).ok()?.join(href).ok()?.to_string();
+                    let shown = pyro_webapi::html::resolve_url(&dom, node, href);
                     Some((
-                        url,
+                        (url, shown),
                         attr("crossorigin").map(str::to_owned),
                         attr("integrity").filter(|v| !pyro_webapi::sri::is_empty(v)).map(str::to_owned),
                         crate::loader::element_referrer_policy(&dom, node),
@@ -149,7 +153,7 @@ impl Browser {
                 })
                 .flatten()
         };
-        let Some((url, crossorigin, integrity, referrer_policy)) = config else {
+        let Some(((url, shown_href), crossorigin, integrity, referrer_policy)) = config else {
             drop(state);
             self.doc_mut(page).expect("page").stylesheets.remove(node);
             bindings.unblock_rendering(node);
@@ -190,6 +194,7 @@ impl Browser {
             Sheet {
                 node: hold,
                 url: url.clone(),
+                shown_href,
                 crossorigin: crossorigin.clone(),
                 integrity: integrity.clone(),
                 generation,
@@ -305,7 +310,7 @@ impl Browser {
             cancel.disarm();
         }
         sheet.pending = false;
-        let request_url = sheet.url.clone();
+        let request_url = sheet.shown_href.clone();
         let parser_inserted = sheet.parser_inserted;
         let environment = link_environment(bindings, node);
         let quirks = bindings.dom.borrow().is_quirks_mode(bindings.document());
