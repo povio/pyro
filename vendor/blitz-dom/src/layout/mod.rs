@@ -713,13 +713,20 @@ impl LayoutPassState<'_> {
         // to, which the leaf layout applies to the axis `auto` (WPT css-flexbox
         // `canvas-contain-size`, css-contain `contain-size-replaced-007`; none: css-sizing
         // `contain-intrinsic-size-033`, `-logical-003`, where a size in one axis leaves the other 0).
+        let preferred_ratio = taffy::CoreStyle::aspect_ratio(&style);
         let output = taffy::compute_leaf_layout(
             taffy::tree::LayoutInput { run_mode: RunMode::ComputeSize, ..inputs },
             &style,
             resolve_calc_value,
-            |known_dimensions, _available_space| taffy::Size {
-                width: known_dimensions.width.unwrap_or(content.width),
-                height: known_dimensions.height.unwrap_or(content.height),
+            |known_dimensions, _available_space| match (known_dimensions.width, known_dimensions.height, preferred_ratio) {
+                // (a content-size measure drops the style's ratio, so a size in one axis gives the
+                // other here: WPT css-flexbox `canvas-contain-size`, a flex item)
+                (Some(width), None, Some(ratio)) => taffy::Size { width, height: width / ratio },
+                (None, Some(height), Some(ratio)) => taffy::Size { width: height * ratio, height },
+                (width, height, _) => taffy::Size {
+                    width: width.unwrap_or(content.width),
+                    height: height.unwrap_or(content.height),
+                },
             },
         );
         Some(output.size)
