@@ -2476,6 +2476,29 @@ impl LayoutPassState<'_> {
         ))
     }
 
+    /// pyro: a table caption's margins in the table's axes (the table box lays its captions out
+    /// along its own axes, `lay_out_table_captions`), as physical margins resolved against `basis`.
+    /// A caption in an orthogonal writing mode has its `margin-*` physical sides on the same
+    /// physical edges all the same: its block-start margin sits at the table's block-start edge
+    /// whatever the caption's own flow (WPT css-tables `caption-orthogonal-block-start-margin`,
+    /// `caption-orthogonal-margin-in-table-block-axis`; as Chrome).
+    #[inline(never)]
+    fn caption_margin(&self, caption: crate::NodeId, basis: Option<f32>) -> taffy::Rect<f32> {
+        let node = &self.nodes[caption];
+        #[cfg(feature = "writing-mode")]
+        let style = {
+            let table_wm = node
+                .layout_parent
+                .get()
+                .or(node.parent)
+                .map_or_else(|| node.writing_mode(), |table| self.nodes[table].writing_mode());
+            node.layout_style_in(table_wm)
+        };
+        #[cfg(not(feature = "writing-mode"))]
+        let style = node.layout_style();
+        style.margin().resolve_or_zero(basis, resolve_calc_value)
+    }
+
     /// pyro: the widest min-content width of a table's captions, with their margins.
     #[inline(never)]
     fn table_captions_min_width(
@@ -2488,7 +2511,7 @@ impl LayoutPassState<'_> {
             if self.nodes[caption].primary_styles().is_none() {
                 continue;
             }
-            let margin = self.nodes[caption].layout_style().margin().resolve_or_zero(None, resolve_calc_value);
+            let margin = self.caption_margin(caption, None);
             let measure = taffy::tree::LayoutInput {
                 run_mode: RunMode::ComputeSize,
                 sizing_mode: taffy::SizingMode::InherentSize,
@@ -2529,10 +2552,7 @@ impl LayoutPassState<'_> {
             let Some(style) = self.nodes[caption].primary_styles() else { continue };
             let above = !matches!(style.slow_clone_caption_side(), CaptionSide::Bottom);
             drop(style);
-            let margin = self.nodes[caption]
-                .layout_style()
-                .margin()
-                .resolve_or_zero(Some(width), resolve_calc_value);
+            let margin = self.caption_margin(caption, Some(width));
             let inner = (width - margin.left - margin.right).max(0.0);
             // pyro: a caption with a `width` of its own is that wide, not stretched across the
             // table (as Chromium; WPT CSS2 `floats/floats-wrap-bfc-006`).
@@ -2576,6 +2596,39 @@ impl LayoutPassState<'_> {
                 vertical_margins_are_collapsible: taffy::Line::FALSE,
             };
             let caption_output = self.compute_child_layout(taffy_node_id(caption), caption_inputs);
+            // pyro: the `auto` margins of a caption narrower than the table share the room (CSS 2.1
+            // § 10.3.3 for the table wrapper's block-level caption; an orthogonal caption's inline size
+            // is not known here); WPT css-tables `tentative/caption`.
+            let mut margin = margin;
+            if own_width.is_some() {
+                let free = width - margin.left - margin.right - caption_output.size.width;
+                #[cfg(feature = "writing-mode")]
+                let auto = {
+                    let table_wm = self.nodes[caption]
+                        .layout_parent
+                        .get()
+                        .or(self.nodes[caption].parent)
+                        .map_or_else(|| self.nodes[caption].writing_mode(), |table| self.nodes[table].writing_mode());
+                    let style = self.nodes[caption].layout_style_in(table_wm);
+                    (style.margin().left.is_auto(), style.margin().right.is_auto())
+                };
+                #[cfg(not(feature = "writing-mode"))]
+                let auto = {
+                    let style = self.nodes[caption].layout_style();
+                    (style.margin().left.is_auto(), style.margin().right.is_auto())
+                };
+                if free > 0.0 {
+                    match auto {
+                        (true, true) => {
+                            margin.left += free / 2.0;
+                            margin.right += free / 2.0;
+                        }
+                        (true, false) => margin.left += free,
+                        (false, true) => margin.right += free,
+                        (false, false) => {}
+                    }
+                }
+            }
             laid_out.push((caption, above, margin, caption_output));
         }
         let extent = |above: bool| -> f32 {

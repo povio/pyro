@@ -981,7 +981,11 @@ impl Geometry {
             return None;
         }
         let row = info.rows.positions.get(index)?;
-        let columns = (info.columns.positions.first()?.start as f64, info.columns.positions.last()?.end as f64);
+        let columns = row_columns_extent(
+            doc,
+            table,
+            info.columns.positions.first().map(|c| c.start).zip(info.columns.positions.last().map(|c| c.end)),
+        )?;
         let (transform, fixed) = self.transform(doc, table)?;
         let base = table_gutter_base(doc, table);
         // (Moved by its own relative offset and its group's, as its cells are.)
@@ -1048,7 +1052,11 @@ impl Geometry {
         if info.rows.positions.len() > context.rows.len() {
             return None;
         }
-        let columns = (info.columns.positions.first()?.start as f64, info.columns.positions.last()?.end as f64);
+        let columns = row_columns_extent(
+            doc,
+            table,
+            info.columns.positions.first().map(|c| c.start).zip(info.columns.positions.last().map(|c| c.end)),
+        )?;
         let (transform, fixed) = self.transform(doc, table)?;
         let base = table_gutter_base(doc, table);
         let unit = |v: f64| v.signum() * ((v.abs() * 64.0 + 0.01).trunc() / 64.0);
@@ -2047,6 +2055,34 @@ fn row_track_rect(
     let (gx, top, bottom) = base.map(|b| row_gutters(doc, Some(id), b)).unwrap_or((0.0, 0.0, 0.0));
     let local = Rect::new(columns.0 - gx, track.0 - top, columns.1 + gx, track.1 + bottom) + offset;
     LayoutBox::from_rect(transform.transform_rect_bbox(local), fixed)
+}
+
+/// The inline extent `(left, right)`, in the table's coordinates, that a row's box spans: the
+/// first column's start to the last column's end. A table with no columns (rows but no cells)
+/// has none: its rows are as wide as the table's inner width (css-tables-3 § 3.8, WPT css-tables
+/// `tentative/table-rows-with-zero-columns`, as Chrome), from the table's border and padding
+/// edge, without border spacing, which sits between columns only.
+fn row_columns_extent(
+    doc: &BaseDocument,
+    table: NodeId,
+    columns: Option<(f32, f32)>,
+) -> Option<(f64, f64)> {
+    if let Some((start, end)) = columns {
+        return Some((start as f64, end as f64));
+    }
+    // (From the computed style: the table box's own layout border and padding are those of its
+    // wrapper, which are zero here. A percentage padding counts as zero.)
+    let l = doc.physical_unrounded_layout(table);
+    let style = doc.get_node(table)?.primary_styles()?;
+    let (border, padding) = (style.get_border(), style.get_padding());
+    let zero = style::values::computed::Length::new(0.0);
+    let left = side(border.border_left_width.0, border.border_left_style)
+        + padding.padding_left.0.resolve(zero).px() as f64;
+    let right = l.size.width as f64
+        - side(border.border_right_width.0, border.border_right_style)
+        - padding.padding_right.0.resolve(zero).px() as f64
+        - l.scrollbar_size.width as f64;
+    Some((left, right.max(left)))
 }
 
 fn side(w: app_units::Au, s: style::values::computed::BorderStyle) -> f64 {

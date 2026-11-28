@@ -2357,8 +2357,30 @@ impl Node {
             )));
         }
 
+        // pyro: HTML § 15.3.2 "tables inherit font and text properties" quirk (quirks mode):
+        // `table { font-weight/-style/-variant/-size, line-height, white-space, text-align:
+        // initial }`, so a table does not take these from its ancestors (WPT css-tables
+        // `tentative/table-quirks`: `font-style: italic` on a `div` is `normal` in its table). A hint
+        // like the `form` one above (author-overridable; the table's own presentational
+        // attributes below win over it).
+        if *tag == local_name!("table") && elem.name.ns == ns!(html) && self.tree().quirks_mode {
+            for property in [
+                "font-weight",
+                "font-style",
+                "font-variant",
+                "font-size",
+                "line-height",
+                "white-space",
+                "text-align",
+            ] {
+                for declaration in parse_css_declaration(property, "initial") {
+                    push_style(declaration);
+                }
+            }
+        }
+
         // https://html.spec.whatwg.org/multipage/#the-lang-and-xml:lang-attributes
-        let accepts_lang = elem.name.ns == ns!(html) || elem.name.ns == ns!(svg);
+        let accepts_lang =elem.name.ns == ns!(html) || elem.name.ns == ns!(svg);
         let mut lang = None;
 
         for attr in elem.attrs() {
