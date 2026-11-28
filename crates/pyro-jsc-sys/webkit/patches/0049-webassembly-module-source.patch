@@ -1,0 +1,85 @@
+Pyro patch 0049: WebAssembly modules in an embedder's module graph (WebAssembly ESM integration).
+
+JavaScriptCore's module loader already instantiates a WebAssembly source (a WebAssemblySourceProvider, as
+the jsc shell makes for a response starting with \0asm) as a WebAssemblyModuleRecord that joins the graph:
+its imports are other modules' exports, its exports are the namespace's, cycles with JavaScript modules
+link. The C API could not hand it one: JSModuleSourceCreateWithType makes JavaScript and JSON sources
+only, and a fetch's resolve function accepted nothing else for a request without a `type` attribute.
+The embedder chooses the module type from the response's MIME type (HTML "fetch a single module script":
+application/wasm), not from an attribute.
+
+JSModuleSourceCreateWebAssembly (JSModuleLoaderRefPrivate.h) makes the source from the response's bytes;
+the resolve function of a request without a `type` attribute accepts it. Nothing changes for an embedder
+that never calls it.
+
+diff --git a/Source/JavaScriptCore/API/JSAPIGlobalObject.cpp b/Source/JavaScriptCore/API/JSAPIGlobalObject.cpp
+index c1f7b08b..d10b7cd2 100644
+--- a/Source/JavaScriptCore/API/JSAPIGlobalObject.cpp
++++ b/Source/JavaScriptCore/API/JSAPIGlobalObject.cpp
+@@ -359,7 +359,11 @@ JSPromise* JSAPIGlobalObject::moduleLoaderFetch(JSGlobalObject* globalObject, JS
+             return encodedJSUndefined();
+         }
+         auto expected = type == kJSModuleTypeJSON ? SourceProviderSourceType::JSON : SourceProviderSourceType::Module;
+-        if (!source || source->sourceCode().provider()->sourceType() != expected) [[unlikely]] {
++        // Pyro patch 0049: the embedder decides that a module request without a `type` attribute is a
++        // WebAssembly module from the response's MIME type (WebAssembly ESM integration), so a
++        // WebAssembly source also answers a JavaScript request.
++        bool wasmSource = type == kJSModuleTypeJavaScript && source && source->sourceCode().provider()->sourceType() == SourceProviderSourceType::WebAssembly;
++        if (!source || (!wasmSource && source->sourceCode().provider()->sourceType() != expected)) [[unlikely]] {
+             promise->reject(vm, createTypeError(globalObject, makeString("First argument of resolution callback is not a "_s, moduleTypeName(type), " module source"_s)));
+             return encodedJSUndefined();
+         }
+@@ -636,6 +640,35 @@ JSValueRef JSModuleSourceCreateWithType(JSContextRef ctx, JSStringRef source, JS
+     return toRef(globalObject, JSSourceCode::create(vm, WTF::move(sourceCode)));
+ }
+ 
++JSValueRef JSModuleSourceCreateWebAssembly(JSContextRef ctx, const uint8_t* bytes, size_t length, JSStringRef url, JSValueRef* exception)
++{
++    JSGlobalObject* globalObject = toJS(ctx);
++    VM& vm = globalObject->vm();
++    JSLockHolder locker(vm);
++
++#if ENABLE(WEBASSEMBLY)
++    String urlString = url->string();
++    URL sourceURL { { }, urlString };
++    if (!sourceURL.isValid()) {
++        if (exception)
++            *exception = toRef(globalObject, createTypeError(globalObject, "invalid module URL"_s));
++        return nullptr;
++    }
++    Vector<uint8_t> data;
++    if (length)
++        data.append(std::span { bytes, length });
++    auto sourceCode = SourceCode(WebAssemblySourceProvider::create(WTF::move(data), SourceOrigin { sourceURL }, WTF::move(urlString)));
++    return toRef(globalObject, JSSourceCode::create(vm, WTF::move(sourceCode)));
++#else
++    UNUSED_PARAM(bytes);
++    UNUSED_PARAM(length);
++    UNUSED_PARAM(url);
++    if (exception)
++        *exception = toRef(globalObject, createTypeError(globalObject, "WebAssembly is not available"_s));
++    return nullptr;
++#endif
++}
++
+ bool JSModuleSourcePrecompile(JSContextRef ctx, JSStringRef source, JSStringRef url, bool functions)
+ {
+     JSGlobalObject* globalObject = toJS(ctx);
+diff --git a/Source/JavaScriptCore/API/JSModuleLoaderRefPrivate.h b/Source/JavaScriptCore/API/JSModuleLoaderRefPrivate.h
+index 00e0b4b1..e293ca70 100644
+--- a/Source/JavaScriptCore/API/JSModuleLoaderRefPrivate.h
++++ b/Source/JavaScriptCore/API/JSModuleLoaderRefPrivate.h
+@@ -88,6 +88,13 @@ JS_EXPORT JSValueRef JSModuleSourceCreate(JSContextRef ctx, JSStringRef source,
+    NULL with a TypeError in *exception. */
+ JS_EXPORT JSValueRef JSModuleSourceCreateWithType(JSContextRef ctx, JSStringRef source, JSStringRef url, JSModuleType type, JSValueRef* exception);
+ 
++/* Pyro patch 0049: the module source of a WebAssembly module (WebAssembly ESM integration): the
++   bytes of a response whose MIME type is application/wasm. Resolve a module request of any
++   `type` that is not JSON or CSS with it, as with JSModuleSourceCreate: the module is compiled when
++   it is instantiated (a CompileError rejects the import) and its imports and exports take part in the
++   module graph. NULL with a TypeError in *exception for an invalid URL. */
++JS_EXPORT JSValueRef JSModuleSourceCreateWebAssembly(JSContextRef ctx, const uint8_t* bytes, size_t length, JSStringRef url, JSValueRef* exception);
++
+ /* Parses a JavaScript module's source and compiles its code ahead of its first
+    load, with the code of every function in it when `functions`, and keeps the
+    result for as long as the context's group lives. A module source made later

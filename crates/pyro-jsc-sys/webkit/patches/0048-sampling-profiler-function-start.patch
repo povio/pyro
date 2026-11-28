@@ -1,0 +1,26 @@
+Pyro patch 0048: the sampling profiler reports where a function starts.
+
+stackTracesAsJSON (JSContextGroupTakeSamplesFromSamplingProfiler) gives each frame the sampled
+"line"/"column" inside the function but not where the function starts, which a JS Self-Profiling
+ProfilerFrame needs. A frame of a function or script (not native, not WebAssembly) also gets
+"functionStartLine" and "functionStartColumn", 1-based, from the executable's source range.
+
+diff --git a/Source/JavaScriptCore/runtime/SamplingProfiler.cpp b/Source/JavaScriptCore/runtime/SamplingProfiler.cpp
+index 8f36bd1a..d16acba5 100644
+--- a/Source/JavaScriptCore/runtime/SamplingProfiler.cpp
++++ b/Source/JavaScriptCore/runtime/SamplingProfiler.cpp
+@@ -1110,6 +1110,14 @@ Ref<JSON::Value> SamplingProfiler::stackTracesAsJSON()
+         result->setDouble("line"_s, stackFrame.semanticLocation.lineColumn.line);
+         result->setDouble("column"_s, stackFrame.semanticLocation.lineColumn.column);
+         result->setString("category"_s, tierName(stackFrame));
++        // Pyro patch 0048: where the function (or script) starts, 1-based, as the JS Self-Profiling
++        // ProfilerFrame's line and column are; "line" and "column" above are the sampled position inside it.
++        if (stackFrame.frameType == SamplingProfiler::FrameType::Executable && stackFrame.executable) {
++            if (auto* scriptExecutable = dynamicDowncast<ScriptExecutable>(stackFrame.executable)) {
++                result->setDouble("functionStartLine"_s, scriptExecutable->firstLine());
++                result->setDouble("functionStartColumn"_s, scriptExecutable->startColumn());
++            }
++        }
+         uint32_t flags = 0;
+         if (stackFrame.frameType == SamplingProfiler::FrameType::Executable && stackFrame.executable) {
+             if (auto* executable = dynamicDowncast<FunctionExecutable>(stackFrame.executable); executable && executable->isBuiltinFunction())

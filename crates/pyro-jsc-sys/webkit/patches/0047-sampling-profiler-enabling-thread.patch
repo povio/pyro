@@ -1,0 +1,23 @@
+Pyro patch 0047: the sampling profiler samples the task that enabled it.
+
+VM::enableSamplingProfiler starts the sampler thread, but the sampler only learns which thread to sample
+(the VM's JavaScript thread) at the next VM entry or JS lock acquisition, so the very task that
+enabled it (an embedder's JS Self-Profiling Profiler constructor, then the script that follows it in the
+same task) was never sampled. enableSamplingProfiler now notices the calling thread, which is
+the thread whose JSLock the C API call holds (JSContextGroupEnableSamplingProfiler).
+
+diff --git a/Source/JavaScriptCore/runtime/VM.cpp b/Source/JavaScriptCore/runtime/VM.cpp
+index 92c4973c..de97ede4 100644
+--- a/Source/JavaScriptCore/runtime/VM.cpp
++++ b/Source/JavaScriptCore/runtime/VM.cpp
+@@ -745,6 +745,10 @@ void VM::enableSamplingProfiler()
+     RefPtr profiler = samplingProfiler();
+     if (!profiler)
+         profiler = &ensureSamplingProfiler(Stopwatch::create());
++    // Pyro patch 0047: the thread that enables the profiler is the one that runs this VM's script (the
++    // embedder's JS thread). Without this the sampler learns its thread at the next VM entry or lock
++    // acquisition, so the task that enabled it (a Profiler constructor's) went unsampled.
++    profiler->noticeCurrentThreadAsJSCExecutionThread();
+     profiler->start();
+ }
+ 

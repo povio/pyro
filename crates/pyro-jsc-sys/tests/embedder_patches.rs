@@ -1,5 +1,5 @@
 //! Patch 0046 (`Atomics.waitAsync` in a C API VM, and a timeout that fires without the embedder running a
-//! WTF RunLoop) and patch 0047 (the sampling profiler samples the task that enabled it, and each
+//! WTF RunLoop) and patches 0047 and 0048 (the sampling profiler samples the task that enabled it, and each
 //! frame reports where its function starts). Skipped without the patched JavaScriptCore.
 
 use pyro_jsc_sys::*;
@@ -16,6 +16,7 @@ unsafe extern "C" {
 }
 
 unsafe fn eval(ctx: JSGlobalContextRef, src: &str) -> String {
+  unsafe {
     let src = CString::new(src).unwrap();
     let script = JSStringCreateWithUTF8CString(src.as_ptr());
     let mut exc: JSValueRef = ptr::null();
@@ -27,6 +28,7 @@ unsafe fn eval(ctx: JSGlobalContextRef, src: &str) -> String {
     let n = JSStringGetUTF8CString(text, buf.as_mut_ptr() as *mut _, buf.len());
     JSStringRelease(text);
     String::from_utf8_lossy(&buf[..n.saturating_sub(1)]).into_owned()
+  }
 }
 
 // JavaScriptCore reads its options once, at the first VM of the process (the tests of this file share it).
