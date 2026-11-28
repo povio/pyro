@@ -1165,6 +1165,9 @@
     }
     return out;
   };
+  // The ids `enumerateDevices()` currently gives the audio outputs (none until a device kind was exposed),
+  // for Web Audio's `sinkId` validation.
+  const outputDeviceIds = () => enumerate().filter((d) => d.kind === 'audiooutput').map((d) => d.deviceId).filter((id) => id !== '');
   const supportedConstraints = () => {
     const o = {};
     for (const name of SUPPORTED) o[name] = true;
@@ -1409,6 +1412,6 @@
     MediaStreamTrackVideoStats, MediaStreamTrackAudioStats,
     MediaDeviceInfo, InputDeviceInfo, ImageCapture,
     captureCanvas, captureElement, getUserMedia, enumerate, supportedConstraints, streamInfo, attachElement,
-    makeTrack, trackSource,
+    makeTrack, trackSource, outputDeviceIds,
   };
 });
