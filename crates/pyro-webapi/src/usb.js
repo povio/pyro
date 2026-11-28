@@ -775,6 +775,8 @@
     }
     initialize() {
       const U = brand(tests, this, () => new TypeErrorC('Illegal invocation'));
+      // A document that may not use WebUSB (policy, opaque top-level origin) takes no part in the fake devices.
+      try { access(); } catch (e) { return PromiseC.reject(e); }
       U.initialized = true;
       // Ready once a task has passed, as the polyfill is (it waits for a `getDevices()` to cross to the backend).
       return new PromiseC((resolve) => defer(resolve));
@@ -799,6 +801,7 @@
     addFakeDevice(deviceInit) {
       const U = brand(tests, this, () => new TypeErrorC('Illegal invocation'));
       if (!U.initialized) throw new Error('Call initialize() before addFakeDevice().');
+      access();
       const fake = new FakeUSBDevice();
       // In a task, so a test never relies on the device being there at once.
       defer(() => {

@@ -24,6 +24,7 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::{Rc, Weak};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::ThreadId;
 
@@ -178,6 +179,7 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
                 routes.borrow_mut().insert(
                     id,
                     Local {
+                        hub: hub.clone(),
                         page_id: page.id(),
                         page: Rc::downgrade(&page),
                         realm: s.realm().downgrade(),
@@ -194,10 +196,12 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         "add",
         s.function("add", |s, _, args| {
             let page = crate::target::page_of(s)?;
-            let info: Arc<str> = args.get(1).to_string()?.into();
-            let Some((id, wake)) = page.context_services().usb.add(args.get(0).to_number()? as u64, info) else {
-                return Err(JsError::dom("InvalidStateError", "The context is not registered."));
-            };
+            let info = args.get(1).to_string()?;
+            let (id, wake) = page
+                .context_services()
+                .usb
+                .add(args.get(0).to_number()? as u64, &info)
+                .map_err(|why| JsError::dom("InvalidStateError", why))?;
             dispatch(wake, true);
             Ok(s.number(id as f64))
         })?
@@ -247,6 +251,10 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
 
 // ---- the fake devices of a browser context ------------------------------------------------------------------
 
+/// The most a fake device's description may take, and how many fake devices one scope may have.
+const MAX_INFO_BYTES: usize = 256 * 1024;
+const MAX_DEVICES: usize = 64;
+
 /// What one route is told.
 enum Notice {
     Added(u64, Arc<str>),
@@ -275,7 +283,6 @@ struct Device {
 #[derive(Default)]
 struct Inner {
     next_device: u64,
-    next_route: u64,
     devices: Vec<Device>,
     routes: Vec<Arc<Route>>,
     /// (route, device): the route's realm made a `USBDevice` for the device.
@@ -301,23 +308,28 @@ impl UsbHub {
         UsbHub { inner: self.inner.clone(), scope: Some(self.scope_of(page)) }
     }
 
-    /// The scope of a document: the origin of its top-level document, so unrelated sites open in one browser context
-    /// never share fake devices. A frame whose top-level origin is opaque (or unknown) is alone in its scope.
+    /// The scope of a document: the site of its top-level document (its origin where it has none, as an IP address or
+    /// an opaque origin), so unrelated sites open in one browser context never share fake devices. This is the grain of
+    /// `SharedWorker` lookup (`shared_worker::WorkerKey::top_level_site`, the storage partition key), so a shared worker
+    /// connected to by documents of another top-level site is a different worker with a different scope. A frame whose
+    /// top-level origin is unknown is alone in its scope.
     fn scope_of(&self, page: &PageDom) -> Arc<str> {
         if let Some(scope) = &self.scope {
             return scope.clone();
         }
         let top = if page.is_nested_frame() { page.hooks().and_then(|h| h.top_level_origin()) } else { Some(page.origin_key()) };
         match top {
-            Some(origin) => format!("top:{origin}").into(),
+            Some(origin) => format!("top:{}", crate::bounce_tracking::site_of_url(&origin).unwrap_or(origin)).into(),
             None => format!("page:{}", page.id()).into(),
         }
     }
 
     fn register(&self, poster: Option<RemotePoster>, scope: Arc<str>) -> Arc<Route> {
+        // Ids are unique across every hub of the process: the per-thread registry ([`ROUTES`]) holds the routes of all the
+        // contexts a thread serves, and a second context's first route must not take the first one's place.
+        static NEXT_ROUTE: AtomicU64 = AtomicU64::new(1);
         let mut inner = self.lock();
-        inner.next_route += 1;
-        let route = Arc::new(Route { id: inner.next_route, thread: std::thread::current().id(), poster, scope, inbox: Mutex::default() });
+        let route = Arc::new(Route { id: NEXT_ROUTE.fetch_add(1, Ordering::Relaxed), thread: std::thread::current().id(), poster, scope, inbox: Mutex::default() });
         inner.routes.push(route.clone());
         route
     }
@@ -334,15 +346,28 @@ impl UsbHub {
             .collect()
     }
 
-    /// `None`: `owner` is not a route of this hub.
-    fn add(&self, owner: u64, info: Arc<str>) -> Option<(u64, Vec<Arc<Route>>)> {
+    /// Adds a fake device described by the JSON object `info` (the test page's `addFakeDevice` argument). Refused when the
+    /// text is not a JSON object, is larger than [`MAX_INFO_BYTES`], `owner` is not a route of this hub, or the scope already
+    /// has [`MAX_DEVICES`] devices. The text kept (and spliced into [`list_json`](Self::list_json)) is the parsed value's own
+    /// serialization, so it is always one valid JSON value.
+    fn add(&self, owner: u64, info: &str) -> Result<(u64, Vec<Arc<Route>>), &'static str> {
+        if info.len() > MAX_INFO_BYTES {
+            return Err("The device description is too large.");
+        }
+        let info: Arc<str> = match serde_json::from_str::<serde_json::Value>(info) {
+            Ok(value @ serde_json::Value::Object(_)) => value.to_string().into(),
+            _ => return Err("The device description is not a JSON object."),
+        };
         let mut inner = self.lock();
-        let scope = inner.routes.iter().find(|r| r.id == owner)?.scope.clone();
+        let scope = inner.routes.iter().find(|r| r.id == owner).ok_or("The context is not registered.")?.scope.clone();
+        if inner.devices.iter().filter(|d| d.scope == scope).count() >= MAX_DEVICES {
+            return Err("Too many fake devices.");
+        }
         inner.next_device += 1;
         let id = inner.next_device;
         inner.devices.push(Device { id, owner, scope: scope.clone(), info: info.clone() });
         let wake = Self::tell_all(&inner, &scope, || Notice::Added(id, info.clone()));
-        Some((id, wake))
+        Ok((id, wake))
     }
 
     fn remove_locked(inner: &mut Inner, id: u64) -> Vec<Arc<Route>> {
@@ -409,6 +434,8 @@ impl UsbHub {
 
 /// A route's realm, on the thread that made it.
 struct Local {
+    /// The hub the route is in (its context's): the route leaves it when the entry goes.
+    hub: UsbHub,
     page_id: u64,
     page: Weak<PageDom>,
     realm: WeakRealm,
@@ -468,8 +495,8 @@ pub(crate) fn dispose(page: &PageDom) {
     });
     for id in ids {
         let local = ROUTES.with(|routes| routes.borrow_mut().remove(&id));
-        if local.is_some() {
-            let wake = page.context_services().usb.unregister(id);
+        if let Some(local) = local {
+            let wake = local.hub.unregister(id);
             drop(local);
             dispatch(wake, false);
         }
@@ -477,10 +504,19 @@ pub(crate) fn dispose(page: &PageDom) {
 }
 
 /// A registry of pages' realms (thread_state.rs): a page that was dropped without its dispose having run leaves its entry,
-/// which is dropped here (its route stays in the context's hub until the context goes, and a dead route is never
-/// delivered to); an entry whose page is alive names the static.
+/// which is dropped here, its route leaving the context's hub with it (no inbox is left growing there); an entry whose
+/// page is alive names the static.
 pub(crate) fn thread_leftover() -> Option<&'static str> {
-    ROUTES.with(|routes| routes.borrow_mut().retain(|_, local| local.page.strong_count() > 0));
+    let dead: Vec<(u64, Local)> = ROUTES.with(|routes| {
+        let mut routes = routes.borrow_mut();
+        let ids: Vec<u64> = routes.iter().filter(|(_, local)| local.page.strong_count() == 0).map(|(id, _)| *id).collect();
+        ids.into_iter().filter_map(|id| routes.remove(&id).map(|local| (id, local))).collect()
+    });
+    for (id, local) in dead {
+        let wake = local.hub.unregister(id);
+        drop(local);
+        dispatch(wake, false);
+    }
     ROUTES.with(|routes| !routes.borrow().is_empty()).then_some("usb::ROUTES")
 }
 
@@ -496,7 +532,7 @@ mod tests {
     fn a_device_reaches_every_route_and_goes_with_its_owner() {
         let hub = UsbHub::default();
         let (a, b) = (hub.register(None, "s".into()), hub.register(None, "s".into()));
-        let (id, wake) = hub.add(a.id, "{}".into()).unwrap();
+        let (id, wake) = hub.add(a.id, "{}").unwrap();
         assert_eq!(wake.len(), 2);
         assert_eq!((pending(&a), pending(&b)), (1, 1));
         assert_eq!(hub.list_json(a.id), "[[1,{}]]");
@@ -515,17 +551,45 @@ mod tests {
     fn reset_removes_only_the_devices_of_its_owner() {
         let hub = UsbHub::default();
         let (a, b) = (hub.register(None, "s".into()), hub.register(None, "s".into()));
-        hub.add(a.id, "{}".into());
-        hub.add(b.id, "{}".into());
+        hub.add(a.id, "{}").unwrap();
+        hub.add(b.id, "{}").unwrap();
         assert_eq!(hub.remove_all(a.id).len(), 2);
         assert_eq!(hub.list_json(b.id), "[[2,{}]]");
+    }
+
+    #[test]
+    fn routes_of_two_hubs_never_cross_deliver() {
+        // Two browser contexts on one thread: their route ids differ, so the per-thread registry keeps both.
+        let (one, two) = (UsbHub::default(), UsbHub::default());
+        let (a, b) = (one.register(None, "s".into()), two.register(None, "s".into()));
+        assert_ne!(a.id, b.id);
+        let (_, wake) = one.add(a.id, "{}").unwrap();
+        assert_eq!(wake.len(), 1);
+        assert_eq!((pending(&a), pending(&b)), (1, 0));
+        assert_eq!(two.list_json(b.id), "[]");
+        // A route is unknown to the other hub: it can add nothing there.
+        assert!(two.add(a.id, "{}").is_err());
+    }
+
+    #[test]
+    fn a_device_description_is_a_bounded_json_object() {
+        let hub = UsbHub::default();
+        let a = hub.register(None, "s".into());
+        assert!(hub.add(a.id, "[1]").is_err());
+        assert!(hub.add(a.id, "{\"a\":").is_err());
+        assert!(hub.add(a.id, &format!("{{\"a\":\"{}\"}}", "x".repeat(MAX_INFO_BYTES))).is_err());
+        for _ in 0..MAX_DEVICES {
+            hub.add(a.id, "{ \"a\" : 1 }").unwrap();
+        }
+        assert!(hub.add(a.id, "{}").is_err());
+        assert!(hub.list_json(a.id).starts_with("[[1,{\"a\":1}]"));
     }
 
     #[test]
     fn unrelated_scopes_never_see_each_others_devices() {
         let hub = UsbHub::default();
         let (a, b) = (hub.register(None, "top:https://a.test".into()), hub.register(None, "top:https://b.test".into()));
-        let (id, wake) = hub.add(a.id, "{}".into()).unwrap();
+        let (id, wake) = hub.add(a.id, "{}").unwrap();
         assert_eq!(wake.len(), 1);
         assert_eq!((pending(&a), pending(&b)), (1, 0));
         assert_eq!(hub.list_json(b.id), "[]");
