@@ -692,6 +692,20 @@ fn request_cookie_partition<'a>(request: &'a Request, url: &Url) -> Option<Cow<'
     }
 }
 
+/// Fetch "HTTP cache partitions" key of a hop to `url`: the top-level site and the site of the frame
+/// that makes the request (Chrome's network isolation key), so that a cross-site iframe's loads of
+/// its own URLs are not the embedder's (an embedder could probe what its frame loaded). A
+/// navigation's frame site is its target's. `None` when either is unknown (an opaque-origin
+/// document, a document the loader could not find): such a request is not cached.
+fn cache_partition(request: &Request, url: &Url) -> Option<String> {
+    let top = request_cookie_partition(request, url)?;
+    let frame = match request.destination {
+        Destination::Document | Destination::Iframe => crate::cookies::partition_key(url)?,
+        _ => crate::cookies::partition_key(&Url::parse(request.origin.as_deref()?).ok()?)?,
+    };
+    Some(format!("{top}\n{frame}"))
+}
+
 /// The jar a request reads its cookies from and stores them in: the ephemeral one of a credentialless
 /// context (`RequestDefaults::ephemeral_cookies`), else the client's.
 fn jar_of<'a>(req: &'a Request, client: &'a Mutex<CookieJar>) -> &'a Mutex<CookieJar> {
@@ -2539,7 +2553,12 @@ impl Io {
             // A response to be paused is neither served from nor stored in it.
             // A cross-site speculation prefetch (made without the user's credentials) neither
             // reads nor writes it: its response must not answer another request.
+            // Fetch "HTTP cache partitions": the top-level site and the requesting frame's site this
+            // hop was made under (`cache_partition`). Without both the request neither reads nor
+            // fills the cache: an unknown site must not be one bucket for every document that has none.
+            let partition = cache_partition(&req, &url);
             let cacheable = method == Method::GET
+                && partition.is_some()
                 && !req.cross_site_prefetch
                 && body.is_none()
                 && !headers.contains_key(header::RANGE)
@@ -2557,8 +2576,6 @@ impl Io {
             // serves a response only to a request of the same kind (`HttpCache::lookup`).
             let credentialed = !req.cross_site_prefetch
                 && (includes_credentials(req.hop_credentials(basic_tainting), basic_tainting) || headers.contains_key(header::AUTHORIZATION));
-            // Fetch "HTTP cache partitions": the top-level site this hop was made under.
-            let partition = request_cookie_partition(&req, &url).map(Cow::into_owned);
             let mut revalidating = None;
             // A stored redirect: followed below as a network one would be.
             let mut cached_redirect = None;
