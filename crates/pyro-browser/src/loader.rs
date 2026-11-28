@@ -660,6 +660,16 @@ impl ResourceLoader for NetLoader {
                     .unwrap_or_else(|| "null".into()),
             );
         }
+        // Who started a navigation (it has no `origin`): a frame's load is the embedding document's (opaque
+        // when that is unknown), a top-level one the document its referrer source names; none for a typed or
+        // automated navigation. Device Bound Session Credentials decide on it who may make a session refresh.
+        match request.kind {
+            ResourceKind::Iframe => {
+                req.initiator_origin = Some(parent_origin(browser, request.page, request.frame_id.as_deref()).unwrap_or_else(|| "null".into()));
+            }
+            ResourceKind::Document => req.initiator_origin = request.referrer.as_deref().map(origin_of),
+            _ => {}
+        }
         if request.kind == ResourceKind::Stylesheet {
             req.max_body = Some(crate::stylesheets::MAX_SHEET_BYTES.min(self.client.config().max_body));
         }

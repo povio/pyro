@@ -279,6 +279,9 @@ pub(crate) fn parse_registrations(headers: &HeaderMap) -> Vec<Registration> {
     for value in headers.get_all(SECURE_SESSION_REGISTRATION) {
         let Some(list) = value.to_str().ok().and_then(parse_list) else { continue };
         for m in list {
+            if out.len() >= MAX_REGISTRATIONS_PER_RESPONSE {
+                return out;
+            }
             let Some(inner) = &m.inner else { continue };
             let Some(Some(path)) = m.param_str("path") else { continue };
             let (Some(challenge), Some(authorization)) = (m.param_str("challenge"), m.param_str("authorization")) else {
@@ -501,7 +504,18 @@ pub(crate) fn parse_instructions(body: &[u8]) -> Option<Parsed> {
                 None => Some(default.to_owned()),
                 Some(v) => v.as_str().map(str::to_owned),
             };
-            rules.push(Rule { include, domain: text("domain", "*")?.to_ascii_lowercase(), path: text("path", "/")? });
+            let (domain, path) = (text("domain", "*")?.to_ascii_lowercase(), text("path", "/")?);
+            // A path that does not start with "/" would match every path (or none); a wildcard is the whole
+            // domain or "*." and a name (§8.4).
+            let domain_ok = domain == "*"
+                || (match domain.strip_prefix("*.") {
+                    Some(rest) => !rest.is_empty() && !rest.contains('*'),
+                    None => !domain.is_empty() && !domain.contains('*'),
+                });
+            if !path.starts_with('/') || !domain_ok {
+                return None;
+            }
+            rules.push(Rule { include, domain, path });
         }
     }
     let mut credentials = Vec::new();
@@ -631,15 +645,49 @@ pub(crate) fn build_session(
 
 impl Session {
     /// A refresh's instructions replace the configuration; the key, the id and the site stay.
+    ///
+    /// The scope may narrow but not widen: a refresh went through none of the registration's checks
+    /// (the `.well-known` of a subdomain's registration), so a new scope origin, or `include_site`
+    /// going from false to true, is not taken and the session keeps the scope it was authorized for.
     pub(crate) fn reconfigure(&mut self, p: Parsed, r: Resolved, from: &Url) {
         self.refresh_url = r.refresh_url;
-        self.scope_origin = r.scope_origin;
-        self.include_site = p.include_site;
-        self.rules = p.rules;
+        if crate::cors::same_origin(&self.scope_origin, &r.scope_origin) && (self.include_site || !p.include_site) {
+            self.include_site = p.include_site;
+            self.rules = p.rules;
+        }
         self.credentials = p.credentials;
         self.initiators = p.initiators;
         self.from = from.clone();
     }
+}
+
+/// A refresh request is first-party to the session's site (see `Io::dbsc_post`): its initiator is the
+/// endpoint's own origin and top-level site, and nothing above it is cross-site.
+pub(crate) fn make_first_party(r: &mut crate::request::Request, url: &Url) {
+    r.origin = Some(url.origin().ascii_serialization());
+    r.top_level_site = cookies::partition_key(url);
+    r.cross_site_ancestor = false;
+    r.initiator_origin = None;
+}
+
+/// Who started a request, for §8.3. `origin` is the request's own origin (a subresource's or a form
+/// POST's), `initiator` the origin of the document that started a navigation, each with its parse;
+/// `nested` says the request is a frame's navigation. The browser itself is only a top-level
+/// navigation nobody started: a frame's load that names no initiator is an opaque one, never the
+/// browser (a page could otherwise load a cross-site URL into a frame to make its refresh run).
+pub(crate) fn initiator_of<'a>(
+    origin: Option<&str>,
+    origin_url: Option<&'a Url>,
+    initiator: Option<&str>,
+    initiator_url: Option<&'a Url>,
+    nested: bool,
+) -> Initiator<'a> {
+    let named = |has: bool, url: Option<&'a Url>| {
+        has.then(|| url.filter(|u| u.host_str().is_some()).map_or(Initiator::Opaque, Initiator::Origin))
+    };
+    named(origin.is_some(), origin_url)
+        .or_else(|| named(initiator.is_some(), initiator_url))
+        .unwrap_or(if nested { Initiator::Opaque } else { Initiator::Browser })
 }
 
 /// Who started a request, for §8.3.
@@ -724,6 +772,26 @@ pub(crate) enum Pick {
 pub(crate) struct State {
     pub sessions: Vec<Session>,
     pub keys: Option<Arc<dyn KeyFactory>>,
+    /// Registrations allowed per site: (site, tokens left, when it was counted), the newest 64 sites.
+    rate: Vec<(String, f64, std::time::Instant)>,
+}
+
+/// Sessions one site may hold, and all sites together.
+pub(crate) const MAX_SESSIONS_PER_SITE: usize = 8;
+pub(crate) const MAX_SESSIONS: usize = 128;
+/// Registrations one site may start in a burst, refilled at one a second.
+const REGISTRATION_BURST: f64 = 8.0;
+/// Registration list members acted on per response.
+pub(crate) const MAX_REGISTRATIONS_PER_RESPONSE: usize = 8;
+
+/// How a refresh ended, for the backoff.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Outcome {
+    Ok,
+    /// No answer, an error, or an answer the session did not survive with.
+    Failed,
+    /// The server answered well and the bound cookie is still missing from the request.
+    NoCookie,
 }
 
 impl State {
@@ -763,17 +831,75 @@ impl State {
 
     /// A refresh ended: `ok` when the server accepted it. A failure delays the next one, 2 s doubling
     /// to a minute, so a server that never answers costs the requests of that interval nothing.
-    pub(crate) fn refreshed(&mut self, site: &str, id: &str, ok: bool) {
+    pub(crate) fn refreshed(&mut self, site: &str, id: &str, outcome: Outcome) {
         if let Some(s) = self.find(site, id) {
             s.refreshing = false;
-            if ok {
+            if outcome == Outcome::Ok {
                 s.failures = 0;
                 s.retry_after = None;
             } else {
                 s.failures = s.failures.saturating_add(1);
-                let secs = 1u64 << s.failures.min(6);
-                s.retry_after = Some(std::time::Instant::now() + std::time::Duration::from_secs(secs.min(60)));
+                // A refresh that worked but left the cookie missing is tried once more at once (the
+                // request may have raced another change), then backs off like a failed one.
+                let secs = if outcome == Outcome::NoCookie && s.failures < 2 { 0 } else { 1u64 << s.failures.min(6) };
+                s.retry_after = (secs > 0).then(|| std::time::Instant::now() + std::time::Duration::from_secs(secs.min(60)));
             }
+        }
+    }
+
+    /// Whether the session still lacks a bound cookie for this request (after a refresh).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn still_missing(
+        &self,
+        site: &str,
+        id: &str,
+        url: &Url,
+        jar: &mut CookieJar,
+        ctx: SiteContext,
+        ancestor: bool,
+        partition: Option<&str>,
+    ) -> bool {
+        self.sessions
+            .iter()
+            .find(|s| s.site == site && s.id == id)
+            .is_some_and(|s| s.missing_credential(url, jar, ctx, ancestor, partition))
+    }
+
+    /// Room for a session of `site`: its oldest one makes way when the site is at its cap, and a new
+    /// site is refused at the global cap (one site cannot push another's sessions out).
+    pub(crate) fn make_room(&mut self, site: &str, id: &str) -> bool {
+        if self.sessions.iter().any(|s| s.site == site && s.id == id) {
+            return true;
+        }
+        if self.sessions.iter().filter(|s| s.site == site).count() >= MAX_SESSIONS_PER_SITE {
+            if let Some(i) = self.sessions.iter().position(|s| s.site == site) {
+                self.sessions.remove(i);
+            }
+        }
+        self.sessions.len() < MAX_SESSIONS
+    }
+
+    /// A registration for `site` may start (a token bucket per site: 8 at once, then one a second).
+    pub(crate) fn allow_registration(&mut self, site: &str) -> bool {
+        let now = std::time::Instant::now();
+        let i = match self.rate.iter().position(|(s, _, _)| s == site) {
+            Some(i) => i,
+            None => {
+                if self.rate.len() >= 64 {
+                    self.rate.remove(0);
+                }
+                self.rate.push((site.to_owned(), REGISTRATION_BURST, now));
+                self.rate.len() - 1
+            }
+        };
+        let (_, tokens, at) = &mut self.rate[i];
+        *tokens = (*tokens + now.saturating_duration_since(*at).as_secs_f64()).min(REGISTRATION_BURST);
+        *at = now;
+        if *tokens >= 1.0 {
+            *tokens -= 1.0;
+            true
+        } else {
+            false
         }
     }
 
@@ -1024,5 +1150,144 @@ mod tests {
         assert!(st.find("a.test", "7").unwrap().challenge.is_none());
         st.end_origin(&Url::parse("https://a.test/").unwrap());
         assert!(st.sessions.is_empty());
+    }
+
+    #[test]
+    fn a_frames_load_is_never_the_browsers() {
+        let page = Url::parse("https://evil.test").unwrap();
+        let o = |v: &Initiator<'_>| match v {
+            Initiator::Browser => "browser".to_owned(),
+            Initiator::Opaque => "opaque".to_owned(),
+            Initiator::Origin(u) => u.as_str().to_owned(),
+        };
+        // Typed or automated top-level navigation: the browser.
+        assert_eq!(o(&initiator_of(None, None, None, None, false)), "browser");
+        // A top-level navigation a page started, a frame's load its embedder started, a subresource its own origin.
+        assert_eq!(o(&initiator_of(None, None, Some("https://evil.test"), Some(&page), false)), "https://evil.test/");
+        assert_eq!(o(&initiator_of(None, None, Some("https://evil.test"), Some(&page), true)), "https://evil.test/");
+        assert_eq!(o(&initiator_of(Some("https://evil.test"), Some(&page), None, None, false)), "https://evil.test/");
+        // A frame's load that names nobody, an opaque origin, or an origin that does not parse: opaque.
+        assert_eq!(o(&initiator_of(None, None, None, None, true)), "opaque");
+        assert_eq!(o(&initiator_of(None, None, Some("null"), None, false)), "opaque");
+        assert_eq!(o(&initiator_of(Some("null"), None, None, None, false)), "opaque");
+        // Such an initiator is not in a session's scope and not on its list.
+        let s = session(INSTRUCTIONS);
+        assert!(!s.allows(&initiator_of(None, None, None, None, true)));
+        assert!(!s.allows(&initiator_of(None, None, Some("https://evil.test"), Some(&page), true)));
+        assert!(s.allows(&initiator_of(None, None, None, None, false)));
+    }
+
+    #[test]
+    fn a_refresh_is_first_party_to_the_endpoint() {
+        let mut r = crate::request::Request::get(Url::parse("https://a.test/in-scope").unwrap(), crate::request::Destination::Fetch);
+        r.origin = Some("https://evil.test".into());
+        r.top_level_site = Some("https://evil.test".into());
+        r.cross_site_ancestor = true;
+        r.initiator_origin = Some("https://evil.test".into());
+        let endpoint = Url::parse("https://www.a.test/refresh").unwrap();
+        make_first_party(&mut r, &endpoint);
+        assert_eq!(r.origin.as_deref(), Some("https://www.a.test"));
+        assert_eq!(r.top_level_site.as_deref(), Some("https://a.test"));
+        assert!(!r.cross_site_ancestor && r.initiator_origin.is_none());
+    }
+
+    fn site_session(site: &str, id: &str) -> Session {
+        let body = INSTRUCTIONS.replace("\"7\"", &format!("\"{id}\""));
+        let dest = Url::parse(&format!("https://{site}/register")).unwrap();
+        let p = parse_instructions(body.replace("a.test", site).as_bytes()).unwrap();
+        let r = validate(&p, &dest, None).unwrap();
+        build_session(p, r, &dest, Arc::new(Fake), None).unwrap()
+    }
+
+    #[test]
+    fn a_site_cannot_push_another_sites_sessions_out() {
+        let mut st = State::default();
+        st.put(site_session("victim.test", "v"));
+        for i in 0..40 {
+            let s = site_session("evil.test", &i.to_string());
+            assert!(st.make_room("evil.test", &s.id));
+            st.put(s);
+        }
+        let evil = st.sessions.iter().filter(|s| s.site == "evil.test").count();
+        assert_eq!(evil, MAX_SESSIONS_PER_SITE);
+        assert!(st.find("victim.test", "v").is_some());
+        // Its oldest went, its newest stayed.
+        assert!(st.find("evil.test", "0").is_none() && st.find("evil.test", "39").is_some());
+        // At the global cap a new site is refused and nobody is evicted; a known session still updates.
+        let mut full = State::default();
+        for i in 0..MAX_SESSIONS {
+            full.sessions.push(site_session(&format!("s{}.test", i / MAX_SESSIONS_PER_SITE), &i.to_string()));
+        }
+        assert!(!full.make_room("new.test", "1"));
+        assert_eq!(full.sessions.len(), MAX_SESSIONS);
+        assert!(full.make_room("s0.test", "0"));
+    }
+
+    #[test]
+    fn registrations_are_rationed_per_site() {
+        let mut st = State::default();
+        assert!((0..8).all(|_| st.allow_registration("a.test")));
+        assert!(!st.allow_registration("a.test"));
+        assert!(st.allow_registration("b.test"));
+        let many = (0..20).map(|i| format!("(RS256);path=\"/r{i}\"")).collect::<Vec<_>>().join(", ");
+        assert_eq!(parse_registrations(&header(SECURE_SESSION_REGISTRATION, &many)).len(), MAX_REGISTRATIONS_PER_RESPONSE);
+    }
+
+    #[test]
+    fn refresh_cannot_widen_the_scope() {
+        let mut s = session(INSTRUCTIONS.replace("\"include_site\":true", "\"include_site\":false").as_str());
+        assert!(!s.include_site);
+        let dest = Url::parse("https://a.test/refresh").unwrap();
+        let again = |origin: &str, include: bool| {
+            let body = INSTRUCTIONS
+                .replace("\"origin\":\"\"", &format!("\"origin\":\"{origin}\""))
+                .replace("\"include_site\":true", &format!("\"include_site\":{include}"));
+            let p = parse_instructions(body.as_bytes()).unwrap();
+            let r = validate(&p, &dest, Some("7")).unwrap();
+            (p, r)
+        };
+        // false -> true: not taken. A new scope origin: not taken. Narrowing: taken.
+        let (p, r) = again("", true);
+        s.reconfigure(p, r, &dest);
+        assert!(!s.include_site);
+        let (p, r) = again("https://a.test:8443", false);
+        s.reconfigure(p, r, &dest);
+        assert_eq!(s.scope_origin.as_str(), "https://a.test/");
+        let mut wide = session(INSTRUCTIONS);
+        assert!(wide.include_site);
+        let (p, r) = again("", false);
+        wide.reconfigure(p, r, &dest);
+        assert!(!wide.include_site);
+    }
+
+    #[test]
+    fn scope_rules_must_be_well_formed() {
+        let rule = |domain: &str, path: &str| {
+            let body = INSTRUCTIONS.replace(
+                "{\"type\":\"exclude\",\"domain\":\"a.test\",\"path\":\"/private\"}",
+                &format!("{{\"type\":\"exclude\",\"domain\":\"{domain}\",\"path\":\"{path}\"}}"),
+            );
+            parse_instructions(body.as_bytes()).is_some()
+        };
+        assert!(rule("a.test", "/private") && rule("*", "/") && rule("*.a.test", "/x"));
+        assert!(!rule("a.test", "") && !rule("a.test", "private") && !rule("*a.test", "/") && !rule("*.", "/"));
+        assert!(!rule("a*.test", "/") && !rule("", "/"));
+    }
+
+    #[test]
+    fn backoff_follows_the_outcome() {
+        let mut st = State::default();
+        st.put(session(INSTRUCTIONS));
+        let delayed = |st: &mut State| st.find("a.test", "7").unwrap().retry_after.is_some();
+        st.find("a.test", "7").unwrap().refreshing = true;
+        st.refreshed("a.test", "7", Outcome::NoCookie);
+        assert!(!delayed(&mut st), "one refresh that left the cookie missing is tried again at once");
+        st.refreshed("a.test", "7", Outcome::NoCookie);
+        assert!(delayed(&mut st));
+        st.refreshed("a.test", "7", Outcome::Ok);
+        assert!(!delayed(&mut st));
+        st.refreshed("a.test", "7", Outcome::Failed);
+        assert!(delayed(&mut st));
+        assert!(!st.find("a.test", "7").unwrap().refreshing);
     }
 }
