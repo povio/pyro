@@ -2051,7 +2051,18 @@ impl Browser {
             p.script_closable = true;
             p.popup_creator = Some(opener);
         }
-        let Some(ticket) = ticket else { return };
+        let Some(ticket) = ticket else {
+            // A `noopener` popup has no opener, but its local-scheme documents (a `blob:` URL it
+            // navigates to, WPT coep-blob-popup `<a rel=noopener>`) still take the policy container of
+            // the document that created it (HTML "create a new top-level traversable": the creator's
+            // policy container; here the opener page's top-level document, as the creating frame is
+            // not recorded without a ticket).
+            let creator = self.page(opener).and_then(|p| p.main_frame.page_dom.clone());
+            if let (Some(creator), Some(p)) = (creator, self.page(page)) {
+                *p.frames.creator_csp.borrow_mut() = Some(pyro_webapi::csp::InheritedCsp::of(&creator));
+            }
+            return;
+        };
         let opener_isolation = self.page(opener).and_then(|p| p.main_frame.page_dom.as_ref().map(|d| d.document_isolation())).unwrap_or(0);
         let opener_state = self.page(opener).map(|p| {
             let frame = &p.main_frame;

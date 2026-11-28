@@ -382,24 +382,30 @@ impl FrameHost {
         switch
     }
 
-    /// The policies a document with no response headers of its own has when it replaces this page's
-    /// top-level document (a `javascript:` result, a `blob:` document): the active document's
-    /// COOP, matched as a response from `origin` (the active document's own when `None`), so that
-    /// it stays in the browsing context group and keeps its policy (HTML "navigate": a
-    /// `javascript:` URL inherits the active document's cross-origin opener policy).
-    pub(crate) fn coop_inherited(&self, url: &str, origin: Option<String>) -> Vec<crate::loader::CoopResponse> {
-        let state = self.coop.borrow();
-        // An opaque origin matches nothing, itself included: that document would leave its own group.
-        if origin.is_none() && state.origin == "null" {
+    /// The policies a `javascript:` result (a document with no response of its own) has when it
+    /// replaces this page's top-level document: the active document's COOP, matched as a response
+    /// from its own origin, so that it stays in the browsing context group and keeps its policy
+    /// (HTML "navigate": a `javascript:` URL inherits the active document's cross-origin opener
+    /// policy). Empty for an opaque origin, which matches nothing: the caller keeps the state.
+    pub(crate) fn coop_inherited(&self, url: &str) -> Vec<crate::loader::CoopResponse> {
+        // An opaque origin matches nothing, itself included: that document would leave its own group
+        // (the caller then keeps the document's state as it is, `Browser::begin_document_with`).
+        if self.coop.borrow().origin == "null" {
             return Vec::new();
         }
-        vec![crate::loader::CoopResponse {
+        vec![self.coop_state_response(url)]
+    }
+
+    /// The active top-level document's policies as a response from its own origin.
+    pub(crate) fn coop_state_response(&self, url: &str) -> crate::loader::CoopResponse {
+        let state = self.coop.borrow();
+        crate::loader::CoopResponse {
             enforced: crate::loader::CoopPolicy { value: state.value, report_to: state.report_to.clone() },
             report_only: state.report_only.clone(),
-            origin: origin.unwrap_or_else(|| state.origin.clone()),
+            origin: state.origin.clone(),
             url: url.to_owned(),
             endpoints: Vec::new(),
-        }]
+        }
     }
 
     /// Whether the active top-level document is still a popup's initial about:blank one, which has
@@ -3072,7 +3078,7 @@ impl Browser {
                 embedder_policy: pyro_net::EmbedderPolicy::UnsafeNone,
                 embedder_reporting: Default::default(),
                 // The result inherits the replaced document's Cross-Origin-Opener-Policy.
-                coop: if key.child.is_none() { host.coop_inherited(&opts.url, None) } else { Vec::new() },
+                coop: if key.child.is_none() { host.coop_inherited(&opts.url) } else { Vec::new() },
                 sent_referrer: None,
                 timing: None,
                 partial: None,

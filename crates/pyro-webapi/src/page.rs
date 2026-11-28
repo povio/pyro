@@ -1614,6 +1614,13 @@ impl PageDom {
         Some((entry.bytes, entry.mime))
     }
 
+    /// `PageDom::id` of the document that created the live blob URL `url` of the context's store (a
+    /// worker's creator is its worker's id, which names no document); the creator's own policies
+    /// are what a document opened from the URL has.
+    pub fn blob_url_owner(&self, url: &str) -> Option<u64> {
+        self.context_services().blob_urls.get(url).map(|entry| entry.owner)
+    }
+
     /// File API "obtain a blob object" for a navigation to a blob URL, asked through this document
     /// (the navigating frame's, or for a frame navigation its embedding document): the entry must be
     /// of the URL's origin (`url_origin`: `"null"` for an opaque creator, whose entries only name it

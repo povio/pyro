@@ -1747,3 +1747,48 @@ fn idle_callbacks_requested_in_an_idle_period_wait_for_the_next() {
     let runs: u32 = log[0].strip_prefix("log:runs ").unwrap().parse().unwrap();
     assert!((2..=8).contains(&runs), "{runs}");
 }
+
+/// A COOP `same-origin` document (origin `origin`) as the top-level document of `page`.
+fn coop_same_origin_state(t: &BrowserThread, page: PageId, origin: &str) -> Rc<frames::FrameHost> {
+    let host = t.browser.page(page).unwrap().frames.clone();
+    host.set_coop(loader::CoopState {
+        value: loader::CoopValue::SameOrigin,
+        origin: origin.to_owned(),
+        ..Default::default()
+    });
+    host
+}
+
+#[test]
+fn a_blob_of_another_origin_leaves_the_group_of_a_coop_document() {
+    // HTML "match COOP": a blob: document carries its creator's policy but is matched as a response
+    // from the blob's origin; a cross-origin blob does not match a same-origin COOP document.
+    let (t, _rec, page) = setup();
+    let host = coop_same_origin_state(&t, page, "https://a.test");
+    let creator = host.coop.borrow().clone();
+    let same = loader::blob_creator_coop("https://a.test", Some(&creator), "blob:https://a.test/1");
+    let other = loader::blob_creator_coop("https://b.test", Some(&creator), "blob:https://b.test/2");
+    assert!(!host.coop_requires_switch(&[same], false), "a same-origin blob of a COOP document keeps the group");
+    assert!(host.coop_requires_switch(&[other], false), "a cross-origin blob leaves the group");
+    // A blob whose creator is unknown or a frame has no policy: it leaves a COOP document's group.
+    let none = loader::blob_creator_coop("https://a.test", None, "blob:https://a.test/3");
+    assert!(host.coop_requires_switch(&[none], false));
+}
+
+#[test]
+fn a_javascript_result_keeps_the_coop_state_of_an_opaque_origin_document() {
+    // A CSP-sandboxed (opaque origin) COOP document replaced by a `javascript:` result keeps its
+    // policy and stays where it is: no commit of `unsafe-none`, no group switch.
+    let (mut t, _rec, page) = setup();
+    let host = coop_same_origin_state(&t, page, "null");
+    t.browser.begin_javascript_result(frames::FrameKey::from(page), "<p>result</p>".into()).unwrap();
+    t.run_until_idle(Some(Instant::now() + Duration::from_secs(2)));
+    assert_eq!(host.coop_value(), loader::CoopValue::SameOrigin);
+    assert_eq!(host.coop.borrow().origin, "null");
+    // The same for an ordinary origin.
+    let host = coop_same_origin_state(&t, page, "http://app.test");
+    t.browser.begin_javascript_result(frames::FrameKey::from(page), "<p>again</p>".into()).unwrap();
+    t.run_until_idle(Some(Instant::now() + Duration::from_secs(2)));
+    assert_eq!(host.coop_value(), loader::CoopValue::SameOrigin);
+    assert_eq!(host.coop.borrow().origin, "http://app.test");
+}

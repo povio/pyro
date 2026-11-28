@@ -1995,6 +1995,8 @@ pub struct StaticLoader {
     csp: RefCell<std::collections::HashMap<String, String>>,
     /// The `Allow-CSP-From` header value served with a URL.
     allow_csp_from: RefCell<std::collections::HashMap<String, String>>,
+    /// The `Cross-Origin-Opener-Policy` header value served with a URL.
+    coop: RefCell<std::collections::HashMap<String, String>>,
     /// Each request's URL and the `Sec-Required-CSP` the network loader would send with it.
     pub required_csp: RefCell<Vec<(String, Option<String>)>>,
     pub log: RefCell<Vec<String>>,
@@ -2020,6 +2022,9 @@ impl StaticLoader {
         self.csp.borrow_mut().insert(url.to_string(), policy.to_string());
     }
     /// Serves `url` with an `Allow-CSP-From: {value}` header.
+    pub fn set_coop(&self, url: &str, value: &str) {
+        self.coop.borrow_mut().insert(url.to_owned(), value.to_owned());
+    }
     pub fn set_allow_csp_from(&self, url: &str, value: &str) {
         self.allow_csp_from.borrow_mut().insert(url.to_string(), value.to_string());
     }
@@ -2070,6 +2075,15 @@ impl ResourceLoader for StaticLoader {
         let entry = self.entries.borrow().get(&request.url).cloned();
         let csp = self.csp.borrow().get(&request.url).cloned();
         let allow_csp_from = self.allow_csp_from.borrow().get(&request.url).cloned().filter(|_| document);
+        // The document's COOP response (with the CSP `sandbox` that makes its origin opaque).
+        let coop_response = self.coop.borrow().get(&request.url).cloned().filter(|_| document).and_then(|value| {
+            let mut headers = http::HeaderMap::new();
+            headers.insert("cross-origin-opener-policy", value.parse().ok()?);
+            if let Some(csp) = &csp {
+                headers.insert(http::header::CONTENT_SECURITY_POLICY, csp.parse().ok()?);
+            }
+            Some(coop_response(&headers, &pyro_net::Url::parse(&request.url).ok()?, false))
+        });
         let url = request.url;
         let part = request.part;
         let delay = entry.as_ref().map_or(Duration::ZERO, |e| e.2);
@@ -2125,7 +2139,7 @@ impl ResourceLoader for StaticLoader {
                         origin_agent_cluster: false, force_load_at_top: false, isolation_policy: 0, ephemeral_jar: false,
                         embedder_policy: pyro_net::EmbedderPolicy::UnsafeNone,
                         embedder_reporting: Default::default(),
-                        coop: Vec::new(),
+                        coop: coop_response.clone().into_iter().collect(),
                         sent_referrer: sent_referrer.clone(),
                         timing: None,
                         partial,
@@ -2709,6 +2723,34 @@ fn blob_body(browser: &Browser, request: &FetchRequest, url: &str) -> Option<pyr
     Some(pyro_net::BlobBody { bytes, mime })
 }
 
+/// The document that made the object `url` names, from the context's blob URL store (which records the
+/// creating document's id), whichever page of the context it is in (a `noopener` popup has no opener to
+/// ask): its frame host and frame. `None` for a worker's, a revoked or unknown URL.
+fn blob_creator(browser: &Browser, page: PageId, url: &str) -> Option<(Rc<crate::frames::FrameHost>, FrameKey)> {
+    let host = browser.page(page)?.frames.clone();
+    let asking = host.page_dom(FrameKey { page, child: None }).or_else(|| browser.page(page)?.main_frame.page_dom.clone())?;
+    let owner = asking.blob_url_owner(url)?;
+    let context = browser.page(page)?.context;
+    browser.pages.iter().filter(|p| p.context == context).find_map(|p| {
+        p.frames.keys().into_iter().find_map(|key| {
+            (p.frames.page_dom(key)?.id() == owner).then(|| (p.frames.clone(), key))
+        })
+    })
+}
+
+/// The policies a `blob:` document has (HTML: its creator's policy container): those of the document
+/// that made the blob when that is a top-level document (`creator_top`, its COOP state), the default
+/// when it is a frame or unknown (a frame has no COOP; unknown is the stricter, cutting choice). Its
+/// origin is the blob's: matched against the document it replaces, a blob of another origin leaves
+/// the group whatever policy its creator had.
+pub(crate) fn blob_creator_coop(origin: &str, creator_top: Option<&CoopState>, url: &str) -> CoopResponse {
+    let (enforced, report_only) = match creator_top {
+        Some(s) => (CoopPolicy { value: s.value, report_to: s.report_to.clone() }, s.report_only.clone()),
+        None => Default::default(),
+    };
+    CoopResponse { enforced, report_only, origin: origin.to_owned(), url: url.to_owned(), endpoints: Vec::new() }
+}
+
 /// The base URL `node`'s document resolves its URLs against: its first
 /// `<base href>`, else the document's fallback base URL.
 pub(crate) fn node_base_url(dom: &pyro_dom::Dom, node: NodeId) -> Option<String> {
@@ -3132,7 +3174,7 @@ impl Browser {
                         b.commit_error_document(page, opts, loader_id, BLOCKED_BY_RESPONSE.into(), history);
                     }
                     Ok(resource) if (200..300).contains(&resource.status) || resource.status == 0 => {
-                        b.note_requested_popup_url(page, &opts.url);
+                        b.note_requested_popup_url(page, &opts);
                         let mut opts = opts;
                         opts.url = resource.url.clone();
                         b.prepare_required_csp(page, required_csp, enforce);
@@ -3143,7 +3185,7 @@ impl Browser {
                     }
                     Ok(resource) => {
                         // Error pages still commit in browsers; keep their body.
-                        b.note_requested_popup_url(page, &opts.url);
+                        b.note_requested_popup_url(page, &opts);
                         let mut opts = opts;
                         opts.url = resource.url.clone();
                         b.prepare_required_csp(page, required_csp, enforce);
@@ -3286,7 +3328,7 @@ impl Browser {
         let Some(host) = self.page(initiator.page).map(|p| p.frames.clone()) else { return CoopResponse::default() };
         let origin = host.with_frame(initiator, |f| f.origin.clone()).unwrap_or_else(|| "null".into());
         let mut response = if host.same_origin(initiator, FrameKey::from(initiator.page)) {
-            host.coop_inherited("about:blank", Some(origin.clone())).pop().unwrap_or_default()
+            host.coop_inherited("about:blank").pop().unwrap_or_default()
         } else {
             CoopResponse::default()
         };
@@ -3318,14 +3360,17 @@ impl Browser {
 
     /// A popup's first navigation asked for `url` (what a redirect or its final response replaces in
     /// the options): the `initialPopupURL` of COOP access reports (HTML "coop access reporting").
-    fn note_requested_popup_url(&self, page: FrameKey, url: &str) {
-        if page.child.is_some() {
+    fn note_requested_popup_url(&self, page: FrameKey, opts: &NavigateOpts) {
+        // Only a navigation the opener started (a client's `Page.navigate` carries a request id), as
+        // the URL it asked for, without fragment or credentials (what a report may carry).
+        if page.child.is_some() || opts.cdp_request_id.is_some() {
             return;
         }
+        let url = pyro_webapi::csp_report::strip_url_for_report(&opts.url);
         if let Some(host) = self.page(page.page).map(|p| p.frames.clone()) {
             let mut state = host.coop.borrow_mut();
             if state.initial_blank && state.initial_popup_url.is_none() {
-                state.initial_popup_url = Some(url.to_owned());
+                state.initial_popup_url = Some(url);
             }
         }
     }
@@ -3728,9 +3773,9 @@ impl Browser {
         // first navigation is its creator's (Chrome; WPT blob-popup, coep-blob-popup). Matching that
         // policy against the blob's origin (its creator's) keeps the opener of a same-origin blob.
         if page.child.is_none() && unreachable.is_none() && resource.url.starts_with("blob:") {
-            if let Some(host) = self.page(page.page).map(|p| p.frames.clone()) {
-                resource.coop = host.coop_inherited(&resource.url, Some(origin.clone()));
-            }
+            let creator = blob_creator(self, page.page, &resource.url);
+            let creator_state = creator.as_ref().and_then(|(host, key)| key.child.is_none().then(|| host.coop.borrow().clone()));
+            resource.coop = vec![blob_creator_coop(&origin, creator_state.as_ref(), &resource.url)];
         }
         // The policy the navigation request was sent with (its initiator's).
         let policy = match (&opts.referrer, opts.referrer_policy) {
@@ -3864,6 +3909,14 @@ impl Browser {
                     }
                     // A document the loader says nothing of (a local scheme, a cached or embedder
                     // supplied one) has no policy; a popup's initial about:blank keeps its creator's.
+                    // A `javascript:` result (no response, no policy of its own) keeps the document
+                    // it replaces' state, an opaque-origin document's included: it neither leaves
+                    // the group nor loses its policy, only its reporter is the new document.
+                    None if self.csp_inherit_next.as_ref().is_some_and(|(k, _)| *k == page) => {
+                        let current = host.coop_state_response(&resource.url);
+                        host.coop_note_commit(&current, &page_dom, false);
+                        false
+                    }
                     None if resource.url != "about:blank" => {
                         let left = host.coop_committed(CoopValue::UnsafeNone, origin.clone(), false);
                         host.coop_note_commit(&CoopResponse::default(), &page_dom, false);

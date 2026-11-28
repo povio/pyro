@@ -38,6 +38,9 @@ thread_local! {
     static NEXT_GROUP: Cell<u64> = const { Cell::new(1) };
 }
 
+/// How many (window, property) access reports a document remembers not to repeat.
+const MAX_REPORTED_ACCESSES: usize = 256;
+
 /// A virtual browsing context group number nobody has.
 fn new_group() -> u64 {
     NEXT_GROUP.with(|n| n.replace(n.get() + 1))
@@ -78,13 +81,14 @@ pub(crate) struct NavigationReports {
 /// document entered. Reports about the document being replaced, and about redirect responses,
 /// are queued now (on the document that left, which is still the page's active one); the
 /// returned `to_document` is for the new document. `referrer` is the one the request was sent
-/// with; `requested_url` is what the navigation asked for (a popup's `initialPopupURL`).
+/// with; `_requested_url` is unused (a popup's `initialPopupURL` is recorded by
+/// `Browser::note_requested_popup_url`, as the opener's request, before redirects).
 pub(crate) fn queue_navigation_reports(
     host: &Rc<FrameHost>,
     carrier: Option<&Rc<PageDom>>,
     chain: &[CoopResponse],
     referrer: &str,
-    requested_url: &str,
+    _requested_url: &str,
 ) -> NavigationReports {
     let mut out = NavigationReports { virtual_switch: false, to_document: Vec::new() };
     // The first document a page ever loads (not a popup's initial about:blank, which has its
@@ -97,10 +101,7 @@ pub(crate) fn queue_navigation_reports(
         }
     }
     let (old_doc, mut initial_blank, mut active_enforced, mut active_report_only, mut active_origin) = {
-        let mut state = host.coop.borrow_mut();
-        if state.initial_blank && state.initial_popup_url.is_none() {
-            state.initial_popup_url = Some(requested_url.to_owned());
-        }
+        let state = host.coop.borrow();
         (
             state.reporter.as_ref().and_then(Weak::upgrade),
             host.coop_initial_blank(&state),
@@ -352,6 +353,11 @@ fn report_access(coop: &Side<'_>, other: &Side<'_>, relation: Relation, property
         let mut state = coop.host.coop.borrow_mut();
         if state.reported.contains(&key) {
             return;
+        }
+        // Bounded: a window that keeps being reached by new windows does not grow this without end
+        // (the oldest pairs may then report once more).
+        if state.reported.len() >= MAX_REPORTED_ACCESSES {
+            state.reported.remove(0);
         }
         state.reported.push(key);
     }

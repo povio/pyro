@@ -2648,8 +2648,11 @@ impl<'s> Scope<'s> {
         if obj.is_null() {
             return None;
         }
-        for other in self.realm.engine.live_realms() {
-            if Rc::ptr_eq(&other, self.realm) {
+        // Walks the registry in place (no allocation, no sort: a page with thousands of frames can
+        // reach this through `X.prototype.m.call({})`), skipping realms that are gone for their
+        // embedder: a frame's former global after it navigated does not reach the new document.
+        for other in self.realm.engine.realms.borrow().values().filter_map(Weak::upgrade) {
+            if Rc::ptr_eq(&other, self.realm) || other.ctx.get().is_null() || other.is_lingering() {
                 continue;
             }
             let (global, target) = (other.global_object.get(), other.global_target.get());
