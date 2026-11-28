@@ -294,6 +294,11 @@ pub struct PageNav {
     /// each fires the Navigation API's events with. Empty unless a page
     /// reads `navigation`, which is all navigations cost otherwise.
     navigation_hooks: RefCell<Vec<(pyro_js::RealmId, pyro_js::WeakRealm, Rc<Persistent>)>>,
+    /// Each realm's navigation.js module, kept alive for the document: it hangs off the realm's `History`
+    /// wrapper otherwise, which the garbage collector may drop while no script holds `history`, and
+    /// `window.navigation` would then be another object than the one the page saw (WPT
+    /// navigate-replace-cross-document failed on that at random).
+    navigation_modules: RefCell<Vec<(pyro_js::RealmId, Rc<Persistent>)>>,
     /// A navigation that navigation.js started (and fired `navigate` for)
     /// is running: the native paths fire no event of their own.
     navigation_api_call: Cell<bool>,
@@ -442,6 +447,7 @@ impl PageNav {
             fetch_timing: RefCell::new(None),
             timeline_watchers: RefCell::new(Vec::new()),
             navigation_hooks: RefCell::new(Vec::new()),
+            navigation_modules: RefCell::new(Vec::new()),
             navigation_api_call: Cell::new(false),
             directive_gesture: Cell::new(None),
             rate_limit: Cell::new((Instant::now(), 0)),
@@ -779,6 +785,7 @@ impl PageNav {
         // does not keep their globals protected.
         self.timeline_watchers.borrow_mut().clear();
         self.navigation_hooks.borrow_mut().clear();
+        self.navigation_modules.borrow_mut().clear();
         // The time origin is the start of the document's fetch (Chrome:
         // the navigation's start), so its phases have their own times.
         let now = crate::clock::now();
@@ -3002,6 +3009,12 @@ pub(crate) fn navigation_module<'s>(s: &Scope<'s>, nav: &Rc<PageNav>) -> JsResul
     if let Some(module) = s.get_hidden(history, KEY)?.and_then(|v| v.as_object()) {
         return Ok(module);
     }
+    // The History wrapper was collected since the module was made: the same module goes onto the new one.
+    let kept = nav.navigation_modules.borrow().iter().find(|(id, _)| *id == s.realm_id()).map(|(_, m)| m.clone());
+    if let Some(module) = kept.and_then(|m| m.get(s).as_object()) {
+        s.set_hidden(history, KEY, module.value())?;
+        return Ok(module);
+    }
     let unavailable = || JsError::Type("navigation is unavailable".into());
     let natives = s.object();
     let weak = Rc::downgrade(nav);
@@ -3260,5 +3273,11 @@ pub(crate) fn navigation_module<'s>(s: &Scope<'s>, nav: &Rc<PageNav>) -> JsResul
     let make = s.eval(include_str!("navigation.js"), Some("pyro://internal/navigation.js"), 1)?;
     let module = make.as_object().ok_or_else(unavailable)?.call(None, &[root.get(s)])?;
     s.set_hidden(history, KEY, module)?;
+    {
+        let id = s.realm_id();
+        let mut kept = nav.navigation_modules.borrow_mut();
+        kept.retain(|(realm, _)| *realm != id);
+        kept.push((id, Rc::new(Persistent::new(s, module))));
+    }
     module.as_object().ok_or_else(unavailable)
 }
