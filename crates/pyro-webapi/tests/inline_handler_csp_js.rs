@@ -32,8 +32,10 @@ fn a_blocked_attribute_is_null_at_once_and_reports_exactly_once() {
               const d = document.createElement("div");
               d.id = "d";
               d.setAttribute("onclick", "void 0");
-              // Reading the handler again checks nothing and reports nothing.
-              return [d.onclick === null, d.onclick === null, __v.length].join("|");
+              // Reading the handler again checks nothing and reports nothing. (This `Env` runs a
+              // posted task at once, so the violation of the `setAttribute` is already counted.)
+              const after_set = __v.length;
+              return [d.onclick === null, d.onclick === null, __v.length - after_set].join("|");
             })()"#
         ),
         "true|true|0"

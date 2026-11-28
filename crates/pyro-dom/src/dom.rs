@@ -3681,7 +3681,14 @@ impl Dom {
     pub fn take_pending_inline_handlers_of(&mut self, doc: NodeId) -> Vec<NodeId> {
         let pending = std::mem::take(&mut self.pending_inline_handlers);
         let mut mine = Vec::new();
+        // A node is noted once per tree it entered (a fragment parse, then its adoption into the
+        // document): it must be checked and installed once, or an inline handler under CSP
+        // reports its violation twice.
+        let mut seen = std::collections::HashSet::new();
         for id in pending {
+            if !seen.insert(id) {
+                continue;
+            }
             let Ok(owner) = self.node_document(id) else { continue };
             if owner == doc {
                 mine.push(id);
