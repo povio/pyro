@@ -1,6 +1,9 @@
 //! getDisplayMedia(): what a capture of the page may show. The frame is made by the renderer that paints
-//! `drawElementImage`; content the page must not read back (a cross-origin no-CORS image, a cross-origin
-//! frame) must reach the stream as opaque black, and what `:visited` would reveal must not appear at all.
+//! `drawElementImage`. Content the page must not read back (a cross-origin no-CORS image, a cross-origin
+//! frame, an origin-unclean canvas) must not reach the stream: the painter leaves it out, or, were it to report
+//! the paint as tainted, the frame is opaque black (`display_pixels`, unit-tested in media_stream.rs); what
+//! `:visited` would reveal must not appear at all. Each case below checks that no pixel of that content, in
+//! its own colour, is in the captured frame.
 use super::*;
 
 /// A whole 2x2 opaque red PNG.
@@ -60,7 +63,8 @@ fn click(h: &mut Harness) {
 }
 
 /// Captures one frame of the page (one click, one getDisplayMedia(), ImageCapture.grabFrame()), draws it to a
-/// canvas and counts what it shows: "pixels,black,red,green" (black: (0,0,0,255); red: (255,0,0); green: (0,255,0)).
+/// canvas and counts what it shows: "pixels,black,red,green,blue" (black: (0,0,0,255); red: (255,0,0);
+/// green: (0,255,0); blue: (0,0,255)).
 fn capture(h: &mut Harness) -> String {
     click(h);
     let r = h.page(
@@ -75,21 +79,23 @@ fn capture(h: &mut Harness) -> String {
             const ctx = canvas.getContext('2d');
             ctx.drawImage(bitmap, 0, 0);
             const d = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
-            let black = 0, red = 0, green = 0;
+            let black = 0, red = 0, green = 0, blue = 0;
             for (let i = 0; i < d.length; i += 4) {
               if (d[i] === 0 && d[i + 1] === 0 && d[i + 2] === 0 && d[i + 3] === 255) black++;
               if (d[i] === 255 && d[i + 1] === 0 && d[i + 2] === 0) red++;
               if (d[i] === 0 && d[i + 1] === 255 && d[i + 2] === 0) green++;
+              if (d[i] === 0 && d[i + 1] === 0 && d[i + 2] === 255) blue++;
             }
-            return [d.length / 4, black, red, green].join(',');
+            return [d.length / 4, black, red, green, blue].join(',');
           })()"#, "awaitPromise": true, "returnByValue": true}),
     );
     r["result"]["result"]["value"].as_str().unwrap_or_else(|| panic!("{r}")).to_owned()
 }
 
-fn counts(text: &str) -> (u64, u64, u64, u64) {
+/// (pixels, black, red, green, blue) of a [`capture`].
+fn counts(text: &str) -> (u64, u64, u64, u64, u64) {
     let n: Vec<u64> = text.split(',').map(|n| n.parse().unwrap()).collect();
-    (n[0], n[1], n[2], n[3])
+    (n[0], n[1], n[2], n[3], n[4])
 }
 
 /// A same-origin page with a red block shows it; the same page with a cross-origin no-CORS image or a
@@ -105,7 +111,7 @@ fn a_display_capture_is_black_where_the_page_may_not_read_back_and_never_shows_v
     ]);
     let main_html = "<!doctype html><style>\
         body{margin:0;background:#fff}\
-        #block{position:absolute;left:0;top:0;width:60px;height:60px;background:#f00}\
+        #block{position:absolute;left:0;top:0;width:60px;height:60px;background:#00f}\
         a#visit{position:absolute;left:100px;top:0;display:block;width:50px;height:50px}\
         a#visit:visited{background:#0f0}\
         </style><div id=block></div><a id=visit href=''>self</a><div id=extra></div>";
@@ -117,16 +123,15 @@ fn a_display_capture_is_black_where_the_page_may_not_read_back_and_never_shows_v
         h.until_event(|m| m["method"] == "Page.loadEventFired");
     }
 
-    // 1. Nothing cross-origin in view: the block is there, and the visited link (its own URL is visited) shows
-    // no :visited colour.
+    // 1. Nothing cross-origin in view: the blue block is there, and the visited link (its own URL is visited)
+    // shows no :visited colour.
     let clean = capture(&mut h);
-    let (pixels, black, red, green) = counts(&clean);
+    let (pixels, _, red, green, blue) = counts(&clean);
     assert!(pixels > 0, "{clean}");
-    assert!(red >= 3000, "the red block is captured: {clean}");
-    assert_eq!(green, 0, "a :visited colour is not exposed: {clean}");
-    assert!(black < pixels, "{clean}");
+    assert!(blue >= 3000, "the block is captured: {clean}");
+    assert_eq!((red, green), (0, 0), "a :visited colour is not exposed: {clean}");
 
-    // 2. A cross-origin no-CORS image in view taints the capture: every pixel is opaque black.
+    // 2. A cross-origin no-CORS red image in view: none of its red reaches the frame (left out, or all black).
     let r = h.page(
         "Runtime.evaluate",
         json!({"expression": format!(
@@ -135,10 +140,10 @@ fn a_display_capture_is_black_where_the_page_may_not_read_back_and_never_shows_v
     );
     assert!(r.get("error").is_none(), "{r}");
     let tainted = capture(&mut h);
-    let (pixels, black, ..) = counts(&tainted);
-    assert_eq!(black, pixels, "image of another origin: all (0,0,0,255): {tainted}");
+    let (pixels, black, red, green, _) = counts(&tainted);
+    assert!(black == pixels || (red, green) == (0, 0), "the other origin's image is not exposed: {tainted}");
 
-    // 3. The same for a cross-origin frame (without the image).
+    // 3. The same for a cross-origin frame (green page) without the image.
     h.page("Runtime.evaluate", json!({"expression": "document.querySelector('img').remove(); 1", "returnByValue": true}));
     let r = h.page(
         "Runtime.evaluate",
@@ -148,9 +153,20 @@ fn a_display_capture_is_black_where_the_page_may_not_read_back_and_never_shows_v
     );
     assert!(r.get("error").is_none(), "{r}");
     let framed = capture(&mut h);
-    let (pixels, black, red, green) = counts(&framed);
-    assert_eq!(green, 0, "the other origin's green is not exposed: {framed}");
-    assert!(black == pixels || red > 0, "the frame's pixels never appear (all black, or at least not its colour): {framed}");
+    let (pixels, black, red, green, _) = counts(&framed);
+    assert!(black == pixels || (red, green) == (0, 0), "the other origin's frame is not exposed: {framed}");
+
+    // 4. An origin-unclean canvas (a cross-origin image drawn on it, over a red fill): its red is not exposed.
+    let r = h.page(
+        "Runtime.evaluate",
+        json!({"expression": format!(
+            "new Promise(r => {{ const i = new Image(); i.onload = () => {{ const c = document.createElement('canvas'); c.width = 40; c.height = 40; c.style.cssText = 'position:absolute;left:400px;top:0'; const x = c.getContext('2d'); x.fillStyle = '#f00'; x.fillRect(0, 0, 40, 40); x.drawImage(i, 0, 0, 10, 10); document.body.append(c); r(); }}; i.onerror = r; i.src = 'http://{other}/red.png'; }})"),
+            "awaitPromise": true}),
+    );
+    assert!(r.get("error").is_none(), "{r}");
+    let canvas = capture(&mut h);
+    let (pixels, black, red, green, _) = counts(&canvas);
+    assert!(black == pixels || (red, green) == (0, 0), "an unclean canvas is not exposed: {canvas}");
 
     stop_other.store(true, std::sync::atomic::Ordering::Relaxed);
     stop_main.store(true, std::sync::atomic::Ordering::Relaxed);
