@@ -3056,10 +3056,34 @@ fn element_metrics_are_whole_pixels_like_chromium() {
             &e.main,
             "var b = document.getElementById('b'); [b.offsetLeft, b.offsetWidth, b.clientWidth, b.scrollWidth, b.offsetHeight, b.clientHeight].join()"
         ),
-        "11,21,20,20,11,11"
+        // (Chrome 158 for this markup: 11,21,21,21,11,11. clientWidth is the 20.59375px padding box rounded on its
+        // own, 21, not the 20 between the snapped edges of x 10.59375; scrollWidth of a box with no overflow is
+        // clientWidth.)
+        "11,21,21,21,11,11"
     );
     // getBoundingClientRect keeps the fractional geometry.
     assert_eq!(eval(&e.main, "b.getBoundingClientRect().width"), "20.59375");
+    // Scroll sizes of overflowing content round on their own as well (Chrome 158, same markup but for the
+    // overflow): [margin-left, margin-top, content width, content height] -> clientWidth,clientHeight,scrollWidth,scrollHeight.
+    for (ml, mt, iw, ih, want) in [
+        (10.6, 0.0, 40.6, 30.6, "21,10,41,31"),
+        (10.4, 0.3, 40.4, 30.4, "21,10,40,30"),
+        (0.5, 0.6, 60.5, 30.5, "20,11,61,31"),
+        (0.7, 0.8, 40.7, 30.7, "21,11,41,31"),
+    ] {
+        let (w, h) = if ml == 0.5 { (20.4, 10.6) } else if ml == 0.7 { (20.7, 10.7) } else { (20.6, 10.4) };
+        let (page, realm) = page_on(
+            &e,
+            "http://localhost:5173/app",
+            &format!("<body style='margin:0'><div id=d style='overflow:hidden;margin-left:{ml}px;margin-top:{mt}px;width:{w}px;height:{h}px'><div style='width:{iw}px;height:{ih}px'></div></div></body>"),
+        );
+        assert_eq!(
+            eval(&realm, "var d = document.getElementById('d'); [d.clientWidth, d.clientHeight, d.scrollWidth, d.scrollHeight].join()"),
+            want,
+            "ml {ml} mt {mt}"
+        );
+        page.dispose();
+    }
     e.page.dispose();
 }
 

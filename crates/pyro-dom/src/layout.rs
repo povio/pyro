@@ -247,12 +247,6 @@ fn snap_alignment(align: &str, mode: style::logical_geometry::WritingMode) -> [&
     if mode.is_vertical() { [block, inline] } else { [inline, block] }
 }
 
-/// Chromium's `SnapSizeToPixel`: the pixel-snapped size of a box `size`
-/// long starting at `location`, so adjacent snapped boxes tile.
-fn snap_size_to_pixel(size: f64, location: f64) -> f64 {
-    round_layout_unit(location + size) - round_layout_unit(location)
-}
-
 /// An axis' value, and whether it's explicit or the default
 /// (Element.zig:1591-1600).
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -1659,8 +1653,8 @@ impl Layout {
 
     /// An element metric as script reads it, pixel-snapped to whole pixels
     /// like Chromium (Gap 36: `scrollWidth > clientWidth` must not come from
-    /// a fractional width). Offsets and offset dimensions round independently;
-    /// client and scroll sizes snap at the padding edge.
+    /// a fractional width). Offsets, offset dimensions, client and scroll
+    /// sizes each round on their own.
     pub fn metric(&self, dom: &Dom, el: NodeId, metric: Metric) -> f64 {
         self.metric_zoomed(dom, el, metric, 1.0)
     }
@@ -1701,7 +1695,6 @@ impl Layout {
             return raw;
         }
         let raw = raw / zoom;
-        let border = |side: usize| self.layout_box(dom, el).map_or(0.0, |b| b.border[side] / zoom);
         match metric {
             Metric::OffsetTop | Metric::OffsetLeft | Metric::OffsetWidth | Metric::OffsetHeight => round_layout_unit(raw),
             // pyro: `clientWidth`/`clientHeight` are the padding box size rounded (half up) on its
@@ -1710,8 +1703,10 @@ impl Layout {
             // `SnapSizeToPixel` gives (35 where the offset rounds the other way; WPT css-sizing
             // `contain-intrinsic-size-033`, a fieldset 35.59px tall at y 255.59).
             Metric::ClientWidth | Metric::ClientHeight => round_layout_unit(raw),
-            Metric::ScrollWidth => snap_size_to_pixel(raw, self.offset_left(dom, el) / zoom + border(LEFT)),
-            Metric::ScrollHeight => snap_size_to_pixel(raw, self.offset_top(dom, el) / zoom + border(TOP)),
+            // pyro: so are `scrollWidth`/`scrollHeight` (Chrome 158, measured for 40.6, 40.4, 60.5 and 30.3px of
+            // overflowing content at several fractional offsets, and for boxes with none, where they equal
+            // `clientWidth`/`clientHeight`: 20.6px wide at x 10.6 gives 21, not the 20 of the snapped size).
+            Metric::ScrollWidth | Metric::ScrollHeight => round_layout_unit(raw),
         }
     }
 
