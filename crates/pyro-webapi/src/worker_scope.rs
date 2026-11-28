@@ -396,7 +396,10 @@ impl EngineHooks for WorkerEvents {
             self.late.borrow_mut().push(exception);
             return;
         }
-        self.sched.post(TaskSource::DomManipulation, move |state| state.dispatch_error(exception));
+        // An exception thrown by an `error` listener of the global (the page is "in error reporting
+        // mode") fires no second event at the global; the Worker object still hears of it once.
+        let nested = realm.scope().ok().and_then(|s| crate::target::page_of(&s).ok()).is_some_and(|p| p.error_reporting.get());
+        self.sched.post(TaskSource::DomManipulation, move |state| state.dispatch_error(exception, nested));
     }
 
     fn unhandled_rejection(&self, realm: &Realm, exception: &JsException) {
@@ -561,14 +564,16 @@ impl WorkerLoop {
         task(&WorkerContext { engine: &self.engine, realm: &self.realm, events: &self.events });
     }
 
-    fn dispatch_error(&mut self, exception: JsException) {
+    fn dispatch_error(&mut self, exception: JsException, nested: bool) {
         let message = format!("Uncaught {}", exception.text());
         let filename = exception.url.clone().unwrap_or_default();
         let (line, column) = (exception.line.unwrap_or(0), exception.column.unwrap_or(0));
         let mut report = true;
         // The exception reporter fired the global's event already (uncanceled).
         let fired = self.page.reported_errors.get();
-        if fired > 0 {
+        if nested {
+            // Its count belongs to the outer exception's task.
+        } else if fired > 0 {
             self.page.reported_errors.set(fired - 1);
         } else if !self.in_error {
             if let Some(target) = self.page.window_target() {
@@ -679,7 +684,7 @@ fn run(mut start: WorkerStart, ready: mpsc::SyncSender<LoopHandle<WorkerLoop>>) 
     // A module shared worker's graph is fetched and linked before it runs:
     // a failure there is a failure to load, not an exception of the worker.
     let phased = module && start.shared_worker;
-    let classic_shared = !module && start.shared_worker;
+    let classic_script = !module && start.service.is_none();
     let service = start.service.as_ref().map(|s| s.version);
     // A service worker's version learns whether its script ran.
     let evaluated = |ok: bool| {
@@ -707,10 +712,11 @@ fn run(mut start: WorkerStart, ready: mpsc::SyncSender<LoopHandle<WorkerLoop>>) 
     match set_up(&event_loop, start) {
         Ok((mut state, script)) => {
             if let Some(script) = script {
-                // A classic shared worker's script that does not parse (a syntax error, a static
-                // `import`) is a failure to load, as in Chrome: a plain `error` Event at its
-                // SharedWorker objects and the worker ends, not an exception it reports.
-                let unparsable = classic_shared
+                // A classic worker script that does not parse (a syntax error, a static `import`,
+                // a UTF-16 BOM read as UTF-8) is a failure to load, as in Chrome: a plain `error`
+                // Event at its Worker/SharedWorker objects, which does not continue to the owner's
+                // window, and the worker ends; not an exception the worker reports.
+                let unparsable = classic_script
                     && state.realm.scope().is_ok_and(|s| s.check_syntax(&script.0, Some(&script.1)).is_err());
                 if unparsable {
                     load_failed(&poster, id);
@@ -747,7 +753,7 @@ fn run(mut start: WorkerStart, ready: mpsc::SyncSender<LoopHandle<WorkerLoop>>) 
                     // Errors of the closing task first, then `Closed`: the same queue keeps the order.
                     let late = std::mem::take(&mut *state.events.late.borrow_mut());
                     for exception in late {
-                        state.dispatch_error(exception);
+                        state.dispatch_error(exception, false);
                     }
                     poster(Box::new(move || deliver_up(id, Up::Closed)));
                 }
