@@ -87,7 +87,13 @@
         const VF = globalThis.VideoFrame;
         if (typeof VF !== 'function') fail('Object type is not supported');
         let copy;
-        try { copy = new VF(frame); } catch (_) { fail('A VideoFrame is closed and could not be cloned'); }
+        try { copy = new VF(frame); } catch (_) {
+            // Another realm's frame (a window method runs in its window's realm): its pixels are copied across,
+            // within the agent cluster; undefined when it is no frame, DataCloneError when it is closed.
+            copy = host(frame, 20);
+            if (copy === undefined) fail('A VideoFrame is closed and could not be cloned');
+            return copy;
+        }
         // Only an agent of this cluster may read the pixels: the message stays serialized until delivery.
         if (clusterBound) host(copy, 19, clusterBound);
         return copy;
@@ -374,10 +380,7 @@
             if (!host(detached[i], 17)) fail('The object is detached and could not be transferred');
         }
         // Transferred VideoFrames are closed: their copies hold the resource.
-        if (closing) for (let i = 0; i < closing.length; ++i) {
-            const close = globalThis.VideoFrame && globalThis.VideoFrame.prototype.close;
-            if (close) call(close, closing[i]);
-        }
+        if (closing) for (let i = 0; i < closing.length; ++i) host(closing[i], 21);
         // A getter can close a listed frame during serialization.
         if (audio) for (let i = 0; i < audio.length; i += 2) host(audio[i], 13);
         for (let i = 0; i < buffers.length; ++i) call(abTransfer, buffers[i]);

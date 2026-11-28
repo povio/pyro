@@ -179,9 +179,11 @@
   }
   function colorInfo(format, supplied) {
     const packed = rgb.has(format);
+    // A high-bit-depth buffer with no colour space is drawn with the BT.709 matrix only (WPT
+    // videoFrame-drawImage-hbd: its YUV is the RGB's BT.709 matrix conversion, expected back unchanged).
     const defaults = {
       primaries: 'bt709',
-      transfer: packed ? 'iec61966-2-1' : 'bt709',
+      transfer: packed || depthOf(format) > 8 ? 'iec61966-2-1' : 'bt709',
       matrix: packed ? 'rgb' : 'bt709',
       fullRange: packed
     };

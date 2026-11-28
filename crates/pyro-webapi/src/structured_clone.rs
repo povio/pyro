@@ -88,6 +88,17 @@ pub(crate) fn install(s: &Scope<'_>, page: &crate::page::PageDom, factory: pyro_
                     }
                     Ok(s.undefined())
                 }
+                // A VideoFrame of another realm (a method called on a frame's window runs in that
+                // window's realm): its state made into a frame of this one, when the agent cluster is the same.
+                20 => {
+                    let Some(frame) = FrameResource::parts(s, value)? else { return Ok(s.undefined()) };
+                    if !crate::encoded_chunks::exposed_in(s) || frame.cluster != crate::target::page_of(s)?.agent_cluster() {
+                        return Err(JsError::dom("DataCloneError", "The VideoFrame belongs to another agent cluster."));
+                    }
+                    frame.import(s)
+                }
+                // Closes a transferred VideoFrame of any realm once the message is serialized.
+                21 => FrameResource::close(s, value).map(|_| s.undefined()),
                 5 => prepare_stream_transfer(s, value),
                 6 => complete_stream_transfer(s, value, args.get(2)).map(|()| s.undefined()),
                 _ => crate::message_channel::complete_transfer(s, value, args.get(2)).map(|()| s.undefined()),
