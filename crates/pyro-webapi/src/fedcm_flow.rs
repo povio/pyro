@@ -1236,7 +1236,11 @@ mod tests {
 
     #[test]
     fn the_well_known_file_is_at_the_registrable_domain() {
-        assert_eq!(well_known_url(&u("https://login.idp.example.com:8443/fedcm/config.json")).unwrap().as_str(), "https://idp.example.com/.well-known/web-identity");
+        assert_eq!(well_known_url(&u("https://login.idp.example.com:8443/fedcm/config.json")).unwrap().as_str(), "https://example.com/.well-known/web-identity");
+        // The registrable domain (eTLD+1) is example.com whatever the subdomain depth: idp.example.com is not it.
+        assert_eq!(well_known_url(&u("https://idp.example.com/config.json")).unwrap().as_str(), "https://example.com/.well-known/web-identity");
+        // A multi-label public suffix: the registrable domain is one label more than it.
+        assert_eq!(well_known_url(&u("https://a.idp.example.co.uk/config.json")).unwrap().as_str(), "https://example.co.uk/.well-known/web-identity");
         // A development IdP with no registrable domain: its own origin.
         assert_eq!(well_known_url(&u("http://127.0.0.1:8080/a/config.json")).unwrap().as_str(), "http://127.0.0.1:8080/.well-known/web-identity");
     }
