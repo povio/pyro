@@ -396,19 +396,23 @@ fn compression_streams_round_trip_every_format() {
         const viaBlob=await new Response(new Blob([await pipe(new CompressionStream('gzip'),[te.encode('blob')])]).stream()
           .pipeThrough(new DecompressionStream('gzip'))).text();
         out.push(viaBlob);
-        try { new CompressionStream('brotli'); } catch (e) { out.push(e.name); }
+        try { new CompressionStream('bogus'); } catch (e) { out.push(e.name); }
         try { new DecompressionStream(); } catch (e) { out.push(e.name); }
         out.push(await fails(pipe(new DecompressionStream('deflate'),[new Uint8Array([1,2,3,4])])));
         out.push(await fails(pipe(new CompressionStream('deflate'),['text'])));
         const good=await pipe(new CompressionStream('deflate'),[te.encode('abc')]);
         out.push(await fails(pipe(new DecompressionStream('deflate'),[good.slice(0,-1)])));
         out.push(await fails(pipe(new DecompressionStream('deflate'),[good,new Uint8Array([0])])));
+        // Brotli compresses too: a stream of the encoder's own, read back by the decoder.
+        const br=await pipe(new CompressionStream('brotli'),[te.encode(text.slice(0,100)),te.encode(text.slice(100))]);
+        const unbr=await pipe(new DecompressionStream('brotli'),[br]);
+        out.push('brotli:'+(br.length<text.length)+':'+(new TextDecoder().decode(unbr)===text));
         out.push(Object.prototype.toString.call(new CompressionStream('gzip')));
         return out.join('|');"#,
     );
     assert_eq!(
         out,
-        "gzip:true:true:1f8b|deflate:true:true:789c|deflate-raw:true:true:|blob|TypeError|TypeError|TypeError|TypeError|TypeError|TypeError|[object CompressionStream]"
+        "gzip:true:true:1f8b|deflate:true:true:789c|deflate-raw:true:true:|blob|TypeError|TypeError|TypeError|TypeError|TypeError|TypeError|brotli:true:true|[object CompressionStream]"
     );
 }
 

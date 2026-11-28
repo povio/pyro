@@ -2163,6 +2163,27 @@
   // ----- Compression streams ---------------------------------------------
 
   const FORMATS = ['deflate', 'deflate-raw', 'gzip', 'brotli'];
+  // Whether a chunk is a view over SharedArrayBuffer memory (or one itself): the Compression
+  // Standard throws a TypeError for those. The brand-checking byteLength getter of
+  // SharedArrayBuffer.prototype throws for anything else; where the global is not exposed
+  // (not cross-origin isolated) a shared WebAssembly.Memory still hands out shared buffers.
+  let sharedByteLength;
+  const isSharedChunk = (v) => {
+    if (sharedByteLength === undefined) {
+      sharedByteLength = null;
+      try {
+        let proto = typeof SharedArrayBuffer === 'function' ? SharedArrayBuffer.prototype
+          : getPrototypeOf(new WebAssembly.Memory({ initial: 0, maximum: 0, shared: true }).buffer);
+        if (proto !== ArrayBuffer.prototype) sharedByteLength = Object.getOwnPropertyDescriptor(proto, 'byteLength').get;
+      } catch (_) { /* no shared memory in this engine */ }
+    }
+    if (sharedByteLength === null) return false;
+    try {
+      const buffer = isView(v) ? apply((apply(typedArrayName, v, []) !== undefined ? typedView : dataView).buffer, v, []) : v;
+      apply(sharedByteLength, buffer, []);
+      return true;
+    } catch (_) { return false; }
+  };
   // A transform over a native codec: each chunk must be a BufferSource; the
   // codec's TypeErrors (corrupt or truncated data) error both sides.
   const codecTransform = (kind, format, compress) => {
@@ -2175,6 +2196,7 @@
     const enqueue = out => tcEnqueue(t.controller, out);
     const t = makeTransform(undefined, (chunk) => {
       try {
+        if (isSharedChunk(chunk)) throw new TypeErrorC(`Failed to execute 'write' on '${kind}': The provided value is backed by a SharedArrayBuffer.`);
         push(chunk, enqueue);
         return resolved();
       } catch (e) {
