@@ -1336,29 +1336,37 @@
     apply(addListener, globalThis, ['scroll', progressChanged, { capture: true, passive: true }]);
   }
   function progressChanged() {
-    if (progressQueued) return;
-    progressQueued = true;
     // At the scroll event, which the frame dispatches before its animation frame callbacks: the
     // timelines take the scroll position then and the animations on them update with it
     // ("update animations and send events"; a frame callback sees a finished animation running
     // again after scrolling back, WPT scroll-animations `scroll-timelines/scroll-animation`).
-    const now = fn => fn();
-    now(() => {
+    progressPass();
+    if (progressQueued) return;
+    progressQueued = true;
+    // And again after the next frame: a view timeline's ranges and a scroll timeline's offset
+    // are laid out by then, so an animation that reached its end or left it only now (WPT
+    // scroll-animations `view-timelines/animation-events`, `scroll-timelines/
+    // play-state-unresolved-timeline`) finishes, and its events fire, then.
+    const later = fn => (requestFrame !== null ? apply(requestFrame, globalThis, [() => schedule(0, fn)]) : schedule(16, fn));
+    later(() => {
       progressQueued = false;
-      pushScroll();
-      for (const a of [...progressWatched]) {
-        if (a.pending !== null) {
-          if (timelineTime(a.timeline) !== null) {
-            if (a.pending === 'play') runPendingPlay(a); else runPendingPause(a);
-          }
-          continue;
-        }
-        // (Its finished state first: one that left its range finishes now.) An idle one stops
-        // being watched; a finished one stays (scrolling back plays it again).
-        updateFinished(a, false, false);
-        if (playStateOf(a) === 'idle' || !a.effect) progressWatched.delete(a);
-      }
+      progressPass();
     });
+  }
+  function progressPass() {
+    pushScroll();
+    for (const a of [...progressWatched]) {
+      if (a.pending !== null) {
+        if (timelineTime(a.timeline) !== null) {
+          if (a.pending === 'play') runPendingPlay(a); else runPendingPause(a);
+        }
+        continue;
+      }
+      // (Its finished state first: one that left its range finishes now.) An idle one stops
+      // being watched; a finished one stays (scrolling back plays it again).
+      updateFinished(a, false, false);
+      if (playStateOf(a) === 'idle' || !a.effect) progressWatched.delete(a);
+    }
   }
 
   function runPendingPlay(a, ready = timelineTime(a.timeline)) {
