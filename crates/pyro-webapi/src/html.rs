@@ -2032,6 +2032,8 @@ simple_class!(HtmlLinkElement, "HTMLLinkElement", HtmlElement, |def| {
     reflect_cors!(def, "crossOrigin", "crossorigin");
     reflect_enum!(def, "referrerPolicy", "referrerpolicy", REFERRER_POLICY);
     reflect_str!(def, "integrity", "integrity");
+    reflect_str!(def, "imageSrcset", "imagesrcset");
+    reflect_str!(def, "imageSizes", "imagesizes");
     reflect_str!(def, "hreflang", "hreflang");
     reflect_str!(def, "charset", "charset");
     reflect_str!(def, "rev", "rev");

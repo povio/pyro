@@ -11,8 +11,15 @@
 //! takes the source itself: the engine's module map has the module from
 //! then on, so the document keeps no second copy (a mid-size SPA's chunks
 //! are megabytes of text), only a marker that answers a later modulepreload
-//! of the URL without a request. `rel=preload as=script` stays a plain
-//! fetch into the HTTP cache.
+//! of the URL without a request.
+//!
+//! The other preloads (`as=script|style|image|font`, from a `<link>` or a `Link` header) are kept per document too (HTML "consume a preloaded resource"): the first later
+//! request of the same shape (URL, destination, CORS mode, credentials, referrer) made through the
+//! document's loader (a `<script>`, `<link rel=stylesheet>`, `<img>`) takes the response, waiting
+//! for the preload while it is in flight, instead of making a second request. Like Chrome, the
+//! consumer gets no Resource Timing entry of its own, and the response is used whatever its
+//! cache headers say (an uncacheable one would be fetched twice otherwise). An unconsumed
+//! response stays until the document goes, at most [`MAX_PRELOADED_BYTES`] of them.
 //!
 //! `<link rel=prefetch>` is a low-priority fetch into the HTTP cache too (destination "",
 //! initiator "prefetch": CSP checks it against `default-src`, or any fetch directive that allows
@@ -21,6 +28,7 @@
 //! still gets a Resource Timing entry, with nothing transferred, as Chrome's. One fetch per URL
 //! per document: a link of a URL already prefetched (or prefetching) takes that fetch's outcome.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -52,7 +60,53 @@ pub(crate) struct Preloads {
     /// The response URL (after redirects) of each classic script fetched at another URL: the
     /// script's base URL, which `import()` in it resolves against (HTML "fetch a classic script").
     script_responses: HashMap<String, String>,
+    /// Preload fetches (in flight or complete) no request has taken yet, by request shape.
+    fetched: HashMap<crate::speculate::Shape, Rc<RefCell<PreloadSlot>>>,
+    /// The URLs of `fetched` with their counts: a request of another URL (nearly every one) is
+    /// told apart without building its shape.
+    fetched_urls: HashMap<String, u32>,
+    /// Bytes of the responses in `fetched`.
+    fetched_bytes: usize,
 }
+
+/// A preload's response for the one request that takes it ([`Browser::fetch_preload`]).
+#[derive(Default)]
+struct PreloadSlot {
+    /// The response, once the fetch succeeded and nothing waited for it.
+    result: Option<crate::Resource>,
+    /// The request that took the in-flight fetch: it gets the response when it arrives.
+    waiter: Option<crate::loader::FetchDone>,
+    /// A request took the fetch (while pending); the entry leaves the table when it completes.
+    consumed: bool,
+}
+
+impl Preloads {
+    /// Whether a preload of `url` is kept or in flight, for a request that no element made to
+    /// leave it to the element ([`Browser::claim_preload`]).
+    pub(crate) fn holds(&self, url: &str) -> bool {
+        self.fetched_urls.contains_key(url)
+    }
+
+    fn add_fetched(&mut self, shape: crate::speculate::Shape, slot: Rc<RefCell<PreloadSlot>>) {
+        *self.fetched_urls.entry(shape.url().to_owned()).or_default() += 1;
+        self.fetched.insert(shape, slot);
+    }
+
+    fn remove_fetched(&mut self, shape: &crate::speculate::Shape) {
+        if self.fetched.remove(shape).is_none() {
+            return;
+        }
+        if let Some(count) = self.fetched_urls.get_mut(shape.url()) {
+            *count -= 1;
+            if *count == 0 {
+                self.fetched_urls.remove(shape.url());
+            }
+        }
+    }
+}
+
+/// Preload responses kept per document at most (bytes of body).
+const MAX_PRELOADED_BYTES: usize = 8 << 20;
 
 /// A fetch started once the document has loaded.
 type DeferredFetch = Box<dyn FnOnce(&mut Browser)>;
@@ -531,7 +585,7 @@ impl Browser {
                     // from `imagesrcset`.
                     let image_preload =
                         preload && !module && attr("as").is_some_and(|a| a.eq_ignore_ascii_case("image"));
-                    let srcset = attr("imagesrcset").filter(|_| image_preload).and_then(|s| image_source(&s, attr("imagesizes").as_deref(), &bindings.viewport()));
+                    let srcset = attr("imagesrcset").filter(|_| image_preload).and_then(|s| image_source(&s, attr("imagesizes").as_deref(), &bindings.viewport(), attr("href").as_deref()));
                     let href = srcset.or_else(|| attr("href")).filter(|v| !v.trim().is_empty())?;
                     let base = crate::loader::node_base_url(&dom, node).unwrap_or_else(|| frame.base_url.clone());
                     let url = url::Url::parse(&base).ok()?.join(href.trim()).ok()?.to_string();
@@ -552,13 +606,20 @@ impl Browser {
                     let referrer_policy = crate::loader::element_referrer_policy(&dom, node);
                     // A compression dictionary alone (not also a preload or prefetch).
                     let dictionary = dictionary && kind == ResourceKind::Prefetch && !prefetch;
-                    Some((url, kind, attr("crossorigin"), integrity, referrer_policy, dictionary))
+                    // A modulepreload's `as` names its module type (HTML "modulepreload": json and
+                    // style modules are fetched with the MIME check and destination of their type).
+                    let module_type = module.then(|| match attr("as").as_deref() {
+                        Some(a) if a.eq_ignore_ascii_case("json") => pyro_js::ModuleType::Json,
+                        Some(a) if a.eq_ignore_ascii_case("style") => pyro_js::ModuleType::Css,
+                        _ => pyro_js::ModuleType::JavaScript,
+                    });
+                    Some((url, kind, attr("crossorigin"), integrity, referrer_policy, dictionary, module_type))
                 })
                 .flatten()
         };
         let current = state.preloads.entries.get(&node).cloned();
         drop(state);
-        let Some((url, kind, crossorigin, integrity, referrer_policy, dictionary)) = config else {
+        let Some((url, kind, crossorigin, integrity, referrer_policy, dictionary, module_type)) = config else {
             if let Some(mut doc) = self.doc_mut(page) {
                 doc.preloads.entries.remove(&node);
             }
@@ -617,7 +678,7 @@ impl Browser {
         let cors = module || crossorigin.is_some();
         let finish = move |b: &mut Browser, result: Result<crate::Resource, String>| {
             let _hold = hold;
-            let result = preload_outcome(b, page, result, integrity.as_deref(), cors, module);
+            let result = preload_outcome(b, page, result, integrity.as_deref(), cors, module_type);
             if bindings.is_disposed() || bindings.document() != doc_id {
                 return;
             }
@@ -649,14 +710,155 @@ impl Browser {
             loader_id: Some(frame.loader_id.0.clone()),
             crossorigin,
             initiator: Some(pyro_webapi::resource_timing::Initiator::Link),
-            module: None,
+            module: module_type,
             part: None,
             accept_signature: None,
         };
         // CSP for the preload's destination, with the link's nonce.
         let Some(finish) = self.element_csp_check(page, &mut request, node, Box::new(finish)) else { return };
-        if let Some(cancel) = self.fetch_document_resource(page, &resource_loader, request, finish) {
+        if let Some(cancel) = self.fetch_preload(page, &resource_loader, request, finish) {
             cancel.disarm();
+        }
+    }
+
+    /// Fetches a preload as `fetch_document_resource` does, and keeps its response for the first
+    /// request of the same shape ([`Preloads::fetched`]); `finish` (the link's `load` or `error`)
+    /// still gets the outcome. Only the destinations an element request can take are kept.
+    pub(crate) fn fetch_preload(
+        &mut self,
+        page: FrameKey,
+        loader: &Rc<dyn crate::loader::ResourceLoader>,
+        request: FetchRequest,
+        finish: crate::loader::FetchDone,
+    ) -> Option<crate::loader::ResourceCancellation> {
+        // The destinations whose consumers (`<script>`, `<link rel=stylesheet>`, `<img>`, a font
+        // face) request through the document's loader; a fetch is requested by script.
+        let kept = matches!(
+            request.kind,
+            ResourceKind::Script | ResourceKind::Stylesheet | ResourceKind::Image | ResourceKind::Font
+        );
+        let shape = if kept && !self.preload_governed(page, &request) { crate::speculate::Shape::of(self, &request) } else { None };
+        let Some(shape) = shape else { return self.fetch_document_resource(page, loader, request, finish) };
+        let slot = Rc::new(RefCell::new(PreloadSlot::default()));
+        {
+            let Some(mut doc) = self.doc_mut(page) else { return None };
+            // A link of the same shape already preloads (or holds) it: this one is a plain fetch,
+            // answered from the HTTP cache or the other's response as the network allows.
+            if doc.preloads.fetched.len() >= MAX_PRELOADS || doc.preloads.fetched.contains_key(&shape) {
+                drop(doc);
+                return self.fetch_document_resource_with(page, loader, request, finish, false);
+            }
+            doc.preloads.add_fetched(shape.clone(), slot.clone());
+        }
+        let weak = Rc::downgrade(&slot);
+        // This fetch must not take its own entry (or another preload's): `consume` off.
+        self.fetch_document_resource_with(
+            page,
+            loader,
+            request,
+            Box::new(move |b, result| {
+                b.preload_fetched(page, shape, weak, &result);
+                finish(b, result)
+            }),
+            false,
+        )
+    }
+
+    /// Whether a CSP policy of the document governs `request`'s destination, or a
+    /// `Connection-Allowlist` applies. Such a request is checked by the loader (with its element's
+    /// nonce and its own violation reports) before it fetches; a request that took a preload's
+    /// response would skip that check, and a preload's response was checked as the link's request,
+    /// so nothing is kept or taken then (the same rule as the speculative fetches').
+    fn preload_governed(&self, page: FrameKey, request: &FetchRequest) -> bool {
+        let Some(bindings) = self.doc(page).and_then(|p| p.main_frame.page_dom.clone()) else { return true };
+        let Some(list) = pyro_webapi::csp::policy_list(&bindings) else { return false };
+        if list.has_allowlist() {
+            return true;
+        }
+        let Some(effective) = crate::loader::csp_dest(request).and_then(pyro_net::csp::effective_directive) else {
+            return false;
+        };
+        list.policies.iter().any(|policy| policy.directive_for(effective).is_some())
+    }
+
+    /// A preload fetch completed: the request that took it gets the response, else it is kept
+    /// (a success within the byte budget) for the first request that comes.
+    fn preload_fetched(
+        &mut self,
+        page: FrameKey,
+        shape: crate::speculate::Shape,
+        slot: std::rc::Weak<RefCell<PreloadSlot>>,
+        result: &Result<crate::Resource, String>,
+    ) {
+        let Some(slot) = slot.upgrade() else { return };
+        let waiter = slot.borrow_mut().waiter.take();
+        let consumed = slot.borrow().consumed;
+        let keep = match result {
+            Ok(r) if !consumed => self.doc(page).is_some_and(|d| d.preloads.fetched_bytes + r.body.len() <= MAX_PRELOADED_BYTES),
+            _ => false,
+        };
+        if let Some(mut doc) = self.doc_mut(page) {
+            if keep {
+                if let Ok(r) = result {
+                    doc.preloads.fetched_bytes += r.body.len();
+                    slot.borrow_mut().result = Some(r.clone());
+                }
+            } else if doc.preloads.fetched.get(&shape).is_some_and(|s| Rc::ptr_eq(s, &slot)) {
+                doc.preloads.remove_fetched(&shape);
+            }
+        }
+        if let Some(waiter) = waiter {
+            waiter(self, result.clone());
+        }
+    }
+
+    /// A request of `page`'s document that a preload of the same shape answers: `Ok` with the
+    /// request's cancellation handle when the preload's response is (or will be) its own, else
+    /// the request's completion back. Free when the document has no preload to take.
+    pub(crate) fn claim_preload(
+        &mut self,
+        page: FrameKey,
+        request: &FetchRequest,
+        done: crate::loader::FetchDone,
+    ) -> Result<Option<crate::loader::ResourceCancellation>, crate::loader::FetchDone> {
+        if self.doc(page).is_none_or(|d| !d.preloads.fetched_urls.contains_key(&request.url)) {
+            return Err(done);
+        }
+        if self.preload_governed(page, request) {
+            return Err(done);
+        }
+        let Some(shape) = crate::speculate::Shape::of(self, request) else { return Err(done) };
+        let Some(mut doc) = self.doc_mut(page) else { return Err(done) };
+        let Some(slot) = doc.preloads.fetched.get(&shape).cloned() else { return Err(done) };
+        if slot.borrow().consumed {
+            return Err(done);
+        }
+        let kept = slot.borrow_mut().result.take();
+        match kept {
+            // Complete: delivered as a task, and gone from the table.
+            Some(resource) => {
+                doc.preloads.remove_fetched(&shape);
+                doc.preloads.fetched_bytes = doc.preloads.fetched_bytes.saturating_sub(resource.body.len());
+                drop(doc);
+                self.scheduler().post(TaskSource::Networking, move |b| done(b, Ok(resource)));
+                Ok(None)
+            }
+            // In flight: the response comes to `done` when the preload completes.
+            None => {
+                {
+                    let mut s = slot.borrow_mut();
+                    s.consumed = true;
+                    s.waiter = Some(done);
+                }
+                drop(doc);
+                let weak = Rc::downgrade(&slot);
+                // The request went away (its element was removed): the response is dropped.
+                Ok(Some(crate::loader::ResourceCancellation::new(move || {
+                    if let Some(slot) = weak.upgrade() {
+                        slot.borrow_mut().waiter = None;
+                    }
+                })))
+            }
         }
     }
 }
@@ -706,8 +908,15 @@ fn dictionary_request(
 
 /// The URL (as written) an `imagesrcset` with `imagesizes` selects for `viewport`, HTML's "select an
 /// image source".
-fn image_source(srcset: &str, sizes: Option<&str>, viewport: &pyro_dom::media::Viewport) -> Option<String> {
-    let candidates = pyro_dom::picture::parse_srcset(srcset, pyro_dom::picture::source_size(sizes, viewport));
+fn image_source(srcset: &str, sizes: Option<&str>, viewport: &pyro_dom::media::Viewport, href: Option<&str>) -> Option<String> {
+    let mut candidates = pyro_dom::picture::parse_srcset(srcset, pyro_dom::picture::source_size(sizes, viewport));
+    // As an `<img>`'s `src`: the link's `href` is the 1x candidate of a set with neither a 1x
+    // candidate nor width descriptors.
+    if let Some(href) = href.map(str::trim).filter(|h| !h.is_empty()) {
+        if !pyro_dom::picture::srcset_has_width_descriptor(srcset) && !candidates.iter().any(|c| c.density == 1.0) {
+            candidates.push(pyro_dom::picture::Candidate { url: href.to_owned(), density: 1.0 });
+        }
+    }
     pyro_dom::picture::pick_candidate(&candidates, viewport.device_scale_factor).map(|c| c.url.clone())
 }
 
@@ -720,7 +929,7 @@ fn preload_outcome(
     result: Result<crate::Resource, String>,
     integrity: Option<&str>,
     cors: bool,
-    module: bool,
+    module: Option<pyro_js::ModuleType>,
 ) -> Result<String, String> {
     match result {
         Ok(r) if (200..300).contains(&r.status) => {
@@ -732,7 +941,7 @@ fn preload_outcome(
                 }
                 // A modulepreload is a JavaScript module script: strict MIME check, UTF-8 whatever
                 // the charset.
-                None if module => match pyro_webapi::module_script::mime_error(pyro_js::ModuleType::JavaScript, &r.mime, &r.url) {
+                None if module.is_some() => match pyro_webapi::module_script::mime_error(module.unwrap_or(pyro_js::ModuleType::JavaScript), &r.mime, &r.url) {
                     Some(e) => Err(e),
                     None => Ok(pyro_webapi::module_script::utf8_decode(&r.body)),
                 },
@@ -799,7 +1008,7 @@ impl Browser {
             let target = link
                 .srcset
                 .as_deref()
-                .and_then(|srcset| image_source(srcset, link.sizes.as_deref(), &viewport))
+                .and_then(|srcset| image_source(srcset, link.sizes.as_deref(), &viewport, link.href.as_deref()))
                 .or_else(|| link.href.clone());
             let Some(url) = target
                 .and_then(|t| url::Url::parse(&link.base).ok()?.join(t.trim()).ok())
@@ -818,7 +1027,7 @@ impl Browser {
                     let integrity = link.integrity;
                     let finish = move |b: &mut Browser, result: Result<crate::Resource, String>| {
                         // A failed integrity check is reported to the console, as the element's.
-                        let _ = preload_outcome(b, page, result, integrity.as_deref(), cors, false);
+                        let _ = preload_outcome(b, page, result, integrity.as_deref(), cors, None);
                     };
                     self.fetch_header(page, &frame, &resource_loader, url, kind, link.crossorigin, Box::new(finish));
                 }
@@ -859,7 +1068,7 @@ impl Browser {
             part: None,
             accept_signature: None,
         };
-        if let Some(cancel) = self.fetch_document_resource(page, resource_loader, request, finish) {
+        if let Some(cancel) = self.fetch_preload(page, resource_loader, request, finish) {
             cancel.disarm();
         }
     }
@@ -885,7 +1094,7 @@ impl Browser {
         let finish_url = url.to_owned();
         Some(Box::new(move |b: &mut Browser, result: Result<crate::Resource, String>| {
             // A module preload is a CORS request: SRI needs no opaque response check beyond it.
-            let result = preload_outcome(b, page, result, integrity.as_deref(), true, true);
+            let result = preload_outcome(b, page, result, integrity.as_deref(), true, Some(pyro_js::ModuleType::JavaScript));
             if b.doc(page).is_none_or(|d| d.main_frame.loader_id != loader) {
                 return;
             }

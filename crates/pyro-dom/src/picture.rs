@@ -308,7 +308,7 @@ pub fn supported_image_type(t: &str) -> bool {
 }
 
 /// Whether a candidate of `srcset` has a width descriptor.
-fn srcset_has_width_descriptor(srcset: &str) -> bool {
+pub fn srcset_has_width_descriptor(srcset: &str) -> bool {
     srcset.split(',').any(|candidate| {
         candidate
             .split_ascii_whitespace()

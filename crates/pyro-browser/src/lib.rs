@@ -1729,6 +1729,14 @@ impl Browser {
             });
         if kind == ResourceKind::Image {
             if let Some(cancel) = self.dispatch_image(frame, &resource_loader, request, completion, true) { cancel.disarm(); }
+        } else if kind == ResourceKind::Font {
+            // A `<link rel=preload as=font>` of the same shape (URL, CORS mode, credentials) answers it.
+            match self.claim_preload(frame, &request, completion) {
+                Ok(cancel) => {
+                    if let Some(cancel) = cancel { cancel.disarm(); }
+                }
+                Err(completion) => resource_loader.fetch(self, request, completion),
+            }
         } else {
             resource_loader.fetch(self, request, completion);
         }

@@ -548,7 +548,7 @@ impl Dom {
                 && self.n(idx).element().is_some_and(|e| e.name.ns == ns!(svg) && &*e.name.local == "image"))
             // A link's CORS settings and image source set are its fetch's (a preload, prefetch or
             // compression dictionary fetches again).
-            || (matches!(local, "crossorigin" | "imagesrcset")
+            || (matches!(local, "crossorigin" | "imagesrcset" | "imagesizes" | "as")
                 && self.n(idx).element().is_some_and(|e| e.is_html() && e.name.local == local_name!("link")));
         if !relevant {
             return;

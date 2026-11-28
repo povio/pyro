@@ -107,6 +107,11 @@ pub(crate) struct Shape {
 }
 
 impl Shape {
+    /// The request's URL.
+    pub(crate) fn url(&self) -> &str {
+        &self.url
+    }
+
     pub(crate) fn of(browser: &Browser, request: &FetchRequest) -> Option<Shape> {
         if request.post.is_some() || request.part.is_some() {
             return None;
@@ -438,6 +443,15 @@ impl Browser {
         if requests.is_empty() {
             return;
         }
+        // A URL a preload fetched (or fetches) is the element's to take ([`Browser::claim_preload`]):
+        // a speculative request of it would be a second one.
+        let requests: Vec<FetchRequest> = {
+            let Some(doc) = self.doc(page) else { return };
+            requests.into_iter().filter(|request| !doc.preloads.holds(&request.url)).collect()
+        };
+        if requests.is_empty() {
+            return;
+        }
         // CSP: a request whose destination a policy of the document governs is not speculated.
         // The scanner knows neither the element's nonce nor where a redirect goes, and a
         // speculative result an element claims would skip the element's own check and its
@@ -605,10 +619,32 @@ impl Browser {
         request: FetchRequest,
         done: FetchDone,
     ) -> Option<ResourceCancellation> {
+        self.fetch_document_resource_with(page, loader, request, done, true)
+    }
+
+    /// [`Self::fetch_document_resource`]; `consume`: the request may take a preload's response
+    /// ([`Browser::claim_preload`]; a preload's own fetch must not).
+    pub(crate) fn fetch_document_resource_with(
+        &mut self,
+        page: FrameKey,
+        loader: &Rc<dyn ResourceLoader>,
+        request: FetchRequest,
+        done: FetchDone,
+        consume: bool,
+    ) -> Option<ResourceCancellation> {
         // A prefetch never takes a speculative fetch (the prescanner never starts one).
         if matches!(request.kind, ResourceKind::Prefetch | ResourceKind::Dictionary | ResourceKind::SpeculationRules) {
             return loader.fetch_cancellable(self, request, done);
         }
+        // A preload of the same shape answers it first (HTML "consume a preloaded resource").
+        let done = if consume {
+            match self.claim_preload(page, &request, done) {
+                Ok(cancel) => return cancel,
+                Err(done) => done,
+            }
+        } else {
+            done
+        };
         match self.claim_speculated(page, &request) {
             Claim::Fetch => loader.fetch_cancellable(self, request, done),
             Claim::Done(result) => {
