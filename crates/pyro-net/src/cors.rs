@@ -102,6 +102,14 @@ fn has_unsafe_byte(v: &[u8]) -> bool {
     })
 }
 
+/// ASCII digits with at most one `.` between or after them (`35`, `1.0`, `2.`): a client-hint number.
+fn is_decimal_number(v: &[u8]) -> bool {
+    !v.is_empty()
+        && v[0].is_ascii_digit()
+        && v.iter().all(|&b| b.is_ascii_digit() || b == b'.')
+        && v.iter().filter(|&&b| b == b'.').count() <= 1
+}
+
 /// CORS-safelisted request-header check.
 pub fn is_safelisted_header(name: &str, value: &HeaderValue) -> bool {
     let v = value.as_bytes();
@@ -114,6 +122,14 @@ pub fn is_safelisted_header(name: &str, value: &HeaderValue) -> bool {
             v.iter().all(|&b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'*' | b',' | b'-' | b'.' | b';' | b'='))
         }
         "content-type" => !has_unsafe_byte(v) && safelisted_content_type(v),
+        // Client-hint request headers (Network Information, Device Memory, Save-Data and the viewport
+        // hints) are safelisted by Chrome (cors/client-hint-request-headers-2.tentative.htm): a page
+        // sends them in a simple cross-origin request without a preflight. Only the value shapes a
+        // browser sends are accepted (stricter than "no unsafe byte"), so a script cannot carry
+        // free text through them without a preflight.
+        "save-data" => v == b"on",
+        "device-memory" | "dpr" | "width" | "viewport-width" | "rtt" | "downlink" => is_decimal_number(v),
+        "ect" => matches!(v, b"slow-2g" | b"2g" | b"3g" | b"4g"),
         _ => false,
     }
 }
@@ -398,5 +414,30 @@ mod preflight_tests {
         assert!(needs_preflight(&get(Destination::EventSource, &[("last-event-id", "7"), ("x-custom", "1")])));
         assert!(needs_preflight(&get(Destination::EventSource, &[("authorization", "x")])));
         assert!(!needs_preflight(&get(Destination::EventSource, &[])));
+    }
+}
+
+#[cfg(test)]
+mod client_hint_tests {
+    use super::*;
+
+    fn safe(name: &str, value: &str) -> bool {
+        is_safelisted_header(name, &HeaderValue::from_str(value).unwrap())
+    }
+
+    #[test]
+    fn client_hint_request_headers_are_safelisted_with_browser_shaped_values() {
+        assert!(safe("save-data", "on"));
+        assert!(safe("device-memory", "1.0"));
+        assert!(safe("dpr", "2.0"));
+        assert!(safe("width", "35"));
+        assert!(safe("viewport-width", "42"));
+        assert!(safe("rtt", "1"));
+        assert!(safe("downlink", "1.0"));
+        assert!(safe("ect", "2g"));
+        assert!(!safe("save-data", "off"));
+        assert!(!safe("width", "wide"));
+        assert!(!safe("dpr", "1.2.3"));
+        assert!(!safe("ect", "5g"));
     }
 }

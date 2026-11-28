@@ -280,6 +280,7 @@ where
     crate::remote_playback::define_globals(def);
     crate::font_access::define_globals(def);
     crate::media_capabilities::define_globals(def);
+    crate::network_information::define_globals(def);
     crate::paint_worklet::define_globals(def);
     crate::audio_worklet::define_globals(def);
     crate::lazy_module::lazy_globals!(def, crate::pseudo_element::MODULE, "CSSPseudoElement");
@@ -640,6 +641,9 @@ impl JsClass for Navigator {
         def.getter("wakeLock", |s, p| crate::wake_lock::wake_lock(s, p));
         def.getter("mediaSession", |s, p| crate::media_session::media_session(s, p));
         def.getter("mediaCapabilities", |s, p| crate::media_capabilities::media_capabilities(s, p));
+        def.getter("connection", |s, p| crate::network_information::connection(s, p));
+        // [SecureContext] (Device Memory API); removed from a non-secure window by `secure_context`.
+        def.getter("deviceMemory", |s, _p| Ok(s.number(crate::network_information::device_memory())));
         def.getter("ml", |s, p| crate::webnn::ml(s, p));
         def.getter("userActivation", |s, p| crate::user_activation::user_activation(s, p));
         def.getter("webdriver", |s, _p| Ok(s.boolean(true)));

@@ -1815,6 +1815,7 @@ impl JsClass for WorkerGlobalScope {
         crate::scheduler::define_global(def);
         crate::canvas::define_worker_globals(def);
         crate::media_capabilities::define_globals(def);
+        crate::network_information::define_globals(def);
         // CSS Font Loading: `FontFace` and the worker's `FontFaceSet`.
         crate::font_loading::define_globals(def);
         crate::typed_om::define_globals(def);
@@ -2129,6 +2130,9 @@ impl JsClass for WorkerNavigator {
         def.getter("permissions", |s, _ua| crate::navigator_extras::member(s, &crate::target::page_of(s)?, "permissions"));
         def.getter("storageBuckets", |s, _ua| crate::storage_buckets::manager(s, &crate::target::page_of(s)?));
         def.getter("mediaCapabilities", |s, _ua| crate::media_capabilities::media_capabilities(s, &crate::target::page_of(s)?));
+        def.getter("connection", |s, _ua| crate::network_information::connection(s, &crate::target::page_of(s)?));
+        // [SecureContext]: removed from the prototype of a non-secure worker (`install_worker_realm`).
+        def.getter("deviceMemory", |s, _ua| Ok(s.number(crate::network_information::device_memory())));
     }
 }
 
@@ -2324,6 +2328,7 @@ fn install(s: &Scope<'_>, page: &Rc<PageDom>, global: &str) -> JsResult<()> {
         if let Some(proto) = class.get_atom("prototype")?.as_object() {
             proto.delete("locks")?;
             proto.delete("storageBuckets")?;
+            proto.delete("deviceMemory")?;
         }
     }
     if secure_worker(s) != Some(true) {

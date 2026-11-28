@@ -79,6 +79,7 @@ mod media_session;
 mod remote_playback;
 mod font_access;
 mod media_capabilities;
+mod network_information;
 mod eme;
 pub mod pressure;
 mod credentials;

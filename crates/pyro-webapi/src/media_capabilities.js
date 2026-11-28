@@ -205,8 +205,9 @@
   };
 
   class MediaCapabilities {
-    constructor(t) {
-      if (t !== token) throw illegal();
+    // No declared parameter: a constructor-less interface object has length 0 (WebIDL).
+    constructor(...args) {
+      if (args[0] !== token) throw illegal();
       instances.add(this);
     }
     decodingInfo(configuration) {
