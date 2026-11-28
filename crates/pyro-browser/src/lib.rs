@@ -1013,6 +1013,15 @@ impl pyro_net::ReportingSink for ContextReporting {
         });
     }
 
+    fn set_login(&self, url: &pyro_net::Url, value: &str) {
+        let (url, value, context) = (url.clone(), value.to_owned(), self.context);
+        let _ = self.handle.post(move |browser: &mut Browser| {
+            if let Some(services) = browser.context_services(context) {
+                services.fedcm_set_login(&url, &value);
+            }
+        });
+    }
+
     fn network_error(&self, report: pyro_net::NelReport) {
         let context = self.context;
         let _ = self.handle.post(move |browser: &mut Browser| {

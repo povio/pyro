@@ -36,6 +36,9 @@ pub trait ReportingSink: Send + Sync {
     fn report_to(&self, url: &Url, value: &str);
     /// A request completed and a policy asks for it to be reported.
     fn network_error(&self, report: NelReport);
+    /// A response of `url` that may set the identity provider's login status (FedCM) carried a
+    /// `Set-Login` header: its value.
+    fn set_login(&self, _url: &Url, _value: &str) {}
 }
 
 /// A `network-error` report, before the Reporting API wraps it.
@@ -116,6 +119,14 @@ impl Nel {
             return None;
         }
         self.sink.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// A `Set-Login` header (FedCM "set the login status") reached the context that listens to the
+    /// network's reports.
+    pub(crate) fn set_login(&self, url: &Url, value: &str) {
+        if let Some(sink) = self.sink() {
+            sink.set_login(url, value);
+        }
     }
 
     /// An exchange for `url` ended. `headers` are the response's (empty without one). `referrer`

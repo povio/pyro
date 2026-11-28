@@ -18,6 +18,7 @@ mod error_events;
 mod event_realms;
 mod events_gc_review;
 mod extra_headers;
+mod fedcm_isolation;
 mod fetch;
 mod file_urls;
 mod frame_focus;

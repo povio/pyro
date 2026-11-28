@@ -533,6 +533,7 @@ pub fn fetch_resource_type(destination: pyro_net::Destination) -> ResourceType {
         D::Xhr | D::Fetch | D::EventSource => ResourceType::XHR,
         D::WebSocket => ResourceType::WebSocket,
         D::Beacon | D::Report => ResourceType::Ping,
+        D::WebIdentity => ResourceType::FedCM,
         D::CompressionDictionary | D::SpeculationRules | D::Object | D::Embed | D::AudioWorklet | D::PaintWorklet | D::Other => {
             ResourceType::Other
         }

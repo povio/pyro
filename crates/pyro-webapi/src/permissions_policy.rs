@@ -88,6 +88,7 @@ const FEATURES: &[(&str, DefaultAllowlist)] = {
         ("geolocation", SelfOrigin),
         ("gyroscope", SelfOrigin),
         ("hid", SelfOrigin),
+        ("identity-credentials-get", SelfOrigin),
         ("idle-detection", SelfOrigin),
         ("keyboard-map", SelfOrigin),
         ("local-fonts", SelfOrigin),

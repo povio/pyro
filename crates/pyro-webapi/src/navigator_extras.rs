@@ -243,6 +243,8 @@ pub struct ContextServices {
     pub(crate) spc_mode: Cell<crate::payment::SpcMode>,
     /// The payment sheets showing, one per top-level page (`crate::payment`).
     pub(crate) payment_sheets: RefCell<Vec<crate::payment::Sheet>>,
+    /// FedCM: login status, connected accounts, the dialog (`crate::fedcm`).
+    pub(crate) fedcm: RefCell<crate::fedcm::State>,
     /// Bounce Tracking Mitigations: the sites its top-level navigations bounced through and the ones
     /// the user activated (`crate::bounce_tracking`).
     pub(crate) bounce: RefCell<crate::bounce_tracking::BounceTracker>,

@@ -48,6 +48,7 @@ where
         "CredentialsContainer",
         "PasswordCredential",
         "FederatedCredential",
+        "IdentityCredential",
         "PublicKeyCredential",
         "AuthenticatorResponse",
         "AuthenticatorAttestationResponse",
@@ -67,7 +68,7 @@ pub(crate) fn credentials<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Val
 }
 
 /// A document's origin for a policy decision: the URL's, `None` when opaque.
-fn document_origin(page: &PageDom) -> Option<String> {
+pub(crate) fn document_origin(page: &PageDom) -> Option<String> {
     if page.has_opaque_origin() {
         return None;
     }
@@ -330,6 +331,21 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         Ok(s.string(&crate::webauthn::signal(&page, &request).to_string()))
     })?;
     native.set_atom("signal", signal.value())?;
+    // fedcm() -> the realm's FedCM module (fedcm.js): the identity credential flow, made on first use.
+    let fedcm = s.function("fedcm", |s, _, _| {
+        let page = crate::target::page_of(s)?;
+        Ok(crate::fedcm::MODULE.module(s, &page)?.value())
+    })?;
+    native.set_atom("fedcm", fedcm.value())?;
+    // preventSilentAccess(): the document's site asks not to be signed in silently (FedCM auto re-authentication).
+    let prevent = s.function("preventSilentAccess", |s, _, _| {
+        let page = crate::target::page_of(s)?;
+        if let Some(origin) = crate::storage::tuple_origin(s, &page) {
+            page.context_services().fedcm_prevent_silent_access(&origin);
+        }
+        Ok(s.undefined())
+    })?;
+    native.set_atom("preventSilentAccess", prevent.value())?;
     Ok(native)
 }
 

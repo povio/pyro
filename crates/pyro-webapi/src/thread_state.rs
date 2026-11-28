@@ -48,6 +48,7 @@ pub const STATICS: &[&str] = &[
     "eme::STORES",
     "event::TIME_ORIGIN",
     "event_source::SOURCES",
+    "fedcm::FETCHES",
     "fetch::PAGES",
     "formdata::CONSTRUCTING",
     "formdata::SELECTED_COORDINATE",
@@ -112,11 +113,12 @@ pub const STATICS: &[&str] = &[
 /// first static that still holds something of them; the thread must then not
 /// serve another client.
 pub fn reset_thread() -> Result<(), &'static str> {
-    let checks: [fn() -> Option<&'static str>; 34] = [
+    let checks: [fn() -> Option<&'static str>; 35] = [
         crate::dom_pages_leftover,
         crate::abort::thread_leftover,
         crate::coep_report::thread_leftover,
         crate::eme::thread_leftover,
+        crate::fedcm::thread_leftover,
         crate::perf::thread_leftover,
         crate::pointer_capture::thread_leftover,
         crate::sensors::thread_leftover,
