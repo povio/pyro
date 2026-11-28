@@ -272,6 +272,12 @@ impl crate::document::BaseDocument {
         // pyro: an element styled for the first time (parsed, inserted, shown by being attached again)
         // transitions from its starting style (`@starting-style`, css-transitions-2 §3.2) to its style.
         for id in first_styled {
+            if !self.track_style_changes {
+                if self.first_styled_untracked.len() < crate::document::FIRST_STYLED_UNTRACKED_MAX {
+                    self.first_styled_untracked.push(id);
+                }
+                continue;
+            }
             let Some(after) = self.nodes.get(id).and_then(|node| node.primary_styles().map(|s| (*s).clone())) else { continue };
             if let Some(before) = self.starting_style(id) {
                 crate::document::note_style_changes(
@@ -3336,6 +3342,12 @@ impl<'dom> DomTraversal<BlitzNode<'dom>> for RecalcStyle<'_> {
                 {
                     self.first_styled.lock().unwrap().push(el.id);
                 }
+            } else if replaced
+                && old_primary.is_none()
+                && new_primary.is_some_and(|new| style::rule_tree::RuleTree::has_starting_style(new.rules()))
+            {
+                // Not tracked yet: kept for the first style change event (`first_styled_untracked`).
+                self.first_styled.lock().unwrap().push(el.id);
             }
             // Stylo diffs the old and new style into `data.damage` (nothing when there was no old
             // style, so a first style is always derived). A replacement without layout damage

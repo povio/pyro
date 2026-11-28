@@ -368,6 +368,10 @@ pub(crate) fn note_style_changes(
     }
 }
 
+/// pyro: how many first-styled `@starting-style` elements are kept for the style change event of
+/// transitions that begins after they were styled (`BaseDocument::first_styled_untracked`).
+pub(crate) const FIRST_STYLED_UNTRACKED_MAX: usize = 4096;
+
 /// pyro: the slots of [`BaseDocument::take_anchor_evals`]: `left`, `right`, `top`, `bottom`,
 /// `width`, `height`, `min-width`, `min-height`, `max-width`, `max-height`.
 pub const ANCHOR_USED_SLOTS: usize = 10;
@@ -651,6 +655,13 @@ pub struct BaseDocument {
     pub(crate) timeline_scroll: Option<(std::collections::HashMap<NodeId, (f64, f64)>, (f64, f64))>,
     pub(crate) style_change_index: HashMap<(NodeId, u8), usize>,
     pub(crate) track_style_changes: bool,
+    /// pyro: the elements with an `@starting-style` rule that were styled for the first time while
+    /// the style changes were not tracked yet (a document's own elements, styled before the
+    /// embedder asked for transitions: that is at its load). [`BaseDocument::take_style_changes`]
+    /// makes their first style a change from the starting style once tracking is on, as the first
+    /// style update of Chrome's does. Bounded (`FIRST_STYLED_UNTRACKED_MAX`), cleared when
+    /// tracking is turned off.
+    pub(crate) first_styled_untracked: Vec<NodeId>,
     /// pyro: the boxes that left a container's list (`Node::layout_child_of`) during
     /// `resolve_layout_children`; those no container collected again by its end leave the layout
     /// tree with their subtrees (`BaseDocument::leave_layout_tree`). Empty between passes.
@@ -1095,6 +1106,7 @@ impl BaseDocument {
             timeline_scroll: Default::default(),
             style_change_index: HashMap::new(),
             track_style_changes: false,
+            first_styled_untracked: Vec::new(),
             left_layout_lists: Vec::new(),
             svg_foreign_objects: HashMap::new(),
             svg_image_documents: HashMap::new(),
@@ -2709,6 +2721,7 @@ impl BaseDocument {
         if !on {
             self.style_changes.clear();
             self.style_change_index.clear();
+            self.first_styled_untracked.clear();
         }
     }
 
@@ -2873,6 +2886,26 @@ impl BaseDocument {
     }
 
     pub fn take_style_changes(&mut self) -> Vec<StyleChange> {
+        // pyro: the elements styled for the first time before tracking began (see
+        // `first_styled_untracked`) change from their starting style to the style they have now,
+        // unless a later restyle already has an entry of its own.
+        // (Whoever takes the changes tracks them: the flag reaches this document only with the next
+        // sync, which a document styled at its load does not need before its first frame.)
+        if !self.first_styled_untracked.is_empty() {
+            for id in std::mem::take(&mut self.first_styled_untracked) {
+                if self.style_change_index.contains_key(&(id, 0)) {
+                    continue;
+                }
+                let Some(after) = self.nodes.get(id).and_then(|node| node.primary_styles().map(|s| (*s).clone())) else { continue };
+                if let Some(before) = self.starting_style(id) {
+                    note_style_changes(
+                        &mut self.style_changes,
+                        &mut self.style_change_index,
+                        vec![StyleChange { node: id, pseudo: 0, before, after }],
+                    );
+                }
+            }
+        }
         self.style_change_index.clear();
         std::mem::take(&mut self.style_changes)
     }

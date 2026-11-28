@@ -1402,6 +1402,17 @@ fn rule_list(p: &mut Parser<'_>, src: &str, viewport: &Viewport, out: &mut Timin
             match at.as_deref() {
                 Some("media") if crate::media::matches(prelude, viewport) => rule_list(n, src, viewport, out),
                 Some("supports" | "layer" | "container" | "scope") => rule_list(n, src, viewport, out),
+                // pyro: only the names `@starting-style` defines count here (`@keyframes` inside it are
+                // the document's, css-transitions-2 § 3.2); its style rules are the starting style's
+                // alone, not the element's own rules.
+                Some("starting-style") => {
+                    let mut inner = TimingRules::default();
+                    rule_list(n, src, viewport, &mut inner);
+                    out.keyframes.extend(inner.keyframes);
+                    for (name, longhands) in inner.keyframe_longhands {
+                        out.keyframe_longhands.entry(name).or_default().extend(longhands);
+                    }
+                }
                 Some("keyframes" | "-webkit-keyframes") => {
                     let name = prelude.trim_matches(|c| c == '"' || c == '\'');
                     if !name.is_empty() {
