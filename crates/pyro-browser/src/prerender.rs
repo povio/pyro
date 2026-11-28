@@ -285,8 +285,9 @@ impl Browser {
         }
         let Ok(document_url) = Url::parse(&self.doc(page).map(|d| d.nav.url()).unwrap_or_default()) else { return };
         let initiator_url = without_fragment(document_url.clone());
-        let trustworthy = pyro_net::cookies::is_trustworthy;
-        if !trustworthy(&document_url) || !trustworthy(&candidate.url) {
+        // (Unlike a prefetch a prerender needs no secure context: Chrome prerenders http pages. It
+        // stays same-origin, so no credentials go anywhere the initiator is not already.)
+        if !matches!(document_url.scheme(), "http" | "https") || !matches!(candidate.url.scheme(), "http" | "https") {
             return;
         }
         let mut url = candidate.url.clone();
@@ -552,7 +553,7 @@ impl Browser {
         // opener's); a navigation without one has no initiator that could have prerendered.
         let source = without_fragment(Url::parse(opts.referrer.as_deref()?).ok()?);
         let target = without_fragment(Url::parse(&opts.url).ok()?);
-        if !pyro_net::cookies::is_trustworthy(&target) {
+        if !matches!(target.scheme(), "http" | "https") {
             return None;
         }
         self.sweep_prerenders();
