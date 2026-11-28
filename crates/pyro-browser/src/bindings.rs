@@ -766,10 +766,11 @@ impl PageHooks for Hooks {
         target: &Rc<pyro_webapi::PageDom>,
         target_side: &dyn std::any::Any,
         property: &str,
+        called: bool,
     ) {
         let Some(host) = self.frames.upgrade().filter(|h| h.matches(self.page, &self.loader)) else { return };
         let Some(side) = target_side.downcast_ref::<crate::coop_report::CoopSide>() else { return };
-        crate::coop_report::access(&host, self.page, scope, target, side, property);
+        crate::coop_report::access(&host, self.page, scope, target, side, property, called);
     }
 
     fn coop_forces_noopener(&self) -> bool {
@@ -959,7 +960,10 @@ impl Browser {
             // A popup's initial about:blank document exists before the embedder registers its page
             // (`Browser::create_page_with`): an `<img>` the opener inserted into it meanwhile has no
             // document state to load for yet. The event waits in the queue for the drain after that.
-            if event.kind == pyro_dom::script::ResourceKind::Img && self.doc(target).is_none() {
+            // So does a `<meta http-equiv=refresh>` it was given (WPT
+            // coop-same-origin-allow-popups-document-write): its refresh starts with the page.
+            let waits = matches!(event.kind, pyro_dom::script::ResourceKind::Img | pyro_dom::script::ResourceKind::Meta);
+            if waits && self.doc(target).is_none() {
                 deferred.push(event);
                 continue;
             }
@@ -1478,8 +1482,13 @@ fn run_navigation(b: &mut Browser, task: NavigationTask, stops: Option<u64>, mut
     let result = if new_context {
         Err(JsError::Unsupported(&"form POST to a new window"))
     } else {
-        b.navigate_frame_with_handling(
-            named.unwrap_or(page),
+        // A top-level frame another frame navigates to about:blank takes that frame's COOP.
+        let target = named.unwrap_or(page);
+        if target.child.is_none() && target != page && crate::matches_about_blank(&request.url) {
+            b.blank_initiator = Some((target, page));
+        }
+        let navigated = b.navigate_frame_with_handling(
+            target,
             NavigateOpts {
                 post: request.body.map(|body| (body, request.content_type.unwrap_or_default())),
                 url: request.url,
@@ -1508,7 +1517,10 @@ fn run_navigation(b: &mut Browser, task: NavigationTask, stops: Option<u64>, mut
                     state.pending_planned = Some(loader);
                 }
             }
-        })
+        });
+        // (Taken by the about:blank commit, unless the navigation went elsewhere.)
+        b.blank_initiator = None;
+        navigated
     };
     if let Err(e) = result {
         if let Some(realm) = b.doc(page).and_then(|p| p.main_frame.main_realm().cloned()) {

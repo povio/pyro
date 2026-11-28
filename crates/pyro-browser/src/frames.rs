@@ -368,10 +368,10 @@ impl FrameHost {
     /// chain's, each with the origin that sent it) have these COOPs puts it in a new browsing
     /// context group (HTML "enforce a response's cross-origin opener policy"): each response is
     /// matched against the one before it, the first against the active document's.
-    pub(crate) fn coop_requires_switch(&self, responses: &[crate::loader::CoopResponse]) -> bool {
+    pub(crate) fn coop_requires_switch(&self, responses: &[crate::loader::CoopResponse], initial_blank: bool) -> bool {
         let state = self.coop.borrow();
         let mut active = (state.value, state.origin.as_str());
-        let mut initial_blank = state.initial_blank;
+        let mut initial_blank = initial_blank;
         let mut switch = false;
         for response in responses {
             let (value, origin) = (response.enforced.value, response.origin.as_str());
@@ -380,6 +380,40 @@ impl FrameHost {
             (initial_blank, active) = (false, (value, origin));
         }
         switch
+    }
+
+    /// The policies a document with no response headers of its own has when it replaces this page's
+    /// top-level document (a `javascript:` result, a `blob:` document): the active document's
+    /// COOP, matched as a response from `origin` (the active document's own when `None`), so that
+    /// it stays in the browsing context group and keeps its policy (HTML "navigate": a
+    /// `javascript:` URL inherits the active document's cross-origin opener policy).
+    pub(crate) fn coop_inherited(&self, url: &str, origin: Option<String>) -> Vec<crate::loader::CoopResponse> {
+        let state = self.coop.borrow();
+        // An opaque origin matches nothing, itself included: that document would leave its own group.
+        if origin.is_none() && state.origin == "null" {
+            return Vec::new();
+        }
+        vec![crate::loader::CoopResponse {
+            enforced: crate::loader::CoopPolicy { value: state.value, report_to: state.report_to.clone() },
+            report_only: state.report_only.clone(),
+            origin: origin.unwrap_or_else(|| state.origin.clone()),
+            url: url.to_owned(),
+            endpoints: Vec::new(),
+        }]
+    }
+
+    /// Whether the active top-level document is still a popup's initial about:blank one, which has
+    /// its creator's policy: not once `document.open()` or `write()` made it a document of its own
+    /// (HTML "document open steps"; Chrome crbug 1216244, WPT
+    /// coop-same-origin-allow-popups-document-write).
+    pub(crate) fn coop_initial_blank(&self, state: &crate::loader::CoopState) -> bool {
+        state.initial_blank && self.root_nav.is_initial_blank()
+    }
+
+    /// [`Self::coop_initial_blank`] of the state now.
+    pub(crate) fn coop_initial_blank_now(&self) -> bool {
+        let initial = self.coop.borrow().initial_blank;
+        initial && self.root_nav.is_initial_blank()
     }
 
     /// A top-level document with COOP `value` and `origin` committed. When its navigation needed
@@ -544,7 +578,14 @@ impl FrameHost {
             dom.set_document_isolation(creator.document_isolation());
             *host.creator_csp.borrow_mut() = Some(inherited);
         }
-        host.set_coop(self.coop_for_popup(from.origin.clone()));
+        // HTML "check if COOP values require a browsing context group switch": the popup's initial
+        // about:blank document has the opener TOP-LEVEL document's policy, and a popup keeps its
+        // opener only when its response is same-origin with both that document and the frame that
+        // called `window.open` (Chrome severs a popup of a child frame that is not same-origin with
+        // its top-level document, whatever the popup's own origin). An opaque origin matches nothing.
+        let from_top = opener.child.is_none() || self.with_frame(FrameKey::from(self.page), |top| top.origin == from.origin).unwrap_or(false);
+        let coop_origin = if from_top { from.origin.clone() } else { "null".to_owned() };
+        host.set_coop(self.coop_for_popup(coop_origin));
         // Nothing loads into it: it is complete as made (as in browsers).
         dom.set_ready_state(dom.document(), "complete");
         nav.commit_document("about:blank", HistoryHandling::Replace, Some((host.dom.clone(), dom.document())));
@@ -3030,7 +3071,8 @@ impl Browser {
                 origin_agent_cluster: false, force_load_at_top: false, isolation_policy: 0, ephemeral_jar: false,
                 embedder_policy: pyro_net::EmbedderPolicy::UnsafeNone,
                 embedder_reporting: Default::default(),
-                coop: Vec::new(),
+                // The result inherits the replaced document's Cross-Origin-Opener-Policy.
+                coop: if key.child.is_none() { host.coop_inherited(&opts.url, None) } else { Vec::new() },
                 sent_referrer: None,
                 timing: None,
                 partial: None,

@@ -76,6 +76,17 @@ pub const ACCESS_NOTE: &str = "\0coop:";
 /// read, while no document names a COOP reporting endpoint, and when `target` is the running window's
 /// own document.
 pub fn note_window_access(target: &Rc<PageDom>, property: &str) {
+    note_access(target, property, false);
+}
+
+/// The same for a method of the window's own class that the script CALLED (`w.blur()` on a
+/// same-origin window): the engine's stack position of such a call is the `(`, not the property
+/// read before it, which the report's source location must be told apart by.
+pub fn note_window_call(target: &Rc<PageDom>, property: &str) {
+    note_access(target, property, true);
+}
+
+fn note_access(target: &Rc<PageDom>, property: &str, called: bool) {
     if !coop_reporting_active() {
         return;
     }
@@ -88,7 +99,7 @@ pub fn note_window_access(target: &Rc<PageDom>, property: &str) {
     let (Some(accessor_hooks), Some(target_side)) = (accessor.hooks(), target.hooks().and_then(|h| h.coop_side())) else {
         return;
     };
-    accessor_hooks.coop_access(&entry, target, &*target_side, property);
+    accessor_hooks.coop_access(&entry, target, &*target_side, property, called);
 }
 
 /// The opener's view of a popup.

@@ -1153,7 +1153,8 @@ pub trait PageHooks {
     /// COOP access reporting (HTML "cross-origin opener policy access reporting"): the script
     /// of this document, running in `scope`'s realm, reached `property` (a CrossOriginProperties
     /// name, `indexed` or `named`) of the window of document `target`, which is another window
-    /// (`target_side`: its `coop_side()`).
+    /// (`target_side`: its `coop_side()`). `called`: a method of the window's class was called
+    /// (the engine's source position is then the call's `(`, not the property's `.`).
     /// Called only while some document names a COOP reporting endpoint ([`crate::popup::note_window_access`]).
     fn coop_access(
         &self,
@@ -1161,6 +1162,7 @@ pub trait PageHooks {
         _target: &Rc<PageDom>,
         _target_side: &dyn std::any::Any,
         _property: &str,
+        _called: bool,
     ) {
     }
     /// What `coop_access` of another document needs to know of this one as the accessed window:

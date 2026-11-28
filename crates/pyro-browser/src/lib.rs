@@ -959,6 +959,10 @@ pub struct Browser {
     /// response's (a `javascript:` result: those of the document it replaces, whose policies it
     /// has), taken by that commit.
     csp_sandbox_next: Option<(FrameKey, frames::Sandbox)>,
+    /// The frame that started the navigation of a top-level frame to about:blank (HTML "navigate":
+    /// the new document's cross-origin opener policy is its initiator's top-level document's), as
+    /// (navigated frame, initiator), taken by that commit.
+    blank_initiator: Option<(FrameKey, FrameKey)>,
     /// Speculation rules' document rules and eagerness triggers, per top-level document.
     pub(crate) document_rules: speculation_document_rules::DocumentRulesState,
 }
@@ -1286,6 +1290,7 @@ impl BrowserThread {
             popup_allowlist_guards: Vec::new(),
             isolation_next: None,
             csp_sandbox_next: None,
+            blank_initiator: None,
             document_rules: Default::default(),
         };
         // The VM's deferred work (WebAssembly.compile/instantiate settling, finished on a
@@ -1976,7 +1981,15 @@ impl Browser {
     /// (HTML "URL and history update steps"), without a new document.
     pub fn announce_initial_document(&mut self, id: PageId, url: &str) -> bool {
         let Some(p) = self.page(id) else { return false };
-        if !p.nav.is_initial_blank() || p.main_frame.url != "about:blank" || !matches_about_blank(url) {
+        // Still the popup's initial document when its opener wrote into it (`document.open()` clears
+        // `is_initial_blank`, not `is_first_blank`): navigating it to about:blank would replace the
+        // document the opener made (WPT coop-same-origin-allow-popups-document-write).
+        if !p.nav.is_first_blank() || !matches_about_blank(url) {
+            return false;
+        }
+        // (A document the opener opened took the opener's URL: only an untouched one is renamed.)
+        let untouched = p.nav.is_initial_blank() && p.main_frame.url == "about:blank";
+        if url != "about:blank" && !untouched {
             return false;
         }
         if url != "about:blank" {
@@ -2558,7 +2571,16 @@ impl Browser {
             }
             None => None,
         };
+        // The cross-origin opener policy the new document has, asked before the commit replaces the
+        // document that has the current one.
+        let coop_blank = self.blank_initiator.take_if(|(target, _)| *target == page && page.child.is_none()).map(|(_, initiator)| {
+            let initial_blank = self.page(page.page).map(|p| p.frames.clone()).is_some_and(|h| h.coop_initial_blank_now());
+            (self.coop_of_blank_navigation(initiator), initial_blank)
+        });
         self.commit_document(page, &opts, loader_id.clone(), "null", history, None)?;
+        if let Some((response, initial_blank)) = coop_blank {
+            self.commit_blank_coop(page, response, initial_blank);
+        }
         if let Some((policy, reporting)) = embedder {
             if let Some(dom) = self.doc(page).and_then(|d| d.main_frame.page_dom.clone()) {
                 dom.set_embedder_policy(policy);

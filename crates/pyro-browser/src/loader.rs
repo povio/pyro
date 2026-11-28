@@ -1648,10 +1648,17 @@ pub(crate) fn coop_response(headers: &http::HeaderMap, from: &pyro_net::Url, red
     } else {
         Vec::new()
     };
+    // A response whose CSP `sandbox` lacks `allow-same-origin` becomes a document of an opaque
+    // origin, which matches no other (HTML "match COOP" compares origins; WPT
+    // coop-navigate-same-origin-csp-sandbox): the sandboxed document leaves its opener's group.
+    let opaque = !redirect && {
+        let values: Vec<&str> = headers.get_all(http::header::CONTENT_SECURITY_POLICY).iter().filter_map(|v| v.to_str().ok()).collect();
+        !values.is_empty() && crate::frames::Sandbox::from_csp(&values.join(",")).is_some_and(|s| s.opaque)
+    };
     CoopResponse {
         enforced: obtain_coop(headers, from),
         report_only: obtain_coop_report_only(headers, from),
-        origin: origin_of(from.as_str()),
+        origin: if opaque { "null".to_owned() } else { origin_of(from.as_str()) },
         url: from.to_string(),
         endpoints,
     }
@@ -3101,6 +3108,7 @@ impl Browser {
                         // HTML "enforce a response's cross-origin opener policy": a sandboxed
                         // top-level navigation whose response has a COOP is a network error.
                         b.navigation_failed(page, &opts, loader_id, BLOCKED_BY_RESPONSE.into());
+                        b.close_blocked_popup(page);
                     }
                     Ok(resource) if b.embedder_policy_blocks(page, &resource) => {
                         // HTML "check a navigation response's adherence to its embedder policy": a
@@ -3124,6 +3132,7 @@ impl Browser {
                         b.commit_error_document(page, opts, loader_id, BLOCKED_BY_RESPONSE.into(), history);
                     }
                     Ok(resource) if (200..300).contains(&resource.status) || resource.status == 0 => {
+                        b.note_requested_popup_url(page, &opts.url);
                         let mut opts = opts;
                         opts.url = resource.url.clone();
                         b.prepare_required_csp(page, required_csp, enforce);
@@ -3134,6 +3143,7 @@ impl Browser {
                     }
                     Ok(resource) => {
                         // Error pages still commit in browsers; keep their body.
+                        b.note_requested_popup_url(page, &opts.url);
                         let mut opts = opts;
                         opts.url = resource.url.clone();
                         b.prepare_required_csp(page, required_csp, enforce);
@@ -3256,18 +3266,84 @@ impl Browser {
 
     /// Whether `resource`, the response of top-level frame `page`'s navigation, is refused for
     /// having a Cross-Origin-Opener-Policy other than `unsafe-none` (on it or on a redirect before
-    /// it) while the navigation is sandboxed: the popup sandboxing flags of its creator or the
-    /// response's own CSP `sandbox` (HTML "enforce a response's cross-origin opener policy").
+    /// it) while the browsing context has popup sandboxing flags: those its creator's sandbox
+    /// (an iframe `sandbox` or a CSP `sandbox` of the creating document) passed on (HTML "enforce a
+    /// response's cross-origin opener policy"). The response's OWN CSP `sandbox` does not block
+    /// (Chrome loads it, in a new browsing context group, WPT coop-navigate-same-origin-csp-sandbox):
+    /// what blocks is a COOP popup made by a sandboxed document (coop-csp-sandbox opens one from
+    /// the CSP-sandboxed page).
     fn coop_sandbox_blocks(&self, page: FrameKey, resource: &Resource) -> bool {
         if page.child.is_some() || resource.coop.iter().all(|r| r.enforced.value == CoopValue::UnsafeNone) {
             return false;
         }
-        let Some(p) = self.page(page.page) else { return false };
-        let csp_sandbox = !p.bypass_csp
-            && resource.header_csp.as_deref().is_some_and(|csp| {
-                crate::frames::Sandbox::from_csp(csp.split_once('\n').map_or(csp, |(enforce, _)| enforce)).is_some()
-            });
-        p.popup_sandbox.is_some() || csp_sandbox
+        self.page(page.page).is_some_and(|p| p.popup_sandbox.is_some())
+    }
+
+    /// HTML "navigate" to about:blank: the new document's cross-origin opener policy is the one of
+    /// the top-level document of the frame that started the navigation when that frame is
+    /// same-origin with it, else the default (`unsafe-none`); its origin is the initiator's.
+    pub(crate) fn coop_of_blank_navigation(&self, initiator: FrameKey) -> CoopResponse {
+        let Some(host) = self.page(initiator.page).map(|p| p.frames.clone()) else { return CoopResponse::default() };
+        let origin = host.with_frame(initiator, |f| f.origin.clone()).unwrap_or_else(|| "null".into());
+        let mut response = if host.same_origin(initiator, FrameKey::from(initiator.page)) {
+            host.coop_inherited("about:blank", Some(origin.clone())).pop().unwrap_or_default()
+        } else {
+            CoopResponse::default()
+        };
+        response.origin = origin;
+        response.url = "about:blank".into();
+        response
+    }
+
+    /// The top-level document of `page` just committed about:blank with the policy `response`
+    /// (`coop_of_blank_navigation`): the window leaves its browsing context group when that policy
+    /// does not match the one of the document it replaced, as for any other response.
+    pub(crate) fn commit_blank_coop(&mut self, page: FrameKey, response: CoopResponse, initial_blank: bool) {
+        let Some(host) = self.page(page.page).map(|p| p.frames.clone()) else { return };
+        let Some(page_dom) = self.doc(page).and_then(|p| p.main_frame.page_dom.clone()) else { return };
+        let chain = [response];
+        let switched = host.coop_requires_switch(&chain, initial_blank);
+        let left = host.coop_committed(chain[0].enforced.value, chain[0].origin.clone(), switched);
+        if switched {
+            self.sever_openees(&host);
+        }
+        host.coop_note_commit(&chain[0], &page_dom, switched);
+        if left {
+            if let Some(p) = self.page_mut(page.page) {
+                p.main_frame.name.clear();
+            }
+            self.sync_root(page.page);
+        }
+    }
+
+    /// A popup's first navigation asked for `url` (what a redirect or its final response replaces in
+    /// the options): the `initialPopupURL` of COOP access reports (HTML "coop access reporting").
+    fn note_requested_popup_url(&self, page: FrameKey, url: &str) {
+        if page.child.is_some() {
+            return;
+        }
+        if let Some(host) = self.page(page.page).map(|p| p.frames.clone()) {
+            let mut state = host.coop.borrow_mut();
+            if state.initial_blank && state.initial_popup_url.is_none() {
+                state.initial_popup_url = Some(url.to_owned());
+            }
+        }
+    }
+
+    /// A popup whose first navigation a sandboxed creator's COOP refused (`coop_sandbox_blocks`)
+    /// is closed, as Chrome does: its opener reads `closed` and loses it, and the page closes.
+    /// A popup that already has a document of its own stays, on the document it had.
+    fn close_blocked_popup(&mut self, page: FrameKey) {
+        if page.child.is_some() || !self.doc(page).is_some_and(|d| d.nav.is_initial_blank()) {
+            return;
+        }
+        let Some(host) = self.page(page.page).map(|p| p.frames.clone()) else { return };
+        if let Some(ticket) = host.popup.borrow().clone() {
+            ticket.sever();
+        }
+        if let Some(frame_id) = self.doc(page).map(|d| d.main_frame.id.clone()) {
+            self.emit(page.page, PageEvent::CloseRequested { frame_id });
+        }
     }
 
     /// HTML "check if COOP values require a browsing context group switch": the top-level page
@@ -3647,6 +3723,15 @@ impl Browser {
         }
         let activation = self.doc(page).and_then(|d| d.nav.directive_gesture.take());
         let origin = origin_of(&resource.url);
+        // A `blob:` document has no response headers of its own: it inherits the
+        // Cross-Origin-Opener-Policy of the document that navigates to it, which for a popup's
+        // first navigation is its creator's (Chrome; WPT blob-popup, coep-blob-popup). Matching that
+        // policy against the blob's origin (its creator's) keeps the opener of a same-origin blob.
+        if page.child.is_none() && unreachable.is_none() && resource.url.starts_with("blob:") {
+            if let Some(host) = self.page(page.page).map(|p| p.frames.clone()) {
+                resource.coop = host.coop_inherited(&resource.url, Some(origin.clone()));
+            }
+        }
         // The policy the navigation request was sent with (its initiator's).
         let policy = match (&opts.referrer, opts.referrer_policy) {
             (Some(_), None) if resource.sent_referrer.is_none() => {
@@ -3735,6 +3820,10 @@ impl Browser {
         } else {
             None
         };
+        // Whether the document being replaced is still a popup's initial about:blank one, which has its
+        // creator's policy: asked now, before the commit makes it a past document.
+        let coop_initial_blank = page.child.is_none()
+            && self.page(page.page).map(|p| p.frames.clone()).is_some_and(|host| host.coop_initial_blank_now());
         // The Document-Isolation-Policy of the document that is about to commit: its response's, or for a
         // local-scheme document its creator's (`commit_document` compares it with the previous document's
         // for Window reuse).
@@ -3764,7 +3853,7 @@ impl Browser {
             if let Some(host) = self.page(page.page).map(|p| p.frames.clone()) {
                 let left_group = match resource.coop.last().cloned() {
                     Some(last) => {
-                        let switched = host.coop_requires_switch(&resource.coop);
+                        let switched = host.coop_requires_switch(&resource.coop, coop_initial_blank);
                         let left = host.coop_committed(last.enforced.value, last.origin.clone(), switched);
                         if switched {
                             self.sever_openees(&host);
@@ -6474,6 +6563,25 @@ mod disposition_tests {
         };
         assert!(integrity_error(&resource(false), Some(&integrity), false, "http://site.test").is_none());
         assert!(integrity_error(&resource(true), Some(&integrity), false, "http://site.test").is_some());
+    }
+
+    /// A response whose CSP `sandbox` has no `allow-same-origin` is a document of an opaque origin:
+    /// it matches no origin for COOP, so it leaves the group of a same-origin opener.
+    #[test]
+    fn coop_response_of_a_csp_sandboxed_document_is_opaque() {
+        use super::{coop_requires_switch, coop_response, CoopValue};
+        let url = pyro_net::Url::parse("https://a.test/x").unwrap();
+        let mut headers = pyro_net::http::HeaderMap::new();
+        headers.insert("cross-origin-opener-policy", "same-origin".parse().unwrap());
+        let plain = coop_response(&headers, &url, false);
+        assert_eq!(plain.origin, "https://a.test");
+        headers.insert("content-security-policy", "sandbox allow-scripts".parse().unwrap());
+        let sandboxed = coop_response(&headers, &url, false);
+        assert_eq!(sandboxed.origin, "null");
+        assert!(!coop_requires_switch(false, CoopValue::SameOrigin, "https://a.test", plain.enforced.value, &plain.origin));
+        assert!(coop_requires_switch(false, CoopValue::SameOrigin, "https://a.test", sandboxed.enforced.value, &sandboxed.origin));
+        headers.insert("content-security-policy", "sandbox allow-scripts allow-same-origin".parse().unwrap());
+        assert_eq!(coop_response(&headers, &url, false).origin, "https://a.test");
     }
 
     use super::{disposition_filename, is_attachment, suggested_filename};

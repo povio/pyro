@@ -586,7 +586,7 @@ impl JsClass for Window {
         def.method("__lpNow", 0, |s, w, _a| Ok(s.number(w.now_ms())));
         // Window post message steps: from the window whose script is running.
         def.method("postMessage", 1, |s, w, a| {
-            pyro_webapi::note_window_access(&w.target.page, "postMessage");
+            pyro_webapi::note_window_call(&w.target.page, "postMessage");
             match (w.frames.upgrade(), w.frame) {
                 (Some(host), Some(key)) => {
                     crate::frames::post_message(s, &a, crate::frames::incumbent_window(), &host, key)?

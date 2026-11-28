@@ -844,7 +844,11 @@
           if (SELF[k]) return proxy;
           if (w === null) return k in expandos ? expandos[k] : fromStandIn(k);
           if (k === 'opener') return fromStandIn(k);
-          return wrap(reflectGet(w, k, w), window);
+          const value = reflectGet(w, k, w);
+          // COOP access reporting: `w[0]` of a window of the same origin reaches its child window
+          // (an index with no child reports nothing, as for a cross-origin one).
+          if (coop[0] === true && value !== undefined && isIndex(k)) note('indexed');
+          return wrap(value, window);
         },
         set(t, k, v) {
           const w = target();

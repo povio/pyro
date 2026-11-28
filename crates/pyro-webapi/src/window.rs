@@ -413,12 +413,12 @@ where
     // The CrossOriginProperties methods tell COOP access reporting when another window calls them
     // (`note_window_access`: one thread-local read unless a COOP reporting endpoint exists).
     def.method("focus", 0, |s, w, _a| {
-        crate::popup::note_window_access(w.page(), "focus");
+        crate::popup::note_window_call(w.page(), "focus");
         crate::input::focus_window(w.page());
         Ok(s.undefined())
     });
     def.method("blur", 0, |s, w, _a| {
-        crate::popup::note_window_access(w.page(), "blur");
+        crate::popup::note_window_call(w.page(), "blur");
         Ok(s.undefined())
     });
     // CSSOM View: a popup's size and position follow the script; any other window ignores them.
@@ -483,7 +483,7 @@ where
     // Closes a script-closable top-level browsing context (a popup); the
     // embedder decides and closes the page later. No-op elsewhere.
     def.method("close", 0, |s, w, _a| {
-        crate::popup::note_window_access(w.page(), "close");
+        crate::popup::note_window_call(w.page(), "close");
         w.page().close_window();
         Ok(s.undefined())
     });
