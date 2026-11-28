@@ -867,7 +867,6 @@ type = "ContentVisibility"
 initial = "computed::ContentVisibility::Visible"
 struct = "box"
 servo_restyle_damage = "rebuild_box"
-animation_type = "discrete"
 spec = "https://drafts.csswg.org/css-contain/#content-visibility"
 affects = "layout"
 

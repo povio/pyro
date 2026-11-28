@@ -600,6 +600,10 @@ impl BaseDocument {
             }
         }
         self.cv_work.set(self.cv_work.get() + anchor_steps);
+        if let Some((first, last)) = self.cv_selection {
+            let steps = self.cv_selection_holders(first, last, &mut holders);
+            self.cv_work.set(self.cv_work.get() + steps);
+        }
         // (Chain steps walked, for `cv_work`.)
         let steps = std::cell::Cell::new(0u64);
         // Whether a node is in skipped contents (a skipped ancestor), memoized up the parents.
@@ -829,6 +833,70 @@ impl BaseDocument {
             .collect()
     }
 
+    /// pyro: whether the document has a `content-visibility: auto` element (its relevance follows
+    /// the selection, the focus, the viewport): O(1).
+    pub fn has_content_visibility_auto(&self) -> bool {
+        !self.cv_auto.is_empty()
+    }
+
+    /// pyro: the selection's first and last node (tree order), `None` for no selection (or a
+    /// collapsed one): the `content-visibility: auto` elements holding any node from one to the
+    /// other are relevant to the user. Whether that changed what is relevant (there is such an
+    /// element and the selection differs): the caller lays out again.
+    pub fn set_cv_selection(&mut self, selection: Option<(NodeId, NodeId)>) -> bool {
+        if self.cv_selection == selection {
+            return false;
+        }
+        self.cv_selection = selection;
+        !self.cv_auto.is_empty()
+    }
+
+    /// pyro: the nodes the selection from `first` to `last` holds relevant to the user: each of
+    /// their ancestors (inclusive), and the elements in tree order between them. One walk of the
+    /// tree up to `last`, made only while a selection and a `content-visibility: auto` element
+    /// exist (a layout, not a frame, determines relevance); returns its steps.
+    fn cv_selection_holders(&self, first: NodeId, last: NodeId, holders: &mut std::collections::HashSet<NodeId>) -> u64 {
+        let mut steps = 0u64;
+        for boundary in [first, last] {
+            let mut at = self.nodes.get(boundary).map(|_| boundary);
+            while let Some(n) = at {
+                steps += 1;
+                if !holders.insert(n) {
+                    break;
+                }
+                at = self.nodes[n].parent;
+            }
+        }
+        if first != last {
+            let mut inside = false;
+            let mut stack = vec![self.root_node().id];
+            while let Some(id) = stack.pop() {
+                steps += 1;
+                let Some(node) = self.nodes.get(id) else { continue };
+                inside = inside || id == first;
+                if inside {
+                    if node.is_element() && self.cv_auto.contains(&id) {
+                        holders.insert(id);
+                    }
+                    if id == last {
+                        break;
+                    }
+                }
+                stack.extend(node.children.iter().rev().copied());
+            }
+        }
+        steps
+    }
+
+    /// pyro: whether `id` skips its contents (`content-visibility: auto` not relevant to the user,
+    /// as `update_content_visibility` determined), or with `ancestors` an ancestor skips theirs
+    /// (`auto`, or `hidden`): a lookup of the node's flag, up the parents for `ancestors`.
+    pub fn content_visibility_skipped(&self, id: NodeId, ancestors: bool) -> bool {
+        use crate::node::NodeFlags;
+        self.nodes.get(id).is_some_and(|n| n.flags.contains(NodeFlags::CV_SKIPPED))
+            || (ancestors && self.skipped_by_content_visibility(id))
+    }
+
     /// pyro: takes the `content-visibility: auto` state another document of the page determined
     /// (`content_visibility_state`): its elements skip or show their contents as there, with its
     /// remembered sizes, until relevance is determined here again.
@@ -1045,10 +1113,18 @@ impl BaseDocument {
     /// an element relevant): only `CV_HIDDEN_FORCED`. Returns whether one was skipping them (the
     /// caller resolves again).
     pub fn force_hidden_contents(&mut self, node: NodeId) -> bool {
+        self.force_hidden_contents_at(node, false)
+    }
+
+    /// [`Self::force_hidden_contents`], with `include_self` also the contents of `node` itself
+    /// when it is `hidden`: a query of its scrolling area (`scrollWidth`, `scrollLeft = ...`)
+    /// needs them laid out (WPT css-contain `content-visibility-090`), where its border box does
+    /// not (it keeps its size containment).
+    pub fn force_hidden_contents_at(&mut self, node: NodeId, include_self: bool) -> bool {
         use crate::node::NodeFlags;
         use style::values::specified::box_::{ContentVisibility, DisplayInside, DisplayOutside};
         let mut forced = false;
-        let mut at = self.nodes.get(node).and_then(|n| n.parent);
+        let mut at = if include_self { Some(node).filter(|&n| self.nodes.get(n).is_some()) } else { self.nodes.get(node).and_then(|n| n.parent) };
         while let Some(id) = at {
             let n = &self.nodes[id];
             let parent = n.parent;

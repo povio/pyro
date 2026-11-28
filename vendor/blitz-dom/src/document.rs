@@ -601,6 +601,9 @@ pub struct BaseDocument {
     pub(crate) cv_scroll: Option<(f64, f64)>,
     /// pyro: a resolve again for relevance a fresh transform changed is running.
     pub(crate) cv_resolving: bool,
+    /// pyro: the first and last node (tree order) of the selection, whose `content-visibility:
+    /// auto` holders are relevant to the user (`update_content_visibility`).
+    pub(crate) cv_selection: Option<(NodeId, NodeId)>,
     /// pyro: steps the relevance passes took (candidates looked up, chain steps walked): what
     /// tests bound (`content_visibility_work`).
     pub(crate) cv_work: std::cell::Cell<u64>,
@@ -1071,6 +1074,7 @@ impl BaseDocument {
             cv_forced: HashSet::new(),
             cv_scroll: None,
             cv_resolving: false,
+            cv_selection: None,
             cv_work: std::cell::Cell::new(0),
             ua_stylesheets: config.ua_stylesheets.clone(),
             frame_animations: Default::default(),

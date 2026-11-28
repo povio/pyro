@@ -306,7 +306,18 @@ impl Dom {
         if self.n(idx).owner_doc != style.document().idx {
             return text_content();
         }
-        if !self.is_connected(el)? || style.is_hidden(self, el, CheckVisibilityOptions::default()) {
+        if !self.is_connected(el)? {
+            return text_content();
+        }
+        // pyro: the contents `content-visibility` skips are not rendered text (CSS Contain 2
+        // § 4.1): an element in them has none (`inner.innerText` is empty, as Chrome's; WPT
+        // css-contain `content-visibility-029`, `-086`), though it is displayed (`display: none`
+        // inside them is still not rendered at all). Its own skipped contents are left out by
+        // `collect_inner_text`.
+        if style.in_skipped_contents(self, el) && style.engine_displayed(self, el) != Some(false) {
+            return Ok(String::new());
+        }
+        if style.is_hidden(self, el, CheckVisibilityOptions::default()) {
             return text_content();
         }
         let tag: &str = &e.name.local;
@@ -382,6 +393,11 @@ impl Dom {
         };
         // Inside table containers, inter-cell/row whitespace text is not rendered.
         let table_ctx = matches!(self_tag, "table" | "tbody" | "thead" | "tfoot" | "tr");
+        // pyro: an element that skips its contents (`content-visibility: hidden`, or `auto` while
+        // it is not relevant to the user) has no rendered text in them (CSS Contain 2 § 4.1).
+        if !state.detached && state.style.skips_own_contents(self, self.id_of(idx)) {
+            return;
+        }
         // A closed <details> renders only its first <summary> child.
         let closed_details = self_tag == "details" && e.is_html() && e.attr("open").is_none();
         let mut summary_seen = false;

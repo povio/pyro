@@ -168,6 +168,7 @@ fn set_selection_points(page: &Rc<PageDom>, anchor: Point, focus: Point, retaine
         };
     let old = page.selection.replace(Some(DocSelection { range, backward, retained_backward, wrappers: Vec::new(), origin, composed, cross_tree }));
     drop(old);
+    sync_selection_hint(page);
     if changed {
         page.typing_values.take();
         queue_selectionchange(page);
@@ -214,7 +215,19 @@ pub(crate) fn set_selection_range(
     page.typing_values.take();
     let old = page.selection.replace(Some(selection));
     drop(old);
+    sync_selection_hint(page);
     queue_selectionchange(page);
+}
+
+/// pyro: tells the document the selection's live range, which `content-visibility: auto`
+/// relevance follows (`Dom::set_selection_hint`).
+fn sync_selection_hint(page: &Rc<PageDom>) {
+    let range = page.selection.borrow().as_ref().map(|s| s.range.live.clone());
+    // (A caller that holds the DOM leaves the hint as it was: relevance follows the selection at
+    // the next change.)
+    if let Ok(mut dom) = page.dom.try_borrow_mut() {
+        dom.set_selection_hint(range.as_ref());
+    }
 }
 
 pub fn clear_selection(page: &Rc<PageDom>) {
@@ -222,6 +235,7 @@ pub fn clear_selection(page: &Rc<PageDom>) {
     let old = page.selection.take();
     if old.is_some() {
         drop(old);
+        sync_selection_hint(page);
         queue_selectionchange(page);
     }
 }

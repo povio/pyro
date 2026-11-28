@@ -555,10 +555,17 @@ impl BlitzGeometry {
         let active = dom.activated(doc).map(pyro_dom::snapshot::render_key);
         let focus_visible = dom.focus_visible(doc);
         let marker_group = dom.marker_focus(doc).map(|(owner, ring)| (pyro_dom::snapshot::render_key(owner), ring));
+        // pyro: what the selection holds relevant to the user (`content-visibility: auto`).
+        let selection = dom
+            .selection_nodes()
+            .map(|(first, last)| (pyro_dom::snapshot::render_key(first), pyro_dom::snapshot::render_key(last)));
         RENDERER.with(|r| {
             if let Ok(mut r) = r.try_borrow_mut() {
                 if let Some(r) = r.as_mut() {
                     r.set_focused_scroll_group(self.page, marker_group);
+                    // (A selection change is journaled for the engine only while an element follows it.)
+                    dom.set_selection_tracked(r.has_content_visibility_auto(self.page));
+                    r.set_content_visibility_selection(self.page, selection);
                     r.set_interaction_states(self.page, hovered, focused, active, focus_visible, style_only);
                 }
             }
@@ -1097,6 +1104,12 @@ impl GeometrySource for BlitzGeometry {
             .unwrap_or_default()
     }
 
+    fn content_visibility_skipped(&self, key: u64, ancestors: bool) -> bool {
+        RENDERER.with(|r| {
+            r.try_borrow().ok().is_some_and(|r| r.as_ref().is_some_and(|r| r.content_visibility_skipped(self.page, key, ancestors)))
+        })
+    }
+
     fn content_visibility_frame(&self) {
         let changed = RENDERER.with(|r| {
             r.try_borrow_mut().ok().and_then(|mut r| Some(r.as_mut()?.content_visibility_frame(self.page))).unwrap_or(false)
@@ -1129,6 +1142,12 @@ impl GeometrySource for BlitzGeometry {
     fn force_hidden_contents(&self, key: u64) -> bool {
         RENDERER.with(|r| {
             r.try_borrow_mut().ok().and_then(|mut r| Some(r.as_mut()?.force_hidden_contents(self.page, key))).unwrap_or(false)
+        })
+    }
+
+    fn force_own_hidden_contents(&self, key: u64) -> bool {
+        RENDERER.with(|r| {
+            r.try_borrow_mut().ok().and_then(|mut r| Some(r.as_mut()?.force_hidden_contents_at(self.page, key, true))).unwrap_or(false)
         })
     }
 

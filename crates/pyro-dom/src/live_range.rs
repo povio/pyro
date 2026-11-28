@@ -49,7 +49,53 @@ impl Dom {
     /// Sets both boundary points of `range`.
     pub fn set_live_range(&mut self, range: &LiveRange, start: Point, end: Point) -> DomResult<()> {
         self.set_cell(&range.start, start)?;
-        self.set_cell(&range.end, end)
+        self.set_cell(&range.end, end)?;
+        if self.selection_hint.as_ref().is_some_and(|w| std::ptr::eq(w.as_ptr(), range)) {
+            self.selection_changed();
+        }
+        Ok(())
+    }
+
+    /// pyro: `range` is the document selection's live range (`None`: no selection). Whether
+    /// anything it selects is relevant to the user changes what `content-visibility: auto`
+    /// elements skip (CSS Contain 2 § 4.1), so the layout engine is told (`selection_nodes`).
+    pub fn set_selection_hint(&mut self, range: Option<&Rc<LiveRange>>) {
+        self.selection_hint = range.map(Rc::downgrade);
+        self.selection_changed();
+    }
+
+    /// Journals a selection change for the layout engine when it asked (an element that follows
+    /// the selection exists): its next sync takes the new selection. Nothing otherwise.
+    fn selection_changed(&mut self) {
+        if self.selection_tracked.get() {
+            self.bump();
+            self.note(crate::dom::Change::Pseudo);
+        }
+    }
+
+    /// pyro: the layout engine tracks an element that follows the selection
+    /// (`content-visibility: auto`): selection changes are journaled (`Dom::set_selection_hint`).
+    pub fn set_selection_tracked(&self, on: bool) {
+        self.selection_tracked.set(on);
+    }
+
+    /// pyro: the first and last node of the document selection, in tree order, for `content-
+    /// visibility: auto` relevance: the nodes the range's boundary points name (an element's
+    /// boundary is the child it is before, or after for the end). `None` for no selection, a
+    /// collapsed one (nothing is selected) or one in nodes not connected.
+    pub fn selection_nodes(&self) -> Option<(NodeId, NodeId)> {
+        let range = self.selection_hint.as_ref()?.upgrade()?;
+        let (start, end) = (range.start(), range.end());
+        if start == end || !self.is_connected(start.0).unwrap_or(false) || !self.is_connected(end.0).unwrap_or(false) {
+            return None;
+        }
+        let is_element = |node: NodeId| self.check(node).is_ok_and(|i| self.n(i).element().is_some());
+        let first = if is_element(start.0) { self.child_at(start.0, start.1).ok().flatten().unwrap_or(start.0) } else { start.0 };
+        let last = match end.1.checked_sub(1) {
+            Some(before) if is_element(end.0) => self.child_at(end.0, before).ok().flatten().unwrap_or(end.0),
+            _ => end.0,
+        };
+        Some((first, last))
     }
 
     fn set_cell(&mut self, cell: &Cell<Point>, to: Point) -> DomResult<()> {

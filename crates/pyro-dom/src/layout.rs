@@ -1414,6 +1414,14 @@ impl Layout {
         if let Some(size) = self.root_scroll_size(dom, el, axis) {
             return size;
         }
+        // pyro: the scrolling area of an element that skips its contents (`content-visibility:
+        // hidden`) is that of its contents, laid out for the query (as Chrome's forced layout of a
+        // locked subtree; WPT css-contain `content-visibility-090`).
+        if self.style.computed(dom, el).is_some_and(|c| c.skips_contents) {
+            if let Some(source) = self.synced_geometry_source(dom) {
+                source.force_own_hidden_contents(crate::snapshot::render_key(el));
+            }
+        }
         let text = if axis == Axis::Width { self.text_control_scroll_width(dom, el) } else { None };
         self.layout_box(dom, el).map_or(0.0, |b| match axis {
             Axis::Width => b.scroll_width.max(b.client_width).max(text.unwrap_or(0.0)),

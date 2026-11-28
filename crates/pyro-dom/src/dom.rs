@@ -310,6 +310,11 @@ pub struct Dom {
     pub(crate) mutation: MutationState,
     /// Ranges to adjust on mutation (`crate::live_range`); empty when none exists.
     pub(crate) live_ranges: Vec<std::rc::Weak<crate::live_range::LiveRange>>,
+    /// pyro: the document selection's live range, which `content-visibility: auto` relevance
+    /// follows (`crate::live_range`), and whether the layout engine asks for its changes to be
+    /// journaled (it tracks such an element: otherwise a selection change costs no sync).
+    pub(crate) selection_hint: Option<std::rc::Weak<crate::live_range::LiveRange>>,
+    pub(crate) selection_tracked: std::cell::Cell<bool>,
     /// Only controls with registered ranges have an entry. Weak references
     /// let unobserved ranges die independently of their control.
     pub(crate) value_ranges: rustc_hash::FxHashMap<u32, Vec<std::rc::Weak<crate::forms::OpaqueRange>>>,
@@ -458,6 +463,8 @@ impl Dom {
             media: Default::default(),
             mutation: MutationState::default(),
             live_ranges: Vec::new(),
+            selection_hint: None,
+            selection_tracked: std::cell::Cell::new(false),
             value_ranges: Default::default(),
             pending_input_value_attr: None,
             selectedcontent_seen: false,

@@ -1089,6 +1089,11 @@ pub trait GeometrySource {
     fn force_hidden_contents(&self, _key: u64) -> bool {
         false
     }
+    /// pyro: [`Self::force_hidden_contents`] with the element's own `hidden` contents too, for a
+    /// query of its scrolling area (`scrollWidth`, `scrollLeft`).
+    fn force_own_hidden_contents(&self, _key: u64) -> bool {
+        false
+    }
     /// pyro: a rendering frame starts: `content-visibility: auto` relevance is determined anew
     /// (what queries forced to render since the last frame no longer is).
     fn content_visibility_frame(&self) {}
@@ -1102,6 +1107,12 @@ pub trait GeometrySource {
     /// last sync, by key, and whether they skip their contents (`contentvisibilityautostatechange`).
     fn content_visibility_auto_states(&self) -> Vec<(u64, bool)> {
         Vec::new()
+    }
+    /// pyro: whether the element keyed `key` skips its contents as of the last sync, because it
+    /// is a `content-visibility: auto` element not relevant to the user (`ancestors`: or an
+    /// ancestor skips them, `auto` or `hidden`). One lookup, not a scan of the document.
+    fn content_visibility_skipped(&self, _key: u64, _ancestors: bool) -> bool {
+        false
     }
     /// pyro: whether, as of the last sync, some element may remember a size
     /// (`contain-intrinsic-size: auto`, CSS Sizing 4 § 5.1).

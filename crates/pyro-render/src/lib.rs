@@ -884,6 +884,9 @@ pub struct Renderer {
     /// pyro: each page's focused scroll marker group (its scroll container's key, and whether the
     /// focus ring shows) as last told ([`Renderer::set_focused_scroll_group`]).
     focused_scroll_group: HashMap<u64, (u64, bool)>,
+    /// pyro: the pages whose selection changed what `content-visibility: auto` holds relevant
+    /// since the last [`Renderer::set_interaction_states`].
+    cv_selection_changed: std::collections::HashSet<u64>,
     /// pyro: each page's scroll directions as last told ([`Renderer::set_scroll_directions`]),
     /// which a document built again takes at its next sync.
     scroll_directions: HashMap<u64, Vec<(u64, (i8, i8))>>,
@@ -1065,6 +1068,7 @@ impl Renderer {
             timeline_scroll: HashMap::new(),
             pointer: HashMap::new(),
             focused_scroll_group: HashMap::new(),
+            cv_selection_changed: Default::default(),
             scroll_directions: HashMap::new(),
             snapped: HashMap::new(),
             scroll_targets: HashMap::new(),
@@ -1093,6 +1097,7 @@ impl Renderer {
         self.timeline_scroll.remove(&page);
         self.pointer.remove(&page);
         self.focused_scroll_group.remove(&page);
+        self.cv_selection_changed.remove(&page);
         self.scroll_directions.remove(&page);
         self.snapped.remove(&page);
         self.scroll_targets.remove(&page);
@@ -1992,6 +1997,23 @@ impl Renderer {
     /// [`Renderer::set_interaction`] with `:active` on the element keyed
     /// `active` (and its ancestors) and whether the focused element matches
     /// `:focus-visible`.
+    /// pyro: whether `page`'s document has a `content-visibility: auto` element, whose relevance
+    /// follows the selection (`BaseDocument::has_content_visibility_auto`).
+    pub fn has_content_visibility_auto(&self, page: u64) -> bool {
+        self.mirrors.get(&page).is_some_and(|m| m.doc.has_content_visibility_auto())
+    }
+
+    /// pyro: the nodes (by key) the selection of `page` spans, first and last in tree order: the
+    /// `content-visibility: auto` elements holding any of them are relevant to the user
+    /// (`BaseDocument::set_cv_selection`); applied by the next [`Self::set_interaction_states`].
+    pub fn set_content_visibility_selection(&mut self, page: u64, selection: Option<(u64, u64)>) {
+        let Some(m) = self.mirrors.get_mut(&page) else { return };
+        let nodes = selection.and_then(|(first, last)| Some((m.node(first)?, m.node(last)?)));
+        if m.doc.set_cv_selection(nodes) {
+            self.cv_selection_changed.insert(page);
+        }
+    }
+
     pub fn set_interaction_states(
         &mut self,
         page: u64,
@@ -2011,6 +2033,8 @@ impl Renderer {
             None => false,
         };
         let changed = self.mark_interaction(page, hovered, focused) || changed;
+        // (The selection moved relevance: laid out again, as a focus does.)
+        let changed = self.cv_selection_changed.remove(&page) || changed;
         self.settle_interaction(page, changed, style_only);
     }
 
@@ -2719,6 +2743,14 @@ impl Renderer {
             .collect()
     }
 
+    /// pyro: whether the element keyed `key` of `page`'s persistent document skips its contents
+    /// as `content-visibility: auto` determined (`ancestors`: or one of its ancestors does)
+    /// (`BaseDocument::content_visibility_skipped`).
+    pub fn content_visibility_skipped(&self, page: u64, key: u64, ancestors: bool) -> bool {
+        let Some(m) = self.mirrors.get(&page) else { return false };
+        m.node(key).is_some_and(|id| m.doc.content_visibility_skipped(id, ancestors))
+    }
+
     /// pyro: renders the contents `content-visibility: auto` skips around the element keyed `key`
     /// in `page`'s persistent document, laying it out again (`BaseDocument::force_content_visibility`).
     /// pyro: a rendering frame of `page` starts: what queries forced to render since the last one
@@ -2786,9 +2818,15 @@ impl Renderer {
     /// its own: one layout for both. Still not painted (a capture clears the forcing before it
     /// lays out) nor hit (`Self::unforce_hidden_contents`). Whether any were skipped.
     pub fn force_hidden_contents(&mut self, page: u64, key: u64) -> bool {
+        self.force_hidden_contents_at(page, key, false)
+    }
+
+    /// [`Self::force_hidden_contents`], with `include_self` the element's own contents too (a
+    /// query of its scrolling area).
+    pub fn force_hidden_contents_at(&mut self, page: u64, key: u64, include_self: bool) -> bool {
         let Some(m) = self.mirrors.get_mut(&page) else { return false };
         let Some(node) = m.node(key) else { return false };
-        if !m.doc.force_hidden_contents(node) {
+        if !m.doc.force_hidden_contents_at(node, include_self) {
             return false;
         }
         m.doc.force_content_visibility(node);

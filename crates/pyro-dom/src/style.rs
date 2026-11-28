@@ -643,6 +643,12 @@ pub struct ComputedStyle {
     pub in_display_none: bool,
     /// Own `content-visibility: hidden`: the descendants are skipped content.
     content_hidden: bool,
+    /// Own `content-visibility: hidden` on a box that skips its contents (containment applies to
+    /// it: not `display: contents`, an inline box, a table or a form control).
+    pub skips_contents: bool,
+    /// An ancestor skips its contents so: this element is in skipped contents (it is displayed,
+    /// unlike under `display: none`, but its text is not rendered text).
+    pub in_hidden_contents: bool,
     /// This element or a flat-tree ancestor has opacity:0.
     pub in_opacity_zero: bool,
     pub overflow_x_scrolls: bool,
@@ -2061,6 +2067,29 @@ impl StyleEngine {
         external.as_ref()?.0.element_displayed(crate::snapshot::render_key(el))
     }
 
+    /// pyro: whether `el` skips its own contents (CSS Contain 2 § 4.1): `content-visibility: hidden`
+    /// on it, or `auto` while the layout engine finds it not relevant to the user.
+    pub fn skips_own_contents(&self, dom: &Dom, el: NodeId) -> bool {
+        self.computed(dom, el).is_some_and(|c| c.skips_contents) || self.engine_skips_contents(dom, el, false)
+    }
+
+    /// pyro: whether `el` is in contents an ancestor skips, or skips its own
+    /// ([`Self::skips_own_contents`]).
+    pub fn in_skipped_contents(&self, dom: &Dom, el: NodeId) -> bool {
+        self.computed(dom, el).is_some_and(|c| c.skips_contents || c.in_hidden_contents)
+            || self.engine_skips_contents(dom, el, true)
+    }
+
+    /// Whether the layout engine's `content-visibility: auto` state, as of its last sync, has `el`
+    /// skipping its contents (`ancestors`: or one of its ancestors).
+    fn engine_skips_contents(&self, dom: &Dom, el: NodeId, ancestors: bool) -> bool {
+        if self.owns(dom, el).is_none() {
+            return false;
+        }
+        let external = self.external.borrow();
+        external.as_ref().is_some_and(|(source, _)| source.content_visibility_skipped(crate::snapshot::render_key(el), ancestors))
+    }
+
     /// StyleManager.zig:638-644.
     pub fn rendering(&self, dom: &Dom, el: NodeId) -> Rendering {
         match self.computed(dom, el) {
@@ -2487,6 +2516,18 @@ fn derive_computed(
         host_inert: above.host_inert || (e.is_html() && e.attr("inert").is_some()),
         in_display_none: display == Display::None || above.in_display_none || above.content_hidden,
         content_hidden: b.slow_clone_content_visibility() == style::values::specified::box_::ContentVisibility::Hidden,
+        skips_contents: {
+            use style::values::specified::box_::{ContentVisibility, DisplayInside, DisplayOutside};
+            let display = b.display;
+            b.slow_clone_content_visibility() == ContentVisibility::Hidden
+                && !display.is_contents()
+                && !display.is_none()
+                && !(display.outside() == DisplayOutside::Inline && display.inside() == DisplayInside::Flow)
+                && display.inside() != DisplayInside::Table
+                && display.outside() != DisplayOutside::InternalTable
+                && !(e.is_html() && matches!(&*e.name.local, "input" | "textarea" | "select"))
+        },
+        in_hidden_contents: above.in_hidden_contents || above.skips_contents,
         in_opacity_zero: above.in_opacity_zero || effects.opacity == 0.0,
         overflow_x_scrolls: ox == Overflow::Scroll,
         overflow_x_clips: ox != Overflow::Visible,
