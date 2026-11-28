@@ -3889,10 +3889,20 @@ fn control_selection_drag(page: &Rc<PageDom>, target: NodeId, m: &MouseInput) ->
     let (start, end) = dom.selection(target).ok().filter(|(s, e)| s < e)?;
     control_selected_text(&dom, target)?;
     let layout = page.layout();
-    layout
-        .value_range_rects(&dom, target, start, end)
+    // A point past the end of the text resolves to the end of the value (Blink asks whether the
+    // selection contains the position under the point): when the selection runs to the end, the
+    // blank space after the last line's text, up to the control's edge, is on it.
+    let at_end = end == pyro_dom::dom::utf16_len(&dom.value(target).ok()?);
+    let right = layout.client_rect(&dom, target).map_or(f64::MIN, |r| r.x + r.width);
+    let rects = layout.value_range_rects(&dom, target, start, end);
+    let last = rects.len().saturating_sub(1);
+    rects
         .iter()
-        .any(|r| m.x >= r.x && m.x < r.x + r.width && m.y >= r.y && m.y < r.y + r.height)
+        .enumerate()
+        .any(|(i, r)| {
+            let edge = if at_end && i == last { (r.x + r.width).max(right) } else { r.x + r.width };
+            m.x >= r.x && m.x < edge && m.y >= r.y && m.y < r.y + r.height
+        })
         .then_some(target)
 }
 

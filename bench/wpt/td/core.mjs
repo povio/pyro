@@ -329,8 +329,11 @@ async function actions(env, sources) {
 // the page goes on once its event has come) finishes its key-ups before the next sequence presses its keys. Without
 // the queue those stale `Meta` and `v` releases landed between the next sequence's key-downs and its paste never
 // happened (WPT clipboard-apis clipboard-copy-selection-line-break). Per page; a failed command does not stop it.
-function serial(ctx, run) {
-  const q = ctx.state('input-queue', () => ({ tail: Promise.resolve() }));
+// `page`: the page the command runs in (the caller's, or the popup of `Actions.setContext`).
+function serial(ctx, run, page = ctx.page) {
+  const queues = ctx.shared('input-queues', () => new WeakMap());
+  if (!queues.has(page)) queues.set(page, { tail: Promise.resolve() });
+  const q = queues.get(page);
   const mine = q.tail.then(run);
   q.tail = mine.catch(() => {});
   return mine;
@@ -355,14 +358,37 @@ export const commands = {
     await ctx.off();
     await sendKeys(keyboardOf(ctx), c.keys);
   }),
-  actions: (ctx, c) => serial(ctx, async () => {
+  actions: async (ctx, c) => {
+    // `Actions.setContext(popup)`: the sequence is performed in that window's page (its main frame, its own pointer and
+    // touch state: input state belongs to a window), not in the page that sent it, and queues behind that page's input.
+    if (c.context) {
+      const page = await ctx.windowPage(c.context);
+      if (!page) throw new Error('no such window');
+      return serial(ctx, async () => {
+        const windows = ctx.shared('window-input-state', () => new WeakMap());
+        const state = (key, init) => {
+          if (!windows.has(page)) windows.set(page, new Map());
+          const m = windows.get(page);
+          return m.has(key) ? m.get(key) : m.set(key, init()).get(key);
+        };
+        const session = () => ctx.sessionOf(page);
+        const touch = async (type, touchPoints) => (await session()).send('Input.dispatchTouchEvent', { type, touchPoints });
+        await actions({
+          page, frame: page.mainFrame(), off: { ...IDENTITY, x: 0, y: 0 }, touch, session,
+          kbd: keyboard(page, session, state('kbd-held', () => new Set())), frameOf: (id) => markedFrame(page, id),
+          touchState: state('touch', () => new Map()), devices: state('pointers', () => new Map()),
+        }, c.sources);
+      }, page);
+    }
+    return serial(ctx, async () => {
     const off = await ctx.off();
     const touch = async (type, touchPoints) => (await ctx.session()).send('Input.dispatchTouchEvent', { type, touchPoints });
     await actions({
       page: ctx.page, frame: ctx.frame, off, touch, session: ctx.session, kbd: keyboardOf(ctx), frameOf: (id) => markedFrame(ctx.page, id),
       touchState: ctx.state('touch', () => new Map()), devices: ctx.state('pointers', () => new Map()),
     }, c.sources);
-  }),
+    });
+  },
   async delete_all_cookies(ctx) {
     await ctx.off();
     await ctx.context.clearCookies();

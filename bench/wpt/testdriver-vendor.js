@@ -206,13 +206,22 @@
   def('bidi.emulation.set_touch_override', { check: (p = {}) => { if (p.maxTouchPoints != null && !(Number.isInteger(p.maxTouchPoints) && p.maxTouchPoints >= 1)) throw bidiError('maxTouchPoints must be an integer of at least 1'); } });
   def('bidi.emulation.set_media_features_override', { check: (p = {}) => { if (p.features != null && (typeof p.features !== 'object' || Array.isArray(p.features))) throw bidiError('features must be an object'); } });
 
-  internal.action_sequence = async (sources) => {
+  internal.action_sequence = async (sources, context = null) => {
     // Element origins become the viewport coordinates of the element's center (in its own frame: `at.frame`).
     // WebDriver computes an element origin's center when the action is performed, not when the sequence is
     // sent: a drag source removed at `dragstart` moves what follows it, and the runner asks again for the
     // point (`window.__pyroTdMeasure`, td/core.mjs `actions`) with each action. `at` stays the point at send
     // time, for an element that is gone by then.
     const undo = [], mine = [];
+    // `context` (`Actions.setContext(popup)`): the window the sequence is performed in, named to the runner by a mark on it
+    // (as the other commands' window arguments are); the page itself when it is absent or this window.
+    let target = null;
+    if (context && context !== window) {
+      if (!isWindow(context)) throw new Error('testdriver: invalid argument: a context must be a window');
+      const id = String(++marks);
+      try { context.__pyroTdWindow = id; undo.push(() => { try { delete context.__pyroTdWindow; } catch {} }); } catch { throw new Error('testdriver: cannot address a cross-origin window'); }
+      target = { window: id };
+    }
     window.__pyroTdMeasure ??= (ref) => { try { return point(originRefs.get(ref)).at; } catch { return null; } };
     try {
       const out = sources.map((s) => ({
@@ -225,7 +234,7 @@
           return { ...a, origin: 'element', at: center(a.origin, undo), ref };
         }),
       }));
-      return await call({ cmd: 'actions', sources: out });
+      return await call({ cmd: 'actions', sources: out, context: target });
     } finally { undo.forEach((f) => f()); mine.forEach((ref) => originRefs.delete(ref)); }
   };
 })();

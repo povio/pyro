@@ -4135,6 +4135,36 @@ fn data_transfer_store_items_and_files() {
 }
 
 #[test]
+fn data_transfer_types_and_items_keep_identity_until_the_list_changes() {
+    let e = env("<body>");
+    assert_eq!(
+        eval(
+            &e.main,
+            r#"
+        const dt = new DataTransfer();
+        const out = [];
+        dt.setData('text/plain', 'a');
+        const t0 = dt.types;
+        out.push(dt.types === t0);
+        dt.setData('text/plain', 'b');
+        out.push(dt.types !== t0);
+        const t1 = dt.types;
+        dt.clearData('text/uri-list');
+        out.push(dt.types === t1);
+        dt.items.remove(42);
+        out.push(dt.types === t1);
+        out.push(dt.items[0] === dt.items[0]);
+        out.push(Object.getOwnPropertyNames(DataTransferItemList.prototype).sort().join());
+        dt.setData(' URL ', '# c\nhttps://a.example/');
+        out.push(dt.getData('url'));
+        out.join('|')
+    "#
+        ),
+        "true|true|true|true|true|add,clear,constructor,length,remove|https://a.example/"
+    );
+}
+
+#[test]
 fn input_files_setter_accepts_data_transfer_files() {
     let e = env("<body><form id=fm><input type=file id=f name=up multiple><input id=t name=t value=v></form></body>");
     let r = &e.main;
