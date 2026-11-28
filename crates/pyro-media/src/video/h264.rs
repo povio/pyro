@@ -6,7 +6,7 @@ use std::ptr::null_mut;
 
 use openh264::decoder::Decoder as OpenH264;
 use openh264_sys2::{
-    DECODER_OPTION, DECODER_OPTION_ERROR_CON_IDC, DECODER_OPTION_END_OF_STREAM, DECODER_OPTION_NUM_OF_FRAMES_REMAINING_IN_BUFFER, SBufferInfo,
+    DECODER_OPTION, DECODER_OPTION_END_OF_STREAM, DECODER_OPTION_NUM_OF_FRAMES_REMAINING_IN_BUFFER, SBufferInfo,
     videoFormatI420,
 };
 
@@ -24,8 +24,6 @@ pub(super) struct H264 {
     no_reorder: bool,
     /// WebCodecs: read each SPS (colour description, reordering depth).
     follow_sps: bool,
-    /// An IDR picture was seen (or a recovery point start decoded): later pictures have their references.
-    started: bool,
     /// The stream's SPS signals limited-range BT.709 (video_signal_type): its pictures keep their native
     /// planes and the frame reports that colour space, as Chrome does.
     vui_native: bool,
@@ -37,7 +35,7 @@ pub(super) struct H264 {
 impl H264 {
     pub(super) fn new(length_size: usize, parameter_sets: Vec<u8>) -> Option<H264> {
         let decoder = OpenH264::new().ok()?;
-        Some(H264 { decoder, length_size, packet_mode: false, native_planes: false, low_latency: false, no_reorder: false, follow_sps: false, started: false, vui_native: false, parameter_sets, unit: Vec::new() })
+        Some(H264 { decoder, length_size, packet_mode: false, native_planes: false, low_latency: false, no_reorder: false, follow_sps: false, vui_native: false, parameter_sets, unit: Vec::new() })
     }
 
     pub(super) fn packets(length_size: usize, parameter_sets: Vec<u8>, native_planes: bool, webcodecs: bool, low_latency: bool) -> Option<Self> {
@@ -68,10 +66,8 @@ impl H264 {
         out.push(Decoded { tag, image });
     }
 
-    /// Reads the SPS NAL units of an Annex B access unit (WebCodecs only); returns whether it has an IDR
-    /// slice and whether it carries a recovery point SEI.
-    fn scan_sps(&mut self, unit: &[u8]) -> (bool, bool) {
-        let (mut idr, mut recovery) = (false, false);
+    /// Reads the SPS NAL units of an Annex B access unit (WebCodecs only).
+    fn scan_sps(&mut self, unit: &[u8]) {
         let mut at = 0;
         while let Some(start) = unit[at..].windows(3).position(|w| w == [0, 0, 1]).map(|p| at + p + 3) {
             let end = unit[start..].windows(3).position(|w| w == [0, 0, 1]).map_or(unit.len(), |p| start + p);
@@ -82,11 +78,8 @@ impl H264 {
                 self.vui_native = info.is_some_and(|i| i.bt709_limited);
                 self.no_reorder = info.is_some_and(|i| i.reorder.map_or(i.profile == 66, |n| n == 0));
             }
-            idr |= nal.first().is_some_and(|b| b & 0x1f == 5);
-            recovery |= nal.first().is_some_and(|b| b & 0x1f == 6) && super::packet::sei_recovery_point(trim_zeros(nal));
             at = end;
         }
-        (idr, recovery)
     }
 
     fn remaining(&mut self) -> usize {
@@ -183,38 +176,16 @@ impl Decoder for H264 {
         }
         let mut dst = [null_mut::<u8>(); 3];
         let mut info = SBufferInfo { uiInBsTimeStamp: tag, ..Default::default() };
-        let mut conceal = false;
         if self.follow_sps {
             // Detach the scratch so `scan_sps` can borrow `self`.
             let unit = std::mem::take(&mut self.unit);
-            let (idr, recovery) = self.scan_sps(if self.length_size == 0 { sample } else { &unit });
+            self.scan_sps(if self.length_size == 0 { sample } else { &unit });
             self.unit = unit;
-            self.started |= idr;
-            // A stream that starts at a recovery point SEI (WebCodecs: a key chunk) has no IDR: OpenH264
-            // reports the missing key frame unless it may conceal, which for the intra picture the SEI
-            // marks changes nothing.
-            conceal = recovery && !idr && !self.started;
-            if conceal {
-                let mut idc: DECODER_OPTION = 2; // ERROR_CON_SLICE_COPY
-                // SAFETY: the option is an int the decoder reads.
-                unsafe { self.decoder.raw_api().set_option(DECODER_OPTION_ERROR_CON_IDC, (&raw mut idc).cast()) };
-            }
         }
         let unit = if self.length_size == 0 { sample } else { &self.unit };
         // SAFETY: the decoder reads `unit` and writes plane pointers and info.
         let state = unsafe {
             self.decoder.raw_api().decode_frame_no_delay(unit.as_ptr(), unit.len() as i32, dst.as_mut_ptr(), &mut info)
-        };
-        let state = if conceal {
-            let mut idc: DECODER_OPTION = 0; // ERROR_CON_DISABLE, the decoder's setting for everything else
-            // SAFETY: as above.
-            unsafe { self.decoder.raw_api().set_option(DECODER_OPTION_ERROR_CON_IDC, (&raw mut idc).cast()) };
-            self.started = true;
-            // The concealed picture is what the stream's first (recovery point) picture shows: whatever
-            // errors the missing references raised, a picture that came out is the result.
-            if info.iBufferStatus == 1 { 0 } else { state & !openh264_sys2::dsRefLost }
-        } else {
-            state
         };
         // Media elements may show a concealed picture. WebCodecs reports
         // a bitstream decoding error instead.

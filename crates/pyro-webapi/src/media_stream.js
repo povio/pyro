@@ -992,6 +992,8 @@
     } else {
       // An element's audio is not decoded on its own (nothing plays it): no samples ever arrive, so a track of
       // it is `muted` (a live track whose source delivers nothing, per spec) and never unmutes.
+      // (Invariant for whoever decodes element audio later: a cross-origin element (`source.crossOrigin`) must
+      // keep returning null here, as its video frames are black.)
       source.pullAudio = () => null;
       source.noSamples = true;
     }

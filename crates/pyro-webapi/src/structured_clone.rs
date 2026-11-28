@@ -97,6 +97,14 @@ pub(crate) fn install(s: &Scope<'_>, page: &crate::page::PageDom, factory: pyro_
                     }
                     frame.import(s)
                 }
+                // This realm's own VideoFrame class, where WebCodecs is exposed.
+                22 => {
+                    if !crate::encoded_chunks::exposed_in(s) {
+                        return Ok(s.undefined());
+                    }
+                    let page = crate::target::page_of(s)?;
+                    crate::canvas::VIDEO_FRAMES.module(s, &page)?.get_atom("VideoFrame")
+                }
                 // Closes a transferred VideoFrame of any realm once the message is serialized.
                 21 => FrameResource::close(s, value).map(|_| s.undefined()),
                 5 => prepare_stream_transfer(s, value),

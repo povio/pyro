@@ -83,8 +83,10 @@
     // canvas objects' and AudioData frames' copies.
     // A VideoFrame's copy (`new VideoFrame(frame)` shares the frame's resource); DataCloneError
     // for a closed frame.
+    let videoFrameClass;
     function videoFrameCopy(frame, clusterBound) {
-        const VF = globalThis.VideoFrame;
+        // The module's own VideoFrame (not the page-replaceable global); undefined where it is not exposed.
+        const VF = videoFrameClass ??= host(undefined, 22);
         if (typeof VF !== 'function') fail('Object type is not supported');
         let copy;
         try { copy = new VF(frame); } catch (_) {

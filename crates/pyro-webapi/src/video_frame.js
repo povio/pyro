@@ -4,6 +4,8 @@
   'use strict';
   const frames = new WeakMap(),
     colors = new WeakMap();
+  const jsonStringify = JSON.stringify,
+    jsonParse = JSON.parse;
   const U8 = Uint8Array,
     DE = DOMException,
     Rect = DOMRectReadOnly;
@@ -752,11 +754,11 @@
       displayW: s.displayW, displayH: s.displayH, rotation: s.rotation, flip: s.flip,
       timestamp: s.timestamp, duration: s.duration, color: s.color.toJSON()
     };
-    return [JSON.stringify(meta), s.data];
+    return [jsonStringify(meta), s.data];
   }
   // The frame of an exported state, in this realm; the bytes are its own.
   function importFrame(json, data) {
-    const m = JSON.parse(json);
+    const m = jsonParse(json);
     const frame = Object.create(VideoFrame.prototype);
     frames.set(frame, {
       data, imageLease: null, format: m.format, width: m.width, height: m.height, layout: m.layout, rect: m.rect,

@@ -97,7 +97,8 @@ pub(super) fn parse(nal: &[u8]) -> Option<SpsInfo> {
                     let size = if i < 6 { 16 } else { 64 };
                     for _ in 0..size {
                         if next != 0 {
-                            next = (last + r.se()? + 256).rem_euclid(256);
+                            // i64: an attacker's delta_scale can be any 32-bit value.
+                            next = (i64::from(last) + i64::from(r.se()?)).rem_euclid(256) as i32;
                         }
                         if next != 0 {
                             last = next;

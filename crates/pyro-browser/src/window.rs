@@ -1047,7 +1047,6 @@ fn run_animation_frame(scope: &Scope<'_>, browser: &Browser) {
     // before its callbacks (CSS Contain 2 § 4.1; none, and no layout, without a listener).
     pyro_webapi::layout_api::content_visibility_events(&w.target.page);
     clear_frame_timers(w);
-    let now_ms = w.now_ms();
     // HTML video frame callbacks run before the animation frame callbacks, and an animation frame
     // callback they request runs in this same frame (with the same time).
     pyro_webapi::media::run_video_frame_callbacks(&w.target.page, now_ms);
