@@ -1948,6 +1948,10 @@ pub(crate) fn build_table_context(doc: &mut BaseDocument, table_root_node_id: No
     // one cell is 175px wide with `border-spacing: 25px`; WPT css-tables `html5-table-formatting-2`).
     while column_sizes.len() > cursor.num_columns as usize
         && cursor.num_columns > 0
+        // (A collapsed-borders table keeps the old rule: the grid is no wider than its cells, which
+        // the chrome.json-verified reftest `table_grid_size_col_colspan` shows for Chrome 157; Chrome
+        // 158 differs there, so the change is limited to separated-borders tables.)
+        && border_collapse != BorderCollapse::Collapse
         && !col_widths.get(column_sizes.len() - 1).copied().unwrap_or(false)
         && column_percents.get(column_sizes.len() - 1).copied().flatten().is_none()
     {
