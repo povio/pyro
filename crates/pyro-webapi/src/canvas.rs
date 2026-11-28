@@ -200,11 +200,22 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     natives.set_atom("isBlob", is_blob.value())?;
     let make_bitmap = s.function("makeBitmap", |s, _this, a| make_bitmap(s, a))?;
     natives.set_atom("makeBitmap", make_bitmap.value())?;
+    // The language a new OffscreenCanvas inherits (HTML "new OffscreenCanvas" steps): that of the
+    // document element in a window, unknown ("") in a worker.
+    let inherited = s.function("inheritedLang", |s, _this, _a| {
+        if crate::worker_scope::is_worker(s) {
+            return Ok(s.string(""));
+        }
+        let page = crate::target::page_of(s)?;
+        Ok(s.string(&document_language(&page).unwrap_or_default()))
+    })?;
+    natives.set_atom("inheritedLang", inherited.value())?;
     let offscreen = s.function("offscreenContext", |s, _this, a| {
         let page = crate::target::page_of(s)?;
         let (w, h) = (a.get(1).to_number()?, a.get(2).to_number()?);
         let (space, float16) = context_settings(&a.get(4).to_string()?);
-        let context = new_context(s, &page, Target::Offscreen, size_u32(w), size_u32(h), space, float16)?;
+        let lang = if a.get(5).is_string() { a.get(5).to_string()? } else { String::new() };
+        let context = new_context(s, &page, Target::Offscreen, size_u32(w), size_u32(h), space, float16, lang)?;
         s.set_hidden(context, OFFSCREEN, a.get(0))?;
         page.canvas_used.set(true);
         // An OffscreenCanvas of `transferControlToOffscreen`: its frames go
@@ -531,6 +542,9 @@ enum Target {
 pub struct ContextData {
     page: Rc<PageDom>,
     target: Target,
+    /// An OffscreenCanvas's inherited language, set when it was created (`""`: explicitly
+    /// unknown): what `lang = "inherit"` resolves to for it, whatever the document says later.
+    inherited_lang: String,
     /// An OffscreenCanvas of `transferControlToOffscreen`: the placeholder `<canvas>` it draws
     /// for, the canvas whose ElementImages (and only those) it may draw.
     placeholder_canvas: Cell<Option<NodeId>>,
@@ -624,6 +638,21 @@ fn font_parent_size(c: &ContextData) -> f64 {
         .and_then(|n| n.parse::<f64>().ok())
         .filter(|n| n.is_finite() && *n >= 0.0)
         .unwrap_or(10.0)
+}
+
+/// The `line-height` the `lh` unit of a canvas `font` size resolves against: the computed
+/// `line-height` of a connected `<canvas>`; `normal` (and an OffscreenCanvas or disconnected
+/// canvas, which have no style) is 1.2 of `parent_size`, as `lh` of the other font-relative
+/// units is approximated here.
+fn font_parent_line_height(c: &ContextData, parent_size: f64) -> f64 {
+    let Target::Element(canvas) = c.target else { return parent_size * 1.2 };
+    let height = c.page.try_layout().map(|layout| layout.computed_style_value(&c.page.dom.borrow(), canvas, "line-height"));
+    height
+        .as_deref()
+        .and_then(|v| v.strip_suffix("px"))
+        .and_then(|n| n.parse::<f64>().ok())
+        .filter(|n| n.is_finite() && *n >= 0.0)
+        .unwrap_or(parent_size * 1.2)
 }
 
 /// pyro: a canvas `filter` value for drawing: `None` for `none` (or nothing); else the value
@@ -734,10 +763,12 @@ fn new_context<'s>(
     h: u32,
     space: Space,
     float16: bool,
+    inherited_lang: String,
 ) -> JsResult<Object<'s>> {
     let data = ContextData {
         page: page.clone(),
         target,
+        inherited_lang,
         placeholder_canvas: Cell::new(None),
         state: RefCell::new(State::new()),
         stack: RefCell::new(Vec::new()),
@@ -803,7 +834,7 @@ pub fn get_context<'s>(
         return Ok(s.null());
     }
     let (w, h) = canvas_size(page, canvas);
-    let context = new_context(s, page, Target::Element(canvas), w, h, space, float16)?;
+    let context = new_context(s, page, Target::Element(canvas), w, h, space, float16, String::new())?;
     page.canvas_used.set(true);
     s.set_hidden(element, CONTEXT_2D, context.value())?;
     Ok(context.value())
@@ -1733,13 +1764,20 @@ fn spacing_px(value: &str, font_size: f64) -> f32 {
     }) as f32
 }
 
+/// The language of `page`'s document element (a window's OffscreenCanvas inherits it).
+fn document_language(page: &PageDom) -> Option<String> {
+    let dom = page.dom.try_borrow().ok()?;
+    let root = dom.document_element(page.document()).ok()??;
+    dom.language(root).ok()?
+}
+
 /// The language canvas text is shaped for: `lang`, where `inherit` is the language of a
-/// `<canvas>` (its or an ancestor's `lang`, else the document's) and unknown for an
-/// OffscreenCanvas; `None` when unknown (`""`).
+/// `<canvas>` (its or an ancestor's `lang`, else the document's) and, for an OffscreenCanvas,
+/// the one it inherited when it was created; `None` when unknown (`""`).
 fn text_lang(c: &ContextData, state: &State) -> Option<String> {
     let lang = match (state.lang.as_str(), c.target) {
         ("inherit", Target::Element(canvas)) => c.page.dom.try_borrow().ok()?.language(canvas).ok()??,
-        ("inherit", Target::Offscreen) => return None,
+        ("inherit", Target::Offscreen) => c.inherited_lang.clone(),
         (lang, _) => lang.to_owned(),
     };
     (!lang.is_empty()).then_some(lang)
@@ -2422,7 +2460,10 @@ impl ContextData {
                 // canvas element's computed font-size, else 10px. The
                 // shorthand also sets fontVariantCaps and fontStretch.
                 let value = dom_string(v)?;
-                if let Some(font) = text_metrics::parse_font(&value, font_parent_size(c)) {
+                let size = font_parent_size(c);
+                // The style read for `lh` is made only for a value that can use it.
+                let lh = if value.to_ascii_lowercase().contains("lh") { font_parent_line_height(c, size) } else { size * 1.2 };
+                if let Some(font) = text_metrics::parse_font_lh(&value, size, lh) {
                     c.state.borrow_mut().font = font;
                 }
                 Ok(())
@@ -3207,7 +3248,9 @@ pub(crate) fn transfer_control_to_offscreen<'s>(
     page.canvas_placeholders.borrow_mut().push((canvas, placeholder.clone()));
     page.canvas_used.set(true);
     let handle = placeholder_object(s, placeholder)?;
-    MODULE.helper(s, page, "offscreenOf", &[s.number(f64::from(w)), s.number(f64::from(h)), handle])
+    // "transferControlToOffscreen" steps: the OffscreenCanvas inherits the canvas's language.
+    let lang = page.dom.try_borrow().ok().and_then(|dom| dom.language(canvas).ok().flatten()).unwrap_or_default();
+    MODULE.helper(s, page, "offscreenOf", &[s.number(f64::from(w)), s.number(f64::from(h)), handle, s.string(&lang)])
 }
 
 /// An `ImageBitmap` or `OffscreenCanvas` on its way to another realm or

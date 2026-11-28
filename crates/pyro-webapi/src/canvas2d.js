@@ -957,7 +957,7 @@
   class OffscreenCanvas {
     constructor(width, height) {
       if (arguments.length < 2) throw new TypeErrorC(`Failed to construct 'OffscreenCanvas': 2 arguments required, but only ${arguments.length} present.`);
-      offscreens.set(this, { width: offscreenSize(width, 'width'), height: offscreenSize(height, 'height'), context: null, renderer: null, detached: false, placeholder: null });
+      offscreens.set(this, { width: offscreenSize(width, 'width'), height: offscreenSize(height, 'height'), context: null, renderer: null, detached: false, placeholder: null, lang: natives.inheritedLang() });
     }
     get width() { return oc(this).width; }
     set width(v) { const o = live(this); o.width = offscreenSize(v, 'width'); if (o.context) natives.resizeContext(o.context, o.width, o.height); }
@@ -982,7 +982,7 @@
       // argument of a cached context is converted and then ignored).
       const space = contextSettings(options);
       if (!o.context) {
-        o.context = natives.offscreenContext(this, o.width, o.height, o.placeholder, space);
+        o.context = natives.offscreenContext(this, o.width, o.height, o.placeholder, space, o.lang);
       }
       return o.context;
     }
@@ -1322,9 +1322,10 @@
     // The ImageBitmap of `made` ([handle, width, height]).
     bitmapOf(made) { return newBitmap(made); },
     // An OffscreenCanvas showing on `placeholder` (a native handle or null).
-    offscreenOf(width, height, placeholder) {
+    offscreenOf(width, height, placeholder, lang) {
       const canvas = new OffscreenCanvas(width, height);
       oc(canvas).placeholder = placeholder;
+      if (lang !== undefined) oc(canvas).lang = lang;
       return canvas;
     },
     // [width, height, data, colorSpace] of an ImageData, or null.
