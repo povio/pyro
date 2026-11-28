@@ -23,6 +23,7 @@ use crate::values::computed::{Number, Percentage};
 use crate::values::distance::{ComputeSquaredDistance, SquaredDistance};
 use crate::values::generics::transform::{self, ToMatrix, Transform, TransformOperation};
 use crate::values::generics::transform::{Rotate, Scale, Translate};
+use crate::values::computed::length_percentage::Unpacked;
 use std::cmp;
 use std::ops::Add;
 
@@ -1128,12 +1129,8 @@ impl Animate for ComputedTransformOperation {
             (&TransformOperation::Rotate(fa), &TransformOperation::Rotate(ta)) => {
                 Ok(TransformOperation::Rotate(fa.animate(&ta, procedure)?))
             },
-            (&TransformOperation::Rotate(fa), &TransformOperation::RotateZ(ta)) => {
-                Ok(TransformOperation::Rotate(fa.animate(&ta, procedure)?))
-            },
-            (&TransformOperation::RotateZ(fa), &TransformOperation::Rotate(ta)) => {
-                Ok(TransformOperation::Rotate(fa.animate(&ta, procedure)?))
-            },
+            // pyro: `rotate()` with `rotateZ()` (different function names) falls to the
+            // `is_rotate` arm below, which gives `rotate3d(0, 0, 1, a)` as Chrome does.
             (TransformOperation::Perspective(fd), TransformOperation::Perspective(td)) => {
                 use crate::values::computed::CSSPixelLength;
                 use crate::values::generics::transform::create_perspective_matrix;
@@ -1169,6 +1166,22 @@ impl Animate for ComputedTransformOperation {
             },
             _ if self.is_translate() && other.is_translate() => {
                 let result = self.to_translate_3d().animate(&other.to_translate_3d(), procedure)?;
+                // pyro: a zero percentage left from mixing `0%` with a length is `0px` (a length that
+                // may carry a percentage only when it has one: Chrome, WPT css-transforms
+                // animation/transform-interpolation-computed-value `translateY(0%)` to `translateX(50%)`)
+                let result = match result {
+                    Self::Translate3D(x, y, z) => {
+                        let plain = |v: LengthPercentage| {
+                            if matches!(v.unpack(), Unpacked::Percentage(p) if p.0 == 0.0) {
+                                <LengthPercentage as Zero>::zero()
+                            } else {
+                                v
+                            }
+                        };
+                        Self::Translate3D(plain(x), plain(y), z)
+                    },
+                    result => result,
+                };
                 match result {
                     Self::Translate3D(x, y, _) if !self.is_3d() && !other.is_3d() => Ok(Self::Translate(x, y)),
                     _ => Ok(result),

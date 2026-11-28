@@ -2384,6 +2384,8 @@ fn containing_block_claims(
         || !matches!(b.rotate, Rotate::None)
         || !matches!(b.scale, Scale::None)
         || !matches!(b.perspective, Perspective::None)
+        // (A computed `preserve-3d` too, as `stylo_taffy::convert::establishes_fixed_containing_block`.)
+        || b.transform_style == style::computed_values::transform_style::T::Preserve3d
         || b.will_change.bits.intersects(
             WillChangeBits::TRANSFORM
                 | WillChangeBits::PERSPECTIVE

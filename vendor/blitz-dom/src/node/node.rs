@@ -1047,6 +1047,11 @@ impl Node {
             && s.get_effects().mix_blend_mode == style::computed_values::mix_blend_mode::T::Normal
             && !b.used_containment().contains(Contain::PAINT)
             && !self.applies_atomic_paint_effect()
+            // `backdrop-filter` and the CSS `clip` of a positioned box group too (css-transforms-2
+            // "grouping property values"; WPT css-transforms `preserve-3d-flat-grouping-properties`)
+            && s.get_effects().backdrop_filter.0.is_empty()
+            && !(matches!(s.get_box().position, Position::Absolute | Position::Fixed)
+                && matches!(s.get_effects().clip, style::values::generics::ClipRectOrAuto::Rect(_)))
     }
 
     /// pyro: what this element gives the 3D transforms of its children: its perspective, and

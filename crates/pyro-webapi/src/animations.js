@@ -1919,7 +1919,12 @@
       }
       const values = animatedValues(effect);
       const style = inlineStyle(target);
-      for (const [prop, value] of values) apply(setProperty, style, [prop, value]);
+      for (const [prop, value] of values) {
+        // A transform is what the engine interpolated (functions of different kinds meet in
+        // `translate()`, `rotate3d()`, `scale3d()`), not the keyframes' numbers.
+        const sampled = prop === 'transform' ? native.computedList(target, prop) : null;
+        apply(setProperty, style, [prop, sampled !== null && sampled !== 'none' ? sampled : value]);
+      }
     }
   }
   for (const type of HANDLERS) {

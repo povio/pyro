@@ -1755,6 +1755,12 @@ impl Layout {
             if holds_absolute {
                 return Some(dom.id_of(node));
             }
+            // An absolutely positioned box too: its containing block is the ancestor a transform,
+            // `preserve-3d`, filter or containment makes one, as Chromium reports it (WPT css-transforms
+            // `preserve-3d-flat-grouping-properties-containing-block`).
+            if self_position == Position::Absolute && self.computed(dom, dom.id_of(node)).contains_absolute {
+                return Some(dom.id_of(node));
+            }
             if self_static && matches!(tag, Some("td" | "th" | "table")) {
                 return Some(dom.id_of(node));
             }
@@ -6693,6 +6699,14 @@ impl Layout {
                 return value;
             }
         }
+        // pyro: an SVG element below the outermost `<svg>` has no CSS box, so its percentage
+        // `transform-origin` and `transform` resolve against the `transform-box` reference box
+        // (css-transforms-1 "transform-box"; WPT css-transforms `transform-origin-014`, `transform-percent-009`)
+        if matches!(name, "transform-origin" | "transform") {
+            if let Some(value) = self.svg_transform_value(dom, el, name) {
+                return value;
+            }
+        }
         // Resolve percentages against the renderer's actual reference box, also
         // for a sampled transition. Keep the sampled style read-only: the live
         // document must not be restyled to an intermediate animation value.
@@ -6822,6 +6836,58 @@ impl Layout {
             return v;
         }
         default_property_value(dom, el, name).to_owned()
+    }
+}
+
+impl Layout {
+    /// The resolved `transform-origin` or `transform` of an SVG element that is not the outermost
+    /// `<svg>` (a CSS box, which the engine resolves): percentages against the size of its
+    /// `transform-box` reference box, `view-box` the nearest viewport's `viewBox` (or its width and
+    /// height) and `fill-box`/`content-box` its bounding box. `None`: not such an element, a
+    /// `stroke-box`/`border-box` (the engine's answer stands), or nothing to resolve.
+    fn svg_transform_value(&self, dom: &Dom, el: NodeId, name: &str) -> Option<String> {
+        use style::values::computed::{CSSPixelLength, TransformBox};
+        let svg_name = |id: NodeId| dom.element(id).ok().is_some_and(|e| e.name.ns == markup5ever::ns!(svg));
+        if !svg_name(el) || !dom.parent_element(el).ok().flatten().is_some_and(svg_name) || self.style.has_display_none(dom, el) {
+            return None;
+        }
+        let style = self.style.stylo_style(dom, el)?;
+        let box_style = style.get_box();
+        if name == "transform" && box_style.transform.0.is_empty() {
+            return None;
+        }
+        let (width, height) = match box_style.transform_box {
+            TransformBox::ViewBox => crate::svg_geometry::user_viewport(dom, self, el)?,
+            TransformBox::FillBox | TransformBox::ContentBox => {
+                let b = crate::svg_geometry::bbox(dom, &self.style, el);
+                (b.width, b.height)
+            }
+            _ => return None,
+        };
+        let num = crate::computed::fmt_num;
+        if name == "transform-origin" {
+            let origin = &box_style.transform_origin;
+            let x = origin.horizontal.resolve(CSSPixelLength::new(width as f32)).px();
+            let y = origin.vertical.resolve(CSSPixelLength::new(height as f32)).px();
+            return Some(if origin.depth.px() == 0.0 {
+                format!("{}px {}px", num(f64::from(x)), num(f64::from(y)))
+            } else {
+                format!("{}px {}px {}px", num(f64::from(x)), num(f64::from(y)), num(f64::from(origin.depth.px())))
+            });
+        }
+        let reference = euclid::default::Rect::new(
+            euclid::default::Point2D::new(CSSPixelLength::new(0.0), CSSPixelLength::new(0.0)),
+            euclid::default::Size2D::new(CSSPixelLength::new(width as f32), CSSPixelLength::new(height as f32)),
+        );
+        let (m, _) = box_style.transform.to_transform_3d_matrix_f64(Some(&reference)).ok()?;
+        Some(if m.is_2d() {
+            format!("matrix({}, {}, {}, {}, {}, {})", num(m.m11), num(m.m12), num(m.m21), num(m.m22), num(m.m41), num(m.m42))
+        } else {
+            let c = [
+                m.m11, m.m12, m.m13, m.m14, m.m21, m.m22, m.m23, m.m24, m.m31, m.m32, m.m33, m.m34, m.m41, m.m42, m.m43, m.m44,
+            ];
+            format!("matrix3d({})", c.iter().map(|v| num(*v)).collect::<Vec<_>>().join(", "))
+        })
     }
 }
 

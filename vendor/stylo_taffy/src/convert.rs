@@ -422,6 +422,10 @@ pub fn establishes_fixed_containing_block(style: &stylo::ComputedValues) -> bool
         || !matches!(box_style.rotate, Rotate::None)
         || !matches!(box_style.scale, Scale::None)
         || !matches!(box_style.perspective, Perspective::None)
+        // pyro: a computed `preserve-3d` is a containing block for all descendants whether or not it
+        // is flattened (css-transforms-2 "transform-style"; WPT css-transforms
+        // `preserve-3d-flat-grouping-properties-containing-block`)
+        || box_style.transform_style == style::computed_values::transform_style::T::Preserve3d
     {
         return true;
     }

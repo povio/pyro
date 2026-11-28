@@ -1542,10 +1542,28 @@ fn sample_property(
                 },
                 resolved.allow_size_keywords,
             )
+            // pyro: a transform between lists whose matrices cannot be decomposed (a singular
+            // `matrix3d()`) does not interpolate (css-transforms-1 "Interpolation of matrices"), as
+            // `transition_value` has it; Stylo's deferred `interpolatematrix()` of it would paint as identity.
+            .ok()
+            .filter(|value| !undecomposable_transform(value))
             // (`display` to or from `none` interpolates in Stylo's `Animate for Display`, on with
             // `layout.css.display-animations.enabled`, `document.rs` `init_stylo_prefs`.)
-            .unwrap_or_else(|_| if transformed < 0.5 { start.value.clone() } else { end.value.clone() }),
+            .unwrap_or_else(|| if transformed < 0.5 { start.value.clone() } else { end.value.clone() }),
     )
+}
+
+/// Whether `value` is a transform with a deferred `interpolatematrix()` / `accumulatematrix()` whose two
+/// lists need no reference box: Stylo deferred it because a matrix would not decompose.
+fn undecomposable_transform(value: &AnimationValue) -> bool {
+    use style::values::generics::transform::TransformOperation as Op;
+    let AnimationValue::Transform(transform) = value else { return false };
+    transform.0.iter().any(|op| match op {
+        Op::InterpolateMatrix { from_list, to_list, .. } | Op::AccumulateMatrix { from_list, to_list, .. } => {
+            from_list.to_transform_3d_matrix_f64(None).is_ok() && to_list.to_transform_3d_matrix_f64(None).is_ok()
+        }
+        _ => false,
+    })
 }
 
 /// The element's sampled blocks, for `TElement::animation_rule` and

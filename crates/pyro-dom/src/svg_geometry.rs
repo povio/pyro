@@ -1695,7 +1695,7 @@ fn length_context(dom: &Dom, layout: &crate::layout::Layout, el: NodeId) -> crat
     }
 }
 
-fn user_viewport(dom: &Dom, layout: &crate::layout::Layout, el: NodeId) -> Option<(f64, f64)> {
+pub(crate) fn user_viewport(dom: &Dom, layout: &crate::layout::Layout, el: NodeId) -> Option<(f64, f64)> {
     let mut ancestor = dom.parent_element(el).ok()?;
     let mut viewports = Vec::new();
     let mut basis = (f64::from(layout.inner_width()), f64::from(layout.inner_height()));
