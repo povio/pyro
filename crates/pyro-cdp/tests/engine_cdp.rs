@@ -3950,6 +3950,9 @@ mod accessibility;
 #[path = "engine_cdp/frames.rs"]
 mod frames;
 
+#[path = "engine_cdp/display_capture.rs"]
+mod display_capture;
+
 #[path = "engine_cdp/layout_text.rs"]
 mod layout_text;
 

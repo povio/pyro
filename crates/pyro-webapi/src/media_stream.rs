@@ -65,7 +65,8 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     native.set_atom("displayFrame", display.value())?;
     // displayViewport(): [width, height] of the viewport within the capture limits.
     let viewport = s.function("displayViewport", |s, _, _| {
-        let (w, h) = display_viewport(&crate::target::page_of(s)?);
+        let page = crate::target::page_of(s)?;
+        let (w, h) = display_viewport(&page);
         Ok(s.array(&[s.number(f64::from(w)), s.number(f64::from(h))])?.value())
     })?;
     native.set_atom("displayViewport", viewport.value())?;
