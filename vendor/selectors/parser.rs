@@ -55,6 +55,20 @@ pub trait PseudoElement: Sized + ToCss {
         false
     }
 
+    /// pyro: whether other pseudo-elements may follow this one in a selector as they follow an
+    /// element-backed one (`::picker(select)::before`), though the engine does not style it as an
+    /// element-backed pseudo-element (that decides inheritance, which this does not change).
+    fn allows_pseudo_element_after(&self) -> bool {
+        false
+    }
+
+    /// pyro: whether this pseudo-element accepts the highlight state pseudo-class `:current`
+    /// (`::search-text:current`, CSS Pseudo-Elements 4 § 3.6) but none of the other state
+    /// pseudo-classes `accepts_state_pseudo_classes` stands for.
+    fn accepts_highlight_state(&self) -> bool {
+        false
+    }
+
     /// Whether this pseudo-element is ::before or ::after pseudo element,
     /// which are treated specially when deciding what can come after them.
     /// https://drafts.csswg.org/css-pseudo-4/#generated-content
@@ -84,6 +98,12 @@ pub trait NonTSPseudoClass: Sized + ToCss {
     ///
     /// https://drafts.csswg.org/selectors-4/#useraction-pseudos
     fn is_user_action_state(&self) -> bool;
+
+    /// pyro: whether this is `:current`, which is valid only after a pseudo-element that
+    /// `accepts_highlight_state`.
+    fn is_highlight_state(&self) -> bool {
+        false
+    }
 
     fn visit<V>(&self, _visitor: &mut V) -> bool
     where
@@ -156,6 +176,10 @@ bitflags! {
         /// Whether we've parsed a pseudo-element which is in a pseudo-element tree (i.e. it is a
         /// descendant pseudo of a pseudo-element root).
         const IN_PSEUDO_ELEMENT_TREE = 1 << 9;
+
+        /// pyro: whether we've parsed a pseudo-element that accepts `:current` and no other
+        /// state pseudo-class (`::search-text`). `AFTER_NON_STATEFUL_PSEUDO_ELEMENT` is set too.
+        const AFTER_HIGHLIGHT_STATE_PSEUDO = 1 << 10;
     }
 }
 
@@ -173,6 +197,8 @@ impl SelectorParsingState {
     #[inline]
     fn allows_non_functional_pseudo_classes(self) -> bool {
         !self.intersects(Self::AFTER_SLOTTED | Self::AFTER_NON_STATEFUL_PSEUDO_ELEMENT)
+            // (`parse_simple_pseudo_class` then lets `:current` and nothing else through.)
+            || (self.intersects(Self::AFTER_HIGHLIGHT_STATE_PSEUDO) && !self.intersects(Self::AFTER_SLOTTED))
     }
 
     #[inline]
@@ -3450,7 +3476,7 @@ where
                 builder.push_simple_selector(Component::Slotted(selector));
             },
             SimpleSelectorParseResult::PseudoElement(p) => {
-                if p.parses_as_element_backed() {
+                if p.parses_as_element_backed() || p.allows_pseudo_element_after() {
                     state.insert(SelectorParsingState::AFTER_PART_LIKE);
                 } else {
                     state.insert(SelectorParsingState::AFTER_NON_ELEMENT_BACKED_PSEUDO);
@@ -3460,11 +3486,15 @@ where
                 }
                 if !p.accepts_state_pseudo_classes() {
                     state.insert(SelectorParsingState::AFTER_NON_STATEFUL_PSEUDO_ELEMENT);
+                    if p.accepts_highlight_state() {
+                        state.insert(SelectorParsingState::AFTER_HIGHLIGHT_STATE_PSEUDO);
+                    }
                 } else {
                     // pyro: user action and state pseudo-classes apply to the LAST pseudo-element
                     // of a chain, so a stateful one after a non-stateful one (`::column::scroll-marker:hover`)
                     // takes them again.
                     state.remove(SelectorParsingState::AFTER_NON_STATEFUL_PSEUDO_ELEMENT);
+                    state.remove(SelectorParsingState::AFTER_HIGHLIGHT_STATE_PSEUDO);
                 }
                 if p.is_in_pseudo_element_tree() {
                     state.insert(SelectorParsingState::IN_PSEUDO_ELEMENT_TREE);
@@ -3843,8 +3873,18 @@ where
     }
 
     let pseudo_class = P::parse_non_ts_pseudo_class(parser, name)?;
+    // pyro: after a highlight pseudo-element that takes it (`::search-text:current`) `:current` is
+    // the one state pseudo-class valid, and after no other pseudo-element is it (`::part(x):current`
+    // is invalid, as in Chrome; on its own it is a valid pseudo-class).
+    let after_highlight_state = state.intersects(SelectorParsingState::AFTER_HIGHLIGHT_STATE_PSEUDO);
+    if pseudo_class.is_highlight_state() != after_highlight_state
+        && (after_highlight_state || state.intersects(SelectorParsingState::AFTER_PSEUDO))
+    {
+        return Err(ParseError::custom(SelectorParseErrorKind::InvalidState));
+    }
     if state.intersects(SelectorParsingState::AFTER_NON_ELEMENT_BACKED_PSEUDO)
         && !pseudo_class.is_user_action_state()
+        && !after_highlight_state
     {
         return Err(ParseError::custom(SelectorParseErrorKind::InvalidState));
     }

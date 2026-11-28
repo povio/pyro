@@ -96,6 +96,14 @@ pub enum PseudoElement {
     WebkitScrollbarButton,
     WebkitScrollbarCorner,
     WebkitResizer,
+    /// pyro: a `::-webkit-<name>` Chrome does not implement, in its lowercase name (the
+    /// identifier, unescaped). Valid so a rule that names one keeps its other selectors
+    /// (Selectors 4 § 3.3 compat; WPT css/selectors/webkit-pseudo-element); it styles nothing.
+    UnknownWebkit(#[ignore_malloc_size_of = "Atom"] Atom),
+    /// pyro: WebVTT's `::cue` without an argument, valid wherever a pseudo-element is (it follows
+    /// `::part()`, WPT css-shadow part/pseudo-elements-after-part); no cue is rendered, so it styles
+    /// nothing. (`::cue(<selector>)` is the DOM's own selector parser's, `select.rs`.)
+    Cue,
 
     // Implemented pseudos. These pseudo elements are representing the
     // elements within an UA shadow DOM, and matching the elements with
@@ -252,6 +260,11 @@ impl ToCss for PseudoElement {
             WebkitScrollbarButton => "::-webkit-scrollbar-button",
             WebkitScrollbarCorner => "::-webkit-scrollbar-corner",
             WebkitResizer => "::-webkit-resizer",
+            Cue => "::cue",
+            UnknownWebkit(ref name) => {
+                dest.write_str("::")?;
+                return serialize_identifier(name, dest);
+            },
             ColorSwatch => "::color-swatch",
             FileSelectorButton => "::file-selector-button",
             Placeholder => "::placeholder",
@@ -280,6 +293,19 @@ impl ::selectors::parser::PseudoElement for PseudoElement {
         matches!(self, Self::DetailsContent)
     }
 
+    // pyro: `::picker(select)` is followed by the pseudo-elements of its own boxes and by another
+    // `::picker(select)` (`::picker(select)::before`, WPT css-forms parsing/picker-select-pseudo-element)
+    // but is not styled as an element-backed pseudo-element (`is_element_backed`).
+    fn allows_pseudo_element_after(&self) -> bool {
+        matches!(self, Self::PickerSelect)
+    }
+
+    // pyro: `::search-text:current` (the match find-in-page is on, CSS Pseudo-Elements 4 § 3.6) is
+    // the one state pseudo-class a highlight pseudo-element takes; it never matches here.
+    fn accepts_highlight_state(&self) -> bool {
+        matches!(self, Self::SearchText)
+    }
+
     // pyro: `::before::marker` and `::after::marker` (CSS Pseudo-Elements 4 § 4.1): the marker
     // of a `::before` or `::after` box that is a list item.
     fn valid_after_before_or_after(&self) -> bool {
@@ -297,7 +323,7 @@ impl ::selectors::parser::PseudoElement for PseudoElement {
     // does not (`::column:hover` is invalid, Multi-column 2 § 4.8): `::column::scroll-marker:target-current`
     // stays valid because the selector parser lets a stateful pseudo-element clear the flag.
     fn accepts_state_pseudo_classes(&self) -> bool {
-        self.is_in_pseudo_element_tree() || self.is_scroll_marker() || self.is_scroll_button() || matches!(self, Self::FileSelectorButton | Self::WebkitScrollbar | Self::WebkitScrollbarThumb | Self::WebkitScrollbarTrack | Self::WebkitScrollbarTrackPiece | Self::WebkitScrollbarButton | Self::WebkitScrollbarCorner | Self::WebkitResizer)
+        self.is_in_pseudo_element_tree() || self.is_scroll_marker() || self.is_scroll_button() || matches!(self, Self::UnknownWebkit(_) | Self::FileSelectorButton | Self::WebkitScrollbar | Self::WebkitScrollbarThumb | Self::WebkitScrollbarTrack | Self::WebkitScrollbarTrackPiece | Self::WebkitScrollbarButton | Self::WebkitScrollbarCorner | Self::WebkitResizer)
     }
 
     // pyro: `::slotted()` can be followed by a tree-abiding pseudo-element (CSS Scoping 1 § 3.2.2),
@@ -305,17 +331,27 @@ impl ::selectors::parser::PseudoElement for PseudoElement {
     // (`::slotted(span)::before`, `::slotted(*)::placeholder`). Upstream (the trait's default)
     // dropped such rules. `::backdrop` is tree-abiding too (CSS Position 4 § 4.3; WPT css-position
     // `backdrop-tree-abiding-slotted`).
+    //
+    // pyro: and the pseudo-elements CSS Forms 1 and CSS Overflow 5 add (`::slotted(*)::checkmark`,
+    // `::picker-icon`, `::picker(select)`, `::scroll-marker-group`, `::scroll-marker`,
+    // `::scroll-button()`; WPT css-shadow slotted-parsing).
     fn valid_after_slotted(&self) -> bool {
-        matches!(
-            self,
-            Self::Before
-                | Self::After
-                | Self::Marker
-                | Self::Backdrop
-                | Self::Placeholder
-                | Self::FileSelectorButton
-                | Self::DetailsContent
-        )
+        self.is_scroll_button()
+            || matches!(
+                self,
+                Self::Before
+                    | Self::After
+                    | Self::Marker
+                    | Self::Backdrop
+                    | Self::Placeholder
+                    | Self::FileSelectorButton
+                    | Self::DetailsContent
+                    | Self::Checkmark
+                    | Self::PickerIcon
+                    | Self::PickerSelect
+                    | Self::ScrollMarkerGroup
+                    | Self::ScrollMarker
+            )
     }
 }
 
@@ -399,7 +435,7 @@ impl PseudoElement {
     /// Whether this is an unknown ::-webkit- pseudo-element.
     #[inline]
     pub fn is_unknown_webkit_pseudo_element(&self) -> bool {
-        false
+        matches!(self, PseudoElement::UnknownWebkit(_))
     }
 
     /// Whether this pseudo-element is the ::marker pseudo.
@@ -581,6 +617,8 @@ impl PseudoElement {
             | PseudoElement::WebkitScrollbarButton
             | PseudoElement::WebkitScrollbarCorner
             | PseudoElement::WebkitResizer
+            | PseudoElement::UnknownWebkit(_)
+            | PseudoElement::Cue
             | PseudoElement::Highlight(_) => PseudoElementCascadeType::Lazy,
             PseudoElement::ServoAnonymousBox
             | PseudoElement::ServoAnonymousTable
@@ -741,6 +779,9 @@ pub enum NonTSPseudoClass {
     AnyLink,
     Autofill,
     Checked,
+    /// pyro: `:current` (Selectors 4 § 12.2): on its own, or as the state of `::search-text`
+    /// (the match find-in-page is on); it never matches (no find-in-page, no timeline).
+    Current,
     /// The :state` pseudo-class.
     CustomState(CustomState),
     Default,
@@ -754,6 +795,11 @@ pub enum NonTSPseudoClass {
     FocusWithin,
     FocusVisible,
     Fullscreen,
+    /// pyro: `:future` and `:past` (the timeline states of WebVTT cues) and `:xr-overlay` parse as
+    /// Chrome's selector parser takes them and match nothing: no cue is rendered and no element is
+    /// the overlay of an immersive XR session. (`:playing`, `:paused` and `:picture-in-picture`
+    /// are left to the features whose state they match: media, Picture-in-Picture.)
+    Future,
     Hover,
     InRange,
     Indeterminate,
@@ -779,6 +825,7 @@ pub enum NonTSPseudoClass {
     Optional,
     OutOfRange,
     PictureInPicture,
+    Past,
     PlaceholderShown,
     PopoverOpen,
     ReadOnly,
@@ -801,6 +848,7 @@ pub enum NonTSPseudoClass {
     UserValid,
     Valid,
     Visited,
+    XrOverlay,
 }
 
 impl ::selectors::parser::NonTSPseudoClass for NonTSPseudoClass {
@@ -828,6 +876,11 @@ impl ::selectors::parser::NonTSPseudoClass for NonTSPseudoClass {
                 | NonTSPseudoClass::Enabled
                 | NonTSPseudoClass::Disabled
         )
+    }
+
+    #[inline]
+    fn is_highlight_state(&self) -> bool {
+        matches!(*self, NonTSPseudoClass::Current)
     }
 
     fn visit<V>(&self, _: &mut V) -> bool {
@@ -866,6 +919,7 @@ impl ToCss for NonTSPseudoClass {
             Self::AnyLink => ":any-link",
             Self::Autofill => ":autofill",
             Self::Checked => ":checked",
+            Self::Current => ":current",
             Self::CustomState(ref state) => {
                 dest.write_str(":state(")?;
                 state.0.to_css(dest)?;
@@ -879,6 +933,7 @@ impl ToCss for NonTSPseudoClass {
             Self::FocusVisible => ":focus-visible",
             Self::FocusWithin => ":focus-within",
             Self::Fullscreen => ":fullscreen",
+            Self::Future => ":future",
             Self::Hover => ":hover",
             Self::InRange => ":in-range",
             Self::Indeterminate => ":indeterminate",
@@ -895,6 +950,7 @@ impl ToCss for NonTSPseudoClass {
             Self::Optional => ":optional",
             Self::OutOfRange => ":out-of-range",
             Self::PictureInPicture => ":picture-in-picture",
+            Self::Past => ":past",
             Self::PlaceholderShown => ":placeholder-shown",
             Self::InterestSource => ":interest-source",
             Self::InterestTarget => ":interest-target",
@@ -914,6 +970,7 @@ impl ToCss for NonTSPseudoClass {
             Self::UserValid => ":user-valid",
             Self::Valid => ":valid",
             Self::Visited => ":visited",
+            Self::XrOverlay => ":xr-overlay",
             Self::Lang(_) | Self::Dir(_) | Self::HasSlotted(_) => unreachable!(),
         })
     }
@@ -968,7 +1025,11 @@ impl NonTSPseudoClass {
             Self::UserValid => ElementState::USER_VALID,
             Self::Valid => ElementState::VALID,
             Self::Visited => ElementState::VISITED,
-            Self::CustomState(_)
+            Self::Current
+            | Self::Future
+            | Self::Past
+            | Self::XrOverlay
+            | Self::CustomState(_)
             | Self::ScrollbarVertical
             | Self::ScrollbarHorizontal
             | Self::Lang(_)
@@ -1073,6 +1134,7 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
             // pseudo-classes/autofill.html); it serializes as `:autofill`.
             "autofill" | "-webkit-autofill" => NonTSPseudoClass::Autofill,
             "checked" => NonTSPseudoClass::Checked,
+            "current" => NonTSPseudoClass::Current,
             "default" => NonTSPseudoClass::Default,
             "defined" => NonTSPseudoClass::Defined,
             "disabled" => NonTSPseudoClass::Disabled,
@@ -1081,6 +1143,7 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
             "focus-visible" => NonTSPseudoClass::FocusVisible,
             "focus-within" => NonTSPseudoClass::FocusWithin,
             "fullscreen" => NonTSPseudoClass::Fullscreen,
+            "future" => NonTSPseudoClass::Future,
             "hover" => NonTSPseudoClass::Hover,
             "in-range" => NonTSPseudoClass::InRange,
             "indeterminate" => NonTSPseudoClass::Indeterminate,
@@ -1091,6 +1154,7 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
             "optional" => NonTSPseudoClass::Optional,
             "out-of-range" => NonTSPseudoClass::OutOfRange,
             "picture-in-picture" => NonTSPseudoClass::PictureInPicture,
+            "past" => NonTSPseudoClass::Past,
             "placeholder-shown" => NonTSPseudoClass::PlaceholderShown,
             "popover-open" => NonTSPseudoClass::PopoverOpen,
             "interest-source" => NonTSPseudoClass::InterestSource,
@@ -1110,6 +1174,7 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
             "user-valid" => NonTSPseudoClass::UserValid,
             "valid" => NonTSPseudoClass::Valid,
             "visited" => NonTSPseudoClass::Visited,
+            "xr-overlay" => NonTSPseudoClass::XrOverlay,
             "-moz-inert" => {
                 if !self.in_user_agent_stylesheet() {
                     return Err(ParseError::custom(
@@ -1213,6 +1278,7 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
             "grammar-error" => GrammarError,
             "search-text" => SearchText,
             "checkmark" => Checkmark,
+            "cue" => Cue,
             "view-transition" => ViewTransition,
             "details-content" => DetailsContent,
             "color-swatch" => ColorSwatch,
@@ -1279,7 +1345,18 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
                 }
                 ServoTableWrapper
             },
-            _ => return Err(ParseError::custom(SelectorParseErrorKind::UnexpectedIdent))
+            // pyro: Blink and Gecko take any `::-webkit-<ident>` and match nothing with it (Blink
+            // not in `@supports selector()`).
+            _ => {
+                if !self.for_supports_rule
+                    && name.len() > 8
+                    && name.get(..8).is_some_and(|prefix| prefix.eq_ignore_ascii_case("-webkit-"))
+                {
+                    UnknownWebkit(Atom::from(name.to_ascii_lowercase().as_str()))
+                } else {
+                    return Err(ParseError::custom(SelectorParseErrorKind::UnexpectedIdent))
+                }
+            }
 
         };
 

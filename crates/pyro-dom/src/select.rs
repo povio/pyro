@@ -353,6 +353,13 @@ impl<'i> selectors::parser::Parser<'i> for SelParser<'_> {
         if !KNOWN_PSEUDO_ELEMENTS.contains(&lower.as_str()) && !lower.starts_with("-webkit-") {
             return Err(ParseError::custom(SelectorParseErrorKind::UnsupportedPseudoClassOrElement));
         }
+        // The name is the identifier unescaped: `::-webkit-\ x` serializes with its escape.
+        if lower.starts_with("-webkit-") {
+            let mut text = String::new();
+            cssparser::serialize_identifier(&lower, &mut text)
+                .map_err(|_| ParseError::custom(SelectorParseErrorKind::UnsupportedPseudoClassOrElement))?;
+            return Ok(PseudoElement(text));
+        }
         Ok(PseudoElement(lower))
     }
     fn parse_functional_pseudo_element(

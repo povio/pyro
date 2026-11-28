@@ -1299,6 +1299,45 @@ mod tests {
         }
     }
 
+    /// Selectors the pseudo-element and pseudo-class tables of Stylo's parser take (WPT css-forms
+    /// `parsing/*-pseudo-element`, css-shadow `slotted-parsing`, `part/pseudo-*-after-part`,
+    /// css-pseudo `highlight-pseudos-search-text`, css/selectors `webkit-pseudo-element`).
+    #[test]
+    fn pseudo_element_and_state_selectors_parse_and_serialize() {
+        let ns = Vec::new();
+        for (input, expected) in [
+            ("::slotted(*)::checkmark", "::slotted(*)::checkmark"),
+            ("::slotted(*)::picker-icon", "::slotted(*)::picker-icon"),
+            ("::slotted(select)::picker(select)", "::slotted(select)::picker(select)"),
+            ("::slotted(*)::scroll-button(up)", "::slotted(*)::scroll-button(up)"),
+            ("::picker(select)::before", "::picker(select)::before"),
+            ("::picker(select)::picker(select)", "::picker(select)::picker(select)"),
+            ("::search-text:current", "::search-text:current"),
+            ("::search-text:not(:current)", "::search-text:not(:current)"),
+            ("::part(a)::cue", "::part(a)::cue"),
+            ("::part(a):future", "::part(a):future"),
+            ("span::-webkit-foo:hover", "span::-webkit-foo:hover"),
+            ("::-WeBkIt-sOmEtHiNg", "::-webkit-something"),
+            ("::-webkit-\\ escaped", "::-webkit-\\ escaped"),
+        ] {
+            assert_eq!(normalize_selector(input, &ns).as_deref(), Some(expected), "{input}");
+        }
+        for input in [
+            "::search-text:hover",
+            "::search-text:past",
+            "::search-text:current(*)",
+            "::part(a):current",
+            "::picker(select) *",
+            "::slotted(*)::picker(select)::slotted(*)",
+            "::slotted(select)::picker",
+            "::before::picker(select)",
+            "::-webkit-foo::before",
+            "::-webkitfoo",
+        ] {
+            assert_eq!(normalize_selector(input, &ns), None, "{input}");
+        }
+    }
+
     #[test]
     fn leading_imports_are_the_ones_a_browser_fetches() {
         assert_eq!(

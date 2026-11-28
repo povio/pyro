@@ -413,7 +413,8 @@ fn cue_selector_supported(text: &str) -> Option<bool> {
     if !arg.to_ascii_lowercase().contains("::cue") {
         return None;
     }
-    Some(crate::select::parse_selectors(arg).is_ok())
+    // (Either parser: `::part(x)::cue` is Stylo's, `::cue(b)` the DOM's.)
+    Some(crate::select::parse_selectors(arg).is_ok() || select::parse(arg).is_some())
 }
 
 pub use style::selector_parser::PseudoElement;
