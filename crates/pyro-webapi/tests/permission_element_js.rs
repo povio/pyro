@@ -51,6 +51,8 @@ impl PageHooks for Hooks {
 }
 
 struct Env {
+    /// (Drops last: the switch of the process stays on for as long as the test uses the environment.)
+    _fake: Option<crate::support::FakeMediaDevices>,
     _engine: Engine,
     page: Rc<PageDom>,
     main: Realm,
@@ -94,7 +96,7 @@ fn env(html: &str) -> Env {
         let s = realm.scope().unwrap();
         install(&s, page.clone()).unwrap();
     }
-    Env { _engine: engine, page, main: realm, hooks }
+    Env { _fake: None, _engine: engine, page, main: realm, hooks }
 }
 
 impl Env {
@@ -136,10 +138,11 @@ impl Env {
 /// A camera whose permission the user granted, the click's position (the middle of the element)
 /// and an event log of the page.
 fn camera_page(extra: &str) -> (Env, f64, f64) {
-    set_fake_media_devices(true);
-    let e = env(&format!(
+    let fake = crate::support::FakeMediaDevices::set(true);
+    let mut e = env(&format!(
         "<body style='margin:0'><camera id=c style='position:absolute;left:100px;top:100px;{extra}'></camera></body>"
     ));
+    e._fake = Some(fake);
     let services = e.page.context_services();
     services.set(None, "camera", PermissionSetting::Granted);
     services.set(None, "microphone", PermissionSetting::Granted);

@@ -29,7 +29,7 @@
   const NumberC = Number;
   const setTimeoutC = setTimeout;
   const clearTimeoutC = clearTimeout;
-  const perfNow = () => performance.now();
+  const perfNow = () => native.now();
   const queue = (f) => {
     setTimeoutC(f, 0);
   };

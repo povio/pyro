@@ -262,6 +262,9 @@ fn create<'s>(s: &Scope<'s>, options: Value<'s>) -> JsResult<Value<'s>> {
 fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     let native = s.object();
     native.set_atom("create", s.function("create", |s, _, a| create(s, a.get(0)))?.value())?;
+    // The document's clock (`performance.now()`'s), read natively: the page may have replaced `performance`.
+    let now = s.function("now", |s, _, _| Ok(s.number(crate::event::page_now_ms(&*crate::target::page_of(s)?))))?;
+    native.set_atom("now", now.value())?;
     // What this build can encode: MediaRecorder.isTypeSupported() answers from it.
     let can_video = s.function("canVideo", |s, _, _| {
         Ok(s.boolean(video::PacketEncoder::supports(&video_config("42c0", 30, 320, 240, 1_000_000, 30.))))

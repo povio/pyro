@@ -46,6 +46,11 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     let native = s.object();
     let active = s.function("active", |s, _, _| Ok(s.boolean(crate::target::page_of(s)?.is_fully_active())))?;
     native.set_atom("active", active.value())?;
+    // now(): the document's clock, `performance.now()`'s (`Event.timeStamp`'s): read natively, so that a page
+    // that deleted or replaced `performance` (or has none, as an embedder's window may not) cannot make a track's
+    // statistics, a fake camera's frame index or a stream throw a ReferenceError out of this module.
+    let now = s.function("now", |s, _, _| Ok(s.number(crate::event::page_now_ms(&*crate::target::page_of(s)?))))?;
+    native.set_atom("now", now.value())?;
     let fake = s.function("fakeDevices", |s, _, _| Ok(s.boolean(crate::media_devices::fake_devices())))?;
     native.set_atom("fakeDevices", fake.value())?;
     // policy(feature): whether the document's permissions policy lets it use `feature` (`camera`,
