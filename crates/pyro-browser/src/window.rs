@@ -578,8 +578,10 @@ impl JsClass for Window {
         def.getter("originAgentCluster", |s, w| {
             // This window's document's origin (`opaque:...` for an opaque one), whichever realm asks.
             let origin = w.target.page.origin_key();
+            // (A cross-origin isolated document is always origin-keyed: HTML "obtain a similar-origin window agent".)
             let keyed = origin.starts_with("opaque")
                 || w.target.page.has_opaque_origin()
+                || w.target.page.cross_origin_isolated()
                 || w.frames.upgrade().is_some_and(|host| host.origin_keyed(&origin));
             Ok(s.boolean(keyed))
         });

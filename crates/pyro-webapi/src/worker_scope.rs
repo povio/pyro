@@ -970,7 +970,9 @@ fn set_up(event_loop: &EventLoop<WorkerLoop>, start: WorkerStart) -> JsResult<(W
     // whose COEP does not suit an isolated owner failed to load above); a shared or service worker is in a
     // cluster of its own, isolated by its own script response's COEP (`require-corp` or `credentialless`) in a
     // secure context. Decided before the realm exists, for what the realm exposes.
+    // (A `data:` worker has an opaque origin and is never isolated, as in Chrome.)
     let worker_secure = pyro_net::is_potentially_trustworthy_url(&url)
+        && start.url.scheme() != "data"
         && (start.creator_secure || start.shared_worker || start.service.is_some());
     page.set_cross_origin_isolated(
         worker_secure
