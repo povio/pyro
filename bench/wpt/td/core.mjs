@@ -324,10 +324,22 @@ async function actions(env, sources) {
   }
 }
 
+// WebDriver queues a session's input commands: Perform Actions, Element Send Keys and Element Click of one page run
+// one after the other, so a sequence the test did not await (`sendPasteShortcutKey()` is called without `await`, and
+// the page goes on once its event has come) finishes its key-ups before the next sequence presses its keys. Without
+// the queue those stale `Meta` and `v` releases landed between the next sequence's key-downs and its paste never
+// happened (WPT clipboard-apis clipboard-copy-selection-line-break). Per page; a failed command does not stop it.
+function serial(ctx, run) {
+  const q = ctx.state('input-queue', () => ({ tail: Promise.resolve() }));
+  const mine = q.tail.then(run);
+  q.tail = mine.catch(() => {});
+  return mine;
+}
+
 const keyboardOf = (ctx) => keyboard(ctx.page, ctx.session, ctx.shared('kbd-held', () => new Set()));
 
 export const commands = {
-  async click(ctx, c) {
+  click: (ctx, c) => serial(ctx, async () => {
     if (c.at.window) {
       // An element of a popup this page opened (testdriver-vendor.js `center`): click in that page's viewport.
       const page = await ctx.windowPage({ window: c.at.window });
@@ -338,19 +350,19 @@ export const commands = {
     const m = c.at.frame === undefined ? await ctx.off() : await frameMap(await markedFrame(ctx.page, c.at.frame));
     const at = apply(m, c.at.x, c.at.y);
     await ctx.page.mouse.click(at.x, at.y);
-  },
-  async send_keys(ctx, c) {
+  }),
+  send_keys: (ctx, c) => serial(ctx, async () => {
     await ctx.off();
     await sendKeys(keyboardOf(ctx), c.keys);
-  },
-  async actions(ctx, c) {
+  }),
+  actions: (ctx, c) => serial(ctx, async () => {
     const off = await ctx.off();
     const touch = async (type, touchPoints) => (await ctx.session()).send('Input.dispatchTouchEvent', { type, touchPoints });
     await actions({
       page: ctx.page, frame: ctx.frame, off, touch, session: ctx.session, kbd: keyboardOf(ctx), frameOf: (id) => markedFrame(ctx.page, id),
       touchState: ctx.state('touch', () => new Map()), devices: ctx.state('pointers', () => new Map()),
     }, c.sources);
-  },
+  }),
   async delete_all_cookies(ctx) {
     await ctx.off();
     await ctx.context.clearCookies();
