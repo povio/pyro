@@ -3947,7 +3947,12 @@ pub fn corp_check(req: &Request, url: &Url, headers: &HeaderMap) -> Result<(), N
     let violation = |report: &CorpReport, report_only| CorpViolation {
         kind: "corp",
         blocked_url: report.first_url.as_ref().unwrap_or(&req.url).as_str().to_owned(),
-        destination: Some(crate::referrer::fetch_dest(req.destination)),
+        // The report body carries the Fetch request destination (HTML § 7.1.4), where a fetch(),
+        // XHR or EventSource has the empty string; `Sec-Fetch-Dest`'s "empty" is only the header's word.
+        destination: Some(match crate::referrer::fetch_dest(req.destination) {
+            "empty" => "",
+            destination => destination,
+        }),
         report_only,
     };
     if let Some(report) = report.filter(|r| r.report_only != EmbedderPolicy::UnsafeNone) {
