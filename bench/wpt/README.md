@@ -679,6 +679,9 @@ pages, reftests 27,802 -> 28,219, crashtests 2,031 -> 2,076 (with `--dirs all`).
   reaches the names through a forward proxy (`startProxy()`) that every context gets as its `proxyServer`: it
   connects any host a request names to 127.0.0.1 on the same port, what wptrunner's `--host-resolver-rules` does for
   Chrome. Contexts ignore certificate errors (WPT's test CA).
+- A tunnel to the default https port (443) reaches wptserve's https port: what wptrunner's
+  `<meta name=pac content=/fedcm/support/proxy.sub.pac>` does for Chrome, since FedCM fetches the identity provider's
+  well-known file from `https://<site>/.well-known/web-identity` (no port).
 - Every port is picked free per run; subtest names that hold one are recorded with wptserve's default port (8000,
   8001, 8443, 8444, 8888, 8889), as `serve.mjs`'s origin already is.
 - `testharnessreport.js` is ours (a file alias in the generated config), as wptrunner serves its own.

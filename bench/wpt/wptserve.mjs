@@ -237,7 +237,10 @@ const rawHead = (method, target, raw) => {
   return Buffer.from(lines.join('\r\n') + '\r\n\r\n', 'latin1');
 };
 
-export function startProxy() {
+// `defaultHttps`: wptserve's https port, which a tunnel to the default https port (443) reaches. A test that needs
+// what wptrunner gives Chrome with `<meta name=pac content=/fedcm/support/proxy.sub.pac>` (FedCM's well-known file is
+// at the default port of the identity provider's site: https://<site>/.well-known/web-identity) gets it for every page.
+export function startProxy({ defaultHttps } = {}) {
   const agent = new http.Agent({ keepAlive: true, maxSockets: 256 });
   // insecureHTTPParser for the browser's side only: header values with control characters, and header names as the
   // browser spelled them (rawHeaders; req.headers lowercases), go through to wptserve, which echoes both
@@ -311,7 +314,8 @@ export function startProxy() {
     sock.on('data', (c) => up.write(c));
   });
   server.on('connect', (req, sock, head) => {
-    const port = Number(req.url.split(':').pop()) || 443;
+    const asked = Number(req.url.split(':').pop()) || 443;
+    const port = asked === 443 && defaultHttps ? defaultHttps : asked;
     let open = false;
     const up = net.connect(port, '127.0.0.1', () => {
       open = true;
