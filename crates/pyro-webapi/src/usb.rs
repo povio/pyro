@@ -436,3 +436,40 @@ pub(crate) fn dispose(page: &PageDom) {
 pub(crate) fn thread_leftover() -> Option<&'static str> {
     ROUTES.with(|routes| !routes.borrow().is_empty()).then_some("usb::ROUTES")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pending(route: &Route) -> usize {
+        route.inbox.lock().unwrap().len()
+    }
+
+    #[test]
+    fn a_device_reaches_every_route_and_goes_with_its_owner() {
+        let hub = UsbHub::default();
+        let (a, b) = (hub.register(None), hub.register(None));
+        let (id, wake) = hub.add(a.id, "{}".into());
+        assert_eq!(wake.len(), 2);
+        assert_eq!((pending(&a), pending(&b)), (1, 1));
+        assert_eq!(hub.list_json(), "[[1,{}]]");
+        // A context that made a USBDevice for it goes away: the adding context hears `Closed`.
+        hub.wrap(b.id, id);
+        let wake = hub.unregister(b.id);
+        assert_eq!(wake.len(), 1);
+        assert!(matches!(a.inbox.lock().unwrap().back(), Some(Notice::Closed(closed)) if *closed == id));
+        // The owner goes away: so does the device.
+        hub.unregister(a.id);
+        assert_eq!(hub.list_json(), "[]");
+    }
+
+    #[test]
+    fn reset_removes_only_the_devices_of_its_owner() {
+        let hub = UsbHub::default();
+        let (a, b) = (hub.register(None), hub.register(None));
+        hub.add(a.id, "{}".into());
+        hub.add(b.id, "{}".into());
+        assert_eq!(hub.remove_all(a.id).len(), 2);
+        assert_eq!(hub.list_json(), "[[2,{}]]");
+    }
+}
