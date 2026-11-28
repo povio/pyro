@@ -4538,7 +4538,7 @@ impl Layout {
         let Ok(nodes) = dom.descendants(scroller.unwrap_or(doc)) else { return unchanged };
         // One snap area: its box `r` (client coordinates) grown by its `scroll-margin`s `margins`
         // (top, right, bottom, left) and aligned as `align` says.
-        let mut push_area = |id: NodeId, r: Rect, margins: [f64; 4], align: &str, always: bool| {
+        let mut push_area = |id: NodeId, r: Rect, margins: [f64; 4], align: &str, always: bool, own: [bool; 2]| {
             let [margin_top, margin_right, margin_bottom, margin_left] = margins;
             let (top, bottom) = (r.y - origin_y - margin_top, r.y + r.height - origin_y + margin_bottom);
             let (left, right) = (r.x - origin_x - margin_left, r.x + r.width - origin_x + margin_right);
@@ -4550,14 +4550,14 @@ impl Layout {
                 _ => None,
             };
             let candidates = [
-                snap_x.then(|| position(align_x, left, right, pl, pr, width)).flatten(),
-                snap_y.then(|| position(align_y, top, bottom, pt, pb, height)).flatten(),
+                (snap_x && own[0]).then(|| position(align_x, left, right, pl, pr, width)).flatten(),
+                (snap_y && own[1]).then(|| position(align_y, top, bottom, pt, pb, height)).flatten(),
             ];
             // A snap area larger than the snapport on an axis can be scrolled within: any target
             // that keeps the snapport inside it is a snap position (CSS Scroll Snap 1 § 6.2.1).
             let covering = [
-                snap_x && right - left > width - pl - pr,
-                snap_y && bottom - top > height - pt - pb,
+                snap_x && own[0] && right - left > width - pl - pr,
+                snap_y && own[1] && bottom - top > height - pt - pb,
             ];
             let spans = [(left - pl, right - (width - pr)), (top - pt, bottom - (height - pb))];
             areas.push((id, candidates, covering, spans, [(left, right), (top, bottom)], [align_x, align_y], always));
@@ -4589,28 +4589,27 @@ impl Layout {
             if !element_area && pseudo_boxes.is_empty() {
                 continue;
             }
-            // Its nearest scroll container: as user scrolls find it (which handles the root and
-            // body), or, `overflow: hidden` being one too, its nearest ancestor that clips.
-            let by_user = match dom.parent_element(id).ok().flatten() {
-                Some(p) => self.scroll_container(dom, p, crate::style::ScrollAxes { x: true, y: true }),
-                None => ScrollTarget::Viewport,
-            };
-            let by_user = match (by_user, scroller) {
-                (ScrollTarget::Container(c), Some(s)) => c == s,
-                (ScrollTarget::Viewport, None) => true,
-                _ => false,
-            };
+            // Which axes of this scroller own the area. Each axis has its own scroll container: the
+            // nearest ancestor whose overflow on THAT axis scrolls (`hidden` is one too; `clip` is
+            // not), so a single-axis scroller (`overflow: auto clip`) does not trap the area on the
+            // axis it cannot scroll: the area goes on to the next scroller there (CSS Scroll Snap 2
+            // "single-axis scroll containers"; WPT css-scroll-snap `single-axis-*`). The root element
+            // and a body whose overflow went to the viewport end the walk at the viewport.
             // (The scroller's own pseudo-elements are its snap areas.)
-            let owned = is_scroller || by_user || {
+            let owns_axis = |overflow: &str| {
                 let mut cur = dom.parent_element(id).ok().flatten();
                 loop {
                     match cur {
                         None => break scroller.is_none(),
-                        Some(p) if Some(p) == scroller => break true,
-                        Some(p) if dom.parent_element(p).ok().flatten().is_none() => break scroller.is_none(),
+                        // (The scroller owns the axes it scrolls on; a clipped one is the next scroller's.)
+                        Some(p) if Some(p) == scroller => {
+                            break !matches!(value(p, overflow).as_str(), "" | "visible" | "clip")
+                        }
+                        Some(p) if self.is_root_container(dom, p) || dom.parent_element(p).ok().flatten().is_none() => {
+                            break scroller.is_none()
+                        }
                         Some(p) => {
-                            let scrolls = |v: String| !matches!(v.as_str(), "" | "visible" | "clip");
-                            if scrolls(value(p, "overflow-x")) || scrolls(value(p, "overflow-y")) {
+                            if !matches!(value(p, overflow).as_str(), "" | "visible" | "clip") {
                                 break false;
                             }
                             cur = dom.parent_element(p).ok().flatten();
@@ -4618,14 +4617,15 @@ impl Layout {
                     }
                 }
             };
-            if !owned {
+            let own = if is_scroller { [true, true] } else { [owns_axis("overflow-x"), owns_axis("overflow-y")] };
+            if !own[0] && !own[1] {
                 continue;
             }
             if element_area {
                 let r = self.bounding_client_rect(dom, id);
                 let margin = |side: &str| px(&value(id, &format!("scroll-margin-{side}")), 0.0);
                 let always = dir.is_some() && value(id, "scroll-snap-stop") == "always";
-                push_area(id, r, [margin("top"), margin("right"), margin("bottom"), margin("left")], &align, always);
+                push_area(id, r, [margin("top"), margin("right"), margin("bottom"), margin("left")], &align, always, own);
             }
             for (b, pseudo, align) in pseudo_boxes {
                 let (dx, dy) = self.ancestor_scroll_offset(dom, id);
@@ -4635,7 +4635,7 @@ impl Layout {
                 let r = Rect { x: b.x - sx - dx, y: b.y - sy - dy, width: b.width, height: b.height };
                 let margin = |side: &str| px(&self.computed_pseudo_style_value(dom, id, &pseudo, &format!("scroll-margin-{side}")), 0.0);
                 let always = dir.is_some() && self.computed_pseudo_style_value(dom, id, &pseudo, "scroll-snap-stop") == "always";
-                push_area(id, r, [margin("top"), margin("right"), margin("bottom"), margin("left")], &align, always);
+                push_area(id, r, [margin("top"), margin("right"), margin("bottom"), margin("left")], &align, always, own);
             }
         }
         for &(id, candidates, covering, spans, bounds, align, always) in &areas {
