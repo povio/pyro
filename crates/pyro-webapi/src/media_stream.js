@@ -146,6 +146,11 @@
     sampleRate: ULONG, sampleSize: ULONG, echoCancellation: BOOLSTR, autoGainControl: BOOL, noiseSuppression: BOOL,
     voiceIsolation: BOOL, latency: NUM, channelCount: ULONG, deviceId: STR, groupId: STR,
   };
+  // What a display capture track can be constrained by (Screen Capture's MediaTrackConstraintSet members).
+  const DISPLAY_PROPS = {
+    width: ULONG, height: ULONG, aspectRatio: NUM, frameRate: NUM, resizeMode: STR, deviceId: STR, groupId: STR,
+    displaySurface: STR, logicalSurface: BOOL, cursor: STR,
+  };
   // Names getSupportedConstraints() reports (the audio and video ones, and Image Capture's).
   const SUPPORTED = [
     'width', 'height', 'aspectRatio', 'frameRate', 'facingMode', 'resizeMode', 'sampleRate', 'sampleSize',
@@ -153,6 +158,8 @@
     'deviceId', 'groupId', 'whiteBalanceMode', 'exposureMode', 'focusMode', 'pointsOfInterest',
     'exposureCompensation', 'exposureTime', 'colorTemperature', 'iso', 'brightness', 'contrast', 'saturation',
     'sharpness', 'focusDistance', 'pan', 'tilt', 'zoom', 'torch',
+    // Screen Capture's partial MediaTrackSupportedConstraints.
+    'displaySurface', 'logicalSurface', 'cursor', 'restrictOwnAudio', 'suppressLocalAudioPlayback',
   ];
   const ECHO_MODES = ['all', 'remote-only'];
   const isObj = (v) => v !== null && (typeof v === 'object' || typeof v === 'function');
@@ -226,10 +233,10 @@
     }
     return set;
   };
-  const parseConstraints = (dict, kind) => {
+  const parseConstraints = (dict, kind, propsOverride) => {
     if (dict === undefined || dict === null) dict = {};
     if (!isObj(dict)) throw new TypeErrorC("Failed to execute 'applyConstraints' on 'MediaStreamTrack': The provided value is not of type 'MediaTrackConstraints'.");
-    const props = kind === 'video' ? VIDEO_PROPS : AUDIO_PROPS;
+    const props = propsOverride || (kind === 'video' ? VIDEO_PROPS : AUDIO_PROPS);
     const out = { set: parseSet(dict, props), advanced: [] };
     const adv = dict.advanced;
     if (adv !== undefined) {
@@ -738,6 +745,9 @@
     }
     get stats() {
       const st = trackOf(this, 'stats');
+      // Media Capture Extensions: only a track of a capture device (or display) has stats; a canvas, an
+      // element or a generator is not one.
+      if (!st.source.device && !st.source.display) return null;
       if (!st.statsObject) {
         const obj = new (st.kind === 'video' ? MediaStreamTrackVideoStats : MediaStreamTrackAudioStats)(token);
         statsObjects.set(obj, { st, snap: null, latencies: { sum: 0, count: 0, min: 0, max: 0 } });
@@ -754,6 +764,10 @@
         label: st.label, enabled: st.enabled, muted: st.muted, settings: O.assign({}, st.settings), constraints: copyConstraints(st.constraints),
         contentHint: st.contentHint, extra: st.extra, ended: st.readyState === 'ended',
       });
+      // A clone of a cropped or restricted track keeps the target (and can change it on its own).
+      const cs = tracks.get(c);
+      cs.crop = st.crop;
+      cs.restrict = st.restrict;
       return c;
     }
     getCapabilities() {
@@ -770,7 +784,7 @@
       let st;
       try {
         st = trackOf(this, 'applyConstraints');
-        const norm = parseConstraints(constraints, st.kind);
+        const norm = parseConstraints(constraints, st.kind, st.source.props);
         const settings = reconfigure(st, norm);
         return new PromiseC((res) => {
           queueMicrotaskC(() => {
@@ -1240,6 +1254,387 @@
     return stream;
   };
 
+  // ---- Display capture: getDisplayMedia(), CaptureController, CropTarget, RestrictionTarget ----------
+  // A headless browser has one thing a user could share: the page's own viewport. Its frames are real:
+  // `native.displayFrame(element)` paints the document (or `element` alone) with the renderer, so a
+  // screenshot, a <video> showing the stream and a canvas drawing it all show the page. Frames are made
+  // when something asks (a <video> pulling, grabFrame()), at most `frameRate` per second: no timer runs
+  // for an idle capture. Not captured: system audio, the cursor, another window or monitor (every
+  // surface type is the viewport; `displaySurface` reports the type that was asked for), and
+  // position:fixed content while the page is scrolled.
+  const DISPLAY_FPS = 30;
+  const SURFACES = ['monitor', 'window', 'browser'];
+  const FOCUS_BEHAVIORS = ['focus-capturing-application', 'focus-captured-surface', 'no-focus-change'];
+  const ElementC = typeof Element === 'function' ? Element : null;
+  const displayNative = () => {
+    const w = globalThis.innerWidth;
+    const h = globalThis.innerHeight;
+    return [MathC.max(1, w | 0), MathC.max(1, h | 0)];
+  };
+  const displayId = (surface) => hex64('display:' + surface);
+
+  // CaptureController (Screen Capture): the page's handle on a capture it started. Without a window
+  // system there is nothing to focus, so setFocusBehavior() only validates and records.
+  const controllers = new WeakMap();
+  const controllerOf = (c, what) => {
+    const st = controllers.get(c);
+    if (!st) throw invocation(what, 'CaptureController');
+    return st;
+  };
+  class CaptureController extends EventTargetC {
+    constructor() {
+      super();
+      // state: unbound -> pending (getDisplayMedia() is running) -> active (the stream was made) | failed.
+      controllers.set(this, { state: 'unbound', track: null, surface: null, opportunity: false, focus: null, focusSet: false });
+    }
+    setFocusBehavior(focusBehavior) {
+      const c = controllerOf(this, 'setFocusBehavior');
+      if (arguments.length < 1) throw new TypeErrorC("Failed to execute 'setFocusBehavior' on 'CaptureController': 1 argument required, but only 0 present.");
+      const value = String(focusBehavior);
+      if (!FOCUS_BEHAVIORS.includes(value)) {
+        throw new TypeErrorC(`Failed to execute 'setFocusBehavior' on 'CaptureController': The provided value '${value}' is not a valid enum value of type CaptureStartFocusBehavior.`);
+      }
+      const bad = (message) => new DOMExceptionC(`Failed to execute 'setFocusBehavior' on 'CaptureController': ${message}`, 'InvalidStateError');
+      if (c.state === 'failed') throw bad('The capture did not start.');
+      if (c.state === 'active') {
+        if (tracks.get(c.track).readyState !== 'live') throw bad('The capture has stopped.');
+        // Only a window or a tab can be focused, and only in the task that got the stream, once.
+        if (c.surface === 'monitor') throw bad('Focus behavior cannot be set when capturing a monitor.');
+        if (!c.opportunity) throw bad('The window of opportunity to set the focus behavior has closed.');
+      }
+      if (c.state !== 'unbound' && c.focusSet) throw bad('The focus behavior was already set.');
+      c.focus = value;
+      if (c.state !== 'unbound') c.focusSet = true;
+    }
+  }
+  idl(CaptureController, 'CaptureController');
+
+  // CropTarget (Region Capture) and RestrictionTarget (Element Capture): opaque tokens naming an element.
+  const regionTargets = new WeakMap(); // token -> element
+  const elementTargets = new WeakMap(); // element -> { crop, restrict }
+  const isElement = (v) => ElementC !== null && isObj(v) && v instanceof ElementC;
+  const targetFor = (cls, kind, el) => {
+    let rec = elementTargets.get(el);
+    if (!rec) elementTargets.set(el, (rec = {}));
+    if (!rec[kind]) {
+      rec[kind] = new cls(token);
+      regionTargets.set(rec[kind], el);
+    }
+    return rec[kind];
+  };
+  class CropTarget {
+    constructor(t) {
+      if (t !== token) throw illegal('CropTarget');
+    }
+    static fromElement(element) {
+      try {
+        if (arguments.length < 1) throw new TypeErrorC("Failed to execute 'fromElement' on 'CropTarget': 1 argument required, but only 0 present.");
+        if (!isElement(element)) throw new TypeErrorC("Failed to execute 'fromElement' on 'CropTarget': parameter 1 is not of type 'Element'.");
+        return resolve(targetFor(CropTarget, 'crop', element));
+      } catch (e) {
+        return reject(e);
+      }
+    }
+  }
+  idl(CropTarget, 'CropTarget');
+  class RestrictionTarget {
+    constructor(t) {
+      if (t !== token) throw illegal('RestrictionTarget');
+    }
+    static fromElement(element) {
+      try {
+        if (arguments.length < 1) throw new TypeErrorC("Failed to execute 'fromElement' on 'RestrictionTarget': 1 argument required, but only 0 present.");
+        if (!isElement(element)) throw new TypeErrorC("Failed to execute 'fromElement' on 'RestrictionTarget': parameter 1 is not of type 'Element'.");
+        return resolve(targetFor(RestrictionTarget, 'restrict', element));
+      } catch (e) {
+        return reject(e);
+      }
+    }
+  }
+  idl(RestrictionTarget, 'RestrictionTarget');
+  // Web IDL static operations are enumerable.
+  for (const cls of [CropTarget, RestrictionTarget]) {
+    O.defineProperty(cls, 'fromElement', { enumerable: true });
+  }
+
+  // Element Capture "elements eligible for restriction": the element is a stacking context and has one
+  // box fragment (an element split over columns, pages or lines cannot be painted alone).
+  const makesStackingContext = (el) => {
+    let cs;
+    try {
+      cs = globalThis.getComputedStyle(el);
+    } catch (e) {
+      return false;
+    }
+    if (cs.opacity !== '' && cs.opacity !== '1') return true;
+    for (const p of ['transform', 'filter', 'backdrop-filter', 'perspective', 'clip-path', 'mask-image', 'scale', 'rotate', 'translate']) {
+      const v = cs.getPropertyValue(p);
+      if (v && v !== 'none') return true;
+    }
+    if (cs.isolation === 'isolate') return true;
+    if (cs.mixBlendMode && cs.mixBlendMode !== 'normal') return true;
+    if (cs.position === 'fixed' || cs.position === 'sticky') return true;
+    if (cs.zIndex !== 'auto' && cs.zIndex !== '' && (cs.position !== 'static' || /flex|grid/.test(getComputedStyle(el.parentElement || el).display))) return true;
+    if (/paint|layout|strict|content/.test(cs.contain || '')) return true;
+    return /size/.test(cs.containerType || '');
+  };
+  const eligibleForRestriction = (el) => {
+    if (!el.isConnected || !makesStackingContext(el)) return false;
+    return el.getClientRects().length <= 1;
+  };
+
+  // The source of a display capture track.
+  const displaySource = (surface) => {
+    const caps = () => {
+      const [w, h] = displayNative();
+      return {
+        width: { min: 1, max: w },
+        height: { min: 1, max: h },
+        aspectRatio: { min: 1 / h, max: w },
+        frameRate: { min: 1, max: DISPLAY_FPS },
+        resizeMode: ['none', 'crop-and-scale'],
+        deviceId: displayId(surface),
+        displaySurface: surface,
+        logicalSurface: surface !== 'monitor',
+        cursor: ['never'],
+      };
+    };
+    // The size and rate under a parsed constraint set: a capture is only ever scaled down, keeping the
+    // aspect ratio (Chrome), so one asked dimension decides the other.
+    const settingsFor = (norm) => {
+      const [nw, nh] = displayNative();
+      const cw = norm.set.width;
+      const ch = norm.set.height;
+      let k = 1;
+      if (cw) {
+        const w = pickNum(cw, 1, nw, true, undefined);
+        if (w === null) throw overconstrained('width');
+        k = MathC.min(k, w / nw);
+      }
+      if (ch) {
+        const h = pickNum(ch, 1, nh, true, undefined);
+        if (h === null) throw overconstrained('height');
+        k = MathC.min(k, h / nh);
+      }
+      let w = MathC.max(1, MathC.round(nw * k));
+      let h = MathC.max(1, MathC.round(nh * k));
+      if (cw && !ch) w = pickNum(cw, 1, nw, true, undefined);
+      if (ch && !cw) h = pickNum(ch, 1, nh, true, undefined);
+      let frameRate = DISPLAY_FPS;
+      if (norm.set.frameRate) {
+        frameRate = pickNum(norm.set.frameRate, 1, DISPLAY_FPS, false, DISPLAY_FPS);
+        if (frameRate === null) throw overconstrained('frameRate');
+      }
+      const ar = norm.set.aspectRatio;
+      if (ar && pickNum(ar, 1 / nh, nw, false, undefined) === null) throw overconstrained('aspectRatio');
+      for (const name of ['displaySurface', 'logicalSurface', 'cursor']) {
+        const c = norm.set[name];
+        if (c && c.exact !== undefined && !(name === 'logicalSurface' ? c.exact === (surface !== 'monitor') : c.exact.includes(name === 'cursor' ? 'never' : surface))) {
+          throw overconstrained(name);
+        }
+      }
+      return {
+        width: w, height: h, aspectRatio: w / h, frameRate, deviceId: displayId(surface), resizeMode: 'none',
+        displaySurface: surface, logicalSurface: surface !== 'monitor', cursor: 'never',
+        screenPixelRatio: globalThis.devicePixelRatio || 1,
+      };
+    };
+    const source = {
+      kind: 'video', label: 'web-contents-media-stream://' + surface, tracks: new Set(), display: true, props: DISPLAY_PROPS,
+      frameRate: DISPLAY_FPS,
+      capabilities: caps,
+      select: (norm) => settingsFor(norm),
+      initial: (norm) => settingsFor(norm),
+      settings: () => settingsFor({ set: {}, advanced: [] }),
+      // The viewport as it is now (cropTo(): the cropped element's box in it; restrictTo(): the element
+      // alone), scaled to the track's size. Null when there is nothing to show (an element that is gone,
+      // empty or not eligible).
+      pullFrame(settings, st) {
+        const restrict = st && st.restrict;
+        const crop = st && st.crop;
+        if (restrict && !eligibleForRestriction(restrict)) return null;
+        const img = native.displayFrame(restrict || null);
+        if (!img) return null;
+        const [iw, ih, bytes] = img;
+        const win = globalThis;
+        const [vw, vh] = displayNative();
+        let sx = 0;
+        let sy = 0;
+        let sw = iw;
+        let sh = ih;
+        if (!restrict) {
+          sx = win.scrollX || 0;
+          sy = win.scrollY || 0;
+          sw = vw;
+          sh = vh;
+          if (crop) {
+            if (!crop.isConnected) return null;
+            const r = crop.getBoundingClientRect();
+            const x0 = MathC.max(0, r.left);
+            const y0 = MathC.max(0, r.top);
+            const x1 = MathC.min(vw, r.right);
+            const y1 = MathC.min(vh, r.bottom);
+            if (!(x1 > x0 && y1 > y0)) return null;
+            sx += x0;
+            sy += y0;
+            sw = x1 - x0;
+            sh = y1 - y0;
+          }
+        }
+        const k = settings && settings.width ? MathC.min(1, settings.width / vw) : 1;
+        const ow = MathC.max(1, MathC.round(sw * k));
+        const oh = MathC.max(1, MathC.round(sh * k));
+        const full = new OffscreenCanvas(iw, ih);
+        full.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(bytes.buffer, bytes.byteOffset, bytes.byteLength), iw, ih), 0, 0);
+        const out = new OffscreenCanvas(ow, oh);
+        const ctx = out.getContext('2d');
+        if (!restrict) {
+          ctx.fillStyle = '#fff';
+          ctx.fillRect(0, 0, ow, oh);
+        }
+        ctx.drawImage(full, sx, sy, sw, sh, 0, 0, ow, oh);
+        return resolve(out.transferToImageBitmap());
+      },
+    };
+    return source;
+  };
+
+  class BrowserCaptureMediaStreamTrack extends MediaStreamTrack {
+    constructor(t, extra) {
+      if (t !== token) throw illegal('BrowserCaptureMediaStreamTrack');
+      super(t);
+    }
+    cropTo(cropTarget) {
+      try {
+        const st = trackOf(this, 'cropTo');
+        if (arguments.length < 1) throw new TypeErrorC("Failed to execute 'cropTo' on 'BrowserCaptureMediaStreamTrack': 1 argument required, but only 0 present.");
+        if (cropTarget !== null && !(isObj(cropTarget) && cropTarget instanceof CropTarget && regionTargets.has(cropTarget))) {
+          throw new TypeErrorC("Failed to execute 'cropTo' on 'BrowserCaptureMediaStreamTrack': parameter 1 is not of type 'CropTarget'.");
+        }
+        if (st.readyState === 'ended') throw new DOMExceptionC('The track is ended.', 'InvalidStateError');
+        st.crop = cropTarget === null ? undefined : regionTargets.get(cropTarget);
+        // Settled in a later task: a frame already being made when the call came is out by then.
+        return new PromiseC((res) => task(() => res(undefined)));
+      } catch (e) {
+        return reject(e);
+      }
+    }
+    restrictTo(restrictionTarget) {
+      try {
+        const st = trackOf(this, 'restrictTo');
+        if (arguments.length < 1) throw new TypeErrorC("Failed to execute 'restrictTo' on 'BrowserCaptureMediaStreamTrack': 1 argument required, but only 0 present.");
+        if (restrictionTarget !== null && !(isObj(restrictionTarget) && restrictionTarget instanceof RestrictionTarget && regionTargets.has(restrictionTarget))) {
+          throw new TypeErrorC("Failed to execute 'restrictTo' on 'BrowserCaptureMediaStreamTrack': parameter 1 is not of type 'RestrictionTarget'.");
+        }
+        if (st.readyState === 'ended') throw new DOMExceptionC('The track is ended.', 'InvalidStateError');
+        st.restrict = restrictionTarget === null ? undefined : regionTargets.get(restrictionTarget);
+        return new PromiseC((res) => task(() => res(undefined)));
+      } catch (e) {
+        return reject(e);
+      }
+    }
+    clone() {
+      return super.clone();
+    }
+  }
+  idl(BrowserCaptureMediaStreamTrack, 'BrowserCaptureMediaStreamTrack');
+
+  const ENUMS = {
+    audioSelection: ['AudioSelectionPreferenceEnum', ['preferred']],
+    monitorTypeSurfaces: ['MonitorTypeSurfacesEnum', ['include', 'exclude']],
+    selfBrowserSurface: ['SelfCapturePreferenceEnum', ['include', 'exclude']],
+    surfaceSwitching: ['SurfaceSwitchingPreferenceEnum', ['include', 'exclude']],
+    systemAudio: ['SystemAudioPreferenceEnum', ['include', 'exclude']],
+    windowAudio: ['WindowAudioPreferenceEnum', ['system', 'window', 'exclude']],
+  };
+  // MediaDevices.getDisplayMedia(): Web IDL conversion of the dictionary, the Permissions Policy
+  // (`display-capture`), transient activation (consumed), then the options the spec rejects.
+  const getDisplayMedia = (options) => {
+    if (options === undefined || options === null) options = {};
+    if (!isObj(options)) throw new TypeErrorC("Failed to execute 'getDisplayMedia' on 'MediaDevices': The provided value is not of type 'DisplayMediaStreamOptions'.");
+    const read = {};
+    // Members are read in lexicographic order (Web IDL).
+    const names = ['audio', 'audioSelection', 'controller', 'monitorTypeSurfaces', 'selfBrowserSurface', 'surfaceSwitching', 'systemAudio', 'video', 'windowAudio'];
+    for (const name of names) {
+      const v = options[name];
+      if (v === undefined) continue;
+      if (ENUMS[name]) {
+        const s = String(v);
+        if (!ENUMS[name][1].includes(s)) {
+          throw new TypeErrorC(`Failed to execute 'getDisplayMedia' on 'MediaDevices': Failed to read the '${name}' property from 'DisplayMediaStreamOptions': The provided value '${s}' is not a valid enum value of type ${ENUMS[name][0]}.`);
+        }
+        read[name] = s;
+      } else if (name === 'controller') {
+        if (!isObj(v) || !controllers.has(v)) {
+          throw new TypeErrorC("Failed to execute 'getDisplayMedia' on 'MediaDevices': Failed to read the 'controller' property from 'DisplayMediaStreamOptions': The provided value is not of type 'CaptureController'.");
+        }
+        read.controller = v;
+      } else {
+        read[name] = v;
+      }
+    }
+    if (!native.policy('display-capture')) throw new DOMExceptionC('Access to the feature "display-capture" is disallowed by permissions policy.', 'NotAllowedError');
+    if (!native.consumeActivation()) throw new DOMExceptionC('getDisplayMedia() requires transient activation (a user gesture).', 'InvalidStateError');
+    // No one is there to pick a surface: as with the fake devices, the embedder opts in (Chrome's
+    // --use-fake-device-for-media-stream / PYRO_FAKE_MEDIA_DEVICES, which also auto-accepts the picker);
+    // otherwise the request is declined as a user who dismisses the picker does.
+    if (!native.fakeDevices()) throw new DOMExceptionC('Permission denied', 'NotAllowedError');
+    const ctl = read.controller ? controllers.get(read.controller) : null;
+    if (ctl) {
+      if (ctl.state !== 'unbound') throw new DOMExceptionC("The CaptureController is already bound to a capture.", 'InvalidStateError');
+      ctl.state = 'pending';
+    }
+    try {
+      const rawVideo = read.video === undefined ? true : read.video;
+      let norm;
+      if (!isObj(rawVideo)) {
+        if (!rawVideo) throw new TypeErrorC("Failed to execute 'getDisplayMedia' on 'MediaDevices': Video cannot be disabled for a display capture.");
+        norm = { set: {}, advanced: [], raw: {} };
+      } else {
+        norm = parseConstraints(rawVideo, 'video', DISPLAY_PROPS);
+        norm.raw = rawVideo;
+      }
+      if (norm.advanced.length) throw new TypeErrorC("Failed to execute 'getDisplayMedia' on 'MediaDevices': Advanced constraints are not allowed for a display capture.");
+      for (const name of ['width', 'height', 'frameRate']) {
+        const c = norm.set[name];
+        if (c && (c.min !== undefined || c.exact !== undefined)) {
+          throw new TypeErrorC(`Failed to execute 'getDisplayMedia' on 'MediaDevices': Constraints min and exact are not allowed for '${name}' of a display capture.`);
+        }
+      }
+      // The surface type: asked for by displaySurface, else the tab itself.
+      let surface = 'browser';
+      const want = norm.set.displaySurface;
+      const wanted = want ? (want.exact || want.ideal || []).filter((x) => SURFACES.includes(x)) : [];
+      if (read.monitorTypeSurfaces === 'exclude' && want && (want.exact || want.ideal || []).includes('monitor')) {
+        throw new TypeErrorC("Failed to execute 'getDisplayMedia' on 'MediaDevices': A monitor was requested while monitor surfaces are excluded.");
+      }
+      if (want && want.exact !== undefined && wanted.length === 0) throw overconstrained('displaySurface');
+      if (wanted.length) surface = wanted[0];
+      const source = displaySource(surface);
+      const settings = source.initial(norm);
+      const Cls = surface === 'browser' ? BrowserCaptureMediaStreamTrack : MediaStreamTrack;
+      const track = createTrack(Cls, 'video', source, { constraints: copyConstraints(norm.raw), settings });
+      const stream = new MediaStream();
+      streams.get(stream).tracks.push(track);
+      if (ctl) {
+        ctl.track = track;
+        ctl.surface = surface;
+        // The window of opportunity to set the focus behavior: the task that got the stream.
+        queueMicrotaskC(() => {
+          ctl.state = 'active';
+          ctl.opportunity = true;
+          task(() => {
+            ctl.opportunity = false;
+          });
+        });
+      }
+      return stream;
+    } catch (e) {
+      if (ctl) ctl.state = 'failed';
+      throw e;
+    }
+  };
+
   // ---- ImageCapture ---------------------------------------------------------------------------
   const captures = new WeakMap();
   const capturerOf = (c, what) => {
@@ -1262,7 +1657,7 @@
         const st = tracks.get(capturerOf(this, 'grabFrame').track);
         if (st.readyState !== 'live') throw new DOMExceptionC('The associated Track is in an invalid state.', 'InvalidStateError');
         if (!st.enabled || st.muted) throw new DOMExceptionC('The associated Track is in an invalid state.', 'InvalidStateError');
-        const frame = st.source.pullFrame ? st.source.pullFrame(st.settings) : null;
+        const frame = st.source.pullFrame ? st.source.pullFrame(st.settings, st) : null;
         if (!frame) throw new DOMExceptionC('Failed to grab a frame: the track has no frame yet.', 'UnknownError');
         return resolve(frame);
       } catch (e) {
@@ -1327,7 +1722,14 @@
       const st = tracks.get(t);
       if (st.kind !== 'video' || st.readyState !== 'live' || st.muted || !st.source.pullFrame) continue;
       if (!st.enabled) return blackFrame(st.settings.width || 1, st.settings.height || 1);
-      return st.source.pullFrame(st.settings);
+      // A display capture delivers at its frameRate, not once per rendering update (painting the page is
+      // the expensive part).
+      if (st.source.display) {
+        const now = perfNow();
+        if (st.lastPull !== undefined && now - st.lastPull < (1000 / (st.settings.frameRate || DISPLAY_FPS)) * 0.9) return null;
+        st.lastPull = now;
+      }
+      return st.source.pullFrame(st.settings, st);
     }
     return null;
   };
@@ -1424,6 +1826,7 @@
     MediaStream, MediaStreamTrack, MediaStreamTrackEvent, CanvasCaptureMediaStreamTrack, OverconstrainedError,
     MediaStreamTrackVideoStats, MediaStreamTrackAudioStats,
     MediaDeviceInfo, InputDeviceInfo, ImageCapture,
+    CaptureController, CropTarget, RestrictionTarget, BrowserCaptureMediaStreamTrack, getDisplayMedia,
     captureCanvas, captureElement, getUserMedia, enumerate, supportedConstraints, streamInfo, attachElement,
     makeTrack, trackSource, outputDeviceIds, mediaSinkId, mediaSetSinkId,
   };

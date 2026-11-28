@@ -4,7 +4,7 @@
 //! `navigator.mediaDevices` (media_devices.js) reaches `getUserMedia` and the device list through
 //! [`stream_helper`]. The fake devices are the embedder's explicit option (`media_devices.rs`).
 
-use pyro_js::{ClassDef, JsClass, JsResult, Object, Scope, Value};
+use pyro_js::{ClassDef, JsClass, JsError, JsResult, Object, Scope, Value};
 
 use crate::lazy_module::{lazy_globals, LazyModule};
 use crate::page::PageDom;
@@ -33,6 +33,10 @@ where
         "MediaStreamTrackVideoStats",
         "MediaStreamTrackAudioStats",
         "ImageCapture",
+        "CaptureController",
+        "CropTarget",
+        "RestrictionTarget",
+        "BrowserCaptureMediaStreamTrack",
     );
 }
 
@@ -54,7 +58,75 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     // setStreamFrame(el, width, height, rgba): the frame of the element's srcObject stream (media.rs).
     let frame = s.function("setStreamFrame", |s, _, a| crate::media::set_stream_frame(s, a.get(0), a.get(1), a.get(2), a.get(3)))?;
     native.set_atom("setStreamFrame", frame.value())?;
+    // displayFrame(element | null): the page painted for a display capture (`getDisplayMedia()`).
+    let display = s.function("displayFrame", |s, _, a| display_frame(s, a.get(0)))?;
+    native.set_atom("displayFrame", display.value())?;
+    // consumeActivation(): HTML "consume user activation" if the document has transient activation; whether it had.
+    let activation = s.function("consumeActivation", |s, _, _| {
+        let page = crate::target::page_of(s)?;
+        let had = page.has_transient_activation();
+        if had {
+            page.consume_transient_activation();
+        }
+        Ok(s.boolean(had))
+    })?;
+    native.set_atom("consumeActivation", activation.value())?;
     Ok(native)
+}
+
+/// What a display capture shows (`getDisplayMedia()`): the document element painted at one pixel per CSS
+/// px (the whole document from its origin; the caller crops the viewport), or `element` painted alone
+/// (Element Capture), as `[width, height, rgba]`; `null` when there is nothing to paint. This is the
+/// painter `drawElementImage` uses (`GeometrySource::element_image`); it runs only when a frame is
+/// asked for, never on a timer. Frames of same-origin iframes are refreshed first, as a screenshot does.
+fn display_frame<'s>(s: &Scope<'s>, element: Value<'s>) -> JsResult<Value<'s>> {
+    let page = crate::target::page_of(s)?;
+    let target = if element.is_nullish() {
+        None
+    } else {
+        let n = s.unwrap::<crate::node::Node>(element).ok_or_else(|| JsError::Type("The provided value is not of type 'Element'.".into()))?;
+        Some(n.id)
+    };
+    let owners: Vec<pyro_dom::NodeId> = {
+        let dom = page.dom.borrow();
+        let root = match target {
+            Some(n) => Some(n),
+            None => dom.document_element(page.document()).ok().flatten(),
+        };
+        let found: Vec<pyro_dom::NodeId> = match root.and_then(|root| dom.descendants(root).ok()) {
+            Some(nodes) => nodes
+                .filter(|&node| dom.element(node).is_ok_and(|e| e.is_html() && matches!(&*e.name.local, "iframe" | "object" | "embed" | "frame")))
+                .collect(),
+            None => Vec::new(),
+        };
+        found
+    };
+    if !owners.is_empty() {
+        if let Some(hooks) = page.hooks() {
+            hooks.refresh_frame_documents(&owners);
+        }
+    }
+    let layout = page.layout();
+    let dom = page.dom.borrow();
+    let node = match target {
+        Some(n) => Some(n),
+        None => dom.document_element(page.document()).ok().flatten(),
+    };
+    let Some(node) = node else { return Ok(s.null()) };
+    if !dom.is_connected(node).unwrap_or(false) {
+        return Ok(s.null());
+    }
+    // (The rect query syncs the renderer's document, which the painting below reads.)
+    let _ = layout.bounding_client_rect(&dom, node);
+    let key = pyro_dom::snapshot::render_key(node);
+    let Some(image) = layout.synced_geometry_source(&dom).and_then(|source| source.element_image(key, 1.0)) else {
+        return Ok(s.null());
+    };
+    if image.pixel_width == 0 || image.pixel_height == 0 || image.rgba.len() != image.pixel_width as usize * image.pixel_height as usize * 4 {
+        return Ok(s.null());
+    }
+    let bytes = crate::encoding::uint8_array(s, &image.rgba)?;
+    Ok(s.array(&[s.number(f64::from(image.pixel_width)), s.number(f64::from(image.pixel_height)), bytes])?.value())
 }
 
 /// Calls helper `name` of this realm's media stream module.

@@ -50,6 +50,16 @@
         return reject(e);
       }
     }
+    getDisplayMedia(options = {}) {
+      try {
+        check(this, 'getDisplayMedia');
+        // Screen Capture: the Web IDL conversion, the `display-capture` policy, transient activation and the
+        // capture itself are media_stream.js's (the page's own viewport is what there is to share).
+        return resolve(native.stream('getDisplayMedia', options));
+      } catch (e) {
+        return reject(e);
+      }
+    }
     get ondevicechange() {
       return handlers.get(this) ?? null;
     }
