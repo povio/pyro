@@ -76,12 +76,31 @@ pub(crate) fn login<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Value<'s>
     MODULE.module(s, page)?.get("login")
 }
 
+/// The message of every `NetworkError` of a request: what went wrong (the user is not logged in at the IdP, the
+/// config is missing, the user said no) must not reach the page, which could otherwise learn the user's login
+/// status at an identity provider without any interaction.
+pub(crate) const UNIFORM: &str = "Error retrieving a token.";
+
+/// A URL FedCM may talk to: https, or http on a loopback host (a development IdP). Not `data:`, `file:`,
+/// `about:blank` or any other URL `is_potentially_trustworthy_url` accepts.
+pub(crate) fn secure_idp(u: &Url) -> bool {
+    match (u.scheme(), u.host()) {
+        ("https", Some(_)) => true,
+        ("http", Some(url::Host::Domain(d))) => d == "localhost" || d.ends_with(".localhost"),
+        ("http", Some(url::Host::Ipv4(a))) => a.is_loopback(),
+        ("http", Some(url::Host::Ipv6(a))) => a.is_loopback(),
+        _ => false,
+    }
+}
+
 /// How long the user's declining a site's request keeps FedCM from it (the specification's cooldown).
 pub(crate) const COOLDOWN: Duration = Duration::from_secs(10 * 60);
 /// How long after an auto re-authentication the next one for the same site waits (Chrome's 10 minutes).
 pub(crate) const AUTO_COOLDOWN: Duration = Duration::from_secs(10 * 60);
 /// The largest response a FedCM endpoint may send.
 const MAX_BODY: usize = 1 << 20;
+/// How long an identity provider may take to answer (a stalled one must not hold the request for ever).
+const FETCH_TIMEOUT: Duration = Duration::from_secs(20);
 /// What a context remembers of connected accounts and of login status; the oldest entry goes when it is full
 /// (an entry that is gone is "not connected" / "not logged in": the closed way).
 const MAX_APPROVED: usize = 4096;
@@ -216,7 +235,8 @@ impl State {
     pub(crate) fn in_cooldown(&mut self, rp: &str) -> bool {
         let now = Instant::now();
         self.cooldown.retain(|(_, until)| *until > now);
-        self.cooldown.iter().any(|(r, _)| r == rp)
+        // A table full of live entries means any site may be in it: it counts as being in cooldown (closed).
+        self.cooldown.iter().any(|(r, _)| r == rp) || self.cooldown.len() >= MAX_LOGIN
     }
 
     pub(crate) fn start_cooldown(&mut self, rp: &str) {
@@ -226,7 +246,7 @@ impl State {
     pub(crate) fn auto_blocked(&mut self, rp: &str) -> bool {
         let now = Instant::now();
         self.auto_cooldown.retain(|(_, until)| *until > now);
-        self.auto_cooldown.iter().any(|(r, _)| r == rp)
+        self.auto_cooldown.iter().any(|(r, _)| r == rp) || self.auto_cooldown.len() >= MAX_LOGIN
     }
 
     pub(crate) fn note_auto(&mut self, rp: &str) {
@@ -235,10 +255,12 @@ impl State {
 
     fn timer(list: &mut Vec<(String, Instant)>, rp: &str, wait: Duration) {
         list.retain(|(r, _)| r != rp);
-        if list.len() >= MAX_LOGIN {
-            list.remove(0);
+        // A full table takes no new entry (and `in_cooldown` / `auto_blocked` then say yes to everyone, so a table an
+        // attacker filled with sites of its own can only make FedCM unavailable for a while, never let a site past its
+        // cooldown); entries end by themselves.
+        if list.len() < MAX_LOGIN {
+            list.push((rp.to_owned(), Instant::now() + wait));
         }
-        list.push((rp.to_owned(), Instant::now() + wait));
     }
 
     /// How long a rejection the user saw no reason for waits: the specification's delay, which keeps a site
@@ -248,6 +270,19 @@ impl State {
             return Duration::ZERO;
         }
         Duration::from_millis(1000 + getrandom::u64().unwrap_or(0) % 2000)
+    }
+
+    /// Forgets what belonged to pages that are gone (their dialogs, windows and requests): a stale dialog could
+    /// otherwise be answered, and its request and callback would never be freed.
+    pub(crate) fn prune(&mut self) {
+        let gone: Vec<u64> = self.dialogs.iter().filter(|(_, d)| d.page.strong_count() == 0).map(|(k, _)| *k).collect();
+        for top in gone {
+            if let Some(d) = self.dialogs.remove(&top) {
+                self.event("dialogClosed", json!({ "dialogId": d.id }));
+            }
+        }
+        self.continuations.retain(|_, c| c.page.strong_count() > 0);
+        self.pending.retain(|_, p| p.task.upgrade().is_some_and(|t| t.page.strong_count() > 0 && !t.is_done()));
     }
 
     /// Keeps an event for the CDP sessions that listen (none: nothing piles up).
@@ -266,6 +301,7 @@ impl State {
         page: Weak<PageDom>,
         cont: Box<dyn FnOnce(Answer)>,
     ) -> (String, Option<(Weak<PageDom>, Box<dyn FnOnce(Answer)>)>) {
+        self.prune();
         let mut replaced = None;
         if let Some(mut previous) = self.dialogs.remove(&top) {
             self.event("dialogClosed", json!({ "dialogId": previous.id }));
@@ -310,6 +346,7 @@ impl State {
 
     /// Opens the continuation of a request: the window at `url` it waits for; the one the page had gets `Replaced`.
     pub(crate) fn expect_window(&mut self, top: u64, c: Continuation) -> Option<(Weak<PageDom>, Box<dyn FnOnce(Closed)>)> {
+        self.prune();
         let previous = self.continuations.insert(top, c);
         previous.and_then(|mut p| p.cont.take().map(|cont| (p.page, cont)))
     }
@@ -376,10 +413,11 @@ impl ContextServices {
 
     /// A response of `url` carried a `Set-Login` header: the origin's login status (FedCM "set the login status").
     pub fn fedcm_set_login(&self, url: &Url, value: &str) {
-        if !pyro_net::is_potentially_trustworthy_url(url) {
+        if !secure_idp(url) {
             return;
         }
-        let logged_in = match value.trim().to_ascii_lowercase().as_str() {
+        // (A structured-header token is case-sensitive.)
+        let logged_in = match value.trim() {
             "logged-in" => true,
             "logged-out" => false,
             _ => return,
@@ -410,8 +448,15 @@ pub(crate) enum Kind {
 
 thread_local! {
     /// The requests in flight, by id: what runs when each ends (the network thread knows only the id).
-    static FETCHES: RefCell<FxHashMap<u64, (Weak<PageDom>, Box<dyn FnOnce(Fetched)>)>> = RefCell::new(FxHashMap::default());
+    static FETCHES: RefCell<FxHashMap<u64, InFlight>> = RefCell::new(FxHashMap::default());
 }
+/// A request in flight: its page, what runs when it ends, and the timer that ends it if the IdP never answers.
+struct InFlight {
+    page: Weak<PageDom>,
+    cont: Box<dyn FnOnce(Fetched)>,
+    timer: Option<u64>,
+}
+
 static NEXT_FETCH: AtomicU64 = AtomicU64::new(1);
 
 /// This module's part of [`crate::thread_state::reset_thread`]: the requests of dropped pages go; one still held
@@ -420,7 +465,7 @@ pub(crate) fn thread_leftover() -> Option<&'static str> {
     FETCHES
         .with(|f| {
             let mut f = f.borrow_mut();
-            f.retain(|_, (page, _)| page.strong_count() > 0);
+            f.retain(|_, flight| flight.page.strong_count() > 0);
             !f.is_empty()
         })
         .then_some("fedcm::FETCHES")
@@ -430,8 +475,13 @@ pub(crate) fn thread_leftover() -> Option<&'static str> {
 pub(crate) type Fetched = Result<(u16, String), String>;
 
 fn finish_fetch(id: u64, result: Fetched) {
-    let Some((_, cont)) = FETCHES.with(|f| f.borrow_mut().remove(&id)) else { return };
-    cont(result);
+    let Some(flight) = FETCHES.with(|f| f.borrow_mut().remove(&id)) else { return };
+    if let (Some(timer), Some(page)) = (flight.timer, flight.page.upgrade()) {
+        if let Some(hooks) = page.hooks() {
+            hooks.clear_media_timer(timer);
+        }
+    }
+    (flight.cont)(result);
 }
 
 /// The request of kind `kind` to `url` for the site `rp` of `task`'s page: everything but the URL and the body is
@@ -440,12 +490,15 @@ fn finish_fetch(id: u64, result: Fetched) {
 pub(crate) fn fetch(task: &Rc<Task>, kind: Kind, url: &Url, body: Option<String>, cont: Box<dyn FnOnce(Fetched)>) {
     let Some(page) = task.page.upgrade() else { return };
     let weak = task.page.clone();
-    if !pyro_net::is_potentially_trustworthy_url(url) {
+    if !secure_idp(url) {
         page.post_task(Box::new(move || cont(Err("not a secure URL".to_owned()))));
         return;
     }
+    // The document's `connect-src` is enforced but never reported (no `securitypolicyviolation`, no report): every
+    // FedCM request comes after the login status check, so a violation seen only for a logged-in user would tell
+    // the page what the user's login status is.
     let check = pyro_net::csp::CspRequest::new(url.clone(), pyro_net::csp::RequestDest::Empty);
-    if crate::csp::check_request(&page, check, None).is_err() {
+    if crate::csp::policy_list(&page).is_some_and(|list| list.pre_request(&check).blocked) {
         page.post_task(Box::new(move || cont(Err("blocked by Content Security Policy".to_owned()))));
         return;
     }
@@ -455,10 +508,27 @@ pub(crate) fn fetch(task: &Rc<Task>, kind: Kind, url: &Url, body: Option<String>
         return;
     };
     let mut request = Request::get(url.clone(), Destination::WebIdentity);
+    // The page's own request defaults (its user agent override, extra headers, client hints, mixed content policy),
+    // except what is the page's and not the browser's: no partition of the cookies by the top-level site, no
+    // storage access rule of the document (the user's own cookies of an IdP are what FedCM is for), no embedder
+    // policy (it does not apply to FedCM requests) and no credentialless jar (FedCM is refused there).
+    page.apply_request_defaults(&mut request);
+    request.top_level_site = None;
+    request.defaults.cookie_blocking = None;
+    request.defaults.embedder_policy = pyro_net::EmbedderPolicy::default();
+    request.defaults.embedder_origin = None;
+    request.defaults.corp_report = None;
+    request.defaults.ephemeral_cookies = None;
     request.redirect = RedirectMode::Error;
     request.cache = pyro_net::CacheMode::NoStore;
-    // FedCM requests are cross-site whoever the IdP is: only `SameSite=None` cookies go with them.
-    request.cross_site_ancestor = true;
+    // The user's cookies of an IdP go the way Chrome sends them (checked with headless Chrome: the accounts and ID
+    // assertion requests of an IdP that is same-site with the site carry its `SameSite=Lax` and `Strict` cookies,
+    // and an IdP of another site's, only `SameSite=None` ones): for an IdP of the site's own, but only when the
+    // whole chain of documents above this one is same-site too (a frame under another site's page is
+    // cross-site, the way it is for any request); otherwise the request is cross-site.
+    let first_party = Url::parse(&task.rp).is_ok_and(|rp| crate::fedcm_flow::same_site(&rp, url))
+        && page.cookie_site_context() != pyro_net::cookies::SiteContext::CrossSite;
+    request.cross_site_ancestor = !first_party;
     request.max_body = Some(MAX_BODY);
     request.headers.insert(header::ACCEPT, HeaderValue::from_static("application/json"));
     // The request's origin "null" is the network layer's anonymous one: `Sec-Fetch-Site: cross-site`, no `Origin`.
@@ -467,11 +537,8 @@ pub(crate) fn fetch(task: &Rc<Task>, kind: Kind, url: &Url, body: Option<String>
         Kind::Anonymous => request.credentials = Credentials::Omit,
         Kind::Accounts => {
             request.credentials = Credentials::Include;
-            // An IdP of the site's own: its cookies are as much the site's (the site could ask for the accounts
-            // itself, with them), so the request is a same-site one. Another IdP's gets only `SameSite=None` cookies.
-            if Url::parse(&task.rp).is_ok_and(|rp| crate::fedcm_flow::same_site(&rp, url)) {
+            if first_party {
                 request.origin = Some(task.rp.clone());
-                request.cross_site_ancestor = false;
             }
         }
         Kind::ClientMetadata => {
@@ -490,8 +557,10 @@ pub(crate) fn fetch(task: &Rc<Task>, kind: Kind, url: &Url, body: Option<String>
         }
     }
     let id = NEXT_FETCH.fetch_add(1, Ordering::Relaxed);
-    FETCHES.with(|f| f.borrow_mut().insert(id, (weak, cont)));
-    let mut head: Option<u16> = None;
+    // (A timer that does not keep an idle page awake: it only matters while something waits for the IdP.)
+    let timer = page.hooks().and_then(|h| h.set_media_timer(FETCH_TIMEOUT, Box::new(move || finish_fetch(id, Err("the identity provider did not answer".to_owned())))));
+    FETCHES.with(|f| f.borrow_mut().insert(id, InFlight { page: weak, cont, timer }));
+    let mut head: Option<(u16, String)> = None;
     let mut received: Vec<u8> = Vec::new();
     let mut ended = false;
     net.fetch(
@@ -502,7 +571,7 @@ pub(crate) fn fetch(task: &Rc<Task>, kind: Kind, url: &Url, body: Option<String>
             }
             let result: Fetched = match event {
                 ResponseEvent::Response(h) => {
-                    head = Some(h.status.as_u16());
+                    head = Some((h.status.as_u16(), h.mime.clone()));
                     return;
                 }
                 ResponseEvent::Data(bytes) => {
@@ -514,7 +583,15 @@ pub(crate) fn fetch(task: &Rc<Task>, kind: Kind, url: &Url, body: Option<String>
                     }
                 }
                 ResponseEvent::Redirect { .. } => return,
-                ResponseEvent::Finished { .. } => Ok((head.take().unwrap_or(0), String::from_utf8_lossy(&received).into_owned())),
+                ResponseEvent::Finished { .. } => {
+                    let (status, mime) = head.take().unwrap_or((0, String::new()));
+                    // A successful answer is JSON (what every FedCM endpoint sends); anything else is not an answer.
+                    if (200..300).contains(&status) && !(mime == "application/json" || mime == "text/json" || mime.ends_with("+json")) {
+                        Err("the response is not JSON".to_owned())
+                    } else {
+                        Ok((status, String::from_utf8_lossy(&received).into_owned()))
+                    }
+                }
                 ResponseEvent::Failed(error) => Err(error.to_string()),
             };
             ended = true;
@@ -583,6 +660,10 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         if !page.is_fully_active() {
             return Err(JsError::dom("InvalidStateError", "The document is not fully active."));
         }
+        // A credentialless document has no user's session to speak for.
+        if page.is_credentialless() {
+            return Err(JsError::dom("NotAllowedError", "A credentialless document cannot set the login status."));
+        }
         let (_, top_level, top_origin) = top_of(s, &page);
         let Some(origin) = crate::storage::tuple_origin(s, &page) else {
             return Err(JsError::dom("SecurityError", "The origin of the document is opaque."));
@@ -618,6 +699,33 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_secure_idp_urls_are_talked_to() {
+        let ok = |s: &str| secure_idp(&Url::parse(s).unwrap());
+        assert!(ok("https://idp.example/config.json") && ok("http://localhost:8080/c") && ok("http://127.0.0.1/c") && ok("http://[::1]/c"));
+        assert!(ok("http://app.localhost/c"));
+        for bad in ["http://idp.example/c", "http://localhost.example/c", "data:application/json,{}", "file:///etc/passwd", "about:blank", "blob:https://idp.example/x", "ftp://127.0.0.1/"] {
+            assert!(!ok(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_login_status_header_token_is_exact() {
+        let services = ContextServices::default();
+        let idp = Url::parse("https://idp.test/").unwrap();
+        for wrong in ["Logged-In", "LOGGED-IN", "logged-in-ish", ""] {
+            services.fedcm_set_login(&idp, wrong);
+        }
+        assert!(!services.fedcm.borrow().logged_in("https://idp.test"));
+        services.fedcm_set_login(&idp, " logged-in ");
+        assert!(services.fedcm.borrow().logged_in("https://idp.test"));
+        services.fedcm_set_login(&idp, "logged-out");
+        assert!(!services.fedcm.borrow().logged_in("https://idp.test"));
+        // Not from a URL FedCM does not talk to.
+        services.fedcm_set_login(&Url::parse("http://idp.test/").unwrap(), "logged-in");
+        assert!(!services.fedcm.borrow().logged_in("http://idp.test"));
+    }
 
     #[test]
     fn login_status_is_bounded_and_forgets_the_oldest() {
@@ -673,6 +781,14 @@ mod tests {
         state.note_auto("https://rp.test");
         assert!(state.auto_blocked("https://rp.test"));
         assert!(!state.auto_blocked("https://other.test"));
+        // A full table is a yes for everyone and takes no new entry; its entries end by themselves.
+        let mut full = State::default();
+        for i in 0..MAX_LOGIN {
+            full.start_cooldown(&format!("https://a{i}.test"));
+        }
+        assert!(full.in_cooldown("https://other.test"));
+        full.start_cooldown("https://late.test");
+        assert_eq!(full.cooldown.len(), MAX_LOGIN);
         assert!(state.rejection_delay() >= Duration::from_millis(1000));
         state.delay_disabled = true;
         assert_eq!(state.rejection_delay(), Duration::ZERO);

@@ -13,6 +13,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use pyro_js::{JsError, JsResult, Persistent, Scope, Value, WeakRealm};
 use pyro_net::Url;
@@ -73,6 +74,10 @@ pub(crate) struct Task {
     dialog: RefCell<Option<String>>,
     window: Cell<bool>,
     disconnect: bool,
+    /// When the request began and how long a rejection the user saw no reason for waits after that: the same
+    /// whatever the request did before it failed (a logged-in user's round trips must not show in the time).
+    started: Instant,
+    delay: Duration,
 }
 
 impl Task {
@@ -88,7 +93,14 @@ impl Task {
             dialog: RefCell::new(None),
             window: Cell::new(false),
             disconnect,
+            started: Instant::now(),
+            delay: page.context_services().fedcm.borrow().rejection_delay(),
         })
+    }
+
+    /// What is left of the rejection delay.
+    fn delay_left(&self) -> Duration {
+        self.delay.saturating_sub(self.started.elapsed())
     }
 
     pub(crate) fn is_done(&self) -> bool {
@@ -128,7 +140,7 @@ impl Task {
             let args: Vec<Value<'_>> = match &outcome {
                 Outcome::Token { token, auto, config_url } => vec![s.number(0.0), json(token), s.boolean(*auto), s.string(config_url)],
                 Outcome::Json(text) => vec![s.number(0.0), json(text)],
-                Outcome::Dom { name, message } => vec![s.number(1.0), s.string(name), s.string(message)],
+                Outcome::Dom { name, message } => vec![s.number(1.0), s.string(name), s.string(if *name == "NetworkError" { crate::fedcm::UNIFORM } else { message.as_str() })],
                 Outcome::Credential { message, error, url } => vec![s.number(2.0), s.string(message), s.string(error), s.string(url)],
                 Outcome::Abort => vec![s.number(3.0)],
             };
@@ -140,13 +152,16 @@ impl Task {
 
     /// Ends the request with a failure (after the rejection delay for a `late` one).
     pub(crate) fn fail(self: &Rc<Self>, f: Fail) {
-        let outcome = Outcome::Dom { name: f.name, message: f.message };
+        // Every `NetworkError` of a request says the same: what failed would tell the page what the user's login
+        // status at the identity provider is. (`f.message` is for whoever debugs; the page does not get it.)
+        let message = if f.name == "NetworkError" { crate::fedcm::UNIFORM.to_owned() } else { f.message };
+        let outcome = Outcome::Dom { name: f.name, message };
         let Some(page) = self.page.upgrade() else { return };
         if f.late {
-            let delay = page.context_services().fedcm.borrow().rejection_delay();
-            if !delay.is_zero() {
+            let left = self.delay_left();
+            if !left.is_zero() {
                 let task = self.clone();
-                page.post_delayed_task(delay, Box::new(move || task.settle(outcome)));
+                page.post_delayed_task(left, Box::new(move || task.settle(outcome)));
                 return;
             }
         }
@@ -166,10 +181,10 @@ fn ask(task: &Rc<Task>, info: Json, wait: bool, cont: Box<dyn FnOnce(Answer)>) {
         }
     });
     let services = page.context_services();
-    let (id, replaced, listening, delay) = {
+    let (id, replaced, listening) = {
         let mut state = services.fedcm.borrow_mut();
         let (id, replaced) = state.show(task.top, info, task.page.clone(), cont);
-        (id, replaced, state.listening, state.rejection_delay())
+        (id, replaced, state.listening)
     };
     if let Some((old_page, old)) = replaced {
         run_on(&old_page, Box::new(move || old(Answer::Dismiss { cooldown: false })));
@@ -178,7 +193,7 @@ fn ask(task: &Rc<Task>, info: Json, wait: bool, cont: Box<dyn FnOnce(Answer)>) {
     if wait && !listening {
         let weak = task.page.clone();
         page.post_delayed_task(
-            delay,
+            task.delay_left(),
             Box::new(move || {
                 if let Some(page) = weak.upgrade() {
                     let _ = page.context_services().fedcm_command("dismissDialog", &json!({ "dialogId": id, "triggerCooldown": false }));
@@ -231,6 +246,11 @@ fn open_window(task: &Rc<Task>, url: Url, idp_origin: String, cont: Box<dyn FnOn
 /// it is the window a request of its context waits for, by the URL and origin it was opened at. The answer
 /// goes to the request and the window closes.
 pub(crate) fn answer_window(s: &Scope<'_>, page: &Rc<PageDom>, kind: &str, token: String, account_id: Option<String>) -> bool {
+    // Only a top-level window (not a frame of one, nor the site's own page) can be the one a request opened.
+    let (this_top, top_level, _) = top_of(s, page);
+    if !top_level {
+        return false;
+    }
     let origin = crate::storage::tuple_origin(s, page);
     let document = page.document_url();
     let here = document.split('#').next().unwrap_or("").to_owned();
@@ -240,7 +260,7 @@ pub(crate) fn answer_window(s: &Scope<'_>, page: &Rc<PageDom>, kind: &str, token
         let key = state
             .continuations
             .iter()
-            .find(|(_, c)| Some(c.idp_origin.as_str()) == origin.as_deref() && c.url.split('#').next() == Some(here.as_str()))
+            .find(|(k, c)| **k != this_top && Some(c.idp_origin.as_str()) == origin.as_deref() && c.url.split('#').next() == Some(here.as_str()))
             .map(|(k, _)| *k);
         key.and_then(|k| state.continuations.remove(&k))
     };
@@ -295,11 +315,13 @@ pub(crate) fn same_site(a: &Url, b: &Url) -> bool {
 
 /// The IdP's well-known file: at the registrable domain of the config's host, over https, at its default port.
 fn well_known_url(config: &Url) -> Option<Url> {
-    if config.scheme() != "https" {
-        return None;
+    match config.host()? {
+        url::Host::Domain(host) if config.scheme() == "https" => {
+            Url::parse(&format!("https://{}/.well-known/web-identity", pyro_net::cookies::site_of(host))).ok()
+        }
+        // An IdP with no registrable domain (an address, a loopback development server): its own origin.
+        _ => config.join("/.well-known/web-identity").ok(),
     }
-    let Some(url::Host::Domain(host)) = config.host() else { return None };
-    Url::parse(&format!("https://{}/.well-known/web-identity", pyro_net::cookies::site_of(host))).ok()
 }
 
 fn strings(v: &Json) -> Vec<String> {
@@ -316,7 +338,7 @@ fn parse_config(config: &Url, body: &str) -> Result<Config, Fail> {
         let Some(v) = j.get(key) else { return Ok(None) };
         let Some(text) = v.as_str().filter(|t| !t.is_empty()) else { return Err(bad(key)) };
         let Ok(url) = config.join(text) else { return Err(bad(key)) };
-        if !pyro_net::is_potentially_trustworthy_url(&url) || (same_origin && url.origin() != origin) {
+        if !crate::fedcm::secure_idp(&url) || (same_origin && url.origin() != origin) {
             return Err(bad(key));
         }
         Ok(Some(url))
@@ -474,7 +496,7 @@ fn parse_get(text: &str) -> JsResult<GetRequest> {
         let text = |k: &str| p.get(k).and_then(Json::as_str).map(str::to_owned);
         let client_id = text("clientId").ok_or_else(bad)?;
         let config_url = Url::parse(&text("configURL").ok_or_else(bad)?).map_err(|_| invalid("The configURL is not a valid URL."))?;
-        if client_id.is_empty() || !pyro_net::is_potentially_trustworthy_url(&config_url) {
+        if client_id.is_empty() || !crate::fedcm::secure_idp(&config_url) {
             return Err(invalid("The configURL must be a secure URL and the clientId must not be empty."));
         }
         let params = match p.get("params").and_then(Json::as_str) {
@@ -544,13 +566,14 @@ pub(crate) fn start_get(s: &Scope<'_>, page: &Rc<PageDom>, request: &str, mediat
     let (top, _, _) = top_of(s, page);
     // An opaque origin has no site to sign in to; a credentialless document has no user's cookies to use.
     let Some(rp) = crate::storage::tuple_origin(s, page).filter(|_| !page.is_credentialless()) else {
-        return Err(JsError::dom("NetworkError", "FedCM is not available in this document.".to_owned()));
+        return Err(JsError::dom("NetworkError", crate::fedcm::UNIFORM.to_owned()));
     };
     let rp_url = Url::parse(&rp).map_err(|_| invalid("The origin is not a URL."))?;
     let services = page.context_services();
     // One request at a time; the user's own (active) request replaces a script's (passive) one.
     let replaced = {
         let mut state = services.fedcm.borrow_mut();
+        state.prune();
         let live = state.pending.get(&top).and_then(|p| p.task.upgrade().filter(|t| !t.is_done()).map(|t| (p.active, t)));
         match live {
             Some((active, task)) => {
@@ -570,7 +593,7 @@ pub(crate) fn start_get(s: &Scope<'_>, page: &Rc<PageDom>, request: &str, mediat
     }
     if req.active {
         if !page.has_transient_activation() {
-            return Err(JsError::dom("NetworkError", "The active mode needs a user activation.".to_owned()));
+            return Err(JsError::dom("NetworkError", crate::fedcm::UNIFORM.to_owned()));
         }
         page.consume_transient_activation();
     }
@@ -771,7 +794,7 @@ fn declined(flow: &Rc<Flow>, cooldown: bool) {
             page.context_services().fedcm.borrow_mut().start_cooldown(&flow.task.rp);
         }
     }
-    flow.task.fail(net_fail("The user declined to use the identity provider."));
+    flow.task.fail(late_fail("The user declined to use the identity provider."));
 }
 
 fn login_window(flow: &Rc<Flow>, cfg: Rc<Config>) {
@@ -984,7 +1007,7 @@ fn after_assertion(flow: &Rc<Flow>, entries: Rc<Vec<Entry>>, index: usize, auto:
     if let Some(err) = all.as_ref().and_then(|j| j.get("error")).filter(|v| v.is_object()) {
         code = err.get("code").or_else(|| err.get("error")).and_then(Json::as_str).unwrap_or("").to_owned();
         if let Some(url) = err.get("url").and_then(Json::as_str).and_then(|u| e.cfg.assertion.join(u).ok()) {
-            if pyro_net::is_potentially_trustworthy_url(&url) && same_site(&url, &e.cfg.url) {
+            if crate::fedcm::secure_idp(&url) && same_site(&url, &e.cfg.url) {
                 link = url.to_string();
             }
         }
@@ -1000,10 +1023,17 @@ fn after_assertion(flow: &Rc<Flow>, entries: Rc<Vec<Entry>>, index: usize, auto:
 /// window gives `IdentityProvider.resolve()`. Not without the user (silent mediation).
 fn continue_on(flow: &Rc<Flow>, entries: Rc<Vec<Entry>>, index: usize, auto: bool, next: &str) {
     let e = &entries[index];
-    let target = e.cfg.assertion.join(next).ok().filter(|t| t.origin() == e.cfg.url.origin() && pyro_net::is_potentially_trustworthy_url(t));
+    let target = e.cfg.assertion.join(next).ok().filter(|t| t.origin() == e.cfg.url.origin() && crate::fedcm::secure_idp(t));
     let Some(target) = target.filter(|_| flow.mediation != Mediation::Silent) else {
         return flow.task.fail(net_fail("The identity provider's continue_on cannot be followed."));
     };
+    // After an auto re-authentication nobody chose anything: a window opens only for a user who just acted.
+    if auto {
+        let Some(page) = flow.task.page.upgrade().filter(|p| p.has_transient_activation()) else {
+            return flow.task.fail(net_fail("continue_on after an automatic sign-in needs a user activation."));
+        };
+        page.consume_transient_activation();
+    }
     let f = flow.clone();
     let opened = open_window(
         &flow.task,
@@ -1039,7 +1069,7 @@ fn parse_options(text: &str, keys: &[&str]) -> JsResult<Vec<String>> {
 
 fn check_config_url(config: &str, client_id: &str) -> JsResult<Url> {
     let url = Url::parse(config).map_err(|_| invalid("The configURL is not a valid URL."))?;
-    if !pyro_net::is_potentially_trustworthy_url(&url) || client_id.is_empty() {
+    if !crate::fedcm::secure_idp(&url) || client_id.is_empty() {
         return Err(invalid("The configURL must be a secure URL and the clientId must not be empty."));
     }
     Ok(url)
@@ -1055,7 +1085,7 @@ pub(crate) fn start_disconnect(s: &Scope<'_>, page: &Rc<PageDom>, options: &str,
         return Err(JsError::dom("NotAllowedError", "The 'identity-credentials-get' feature is not enabled in this document.".to_owned()));
     }
     let Some(rp) = crate::storage::tuple_origin(s, page).filter(|_| !page.is_credentialless()) else {
-        return Err(JsError::dom("NetworkError", "FedCM is not available in this document.".to_owned()));
+        return Err(JsError::dom("NetworkError", crate::fedcm::UNIFORM.to_owned()));
     };
     let config_url = check_config_url(&o[0], &o[1])?;
     let rp_url = Url::parse(&rp).map_err(|_| invalid("The origin is not a URL."))?;
@@ -1064,13 +1094,18 @@ pub(crate) fn start_disconnect(s: &Scope<'_>, page: &Rc<PageDom>, options: &str,
     {
         let mut state = services.fedcm.borrow_mut();
         if state.disconnecting.contains(&top) {
-            return Err(JsError::dom("NetworkError", "A disconnect request is already pending.".to_owned()));
+            return Err(JsError::dom("NetworkError", crate::fedcm::UNIFORM.to_owned()));
         }
         state.disconnecting.push(top);
     }
     let task = Task::new(s, page, top, rp.clone(), callback, true);
     let (client_id, hint) = (o[1].clone(), o[2].clone());
     let t = task.clone();
+    // No account of this IdP connected to the site: nothing to disconnect, and no request to any IdP.
+    if !page.context_services().fedcm.borrow().approved(&rp, &config_url.origin().ascii_serialization(), None) {
+        task.fail(late_fail("No account of this identity provider is connected to this site."));
+        return Ok(());
+    }
     load_config(
         &task,
         &rp_url,
@@ -1175,4 +1210,32 @@ pub(crate) fn start_user_info(s: &Scope<'_>, page: &Rc<PageDom>, options: &str, 
         }),
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn u(s: &str) -> Url {
+        Url::parse(s).unwrap()
+    }
+
+    #[test]
+    fn sites_follow_the_public_suffix_list_private_section_included() {
+        assert!(same_site(&u("https://a.example.com/"), &u("https://b.example.com:8443/")));
+        assert!(!same_site(&u("https://a.example.com/"), &u("http://a.example.com/")));
+        assert!(!same_site(&u("https://example.com/"), &u("https://example.org/")));
+        // github.io is a public suffix of the private section: two of its users are two sites.
+        assert!(!same_site(&u("https://a.github.io/"), &u("https://b.github.io/")));
+        assert!(same_site(&u("https://x.a.github.io/"), &u("https://a.github.io/")));
+        assert!(!same_site(&u("http://localhost:1/"), &u("http://127.0.0.1:1/")));
+        assert!(same_site(&u("http://127.0.0.1:1/"), &u("http://127.0.0.1:2/")));
+    }
+
+    #[test]
+    fn the_well_known_file_is_at_the_registrable_domain() {
+        assert_eq!(well_known_url(&u("https://login.idp.example.com:8443/fedcm/config.json")).unwrap().as_str(), "https://idp.example.com/.well-known/web-identity");
+        // A development IdP with no registrable domain: its own origin.
+        assert_eq!(well_known_url(&u("http://127.0.0.1:8080/a/config.json")).unwrap().as_str(), "http://127.0.0.1:8080/.well-known/web-identity");
+    }
 }

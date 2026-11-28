@@ -3,9 +3,12 @@
 //! `URL`, the array iterator, `Promise.prototype.then`, `setTimeout`, `Math.random`) patched before the first use
 //! and after it, no patched function ever sees a word of the IdP's config, accounts, client metadata or token
 //! (the token reaches the page as the value of the credential, not through them), and the requests the IdP
-//! receives are the same, byte for byte, as without the patches. The user's `SameSite=Lax` cookie is not sent on
-//! any of them, the `webidentity` requests carry the destination the specification names, and a request that
-//! nobody can answer ends as a dismissal.
+//! receives are the same, byte for byte, as without the patches. The `webidentity` requests carry the destination
+//! the specification names; the user's `SameSite=Lax` cookie goes only with the accounts request of an IdP that is
+//! same-site with every document above the requesting one (never with another IdP's, nor the ID assertion's); a
+//! request that nobody can answer ends as a dismissal; and the page cannot tell whether the user is logged in at
+//! an identity provider: the same error name and message either way, and no `securitypolicyviolation` for a
+//! request its `connect-src` refuses either way. (Two origins of two sites: `127.0.0.1` and `localhost`.)
 use pyro_browser::{BrowserThread, NavigateOpts, PageId};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -32,6 +35,8 @@ impl Seen {
 /// IdP of the requesting site needs no well-known file).
 struct Server {
     origin: String,
+    /// The same server by another name: another site.
+    localhost: String,
     seen: Arc<Mutex<Vec<Seen>>>,
     thread: Option<JoinHandle<()>>,
 }
@@ -44,7 +49,11 @@ const TOKEN: &str = r#"{"token":{"t":"TOKEN-SECRET"}}"#;
 impl Server {
     fn new() -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let port = listener.local_addr().unwrap().port();
+        let origin = format!("http://127.0.0.1:{port}");
+        let localhost = format!("http://localhost:{port}");
+        let listed = localhost.clone();
+        let framed = origin.clone();
         let seen = Arc::new(Mutex::new(Vec::new()));
         let log = seen.clone();
         let thread = thread::spawn(move || {
@@ -75,18 +84,40 @@ impl Server {
                 if path == "/stop" {
                     break;
                 }
-                let (mime, extra, text) = match path.split('?').next().unwrap_or("/") {
+                let cors = match headers.iter().find(|(n, _)| n == "origin") {
+                    Some((_, o)) => format!("Access-Control-Allow-Origin: {o}\r\nAccess-Control-Allow-Credentials: true\r\n"),
+                    None => String::new(),
+                };
+                let (mime, extra, text): (&str, String, String) = match path.split('?').next().unwrap_or("/") {
                     // The document: the user is logged in at the IdP, and has a Lax cookie and a None one.
                     "/" => (
                         "text/html",
-                        "Set-Login: logged-in\r\nSet-Cookie: lax=1; Path=/\r\nSet-Cookie: none=1; Path=/; SameSite=None\r\n",
-                        "<!doctype html><title>rp</title><p>rp</p>",
+                        "Set-Login: logged-in\r\nSet-Cookie: lax=1; Path=/\r\nSet-Cookie: none=1; Path=/; SameSite=None\r\n".to_owned(),
+                        "<!doctype html><title>rp</title><p>rp</p>".to_owned(),
                     ),
-                    "/config.json" => ("application/json", "", CONFIG),
-                    "/accounts" => ("application/json", "", ACCOUNTS),
-                    "/meta" => ("application/json", "", META),
-                    "/token" => ("application/json", "", TOKEN),
-                    _ => ("application/json", "", "{}"),
+                    // A document whose Content Security Policy refuses the other site.
+                    "/csp" => (
+                        "text/html",
+                        "Content-Security-Policy: connect-src 'self'\r\n".to_owned(),
+                        "<!doctype html><title>csp</title><p>csp</p>".to_owned(),
+                    ),
+                    // A page of another site that embeds the relying party.
+                    "/frame-host" => (
+                        "text/html",
+                        String::new(),
+                        format!("<!doctype html><iframe allow=\"identity-credentials-get\" src=\"{framed}/frame-rp\"></iframe><script>addEventListener('message', (e) => {{ globalThis.framed = e.data; }});</script>"),
+                    ),
+                    "/frame-rp" => (
+                        "text/html",
+                        String::new(),
+                        "<!doctype html><script>navigator.credentials.get({ identity: { providers: [{ configURL: location.origin + '/config.json', clientId: 'c1' }] }, mediation: 'required' }).then(() => parent.postMessage('ok', '*'), (e) => parent.postMessage('failed ' + e.name, '*'));</script>".to_owned(),
+                    ),
+                    "/.well-known/web-identity" => ("application/json", String::new(), format!("{{\"provider_urls\":[\"{listed}/config.json\"]}}")),
+                    "/config.json" => ("application/json", String::new(), CONFIG.to_owned()),
+                    "/accounts" => ("application/json", String::new(), ACCOUNTS.to_owned()),
+                    "/meta" => ("application/json", String::new(), META.to_owned()),
+                    "/token" => ("application/json", cors, TOKEN.to_owned()),
+                    _ => ("application/json", String::new(), "{}".to_owned()),
                 };
                 log.lock().unwrap().push(Seen { method, path, headers, body: String::from_utf8_lossy(&body).into_owned() });
                 let _ = write!(
@@ -96,7 +127,7 @@ impl Server {
                 );
             }
         });
-        Self { origin, seen, thread: Some(thread) }
+        Self { origin, localhost, seen, thread: Some(thread) }
     }
 
     fn take(&self) -> Vec<Seen> {
@@ -121,11 +152,18 @@ fn eval(thread: &BrowserThread, page: PageId, script: &str) -> String {
 
 /// Runs the browser until `condition` holds in the page, answering every FedCM dialog by selecting its first account.
 fn until_answering(thread: &mut BrowserThread, page: PageId, condition: &str, seconds: u64) {
+    until_answered(thread, page, condition, seconds, false);
+}
+
+/// ... or, with `dismiss`, by closing it.
+fn until_answered(thread: &mut BrowserThread, page: PageId, condition: &str, seconds: u64, dismiss: bool) {
     let context = thread.browser.page(page).unwrap().context;
     let result = thread.run_until(Some(Instant::now() + Duration::from_secs(seconds)), |b| {
         if let Some(services) = b.context_services(context) {
             for (method, params) in services.take_fedcm_events() {
-                if method == "dialogShown" {
+                if method == "dialogShown" && dismiss {
+                    let _ = services.fedcm_command("dismissDialog", &serde_json::json!({ "dialogId": params["dialogId"], "triggerCooldown": false }));
+                } else if method == "dialogShown" {
                     let _ = services.fedcm_command("selectAccount", &serde_json::json!({ "dialogId": params["dialogId"], "accountIndex": 0 }));
                 }
             }
@@ -172,6 +210,14 @@ globalThis.seen = [];
   wrap(Promise.prototype, 'then', 'then');
   const iterator = Array.prototype[Symbol.iterator];
   Array.prototype[Symbol.iterator] = function () { rec('Array iterator', this, []); return iterator.call(this); };
+  wrap(Object, 'defineProperty', 'Object.defineProperty');
+  wrap(Reflect, 'apply', 'Reflect.apply');
+  // (Not WeakMap: the credential's own slot holds the token, which is the page's by design.)
+  wrap(Map.prototype, 'set', 'Map.set');
+  wrap(Array.prototype, 'map', 'Array.map');
+  wrap(Array.prototype, 'includes', 'Array.includes');
+  wrap(String.prototype, 'replace', 'String.replace');
+  wrap(String.prototype, 'toWellFormed', 'String.toWellFormed');
   const OriginalURL = URL;
   globalThis.URL = class extends OriginalURL { constructor(...args) { super(...args); rec('URL', this.href, args); } };
 }
@@ -223,11 +269,13 @@ fn the_flow_makes_the_requests_the_specification_names() {
     for s in &seen {
         assert_eq!(s.get("sec-fetch-dest"), Some("webidentity"), "{s:?}");
         assert_eq!(s.get("referer"), None, "{s:?}");
-        // The ID assertion is cross-site whoever the IdP is, even one of the site's own: no `SameSite=Lax` cookie.
-        // (The accounts request to an IdP of the site's own is the one same-site FedCM request: the site could
-        // ask for them with its cookies itself.)
-        if s.method == "POST" {
-            assert!(!s.get("cookie").unwrap_or("").contains("lax=1"), "{s:?}");
+        // The requests that carry the user's cookies (the accounts and the ID assertion) to an IdP of the site's own,
+        // from a top-level document, carry the `SameSite=Lax` one too (checked with headless Chrome, whose
+        // `Sec-Fetch-Site` for them is `same-site`: the IdP's login window sets its account cookie without
+        // `SameSite`); the rest is anonymous.
+        match s.path.as_str() {
+            "/accounts" | "/token" => assert!(s.get("cookie").unwrap_or("").contains("lax=1"), "{s:?}"),
+            _ => assert!(!s.get("cookie").unwrap_or("").contains("lax=1"), "{s:?}"),
         }
     }
     assert_eq!((by("/config.json").get("sec-fetch-mode"), by("/config.json").get("cookie")), (Some("no-cors"), None));
@@ -292,4 +340,113 @@ fn a_request_nobody_can_answer_ends_as_a_dismissal() {
     let seen = server.take();
     assert!(seen.iter().any(|s| s.path == "/accounts"), "{seen:?}");
     assert!(!seen.iter().any(|s| s.path == "/token"), "{seen:?}");
+}
+
+/// Navigates the page to `url` and waits for it.
+fn go(thread: &mut BrowserThread, page: PageId, url: &str, pathname: &str) {
+    thread.browser.navigate(page, NavigateOpts::address_bar(url.to_owned())).unwrap();
+    until_answering(thread, page, &format!("document.readyState === 'complete' && location.pathname === '{pathname}'"), 5);
+}
+
+/// The relying party at `127.0.0.1` and the identity provider at `localhost` (another site), which the user has
+/// visited (a `SameSite=Lax` cookie there) and is, or is not, logged in at.
+fn two_sites(logged_in: bool, listening: bool) -> (Server, BrowserThread, PageId) {
+    let (server, mut thread, page) = setup(listening);
+    let context = thread.browser.page(page).unwrap().context;
+    let services = thread.browser.context_services(context).unwrap();
+    go(&mut thread, page, &format!("{}/", server.localhost), "/");
+    go(&mut thread, page, &format!("{}/", server.origin), "/");
+    // (The `Set-Login` header of the first navigation said "logged in"; the test says what it wants.)
+    let idp = pyro_net::Url::parse(&server.localhost).unwrap();
+    services.fedcm_set_login(&idp, if logged_in { "logged-in" } else { "logged-out" });
+    server.take();
+    (server, thread, page)
+}
+
+const GET_OTHER_SITE: &str = r#"
+globalThis.done = false; globalThis.failure = undefined; globalThis.violations = [];
+document.addEventListener('securitypolicyviolation', (e) => violations.push(e.violatedDirective + ' ' + e.blockedURI));
+navigator.credentials.get({ identity: { providers: [{ configURL: 'http://localhost:' + location.port + '/config.json', clientId: 'c1', nonce: 'n1' }] }, mediation: 'required' })
+  .then(() => { globalThis.failure = 'resolved'; globalThis.done = true; }, (e) => { globalThis.failure = e.name + '|' + e.message; globalThis.done = true; });
+0
+"#;
+
+/// What a page that asks for a token of an identity provider of another site is told, and what it saw on the way.
+fn ask_other_site(logged_in: bool, document: &str) -> (String, String, Vec<Seen>) {
+    let (server, mut thread, page) = two_sites(logged_in, true);
+    if document != "/" {
+        go(&mut thread, page, &format!("{}{document}", server.origin), document);
+        server.take();
+    }
+    eval(&thread, page, GET_OTHER_SITE);
+    // A user who is there declines.
+    until_answered(&mut thread, page, "globalThis.done", 10, true);
+    // (A violation event is a task of its own; give it every chance.)
+    let _ = thread.run_until_idle(Some(Instant::now() + Duration::from_millis(300)));
+    let failure = eval(&thread, page, "globalThis.failure");
+    let violations = eval(&thread, page, "violations.join(';')");
+    (failure, violations, server.take())
+}
+
+#[test]
+fn a_page_cannot_tell_whether_the_user_is_logged_in_at_an_identity_provider() {
+    let (out_failure, out_violations, out_seen) = ask_other_site(false, "/");
+    let (in_failure, in_violations, in_seen) = ask_other_site(true, "/");
+    // The same name and message, whatever happened on the way (logged out: nothing; logged in: the well-known
+    // file is asked, lists the config, and the user declines the chooser).
+    assert_eq!(out_failure, "NetworkError|Error retrieving a token.");
+    assert_eq!(in_failure, out_failure);
+    assert_eq!((out_violations.as_str(), in_violations.as_str()), ("", ""));
+    assert!(out_seen.is_empty(), "no request for a user who is logged out: {out_seen:?}");
+    let paths: Vec<&str> = in_seen.iter().map(|s| s.path.as_str()).collect();
+    for want in ["/.well-known/web-identity", "/config.json", "/accounts"] {
+        assert!(paths.contains(&want), "{want} in {paths:?}");
+    }
+    // The IdP of another site gets no `SameSite=Lax` cookie, whatever the user has there.
+    for s in &in_seen {
+        assert!(!s.get("cookie").unwrap_or("").contains("lax=1"), "{s:?}");
+        assert_eq!(s.get("sec-fetch-site"), Some("cross-site"), "{s:?}");
+    }
+}
+
+#[test]
+fn a_content_security_policy_violation_is_not_reported_for_a_fedcm_request() {
+    // `connect-src 'self'` refuses the other site's IdP. The request is not made, for a user logged in or not, the
+    // page is told the same, and no `securitypolicyviolation` (event or report) says that it got as far as asking.
+    let (out_failure, out_violations, out_seen) = ask_other_site(false, "/csp");
+    let (in_failure, in_violations, in_seen) = ask_other_site(true, "/csp");
+    assert_eq!(out_failure, "NetworkError|Error retrieving a token.");
+    assert_eq!(in_failure, out_failure);
+    assert_eq!((out_violations.as_str(), in_violations.as_str()), ("", ""));
+    assert!(out_seen.is_empty() && in_seen.is_empty(), "{out_seen:?} {in_seen:?}");
+
+    // (The listener works: the page's own fetch to that site is reported.)
+    let (server, mut thread, page) = two_sites(true, true);
+    go(&mut thread, page, &format!("{}/csp", server.origin), "/csp");
+    eval(
+        &thread,
+        page,
+        "globalThis.violations = []; document.addEventListener('securitypolicyviolation', (e) => violations.push(e.violatedDirective));
+         fetch('http://localhost:' + location.port + '/x').catch(() => {}); 0",
+    );
+    let _ = thread.run_until_idle(Some(Instant::now() + Duration::from_millis(500)));
+    assert!(eval(&thread, page, "violations.join(';')").contains("connect-src"));
+}
+
+#[test]
+fn the_lax_cookie_goes_only_with_a_fully_same_site_chain_of_documents() {
+    // The relying party framed by a page of another site: the frame's own origin is the IdP's, but the chain of
+    // documents above it is not same-site, so the accounts request is a cross-site one.
+    let (server, mut thread, page) = setup(true);
+    server.take();
+    go(&mut thread, page, &format!("{}/frame-host", server.localhost), "/frame-host");
+    until_answering(&mut thread, page, "globalThis.framed !== undefined", 15);
+    assert_eq!(eval(&thread, page, "String(globalThis.framed)"), "ok");
+    let seen = server.take();
+    for path in ["/accounts", "/token"] {
+        let request = seen.iter().find(|s| s.path == path).unwrap_or_else(|| panic!("{path} in {seen:?}"));
+        assert!(!request.get("cookie").unwrap_or("").contains("lax=1"), "{request:?}");
+        assert_eq!(request.get("sec-fetch-site"), Some("cross-site"), "{request:?}");
+    }
+    // (The same request from a top-level document of the site carries it: `the_flow_makes_the_requests_...`.)
 }
