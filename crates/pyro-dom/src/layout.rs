@@ -5647,8 +5647,10 @@ impl Layout {
     fn scroll_to_initial_targets(&mut self, dom: &Dom, source: &Rc<dyn GeometrySource>) -> bool {
         let mut moved = false;
         let mut targeted_now: Vec<Option<NodeId>> = Vec::new();
+        let mut seen: Vec<NodeId> = Vec::new();
         for key in source.initial_scroll_targets() {
             let Some(el) = crate::geometry::node_of(dom, key) else { continue };
+            seen.push(el);
             let boxed = dom.is_connected(el).unwrap_or(false) && self.is_visible(dom, el) && self.layout_box(dom, el).is_some();
             // A target that had no box (`display: none`) and has one again, or that got another
             // `scroll-snap-align`, is scrolled to once more (CSS Scroll Snap 2 § 3; WPT css-scroll-snap
@@ -5728,6 +5730,13 @@ impl Layout {
                 }
             }
         }
+        // (One the style no longer lists, or without a box now, is absent: it scrolls again when it returns.)
+        self.initial_target_state.retain(|el, state| {
+            if !seen.contains(el) {
+                *state = None;
+            }
+            dom.is_connected(*el).unwrap_or(false)
+        });
         moved
     }
 
