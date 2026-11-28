@@ -4082,6 +4082,11 @@ impl Browser {
         }
         committed?;
         let page_dom = self.doc(page).and_then(|p| p.main_frame.page_dom.clone()).ok_or(JsError::ContextDestroyed)?;
+        if page_dom.has_inbound_transition() {
+            if let Some(realm) = self.doc(page).and_then(|p| p.main_frame.main_realm().cloned()) {
+                crate::window::expire_inbound_transition(&realm, &page_dom);
+            }
+        }
         // HTML "obtain a similar-origin window agent": the first document of a (tuple) origin in the
         // browsing context group decides whether its agent cluster is origin-keyed
         // (`window.originAgentCluster`); a sandboxed document's origin is opaque, so it decides nothing.

@@ -1031,6 +1031,21 @@ fn defer_frame_until_unblocked(scope: &Scope<'_>, w: &WindowData) {
     }));
 }
 
+/// Frees the old view transition state a document was handed if it is not revealed within the wait
+/// (`view_transition::INBOUND_WAIT`, 4 s): a document that never reveals (render-blocked for good)
+/// must not hold the old document's images. The next commit in its frame frees them too (the
+/// document goes). The timer does not keep the loop alive.
+pub(crate) fn expire_inbound_transition(realm: &Realm, page: &Rc<pyro_webapi::PageDom>) {
+    let Ok(scope) = realm.scope() else { return };
+    let Some(w) = scope.global_data::<Window>() else { return };
+    let weak = Rc::downgrade(page);
+    w.sched.set_timer(Duration::from_secs(4), false, false, move |_: &mut Browser| {
+        if let Some(page) = weak.upgrade() {
+            page.drop_inbound_transition();
+        }
+    });
+}
+
 /// The rendering update that follows a `pageswap`: the window's pending animation frame callbacks
 /// run now, before the old state of an outbound view transition is captured (a document with
 /// none costs one check).

@@ -1740,6 +1740,11 @@ impl PageDom {
         self.inbound_transition.set(Some(from));
     }
 
+    /// Frees the old state still waiting for `pagereveal` (it expired: the document never revealed).
+    pub fn drop_inbound_transition(&self) {
+        self.inbound_transition.set(None);
+    }
+
     /// Whether an old state waits for the document's `pagereveal`.
     pub fn has_inbound_transition(&self) -> bool {
         let held = self.inbound_transition.take();
