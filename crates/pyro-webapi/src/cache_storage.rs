@@ -51,10 +51,19 @@ impl Namespace {
     /// Bounce Tracking Mitigations: removes the caches of the origins at `site`, and the entries of
     /// the ones a `Cache` object still holds. Returns whether any existed.
     pub(crate) fn clear_site(&self, site: &str) -> bool {
+        self.clear_matching(|origin| crate::bounce_tracking::site_of_url(origin).as_deref() == Some(site))
+    }
+
+    /// `Clear-Site-Data: "storage"`: the same for the one origin (serialized).
+    pub(crate) fn clear_origin(&self, origin: &str) -> bool {
+        self.clear_matching(|o| o == origin)
+    }
+
+    fn clear_matching(&self, matches: impl Fn(&str) -> bool) -> bool {
         let mut directory = lock(&self.directory);
         let mut cleared = false;
         directory.origins.retain(|origin, caches| {
-            if crate::bounce_tracking::site_of_url(origin).as_deref() != Some(site) {
+            if !matches(&origin[..]) {
                 return true;
             }
             for (_, cache) in caches.iter() {

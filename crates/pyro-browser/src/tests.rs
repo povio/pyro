@@ -197,6 +197,26 @@ fn local_storage_seed_applies_to_existing_and_new_contexts() {
     assert_eq!(other.get("http://app.test:3000", "x"), None);
 }
 
+#[test]
+fn clear_site_data_storage_clears_one_origin_of_one_context() {
+    let (mut t, _rec, _page) = setup();
+    let seed = pyro_webapi::StorageSeed::new(vec![
+        ("https://a.example.test".into(), vec![("k".into(), "v".into())]),
+        ("https://b.example.test".into(), vec![("k".into(), "v".into())]),
+    ])
+    .unwrap();
+    t.set_local_storage_seed(seed);
+    let fresh = t.browser.create_context().unwrap();
+    t.browser.clear_origin_storage(fresh, "https://a.example.test");
+    let get = |context: ContextId, origin: &str| {
+        t.browser.contexts.iter().find(|c| c.id == context).unwrap().local_storage.get(origin, "k")
+    };
+    assert_eq!(get(fresh, "https://a.example.test"), None);
+    // A sibling subdomain and another context keep theirs.
+    assert_eq!(get(fresh, "https://b.example.test").as_deref(), Some("v"));
+    assert_eq!(get(DEFAULT_CONTEXT, "https://a.example.test").as_deref(), Some("v"));
+}
+
 /// What layouts load is kept per network identity: the contexts that go out
 /// as the browser does share it with the default context; one with a proxy or
 /// user agent of its own has its own (also apart from another alike), and no

@@ -1495,6 +1495,12 @@ impl Browser {
         let client = pyro_net::NetClient::new(config)?;
         client.set_ignore_certificate_errors(self.ignore_certificate_errors);
         client.set_reporting_sink(Some(std::sync::Arc::new(ContextReporting { handle: self.loop_handle(), context: id })));
+        // `Clear-Site-Data: "storage"` is seen on the network thread; the storage lives on this one.
+        let handle = self.loop_handle();
+        client.set_clear_storage_sink(Some(std::sync::Arc::new(move |origin: &str| {
+            let origin = origin.to_owned();
+            let _ = handle.post(move |browser: &mut Browser| browser.clear_origin_storage(id, &origin));
+        })));
         if let Some(c) = self.contexts.iter_mut().find(|c| c.id == id) {
             c.loader = Some(Rc::new(NetLoader::new(client.clone())));
             c.net = Some(client);

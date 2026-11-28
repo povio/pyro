@@ -263,9 +263,38 @@ impl StorageNamespace {
     /// domain): Web Storage, IndexedDB databases no connection holds, Cache Storage, the origin private
     /// file system and named storage buckets. Returns whether anything was there.
     pub fn clear_site(&self, site: &str) -> bool {
+        self.clear_matching(
+            |origin| crate::bounce_tracking::site_of_url(origin).as_deref() == Some(site),
+            |namespace| {
+                namespace.indexed_db.clear_site(site)
+                    | namespace.caches.clear_site(site)
+                    | namespace.opfs.clear_site(site)
+                    | namespace.buckets.delete_site(site)
+            },
+        )
+    }
+
+    /// `Clear-Site-Data: "storage"` (https://w3c.github.io/webappsec-clear-site-data/#clear-storage): removes
+    /// everything the one origin `origin` (serialized) stored here: Web Storage, IndexedDB databases no
+    /// connection holds, Cache Storage, the origin private file system and storage buckets (of every top-level
+    /// site it is embedded in). Never another origin's, not even a sibling subdomain's. Returns whether anything
+    /// was there.
+    pub fn clear_origin(&self, origin: &str) -> bool {
+        self.clear_matching(
+            |o| o == origin,
+            |namespace| {
+                namespace.indexed_db.clear_origin(origin)
+                    | namespace.caches.clear_origin(origin)
+                    | namespace.opfs.clear_origin(origin)
+                    | namespace.buckets.delete_origin(origin)
+            },
+        )
+    }
+
+    fn clear_matching(&self, matches: impl Fn(&str) -> bool, backends: impl Fn(&Namespace) -> bool) -> bool {
         let mut cleared = false;
         for (origin, area) in self.0.origins.borrow().iter() {
-            if crate::bounce_tracking::site_of_url(origin).as_deref() != Some(site) {
+            if !matches(&origin[..]) {
                 continue;
             }
             // (An area script is reading right now is left: the run is a task of its own, so none is.)
@@ -275,10 +304,7 @@ impl StorageNamespace {
                 area.bytes = 0;
             }
         }
-        cleared |= self.0.indexed_db.clear_site(site);
-        cleared |= self.0.caches.clear_site(site);
-        cleared |= self.0.opfs.clear_site(site);
-        cleared |= self.0.buckets.delete_site(site);
+        cleared |= backends(&*self.0);
         cleared
     }
 

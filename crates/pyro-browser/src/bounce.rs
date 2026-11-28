@@ -11,6 +11,15 @@ use crate::frames::FrameKey;
 use crate::{Browser, ContextId, NavigateOpts, NavigationReason, PageId};
 
 impl Browser {
+    /// `Clear-Site-Data: "storage"` for `origin` (serialized) in `context`: its Web Storage, IndexedDB, Cache
+    /// Storage, origin private file system, storage buckets and service worker registrations go; no other
+    /// origin's does (cookies and the HTTP cache are the network layer's, `pyro_net`).
+    pub(crate) fn clear_origin_storage(&self, context: ContextId, origin: &str) {
+        let Some(state) = self.contexts.iter().find(|c| c.id == context) else { return };
+        state.local_storage.clear_origin(origin);
+        state.services.unregister_origin_service_workers(origin);
+    }
+
     /// Whether a cookie of `site` was created in `context` after its jar had `sequence`.
     fn cookie_written_since(&self, context: ContextId, sequence: u64, site: &str) -> bool {
         self.context_net(context).is_some_and(|net| net.cookies().lock().is_ok_and(|jar| jar.site_written_since(sequence, site)))

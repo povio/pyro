@@ -292,14 +292,17 @@ impl crate::navigator_extras::ContextServices {
     /// Bounce Tracking Mitigations: unregisters the registrations of the origins at `site`, as
     /// `ServiceWorkerRegistration.unregister()` does. Returns how many there were.
     pub fn unregister_site_service_workers(&self, site: &str) -> usize {
-        let doomed: Vec<Rc<Registration>> = self
-            .service_workers
-            .registrations
-            .borrow()
-            .iter()
-            .filter(|r| crate::bounce_tracking::site_of_url(&r.origin).as_deref() == Some(site))
-            .cloned()
-            .collect();
+        self.unregister_service_workers_where(|origin| crate::bounce_tracking::site_of_url(origin).as_deref() == Some(site))
+    }
+
+    /// `Clear-Site-Data: "storage"`: unregisters the registrations of the one origin `origin` (serialized).
+    pub fn unregister_origin_service_workers(&self, origin: &str) -> usize {
+        self.unregister_service_workers_where(|o| o == origin)
+    }
+
+    fn unregister_service_workers_where(&self, matches: impl Fn(&str) -> bool) -> usize {
+        let doomed: Vec<Rc<Registration>> =
+            self.service_workers.registrations.borrow().iter().filter(|r| matches(&r.origin[..])).cloned().collect();
         doomed.iter().filter(|r| unregister(r)).count()
     }
 

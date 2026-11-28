@@ -421,6 +421,9 @@ struct Shared {
     /// `Clear-Site-Data` that named the prefetch cache (`"prefetchCache"`, `"cache"`, `"*"`): the
     /// serialized origin of the response and when it arrived (the newest 64).
     prefetch_clears: Mutex<Vec<(String, Instant)>>,
+    /// Where `Clear-Site-Data: "storage"` goes (called on the network thread with the serialized origin of the
+    /// response; the embedder posts the clearing to wherever the storage lives).
+    clear_storage: Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
     epoch: Instant,
     /// `Security.setIgnoreCertificateErrors`: HTTPS requests skip certificate
     /// verification (handshake signatures are still checked).
@@ -895,6 +898,7 @@ impl NetClient {
             basic_auth_stored: std::sync::atomic::AtomicBool::new(false),
             client_hints: Mutex::default(),
             prefetch_clears: Mutex::default(),
+            clear_storage: Mutex::default(),
             epoch: Instant::now(),
             ignore_certificate_errors: std::sync::atomic::AtomicBool::new(false),
             proxy,
@@ -1024,6 +1028,12 @@ impl NetClient {
     /// ([`crate::nel::ReportingSink`]); `None`: neither is looked at.
     pub fn set_reporting_sink(&self, sink: Option<Arc<dyn crate::nel::ReportingSink>>) {
         self.inner.shared.nel.set_sink(sink);
+    }
+    /// Where the origin (serialized) of a response with `Clear-Site-Data: "storage"` goes: the storage (Web
+    /// Storage, IndexedDB, Cache Storage, ...) is not the network layer's, so the embedder clears it. Called on
+    /// the network thread, before the response reaches its consumer; `None`: the type is ignored.
+    pub fn set_clear_storage_sink(&self, sink: Option<Arc<dyn Fn(&str) + Send + Sync>>) {
+        *self.inner.shared.clear_storage.lock().unwrap() = sink;
     }
     /// Network.clearBrowserCache: drops every HTTP cache entry of this context.
     pub fn clear_http_cache(&self) {
@@ -3221,6 +3231,27 @@ impl Io {
             // Clear-Site-Data "cache": the origin's responses in the HTTP cache go too.
             if clear.cache {
                 self.shared.cache.lock().unwrap().clear_origin(&url);
+            }
+            // Clear-Site-Data "cookies" and "storage" (https://w3c.github.io/webappsec-clear-site-data/): only for a
+            // response from a potentially trustworthy URL, and only to a request that carries credentials, as the
+            // cookies it stored are (a credential-less or tainted request cannot make the user agent forget what
+            // the origin has under credentials; a cookie-blocked third party has no access to them either).
+            // The jar was written with this response's own Set-Cookie headers just above, so a cookie set by the
+            // same response goes too, whatever the header order.
+            if (clear.cookies || clear.storage)
+                && crate::cookies::is_trustworthy(&url)
+                && includes_credentials(req.hop_credentials(basic_tainting), basic_tainting)
+                && !cookies_blocked(&req, &url)
+            {
+                if clear.cookies {
+                    jar_of(&req, &self.cookies).lock().unwrap().delete_for_host(&url);
+                }
+                if clear.storage {
+                    let sink = self.shared.clear_storage.lock().unwrap().clone();
+                    if let Some(sink) = sink {
+                        sink(&url.origin().ascii_serialization());
+                    }
+                }
             }
             if clear.prefetch_cache {
                 let mut clears = self.shared.prefetch_clears.lock().unwrap();

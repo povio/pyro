@@ -1116,6 +1116,35 @@ impl CookieJar {
         }
         removed
     }
+
+    /// `Clear-Site-Data: "cookies"` (https://w3c.github.io/webappsec-clear-site-data/#clear-cookies): removes
+    /// every cookie that applies to the host of `url` (a host-only cookie of it, a domain cookie whose domain it
+    /// matches), partitioned or not and whatever its path, Secure or SameSite, and tells the observers of the
+    /// script-visible ones. Returns how many went.
+    pub fn delete_for_host(&mut self, url: &Url) -> usize {
+        let Some(host) = host_str(url).map(Cow::into_owned) else { return 0 };
+        let mut removed = 0;
+        let mut changes = Vec::new();
+        let observing = !self.observers.is_empty();
+        self.by_domain.retain(|_, list| {
+            list.retain(|c| {
+                let doomed = domain_match(&host, c);
+                if doomed {
+                    removed += 1;
+                    if observing && !c.http_only {
+                        changes.push(c.clone());
+                    }
+                }
+                !doomed
+            });
+            !list.is_empty()
+        });
+        self.count -= removed;
+        for cookie in changes {
+            self.notify(CookieChange::Deleted(cookie));
+        }
+        removed
+    }
 }
 
 /// Determines the SameSite context of a request initiated by a document at
@@ -1151,6 +1180,20 @@ mod tests {
             same_site: SameSite::Strict,
             partitioned: false,
         }
+    }
+
+    #[test]
+    fn clear_site_data_cookies_remove_what_applies_to_the_host_only() {
+        let mut jar = CookieJar::new();
+        let a = Url::parse("https://a.example.test/x").unwrap();
+        let b = Url::parse("https://b.example.test/x").unwrap();
+        let now = 10.;
+        assert!(jar.set_from_header(&a, "host=1", Access::Http, now));
+        assert!(jar.set_from_header(&a, "wide=1; Domain=example.test; Path=/deep", Access::Http, now));
+        assert!(jar.set_from_header(&b, "sibling=1", Access::Http, now));
+        assert_eq!(jar.delete_for_host(&a), 2);
+        assert_eq!(jar.document_cookie(&a, now), "");
+        assert_eq!(jar.document_cookie(&b, now), "sibling=1");
     }
 
     #[test]

@@ -173,10 +173,19 @@ impl Namespace {
     /// Bounce Tracking Mitigations: deletes the databases of the origins at `site` that no connection
     /// and no upgrade holds (`deleteDb`'s reset). Returns whether any held data.
     pub(crate) fn clear_site(&self, site: &str) -> bool {
+        self.clear_matching(|origin| crate::bounce_tracking::site_of_url(origin).as_deref() == Some(site))
+    }
+
+    /// `Clear-Site-Data: "storage"`: the same for the one origin (serialized).
+    pub(crate) fn clear_origin(&self, origin: &str) -> bool {
+        self.clear_matching(|o| o == origin)
+    }
+
+    fn clear_matching(&self, matches: impl Fn(&str) -> bool) -> bool {
         let mut server = self.lock();
         let mut cleared = false;
         for (origin, dbs) in server.origins.iter_mut() {
-            if crate::bounce_tracking::site_of_url(origin).as_deref() != Some(site) {
+            if !matches(&origin[..]) {
                 continue;
             }
             for db in dbs.values_mut().filter(|db| db.conns.is_empty() && db.busy.is_none()) {

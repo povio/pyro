@@ -372,10 +372,19 @@ impl Catalog {
     /// Bounce Tracking Mitigations: deletes the buckets of the storage keys whose top-level site is
     /// `site` (the origin's own when the key names none). Returns whether any existed.
     pub(crate) fn delete_site(&self, site: &str) -> bool {
-        let at = |key: &StorageKey| {
+        self.delete_matching(|key| {
             let top = key.top_level_site.as_deref().unwrap_or(key.origin.as_str());
             crate::bounce_tracking::site_of_url(top).as_deref() == Some(site)
-        };
+        })
+    }
+
+    /// `Clear-Site-Data: "storage"`: the buckets of every storage key of `origin` (serialized), whatever
+    /// top-level site it is embedded in.
+    pub(crate) fn delete_origin(&self, origin: &str) -> bool {
+        self.delete_matching(|key| key.origin == origin)
+    }
+
+    fn delete_matching(&self, at: impl Fn(&StorageKey) -> bool) -> bool {
         let doomed: Vec<StorageKey> = lock(&self.0).keys().filter(|key| at(key)).cloned().collect();
         let mut deleted = false;
         for key in doomed {
