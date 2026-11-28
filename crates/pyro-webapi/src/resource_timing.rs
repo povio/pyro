@@ -822,6 +822,36 @@ mod tests {
         assert_eq!(sizes(false, false).3, "");
     }
 
+    /// A cross-origin response without Timing-Allow-Origin shows no sizes and no delivery type
+    /// whether it came from the network, the cache or a 304 (the stored size must not leak).
+    #[test]
+    fn cross_origin_responses_without_tao_expose_no_sizes_or_delivery_type() {
+        let response = |from_cache, revalidated| ReportedResponse {
+            timing: pyro_net::NetTiming {
+                start: Some(Instant::now()),
+                stored_encoded_len: Some(19),
+                revalidated,
+                timing_allow_failed: true,
+                ..Default::default()
+            },
+            status: 200,
+            from_cache,
+            encoded: 0,
+            decoded: 19,
+            content_encoding: "gzip",
+            ..Default::default()
+        };
+        for (from_cache, revalidated) in [(false, false), (true, false), (false, true)] {
+            let (r, base) = report("https://b.test/x", Some(response(from_cache, revalidated)));
+            let e = entry_of(&r, base, 0.0);
+            assert_eq!(
+                (e.encoded_body_size, e.decoded_body_size, e.transfer_size, e.delivery_type),
+                (0, 0, 0, ""),
+                "from_cache {from_cache}, revalidated {revalidated}"
+            );
+        }
+    }
+
     #[test]
     fn network_error_keeps_start_and_end() {
         let (r, base) = report("http://a.test/x", None);
