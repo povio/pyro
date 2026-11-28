@@ -512,6 +512,13 @@ impl Geometry {
     }
 
     pub(crate) fn column_rects(&self, doc: &BaseDocument, id: NodeId, for_hit: bool) -> Option<Vec<Rect>> {
+        self.column_rects_in(doc, id, for_hit, None)
+    }
+
+    /// [`Geometry::column_rects`] of `local` (in `id`'s own coordinates) instead of `id`'s border
+    /// box: a table column or column group has no box of its own, its tracks are a rectangle of the
+    /// table's (`column_track_local`).
+    fn column_rects_in(&self, doc: &BaseDocument, id: NodeId, for_hit: bool, local: Option<Rect>) -> Option<Vec<Rect>> {
         if !doc.has_multicol() {
             return None;
         }
@@ -589,7 +596,7 @@ impl Geometry {
         } else {
             to_strip(&chain)
         };
-        let strip = into_strip.transform_rect_bbox(Rect::new(0.0, 0.0, l.size.width as f64, l.size.height as f64));
+        let strip = into_strip.transform_rect_bbox(local.unwrap_or_else(|| Rect::new(0.0, 0.0, l.size.width as f64, l.size.height as f64)));
         let mut out = Vec::new();
         cut(container.columns_with_axes()?, &chain, strip, &mut out);
         // pyro: a sliver under a pixel where a box meets a column break (its unrounded strip
@@ -994,6 +1001,13 @@ impl Geometry {
     }
 
     fn column_track_box(&self, doc: &BaseDocument, id: NodeId) -> Option<LayoutBox> {
+        let (table, local) = self.column_track_local(doc, id)?;
+        let (transform, fixed) = self.transform(doc, table)?;
+        Some(LayoutBox::from_rect(transform.transform_rect_bbox(local), fixed))
+    }
+
+    /// The table of column or column group `id` and its tracks' rectangle in the table's coordinates.
+    fn column_track_local(&self, doc: &BaseDocument, id: NodeId) -> Option<(NodeId, Rect)> {
         let table = table_of(doc, id)?;
         self.row_tracks_apply(doc, table)?;
         let element = doc.get_node(table)?.element_data()?;
@@ -1014,8 +1028,14 @@ impl Geometry {
             first.end.max(last.end).into(),
             (top + grid.rows.positions.last()?.end).into(),
         );
-        let (transform, fixed) = self.transform(doc, table)?;
-        Some(LayoutBox::from_rect(transform.transform_rect_bbox(local), fixed))
+        Some((table, local))
+    }
+
+    /// pyro: the pieces of table column or column group `id` cut at the column breaks the table's
+    /// tracks span, one box per fragment of the table (WPT css-multicol `getclientrects-005`..`-007`).
+    pub(crate) fn column_track_pieces(&self, doc: &BaseDocument, id: NodeId) -> Option<Vec<Rect>> {
+        let (table, local) = self.column_track_local(doc, id)?;
+        self.column_rects_in(doc, table, false, Some(local))
     }
 
     /// The checks of [`Geometry::row_track_box`] that depend on the table
@@ -1372,10 +1392,15 @@ impl Geometry {
         let (t, fixed) = self.transform(doc, id)?;
         let [a, b, c, d, _, _] = t.as_coeffs();
         let translation_only = a == 1.0 && b == 0.0 && c == 0.0 && d == 1.0;
-        if translation_only || is_cell(doc, id) || is_table_part(doc, id) {
+        if translation_only || is_cell(doc, id) || is_table_part(doc, id) || matches!(display_inside(doc, id), Some(DisplayInside::TableColumn | DisplayInside::TableColumnGroup)) {
             let e = self.element_box(doc, id)?;
             // pyro: a box split by column breaks has a quad per piece.
-            let pieces = self.columns_pieces(doc, id).filter(|p| p.len() > 1);
+            let pieces = if matches!(display_inside(doc, id), Some(DisplayInside::TableColumn | DisplayInside::TableColumnGroup)) {
+                self.column_track_pieces(doc, id)
+            } else {
+                self.columns_pieces(doc, id)
+            }
+            .filter(|p| p.len() > 1);
             return Some(BoxQuads {
                 border: quad(Affine::IDENTITY, e.rect()),
                 transformed: false,
