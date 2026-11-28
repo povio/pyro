@@ -263,6 +263,16 @@ impl Browser {
         if !self.prerenders.attempted.insert((page.page, loader.clone(), url.to_string())) {
             return;
         }
+        // The initiator's Content Security Policy and Connection-Allowlist govern the prerender
+        // navigation as they do a prefetch (destination `prefetch`: `default-src` or a fetch
+        // directive allowing it; a violation is reported at the initiator). A blocked candidate is
+        // dropped (it stays attempted). Same-site redirect hops are not re-checked.
+        if let Some(dom) = frame.page_dom.as_ref() {
+            let check = pyro_net::csp::CspRequest::new(url.clone(), pyro_net::csp::RequestDest::Prefetch);
+            if pyro_webapi::csp::check_request(dom, check, None).is_err() {
+                return;
+            }
+        }
         let Some(initiator_host) = self.page(page.page).map(|p| p.frames.clone()) else { return };
         let (viewport, native) = match self.page(page.page) {
             Some(p) => (p.viewport.clone(), p.native_viewport.clone()),
