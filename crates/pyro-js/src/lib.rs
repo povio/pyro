@@ -18,6 +18,7 @@ mod interned;
 mod persistent;
 mod realm;
 mod rejections;
+mod script_parse;
 mod string;
 mod value;
 
@@ -38,6 +39,7 @@ pub use realm::{
     NativeCallbackHook, Realm, RealmId, RealmOptions, Scope, UnhandledRejectionHandler, ValueDescription, WeakRealm,
     WrapperRef,
 };
+pub use script_parse::script_parses;
 pub use string::{atom, JsString};
 pub use value::{Args, JsType, Object, StringUnits, Value};
 

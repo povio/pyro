@@ -74,6 +74,22 @@ impl Destination {
         )
     }
 
+    /// The destinations whose opaque (`no-cors`, cross-origin) responses are subject to Opaque
+    /// Response Blocking (`crate::orb`): what a page consumes as a script, style sheet, image,
+    /// media or a `no-cors` `fetch()`. Not navigations, workers' own scripts, beacons and
+    /// reports (their response is never observable), nor prefetches.
+    pub fn is_orb_checked(self) -> bool {
+        matches!(
+            self,
+            Destination::Script
+                | Destination::Style
+                | Destination::Image
+                | Destination::Audio
+                | Destination::Video
+                | Destination::Fetch
+        )
+    }
+
     /// CDP `Network.ResourceType` name.
     pub fn cdp_type(self) -> &'static str {
         match self {
