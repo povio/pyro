@@ -611,12 +611,12 @@ impl Dom {
         let mut hidden: Vec<NodeId> = Vec::new();
         for i in self.shadow_including_subtree(node) {
             let id = self.id_of(i);
-            // A removed invoker or target no longer has interest (no event; a handful of
-            // invokers have interest at a time, so this is a scan of those only).
-            // (A removed element is no longer granted; the bindings set it again on reconnecting.)
+            // A removed element is no longer `:granted` (the bindings set it again on connecting).
             if !self.top_layer.granted.is_empty() && self.top_layer.granted.remove(&id) {
                 self.bump();
             }
+            // A removed invoker or target no longer has interest (no event; a handful of
+            // invokers have interest at a time, so this is a scan of those only).
             if !self.top_layer.interest.is_empty() {
                 let before = self.top_layer.interest.len();
                 self.top_layer.interest.retain(|&s, &mut t| s != id && t != id);

@@ -42,7 +42,8 @@ crate (`diff -ruN`).
   `interest-delay` shorthand (one or two values, the end copying the start), as Chrome ships them
   (WPT html/semantics/interestfor). Upstream stylo has none.
 - `servo/selector_parser.rs`: the `:interest-source` and `:interest-target` pseudo-classes (own block next to
-  `TARGET_CURRENT`: the Servo-unused media bits `BUFFERING` and `STALLED` stand for them).
+  `TARGET_CURRENT`: the Servo-unused media bits `BUFFERING` and `STALLED` stand for them), and `:granted` (a
+  permission element whose permission is granted: `SEEKING`).
 
 - `properties/longhands.toml`: `margin-trim` is parsed and computed for servo too (upstream: gecko
   only), with `rebuild_box` restyle damage. Taffy's block layout reads it through stylo_taffy
