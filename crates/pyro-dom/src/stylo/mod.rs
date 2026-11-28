@@ -209,12 +209,14 @@ pub fn serialize(style: &ComputedValues, name: &str) -> Option<String> {
             if name.eq_ignore_ascii_case("display") {
                 use style::computed_value_flags::ComputedValueFlags;
                 use style::values::specified::box_::{DisplayInside, DisplayOutside};
-                let original = style.get_box().original_display;
-                if original.inside() == DisplayInside::WebkitBox
+                let box_style = style.get_box();
+                if box_style.original_display.inside() == DisplayInside::WebkitBox
                     && !style.flags.contains(ComputedValueFlags::WEBKIT_LINE_CLAMP_APPLIES)
-                    && !style.get_box().display.is_none()
+                    && !box_style.display.is_none()
                 {
-                    return Some(if original.outside() == DisplayOutside::Block { "-webkit-box" } else { "-webkit-inline-box" }.into());
+                    // (The adjusted display's outside: a float or an out-of-flow box is blockified.)
+                    let keyword = if box_style.display.outside() == DisplayOutside::Block { "-webkit-box" } else { "-webkit-inline-box" };
+                    return Some(keyword.to_owned());
                 }
             }
             let value = resolved_alignment(name, style.computed_value_to_string(declaration));

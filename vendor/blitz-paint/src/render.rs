@@ -2579,6 +2579,13 @@ pub(crate) fn hit_shape_contains(dom: &BaseDocument, id: NodeId, shape: HitShape
             return inside;
         }
     }
+    // pyro: the same for what plain rounded corners leave of clipped overflow: the padding box with
+    // its inner corners (asked of every rounded scroller or clip above each candidate under the pointer).
+    if shape == HitShape::Overflow {
+        if let Some(inside) = plain_rounded_overflow_contains(node, x, y) {
+            return inside;
+        }
+    }
     #[cfg(feature = "svg")]
     let _raster_scope = anyrender_svg::PageRasterScope::enter(&dom.raster_budget);
     let scale = dom.viewport().scale_f64();
@@ -2591,6 +2598,33 @@ pub(crate) fn hit_shape_contains(dom: &BaseDocument, id: NodeId, shape: HitShape
         HitShape::Own => cx.own_shape_contains(Point::new(x * scale, y * scale)),
         HitShape::Overflow => cx.overflow_shape_contains(Point::new(x * scale, y * scale)),
     }
+}
+
+/// pyro: [`HitShape::Overflow`] for a box without a `border-shape`, answered without a painter:
+/// whether the point (`x`, `y`) (CSS px from the border box's origin) is inside its padding box with
+/// the inner rounded corners that clip its overflow. `None` when the box needs the painter (a
+/// `border-shape`, a table's grid box, a fieldset's legend-shifted border).
+fn plain_rounded_overflow_contains(node: &Node, x: f64, y: f64) -> Option<bool> {
+    use style::values::computed::Overflow;
+    let style = node.primary_styles()?;
+    if !matches!(style.get_border().border_shape, style::values::generics::basic_shape::GenericBorderShape::None) {
+        return None;
+    }
+    // (Nothing is clipped where both axes are `visible`: nothing is cut away.)
+    if matches!(style.clone_overflow_x(), Overflow::Visible) && matches!(style.clone_overflow_y(), Overflow::Visible) {
+        return Some(true);
+    }
+    let element = node.element_data()?;
+    if matches!(element.special_data, blitz_dom::node::SpecialElementData::TableRoot(_))
+        || node.data.is_element_with_tag_name(&local_name!("fieldset"))
+    {
+        return None;
+    }
+    let frame = create_css_rect(&style, &node.final_layout(), 1.0);
+    if !frame.has_border_radius() {
+        return Some(true);
+    }
+    Some(clip_path::path_contains(&frame.padding_box_path(), Fill::NonZero, Point::new(x, y)))
 }
 
 /// pyro: [`HitShape::Own`] for a box whose corners are plain `border-radius` ones (no `border-shape`,

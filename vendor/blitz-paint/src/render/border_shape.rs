@@ -413,12 +413,22 @@ impl ElementCx<'_, '_> {
     /// clips the overflow); `true` without a shape, or when `overflow` is `visible`.
     pub(super) fn overflow_shape_contains(&self, p: Point) -> bool {
         use style::values::computed::Overflow;
-        let Some(shape) = self.border_shape() else { return true };
+        // (An axis that clips: `overflow: clip` clips at the same rounded edge.)
         if matches!(self.style.clone_overflow_x(), Overflow::Visible)
             && matches!(self.style.clone_overflow_y(), Overflow::Visible)
         {
             return true;
         }
+        let Some(shape) = self.border_shape() else {
+            // pyro: no `border-shape`: the overflow is clipped at the padding box's rounded inner
+            // corners (css-backgrounds-3 § 5.3 "corner clipping"), which a point outside it does not
+            // reach in the descendants (WPT css-overflow `hit-test-stacking-context-parent-border-radius`,
+            // `scroll-with-border-radius`).
+            if !self.frame.has_border_radius() {
+                return true;
+            }
+            return super::clip_path::path_contains(&self.frame.padding_box_path(), Fill::NonZero, p);
+        };
         super::clip_path::path_contains(&shape.inner_path(), Fill::NonZero, p)
     }
 

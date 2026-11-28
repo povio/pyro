@@ -3136,17 +3136,27 @@ impl Layout {
                 }
                 let border = style.get_border();
                 let border_shape = !matches!(border.border_shape, GenericBorderShape::None);
-                let own_shape = node == el
-                    && (border_shape
-                        || [
-                            &border.border_top_left_radius,
-                            &border.border_top_right_radius,
-                            &border.border_bottom_right_radius,
-                            &border.border_bottom_left_radius,
-                        ]
-                        .into_iter()
-                        .any(rounded));
-                let overflow_shape = node != el && border_shape;
+                let rounded_corners = [
+                    &border.border_top_left_radius,
+                    &border.border_top_right_radius,
+                    &border.border_bottom_right_radius,
+                    &border.border_bottom_left_radius,
+                ]
+                .into_iter()
+                .any(rounded);
+                let own_shape = node == el && (border_shape || rounded_corners);
+                // An ancestor that clips its overflow at rounded corners (or a `border-shape`) holds
+                // its descendants to that shape (css-backgrounds-3 § 5.3): those it clips, not an
+                // absolutely positioned one whose containing block lies outside it (`for_each_clip`).
+                let overflow_shape = node != el
+                    && (border_shape || (rounded_corners && {
+                        let mut clips_el = false;
+                        self.for_each_clip(dom, el, &mut |clip, _| {
+                            clips_el = clip == node;
+                            clips_el
+                        });
+                        clips_el
+                    }));
                 if (clip_shape || own_shape || overflow_shape) && !ignore_x {
                     if let Some(source) = self.external.as_ref() {
                         use crate::geometry::HitShapeKind;

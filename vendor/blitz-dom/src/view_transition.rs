@@ -437,7 +437,7 @@ impl BaseDocument {
         let tree = self.transition_trees.as_ref()?.get(&origin)?;
         let item = tree.nodes.iter().find(|node| node.pseudo.matches_transition_selector(pseudo))?;
         let styles = self.nodes.get(item.id)?.primary_styles()?;
-        if styles.clone_display().is_none() { return None; }
+        if stylo_taffy::CopyStyleGetters::clone_display(&**styles).is_none() { return None; }
         let layout = self.physical_unrounded_layout(item.id);
         let (size, inset) = if horizontal {
             (layout.size.width, layout.border.left + layout.border.right + layout.padding.left + layout.padding.right)
