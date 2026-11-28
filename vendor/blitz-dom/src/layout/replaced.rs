@@ -416,12 +416,20 @@ pub fn compute_replaced_layout(
     // The `aspect-ratio` property coerces the natural height to match the natural width, in the
     // box-sizing box (https://github.com/w3c/csswg-drafts/issues/11236).
     let inherent_size = match style_aspect_ratio {
-        Some(ratio) => Size {
-            width: inherent_size.width,
-            height: ((inherent_size.width + box_sizing_adjustment.width) / ratio
-                - box_sizing_adjustment.height)
-                .max(0.0),
-        },
+        Some(ratio) => {
+            let height = (inherent_size.width + box_sizing_adjustment.width) / ratio;
+            // pyro: a box that cannot be as short as the ratio makes it (its padding and border
+            // are taller) is as short as they are, and its width follows from that height (WPT
+            // css-sizing `aspect-ratio/box-sizing-squashed`: 80 by 40, not 60 by 40).
+            if ratio_outset.height > 0.0 && height < ratio_outset.height {
+                Size {
+                    width: (ratio_outset.height * ratio - box_sizing_adjustment.width).max(0.0),
+                    height: (ratio_outset.height - box_sizing_adjustment.height).max(0.0),
+                }
+            } else {
+                Size { width: inherent_size.width, height: (height - box_sizing_adjustment.height).max(0.0) }
+            }
+        }
         None => inherent_size,
     };
     // pyro: `ReplacedContext::svg_root` without a natural size, under an intrinsic constraint.
@@ -481,9 +489,15 @@ pub fn compute_replaced_layout(
 
     // Resolve sizes
     let size_style = style.size();
-    let style_size = size_style
-        .maybe_resolve(basis_for_max_and_preferred, &resolve_calc_value)
-        .maybe_sub(box_sizing_adjustment);
+    // (pyro: no smaller than nothing: a `border-box` size under its padding and border is as
+    // small as they are, `ratio_outset` then gives the other axis from that: WPT css-sizing
+    // `aspect-ratio/box-sizing-squashed`.)
+    let floor_zero = |size: Size<Option<f32>>| size.map(|size| size.map(|size| size.max(0.0)));
+    let style_size = floor_zero(
+        size_style
+            .maybe_resolve(basis_for_max_and_preferred, &resolve_calc_value)
+            .maybe_sub(box_sizing_adjustment),
+    );
     let style_size = Size {
         width: if size_style.width.is_stretch() {
             stretch_size.width
@@ -496,15 +510,19 @@ pub fn compute_replaced_layout(
             style_size.height
         },
     };
-    let mut min_size = style
-        .min_size()
-        .maybe_resolve(parent_size, &resolve_calc_value)
-        .maybe_sub(box_sizing_adjustment);
-    let max_size = style
-        .max_size()
-        .maybe_resolve(basis_for_max_and_preferred, &resolve_calc_value)
-        .maybe_max(min_size)
-        .maybe_sub(box_sizing_adjustment);
+    let mut min_size = floor_zero(
+        style
+            .min_size()
+            .maybe_resolve(parent_size, &resolve_calc_value)
+            .maybe_sub(box_sizing_adjustment),
+    );
+    let max_size = floor_zero(
+        style
+            .max_size()
+            .maybe_resolve(basis_for_max_and_preferred, &resolve_calc_value)
+            .maybe_max(min_size.maybe_add(box_sizing_adjustment))
+            .maybe_sub(box_sizing_adjustment),
+    );
 
     // pyro: `min-content`, `max-content` and `fit-content` in min/max sizes. A replaced
     // element's content size in an axis is its natural size there, or the size the aspect
@@ -641,7 +659,13 @@ pub fn compute_replaced_layout(
         let size = size.maybe_clamp(min_size, max_size);
         return LayoutOutput::from_sizes(size + pb_sum, overflow_rect_for(size));
     };
-    let inv_aspect_ratio = 1.0 / aspect_ratio;
+    // pyro: when the ratio is between the `box-sizing` boxes (`ratio_outset`) the table is worked in
+    // those, as CSS2 § 10.4 has it with the ratio's own sizes (WPT css-sizing
+    // `aspect-ratio/replaced-element-042`, `box-sizing-squashed`); with none these are the
+    // content box's.
+    let to_height = |width: f32| (width + ratio_outset.width) / aspect_ratio - ratio_outset.height;
+    let to_width = |height: f32| (height + ratio_outset.height) * aspect_ratio - ratio_outset.width;
+
 
     // Clamp following rules in table at
     // https://www.w3.org/TR/CSS22/visudet.html#min-max-widths
@@ -653,7 +677,7 @@ pub fn compute_replaced_layout(
             let max_width = max_size.width.unwrap();
             Size {
                 width: max_width,
-                height: (max_width * inv_aspect_ratio).maybe_max(min_size.height),
+                height: to_height(max_width).maybe_max(min_size.height),
             }
         }
         // w < min-width
@@ -661,14 +685,14 @@ pub fn compute_replaced_layout(
             let min_width = min_size.width.unwrap();
             Size {
                 width: min_width,
-                height: (min_width * inv_aspect_ratio).maybe_min(max_size.height),
+                height: to_height(min_width).maybe_min(max_size.height),
             }
         }
         // h > max-height
         (Violation::None, Violation::Max) => {
             let max_height = max_size.height.unwrap();
             Size {
-                width: (max_height * aspect_ratio).maybe_max(min_size.width),
+                width: to_width(max_height).maybe_max(min_size.width),
                 height: max_height,
             }
         }
@@ -676,7 +700,7 @@ pub fn compute_replaced_layout(
         (Violation::None, Violation::Min) => {
             let min_height = min_size.height.unwrap();
             Size {
-                width: (min_height * aspect_ratio).maybe_min(max_size.width),
+                width: to_width(min_height).maybe_min(max_size.width),
                 height: min_height,
             }
         }
@@ -684,14 +708,16 @@ pub fn compute_replaced_layout(
         (Violation::Max, Violation::Max) => {
             let max_width = max_size.width.unwrap();
             let max_height = max_size.height.unwrap();
-            if max_width / size.width <= max_height / size.height {
+            if (max_width + ratio_outset.width) / (size.width + ratio_outset.width)
+                <= (max_height + ratio_outset.height) / (size.height + ratio_outset.height)
+            {
                 Size {
                     width: max_width,
-                    height: (max_width * inv_aspect_ratio).maybe_max(min_size.height),
+                    height: to_height(max_width).maybe_max(min_size.height),
                 }
             } else {
                 Size {
-                    width: (max_height * aspect_ratio).maybe_max(min_size.width),
+                    width: to_width(max_height).maybe_max(min_size.width),
                     height: max_height,
                 }
             }
@@ -700,15 +726,17 @@ pub fn compute_replaced_layout(
         (Violation::Min, Violation::Min) => {
             let min_width = min_size.width.unwrap();
             let min_height = min_size.height.unwrap();
-            if min_width / size.width <= min_height / size.height {
+            if (min_width + ratio_outset.width) / (size.width + ratio_outset.width)
+                <= (min_height + ratio_outset.height) / (size.height + ratio_outset.height)
+            {
                 Size {
-                    width: (min_height * aspect_ratio).maybe_min(max_size.width),
+                    width: to_width(min_height).maybe_min(max_size.width),
                     height: min_height,
                 }
             } else {
                 Size {
                     width: min_width,
-                    height: (min_width * inv_aspect_ratio).maybe_min(max_size.height),
+                    height: to_height(min_width).maybe_min(max_size.height),
                 }
             }
         }
@@ -731,6 +759,8 @@ pub fn compute_replaced_layout(
             }
         }
     };
+    // (A box-sizing box smaller than its padding and border is as small as they are.)
+    let size = size.map(|s| s.max(0.0));
 
     LayoutOutput::from_sizes(size + pb_sum, overflow_rect_for(size))
 }
