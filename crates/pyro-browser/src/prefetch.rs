@@ -277,7 +277,7 @@ fn plan_pass<'a>(
 }
 
 /// `url` without its fragment.
-fn without_fragment(mut url: Url) -> Url {
+pub(crate) fn without_fragment(mut url: Url) -> Url {
     url.set_fragment(None);
     url
 }
@@ -598,7 +598,7 @@ impl Browser {
 
     /// Whether `Clear-Site-Data` named the prefetch cache for the origins of `urls` in `context`
     /// since `since`.
-    fn prefetch_cleared(&self, context: ContextId, since: Instant, urls: &[&Url]) -> bool {
+    pub(crate) fn prefetch_cleared(&self, context: ContextId, since: Instant, urls: &[&Url]) -> bool {
         let Some(net) = self.context_net(context) else { return false };
         urls.iter().any(|u| net.prefetch_cache_cleared_since(&u.origin().ascii_serialization(), since))
     }
@@ -608,7 +608,7 @@ impl Browser {
     /// (`Fetch.enable`, routes, mocks), offline, a disabled cache, extra headers, or a user agent or
     /// language override, of the page or of its context. The simplest sound rule: any of them is
     /// on now, at the prefetch and at the claim, so an override set since the prefetch counts.
-    fn prefetch_bypassed(&self, page: PageId) -> bool {
+    pub(crate) fn prefetch_bypassed(&self, page: PageId) -> bool {
         let Some(state) = self.page(page) else { return true };
         let defaults = &state.request_defaults;
         state.cache_disabled

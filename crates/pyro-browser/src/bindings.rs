@@ -451,14 +451,16 @@ impl PageHooks for Hooks {
     ) -> Option<pyro_webapi::DialogAnswer> {
         // A live document's dialog may block in the embedder (its observer).
         let observer = self.observer.borrow().clone();
+        let reported = crate::reported_page(&self.observer, self.page.page);
         let frame = self
             .frames
             .upgrade()
             .filter(|host| host.matches(self.page, &self.loader))
             .and_then(|host| host.with_frame(self.page, |f| f.id.clone()));
-        if let (Some(observer), Some(frame)) = (observer, frame) {
+        // (A prerender nobody activated shows no dialog: HTML "restricted while prerendering".)
+        if let (Some(observer), Some(frame)) = (observer.filter(|_| reported != crate::prerender::SILENT_PAGE), frame) {
             let answer =
-                observer.javascript_dialog(self.page.page, &frame, &url, kind, &message, default_prompt.as_deref());
+                observer.javascript_dialog(reported, &frame, &url, kind, &message, default_prompt.as_deref());
             if answer.is_some() {
                 return answer;
             }
@@ -608,15 +610,17 @@ impl PageHooks for Hooks {
         // Clone the observer out of the cell first, as `emit_to` does: the
         // callback must not run under the cell borrow.
         let observer = self.observer.borrow().clone();
-        if let Some(observer) = observer {
-            observer.on_network_delivery(self.page.page, self.context, &self.loader, id, frontier);
+        let page = crate::reported_page(&self.observer, self.page.page);
+        if let Some(observer) = observer.filter(|_| page != crate::prerender::SILENT_PAGE) {
+            observer.on_network_delivery(page, self.context, &self.loader, id, frontier);
         }
     }
 
     fn worker_event(&self, event: pyro_webapi::WorkerEvent) {
         let observer = self.observer.borrow().clone();
-        if let Some(observer) = observer {
-            observer.on_worker_event(self.page.page, event);
+        let page = crate::reported_page(&self.observer, self.page.page);
+        if let Some(observer) = observer.filter(|_| page != crate::prerender::SILENT_PAGE) {
+            observer.on_worker_event(page, event);
         }
     }
 
@@ -870,6 +874,10 @@ impl Browser {
             *state.frames.root.borrow_mut() = state.main_frame.clone();
         }
         let dom = create(&state.frames, page, url, loader)?;
+        // HTML "prerendering": every document of a prerender's tree, until it is activated.
+        if state.prerender.is_some() {
+            dom.set_prerendering(true);
+        }
         if page.child.is_none() {
             if let Some(ticket) = &state.popup {
                 ticket.attach_page(&dom);

@@ -309,6 +309,26 @@ pub fn unload(page: &Rc<PageDom>) {
     unload_document(page, true);
 }
 
+/// HTML "prerendering navigable activation" at one document of the activated tree: it is no longer
+/// prerendering (so its visibility state follows its window), `activation_start` (ms since its time
+/// origin) is what `PerformanceNavigationTiming.activationStart` reports, `prerenderingchange` fires
+/// at the document (not bubbling, not cancelable), then the calls its APIs delayed while it
+/// prerendered run in the order they were made. The embedder calls it for every document of the
+/// tree, top-level first. A document that was not prerendering is left alone.
+pub fn activate_prerender(page: &Rc<PageDom>, activation_start: f64) {
+    if page.is_disposed() || !page.is_prerendering() {
+        return;
+    }
+    page.finish_prerendering(activation_start);
+    crate::sensors::state_changed(page);
+    if !page.scripting_disabled() && page.window_target().is_some() {
+        crate::input::fire_simple(page, page.document(), "prerenderingchange", false, false);
+    }
+    for work in page.take_activation_queue() {
+        work();
+    }
+}
+
 /// HTML "update the visibility state" for a document whose window was minimized or restored
 /// (`Browser.setWindowBounds` with a `windowState`): `document.visibilityState` / `hidden` change and
 /// `visibilitychange` fires at the document (bubbling to the Window) when the state really changed. A
@@ -463,7 +483,8 @@ pub fn report_diagnostic(s: &Scope<'_>, error: &JsError) {
 /// animation frame gets one after its load when it listens ([`reveal_pending`]). Pyro has no
 /// back/forward cache, so no restored document is revealed again.
 pub fn reveal(page: &Rc<PageDom>) {
-    if page.revealed.replace(true) {
+    // A prerendering document is revealed once it is activated.
+    if page.is_prerendering() || page.revealed.replace(true) {
         return;
     }
     let Some(w) = page.window_target() else { return };
@@ -476,6 +497,7 @@ pub fn reveal(page: &Rc<PageDom>) {
 /// never requests an animation frame is revealed too.
 pub fn reveal_pending(page: &PageDom) -> bool {
     !page.revealed.get()
+        && !page.is_prerendering()
         && !page.is_disposed()
         && page.window_target().is_some_and(|w| page.dom.try_borrow().is_ok_and(|dom| dom.has_listeners(w)))
 }

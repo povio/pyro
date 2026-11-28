@@ -51,6 +51,7 @@ mod performance_timeline;
 mod popups;
 mod presentation;
 mod preload_scanner;
+mod prerender;
 mod referrer;
 mod referrer_policy;
 mod remote_ordering;

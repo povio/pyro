@@ -44,9 +44,8 @@
 //! `HTMLScriptElement.supports('speculationrules')` answers [`SUPPORTED`]
 //! (`pyro_webapi::html::SPECULATION_RULES_SUPPORTED`, the single constant), which is `true` since
 //! `prefetch.rs` starts real prefetches from `prefetch` rules (it must not be true for a feature
-//! without behaviour). Scripts and header rule sets are only processed when the switch is true (loader.rs gates both), as the registry is what the lanes consume. `document.prerendering` is not defined
-//! by this module: the prerender lane adds it with its behaviour, and until then `prerender`
-//! rules start nothing and `'prerendering' in document` stays false.
+//! without behaviour). Scripts and header rule sets are only processed when the switch is true (loader.rs gates both), as the registry is what the lanes consume. `prerender` rules are acted on by
+//! `prerender.rs` (`Browser::prerender_rules_changed`, called from `speculation_changed`).
 //!
 //! Inline sets are gated by CSP (`add_speculation_rules`); a header set is exempt. Left out here:  rule sets in `document.write` markup (the written-markup script path in
 //! pyro-webapi marks them started and drops them).
@@ -184,7 +183,7 @@ pub struct ParseContext<'a> {
     pub document_base: &'a Url,
 }
 
-const RULE_KEYS: [&str; 10] = [
+const RULE_KEYS: [&str; 11] = [
     "source",
     "urls",
     "where",
@@ -195,6 +194,9 @@ const RULE_KEYS: [&str; 10] = [
     "requires",
     "expects_no_vary_search",
     "target_hint",
+    // Prerender only: the initial navigation is a form submission for CSP `form-action` (the key is
+    // read and validated; the CSP check is not made).
+    "form_submission",
 ];
 
 /// HTML "parse a speculation rule set string": the JSON text of a rule set. Unknown top-level
@@ -337,6 +339,9 @@ fn parse_rule(value: &Value, ctx: &ParseContext<'_>) -> Result<Rule, String> {
         None => None,
         Some(v) => Some(valid_tag(v).ok_or("\"tag\" must be a string of printable ASCII")?),
     };
+    if !matches!(map.get("form_submission"), None | Some(Value::Bool(_))) {
+        return Err("\"form_submission\" must be a boolean".into());
+    }
     let target_hint = match map.get("target_hint") {
         None => None,
         Some(Value::String(s)) if s == "_blank" => Some(TargetHint::Blank),
@@ -737,6 +742,7 @@ impl Browser {
     /// update). One idle task per change; nothing is kept when no rule set changes.
     pub(crate) fn speculation_changed(&mut self, page: FrameKey, change: SpeculationChange) {
         self.scheduler().post(pyro_runtime::TaskSource::DomManipulation, move |b| b.prefetch_rules_changed(page, change));
+        self.prerender_rules_changed(page, change);
     }
 
     /// Registers `set` for `page`'s document, warns about what it skipped, and notifies.

@@ -948,6 +948,19 @@ pub(crate) fn animation_frame_pending(realm: &Realm) -> bool {
     w.animation.try_borrow().is_ok_and(|frame| !frame.callbacks.is_empty())
 }
 
+/// Asks for the frame a just activated prerender's document had no opportunity for while it
+/// prerendered: its animation frame callbacks and `pagereveal`. Nothing for a document with
+/// neither.
+pub(crate) fn resume_frames(realm: &Realm) {
+    let Ok(scope) = realm.scope() else { return };
+    let Some(window) = scope.global_data::<Window>() else { return };
+    let mut frame = window.animation.borrow_mut();
+    let wanted = !(frame.callbacks.is_empty() && frame.native_callbacks.is_empty()) || pyro_webapi::lifecycle::reveal_pending(&window.target.page);
+    if wanted {
+        schedule_animation_frame(&scope, window, &mut frame);
+    }
+}
+
 /// Runs a rendering update of the realm's window soon for the performance-entry modules
 /// (`pyro_webapi::perf::timeline::request_rendering`): a plain frame timer, never one of the
 /// client-activity eager frames, and none when a frame is already waiting.
@@ -1016,8 +1029,15 @@ fn defer_frame_until_unblocked(scope: &Scope<'_>, w: &WindowData) {
     }));
 }
 
+/// HTML "prerendering": a document that is prerendering has no rendering opportunity, so its
+/// animation frame callbacks wait (and `pagereveal` does not fire) until it is activated, when
+/// the embedder asks for the frame they need ([`resume_frames`]).
 fn run_animation_frame(scope: &Scope<'_>, browser: &Browser) {
     let Some(w) = scope.global_data::<Window>() else { return };
+    if w.target.page.is_prerendering() {
+        clear_frame_timers(w);
+        return;
+    }
     // A render-blocked document (a pending render-blocking stylesheet or
     // script, an unresolved `<link rel=expect>`) has no rendering
     // opportunity: the frame runs as soon as rendering is unblocked.

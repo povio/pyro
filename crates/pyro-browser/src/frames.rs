@@ -196,7 +196,13 @@ fn child_of_frame_id(id: &str) -> Option<u64> {
 /// own global data (every frame realm gets it in `make_realm`). Says nothing
 /// about whether the frame is still live; see [`Browser::has_live_realm`].
 pub fn realm_page(scope: &pyro_js::Scope<'_>) -> Option<PageId> {
-    scope.global_data::<Window>()?.frame_key().map(|key| key.page)
+    let window = scope.global_data::<Window>()?;
+    let key = window.frame_key()?;
+    // A prerendered page that was activated is the tab the embedder knows (`prerender.rs`).
+    Some(match window.frame_host() {
+        Some(host) => crate::reported_page(&host.observer, key.page),
+        None => key.page,
+    })
 }
 
 /// Frame keys of one page without a heap allocation for up to four frames.

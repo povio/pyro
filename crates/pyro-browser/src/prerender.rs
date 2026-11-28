@@ -1,0 +1,689 @@
+//! Speculation-rules prerender (WICG nav-speculation "prerender", HTML "prerendering browsing
+//! contexts"): the driver that turns a document's `prerender` rules into hidden pages, and the
+//! activation that makes one of them the tab the initiator's navigation was in.
+//!
+//! # The driver
+//! `Browser::speculation_changed` calls [`Browser::prerender_rules_changed`] for a TOP-LEVEL
+//! document next to the prefetch driver. The work is one task per document (coalesced: several
+//! rule sets inserted in one task are looked at together), which reads the same candidate sources
+//! as prefetch (the `immediate` list candidates and the document rules' active ones) of the
+//! `prerender` action and starts one prerender per URL. A candidate is NOT prerendered when
+//! - the initiator or the URL is not potentially trustworthy, the URL has credentials, or the URL
+//!   only adds a fragment to the document's;
+//! - the URL is not SAME-ORIGIN with the initiator (a same-site cross-origin prerender needs the
+//!   response header `Supports-Loading-Mode: credentialed-prerender`, which is not implemented, and
+//!   a cross-site one would run a page with the user's cookies the initiator may not see);
+//! - something that acts on the page's requests is on (interception, offline, overrides:
+//!   [`Browser::prefetch_bypassed`], checked at both ends), or the document already has
+//!   [`MAX_PER_DOCUMENT`] prerenders (Chrome: 10 for the immediate rules) or made this URL before.
+//!
+//! # The page
+//! A prerender is a [`Page`](crate::Page) of its own (`Page::prerender` is set) in the
+//! initiator's context and browsing context group, NEVER announced to the embedder: its events are
+//! dropped (the page's reported id is [`SILENT_PAGE`]), so CDP clients, `Target.*` and
+//! load watchers do not see it. Its navigation is an ordinary document load whose requests (the
+//! document's, its frames' and every subresource's) say `Sec-Purpose: prefetch;prerender` (the
+//! first document request also `Sec-Speculation-Tags`), with the initiator document's URL as
+//! referrer under the rule's `referrer_policy` (else the document's). Its documents have
+//! `document.prerendering` true, are hidden, have no focus and report `activationStart` 0.
+//!
+//! # Discarded, never activated
+//! The prerender is disposed (no `pagehide`: it was never shown) when its response is not a 2xx
+//! other than 204/205, is a download or not a document, has another origin than the initiator
+//! (a redirect left it), or `Clear-Site-Data` named the cache for its origin since it started; when
+//! the initiator document goes away or no rule asks for its URL any more; after five minutes; and
+//! when its page is closed (`dispose_page`).
+//!
+//! # Activation
+//! A top-level navigation (a script, a link or a GET form) of the initiator's tab, or of a
+//! popup the initiator's `window.open` made (rule `target_hint: "_blank"`), that is not a reload
+//! or a traversal, was started by the initiator document (its URL is the navigation's referrer,
+//! under the prerender's referrer policy), and is to the prerendered URL (or one its
+//! `No-Vary-Search` makes equivalent) finds a prerender whose document has committed
+//! ([`Browser::claim_prerender`]) and, instead of fetching, activates it
+//! ([`Browser::activate_prerender`]): the tab's old documents unload (`pageswap`, `pagehide`,
+//! `unload`), the tab's state (init scripts, bindings, popup ticket, overrides, viewport) and its
+//! session history (the entries up to the current one, then one for the
+//! activated document at the navigation's URL, a push or a replace) move to the prerendered
+//! page, the old page is disposed, and `prerenderingchange` fires at every document of the
+//! prerendered tree (`pyro_webapi::lifecycle::activate_prerender`), after which the calls the
+//! documents' APIs delayed while prerendering run.
+//!
+//! # Page ids
+//! Every closure and task of the prerendered documents names the id `P` the page was made with,
+//! and the embedder knows the tab as `E`. Rewriting those captured ids is out of the question,
+//! so `P` keeps its documents and the tab's id becomes an ALIAS of it: `Browser::aliases` maps
+//! `E` to `P` (consulted by `page_index` only when `E` is not a page: a browser that never
+//! activated a prerender has none), and the events `P` emits reach the embedder as `E`
+//! (`reported_page`). A second activation in the same tab moves both names on to the new page.
+//! `Browser::canonical_key` turns a frame key naming `E` into `P`'s.
+//!
+//! # Idle
+//! Nothing here runs for a page without prerender rules: the driver reads two candidate lists
+//! when rule sets change (as prefetch does) and posts a task only when some candidate asks for
+//! `prerender` or a prerender of the document exists; `sweep_prerenders` returns at once when
+//! there is no entry; `page_index` looks at the aliases only on a miss when there are some.
+
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
+
+use pyro_net::nvs::NoVarySearch;
+use pyro_net::ReferrerPolicy;
+use url::Url;
+
+use crate::frames::FrameKey;
+use crate::prefetch::without_fragment;
+use crate::speculation_rules::{Action, Candidate, Eagerness, RuleSetId, SpeculationChange, TargetHint};
+use crate::speculation_tags::tag_header;
+use crate::{Browser, ContextId, HistoryHandling, LoaderId, NavigateOpts, NavigationReason, PageEvent, PageId, Resource};
+
+/// How long a prerender may wait for its navigation.
+const TTL: Duration = Duration::from_secs(300);
+/// The most prerenders one document keeps (Chrome: 10 for the `immediate` rules).
+pub(crate) const MAX_PER_DOCUMENT: usize = 10;
+
+/// The id of a page the embedder must not hear from: a prerender that has not been activated.
+pub(crate) const SILENT_PAGE: PageId = PageId(u32::MAX);
+
+/// What a prerender's page carries while it is one (`Page::prerender`).
+pub(crate) struct PrerenderTag {
+    /// The cache entry.
+    #[allow(dead_code)]
+    pub id: u64,
+    /// The `Sec-Speculation-Tags` value, which the first document request takes.
+    tags: RefCell<Option<String>>,
+}
+
+impl PrerenderTag {
+    /// The tags header of the prerender's first document request (once).
+    pub(crate) fn take_tags(&self) -> Option<String> {
+        self.tags.borrow_mut().take()
+    }
+}
+
+/// A prerender in flight or ready.
+struct Entry {
+    id: u64,
+    context: ContextId,
+    /// The initiator's page (as it was named when the prerender started: resolve it with
+    /// `Browser::page`), its document's loader and URL without fragment.
+    initiator: PageId,
+    initiator_loader: String,
+    initiator_url: Url,
+    /// The prerender's page.
+    page: PageId,
+    /// The requested URL without fragment.
+    url: Url,
+    /// The variance an activating URL is matched under: the rule's hint until the response says.
+    nvs: NoVarySearch,
+    /// The policy the prerender's request was sent with (an activating navigation may have another:
+    /// Chrome activates anyway, and the activated document keeps the referrer it was given).
+    #[allow(dead_code)]
+    referrer_policy: ReferrerPolicy,
+    #[allow(dead_code)]
+    target_hint: Option<TargetHint>,
+    #[allow(dead_code)]
+    set: RuleSetId,
+    started: Instant,
+}
+
+/// Counters a test can assert (never wall-clock).
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrerenderStats {
+    pub started: u64,
+    pub activated: u64,
+    pub discarded: u64,
+}
+
+/// The prerenders of a browser (see the module header).
+#[derive(Default)]
+pub(crate) struct PrerenderCache {
+    entries: Vec<Entry>,
+    next_id: u64,
+    /// The URLs each document started, by (page, loader id, URL without fragment): a discarded
+    /// prerender is not made again by the same document.
+    attempted: HashSet<(PageId, String, String)>,
+    /// Documents whose rules changed and whose reconcile task is queued.
+    queued: HashSet<PageId>,
+    stats: PrerenderStats,
+}
+
+impl Browser {
+    /// The candidates a prerender starts for now: the immediate ones of the list rules and
+    /// every candidate the document rules and the pointer made active, of the `prerender` action.
+    fn prerender_candidates(&self, page: FrameKey) -> Vec<Candidate> {
+        let mut candidates: Vec<Candidate> =
+            self.speculation_candidates(page).into_iter().filter(|c| c.eagerness == Eagerness::Immediate).collect();
+        candidates.extend(self.document_rule_candidates(page));
+        candidates.retain(|c| c.action == Action::Prerender);
+        candidates
+    }
+
+    /// A rule set was added to or removed from `page`'s document (`Browser::speculation_changed`).
+    /// A task looks at the candidates once the script that changed them is done.
+    pub(crate) fn prerender_rules_changed(&mut self, page: FrameKey, change: SpeculationChange) {
+        // (A prerendering page does not start prerenders: Chrome refuses nested ones.)
+        if page.child.is_some() || self.page(page.page).is_some_and(|p| p.prerender.is_some()) {
+            return;
+        }
+        let Some(loader) = self.doc(page).map(|d| d.main_frame.loader_id.0.clone()) else { return };
+        let initiator = page.page;
+        let has_entries = self.prerenders.entries.iter().any(|e| e.initiator == initiator);
+        if !has_entries && self.prerender_candidates(page).is_empty() {
+            return;
+        }
+        // A rule that went away takes its prerender with it at once (HTML: the prerender is
+        // cancelled, so a navigation that follows is an ordinary one).
+        if has_entries && matches!(change, SpeculationChange::Removed(_)) {
+            self.prerender_discard_unwanted(page, &loader);
+        }
+        if !self.prerenders.queued.insert(initiator) {
+            return;
+        }
+        self.sched.post(pyro_runtime::TaskSource::DomManipulation, move |b| {
+            b.prerenders.queued.remove(&initiator);
+            b.prerender_reconcile(FrameKey::from(initiator), loader);
+        });
+    }
+
+    /// Makes the document's prerenders what its rules ask for now: the prerenders no rule asks
+    /// for any more are discarded, the candidates without one start one.
+    fn prerender_reconcile(&mut self, page: FrameKey, loader: String) {
+        if !self.doc(page).is_some_and(|d| d.main_frame.loader_id.0 == loader) {
+            return;
+        }
+        self.prerender_discard_unwanted(page, &loader);
+        let candidates = self.prerender_candidates(page);
+        for candidate in &candidates {
+            // The tags of every rule that produced the URL (the request carries them all).
+            let tags: Vec<Option<String>> = candidates
+                .iter()
+                .filter(|c| without_fragment(c.url.clone()) == without_fragment(candidate.url.clone()))
+                .map(|c| c.tag.clone())
+                .collect();
+            self.start_prerender_of(page, candidate, tag_header(&tags));
+        }
+    }
+
+    /// Discards the document's prerenders that no rule asks for any more.
+    fn prerender_discard_unwanted(&mut self, page: FrameKey, loader: &str) {
+        let wanted: HashSet<Url> = self.prerender_candidates(page).iter().map(|c| without_fragment(c.url.clone())).collect();
+        let initiator = self.page(page.page).map(|p| p.id);
+        let removed: Vec<(u64, String)> = self
+            .prerenders
+            .entries
+            .iter()
+            .filter(|e| self.page(e.initiator).map(|p| p.id) == initiator)
+            .filter(|e| e.initiator_loader == loader && !wanted.contains(&e.url))
+            .map(|e| (e.id, e.url.to_string()))
+            .collect();
+        for (id, url) in removed {
+            self.prerenders.attempted.remove(&(page.page, loader.to_owned(), url));
+            self.prerender_discard(id);
+        }
+    }
+
+    /// Starts the prerender `candidate` of `page`'s (top-level) document asks for, unless it is
+    /// not eligible (see the module header) or the document made it already.
+    fn start_prerender_of(&mut self, page: FrameKey, candidate: &Candidate, tags: Option<String>) {
+        let Some(frame) = self.doc(page).map(|d| d.main_frame.clone()) else { return };
+        let Some(context) = self.page(page.page).map(|p| p.context) else { return };
+        if self.prefetch_bypassed(page.page) {
+            return;
+        }
+        let Ok(document_url) = Url::parse(&self.doc(page).map(|d| d.nav.url()).unwrap_or_default()) else { return };
+        let initiator_url = without_fragment(document_url.clone());
+        let trustworthy = pyro_net::cookies::is_trustworthy;
+        if !trustworthy(&document_url) || !trustworthy(&candidate.url) {
+            return;
+        }
+        let mut url = candidate.url.clone();
+        if !url.username().is_empty() || url.password().is_some() {
+            return;
+        }
+        let has_fragment = url.fragment().is_some();
+        url.set_fragment(None);
+        // A link that only adds a fragment to the document's URL navigates within the document.
+        if has_fragment && url == initiator_url {
+            return;
+        }
+        // Same-origin only: another origin's page would load with the user's credentials for it,
+        // which only a response that opts in may do (not implemented), and the activated page
+        // takes over the tab.
+        if url.origin() != document_url.origin() {
+            return;
+        }
+        let policy = candidate.referrer_policy.or_else(|| frame.page_dom.as_ref().map(|d| d.referrer_policy())).unwrap_or_default();
+        self.sweep_prerenders();
+        let loader = frame.loader_id.0.clone();
+        if self.prerenders.entries.iter().filter(|e| e.initiator == page.page && e.initiator_loader == loader).count() >= MAX_PER_DOCUMENT {
+            return;
+        }
+        if !self.prerenders.attempted.insert((page.page, loader.clone(), url.to_string())) {
+            return;
+        }
+        let Some(initiator_host) = self.page(page.page).map(|p| p.frames.clone()) else { return };
+        let (viewport, native) = match self.page(page.page) {
+            Some(p) => (p.viewport.clone(), p.native_viewport.clone()),
+            None => return,
+        };
+        // The page is made silent from its first event: its id is the next the counter gives.
+        let predicted = PageId(self.next_id.get() as u32);
+        crate::report_as(&self.observer, predicted, SILENT_PAGE);
+        let created = self.create_page_in(context);
+        let Ok(p) = created else {
+            crate::forget_reported_page(&self.observer, predicted);
+            return;
+        };
+        if p != predicted {
+            crate::report_as(&self.observer, p, SILENT_PAGE);
+        }
+        let id = self.prerenders.next_id;
+        self.prerenders.next_id += 1;
+        self.prerenders.stats.started += 1;
+        if let Some(state) = self.page_mut(p) {
+            state.prerender = Some(PrerenderTag { id, tags: RefCell::new(tags) });
+            state.viewport = viewport.clone();
+            state.native_viewport = native;
+            state.frames.settings.borrow_mut().viewport = viewport;
+            // The initiator's browsing context group: the documents are agent-cluster siblings of
+            // the tab's, as the activated page will be.
+            state.frames.cluster_group.set(initiator_host.cluster_group.get());
+            state.frames.share_origin_keying(&initiator_host);
+        }
+        self.prerenders.entries.push(Entry {
+            id,
+            context,
+            initiator: page.page,
+            initiator_loader: loader,
+            initiator_url: initiator_url.clone(),
+            page: p,
+            url: url.clone(),
+            nvs: candidate.expects_no_vary_search.as_deref().map(NoVarySearch::parse).unwrap_or_default(),
+            referrer_policy: policy,
+            target_hint: candidate.target_hint,
+            set: candidate.set,
+            started: Instant::now(),
+        });
+        let opts = NavigateOpts {
+            post: None,
+            url: url.to_string(),
+            reason: NavigationReason::Script,
+            cdp_request_id: None,
+            referrer: Some(initiator_url.to_string()),
+            referrer_policy: Some(policy),
+        };
+        if self.navigate_frame_with_handling(FrameKey::from(p), opts, HistoryHandling::Push).is_err() {
+            self.prerender_discard(id);
+        }
+    }
+
+    /// The response of the prerender page `page`'s navigation, before it commits: `None` when it
+    /// discarded the prerender (see the module header), else the result to go on with.
+    pub(crate) fn prerender_response(&mut self, page: PageId, res: Result<Resource, String>) -> Option<Result<Resource, String>> {
+        let Some(at) = self.prerenders.entries.iter().position(|e| e.page == page) else { return Some(res) };
+        let id = self.prerenders.entries[at].id;
+        let verdict = match &res {
+            Ok(r) => {
+                let entry = &self.prerenders.entries[at];
+                let final_url = Url::parse(&r.url).ok();
+                (200..300).contains(&r.status)
+                    && !matches!(r.status, 204 | 205)
+                    && !r.content_disposition.as_deref().is_some_and(|d| d.trim_start().to_ascii_lowercase().starts_with("attachment"))
+                    && final_url.as_ref().is_some_and(|u| u.origin() == entry.initiator_url.origin())
+                    && !self.prefetch_cleared(entry.context, entry.started, &[&entry.url])
+            }
+            Err(_) => false,
+        };
+        if !verdict {
+            self.prerender_discard(id);
+            return None;
+        }
+        // The response's `No-Vary-Search` replaces the rule's hint.
+        if let Ok(r) = &res {
+            self.prerenders.entries[at].nvs = r.no_vary_search.clone().unwrap_or_default();
+        }
+        Some(res)
+    }
+
+    /// Drops prerender `id`: its page is disposed (it was never shown, so nothing unloads).
+    pub(crate) fn prerender_discard(&mut self, id: u64) {
+        let Some(at) = self.prerenders.entries.iter().position(|e| e.id == id) else { return };
+        let entry = self.prerenders.entries.remove(at);
+        self.prerenders.stats.discarded += 1;
+        if self.page(entry.page).is_some_and(|p| p.prerender.is_some()) {
+            self.dispose_page(entry.page);
+        }
+    }
+
+    /// Discards the prerenders that expired, whose initiator document is gone, or whose page
+    /// is gone. Called after every task: one `is_empty` test when there are none.
+    pub(crate) fn sweep_prerenders(&mut self) {
+        if self.prerenders.entries.is_empty() {
+            // What a document tried is forgotten with the document.
+            if !self.prerenders.attempted.is_empty() {
+                let attempted = std::mem::take(&mut self.prerenders.attempted);
+                self.prerenders.attempted = attempted
+                    .into_iter()
+                    .filter(|(page, loader, _)| self.doc(FrameKey::from(*page)).is_some_and(|d| d.main_frame.loader_id.0 == *loader))
+                    .collect();
+            }
+            return;
+        }
+        let now = Instant::now();
+        let dead: Vec<u64> = self
+            .prerenders
+            .entries
+            .iter()
+            .filter(|e| {
+                now.saturating_duration_since(e.started) >= TTL
+                    || !self.contexts.iter().any(|c| c.id == e.context)
+                    || self.page(e.page).is_none()
+                    || !self.doc(FrameKey::from(e.initiator)).is_some_and(|d| d.main_frame.loader_id.0 == e.initiator_loader)
+            })
+            .map(|e| e.id)
+            .collect();
+        for id in dead {
+            self.prerender_discard(id);
+        }
+    }
+
+    /// The counters of this browser's prerenders (tests).
+    pub fn prerender_stats(&self) -> PrerenderStats {
+        self.prerenders.stats
+    }
+
+    /// How many page-id aliases exist (a page a prerender was activated in is known by the ids
+    /// of the tabs it replaced): 0 for a browser that never activated one.
+    pub fn prerender_aliases(&self) -> usize {
+        self.aliases.len()
+    }
+
+    /// `key` with its page named as the page that shows it now (the id a tab had before a
+    /// prerender was activated in it is an alias of the prerendered page's).
+    pub(crate) fn canonical_key(&self, key: FrameKey) -> FrameKey {
+        if self.aliases.is_empty() {
+            return key;
+        }
+        match self.page_index(key.page) {
+            Some(at) => FrameKey { page: self.pages[at].id, child: key.child },
+            None => key,
+        }
+    }
+
+    /// The page ids that mean `page` (aliases of it), taken out.
+    fn take_aliases_to(&mut self, page: PageId) -> Vec<PageId> {
+        let mut sources = Vec::new();
+        self.aliases.retain(|(from, to)| {
+            if *to == page {
+                sources.push(*from);
+                false
+            } else {
+                true
+            }
+        });
+        sources
+    }
+
+    /// `page` is gone: the ids that meant it and the id it was reported as go too, and so do its
+    /// prerender entries.
+    pub(crate) fn forget_aliases_of(&mut self, page: PageId) {
+        self.aliases.retain(|(from, to)| *from != page && *to != page);
+        crate::forget_reported_page(&self.observer, page);
+        self.prerenders.entries.retain(|e| e.page != page);
+    }
+
+    /// The prerender a navigation of `page` to `opts.url` activates (see the module header), as
+    /// an index of the entries; `None`: navigate normally.
+    fn claim_prerender(&mut self, page: FrameKey, opts: &NavigateOpts, history: HistoryHandling) -> Option<usize> {
+        if page.child.is_some()
+            || self.page(page.page).is_some_and(|p| p.prerender.is_some())
+            || opts.post.is_some()
+            || opts.cdp_request_id.is_some()
+            || !matches!(history, HistoryHandling::Push | HistoryHandling::Replace)
+            || opts.reason == NavigationReason::History
+        {
+            return None;
+        }
+        let context = self.page(page.page)?.context;
+        if self.prefetch_bypassed(page.page) {
+            return None;
+        }
+        // The navigation's referrer source is the initiator document's URL (a popup's is its
+        // opener's); a navigation without one has no initiator that could have prerendered.
+        let source = without_fragment(Url::parse(opts.referrer.as_deref()?).ok()?);
+        let target = without_fragment(Url::parse(&opts.url).ok()?);
+        if !pyro_net::cookies::is_trustworthy(&target) {
+            return None;
+        }
+        self.sweep_prerenders();
+        // The tab itself, or the tab whose `window.open` made this popup (it navigates with its
+        // creator's document as the source). Another tab at the initiator's URL is not.
+        let creator = self.page(page.page).and_then(|p| p.popup_creator).and_then(|c| self.page(c)).map(|p| p.id);
+        let committed = |b: &Browser, e: &Entry| {
+            b.page(e.page).is_some_and(|p| {
+                p.prerender.is_some() && p.pending_loader().is_none() && !p.nav.is_initial_blank() && p.main_frame.page_dom.is_some() && p.main_frame.url.starts_with("http")
+            })
+        };
+        let matching = |b: &Browser, e: &Entry| {
+            let initiator = b.page(e.initiator).map(|p| p.id);
+            e.context == context
+                && initiator.is_some()
+                && (initiator == Some(page.page) || initiator == creator)
+                && e.initiator_url == source
+                && e.nvs.equivalent(&e.url, &target)
+                && committed(b, e)
+        };
+        let at = self
+            .prerenders
+            .entries
+            .iter()
+            .position(|e| matching(self, e) && e.url == target)
+            .or_else(|| self.prerenders.entries.iter().position(|e| matching(self, e)))?;
+        let entry = &self.prerenders.entries[at];
+        // Clear-Site-Data named the cache for the origin since it started.
+        if self.prefetch_cleared(entry.context, entry.started, &[&entry.url]) {
+            let id = entry.id;
+            self.prerender_discard(id);
+            return None;
+        }
+        Some(at)
+    }
+
+    /// Activates the prerender a navigation claims, if any: the loader of the activated page's
+    /// document (the navigation's), or `None` when the navigation goes on normally.
+    pub(crate) fn try_activate_prerender(&mut self, page: FrameKey, opts: &NavigateOpts, history: HistoryHandling) -> Option<LoaderId> {
+        if self.prerenders.entries.is_empty() {
+            return None;
+        }
+        let at = self.claim_prerender(page, opts, history)?;
+        // HTML "navigate": `pageswap` fires at the document being left before the navigation goes
+        // on; its listeners may take the prerender away (its rule set removed), which makes the
+        // navigation an ordinary one.
+        let (id, p) = (self.prerenders.entries[at].id, self.prerenders.entries[at].page);
+        let origin = self.page(p)?.main_frame.origin.clone();
+        self.fire_page_swap(page, &opts.url, history, &origin);
+        let at = self.prerenders.entries.iter().position(|e| e.id == id);
+        let at = match at {
+            Some(at) if self.page(page.page).is_some() && self.page(p).is_some() => at,
+            _ => {
+                // The navigation goes on as an ordinary one: its commit does not fire it again.
+                self.pageswap_fired = Some(page);
+                return None;
+            }
+        };
+        let entry = self.prerenders.entries.remove(at);
+        let page_id = entry.page;
+        match self.activate_prerender(page, entry, opts, history) {
+            Some(loader) => {
+                self.prerenders.stats.activated += 1;
+                Some(loader)
+            }
+            None => {
+                // The old tab may be gone already: nothing to fall back to but a normal navigation.
+                if self.page(page_id).is_some_and(|p| p.prerender.is_some()) {
+                    self.dispose_page(page_id);
+                }
+                None
+            }
+        }
+    }
+
+    /// HTML "activate" a prerendering navigable: see the module header.
+    fn activate_prerender(&mut self, page: FrameKey, entry: Entry, opts: &NavigateOpts, history: HistoryHandling) -> Option<LoaderId> {
+        let tab = page.page;
+        let p = entry.page;
+        // The documents the tab shows leave: `pagehide`, `visibilitychange`, `unload`.
+        self.unload_documents(page);
+        // The names the tab has: those that meant it, and what the embedder calls it.
+        let sources = self.take_aliases_to(tab);
+        let reported = crate::reported_page(&self.observer, tab);
+        // The old page goes, its tab state and history to the prerendered page.
+        if !self.dispose_page_for(tab, Some((p, history, opts.url.as_str()))) {
+            self.aliases.extend(sources.into_iter().map(|s| (s, tab)));
+            return None;
+        }
+        crate::forget_reported_page(&self.observer, tab);
+        self.aliases.push((tab, p));
+        self.aliases.extend(sources.into_iter().map(|s| (s, p)));
+        crate::report_as(&self.observer, p, reported);
+        self.sync_root(p);
+        // Every document of the tree is no longer prerendering: top-level first, as the tree is listed.
+        let host = self.page(p)?.frames.clone();
+        let hidden = self.page(p).is_some_and(|pg| pg.window_hidden);
+        for key in host.keys() {
+            let Some(dom) = host.page_dom(key) else { continue };
+            if hidden {
+                dom.set_window_hidden_state(true);
+            }
+            let start = host.nav(key).map_or(0.0, |n| n.now_ms());
+            pyro_webapi::lifecycle::activate_prerender(&dom, start);
+            if let Some(realm) = host.frame(key).and_then(|f| f.main_realm().cloned()) {
+                crate::window::resume_frames(&realm);
+            }
+        }
+        // The embedder learns the tab shows a new document (the prerender's page was silent).
+        let page_state = self.page(p)?;
+        let (frame_id, loader_id) = (page_state.main_frame.id.clone(), page_state.main_frame.loader_id.clone());
+        let (realms, origin) = (page_state.main_frame.realms.clone(), page_state.main_frame.origin.clone());
+        let (dcl, loaded) = (page_state.main_frame.dom_content_loaded, page_state.main_frame.loaded);
+        self.emit(p, PageEvent::FrameNavigate {
+            frame_id: frame_id.clone(),
+            loader_id: loader_id.clone(),
+            url: opts.url.clone(),
+            reason: opts.reason,
+            cdp_request_id: None,
+        });
+        for r in realms {
+            self.emit(p, PageEvent::RealmCreated { frame_id: frame_id.clone(), realm: r.realm.id(), world: r.world.clone(), origin: origin.clone() });
+        }
+        let timestamp = self.timestamp();
+        self.emit(p, PageEvent::FrameNavigated {
+            frame_id: frame_id.clone(),
+            loader_id: loader_id.clone(),
+            url: opts.url.clone(),
+            reason: opts.reason,
+            cdp_request_id: None,
+            timestamp,
+            unreachable_url: None,
+        });
+        if dcl {
+            self.emit(p, PageEvent::FrameDomContentLoaded { frame_id: frame_id.clone(), loader_id: loader_id.clone(), timestamp });
+        }
+        if loaded {
+            self.emit(p, PageEvent::FrameLoaded { frame_id, loader_id: loader_id.clone(), timestamp });
+        }
+        Some(loader_id)
+    }
+
+    /// Moves what the tab `old` owns to the prerendered page `into` (see `activate_prerender`):
+    /// the state the embedder set on the tab, the popup relation, the session history and the
+    /// document's URL (HTML "activate": the activated document's URL is the navigation's).
+    pub(crate) fn adopt_tab(&mut self, into: PageId, old: &mut crate::Page, history: HistoryHandling, url: &str) {
+        let ticket = old.popup.take().or_else(|| old.frames.popup.borrow_mut().take());
+        let opener = old.frames.opener.borrow().clone();
+        let opener_frame = old.frames.opener_frame.get();
+        let creator_secure = old.frames.creator_secure.get();
+        let creator_csp = old.frames.creator_csp.borrow_mut().take();
+        let old_nav = old.document.nav.clone();
+        let viewport = old.viewport.clone();
+        let Some(p) = self.page_mut(into) else { return };
+        p.prerender = None;
+        p.init_scripts = std::mem::take(&mut old.init_scripts);
+        p.bindings = std::mem::take(&mut old.bindings);
+        p.popup = ticket.clone();
+        p.script_closable = old.script_closable;
+        p.opener_origin = old.opener_origin.take();
+        p.popup_creator = old.popup_creator;
+        p.popup_sandbox = old.popup_sandbox;
+        p.user_agent_override = old.user_agent_override.take();
+        p.max_touch_points = old.max_touch_points;
+        p.window_hidden = old.window_hidden;
+        p.script_execution_disabled = old.script_execution_disabled;
+        p.bypass_csp = old.bypass_csp;
+        p.extra_http_headers = std::mem::take(&mut old.extra_http_headers);
+        p.cache_disabled = old.cache_disabled;
+        p.bypass_service_worker = old.bypass_service_worker;
+        p.request_defaults = std::mem::take(&mut old.request_defaults);
+        p.native_viewport = old.native_viewport.clone();
+        {
+            let mut settings = p.frames.settings.borrow_mut();
+            settings.scripts = p.init_scripts.clone();
+            settings.bindings = p.bindings.clone();
+            settings.window_chrome = old.frames.settings.borrow().window_chrome;
+        }
+        *p.frames.opener.borrow_mut() = opener;
+        p.frames.opener_frame.set(opener_frame);
+        *p.frames.popup.borrow_mut() = ticket.clone();
+        p.frames.creator_secure.set(creator_secure);
+        *p.frames.creator_csp.borrow_mut() = creator_csp;
+        // The tab's documents are the activated page's now: its URL (and base, when that was it)
+        // and its session history.
+        let previous_url = std::mem::replace(&mut p.main_frame.url, url.to_owned());
+        let rebase = p.main_frame.base_url == previous_url;
+        if rebase {
+            p.main_frame.base_url = url.to_owned();
+        }
+        let nav = p.document.nav.clone();
+        nav.adopt_prerender_history(&old_nav, url, history);
+        let root_dom = p.main_frame.page_dom.clone();
+        if let (Some(ticket), Some(dom)) = (&ticket, &root_dom) {
+            ticket.attach_page(dom);
+        }
+        if let Some(dom) = root_dom.as_ref().filter(|_| rebase) {
+            dom.set_base_url(url);
+        }
+        self.refresh_frame_settings(into);
+        let _ = self.set_viewport(into, viewport);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_tags_header_goes_with_the_first_request_only() {
+        let tag = PrerenderTag { id: 1, tags: RefCell::new(Some("\"a\"".into())) };
+        assert_eq!(tag.take_tags().as_deref(), Some("\"a\""));
+        assert_eq!(tag.take_tags(), None);
+    }
+
+    #[test]
+    fn a_silent_page_is_reported_as_none_and_an_activated_one_as_its_tab() {
+        let cell: crate::ObserverCell = Default::default();
+        let (p, tab) = (PageId(7), PageId(3));
+        assert_eq!(crate::reported_page(&cell, p), p);
+        crate::report_as(&cell, p, SILENT_PAGE);
+        assert_eq!(crate::reported_page(&cell, p), SILENT_PAGE);
+        // Activation replaces the route.
+        crate::report_as(&cell, p, tab);
+        assert_eq!(crate::reported_page(&cell, p), tab);
+        // Another browser's cell never sees it.
+        let other: crate::ObserverCell = Default::default();
+        assert_eq!(crate::reported_page(&other, p), p);
+        crate::forget_reported_page(&cell, p);
+        assert_eq!(crate::reported_page(&cell, p), p);
+    }
+}

@@ -21,6 +21,7 @@ mod nav;
 mod network_idle;
 mod preload;
 mod prefetch;
+mod prerender;
 mod quiet;
 mod refresh;
 mod responsive_frames;
@@ -46,6 +47,7 @@ pub use loader::{
 };
 pub use nav::{set_navigation_rate_limit, History, HistoryEntry, Location, PageNav, Performance};
 pub use network_idle::NetworkIdle;
+pub use prerender::PrerenderStats;
 pub use quiet::{PageWork, WorkStamp, TIMER_HORIZON};
 pub use window::{note_client_activity, request_native_frame, Window, WindowData};
 
@@ -473,8 +475,61 @@ pub(crate) type ObserverCell = Rc<RefCell<Option<Rc<dyn PageObserver>>>>;
 pub(crate) fn emit_to(cell: &ObserverCell, page: PageId, event: &PageEvent) {
     let observer = cell.borrow().clone();
     if let Some(o) = observer {
-        o.on_page_event(page, event);
+        // A prerender nobody activated yet is silent.
+        let page = reported_page(cell, page);
+        if page != prerender::SILENT_PAGE {
+            o.on_page_event(page, event);
+        }
     }
+}
+
+thread_local! {
+    /// The page ids a prerender's documents keep after its activation (`prerender.rs`): the
+    /// documents of the prerendered page were made as page `P` and every task and closure of theirs
+    /// names `P`, while the embedder knows the tab they were activated in as `E`. Entries are
+    /// `(observer cell, P, E)`: keyed by the browser's observer cell (its identity) so that two
+    /// browsers of a thread never share one. Empty unless a prerender was activated.
+    static REPORTED: RefCell<Vec<(usize, PageId, PageId)>> = const { RefCell::new(Vec::new()) };
+}
+
+fn cell_key(cell: &ObserverCell) -> usize {
+    Rc::as_ptr(cell) as *const () as usize
+}
+
+/// The page id the embedder knows `page` by: the tab a prerendered page was activated in, else
+/// `page` itself (one thread-local read of an empty list for a browser that never activated one).
+pub(crate) fn reported_page(cell: &ObserverCell, page: PageId) -> PageId {
+    // (`try_with`: a browser dropped while its thread's locals are being destroyed has no routes.)
+    REPORTED
+        .try_with(|r| {
+            let r = r.borrow();
+            if r.is_empty() {
+                return page;
+            }
+            let key = cell_key(cell);
+            r.iter().find(|(c, from, _)| *c == key && *from == page).map_or(page, |(_, _, to)| *to)
+        })
+        .unwrap_or(page)
+}
+
+/// From now on `page`'s events reach the embedder as `tab`'s (`prerender::SILENT_PAGE`: not at all).
+pub(crate) fn report_as(cell: &ObserverCell, page: PageId, tab: PageId) {
+    let key = cell_key(cell);
+    let _ = REPORTED.try_with(|r| {
+        let mut r = r.borrow_mut();
+        r.retain(|(c, from, _)| !(*c == key && *from == page));
+        r.push((key, page, tab));
+    });
+}
+
+pub(crate) fn forget_reported_page(cell: &ObserverCell, page: PageId) {
+    let key = cell_key(cell);
+    let _ = REPORTED.try_with(|r| r.borrow_mut().retain(|(c, from, _)| !(*c == key && *from == page)));
+}
+
+fn forget_reported(cell: &ObserverCell) {
+    let key = cell_key(cell);
+    let _ = REPORTED.try_with(|r| r.borrow_mut().retain(|(c, ..)| *c != key));
 }
 
 /// Script evaluated in every new document before page scripts
@@ -706,6 +761,10 @@ pub struct Page {
     /// Unemulated viewport selected when this desktop window was created.
     native_viewport: pyro_dom::media::Viewport,
     pending_resize: Option<LoaderId>,
+    /// Set for a speculation-rules prerender that has not been activated: the page is hidden
+    /// from the embedder (never registered with it), its documents are prerendering
+    /// (`document.prerendering`), and the entry says whose it is (`prerender.rs`).
+    pub(crate) prerender: Option<prerender::PrerenderTag>,
 }
 
 impl std::ops::Deref for Page {
@@ -965,6 +1024,15 @@ pub struct Browser {
     blank_initiator: Option<(FrameKey, FrameKey)>,
     /// Speculation rules' document rules and eagerness triggers, per top-level document.
     pub(crate) document_rules: speculation_document_rules::DocumentRulesState,
+    /// The speculation-rules prerenders of this browser's documents (`prerender`).
+    prerenders: prerender::PrerenderCache,
+    /// `(P, E)`: the page `P` a prerender was made as is the tab `E` now (`prerender.rs`): every
+    /// lookup of `P` (the closures and tasks of its documents) finds `E`'s page.
+    aliases: Vec<(PageId, PageId)>,
+    /// The frame whose `pageswap` fired already for the navigation under way (a prerender's
+    /// activation fired it, then its rule set was removed and the navigation went on as an
+    /// ordinary one): the commit does not fire it again (`fire_page_swap`).
+    pageswap_fired: Option<FrameKey>,
 }
 
 impl LoopState for Browser {
@@ -1345,6 +1413,9 @@ impl BrowserThread {
             csp_sandbox_next: None,
             blank_initiator: None,
             document_rules: Default::default(),
+            prerenders: Default::default(),
+            aliases: Vec::new(),
+            pageswap_fired: None,
         };
         // The VM's deferred work (WebAssembly.compile/instantiate settling, finished on a
         // compilation thread) runs in a task of this loop: JavaScriptCore would run it from a WTF
@@ -2004,6 +2075,7 @@ impl Browser {
             native_viewport: viewport.clone(),
             viewport,
             pending_resize: None,
+            prerender: None,
         });
     }
 
@@ -2264,14 +2336,22 @@ impl Browser {
 
     /// The page `page` opened as a popup with its opener kept, if any.
     pub fn popup_opener(&self, page: PageId) -> Option<PageId> {
-        self.page(page)?.frames.opener.borrow().as_ref().and_then(std::rc::Weak::upgrade).map(|h| h.page)
+        self.page(page)?.frames.opener.borrow().as_ref().and_then(std::rc::Weak::upgrade).map(|h| reported_page(&self.observer, h.page))
     }
 
     /// `pages` stays sorted by id: ids come from one increasing counter,
     /// pages are only appended at creation and removal keeps the order.
     fn page_index(&self, id: PageId) -> Option<usize> {
         debug_assert!(self.pages.windows(2).all(|w| w[0].id < w[1].id), "pages sorted by id");
-        self.pages.binary_search_by_key(&id, |p| p.id).ok()
+        match self.pages.binary_search_by_key(&id, |p| p.id) {
+            Ok(at) => Some(at),
+            // Only a miss looks at the aliases, and none exist unless a prerender was activated.
+            Err(_) if self.aliases.is_empty() => None,
+            Err(_) => {
+                let tab = self.aliases.iter().find(|(from, _)| *from == id)?.1;
+                self.pages.binary_search_by_key(&tab, |p| p.id).ok()
+            }
+        }
     }
 
     pub fn page(&self, id: PageId) -> Option<&Page> {
@@ -2534,6 +2614,9 @@ impl Browser {
         opts: NavigateOpts,
         history: HistoryHandling,
     ) -> Result<LoaderId, JsError> {
+        // A tab a prerender was activated in is named by its old id from outside: the documents
+        // it shows are the prerender's (`prerender.rs`).
+        let page = self.canonical_key(page);
         // HTML "navigate" ("checking if unloading is canceled"): the document being left and the
         // documents of its descendant frames are asked first, in tree order (`beforeunload` at
         // their Windows). The navigation goes on whatever their listeners answer
@@ -2551,6 +2634,12 @@ impl Browser {
             }
         }
         self.cancel_lazy_frame(page);
+        // A speculation-rules prerender of this URL, made by this tab's document (or by the tab's
+        // opener), is activated instead of fetching (`prerender.rs`). One `is_empty` test when
+        // the browser has none.
+        if let Some(loader) = self.try_activate_prerender(page, &opts, history) {
+            return Ok(loader);
+        }
         // The container policy (`fullscreen`) is taken as the navigation begins: an `allowfullscreen`
         // set while the response is on its way applies to the next navigation, not this one.
         // (The document now shown keeps the policy it was made with.)
@@ -2676,6 +2765,9 @@ impl Browser {
     /// replaces did. (Pyro does not track the origins of a navigation's redirects: a cross-origin
     /// redirect back to the same origin still gets an activation.)
     fn fire_page_swap(&mut self, frame: FrameKey, url: &str, history: HistoryHandling, origin: &str) {
+        if self.pageswap_fired.take() == Some(frame) {
+            return;
+        }
         let Some((dom, old_origin, realm)) = self.doc(frame).and_then(|d| {
             Some((d.main_frame.page_dom.clone()?, d.main_frame.origin.clone(), d.main_frame.main_realm().cloned()?))
         }) else {
@@ -3033,18 +3125,29 @@ impl Browser {
     /// documents unload first (`pagehide`, `visibilitychange`, `unload`), as
     /// a tab Chrome closes.
     pub fn close_page(&mut self, page: PageId) -> bool {
-        if self.page_index(page).is_none() {
-            return false;
-        }
+        let Some(at) = self.page_index(page) else { return false };
+        // (A tab a prerender was activated in is closed under its old id too.)
+        let page = self.pages[at].id;
         self.unload_documents(page.into());
         self.dispose_page(page)
     }
 
     fn dispose_page(&mut self, page: PageId) -> bool {
+        self.dispose_page_for(page, None)
+    }
+
+    /// `dispose_page`; with `activation` (the prerendered page that takes the tab, the navigation's
+    /// history handling and URL) the tab's state moves to that page before this one is dropped, and
+    /// the tab's extended navigation (Bounce Tracking) goes on.
+    fn dispose_page_for(&mut self, page: PageId, activation: Option<(PageId, HistoryHandling, &str)>) -> bool {
         let Some(pos) = self.page_index(page) else { return false };
+        // (An id the embedder knows an activated prerender by: the page itself.)
+        let page = self.pages[pos].id;
         self.cancel_pending_document(page.into());
         // Bounce Tracking Mitigations: a closing tab ends its extended navigation.
-        self.bounce_page_closed(page);
+        if activation.is_none() {
+            self.bounce_page_closed(page);
+        }
         let host = self.pages[pos].frames.clone();
         host.invalidate_focus(page.into(), false);
         host.retire_children(page.into());
@@ -3053,7 +3156,10 @@ impl Browser {
         self.forget_network_activity(page.into(), &loader);
         self.pages[pos].main_frame.realms = host.root.borrow().realms.clone();
         self.pages[pos].root_dirty.set(true);
-        let p = self.pages.remove(pos);
+        let mut p = self.pages.remove(pos);
+        if let Some((into, history, url)) = activation {
+            self.adopt_tab(into, &mut p, history, url);
+        }
         if let Some(dom) = &p.main_frame.page_dom {
             dom.dispose();
             // The document leaves its DOM store, as a navigated-away or removed frame's does: a
@@ -3072,6 +3178,10 @@ impl Browser {
         }
         self.emit(page, PageEvent::FrameDestroyed { frame_id: p.main_frame.id.clone() });
         drop(p);
+        // A page a prerender was activated in is gone: so is the name it was known by.
+        if activation.is_none() {
+            self.forget_aliases_of(page);
+        }
         // The page's speculation-rules prefetches go with it.
         self.sweep_prefetches();
         self.engine.release_closed();
@@ -3103,6 +3213,7 @@ impl Drop for Browser {
     fn drop(&mut self) {
         frames::drop_spare_realm();
         self.close_all();
+        forget_reported(&self.observer);
         // SAFETY: taken once, here; nothing reads the field afterwards (the
         // remaining fields drop without it).
         let engine = unsafe { std::mem::ManuallyDrop::take(&mut self.engine) };

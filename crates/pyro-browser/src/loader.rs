@@ -430,8 +430,9 @@ impl Browser {
     ) {
         let (Some(page), Some(loader)) = (self.page(page), loader) else { return };
         let observer = self.observer.borrow().clone();
-        if let Some(observer) = observer {
-            observer.on_network_delivery(page.id, page.context, loader, request, frontier);
+        let reported = crate::reported_page(&self.observer, page.id);
+        if let Some(observer) = observer.filter(|_| reported != crate::prerender::SILENT_PAGE) {
+            observer.on_network_delivery(reported, page.context, loader, request, frontier);
         }
     }
 
@@ -681,6 +682,22 @@ impl ResourceLoader for NetLoader {
         let referrer = request_referrer(browser, &request);
         req.referrer = referrer.referrer;
         req.referrer_policy = referrer.policy;
+        // The navigation requests of a speculation-rules prerender's documents (its own and its
+        // frames', on every hop: the client keeps a request's headers across redirects) say so; the
+        // first document request also names its tags. (Not the subresources: a `Sec-Purpose`
+        // header would make their cross-origin CORS requests preflight.)
+        if let Some(tag) = browser
+            .page(request.page)
+            .filter(|_| matches!(request.kind, ResourceKind::Document | ResourceKind::Iframe))
+            .and_then(|p| p.prerender.as_ref())
+        {
+            req.headers.insert(pyro_net::http::HeaderName::from_static("sec-purpose"), pyro_net::http::HeaderValue::from_static("prefetch;prerender"));
+            if request.kind == ResourceKind::Document {
+                if let Some(value) = tag.take_tags().and_then(|t| pyro_net::http::HeaderValue::from_str(&t).ok()) {
+                    req.headers.insert(pyro_net::http::HeaderName::from_static("sec-speculation-tags"), value);
+                }
+            }
+        }
         // A speculation-rules prefetch says so on every hop (the client keeps a request's headers
         // across redirects); it is not a user's navigation, and cross-site it is credential-less.
         if let Some(Purpose::Prefetch { cross_site, tags, cookies, .. }) = &request.purpose {
@@ -1252,7 +1269,25 @@ impl ResourceLoader for NetLoader {
         } else {
             sink
         };
-        req.prefetch_redirect_stop = stop.or(req.prefetch_redirect_stop.take());
+        let mut stop = stop.or(req.prefetch_redirect_stop.take());
+        // A prerender's document request may not follow a redirect to another site than its
+        // initiator's: the hop would carry credentials nobody asked for (it is discarded anyway
+        // when it ends in another origin, `Browser::prerender_response`).
+        if request.kind == ResourceKind::Document {
+            let site = browser
+                .page(request.page)
+                .filter(|p| p.prerender.is_some())
+                .and_then(|_| request.referrer.as_deref())
+                .and_then(|r| url::Url::parse(r).ok())
+                .and_then(|u| pyro_net::cookies::partition_key(&u));
+            if let Some(site) = site {
+                let mut bound = stop.as_deref().cloned().unwrap_or_default();
+                bound.site_bound = true;
+                bound.initiator_site = Some(site);
+                stop = Some(std::sync::Arc::new(bound));
+            }
+        }
+        req.prefetch_redirect_stop = stop;
         match service_worker {
             Some(route) => {
                 if hops.is_some() {
@@ -3113,6 +3148,16 @@ impl Browser {
                         cancel.disarm();
                     }
                 }
+                // A prerender whose response cannot be activated (not a success, a download, a
+                // redirect out of the origin) is discarded before anything commits.
+                let res = if page.child.is_none() && b.page(page.page).is_some_and(|p| p.prerender.is_some()) {
+                    match b.prerender_response(page.page, res) {
+                        Some(res) => res,
+                        None => return,
+                    }
+                } else {
+                    res
+                };
                 // A response that neither accepts nor subsumes the required policy fails with
                 // net::ERR_BLOCKED_BY_CSP; one that accepts it enforces it (`enforce`).
                 let judged = res

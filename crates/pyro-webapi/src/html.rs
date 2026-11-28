@@ -2156,12 +2156,10 @@ simple_class!(HtmlHeadingElement, "HTMLHeadingElement", HtmlElement, |def| {
 });
 
 /// Whether `HTMLScriptElement.supports("speculationrules")` is true: the single support switch of
-/// speculation rules (see `pyro-browser/src/speculation_rules.rs`). `prefetch` rules are implemented
-/// (`pyro-browser/src/prefetch.rs`); prerender is not, and `supports()` takes one token so it cannot
-/// say "prefetch only". It is true because the feature has real behaviour (rule sets are processed
-/// and prefetched). Known cost: pages that skip when `supports()` is false and otherwise wait for a
-/// prerendered page (css-view-transitions/navigation/*prerender*) wait until prerender exists;
-/// `'prerendering' in document` stays false so pages that test it directly still skip.
+/// speculation rules (see `pyro-browser/src/speculation_rules.rs`). `prefetch` rules start real
+/// prefetches (`pyro-browser/src/prefetch.rs`) and `prerender` rules real prerenders with
+/// activation (`pyro-browser/src/prerender.rs`; `document.prerendering` exists), so the answer is
+/// true: `supports()` takes one token and cannot say "prefetch only".
 pub const SPECULATION_RULES_SUPPORTED: bool = true;
 
 /// URL decomposition shared by `<a>` and `<area>` (HTMLHyperlinkElementUtils).

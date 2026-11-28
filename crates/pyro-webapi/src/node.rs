@@ -2150,6 +2150,8 @@ impl JsClass for Document {
         def.getter("readyState", |s, n| Ok(s.string(crate::html::ready_state(n.page(), n.id))));
         def.getter("visibilityState", |s, n| Ok(s.string(if n.page().is_hidden() { "hidden" } else { "visible" })));
         def.getter("hidden", |s, n| Ok(s.boolean(n.page().is_hidden())));
+        // HTML "prerendering": true until a prerendered document is activated.
+        def.getter("prerendering", |s, n| Ok(s.boolean(n.page().is_prerendering())));
         // A document its frame navigated away from, or whose frame was removed (its iframe left the
         // document: the browsing context is discarded), has no browsing context.
         def.getter("defaultView", |s, n| {
@@ -2159,7 +2161,7 @@ impl JsClass for Document {
             let f = n.page().dom.borrow().active_element(n.id).js()?;
             node_value(s, n.page(), f)
         });
-        def.pure_method("hasFocus", 0, |s, n, _a| Ok(s.boolean(n.page().document() == n.id && !n.page().is_detached())));
+        def.pure_method("hasFocus", 0, |s, n, _a| Ok(s.boolean(n.page().document() == n.id && !n.page().is_detached() && !n.page().is_prerendering())));
         // HTML `setSequentialFocusStartingPoint(node)`: Tab and Shift+Tab continue from `node`
         // while nothing is focused, without moving focus. The starting point is an element: a
         // non-element node stands for its parent element (as the text directive's holder does).

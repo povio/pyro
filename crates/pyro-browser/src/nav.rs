@@ -834,6 +834,99 @@ impl PageNav {
         });
     }
 
+    /// HTML "activate" (a prerendered page becomes the tab's): this page's session history takes
+    /// `old`'s entries (up to the current one: the forward ones go, as with any push), then the
+    /// entry of the activated document at `url` (a replace takes the current entry's place), and
+    /// the document's URL is `url` (the navigation's, not the prerender request's), with
+    /// `navigation.activation` a push or a replace.
+    pub(crate) fn adopt_prerender_history(&self, old: &PageNav, url: &str, history: HistoryHandling) {
+        let (old_origin, old_no_referrer) = old
+            .page_dom
+            .borrow()
+            .upgrade()
+            .filter(|p| p.dom.try_borrow().is_ok())
+            .map(|p| (Some(p.origin_key()).filter(|k| !k.starts_with("opaque")), matches!(p.referrer_policy(), pyro_net::ReferrerPolicy::NoReferrer)))
+            .unwrap_or((None, false));
+        {
+            let old_st = old.state.borrow();
+            let mut st = self.state.borrow_mut();
+            // The entry the activation leaves: the tab's current one (none for a tab still on its
+            // initial about:blank document, whose entry the activation replaces).
+            let initial = old_st.initial;
+            let mut entries = old_st.entries.clone();
+            let index = old_st.index.min(entries.len().saturating_sub(1));
+            if !entries.is_empty() {
+                let doc = old_st.doc_seq;
+                for e in entries.iter_mut().filter(|e| e.doc == doc) {
+                    e.facts = DocFacts { origin: old_origin.clone().or_else(|| e.facts.origin.take()), no_referrer: old_no_referrer };
+                }
+            }
+            let left = entries.get(index).cloned().filter(|_| !initial);
+            // The entry ids, keys and document numbers of the two pages are unrelated counters.
+            let doc_seq = old_st.doc_seq.max(st.doc_seq) + 1;
+            let mut seq = old_st.entry_seq.max(st.entry_seq) + 1;
+            let Some(mut entry) = st.entries.get(st.index).cloned() else { return };
+            entry.url = url.to_string();
+            entry.state = None;
+            entry.nav_state = None;
+            entry.doc = doc_seq;
+            entry.id = seq;
+            let same_url = left.as_ref().is_some_and(|e| e.url == url);
+            // (A navigation that leaves the initial about:blank document replaces its entry.)
+            let replaces = matches!(history, HistoryHandling::Replace) || same_url || initial || entries.is_empty();
+            let mut pushed_from = None;
+            // The joint history continues the tab's.
+            self.joint.last_step.set(old.joint.last_step.get());
+            self.joint.current.set(old.joint.current.get());
+            if replaces {
+                entry.key = entries.get(index).map_or_else(
+                    || {
+                        seq += 1;
+                        seq
+                    },
+                    |e| e.key,
+                );
+                entry.step = entries.get(index).map_or_else(|| self.joint.current.get(), |e| e.step);
+                if entries.is_empty() {
+                    entries.push(entry.clone());
+                } else {
+                    entries[index] = entry.clone();
+                }
+                st.index = index;
+            } else {
+                seq += 1;
+                entry.key = seq;
+                let (from, step) = self.joint.begin_push();
+                entry.step = step;
+                pushed_from = Some(from);
+                entries.truncate(index + 1);
+                entries.push(entry.clone());
+                st.index = index + 1;
+            }
+            st.entries = entries;
+            st.doc_seq = doc_seq;
+            st.entry_seq = seq;
+            st.initial = false;
+            st.first_blank = false;
+            st.url = url.to_string();
+            let origin = |url: &str| Url::parse(url).ok().map(|u| u.origin());
+            let here = origin(&entry.url);
+            let from = left.as_ref().filter(|left| here.as_ref().is_some_and(|o| o.is_tuple()) && origin(&left.url) == here);
+            st.activation = Some(Activation {
+                ty: if replaces { "replace" } else { "push" },
+                entry: (entry.key, entry.id, entry.url.clone()),
+                from: from.map(|left| (left.key, left.id, Some(left.url.clone()).filter(|_| !left.facts.no_referrer), left.nav_state.clone())),
+            });
+            drop(st);
+            if let Some(from) = pushed_from {
+                self.joint.prune_forward(self, from);
+            }
+        }
+        self.set_url_sync(url);
+        // The navigation entry of the performance timeline is named by the URL activated.
+        *self.creation_url.borrow_mut() = url.to_owned();
+    }
+
     /// Records when the previous document's unload ran, for the commit that follows
     /// (`None`: not exposed to the next document).
     pub(crate) fn set_unload_span(&self, span: Option<(Instant, Instant)>) {
@@ -2773,6 +2866,7 @@ fn navigation_values(page: &pyro_webapi::PageDom, nav: &PageNav) -> NavigationVa
         nav_type: nav.nav_type.get(),
         unload_start: nav.unload_times.get().0,
         unload_end: nav.unload_times.get().1,
+        activation_start: page.activation_start(),
         fetch: nav.fetch_timing.borrow().clone(),
     }
 }

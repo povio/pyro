@@ -362,6 +362,15 @@ pub struct PageDom {
     /// The window the document is in is minimized (`Browser.setWindowBounds`): its visibility state is
     /// "hidden" until the window is restored ([`crate::lifecycle::set_window_hidden`]).
     window_hidden: Cell<bool>,
+    /// HTML "prerendering": the document is in a prerendering navigable (a speculation-rules
+    /// `prerender` the user has not activated yet). Its visibility state is "hidden" and it has no
+    /// focus until [`crate::lifecycle::activate_prerender`].
+    prerendering: Cell<bool>,
+    /// `PerformanceNavigationTiming.activationStart` (ms since the time origin): 0 until activation.
+    activation_start: Cell<f64>,
+    /// HTML "post-prerendering activation steps list": work the document's APIs delayed while it was
+    /// prerendering (`PageDom::when_activated`), run in order by activation.
+    activation_queue: RefCell<Vec<Box<dyn FnOnce()>>>,
     pub(crate) transition_captures: RefCell<Option<Box<crate::view_transition::Captures>>>,
     pub(crate) transition_quota: RefCell<Option<std::sync::Arc<crate::view_transition::Quota>>>,
     /// The document's unload events (`pagehide` ...) have started: set before the first is
@@ -1337,6 +1346,9 @@ impl PageDom {
             ready: RefCell::new(FxHashMap::default()),
             hidden: Cell::new(false),
             window_hidden: Cell::new(false),
+            prerendering: Cell::new(false),
+            activation_start: Cell::new(0.0),
+            activation_queue: RefCell::new(Vec::new()),
             transition_captures: RefCell::new(None),
             transition_quota: RefCell::new(None),
             unloading: Cell::new(false),
@@ -3669,7 +3681,42 @@ impl PageDom {
     /// `document.visibilityState` is "hidden" (`document.hidden`): the document was unloaded, or its window
     /// is minimized.
     pub fn is_hidden(&self) -> bool {
-        self.hidden.get() || self.window_hidden.get()
+        self.hidden.get() || self.window_hidden.get() || self.prerendering.get()
+    }
+    /// `document.prerendering`: the document is being prerendered and not activated yet.
+    pub fn is_prerendering(&self) -> bool {
+        self.prerendering.get()
+    }
+    /// Marks the document as prerendering (the embedder does it as the document is made in a
+    /// prerendering navigable); activation clears it ([`crate::lifecycle::activate_prerender`]).
+    pub fn set_prerendering(&self, on: bool) {
+        self.prerendering.set(on);
+    }
+    /// `PerformanceNavigationTiming.activationStart` in ms since the time origin; 0 for a document
+    /// that was not prerendered.
+    pub fn activation_start(&self) -> f64 {
+        self.activation_start.get()
+    }
+    /// HTML "delay while prerendering": while the document is prerendering, queues `work` to run
+    /// at activation (after `prerenderingchange`) and returns `None`; otherwise hands `work` back,
+    /// and the caller does it now.
+    pub fn when_activated(&self, work: Box<dyn FnOnce()>) -> Option<Box<dyn FnOnce()>> {
+        if !self.prerendering.get() {
+            return Some(work);
+        }
+        self.activation_queue.borrow_mut().push(work);
+        None
+    }
+    /// How many calls wait for activation (a counter for tests).
+    pub fn deferred_until_activation(&self) -> usize {
+        self.activation_queue.borrow().len()
+    }
+    pub(crate) fn take_activation_queue(&self) -> Vec<Box<dyn FnOnce()>> {
+        std::mem::take(&mut *self.activation_queue.borrow_mut())
+    }
+    pub(crate) fn finish_prerendering(&self, activation_start: f64) {
+        self.prerendering.set(false);
+        self.activation_start.set(activation_start);
     }
     /// The document was unloaded (`lifecycle::unload`), for good.
     pub(crate) fn is_unloaded(&self) -> bool {

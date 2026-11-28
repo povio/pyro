@@ -121,6 +121,8 @@ pub struct NavigationValues {
     pub nav_type: &'static str,
     pub unload_start: f64,
     pub unload_end: f64,
+    /// `activationStart`: when a prerendered document was activated (0 for any other).
+    pub activation_start: f64,
     /// The document's fetch (`None`: none, as for a document without one).
     pub fetch: Option<Rc<ResourceEntry>>,
 }
@@ -136,6 +138,7 @@ impl NavigationValues {
         nav_type: "navigate",
         unload_start: 0.0,
         unload_end: 0.0,
+        activation_start: 0.0,
         fetch: None,
     };
 }
@@ -251,7 +254,7 @@ pub fn navigation_fields(n: &NavigationValues) -> [(&'static str, f64); 10] {
         ("domComplete", n.dom_complete),
         ("loadEventStart", n.load_start),
         ("loadEventEnd", n.load_end),
-        ("activationStart", 0.0),
+        ("activationStart", n.activation_start),
         ("criticalCHRestart", n.fetch.as_ref().map_or(0.0, |f| f.critical_ch_restart)),
     ]
 }
