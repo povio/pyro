@@ -1943,7 +1943,7 @@ pub(crate) fn build_table_context(doc: &mut BaseDocument, table_root_node_id: No
     };
     // Trailing `<col>` columns which contain no cells and have no definite width
     // (i.e. would be zero-width) are dropped, so they don't add border-spacing.
-    // pyro: not those with a width (or a percentage): they are columns of the grid whether or not a
+    // pyro: not those with a length width: they are columns of the grid whether or not a
     // cell is in them (css-tables-3 § 3.1 "table grid"; Chrome 157: `<col style="width:50px">` x2 and
     // one cell is 175px wide with `border-spacing: 25px`; WPT css-tables `html5-table-formatting-2`).
     while column_sizes.len() > cursor.num_columns as usize
@@ -1952,8 +1952,12 @@ pub(crate) fn build_table_context(doc: &mut BaseDocument, table_root_node_id: No
         // the chrome.json-verified reftest `table_grid_size_col_colspan` shows for Chrome 157; Chrome
         // 158 differs there, so the change is limited to separated-borders tables.)
         && (border_collapse == BorderCollapse::Collapse
-            || (!col_widths.get(column_sizes.len() - 1).copied().unwrap_or(false)
-                && column_percents.get(column_sizes.len() - 1).copied().flatten().is_none()))
+            // (Only a length width keeps a column: a percentage or `calc()` width does not, nor does
+            // `0`: WPT css-tables `col-definite-size-001`, as Chrome.)
+            || column_sizes.last().is_some_and(|column| {
+                let max = column.max.into_raw();
+                !(max.tag() == taffy::CompactLength::LENGTH_TAG && max.value() > 0.0)
+            }))
     {
         column_sizes.pop();
         columns.pop();
