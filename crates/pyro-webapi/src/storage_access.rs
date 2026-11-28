@@ -24,7 +24,8 @@
 //! requested (`{all: true}`: every one) bound to the document's unpartitioned storage key (`storage::partitioned_key`
 //! is the partitioned one a cross-site frame has): Web Storage (and its `storage` events), IndexedDB, Cache Storage,
 //! the origin private file system, `estimate()`, blob URLs and `BroadcastChannel`. `locks` and `SharedWorker`
-//! throw `NotSupportedError`: Web Locks and shared workers have only the document's own key. A cookies-only
+//! are not on the handle (Web Locks and shared workers have only the document's own key here), and a request that
+//! names one rejects with `NotSupportedError`. A cookies-only
 //! request has a handle without storage members. A document with a handle for blob URLs also resolves the first-party
 //! blob URLs of its origin (`url::SharedBlob::may_resolve`), and its dedicated workers made after the grant inherit the grant.
 //! `requestStorageAccessFor()` (Related Website Sets) is not provided.

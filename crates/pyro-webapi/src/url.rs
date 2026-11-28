@@ -26,8 +26,9 @@ pub(crate) struct SharedBlob {
     /// `PageDom::origin_key` of the creating global (workers have their owner's): only a
     /// global of this origin resolves or revokes the URL.
     pub(crate) origin: String,
-    /// The creating global's storage partition (`PageDom::storage_partition_key`): a global
-    /// of another top-level site does not see the entry (storage partitioning).
+    /// The creating global's storage partition (`PageDom::blob_partition`: its top-level site, and
+    /// whether its ancestors are cross-site): a global of another top-level site does not see the
+    /// entry (storage partitioning).
     pub(crate) partition: Option<String>,
     /// `PageDom::id` of the creating global: its end (document replaced or removed, worker
     /// terminated) revokes the entry (File API "blob URL store" lifetime).

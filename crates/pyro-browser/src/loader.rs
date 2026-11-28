@@ -2643,41 +2643,23 @@ pub(crate) fn resolve_url(base: &str, href: &str) -> Option<String> {
 /// The object a `blob:` URL names (File API "obtain a blob object") for `request`, from the
 /// context's blob URL store (documents and workers share it). A fetch is resolved by the
 /// requesting document ([`pyro_webapi::PageDom::blob_url`]: its origin and top-level site must be
-/// the creator's). A navigation is tried from each document of the page's tree and, for a popup,
-/// of its opener's, which have the URL's origin ([`pyro_webapi::PageDom::blob_url_for_navigation`]).
+/// the creator's). A navigation is resolved by the store alone, by the URL's origin
+/// ([`pyro_webapi::PageDom::blob_url_for_navigation`]; a frame's also within the embedding document's
+/// top-level site): a popup with no opener (`noopener`) has no document of that origin to ask.
 fn blob_body(browser: &Browser, request: &FetchRequest, url: &str) -> Option<pyro_net::BlobBody> {
     let page = request.page;
     let host = browser.page(page)?.frames.clone();
-    let requester = requesting_document(browser, request);
-    let navigation = matches!(request.kind, ResourceKind::Document | ResourceKind::Iframe);
-    if !navigation {
-        // The requesting document, else the page's own top-level one.
-        let doc = requester.or_else(|| host.page_dom(crate::frames::FrameKey { page, child: None }))?;
-        let (bytes, mime) = doc.blob_url(url)?;
-        return Some(pyro_net::BlobBody { bytes, mime });
-    }
-    let top_level = request.kind == ResourceKind::Document;
-    let partition = requester.as_ref().and_then(|d| d.blob_partition());
-    let origin = origin_of(url);
-    let find = |host: &crate::frames::FrameHost| {
-        host.keys().into_iter().find_map(|key| {
-            let page_dom = browser.doc(key).filter(|d| d.main_frame.origin == origin)?.main_frame.page_dom.clone()?;
-            let (bytes, mime) = page_dom.blob_url_for_navigation(url, top_level, &partition)?;
-            Some(pyro_net::BlobBody { bytes, mime })
-        })
-    };
-    if let Some(found) = find(&host) {
-        return Some(found);
-    }
-    let mut creator = host.opener.borrow().as_ref().and_then(std::rc::Weak::upgrade);
-    for _ in 0..8 {
-        let opener = creator?;
-        if let Some(found) = find(&opener) {
-            return Some(found);
+    // The requesting document, else the page's own top-level one (the store is the context's).
+    let doc = requesting_document(browser, request)
+        .or_else(|| host.page_dom(crate::frames::FrameKey { page, child: None }))
+        .or_else(|| browser.page(page)?.main_frame.page_dom.clone())?;
+    let (bytes, mime) = match request.kind {
+        ResourceKind::Document | ResourceKind::Iframe => {
+            doc.blob_url_for_navigation(url, &origin_of(url), request.kind == ResourceKind::Document)?
         }
-        creator = opener.opener.borrow().as_ref().and_then(std::rc::Weak::upgrade);
-    }
-    None
+        _ => doc.blob_url(url)?,
+    };
+    Some(pyro_net::BlobBody { bytes, mime })
 }
 
 /// The base URL `node`'s document resolves its URLs against: its first

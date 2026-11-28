@@ -1556,26 +1556,28 @@ impl PageDom {
         Some((entry.bytes, entry.mime))
     }
 
-    /// File API "obtain a blob object" for a navigation to a blob URL, resolved from this
-    /// document (the embedder tries the documents of the navigating page's tree and opener
-    /// chain): the entry must be this document's origin's. A top-level navigation takes it
-    /// whatever top-level site made it (as Chrome does: the opened document is the creator's
-    /// origin, and a cross-site creator's `window.open` is `noopener`); a frame navigation
-    /// only within `requester`'s partition, the embedding document's `blob_partition`.
-    pub fn blob_url_for_navigation(
-        &self,
-        url: &str,
-        top_level: bool,
-        requester: &Option<String>,
-    ) -> Option<(bytes::Bytes, String)> {
+    /// File API "obtain a blob object" for a navigation to a blob URL, asked through this document
+    /// (the navigating frame's, or for a frame navigation its embedding document): the entry must be
+    /// of the URL's origin (`url_origin`: `"null"` for an opaque creator, whose entries only name it
+    /// by an `opaque` key). A top-level navigation takes it whatever top-level site made it (Chrome's
+    /// does: the opened document is the creator's origin, and a cross-site creator's `window.open`
+    /// is `noopener`, [`PageDom::blob_navigation_forces_noopener`]); a frame navigation only within
+    /// this document's [`PageDom::blob_partition`], as a frame of another top-level site has none.
+    pub fn blob_url_for_navigation(&self, url: &str, url_origin: &str, top_level: bool) -> Option<(bytes::Bytes, String)> {
         let entry = self.context_services().blob_urls.get(url)?;
-        if !top_level && entry.partition != *requester {
-            return None;
-        }
-        if entry.owner != self.id() && (self.dom.try_borrow().is_err() || entry.origin != self.origin_key()) {
+        let origin_ok = entry.origin == url_origin || (url_origin == "null" && entry.origin.starts_with("opaque"));
+        if !origin_ok || (!top_level && entry.partition != self.blob_partition()) {
             return None;
         }
         Some((entry.bytes, entry.mime))
+    }
+
+    /// HTML "window open steps" / "follow the hyperlink": a navigation to a blob URL of another
+    /// top-level site's storage partition than this document's opens its window as `noopener`
+    /// (Chrome, storage partitioning of blob URLs).
+    pub fn blob_navigation_forces_noopener(&self, url: &str) -> bool {
+        url.starts_with("blob:")
+            && self.context_services().blob_urls.get(url).is_some_and(|entry| entry.partition != self.blob_partition())
     }
 
     /// The storage partition blob URL entries are kept under: the top-level site of the document's
