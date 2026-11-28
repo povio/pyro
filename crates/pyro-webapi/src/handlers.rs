@@ -135,8 +135,9 @@ pub(crate) const PERMISSION_ELEMENT: &[&str] =
     &["stream", "track", "location", "promptaction", "promptdismiss", "validationstatuschange"];
 /// HTML-in-Canvas: `HTMLCanvasElement.onpaint` (see [`element_handler`]).
 pub(crate) const CANVAS_ELEMENT: &[&str] = &["paint"];
-/// Encrypted Media Extensions: `HTMLMediaElement.onencrypted` and `onwaitingforkey` (defined in `media.rs`).
-pub(crate) const MEDIA_ELEMENT: &[&str] = &["encrypted", "waitingforkey"];
+/// Encrypted Media Extensions: `HTMLMediaElement.onencrypted` and `onwaitingforkey` (defined in `media.rs`), and
+/// Picture-in-Picture's `HTMLVideoElement.onenterpictureinpicture` / `onleavepictureinpicture` (`pip.rs`).
+pub(crate) const MEDIA_ELEMENT: &[&str] = &["encrypted", "waitingforkey", "enterpictureinpicture", "leavepictureinpicture"];
 
 /// Whether the HTML element named `local` has its own event handler for `ty` beyond
 /// GlobalEventHandlers: the permission elements' (`HTMLUserMediaElement.onstream`, ...).
@@ -147,7 +148,9 @@ pub(crate) fn element_handler(local: &str, ty: &str) -> bool {
         "geolocation" => matches!(ty, "location" | "promptaction" | "promptdismiss" | "validationstatuschange"),
         "install" => ty == "validationstatuschange",
         "canvas" => ty == "paint",
-        "video" | "audio" => MEDIA_ELEMENT.contains(&ty),
+        "video" => MEDIA_ELEMENT.contains(&ty),
+        // (Picture-in-Picture's handlers are `HTMLVideoElement`'s alone.)
+        "audio" => MEDIA_ELEMENT.contains(&ty) && !ty.ends_with("pictureinpicture"),
         _ => false,
     }
 }

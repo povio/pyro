@@ -1368,7 +1368,8 @@ impl Dom {
         // pyro: the scope of an active element-scoped view transition (`Dom::set_view_transition_scope`).
         let scope = self.view_transition_scope_idx(n);
         let fullscreen = self.is_fullscreen_idx(n);
-        if !kind && !editable && natural.is_none() && auto_dir.is_none() && !undefined && scope.is_none() && !fullscreen {
+        let picture_in_picture = self.is_picture_in_picture_idx(n);
+        if !kind && !editable && natural.is_none() && auto_dir.is_none() && !undefined && scope.is_none() && !fullscreen && !picture_in_picture {
             return None;
         }
         let mut out = String::new();
@@ -1435,6 +1436,12 @@ impl Dom {
             }
             // `:modal` matches an element in fullscreen too.
             out.push_str("fullscreen modal");
+        }
+        if picture_in_picture {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str("picture-in-picture");
         }
         if let Some(contained) = scope {
             if !out.is_empty() {

@@ -1271,6 +1271,8 @@ impl JsClass for ShadowRoot {
         def.method("getSelection", 0, |s, n, _a| crate::range::get_selection(s, n.page()));
         // Fullscreen API: the document's fullscreen element, retargeted against this shadow root.
         def.accessor("fullscreenElement", |s, n| crate::fullscreen::element_for(s, n.page(), n.id), |_s, _n, _v| Ok(()));
+        // Picture-in-Picture: the document's element, retargeted against this shadow root.
+        def.getter("pictureInPictureElement", |s, n| crate::pip::element_for(s, n.page(), n.id));
         // Pointer Lock API: the lock target, retargeted against this shadow root.
         def.getter("pointerLockElement", |s, n| crate::pointer_lock::element_for(s, n.page(), n.id));
         def.getter("host", |s, n| {
@@ -1975,6 +1977,10 @@ impl JsClass for Document {
         def.accessor("fullscreenEnabled", |s, n| Ok(s.boolean(n.id == n.page().document() && n.page().dom.borrow().is_in_active_document(n.id) && crate::fullscreen::enabled(n.page()))), |_s, _n, _v| Ok(()));
         def.accessor("fullscreen", |s, n| Ok(s.boolean(n.id == n.page().document() && crate::fullscreen::element(n.page()).is_some())), |_s, _n, _v| Ok(()));
         def.accessor("fullscreenElement", |s, n| if n.id == n.page().document() { crate::fullscreen::element_for(s, n.page(), n.id) } else { Ok(s.null()) }, |_s, _n, _v| Ok(()));
+        // Picture-in-Picture (`crate::pip`): no browsing context, no Picture-in-Picture.
+        def.getter("pictureInPictureEnabled", |s, n| Ok(s.boolean(crate::pip::enabled(n))));
+        def.getter("pictureInPictureElement", |s, n| if n.id == n.page().document() { crate::pip::element_for(s, n.page(), n.id) } else { Ok(s.null()) });
+        def.method("exitPictureInPicture", 0, |s, n, _a| crate::pip::exit(s, n));
         // Pointer Lock API (`crate::pointer_lock`); `pointerLockElement` is null in a document without a browsing context.
         def.getter("pointerLockElement", |s, n| if n.id == n.page().document() { crate::pointer_lock::element_for(s, n.page(), n.id) } else { Ok(s.null()) });
         def.method("exitPointerLock", 0, |s, n, _a| {

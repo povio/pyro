@@ -325,6 +325,7 @@ where
     crate::media_source::define_globals(def);
     crate::eme::define_globals(def);
     crate::payment::define_globals(def);
+    crate::pip::define_globals(def);
     crate::webaudio::define_globals(def);
     crate::webnn::define_globals(def);
     def.getter("screen", |s, w| {

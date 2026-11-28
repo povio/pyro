@@ -1187,6 +1187,7 @@ impl selectors::Element for BlitzNode<'_> {
             NonTSPseudoClass::FocusWithin => self.element_state().contains(ElementState::FOCUS_WITHIN),
             NonTSPseudoClass::FocusVisible => self.element_state().contains(ElementState::FOCUSRING),
             NonTSPseudoClass::Fullscreen => self.element_state().contains(ElementState::FULLSCREEN),
+            NonTSPseudoClass::PictureInPicture => self.element_state().contains(ElementState::PICTURE_IN_PICTURE),
             NonTSPseudoClass::Hover => self.element_state().contains(ElementState::HOVER),
             NonTSPseudoClass::Indeterminate => {
                 self.element_state().contains(ElementState::INDETERMINATE)

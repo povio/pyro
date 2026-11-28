@@ -87,6 +87,7 @@ mod media_capabilities;
 mod network_information;
 mod eme;
 mod payment;
+mod pip;
 pub mod pressure;
 mod credentials;
 mod fedcm;

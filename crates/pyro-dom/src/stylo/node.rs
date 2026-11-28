@@ -483,6 +483,7 @@ impl<'a, C: CxSource<'a>> selectors::Element for SNode<'a, C> {
             N::Active => self.matches(PseudoClass::Active),
             N::Visited | N::Autofill => false,
             N::Fullscreen => self.cx().dom.is_fullscreen_idx(self.i()),
+            N::PictureInPicture => self.cx().dom.is_picture_in_picture_idx(self.i()),
             N::Target => self.matches(PseudoClass::Target),
             N::AnyLink | N::Link => self.matches(PseudoClass::Link),
             N::Checked => self.matches(PseudoClass::Checked),
@@ -706,6 +707,9 @@ impl<'a, C: CxSource<'a>> TElement for SNode<'a, C> {
         // Fullscreen: `:fullscreen`, and `:modal` too.
         if self.cx().dom.is_fullscreen_idx(self.i()) {
             s |= ElementState::FULLSCREEN | ElementState::MODAL;
+        }
+        if self.cx().dom.is_picture_in_picture_idx(self.i()) {
+            s |= ElementState::PICTURE_IN_PICTURE;
         }
         s
     }

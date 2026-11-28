@@ -675,12 +675,14 @@ fn handle(page: &Rc<PageDom>, event: &MediaEvent) {
                     return;
                 }
                 let connected = page.dom.borrow().is_connected(node).unwrap_or(false);
-                if !connected && !peek(&page, node, |st| st.paused) {
+                // A video in Picture-in-Picture keeps playing in its window when it leaves the document.
+                if !connected && !crate::pip::is_element(&page, node) && !peek(&page, node, |st| st.paused) {
                     internal_pause(&page, node);
                 }
             };
             removed_at_stable_state(page, pause);
         }
+        MediaChange::DisablePictureInPicture => crate::pip::attribute_changed(page, node),
         MediaChange::SourceRemoved { source, previous } => source_removed(page, node, source, previous),
         MediaChange::SourceInserted(_) => {
             let (network, awaiting, generation) =
@@ -1914,6 +1916,14 @@ pub(crate) fn video_size(n: &NodeData) -> (u32, u32) {
         }
         st.mse.as_ref().map_or(st.video, |m| m.presentation.dimensions(st.position_at(t)))
     })
+}
+
+/// What Picture-in-Picture asks of a video (`pip.rs`): its readyState, whether it has a video track (known with
+/// its metadata) and the size of the picture.
+pub(crate) fn pip_info(n: &NodeData) -> (u8, bool, u32, u32) {
+    let (width, height) = video_size(n);
+    let ready = peek(n.page(), n.id, |st| st.ready);
+    (ready, ready >= HAVE_METADATA && (width, height) != (0, 0), width, height)
 }
 
 /// The element's MediaError in this realm: one object per error.

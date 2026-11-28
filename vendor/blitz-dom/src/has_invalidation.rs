@@ -70,7 +70,8 @@ pub(crate) const PYRO_STATES: ElementState = ElementState::VALID
     .union(style::selector_parser::INTEREST_SOURCE)
     .union(style::selector_parser::INTEREST_TARGET)
     .union(style::selector_parser::GRANTED)
-    .union(ElementState::FULLSCREEN);
+    .union(ElementState::FULLSCREEN)
+    .union(ElementState::PICTURE_IN_PICTURE);
 
 /// The element states a [`PYRO_STATE_NS`] `state` attribute value (`None`: no
 /// such attribute) stands for. An element is `:read-only` unless the value
@@ -102,6 +103,8 @@ pub(crate) fn pyro_state_bits(value: Option<&str>) -> ElementState {
             "granted" => style::selector_parser::GRANTED,
             // pyro: an element whose fullscreen flag is set (`:fullscreen`).
             "fullscreen" => ElementState::FULLSCREEN,
+            // pyro: the video in Picture-in-Picture (`:picture-in-picture`).
+            "picture-in-picture" => ElementState::PICTURE_IN_PICTURE,
             // pyro: the scope of an active element-scoped view transition
             // (`:-pyro-active-view-transition-scope` in the UA sheet).
             "view-transition-scope" => ElementState::ACTIVE_VIEW_TRANSITION,

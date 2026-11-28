@@ -35,6 +35,8 @@ pub enum MediaChange {
     /// The element is about to be removed from its document (it pauses
     /// unless it is back in a document when the queue is drained).
     Removed,
+    /// A `<video>`'s `disablepictureinpicture` attribute was set, changed or removed.
+    DisablePictureInPicture,
 }
 
 impl MediaChange {
@@ -108,6 +110,11 @@ impl Dom {
         }
         if matches!(local, "src" | "default" | "kind" | "srclang" | "label") && self.is_track_idx(idx) {
             self.media_event(idx, MediaChange::TrackChanged);
+            return;
+        }
+        // Picture-in-Picture: setting the attribute takes the video out of it.
+        if local == "disablepictureinpicture" && self.is_media_idx(idx) {
+            self.media_event(idx, MediaChange::DisablePictureInPicture);
             return;
         }
         if local == "crossorigin" && self.is_media_idx(idx) {
@@ -292,6 +299,16 @@ mod tests {
             dom.release(e.node);
         }
         events.into_iter().map(|e| (e.node, e.change)).collect()
+    }
+
+    #[test]
+    fn disable_picture_in_picture_attribute_is_queued_for_a_media_element() {
+        let mut dom = Dom::new();
+        let doc = dom.create_document(DocumentKind::Html, "http://site.test/");
+        dom.watch_iframes(doc).unwrap();
+        let video = dom.create_element(doc, "video").unwrap();
+        dom.set_attribute(video, "disablepictureinpicture", "").unwrap();
+        assert_eq!(changes(&mut dom, doc), [(video, MediaChange::DisablePictureInPicture)]);
     }
 
     #[test]

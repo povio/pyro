@@ -59,6 +59,9 @@ pub(crate) struct TopLayer {
     /// Fullscreen elements a removal took out of fullscreen (their document at that time, the
     /// element), until the embedder queues the `fullscreenchange` the removing steps owe.
     removed_fullscreen: Vec<(NodeId, NodeId)>,
+    /// The element in Picture-in-Picture (`:picture-in-picture`; the embedder keeps the document's
+    /// state). It is not in the top layer: the window is the browser's, not the page's.
+    picture_in_picture: Option<NodeId>,
     /// Popovers whose visibility state is "showing".
     popovers: FxHashSet<NodeId>,
     /// Showing elements whose popover attribute changed state during a DOM write.
@@ -200,6 +203,34 @@ impl Dom {
 
     pub(crate) fn is_fullscreen_idx(&self, idx: u32) -> bool {
         !self.top_layer.fullscreen.is_empty() && self.top_layer.fullscreen.contains(&self.id_of(idx))
+    }
+
+    /// Makes `el` the element `:picture-in-picture` matches, or (with `on` false) clears it when
+    /// it is that element (Picture-in-Picture: the video in the Picture-in-Picture window). Styles
+    /// that read the state start over.
+    pub fn set_picture_in_picture(&mut self, el: NodeId, on: bool) -> DomResult<()> {
+        self.check(el)?;
+        let next = if on {
+            Some(el)
+        } else if self.top_layer.picture_in_picture == Some(el) {
+            None
+        } else {
+            return Ok(());
+        };
+        if self.top_layer.picture_in_picture != next {
+            self.top_layer.picture_in_picture = next;
+            self.bump();
+        }
+        Ok(())
+    }
+
+    /// The element in Picture-in-Picture, if any.
+    pub fn picture_in_picture_element(&self) -> Option<NodeId> {
+        self.top_layer.picture_in_picture
+    }
+
+    pub(crate) fn is_picture_in_picture_idx(&self, idx: u32) -> bool {
+        self.top_layer.picture_in_picture.is_some_and(|el| el == self.id_of(idx))
     }
 
     /// Whether the dialog was shown with `showModal()` and not closed since.
@@ -768,5 +799,24 @@ mod tests {
         assert_eq!(dom.top_layer(), [next]);
         assert_eq!(dom.popover_invoker(stale), None);
         assert!(dom.is_popover_showing(next));
+    }
+
+    #[test]
+    fn one_element_is_in_picture_in_picture_and_clearing_another_keeps_it() {
+        let mut dom = Dom::new();
+        let doc = dom.create_document(DocumentKind::Html, "about:blank");
+        let first = dom.create_element(doc, "video").unwrap();
+        let second = dom.create_element(doc, "video").unwrap();
+        assert_eq!(dom.picture_in_picture_element(), None);
+        dom.set_picture_in_picture(first, true).unwrap();
+        assert_eq!(dom.picture_in_picture_element(), Some(first));
+        // Another element leaving it (it never was in) changes nothing.
+        dom.set_picture_in_picture(second, false).unwrap();
+        assert_eq!(dom.picture_in_picture_element(), Some(first));
+        // A second element takes the place.
+        dom.set_picture_in_picture(second, true).unwrap();
+        assert_eq!(dom.picture_in_picture_element(), Some(second));
+        dom.set_picture_in_picture(second, false).unwrap();
+        assert_eq!(dom.picture_in_picture_element(), None);
     }
 }
