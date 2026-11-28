@@ -210,7 +210,6 @@ impl Decoder for H264 {
             // SAFETY: as above.
             unsafe { self.decoder.raw_api().set_option(DECODER_OPTION_ERROR_CON_IDC, (&raw mut idc).cast()) };
             self.started = true;
-            eprintln!("r9-sei: state={state} buffer_status={} {}x{}", info.iBufferStatus, unit.len(), tag);
             // The concealed picture is what the stream's first (recovery point) picture shows: whatever
             // errors the missing references raised, a picture that came out is the result.
             if info.iBufferStatus == 1 { 0 } else { state & !openh264_sys2::dsRefLost }
