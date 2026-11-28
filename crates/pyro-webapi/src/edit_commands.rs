@@ -1191,6 +1191,11 @@ impl Drop for ExecCommandScope {
     }
 }
 
+/// [`crate::thread_state::reset_thread`]'s part: a document is listed only while its command runs.
+pub(crate) fn thread_leftover() -> Option<&'static str> {
+    EXEC_COMMAND_RUNNING.with(|running| !running.borrow().is_empty()).then_some("edit_commands::EXEC_COMMAND_RUNNING")
+}
+
 /// `document.execCommand(command, showUI, value)`: whether it ran.
 /// `paste` is not available to script (as in Chromium, where reading the
 /// clipboard from the DOM is off for web pages). `copy` and `cut` run as
