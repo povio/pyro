@@ -242,7 +242,10 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
             }));
             self.style.add_flags(ComputedValueFlags::IS_WEBKIT_BOX);
         }
-        self.style.mutate_box().set_adjusted_display(new_display, true);
+        // (`original_display` stays `-webkit-box`: CSSOM's computed `display` is that keyword unless
+        // the line clamp applies, as in Blink and Gecko; its outside is what the flex or block
+        // display has, so the hypothetical-box users of it see no difference.)
+        self.style.mutate_box().set_adjusted_display(new_display, false);
         if clamps {
             self.style.add_flags(ComputedValueFlags::WEBKIT_LINE_CLAMP_APPLIES);
         }

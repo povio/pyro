@@ -202,6 +202,21 @@ pub fn serialize(style: &ComputedValues, name: &str) -> Option<String> {
                     return Some(value);
                 }
             }
+            // A legacy `-webkit-box` is laid out as a flex or block container (the engine has no
+            // legacy box layout), but computes to its own keyword, except where the line clamp
+            // applies (it is then `flow-root` / `inline-block`): CSS Overflow 4 § 5 "continue",
+            // WPT css-overflow `parsing/webkit-box-computed`.
+            if name.eq_ignore_ascii_case("display") {
+                use style::computed_value_flags::ComputedValueFlags;
+                use style::values::specified::box_::{DisplayInside, DisplayOutside};
+                let original = style.get_box().original_display;
+                if original.inside() == DisplayInside::WebkitBox
+                    && !style.flags.contains(ComputedValueFlags::WEBKIT_LINE_CLAMP_APPLIES)
+                    && !style.get_box().display.is_none()
+                {
+                    return Some(if original.outside() == DisplayOutside::Block { "-webkit-box" } else { "-webkit-inline-box" }.into());
+                }
+            }
             let value = resolved_alignment(name, style.computed_value_to_string(declaration));
             // Gecko's prefixed keywords, as Chrome spells them.
             Some(match value.strip_prefix("-moz-") {
