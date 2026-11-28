@@ -1832,6 +1832,35 @@ impl Layout {
         Some((Rect { x, y, width: quads.width, height: quads.height }, !quads.transformed))
     }
 
+    /// pyro: whether `el`'s own style names an image: a `background-image`, `mask-image`,
+    /// `border-image-source` or `content` that is not `none`/`normal`. A field test on the
+    /// computed values, no serialization: the paint scans ask it of every element of a document
+    /// whose sheets mention `url(`, which used to cost two serialized properties per element. An
+    /// element without a computed style answers `true` (the caller reads the strings then).
+    pub fn style_names_image(&self, dom: &Dom, el: NodeId) -> bool {
+        use style::values::computed::{counters::Content, Image};
+        let Some(style) = self.style.stylo_style(dom, el) else { return true };
+        style.get_background().background_image.0.iter().any(|image| !matches!(image, Image::None))
+            || style.get_svg().mask_image.0.iter().any(|image| !matches!(image, Image::None))
+            || !matches!(style.get_border().border_image_source, Image::None)
+            || !matches!(style.get_counters().content, Content::Normal | Content::None)
+    }
+
+    /// pyro: the border box of `el`'s `::before` (`which` 1) or `::after` (2) in client
+    /// coordinates, as the layout engine laid it out. `None` when it has no box or the box has no
+    /// area (an inline pseudo-element whose box the engine does not give: its content is laid out
+    /// inside its element's).
+    pub fn pseudo_client_rect(&self, dom: &Dom, el: NodeId, which: u8) -> Option<Rect> {
+        self.sync_before_rect_query(dom);
+        let b = self.synced_geometry_source(dom)?.element_box(crate::snapshot::pseudo_render_key(el, which))?;
+        if !(b.width > 0.0 && b.height > 0.0) {
+            return None;
+        }
+        let (dx, dy) = self.ancestor_scroll_offset(dom, el);
+        let (sx, sy) = if b.fixed { (0.0, 0.0) } else { (self.window_scroll.0 as f64, self.window_scroll.1 as f64) };
+        Some(Rect { x: b.x - sx - dx, y: b.y - sy - dy, width: b.width, height: b.height })
+    }
+
     /// A text node's line-box rect (the union of its words) in client
     /// coordinates; `None` when it is not laid out. Range geometry over text
     /// uses it (Chromium reports text boxes, even inside a `display:
