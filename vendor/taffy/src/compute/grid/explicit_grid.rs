@@ -127,17 +127,19 @@ pub(crate) fn compute_explicit_grid_size_in_axis(
                 sizing_function: TrackSizingFunction,
                 parent_size: Option<f32>,
                 calc_resolver: impl Fn(*const (), f32) -> f32,
-            ) -> f32 {
+            ) -> Option<f32> {
                 let max_size = sizing_function.max.definite_value(parent_size, &calc_resolver);
                 let min_size = sizing_function.min.definite_value(parent_size, &calc_resolver);
-                max_size.map(|max| max.maybe_max(min_size)).or(min_size).unwrap()
+                // `None` for an intrinsic track (`auto`, `min-content`, `fit-content()`...): css-grid-3
+                // allows those inside an auto repeat and they have no definite size to count with.
+                max_size.map(|max| max.maybe_max(min_size)).or(min_size)
             }
 
             let non_repeating_track_used_space: f32 = template
                 .clone()
                 .map(|track_def| match track_def {
                     GenericGridTemplateComponent::Single(sizing_function) => {
-                        track_definite_value(sizing_function, parent_size, &resolve_calc_value)
+                        track_definite_value(sizing_function, parent_size, &resolve_calc_value).unwrap_or(0.0)
                     }
                     GenericGridTemplateComponent::Repeat(repeat) => match repeat.count() {
                         RepetitionCount::Count(count) => {
@@ -145,6 +147,7 @@ pub(crate) fn compute_explicit_grid_size_in_axis(
                                 .tracks()
                                 .map(|sizing_function| {
                                     track_definite_value(sizing_function, parent_size, &resolve_calc_value)
+                                        .unwrap_or(0.0)
                                 })
                                 .sum::<f32>();
                             sum * (count as f32)
@@ -156,8 +159,17 @@ pub(crate) fn compute_explicit_grid_size_in_axis(
             let gap_size = style.gap().get_abs(axis).resolve_or_zero(Some(inner_container_size), &resolve_calc_value);
 
             // Compute the amount of space that a single repetition of the repeated track list takes
+            // An intrinsic track in the repetition has no definite size to count with: such a
+            // repetition cannot be fitted by this algorithm (css-grid-3 intrinsic repeats are
+            // resolved by the grid-lanes layout), so it repeats once instead of filling the container.
+            let mut has_intrinsic_repeated_track = false;
             let per_repetition_track_used_space: f32 = repetition_definition_iter
-                .map(|sizing_function| track_definite_value(sizing_function, parent_size, &resolve_calc_value))
+                .map(|sizing_function| {
+                    track_definite_value(sizing_function, parent_size, &resolve_calc_value).unwrap_or_else(|| {
+                        has_intrinsic_repeated_track = true;
+                        0.0
+                    })
+                })
                 .sum::<f32>();
 
             // We special case the first repetition here because the number of gaps in the first repetition
@@ -169,7 +181,7 @@ pub(crate) fn compute_explicit_grid_size_in_axis(
 
             // If a single repetition already overflows the container then we return 1 as the repetition count
             // (the number of repetitions is floored at 1)
-            if first_repetition_and_non_repeating_tracks_used_space > inner_container_size {
+            if has_intrinsic_repeated_track || first_repetition_and_non_repeating_tracks_used_space > inner_container_size {
                 1u32
             } else {
                 let per_repetition_gap_used_space = (repetition_track_count as f32) * gap_size;

@@ -162,13 +162,13 @@ impl TrackRepeat<LengthPercentage, Integer> {
                     loop {
                         current_names = input.try_parse(parse_line_names).unwrap_or_default();
                         if let Ok(track_size) = input.try_parse(|i| TrackSize::parse(context, i)) {
+                            if is_auto && !track_size.is_intrinsic_or_fixed() {
+                                // should be <fixed-size> or <intrinsic-size> for <auto-repeat>
+                                return Err(ParseError::custom(
+                                    StyleParseErrorKind::UnspecifiedError,
+                                ));
+                            }
                             if !track_size.is_fixed() {
-                                if is_auto {
-                                    // should be <fixed-size> for <auto-repeat>
-                                    return Err(ParseError::custom(
-                                        StyleParseErrorKind::UnspecifiedError,
-                                    ));
-                                }
 
                                 if repeat_type == RepeatType::Fixed {
                                     repeat_type = RepeatType::Normal // <track-size> for sure
