@@ -8,7 +8,7 @@
 //!   from a same-origin context, and to top-level navigations. As Chrome, a response that is not
 //!   from a potentially trustworthy URL, and a subframe's, do not set them. An empty header, or any
 //!   empty one among several, clears the set; so does a malformed one.
-//! - `Clear-Site-Data` ("cache", "cookies", "storage", "clientHints", "*") from a top-level
+//! - `Clear-Site-Data` ("cache", "cookies", "clientHints", "*") from a top-level
 //!   document or a same-origin response clears the origin's set after the same response's `Accept-CH`.
 //!
 //! Not done: `<meta http-equiv="Accept-CH">`/`Delegate-CH`, `Critical-CH` restarts, delegation to
@@ -145,14 +145,17 @@ pub(crate) fn parse_accept_ch(headers: &HeaderMap) -> Option<Vec<&'static str>> 
     Some(hints)
 }
 
-/// Whether a `Clear-Site-Data` header names a type that drops the hints.
+/// Whether a `Clear-Site-Data` header names a type that drops the hints: "clientHints" and the
+/// types that stand for the origin's whole state ("cache", "cookies", "*"). "storage" does not
+/// (it is DOM storage; Chrome keeps the persisted hints: WPT client-hints/clear-site-data/
+/// clear-site-data-storage and set-*-after-clear-storage).
 pub(crate) fn clears_hints(headers: &HeaderMap) -> bool {
     headers
         .get_all(crate::dictionary::CLEAR_SITE_DATA)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(','))
-        .any(|t| matches!(t.trim().trim_matches('"'), "cache" | "cookies" | "storage" | "clientHints" | "*"))
+        .any(|t| matches!(t.trim().trim_matches('"'), "cache" | "cookies" | "clientHints" | "*"))
 }
 
 /// The hints each origin (serialized) asked for through `Accept-CH`.

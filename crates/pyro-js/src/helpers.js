@@ -720,7 +720,13 @@
         if (typeof fn !== 'function') return fn;
         let w = apply(wmGet, wrapped, [fn]);
         if (w === undefined) {
-          w = new ProxyC(fn, { __proto__: null, apply: (f, thisArg, args) => apply(f, thisArg === proxy ? self() : thisArg, args) });
+          // An unbound call of a stand-in member (`const close = popup.close; close()`, `t.add_cleanup(popup.close)`)
+          // has no receiver: WebIDL gives an operation of a [Global] interface the global of the function's own
+          // realm, here the popup's stand-in (its Window's methods and a script's own functions keep their `this`).
+          const unbound = self === standInSelf;
+          w = new ProxyC(fn, { __proto__: null, apply: (f, thisArg, args) => {
+            return apply(f, thisArg === proxy || (unbound && thisArg === undefined) ? self() : thisArg, args);
+          } });
           apply(wmSet, wrapped, [fn, w]);
         }
         return w;
