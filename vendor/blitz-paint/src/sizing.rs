@@ -10,6 +10,15 @@ pub(crate) fn compute_object_fit(
         ObjectFit::Fill => container_size,
         ObjectFit::Cover => compute_object_fit_cover(container_size, object_size),
         ObjectFit::Contain => compute_object_fit_contain(container_size, object_size),
+        // css-images-4 `cover scale-down`: the smaller of `cover` and `none` (`scale-down` is the same
+        // with `contain`).
+        ObjectFit::CoverScaleDown => {
+            let cover_size = compute_object_fit_cover(container_size, object_size);
+            match object_size {
+                Some(object_size) if object_size.width < cover_size.width => object_size,
+                _ => cover_size,
+            }
+        }
         ObjectFit::ScaleDown => {
             let contain_size = compute_object_fit_contain(container_size, object_size);
             match object_size {

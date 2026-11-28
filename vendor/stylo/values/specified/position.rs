@@ -2243,12 +2243,10 @@ pub enum FrameSizing {
     FromPrimitive,
     Hash,
     MallocSizeOf,
-    Parse,
     PartialEq,
     Serialize,
     SpecifiedValueInfo,
     ToComputedValue,
-    ToCss,
     ToResolvedValue,
     ToShmem,
     ToTyped,
@@ -2260,4 +2258,50 @@ pub enum ObjectFit {
     Cover,
     None,
     ScaleDown,
+    /// css-images-4 `cover scale-down`: `cover` or `none`, whichever gives the smaller size.
+    CoverScaleDown,
+}
+
+impl Parse for ObjectFit {
+    // fill | none | [ contain | cover ] || scale-down. `contain scale-down` is `scale-down`.
+    fn parse<'i, 't>(_: &ParserContext, input: &mut Parser<'i, 't>) -> Result<Self, ParseError<'i>> {
+        let first = try_match_ident_ignore_ascii_case! { input,
+            "fill" => return Ok(ObjectFit::Fill),
+            "none" => return Ok(ObjectFit::None),
+            "contain" => ObjectFit::Contain,
+            "cover" => ObjectFit::Cover,
+            "scale-down" => ObjectFit::ScaleDown,
+        };
+        // The other half of `[contain | cover] || scale-down`, in either order.
+        let second = input.try_parse(|input| {
+            try_match_ident_ignore_ascii_case! { input,
+                "contain" => Ok(ObjectFit::Contain),
+                "cover" => Ok(ObjectFit::Cover),
+                "scale-down" => Ok(ObjectFit::ScaleDown),
+            }
+        });
+        Ok(match (first, second) {
+            (first, Err(_)) => first,
+            (ObjectFit::Contain, Ok(ObjectFit::ScaleDown)) | (ObjectFit::ScaleDown, Ok(ObjectFit::Contain)) => ObjectFit::ScaleDown,
+            (ObjectFit::Cover, Ok(ObjectFit::ScaleDown)) | (ObjectFit::ScaleDown, Ok(ObjectFit::Cover)) => ObjectFit::CoverScaleDown,
+            // `contain cover`, `scale-down scale-down`...: not in the grammar.
+            _ => return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError)),
+        })
+    }
+}
+
+impl ToCss for ObjectFit {
+    fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
+    where
+        W: Write,
+    {
+        dest.write_str(match self {
+            ObjectFit::Fill => "fill",
+            ObjectFit::Contain => "contain",
+            ObjectFit::Cover => "cover",
+            ObjectFit::None => "none",
+            ObjectFit::ScaleDown => "scale-down",
+            ObjectFit::CoverScaleDown => "cover scale-down",
+        })
+    }
 }

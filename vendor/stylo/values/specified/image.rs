@@ -1411,8 +1411,10 @@ impl PaintWorklet {
 #[repr(u8)]
 pub enum ImageRendering {
     Auto,
-    #[cfg(feature = "gecko")]
+    /// css-images-4 `smooth`: bilinear-smoothed scaling (what `auto` does here).
     Smooth,
+    /// css-images-4 `high-quality`: the best scaling filter, even when it is slower.
+    HighQuality,
     #[parse(aliases = "-moz-crisp-edges")]
     CrispEdges,
     Pixelated,
