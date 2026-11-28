@@ -1960,6 +1960,27 @@
       fire(t.ice, new EventC('gatheringstatechange'));
     }
     fire(P.obj, new EventC('icegatheringstatechange'));
+    if (state === 'complete') checkIceFailed(P);
+  };
+  // ICE has nothing to check when gathering is complete without a single local candidate (this realm binds no
+  // network interface for WebRTC) and the peer said it has no more candidates: no candidate pair can ever exist, so
+  // the transports and the connection are `failed` (RFC 8445 8.1.2, WebRTC 5.6.4), not left in `new` forever.
+  const checkIceFailed = (P) => {
+    if (P.closed || P.iceFailed || P.gathering !== 'complete' || !P.remoteEnd || !P.transports.size) return;
+    if (!(P.currentLocal || P.pendingLocal) || !(P.currentRemote || P.pendingRemote)) return;
+    P.iceFailed = true;
+    task(() => {
+      if (P.closed) return;
+      for (const t of P.transports.values()) {
+        iceTransports.get(t.ice).state = 'failed';
+        fire(t.ice, new EventC('statechange'));
+      }
+      P.iceConnectionState = 'failed';
+      fire(P.obj, new EventC('iceconnectionstatechange'));
+      if (P.closed) return;
+      P.connectionState = 'failed';
+      fire(P.obj, new EventC('connectionstatechange'));
+    });
   };
   const gatherAfter = (P) => {
     // JSEP 3.5.2: gathering starts with the first applied local description (and again for an ICE restart).
@@ -2304,6 +2325,7 @@
         finishNegotiation(P);
       }
     }
+    if (parsed.sections.some((s) => s.port !== 0) && parsed.sections.every((s) => s.port === 0 || s.endOfCandidates)) P.remoteEnd = true;
     P.canTrickle = parsed.session.iceLite ? false : parsed.session.iceOptions ? parsed.session.iceOptions.includes('trickle')
       : parsed.sections.some((s) => s.iceOptions && s.iceOptions.includes('trickle'));
     if (setSignaling(P, next)) fire(P.obj, new EventC('signalingstatechange'));
@@ -2423,7 +2445,7 @@
         lastOffer: null, lastAnswer: null, chain: [], nnFlag: false, nnAfterChain: false, ufrag: null, pwd: null, cert: null, certs: null, ptMap: new Map(),
         ptUsed: new Map(), mlines: [], seq: 1, dataSeq: config.alwaysNegotiateDataChannels ? 0 : null, midCounter: 0, sctp: null, snap: null, canTrickle: null,
         cname: randomToken(16), sessId: String(MathC.floor(MathC.random() * 2 ** 52) + 2 ** 40), sessVer: 2, gatherGen: 0, restartPending: false,
-        restartedCreds: false, remoteMids: null, recyclable: null, remoteCandidates: [], announcedStreams: new WeakSet(), transports: new Map(), dataDtls: null, answerRestart: false, dcClosed: 0, iceRole: 'unknown', dtlsRole: 'unknown',
+        restartedCreds: false, remoteMids: null, recyclable: null, remoteCandidates: [], announcedStreams: new WeakSet(), transports: new Map(), iceFailed: false, remoteEnd: false, dataDtls: null, answerRestart: false, dcClosed: 0, iceRole: 'unknown', dtlsRole: 'unknown',
       };
       P.remoteMids = () => remoteMidsOf(P);
       P.recyclable = (i) => recyclable(P, i);
@@ -2582,6 +2604,9 @@
           if (!p) throw dom("Failed to execute 'addIceCandidate' on 'RTCPeerConnection': Error processing ICE candidate", 'OperationError');
           if (p.ufrag !== null && p.ufrag !== credUfrag) throw dom("Failed to execute 'addIceCandidate' on 'RTCPeerConnection': Unknown ufrag", 'OperationError');
           P.remoteCandidates.push({ mid: sec.mid, candidate: init.candidate });
+        } else {
+          P.remoteEnd = true; // end-of-candidates (RFC 8840)
+          checkIceFailed(P);
         }
         return undefined;
       });
