@@ -7548,7 +7548,7 @@ diff -ruN a/servo/restyle_damage.rs b/servo/restyle_damage.rs
          !self.transform.0.is_empty()
 diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
 --- a/servo/selector_parser.rs	2026-11-11 19:55:57
-+++ b/servo/selector_parser.rs	2026-11-28 20:48:01
++++ b/servo/selector_parser.rs	2026-11-28 22:16:24
 @@ -24,7 +24,6 @@
  use selectors::attr::{AttrSelectorOperation, CaseSensitivity, NamespaceConstraint};
  use selectors::parser::SelectorParseErrorKind;
@@ -7566,7 +7566,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
  )]
  #[allow(missing_docs)]
  #[repr(u8)]
-@@ -45,11 +44,55 @@
+@@ -45,11 +44,58 @@
      // APPLIES_TO_PLACEHOLDER properties expect!
      FirstLetter,
      FirstLine,
@@ -7612,6 +7612,9 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
 +    // `::-webkit-slider-thumb`: parsed (so `@supports selector()` knows them) but styled by nothing.
 +    PickerSelect,
 +    PickerIcon,
++    // pyro: a permission element's icon (WICG PEPC, tentative): `getComputedStyle(el, "::permission-icon")`
++    // reads the style it would have (its `fill` is the element's text color unless set).
++    PermissionIcon,
 +    WebkitSliderThumb,
 +    WebkitScrollbarThumb,
 +    WebkitScrollbarTrack,
@@ -7622,7 +7625,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
  
      // Implemented pseudos. These pseudo elements are representing the
      // elements within an UA shadow DOM, and matching the elements with
-@@ -76,8 +119,73 @@
+@@ -76,8 +122,73 @@
  }
  
  /// The count of all pseudo-elements.
@@ -7697,7 +7700,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
  impl ToCss for PseudoElement {
      fn to_css<W>(&self, dest: &mut W) -> fmt::Result
      where
-@@ -93,6 +201,53 @@
+@@ -93,6 +204,54 @@
              Backdrop => "::backdrop",
              DetailsContent => "::details-content",
              Marker => "::marker",
@@ -7740,6 +7743,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
 +            },
 +            PickerSelect => "::picker(select)",
 +            PickerIcon => "::picker-icon",
++            PermissionIcon => "::permission-icon",
 +            WebkitSliderThumb => "::-webkit-slider-thumb",
 +            WebkitScrollbar | WebkitScrollbarVertical | WebkitScrollbarHorizontal => "::-webkit-scrollbar",
 +            WebkitScrollbarThumb => "::-webkit-scrollbar-thumb",
@@ -7751,7 +7755,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              ColorSwatch => "::color-swatch",
              FileSelectorButton => "::file-selector-button",
              Placeholder => "::placeholder",
-@@ -113,31 +268,100 @@
+@@ -113,31 +272,100 @@
  }
  
  impl ::selectors::parser::PseudoElement for PseudoElement {
@@ -7856,7 +7860,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
      }
  
      /// Creates a pseudo-element from an eager index.
-@@ -145,8 +369,18 @@
+@@ -145,8 +373,18 @@
      pub fn from_eager_index(i: usize) -> Self {
          const _: () = assert!(EAGER_PSEUDO_COUNT <= (u8::MAX as usize));
          assert!(i < EAGER_PSEUDO_COUNT);
@@ -7876,7 +7880,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
          result
      }
  
-@@ -168,6 +402,56 @@
+@@ -168,6 +406,56 @@
          *self == PseudoElement::Marker
      }
  
@@ -7933,7 +7937,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
      /// Whether this pseudo-element is the ::selection pseudo.
      #[inline]
      pub fn is_selection(&self) -> bool {
-@@ -249,6 +533,9 @@
+@@ -249,6 +537,9 @@
              | PseudoElement::Before
              | PseudoElement::FirstLetter
              | PseudoElement::FirstLine
@@ -7943,7 +7947,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              | PseudoElement::Selection => PseudoElementCascadeType::Eager,
              PseudoElement::Backdrop
              | PseudoElement::ColorSwatch
-@@ -261,7 +548,33 @@
+@@ -261,7 +552,34 @@
              | PseudoElement::SliderTrack
              | PseudoElement::MozProgressBar
              | PseudoElement::ServoTextControlInnerContainer
@@ -7967,6 +7971,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
 +            | PseudoElement::ViewTransition | PseudoElement::ViewTransitionGroup(_) | PseudoElement::ViewTransitionPair(_) | PseudoElement::ViewTransitionOld(_) | PseudoElement::ViewTransitionNew(_)
 +            | PseudoElement::PickerSelect
 +            | PseudoElement::PickerIcon
++            | PseudoElement::PermissionIcon
 +            | PseudoElement::WebkitSliderThumb
 +            | PseudoElement::WebkitScrollbarThumb
 +            | PseudoElement::WebkitScrollbarTrack
@@ -7978,7 +7983,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              PseudoElement::ServoAnonymousBox
              | PseudoElement::ServoAnonymousTable
              | PseudoElement::ServoAnonymousTableCell
-@@ -292,7 +605,10 @@
+@@ -292,7 +610,10 @@
                  PropertyFlags::APPLIES_TO_MARKER
              },
              PseudoElement::Placeholder => PropertyFlags::APPLIES_TO_PLACEHOLDER,
@@ -7990,7 +7995,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              _ => PropertyFlags::empty(),
          }
      }
-@@ -313,19 +629,22 @@
+@@ -313,19 +634,22 @@
  
      /// Whether this pseudo-element is the ::highlight pseudo.
      pub fn is_highlight(&self) -> bool {
@@ -8016,7 +8021,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
      }
  
      /// Whether this is a highlight pseudo-element that is styled lazily during
-@@ -341,7 +660,10 @@
+@@ -341,7 +665,10 @@
      #[inline]
      pub fn is_element_backed(&self) -> bool {
          use selectors::parser::PseudoElement;
@@ -8027,7 +8032,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              || matches!(
                  self,
                  Self::Placeholder
-@@ -356,7 +678,22 @@
+@@ -356,7 +683,27 @@
              )
      }
  }
@@ -8039,18 +8044,23 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
 +pub const TARGET_BEFORE: ElementState = ElementState::DEVTOOLS_HIGHLIGHTED;
 +/// pyro: the element state `:target-after` matches (a Gecko-only bit Servo never sets otherwise).
 +pub const TARGET_AFTER: ElementState = ElementState::REVEALED;
- 
++
 +// pyro: interest invokers (html/semantics/interestfor). Two media bits Servo never sets stand for
 +// the states (a block of its own, apart from the ones above).
 +/// pyro: the element state `:interest-source` matches (an invoker that has interest).
 +pub const INTEREST_SOURCE: ElementState = ElementState::BUFFERING;
 +/// pyro: the element state `:interest-target` matches (the target of an invoker that has interest).
 +pub const INTEREST_TARGET: ElementState = ElementState::STALLED;
+ 
++// pyro: permission elements (WICG PEPC, tentative; html/semantics/permission-element), a block of
++// its own: `:granted` matches an element whose permission is granted (a Servo-unused media bit).
++/// pyro: the element state `:granted` matches.
++pub const GRANTED: ElementState = ElementState::SEEKING;
 +
  /// The type used for storing `:lang` arguments.
  pub type Lang = Box<str>;
  
-@@ -364,6 +701,25 @@
+@@ -364,6 +711,25 @@
  #[derive(Clone, Debug, Eq, Hash, MallocSizeOf, PartialEq, ToCss, ToShmem)]
  pub struct CustomState(pub AtomIdent);
  
@@ -8076,7 +8086,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
  /// A non tree-structural pseudo-class.
  /// See https://drafts.csswg.org/selectors-4/#structural-pseudos
  #[derive(Clone, Debug, Eq, Hash, MallocSizeOf, PartialEq, ToShmem)]
-@@ -376,6 +732,9 @@
+@@ -376,6 +742,9 @@
      /// The :state` pseudo-class.
      CustomState(CustomState),
      Default,
@@ -8086,7 +8096,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
      Defined,
      Disabled,
      Enabled,
-@@ -395,6 +754,13 @@
+@@ -395,6 +764,15 @@
      MozMeterSubOptimum,
      MozMeterSubSubOptimum,
      MozTopmostModal,
@@ -8097,10 +8107,12 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
 +    InterestSource,
 +    /// pyro: `:interest-target`, the target of an invoker that has interest.
 +    InterestTarget,
++    /// pyro: `:granted`, a permission element whose permission is granted.
++    Granted,
      Open,
      Optional,
      OutOfRange,
-@@ -405,6 +771,17 @@
+@@ -405,6 +783,17 @@
      Required,
      ServoNonZeroBorder,
      Target,
@@ -8118,7 +8130,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
      UserInvalid,
      UserValid,
      Valid,
-@@ -417,11 +794,24 @@
+@@ -417,11 +806,24 @@
          matches!(*self, NonTSPseudoClass::Active | NonTSPseudoClass::Hover)
      }
  
@@ -8144,7 +8156,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
          )
      }
  
-@@ -441,6 +831,20 @@
+@@ -441,6 +843,20 @@
              serialize_identifier(lang, dest)?;
              return dest.write_char(')');
          }
@@ -8165,7 +8177,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
  
          dest.write_str(match *self {
              Self::Active => ":active",
-@@ -471,21 +875,29 @@
+@@ -471,21 +887,30 @@
              Self::MozMeterSubOptimum => ":-moz-meter-sub-optimum",
              Self::MozMeterSubSubOptimum => ":-moz-meter-sub-sub-optimum",
              Self::MozTopmostModal => ":-moz-topmost-modal",
@@ -8176,6 +8188,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              Self::PlaceholderShown => ":placeholder-shown",
 +            Self::InterestSource => ":interest-source",
 +            Self::InterestTarget => ":interest-target",
++            Self::Granted => ":granted",
              Self::PopoverOpen => ":popover-open",
              Self::ReadOnly => ":read-only",
              Self::ReadWrite => ":read-write",
@@ -8196,7 +8209,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
          })
      }
  }
-@@ -518,20 +930,32 @@
+@@ -518,20 +943,33 @@
              Self::MozMeterSubOptimum => ElementState::SUB_OPTIMUM,
              Self::MozMeterSubSubOptimum => ElementState::SUB_SUB_OPTIMUM,
              Self::MozTopmostModal => ElementState::TOPMOST_MODAL,
@@ -8207,6 +8220,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              Self::PlaceholderShown => ElementState::PLACEHOLDER_SHOWN,
 +            Self::InterestSource => INTEREST_SOURCE,
 +            Self::InterestTarget => INTEREST_TARGET,
++            Self::Granted => GRANTED,
              Self::PopoverOpen => ElementState::POPOVER_OPEN,
              Self::ReadOnly => ElementState::READONLY,
              Self::ReadWrite => ElementState::READWRITE,
@@ -8230,7 +8244,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
                  ElementState::empty()
              },
          }
-@@ -567,6 +991,11 @@
+@@ -567,6 +1005,11 @@
      /// The style of the originating element in order to evaluate @container
      /// size queries affecting pseudo-elements.
      pub originating_element_style: Option<&'a ComputedValues>,
@@ -8242,7 +8256,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
  }
  
  impl ::selectors::SelectorImpl for SelectorImpl {
-@@ -621,7 +1050,9 @@
+@@ -621,7 +1064,9 @@
          let pseudo_class = match_ignore_ascii_case! { &name,
              "active" => NonTSPseudoClass::Active,
              "any-link" => NonTSPseudoClass::AnyLink,
@@ -8253,12 +8267,13 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              "checked" => NonTSPseudoClass::Checked,
              "default" => NonTSPseudoClass::Default,
              "defined" => NonTSPseudoClass::Defined,
-@@ -642,10 +1073,18 @@
+@@ -642,10 +1087,19 @@
              "out-of-range" => NonTSPseudoClass::OutOfRange,
              "placeholder-shown" => NonTSPseudoClass::PlaceholderShown,
              "popover-open" => NonTSPseudoClass::PopoverOpen,
 +            "interest-source" => NonTSPseudoClass::InterestSource,
 +            "interest-target" => NonTSPseudoClass::InterestTarget,
++            "granted" => NonTSPseudoClass::Granted,
              "read-only" => NonTSPseudoClass::ReadOnly,
              "read-write" => NonTSPseudoClass::ReadWrite,
              "required" => NonTSPseudoClass::Required,
@@ -8272,7 +8287,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              "user-invalid" => NonTSPseudoClass::UserInvalid,
              "user-valid" => NonTSPseudoClass::UserValid,
              "valid" => NonTSPseudoClass::Valid,
-@@ -669,6 +1108,14 @@
+@@ -669,6 +1123,14 @@
                  }
                  NonTSPseudoClass::MozTopmostModal
              },
@@ -8287,7 +8302,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              "-servo-nonzero-border" => {
                  if !self.in_user_agent_stylesheet() {
                      return Err(ParseError::custom(
-@@ -687,15 +1134,38 @@
+@@ -687,15 +1149,38 @@
          &self,
          name: &str,
          parser: &mut CssParser<'i>,
@@ -8328,7 +8343,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              },
              _ => return Err(ParseError::custom(SelectorParseErrorKind::UnexpectedIdent)),
          };
-@@ -714,8 +1184,26 @@
+@@ -714,8 +1199,27 @@
              "first-letter" => FirstLetter,
              "first-line" if crate::pref!("layout.css.first-line.enabled") => FirstLine,
              "marker" => Marker,
@@ -8344,6 +8359,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              "details-content" => DetailsContent,
              "color-swatch" => ColorSwatch,
 +            "picker-icon" => PickerIcon,
++            "permission-icon" => PermissionIcon,
 +            "-webkit-slider-thumb" => WebkitSliderThumb,
 +            "-webkit-scrollbar" => WebkitScrollbar,
 +            "-webkit-scrollbar-thumb" => WebkitScrollbarThumb,
@@ -8355,7 +8371,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              "placeholder" => Placeholder,
              "-servo-text-control-inner-container" => {
                  if !self.in_user_agent_stylesheet() {
-@@ -776,6 +1264,43 @@
+@@ -776,6 +1280,43 @@
          Ok(pseudo_element)
      }
  
@@ -8428,7 +8444,7 @@ diff -ruN a/sharing/checks.rs b/sharing/checks.rs
  }
 diff -ruN a/style_adjuster.rs b/style_adjuster.rs
 --- a/style_adjuster.rs	2026-11-11 19:55:57
-+++ b/style_adjuster.rs	2026-11-27 22:24:25
++++ b/style_adjuster.rs	2026-11-28 22:16:24
 @@ -186,6 +186,84 @@
              .set_adjusted_display(new_display, false);
      }
@@ -8631,7 +8647,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
              if *self.style.get_font().get_line_height() == LineHeight::normal() {
                  return;
              }
-@@ -821,6 +972,156 @@
+@@ -821,6 +972,200 @@
      /// for web-compat reasons.
      /// We intentionally don't check 'list-style-image' below since we want it to use
      /// the same font as its fallback ('list-style-type') in case it fails to load.
@@ -8764,6 +8780,50 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
 +            padding.reset_padding_top(initial.get_padding());
 +            padding.reset_padding_bottom(initial.get_padding());
 +        }
++        // What padding is left (width or height `auto`): the left and top at most 5em and 1em,
++        // the right and bottom copies of them, and the height between one and three lines
++        // (`min-height` at least 1em, `max-height` at most 3em, the first not above the second).
++        // The widths are bounded by the label (`min-width` fits it): a bound that needs the
++        // laid-out text, which the style cannot see.
++        use crate::values::computed::NonNegativeLengthPercentage;
++        use crate::values::generics::length::GenericMaxSize;
++        use crate::values::generics::NonNegative;
++        let one_em = Length::new(em);
++        let (max_left, max_top) = (Length::new(5. * em), one_em);
++        let clamp = |value: &NonNegativeLengthPercentage, max: Length| -> NonNegativeLengthPercentage {
++            // (A percentage or `calc()` that is not a length: the bound itself, the safe side.)
++            let px = value.0.to_length().map_or(max.px(), |l| l.px());
++            NonNegative(LengthPercentage::new_length(Length::new(px.max(0.).min(max.px()))))
++        };
++        if width_auto {
++            let padding = self.style.mutate_padding();
++            let left = clamp(&padding.padding_left, max_left);
++            padding.set_padding_left(left.clone());
++            padding.set_padding_right(left);
++        }
++        if height_auto {
++            let padding = self.style.mutate_padding();
++            let top = clamp(&padding.padding_top, max_top);
++            padding.set_padding_top(top.clone());
++            padding.set_padding_bottom(top);
++        }
++        let position = self.style.get_position();
++        let line = |size: &Size, default: f32| match size {
++            Size::LengthPercentage(lp) => lp.0.to_length().map_or(default, |l| l.px()),
++            _ => default,
++        };
++        let min_px = line(&position.min_height, 0.).max(em).min(3. * em);
++        let max_px = match &position.max_height {
++            GenericMaxSize::LengthPercentage(lp) => lp.0.to_length().map_or(3. * em, |l| l.px()),
++            _ => 3. * em,
++        }
++        .min(3. * em)
++        .max(min_px);
++        let pos = self.style.mutate_position();
++        pos.set_min_height(Size::LengthPercentage(NonNegative(LengthPercentage::new_length(Length::new(min_px)))));
++        pos.set_max_height(GenericMaxSize::LengthPercentage(NonNegative(LengthPercentage::new_length(Length::new(
++            max_px,
++        )))));
 +    }
 +
 +    /// pyro: a `::scroll-marker-group` contains its layout always, and its size unless it is
@@ -8788,13 +8848,10 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
      #[cfg(feature = "gecko")]
      fn adjust_for_marker_pseudo(&mut self, author_or_user_specified_properties: &LonghandIdSet) {
          use crate::values::computed::counters::Content;
-@@ -1029,7 +1330,32 @@
-             pos.set_align_self(flipped);
-         } else {
-             pos.set_justify_self(flipped);
-+        }
-+    }
-+
+@@ -1032,6 +1377,31 @@
+         }
+     }
+ 
 +    /// pyro: `backface-visibility: hidden` on an element participating in a 3D rendering context
 +    /// (its layout parent `preserve-3d`) makes it the containing block of its absolutely and
 +    /// fixed positioned descendants, as in Chromium (WPT css-transforms
@@ -8812,16 +8869,18 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
 +            || box_style.will_change.bits.contains(WillChangeBits::FIXPOS_CB_NON_SVG)
 +        {
 +            return;
-         }
++        }
 +        let display = *box_style.get_display();
 +        if display.is_none() || display.is_contents() || display.is_inline_flow() {
 +            return;
 +        }
 +        self.style.mutate_box().will_change.bits |= WillChangeBits::FIXPOS_CB_NON_SVG;
-     }
- 
++    }
++
      /// Adjusts the style to account for various fixups that don't fit naturally into the cascade.
-@@ -1064,7 +1390,20 @@
+     #[allow(unused_variables)]
+     pub fn adjust<E>(
+@@ -1064,7 +1434,20 @@
          //     "Should always have an element around for non-pseudo styles"
          // );
  
@@ -8842,7 +8901,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
          self.adjust_for_prohibited_display_contents(element);
          #[cfg(feature = "gecko")]
          {
-@@ -1072,6 +1411,8 @@
+@@ -1072,6 +1455,8 @@
              self.adjust_for_text_control_editing_root();
          }
          self.adjust_for_top_layer();
@@ -8851,7 +8910,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
          self.blockify_if_necessary(layout_parent_style, element);
          #[cfg(feature = "gecko")]
          self.adjust_for_webkit_line_clamp();
-@@ -1084,12 +1425,21 @@
+@@ -1084,12 +1469,21 @@
          }
          self.adjust_for_justify_items();
          self.adjust_for_table_text_align();
@@ -12258,19 +12317,34 @@ diff -ruN a/url/servo.rs b/url/servo.rs
  }
 diff -ruN a/values/animated/color.rs b/values/animated/color.rs
 --- a/values/animated/color.rs	2026-11-11 19:55:57
-+++ b/values/animated/color.rs	2026-11-23 14:49:59
-@@ -26,8 +26,8 @@
++++ b/values/animated/color.rs	2026-11-28 22:45:51
+@@ -23,11 +23,23 @@
+ 
+         let (left_weight, right_weight) = procedure.weights();
+ 
++        // pyro: the alpha of a legacy `rgb()` colour is held in eight bits (Chrome: `rgba(0, 0, 255, 0.5)`
++        // is 128/255), so the premultiplied mix rounds as Chrome's does (WPT css-backgrounds
++        // animations/background-color-interpolation `currentcolor` to `rgba(0, 255, 0, 0.75)` at 0.75).
++        let eight_bit = |color: &AbsoluteColor| {
++            let mut color = *color;
++            if color.color_space == crate::color::ColorSpace::Srgb && color.is_legacy_syntax() {
++                color.alpha = (color.alpha * 255.0).round() / 255.0;
++            }
++            color
++        };
++        let (this, that) = (eight_bit(self), eight_bit(other));
++
          Ok(mix::mix_many(
              ColorInterpolationMethod::best_interpolation_between(self, other),
              [
 -                mix::ColorMixItem::new(*self, left_weight as f32),
 -                mix::ColorMixItem::new(*other, right_weight as f32),
-+                mix::ColorMixItem::new(*self, left_weight),
-+                mix::ColorMixItem::new(*other, right_weight),
++                mix::ColorMixItem::new(this, left_weight),
++                mix::ColorMixItem::new(that, right_weight),
              ],
              ColorMixFlags::empty(),
          ))
-@@ -60,16 +60,39 @@
+@@ -60,16 +72,39 @@
  /// An animated value for `<color>`.
  pub type Color = GenericColor<Percentage>;
  
@@ -12311,7 +12385,7 @@ diff -ruN a/values/animated/color.rs b/values/animated/color.rs
              items: OwnedSlice::from_slice(&[
                  GenericColorMixItem {
                      color: self.clone(),
-@@ -81,7 +104,7 @@
+@@ -81,7 +116,7 @@
                  },
              ]),
              // See https://github.com/w3c/csswg-drafts/issues/7324
@@ -12349,8 +12423,22 @@ diff -ruN a/values/animated/effects.rs b/values/animated/effects.rs
 -pub type AnimatedFilter = GenericFilter<Angle, Number, Length, AnimatedSimpleShadow, Impossible>;
 diff -ruN a/values/animated/mod.rs b/values/animated/mod.rs
 --- a/values/animated/mod.rs	2026-11-11 19:55:57
-+++ b/values/animated/mod.rs	2026-11-23 06:58:46
-@@ -429,6 +429,7 @@
++++ b/values/animated/mod.rs	2026-11-28 22:45:51
+@@ -195,7 +195,12 @@
+ impl Animate for i32 {
+     #[inline]
+     fn animate(&self, other: &Self, procedure: Procedure) -> Result<Self, ()> {
+-        Ok(((*self as f64).animate(&(*other as f64), procedure)? + 0.5).floor() as i32)
++        // pyro: the control points of a `cubic-bezier()` are f32 (Chrome keeps doubles), so an eased
++        // progress that should put the value exactly half way (`14.5`) comes out a few hundred-millionths
++        // short and would round down. The value is taken to six decimals first, so a tie rounds up as in
++        // Chrome (WPT css-multicol animation/column-count-interpolation at -0.5, `orphans`).
++        let value = (*self as f64).animate(&(*other as f64), procedure)?;
++        Ok(((value * 1e6).round() / 1e6 + 0.5).floor() as i32)
+     }
+ }
+ 
+@@ -429,6 +434,7 @@
  trivial_to_animated_value!(u32);
  trivial_to_animated_value!(usize);
  trivial_to_animated_value!(AbsoluteColor);
@@ -12360,17 +12448,36 @@ diff -ruN a/values/animated/mod.rs b/values/animated/mod.rs
  //
 diff -ruN a/values/animated/transform.rs b/values/animated/transform.rs
 --- a/values/animated/transform.rs	2026-11-11 19:55:57
-+++ b/values/animated/transform.rs	2026-11-23 06:58:46
-@@ -21,7 +21,7 @@
++++ b/values/animated/transform.rs	2026-11-28 22:45:51
+@@ -21,8 +21,9 @@
  use crate::values::computed::{Length, LengthPercentage};
  use crate::values::computed::{Number, Percentage};
  use crate::values::distance::{ComputeSquaredDistance, SquaredDistance};
 -use crate::values::generics::transform::{self, Transform, TransformOperation};
 +use crate::values::generics::transform::{self, ToMatrix, Transform, TransformOperation};
  use crate::values::generics::transform::{Rotate, Scale, Translate};
++use crate::values::computed::length_percentage::Unpacked;
  use std::cmp;
  use std::ops::Add;
-@@ -1167,11 +1167,19 @@
+ 
+@@ -1126,14 +1127,10 @@
+                 Ok(TransformOperation::RotateZ(fa.animate(&ta, procedure)?))
+             },
+             (&TransformOperation::Rotate(fa), &TransformOperation::Rotate(ta)) => {
+-                Ok(TransformOperation::Rotate(fa.animate(&ta, procedure)?))
+-            },
+-            (&TransformOperation::Rotate(fa), &TransformOperation::RotateZ(ta)) => {
+-                Ok(TransformOperation::Rotate(fa.animate(&ta, procedure)?))
+-            },
+-            (&TransformOperation::RotateZ(fa), &TransformOperation::Rotate(ta)) => {
+                 Ok(TransformOperation::Rotate(fa.animate(&ta, procedure)?))
+             },
++            // pyro: `rotate()` with `rotateZ()` (different function names) falls to the
++            // `is_rotate` arm below, which gives `rotate3d(0, 0, 1, a)` as Chrome does.
+             (TransformOperation::Perspective(fd), TransformOperation::Perspective(td)) => {
+                 use crate::values::computed::CSSPixelLength;
+                 use crate::values::generics::transform::create_perspective_matrix;
+@@ -1167,11 +1164,35 @@
                  };
                  Ok(TransformOperation::Perspective(used_value))
              },
@@ -12379,6 +12486,22 @@ diff -ruN a/values/animated/transform.rs b/values/animated/transform.rs
 -                .animate(&other.to_translate_3d(), procedure),
 +            _ if self.is_translate() && other.is_translate() => {
 +                let result = self.to_translate_3d().animate(&other.to_translate_3d(), procedure)?;
++                // pyro: a zero percentage left from mixing `0%` with a length is `0px` (a length that
++                // may carry a percentage only when it has one: Chrome, WPT css-transforms
++                // animation/transform-interpolation-computed-value `translateY(0%)` to `translateX(50%)`)
++                let result = match result {
++                    Self::Translate3D(x, y, z) => {
++                        let plain = |v: LengthPercentage| {
++                            if matches!(v.unpack(), Unpacked::Percentage(p) if p.0 == 0.0) {
++                                <LengthPercentage as Zero>::zero()
++                            } else {
++                                v
++                            }
++                        };
++                        Self::Translate3D(plain(x), plain(y), z)
++                    },
++                    result => result,
++                };
 +                match result {
 +                    Self::Translate3D(x, y, _) if !self.is_3d() && !other.is_3d() => Ok(Self::Translate(x, y)),
 +                    _ => Ok(result),
@@ -12394,7 +12517,7 @@ diff -ruN a/values/animated/transform.rs b/values/animated/transform.rs
              },
              _ if self.is_rotate() && other.is_rotate() => self
                  .to_rotate_3d()
-@@ -1189,11 +1197,14 @@
+@@ -1189,11 +1210,14 @@
          right: &[Self],
          procedure: Procedure,
      ) -> Result<Self, ()> {
