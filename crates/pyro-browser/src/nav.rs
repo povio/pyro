@@ -1044,13 +1044,13 @@ impl PageNav {
     }
 
     fn navigate(&self, url: String, history: HistoryHandling) {
-        self.navigate_from(url, history, None);
+        self.navigate_from(url, history, NavSource::default());
     }
 
     /// `navigate` with the referrer of the source document (HTML "navigate": the document of
     /// the script that navigates, e.g. a parent calling a child frame's `location.assign`);
     /// `None`: the navigated frame's own document.
-    fn navigate_from(&self, url: String, history: HistoryHandling, source_referrer: Option<String>) {
+    fn navigate_from(&self, url: String, history: HistoryHandling, source: NavSource) {
         let current = self.page_dom.borrow().upgrade();
         let mut started = None;
         if let Some(page) = &current {
@@ -1123,8 +1123,16 @@ impl PageNav {
                 reason: NavigationReason::Script,
                 cdp_request_id: None,
                 // The document that navigates (`location`, `window.open`).
-                referrer: source_referrer.or_else(|| b.doc(page).map(|p| p.main_frame.url.clone())),
+                referrer: source.referrer.or_else(|| b.doc(page).map(|p| p.main_frame.url.clone())),
                 referrer_policy: None,
+                // Who started it: the source document the caller named (the incumbent's), else the
+                // navigated document itself (its own script: a reload, `navigation.navigate()`).
+                initiator_origin: Some(
+                    source
+                        .initiator
+                        .or_else(|| b.doc(page).map(|p| p.main_frame.origin.clone()))
+                        .unwrap_or_else(|| "null".into()),
+                ),
             };
             let nav = b.doc(page).map(|p| p.nav.clone());
             if let Some(nav) = &nav {
@@ -2022,6 +2030,9 @@ fn apply_traversal(
             cdp_request_id: None,
             referrer: None,
             referrer_policy: None,
+            // A traversal is the user agent's, not a document's: nobody initiates it (a frame's reload of
+            // an earlier entry is attributed to its parent by the loader).
+            initiator_origin: None,
         };
         if let Err(e) = b.navigate_frame_with_handling(page, opts, HistoryHandling::Traverse) {
             nav.abandon_traversal();
@@ -2173,12 +2184,16 @@ fn assign(s: &Scope<'_>, nav: &PageNav, input: Value<'_>, replace: bool) -> JsRe
     // HTML "Location-object navigate": the source document is the incumbent's (the calling
     // script's document), whose URL is the request's referrer: a parent navigating its child
     // frame sends the parent's URL, not the child's (initial about:blank) one.
-    let source_referrer = incumbent_page(s).and_then(|page| {
-        let dom = page.dom.borrow();
-        dom.document_data(page.document()).ok().map(|d| d.url.to_string())
-    });
+    let incumbent = incumbent_page(s);
+    let source = NavSource {
+        referrer: incumbent.as_ref().and_then(|page| {
+            let dom = page.dom.borrow();
+            dom.document_data(page.document()).ok().map(|d| d.url.to_string())
+        }),
+        initiator: Some(incumbent.map_or_else(|| "null".into(), |page| page.navigation_initiator_origin())),
+    };
     if nav.rate_limit_allows() {
-        navigate_to_from(nav, target, replace || loading, source_referrer, true);
+        navigate_to_from(nav, target, replace || loading, source, true);
     }
     Ok(())
 }
@@ -2195,8 +2210,13 @@ pub(crate) fn navigate_cross_origin(nav: &PageNav, base: &str, input: Value<'_>,
         .parse(&href)
         .map_err(|_| JsError::dom("SyntaxError", format!("Failed to resolve URL '{href}'")))?;
     if target.scheme() != "javascript" && nav.rate_limit_allows() {
-        // A text directive of a cross-origin navigation needs a user activation.
-        navigate_to_from(nav, target, replace, None, false);
+        // A text directive of a cross-origin navigation needs a user activation. The navigation is the
+        // calling script's: its document, not the navigated window's, is the initiator (a page holding a
+        // handle to a window that shows another site must not look like that site).
+        let initiator = pyro_js::entry_realm()
+            .and_then(|realm| realm.scope().ok().and_then(|scope| pyro_webapi::target::page_of(&scope).ok()))
+            .map_or_else(|| "null".into(), |page| page.navigation_initiator_origin());
+        navigate_to_from(nav, target, replace, NavSource { referrer: None, initiator: Some(initiator) }, false);
     }
     Ok(())
 }
@@ -2205,7 +2225,15 @@ pub(crate) fn navigate_cross_origin(nav: &PageNav, base: &str, input: Value<'_>,
 /// fragment change is same-document, anything else loads. Returns whether
 /// it stayed in the document.
 fn navigate_to(nav: &PageNav, target: Url, replace: bool) -> bool {
-    navigate_to_from(nav, target, replace, None, true)
+    navigate_to_from(nav, target, replace, NavSource::default(), true)
+}
+
+/// The document a script navigation is started by: its URL (the request's referrer) and serialized
+/// origin (its initiator). A field left `None` is the navigated document's own.
+#[derive(Default)]
+pub(crate) struct NavSource {
+    referrer: Option<String>,
+    initiator: Option<String>,
 }
 
 /// Whether the script now running, the initiator of the navigation it asks for, has a user
@@ -2219,7 +2247,7 @@ fn initiator_activated() -> bool {
 /// `navigate_to` with the source document's URL as the referrer of a loading navigation.
 /// `same_origin`: the initiator is same-origin with the document, which lets a same-document
 /// navigation invoke a text directive without a user activation.
-fn navigate_to_from(nav: &PageNav, mut target: Url, replace: bool, source_referrer: Option<String>, same_origin: bool) -> bool {
+fn navigate_to_from(nav: &PageNav, mut target: Url, replace: bool, source: NavSource, same_origin: bool) -> bool {
     let current = Url::parse(&nav.url()).ok();
     let activated = initiator_activated();
     let mut directives = None;
@@ -2255,7 +2283,7 @@ fn navigate_to_from(nav: &PageNav, mut target: Url, replace: bool, source_referr
             nav.navigate_from(
                 target.to_string(),
                 if replace { HistoryHandling::Replace } else { HistoryHandling::Push },
-                source_referrer,
+                source,
             );
             false
         }

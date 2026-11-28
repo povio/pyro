@@ -280,7 +280,9 @@ pub enum PopupCommand {
     Navigate(String),
     /// A named-window navigation initiated by window.open, with its caller's
     /// referrer source and policy captured before the navigation task runs.
-    OpenNamed { url: String, referrer: Option<String>, policy: pyro_net::ReferrerPolicy },
+    /// `initiator` is the serialized origin of the caller's document ("null" when opaque): who started the
+    /// navigation, whatever the referrer says.
+    OpenNamed { url: String, referrer: Option<String>, policy: pyro_net::ReferrerPolicy, initiator: String },
 }
 
 #[derive(Clone)]
@@ -326,6 +328,7 @@ impl PopupData {
                     url: resolved,
                     referrer: self.page.client_referrer().map(Into::into),
                     policy: self.page.referrer_policy(),
+                    initiator: self.page.navigation_initiator_origin(),
                 },
             );
         }
@@ -705,6 +708,7 @@ pub fn navigate_named_popup(page: &Rc<PageDom>, name: &str, url: &str) -> bool {
             url: url.to_owned(),
             referrer: page.client_referrer().map(Into::into),
             policy: page.referrer_policy(),
+            initiator: page.navigation_initiator_origin(),
         },
     );
     true

@@ -163,6 +163,7 @@ fn subresource_request_with(
         csp: None,
         required_csp: None,
         required_connection_allowlist: None,
+        initiator_origin: None,
         purpose: None,
         parser_priority: false,
         credentials: None,
@@ -245,6 +246,13 @@ pub struct NavigateOpts {
     /// navigates another frame); `None`: the navigated frame's current
     /// document's.
     pub referrer_policy: Option<pyro_net::ReferrerPolicy>,
+    /// The serialized origin ("null" when opaque) of the document that started the navigation: the
+    /// incumbent document of a link, a form, `window.open`, a `location` setter or a meta refresh; the
+    /// embedding document for a frame's `src`. `None` only for a navigation nobody's document started: the
+    /// address bar, CDP, a history traversal (the user agent's own: a frame's is attributed to its parent
+    /// by the loader), a document's initial `about:blank`, an `about:srcdoc` or `javascript:` result (no
+    /// request). Device Bound Session Credentials decide on it who may make a session refresh.
+    pub initiator_origin: Option<String>,
 }
 
 impl NavigateOpts {
@@ -256,6 +264,7 @@ impl NavigateOpts {
             cdp_request_id: None,
             referrer: None,
             referrer_policy: None,
+            initiator_origin: None,
         }
     }
 }
@@ -376,6 +385,8 @@ pub enum PageEvent {
         user_gesture: bool,
         referrer: Option<String>,
         referrer_policy: Option<pyro_net::ReferrerPolicy>,
+        /// The serialized origin ("null" when opaque) of the document that called `window.open`.
+        initiator_origin: String,
     },
     /// The object `window.open` returned asked something of its popup. Comes
     /// after that popup's `PopupRequested`.
@@ -1872,6 +1883,7 @@ impl Browser {
                 cdp_request_id: None,
                 referrer: None,
                 referrer_policy: None,
+                initiator_origin: None,
             },
         )?;
         Ok(id)

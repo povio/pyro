@@ -2658,6 +2658,8 @@ impl Browser {
                         cdp_request_id: None,
                         referrer: parent.navigation_referrer(),
                         referrer_policy,
+                        // The embedding document starts a frame's `src` navigation.
+                        initiator_origin: Some(parent.origin.clone()),
                     },
                     handling,
                 )
@@ -2865,6 +2867,8 @@ impl Browser {
             cdp_request_id: None,
             referrer: Some(referrer),
             referrer_policy: None,
+            // `about:srcdoc` is no request.
+            initiator_origin: None,
         };
         self.emit(
             key.page,
@@ -2949,6 +2953,8 @@ impl Browser {
             cdp_request_id: None,
             referrer_policy: referrer.as_ref().map(|_| pyro_net::ReferrerPolicy::UnsafeUrl),
             referrer,
+            // The result of a `javascript:` URL replaces the document in place: no request.
+            initiator_origin: None,
         };
         self.emit(
             key.page,

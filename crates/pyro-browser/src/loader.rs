@@ -209,6 +209,10 @@ pub struct FetchRequest {
     /// (`ca_embedded::requirement`, its container's `connectionallowlist` attribute), which the
     /// network loader sends as `Sec-Required-Connection-Allowlist` (on every hop of its redirects).
     pub required_connection_allowlist: Option<String>,
+    /// A navigation's initiator: the serialized origin ("null" when opaque) of the document that started
+    /// it (`NavigateOpts::initiator_origin`). `None`: nobody's (the address bar, CDP) and every request that
+    /// is not a navigation.
+    pub initiator_origin: Option<String>,
     /// `Some`: the request says what it is for in `Sec-Purpose` (see [`Purpose`]).
     pub purpose: Option<Purpose>,
 }
@@ -652,14 +656,23 @@ impl ResourceLoader for NetLoader {
                     .unwrap_or_else(|| "null".into()),
             );
         }
-        // Who started a navigation (it has no `origin`): a frame's load is the embedding document's (opaque
-        // when that is unknown), a top-level one the document its referrer source names; none for a typed or
-        // automated navigation. Device Bound Session Credentials decide on it who may make a session refresh.
+        // Who started a navigation (it has no `origin` of its own, and a form POST's `origin` below is the
+        // navigated frame's document): `NavigateOpts::initiator_origin`, set from the incumbent document by
+        // every navigation a document starts, never derived from the referrer (an opaque or referrer-less
+        // document has none). A frame's load nobody's document started (a CDP navigation of it, a traversal)
+        // is its embedder's; `None` stays only for a top-level navigation nobody started, the browser's own.
+        // Device Bound Session Credentials decide on it who may make a session refresh.
         match request.kind {
             ResourceKind::Iframe => {
-                req.initiator_origin = Some(parent_origin(browser, request.page, request.frame_id.as_deref()).unwrap_or_else(|| "null".into()));
+                req.initiator_origin = Some(
+                    request
+                        .initiator_origin
+                        .clone()
+                        .or_else(|| parent_origin(browser, request.page, request.frame_id.as_deref()))
+                        .unwrap_or_else(|| "null".into()),
+                );
             }
-            ResourceKind::Document => req.initiator_origin = request.referrer.as_deref().map(origin_of),
+            ResourceKind::Document => req.initiator_origin = request.initiator_origin.clone(),
             _ => {}
         }
         if request.kind == ResourceKind::Stylesheet {
@@ -1977,6 +1990,9 @@ pub struct StaticLoader {
     /// Each request's URL and the `Referer` the network loader would send
     /// with it (its referrer under its policy), in request order.
     pub referers: RefCell<Vec<(String, Option<String>)>>,
+    /// Each navigation request's URL and the initiator origin it carried (`FetchRequest::initiator_origin`),
+    /// in request order; only documents and frames are logged.
+    pub initiators: RefCell<Vec<(String, Option<String>)>>,
 }
 
 impl StaticLoader {
@@ -2008,6 +2024,11 @@ impl StaticLoader {
     pub fn referer_of(&self, url: &str) -> Option<Option<String>> {
         self.referers.borrow().iter().rev().find(|(u, _)| u == url).map(|(_, r)| r.clone())
     }
+    /// The initiator origin of the last navigation to `url`: `None` if it was not requested,
+    /// `Some(None)` if nobody's document started it.
+    pub fn initiator_of(&self, url: &str) -> Option<Option<String>> {
+        self.initiators.borrow().iter().rev().find(|(u, _)| u == url).map(|(_, o)| o.clone())
+    }
 }
 
 impl ResourceLoader for StaticLoader {
@@ -2024,6 +2045,9 @@ impl ResourceLoader for StaticLoader {
         let sent_required = request.required_csp.clone().filter(|_| request.kind == ResourceKind::Iframe);
         self.required_csp.borrow_mut().push((request.url.clone(), sent_required));
         let document = matches!(request.kind, ResourceKind::Document | ResourceKind::Iframe);
+        if document {
+            self.initiators.borrow_mut().push((request.url.clone(), request.initiator_origin.clone()));
+        }
         let sent_referrer = document.then(|| sent_referrer.unwrap_or_default());
         let referrer_policy = self
             .referrer_policy
@@ -2961,6 +2985,7 @@ impl Browser {
             csp: nav_guard.as_ref().map(|(_, guard)| guard.clone()),
             required_csp: requirement.as_ref().map(|r| r.policy.clone()),
             required_connection_allowlist: required_allowlist.clone(),
+            initiator_origin: opts.initiator_origin.clone(),
             purpose: None,
             parser_priority: false,
             credentials: None,
@@ -4520,6 +4545,7 @@ impl Browser {
             csp: csp_guard.clone(),
             required_csp: None,
             required_connection_allowlist: None,
+            initiator_origin: None,
             purpose: None,
             parser_priority,
             post: None,
@@ -5098,6 +5124,7 @@ impl Browser {
                     csp: None,
                     required_csp: None,
                     required_connection_allowlist: None,
+                    initiator_origin: None,
                     purpose: None,
                     parser_priority: false,
                     credentials: None,

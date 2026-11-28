@@ -1449,6 +1449,8 @@ fn run_navigation(b: &mut Browser, task: NavigationTask, stops: Option<u64>, mut
                     user_gesture,
                     referrer: b.doc(page).and_then(|p| p.main_frame.navigation_referrer()),
                     referrer_policy: request.referrer_policy.or_else(|| b.doc(page)?.main_frame.page_dom.as_ref().map(|d| d.referrer_policy())),
+                    // The opener's document started it, opaque or not (a referrer says nothing for an opaque one).
+                    initiator_origin: b.doc(page).map_or_else(|| "null".into(), |p| p.main_frame.origin.clone()),
                 },
             );
             // HTML "rules for choosing a navigable" (`_blank`): creating the new navigable
@@ -1484,6 +1486,9 @@ fn run_navigation(b: &mut Browser, task: NavigationTask, stops: Option<u64>, mut
                 referrer_policy: request.referrer_policy.or_else(|| {
                     b.doc(page).and_then(|p| p.main_frame.page_dom.as_ref().map(|d| d.referrer_policy()))
                 }),
+                // The submitting or linking document (`page`), not the frame a `target` names: a form
+                // retargeted at a frame showing another site is still that form's document's navigation.
+                initiator_origin: Some(b.doc(page).map_or_else(|| "null".into(), |p| p.main_frame.origin.clone())),
             },
             if request.replace { crate::HistoryHandling::Replace } else { crate::HistoryHandling::Push },
         )

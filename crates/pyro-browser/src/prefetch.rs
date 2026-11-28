@@ -519,6 +519,8 @@ impl Browser {
             csp,
             required_csp: None,
             required_connection_allowlist: None,
+            // The page's document asked for it: a prefetch is never a navigation nobody started.
+            initiator_origin: Some(frame.origin.clone()),
             purpose: Some(Purpose::Prefetch { cross_site, initiator_site: pyro_net::cookies::partition_key(&document_url), tags, cookies, head }),
             parser_priority: false,
             credentials: None,

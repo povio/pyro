@@ -1939,6 +1939,16 @@ impl PageDom {
         self.opaque_origin.get()
     }
 
+    /// The serialized origin of this document as the initiator of a navigation it starts ("null" when it
+    /// is opaque): the incumbent document's, never one derived from a referrer (which an opaque or
+    /// referrer-less document does not have).
+    pub fn navigation_initiator_origin(&self) -> String {
+        if self.has_opaque_origin() {
+            return "null".into();
+        }
+        crate::storage::document_origin(self).unwrap_or_else(|| "null".into())
+    }
+
     /// Records whether the classic script at `url` was last fetched CORS-cross-origin (`muted`):
     /// an exception thrown from such a script is reported with muted errors
     /// (`lifecycle::report_exception`); a CORS-same-origin fetch of the URL unmutes it.

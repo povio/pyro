@@ -511,6 +511,8 @@ impl EngineHost {
             cdp_request_id: Some(cmd.command.id),
             referrer,
             referrer_policy: None,
+            // `Page.navigate`: the client's, nobody's document.
+            initiator_origin: None,
         };
         let result = if native.parent.is_some() {
             self.thread.browser.navigate_frame(page_id, &frame, opts)
@@ -823,7 +825,7 @@ impl EngineHost {
                     self.event("Page.frameDetached", &json!({ "frameId": frame_id.0, "reason": "remove" }), s);
                 }
             }
-            PageEvent::PopupRequested { url, opener, ticket, window_features, window_name, user_gesture, referrer, referrer_policy, .. } => {
+            PageEvent::PopupRequested { url, opener, ticket, window_features, window_name, user_gesture, referrer, referrer_policy, initiator_origin, .. } => {
                 let params = json!({
                     "url": url,
                     "windowName": window_name,
@@ -837,7 +839,7 @@ impl EngineHost {
                     opener: page,
                     url,
                     opener_access: opener,
-                    handle: Some(std::rc::Rc::new(super::PopupOpen { window_name, ticket, features: window_features, referrer, referrer_policy, user_gesture })),
+                    handle: Some(std::rc::Rc::new(super::PopupOpen { window_name, ticket, features: window_features, referrer, referrer_policy, initiator_origin, user_gesture })),
                 });
             }
             PageEvent::PopupCommand { popup, command } => {

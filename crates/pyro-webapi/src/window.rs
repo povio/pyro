@@ -1305,6 +1305,7 @@ pub(crate) fn window_open<'s>(s: &Scope<'s>, page: &Rc<PageDom>, a: &pyro_js::Ar
                     url,
                     referrer: page.client_referrer().map(Into::into),
                     policy: page.referrer_policy(),
+                    initiator: page.navigation_initiator_origin(),
                 });
             }
             return crate::popup::wrap_popup(s, page, &popup);

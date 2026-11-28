@@ -12,6 +12,7 @@ mod csp_embedded;
 mod css_declarations;
 mod cssom_and_attributes;
 mod custom_elements_parser;
+mod dbsc_initiators;
 mod detached_frame_script;
 mod document_write;
 mod error_events;

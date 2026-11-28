@@ -479,7 +479,12 @@ pub(crate) fn parse_instructions(body: &[u8]) -> Option<Parsed> {
         let id = o.get("session_identifier").and_then(|v| v.as_str()).unwrap_or_default().to_owned();
         return Some(Parsed { id, keep_going, ..Parsed::default() });
     }
-    let id = o.get("session_identifier")?.as_str().filter(|s| !s.is_empty())?.to_owned();
+    // Visible ASCII, at most 256 bytes: the identifier goes back in a request header.
+    let id = o
+        .get("session_identifier")?
+        .as_str()
+        .filter(|s| !s.is_empty() && s.len() <= 256 && s.bytes().all(|b| (0x21..=0x7e).contains(&b)))?
+        .to_owned();
     let refresh_url = match o.get("refresh_url") {
         None => None,
         Some(v) => Some(v.as_str()?.to_owned()),
@@ -668,6 +673,9 @@ pub(crate) fn make_first_party(r: &mut crate::request::Request, url: &Url) {
     r.top_level_site = cookies::partition_key(url);
     r.cross_site_ancestor = false;
     r.initiator_origin = None;
+    // The requester's third-party cookie rules are about its own embedding, not about a first-party request
+    // to the session's site.
+    r.defaults.cookie_blocking = None;
 }
 
 /// Who started a request, for §8.3. `origin` is the request's own origin (a subresource's or a form
@@ -871,12 +879,18 @@ impl State {
         if self.sessions.iter().any(|s| s.site == site && s.id == id) {
             return true;
         }
-        if self.sessions.iter().filter(|s| s.site == site).count() >= MAX_SESSIONS_PER_SITE {
+        // The global cap first: a refused registration must not have cost the site a session. At its own
+        // cap a site replaces its oldest session, which leaves the total as it is.
+        let at_site_cap = self.sessions.iter().filter(|s| s.site == site).count() >= MAX_SESSIONS_PER_SITE;
+        if !at_site_cap && self.sessions.len() >= MAX_SESSIONS {
+            return false;
+        }
+        if at_site_cap {
             if let Some(i) = self.sessions.iter().position(|s| s.site == site) {
                 self.sessions.remove(i);
             }
         }
-        self.sessions.len() < MAX_SESSIONS
+        true
     }
 
     /// A registration for `site` may start (a token bucket per site: 8 at once, then one a second).
@@ -1189,6 +1203,39 @@ mod tests {
         assert_eq!(r.origin.as_deref(), Some("https://www.a.test"));
         assert_eq!(r.top_level_site.as_deref(), Some("https://a.test"));
         assert!(!r.cross_site_ancestor && r.initiator_origin.is_none());
+    }
+
+    #[test]
+    fn a_first_party_refresh_ignores_the_requesters_cookie_blocking() {
+        let mut r = crate::request::Request::get(Url::parse("https://a.test/x").unwrap(), crate::request::Destination::Fetch);
+        r.defaults.cookie_blocking = Some(Arc::new(crate::cookies::CookieBlocking::new(Arc::new(Vec::new()), "https://a.test".into(), None, false, false)));
+        make_first_party(&mut r, &Url::parse("https://a.test/refresh").unwrap());
+        assert!(r.defaults.cookie_blocking.is_none());
+    }
+
+    #[test]
+    fn session_ids_are_short_visible_ascii() {
+        let with = |id: &str| format!(r#"{{"session_identifier":"{id}","scope":{{"include_site":true}},"credentials":[]}}"#);
+        assert!(parse_instructions(with("abc-123").as_bytes()).is_some());
+        assert!(parse_instructions(with(&"a".repeat(256)).as_bytes()).is_some());
+        assert!(parse_instructions(with(&"a".repeat(257)).as_bytes()).is_none());
+        assert!(parse_instructions(with("a b").as_bytes()).is_none());
+        assert!(parse_instructions(with(r"caf\u00e9").as_bytes()).is_none());
+        assert!(parse_instructions(with(r"a\r\nb").as_bytes()).is_none());
+    }
+
+    #[test]
+    fn a_refused_registration_costs_nobody_a_session() {
+        let mut full = State::default();
+        for i in 0..MAX_SESSIONS {
+            full.sessions.push(site_session(&format!("s{}.test", i / MAX_SESSIONS_PER_SITE), &i.to_string()));
+        }
+        let before = full.sessions.len();
+        // A site below its cap is refused at the global one and loses nothing; one at its cap replaces its own.
+        assert!(!full.make_room("s0.test.other", "n"));
+        assert_eq!(full.sessions.len(), before);
+        assert!(full.make_room("s0.test", "new"));
+        assert_eq!(full.sessions.len(), before - 1);
     }
 
     fn site_session(site: &str, id: &str) -> Session {

@@ -80,6 +80,7 @@ impl Browser {
             csp: None,
             required_csp: None,
             required_connection_allowlist: None,
+            initiator_origin: None,
             purpose: None,
             parser_priority: false,
             credentials: None,

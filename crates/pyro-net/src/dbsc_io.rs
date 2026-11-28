@@ -37,7 +37,7 @@ impl Drop for RefreshGuard<'_> {
 }
 
 /// RSA key generation is seconds of CPU: one at a time in the process, whatever the server asks for.
-static KEYGEN: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+static KEYGEN: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
 
 struct Answer {
     status: StatusCode,
@@ -77,9 +77,12 @@ impl Io {
         // Who started the request: its own origin, or for a navigation the document that started it; the
         // browser only for a top-level navigation nobody started, never for a frame's load.
         let initiator_url = req.initiator_origin.as_deref().and_then(|o| Url::parse(o).ok());
+        // A navigation's own `origin` is not who started it (a POST navigation carries the navigated frame's
+        // document there): only `initiator_origin` says that.
+        let navigation = matches!(req.destination, Destination::Document | Destination::Iframe);
         let initiator = dbsc::initiator_of(
-            req.origin.as_deref(),
-            origin_url,
+            req.origin.as_deref().filter(|_| !navigation),
+            origin_url.filter(|_| !navigation),
             req.initiator_origin.as_deref(),
             initiator_url.as_ref(),
             req.destination == Destination::Iframe,
@@ -277,8 +280,23 @@ impl Io {
         order.sort_by_key(|alg| alg.as_str() != "ES256");
         for alg in order {
             let (factory, alg) = (factory.clone(), alg.clone());
-            let _one_at_a_time = if alg == "RS256" { KEYGEN.acquire().await.ok() } else { None };
-            if let Ok(Some(key)) = tokio::task::spawn_blocking(move || factory.generate(&alg)).await {
+            // The permit goes with the work: a registration that times out while its key is still being made
+            // keeps the next one waiting until the thread is done.
+            let permit = if alg == "RS256" {
+                match KEYGEN.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(1))).clone().acquire_owned().await {
+                    Ok(permit) => Some(permit),
+                    Err(_) => continue,
+                }
+            } else {
+                None
+            };
+            let made = tokio::task::spawn_blocking(move || {
+                let key = factory.generate(&alg);
+                drop(permit);
+                key
+            })
+            .await;
+            if let Ok(Some(key)) = made {
                 return Some(key);
             }
         }
