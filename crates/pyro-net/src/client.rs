@@ -2557,12 +2557,20 @@ impl Io {
             // serves a response only to a request of the same kind (`HttpCache::lookup`).
             let credentialed = !req.cross_site_prefetch
                 && (includes_credentials(req.hop_credentials(basic_tainting), basic_tainting) || headers.contains_key(header::AUTHORIZATION));
+            // Fetch "HTTP cache partitions": the top-level site this hop was made under.
+            let partition = request_cookie_partition(&req, &url).map(Cow::into_owned);
             let mut revalidating = None;
             // A stored redirect: followed below as a network one would be.
             let mut cached_redirect = None;
             if cacheable {
-                let lookup =
-                    self.shared.cache.lock().unwrap().lookup(&url, &headers, credentialed, cache_mode, request_time);
+                let lookup = self.shared.cache.lock().unwrap().lookup(
+                    partition.as_deref(),
+                    &url,
+                    &headers,
+                    credentialed,
+                    cache_mode,
+                    request_time,
+                );
                 match lookup {
                     crate::cache::Lookup::Hit(cached) if cached.status.is_redirection() => {
                         cached_redirect = Some(cached);
@@ -2576,7 +2584,7 @@ impl Io {
                     crate::cache::Lookup::StaleWhileRevalidate(cached) => {
                         // RFC 5861: served stale, revalidated in the background.
                         let cookies = includes_credentials(req.hop_credentials(basic_tainting), basic_tainting);
-                        self.revalidate_in_background(&req, &url, &headers, &cached, credentialed, cookies);
+                        self.revalidate_in_background(&req, &url, &headers, &cached, partition.as_deref(), credentialed, cookies);
                         crate::timing::note_timing_allow(&url, &cached.headers, timing_origin.as_deref());
                         let hop = Hop { cors_cross, same_origin: basic_tainting, redirected: redirects > 0 };
                         return self.serve_cached(id, &req, sink, &url, cached, hop, true, 0);
@@ -2674,7 +2682,7 @@ impl Io {
                 .as_ref()
                 .filter(|_| cacheable && crate::cache::shared_request_eligible(&headers));
             if let (Some(store), None) = (shared_assets, revalidating.as_ref()) {
-                let lookup = store.with(|c| c.lookup(&url, &headers, credentialed, cache_mode, request_time));
+                let lookup = store.with(|c| c.lookup(None, &url, &headers, credentialed, cache_mode, request_time));
                 if let crate::cache::Lookup::Hit(cached) = lookup {
                     crate::timing::note_timing_allow(&url, &cached.headers, timing_origin.as_deref());
                     let hop = Hop { cors_cross, same_origin: basic_tainting, redirected: redirects > 0 };
@@ -2683,6 +2691,20 @@ impl Io {
             }
             if cache_mode == CacheMode::OnlyIfCached && revalidating.is_none() {
                 return Err(NetError::Other("net::ERR_CACHE_MISS".into()));
+            }
+            // RFC 9111 §5.2.1.7: a request that asks for a stored response only (`Cache-Control:
+            // only-if-cached`, as opposed to the Fetch cache mode above) that the cache cannot answer
+            // as it is (nothing stored, or stale: it may not be revalidated) gets a 504.
+            if cacheable && crate::cache::Directives::parse(&headers, true).only_if_cached {
+                let hop = Hop { cors_cross, same_origin: basic_tainting, redirected: redirects > 0 };
+                let cached = crate::cache::Cached {
+                    id: 0,
+                    status: StatusCode::GATEWAY_TIMEOUT,
+                    headers: HeaderMap::new(),
+                    body: Bytes::new(),
+                    protocol: Version::HTTP_11,
+                };
+                return self.serve_cached(id, &req, sink, &url, cached, hop, false, 0);
             }
 
             let permit = self.origin_semaphore(&url).acquire_owned().await;
@@ -2912,7 +2934,7 @@ impl Io {
             if !matches!(method, Method::GET | Method::HEAD | Method::OPTIONS | Method::TRACE)
                 && (status.is_success() || status.is_redirection())
             {
-                self.invalidate_after_unsafe(&url, &resp_headers);
+                self.invalidate_after_unsafe(partition.as_deref(), &url, &resp_headers);
             }
             if status == StatusCode::NOT_MODIFIED {
                 if let Some(cached) = revalidating.take() {
@@ -2957,7 +2979,7 @@ impl Io {
                 if let Some(sent) = sent.as_ref() {
                     let mut cache = self.shared.cache.lock().unwrap();
                     if cache.storable(status, &resp_headers, sent, cache_mode) {
-                        cache.insert(&url, sent, credentialed, status, &resp_headers, Bytes::new(), request_time, response_time, protocol);
+                        cache.insert(partition.as_deref(), &url, sent, credentialed, status, &resp_headers, Bytes::new(), request_time, response_time, protocol);
                     }
                 }
                 // The redirect mode decides with or without a `Location`: only "follow" needs one.
@@ -3263,10 +3285,10 @@ impl Io {
                     if chunks.len() == 1 { chunks.into_iter().next().unwrap() } else { Bytes::from(chunks.concat()) };
                 if let Some(response) = store {
                     let mut cache = self.shared.cache.lock().unwrap();
-                    cache.insert(&url, sent, credentialed, status, &response, body.clone(), request_time, response_time, protocol);
+                    cache.insert(partition.as_deref(), &url, sent, credentialed, status, &response, body.clone(), request_time, response_time, protocol);
                 }
                 if let (Some(s), Some(response)) = (shared_store, shared_response) {
-                    s.with(|c| c.insert(&url, sent, credentialed, status, &response, body, request_time, response_time, protocol));
+                    s.with(|c| c.insert(None, &url, sent, credentialed, status, &response, body, request_time, response_time, protocol));
                 }
             }
             self.shared.emit(NetEvent::LoadingFinished { id, encoded_len: encoded, timestamp: self.shared.now() });
@@ -3277,7 +3299,7 @@ impl Io {
 
     /// RFC 9111 §4.4: a non-error response to an unsafe method invalidates the
     /// target URI, and same-origin Location / Content-Location targets.
-    fn invalidate_after_unsafe(&self, url: &Url, headers: &HeaderMap) {
+    fn invalidate_after_unsafe(&self, partition: Option<&str>, url: &Url, headers: &HeaderMap) {
         let mut targets = vec![url.clone()];
         for name in [header::LOCATION, header::CONTENT_LOCATION] {
             if let Some(target) = headers.get(name).and_then(|v| v.to_str().ok()).and_then(|v| url.join(v).ok()) {
@@ -3288,11 +3310,11 @@ impl Io {
         }
         let mut cache = self.shared.cache.lock().unwrap();
         for target in &targets {
-            cache.invalidate(target);
+            cache.invalidate(partition, target);
         }
         drop(cache);
         if let Some(s) = &self.shared.config.shared_asset_cache {
-            s.with(|c| targets.iter().for_each(|t| c.invalidate(t)));
+            s.with(|c| targets.iter().for_each(|t| c.invalidate(None, t)));
         }
     }
 
@@ -3306,6 +3328,7 @@ impl Io {
         url: &Url,
         sent: &HeaderMap,
         cached: &crate::cache::Cached,
+        partition: Option<&str>,
         credentialed: bool,
         cookies: bool,
     ) {
@@ -3319,6 +3342,7 @@ impl Io {
             conditional.insert(name, value);
         }
         let (req, url, sent, cached_id) = (req.clone(), url.clone(), sent.clone(), cached.id);
+        let partition = partition.map(str::to_owned);
         tokio::task::spawn_local(async move {
             let revalidation = async {
                 let request_time = wall_time();
@@ -3349,6 +3373,7 @@ impl Io {
                 let Ok(body) = read_whole_body(resp, encoding.as_deref(), offered.as_ref(), max_entry).await else { return };
                 let mut cache = io.shared.cache.lock().unwrap();
                 cache.insert(
+                    partition.as_deref(),
                     &url,
                     &sent,
                     credentialed,
