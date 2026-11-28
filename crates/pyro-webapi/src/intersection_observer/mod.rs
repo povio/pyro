@@ -16,8 +16,12 @@ use std::{
 const CALLBACK: &str = "__lpIntersectionCallback";
 const THRESHOLDS: &str = "__lpIntersectionThresholds";
 type Stamp = (NodeId, ((u64, u64, u32, u32), u64));
+/// The document elements that paint outside their box (shadows, drop-shadow filters) and where, as of
+/// a layout stamp: what IntersectionObserver v2's occlusion looks through (`geometry::occluders`).
+type Occluders = Option<(((u64, u64, u32, u32), u64), Rc<Vec<(NodeId, Vec<Rect>)>>)>;
 #[derive(Default)]
 pub(crate) struct BindingState {
+    occluders: RefCell<Occluders>,
     owner: RefCell<Weak<PageDom>>,
     observers: RefCell<Vec<Weak<Observer>>>,
     // Active and pending observers must survive JS GC. Explicit page/realm

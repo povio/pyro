@@ -2478,6 +2478,57 @@ impl Layout {
         })
     }
 
+    /// The rects `el` paints outside its own box that cover what is under them, in client
+    /// coordinates: where IntersectionObserver v2 finds an occluder no hit test can see. Its outset
+    /// `box-shadow`s (the border box moved by the offset, grown by spread and blur), a
+    /// `filter: drop-shadow()` (the border box moved, grown by blur), and its `text-shadow`s when it
+    /// holds text of its own (its border box moved: the glyph cells are not measured). A fully
+    /// transparent shadow paints nothing. Empty, and one typed style read, for an element without them.
+    pub fn shadow_rects(&self, dom: &Dom, el: NodeId) -> Vec<Rect> {
+        use style::values::generics::effects::GenericFilter;
+        let Some(style) = self.style.stylo_style(dom, el) else { return Vec::new() };
+        let effects = style.get_effects();
+        let text = style.get_inherited_text();
+        if effects.box_shadow.0.is_empty() && effects.filter.0.is_empty() && text.text_shadow.0.is_empty() {
+            return Vec::new();
+        }
+        let border = self.bounding_client_rect(dom, el);
+        let moved = |dx: f32, dy: f32, grow: f32| Rect {
+            x: border.x + f64::from(dx) - f64::from(grow),
+            y: border.y + f64::from(dy) - f64::from(grow),
+            width: border.width + 2.0 * f64::from(grow),
+            height: border.height + 2.0 * f64::from(grow),
+        };
+        let mut rects = Vec::new();
+        for shadow in effects.box_shadow.0.iter().filter(|shadow| !shadow.inset) {
+            if shadow.base.color.resolve_to_absolute(&text.color).alpha > 0.0 {
+                let grow = shadow.spread.px() + shadow.base.blur.px();
+                rects.push(moved(shadow.base.horizontal.px(), shadow.base.vertical.px(), grow));
+            }
+        }
+        for filter in effects.filter.0.iter() {
+            if let GenericFilter::DropShadow(shadow) = filter {
+                if shadow.color.resolve_to_absolute(&text.color).alpha > 0.0 {
+                    rects.push(moved(shadow.horizontal.px(), shadow.vertical.px(), shadow.blur.px()));
+                }
+            }
+        }
+        let own_text = || {
+            dom.children(el).into_iter().flatten().any(|child| {
+                dom.node_type(child).ok() == Some(crate::NodeType::Text)
+                    && dom.text_content(child).ok().flatten().is_some_and(|data| !data.trim().is_empty())
+            })
+        };
+        if !text.text_shadow.0.is_empty() && own_text() {
+            for shadow in text.text_shadow.0.iter() {
+                if shadow.color.resolve_to_absolute(&text.color).alpha > 0.0 {
+                    rects.push(moved(shadow.horizontal.px(), shadow.vertical.px(), shadow.blur.px()));
+                }
+            }
+        }
+        rects
+    }
+
     /// Whether `el` has a `clip-path` other than `none` (the property, or an SVG `clip-path`
     /// attribute): a cheap test, no serialization, for a walk up many ancestors.
     pub fn has_clip_path(&self, dom: &Dom, el: NodeId) -> bool {

@@ -187,27 +187,159 @@ pub(super) fn in_detached_document(target_page: &PageDom, target: NodeId) -> boo
 /// target document's coordinates (IntersectionObserver "compute the
 /// intersection"). A document no longer shown in a page intersects nothing.
 pub(super) fn measure(page: &PageDom, options: &options::Options, target_page: &PageDom, target: NodeId) -> Geometry {
-    let mut geometry = measure_geometry(page, options, target_page, target);
-    geometry.visible = options.track_visibility && geometry.intersecting && is_visible(target_page, target, geometry.intersection);
+    let (mut geometry, frames) = measure_geometry(page, options, target_page, target);
+    geometry.visible =
+        options.track_visibility && geometry.intersecting && is_visible(target_page, target, geometry.intersection, &frames);
     geometry
 }
 
+/// A frame the target's document is shown in: the parent document, the frame's owner element in it,
+/// and where the target document's origin is in the parent's client coordinates.
+struct FrameHop {
+    page: Rc<PageDom>,
+    owner: NodeId,
+    offset: (f64, f64),
+}
+
 /// Whether a tracked target is "visible" (IntersectionObserver v2): no opacity below 1, filter
-/// or transform other than a 2D translation on it or an ancestor, and the hit test inside its
-/// intersection finds it (or a descendant) at the centre and the quarter points. Occlusion
-/// that only paints (box-shadow, filters, 3D z-order) cannot be seen by a hit test.
-fn is_visible(page: &PageDom, target: NodeId, intersection: Rect) -> bool {
-    let dom = page.dom.borrow();
-    let layout = page.layout();
-    let mut node = Some(target);
-    while let Some(el) = node {
-        let value = |name: &str| layout.computed_style_value(&dom, el, name);
-        let opacity = value("opacity");
-        if !opacity.is_empty() && opacity.parse::<f64>().map_or(false, |o| o != 1.0) {
+/// or transform other than a 2D translation on it or an ancestor (in its document and in the
+/// documents it is framed in), and the hit test inside its intersection finds it (or a
+/// descendant) at the centre and the quarter points, in its document and in each document above
+/// (an element of the parent that is over the frame occludes what is in it). Occlusion that only
+/// paints (box-shadow, filters, 3D z-order) cannot be seen by a hit test.
+fn is_visible(page: &PageDom, target: NodeId, intersection: Rect, frames: &[FrameHop]) -> bool {
+    let covered = |dom: &pyro_dom::Dom, layout: &pyro_dom::layout::Layout, rect: Rect, owner: NodeId| {
+        if rect.width <= 0.0 || rect.height <= 0.0 {
             return false;
         }
-        if ["filter", "rotate", "scale"].into_iter().any(|name| !matches!(value(name).trim(), "" | "none")) {
+        ![(0.5, 0.5), (0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)].into_iter().all(|(fx, fy)| {
+            let (x, y) = (rect.x + rect.width * fx, rect.y + rect.height * fy);
+            // A point the hit test cannot answer for (outside the viewport) does not count as covered,
+            // nor does one over an element that paints nothing (opacity 0, visibility hidden).
+            layout.element_from_point(dom, x, y).map_or(true, |hit| {
+                hit == owner || dom.contains(owner, hit).unwrap_or(false) || !paints(dom, layout, hit)
+            })
+        })
+    };
+    {
+        let dom = page.dom.borrow();
+        let layout = page.layout();
+        if has_visual_effects(&dom, &layout, target)
+            || covered(&dom, &layout, intersection, target)
+            || shadowed(page, &dom, &layout, target, intersection)
+        {
             return false;
+        }
+    }
+    frames.iter().all(|hop| {
+        let dom = hop.page.dom.borrow();
+        let layout = hop.page.layout();
+        let rect = Rect { x: intersection.x + hop.offset.0, y: intersection.y + hop.offset.1, ..intersection };
+        !has_visual_effects(&dom, &layout, hop.owner)
+            && !covered(&dom, &layout, rect, hop.owner)
+            && !shadowed(&hop.page, &dom, &layout, hop.owner, rect)
+    })
+}
+
+/// Whether `el` paints anything: not at opacity 0 (itself or an ancestor), not `visibility: hidden`.
+fn paints(dom: &pyro_dom::Dom, layout: &pyro_dom::layout::Layout, el: NodeId) -> bool {
+    if matches!(layout.computed_style_value(dom, el, "visibility").trim(), "hidden" | "collapse") {
+        return false;
+    }
+    let mut node = Some(el);
+    while let Some(n) = node {
+        if layout.computed_style_value(dom, n, "opacity").trim().parse::<f64>().is_ok_and(|o| o == 0.0) {
+            return false;
+        }
+        node = dom.parent_element(n).ok().flatten();
+    }
+    true
+}
+
+/// How many elements of a document the occluder scan reads, and how many shadowed ones it keeps: a
+/// large document pays for one pass per layout change of a page with a tracking observer, no more.
+const OCCLUDER_SCAN: usize = 20_000;
+const OCCLUDERS_KEPT: usize = 256;
+
+/// The elements of `page`'s document that paint outside their box, with those rects (tree order), as
+/// of the current layout; kept until it changes. Only a page that observes with `trackVisibility`
+/// ever asks.
+fn occluders(page: &PageDom, dom: &pyro_dom::Dom, layout: &pyro_dom::layout::Layout) -> Rc<Vec<(NodeId, Vec<Rect>)>> {
+    let key = layout.observation_stamp(dom);
+    if let Some((cached, list)) = page.intersections.occluders.borrow().as_ref() {
+        if *cached == key {
+            return list.clone();
+        }
+    }
+    let doc = page.document();
+    let mut found = Vec::new();
+    let (mut scanned, mut node) = (0, dom.first_child(doc).ok().flatten());
+    while let Some(n) = node {
+        if dom.element(n).is_ok() {
+            scanned += 1;
+            if scanned > OCCLUDER_SCAN || found.len() >= OCCLUDERS_KEPT {
+                break;
+            }
+            let rects = layout.shadow_rects(dom, n);
+            if !rects.is_empty() {
+                found.push((n, rects));
+            }
+        }
+        // The next element in tree order.
+        node = match dom.first_child(n).ok().flatten() {
+            Some(child) => Some(child),
+            None => {
+                let mut up = n;
+                loop {
+                    if let Some(next) = dom.next_sibling(up).ok().flatten() {
+                        break Some(next);
+                    }
+                    match dom.parent(up).ok().flatten() {
+                        Some(parent) if parent != doc => up = parent,
+                        _ => break None,
+                    }
+                }
+            }
+        };
+    }
+    let list = Rc::new(found);
+    *page.intersections.occluders.borrow_mut() = Some((key, list.clone()));
+    list
+}
+
+/// Whether what an element after `target` paints outside its box (an outset shadow, a drop shadow, the
+/// shadow of its text) reaches over `intersection`: occlusion no hit test sees (WPT v2 `box-shadow`,
+/// `border-radius-shadow-occlusion`, the SVG filter pages). An element is taken for painted after
+/// the target when it follows it in tree order and is not in its subtree or above it, and has no
+/// negative `z-index`: a stacking order the page sets otherwise is not looked at.
+fn shadowed(page: &PageDom, dom: &pyro_dom::Dom, layout: &pyro_dom::layout::Layout, target: NodeId, intersection: Rect) -> bool {
+    if intersection.width <= 0.0 || intersection.height <= 0.0 {
+        return false;
+    }
+    let list = occluders(page, dom, layout);
+    list.iter().any(|(el, rects)| {
+        rects.iter().any(|r| {
+            r.x < intersection.right() && intersection.x < r.right() && r.y < intersection.bottom() && intersection.y < r.bottom()
+        }) && *el != target
+            && !dom.contains(*el, target).unwrap_or(true)
+            && !dom.contains(target, *el).unwrap_or(true)
+            && dom.compare_document_position(target, *el).is_ok_and(|p| p & pyro_dom::position::FOLLOWING != 0)
+            && !layout.computed_style_value(dom, *el, "z-index").trim().parse::<i64>().is_ok_and(|z| z < 0)
+            && paints(dom, layout, *el)
+    })
+}
+
+/// An opacity below 1, a filter, or a transform other than a 2D translation on `el` or an ancestor.
+fn has_visual_effects(dom: &pyro_dom::Dom, layout: &pyro_dom::layout::Layout, target: NodeId) -> bool {
+    let mut node = Some(target);
+    while let Some(el) = node {
+        let value = |name: &str| layout.computed_style_value(dom, el, name);
+        let opacity = value("opacity");
+        if !opacity.is_empty() && opacity.parse::<f64>().map_or(false, |o| o != 1.0) {
+            return true;
+        }
+        if ["filter", "rotate", "scale"].into_iter().any(|name| !matches!(value(name).trim(), "" | "none")) {
+            return true;
         }
         let transform = value("transform");
         let transform = transform.trim();
@@ -218,19 +350,12 @@ fn is_visible(page: &PageDom, target: NodeId, intersection: Rect) -> bool {
                 .map(|list| list.split(',').filter_map(|n| n.trim().parse().ok()).collect());
             // matrix(a, b, c, d, tx, ty) with the linear part the identity: a translation.
             if !numbers.is_some_and(|n| n.len() == 6 && n[0] == 1.0 && n[1] == 0.0 && n[2] == 0.0 && n[3] == 1.0) {
-                return false;
+                return true;
             }
         }
         node = dom.parent_element(el).ok().flatten();
     }
-    if intersection.width <= 0.0 || intersection.height <= 0.0 {
-        return true;
-    }
-    [(0.5, 0.5), (0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)].into_iter().all(|(fx, fy)| {
-        let (x, y) = (intersection.x + intersection.width * fx, intersection.y + intersection.height * fy);
-        // A point the hit test cannot answer for (outside the viewport) does not count as covered.
-        layout.element_from_point(&dom, x, y).map_or(true, |hit| hit == target || dom.contains(target, hit).unwrap_or(false))
-    })
+    false
 }
 
 /// `getBoundingClientRect()`, and for an SVG shape the rect it paints: half its stroke lies outside
@@ -263,7 +388,7 @@ fn painted_rect(dom: &pyro_dom::Dom, layout: &pyro_dom::layout::Layout, el: Node
     Rect { x: rect.x - half, y: rect.y - half, width: rect.width + 2.0 * half, height: rect.height + 2.0 * half }
 }
 
-fn measure_geometry(_page: &PageDom, options: &options::Options, target_page: &PageDom, target: NodeId) -> Geometry {
+fn measure_geometry(_page: &PageDom, options: &options::Options, target_page: &PageDom, target: NodeId) -> (Geometry, Vec<FrameHop>) {
     let dom = target_page.dom.borrow();
     let layout = target_page.layout();
     let connected = dom.is_connected(target).unwrap_or(false);
@@ -272,7 +397,7 @@ fn measure_geometry(_page: &PageDom, options: &options::Options, target_page: &P
     if let Some(root_lease) = options.root.as_ref() {
         let root = root_lease.id;
         // The root's own document (an explicit root may belong to another document than the observer).
-        let Some(root_page) = root_lease.page.upgrade() else { return geometry(Rect::default(), target_rect, None) };
+        let Some(root_page) = root_lease.page.upgrade() else { return (geometry(Rect::default(), target_rect, None), Vec::new()) };
         let same_document = target_page.id() == root_page.id();
         // A Document root is its viewport.
         let root_is_document = dom.node_type(root).ok() == Some(pyro_dom::NodeType::Document);
@@ -300,7 +425,7 @@ fn measure_geometry(_page: &PageDom, options: &options::Options, target_page: &P
         // another document: its own rect is empty then too), reports an empty root rect (WPT
         // remove-element, cross-document-root).
         let target_rect = if same_document { target_rect } else { Rect::default() };
-        return geometry(if valid { bounds } else { Rect::default() }, target_rect, intersection);
+        return (geometry(if valid { bounds } else { Rect::default() }, target_rect, intersection), Vec::new());
     }
     let document = target_page.document();
     let in_document = dom.node_document(target).ok() == Some(document);
@@ -315,6 +440,7 @@ fn measure_geometry(_page: &PageDom, options: &options::Options, target_page: &P
     drop(layout);
     drop(dom);
     let mut holds: Vec<Rc<PageDom>> = Vec::new();
+    let mut hops: Vec<FrameHop> = Vec::new();
     // A document's own viewport is a scroll container too: the scroll margin expands it (WPT
     // scroll-and-root-margin, scroll-margin-iframe). Not for a lazy load, whose margin is the one.
     let scrolled = |viewport: Rect| if options.lazy { viewport } else { options::expand(viewport, &options.scroll_margin) };
@@ -356,13 +482,14 @@ fn measure_geometry(_page: &PageDom, options: &options::Options, target_page: &P
                 drop(playout);
                 drop(pdom);
                 container = parent.container();
+                hops.push(FrameHop { page: parent.clone(), owner, offset: (dx, dy) });
                 holds.push(parent);
             }
         }
     };
     // The intersection in the target document's coordinates.
     let intersection = intersection.map(|r| Rect { x: r.x - dx, y: r.y - dy, ..r });
-    Geometry { bounds_null, ..geometry(bounds, target_rect, intersection) }
+    (Geometry { bounds_null, ..geometry(bounds, target_rect, intersection) }, hops)
 }
 
 #[cfg(test)]
