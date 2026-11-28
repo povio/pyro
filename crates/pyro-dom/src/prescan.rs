@@ -39,7 +39,8 @@ pub enum Prescanned {
     /// `<link rel=stylesheet href>` (enabled, CSS type).
     Stylesheet { href: String, crossorigin: Option<String>, referrer_policy: Option<String> },
     /// `<link rel=preload href as>` (not a modulepreload).
-    Preload { href: String, as_: Option<String>, crossorigin: Option<String>, referrer_policy: Option<String> },
+    /// `type_` is the `type` attribute as written (a type the destination does not handle is not fetched).
+    Preload { href: String, as_: Option<String>, type_: Option<String>, crossorigin: Option<String>, referrer_policy: Option<String> },
     /// An eager image: the source an `<img>` (its `src`, `srcset` or the
     /// `<picture><source>` before it, at density 1) or a `<video poster>` requests.
     Image { src: String, referrer_policy: Option<String> },
@@ -572,7 +573,8 @@ impl Prescan {
             // An image preload with a source set fetches a candidate of it, not `href`: the
             // element's own fetch decides.
             let as_ = attr(attrs, "as").map(str::to_owned);
-            emit(Prescanned::Preload { href: href.to_owned(), as_, crossorigin, referrer_policy });
+            let type_ = attr(attrs, "type").map(str::to_owned);
+            emit(Prescanned::Preload { href: href.to_owned(), as_, type_, crossorigin, referrer_policy });
         }
     }
 }
@@ -870,7 +872,7 @@ mod tests {
             [
                 Prescanned::Stylesheet { href: "/a.css".into(), crossorigin: None, referrer_policy: None },
                 Prescanned::Stylesheet { href: "b.css".into(), crossorigin: Some(String::new()), referrer_policy: None },
-                Prescanned::Preload { href: "/p.js".into(), as_: Some("script".into()), crossorigin: None, referrer_policy: None },
+                Prescanned::Preload { href: "/p.js".into(), as_: Some("script".into()), type_: None, crossorigin: None, referrer_policy: None },
                 script("/s1.js"),
                 Prescanned::Script {
                     src: "/mod.js".into(),

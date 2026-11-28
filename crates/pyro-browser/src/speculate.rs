@@ -354,16 +354,11 @@ impl Browser {
                     Prescanned::Stylesheet { crossorigin, referrer_policy, .. } => {
                         with_policy(requester.request(url, ResourceKind::Stylesheet, crossorigin, None), referrer_policy)
                     }
-                    Prescanned::Preload { as_, crossorigin, referrer_policy, .. } => {
-                        // As `preload_event` maps `as`.
-                        let kind = match as_.as_deref().map(str::to_ascii_lowercase).as_deref() {
-                            Some("script") => ResourceKind::Script,
-                            Some("style") => ResourceKind::Stylesheet,
-                            Some("font") => ResourceKind::Font,
-                            Some("track") => ResourceKind::Track,
-                            Some("fetch") => ResourceKind::Fetch,
-                            _ => ResourceKind::Image,
-                        };
+                    Prescanned::Preload { as_, type_, crossorigin, referrer_policy, .. } => {
+                        // As `preload_event` maps `as` and `type`: no destination (or a type it
+                        // does not handle) is no fetch.
+                        let kind = crate::preload::preload_destination(as_.as_deref())
+                            .filter(|&kind| crate::preload::preload_type_supported(kind, type_.as_deref()))?;
                         with_policy(requester.request(url, kind, crossorigin, None), referrer_policy)
                     }
                     Prescanned::Image { .. } if url.starts_with("blob:") => None,

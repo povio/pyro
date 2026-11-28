@@ -141,6 +141,79 @@ pub struct LinkFetch {
     pub integrity: Option<String>,
 }
 
+/// The destination a `rel=preload`'s `as` names (HTML "preload": the `as` keywords, matched ASCII
+/// case-insensitively, so U+017F `ſcript` is no keyword). `None`: the empty or an unsupported
+/// destination, for which HTML says "return" before fetching anything and Chrome fetches nothing
+/// (and fires no event); `audio`, `video`, `object`, `iframe`, `worklet`, `json` and `document`
+/// are not destinations a preload fetches here.
+pub(crate) fn preload_destination(as_: Option<&str>) -> Option<ResourceKind> {
+    const DESTINATIONS: [(&str, ResourceKind); 6] = [
+        ("script", ResourceKind::Script),
+        ("style", ResourceKind::Stylesheet),
+        // Sec-Fetch-Dest font, track and "" (empty).
+        ("font", ResourceKind::Font),
+        ("track", ResourceKind::Track),
+        ("fetch", ResourceKind::Fetch),
+        ("image", ResourceKind::Image),
+    ];
+    let as_ = as_?;
+    DESTINATIONS.iter().find(|(keyword, _)| as_.eq_ignore_ascii_case(keyword)).map(|&(_, kind)| kind)
+}
+
+/// HTML "preload" step "If options's type is not the empty string and the user agent does not
+/// support it, then return": whether a preload of destination `kind` whose `type` attribute is
+/// `type_attr` is fetched. Only the attribute is checked (an `image/png` preload of an SVG still
+/// fetches); a `type` that is not a MIME type the destination handles fires neither `load` nor
+/// `error`, as Chrome's.
+pub(crate) fn preload_type_supported(kind: ResourceKind, type_attr: Option<&str>) -> bool {
+    let Some(type_attr) = type_attr.map(str::trim).filter(|t| !t.is_empty()) else { return true };
+    let essence = pyro_net::parse_content_type(type_attr).0;
+    match kind {
+        ResourceKind::Script => pyro_net::is_javascript_mime(&essence),
+        ResourceKind::Stylesheet => essence == "text/css",
+        ResourceKind::Track => essence == "text/vtt",
+        ResourceKind::Image => matches!(
+            essence.as_str(),
+            "image/png"
+                | "image/x-png"
+                | "image/apng"
+                | "image/jpeg"
+                | "image/jpg"
+                | "image/pjpeg"
+                | "image/gif"
+                | "image/webp"
+                | "image/avif"
+                | "image/svg+xml"
+                | "image/bmp"
+                | "image/x-ms-bmp"
+                | "image/x-xbitmap"
+                | "image/x-icon"
+                | "image/vnd.microsoft.icon"
+                | "image/ico"
+        ),
+        ResourceKind::Font => matches!(
+            essence.as_str(),
+            "font/ttf"
+                | "font/otf"
+                | "font/woff"
+                | "font/woff2"
+                | "font/sfnt"
+                | "font/collection"
+                | "application/font-woff"
+                | "application/font-woff2"
+                | "application/x-font-woff"
+                | "application/x-font-ttf"
+                | "application/x-font-truetype"
+                | "application/x-font-opentype"
+                | "application/x-font-otf"
+                | "application/font-sfnt"
+                | "application/vnd.ms-fontobject"
+        ),
+        // `as=fetch` takes any type, and the other kinds have no `type` check.
+        _ => true,
+    }
+}
+
 /// The fetches the `Link` header `values` of a document response (from `base`) ask for, in order
 /// (`as=` picks a preload's destination as it does on a `<link>`; a preload whose `as` is missing
 /// or is not a destination this browser fetches is not fetched, as Fetch says). A link of several
@@ -151,17 +224,11 @@ pub(crate) fn link_header_fetches<'a>(values: impl Iterator<Item = &'a str>, bas
     for (target, params) in link_values(values) {
         let rel = link_param(params, "rel").unwrap_or_default();
         let has = |name: &str| rel.split_ascii_whitespace().any(|r| r.eq_ignore_ascii_case(name));
-        let as_dest = link_param(params, "as").map(str::to_ascii_lowercase);
         let kind = if has("modulepreload") {
             ResourceKind::ModuleScript
         } else if has("preload") {
-            match as_dest.as_deref() {
-                Some("script") => ResourceKind::Script,
-                Some("style") => ResourceKind::Stylesheet,
-                Some("font") => ResourceKind::Font,
-                Some("track") => ResourceKind::Track,
-                Some("fetch") => ResourceKind::Fetch,
-                Some("image") => ResourceKind::Image,
+            match preload_destination(link_param(params, "as")) {
+                Some(kind) if preload_type_supported(kind, link_param(params, "type")) => kind,
                 _ => continue,
             }
         } else if has("prefetch") {
@@ -473,15 +540,13 @@ impl Browser {
                     } else if !preload {
                         ResourceKind::Prefetch
                     } else {
-                        match attr("as").as_deref().map(str::to_ascii_lowercase).as_deref() {
-                            Some("script") => ResourceKind::Script,
-                            Some("style") => ResourceKind::Stylesheet,
-                            // Sec-Fetch-Dest font, track and "" (empty).
-                            Some("font") => ResourceKind::Font,
-                            Some("track") => ResourceKind::Track,
-                            Some("fetch") => ResourceKind::Fetch,
-                            _ => ResourceKind::Image,
+                        // An absent or unsupported `as`, or a `type` the destination does not
+                        // handle, fetches nothing: no request, no `load`, no `error`.
+                        let kind = preload_destination(attr("as").as_deref())?;
+                        if !preload_type_supported(kind, attr("type").as_deref()) {
+                            return None;
                         }
+                        kind
                     };
                     let integrity = attr("integrity").filter(|v| !pyro_webapi::sri::is_empty(v));
                     let referrer_policy = crate::loader::element_referrer_policy(&dom, node);
@@ -1087,6 +1152,38 @@ mod tests {
         assert_eq!(nonce.get(), None);
         nonce.note("abc");
         assert_eq!(nonce.get(), None);
+    }
+
+    #[test]
+    fn a_preload_fetches_only_a_known_destination_and_a_handled_type() {
+        use super::{preload_destination, preload_type_supported};
+        assert_eq!(preload_destination(Some("script")), Some(ResourceKind::Script));
+        assert_eq!(preload_destination(Some("StYlE")), Some(ResourceKind::Stylesheet));
+        assert_eq!(preload_destination(Some("IMAGE")), Some(ResourceKind::Image));
+        // U+017F is no ASCII `s`; audio, video, json and the rest are no preload destination here.
+        for as_ in [Some("\u{17f}cript"), Some("video"), Some("audio"), Some("json"), Some("document"), Some(""), None] {
+            assert_eq!(preload_destination(as_), None, "{as_:?}");
+        }
+        assert!(preload_type_supported(ResourceKind::Script, None));
+        assert!(preload_type_supported(ResourceKind::Script, Some("")));
+        assert!(preload_type_supported(ResourceKind::Script, Some("Text/JavaScript; charset=utf-8")));
+        assert!(!preload_type_supported(ResourceKind::Script, Some("text/not-javascript")));
+        assert!(!preload_type_supported(ResourceKind::Image, Some("not-a-mime")));
+        assert!(!preload_type_supported(ResourceKind::Image, Some("image/unknown")));
+        assert!(preload_type_supported(ResourceKind::Image, Some("image/png")));
+        assert!(preload_type_supported(ResourceKind::Font, Some("font/otf")));
+        assert!(!preload_type_supported(ResourceKind::Font, Some("font/not-a-font")));
+        assert!(preload_type_supported(ResourceKind::Stylesheet, Some("text/css")));
+        assert!(!preload_type_supported(ResourceKind::Stylesheet, Some("text/plain")));
+        assert!(preload_type_supported(ResourceKind::Track, Some("text/vtt")));
+        assert!(preload_type_supported(ResourceKind::Fetch, Some("anything/at-all")));
+        let base = url::Url::parse("https://example.test/").unwrap();
+        let links = link_header_fetches(
+            std::iter::once("</a.js>; rel=preload; as=script; type=text/foobar, </b.js>; rel=preload; as=script; type=text/javascript"),
+            &base,
+        );
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].href.as_deref(), Some("/b.js"));
     }
 
     #[test]
