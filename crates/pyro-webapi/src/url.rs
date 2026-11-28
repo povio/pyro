@@ -72,10 +72,12 @@ impl BlobUrlStore {
     pub(crate) fn get(&self, url: &str) -> Option<SharedBlob> {
         self.map().get(Self::key(url)).cloned()
     }
-    /// Removes the entry when the caller's origin and partition are its creator's.
+    /// Removes the entry when the caller's origin and partition are its creator's. `url` must be
+    /// the entry's exact URL: `revokeObjectURL(url + '#fragment')` revokes nothing (WPT
+    /// `FileAPI/url/resources/fetch-tests.js`, as Chrome), while a fetch of it with a fragment succeeds.
     pub(crate) fn remove(&self, url: &str, origin: &str, partition: &Option<String>) -> bool {
         let mut map = self.map();
-        let key = Self::key(url);
+        let key = url;
         if map.get(key).is_some_and(|entry| entry.origin == origin && entry.partition == *partition) {
             map.remove(key);
             return true;
@@ -319,8 +321,10 @@ mod store_tests {
         assert!(!store.remove(url, "https://b.test", &Some("https://a.test".into())));
         assert!(!store.remove(url, "https://a.test", &Some("https://c.test".into())));
         assert!(store.get(url).is_some());
-        // The fragment is not part of the key.
+        // A lookup ignores the fragment; a revoke needs the exact URL.
         assert!(store.get("blob:https://a.test/1#frag").is_some());
+        assert!(!store.remove("blob:https://a.test/1#frag", "https://a.test", &Some("https://a.test".into())));
+        assert!(store.get(url).is_some());
         assert_eq!(store.count_owner(7), 1);
         store.remove_owner(7);
         assert!(store.get(url).is_none());

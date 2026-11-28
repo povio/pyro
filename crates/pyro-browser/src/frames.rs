@@ -1803,8 +1803,22 @@ impl FrameHost {
         s: &pyro_js::Scope<'s>,
         key: FrameKey,
     ) -> pyro_js::JsResult<pyro_js::Value<'s>> {
+        if key.child.is_some() {
+            return Ok(s.null());
+        }
+        self.opener_window_as(s, key)
+    }
+
+    /// `window.opener` of this page's top-level window, as the window `mine` of this page (the realm
+    /// `s` runs in) reads it: `opener` is one of the properties a cross-origin window shows (a frame
+    /// of the popup reads its parent's).
+    pub(crate) fn opener_window_as<'s>(
+        self: &Rc<Self>,
+        s: &pyro_js::Scope<'s>,
+        mine: FrameKey,
+    ) -> pyro_js::JsResult<pyro_js::Value<'s>> {
         // A popup whose opener set `popup.opener = null` before it existed.
-        if key.child.is_some() || self.popup.borrow().as_ref().is_some_and(|t| t.opener_cleared()) {
+        if self.popup.borrow().as_ref().is_some_and(|t| t.opener_cleared()) {
             return Ok(s.null());
         }
         let Some(opener) = self.opener.borrow().as_ref().and_then(std::rc::Weak::upgrade) else { return Ok(s.null()) };
@@ -1813,16 +1827,16 @@ impl FrameHost {
             .get()
             .filter(|k| k.page == opener.page && opener.frame(*k).is_some())
             .unwrap_or_else(|| FrameKey::from(opener.page));
-        let (Some(mine), Some(theirs)) = (self.frame(key), opener.frame(target)) else { return Ok(s.null()) };
-        let same_origin = frames_same_origin(&mine, &theirs);
+        let (Some(mine_frame), Some(theirs)) = (self.frame(mine), opener.frame(target)) else { return Ok(s.null()) };
+        let same_origin = frames_same_origin(&mine_frame, &theirs);
         if same_origin {
-            let world = self.world_of(key, s.realm().id())?;
+            let world = self.world_of(mine, s.realm().id())?;
             let realm = opener.realm(target, world.as_deref())?;
             let scope = realm.scope()?;
             let value = pyro_js::Persistent::new(&scope, scope.global().value());
             return Ok(value.get(s));
         }
-        opener_proxy(s, &opener, target, Some((Rc::downgrade(self), key)))
+        opener_proxy(s, &opener, target, Some((Rc::downgrade(self), mine)))
     }
     pub fn relation<'s>(
         self: &Rc<Self>,
@@ -2234,7 +2248,10 @@ impl pyro_js::JsClass for CrossWindow {
                 ("top", Some(source)) => host.window_value(s, source, host.page.into())?,
                 ("length", _) => s.number(host.child_keys(w.target).len() as f64),
                 ("closed", _) => s.boolean(host.frame(w.target).is_none() || host.container_removed(w.target)),
-                // Not tracked across origins: a frame's window has none.
+                // A top-level window's opener, as a frame of its page (the popup's iframe reading
+                // `parent.opener`) sees it; a frame's own window has none, and a window of another
+                // page is not tracked.
+                ("opener", Some(source)) if w.target.child.is_none() => host.opener_window_as(s, source)?,
                 ("opener", _) => s.null(),
                 ("focus", _) => {
                     let weak = w.host.clone();
