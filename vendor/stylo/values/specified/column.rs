@@ -69,6 +69,10 @@ pub type ColumnCount = GenericColumnCount<PositiveInteger>;
 pub enum ColumnFill {
     Balance,
     Auto,
+    /// css-multicol-2 `balance-all`: balance every fragmentainer of a fragmented context, the
+    /// last one too. Outside paged output (the only fragmentation Pyro has besides columns) it is
+    /// `balance`: multicol layout reads it as that.
+    BalanceAll,
 }
 
 /// pyro: https://drafts.csswg.org/css-multicol-2/#cwr

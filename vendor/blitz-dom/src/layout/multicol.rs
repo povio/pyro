@@ -819,7 +819,10 @@ impl Multicol {
             },
             gap: style.get_position().column_gap.clone(),
             font_size: style.slow_clone_font_size().used_size().px(),
-            fill: column.column_fill,
+            fill: match column.column_fill {
+                ColumnFill::BalanceAll => ColumnFill::Balance,
+                other => other,
+            },
             rtl: style.clone_direction() == style::computed_values::direction::T::Rtl,
             height: match column.column_height {
                 LengthPercentageOrAuto::LengthPercentage(height) => Some(height.0.px()),
