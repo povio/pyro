@@ -2359,6 +2359,8 @@ fn install(s: &Scope<'_>, page: &Rc<PageDom>, global: &str) -> JsResult<()> {
             crate::audio_encoder::install_worker(s)?;
             crate::video_encoder::install_worker(s)?;
             crate::image_decoder::install_worker(s)?;
+            // `[Exposed=(Window,DedicatedWorker)]`.
+            crate::idle_detection::install_worker(s)?;
         }
         crate::storage_buckets::install_worker(s)?;
         // `[Exposed=(DedicatedWorker,SharedWorker,Window)]`.
