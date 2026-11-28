@@ -376,3 +376,27 @@ pub fn exposed_response_headers(headers: &HeaderMap, credentials: Credentials) -
     out.dedup();
     out
 }
+
+#[cfg(test)]
+mod preflight_tests {
+    use super::*;
+
+    fn get(destination: Destination, headers: &[(&'static str, &'static str)]) -> Request {
+        let mut req = Request::get(Url::parse("https://other.test/stream").unwrap(), destination);
+        for (name, value) in headers {
+            req.headers.insert(header::HeaderName::from_static(name), HeaderValue::from_static(value));
+        }
+        req
+    }
+
+    #[test]
+    fn only_the_headers_the_browser_adds_to_an_event_source_are_exempt() {
+        let own = [("last-event-id", "7"), ("cache-control", "no-cache")];
+        assert!(!needs_preflight(&get(Destination::EventSource, &own)));
+        // The same headers on a fetch() still preflight, and so does any other header on an EventSource.
+        assert!(needs_preflight(&get(Destination::Fetch, &own)));
+        assert!(needs_preflight(&get(Destination::EventSource, &[("last-event-id", "7"), ("x-custom", "1")])));
+        assert!(needs_preflight(&get(Destination::EventSource, &[("authorization", "x")])));
+        assert!(!needs_preflight(&get(Destination::EventSource, &[])));
+    }
+}
