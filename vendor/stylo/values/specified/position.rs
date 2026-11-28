@@ -2273,7 +2273,7 @@ impl Parse for ObjectFit {
             "scale-down" => ObjectFit::ScaleDown,
         };
         // The other half of `[contain | cover] || scale-down`, in either order.
-        let second = input.try_parse(|input| {
+        let second = input.try_parse(|input: &mut Parser<'_, '_>| -> Result<ObjectFit, ParseError> {
             try_match_ident_ignore_ascii_case! { input,
                 "contain" => Ok(ObjectFit::Contain),
                 "cover" => Ok(ObjectFit::Cover),

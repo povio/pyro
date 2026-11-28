@@ -1460,12 +1460,9 @@ bitflags! {
     Debug,
     Eq,
     MallocSizeOf,
-    Parse,
     PartialEq,
     Serialize,
     SpecifiedValueInfo,
-    ToCss,
-    ToComputedValue,
     ToResolvedValue,
     ToShmem,
     ToTyped,
@@ -1487,12 +1484,91 @@ bitflags! {
         const IDEOGRAPHIC_SPACE = 1 << 1;
         /// Phrase boundaries become virtual word separators first.
         const AUTO_PHRASE = 1 << 2;
+        /// Not a keyword: `auto-phrase` was written before the space keyword. The specified value
+        /// serializes in its authored order (CSSOM keeps the order of a `||` grammar); the computed
+        /// value drops this bit.
+        const AUTO_PHRASE_FIRST = 1 << 4;
     }
 }
 
 impl WordSpaceTransform {
-    fn validate_mixed_flags(&self) -> bool {
-        self.intersects(Self::SPACE | Self::IDEOGRAPHIC_SPACE) && !self.contains(Self::SPACE | Self::IDEOGRAPHIC_SPACE)
+    const KEYWORDS: Self = Self::SPACE.union(Self::IDEOGRAPHIC_SPACE).union(Self::AUTO_PHRASE);
+}
+
+impl Parse for WordSpaceTransform {
+    // none | [ space | ideographic-space ] || auto-phrase
+    fn parse(_: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
+        if input.try_parse(|i| i.expect_ident_matching("none")).is_ok() {
+            return Ok(Self::NONE);
+        }
+        let mut value = Self::NONE;
+        let mut first_is_phrase = false;
+        let mut count = 0;
+        while let Ok(flag) = input.try_parse(|i: &mut Parser<'_, '_>| -> Result<Self, ParseError> {
+            try_match_ident_ignore_ascii_case! { i,
+                "space" => Ok(Self::SPACE),
+                "ideographic-space" => Ok(Self::IDEOGRAPHIC_SPACE),
+                "auto-phrase" => Ok(Self::AUTO_PHRASE),
+            }
+        }) {
+            let is_phrase = flag == Self::AUTO_PHRASE;
+            if value.intersects(flag) || (!is_phrase && value.intersects(Self::SPACE | Self::IDEOGRAPHIC_SPACE)) {
+                return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
+            }
+            if count == 0 {
+                first_is_phrase = is_phrase;
+            }
+            count += 1;
+            value |= flag;
+        }
+        if count == 0 {
+            return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
+        }
+        if first_is_phrase && count == 2 {
+            value |= Self::AUTO_PHRASE_FIRST;
+        }
+        Ok(value)
+    }
+}
+
+impl ToCss for WordSpaceTransform {
+    fn to_css<W: Write>(&self, dest: &mut CssWriter<W>) -> fmt::Result {
+        if self.is_empty() {
+            return dest.write_str("none");
+        }
+        let space = if self.contains(Self::SPACE) {
+            Some("space")
+        } else if self.contains(Self::IDEOGRAPHIC_SPACE) {
+            Some("ideographic-space")
+        } else {
+            None
+        };
+        let phrase = self.contains(Self::AUTO_PHRASE).then_some("auto-phrase");
+        let (a, b) = if self.contains(Self::AUTO_PHRASE_FIRST) { (phrase, space) } else { (space, phrase) };
+        if let Some(a) = a {
+            dest.write_str(a)?;
+        }
+        if let (Some(_), Some(b)) = (a, b) {
+            dest.write_char(' ')?;
+            dest.write_str(b)?;
+        } else if let Some(b) = b {
+            dest.write_str(b)?;
+        }
+        Ok(())
+    }
+}
+
+impl ToComputedValue for WordSpaceTransform {
+    type ComputedValue = Self;
+
+    #[inline]
+    fn to_computed_value(&self, _: &Context) -> Self {
+        *self & Self::KEYWORDS
+    }
+
+    #[inline]
+    fn from_computed_value(computed: &Self) -> Self {
+        *computed
     }
 }
 
@@ -1505,12 +1581,9 @@ impl WordSpaceTransform {
     Debug,
     Eq,
     MallocSizeOf,
-    Parse,
     PartialEq,
     Serialize,
     SpecifiedValueInfo,
-    ToCss,
-    ToComputedValue,
     ToResolvedValue,
     ToShmem,
     ToTyped,
@@ -1534,12 +1607,102 @@ bitflags! {
         const ALLOW_END = 1 << 2;
         /// Closing punctuation at the end of an element's last line hangs.
         const LAST = 1 << 3;
+        /// Bits 4-6, not keywords: the index in `ORDERS` of the order the keywords were written in.
+        /// The specified value serializes in its authored order (CSSOM keeps the order of a `||`
+        /// grammar); the computed value drops them.
+        const ORDER_BITS = 0b111 << 4;
     }
 }
 
 impl HangingPunctuation {
-    fn validate_mixed_flags(&self) -> bool {
-        !self.contains(Self::FORCE_END | Self::ALLOW_END)
+    const KEYWORDS: Self = Self::FIRST.union(Self::FORCE_END).union(Self::ALLOW_END).union(Self::LAST);
+    /// The kinds of keyword, in the order they are written: 0 `first`, 1 `force-end | allow-end`,
+    /// 2 `last`.
+    const ORDERS: [[u8; 3]; 6] = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+}
+
+impl Parse for HangingPunctuation {
+    // none | [ first || [ force-end | allow-end ] || last ]
+    fn parse(_: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
+        if input.try_parse(|i| i.expect_ident_matching("none")).is_ok() {
+            return Ok(Self::NONE);
+        }
+        let mut value = Self::NONE;
+        // The kinds in the order written, then the missing ones in grammar order, to find the index.
+        let mut written = [3u8; 3];
+        let mut count = 0;
+        while let Ok(flag) = input.try_parse(|i: &mut Parser<'_, '_>| -> Result<Self, ParseError> {
+            try_match_ident_ignore_ascii_case! { i,
+                "first" => Ok(Self::FIRST),
+                "force-end" => Ok(Self::FORCE_END),
+                "allow-end" => Ok(Self::ALLOW_END),
+                "last" => Ok(Self::LAST),
+            }
+        }) {
+            let kind = if flag == Self::FIRST {
+                0
+            } else if flag == Self::LAST {
+                2
+            } else {
+                1
+            };
+            if written[..count].contains(&kind) {
+                return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
+            }
+            written[count] = kind;
+            count += 1;
+            value |= flag;
+        }
+        if count == 0 {
+            return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
+        }
+        for kind in 0..3u8 {
+            if !written[..count].contains(&kind) {
+                written[count] = kind;
+                count += 1;
+            }
+        }
+        let index = Self::ORDERS.iter().position(|order| *order == written).unwrap_or(0) as u8;
+        Ok(Self::from_bits_retain(value.bits() | (index << 4)))
+    }
+}
+
+impl ToCss for HangingPunctuation {
+    fn to_css<W: Write>(&self, dest: &mut CssWriter<W>) -> fmt::Result {
+        if (*self & Self::KEYWORDS).is_empty() {
+            return dest.write_str("none");
+        }
+        let order = Self::ORDERS[(((*self & Self::ORDER_BITS).bits() >> 4) as usize).min(5)];
+        let mut first = true;
+        for kind in order {
+            let word = match kind {
+                0 if self.contains(Self::FIRST) => "first",
+                1 if self.contains(Self::FORCE_END) => "force-end",
+                1 if self.contains(Self::ALLOW_END) => "allow-end",
+                2 if self.contains(Self::LAST) => "last",
+                _ => continue,
+            };
+            if !first {
+                dest.write_char(' ')?;
+            }
+            first = false;
+            dest.write_str(word)?;
+        }
+        Ok(())
+    }
+}
+
+impl ToComputedValue for HangingPunctuation {
+    type ComputedValue = Self;
+
+    #[inline]
+    fn to_computed_value(&self, _: &Context) -> Self {
+        *self & Self::KEYWORDS
+    }
+
+    #[inline]
+    fn from_computed_value(computed: &Self) -> Self {
+        *computed
     }
 }
 
