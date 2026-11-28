@@ -74,9 +74,10 @@
     return q;
   }
   class VideoPlaybackQuality {
-    constructor(token, creationTime, total) {
-      if (token !== secret) throw illegal();
-      qualities.set(this, { creationTime, total });
+    // Not constructible by script: no declared parameters (the interface object's length is 0).
+    constructor(...args) {
+      if (args[0] !== secret) throw illegal();
+      qualities.set(this, { creationTime: args[1], total: args[2] });
     }
     get creationTime() { return qualityOf(this).creationTime; }
     get droppedVideoFrames() { qualityOf(this); return 0; }

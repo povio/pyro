@@ -689,7 +689,7 @@ impl JsClass for Navigator {
             }
             Ok(s.boolean(p.has_sticky_activation()))
         });
-        def.method("requestMediaKeySystemAccess", 2, |s, p, a| crate::eme::request_access(s, p, a.len(), a.get(0), a.get(1)));
+        def.promise_method("requestMediaKeySystemAccess", 2, |s, p, a| crate::eme::request_access(s, p, a.len(), a.get(0), a.get(1)));
     }
 }
 

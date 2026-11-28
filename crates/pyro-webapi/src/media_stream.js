@@ -1168,6 +1168,17 @@
   // The ids `enumerateDevices()` currently gives the audio outputs (none until a device kind was exposed),
   // for Web Audio's `sinkId` validation.
   const outputDeviceIds = () => enumerate().filter((d) => d.kind === 'audiooutput').map((d) => d.deviceId).filter((id) => id !== '');
+  // HTMLMediaElement.sinkId / setSinkId() (Audio Output Devices): the choice is only recorded, an element
+  // has no real output device here. An unknown id rejects NotFoundError; the new value is set in a task.
+  const mediaSinks = new WeakMap();
+  const mediaSinkId = (el) => mediaSinks.get(el) || '';
+  const mediaSetSinkId = (el, sinkId) => {
+    const id = `${sinkId}`;
+    if (id !== '' && !outputDeviceIds().includes(id)) {
+      return PromiseC.reject(new DOMExceptionC('The device was not found.', 'NotFoundError'));
+    }
+    return new PromiseC((resolve) => setTimeoutC(() => { mediaSinks.set(el, id); resolve(); }, 0));
+  };
   const supportedConstraints = () => {
     const o = {};
     for (const name of SUPPORTED) o[name] = true;
@@ -1412,6 +1423,6 @@
     MediaStreamTrackVideoStats, MediaStreamTrackAudioStats,
     MediaDeviceInfo, InputDeviceInfo, ImageCapture,
     captureCanvas, captureElement, getUserMedia, enumerate, supportedConstraints, streamInfo, attachElement,
-    makeTrack, trackSource, outputDeviceIds,
+    makeTrack, trackSource, outputDeviceIds, mediaSinkId, mediaSetSinkId,
   };
 });

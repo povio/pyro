@@ -1046,13 +1046,15 @@ fn run_animation_frame(scope: &Scope<'_>, browser: &Browser) {
     // pyro: the `contentvisibilityautostatechange` events of the relevance the frame determined,
     // before its callbacks (CSS Contain 2 § 4.1; none, and no layout, without a listener).
     pyro_webapi::layout_api::content_visibility_events(&w.target.page);
+    clear_frame_timers(w);
+    let now_ms = w.now_ms();
+    // HTML video frame callbacks run before the animation frame callbacks, and an animation frame
+    // callback they request runs in this same frame (with the same time).
+    pyro_webapi::media::run_video_frame_callbacks(&w.target.page, now_ms);
     let (handles, native): (Vec<u32>, _) = {
-        clear_frame_timers(w);
         let mut frame = w.animation.borrow_mut();
         (frame.callbacks.iter().map(|(h, _, _)| *h).collect(), std::mem::take(&mut frame.native_callbacks))
     };
-    // HTML video frame callbacks run before the animation frame callbacks.
-    pyro_webapi::media::run_video_frame_callbacks(&w.target.page, now_ms);
     let now = scope.number(now_ms);
     let mut suppressed = false;
     let outer_attribution = pyro_runtime::ambient();

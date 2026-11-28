@@ -160,6 +160,8 @@
       if (system === '') throw new TypeErrorC(`${what}: The key system provided is empty.`);
       const candidates = sequence(configs, toConfiguration, what);
       if (!candidates.length) throw new TypeErrorC(`${what}: The supportedConfigurations parameter is empty.`);
+      // Permissions Policy "encrypted-media" (allowlist 'self' by default): a cross-origin frame is refused.
+      if (!native.policy()) throw dom("Access to the requested key system is disallowed by permissions policy 'encrypted-media'.", 'SecurityError');
       if (system !== KEY_SYSTEM) throw dom('The key system specified is not supported.', 'NotSupportedError');
       // An opaque origin (a sandboxed frame) may not use EME.
       if (native.opaque()) throw dom('EME is not available to an opaque origin.', 'SecurityError');
@@ -370,7 +372,8 @@
     }
     get sessionId() { return state(sessions, this).id; }
     get expiration() { state(sessions, this); return NaN; }
-    get closed() { return state(sessions, this).closed; }
+    // A promise attribute rejects (instead of throwing) for a receiver that is not a session.
+    get closed() { const s = sessions.get(this); return s ? s.closed : reject(new TypeErrorC('Illegal invocation')); }
     get keyStatuses() { return state(sessions, this).map; }
     generateRequest(initDataType, initData) {
       try {
@@ -468,20 +471,23 @@
   // ---- event handler attributes --------------------------------------------------------------------
   function handler(proto, type, owners) {
     const handlers = new WeakMap();
-    define(proto, 'on' + type, { enumerable: true, configurable: true,
-      get() { state(owners, this); return handlers.get(this)?.value ?? null; },
-      set(v) {
-        state(owners, this);
-        const old = handlers.get(this);
-        if (typeof v !== 'function') {
-          if (old) { this.removeEventListener(type, old.fn); handlers.delete(this); }
-        } else if (old) old.value = v;
-        else {
-          const entry = { value: v, fn: e => apply(entry.value, this, [e]) };
-          handlers.set(this, entry);
-          this.addEventListener(type, entry.fn);
-        }
-      } });
+    const getter = function () { state(owners, this); return handlers.get(this)?.value ?? null; };
+    const setter = function (v) {
+      state(owners, this);
+      const old = handlers.get(this);
+      if (typeof v !== 'function') {
+        if (old) { this.removeEventListener(type, old.fn); handlers.delete(this); }
+      } else if (old) old.value = v;
+      else {
+        const entry = { value: v, fn: e => apply(entry.value, this, [e]) };
+        handlers.set(this, entry);
+        this.addEventListener(type, entry.fn);
+      }
+    };
+    // Web IDL names an attribute's accessors "get <name>" / "set <name>".
+    define(getter, 'name', { value: 'get on' + type, configurable: true });
+    define(setter, 'name', { value: 'set on' + type, configurable: true });
+    define(proto, 'on' + type, { enumerable: true, configurable: true, get: getter, set: setter });
   }
   handler(MediaKeySession.prototype, 'keystatuseschange', sessions);
   handler(MediaKeySession.prototype, 'message', sessions);

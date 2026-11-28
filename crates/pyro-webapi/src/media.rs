@@ -165,6 +165,9 @@ struct MediaState {
     mse: Option<mse_playback::Attachment>,
     /// `requestVideoFrameCallback` callbacks: handle, realm, callback.
     frame_callbacks: Vec<(u32, WeakRealm, Persistent)>,
+    /// The handles of the batch being run that did not run yet: a callback cancelled by an earlier one of
+    /// the same batch is dropped from here and does not run (HTML "run the video frame request callbacks").
+    running_callbacks: Vec<u32>,
     next_frame_callback: u32,
     /// The frame (its index, or the position for a video without a
     /// decoder) last presented to frame callbacks, and how many were.
@@ -244,6 +247,7 @@ impl Default for MediaState {
             frames: None,
             mse: None,
             frame_callbacks: Vec::new(),
+            running_callbacks: Vec::new(),
             next_frame_callback: 1,
             presented: None,
             presented_frames: 0,
@@ -1834,10 +1838,20 @@ pub fn run_video_frame_callbacks(page: &Rc<PageDom>, now_ms: f64) {
             }
             st.presented = Some(key);
             st.presented_frames += 1;
-            Some((std::mem::take(&mut st.frame_callbacks), st.presented_frames))
+            let batch = std::mem::take(&mut st.frame_callbacks);
+            st.running_callbacks = batch.iter().map(|(handle, _, _)| *handle).collect();
+            Some((batch, st.presented_frames))
         });
         let Some((callbacks, presented)) = due else { continue };
-        for (_, realm, callback) in callbacks {
+        for (handle, realm, callback) in callbacks {
+            // Cancelled by a callback that ran earlier in this batch.
+            if !with(page, node, |st| {
+                let before = st.running_callbacks.len();
+                st.running_callbacks.retain(|h| *h != handle);
+                st.running_callbacks.len() != before
+            }) {
+                continue;
+            }
             let Some(realm) = realm.upgrade() else { continue };
             let Ok(s) = realm.scope() else { continue };
             let call = || -> JsResult<()> {
@@ -2160,6 +2174,16 @@ pub(crate) fn define(def: &mut ClassDef<HtmlMediaElement>) {
         let wrapper = node_value(s, n.page(), Some(n.id))?;
         crate::media_stream::stream_helper(s, n.page(), "captureElement", &[wrapper])
     });
+    // Audio Output Devices: the element's recorded output device (media_stream.js).
+    def.getter("sinkId", |s, n| {
+        let wrapper = node_value(s, n.page(), Some(n.id))?;
+        crate::media_stream::stream_helper(s, n.page(), "mediaSinkId", &[wrapper])
+    });
+    def.method("setSinkId", 1, |s, n, a| {
+        a.require(1, "HTMLMediaElement.setSinkId")?;
+        let wrapper = node_value(s, n.page(), Some(n.id))?;
+        crate::media_stream::stream_helper(s, n.page(), "mediaSetSinkId", &[wrapper, a.get(0)])
+    });
     def.accessor(
         "onencrypted",
         |s, n| crate::target::event_handler(s, &n.target, "encrypted"),
@@ -2171,7 +2195,7 @@ pub(crate) fn define(def: &mut ClassDef<HtmlMediaElement>) {
         |s, n, v| crate::target::set_event_handler(s, &n.target, "waitingforkey", v),
     );
     def.getter("mediaKeys", |s, n| crate::eme::media_keys(s, n.page(), n.id));
-    def.method("setMediaKeys", 1, |s, n, a| {
+    def.promise_method("setMediaKeys", 1, |s, n, a| {
         let page = page_rc(n);
         crate::eme::set_media_keys(s, &page, n.id, a.get(0), a.len())
     });
@@ -2281,8 +2305,11 @@ pub(crate) fn define_video(def: &mut ClassDef<crate::html::HtmlVideoElement>) {
     def.method("cancelVideoFrameCallback", 1, |s, n, a| {
         a.require(1, "HTMLVideoElement.cancelVideoFrameCallback")?;
         let handle = a.get(0).to_number()?;
-        if peek(n.page(), n.id, |st| !st.frame_callbacks.is_empty()) {
-            with(n.page(), n.id, |st| st.frame_callbacks.retain(|(h, _, _)| f64::from(*h) != handle));
+        if peek(n.page(), n.id, |st| !st.frame_callbacks.is_empty() || !st.running_callbacks.is_empty()) {
+            with(n.page(), n.id, |st| {
+                st.frame_callbacks.retain(|(h, _, _)| f64::from(*h) != handle);
+                st.running_callbacks.retain(|h| f64::from(*h) != handle);
+            });
         }
         Ok(s.undefined())
     });
