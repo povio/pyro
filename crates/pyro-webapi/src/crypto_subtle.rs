@@ -19,6 +19,7 @@ use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha384, Sha512};
 
 mod keccak;
+mod ocb;
 pub(crate) mod public_key;
 mod rsa;
 
@@ -875,6 +876,17 @@ pub(crate) fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
             &bytes_arg(s, a.get(2))?,
             &bytes_arg(s, a.get(3))?,
             &bytes_arg(s, a.get(4))?,
+            u32_arg(a.get(5))? as usize,
+        )?;
+        buffer(s, &out)
+    });
+    native!("aesOcb", |s, a| {
+        let out = ocb::ocb(
+            &Aes::new(&bytes_arg(s, a.get(1))?)?,
+            a.get(0).to_bool(),
+            &bytes_arg(s, a.get(2))?,
+            &bytes_arg(s, a.get(4))?,
+            &bytes_arg(s, a.get(3))?,
             u32_arg(a.get(5))? as usize,
         )?;
         buffer(s, &out)

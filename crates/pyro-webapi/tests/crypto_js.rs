@@ -149,6 +149,30 @@ fn keccak_digests_and_kmac_match_reference_vectors() {
 }
 
 #[test]
+fn aes_ocb_matches_rfc_7253_and_rejects_bad_parameters() {
+    let server = Server::new();
+    let env = Env::new(&server.url);
+    let out = run(
+        &env,
+        r#"const s=crypto.subtle, out=[];
+        const key=await s.importKey('raw-secret',unhex('000102030405060708090a0b0c0d0e0f'),'AES-OCB',true,['encrypt','decrypt']);
+        const iv=unhex('bbaa99887766554433221101'), ad=unhex('0001020304050607'), alg={name:'AES-OCB',iv,additionalData:ad,tagLength:128};
+        const sealed=await s.encrypt(alg,key,ad);
+        out.push(hex(sealed), hex(await s.decrypt(alg,key,sealed)), key.algorithm.length, (await s.exportKey('jwk',key)).alg);
+        const forged=new Uint8Array(sealed); forged[0]^=1;
+        out.push(await fails(s.decrypt(alg,key,forged)), await fails(s.decrypt(alg,key,sealed.slice(0,8))),
+          await fails(s.encrypt({...alg,iv:new Uint8Array(16)},key,ad)), await fails(s.encrypt({...alg,tagLength:95},key,ad)),
+          await fails(s.importKey('raw',new Uint8Array(16),'AES-OCB',true,['encrypt'])));
+        return out.join('|');"#,
+    );
+    assert_eq!(
+        out,
+        "6820b3657b6f615a5725bda0d3b4eb3a257c9af1f8f03009|0001020304050607|128|A128OCB|\
+         OperationError|OperationError|OperationError|OperationError|NotSupportedError"
+    );
+}
+
+#[test]
 fn subtle_reports_spec_error_names_in_spec_order() {
     let server = Server::new();
     let env = Env::new(&server.url);

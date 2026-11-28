@@ -173,14 +173,14 @@
   // ----- Algorithm normalization -----------------------------------------
 
   const CHACHA = 'ChaCha20-Poly1305';
-  const AES = ['AES-CTR', 'AES-CBC', 'AES-GCM', 'AES-KW'];
+  const AES = ['AES-CTR', 'AES-CBC', 'AES-GCM', 'AES-KW', 'AES-OCB'];
   const RSA = ['RSASSA-PKCS1-v1_5', 'RSA-PSS', 'RSA-OAEP'];
   const ASYMMETRIC = [...RSA, 'ECDSA', 'ECDH', 'Ed25519', 'X25519'];
   const SHA = ['SHA-1', 'SHA-256', 'SHA-384', 'SHA-512'];
   const KMAC = ['KMAC128', 'KMAC256'];
   const isKmac = (name) => name === 'KMAC128' || name === 'KMAC256';
   // Algorithms whose secret keys use "raw-secret" (not "raw") as their raw format.
-  const rawSecretOnly = (name) => name === CHACHA || isKmac(name);
+  const rawSecretOnly = (name) => name === CHACHA || name === 'AES-OCB' || isKmac(name);
   // The Keccak digests of the Modern Algorithms spec; their parameters are dictionaries.
   const XOF = { 'SHA3-256': '', 'SHA3-384': '', 'SHA3-512': '', cSHAKE128: 'CShakeParams', cSHAKE256: 'CShakeParams',
     TurboSHAKE128: 'TurboShakeParams', TurboSHAKE256: 'TurboShakeParams', KT128: 'KangarooTwelveParams', KT256: 'KangarooTwelveParams' };
@@ -189,7 +189,7 @@
     for (const name of names) out[name] = type;
     return out;
   };
-  const cipher = { [CHACHA]: 'AeadParams', 'RSA-OAEP': 'RsaOaepParams', 'AES-CTR': 'AesCtrParams', 'AES-CBC': 'AesCbcParams', 'AES-GCM': 'AesGcmParams' };
+  const cipher = { [CHACHA]: 'AeadParams', 'RSA-OAEP': 'RsaOaepParams', 'AES-CTR': 'AesCtrParams', 'AES-CBC': 'AesCbcParams', 'AES-GCM': 'AesGcmParams', 'AES-OCB': 'AeadParams' };
   const signer = { 'RSASSA-PKCS1-v1_5': '', 'RSA-PSS': 'RsaPssParams', ECDSA: 'EcdsaParams', Ed25519: '', HMAC: '', ...map(KMAC, 'KmacParams') };
   const REGISTRY = {
     encrypt: cipher,
@@ -405,6 +405,7 @@
     'AES-CTR': ['encrypt', 'decrypt', 'wrapKey', 'unwrapKey'],
     'AES-CBC': ['encrypt', 'decrypt', 'wrapKey', 'unwrapKey'],
     'AES-GCM': ['encrypt', 'decrypt', 'wrapKey', 'unwrapKey'],
+    'AES-OCB': ['encrypt', 'decrypt', 'wrapKey', 'unwrapKey'],
     'AES-KW': ['wrapKey', 'unwrapKey'],
     HMAC: ['sign', 'verify'],
     KMAC128: ['sign', 'verify'],
@@ -686,6 +687,7 @@
   }
 
   const TAG_LENGTHS = [32, 64, 96, 104, 112, 120, 128];
+  const OCB_TAG_LENGTHS = [64, 96, 128];
   function validateCipher(n) {
     switch (n.name) {
       case CHACHA:
@@ -698,6 +700,10 @@
       case 'AES-CTR':
         if (n.counter.length !== 16) throw operation('The AES-CTR counter must be 16 bytes');
         if (n.length === 0 || n.length > 128) throw operation('The AES-CTR length must be between 1 and 128');
+        break;
+      case 'AES-OCB':
+        if (n.iv.length < 1 || n.iv.length > 15) throw operation('The AES-OCB iv must be 1 to 15 bytes');
+        if (n.tagLength !== undefined && !has(OCB_TAG_LENGTHS, n.tagLength)) throw operation(`${n.tagLength} is not a valid AES-OCB tag length`);
         break;
       case 'AES-GCM':
         if (!n.iv.length) throw operation('The AES-GCM iv must not be empty');
@@ -719,6 +725,8 @@
         const tagLength = normalized.tagLength === undefined ? 128 : normalized.tagLength;
         return N.aesGcm(encrypt, k.material, normalized.iv, bytes, normalized.additionalData || new Uint8ArrayC(0), tagLength >> 3);
       }
+      case 'AES-OCB':
+        return N.aesOcb(encrypt, k.material, normalized.iv, bytes, normalized.additionalData || new Uint8ArrayC(0), (normalized.tagLength === undefined ? 128 : normalized.tagLength) >> 3);
       case 'RSA-OAEP':
         if (k.type !== (encrypt ? 'public' : 'private')) throw access(`RSA-OAEP ${encrypt ? 'encryption' : 'decryption'} needs a ${encrypt ? 'public' : 'private'} key`);
         return N.rsaOaep(encrypt, k.alg.hash, normalized.label || new Uint8ArrayC(0), k.material, bytes);
