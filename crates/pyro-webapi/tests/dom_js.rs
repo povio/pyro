@@ -6384,7 +6384,10 @@ fn intersection_observer_fractional_full_containment_is_exact_and_partial_clippi
     eval(&e.main, "clipper.style.width='30px'");
     e.page.after_task();
     tasks.drain();
-    assert_eq!(eval(&e.main, "records.length===2 && records[1].isIntersecting && records[1].intersectionRatio>0 && records[1].intersectionRatio<1 && records[1].intersectionRect.width===30"), "true");
+    // Below the only threshold (1) the target overlaps the root but `isIntersecting` is false: it needs
+    // the ratio to reach the first threshold (WPT intersection-observer/isIntersecting-threshold.html, as
+    // Chrome); the notification is still the crossing of that threshold.
+    assert_eq!(eval(&e.main, "records.length===2 && !records[1].isIntersecting && records[1].intersectionRatio>0 && records[1].intersectionRatio<1 && records[1].intersectionRect.width===30"), "true");
 
     eval(&e.main, "clipper.style.width='208px'");
     e.page.after_task();
