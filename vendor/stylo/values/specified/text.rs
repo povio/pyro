@@ -1286,10 +1286,17 @@ pub enum RubyPosition {
     AlternateUnder,
     Over,
     Under,
+    /// css-ruby-1 `inter-character`: the annotation sits on the right of the base in every writing
+    /// mode (horizontal included). Layout places it as `over`, which is the right side in vertical
+    /// text; the horizontal right-side placement is not implemented.
+    InterCharacter,
 }
 
 impl Parse for RubyPosition {
     fn parse(_context: &ParserContext, input: &mut Parser) -> Result<RubyPosition, ParseError> {
+        if input.try_parse(|i| i.expect_ident_matching("inter-character")).is_ok() {
+            return Ok(RubyPosition::InterCharacter);
+        }
         // Parse alternate before
         let alternate = input
             .try_parse(|i| i.expect_ident_matching("alternate"))
@@ -1327,13 +1334,14 @@ impl ToCss for RubyPosition {
             RubyPosition::AlternateUnder => "alternate under",
             RubyPosition::Over => "over",
             RubyPosition::Under => "under",
+            RubyPosition::InterCharacter => "inter-character",
         })
     }
 }
 
 impl SpecifiedValueInfo for RubyPosition {
     fn collect_completion_keywords(f: KeywordsCollectFn) {
-        f(&["alternate", "over", "under"])
+        f(&["alternate", "over", "under", "inter-character"])
     }
 }
 
