@@ -1591,13 +1591,21 @@ fn register(
     // `new Worker`: `worker-src`, then `child-src`, `script-src`, `default-src`. A blocked script
     // is a SecurityError (Chrome) and the violation is reported at the document. The script
     // fetch's own redirects are an error mode here, so no guard is needed past this check.
-    if crate::csp::check_request(
-        page,
-        pyro_net::csp::CspRequest::new(script_url.clone(), pyro_net::csp::RequestDest::ServiceWorker),
-        None,
-    )
-    .is_err()
-    {
+    // The creator's `Connection-Allowlist` is not part of this check: it governs the script's
+    // fetch (`allowlist_guard` in `update`), which fails the registration with a TypeError.
+    let blocked = crate::csp::policy_list(page).is_some_and(|list| {
+        let mut policies = (*list).clone();
+        policies.allowlist = None;
+        !policies.is_empty()
+            && crate::csp::check_request_with(
+                page,
+                std::sync::Arc::new(policies),
+                pyro_net::csp::CspRequest::new(script_url.clone(), pyro_net::csp::RequestDest::ServiceWorker),
+                None,
+            )
+            .is_err()
+    });
+    if blocked {
         return Err(JsError::dom(
             "SecurityError",
             format!(
