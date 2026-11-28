@@ -3818,6 +3818,7 @@ simple_class!(HtmlMediaElement, "HTMLMediaElement", HtmlElement, |def| {
     reflect_bool!(def, "loop", "loop");
     reflect_bool!(def, "controls", "controls");
     reflect_bool!(def, "defaultMuted", "muted");
+    reflect_bool!(def, "disableRemotePlayback", "disableremoteplayback");
     reflect_cors!(def, "crossOrigin", "crossorigin");
     reflect_enum!(def, "loading", "loading", LOADING);
     reflect_tokens!(def, "controlsList", "controlslist");

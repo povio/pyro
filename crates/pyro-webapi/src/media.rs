@@ -2005,6 +2005,8 @@ pub(crate) fn define(def: &mut ClassDef<HtmlMediaElement>) {
         });
         time_ranges(s, n, &ranges)
     });
+    // Remote Playback: `[SameObject] readonly attribute RemotePlayback remote` (remote_playback.js).
+    def.getter("remote", |s, n| crate::remote_playback::remote(s, n));
     def.getter("textTracks", |s, n| crate::text_tracks::element_helper(s, n, "syncMedia", &[]));
     def.method("addTextTrack", 1, |s, n, a| {
         a.require(1, "addTextTrack")?;
