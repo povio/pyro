@@ -482,10 +482,6 @@ impl TimingRules {
         }
         let Some(scopes) = self.keyframe_scopes.get(name) else { return true };
         let Ok(idx) = dom.check(el) else { return true };
-        // (A shadow host also sees its own shadow tree's names: its `:host` rules are that tree's.)
-        if dom.shadow_root(el).ok().flatten().is_some_and(|shadow| scopes.contains(&shadow)) {
-            return true;
-        }
         let mut tree = dom.id_of(dom.root_idx(idx));
         loop {
             if scopes.contains(&tree) {

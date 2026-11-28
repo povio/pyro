@@ -696,7 +696,17 @@ impl BaseDocument {
             flags: style.flags.for_cascade_inputs(),
             included_cascade_flags: RuleCascadeFlags::STARTING_STYLE,
         };
-        let starting = resolver.cascade_style_and_visited_with_default_parents(inputs).0;
+        let mut starting = resolver.cascade_style_and_visited_with_default_parents(inputs).0;
+        // pyro: a `<legend>`'s `display` is blockified (as Chrome does): so is its starting style, or
+        // `display: inline` in `@starting-style` would start a transition (WPT css-transitions
+        // starting-style-adjustment).
+        if node.data.downcast_element().is_some_and(|el| el.name.local == markup5ever::local_name!("legend")) {
+            let display = *starting.get_box().get_display();
+            let block = display.equivalent_block_display(false);
+            if display != block {
+                ServoArc::make_mut(&mut starting).mutate_box().set_adjusted_display(block, false);
+            }
+        }
         (!starting.get_box().display.is_none()).then_some(starting)
     }
 
