@@ -311,6 +311,13 @@ pub struct PageNav {
     /// Script navigations queued ([`PageNav::navigate`]) whose task has not
     /// run yet.
     queued_navigations: Rc<Cell<u32>>,
+    /// `javascript:` URL navigations this document asked for (a link, a form) whose task has not run
+    /// yet: its `load` waits for them ([`PageNav::javascript_urls_queued`]).
+    queued_javascript_urls: Cell<u32>,
+    /// The next push to the current entry's own URL stays a push: its initiator is of another
+    /// origin than the document, which cannot see that URL (HTML "navigate" only converts a same-origin
+    /// initiator's). Taken by the commit.
+    push_same_url: Cell<bool>,
     /// Iframe attribute processings queued for this frame, and run
     /// (`FrameHost::queue_attributes`).
     pub(crate) attributes_queued: Cell<u64>,
@@ -440,6 +447,8 @@ impl PageNav {
             rate_limit: Cell::new((Instant::now(), 0)),
             joint,
             queued_navigations: Rc::new(Cell::new(0)),
+            queued_javascript_urls: Cell::new(0),
+            push_same_url: Cell::new(false),
             attributes_queued: Cell::new(0),
             attributes_run: Cell::new(0),
             lazy_cancel_limit: Cell::new(None),
@@ -658,7 +667,8 @@ impl PageNav {
         let id = st.next_entry_id();
         // A push to the current entry's URL replaces it (HTML navigate step:
         // "url equals the active document's URL" -> replace).
-        let same_url = st.entries.get(st.index).is_some_and(|e| e.url == entry_url);
+        let keeps_push = self.push_same_url.take();
+        let same_url = !keeps_push && st.entries.get(st.index).is_some_and(|e| e.url == entry_url);
         let replaces = matches!(history, HistoryHandling::Replace) || same_url;
         let key = match st.entries.get(st.index) {
             Some(current) if replaces => current.key,
@@ -1136,6 +1146,29 @@ impl PageNav {
         self.queued_navigations.set(self.queued_navigations.get().saturating_sub(1));
     }
 
+    /// A `javascript:` URL navigation this document asked for was queued (`javascript_url_ran` when
+    /// its task starts).
+    pub(crate) fn queue_javascript_url(&self) {
+        self.queued_javascript_urls.set(self.queued_javascript_urls.get().saturating_add(1));
+    }
+
+    pub(crate) fn javascript_url_ran(&self) {
+        self.queued_javascript_urls.set(self.queued_javascript_urls.get().saturating_sub(1));
+    }
+
+    /// HTML "navigate" to a `javascript:` URL queues a task that runs the script and "navigates" to its
+    /// result: the document that asked for it (a link click or form submission while it parses) has not
+    /// finished loading before that task ran, as in Chrome (WPT navigating-across-documents/013, 015).
+    pub(crate) fn javascript_urls_queued(&self) -> bool {
+        self.queued_javascript_urls.get() > 0
+    }
+
+    /// Marks the navigation about to begin as one whose initiator cannot see the document's URL: it
+    /// does not become a replace for being to that URL.
+    pub(crate) fn keep_push_to_same_url(&self) {
+        self.push_same_url.set(true);
+    }
+
     pub(crate) fn leaving_document(&self) -> bool {
         self.queued_navigations.get() > 0 && !self.is_first_blank()
     }
@@ -1275,7 +1308,7 @@ impl PageNav {
                 (t >= 0 && t < steps.len() as i128).then(|| steps[t as usize])
             })
         };
-        let Some(target) = target else { return };
+        // (None: no such step now; a traversal queued before this one may make one by then, see below.)
         let traversals = joint.traversals.get();
         let source = (self.page, self.frame_id.clone());
         self.sched.post(TaskSource::Navigation, move |b| {
@@ -1284,13 +1317,28 @@ impl PageNav {
             // target step is still in the history (a push may have pruned it). A traversal
             // applied since, or one still loading another document, wins: of `go(-3); go(-2)`
             // (or `back(); forward()`) in one task the first wins, as in Chrome.
-            if joint.traversals.get() != traversals {
-                return;
-            }
             let members = joint.members();
             if members.iter().any(|m| m.traversal_pending(m.state.borrow().doc_seq)) {
                 return;
             }
+            // A traversal applied since that has no document to load (a same-document one) is over:
+            // HTML's session history traversal queue runs this one after it, and its target step
+            // is counted from where the history stands then ("target step calculation for the
+            // second traversal takes place after the first is finished": WPT
+            // the-history-interface/004, same-document-traversal-same-document-traversal-*).
+            let target = if joint.traversals.get() != traversals || target.is_none() {
+                let steps = JointHistory::steps(&members);
+                let now = joint.current.get();
+                match steps.iter().rposition(|s| *s <= now).and_then(|p| {
+                    let t = p as i128 + i128::from(delta);
+                    (t >= 0 && t < steps.len() as i128).then(|| steps[t as usize])
+                }) {
+                    Some(step) => step,
+                    None => return,
+                }
+            } else {
+                target.expect("a target was computed when the traversal was asked for")
+            };
             if !JointHistory::steps(&members).contains(&target) {
                 return;
             }
@@ -1330,7 +1378,7 @@ impl PageNav {
                 return;
             }
             let prev = joint.current.replace(target);
-            joint.traversals.set(traversals + 1);
+            joint.traversals.set(joint.traversals.get() + 1);
             for (nav, (index, entry, current_doc)) in changes {
                 apply_traversal(b, nav.page, &nav.frame_id, index, entry, current_doc, prev);
             }

@@ -2624,6 +2624,14 @@ impl Browser {
                 } else {
                     HistoryHandling::Replace
                 };
+                // HTML "navigate": a push to the document's own URL becomes a replace only for an
+                // initiator of the same origin, which can see that URL (WPT navigating-across-documents/
+                // navigate-cross-origin-iframe-to-same-url).
+                if handling == HistoryHandling::Push && parent.origin != frame.origin {
+                    if let Some(nav) = host.nav(key) {
+                        nav.keep_push_to_same_url();
+                    }
+                }
                 self.navigate_frame_with_handling(
                     key,
                     NavigateOpts {

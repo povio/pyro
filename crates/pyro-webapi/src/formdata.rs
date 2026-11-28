@@ -487,7 +487,12 @@ pub(crate) fn form_submission(
         .any(|t| t.eq_ignore_ascii_case("noreferrer"))
         .then_some(pyro_net::ReferrerPolicy::NoReferrer);
     if method == "GET" {
-        url.set_query(Some(&urlencode(&entries, enc)));
+        // HTML "submit": a `javascript:` action plans a navigation to the URL as it is; mutating it
+        // with the form data would append `?` to the script (a syntax error: WPT
+        // navigating-across-documents/014).
+        if url.scheme() != "javascript" {
+            url.set_query(Some(&urlencode(&entries, enc)));
+        }
         let popup = crate::window::element_popup_ticket(page, target.as_deref(), noopener);
         return Some(NavigationRequest {
             url: url.to_string(),

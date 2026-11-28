@@ -5280,6 +5280,10 @@ impl Browser {
         {
             return;
         }
+        // A `javascript:` URL navigation the document asked for runs before its `load`.
+        if self.doc(page).is_some_and(|d| d.nav.javascript_urls_queued()) {
+            return;
+        }
         let Some(host) = self.page(page.page).map(|p| p.frames.clone()) else { return };
         if host
             .child_keys(page)

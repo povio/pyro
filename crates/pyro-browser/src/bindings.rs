@@ -1133,6 +1133,12 @@ impl Hooks {
         let target_started = target_started.and_then(|(key, number)| {
             Some((std::rc::Rc::downgrade(&self.frames.upgrade()?.page_dom(key)?), key, number))
         });
+        // A `javascript:` URL is run by a task of its own: the document's `load` waits for it.
+        let js_nav = if request.url.get(..11).is_some_and(|scheme| scheme.eq_ignore_ascii_case("javascript:")) {
+            frames.upgrade().and_then(|host| host.nav(page))
+        } else {
+            None
+        };
         let task = NavigationTask { page, loader: loader.clone(), started, target_started, user_gesture, initiator };
         match proceed {
             None => {
@@ -1140,9 +1146,15 @@ impl Hooks {
                 if let Some(nav) = &own_nav {
                     nav.queue_leaving_navigation();
                 }
+                if let Some(nav) = &js_nav {
+                    nav.queue_javascript_url();
+                }
                 self.sched.post(TaskSource::Navigation, move |b| {
                     if let Some(nav) = &own_nav {
                         nav.leaving_navigation_ran();
+                    }
+                    if let Some(nav) = &js_nav {
+                        nav.javascript_url_ran();
                     }
                     run_navigation(b, task, stops, request, false)
                 });
@@ -1151,9 +1163,15 @@ impl Hooks {
                 if let Some(nav) = &own_nav {
                     nav.queue_leaving_navigation();
                 }
+                if let Some(nav) = &js_nav {
+                    nav.queue_javascript_url();
+                }
                 self.sched.post(TaskSource::Navigation, move |b| {
                     if let Some(nav) = &own_nav {
                         nav.leaving_navigation_ran();
+                    }
+                    if let Some(nav) = &js_nav {
+                        nav.javascript_url_ran();
                     }
                     if !b.doc(page).is_some_and(|p| p.main_frame.loader_id == loader) || !proceed() {
                         return;
