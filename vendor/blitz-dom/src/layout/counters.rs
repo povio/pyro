@@ -38,8 +38,13 @@ use crate::{
 /// What counters and quotes read of an element's styles: its own and its `::before`/`::after`
 /// styles' counter properties and `content`, `display` and `quotes`. An element whose inputs a
 /// restyle left equal changes no counter or quote, so the next evaluation can be skipped
-/// (`BaseDocument::counters_dirty`).
-pub(crate) struct CounterInputs([Option<(Arc<style_structs::Counters>, Display, Arc<style_structs::List>)>; 3]);
+/// (`BaseDocument::counters_dirty`). And whether the element contains style (`contain`,
+/// `content-visibility`, an anchored container: it scopes the counters and quotes of its subtree,
+/// CSS Contain 2 § 3.3), which a change of `contain` alone toggles.
+pub(crate) struct CounterInputs(
+    [Option<(Arc<style_structs::Counters>, Display, Arc<style_structs::List>)>; 3],
+    bool,
+);
 
 impl CounterInputs {
     pub(crate) fn of(styles: &style::data::ElementStyles) -> Self {
@@ -50,13 +55,17 @@ impl CounterInputs {
             true => None,
             false => inputs(styles.pseudos.get(&pseudo)),
         };
-        Self([inputs(styles.primary.as_ref()), pseudo(PseudoElement::Before), pseudo(PseudoElement::After)])
+        let style_contained = styles.primary.as_ref().is_some_and(|style| {
+            style.get_box().used_containment().contains(style::values::specified::box_::Contain::STYLE)
+                || style.get_box().container_type.contains(style::values::specified::ContainerType::ANCHORED)
+        });
+        Self([inputs(styles.primary.as_ref()), pseudo(PseudoElement::Before), pseudo(PseudoElement::After)], style_contained)
     }
 }
 
 impl PartialEq for CounterInputs {
     fn eq(&self, other: &Self) -> bool {
-        self.0.iter().zip(&other.0).all(|pair| match pair {
+        self.1 == other.1 && self.0.iter().zip(&other.0).all(|pair| match pair {
             (None, None) => true,
             (Some(a), Some(b)) => {
                 (Arc::ptr_eq(&a.0, &b.0) || a.0 == b.0)
