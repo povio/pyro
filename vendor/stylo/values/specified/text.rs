@@ -32,13 +32,13 @@ impl Parse for TextFit {
     fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
         use crate::values::generics::text::{TextFitKind, TextFitTarget};
         let kind = TextFitKind::parse(input)?;
-        let target = input
-            .try_parse(TextFitTarget::parse)
-            .unwrap_or(TextFitTarget::Consistent);
+        let parsed_target = input.try_parse(TextFitTarget::parse).ok();
+        let explicit_target = parsed_target.is_some();
+        let target = parsed_target.unwrap_or(TextFitTarget::Consistent);
         let limit = input
             .try_parse(|i| crate::values::specified::Percentage::parse_non_negative(context, i))
             .ok();
-        Ok(Self { kind, target, limit })
+        Ok(Self { kind, target, limit, explicit_target })
     }
 }
 
