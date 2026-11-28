@@ -303,13 +303,15 @@ impl ::selectors::parser::PseudoElement for PseudoElement {
     // pyro: `::slotted()` can be followed by a tree-abiding pseudo-element (CSS Scoping 1 § 3.2.2),
     // and, as in Blink, by the pseudo-elements of form controls and `<details>`
     // (`::slotted(span)::before`, `::slotted(*)::placeholder`). Upstream (the trait's default)
-    // dropped such rules.
+    // dropped such rules. `::backdrop` is tree-abiding too (CSS Position 4 § 4.3; WPT css-position
+    // `backdrop-tree-abiding-slotted`).
     fn valid_after_slotted(&self) -> bool {
         matches!(
             self,
             Self::Before
                 | Self::After
                 | Self::Marker
+                | Self::Backdrop
                 | Self::Placeholder
                 | Self::FileSelectorButton
                 | Self::DetailsContent

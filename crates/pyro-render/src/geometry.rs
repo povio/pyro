@@ -873,10 +873,20 @@ impl Geometry {
                     .into_iter()
                     .any(|overflow| overflow != Overflow::Visible)
             });
+            // pyro: a containing block under a transform bounds the box where layout put it, not where
+            // the transform draws it (the transform moves block and box together afterwards: WPT
+            // `position-sticky-transforms-translate`).
+            let (bx, by, bwidth, bheight) = match b.layout_origin {
+                Some([x, y]) => {
+                    let size = doc.physical_unrounded_layout(c).size;
+                    (x, y, size.width as f64, size.height as f64)
+                }
+                None => (b.x, b.y, b.width, b.height),
+            };
             let (width, height) = if scroll_container {
                 (b.scroll_width + b.border[3] + b.border[1], b.scroll_height + b.border[0] + b.border[2])
             } else {
-                (b.width, b.height)
+                (bwidth, bheight)
             };
             // One whose scroll origin is at an axis' end (right-to-left, a reversed flex
             // container) has that content on the axis' start side: it reaches back from the
@@ -888,7 +898,17 @@ impl Geometry {
                 ),
                 false => (0.0, 0.0),
             };
-            Some((b.x + l + dx, b.y + t + dy, (width - l - r).max(0.0), (height - t - bo).max(0.0)))
+            // The box's margins count in staying inside it: its margin box, not its border box, may
+            // not leave the containing block's content box (css-position-3 § 3.4 "sticky view
+            // rectangle"; WPT `position-sticky-margins`: stuck, the margin is irrelevant).
+            let m = doc.physical_unrounded_layout(id).margin;
+            let (mt, mr, mb, ml) = (m.top as f64, m.right as f64, m.bottom as f64, m.left as f64);
+            Some((
+                bx + l + dx + ml,
+                by + t + dy + mt,
+                (width - l - r - ml - mr).max(0.0),
+                (height - t - bo - mt - mb).max(0.0),
+            ))
         });
         (StickyBox { insets, limit, cb: None }, cb)
     }

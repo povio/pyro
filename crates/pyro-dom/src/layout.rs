@@ -2832,7 +2832,16 @@ impl Layout {
         let limit =
             sticky.limit.map(|(x, y, width, height)| Rect { x: x + cb_shift.0, y: y + cb_shift.1, width, height });
         let inset = |side: usize, basis: f64| sticky.insets[side].map(|(px, fraction)| px + fraction * basis);
-        let r = Rect { x: b.rect.x + box_shift.0, y: b.rect.y + box_shift.1, ..b.rect };
+        // pyro: sticky positioning constrains the box where layout put it, which the transforms on it
+        // and above it do not move: they apply to the stuck box afterwards (css-position-3 § 3.4,
+        // css-transforms-1: a transform is no layout input; WPT css-position
+        // `sticky/position-sticky-transforms`, `-transforms-translate`). `b.rect` is the bounds of
+        // the transformed box; `layout_origin` and the untransformed size are what layout placed.
+        let (origin, size) = match b.layout_origin {
+            Some([x, y]) => ((x, y), self.untransformed_size(dom, el)),
+            None => ((b.rect.x, b.rect.y), (b.rect.width, b.rect.height)),
+        };
+        let r = Rect { x: origin.0 + box_shift.0, y: origin.1 + box_shift.1, width: size.0, height: size.1 };
         // One axis: start inset pulls forward, end inset pulls back, both bounded by the containing
         // block (`lo`..`hi` along the axis). When the box is taller than the port between the two insets
         // the inset applied last wins and keeps its edge where it asks: the start one, or `end_wins` for
