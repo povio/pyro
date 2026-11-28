@@ -153,6 +153,24 @@ fn start_server() -> Server {
                             &[("Content-Type", "text/plain; charset=utf-8".into())],
                             b"hello",
                         ),
+                        (_, "/orb-html") => respond(
+                            &mut stream,
+                            "200 OK",
+                            &[("Content-Type", "text/html".into())],
+                            b"<!DOCTYPE html><title>secret</title>",
+                        ),
+                        (_, "/orb-js") => respond(
+                            &mut stream,
+                            "200 OK",
+                            &[("Content-Type", "text/javascript".into())],
+                            b"window.ok = true;",
+                        ),
+                        (_, "/orb-nosniff") => respond(
+                            &mut stream,
+                            "200 OK",
+                            &[("Content-Type", "text/plain".into()), ("X-Content-Type-Options", "nosniff".into())],
+                            b"secret",
+                        ),
                         (_, "/gzip") => {
                             let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
                             e.write_all(&b"zipped ".repeat(1000)).unwrap();
@@ -633,6 +651,47 @@ fn regression_nocors_sameorigin_credentials() {
     let (_, _, b, e) = collect(&c, r);
     assert_eq!(e, None);
     assert!(b.is_empty(), "cross-origin SameOrigin credentials sent {}", String::from_utf8_lossy(&b));
+}
+/// Opaque Response Blocking: a no-cors cross-origin response a page would consume as a script,
+/// image or `fetch()` result fails when it is HTML or `nosniff` text, with no response head and
+/// no body delivered; a script and a same-origin response go through, whatever their type.
+#[test]
+fn opaque_response_blocking() {
+    let s = start_server();
+    let c = NetClient::new(NetConfig::default()).unwrap();
+    let cross = |path: &str, destination: Destination| {
+        let mut r = Request::get(url(&s, path), destination);
+        r.origin = Some("http://localhost:1".into());
+        r.mode = RequestMode::NoCors;
+        collect(&c, r)
+    };
+    for destination in [Destination::Script, Destination::Image, Destination::Fetch] {
+        let (kinds, head, body, e) = cross("/orb-html", destination);
+        assert_eq!(e, Some(NetError::Blocked(pyro_net::orb::BLOCKED.into())), "{destination:?} {kinds:?}");
+        assert!(head.is_none() && body.is_empty(), "{destination:?}: a blocked response delivers nothing: {kinds:?}");
+    }
+    let (_, _, _, e) = cross("/orb-nosniff", Destination::Fetch);
+    assert_eq!(e, Some(NetError::Blocked(pyro_net::orb::BLOCKED.into())));
+    // JavaScript, and a type that is not protected (`text/plain` that is no markup or JSON).
+    let (_, head, body, e) = cross("/orb-js", Destination::Script);
+    assert_eq!(e, None);
+    assert_eq!(head.expect("a response").kind, ResponseKind::Opaque);
+    assert_eq!(body, b"window.ok = true;");
+    let (_, _, body, e) = cross("/plain", Destination::Fetch);
+    assert_eq!((e, body), (None, b"hello".to_vec()));
+    // Same-origin and CORS responses are not opaque: nothing to block.
+    let mut same = Request::get(url(&s, "/orb-html"), Destination::Script);
+    same.origin = Some(url(&s, "/").origin().ascii_serialization());
+    same.mode = RequestMode::NoCors;
+    let (_, _, body, e) = collect(&c, same);
+    assert_eq!(e, None);
+    assert!(!body.is_empty());
+    // The stored copy of an allowed response is judged again for a request that blocks it.
+    let mut warm = Request::get(url(&s, "/orb-html"), Destination::Script);
+    warm.origin = Some(url(&s, "/").origin().ascii_serialization());
+    let _ = collect(&c, warm);
+    let (_, _, _, e) = cross("/orb-html", Destination::Script);
+    assert_eq!(e, Some(NetError::Blocked(pyro_net::orb::BLOCKED.into())));
 }
 #[test]
 fn regression_authorization_stripped_on_cross_origin_redirect() {

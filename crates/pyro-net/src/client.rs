@@ -467,6 +467,8 @@ impl Shared {
         if body.len() > req.max_body.unwrap_or(self.config.max_body) {
             return Err(NetError::TooLarge);
         }
+        // Opaque Response Blocking of a response held whole (an interceptor's, a static file's).
+        orb_check_whole(req, &head, &body)?;
         self.emit(NetEvent::ResponseReceived {
             id,
             head: Box::new(head.clone()),
@@ -1918,6 +1920,150 @@ fn deliver(sink: &SharedSink, ev: ResponseEvent) {
     if let Some(s) = sink.borrow_mut().as_mut() {
         s(ev);
     }
+}
+
+/// Opaque Response Blocking (`crate::orb`) of a response being streamed to a sink: the head and
+/// the body's first bytes are held until [`orb::SNIFF_LEN`] decoded bytes (or the end) arrive and
+/// the check decides; the few responses it cannot decide from those wait for the whole body.
+/// Only responses it applies to get one (a `no-cors` cross-origin request of a destination that
+/// a page consumes), so every other response streams as it did.
+struct OrbGate {
+    gate: crate::orb::Gate,
+    url: String,
+    head: Option<ResponseHead>,
+    held: Vec<Bytes>,
+    len: usize,
+    /// The first bytes did not decide: the whole body does.
+    whole: bool,
+}
+
+/// The check of the response head `head` to `req`, when it applies: `Err` blocks the response,
+/// `Ok(None)` lets it through unchecked by its body, `Ok(Some)` needs the body's first bytes.
+fn orb_begin(req: &Request, head: &ResponseHead) -> Result<Option<crate::orb::Gate>, NetError> {
+    use crate::orb::{self, Media, Start};
+    if head.kind != ResponseKind::Opaque || req.mode != RequestMode::NoCors || !req.destination.is_orb_checked() {
+        return Ok(None);
+    }
+    let media = match req.destination {
+        Destination::Audio | Destination::Video => {
+            // A range request for an offset into a URL whose first response sniffed as media.
+            let ranged = req
+                .headers
+                .get(header::RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.strip_prefix("bytes="))
+                .and_then(|v| v.split('-').next())
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .is_some_and(|start| start > 0);
+            if ranged && orb::media_verified(head.url.as_str()) {
+                Media::Subsequent
+            } else {
+                Media::Initial
+            }
+        }
+        _ => Media::No,
+    };
+    let (status, nosniff) = (head.status.as_u16(), is_nosniff(&head.headers));
+    let fetch = req.destination == Destination::Fetch;
+    match orb::start(status, &head.mime, head.charset.as_deref(), &head.headers, nosniff, media, fetch) {
+        Start::Allow => Ok(None),
+        Start::Block => Err(NetError::Blocked(orb::BLOCKED.into())),
+        Start::Sniff(gate) => Ok(Some(gate)),
+    }
+}
+
+/// The sniffing stage's verdict on `first` (the body's first bytes, [`orb::SNIFF_LEN`] at most):
+/// `Ok(true)` when only the whole body decides.
+fn orb_sniff(gate: &crate::orb::Gate, url: &str, first: &[u8]) -> Result<bool, NetError> {
+    use crate::orb::{self, Decision};
+    match gate.finish(first) {
+        Decision::Block => Err(NetError::Blocked(orb::BLOCKED.into())),
+        Decision::AllowMedia => {
+            orb::remember_media(url);
+            Ok(false)
+        }
+        Decision::Allow => Ok(false),
+        Decision::Body => Ok(true),
+    }
+}
+
+/// The last stage's verdict on the whole body.
+fn orb_whole(gate: &crate::orb::Gate, body: &[u8]) -> Result<(), NetError> {
+    if gate.finish_body(body) {
+        Ok(())
+    } else {
+        Err(NetError::Blocked(crate::orb::BLOCKED.into()))
+    }
+}
+
+/// [`orb_begin`] and the stages after it for a response whose whole body is at hand.
+fn orb_check_whole(req: &Request, head: &ResponseHead, body: &[u8]) -> Result<(), NetError> {
+    let Some(gate) = orb_begin(req, head)? else { return Ok(()) };
+    if orb_sniff(&gate, head.url.as_str(), &body[..body.len().min(crate::orb::SNIFF_LEN)])? {
+        orb_whole(&gate, body)?;
+    }
+    Ok(())
+}
+
+/// Delivers `data`, or holds it in `orb` until the check can decide.
+fn orb_data(orb: &mut Option<OrbGate>, sink: &SharedSink, data: Bytes) -> Result<(), NetError> {
+    let Some(held) = orb.as_mut() else {
+        deliver(sink, ResponseEvent::Data(data));
+        return Ok(());
+    };
+    held.len += data.len();
+    held.held.push(data);
+    if !held.whole && held.len >= crate::orb::SNIFF_LEN {
+        orb_decide(orb, sink, false)?;
+    }
+    Ok(())
+}
+
+/// The body ended: what `orb` holds is all of it.
+fn orb_end(orb: &mut Option<OrbGate>, sink: &SharedSink) -> Result<(), NetError> {
+    if orb.is_some() {
+        orb_decide(orb, sink, true)?;
+    }
+    Ok(())
+}
+
+/// Decides on what `orb` holds. A response that passes goes on: its head and the held bytes are
+/// delivered and `orb` is emptied; one that needs the whole body (and the body has not ended)
+/// keeps holding.
+fn orb_decide(orb: &mut Option<OrbGate>, sink: &SharedSink, ended: bool) -> Result<(), NetError> {
+    let Some(mut held) = orb.take() else { return Ok(()) };
+    let needs_whole = if held.whole {
+        true
+    } else {
+        let mut first = Vec::with_capacity(held.len.min(crate::orb::SNIFF_LEN));
+        for chunk in &held.held {
+            let room = crate::orb::SNIFF_LEN - first.len();
+            first.extend_from_slice(&chunk[..chunk.len().min(room)]);
+            if first.len() == crate::orb::SNIFF_LEN {
+                break;
+            }
+        }
+        orb_sniff(&held.gate, &held.url, &first)?
+    };
+    if needs_whole {
+        if !ended {
+            held.whole = true;
+            *orb = Some(held);
+            return Ok(());
+        }
+        let mut all = Vec::with_capacity(held.len);
+        for chunk in &held.held {
+            all.extend_from_slice(chunk);
+        }
+        orb_whole(&held.gate, &all)?;
+    }
+    if let Some(head) = held.head.take() {
+        deliver(sink, ResponseEvent::Response(head));
+    }
+    for chunk in held.held {
+        deliver(sink, ResponseEvent::Data(chunk));
+    }
+    Ok(())
 }
 
 fn wall_time() -> f64 {
@@ -3483,7 +3629,15 @@ impl Io {
                 loader_id: req.loader_id.clone(),
                 timestamp: self.shared.now(),
             });
-            deliver(sink, ResponseEvent::Response(head));
+            // Opaque Response Blocking: an opaque response to a script, style sheet, image,
+            // media element or no-cors fetch is held back until its first bytes decide.
+            let mut orb = match orb_begin(&req, &head)? {
+                Some(gate) => Some(OrbGate { gate, url: head.url.as_str().to_owned(), head: Some(head), held: Vec::new(), len: 0, whole: false }),
+                None => {
+                    deliver(sink, ResponseEvent::Response(head));
+                    None
+                }
+            };
 
             // Body.
             let mut body = resp.into_body();
@@ -3519,7 +3673,7 @@ impl Io {
                             dictionary_body = None;
                         }
                     }
-                    deliver(sink, ResponseEvent::Data(out));
+                    orb_data(&mut orb, sink, out)?;
                 }
             }
             let tail = Bytes::copy_from_slice(&decoder.finish()?);
@@ -3543,8 +3697,10 @@ impl Io {
                         dictionary_body = None;
                     }
                 }
-                deliver(sink, ResponseEvent::Data(tail));
+                orb_data(&mut orb, sink, tail)?;
             }
+            // The end of the body ends any wait.
+            orb_end(&mut orb, sink)?;
             drop(permit);
             if let (Some((reg, until)), Some(body)) = (registration, dictionary_body) {
                 let top = req.top_level_site.clone();
@@ -3698,6 +3854,9 @@ impl Io {
         crate::timing::note(|t| t.stored_encoded_len = Some(stored));
         let mut head = self.head(url, cached.status, cached.headers, kind, hop.redirected).over(cached.protocol);
         head.from_cache = from_cache;
+        // The stored response may come from a CORS or same-origin request: Opaque Response
+        // Blocking judges it again for this no-cors one.
+        orb_check_whole(req, &head, &body)?;
         self.shared.emit(NetEvent::ResponseReceived {
             id,
             head: Box::new(head.clone()),
