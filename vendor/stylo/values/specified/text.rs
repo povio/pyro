@@ -1521,7 +1521,8 @@ impl Parse for WordSpaceTransform {
             count += 1;
             value |= flag;
         }
-        if count == 0 {
+        // `[ space | ideographic-space ] && auto-phrase?`: `auto-phrase` alone is not a value.
+        if count == 0 || !value.intersects(Self::SPACE | Self::IDEOGRAPHIC_SPACE) {
             return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
         }
         if first_is_phrase && count == 2 {
