@@ -164,6 +164,7 @@
   def('get_named_cookie');
   def('generate_test_report');
   def('create_virtual_pressure_source');
+  for (const name of ['get_fedcm_dialog_type', 'get_fedcm_dialog_title', 'get_fedcm_account_list', 'select_fedcm_account', 'click_fedcm_dialog_button', 'cancel_fedcm_dialog', 'set_fedcm_delay_enabled', 'reset_fedcm_cooldown']) def(name);
   def('update_virtual_pressure_source');
   def('remove_virtual_pressure_source');
   // WebDriver's Set Storage Access (td/storage_access.mjs).

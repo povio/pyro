@@ -61,6 +61,9 @@ pub enum Destination {
     AudioWorklet,
     /// `CSS.paintWorklet.addModule()` (`Sec-Fetch-Dest: paintworklet`, CORS mode).
     PaintWorklet,
+    /// A FedCM request the browser makes for an identity provider (`Sec-Fetch-Dest: webidentity`): the
+    /// well-known file, config, accounts, client metadata, ID assertion and disconnect endpoints.
+    WebIdentity,
     Other,
 }
 
@@ -95,6 +98,7 @@ impl Destination {
             Destination::EventSource => "EventSource",
             Destination::WebSocket => "WebSocket",
             Destination::Beacon | Destination::Report => "Ping",
+            Destination::WebIdentity => "FedCM",
             Destination::CompressionDictionary
             | Destination::SpeculationRules
             | Destination::Object

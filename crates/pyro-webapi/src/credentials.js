@@ -500,6 +500,29 @@
   }
   tag(FederatedCredential, 'FederatedCredential');
 
+  // FedCM (fedcm.js): the credential an identity provider issued. `token` is whatever JSON value the IdP's ID
+  // assertion endpoint returned.
+  class IdentityCredential extends Credential {
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('IdentityCredential');
+      super(token);
+      credentialSlots.set(this, { id: '', type: 'identity', token: args[1].token, isAutoSelected: args[1].isAutoSelected, configURL: args[1].configURL });
+    }
+    get token() { return slotOf(this).token; }
+    get isAutoSelected() { return slotOf(this).isAutoSelected; }
+    get configURL() { return slotOf(this).configURL; }
+    static disconnect(options) {
+      try {
+        if (arguments.length < 1) throw typeError("Failed to execute 'disconnect' on 'IdentityCredential': 1 argument required, but only 0 present.");
+        return native.fedcm().disconnect(options);
+      } catch (e) {
+        return reject(e);
+      }
+    }
+  }
+  tag(IdentityCredential, 'IdentityCredential');
+  const makeIdentityCredential = (tokenValue, isAutoSelected, configURL) => new IdentityCredential(token, { token: tokenValue, isAutoSelected, configURL });
+
   // PasswordCredentialInit: an HTMLFormElement (its autocomplete fields) or PasswordCredentialData.
   const autocompleteTokens = (el) => {
     const value = el.getAttribute('autocomplete');
@@ -853,7 +876,11 @@
     }
     if (d.mediation !== undefined) out.mediation = enumOf(d.mediation, MEDIATION, 'CredentialMediationRequirement');
     if (get) {
-      for (const unsupported of ['identity', 'otp']) if (d[unsupported] !== undefined) out.kinds.push(unsupported);
+      if (d.identity !== undefined) {
+        out.identity = d.identity;
+        out.kinds.push('identity');
+      }
+      if (d.otp !== undefined) out.kinds.push('otp');
       if (d.password !== undefined && d.password) out.kinds.push('password');
     } else if (d.password !== undefined) {
       out.password = passwordInit(d.password);
@@ -887,6 +914,8 @@
         containerCheck(this);
         const o = readOptions(options, true);
         begin(o.signal);
+        // FedCM: an opaque origin is the flow's own NetworkError, not the tuple origin check.
+        if (o.kinds.length === 1 && o.kinds[0] === 'identity') return native.fedcm().get(o.identity, o.mediation, o.signal, makeIdentityCredential);
         needTuple();
         const kinds = o.kinds;
         const federatedPassword = kinds.length === 2 && kinds.includes('federated') && kinds.includes('password');
@@ -948,7 +977,8 @@
         if (inactive !== null) throw inactive;
         needTuple();
         // Parity with Chrome (checked against stable, headless: resolves undefined). Silent access is only ever granted
-        // by a password manager and this browser has none, so there is no stored mediation state to change.
+        // by a password manager (this browser has none) or by FedCM's auto re-authentication, which this stops.
+        native.preventSilentAccess();
         return resolve(undefined);
       } catch (e) {
         return reject(e);
@@ -958,7 +988,7 @@
   tag(CredentialsContainer, 'CredentialsContainer');
 
   // WebIDL: operations and attributes are enumerable.
-  for (const C of [Credential, PasswordCredential, FederatedCredential, AuthenticatorResponse, AuthenticatorAttestationResponse, AuthenticatorAssertionResponse, PublicKeyCredential, CredentialsContainer]) {
+  for (const C of [Credential, PasswordCredential, FederatedCredential, IdentityCredential, AuthenticatorResponse, AuthenticatorAttestationResponse, AuthenticatorAssertionResponse, PublicKeyCredential, CredentialsContainer]) {
     for (const target of [C.prototype, C]) {
       for (const k of O.getOwnPropertyNames(target)) {
         if (k === 'constructor' || k === 'prototype' || k === 'length' || k === 'name') continue;
@@ -974,6 +1004,7 @@
     CredentialsContainer,
     PasswordCredential,
     FederatedCredential,
+    IdentityCredential,
     PublicKeyCredential,
     AuthenticatorResponse,
     AuthenticatorAttestationResponse,

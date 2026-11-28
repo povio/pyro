@@ -89,6 +89,8 @@ mod eme;
 mod payment;
 pub mod pressure;
 mod credentials;
+mod fedcm;
+mod fedcm_flow;
 pub mod credentialless;
 mod webauthn;
 mod sensors;

@@ -36,6 +36,7 @@ mod screencast;
 mod screenshot;
 mod virtual_time;
 mod webauthn;
+mod fedcm;
 mod worker;
 #[cfg(not(feature = "render"))]
 mod screenshot {
@@ -359,6 +360,8 @@ pub(crate) struct Session {
     /// `WebAuthn.enable` of this session: its commands reach the virtual authenticators and it
     /// receives their `credential*` events.
     pub(crate) webauthn_enabled: bool,
+    /// `FedCm.enable` of this session: it receives the FedCM dialog's events and its commands answer the dialog.
+    pub(crate) fedcm_enabled: bool,
     /// Runtime.addBinding names: their calls are reported to this session.
     pub(crate) bindings: Vec<String>,
     fetch: fetch::FetchSession,
@@ -988,6 +991,7 @@ impl EngineHost {
         self.flush_network();
         self.flush_fetch();
         self.flush_webauthn();
+        self.flush_fedcm();
         self.poll_coverage();
         // `Pyro.run` request steps wait on the log these observations fill.
         if self.waiters.log_changed {
@@ -1065,6 +1069,7 @@ impl EngineHost {
             "Input" => self.input_domain(action, cmd),
             "Security" => self.security_domain(action, cmd),
             "WebAuthn" => self.webauthn_domain(action, cmd),
+            "FedCm" => self.fedcm_domain(action, cmd),
             "Accessibility" => self.accessibility_domain(action, cmd),
             "Profiler" => self.profiler_domain(action, cmd),
             "Debugger" => self.debugger_domain(action, cmd),
@@ -1706,17 +1711,24 @@ impl Host for EngineHost {
             let _ = self.apply_timezone(None);
         }
         let mut webauthn = false;
+        let mut fedcm = false;
         for session in &state.sessions {
             self.pending.cancel_session(session);
             if let Some(session) = self.sessions.remove(session) {
                 webauthn |= session.webauthn_enabled;
+                fedcm |= session.fedcm_enabled;
                 session.handles.borrow_mut().clear();
             }
         }
-        if webauthn {
+        if webauthn || fedcm {
             let services = self.thread.browser.page(state.id).and_then(|p| self.thread.browser.context_services(p.context));
             if let Some(services) = services {
-                self.webauthn_release(state.context, &services);
+                if webauthn {
+                    self.webauthn_release(state.context, &services);
+                }
+                if fedcm {
+                    self.fedcm_release(state.context, &services);
+                }
             }
         }
         self.renders.forget(state.id);
@@ -1758,6 +1770,7 @@ impl Host for EngineHost {
                 bypass_service_worker: false,
                 intercept_file_chooser: false,
                 webauthn_enabled: false,
+                fedcm_enabled: false,
                 bindings: Vec::new(),
                 fetch: fetch::FetchSession::default(),
                 handles: Rc::new(RefCell::new(HandleTable::new(self.handle_budget.clone()))),
@@ -1831,12 +1844,16 @@ impl Host for EngineHost {
         self.screencasts.forget_session(session_id);
         self.coverage_session_detached(page, session_id);
         let webauthn = self.sessions.get(session_id).is_some_and(|s| s.webauthn_enabled);
+        let fedcm = self.sessions.get(session_id).is_some_and(|s| s.fedcm_enabled);
         if let Some(session) = self.sessions.remove(session_id) {
             session.handles.borrow_mut().clear();
         }
         // A session that goes disables the environment it enabled, as Chrome's handler does.
         if webauthn {
             self.webauthn_session_gone(page);
+        }
+        if fedcm {
+            self.fedcm_session_gone(page);
         }
         self.update_runtime_wanted();
         self.update_network_subscriptions();

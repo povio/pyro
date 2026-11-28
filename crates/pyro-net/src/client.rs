@@ -2182,6 +2182,21 @@ const SEC_FETCH_USER: header::HeaderName = header::HeaderName::from_static("sec-
 const SEC_PURPOSE: header::HeaderName = header::HeaderName::from_static("sec-purpose");
 const SEC_SPECULATION_TAGS: header::HeaderName = header::HeaderName::from_static("sec-speculation-tags");
 
+/// FedCM "set the login status": the header counts in the response to a top-level navigation, or to a
+/// request of a document that is same-site with the top-level one and has no cross-site ancestor (a
+/// cross-site frame, or a subresource of one, cannot change what another site's login status is).
+fn login_status_allowed(req: &Request, url: &Url) -> bool {
+    if !crate::secure_context::is_potentially_trustworthy_url(url) || req.cross_site_ancestor {
+        return false;
+    }
+    match req.destination {
+        Destination::Document => true,
+        // A nested navigation (frame, fenced frame, object, embed) is not the top-level one.
+        Destination::Iframe | Destination::Object | Destination::Embed => false,
+        _ => req.top_level_site.is_some() && req.top_level_site == crate::cookies::partition_key(url),
+    }
+}
+
 /// The `Sec-Fetch-Site` relation of one hop: to the requesting document's
 /// origin, else (a navigation a document started) its referrer, else none
 /// (one the browser or automation started).
@@ -2553,7 +2568,8 @@ impl Io {
             }
             // Fetch "main fetch": a no-cors request that is not same-origin with basic tainting
             // may only follow redirects (`redirect: "manual"` would expose an opaque redirect).
-            if req.mode == RequestMode::NoCors && !basic_tainting && req.redirect != RedirectMode::Follow {
+            // (A FedCM request is the browser's own: nothing of its response reaches a page, and it never follows a redirect.)
+            if req.mode == RequestMode::NoCors && !basic_tainting && req.redirect != RedirectMode::Follow && req.destination != Destination::WebIdentity {
                 return Err(NetError::Cors("Cross-origin no-cors request whose redirect mode is not follow".into()));
             }
 
@@ -3057,6 +3073,12 @@ impl Io {
                     request_start,
                     crate::nel::Outcome::Response { status: status.as_u16(), protocol },
                 );
+            }
+            // FedCM login status (https://w3c-fedid.github.io/FedCM/#idp-login-status-header): an IdP's `Set-Login`.
+            if let Some(value) = resp_headers.get("set-login").and_then(|v| v.to_str().ok()) {
+                if login_status_allowed(&req, &url) {
+                    self.shared.nel.set_login(&url, value);
+                }
             }
             // Client Hints: a top-level document's `Accept-CH` (a redirect's too) replaces the origin's
             // set; `Clear-Site-Data` clears it from a navigation or a same-origin fetch, not a subframe's.
