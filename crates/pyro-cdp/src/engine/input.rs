@@ -394,30 +394,35 @@ impl EngineHost {
                         return Ok(Some(json!({})));
                     }
                 }
-                // A move with the left button down goes on to the document the press landed in while it may
-                // still start a drag (Chrome captures the mouse to the pressed frame): the drag source
-                // lives there, wherever the pointer already is.
+                // A move with the left button down may start the drag of a press that landed in another document
+                // of the page (Chrome captures the mouse to the pressed frame): the drag source lives there,
+                // wherever the pointer already is, and the move is not an event of the document under it.
                 let mut drag_doc = page.clone();
-                let mut drag_mouse = mouse.clone();
-                if (kind == MouseKind::Moved && p.buttons & 1 != 0) || (kind == MouseKind::Released && p.button.as_deref() == Some("left")) {
-                    let chain = press_chain;
-                    if let Some((press, _)) = chain.last().filter(|(d, _)| !Rc::ptr_eq(d, &page) && input::drag_pending(d)) {
+                let mut started = None;
+                if let Some((press, _)) = press_chain.last().filter(|(d, _)| !Rc::ptr_eq(d, &page)) {
+                    if kind == MouseKind::Released {
+                        input::clear_pending_drag(press);
+                    } else if kind == MouseKind::Moved && p.buttons & 1 != 0 && input::drag_pending(press) {
                         // The pointer in the press document's viewport coordinates: down the chain's inverse transforms.
                         let mut at = Some((p.x, p.y));
-                        for (doc, owner) in &chain[..chain.len() - 1] {
+                        for (doc, owner) in &press_chain[..press_chain.len() - 1] {
                             at = at.and_then(|(x, y)| {
                                 super::dom::FrameTransform::of_owner(doc, (*owner)?)?.inverse_point(x, y)
                             });
                         }
                         if let Some((x, y)) = at {
-                            drag_doc = press.clone();
-                            drag_mouse = MouseInput { x, y, ..mouse.clone() };
+                            started = input::start_pending_drag(press, &MouseInput { x, y, ..mouse.clone() });
+                            if started.is_some() {
+                                drag_doc = press.clone();
+                            }
                         }
                     }
                 }
                 // Without interception a drag that starts is still started, and driven here.
-                let dragged = input::dispatch_mouse_intercepting_drags(&drag_doc, kind, &drag_mouse, true)
-                    .map_err(CdpError::server)?;
+                let dragged = match started {
+                    Some(data) => Some(data),
+                    None => input::dispatch_mouse_intercepting_drags(&page, kind, &mouse, true).map_err(CdpError::server)?,
+                };
                 if let Some(data) = dragged {
                     if intercept {
                         self.event("Input.dragIntercepted", &drag_data_json(&data), cmd.session_id);

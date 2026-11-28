@@ -5294,6 +5294,19 @@ pub fn drag_pending(page: &PageDom) -> bool {
     page.drag_candidate.get().is_some()
 }
 
+/// A left-button move at `m` (in `page`'s viewport) while the pointer is over another document:
+/// starts the drag of `page`'s pending press if the move is past the drag threshold. The move is
+/// no mouse event of `page`, only the drag's start (`pointercancel` goes to the drag source).
+pub fn start_pending_drag(page: &Rc<PageDom>, m: &MouseInput) -> Option<DragData> {
+    let (source, _, _) = page.drag_candidate.get()?;
+    start_drag(page, source, m)
+}
+
+/// The press in `page` was released over another document: it can no longer start a drag.
+pub fn clear_pending_drag(page: &PageDom) {
+    page.drag_candidate.set(None);
+}
+
 /// CDP `Input.dispatchDragEvent` types.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum DragKind {
