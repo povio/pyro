@@ -374,6 +374,11 @@ fn spc_client_data_is_the_browsers_even_when_the_page_patches_json() {
             JSON.parse = function (t, ...r) { return p.call(this, String(t).split('localhost').join('evil.test'), ...r); };
             return true; })()",
     );
+    // show() needs transient activation, which a trusted click gives and show() spends: the evaluation's own
+    // `userGesture` only sets sticky activation.
+    for (kind, buttons) in [("mousePressed", 1), ("mouseReleased", 0)] {
+        h.page("Input.dispatchMouseEvent", json!({"type": kind, "x": 5, "y": 5, "button": "left", "buttons": buttons, "clickCount": 1}));
+    }
     let shown = h.page(
         "Runtime.evaluate",
         json!({"userGesture": true, "returnByValue": true, "awaitPromise": true, "expression":
