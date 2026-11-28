@@ -305,7 +305,18 @@ impl PopupData {
         // A javascript: URL would run the opener's script in the popup's
         // document, which the popup's origin may not allow.
         if parsed.scheme() != "javascript" && !self.popup.is_closed() {
-            self.page.popup_command(self.popup.clone(), PopupCommand::Navigate(resolved));
+            // HTML "Location-object navigate": the opener's document, the script's, is the source of
+            // this navigation, so its URL and policy are the request's referrer (and what
+            // `Sec-Fetch-Site` compares the target with): without them the load looked like one the
+            // browser started (`Sec-Fetch-Site: none`, no `Referer`).
+            self.page.popup_command(
+                self.popup.clone(),
+                PopupCommand::OpenNamed {
+                    url: resolved,
+                    referrer: self.page.client_referrer().map(Into::into),
+                    policy: self.page.referrer_policy(),
+                },
+            );
         }
         Ok(())
     }
