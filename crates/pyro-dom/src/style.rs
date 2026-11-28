@@ -2301,8 +2301,18 @@ impl StyleEngine {
                 return list.clone();
             }
         }
-        let Ok(desc) = dom.descendants(self.doc) else { return Vec::new() };
-        let list: Vec<NodeId> = desc
+        // pyro: the shadow trees' `<style>` elements too (a shadow tree's `@keyframes` and rules
+        // count for the same task they were inserted in, as the layout engine's styles do): the
+        // plain walk does not enter shadow roots, so it is the walk only while there are none.
+        let nodes: Vec<NodeId> = if dom.shadow_root_count() == 0 {
+            let Ok(desc) = dom.descendants(self.doc) else { return Vec::new() };
+            desc.collect()
+        } else {
+            let Ok(all) = dom.shadow_including_nodes(self.doc) else { return Vec::new() };
+            all
+        };
+        let list: Vec<NodeId> = nodes
+            .into_iter()
             .filter(|&n| {
                 dom.node(n)
                     .ok()

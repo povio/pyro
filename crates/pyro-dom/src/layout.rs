@@ -832,11 +832,33 @@ impl Layout {
         if self.style.sheet_owners().into_iter().any(|owner| self.style.sheet_text(dom, owner).is_some_and(|t| t.contains(FONT_FACE))) {
             return true;
         }
-        let Ok(mut nodes) = dom.descendants(self.style.document()) else { return false };
-        nodes.any(|id| {
+        let in_style = |id: NodeId| {
             dom.element(id).is_ok_and(|e| e.is_html() && &*e.name.local == "style")
                 && dom.child_text_content(id).contains(FONT_FACE)
-        })
+        };
+        // pyro: a shadow tree's `<style>` inserted in this task has no registered sheet yet and
+        // is not among the document's descendants; its `@font-face` is declared all the same
+        // (`document.fonts.ready` waits for the face its styles ask for, WPT css-shadow font-face-*).
+        if dom.shadow_root_count() > 0 {
+            // One pass, entering each shadow root where its host is met (no list of every node).
+            fn declared(dom: &Dom, root: NodeId, in_style: &dyn Fn(NodeId) -> bool) -> bool {
+                let Ok(nodes) = dom.descendants(root) else { return false };
+                for id in nodes {
+                    if in_style(id) {
+                        return true;
+                    }
+                    if let Ok(Some(shadow)) = dom.shadow_root(id) {
+                        if declared(dom, shadow, in_style) {
+                            return true;
+                        }
+                    }
+                }
+                false
+            }
+            return declared(dom, self.style.document(), &in_style);
+        }
+        let Ok(mut nodes) = dom.descendants(self.style.document()) else { return false };
+        nodes.any(in_style)
     }
 
     /// pyro: starts the geometry engine's web font fetches when the document's sheets declare
