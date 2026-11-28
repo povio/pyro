@@ -588,9 +588,9 @@ impl Browser {
         // Cookies changed since the response (a logout or login elsewhere, `Clear-Site-Data:
         // "cookies"`): the prerendered page is not what a navigation would get now.
         refuse = refuse || self.context_net(entry.context).and_then(|net| net.cookie_fingerprint(&entry.url)) != entry.cookies;
-        // What the embedder set on the tab after the prerender started (init scripts, bindings,
+        // What the embedder set on the initiator's tab after the prerender started (init scripts, bindings,
         // script and CSP switches) never ran in its documents.
-        refuse = refuse || self.page(page.page).map(TabFingerprint::of).as_ref() != Some(&entry.tab);
+        refuse = refuse || self.page(entry.initiator).map(TabFingerprint::of).as_ref() != Some(&entry.tab);
         // HTML "check if COOP values require a browsing context group switch": the prerendered
         // page's Cross-Origin-Opener-Policy against the document being left. A switch, or any
         // policy on a tab with an opener or popup relation, would leave the other side holding a
