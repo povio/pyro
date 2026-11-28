@@ -2273,6 +2273,16 @@ pub enum BreakBetween {
     Right,
     /// pyro: `column` (CSS Fragmentation 3), forces a column break.
     Column,
+    /// css-break-4 `recto`: a forced page break to a right page (the page side follows the root's
+    /// direction and writing mode), forcing the page break like `page` does here.
+    Recto,
+    /// css-break-4 `verso`: a forced page break to a left page.
+    Verso,
+    /// css-break-4 `region`: a forced region break. Pyro has no CSS regions: parsed and kept, and
+    /// layout ignores it.
+    Region,
+    /// css-break-4 `avoid-region`: avoid a region break. Parsed and kept, ignored (no regions).
+    AvoidRegion,
 }
 
 impl BreakBetween {
@@ -2288,9 +2298,14 @@ impl BreakBetween {
             BreakBetween::Auto | BreakBetween::Avoid | BreakBetween::Left | BreakBetween::Right => {
                 Ok(break_value)
             },
-            BreakBetween::Page | BreakBetween::AvoidPage | BreakBetween::AvoidColumn | BreakBetween::Column => {
-                Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError))
-            },
+            BreakBetween::Page
+            | BreakBetween::AvoidPage
+            | BreakBetween::AvoidColumn
+            | BreakBetween::Column
+            | BreakBetween::Recto
+            | BreakBetween::Verso
+            | BreakBetween::Region
+            | BreakBetween::AvoidRegion => Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError)),
         }
     }
 
@@ -2307,7 +2322,14 @@ impl BreakBetween {
                 self.to_css(dest)
             },
             BreakBetween::Page => dest.write_str("always"),
-            BreakBetween::Always | BreakBetween::AvoidPage | BreakBetween::AvoidColumn | BreakBetween::Column => Ok(()),
+            BreakBetween::Always
+            | BreakBetween::AvoidPage
+            | BreakBetween::AvoidColumn
+            | BreakBetween::Column
+            | BreakBetween::Recto
+            | BreakBetween::Verso
+            | BreakBetween::Region
+            | BreakBetween::AvoidRegion => Ok(()),
         }
     }
 }
@@ -2338,6 +2360,8 @@ pub enum BreakWithin {
     Avoid,
     AvoidPage,
     AvoidColumn,
+    /// css-break-4 `avoid-region`: parsed and kept; there are no regions to avoid breaking.
+    AvoidRegion,
 }
 
 impl BreakWithin {
@@ -2350,7 +2374,7 @@ impl BreakWithin {
         let break_value = BreakWithin::parse(input)?;
         match break_value {
             BreakWithin::Auto | BreakWithin::Avoid => Ok(break_value),
-            BreakWithin::AvoidPage | BreakWithin::AvoidColumn => {
+            BreakWithin::AvoidPage | BreakWithin::AvoidColumn | BreakWithin::AvoidRegion => {
                 Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError))
             },
         }
@@ -2366,7 +2390,7 @@ impl BreakWithin {
     {
         match *self {
             BreakWithin::Auto | BreakWithin::Avoid => self.to_css(dest),
-            BreakWithin::AvoidPage | BreakWithin::AvoidColumn => Ok(()),
+            BreakWithin::AvoidPage | BreakWithin::AvoidColumn | BreakWithin::AvoidRegion => Ok(()),
         }
     }
 }

@@ -3672,7 +3672,10 @@ impl Breaks {
         use style::values::computed::{BreakBetween, BreakWithin};
         use style::values::specified::box_::{Contain, ContainerType, DisplayInside, DisplayOutside};
         let forces = |b: BreakBetween| {
-            matches!(b, BreakBetween::Page | BreakBetween::Always | BreakBetween::Left | BreakBetween::Right)
+            matches!(
+                b,
+                BreakBetween::Page | BreakBetween::Always | BreakBetween::Left | BreakBetween::Right | BreakBetween::Recto | BreakBetween::Verso
+            )
         };
         let mut out = Breaks { dpr, ..Breaks::default() };
         // Node, its parent's top (unrounded and painted), whether it takes
