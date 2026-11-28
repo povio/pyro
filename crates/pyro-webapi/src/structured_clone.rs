@@ -107,6 +107,9 @@ pub(crate) fn install(s: &Scope<'_>, page: &crate::page::PageDom, factory: pyro_
                 }
                 // Closes a transferred VideoFrame of any realm once the message is serialized.
                 21 => FrameResource::close(s, value).map(|_| s.undefined()),
+                // A DOMException of the poster's realm during clone_into's second pass: `[name, message]` read by
+                // that realm's own accessors (the receiver's do not know its slots), else undefined.
+                23 => dom_exception_parts(s, value),
                 5 => prepare_stream_transfer(s, value),
                 6 => complete_stream_transfer(s, value, args.get(2)).map(|()| s.undefined()),
                 _ => crate::message_channel::complete_transfer(s, value, args.get(2)).map(|()| s.undefined()),
@@ -263,6 +266,21 @@ fn prepare_stream_transfer<'s>(s: &Scope<'s>, value: pyro_js::Value<'s>) -> JsRe
     }
     info.set_index(0, crate::streams::transfer_in(s, s.string(&kind), ports.value())?)?;
     Ok(info.value())
+}
+
+/// Clone mode 23: `[name, message]` of `value` if it is a DOMException of the realm that posted the
+/// message being cloned ([`clone_into`]'s second pass); undefined for any other value and outside a
+/// cross-realm clone. That realm's structured_clone.js reads it with its own accessors, which throw for
+/// an object that is not a real DOMException.
+fn dom_exception_parts<'s>(s: &Scope<'s>, value: pyro_js::Value<'s>) -> JsResult<pyro_js::Value<'s>> {
+    let source = CLONE_SOURCE.with(|c| c.borrow().as_ref().and_then(|w| w.upgrade()));
+    let Some(source) = source.filter(|r| r.id() != s.realm_id()) else { return Ok(s.undefined()) };
+    let ss = source.scope()?;
+    let Some(read) = realm_clone(&ss)?.get_atom("domParts")?.as_object() else { return Ok(s.undefined()) };
+    let parts = read.call(None, &[ss.rehome(value)])?;
+    let Some(parts) = parts.as_object() else { return Ok(s.undefined()) };
+    let (name, message) = (parts.get_index(0)?.to_string()?, parts.get_index(1)?.to_string()?);
+    Ok(s.array(&[s.string(&name), s.string(&message)])?.value())
 }
 
 /// Clone mode 6: pipes `value` through new channels in its realm, whose

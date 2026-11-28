@@ -34,13 +34,13 @@
     const flagLetters = ['d','g','i','m','s','u','v','y'];
     const flagGetters = flags.map(name => descriptor(R.prototype, name)?.get);
     const getter = (proto, key) => descriptor(proto, key)?.get;
-    const inheritedGetter = (object, key) => {
-        for (let p = prototype(object); p !== null; p = prototype(p)) { const g = descriptor(p, key)?.get; if (g) return g; }
-        throw new TE('no getter');
-    };
     const abLength = getter(AB.prototype, 'byteLength'), abResizable = getter(AB.prototype, 'resizable');
     const abMax = getter(AB.prototype, 'maxByteLength'), abTransfer = AB.prototype.transfer;
     const domName = getter(DOMExceptionC.prototype, 'name'), domMessage = getter(DOMExceptionC.prototype, 'message');
+    // QuotaExceededError's accessors, captured now like the DOMException ones: a page that replaces the global
+    // (or the accessors) later does not change what a clone reads.
+    const QEEC = globalThis.QuotaExceededError;
+    const qeeQuota = QEEC && getter(QEEC.prototype, 'quota'), qeeRequested = QEEC && getter(QEEC.prototype, 'requested');
     const dvBuffer = getter(DV.prototype, 'buffer'), dvOffset = getter(DV.prototype, 'byteOffset');
     const dvLength = getter(DV.prototype, 'byteLength');
     const typedProto = prototype(U8.prototype), typedName = getter(typedProto, tag);
@@ -271,33 +271,27 @@
                     return errorParts(source, result);
                 }
                 if (kind === '[object DOMException]') {
-                    let name, message;
-                    try { name = call(domName, source); message = call(domMessage, source); }
-                    catch (_) {
-                        // A DOMException of another realm (the second pass of a cross-realm postMessage clones the
-                        // poster's copy into the receiver): this realm's accessors do not know its slots, but the
-                        // accessors on its own prototype chain do.
-                        try {
-                            name = call(inheritedGetter(source, 'name'), source);
-                            message = call(inheritedGetter(source, 'message'), source);
-                        } catch (_) { fail('Object type is not supported'); }
-                    }
+                    // Only a real DOMException: its slots are read by this realm's own accessors, or (the second pass of
+                    // a cross-realm postMessage, which clones the poster's copy into the receiver) by the poster
+                    // realm's own accessors, through the host. A `Symbol.toStringTag` does not make one.
+                    const parts = domParts(source) || host(source, 23);
+                    if (!parts) fail('Object type is not supported');
+                    const name = parts[0], message = parts[1];
                     return errorParts(source, remember(source, new DOMExceptionC(message, name)));
                 }
                 // A QuotaExceededError (a DOMException subclass) is serializable with its message,
                 // quota and requested (HTML; WPT structuredclone_0).
                 if (kind === '[object QuotaExceededError]') {
-                    const QEE = globalThis.QuotaExceededError;
                     let message, quota, requested;
                     try {
                         message = call(domMessage, source);
-                        quota = call(descriptor(QEE.prototype, 'quota').get, source);
-                        requested = call(descriptor(QEE.prototype, 'requested').get, source);
+                        quota = call(qeeQuota, source);
+                        requested = call(qeeRequested, source);
                     } catch (_) { fail('Object type is not supported'); }
                     const options = {};
                     if (quota !== null) options.quota = quota;
                     if (requested !== null) options.requested = requested;
-                    return errorParts(source, remember(source, new QEE(message, options)));
+                    return errorParts(source, remember(source, new QEEC(message, options)));
                 }
                 if (kind === '[object ArrayBuffer]') {
                     let length, view;
@@ -416,6 +410,11 @@
         }
         return result;
     }
+    // [name, message] of a DOMException of this realm, else undefined: the accessors throw for anything else.
+    function domParts(source) {
+        try { return [call(domName, source), call(domMessage, source)]; } catch (_) { return undefined; }
+    }
+    clone.domParts = domParts;
     function structuredClone(value, options = undefined) {
         if (!arguments.length) throw new TE('structuredClone requires a value');
         return clone(value, options, undefined);

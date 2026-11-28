@@ -26,12 +26,27 @@ fn structured_clone_copies_errors_and_dom_exceptions() {
               const d = structuredClone(new DOMException('dm', 'NotFoundError'));
               const fake = Object.create(DOMException.prototype);
               let fakeError; try { structuredClone(fake); } catch (x) { fakeError = x.name; }
+              // A `Symbol.toStringTag` (here on the prototype, with name and message getters of its own) does not make
+              // a DOMException.
+              const spoof = Object.create({ [Symbol.toStringTag]: 'DOMException', get name() { return 'AbortError'; }, get message() { return 'spoofed'; } });
+              let spoofError; try { structuredClone(spoof); } catch (x) { spoofError = x.name; }
+              fakeError += '/' + spoofError;
+              // The same for a QuotaExceededError, whose accessors are the ones captured when the realm was made:
+              // replacing the global does not change what is read, and a spoofed tag is no QuotaExceededError.
+              const quota = new QuotaExceededError('q', { quota: 3, requested: 5 });
+              const realQuota = QuotaExceededError;
+              globalThis.QuotaExceededError = function () { throw new Error('patched'); };
+              const q = structuredClone(quota);
+              globalThis.QuotaExceededError = realQuota;
+              const spoofQuota = Object.create({ [Symbol.toStringTag]: 'QuotaExceededError', get quota() { return 1; }, get requested() { return 2; }, get message() { return 'm'; } });
+              let spoofQuotaError; try { structuredClone(spoofQuota); } catch (x) { spoofQuotaError = x.name; }
+              fakeError += '/' + [q.constructor === realQuota, q.quota, q.requested, spoofQuotaError].join(',');
               return [c !== e, c.constructor === TypeError, c.message, c.cause, c.foo, Object.keys(c).length,
                 c.stack === e.stack, empty.hasOwnProperty('message'), renamed.name, renamed instanceof Error,
                 cc.cause === cc, errors, d instanceof DOMException, d.name, d.message, d.code, fakeError].join('|');
             })()"#
         ),
-        "true|true|m|c||0|true|false|Error|true|true|true/true/true/true/true|true|NotFoundError|dm|8|DataCloneError"
+        "true|true|m|c||0|true|false|Error|true|true|true/true/true/true/true|true|NotFoundError|dm|8|DataCloneError/DataCloneError/true,3,5,DataCloneError"
     );
 }
 
