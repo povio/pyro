@@ -30,6 +30,7 @@ mod scope_move;
 mod history_rewrite;
 mod images;
 mod link_fragment;
+mod loaf_cost;
 mod loading;
 mod media;
 mod media_decoding;

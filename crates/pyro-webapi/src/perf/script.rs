@@ -74,6 +74,16 @@ pub struct ScriptRecord {
 thread_local! {
     /// Microseconds this thread spent paused in a synchronous XHR so far.
     static PAUSED_MICROS: Cell<u64> = const { Cell::new(0) };
+    /// Entry points timed so far, and scripts of [`MIN_SCRIPT_MS`] or more kept (whose strings
+    /// were made): what the per-callback bookkeeping did, for tests that assert it is bounded.
+    static TIMED: Cell<u64> = const { Cell::new(0) };
+    static RECORDED: Cell<u64> = const { Cell::new(0) };
+}
+
+/// What the script bookkeeping of this thread has done so far: `(entry points timed, scripts
+/// recorded)`. A callback shorter than [`MIN_SCRIPT_MS`] only adds to the first.
+pub fn counters() -> (u64, u64) {
+    (TIMED.with(Cell::get), RECORDED.with(Cell::get))
 }
 
 /// A script waited `paused` for something synchronous (a synchronous XHR): `pauseDuration`.
@@ -113,6 +123,9 @@ impl<'a, 's> ScriptSpan<'a, 's> {
         func: Option<Object<'s>>,
     ) -> Self {
         let start = if super::loaf::ENABLED && !pyro_js::in_script() { page.event_time() } else { None };
+        if start.is_some() {
+            TIMED.with(|n| n.set(n.get() + 1));
+        }
         ScriptSpan {
             page,
             scope,
@@ -134,6 +147,7 @@ impl Drop for ScriptSpan<'_, '_> {
         if duration < MIN_SCRIPT_MS {
             return;
         }
+        RECORDED.with(|n| n.set(n.get() + 1));
         let micros = |now: u64, before: u64| now.saturating_sub(before) as f64 / 1000.0;
         let pause = micros(PAUSED_MICROS.with(|p| p.get()), self.paused).min(duration);
         let forced = micros(pyro_dom::layout::sync_micros(), self.synced).min(duration - pause);
