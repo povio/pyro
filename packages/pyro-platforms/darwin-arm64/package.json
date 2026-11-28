@@ -1,0 +1,25 @@
+{
+  "name": "@povio/pyro-darwin-arm64",
+  "version": "0.0.17",
+  "description": "Pyro browser binary for macOS arm64; installed by @povio/pyro, not used on its own",
+  "license": "AGPL-3.0-only",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/povio/pyro.git",
+    "directory": "packages/pyro-platforms/darwin-arm64"
+  },
+  "os": [
+    "darwin"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "files": [
+    "pyro",
+    "LICENSE",
+    "NOTICE"
+  ]
+}

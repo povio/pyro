@@ -51,7 +51,6 @@
     "README.md",
     "LLM.md",
     "AGENTS.md",
-    "native",
     "LICENSE",
     "NOTICE"
   ],
@@ -69,5 +68,11 @@
     "@types/node": "^22.0.0",
     "playwright": "1.59.1",
     "typescript": "^5.6.0"
+  },
+  "optionalDependencies": {
+    "@povio/pyro-darwin-arm64": "0.0.17",
+    "@povio/pyro-darwin-x64": "0.0.17",
+    "@povio/pyro-linux-arm64": "0.0.17",
+    "@povio/pyro-linux-x64": "0.0.17"
   }
 }

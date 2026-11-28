@@ -1,6 +1,7 @@
 import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { join, resolve } from 'node:path';
+import { MAIN_MANIFEST, PLATFORMS, checkManifests, pinsFor } from './platforms.mjs';
 
 export function releaseInfo(tag) {
   const match = /^v((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(-rc(?:\.(?:0|[1-9]\d*))?)?)$/.exec(tag ?? '');
@@ -9,10 +10,10 @@ export function releaseInfo(tag) {
   return { version, distTag: match[2] ? 'next' : 'latest' };
 }
 
-/** Stamp the CI checkout; Cargo updates its own lockfile in the release job. */
+/** Stamp the CI checkout (the thin package, its four platform packages and the pins between them); Cargo updates its own lockfile in the release job. */
 export function stampRelease(tag, root) {
   const info = releaseInfo(tag);
-  const packagePath = join(root, 'packages/pyro/package.json');
+  const packagePath = join(root, MAIN_MANIFEST);
   const cargoPath = join(root, 'Cargo.toml');
   const pkg = JSON.parse(readFileSync(packagePath, 'utf8'));
   const lines = readFileSync(cargoPath, 'utf8').split('\n');
@@ -27,8 +28,16 @@ export function stampRelease(tag, root) {
   const index = versionLines[0];
   lines[index] = lines[index].replace(/^(\s*version\s*=\s*")[^"]+(".*)$/, (_, before, after) => `${before}${info.version}${after}`);
   pkg.version = info.version;
-  writeFileSync(packagePath, `${JSON.stringify(pkg, null, 2)}\n`);
+  pkg.optionalDependencies = pinsFor(info.version);
+  const manifests = [[packagePath, pkg]];
+  // Read every platform manifest before writing anything: a missing one fails with the others untouched.
+  for (const platform of PLATFORMS) {
+    const path = join(root, platform.dir, 'package.json');
+    manifests.push([path, { ...JSON.parse(readFileSync(path, 'utf8')), version: info.version }]);
+  }
+  for (const [path, manifest] of manifests) writeFileSync(path, `${JSON.stringify(manifest, null, 2)}\n`);
   writeFileSync(cargoPath, lines.join('\n'));
+  checkManifests(root);
   return info;
 }
 
