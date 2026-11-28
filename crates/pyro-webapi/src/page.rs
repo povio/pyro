@@ -558,9 +558,10 @@ pub struct PageDom {
     /// The identity of the document's origin when it is opaque (the embedder's token, which an
     /// about:blank document shares with its creator); `None`: this document's own.
     opaque_origin_token: Cell<Option<u64>>,
-    /// HTML "planned navigation" of each form with one: the number of its
-    /// latest submission, whose queued task is the one that navigates.
-    planned_navigations: RefCell<Vec<(NodeId, u64)>>,
+    /// HTML "planned navigation" of each form with one, per target (see
+    /// [`planned_target`]): the number of its latest submission to it, whose queued task is the
+    /// one that navigates.
+    planned_navigations: RefCell<Vec<(NodeId, Option<String>, u64)>>,
     /// The document's frame's latest navigation ([`PageDom::navigation_started`]).
     navigation_started: Cell<u64>,
     planned_navigation_seq: Cell<u64>,
@@ -735,6 +736,20 @@ pub struct NavigationRequest {
     /// The navigation is the activation behavior of a trusted click (a followed link, a
     /// submitted form): `NavigateEvent.userInitiated`.
     pub user_initiated: bool,
+}
+
+/// The navigable a form submission plans to navigate, for [`PageDom::plan_form_navigation`]:
+/// `None` for the form's own frame (no target, an empty one or `_self`), else the keyword
+/// (lowercased: `_top`, `_parent`, `_blank`) or the frame name.
+fn planned_target(target: Option<&str>) -> Option<String> {
+    match target {
+        None | Some("") => None,
+        Some(t) if t.eq_ignore_ascii_case("_self") => None,
+        Some(t) if t.starts_with('_') && matches!(t.to_ascii_lowercase().as_str(), "_top" | "_parent" | "_blank") => {
+            Some(t.to_ascii_lowercase())
+        }
+        Some(t) => Some(t.to_owned()),
+    }
 }
 
 /// Whether `url` parses as a `javascript:` URL (HTML "navigate to a javascript: URL").
@@ -1936,9 +1951,16 @@ impl PageDom {
         let seq = self.planned_navigation_seq.get().wrapping_add(1);
         self.planned_navigation_seq.set(seq);
         {
+            // HTML "plan to navigate" replaces the form's planned navigation. Chrome keeps one
+            // per target navigable (its navigation scheduler is the target frame's): one form
+            // submitted to several frames in a row navigates all of them (WPT
+            // form-double-submit-multiple-targets), and each `_blank` opens a window of its own.
+            let target = planned_target(request.target.as_deref());
             let mut planned = self.planned_navigations.borrow_mut();
-            planned.retain(|(f, _)| *f != form);
-            planned.push((form, seq));
+            if target.as_deref() != Some("_blank") {
+                planned.retain(|(f, t, _)| *f != form || *t != target);
+            }
+            planned.push((form, target, seq));
         }
         if self.scripting_disabled() && is_javascript_url(&request.url) {
             return;
@@ -1951,8 +1973,8 @@ impl PageDom {
             let Some(page) = page.upgrade() else { return false };
             let current = {
                 let mut planned = page.planned_navigations.borrow_mut();
-                let current = planned.contains(&(form, seq));
-                planned.retain(|p| *p != (form, seq));
+                let current = planned.iter().any(|(f, _, s)| (*f, *s) == (form, seq));
+                planned.retain(|(f, _, s)| (*f, *s) != (form, seq));
                 current
             };
             let proceed = current && !page.is_disposed() && started.is_none_or(|n| n == page.navigation_started());

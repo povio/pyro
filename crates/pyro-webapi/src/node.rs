@@ -2311,9 +2311,20 @@ impl JsClass for Document {
                 Ok(())
             },
         );
-        def.getter("location", |s, n| {
-            Ok(if n.page().document() == n.id { s.global().get_atom("location")? } else { s.null() })
-        });
+        // HTML `Document.location` is `[PutForwards=href]`: `document.location = url` is
+        // `document.location.href = url`, a navigation. A document without a browsing context has
+        // a null `location`, which has no `href` to forward to.
+        def.accessor(
+            "location",
+            |s, n| Ok(if n.page().document() == n.id { s.global().get_atom("location")? } else { s.null() }),
+            |s, n, v| {
+                let location = if n.page().document() == n.id { s.global().get_atom("location")?.as_object() } else { None };
+                match location {
+                    Some(location) => location.set("href", v),
+                    None => Err(JsError::Type("Cannot set properties of null (setting 'href')".into())),
+                }
+            },
+        );
         def.pure_method("getElementById", 1, |s, n, a| {
             let r = with_arg_str(&a, 0, "getElementById", |id| n.page().dom.borrow().get_element_by_id(n.id, id).js())?;
             node_value(s, n.page(), r)

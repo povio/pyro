@@ -1365,7 +1365,13 @@ pub fn submit_form(page: &Rc<PageDom>, form: NodeId, submitter: Option<NodeId>, 
     if page.forms_sandboxed() {
         return;
     }
-    if !page.begin_submit(form) {
+    // HTML "submit" step 3, "firing submission events": a `submit` event's own listener asking
+    // for another one (`requestSubmit()`) is dropped. `submit()` fires no event and is not
+    // dropped, as in Chrome (`HTMLFormElement::PrepareForSubmission` alone is guarded): inside
+    // the `submit` listener of a canceled event it is the way to submit anyway, and it plans
+    // a navigation that replaces the ones planned before it (WPT form-double-submit-*).
+    let guarded = request;
+    if guarded && !page.begin_submit(form) {
         return;
     }
     let proceed = if request {
@@ -1403,7 +1409,9 @@ pub fn submit_form(page: &Rc<PageDom>, form: NodeId, submitter: Option<NodeId>, 
             page.plan_form_navigation(form, req);
         }
     }
-    page.end_submit(form);
+    if guarded {
+        page.end_submit(form);
+    }
 }
 
 /// `form.reset()`: fires `reset`, then restores default values.

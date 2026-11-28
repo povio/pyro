@@ -2505,12 +2505,24 @@ impl Browser {
                 // `document.open()` on the frame's document since the attributes were queued stops
                 // loading: the javascript: URL is dropped (WPT
                 // document-open-cancels-javascript-url-navigation). One before then does not.
+                // A navigation of the frame asked for since (a form submitted to it, `location`)
+                // is its ongoing navigation now, and the `javascript:` one does not run: its load
+                // would be a second one (WPT jsurl-navigation-then-form-submit).
+                let asked = self
+                    .doc(key)
+                    .and_then(|d| d.main_frame.page_dom.clone())
+                    .map(|dom| (std::rc::Rc::downgrade(&dom), dom.navigation_started()));
                 self.sched.post(pyro_runtime::TaskSource::Navigation, move |b| {
                     if let Some(mut doc) = b.doc_mut(key) {
                         doc.pending_frame_attributes = doc.pending_frame_attributes.saturating_sub(1);
                     }
                     if b.doc(key).is_some_and(|d| d.nav.stop_count() != stops) {
                         return;
+                    }
+                    if let Some((dom, number)) = &asked {
+                        if dom.upgrade().is_some_and(|dom| dom.navigation_started() != *number) {
+                            return;
+                        }
                     }
                     let connected = |b: &Browser| {
                         b.page(key.page).is_some_and(|p| p.frames.dom.borrow().is_connected(owner).unwrap_or(false))

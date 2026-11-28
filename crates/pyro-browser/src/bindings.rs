@@ -1066,10 +1066,16 @@ impl Hooks {
         // or form aimed at another frame of the page (by name) supersedes what that frame was asked
         // to do before its task runs (a `javascript:` URL set on it by the link's onclick, WPT
         // navigating-across-documents/007), so that frame's document takes a new number now.
+        // The number it took is kept for the task: a navigation of that frame asked for after this
+        // one (its `location`, a link, a form aimed at it) is the later one, and wins (WPT
+        // form-submit-iframe-then-location-navigate).
+        let mut target_started = None;
         if let (Some(name), Some(host)) = (request.target.as_deref(), self.frames.upgrade()) {
             if !request.url.get(..11).is_some_and(|scheme| scheme.eq_ignore_ascii_case("javascript:")) {
-                if let Some(dom) = host.named_frame(page, name).filter(|key| *key != page).and_then(|key| host.page_dom(key)) {
-                    dom.note_navigation_started();
+                if let Some(key) = host.named_frame(page, name).filter(|key| *key != page) {
+                    if let Some(dom) = host.page_dom(key) {
+                        target_started = Some((key, dom.note_navigation_started()));
+                    }
                 }
             }
         }
@@ -1092,7 +1098,10 @@ impl Hooks {
         let leaves = request.target.as_deref().is_none_or(|t| t.is_empty() || t.eq_ignore_ascii_case("_self"))
             && !request.url.get(..11).is_some_and(|scheme| scheme.eq_ignore_ascii_case("javascript:"));
         let own_nav = if leaves { frames.upgrade().and_then(|host| host.nav(page)) } else { None };
-        let task = NavigationTask { page, loader: loader.clone(), started, user_gesture, initiator };
+        let target_started = target_started.and_then(|(key, number)| {
+            Some((std::rc::Rc::downgrade(&self.frames.upgrade()?.page_dom(key)?), key, number))
+        });
+        let task = NavigationTask { page, loader: loader.clone(), started, target_started, user_gesture, initiator };
         match proceed {
             None => {
                 let Some(stops) = before_navigation(&frames, page, &loader, user_gesture, &mut request) else { return };
@@ -1131,6 +1140,10 @@ struct NavigationTask {
     loader: LoaderId,
     /// The document's navigation number then (`PageDom::navigation_started`), for its own frame.
     started: Option<u64>,
+    /// The same for the frame a `target` names (another of the page's): its document then, the
+    /// frame and the number the request took. The task does not run once another navigation of
+    /// that document has taken a later one.
+    target_started: Option<(std::rc::Weak<PageDom>, FrameKey, u64)>,
     user_gesture: bool,
     /// The requesting document's CSP, for a `javascript:` URL.
     initiator: Option<pyro_webapi::csp::NavigationInitiator>,
@@ -1220,13 +1233,24 @@ fn before_navigation(
 /// The task of a navigation the document asked for: nothing if the document
 /// was replaced, opened or has started another navigation since.
 fn run_navigation(b: &mut Browser, task: NavigationTask, stops: Option<u64>, mut request: NavigationRequest, planned: bool) {
-    let NavigationTask { page, loader, started, user_gesture, initiator } = task;
+    let NavigationTask { page, loader, started, target_started, user_gesture, initiator } = task;
     if !b.doc(page).is_some_and(|p| {
         p.main_frame.loader_id == loader
             && stops.is_none_or(|stops| p.nav.stop_count() == stops)
             && started.is_none_or(|n| p.main_frame.page_dom.as_ref().is_none_or(|d| d.navigation_started() == n))
     }) {
         return;
+    }
+    // HTML "navigate": the target navigable's ongoing navigation is the latest asked for. A
+    // newer one of the same document (a later form submission to the frame, `location`)
+    // replaced this one; a frame that has a new document since is another matter.
+    if let Some((dom, key, number)) = &target_started {
+        let superseded = b.doc(*key).and_then(|p| p.main_frame.page_dom.clone()).is_some_and(|current| {
+            dom.upgrade().is_some_and(|asked| Rc::ptr_eq(&asked, &current)) && current.navigation_started() != *number
+        });
+        if superseded {
+            return;
+        }
     }
     // `_parent` and `_top` choose an ancestor (noopener or not), unless sandboxing forbids it.
     let ancestor = request.target.as_deref().and_then(|t| b.page(page.page)?.frames.ancestor_target(page, t, user_gesture));
