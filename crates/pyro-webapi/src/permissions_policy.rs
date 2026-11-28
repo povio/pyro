@@ -57,6 +57,8 @@ const FEATURES: &[(&str, DefaultAllowlist)] = {
         ("ch-ua-mobile", Star),
         ("ch-ua-platform", Star),
         ("ch-ua-arch", Star),
+        // UA Client Hints: `navigator.userAgentData.getHighEntropyValues()` beyond the low-entropy values.
+        ("ch-ua-high-entropy-values", Star),
         ("ch-ua-bitness", Star),
         ("ch-ua-full-version", Star),
         ("ch-ua-full-version-list", Star),

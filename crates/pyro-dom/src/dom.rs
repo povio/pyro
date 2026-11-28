@@ -1100,6 +1100,7 @@ impl Dom {
             responsive_embedding_policy: None,
             content_language: None,
             pragma_language: None,
+            client_hint_metas: Vec::new(),
         };
         let idx = self.alloc(NodeKind::Document(Box::new(data)), NIL);
         // A document owns itself, and is connected.
@@ -1222,6 +1223,49 @@ impl Dom {
         if let NodeKind::Document(d) = &mut self.n_mut(doc).kind {
             d.html_base.take();
         }
+    }
+
+    /// Client Hints Infrastructure, "Accept-CH" / "Delegate-CH" `<meta http-equiv>`: one the HTML
+    /// parser just inserted into the document tree is remembered for the document's requests
+    /// ([`Dom::client_hint_metas`]). One a script inserts or edits is not (Chrome ignores
+    /// `setAttribute`, `innerHTML` and the like: only the parser's, or the preload scanner's, count).
+    pub(crate) fn note_client_hints_meta(&mut self, idx: u32) {
+        let n = self.n(idx);
+        let Some(e) = n.element() else { return };
+        let delegate = match e.attr_local(&local_name!("http-equiv")) {
+            Some(v) if v.eq_ignore_ascii_case("accept-ch") => false,
+            Some(v) if v.eq_ignore_ascii_case("delegate-ch") => true,
+            _ => return,
+        };
+        let Some(content) = e.attr_local(&local_name!("content")).map(Box::<str>::from) else { return };
+        let doc = n.owner_doc;
+        // A child of the document's `<head>`, made by the parser (not by a fragment parse a script ran).
+        let in_head = e.flags & element_flags::PARSER_INSERTED != 0 && self.doc_data(doc).head != NIL && n.parent == self.doc_data(doc).head;
+        if !in_head || !self.is_connected_idx(idx) {
+            return;
+        }
+        self.push_client_hint_meta(doc, delegate, content);
+    }
+
+    fn push_client_hint_meta(&mut self, doc: u32, delegate: bool, content: Box<str>) {
+        let metas = &mut self.doc_data_mut(doc).client_hint_metas;
+        if metas.len() < 16 && !metas.iter().any(|(d, c)| *d == delegate && *c == content) {
+            metas.push((delegate, content));
+        }
+    }
+
+    /// [`Dom::note_client_hints_meta`] for a `<meta>` the preload scanner found in markup the parser
+    /// has not reached yet (so the requests it starts now carry the hints).
+    pub fn add_client_hint_meta(&mut self, doc: NodeId, delegate: bool, content: &str) {
+        if let Ok(i) = self.check(doc) {
+            self.push_client_hint_meta(i, delegate, content.into());
+        }
+    }
+
+    /// The `<meta http-equiv="Accept-CH">` (`false`) and `"Delegate-CH"` (`true`) `content`s of `doc`
+    /// the parser inserted, in order.
+    pub fn client_hint_metas(&self, doc: NodeId) -> &[(bool, Box<str>)] {
+        self.document_data(doc).map_or(&[][..], |d| &d.client_hint_metas[..])
     }
 
     pub(crate) fn is_html_meta(&self, idx: u32) -> bool {

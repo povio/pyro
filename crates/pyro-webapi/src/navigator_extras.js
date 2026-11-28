@@ -72,7 +72,11 @@
       }
       const data = ua();
       const values = { brands: this.brands, mobile: data.mobile, platform: data.platform };
+      // UA Client Hints: the `ch-ua-high-entropy-values` policy-controlled feature gates everything but the
+      // low-entropy values (the requested hints are still read, so their conversion errors surface).
+      const highEntropy = native.policy('ch-ua-high-entropy-values');
       for (const hint of hints) {
+        if (!highEntropy) { String(hint); continue; }
         switch (String(hint)) {
           case 'architecture': values.architecture = data.architecture; break;
           case 'bitness': values.bitness = data.bitness; break;

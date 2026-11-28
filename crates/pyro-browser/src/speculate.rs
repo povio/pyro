@@ -311,6 +311,11 @@ impl Browser {
                             spec.meta_csp.push(content);
                         }
                     }
+                    // Chrome's preload scanner honours the Accept-CH / Delegate-CH metas too: the document
+                    // has them now, for the requests started below (the parser inserts the element later).
+                    Prescanned::ClientHints { delegate, content } => {
+                        load.dom.borrow_mut().add_client_hint_meta(parser.document(), delegate, &content);
+                    }
                     Prescanned::ReferrerPolicy(content) => {
                         // An invalid value leaves the policy as it was.
                         if let Some(policy) = pyro_net::ReferrerPolicy::from_meta(&content) {
@@ -381,7 +386,10 @@ impl Browser {
                         request.initiator = Some(pyro_webapi::resource_timing::Initiator::Other);
                         with_policy(request, None)
                     }
-                    Prescanned::Base { .. } | Prescanned::ReferrerPolicy(_) | Prescanned::ContentSecurityPolicy(_) => None,
+                    Prescanned::Base { .. }
+                    | Prescanned::ReferrerPolicy(_)
+                    | Prescanned::ContentSecurityPolicy(_)
+                    | Prescanned::ClientHints { .. } => None,
                 }?;
                 // The <meta> policies scanned before the element: a request they block is the
                 // element's (its own check reports the violation once the parser gets there).

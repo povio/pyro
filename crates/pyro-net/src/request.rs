@@ -248,6 +248,9 @@ pub struct RequestDefaults {
     /// (`ch-device-memory`, ...) to its own origin: the `Accept-CH` hints they name are left off
     /// its same-origin requests (Client Hints: a hint goes only where its `ch-*` feature allows).
     pub ch_denied: Option<std::sync::Arc<Vec<String>>>,
+    /// The requesting document's `<meta http-equiv="Accept-CH">` / `"Delegate-CH"` elements (its parser's):
+    /// the hints they enable for this request (`None`: the document has none).
+    pub ch_meta: Option<std::sync::Arc<crate::client_hints::ClientHintsMeta>>,
 }
 
 #[derive(Clone, Debug)]

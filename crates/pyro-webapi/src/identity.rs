@@ -32,6 +32,7 @@ impl UserAgentOverride {
             ephemeral_cookies: None,
             no_accept_ch: false,
             ch_denied: None,
+            ch_meta: None,
         })
     }
 }
@@ -185,6 +186,17 @@ impl PageDom {
         let secure = self.hooks_secure_context() == Some(true) || self.hooks_embedder_trustworthy() == Some(true);
         secure && scheme.is_some_and(|s| matches!(s.as_str(), "https" | "data" | "blob"))
     }
+    /// The `<meta http-equiv="Accept-CH">` / `"Delegate-CH"` elements this top-level document's parser
+    /// inserted, for its requests (`None`: none, the common case: one borrow and an empty-slice test).
+    /// Only a secure context takes them, and only the outermost one (Chrome ignores them in frames).
+    pub fn client_hints_meta(&self) -> Option<std::sync::Arc<pyro_net::ClientHintsMeta>> {
+        let dom = self.dom.try_borrow().ok()?;
+        let metas = dom.client_hint_metas(self.document());
+        if metas.is_empty() || self.is_nested_frame() || self.hooks_secure_context() != Some(true) {
+            return None;
+        }
+        Some(std::sync::Arc::new(pyro_net::ClientHintsMeta::from_metas(metas.iter().map(|(delegate, content)| (*delegate, &**content)))))
+    }
     pub(crate) fn apply_request_defaults(&self, request: &mut Request) {
         request.top_level_site = self.cookie_partition_key();
         request.cross_site_ancestor = self.cookie_site_context() == pyro_net::cookies::SiteContext::CrossSite;
@@ -199,6 +211,7 @@ impl PageDom {
             embedder_policy: identity.embedder_policy,
             no_accept_ch: identity.no_accept_ch,
             ch_denied: crate::permissions_policy::denied_client_hints(self),
+            ch_meta: self.client_hints_meta(),
             ..identity.defaults.clone()
         };
         drop(identity);

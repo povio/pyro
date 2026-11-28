@@ -555,6 +555,21 @@ impl Shared {
                 let denied = req.defaults.ch_denied.as_deref().map_or(&[][..], |v| v.as_slice());
                 self.client_hints.lock().unwrap().add_to_unless(&req.url, default_agent, denied, &mut h);
             }
+            // The document's own `<meta http-equiv="Accept-CH">` / `"Delegate-CH"` elements: its requests, not a
+            // navigation's, which a meta cannot reach.
+            if let Some(meta) = req.defaults.ch_meta.as_deref() {
+                if req.destination != Destination::Document && !req.cross_site_prefetch && !req.defaults.no_accept_ch {
+                    let denied = req.defaults.ch_denied.as_deref().map_or(&[][..], |v| v.as_slice());
+                    // The requesting document: for a nested navigation the embedding one (the request itself has no
+                    // origin), else the request's own; with neither, the request is the browser's own to its origin.
+                    let framed = matches!(req.destination, Destination::Iframe | Destination::Object | Destination::Embed);
+                    let target = req.url.origin().ascii_serialization();
+                    let doc_origin = if framed { req.defaults.embedder_origin.clone() } else { req.origin.clone() };
+                    let doc_origin = doc_origin.or_else(|| (!framed && same_origin).then(|| target.clone()));
+                    let to_own_origin = doc_origin.as_deref() == Some(target.as_str());
+                    meta.add_to(&req.url, doc_origin.as_deref(), to_own_origin, framed, default_agent, denied, &mut h);
+                }
+            }
         }
         // Fetch: a ranged request asks for the bytes as stored.
         let ranged = req.headers.contains_key(header::RANGE);

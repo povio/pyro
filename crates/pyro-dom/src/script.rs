@@ -369,6 +369,9 @@ impl Dom {
     /// subtree is itself. That case is checked without the subtree walks and
     /// their two stacks per parsed node.
     pub(crate) fn resources_after_parser_insert(&mut self, node: u32) {
+        if self.is_html_meta(node) {
+            self.note_client_hints_meta(node);
+        }
         let n = self.n(node);
         if n.first_child != NIL || n.element().is_some_and(|e| e.shadow_root != NIL) {
             return self.resources_after_insert(node);

@@ -588,6 +588,8 @@ impl ResourceLoader for NetLoader {
                     } else {
                         d.apply_embedder_defaults(&mut req.defaults);
                     }
+                    // Its `<meta http-equiv="Accept-CH">` / `"Delegate-CH"` hints, for this request.
+                    req.defaults.ch_meta = d.client_hints_meta();
                 }
                 // A credentialless document's requests (and its frames' navigations) use the
                 // cookie jar of its anonymous partition, never the normal one. Taken from the frame
@@ -724,6 +726,18 @@ impl ResourceLoader for NetLoader {
             // The embedder whose policy the navigation's response is checked for (a nested
             // navigation has no `origin`).
             req.defaults.embedder_origin = parent_origin(browser, request.page, request.frame_id.as_deref());
+            // Client Hints: the `Accept-CH` hints go to a frame whose document will have an origin to speak
+            // for, not to a sandboxed one (a `sandbox` without `allow-same-origin`: its documents are opaque)
+            // nor to one an opaque-origin document (a CSP-sandboxed page) embeds. The default-on UA hints stay.
+            let sandboxed_frame = request
+                .frame_id
+                .as_deref()
+                .and_then(|id| browser.page(request.page)?.frames.key_of(id))
+                .and_then(|key| browser.doc(key).map(|d| d.main_frame.fullscreen_container.sandboxed))
+                .unwrap_or(false);
+            if sandboxed_frame || req.defaults.embedder_origin.as_deref() == Some("null") {
+                req.defaults.no_accept_ch = true;
+            }
         }
         // Resource Timing: an iframe navigation's entry goes to the parent,
         // so its TAO check runs against the parent's origin, not `origin`

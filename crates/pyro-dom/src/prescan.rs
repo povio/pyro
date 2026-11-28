@@ -55,6 +55,9 @@ pub enum Prescanned {
     /// `<meta http-equiv=Content-Security-Policy content>`: the `content` as written; the
     /// requests after it are subject to the policy.
     ContentSecurityPolicy(String),
+    /// `<meta http-equiv=Accept-CH content>` (`delegate: false`) or `<meta http-equiv=Delegate-CH
+    /// content>` (`true`): the `content` as written; the requests after it carry the hints it enables.
+    ClientHints { delegate: bool, content: String },
 }
 
 /// Scanner state carried across the chunks of one document's input (the
@@ -443,6 +446,16 @@ impl Prescan {
                         emit(Prescanned::ReferrerPolicy(content.to_owned()));
                     } else if attr(attrs, "http-equiv").is_some_and(|h| h.trim().eq_ignore_ascii_case("content-security-policy")) {
                         emit(Prescanned::ContentSecurityPolicy(content.to_owned()));
+                    } else if let Some(delegate) = attr(attrs, "http-equiv").and_then(|h| {
+                        if h.eq_ignore_ascii_case("accept-ch") {
+                            Some(false)
+                        } else if h.eq_ignore_ascii_case("delegate-ch") {
+                            Some(true)
+                        } else {
+                            None
+                        }
+                    }) {
+                        emit(Prescanned::ClientHints { delegate, content: content.to_owned() });
                     }
                 }
             }

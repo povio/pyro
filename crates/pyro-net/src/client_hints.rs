@@ -15,8 +15,11 @@
 //!   enabled and the request did not carry restarts the request once per origin
 //!   ([`Store::critical_restart`]); other requests and unsafe methods never restart.
 //!
-//! Not done: `<meta http-equiv="Accept-CH">`/`Delegate-CH`, delegation to
-//! other origins through Permissions-Policy, `Sec-CH-Width`, and the real viewport/DPR values.
+//! - `<meta http-equiv="Accept-CH">` and `"Delegate-CH"` of a top-level document's parser add to the
+//!   origin's set ([`Store::meta`]).
+//!
+//! Not done: delegation to other origins through Permissions-Policy, `Sec-CH-Width`, and the real
+//! viewport/DPR values.
 
 use std::collections::{HashMap, HashSet};
 
@@ -173,6 +176,37 @@ pub(crate) fn clears_hints(headers: &HeaderMap) -> bool {
         .any(|t| matches!(t.trim().trim_matches('"'), "cache" | "cookies" | "clientHints" | "*"))
 }
 
+/// The hints a `<meta http-equiv="Accept-CH">` `content` lists (the same grammar as the header's;
+/// a malformed value gives none: the element is ignored, as Chrome does).
+pub(crate) fn parse_meta_accept_ch(content: &str) -> Vec<&'static str> {
+    let mut h = HeaderMap::new();
+    match HeaderValue::from_str(content) {
+        Ok(v) => h.append(ACCEPT_CH, v),
+        Err(_) => return Vec::new(),
+    };
+    parse_accept_ch(&h).unwrap_or_default()
+}
+
+/// The `(hint, origins)` a `<meta http-equiv="Delegate-CH">` `content` lists: `;`-separated
+/// entries, each a hint name followed by the origins (URLs) it is delegated to, if any
+/// (`sec-ch-dpr; dpr https://a.test https://b.test`). A malformed entry is skipped.
+pub(crate) fn parse_delegate_ch(content: &str) -> Vec<(&'static str, Vec<String>)> {
+    let mut out = Vec::new();
+    for entry in content.split(';') {
+        let mut words = entry.split_whitespace();
+        let Some(name) = words.next() else { continue };
+        let Some(known) = KNOWN.iter().find(|k| k.eq_ignore_ascii_case(name)) else { continue };
+        let origins = words
+            .filter_map(|w| Url::parse(w.trim_end_matches('/')).ok())
+            .map(|u| u.origin())
+            .filter(|o| o.is_tuple())
+            .map(|o| o.ascii_serialization())
+            .collect();
+        out.push((*known, origins));
+    }
+    out
+}
+
 /// The hints each origin (serialized) asked for through `Accept-CH`.
 #[derive(Default)]
 pub(crate) struct Store {
@@ -251,6 +285,74 @@ impl Store {
     }
 }
 
+/// What a document's `<meta http-equiv="Accept-CH">` and `"Delegate-CH"` elements (its parser's, not a
+/// script's) enable for its own requests. Unlike the response header's they are not remembered for
+/// later navigations (Chrome: WPT accept-ch-stickiness/http-equiv-same-origin-navigation).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ClientHintsMeta {
+    /// The `Accept-CH` elements' hints: sent to the document's same-origin subresources.
+    pub(crate) accept: Vec<&'static str>,
+    /// The `Delegate-CH` elements' hints with the origins each is delegated to (none: the document's
+    /// own origin only): sent to subresources and frames of those origins.
+    pub(crate) delegate: Vec<(&'static str, Vec<String>)>,
+}
+
+impl ClientHintsMeta {
+    /// From the elements' `(delegate, content)` in document order; the hints merge.
+    pub fn from_metas<'a>(metas: impl IntoIterator<Item = (bool, &'a str)>) -> Self {
+        let mut out = ClientHintsMeta::default();
+        for (delegate, content) in metas {
+            if delegate {
+                out.delegate.extend(parse_delegate_ch(content));
+            } else {
+                for hint in parse_meta_accept_ch(content) {
+                    if !out.accept.contains(&hint) {
+                        out.accept.push(hint);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Adds the hints these elements enable for a request to `url` to `h` (a header the request has
+    /// keeps its value). `doc_origin`: the requesting document's origin (`None`: opaque);
+    /// `same_origin`: the request is same-origin to it; `frame`: it navigates a nested frame (the
+    /// `Accept-CH` element does not reach frames: Chrome ignores it there). Hints whose Permissions
+    /// Policy feature is in `denied` are left off.
+    pub(crate) fn add_to(
+        &self,
+        url: &Url,
+        doc_origin: Option<&str>,
+        same_origin: bool,
+        frame: bool,
+        ua: bool,
+        denied: &[String],
+        h: &mut HeaderMap,
+    ) {
+        let target = url.origin().ascii_serialization();
+        let own = doc_origin == Some(target.as_str());
+        let mut put = |name: &'static str| {
+            if denied.iter().any(|f| *f == policy_feature(name)) {
+                return;
+            }
+            if let Some(v) = value(name, ua) {
+                h.entry(HeaderName::from_static(name)).or_insert(v);
+            }
+        };
+        if same_origin && !frame {
+            for &name in &self.accept {
+                put(name);
+            }
+        }
+        for (name, origins) in &self.delegate {
+            if own || origins.contains(&target) {
+                put(*name);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -312,6 +414,37 @@ mod tests {
         c.insert(crate::dictionary::CLEAR_SITE_DATA, HeaderValue::from_static("\"cache\""));
         cleared.response(&url, &c, true, true);
         assert!(!cleared.critical_restart(&url, &c, &HashSet::new(), true, &[]));
+    }
+
+    #[test]
+    fn meta_hints_are_the_documents_and_delegated_by_origin() {
+        let meta = ClientHintsMeta::from_metas([
+            (false, "sec-ch-dpr, rtt"),
+            (false, "device memory"),
+            (true, "sec-ch-viewport-width https://b.test/; downlink"),
+        ]);
+        assert_eq!(meta.accept, vec!["sec-ch-dpr", "rtt"]);
+        assert_eq!(
+            meta.delegate,
+            vec![("sec-ch-viewport-width", vec!["https://b.test".to_owned()]), ("downlink", Vec::new())]
+        );
+        // Same-origin subresource: the Accept-CH ones and the delegated-to-self ones.
+        let mut h = HeaderMap::new();
+        let a = Url::parse("https://a.test/x.js").unwrap();
+        meta.add_to(&a, Some("https://a.test"), true, false, true, &[], &mut h);
+        assert_eq!(h.get("sec-ch-dpr").unwrap().to_str().unwrap(), "1");
+        assert!(h.contains_key("rtt") && h.contains_key("downlink") && h.contains_key("sec-ch-viewport-width"));
+        // A same-origin frame navigation gets only what is delegated (the Accept-CH meta skips frames).
+        let mut h = HeaderMap::new();
+        meta.add_to(&a, Some("https://a.test"), true, true, true, &[], &mut h);
+        assert!(!h.contains_key("sec-ch-dpr") && h.contains_key("downlink"));
+        // Another origin: only the hints delegated to it; a refused feature drops one.
+        let b = Url::parse("https://b.test/y").unwrap();
+        let mut h = HeaderMap::new();
+        meta.add_to(&b, Some("https://a.test"), false, false, true, &["ch-viewport-width".to_owned()], &mut h);
+        assert!(h.is_empty());
+        meta.add_to(&b, Some("https://a.test"), false, false, true, &[], &mut h);
+        assert!(h.contains_key("sec-ch-viewport-width") && !h.contains_key("downlink") && !h.contains_key("sec-ch-dpr"));
     }
 
     #[test]
