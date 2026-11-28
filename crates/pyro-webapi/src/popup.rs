@@ -305,10 +305,21 @@ impl PopupData {
         // A javascript: URL would run the opener's script in the popup's
         // document, which the popup's origin may not allow.
         if parsed.scheme() != "javascript" && !self.popup.is_closed() {
+            // Connection-Allowlist: the navigation is a connection of the opener's document, as
+            // `window.open`'s is; a refused URL leaves the popup where it is.
+            if crate::csp::allowlist_refuses_navigation(&self.page, &resolved) {
+                return Ok(());
+            }
             // HTML "Location-object navigate": the opener's document, the script's, is the source of
             // this navigation, so its URL and policy are the request's referrer (and what
             // `Sec-Fetch-Site` compares the target with): without them the load looked like one the
             // browser started (`Sec-Fetch-Site: none`, no `Referer`).
+            // FIXME(net-19): an opener of an opaque origin has no `client_referrer`, so this still
+            // reaches the browser as a navigation with no source (`Sec-Fetch-Site: none`, and
+            // `Sec-Fetch-User: ?1` as the client derives it from `none`). It should be `cross-site`
+            // with no `Sec-Fetch-User`: needs an "initiator is opaque" bit carried through
+            // `PopupCommand::OpenNamed`, `PopupAction::Navigate`, `NavigateOpts` and the loader to
+            // `Request` (four crates). A placeholder referrer URL would leak into COOP reports.
             self.page.popup_command(
                 self.popup.clone(),
                 PopupCommand::OpenNamed {
