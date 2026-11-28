@@ -2662,19 +2662,21 @@ fn plain_rounded_corners_contain(node: &Node, x: f64, y: f64) -> Option<bool> {
     }
     let r = frame.border_radii;
     // (Each corner: its radii, and the centre of its ellipse.)
-    for (radius, cx, cy) in [
-        (r.top_left, b.x0 + r.top_left.x, b.y0 + r.top_left.y),
-        (r.top_right, b.x1 - r.top_right.x, b.y0 + r.top_right.y),
-        (r.bottom_right, b.x1 - r.bottom_right.x, b.y1 - r.bottom_right.y),
-        (r.bottom_left, b.x0 + r.bottom_left.x, b.y1 - r.bottom_left.y),
+    // (Which side of its centre the corner lies on is the corner's own: a radius of exactly 50% puts
+    // the centre on the box's midline, where comparing it with the midline tells nothing.)
+    for (radius, cx, cy, left, top) in [
+        (r.top_left, b.x0 + r.top_left.x, b.y0 + r.top_left.y, true, true),
+        (r.top_right, b.x1 - r.top_right.x, b.y0 + r.top_right.y, false, true),
+        (r.bottom_right, b.x1 - r.bottom_right.x, b.y1 - r.bottom_right.y, false, false),
+        (r.bottom_left, b.x0 + r.bottom_left.x, b.y1 - r.bottom_left.y, true, false),
     ] {
         if radius.x <= 0.0 || radius.y <= 0.0 {
             continue;
         }
         // In the corner's square (the quarter of the ellipse's box that holds the corner).
         let (dx, dy) = ((x - cx) / radius.x, (y - cy) / radius.y);
-        let in_corner_x = if cx < (b.x0 + b.x1) / 2.0 { x < cx } else { x > cx };
-        let in_corner_y = if cy < (b.y0 + b.y1) / 2.0 { y < cy } else { y > cy };
+        let in_corner_x = if left { x < cx } else { x > cx };
+        let in_corner_y = if top { y < cy } else { y > cy };
         if in_corner_x && in_corner_y && dx * dx + dy * dy > 1.0 {
             return Some(false);
         }

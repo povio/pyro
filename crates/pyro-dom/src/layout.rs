@@ -2837,8 +2837,11 @@ impl Layout {
         // css-transforms-1: a transform is no layout input; WPT css-position
         // `sticky/position-sticky-transforms`, `-transforms-translate`). `b.rect` is the bounds of
         // the transformed box; `layout_origin` and the untransformed size are what layout placed.
+        // (The engine's quads directly: `untransformed_size` goes through `box_quads`, which asks
+        // for the sticky shift of this very box.)
+        let quads = || self.external.as_ref().and_then(|source| source.element_quads(crate::snapshot::render_key(el)));
         let (origin, size) = match b.layout_origin {
-            Some([x, y]) => ((x, y), self.untransformed_size(dom, el)),
+            Some([x, y]) => ((x, y), quads().filter(|q| q.transformed).map_or((b.rect.width, b.rect.height), |q| (q.width, q.height))),
             None => ((b.rect.x, b.rect.y), (b.rect.width, b.rect.height)),
         };
         let r = Rect { x: origin.0 + box_shift.0, y: origin.1 + box_shift.1, width: size.0, height: size.1 };
