@@ -385,11 +385,15 @@ impl ContextServices {
                         }
                     }
                 }
+                // Permission elements (`:granted`) follow the new settings.
+                crate::permission_element::permissions_changed(&page);
             }));
         }
     }
 
-    fn watch(&self, page: &Rc<PageDom>) {
+    /// Registers `page` to be told when a permission changes (a document with PermissionStatus
+    /// listeners, or with a permission element).
+    pub(crate) fn watch(&self, page: &Rc<PageDom>) {
         let mut watchers = self.watchers.borrow_mut();
         if !watchers.iter().any(|w| std::ptr::eq(w.as_ptr(), Rc::as_ptr(page))) {
             watchers.push(Rc::downgrade(page));

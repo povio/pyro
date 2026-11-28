@@ -4152,10 +4152,10 @@ simple_class!(HtmlTrackElement, "HTMLTrackElement", HtmlElement, |def| {
 });
 
 // Permission elements (WICG "Page Embedded Permission Control", tentative): `<geolocation>`,
-// `<install>`, `<usermedia>`, `<camera>` and `<microphone>`. Pyro shows no permission prompt, so
-// an element is never valid, has no position, stream or track, and its permission reads
-// "prompt"; the interfaces, their reflected attributes and their event handlers are as Chrome
-// exposes them (WPT html/semantics/permission-element).
+// `<install>`, `<usermedia>`, `<camera>` and `<microphone>`. Pyro shows no permission prompt: a
+// user's click reads the context's permission setting (`permission_element.rs`); the interfaces,
+// their reflected attributes and their event handlers are as Chrome exposes them (WPT
+// html/semantics/permission-element).
 
 /// The element's own event handler IDL attributes (`ontype`), in the element's handler slots
 /// (the content attributes are `handlers::is_handler_attribute`'s permission-element types).
@@ -4172,52 +4172,50 @@ macro_rules! own_handlers {
 }
 
 /// `setConstraints(optional dictionary constraints = {})`: the dictionary converts (undefined,
-/// null or an object); no stream is requested before the element is activated.
-fn set_constraints<'s>(s: &Scope<'s>, a: &Args<'s>, interface: &str) -> JsResult<Value<'s>> {
+/// null or an object); the stream is requested when the user clicks the element.
+fn set_constraints<'s>(s: &Scope<'s>, n: &NodeData, a: &Args<'s>, interface: &str) -> JsResult<Value<'s>> {
     let arg = a.get(0);
     if !arg.is_nullish() && !arg.is_object() {
         return Err(JsError::Type(
             format!("Failed to execute 'setConstraints' on '{interface}': The provided value is not of type 'MediaTrackConstraintSet'.").into(),
         ));
     }
+    crate::permission_element::set_constraints(n.page(), n.id, s, arg);
     Ok(s.undefined())
 }
 
-/// Why a permission element is invalid, as far as Pyro tells: "style_invalid" when a connected
-/// one has an ancestor with a mask (`mask-image`: its look could be disguised, Chromium's
-/// "locking the PEPC style"), else "" (it is never valid either way: no registration).
-fn permission_invalid_reason(page: &PageDom, el: NodeId) -> &'static str {
-    let layout = page.layout();
-    let dom = page.dom.borrow();
-    if !dom.is_connected(el).unwrap_or(false) {
-        return "";
-    }
-    let mut ancestor = dom.parent_element(el).ok().flatten();
-    while let Some(a) = ancestor {
-        let mask = layout.computed_style_value(&dom, a, "mask-image");
-        if !mask.is_empty() && mask != "none" {
-            return "style_invalid";
-        }
-        ancestor = dom.parent_element(a).ok().flatten();
-    }
-    ""
+/// Why a permission element is invalid (`invalidReason`): `permission_element::invalid_reason`.
+pub(crate) fn permission_invalid_reason(page: &PageDom, el: NodeId) -> &'static str {
+    crate::permission_element::invalid_reason(page, el)
 }
 
 /// A permission element became connected (`IframeChange::PermissionElement`): in a task, once
 /// its style is known, an element invalid for its style says so with `validationstatuschange`
 /// (WPT html/semantics/permission-element parent-mask, parent-image-mask).
 pub(crate) fn permission_element_connected(page: &Rc<PageDom>, el: NodeId) {
+    crate::permission_element::connected(page, el);
     let p = page.clone();
     page.post_task(Box::new(move || {
-        if permission_invalid_reason(&p, el) == "style_invalid" {
+        // (What the element looks like and where it is, once laid out, is the first look the
+        // cooldown is measured from; only an invalid style or frame is told at once.)
+        crate::permission_element::observe(&p);
+        let reason = permission_invalid_reason(&p, el);
+        if !reason.is_empty() && !reason.starts_with("intersection") {
             crate::input::fire_simple(&p, el, "validationstatuschange", false, false);
         }
     }));
 }
 
-/// InPagePermissionMixin: never valid (no registration), the permission "prompt".
+/// Whether a permission element is valid now: connected, in a secure context, with no
+/// `invalidReason`.
+fn permission_is_valid(page: &PageDom, el: NodeId) -> bool {
+    crate::permission_element::is_valid(page, el)
+}
+
+/// InPagePermissionMixin: valid while connected and nothing invalidates it (`invalidReason`),
+/// the permission "prompt" (Pyro shows none; a click reads the context's setting).
 fn define_in_page_permission<C: JsClass<Data = NodeData>>(def: &mut ClassDef<C>) {
-    def.getter("isValid", |s, _n| Ok(s.boolean(false)));
+    def.getter("isValid", |s, n| Ok(s.boolean(permission_is_valid(n.page(), n.id))));
     def.getter("invalidReason", |s, n| Ok(s.string(permission_invalid_reason(n.page(), n.id))));
     def.getter("initialPermissionStatus", |s, _n| Ok(s.string("prompt")));
     def.getter("permissionStatus", |s, _n| Ok(s.string("prompt")));
@@ -4235,26 +4233,26 @@ simple_class!(HtmlGeolocationElement, "HTMLGeolocationElement", HtmlElement, |de
 simple_class!(HtmlInstallElement, "HTMLInstallElement", HtmlElement, |def| {
     reflect_url!(def, "manifest", "manifest");
     reflect_url!(def, "manifestId", "manifestid");
-    def.getter("isValid", |s, _n| Ok(s.boolean(false)));
+    def.getter("isValid", |s, n| Ok(s.boolean(permission_is_valid(n.page(), n.id))));
     def.getter("invalidReason", |s, n| Ok(s.string(permission_invalid_reason(n.page(), n.id))));
     own_handlers!(def, ["validationstatuschange"]);
 });
 simple_class!(HtmlUserMediaElement, "HTMLUserMediaElement", HtmlElement, |def| {
     own_handlers!(def, ["stream", "cancel", "error"]);
-    def.getter("stream", |s, _n| Ok(s.null()));
-    def.getter("error", |s, _n| Ok(s.null()));
-    def.method("setConstraints", 0, |s, _n, a| set_constraints(s, &a, "HTMLUserMediaElement"));
+    def.getter("stream", |s, n| Ok(crate::permission_element::read(n.page(), n.id, s, 0)));
+    def.getter("error", |s, n| Ok(crate::permission_element::read(n.page(), n.id, s, 1)));
+    def.method("setConstraints", 0, |s, n, a| set_constraints(s, n, &a, "HTMLUserMediaElement"));
 });
 simple_class!(HtmlCameraElement, "HTMLCameraElement", HtmlElement, |def| {
-    def.getter("track", |s, _n| Ok(s.null()));
-    def.getter("error", |s, _n| Ok(s.null()));
-    def.method("setConstraints", 0, |s, _n, a| set_constraints(s, &a, "HTMLCameraElement"));
+    def.getter("track", |s, n| Ok(crate::permission_element::read(n.page(), n.id, s, 0)));
+    def.getter("error", |s, n| Ok(crate::permission_element::read(n.page(), n.id, s, 1)));
+    def.method("setConstraints", 0, |s, n, a| set_constraints(s, n, &a, "HTMLCameraElement"));
     own_handlers!(def, ["track", "error", "cancel"]);
 });
 simple_class!(HtmlMicrophoneElement, "HTMLMicrophoneElement", HtmlElement, |def| {
-    def.getter("track", |s, _n| Ok(s.null()));
-    def.getter("error", |s, _n| Ok(s.null()));
-    def.method("setConstraints", 0, |s, _n, a| set_constraints(s, &a, "HTMLMicrophoneElement"));
+    def.getter("track", |s, n| Ok(crate::permission_element::read(n.page(), n.id, s, 0)));
+    def.getter("error", |s, n| Ok(crate::permission_element::read(n.page(), n.id, s, 1)));
+    def.method("setConstraints", 0, |s, n, a| set_constraints(s, n, &a, "HTMLMicrophoneElement"));
     own_handlers!(def, ["track", "error", "cancel"]);
 });
 

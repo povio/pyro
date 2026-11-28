@@ -227,6 +227,10 @@ pub fn focus_element_with_options(page: &Rc<PageDom>, el: NodeId, prevent_scroll
     if !live_element(page, doc, el) {
         return;
     }
+    // A permission element takes focus only with user activation (`permission_element`).
+    if crate::permission_element::focus_refused(page, el) {
+        return;
+    }
     // HTML focusing steps: a `delegatesFocus` host forwards focus to its
     // focus delegate (none when focus is already inside it), and only a
     // focusable area (not inert, being rendered) takes focus.
@@ -527,6 +531,9 @@ pub fn run_rendering_focus_fixup(page: &Rc<PageDom>) {
     if page.is_disposed() {
         return;
     }
+    // Permission elements: a change of their look or place restarts their click cooldown (one
+    // empty-map test without any).
+    crate::permission_element::observe(page);
     if page.dom.borrow().focused(page.document()).ok().flatten().is_none() {
         return;
     }
@@ -787,6 +794,8 @@ fn has_activation_behavior(dom: &Dom, el: NodeId) -> bool {
         // without one the click activates what is around it, such as a button or link it is in
         // (`run_activation_behavior`).
         Some("button" | "label") => true,
+        // A permission element asks for its capability when the user clicks it.
+        Some("geolocation" | "install" | "usermedia" | "camera" | "microphone") => true,
         Some("a" | "area") => dom.has_attribute(el, "href").unwrap_or(false),
         Some("summary") => dom.is_details_summary(el),
         _ => svg_link_href(dom, el).is_some(),
@@ -1038,6 +1047,9 @@ fn run_activation_behavior(
             }
             // `commandfor`, else `popovertarget`.
             crate::popover::button_activation(page, el, target);
+        }
+        "geolocation" | "install" | "usermedia" | "camera" | "microphone" => {
+            crate::permission_element::activate(page, el, ev, target)
         }
         // As Chrome's `IsLiveLink`: an editable link does not navigate.
         "a" | "area" if crate::editing::is_editable(&page.dom.borrow(), el) => {}

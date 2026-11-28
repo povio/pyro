@@ -86,6 +86,8 @@ pub(crate) struct TopLayer {
     /// Interest invokers that have interest, each with its target (`:interest-source`,
     /// `:interest-target`; [`Dom::set_interest`]).
     interest: FxHashMap<NodeId, NodeId>,
+    /// Permission elements whose permission is granted (`:granted`; [`Dom::set_granted`]).
+    granted: FxHashSet<NodeId>,
     /// Elements no longer modal or showing that stay in `order` while an `overlay` transition
     /// runs (css-position-4 "remove from the top layer later"; [`Dom::keep_in_top_layer`]).
     pending: FxHashSet<NodeId>,
@@ -341,6 +343,22 @@ impl Dom {
         Ok(())
     }
 
+    /// Whether a permission element's permission is granted (`:granted`; the bindings keep it
+    /// up to date, `pyro-webapi/src/permission_element.rs`). Only a change restyles.
+    pub fn set_granted(&mut self, el: NodeId, granted: bool) -> DomResult<()> {
+        let i = self.check(el)?;
+        let changed = if granted { self.top_layer.granted.insert(el) } else { self.top_layer.granted.remove(&el) };
+        if changed {
+            self.bump();
+            self.note(crate::dom::Change::State(i));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn is_granted_idx(&self, idx: u32) -> bool {
+        !self.top_layer.granted.is_empty() && self.top_layer.granted.contains(&self.id_of(idx))
+    }
+
     /// The target `invoker` has interest in.
     pub fn interest_target_of(&self, invoker: NodeId) -> Option<NodeId> {
         self.top_layer.interest.get(&invoker).copied()
@@ -585,6 +603,7 @@ impl Dom {
             && self.top_layer.pickers.is_empty()
             && self.top_layer.fullscreen.is_empty()
             && self.top_layer.interest.is_empty()
+            && self.top_layer.granted.is_empty()
         {
             return;
         }
@@ -594,6 +613,10 @@ impl Dom {
             let id = self.id_of(i);
             // A removed invoker or target no longer has interest (no event; a handful of
             // invokers have interest at a time, so this is a scan of those only).
+            // (A removed element is no longer granted; the bindings set it again on reconnecting.)
+            if !self.top_layer.granted.is_empty() && self.top_layer.granted.remove(&id) {
+                self.bump();
+            }
             if !self.top_layer.interest.is_empty() {
                 let before = self.top_layer.interest.len();
                 self.top_layer.interest.retain(|&s, &mut t| s != id && t != id);
@@ -703,8 +726,25 @@ mod tests {
         dom.set_interest(second, None).unwrap();
         assert_eq!(dom.interest_target_of(second), None);
         // The removing steps drop the interest of a removed invoker.
-        dom.top_layer_before_remove(dom.check(first).unwrap());
+        let first_idx = dom.check(first).unwrap();
+        dom.top_layer_before_remove(first_idx);
         assert_eq!(dom.interest_target_of(first), None);
+    }
+
+    #[test]
+    fn granted_state_follows_set_granted_and_ends_with_the_node() {
+        let mut dom = Dom::new();
+        let doc = dom.create_document(DocumentKind::Html, "about:blank");
+        let el = dom.create_element(doc, "geolocation").unwrap();
+        let idx = dom.check(el).unwrap();
+        assert!(!dom.is_granted_idx(idx));
+        dom.set_granted(el, true).unwrap();
+        assert!(dom.is_granted_idx(idx));
+        dom.set_granted(el, false).unwrap();
+        assert!(!dom.is_granted_idx(idx));
+        dom.set_granted(el, true).unwrap();
+        dom.top_layer_before_remove(idx);
+        assert!(!dom.is_granted_idx(idx));
     }
 
     #[test]

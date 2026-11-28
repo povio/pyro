@@ -86,6 +86,9 @@ pub enum PseudoElement {
     // `::-webkit-slider-thumb`: parsed (so `@supports selector()` knows them) but styled by nothing.
     PickerSelect,
     PickerIcon,
+    // pyro: a permission element's icon (WICG PEPC, tentative): `getComputedStyle(el, "::permission-icon")`
+    // reads the style it would have (its `fill` is the element's text color unless set).
+    PermissionIcon,
     WebkitSliderThumb,
     WebkitScrollbarThumb,
     WebkitScrollbarTrack,
@@ -240,6 +243,7 @@ impl ToCss for PseudoElement {
             },
             PickerSelect => "::picker(select)",
             PickerIcon => "::picker-icon",
+            PermissionIcon => "::permission-icon",
             WebkitSliderThumb => "::-webkit-slider-thumb",
             WebkitScrollbar | WebkitScrollbarVertical | WebkitScrollbarHorizontal => "::-webkit-scrollbar",
             WebkitScrollbarThumb => "::-webkit-scrollbar-thumb",
@@ -567,6 +571,7 @@ impl PseudoElement {
             | PseudoElement::ViewTransition | PseudoElement::ViewTransitionGroup(_) | PseudoElement::ViewTransitionPair(_) | PseudoElement::ViewTransitionOld(_) | PseudoElement::ViewTransitionNew(_)
             | PseudoElement::PickerSelect
             | PseudoElement::PickerIcon
+            | PseudoElement::PermissionIcon
             | PseudoElement::WebkitSliderThumb
             | PseudoElement::WebkitScrollbarThumb
             | PseudoElement::WebkitScrollbarTrack
@@ -694,6 +699,11 @@ pub const INTEREST_SOURCE: ElementState = ElementState::BUFFERING;
 /// pyro: the element state `:interest-target` matches (the target of an invoker that has interest).
 pub const INTEREST_TARGET: ElementState = ElementState::STALLED;
 
+// pyro: permission elements (WICG PEPC, tentative; html/semantics/permission-element), a block of
+// its own: `:granted` matches an element whose permission is granted (a Servo-unused media bit).
+/// pyro: the element state `:granted` matches.
+pub const GRANTED: ElementState = ElementState::SEEKING;
+
 /// The type used for storing `:lang` arguments.
 pub type Lang = Box<str>;
 
@@ -761,6 +771,8 @@ pub enum NonTSPseudoClass {
     InterestSource,
     /// pyro: `:interest-target`, the target of an invoker that has interest.
     InterestTarget,
+    /// pyro: `:granted`, a permission element whose permission is granted.
+    Granted,
     Open,
     Optional,
     OutOfRange,
@@ -882,6 +894,7 @@ impl ToCss for NonTSPseudoClass {
             Self::PlaceholderShown => ":placeholder-shown",
             Self::InterestSource => ":interest-source",
             Self::InterestTarget => ":interest-target",
+            Self::Granted => ":granted",
             Self::PopoverOpen => ":popover-open",
             Self::ReadOnly => ":read-only",
             Self::ReadWrite => ":read-write",
@@ -937,6 +950,7 @@ impl NonTSPseudoClass {
             Self::PlaceholderShown => ElementState::PLACEHOLDER_SHOWN,
             Self::InterestSource => INTEREST_SOURCE,
             Self::InterestTarget => INTEREST_TARGET,
+            Self::Granted => GRANTED,
             Self::PopoverOpen => ElementState::POPOVER_OPEN,
             Self::ReadOnly => ElementState::READONLY,
             Self::ReadWrite => ElementState::READWRITE,
@@ -1075,6 +1089,7 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
             "popover-open" => NonTSPseudoClass::PopoverOpen,
             "interest-source" => NonTSPseudoClass::InterestSource,
             "interest-target" => NonTSPseudoClass::InterestTarget,
+            "granted" => NonTSPseudoClass::Granted,
             "read-only" => NonTSPseudoClass::ReadOnly,
             "read-write" => NonTSPseudoClass::ReadWrite,
             "required" => NonTSPseudoClass::Required,
@@ -1196,6 +1211,7 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
             "details-content" => DetailsContent,
             "color-swatch" => ColorSwatch,
             "picker-icon" => PickerIcon,
+            "permission-icon" => PermissionIcon,
             "-webkit-slider-thumb" => WebkitSliderThumb,
             "-webkit-scrollbar" => WebkitScrollbar,
             "-webkit-scrollbar-thumb" => WebkitScrollbarThumb,

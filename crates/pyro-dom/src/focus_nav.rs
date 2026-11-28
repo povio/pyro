@@ -44,6 +44,8 @@ impl Dom {
         let default_zero = if el.is_html() {
             match &*el.name.local {
                 "a" | "area" | "button" | "frame" | "iframe" | "input" | "object" | "select" | "textarea" => true,
+                // Permission elements are buttons: a tab stop (the user may focus them).
+                "geolocation" | "install" | "usermedia" | "camera" | "microphone" => true,
                 "summary" => self.is_details_summary(id),
                 _ => false,
             }

@@ -488,6 +488,8 @@ pub struct PageDom {
     pub(crate) popover: crate::popover::PopoverState,
     /// Interest invokers (`interest.rs`): what has interest, and the delays pending.
     pub(crate) interest: RefCell<crate::interest::InterestState>,
+    /// Permission elements' state (`permission_element.rs`).
+    pub(crate) permission_elements: crate::permission_element::PermissionElements,
     /// `nonce` IDL values, keyed with the content attribute they were set
     /// over: a later attribute change wins, as it updates the internal slot.
     nonces: RefCell<FxHashMap<NodeId, (Option<String>, String)>>,
@@ -1356,6 +1358,7 @@ impl PageDom {
             dialog_returns: RefCell::new(FxHashMap::default()),
             popover: Default::default(),
             interest: Default::default(),
+            permission_elements: Default::default(),
             nonces: RefCell::new(FxHashMap::default()),
             sheet_models: RefCell::new(FxHashMap::default()),
             sheet_flags: RefCell::new(FxHashMap::default()),
@@ -2530,6 +2533,11 @@ impl PageDom {
         }
         source();
         self.responsive_frames_running.set(false);
+    }
+
+    /// Whether this document is a child frame's (its frame has a parent document).
+    pub(crate) fn is_child_frame(&self) -> bool {
+        self.frame_viewport.borrow().is_some()
     }
 
     /// Sizes this child frame's viewport from its iframe (see

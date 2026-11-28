@@ -149,6 +149,10 @@ pub struct PermissionsPolicy {
     origin: Option<String>,
     /// Features the inherited policy disables.
     disabled: Vec<&'static str>,
+    /// Features the container's `allow` attribute delegated to this document by name (not by a
+    /// feature's default allowlist): a permission element in a frame needs it
+    /// ([`feature_delegated`]).
+    delegated: Vec<&'static str>,
     /// The `Permissions-Policy` header's members.
     declared: HashMap<String, Declared>,
     /// The `Permissions-Policy-Report-Only` header's members.
@@ -224,6 +228,7 @@ pub fn inherit(parent: &PageDom, container: &Container<'_>, child_origin: Option
         child_origin.is_none() && container.sandbox_src_origin.is_some() && container.sandbox_src_origin == container.child_precursor
     });
     let mut disabled = Vec::new();
+    let mut delegated = Vec::new();
     for &(name, default) in FEATURES {
         // The parent document's own inherited policy and, when its header declares the feature,
         // that allowlist for the child's origin ('self' is the parent's origin).
@@ -253,9 +258,13 @@ pub fn inherit(parent: &PageDom, container: &Container<'_>, child_origin: Option
         };
         if !(parent_allows && container_allows) {
             disabled.push(name);
+        } else if container.allow.is_some_and(|allow| {
+            allow.split(';').any(|directive| directive.split_ascii_whitespace().next() == Some(name))
+        }) {
+            delegated.push(name);
         }
     }
-    PermissionsPolicy { origin: child_origin.map(str::to_owned), disabled, ..PermissionsPolicy::default() }
+    PermissionsPolicy { origin: child_origin.map(str::to_owned), disabled, delegated, ..PermissionsPolicy::default() }
 }
 
 /// A frame container's `allow` attribute on `feature` for a child document at `child_origin`:
@@ -443,6 +452,15 @@ pub fn pack_headers(enforced: Option<String>, report_only: Option<String>) -> Op
 /// policy-controlled is enabled.
 pub fn feature_allowed(page: &PageDom, feature: &str) -> bool {
     page.permissions_policy.borrow().enabled(feature)
+}
+
+/// Whether `feature` is enabled in the document and, for a document in a frame, that frame's
+/// container named it in its `allow` attribute: a permission element asks the user for a
+/// capability on the embedder's behalf, so a frame must be handed it explicitly, not just by the
+/// feature's default allowlist (`camera` is allowed to same-origin frames by default).
+pub(crate) fn feature_delegated(page: &PageDom, feature: &str) -> bool {
+    let policy = page.permissions_policy.borrow();
+    policy.enabled(feature) && (!page.is_child_frame() || policy.delegated.iter().any(|f| *f == feature))
 }
 
 /// The `ch-*` features of Client Hints this document's policy refuses its own origin, for the

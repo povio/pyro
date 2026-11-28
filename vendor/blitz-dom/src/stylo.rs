@@ -1282,6 +1282,8 @@ impl selectors::Element for BlitzNode<'_> {
             NonTSPseudoClass::InterestTarget => {
                 self.element_state().contains(style::selector_parser::INTEREST_TARGET)
             }
+            // pyro: a permission element whose permission is granted.
+            NonTSPseudoClass::Granted => self.element_state().contains(style::selector_parser::GRANTED),
             NonTSPseudoClass::Required => self.element_state().contains(ElementState::REQUIRED),
             NonTSPseudoClass::UserInvalid => {
                 self.element_state().contains(ElementState::USER_INVALID)

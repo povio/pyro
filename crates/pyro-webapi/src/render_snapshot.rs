@@ -348,7 +348,7 @@ fn caret_point(
 /// end back to the end of the one before), as the render key of a text node and an offset in
 /// UTF-16 code units of its data. `None` when the selection is collapsed or holds no rendered
 /// text. Text the render tree leaves out or replaces (in `<script>`, `<noscript>`, `<template>`,
-/// frames, `<style>`, `<textarea>`) is passed over.
+/// frames, `<style>`, `<textarea>`, permission elements) is passed over.
 /// The replaced elements (`img`, `video`, `canvas`) inside the selection `start..end`: their
 /// render keys.
 fn replaced_in(dom: &pyro_dom::Dom, document: NodeId, (start, end): (crate::editing::Point, crate::editing::Point)) -> Vec<u64> {
@@ -387,7 +387,18 @@ fn text_selection(
         while let Some(node) = current {
             if matches!(
                 local(dom, node).as_str(),
-                "script" | "noscript" | "template" | "iframe" | "frame" | "style" | "textarea"
+                "script"
+                    | "noscript"
+                    | "template"
+                    | "iframe"
+                    | "frame"
+                    | "style"
+                    | "textarea"
+                    | "geolocation"
+                    | "install"
+                    | "usermedia"
+                    | "camera"
+                    | "microphone"
             ) {
                 return false;
             }

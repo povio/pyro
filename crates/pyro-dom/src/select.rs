@@ -144,6 +144,8 @@ pub enum PseudoClass {
     /// An interest invoker that has interest, and its target (`Dom::set_interest`).
     InterestSource,
     InterestTarget,
+    /// A permission element whose permission is granted (`Dom::set_granted`).
+    Granted,
     InRange,
     OutOfRange,
     UserValid,
@@ -205,6 +207,7 @@ impl ToCss for PseudoClass {
             PopoverOpen => ":popover-open",
             InterestSource => ":interest-source",
             InterestTarget => ":interest-target",
+            Granted => ":granted",
             InRange => ":in-range",
             OutOfRange => ":out-of-range",
             UserValid => ":user-valid",
@@ -309,6 +312,7 @@ impl<'i> selectors::parser::Parser<'i> for SelParser<'_> {
                 ("popover-open", PopoverOpen),
                 ("interest-source", InterestSource),
                 ("interest-target", InterestTarget),
+                ("granted", Granted),
                 ("in-range", InRange),
                 ("out-of-range", OutOfRange),
                 ("user-valid", UserValid),
@@ -476,6 +480,7 @@ const KNOWN_PSEUDO_ELEMENTS: &[&str] = &[
     "cue",
     "checkmark",
     "picker-icon",
+    "permission-icon",
     "scroll-marker",
     "scroll-marker-group",
     "search-text",
@@ -1023,6 +1028,7 @@ impl Dom {
             PopoverOpen => self.is_popover_showing_idx(idx),
             InterestSource => self.is_interest_source_idx(idx),
             InterestTarget => self.is_interest_target_idx(idx),
+            Granted => self.is_granted_idx(idx),
         }
     }
 

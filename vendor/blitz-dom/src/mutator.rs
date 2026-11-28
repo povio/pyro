@@ -460,7 +460,14 @@ impl DocumentMutator<'_> {
         ) {
             self.doc.counters_dirty = true;
         }
+        // pyro: the language the element had, for `restyle_for_language_change` (read for a `lang`
+        // attribute only).
+        let language = (name.local == local_name!("lang"))
+            .then(|| crate::lang::language(&self.doc.nodes[node_id]).map(str::to_ascii_lowercase));
         self.set_attribute_impl(node_id, name, value);
+        if let Some(before) = language {
+            self.restyle_for_language_change(node_id, before);
+        }
         if shadow_marker {
             self.doc.sync_shadow_markers(node_id);
         }
@@ -730,7 +737,12 @@ impl DocumentMutator<'_> {
         ) {
             self.doc.counters_dirty = true;
         }
+        let language = (name.local == local_name!("lang"))
+            .then(|| crate::lang::language(&self.doc.nodes[node_id]).map(str::to_ascii_lowercase));
         self.clear_attribute_impl(node_id, name);
+        if let Some(before) = language {
+            self.restyle_for_language_change(node_id, before);
+        }
         if shadow_marker {
             self.doc.sync_shadow_markers(node_id);
         }
@@ -1120,6 +1132,27 @@ impl DocumentMutator<'_> {
                 sibling.set_restyle_hint(RestyleHint::restyle_subtree());
             }
         }
+    }
+
+    /// pyro: a `lang` change that changes the element's language (`before`, ASCII-lowercased)
+    /// changes `:lang()` for its descendants, which inherit it (the label a permission element
+    /// draws in its language; WPT permission-element lang-attribute-update): they are restyled,
+    /// as for a `dir` change. A write that leaves the element's language as it was (the same
+    /// value) restyles nothing, and no other attribute reaches here: the work is one restyle of
+    /// the element's subtree per language change.
+    fn restyle_for_language_change(&mut self, node_id: NodeId, before: Option<String>) {
+        let node = &mut self.doc.nodes[node_id];
+        if !node.flags.is_in_document() {
+            return;
+        }
+        let after = crate::lang::language(node).map(str::to_ascii_lowercase);
+        if after == before {
+            return;
+        }
+        if let Some(mut data) = node.try_stylo_element_data_mut().and_then(|s| s.get_mut()) {
+            data.hint |= RestyleHint::RESTYLE_DESCENDANTS;
+        }
+        node.mark_ancestors_dirty();
     }
 
     fn restyle_for_attribute_change(&mut self, node_id: NodeId, attr: &LocalName) {

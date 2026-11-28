@@ -135,6 +135,7 @@ mod pointer_capture;
 mod scrollbar_drag;
 mod popover;
 mod interest;
+mod permission_element;
 mod popup;
 mod port_link;
 pub mod range;
