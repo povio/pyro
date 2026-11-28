@@ -61,7 +61,7 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     let frame = s.function("setStreamFrame", |s, _, a| crate::media::set_stream_frame(s, a.get(0), a.get(1), a.get(2), a.get(3)))?;
     native.set_atom("setStreamFrame", frame.value())?;
     // displayFrame(element | null): the page painted for a display capture (`getDisplayMedia()`).
-    let display = s.function("displayFrame", |s, _, a| display_frame(s, a.get(0)))?;
+    let display = s.function("displayFrame", |s, _, a| display_frame(s, a.get(0), [a.get(1), a.get(2), a.get(3), a.get(4)]))?;
     native.set_atom("displayFrame", display.value())?;
     // canvasDrawn(canvas): whether anything was drawn on the canvas's 2D surface (a canvas read but never drawn on
     // has no bitmap, so `captureStream()` has no frame of it).
@@ -84,11 +84,12 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
 }
 
 /// What a display capture shows (`getDisplayMedia()`): the document element painted at one pixel per CSS
-/// px (the whole document from its origin; the caller crops the viewport), or `element` painted alone
-/// (Element Capture), as `[width, height, rgba]`; `null` when there is nothing to paint. This is the
-/// painter `drawElementImage` uses (`GeometrySource::element_image`); it runs only when a frame is
-/// asked for, never on a timer. Frames of same-origin iframes are refreshed first, as a screenshot does.
-fn display_frame<'s>(s: &Scope<'s>, element: Value<'s>) -> JsResult<Value<'s>> {
+/// px, cut to the viewport rectangle `view` = [x, y, width, height] (document coordinates: the scroll
+/// position and the viewport's size), or `element` painted alone (Element Capture, `view` ignored), as
+/// `[width, height, rgba]`; `null` when there is nothing to paint. This is the painter `drawElementImage`
+/// uses (`GeometrySource::element_image`); it runs only when a frame is asked for, never on a timer.
+/// Frames of same-origin iframes are refreshed first, as a screenshot does.
+fn display_frame<'s>(s: &Scope<'s>, element: Value<'s>, view: [Value<'s>; 4]) -> JsResult<Value<'s>> {
     let page = crate::target::page_of(s)?;
     let target = if element.is_nullish() {
         None
@@ -134,8 +135,28 @@ fn display_frame<'s>(s: &Scope<'s>, element: Value<'s>) -> JsResult<Value<'s>> {
     if image.pixel_width == 0 || image.pixel_height == 0 || image.rgba.len() != image.pixel_width as usize * image.pixel_height as usize * 4 {
         return Ok(s.null());
     }
-    let bytes = crate::encoding::uint8_array(s, &image.rgba)?;
-    Ok(s.array(&[s.number(f64::from(image.pixel_width)), s.number(f64::from(image.pixel_height)), bytes])?.value())
+    let (mut width, mut height) = (image.pixel_width as usize, image.pixel_height as usize);
+    let mut rgba = std::borrow::Cow::Borrowed(&image.rgba[..]);
+    if target.is_none() {
+        // The viewport's part of the document: only that crosses into JS (a long page is not copied whole).
+        let n = |v: Value<'s>| v.to_number().map(|n| if n.is_finite() { n.max(0.0) as usize } else { 0 });
+        let (x, y, w, h) = (n(view[0])?.min(width), n(view[1])?.min(height), n(view[2])?, n(view[3])?);
+        let (cw, ch) = (w.min(width - x), h.min(height - y));
+        if cw == 0 || ch == 0 {
+            return Ok(s.null());
+        }
+        if (cw, ch) != (width, height) {
+            let mut cut = Vec::with_capacity(cw * ch * 4);
+            for row in y..y + ch {
+                let start = (row * width + x) * 4;
+                cut.extend_from_slice(&image.rgba[start..start + cw * 4]);
+            }
+            rgba = std::borrow::Cow::Owned(cut);
+            (width, height) = (cw, ch);
+        }
+    }
+    let bytes = crate::encoding::uint8_array(s, &rgba)?;
+    Ok(s.array(&[s.number(width as f64), s.number(height as f64), bytes])?.value())
 }
 
 /// Calls helper `name` of this realm's media stream module.

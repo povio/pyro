@@ -1296,6 +1296,17 @@
     return [MathC.max(1, w | 0), MathC.max(1, h | 0)];
   };
   const displayId = (surface) => hex64('display:' + surface);
+  const pageBackground = () => {
+    try {
+      for (const el of [document.documentElement, document.body]) {
+        const c = el && getComputedStyle(el).backgroundColor;
+        if (c && c !== 'transparent' && c !== 'rgba(0, 0, 0, 0)') return c;
+      }
+    } catch (e) {
+      /* no document */
+    }
+    return '#fff';
+  };
 
   // CaptureController (Screen Capture): the page's handle on a capture it started. Without a window
   // system there is nothing to focus, so setFocusBehavior() only validates and records.
@@ -1477,18 +1488,17 @@
         const restrict = st && st.restrict;
         const crop = st && st.crop;
         if (restrict && !eligibleForRestriction(restrict)) return null;
-        const img = native.displayFrame(restrict || null);
-        if (!img) return null;
-        const [iw, ih, bytes] = img;
         const win = globalThis;
         const [vw, vh] = displayNative();
+        const img = restrict ? native.displayFrame(restrict) : native.displayFrame(null, win.scrollX || 0, win.scrollY || 0, vw, vh);
+        if (!img) return null;
+        const [iw, ih, bytes] = img;
         let sx = 0;
         let sy = 0;
         let sw = iw;
         let sh = ih;
         if (!restrict) {
-          sx = win.scrollX || 0;
-          sy = win.scrollY || 0;
+          // (the image is the viewport's part of the page, from its top left)
           sw = vw;
           sh = vh;
           if (crop) {
@@ -1513,10 +1523,15 @@
         const out = new OffscreenCanvas(ow, oh);
         const ctx = out.getContext('2d');
         if (!restrict) {
-          ctx.fillStyle = '#fff';
+          // Where the document paints nothing (a page shorter than the viewport) the canvas background shows:
+          // the root's or the body's. The image is the viewport's part of the page; a cropped capture shows
+          // the element's box of it.
+          ctx.fillStyle = pageBackground();
           ctx.fillRect(0, 0, ow, oh);
+          ctx.drawImage(full, 0, 0, iw, ih, -sx * k, -sy * k, iw * k, ih * k);
+        } else {
+          ctx.drawImage(full, 0, 0, iw, ih, 0, 0, ow, oh);
         }
-        ctx.drawImage(full, sx, sy, sw, sh, 0, 0, ow, oh);
         return resolve(out.transferToImageBitmap());
       },
     };
