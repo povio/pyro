@@ -7,6 +7,7 @@
 use crate::Zero;
 use crate::derives::*;
 use std::fmt::{self, Write};
+use crate::values::computed::ToComputedValue;
 use style_traits::{CssWriter, ToCss};
 
 /// Text inflation control: a keyword or a non-negative percentage.
@@ -159,7 +160,6 @@ pub enum TextFitTarget {
     MallocSizeOf,
     PartialEq,
     SpecifiedValueInfo,
-    ToComputedValue,
     ToResolvedValue,
     ToShmem,
     ToTyped,
@@ -173,6 +173,33 @@ pub struct GenericTextFit<Percentage> {
     pub target: TextFitTarget,
     /// The limit on the scale factor (`100%` is 1).
     pub limit: Option<Percentage>,
+    /// Whether `consistent` was written: the initial target is still serialized as authored
+    /// (`grow consistent` stays, `grow` stays), the way Chromium does.
+    pub explicit_target: bool,
+}
+
+// Written by hand: the computed value forgets whether `consistent` was written
+// (`getComputedStyle` gives `grow`, `element.style` keeps `grow consistent`).
+impl<Percentage: ToComputedValue> ToComputedValue for GenericTextFit<Percentage> {
+    type ComputedValue = GenericTextFit<Percentage::ComputedValue>;
+
+    fn to_computed_value(&self, context: &crate::values::computed::Context) -> Self::ComputedValue {
+        GenericTextFit {
+            kind: self.kind,
+            target: self.target,
+            limit: self.limit.as_ref().map(|limit| limit.to_computed_value(context)),
+            explicit_target: false,
+        }
+    }
+
+    fn from_computed_value(computed: &Self::ComputedValue) -> Self {
+        GenericTextFit {
+            kind: computed.kind,
+            target: computed.target,
+            limit: computed.limit.as_ref().map(Percentage::from_computed_value),
+            explicit_target: false,
+        }
+    }
 }
 
 impl<Percentage: ToCss> ToCss for GenericTextFit<Percentage> {
@@ -181,7 +208,7 @@ impl<Percentage: ToCss> ToCss for GenericTextFit<Percentage> {
         W: Write,
     {
         self.kind.to_css(dest)?;
-        if self.target != TextFitTarget::Consistent {
+        if self.target != TextFitTarget::Consistent || self.explicit_target {
             dest.write_char(' ')?;
             self.target.to_css(dest)?;
         }

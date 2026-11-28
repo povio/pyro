@@ -107,7 +107,7 @@ impl TextFit {
     #[inline]
     pub fn none() -> Self {
         use crate::values::generics::text::{TextFitKind, TextFitTarget};
-        Self { kind: TextFitKind::None, target: TextFitTarget::Consistent, limit: None }
+        Self { kind: TextFitKind::None, target: TextFitTarget::Consistent, limit: None, explicit_target: false }
     }
 }
 
