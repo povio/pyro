@@ -59,6 +59,10 @@ const DEFAULT_MAX_FREQUENCY: f64 = 60.0;
 const PUMP_FREQUENCY: f64 = 60.0;
 /// `DeviceMotionEvent.interval`: the pump period in milliseconds (Chrome's 16 ms).
 const MOTION_INTERVAL: f64 = 16.0;
+/// How often a `devicemotion` pump fires while a listener hears it and the document may receive readings: Chrome's
+/// `DeviceMotionEventPump` fires every sampling period whether or not the data changed (`deviceorientation` fires
+/// on a change only), and `interval` tells the page this period.
+const MOTION_PERIOD: std::time::Duration = std::time::Duration::from_millis(16);
 
 /// Ambient Light Sensor: readings are rounded to a multiple of 50 lux, and a reading is dropped unless it is at
 /// least 25 lux from the last one accepted.
@@ -285,6 +289,9 @@ thread_local! {
     static PUMPS: RefCell<Vec<Pump>> = RefCell::new(Vec::new());
 }
 
+/// Numbers the pumps: a repeat timer of a pump that was stopped (or restarted) does nothing.
+static PUMP_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// This module's part of [`crate::thread_state::reset_thread`]: the watchers and pumps of dropped
 /// pages go; one still held names the static.
 pub(crate) fn thread_leftover() -> Option<&'static str> {
@@ -319,6 +326,10 @@ struct Pump {
     sent: Vec<(&'static str, u64)>,
     /// The event with null values, fired once when no sensor can provide data.
     null_sent: bool,
+    /// Which start of the pump this is, and whether its repeat timer ([`MOTION_PERIOD`], `devicemotion` only) is
+    /// waiting: at most one is, and only while the pump has a listener and may deliver.
+    epoch: u64,
+    repeating: bool,
 }
 
 const EVENTS: [&str; 3] = ["devicemotion", "deviceorientation", "deviceorientationabsolute"];
@@ -435,9 +446,15 @@ pub(crate) fn listener_added(s: &Scope<'_>, page: &Rc<PageDom>, key: TargetKey, 
     }
     // A pump that is running already serves the listeners the window has: the new one hears the next reading
     // with them, and the listeners that saw the current one are not given it again (a listener added from an
-    // event handler of the pump included).
+    // event handler of the pump included). A pump nobody listens to any more (its listeners were removed, a
+    // `once` one included, and nothing was delivered since to notice) is stopped by that, as Chrome stops its
+    // pump with the last listener: the new listener starts it again, connecting to the sensors anew and getting
+    // the current reading in a task of its own.
     if PUMPS.with(|p| p.borrow().iter().any(|x| x.ty == ty && same_page(&x.page, page))) {
-        return;
+        let others = page.dom.try_borrow().map_or(true, |dom| dom.listener_count_for(key, ty) > 1);
+        if others {
+            return;
+        }
     }
     start_pump(page, ty);
 }
@@ -465,11 +482,18 @@ fn start_pump(page: &Rc<PageDom>, ty: &'static str) {
             }
         }
     }
-    PUMPS.with(|p| p.borrow_mut().push(Pump { page: Rc::downgrade(page), ty, clients, sent: Vec::new(), null_sent: false }));
+    let epoch = PUMP_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    PUMPS.with(|p| {
+        p.borrow_mut().push(Pump { page: Rc::downgrade(page), ty, clients, sent: Vec::new(), null_sent: false, epoch, repeating: false })
+    });
     let weak = Rc::downgrade(page);
     page.post_task(Box::new(move || {
         if let Some(page) = weak.upgrade() {
-            pump_deliver(&page, ty, true, "");
+            // A pump restarted meanwhile (the listener went and another came) has its own first delivery.
+            let current = PUMPS.with(|p| p.borrow().iter().any(|x| x.ty == ty && x.epoch == epoch && same_page(&x.page, &page)));
+            if current {
+                pump_deliver(&page, ty, true, "");
+            }
         }
     }));
 }
@@ -535,6 +559,9 @@ fn pump_deliver(page: &Rc<PageDom>, ty: &'static str, force: bool, changed: &str
         }
     }
     let seqs: Vec<(&'static str, u64)> = readings.iter().map(|(sensor, seq, _)| (*sensor, *seq)).collect();
+    if ty == "devicemotion" {
+        arm_repeat(page, ty);
+    }
     let fresh = PUMPS.with(|p| {
         let mut p = p.borrow_mut();
         let Some(pump) = p.iter_mut().find(|x| x.ty == ty && same_page(&x.page, page)) else { return false };
@@ -548,6 +575,46 @@ fn pump_deliver(page: &Rc<PageDom>, ty: &'static str, force: bool, changed: &str
         let data: Vec<(&'static str, Vec<f64>)> = readings.into_iter().map(|(sensor, _, values)| (sensor, values)).collect();
         fire(page, window, ty, &data);
     }
+}
+
+/// Plans the next repeat of a `devicemotion` pump after [`MOTION_PERIOD`] unless one is planned: every period the
+/// listeners hear the current reading again, changed or not. Called only with data to repeat, a listener, and a
+/// document that may receive it; a repeat that finds that no longer so ends the series (stopping the pump if
+/// nobody listens), and [`pump_deliver`] starts it again when delivery resumes, so an idle page has no timer.
+fn arm_repeat(page: &Rc<PageDom>, ty: &'static str) {
+    // (A page without an embedder runs delayed tasks at once: nothing to wait for.)
+    if page.hooks().is_none() {
+        return;
+    }
+    let epoch = PUMPS.with(|p| {
+        let mut p = p.borrow_mut();
+        let pump = p.iter_mut().find(|x| x.ty == ty && same_page(&x.page, page))?;
+        if std::mem::replace(&mut pump.repeating, true) {
+            return None;
+        }
+        Some(pump.epoch)
+    });
+    let Some(epoch) = epoch else { return };
+    let weak = Rc::downgrade(page);
+    page.post_delayed_task(
+        MOTION_PERIOD,
+        Box::new(move || {
+            let Some(page) = weak.upgrade() else { return };
+            let current = PUMPS.with(|p| {
+                let mut p = p.borrow_mut();
+                match p.iter_mut().find(|x| x.ty == ty && same_page(&x.page, &page)) {
+                    Some(pump) if pump.epoch == epoch => {
+                        pump.repeating = false;
+                        true
+                    }
+                    _ => false,
+                }
+            });
+            if current {
+                pump_deliver(&page, ty, true, "");
+            }
+        }),
+    );
 }
 
 /// Makes and fires the event of `ty` from the readings of the sensors that provided data (none: the event with

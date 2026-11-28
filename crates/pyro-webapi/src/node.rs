@@ -2143,9 +2143,10 @@ impl JsClass for Document {
         def.getter("readyState", |s, n| Ok(s.string(crate::html::ready_state(n.page(), n.id))));
         def.getter("visibilityState", |s, n| Ok(s.string(if n.page().is_hidden() { "hidden" } else { "visible" })));
         def.getter("hidden", |s, n| Ok(s.boolean(n.page().is_hidden())));
-        // A document its frame navigated away from has no browsing context.
+        // A document its frame navigated away from, or whose frame was removed (its iframe left the
+        // document: the browsing context is discarded), has no browsing context.
         def.getter("defaultView", |s, n| {
-            Ok(if n.page().document() == n.id && !n.page().is_detached() { s.global().value() } else { s.null() })
+            Ok(if n.page().document() == n.id && n.page().is_fully_active() { s.global().value() } else { s.null() })
         });
         def.getter("activeElement", |s, n| {
             let f = n.page().dom.borrow().active_element(n.id).js()?;

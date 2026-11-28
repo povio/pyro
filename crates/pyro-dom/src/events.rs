@@ -411,6 +411,11 @@ impl Dom {
         self.events.map.get(&target).is_some_and(|list| list.iter().any(|listener| &*listener.ty == ty))
     }
 
+    /// How many listeners of the given type this target has.
+    pub fn listener_count_for(&self, target: TargetKey, ty: &str) -> usize {
+        self.events.map.get(&target).map_or(0, |list| list.iter().filter(|listener| &*listener.ty == ty).count())
+    }
+
     pub fn has_listeners(&self, target: TargetKey) -> bool {
         self.events.map.get(&target).is_some_and(|l| !l.is_empty())
     }
