@@ -419,11 +419,16 @@ fn crypto_keys_are_structured_cloneable() {
         out.push(hex(await s.exportKey('raw',key))===hex(await s.exportKey('raw',hk)));
         const sig=await s.sign({name:'ECDSA',hash:'SHA-256'},priv,new Uint8Array([1]));
         out.push(await s.verify({name:'ECDSA',hash:'SHA-256'},pair.publicKey,sig,new Uint8Array([1])));
-        // A forged tag is not a key.
-        try { structuredClone({[Symbol.toStringTag]:'CryptoKey'}); out.push('cloned'); } catch (e) { out.push(e.name); }
+        // A forged tag is not a key: Chrome 158 clones `{[Symbol.toStringTag]:'CryptoKey'}` as the plain record it is
+        // (symbol keys are skipped, the tag is not read), which is no CryptoKey and no key anything accepts. A real
+        // platform object that cannot be cloned (a Window, a function) still throws.
+        const forged = structuredClone({[Symbol.toStringTag]:'CryptoKey', usages:['sign']});
+        out.push(!(forged instanceof CryptoKey) && Object.getPrototypeOf(forged) === Object.prototype && Object.getOwnPropertySymbols(forged).length === 0);
+        out.push(await s.sign({name:'HMAC'}, forged, new Uint8Array([1])).then(() => 'signed', (e) => e.name));
+        try { structuredClone(window); out.push('cloned'); } catch (e) { out.push(e.name); }
         return out.join('|');"#,
     );
-    assert_eq!(out, "true|true|true|false|sign|{\"name\":\"HMAC\",\"length\":1024,\"hash\":{\"name\":\"SHA-512\"}}|true|true|NotSupportedError");
+    assert_eq!(out, "true|true|true|false|sign|{\"name\":\"HMAC\",\"length\":1024,\"hash\":{\"name\":\"SHA-512\"}}|true|true|true|TypeError|DataCloneError");
 }
 
 #[test]
