@@ -77,6 +77,8 @@ pub use resolve::scrolls_leftward;
 mod resolved_style;
 pub mod projection;
 pub mod shape_path;
+/// pyro: shaped corners (`corner-shape`) as contours, shared with blitz-paint.
+pub mod contour;
 /// Scrolling of nodes and the viewport, and scroll animations.
 mod scrolling;
 mod selection;

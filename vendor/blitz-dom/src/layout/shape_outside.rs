@@ -63,6 +63,102 @@ fn grow_radius(r: f64, m: f64) -> f64 {
     r + m * (1.0 + (r / m - 1.0).powi(3))
 }
 
+/// The contour of `shape-outside: <box>` for a box whose corners are not all round (`corner-shape`,
+/// CSS Borders 4; CSS Shapes 1 § 3.1.1 takes the shape of the box with its curvature), `None`
+/// when they all are (the elliptical one is built by the caller). The same contour blitz-paint
+/// draws (`crate::contour`): the border box's own corners; the padding and content boxes' radii
+/// the border radii less the widths beside them, their curves parallel to the border's; the
+/// margin box's radii grown by the margin (`grow_radius`), keeping each corner's shape.
+/// `radii` are the border radii of the border box, unscaled.
+#[allow(clippy::too_many_arguments)]
+fn shaped_box_area(
+    style: &ComputedValues,
+    b: ShapeBox,
+    margin_box: Rect,
+    border_box: Rect,
+    margin: [f64; 4],
+    border: [f64; 4],
+    padding: [f64; 4],
+    radii: [kurbo::Vec2; 4],
+) -> Option<BezPath> {
+    use crate::contour::contoured::{self, ContouredRect, CornerCurvature};
+    use crate::contour::NonUniformRoundedRectRadii as Radii;
+    use kurbo::Vec2;
+    let s = style.get_border();
+    // (`border-shape` ignores `corner-shape`, CSS Borders 4 § 11.5.1.)
+    if !matches!(s.border_shape, style::values::generics::basic_shape::GenericBorderShape::None) {
+        return None;
+    }
+    let ks = [s.corner_top_left_shape.k, s.corner_top_right_shape.k, s.corner_bottom_right_shape.k, s.corner_bottom_left_shape.k];
+    let exps = ks.map(|k| contoured::exponent(k as f64));
+    if exps.iter().all(|&e| (e - contoured::ROUND).abs() < 1e-9) {
+        return None;
+    }
+    // A corner whose shape is (nearly) square has no radius (Blink's `CalcRadiiFor`), and a
+    // corner without one is round; radii that overlap are scaled down together
+    // (CSS Backgrounds 3 § 5.5), as `CssBox::new` does.
+    let mut radii: [Vec2; 4] = std::array::from_fn(|i| if contoured::is_degenerate(ks[i] as f64) { Vec2::ZERO } else { radii[i] });
+    let (w, h) = (border_box.width(), border_box.height());
+    let mut f: f64 = 1.0;
+    for (sum, side) in [(radii[0].x + radii[1].x, w), (radii[3].x + radii[2].x, w), (radii[0].y + radii[3].y, h), (radii[1].y + radii[2].y, h)] {
+        if sum > side && sum > 0.0 {
+            f = f.min(side / sum);
+        }
+    }
+    if f < 1.0 {
+        radii = radii.map(|r| r * f);
+    }
+    let mut curvature = [exps[0], exps[1], exps[2], exps[3]];
+    for (c, r) in curvature.iter_mut().zip(radii) {
+        if r.x <= 0.0 || r.y <= 0.0 {
+            *c = contoured::ROUND;
+        }
+    }
+    let curvature = CornerCurvature { top_left: curvature[0], top_right: curvature[1], bottom_right: curvature[2], bottom_left: curvature[3] };
+    let border_radii = Radii { top_left: radii[0], top_right: radii[1], bottom_right: radii[2], bottom_left: radii[3] };
+    let border_radii = contoured::constrain_opposite_corners(border_box, border_radii, &curvature);
+    let r = [border_radii.top_left, border_radii.top_right, border_radii.bottom_right, border_radii.bottom_left];
+    // (Horizontal, vertical) edge widths at each corner.
+    let corner_edges = |e: [f64; 4]| [(e[3], e[0]), (e[1], e[0]), (e[1], e[2]), (e[3], e[2])];
+    let inset = |rect: Rect, e: [f64; 4]| Rect::new(rect.x0 + e[3], rect.y0 + e[0], rect.x1 - e[1], rect.y1 - e[2]);
+    let shrink = |edges: [(f64, f64); 4]| {
+        let radius = |r: Vec2, (dx, dy): (f64, f64)| {
+            Vec2::new(if r.x > 0.0 { (r.x - dx).max(0.0) } else { r.x }, if r.y > 0.0 { (r.y - dy).max(0.0) } else { r.y })
+        };
+        Radii {
+            top_left: radius(r[0], edges[0]),
+            top_right: radius(r[1], edges[1]),
+            bottom_right: radius(r[2], edges[2]),
+            bottom_left: radius(r[3], edges[3]),
+        }
+    };
+    let origin = Some((border_box, border_radii));
+    let contour = match b {
+        ShapeBox::BorderBox => ContouredRect { rect: border_box, radii: border_radii, curvature, origin: None },
+        ShapeBox::PaddingBox => {
+            ContouredRect { rect: inset(border_box, border), radii: shrink(corner_edges(border)), curvature, origin }
+        }
+        ShapeBox::ContentBox => {
+            let both: [f64; 4] = std::array::from_fn(|i| border[i] + padding[i]);
+            ContouredRect { rect: inset(border_box, both), radii: shrink(corner_edges(both)), curvature, origin }
+        }
+        ShapeBox::MarginBox => {
+            let edges = corner_edges(margin);
+            let grow = |r: Vec2, (dx, dy): (f64, f64)| {
+                if r.x <= 0.0 || r.y <= 0.0 { Vec2::ZERO } else { Vec2::new(grow_radius(r.x, dx), grow_radius(r.y, dy)) }
+            };
+            let radii = Radii {
+                top_left: grow(r[0], edges[0]),
+                top_right: grow(r[1], edges[1]),
+                bottom_right: grow(r[2], edges[2]),
+                bottom_left: grow(r[3], edges[3]),
+            };
+            ContouredRect { rect: margin_box, radii, curvature, origin: None }
+        }
+    };
+    Some(contour.path())
+}
+
 /// The float area as a path in margin-box coordinates, `None` for the margin box itself.
 fn area(
     style: &ComputedValues,
@@ -89,6 +185,9 @@ fn area(
             // margin edge (as a shadow's spread), shrunk by the border and padding inside.
             let b = *b;
             let radii = corner_radii(&style.get_border(), border_box.width(), border_box.height());
+            if let Some(path) = shaped_box_area(style, b, margin_box, border_box, margin, border, padding, radii) {
+                return Some(path);
+            }
             if b == ShapeBox::MarginBox && radii.iter().all(|r| r.x <= 0.0 || r.y <= 0.0) {
                 return None;
             }
