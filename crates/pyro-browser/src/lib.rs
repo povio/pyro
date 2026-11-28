@@ -994,17 +994,40 @@ impl LoopState for Browser {
             return;
         }
         let pages: Vec<_> = self.pages.iter().map(|p| p.id).collect();
+        let long = duration >= pyro_webapi::perf::LONG_TASK_MS;
         for id in pages {
             let Some(host) = self.page(id).map(|p| p.frames.clone()) else { continue };
+            // Long Tasks: the frames of this page whose script ran, when others may observe it.
+            let mut culprits: Vec<FrameKey> = Vec::new();
+            let mut observers: Vec<FrameKey> = Vec::new();
             for key in host.keys() {
                 let Some(dom) = host.page_dom(key) else { continue };
                 // State only for the documents that ran script in this task.
                 if !pyro_webapi::perf::ran_script(&dom) {
+                    if long && host.has_children() {
+                        observers.push(key);
+                    }
                     continue;
+                }
+                if long && host.has_children() {
+                    culprits.push(key);
                 }
                 let Some(nav) = self.doc(key).map(|state| state.nav.clone()) else { continue };
                 let task = pyro_webapi::perf::TaskInfo { start: nav.time_at(start), end: nav.time_at(end), depth, nested_ms };
                 pyro_webapi::perf::task_finished(&dom, &task);
+            }
+            // A frame that ran no script of a long task hears of the frames that did (Long Tasks
+            // "report long tasks": the culprit frame's relation to the observer is its name).
+            if culprits.is_empty() || depth > 1 {
+                continue;
+            }
+            let culprit = (culprits.len() == 1).then(|| culprits[0]);
+            for key in observers {
+                let Some(dom) = host.page_dom(key) else { continue };
+                let Some(nav) = self.doc(key).map(|state| state.nav.clone()) else { continue };
+                let (name, container) = host.longtask_view(key, culprit);
+                let task = pyro_webapi::perf::TaskInfo { start: nav.time_at(start), end: nav.time_at(end), depth, nested_ms };
+                pyro_webapi::perf::longtask::on_foreign_task(&dom, &task, name, container);
             }
         }
         if depth <= 1 {

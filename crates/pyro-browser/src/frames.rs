@@ -1713,6 +1713,81 @@ impl FrameHost {
         }
         nav.set_ancestor_origins(list);
     }
+    /// Long Tasks: how a task that only frame `culprit` ran script in is attributed in frame
+    /// `observer`'s observers: the entry's `name` and the container element of its attribution
+    /// (`TaskAttributionTiming`). `culprit` is None when several frames ran script
+    /// (`multiple-contexts`). An ancestor culprit has no container; a descendant's is the child
+    /// frame element of the observer's own document on the way down, a same-origin frame beside
+    /// the observer its own frame element (the observer may see it when that element's document
+    /// is same-origin with it); a cross-origin frame that is neither ancestor nor descendant is
+    /// `cross-origin-unreachable`.
+    pub(crate) fn longtask_view(
+        &self,
+        observer: FrameKey,
+        culprit: Option<FrameKey>,
+    ) -> (&'static str, Option<pyro_webapi::perf::longtask::Container>) {
+        let Some(culprit) = culprit else { return ("multiple-contexts", None) };
+        let same = self.same_origin(observer, culprit);
+        // The frames from `culprit` up to the top: is `observer` one of them, and which one is
+        // directly below it.
+        let mut below = culprit;
+        let mut descendant = false;
+        loop {
+            let parent = self.parent_key(below);
+            if parent == below {
+                break;
+            }
+            if parent == observer {
+                descendant = true;
+                break;
+            }
+            below = parent;
+        }
+        let mut ancestor = false;
+        let mut up = observer;
+        loop {
+            let parent = self.parent_key(up);
+            if parent == up {
+                break;
+            }
+            if parent == culprit {
+                ancestor = true;
+                break;
+            }
+            up = parent;
+        }
+        let name = match (same, ancestor, descendant) {
+            (true, true, _) => "same-origin-ancestor",
+            (true, _, true) => "same-origin-descendant",
+            (true, _, _) => "same-origin",
+            (false, true, _) => "cross-origin-ancestor",
+            (false, _, true) => "cross-origin-descendant",
+            (false, _, _) => "cross-origin-unreachable",
+        };
+        if ancestor || name == "cross-origin-unreachable" {
+            return (name, None);
+        }
+        // The element the task is attributed to, in the document that holds it.
+        let element = |frame: FrameKey| -> Option<pyro_webapi::perf::longtask::Container> {
+            let (owner, parent) = self.with_frame(frame, |f| (f.owner, f.parent.clone()))?;
+            let (owner, parent) = (owner?, self.key(&parent?)?);
+            let holder = self.page_dom(parent)?;
+            let dom = holder.dom.try_borrow().ok()?;
+            let kind = dom.tag_name(owner).ok()?.to_ascii_lowercase();
+            let attr = |name: &str| dom.get_attribute(owner, name).ok().flatten().unwrap_or("").to_owned();
+            let src = attr(if kind == "object" { "data" } else { "src" });
+            Some(pyro_webapi::perf::longtask::Container { kind, src, id: attr("id"), name: attr("name") })
+        };
+        let container = if descendant {
+            element(below)
+        } else if self.parent_key(culprit) == culprit || !self.same_origin(self.parent_key(culprit), observer) {
+            None
+        } else {
+            element(culprit)
+        };
+        (name, container)
+    }
+
     pub(crate) fn parent_key(&self, key: FrameKey) -> FrameKey {
         self.frame(key).and_then(|f| f.parent).and_then(|id| self.key(&id)).unwrap_or(key)
     }
