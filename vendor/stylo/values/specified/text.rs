@@ -527,6 +527,9 @@ pub enum TextAlignLast {
     Right,
     Center,
     Justify,
+    /// css-text-4: the parent's value, `start`/`end` taken against the parent's direction.
+    /// Kept as the computed value; the used value is resolved by layout, which sees the parent.
+    MatchParent,
 }
 
 /// Specified value of text-align keyword value.

@@ -831,6 +831,30 @@ impl LayoutPassState<'_> {
 
     /// The out-of-flow positions for which an inline span between the inline box `box_id` and its
     /// inline root `root_id` is a containing block (as `SPAN_*_CB` flags)
+    /// The used `text-align-last` of `node_id`: `match-parent` (css-text-4) takes the parent's value, with
+    /// `start`/`end` mapped to `left`/`right` by the PARENT's direction, and a parent that is itself
+    /// `match-parent` resolves the same way against its own parent.
+    fn used_text_align_last(&self, node_id: NodeId) -> Option<parley::Alignment> {
+        use style::values::specified::TextAlignLast as Last;
+        let mut node = node_id;
+        let mut value = self.nodes[node].primary_styles()?.clone_text_align_last();
+        // A chain of match-parent ends at the root; its depth is bounded by the tree depth.
+        while value == Last::MatchParent {
+            let Some(parent) = self.nodes[node].parent else { return None };
+            let parent_style = self.nodes[parent].primary_styles()?;
+            let ltr = parent_style.writing_mode.is_bidi_ltr();
+            value = match parent_style.clone_text_align_last() {
+                Last::Start if ltr => Last::Left,
+                Last::Start => Last::Right,
+                Last::End if ltr => Last::Right,
+                Last::End => Last::Left,
+                other => other,
+            };
+            node = parent;
+        }
+        stylo_to_parley::text_align_last(value)
+    }
+
     fn inline_span_cb_flags(&self, root_id: NodeId, box_id: NodeId) -> StyleFlags {
         let root = &self.nodes[root_id];
         // The spans of an anonymous inline root are descendants of its parent
@@ -1878,8 +1902,7 @@ impl LayoutPassState<'_> {
                     // `hyphens` and `::first-line` are not supported, so there is nothing to check.
                     let is_justified = self.nodes[node_id].primary_styles().is_some_and(|s| {
                         stylo_to_parley::text_align(s.clone_text_align()) == parley::Alignment::Justify
-                            || stylo_to_parley::text_align_last(s.clone_text_align_last())
-                                == Some(parley::Alignment::Justify)
+                            || self.used_text_align_last(node_id) == Some(parley::Alignment::Justify)
                     });
                     // Lines after the first get x 0 and `max_advance` (see `YieldData::LineBreak`
                     // below).
@@ -2254,7 +2277,7 @@ impl LayoutPassState<'_> {
                     stylo_to_parley::text_align(s.clone_text_align()),
                     // pyro: `text-align: justify-all` justifies the last line too (unless
                     // `text-align-last` says otherwise).
-                    stylo_to_parley::text_align_last(s.clone_text_align_last()).or(
+                    self.used_text_align_last(node_id).or(
                         (s.clone_text_align() == style::values::specified::TextAlignKeyword::JustifyAll)
                             .then_some(parley::Alignment::Justify),
                     ),

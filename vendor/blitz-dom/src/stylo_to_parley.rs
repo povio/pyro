@@ -538,8 +538,12 @@ pub(crate) fn text_align(input: stylo::TextAlignKeyword) -> parley::Alignment {
 }
 
 /// Returns `None` for `text-align-last: auto`
+///
+/// `match-parent` is resolved by the caller against the parent (see `used_text_align_last`);
+/// here it reads as `auto`.
 pub(crate) fn text_align_last(input: stylo::TextAlignLast) -> Option<parley::Alignment> {
     match input {
+        stylo::TextAlignLast::MatchParent => None,
         stylo::TextAlignLast::Auto => None,
         stylo::TextAlignLast::Start => Some(parley::Alignment::Start),
         stylo::TextAlignLast::End => Some(parley::Alignment::End),
