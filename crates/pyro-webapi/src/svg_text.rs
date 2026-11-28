@@ -15,15 +15,20 @@
 //! them. `writing-mode` picks the inline axis (`sideways-lr` runs upward); upright East Asian
 //! characters of vertical text advance by the font size.
 //!
+//! A `<textPath>`'s characters are laid on its path (`path` attribute, else the shape `href` names)
+//! from `startOffset`, each with the middle of its advance on the path and turned to its direction.
+//!
 //! Not done: bidirectional reordering (characters stay in logical order along the inline axis),
-//! `<textPath>` (its characters are laid out as if on a straight line), `letter-spacing`
-//! inside `textLength` ranges beyond what the shaper applies, `baseline-shift`.
+//! vertical text on a path (it is laid out horizontally), the `side` and `method`/`spacing`
+//! attributes of `<textPath>`, `letter-spacing` inside `textLength` ranges beyond what the shaper
+//! applies, `baseline-shift`.
 
 use std::rc::Rc;
 
 use pyro_canvas::text::{layout_with_faces, TextStyle};
 use pyro_dom::computed::{resolve_len, LengthContext};
 use pyro_dom::layout::{Layout, Rect};
+use pyro_dom::svg_geometry::MotionPath;
 use pyro_dom::{Dom, NodeId, NodeType};
 
 use crate::page::PageDom;
@@ -182,6 +187,8 @@ struct Builder<'a> {
     positioned: Vec<NodeId>,
     /// The elements with a `textLength`, in tree order.
     adjusted: Vec<NodeId>,
+    /// The `textPath` elements, in tree order.
+    paths: Vec<NodeId>,
     after_space: bool,
     styles: Vec<(NodeId, Rc<ElStyle>)>,
 }
@@ -230,6 +237,10 @@ fn cache_key(page: &PageDom, dom: &Dom, layout: &Layout) -> u64 {
 /// [`cache_key`] and `<text>`.
 pub(crate) fn layout_of(page: &PageDom, dom: &Dom, layout: &Layout, el: NodeId) -> Rc<TextLayout> {
     let Some(root) = text_root(dom, el) else { return Rc::default() };
+    // A text on a path that a SMIL animation moves changes with the clock: it is not kept.
+    if dom.smil_seen() && moves_with_clock(page, dom, root) {
+        return Rc::new(build_layout(page, dom, layout, root));
+    }
     let key = cache_key(page, dom, layout);
     if let Ok(mut cache) = page.svg_text_cache.try_borrow_mut() {
         if cache.0 != key {
@@ -276,6 +287,15 @@ impl pyro_dom::svg_geometry::TextCells for PageTextCells {
     }
 }
 
+/// Whether a `<textPath>` of the text `root` has its `path` or `startOffset` animated.
+fn moves_with_clock(page: &PageDom, dom: &Dom, root: NodeId) -> bool {
+    let Ok(all) = dom.descendants(root) else { return false };
+    all.into_iter().any(|d| {
+        svg_local(dom, d).as_deref() == Some("textPath")
+            && ["path", "startOffset"].iter().any(|name| !crate::smil::animated(page, d, name).is_empty())
+    })
+}
+
 fn build_layout(page: &PageDom, dom: &Dom, layout: &Layout, root: NodeId) -> TextLayout {
     // A text that is not rendered has no characters.
     if layout.style().has_display_none(dom, root) {
@@ -289,6 +309,7 @@ fn build_layout(page: &PageDom, dom: &Dom, layout: &Layout, root: NodeId) -> Tex
         ranges: Vec::new(),
         positioned: Vec::new(),
         adjusted: Vec::new(),
+        paths: Vec::new(),
         after_space: true,
         styles: Vec::new(),
     };
@@ -395,6 +416,7 @@ impl<'a> Builder<'a> {
         self.ranges.push((el, start, start));
         match svg_local(dom, el).as_deref() {
             Some("text" | "tspan") => self.positioned.push(el),
+            Some("textPath") => self.paths.push(el),
             _ => {}
         }
         if dom.get_attribute(el, "textLength").ok().flatten().is_some() {
@@ -544,6 +566,14 @@ impl<'a> Builder<'a> {
                 cx += adv[i];
             }
         }
+        // A `textPath` starts a text chunk (SVG 2 11.7.1): its characters follow the path from its
+        // `startOffset`, whatever `x` and `y` they have.
+        for &tp in &self.paths {
+            let (s, _) = self.range_of(tp);
+            if s < n {
+                chunk[s] = true;
+            }
+        }
 
         // `textLength`, outer elements first.
         for &el in &self.adjusted {
@@ -598,6 +628,9 @@ impl<'a> Builder<'a> {
             }
         }
 
+        // (The straight-line positions of the characters of a `textPath`, before `text-anchor` moves them.)
+        let straight = pos.clone();
+
         // `text-anchor` per chunk.
         let mut a = 0;
         while a < n {
@@ -625,6 +658,31 @@ impl<'a> Builder<'a> {
                 }
             }
             a = b;
+        }
+        // Characters of a `textPath`: the straight-line run (advances, `dx`, `textLength` and
+        // `text-anchor` applied) is laid along the path. A character's glyph sits with the middle of its
+        // advance on the path (SVG 2 11.7.2), turned to the path's direction there; beyond either end of
+        // the path it continues along the end's direction. `dy` moves it across the path.
+        for &tp in &self.paths {
+            let (s, e) = self.range_of(tp);
+            let run: Vec<usize> = (s..e.min(n)).filter(|&i| !entries[i].cont).collect();
+            let Some(&first) = run.first() else { continue };
+            let Some((path, scale)) = self.text_path(tp) else { continue };
+            let total = path.length();
+            let offset = self.start_offset(tp, total, scale);
+            let base = (straight[first].0 - dxs[first].unwrap_or(0.0), straight[first].1 - dys[first].unwrap_or(0.0));
+            for &i in &run {
+                let along = offset + pos[i].0 - base.0;
+                let across = pos[i].1 - base.1;
+                let mid = along + adv[i] / 2.0;
+                let on = mid.clamp(0.0, total);
+                let (x, y, angle) = path.at(if total > 0.0 { on / total } else { 0.0 });
+                let (sin, cos) = angle.to_radians().sin_cos();
+                let past = mid - on;
+                let back = adv[i] / 2.0;
+                pos[i] = (x + cos * (past - back) - sin * across, y + sin * (past - back) + cos * across);
+                rot[i] += angle;
+            }
         }
         // The marks and second halves of pairs sit where their cluster does.
         for i in 0..n {
@@ -783,12 +841,138 @@ impl<'a> Builder<'a> {
         out
     }
 
+    /// The path a `textPath` follows and the user units of one unit of its `pathLength`: its `path`
+    /// attribute (SVG 2) when that has a `moveto`, else the shape `href` names. `None` when it has
+    /// neither (its characters then stay on the straight line).
+    fn text_path(&self, tp: NodeId) -> Option<(MotionPath, f64)> {
+        let dom = self.dom;
+        // (`path` is animatable: the value of the SMIL animations in effect, else the attribute.)
+        let written = dom.get_attribute(tp, "path").ok().flatten();
+        let animations = crate::smil::animated(self.page, tp, "path");
+        let data = if animations.is_empty() {
+            written.map(str::to_owned)
+        } else {
+            Some(crate::smil::fold(&PathSpace, &animations, written.unwrap_or("").to_owned()))
+        };
+        if let Some(path) = data.as_deref().and_then(MotionPath::parse) {
+            return Some((path, 1.0));
+        }
+        let href = dom.get_attribute(tp, "href").ok().flatten().or_else(|| dom.get_attribute(tp, "xlink:href").ok().flatten())?;
+        let target = dom.get_element_by_id(dom.node_document(tp).ok()?, href.trim().strip_prefix('#')?).ok().flatten()?;
+        let path = MotionPath::of_element(dom, target)?;
+        // `pathLength` re-scales the distances along the referenced shape (a `startOffset` of 50 on a
+        // `pathLength` of 100 is half way).
+        let declared = dom.get_attribute(target, "pathLength").ok().flatten().and_then(|v| v.trim().parse::<f64>().ok());
+        let scale = declared.filter(|d| d.is_finite() && *d > 0.0).map_or(1.0, |d| path.length() / d);
+        Some((path, scale))
+    }
+
+    /// A `textPath`'s `startOffset` in user units along a path of `length`: a percentage of the length,
+    /// else a length in `scale`d path units.
+    fn start_offset(&self, tp: NodeId, path_length: f64, scale: f64) -> f64 {
+        // (An animated `startOffset` is a number of user units.)
+        if let Some(v) = crate::collections::animated_geometry_number(self.page, tp, "startOffset") {
+            return v * scale;
+        }
+        let written = self.dom.get_attribute(tp, "startOffset").ok().flatten();
+        let Some(value) = written.map(str::trim) else { return 0.0 };
+        if let Some(percent) = value.strip_suffix('%') {
+            return percent.trim().parse::<f64>().ok().filter(|p| p.is_finite()).map_or(0.0, |p| p / 100.0 * path_length);
+        }
+        length(value, &self.length_context(tp), 0.0).map_or(0.0, |v| v * scale)
+    }
+
     /// `textLength` as a positive length.
     fn text_length(&self, el: NodeId) -> Option<f64> {
         let value = self.dom.get_attribute(el, "textLength").ok().flatten()?;
         let (w, _) = self.percent_base(el);
         let v = length(value, &self.length_context(el), w)?;
         (v > 0.0).then_some(v)
+    }
+}
+
+/// Path data as animation values: two values of the same commands (the text between their numbers
+/// the same) interpolate number by number, as Chrome and Firefox do for `<textPath path>`; any other
+/// pair is discrete.
+struct PathSpace;
+
+/// `data` as its numbers and the text around them (white space and commas collapsed).
+fn path_pieces(data: &str) -> (Vec<f64>, Vec<String>) {
+    let (mut numbers, mut between) = (Vec::new(), vec![String::new()]);
+    let chars: Vec<char> = data.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        let starts = c.is_ascii_digit() || c == '.' || ((c == '-' || c == '+') && chars.get(i + 1).is_some_and(|n| n.is_ascii_digit() || *n == '.'));
+        if starts {
+            let from = i;
+            i += 1;
+            let mut dot = c == '.';
+            while i < chars.len() {
+                let d = chars[i];
+                if d.is_ascii_digit() || (d == '.' && !dot) {
+                    dot |= d == '.';
+                    i += 1;
+                } else if (d == 'e' || d == 'E') && chars.get(i + 1).is_some_and(|n| n.is_ascii_digit() || *n == '-' || *n == '+') {
+                    i += 2;
+                } else {
+                    break;
+                }
+            }
+            match chars[from..i].iter().collect::<String>().parse::<f64>() {
+                Ok(n) => {
+                    numbers.push(n);
+                    between.push(String::new());
+                }
+                Err(_) => between.last_mut().unwrap().push_str(&chars[from..i].iter().collect::<String>()),
+            }
+        } else {
+            let last = between.last_mut().unwrap();
+            if c.is_whitespace() || c == ',' {
+                if !last.ends_with(' ') {
+                    last.push(' ');
+                }
+            } else {
+                last.push(c);
+            }
+            i += 1;
+        }
+    }
+    (numbers, between)
+}
+
+impl crate::smil::Space for PathSpace {
+    type V = String;
+    fn parse(&self, text: &str, _kind: Option<&str>) -> Option<String> {
+        Some(text.trim().to_owned()).filter(|t| !t.is_empty())
+    }
+    fn lerp(&self, a: &String, b: &String, t: f64) -> String {
+        let ((na, ta), (nb, tb)) = (path_pieces(a), path_pieces(b));
+        if na.len() != nb.len() || ta != tb {
+            return if t < 0.5 { a.clone() } else { b.clone() };
+        }
+        let mut out = ta[0].clone();
+        for (k, (x, y)) in na.iter().zip(&nb).enumerate() {
+            // (A space keeps two numbers apart where nothing separated them.)
+            if out.ends_with(|c: char| c.is_ascii_digit() || c == '.') {
+                out.push(' ');
+            }
+            out.push_str(&(x + (y - x) * t).to_string());
+            out.push_str(&ta[k + 1]);
+        }
+        out
+    }
+    fn add(&self, _a: &String, b: &String) -> String {
+        b.clone()
+    }
+    fn scale(&self, a: &String, _k: f64) -> String {
+        a.clone()
+    }
+    fn zero(&self, like: &String) -> String {
+        like.clone()
+    }
+    fn additive(&self) -> bool {
+        false
     }
 }
 

@@ -1558,6 +1558,11 @@ impl MotionPath {
         Some(MotionPath { path, length, points })
     }
 
+    /// The path's length in user units.
+    pub fn length(&self) -> f64 {
+        self.length
+    }
+
     /// The end points of the path's segments, in order (the first is its `moveto`).
     pub fn points(&self) -> &[(f64, f64)] {
         &self.points
