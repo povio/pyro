@@ -900,6 +900,17 @@ pub(crate) fn window_factory<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<
     })
 }
 
+/// `StorageAccessHandle.indexedDB`: the databases of the document's origin in its unpartitioned
+/// storage key (the first-party one), not the partitioned databases `indexedDB` has in a cross-site frame.
+pub(crate) fn handle_factory<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Value<'s>> {
+    let data = FactoryData {
+        page: Rc::downgrade(page),
+        origin: crate::storage::tuple_origin(s, page),
+        namespace: page.local_storage.borrow().indexed_db(),
+    };
+    Ok(s.wrap::<IdbFactory>(data, None)?.value())
+}
+
 pub(crate) fn bucket_factory<'s>(s: &Scope<'s>, page: &Rc<PageDom>, bucket: &Bucket) -> JsResult<Value<'s>> {
     let data = FactoryData {
         page: Rc::downgrade(page),

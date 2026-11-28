@@ -396,6 +396,9 @@ impl JsClass for SharedWorker {
                     let start = WorkerStart::new(id, &page, s, url, name, shared.clone()).map(|mut start| {
                         start.control = control;
                         start.shared_worker = true;
+                        // A shared worker is every connected document's: none's storage access is its own.
+                        start.storage_access = false;
+                        start.blob_access = false;
                         // A Document-Isolation-Policy does not apply to a shared worker: it does not start with
                         // its creator's (a `blob:` one inherits the creator's COEP, which a DIP is not).
                         let reporting = &mut start.embedder_reporting;

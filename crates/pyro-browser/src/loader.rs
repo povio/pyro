@@ -2657,7 +2657,7 @@ fn blob_body(browser: &Browser, request: &FetchRequest, url: &str) -> Option<pyr
         return Some(pyro_net::BlobBody { bytes, mime });
     }
     let top_level = request.kind == ResourceKind::Document;
-    let partition = requester.as_ref().and_then(|d| d.storage_partition_key());
+    let partition = requester.as_ref().and_then(|d| d.blob_partition());
     let origin = origin_of(url);
     let find = |host: &crate::frames::FrameHost| {
         host.keys().into_iter().find_map(|key| {

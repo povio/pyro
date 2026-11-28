@@ -47,6 +47,9 @@ impl SharedBlob {
     /// crossed top-level sites).
     pub(crate) fn may_resolve(&self, partition: &Option<String>, page: &crate::page::PageDom, url: &str) -> bool {
         self.partition == *partition
+            // A document with a `StorageAccessHandle` for blob URLs (or a dedicated worker of one) also
+            // resolves its origin's first-party entries; another top-level site's partition stays closed to it.
+            || (page.blob_storage_access.get() && self.partition == crate::storage_access::first_party_partition(page))
             || page.dom.try_borrow().ok().is_some_and(|dom| {
                 dom.document_data(page.document())
                     .is_ok_and(|data| BlobUrlStore::key(&data.url.to_string()) == BlobUrlStore::key(url))
@@ -101,6 +104,39 @@ impl UrlData {
     }
 }
 
+/// File API "generate a new blob URL" and "add an entry to the blob URL store" for a Blob of `page`.
+/// `unpartitioned` (a `StorageAccessHandle`'s `createObjectURL`): the entry is in the document's
+/// first-party storage key, which a document with a same-site ancestor chain at the origin shares.
+pub(crate) fn create_object_url(
+    s: &Scope<'_>,
+    page: &std::rc::Rc<crate::page::PageDom>,
+    bytes: bytes::Bytes,
+    mime: String,
+    unpartitioned: bool,
+) -> JsResult<String> {
+    let origin = crate::storage::tuple_origin(s, page).unwrap_or_else(|| "null".into());
+    let url = format!("blob:{origin}/{}", crate::crypto::random_uuid()?);
+    // A full hyperlink URL parse associates the live blob entry. For
+    // ordinary HTTP(S) origins its serialized form is sufficient.
+    let registration = if origin.starts_with("https://") || origin.starts_with("http://") {
+        None
+    } else {
+        let creator = page.origin_key();
+        Some(page.dom.borrow_mut().register_blob_link_origin(&url, creator))
+    };
+    // The entry belongs to the creator's storage key (origin, top-level site, cross-site ancestor
+    // chain): only a global of the same key resolves or revokes it.
+    page.context_services().blob_urls.insert(&url, SharedBlob {
+        bytes,
+        mime,
+        origin: if origin == "null" { page.origin_key() } else { origin },
+        partition: if unpartitioned { crate::storage_access::first_party_partition(page) } else { page.blob_partition() },
+        owner: page.id(),
+    });
+    page.blob_urls.borrow_mut().insert(url.clone(), BlobUrlEntry { _origin_registration: registration });
+    Ok(url)
+}
+
 pub struct URL;
 impl JsClass for URL {
     const NAME: &'static str = "URL";
@@ -145,26 +181,7 @@ impl JsClass for URL {
                         .into(),
                 )
             })?;
-            let origin = crate::storage::tuple_origin(s, &page).unwrap_or_else(|| "null".into());
-            let url = format!("blob:{origin}/{}", crate::crypto::random_uuid()?);
-            // A full hyperlink URL parse associates the live blob entry. For
-            // ordinary HTTP(S) origins its serialized form is sufficient.
-            let registration = if origin.starts_with("https://") || origin.starts_with("http://") {
-                None
-            } else {
-                let creator = page.origin_key();
-                Some(page.dom.borrow_mut().register_blob_link_origin(&url, creator))
-            };
-            // The entry belongs to the creator's storage key (origin, top-level site): only a
-            // global of both resolves or revokes it.
-            page.context_services().blob_urls.insert(&url, SharedBlob {
-                bytes: blob.bytes.clone(),
-                mime: blob.mime.clone(),
-                origin: if origin == "null" { page.origin_key() } else { origin.clone() },
-                partition: page.storage_partition_key(),
-                owner: page.id(),
-            });
-            page.blob_urls.borrow_mut().insert(url.clone(), BlobUrlEntry { _origin_registration: registration });
+            let url = create_object_url(s, &page, blob.bytes.clone(), blob.mime.clone(), false)?;
             Ok(s.string(&url))
         });
         def.static_method("revokeObjectURL", 1, |s, args| {
@@ -180,7 +197,7 @@ impl JsClass for URL {
                 .is_some_and(|r| r.starts_with('/'))
             {
                 let caller = if origin == "null" { page.origin_key() } else { origin };
-                page.context_services().blob_urls.remove(&url, &caller, &page.storage_partition_key());
+                page.context_services().blob_urls.remove(&url, &caller, &page.blob_partition());
                 page.blob_urls.borrow_mut().remove(&url);
                 crate::media::mse_playback::revoke(&page, &url);
             }

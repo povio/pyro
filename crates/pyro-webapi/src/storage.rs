@@ -400,11 +400,26 @@ fn broadcast(source: &Source, key: Option<String>, old: Option<String>, new: Opt
         } else {
             target.local_storage.borrow().clone()
         };
-        // (`source.origin` is the storage key: a partitioned frame hears only its own partition.)
-        let key = document_origin(&target).map(|origin| partitioned_key(&target, &origin));
-        if !ns.same(&namespace) || key.as_deref() != Some(source.origin.as_str()) {
+        if !ns.same(&namespace) {
             continue;
         }
+        // `source.origin` is the storage key: a partitioned frame hears only its own partition's
+        // changes (as `window.localStorage` ones), and a document that took an unpartitioned area
+        // through a `StorageAccessHandle` hears that area's (with the handle's Storage as `storageArea`).
+        let own_key = document_origin(&target).map(|origin| partitioned_key(&target, &origin));
+        let handle_area = target
+            .storage_handles
+            .borrow()
+            .iter()
+            .find(|(session, origin, _)| *session == source.session && *origin == source.origin)
+            .map(|(_, _, area)| *area);
+        let area = if own_key.as_deref() == Some(source.origin.as_str()) {
+            None
+        } else if let Some(area) = handle_area {
+            Some(area)
+        } else {
+            continue;
+        };
         let (key, old, new, url, session) = (key.clone(), old.clone(), new.clone(), url.clone(), source.session);
         let weak = Rc::downgrade(&target);
         target.post_task(Box::new(move || {
@@ -426,7 +441,10 @@ fn broadcast(source: &Source, key: Option<String>, old: Option<String>, new: Opt
                 f.storage_old = old;
                 f.storage_new = new;
                 f.storage_url = url;
-                f.storage_area = Some(crate::event::StorageAreaRef::Window { session });
+                f.storage_area = Some(match area {
+                    Some(area) => crate::event::StorageAreaRef::Handle { session, area },
+                    None => crate::event::StorageAreaRef::Window { session },
+                });
             }
             crate::target::fire(&target, window, &event);
         }));
@@ -602,6 +620,30 @@ impl OpaqueStorage {
             area.retired = true;
         }
     }
+}
+
+/// `StorageAccessHandle.sessionStorage` / `.localStorage` (Storage Access API): the area of the
+/// document's origin in its *unpartitioned* storage key, the one a first-party document of the
+/// origin uses, not the partitioned one `window.localStorage` of a cross-site frame has. Changes
+/// other documents make to it reach this document as `storage` events whose `storageArea` is the
+/// returned object (`broadcast`).
+pub(crate) fn handle_storage<'s>(s: &Scope<'s>, page: &Rc<PageDom>, session: bool) -> JsResult<Value<'s>> {
+    let origin = tuple_origin(s, page)
+        .ok_or_else(|| JsError::dom("SecurityError", "Storage is unavailable for an opaque origin."))?;
+    let namespace = if session { &page.session_storage } else { &page.local_storage };
+    let area = namespace.borrow().area(origin.clone());
+    let id = area.borrow().id;
+    {
+        let mut handles = page.storage_handles.borrow_mut();
+        if !handles.iter().any(|(sess, o, i)| *sess == session && *o == origin && *i == id) {
+            handles.push((session, origin.clone(), id));
+        }
+    }
+    let key = IdentityKey(page.id() | (1 << 56), id);
+    if let Some(object) = s.lookup_identity(key) {
+        return Ok(object.value());
+    }
+    Ok(s.wrap::<Storage>(StorageData(area, Some(Source { page: Rc::downgrade(page), session, origin })), Some(key))?.value())
 }
 
 pub(crate) fn window_storage<'s>(s: &Scope<'s>, page: &Rc<PageDom>, session: bool) -> JsResult<Value<'s>> {

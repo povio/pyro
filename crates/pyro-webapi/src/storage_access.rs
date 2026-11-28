@@ -20,12 +20,14 @@
 //! an opaque origin and an insecure context reject with `NotAllowedError`. There is no prompt UI to
 //! answer, so the `prompt` state rejects too (with or without a user gesture).
 //!
-//! The `StorageAccessTypes` form grants cookie access only: Pyro's Web Storage, IndexedDB, Cache Storage,
-//! Web Locks and the like are not partitioned by top-level site for a third party, so there is no
-//! partitioned/unpartitioned pair to hand a handle for. `{cookies: true}` alone resolves with a
-//! `StorageAccessHandle` (a cookies-only request legitimately yields a handle without storage members: the
-//! handle carries only what was requested besides cookies); `{all: true}` and asking for one of the storage
-//! members by name reject with `NotSupportedError`, since the handle could not carry them. `requestStorageAccessFor()` (Related Website Sets) is not provided.
+//! The `StorageAccessTypes` form resolves with a `StorageAccessHandle` carrying the storage members that were
+//! requested (`{all: true}`: every one) bound to the document's unpartitioned storage key (`storage::partitioned_key`
+//! is the partitioned one a cross-site frame has): Web Storage (and its `storage` events), IndexedDB, Cache Storage,
+//! the origin private file system, `estimate()`, blob URLs and `BroadcastChannel`. `locks` and `SharedWorker`
+//! throw `NotSupportedError`: Web Locks and shared workers have only the document's own key. A cookies-only
+//! request has a handle without storage members. A document with a handle for blob URLs also resolves the first-party
+//! blob URLs of its origin (`url::SharedBlob::may_resolve`), and its dedicated workers made after the grant inherit the grant.
+//! `requestStorageAccessFor()` (Related Website Sets) is not provided.
 
 use std::rc::Rc;
 use std::sync::Arc;
@@ -37,13 +39,70 @@ use pyro_net::cookies::{partition_key, CookieBlocking, SiteContext};
 use crate::navigator_extras::PermissionSetting;
 use crate::page::PageDom;
 
-/// The `StorageAccessHandle` a cookies-only typed request resolves with (no storage members were requested).
+/// The `StorageAccessHandle` a typed request resolves with: the storage members it asked for (`all`: every
+/// one), bound to the document's *unpartitioned* storage key, the one a first-party document of its origin
+/// uses, while the document's own `localStorage`, `indexedDB`... stay the partitioned ones. A cookies-only
+/// request has a handle without storage members.
+pub(crate) struct HandleData {
+    page: std::rc::Weak<PageDom>,
+    /// Bit `i`: `STORAGE_MEMBERS[i]` was requested.
+    types: u16,
+}
+
+impl HandleData {
+    /// The document, when it is still fully active and the handle carries `member`.
+    fn member(&self, member: &'static str) -> JsResult<Rc<PageDom>> {
+        let index = STORAGE_MEMBERS.iter().position(|m| *m == member).expect("a StorageAccessTypes member");
+        let page = self.page.upgrade().filter(|p| !p.is_disposed() && p.is_fully_active()).ok_or(JsError::ContextDestroyed)?;
+        if self.types & (1 << index) == 0 {
+            return Err(JsError::dom("SecurityError", format!("The StorageAccessHandle was not made with '{member}' access.")));
+        }
+        Ok(page)
+    }
+}
+
 pub(crate) struct StorageAccessHandle;
 impl JsClass for StorageAccessHandle {
     const NAME: &'static str = "StorageAccessHandle";
-    type Data = ();
+    type Data = HandleData;
     type Parent = NoParent;
-    fn define(_def: &mut ClassDef<Self>) {}
+    fn define(def: &mut ClassDef<Self>) {
+        def.getter("sessionStorage", |s, d| crate::storage::handle_storage(s, &d.member("sessionStorage")?, true));
+        def.getter("localStorage", |s, d| crate::storage::handle_storage(s, &d.member("localStorage")?, false));
+        def.getter("indexedDB", |s, d| crate::indexeddb::handle_factory(s, &d.member("indexedDB")?));
+        def.getter("caches", |s, d| crate::cache_storage::handle_caches(s, &d.member("caches")?));
+        def.promise_method("getDirectory", 0, |s, d, _| {
+            let page = d.member("getDirectory")?;
+            resolved(s, crate::opfs::handle_directory(s, &page)?)
+        });
+        def.promise_method("estimate", 0, |s, d, _| {
+            let page = d.member("estimate")?;
+            resolved(s, crate::storage_manager::handle_estimate(s, &page)?)
+        });
+        def.method("createObjectURL", 1, |s, d, a| {
+            a.require(1, "StorageAccessHandle.createObjectURL")?;
+            let page = d.member("createObjectURL")?;
+            let blob = s.unwrap::<crate::file::Blob>(a.get(0)).ok_or_else(|| {
+                JsError::Type("Failed to execute 'createObjectURL' on 'StorageAccessHandle': parameter 1 is not of type 'Blob'.".into())
+            })?;
+            let url = crate::url::create_object_url(s, &page, blob.bytes.clone(), blob.mime.clone(), true)?;
+            Ok(s.string(&url))
+        });
+        def.method("revokeObjectURL", 1, |s, d, a| {
+            a.require(1, "StorageAccessHandle.revokeObjectURL")?;
+            let page = d.member("revokeObjectURL")?;
+            let url = crate::util::dom_string(a.get(0))?;
+            // Only the first-party entries of the document's origin: the partitioned ones are `URL.revokeObjectURL`'s.
+            page.context_services().blob_urls.remove(&url, &page.origin_key(), &first_party_partition(&page));
+            Ok(s.undefined())
+        });
+        def.method("BroadcastChannel", 1, |s, d, a| {
+            a.require(1, "StorageAccessHandle.BroadcastChannel")?;
+            let page = d.member("BroadcastChannel")?;
+            let name = crate::util::dom_string(a.get(0))?;
+            Ok(crate::message_channel::open_channel(s, &page, name, None, true)?.value())
+        });
+    }
 }
 
 pub(crate) fn register(engine: &pyro_js::Engine) {
@@ -54,6 +113,12 @@ pub(crate) fn register(engine: &pyro_js::Engine) {
 fn own_site(page: &PageDom) -> Option<String> {
     let origin = crate::storage::document_origin(page)?;
     partition_key(&url::Url::parse(&origin).ok()?)
+}
+
+/// The storage partition of the first-party document of the document's origin (the `PageDom::blob_partition` a
+/// top-level document at that origin has): where a `StorageAccessHandle`'s unpartitioned storage lives.
+pub(crate) fn first_party_partition(page: &PageDom) -> Option<String> {
+    own_site(page)
 }
 
 impl PageDom {
@@ -155,6 +220,9 @@ const STORAGE_MEMBERS: [&str; 11] = [
     "BroadcastChannel", "SharedWorker",
 ];
 
+/// The members whose storage the handle cannot rebind to the unpartitioned key (`all` leaves them out).
+const UNSUPPORTED_MEMBERS: [&str; 2] = ["locks", "SharedWorker"];
+
 /// The `StorageAccessTypes` dictionary: `(all, cookies, the storage members named)`.
 fn read_types(types: Value<'_>) -> JsResult<(bool, bool, Vec<&'static str>)> {
     let Some(o) = types.as_object() else {
@@ -191,17 +259,30 @@ pub(crate) fn request<'s>(s: &Scope<'s>, page: &Rc<PageDom>, document: NodeId, t
         if !all && !cookies && named.is_empty() {
             return not_allowed("requestStorageAccess() needs at least one storage type to be requested.");
         }
-        // A handle carries the storage members that were requested (`all` is every one of them). Pyro's storage
-        // is not partitioned for a third party, so there is nothing to put in such a handle: reject rather than
-        // resolve with a handle whose members are missing.
-        if all || !named.is_empty() {
-            let what = if all { "all storage".to_string() } else { named.join(", ") };
-            return Err(JsError::dom("NotSupportedError", format!("Storage access handles for {what} are not supported: that storage is not partitioned.")));
+        // Web Locks and shared workers have only the document's own storage key here: a handle cannot
+        // carry them, and a request that names one rejects rather than resolve with a handle without it.
+        if let Some(member) = named.iter().find(|m| UNSUPPORTED_MEMBERS.contains(m)) {
+            return Err(JsError::dom("NotSupportedError", format!("StorageAccessHandle.{member} is not supported.")));
         }
     }
     grant(s, page)?;
     if typed {
-        return resolved(s, s.wrap::<StorageAccessHandle>((), None)?.value());
+        // A handle carries the storage members that were requested (`all` is every one of them).
+        let types = if all {
+            (1u16 << STORAGE_MEMBERS.len()) - 1
+        } else {
+            named.iter().fold(0u16, |bits, member| {
+                bits | 1 << STORAGE_MEMBERS.iter().position(|m| m == member).expect("a StorageAccessTypes member")
+            })
+        };
+        for blob_member in ["createObjectURL", "revokeObjectURL"] {
+            let index = STORAGE_MEMBERS.iter().position(|m| *m == blob_member).expect("a StorageAccessTypes member");
+            if types & (1 << index) != 0 {
+                page.blob_storage_access.set(true);
+            }
+        }
+        let data = HandleData { page: Rc::downgrade(page), types };
+        return resolved(s, s.wrap::<StorageAccessHandle>(data, None)?.value());
     }
     resolved(s, s.undefined())
 }

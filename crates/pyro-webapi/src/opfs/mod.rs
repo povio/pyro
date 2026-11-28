@@ -161,6 +161,17 @@ pub(crate) fn bucket_directory<'s>(
     wrap.call(None, &[root])
 }
 
+/// `StorageAccessHandle.getDirectory()`: the root of the document's origin in its unpartitioned
+/// storage key (the first-party one), wrapped like `navigator.storage.getDirectory()`'s.
+pub(crate) fn handle_directory<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Value<'s>> {
+    let origin = crate::storage::tuple_origin(s, page)
+        .ok_or_else(|| JsError::dom("SecurityError", "Storage is unavailable for an opaque origin."))?;
+    let dedicated = s.global_data::<crate::worker_scope::DedicatedWorkerGlobalScope>().is_some();
+    let wrap = module(s, page, dedicated)?.get_atom("wrapEntry")?.as_object().ok_or_else(invalid_handle)?;
+    let root = wrap_entry(s, page.local_storage.borrow().opfs().root(&origin))?;
+    wrap.call(None, &[root])
+}
+
 fn natives<'s>(s: &Scope<'s>, page: &PageDom) -> JsResult<Object<'s>> {
     let native = s.object();
     native.set_prototype(s.null());

@@ -161,6 +161,11 @@ pub(crate) struct WorkerStart {
     blob_urls: crate::url::BlobUrlStore,
     /// A `blob:` worker's origin is its owner's, an opaque one included: the owner's `PageDom::origin_key`.
     blob_origin: Option<String>,
+    /// The owner had storage access when a dedicated worker was made (Storage Access API): the worker has it
+    /// too (its cookies, and the first-party blob URLs of its origin). A shared or service worker has none.
+    pub(crate) storage_access: bool,
+    /// Likewise its handle for blob URLs.
+    pub(crate) blob_access: bool,
     /// `new Worker(url, {type: 'module'})`: the script is a module.
     pub(crate) module: bool,
     /// `WorkerOptions.credentials`: a module worker's main script and every
@@ -237,6 +242,8 @@ impl WorkerStart {
             pressure: page.context_services().pressure().clone(),
             blob_urls: page.context_services().blob_urls.clone(),
             blob_origin: blob_script.then(|| page.origin_key()),
+            storage_access: page.storage_access_granted(),
+            blob_access: page.blob_storage_access.get(),
             module: false,
             credentials: Credentials::SameOrigin,
             referrer: None,
@@ -297,6 +304,8 @@ impl WorkerStart {
             pressure: page.context_services().pressure().clone(),
             blob_urls: page.context_services().blob_urls.clone(),
             blob_origin: None,
+            storage_access: false,
+            blob_access: false,
             module,
             credentials: Credentials::SameOrigin,
             referrer: None,
@@ -891,6 +900,8 @@ fn set_up(event_loop: &EventLoop<WorkerLoop>, start: WorkerStart) -> JsResult<(W
         start.permissions.clone(), start.web_locks.clone(), start.pressure.clone(), start.blob_urls.clone(),
     )));
     page.set_origin_key_override(start.blob_origin.clone());
+    page.set_storage_access_granted(start.storage_access);
+    page.blob_storage_access.set(start.blob_access);
     // A controlled worker's requests go through its controller (`service_worker::route`).
     crate::service_worker::set_worker_control(&page, start.control.clone());
     // The worker's time origin: `performance.now()`, `Event.timeStamp` and

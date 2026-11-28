@@ -138,6 +138,34 @@ fn module<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Object<'s>> {
     module.as_object().ok_or_else(unavailable)
 }
 
+/// `StorageAccessHandle.estimate()`: the usage of the document's origin in its unpartitioned storage
+/// key (the first-party one; named buckets are not counted), as `navigator.storage.estimate()` reports it.
+pub(crate) fn handle_estimate<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Value<'s>> {
+    let origin = crate::storage::tuple_origin(s, page)
+        .ok_or_else(|| JsError::Type("Storage is unavailable for an opaque origin.".into()))?;
+    let storage = page.local_storage.borrow();
+    let files = storage.opfs_usage(&origin);
+    let idb = storage.indexed_db().usage(&origin);
+    let caches = storage.caches().usage(&origin);
+    let usage = storage.usage(&origin) as u64 + files + idb + caches;
+    drop(storage);
+    let details = s.object();
+    if files > 0 {
+        details.set_atom("fileSystem", s.number(files as f64))?;
+    }
+    if caches > 0 {
+        details.set_atom("caches", s.number(caches as f64))?;
+    }
+    if idb > 0 {
+        details.set_atom("indexedDB", s.number(idb as f64))?;
+    }
+    let estimate = s.object();
+    estimate.set_atom("quota", s.number(QUOTA))?;
+    estimate.set_atom("usage", s.number(usage as f64))?;
+    estimate.set_atom("usageDetails", details.value())?;
+    Ok(estimate.value())
+}
+
 /// `navigator.storage`: one StorageManager per realm.
 pub(crate) fn storage<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Value<'s>> {
     module(s, page)?.get_atom("storage")

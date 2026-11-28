@@ -314,6 +314,12 @@ pub struct PageDom {
     pub(crate) local_storage: RefCell<crate::storage::StorageNamespace>,
     pub(crate) session_storage: RefCell<crate::storage::StorageNamespace>,
     pub(crate) opaque_storage: crate::storage::OpaqueStorage,
+    /// The unpartitioned Web Storage areas this document's `StorageAccessHandle`s handed out:
+    /// (session, storage key, area id). A change by another document reaches them as `storage` events.
+    pub(crate) storage_handles: RefCell<Vec<(bool, String, u64)>>,
+    /// A `StorageAccessHandle` with `createObjectURL` or `revokeObjectURL` was made: the document
+    /// resolves the first-party blob URLs of its origin too (`url::SharedBlob::may_resolve`).
+    pub(crate) blob_storage_access: Cell<bool>,
     /// Named popups this document opened (`window.open(url, name)`): a
     /// later open with the same name reuses the popup while it is open.
     pub(crate) popups: RefCell<Vec<(String, Rc<crate::popup::PopupState>)>>,
@@ -1285,6 +1291,8 @@ impl PageDom {
             local_storage: RefCell::new(Default::default()),
             session_storage: RefCell::new(Default::default()),
             opaque_storage: Default::default(),
+            storage_handles: RefCell::new(Vec::new()),
+            blob_storage_access: Cell::new(false),
             popups: RefCell::new(Vec::new()),
             outgoing_messages: std::cell::Cell::new(0),
             blob_urls: RefCell::new(FxHashMap::default()),
@@ -1541,7 +1549,7 @@ impl PageDom {
         if entry.owner != self.id()
             && (self.dom.try_borrow().is_err()
                 || entry.origin != self.origin_key()
-                || !entry.may_resolve(&self.storage_partition_key(), self, url))
+                || !entry.may_resolve(&self.blob_partition(), self, url))
         {
             return None;
         }
@@ -1553,7 +1561,7 @@ impl PageDom {
     /// chain): the entry must be this document's origin's. A top-level navigation takes it
     /// whatever top-level site made it (as Chrome does: the opened document is the creator's
     /// origin, and a cross-site creator's `window.open` is `noopener`); a frame navigation
-    /// only within `requester`'s partition, the embedding document's `storage_partition_key`.
+    /// only within `requester`'s partition, the embedding document's `blob_partition`.
     pub fn blob_url_for_navigation(
         &self,
         url: &str,
@@ -1568,6 +1576,17 @@ impl PageDom {
             return None;
         }
         Some((entry.bytes, entry.mime))
+    }
+
+    /// The storage partition blob URL entries are kept under: the top-level site of the document's
+    /// storage key plus its cross-site ancestor chain bit (an A-B-A frame's inner A does not share
+    /// the blob URL store of the first-party A, as it has its own storage: `storage::partitioned_key`).
+    pub fn blob_partition(&self) -> Option<String> {
+        let key = self.storage_partition_key();
+        if self.cookie_site_context() == pyro_net::cookies::SiteContext::CrossSite {
+            return key.map(|key| format!("{key}#cross-site-ancestor"));
+        }
+        key
     }
 
     /// Number of live object URLs registered by the current document.

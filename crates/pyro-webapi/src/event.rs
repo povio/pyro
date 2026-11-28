@@ -94,6 +94,8 @@ pub struct TouchLists {
 /// in the observing realm), or one passed to the constructor.
 pub enum StorageAreaRef {
     Window { session: bool },
+    /// The unpartitioned area (id) a `StorageAccessHandle` of the receiving window handed out.
+    Handle { session: bool, area: u64 },
     Object(Persistent),
 }
 
@@ -2415,6 +2417,9 @@ impl JsClass for StorageEvent {
                 None => return Ok(s.null()),
                 Some(StorageAreaRef::Object(p)) => return Ok(p.get(s)),
                 Some(StorageAreaRef::Window { session }) => *session,
+                Some(StorageAreaRef::Handle { session, .. }) => {
+                    return crate::storage::handle_storage(s, &e.page, *session);
+                }
             };
             crate::storage::window_storage(s, &e.page, session)
         });
