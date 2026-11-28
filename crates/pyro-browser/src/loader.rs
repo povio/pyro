@@ -1270,24 +1270,16 @@ impl ResourceLoader for NetLoader {
             sink
         };
         let mut stop = stop.or(req.prefetch_redirect_stop.take());
-        // A prerender's document request may not follow a redirect to another site than its
-        // initiator's: the hop would carry credentials nobody asked for (it is discarded anyway
-        // when it ends in another origin, `Browser::prerender_response`).
-        if request.kind == ResourceKind::Document {
-            let site = browser
-                .page(request.page)
-                .filter(|p| p.prerender.is_some())
-                .and_then(|_| request.referrer.as_deref())
-                .and_then(|r| url::Url::parse(r).ok())
-                .and_then(|u| pyro_net::cookies::partition_key(&u));
-            if let Some(site) = site {
+        // A prerender's document and frame requests may not follow a redirect to another origin
+        // than its initiator's: the hop would carry credentials nobody asked for (the document is
+        // discarded anyway when it ends in another origin, `Browser::prerender_response`).
+        if matches!(request.kind, ResourceKind::Document | ResourceKind::Iframe) {
+            let origin = browser.page(request.page).and_then(|p| p.prerender.as_ref()).map(|tag| tag.origin_text());
+            if let Some(origin) = origin {
                 let mut bound = stop.as_deref().cloned().unwrap_or_default();
                 bound.site_bound = true;
-                bound.initiator_site = Some(site);
-                bound.initiator_origin = browser
-                    .page(request.page)
-                    .and_then(|p| p.prerender.as_ref())
-                    .map(|tag| tag.origin_text());
+                bound.initiator_site = url::Url::parse(&origin).ok().and_then(|u| pyro_net::cookies::partition_key(&u));
+                bound.initiator_origin = Some(origin);
                 stop = Some(std::sync::Arc::new(bound));
             }
         }

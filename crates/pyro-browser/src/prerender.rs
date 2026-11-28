@@ -177,6 +177,8 @@ struct Entry {
     /// a difference at activation (a logout, a login, `Clear-Site-Data: "cookies"`) discards.
     cookies: Option<String>,
     tab: TabFingerprint,
+    /// The COOP of each response of the prerender's redirect chain.
+    coop: Vec<crate::loader::CoopResponse>,
 }
 
 /// Counters a test can assert (never wall-clock).
@@ -281,6 +283,12 @@ impl Browser {
         let Some(frame) = self.doc(page).map(|d| d.main_frame.clone()) else { return };
         let Some(context) = self.page(page.page).map(|p| p.context) else { return };
         if self.prefetch_bypassed(page.page) {
+            return;
+        }
+        // A sandboxed initiator (a CSP `sandbox`, an opaque origin) or one whose script is switched
+        // off must not make credentialed same-origin requests of its URL's origin: the page it would
+        // activate into has none of those restrictions.
+        if frame.origin == "null" || frame.sandbox.to_bits() != 0 || self.page(page.page).is_some_and(|p| p.script_execution_disabled) {
             return;
         }
         let Ok(document_url) = Url::parse(&self.doc(page).map(|d| d.nav.url()).unwrap_or_default()) else { return };
@@ -394,6 +402,7 @@ impl Browser {
             started: Instant::now(),
             cookies,
             tab: tab_state.2.clone(),
+            coop: Vec::new(),
         });
         let opts = NavigateOpts {
             post: None,
@@ -433,10 +442,21 @@ impl Browser {
         // headers are part of the state activation is compared to.
         if let Ok(r) = &res {
             let (context, url) = (self.prerenders.entries[at].context, self.prerenders.entries[at].url.clone());
-            let cookies = self.context_net(context).and_then(|net| net.cookie_fingerprint(&url));
+            let now = self.context_net(context).and_then(|net| net.cookie_fingerprint(&url));
             let entry = &mut self.prerenders.entries[at];
             entry.nvs = r.no_vary_search.clone().unwrap_or_default();
-            entry.cookies = cookies;
+            entry.coop = r.coop.clone();
+            // Only what the response's own `Set-Cookie` added is accepted into the baseline: a
+            // cookie that went away between the request and the response (a logout) discards.
+            let kept = |before: &Option<String>, after: &Option<String>| {
+                let after: HashSet<&str> = after.as_deref().unwrap_or("").split("; ").collect();
+                before.as_deref().unwrap_or("").split("; ").filter(|c| !c.is_empty()).all(|c| after.contains(c))
+            };
+            if !kept(&entry.cookies, &now) {
+                self.prerender_discard(id);
+                return None;
+            }
+            self.prerenders.entries[at].cookies = now;
         }
         Some(res)
     }
@@ -557,21 +577,18 @@ impl Browser {
             return None;
         }
         self.sweep_prerenders();
-        // The tab itself, or the tab whose `window.open` made this popup (it navigates with its
-        // creator's document as the source). Another tab at the initiator's URL is not.
-        let creator = self.page(page.page).and_then(|p| p.popup_creator).and_then(|c| self.page(c)).map(|p| p.id);
+        // Only the initiator's own tab activates (Chrome does not activate in a popup: it would
+        // shed the popup's sandbox and opener relations).
         let committed = |b: &Browser, e: &Entry| {
             b.page(e.page).is_some_and(|p| {
                 p.prerender.is_some() && p.pending_loader().is_none() && !p.nav.is_initial_blank() && p.main_frame.page_dom.is_some() && p.main_frame.url.starts_with("http")
             })
         };
-        // A popup's creator's prerender is for the popup's FIRST navigation only.
-        let first_navigation = self.page(page.page).is_some_and(|p| p.nav.is_initial_blank());
         let matching = |b: &Browser, e: &Entry| {
             let initiator = b.page(e.initiator).map(|p| p.id);
             e.context == context
                 && initiator.is_some()
-                && (initiator == Some(page.page) || (initiator == creator && first_navigation))
+                && initiator == Some(page.page)
                 && e.initiator_url == source
                 && e.nvs.equivalent(&e.url, &target)
                 && committed(b, e)
@@ -597,10 +614,10 @@ impl Browser {
         // policy on a tab with an opener or popup relation, would leave the other side holding a
         // WindowProxy into a page that asked to be isolated from it: no activation (Chrome
         // refuses across a group switch), the navigation goes on normally.
-        refuse = refuse || self.prerender_coop_conflicts(page.page, entry.page);
+        refuse = refuse || self.prerender_coop_conflicts(page.page, entry.page, &entry.coop);
         // A navigation the activating URL's Connection-Allowlist refuses is not activated.
         if !refuse && entry.url != target {
-            if let (Some(dom), Ok(url)) = (self.doc(page).and_then(|d| d.main_frame.page_dom.clone()), Url::parse(&opts.url)) {
+            if let (Some(dom), Ok(url)) = (self.doc(FrameKey::from(entry.initiator)).and_then(|d| d.main_frame.page_dom.clone()), Url::parse(&opts.url)) {
                 refuse = pyro_webapi::csp::allowlist_guard(&dom, &url).is_some_and(|g| g.blocks_request());
             }
         }
@@ -613,12 +630,19 @@ impl Browser {
 
     /// Whether activating page `prerendered` in tab `tab` would be a browsing context group switch
     /// (or give a related window access to an isolated page): see `claim_prerender`.
-    fn prerender_coop_conflicts(&self, tab: PageId, prerendered: PageId) -> bool {
+    fn prerender_coop_conflicts(&self, tab: PageId, prerendered: PageId, chain: &[crate::loader::CoopResponse]) -> bool {
         let (Some(old), Some(new)) = (self.page(tab), self.page(prerendered)) else { return true };
-        let (left, entered) = (old.frames.coop.borrow(), new.frames.coop.borrow());
-        let switch = crate::loader::coop_requires_switch(left.initial_blank, left.value, &left.origin, entered.value, &entered.origin);
-        let related = old.frames.popup.borrow().is_some() || old.frames.opener.borrow().is_some() || old.popup.is_some() || old.popup_creator.is_some();
-        switch || (related && entered.value != crate::loader::CoopValue::UnsafeNone) || entered.has_reporting()
+        let entered = new.frames.coop.borrow();
+        let any_policy = chain.iter().any(|r| r.enforced.value != crate::loader::CoopValue::UnsafeNone) || entered.value != crate::loader::CoopValue::UnsafeNone;
+        let related = old.frames.popup.borrow().is_some()
+            || old.frames.opener.borrow().is_some()
+            || old.popup.is_some()
+            || old.popup_creator.is_some()
+            || old.frames.dom_peers.borrow().iter().any(|w| w.strong_count() > 0);
+        // (The whole redirect chain, each hop against the one before it, as navigation does.)
+        let switch = old.frames.coop_requires_switch(chain);
+        // The left document's reporting endpoints would see the group change too.
+        switch || (related && any_policy) || old.frames.coop.borrow().has_reporting() && any_policy || entered.has_reporting()
     }
 
     /// The navigation `opts` of `page`, a prerender's own (hidden, running with the user's
@@ -628,6 +652,14 @@ impl Browser {
     /// held until activation (HTML "delay while prerendering").
     pub(crate) fn prerender_gate(&mut self, page: FrameKey, opts: &NavigateOpts, history: HistoryHandling) -> Option<Result<LoaderId, JsError>> {
         let origin = self.page(page.page)?.prerender.as_ref()?.origin.clone();
+        // Any top-level navigation after the first one (the prerender request itself) cancels:
+        // the tab would be labelled with the URL asked for and show another page.
+        if page.child.is_none() && !self.page(page.page)?.nav.is_initial_blank() {
+            if let Some(id) = self.prerenders.entries.iter().find(|e| e.page == page.page).map(|e| e.id) {
+                self.prerender_discard(id);
+            }
+            return Some(Err(JsError::ContextDestroyed));
+        }
         let url = Url::parse(&opts.url).ok().filter(|u| matches!(u.scheme(), "http" | "https"))?;
         if url.origin() == origin {
             return None;

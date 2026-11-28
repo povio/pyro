@@ -109,3 +109,33 @@ fn a_navigation_elsewhere_discards_the_prerender() {
     assert_eq!(t.browser.pages.len(), 1);
     assert_eq!(t.browser.prerender_aliases(), 0);
 }
+
+#[test]
+fn a_sandboxed_initiator_starts_no_prerender() {
+    let mut t = crate::browser_thread().unwrap();
+    let loader = Rc::new(StaticLoader::default());
+    for url in ["https://app.test/init", "https://app.test/next"] {
+        loader.insert(url, "text/html", "<title>t</title>", Duration::ZERO);
+    }
+    // A CSP `sandbox` gives the initiator an opaque origin: its URL's origin says nothing.
+    loader.set_csp("https://app.test/init", "sandbox allow-scripts");
+    t.browser.set_loader(Some(loader));
+    let tab = t.browser.create_page().unwrap();
+    t.browser.navigate(tab, NavigateOpts::address_bar("https://app.test/init")).unwrap();
+    settle(&mut t);
+    eval(&t, tab, RULE);
+    settle(&mut t);
+    assert_eq!(t.browser.prerender_stats().started, 0);
+    assert_eq!(t.browser.pages.len(), 1);
+}
+
+#[test]
+fn an_initiator_whose_script_was_switched_off_starts_no_prerender() {
+    let (mut t, _events, tab) = setup();
+    eval(&t, tab, RULE);
+    // (The rule is read in a task of its own, after this.)
+    assert!(t.browser.set_script_execution_disabled(tab, true));
+    settle(&mut t);
+    assert_eq!(t.browser.prerender_stats().started, 0);
+    assert_eq!(t.browser.pages.len(), 1);
+}
