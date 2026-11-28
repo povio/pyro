@@ -65,8 +65,7 @@ fn create<'s>(s: &Scope<'s>, value: Value<'s>) -> JsResult<Value<'s>> {
             .ok_or_else(|| JsError::Type("Invalid codec description".into()))?)
     };
     let decoder = PacketDecoder::new(&config.codec, config.rate, config.channels, bytes.as_deref())
-        .map_err(|e| JsError::dom("NotSupportedError", e))?
-        .for_webcodecs();
+        .map_err(|e| JsError::dom("NotSupportedError", e))?;
     // Chrome decodes Opus to interleaved f32 (WPT audio-encoder "Encoding and decoding").
     let opus = config.codec.trim().eq_ignore_ascii_case("opus");
     let active = RefCell::new(Some(decoder));

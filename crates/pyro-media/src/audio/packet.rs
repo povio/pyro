@@ -86,9 +86,6 @@ pub struct PacketDecoder {
     /// Timestamp of the first packet that produced no output (codec priming: Vorbis needs two packets,
     /// Opus drops its pre-skip). Cleared by the next output and by `flush`.
     primed_at: Option<i64>,
-    /// WebCodecs: `None` = pre-skip always applies (MSE, which positions its own audio); `Some(false)` = waiting
-    /// for the first packet of a stream, `Some(true)` = the stream has started.
-    webcodecs_start: Option<bool>,
 }
 
 impl PacketDecoder {
@@ -174,14 +171,7 @@ impl PacketDecoder {
                 Backend::Opus { decoder, channels, gain, scratch: vec![0.0; 5760 * channels] }
             }
         };
-        Ok(Self { backend, pcm_frame_bytes, first_mp3: matches!(codec, Codec::Mp3), priming_frames, primed_at: None, webcodecs_start: None })
-    }
-
-    /// Use WebCodecs output rules: an Opus stream that starts at a nonnegative timestamp keeps its first packet
-    /// whole (the decoder is also reset by `flush`, which starts a new stream).
-    pub fn for_webcodecs(mut self) -> Self {
-        self.webcodecs_start = Some(false);
-        self
+        Ok(Self { backend, pcm_frame_bytes, first_mp3: matches!(codec, Codec::Mp3), priming_frames, primed_at: None })
     }
 
     /// A packet may only prime the decoder's overlap window and emit no
@@ -193,15 +183,6 @@ impl PacketDecoder {
         if let Some(width) = self.pcm_frame_bytes {
             if data.len() % width != 0 || data.len() / width > MAX_FRAMES {
                 return Err("PCM packet does not contain a supported number of complete frames".into());
-            }
-        }
-        // Opus pre-skip is only discarded when the stream starts before zero (Chrome): a stream that starts
-        // at a nonnegative timestamp keeps its first packet whole, so every output has the same size
-        // (WPT audio-encoder "Encoding and decoding" copies each output into a buffer sized by the first).
-        if self.webcodecs_start == Some(false) {
-            self.webcodecs_start = Some(true);
-            if timestamp >= 0 && matches!(self.backend, Backend::Opus { .. }) {
-                self.priming_frames = 0;
             }
         }
         let mut audio = match &mut self.backend {
@@ -260,9 +241,6 @@ impl PacketDecoder {
     /// priming is not reapplied.
     pub fn flush(&mut self) -> Result<(), String> {
         self.primed_at = None;
-        if self.webcodecs_start.is_some() {
-            self.webcodecs_start = Some(false);
-        }
         match &mut self.backend {
             Backend::Linear { .. } => (),
             Backend::Audio(decoder) => decoder.reset(),
