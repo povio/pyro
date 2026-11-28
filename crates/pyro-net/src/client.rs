@@ -970,6 +970,14 @@ impl NetClient {
         let partition = crate::cookies::partition_key(url);
         jar.header_for_context(url, SiteContext::SameSite, crate::cookies::now_secs(), partition.as_deref(), false).is_some()
     }
+    /// The `Cookie` header a same-site navigation to `url` would send now (`None`: none): what a
+    /// prerender is compared against at activation, so a cookie added, changed or removed since
+    /// (a logout elsewhere, `Clear-Site-Data: "cookies"`) is seen whatever its attributes.
+    pub fn cookie_fingerprint(&self, url: &Url) -> Option<String> {
+        let mut jar = self.inner.cookies.lock().unwrap();
+        let partition = crate::cookies::partition_key(url);
+        jar.header_for_context(url, SiteContext::SameSite, crate::cookies::now_secs(), partition.as_deref(), false)
+    }
     /// Stores the cookies a cross-site prefetch's responses carried (`Request::deferred_cookies`),
     /// as the responses' own hops would have: a navigation uses the prefetch.
     pub fn apply_deferred_cookies(&self, cookies: &[crate::DeferredCookie]) {

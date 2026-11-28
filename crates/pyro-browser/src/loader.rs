@@ -1284,6 +1284,10 @@ impl ResourceLoader for NetLoader {
                 let mut bound = stop.as_deref().cloned().unwrap_or_default();
                 bound.site_bound = true;
                 bound.initiator_site = Some(site);
+                bound.initiator_origin = browser
+                    .page(request.page)
+                    .and_then(|p| p.prerender.as_ref())
+                    .map(|tag| tag.origin_text());
                 stop = Some(std::sync::Arc::new(bound));
             }
         }
@@ -3090,6 +3094,8 @@ impl Browser {
             });
         // A popup's first navigation: the guard its opener's allowlist made for it (`run_navigation`),
         // so the redirects of an allowed URL are checked against the opener's list too.
+        // A prerender's first request: the initiator's CSP and allowlist guard from its start.
+        let nav_guard = self.take_prerender_guard(page).or(nav_guard);
         let nav_guard = nav_guard.or_else(|| self.take_popup_guard(page, &opts.url));
         let req = FetchRequest {
             csp: nav_guard.as_ref().map(|(_, guard)| guard.clone()),

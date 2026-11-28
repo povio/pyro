@@ -398,12 +398,18 @@ pub struct PrefetchRedirectStop {
     /// fails instead, before that hop is sent (the navigation fetches normally later).
     pub site_bound: bool,
     pub initiator_site: Option<String>,
+    /// A prerender's: no redirect hop may leave this origin (serialized), a stricter bound than
+    /// the site: its document runs with the user's credentials for the initiator's origin only.
+    pub initiator_origin: Option<String>,
 }
 
 impl PrefetchRedirectStop {
     /// Whether a `site_bound` prefetch may not follow the redirect from `from` to `target`: the
     /// target is cross-site to the initiator or to the hop that redirected.
     pub fn crosses_site(&self, from: &Url, target: &Url) -> bool {
+        if self.initiator_origin.as_deref().is_some_and(|o| target.origin().ascii_serialization() != o) {
+            return true;
+        }
         if !self.site_bound {
             return false;
         }

@@ -974,6 +974,9 @@ impl JsClass for BroadcastChannel {
                 .filter(|e| !e.is_closed() && e.id != d.0.endpoint.id && e.matches(&d.0.endpoint))
                 .cloned()
                 .collect();
+            // HTML "delay while prerendering": a prerendering document's message reaches the other
+            // channels once it is activated (nothing may observe the hidden page before then).
+            let deliver: Box<dyn FnOnce()> = Box::new(move || {
             for peer in peers {
                 let (message, origin) = (message.clone(), origin.clone());
                 if peer.thread == here {
@@ -997,6 +1000,10 @@ impl JsClass for BroadcastChannel {
                         }
                     }));
                 }
+            }
+            });
+            if let Some(now) = d.0.page().when_activated(deliver) {
+                now();
             }
             Ok(s.undefined())
         });

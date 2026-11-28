@@ -66,6 +66,8 @@
 
 use std::cell::RefCell;
 use std::collections::HashSet;
+use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use pyro_net::nvs::NoVarySearch;
@@ -76,12 +78,14 @@ use crate::frames::FrameKey;
 use crate::prefetch::without_fragment;
 use crate::speculation_rules::{Action, Candidate, Eagerness, RuleSetId, SpeculationChange, TargetHint};
 use crate::speculation_tags::tag_header;
-use crate::{Browser, ContextId, HistoryHandling, LoaderId, NavigateOpts, NavigationReason, PageEvent, PageId, Resource};
+use crate::{Browser, ContextId, HistoryHandling, JsError, LoaderId, NavigateOpts, NavigationReason, PageEvent, PageId, Resource};
 
 /// How long a prerender may wait for its navigation.
 const TTL: Duration = Duration::from_secs(300);
 /// The most prerenders one document keeps (Chrome: 10 for the `immediate` rules).
 pub(crate) const MAX_PER_DOCUMENT: usize = 10;
+/// The most prerenders a browser keeps alive at once, whatever documents ask.
+const MAX_LIVE: usize = 10;
 
 /// The id of a page the embedder must not hear from: a prerender that has not been activated.
 pub(crate) const SILENT_PAGE: PageId = PageId(u32::MAX);
@@ -93,9 +97,52 @@ pub(crate) struct PrerenderTag {
     pub id: u64,
     /// The `Sec-Speculation-Tags` value, which the first document request takes.
     tags: RefCell<Option<String>>,
+    /// The initiator's origin: the only one this prerender's documents may navigate to or be
+    /// redirected to before activation (a hidden page must not send credentialed requests
+    /// anywhere else).
+    origin: url::Origin,
+    /// The initiator's CSP / Connection-Allowlist guard of the first document request (it checks
+    /// the redirect hops too) with the document that reports its violations.
+    guard: RefCell<Option<(Rc<pyro_webapi::PageDom>, Arc<pyro_net::csp::RequestCsp>)>>,
+}
+
+/// What the embedder had set on the tab when the prerender started: a prerender is activated
+/// only while the tab still has exactly this (init scripts, bindings, script and CSP switches), as
+/// a document that already ran cannot have had what was set after.
+#[derive(Clone, PartialEq, Eq)]
+struct TabFingerprint {
+    init_scripts: Vec<String>,
+    bindings: Vec<(String, Option<String>)>,
+    script_disabled: bool,
+    bypass_csp: bool,
+    max_touch_points: u32,
+    bypass_service_worker: bool,
+}
+
+impl TabFingerprint {
+    fn of(page: &crate::Page) -> Self {
+        TabFingerprint {
+            init_scripts: page.init_scripts.iter().map(|s| format!("{}:{:?}:{}", s.id, s.world, s.source.len())).collect(),
+            bindings: page.bindings.iter().map(|b| (b.name.clone(), b.world.clone())).collect(),
+            script_disabled: page.script_execution_disabled,
+            bypass_csp: page.bypass_csp,
+            max_touch_points: page.max_touch_points,
+            bypass_service_worker: page.bypass_service_worker,
+        }
+    }
 }
 
 impl PrerenderTag {
+    /// The initiator's origin, serialized.
+    pub(crate) fn origin_text(&self) -> String {
+        self.origin.ascii_serialization()
+    }
+
+    /// The first document request's guard (once).
+    pub(crate) fn take_guard(&self) -> Option<(Rc<pyro_webapi::PageDom>, Arc<pyro_net::csp::RequestCsp>)> {
+        self.guard.borrow_mut().take()
+    }
+
     /// The tags header of the prerender's first document request (once).
     pub(crate) fn take_tags(&self) -> Option<String> {
         self.tags.borrow_mut().take()
@@ -126,6 +173,10 @@ struct Entry {
     #[allow(dead_code)]
     set: RuleSetId,
     started: Instant,
+    /// The `Cookie` header a navigation to `url` would send, as it was when the response arrived:
+    /// a difference at activation (a logout, a login, `Clear-Site-Data: "cookies"`) discards.
+    cookies: Option<String>,
+    tab: TabFingerprint,
 }
 
 /// Counters a test can assert (never wall-clock).
@@ -257,7 +308,9 @@ impl Browser {
         let policy = candidate.referrer_policy.or_else(|| frame.page_dom.as_ref().map(|d| d.referrer_policy())).unwrap_or_default();
         self.sweep_prerenders();
         let loader = frame.loader_id.0.clone();
-        if self.prerenders.entries.iter().filter(|e| e.initiator == page.page && e.initiator_loader == loader).count() >= MAX_PER_DOCUMENT {
+        if self.prerenders.entries.len() >= MAX_LIVE
+            || self.prerenders.entries.iter().filter(|e| e.initiator == page.page && e.initiator_loader == loader).count() >= MAX_PER_DOCUMENT
+        {
             return;
         }
         if !self.prerenders.attempted.insert((page.page, loader.clone(), url.to_string())) {
@@ -267,17 +320,21 @@ impl Browser {
         // navigation as they do a prefetch (destination `prefetch`: `default-src` or a fetch
         // directive allowing it; a violation is reported at the initiator). A blocked candidate is
         // dropped (it stays attempted). Same-site redirect hops are not re-checked.
+        // The guard stays with the request: it checks the redirect hops and the final URL too.
+        let mut guard = None;
         if let Some(dom) = frame.page_dom.as_ref() {
             let check = pyro_net::csp::CspRequest::new(url.clone(), pyro_net::csp::RequestDest::Prefetch);
-            if pyro_webapi::csp::check_request(dom, check, None).is_err() {
-                return;
+            match pyro_webapi::csp::check_request(dom, check, None) {
+                Ok(g) => guard = g.map(|g| (dom.clone(), g)),
+                Err(_) => return,
             }
         }
         let Some(initiator_host) = self.page(page.page).map(|p| p.frames.clone()) else { return };
-        let (viewport, native) = match self.page(page.page) {
-            Some(p) => (p.viewport.clone(), p.native_viewport.clone()),
+        let (viewport, native, tab_state) = match self.page(page.page) {
+            Some(p) => (p.viewport.clone(), p.native_viewport.clone(), (p.init_scripts.clone(), p.bindings.clone(), TabFingerprint::of(p))),
             None => return,
         };
+        let cookies = self.context_net(context).and_then(|net| net.cookie_fingerprint(&url));
         // The page is made silent from its first event: its id is the next the counter gives.
         let predicted = PageId(self.next_id.get() as u32);
         crate::report_as(&self.observer, predicted, SILENT_PAGE);
@@ -293,7 +350,23 @@ impl Browser {
         self.prerenders.next_id += 1;
         self.prerenders.stats.started += 1;
         if let Some(state) = self.page_mut(p) {
-            state.prerender = Some(PrerenderTag { id, tags: RefCell::new(tags) });
+            state.prerender = Some(PrerenderTag { id, tags: RefCell::new(tags), origin: url.origin(), guard: RefCell::new(guard) });
+            // What the tab had set when the prerender started runs in the prerender's documents too
+            // (init scripts, bindings, script and CSP switches); what is set later does not reach a
+            // document that already ran, so activation checks the tab still has exactly this.
+            state.init_scripts = tab_state.0.clone();
+            state.bindings = tab_state.1.clone();
+            state.script_execution_disabled = tab_state.2.script_disabled;
+            state.bypass_csp = tab_state.2.bypass_csp;
+            state.max_touch_points = tab_state.2.max_touch_points;
+            state.bypass_service_worker = tab_state.2.bypass_service_worker;
+            {
+                let mut settings = state.frames.settings.borrow_mut();
+                settings.scripts = state.init_scripts.clone();
+                settings.bindings = state.bindings.clone();
+                settings.max_touch_points = state.max_touch_points;
+                settings.bypass_service_worker = state.bypass_service_worker;
+            }
             // The initiator made this page: a prefetch it asked for first answers the prerender's
             // navigation (`claim_prefetch` takes a popup's creator for the page that asked).
             state.popup_creator = Some(page.page);
@@ -318,6 +391,8 @@ impl Browser {
             target_hint: candidate.target_hint,
             set: candidate.set,
             started: Instant::now(),
+            cookies,
+            tab: tab_state.2.clone(),
         });
         let opts = NavigateOpts {
             post: None,
@@ -353,9 +428,14 @@ impl Browser {
             self.prerender_discard(id);
             return None;
         }
-        // The response's `No-Vary-Search` replaces the rule's hint.
+        // The response's `No-Vary-Search` replaces the rule's hint, and its own `Set-Cookie`
+        // headers are part of the state activation is compared to.
         if let Ok(r) = &res {
-            self.prerenders.entries[at].nvs = r.no_vary_search.clone().unwrap_or_default();
+            let (context, url) = (self.prerenders.entries[at].context, self.prerenders.entries[at].url.clone());
+            let cookies = self.context_net(context).and_then(|net| net.cookie_fingerprint(&url));
+            let entry = &mut self.prerenders.entries[at];
+            entry.nvs = r.no_vary_search.clone().unwrap_or_default();
+            entry.cookies = cookies;
         }
         Some(res)
     }
@@ -384,6 +464,11 @@ impl Browser {
             }
             return;
         }
+        let attempted = std::mem::take(&mut self.prerenders.attempted);
+        self.prerenders.attempted = attempted
+            .into_iter()
+            .filter(|(page, loader, _)| self.doc(FrameKey::from(*page)).is_some_and(|d| d.main_frame.loader_id.0 == *loader))
+            .collect();
         let now = Instant::now();
         let dead: Vec<u64> = self
             .prerenders
@@ -479,11 +564,13 @@ impl Browser {
                 p.prerender.is_some() && p.pending_loader().is_none() && !p.nav.is_initial_blank() && p.main_frame.page_dom.is_some() && p.main_frame.url.starts_with("http")
             })
         };
+        // A popup's creator's prerender is for the popup's FIRST navigation only.
+        let first_navigation = self.page(page.page).is_some_and(|p| p.nav.is_initial_blank());
         let matching = |b: &Browser, e: &Entry| {
             let initiator = b.page(e.initiator).map(|p| p.id);
             e.context == context
                 && initiator.is_some()
-                && (initiator == Some(page.page) || initiator == creator)
+                && (initiator == Some(page.page) || (initiator == creator && first_navigation))
                 && e.initiator_url == source
                 && e.nvs.equivalent(&e.url, &target)
                 && committed(b, e)
@@ -495,13 +582,84 @@ impl Browser {
             .position(|e| matching(self, e) && e.url == target)
             .or_else(|| self.prerenders.entries.iter().position(|e| matching(self, e)))?;
         let entry = &self.prerenders.entries[at];
+        let id = entry.id;
         // Clear-Site-Data named the cache for the origin since it started.
-        if self.prefetch_cleared(entry.context, entry.started, &[&entry.url]) {
-            let id = entry.id;
+        let mut refuse = self.prefetch_cleared(entry.context, entry.started, &[&entry.url]);
+        // Cookies changed since the response (a logout or login elsewhere, `Clear-Site-Data:
+        // "cookies"`): the prerendered page is not what a navigation would get now.
+        refuse = refuse || self.context_net(entry.context).and_then(|net| net.cookie_fingerprint(&entry.url)) != entry.cookies;
+        // What the embedder set on the tab after the prerender started (init scripts, bindings,
+        // script and CSP switches) never ran in its documents.
+        refuse = refuse || self.page(page.page).map(TabFingerprint::of).as_ref() != Some(&entry.tab);
+        // HTML "check if COOP values require a browsing context group switch": the prerendered
+        // page's Cross-Origin-Opener-Policy against the document being left. A switch, or any
+        // policy on a tab with an opener or popup relation, would leave the other side holding a
+        // WindowProxy into a page that asked to be isolated from it: no activation (Chrome
+        // refuses across a group switch), the navigation goes on normally.
+        refuse = refuse || self.prerender_coop_conflicts(page.page, entry.page);
+        // A navigation the activating URL's Connection-Allowlist refuses is not activated.
+        if !refuse && entry.url != target {
+            if let (Some(dom), Ok(url)) = (self.doc(page).and_then(|d| d.main_frame.page_dom.clone()), Url::parse(&opts.url)) {
+                refuse = pyro_webapi::csp::allowlist_guard(&dom, &url).is_some_and(|g| g.blocks_request());
+            }
+        }
+        if refuse {
             self.prerender_discard(id);
             return None;
         }
         Some(at)
+    }
+
+    /// Whether activating page `prerendered` in tab `tab` would be a browsing context group switch
+    /// (or give a related window access to an isolated page): see `claim_prerender`.
+    fn prerender_coop_conflicts(&self, tab: PageId, prerendered: PageId) -> bool {
+        let (Some(old), Some(new)) = (self.page(tab), self.page(prerendered)) else { return true };
+        let (left, entered) = (old.frames.coop.borrow(), new.frames.coop.borrow());
+        let switch = crate::loader::coop_requires_switch(left.initial_blank, left.value, &left.origin, entered.value, &entered.origin);
+        let related = old.frames.popup.borrow().is_some() || old.frames.opener.borrow().is_some() || old.popup.is_some() || old.popup_creator.is_some();
+        switch || (related && entered.value != crate::loader::CoopValue::UnsafeNone) || entered.has_reporting()
+    }
+
+    /// The navigation `opts` of `page`, a prerender's own (hidden, running with the user's
+    /// credentials for the initiator's origin), before it is made: `Some` when it is not to go on.
+    /// A top-level navigation to another origin discards the prerender (the request would be sent
+    /// and the page thrown away: a credentialed request the user never asked for); a frame's is
+    /// held until activation (HTML "delay while prerendering").
+    pub(crate) fn prerender_gate(&mut self, page: FrameKey, opts: &NavigateOpts, history: HistoryHandling) -> Option<Result<LoaderId, JsError>> {
+        let origin = self.page(page.page)?.prerender.as_ref()?.origin.clone();
+        let url = Url::parse(&opts.url).ok().filter(|u| matches!(u.scheme(), "http" | "https"))?;
+        if url.origin() == origin {
+            return None;
+        }
+        if page.child.is_none() {
+            if let Some(id) = self.prerenders.entries.iter().find(|e| e.page == page.page).map(|e| e.id) {
+                self.prerender_discard(id);
+            }
+            return Some(Err(JsError::ContextDestroyed));
+        }
+        let root = self.doc(FrameKey::from(page.page))?.main_frame.page_dom.clone()?;
+        let (sched, key, held) = (self.sched.clone(), page, opts.clone());
+        let work: Box<dyn FnOnce()> = Box::new(move || {
+            sched.post(pyro_runtime::TaskSource::Navigation, move |b| {
+                let _ = b.navigate_frame_with_handling(key, held, history);
+            });
+        });
+        match root.when_activated(work) {
+            None => Some(Ok(self.doc(page)?.main_frame.loader_id.clone())),
+            // Not prerendering any more: navigate now.
+            Some(_) => None,
+        }
+    }
+
+    /// The guard of the first document request of the prerender page `page`.
+    pub(crate) fn take_prerender_guard(
+        &self,
+        page: FrameKey,
+    ) -> Option<(Rc<pyro_webapi::PageDom>, Arc<pyro_net::csp::RequestCsp>)> {
+        if page.child.is_some() {
+            return None;
+        }
+        self.page(page.page)?.prerender.as_ref()?.take_guard()
     }
 
     /// Activates the prerender a navigation claims, if any: the loader of the activated page's
@@ -577,6 +735,10 @@ impl Browser {
             if let Some(realm) = host.frame(key).and_then(|f| f.main_realm().cloned()) {
                 crate::window::resume_frames(&realm);
             }
+        }
+        // Rule sets the document registered while it prerendered start their speculations now.
+        if !self.speculation_sets(FrameKey::from(p)).is_empty() {
+            self.speculation_changed(FrameKey::from(p), SpeculationChange::Added(RuleSetId(0)));
         }
         // The embedder learns the tab shows a new document (the prerender's page was silent).
         let page_state = self.page(p)?;
@@ -680,7 +842,12 @@ mod tests {
 
     #[test]
     fn the_tags_header_goes_with_the_first_request_only() {
-        let tag = PrerenderTag { id: 1, tags: RefCell::new(Some("\"a\"".into())) };
+        let tag = PrerenderTag {
+            id: 1,
+            tags: RefCell::new(Some("\"a\"".into())),
+            origin: url::Url::parse("https://a.test/").unwrap().origin(),
+            guard: RefCell::new(None),
+        };
         assert_eq!(tag.take_tags().as_deref(), Some("\"a\""));
         assert_eq!(tag.take_tags(), None);
     }

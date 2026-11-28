@@ -2617,6 +2617,10 @@ impl Browser {
         // A tab a prerender was activated in is named by its old id from outside: the documents
         // it shows are the prerender's (`prerender.rs`).
         let page = self.canonical_key(page);
+        // A prerender's own navigations stay within its initiator's origin until activation.
+        if let Some(result) = self.prerender_gate(page, &opts, history) {
+            return result;
+        }
         // HTML "navigate" ("checking if unloading is canceled"): the document being left and the
         // documents of its descendant frames are asked first, in tree order (`beforeunload` at
         // their Windows). The navigation goes on whatever their listeners answer

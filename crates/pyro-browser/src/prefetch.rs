@@ -365,7 +365,8 @@ impl Browser {
     /// document-rule and pointer changes arrive as `Added` too). Whatever the change, both
     /// candidate sources are read again and each candidate that has no prefetch yet starts one.
     pub(crate) fn prefetch_rules_changed(&mut self, page: FrameKey, change: SpeculationChange) {
-        if page.child.is_some() {
+        // A page still prerendering starts nothing: its rule sets are read at its activation.
+        if page.child.is_some() || self.page(page.page).is_some_and(|p| p.prerender.is_some()) {
             return;
         }
         let Some(loader) = self.doc(page).map(|d| d.main_frame.loader_id.0.clone()) else { return };
