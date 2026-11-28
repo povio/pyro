@@ -359,7 +359,8 @@
     get expires() { return certOf(this, 'expires').expires; }
     getFingerprints() {
       const c = certOf(this, 'getFingerprints');
-      return [{ algorithm: 'sha-256', value: c.fingerprint }];
+      // Lowercase here (Chrome), uppercase in the SDP's a=fingerprint line (RFC 8122).
+      return [{ algorithm: 'sha-256', value: c.fingerprint.toLowerCase() }];
     }
   }
   const certOf = (c, what) => {
@@ -1061,7 +1062,7 @@
     getStats() {
       try {
         const S = getSender(this, 'getStats');
-        return PromiseC.resolve().then(() => gatherStats(S.P, S.t));
+        return queuedStats(() => gatherStats(S.P, S.t));
       } catch (e) {
         return PromiseC.reject(e);
       }
@@ -1159,7 +1160,7 @@
     getStats() {
       try {
         const R = getReceiver(this, 'getStats');
-        return PromiseC.resolve().then(() => gatherStats(R.P, R.t));
+        return queuedStats(() => gatherStats(R.P, R.t));
       } catch (e) {
         return PromiseC.reject(e);
       }
@@ -1374,7 +1375,8 @@
     return ids.map((id) => `a=msid:${id} ${tid}`);
   };
   const iceLines = (P, lines) => {
-    lines.push(`a=ice-ufrag:${P.ufrag}`, `a=ice-pwd:${P.pwd}`, 'a=ice-options:trickle', `a=fingerprint:sha-256 ${P.cert.fingerprint}`);
+    lines.push(`a=ice-ufrag:${P.ufrag}`, `a=ice-pwd:${P.pwd}`, 'a=ice-options:trickle');
+    for (const c of P.certs) lines.push(`a=fingerprint:sha-256 ${c.fingerprint}`);
   };
   // `entry`: {mid, T, data, rejected, remote?} of the plan. `answerOf`: the remote section when answering.
   const writeSection = (P, entry, answerOf, setup) => {
@@ -1791,12 +1793,8 @@
     }
     if (!P.cert) {
       const given = P.config.certificates;
-      if (given.length) {
-        const c = certInfo.get(given[0]);
-        P.cert = c;
-      } else {
-        P.cert = makeCertificate(Date.now() + 30 * 24 * 3600 * 1000);
-      }
+      P.certs = given.length ? given.map((c) => certInfo.get(c)) : [makeCertificate(Date.now() + 30 * 24 * 3600 * 1000)];
+      P.cert = P.certs[0];
     }
   };
   const remoteMidsOf = (P) => {
@@ -2364,12 +2362,23 @@
     return i;
   };
   idl(RTCStatsReport, 'RTCStatsReport');
+  // The report is made in a task, not a microtask: a page polling getStats() in a loop must not starve the
+  // event loop (the stats are as of that task).
+  const queuedStats = (make) => new PromiseC((resolve, reject) => {
+    task(() => {
+      try {
+        resolve(make());
+      } catch (e) {
+        reject(e);
+      }
+    });
+  });
   const base64 = (hex) => {
     try { return btoa(String.fromCharCode(...fromHex(hex))); } catch (_) { return ''; }
   };
   // `scope`: null for the whole connection, else a transceiver's {sender|receiver} selection.
   const gatherStats = (P, T) => {
-    const ts = performance.now();
+    const ts = performance.timeOrigin + performance.now();
     const m = new Map();
     const put = (o) => m.set(o.id, o);
     const cert = P.cert;
@@ -2397,7 +2406,7 @@
       const P = {
         obj: this, config, closed: false, signalingState: 'stable', iceConnectionState: 'new', connectionState: 'new', gathering: 'new',
         transceivers: [], channels: [], remoteStreams: new Map(), pendingLocal: null, pendingRemote: null, currentLocal: null, currentRemote: null,
-        lastOffer: null, lastAnswer: null, chain: [], nnFlag: false, nnAfterChain: false, ufrag: null, pwd: null, cert: null, ptMap: new Map(),
+        lastOffer: null, lastAnswer: null, chain: [], nnFlag: false, nnAfterChain: false, ufrag: null, pwd: null, cert: null, certs: null, ptMap: new Map(),
         ptUsed: new Map(), mlines: [], seq: 1, dataSeq: config.alwaysNegotiateDataChannels ? 0 : null, midCounter: 0, sctp: null, snap: null, canTrickle: null,
         cname: randomToken(16), sessId: String(MathC.floor(MathC.random() * 2 ** 52) + 2 ** 40), sessVer: 2, gatherGen: 0, restartPending: false,
         restartedCreds: false, remoteMids: null, recyclable: null, remoteCandidates: [], announcedStreams: new WeakSet(), transports: new Map(), dataDtls: null, answerRestart: false, dcClosed: 0, iceRole: 'unknown', dtlsRole: 'unknown',
@@ -2583,7 +2592,7 @@
         if (!hits.length) return PromiseC.reject(dom('There is no sender or receiver for the track.', 'InvalidAccessError'));
         T = hits[0];
       }
-      return PromiseC.resolve().then(() => gatherStats(P, T));
+      return queuedStats(() => gatherStats(P, T));
     }
     getConfiguration() { return showConfiguration(getPc(this, 'getConfiguration').config); }
     setConfiguration(configuration = {}) {
