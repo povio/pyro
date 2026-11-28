@@ -2210,6 +2210,13 @@ fn login_status_allowed(req: &Request, url: &Url) -> bool {
 /// origin, else (a navigation a document started) its referrer, else none
 /// (one the browser or automation started).
 fn hop_site(req: &Request, origin_url: Option<&Url>) -> FetchSite {
+    // A FedCM request the browser makes for a document under a cross-site ancestor is cross-site for the IdP
+    // whatever its origin is (the ID assertion POST names the relying party's origin in `Origin`, which can be
+    // the IdP's own): it carries no `SameSite=Lax` cookie either (fedcm.rs `fetch`), and `Sec-Fetch-Site` must not
+    // tell the IdP it is a same-origin request when the cookies were kept back as for a cross-site one.
+    if req.destination == Destination::WebIdentity && req.cross_site_ancestor {
+        return FetchSite::CrossSite;
+    }
     match (&req.origin, &req.referrer) {
         (Some(_), _) => FetchSite::of(origin_url, &req.url),
         (None, Some(referrer)) => FetchSite::of(Some(referrer), &req.url),
