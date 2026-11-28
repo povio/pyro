@@ -745,7 +745,7 @@
       // In a task, so a test never relies on the device being gone at once (and after the task that adds it).
       defer(() => {
         const id = fakeIds.get(this);
-        if (id !== undefined) native.remove(id);
+        if (id !== undefined) native.remove(U.route, id);
       });
     }
   }
@@ -874,7 +874,7 @@
     define(U.usb, 'test', { value: test, writable: true, enumerable: true, configurable: true });
     // Join the browser context's fake devices; those there already are this context's devices too (no `connect`).
     U.route = native.register((kind, id, json) => notice(U, kind, id, json));
-    for (const [id, info] of jsonParse(native.list())) {
+    for (const [id, info] of jsonParse(native.list(U.route))) {
       if (!U.known.has(id)) U.known.set(id, makeDevice(U, id, info));
     }
   }

@@ -13,7 +13,9 @@
 //! `PYRO_TEST_APIS=1` in the environment (the way Chrome keeps its MojoJS test bindings off in production): a production
 //! page never sees `navigator.usb.test`.
 //!
-//! The fake devices live in a [`UsbHub`] of the browser context (`ContextServices::usb`), shared with its workers, so a
+//! The fake devices live in a [`UsbHub`] of the browser context (`ContextServices::usb`), shared with its workers and
+//! partitioned by top-level origin: a route only hears of, lists and removes the devices of its own scope, so two unrelated
+//! sites open in one context never see each other's. A
 //! device added by the test page is seen by the page's iframes and workers too (what Chrome's `attachToContext` does with
 //! Mojo pipes). Only the list of devices and the notices (a device was added, removed, or a context that had it
 //! went away) are shared; a `USBDevice`'s open/configured/claimed state is each context's own, as in Chrome, where every
@@ -169,7 +171,8 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         "register",
         s.function("register", |s, _, args| {
             let page = crate::target::page_of(s)?;
-            let route = page.context_services().usb.register(page.remote_poster());
+            let hub = page.context_services().usb.clone();
+            let route = hub.register(page.remote_poster(), hub.scope_of(&page));
             let id = route.id;
             ROUTES.with(|routes| {
                 routes.borrow_mut().insert(
@@ -192,16 +195,19 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         s.function("add", |s, _, args| {
             let page = crate::target::page_of(s)?;
             let info: Arc<str> = args.get(1).to_string()?.into();
-            let (id, wake) = page.context_services().usb.add(args.get(0).to_number()? as u64, info);
+            let Some((id, wake)) = page.context_services().usb.add(args.get(0).to_number()? as u64, info) else {
+                return Err(JsError::dom("InvalidStateError", "The context is not registered."));
+            };
             dispatch(wake, true);
             Ok(s.number(id as f64))
         })?
         .value(),
     )?;
+    // remove(route, id): removes a device of the route's scope.
     native.set_atom(
         "remove",
         s.function("remove", |s, _, args| {
-            let wake = crate::target::page_of(s)?.context_services().usb.remove(args.get(0).to_number()? as u64);
+            let wake = crate::target::page_of(s)?.context_services().usb.remove(args.get(0).to_number()? as u64, args.get(1).to_number()? as u64);
             dispatch(wake, true);
             Ok(s.undefined())
         })?
@@ -217,10 +223,10 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         })?
         .value(),
     )?;
-    // list() -> JSON `[[id, info], ...]` of the devices there are now.
+    // list(route) -> JSON `[[id, info], ...]` of the devices of the route's scope there are now.
     native.set_atom(
         "list",
-        s.function("list", |s, _, _| Ok(s.string(&crate::target::page_of(s)?.context_services().usb.list_json())))?.value(),
+        s.function("list", |s, _, args| Ok(s.string(&crate::target::page_of(s)?.context_services().usb.list_json(args.get(0).to_number()? as u64))))?.value(),
     )?;
     // wrap(route, id): the realm made its `USBDevice` for the fake device `id` (its context now has a pipe to it).
     native.set_atom(
@@ -254,12 +260,15 @@ pub(crate) struct Route {
     id: u64,
     thread: ThreadId,
     poster: Option<RemotePoster>,
+    /// The top-level origin the route's documents are under: it hears only of devices of the same scope.
+    scope: Arc<str>,
     inbox: Mutex<VecDeque<Notice>>,
 }
 
 struct Device {
     id: u64,
     owner: u64,
+    scope: Arc<str>,
     info: Arc<str>,
 }
 
@@ -276,25 +285,48 @@ struct Inner {
 /// The fake devices of a browser context, shared by its pages and workers (`ContextServices::usb`). Its methods give the
 /// routes to wake once the lock is released ([`dispatch`]); nothing here runs script.
 #[derive(Clone, Default)]
-pub struct UsbHub(Arc<Mutex<Inner>>);
+pub struct UsbHub {
+    inner: Arc<Mutex<Inner>>,
+    /// A worker's: the scope of the document that started it (a window's scope is computed from its page).
+    scope: Option<Arc<str>>,
+}
 
 impl UsbHub {
     fn lock(&self) -> MutexGuard<'_, Inner> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn register(&self, poster: Option<RemotePoster>) -> Arc<Route> {
+    /// The hub a worker started by `page` uses: the same devices, in the scope of `page`.
+    pub(crate) fn for_worker_of(&self, page: &PageDom) -> UsbHub {
+        UsbHub { inner: self.inner.clone(), scope: Some(self.scope_of(page)) }
+    }
+
+    /// The scope of a document: the origin of its top-level document, so unrelated sites open in one browser context
+    /// never share fake devices. A frame whose top-level origin is opaque (or unknown) is alone in its scope.
+    fn scope_of(&self, page: &PageDom) -> Arc<str> {
+        if let Some(scope) = &self.scope {
+            return scope.clone();
+        }
+        let top = if page.is_nested_frame() { page.hooks().and_then(|h| h.top_level_origin()) } else { Some(page.origin_key()) };
+        match top {
+            Some(origin) => format!("top:{origin}").into(),
+            None => format!("page:{}", page.id()).into(),
+        }
+    }
+
+    fn register(&self, poster: Option<RemotePoster>, scope: Arc<str>) -> Arc<Route> {
         let mut inner = self.lock();
         inner.next_route += 1;
-        let route = Arc::new(Route { id: inner.next_route, thread: std::thread::current().id(), poster, inbox: Mutex::default() });
+        let route = Arc::new(Route { id: inner.next_route, thread: std::thread::current().id(), poster, scope, inbox: Mutex::default() });
         inner.routes.push(route.clone());
         route
     }
 
-    fn tell_all(inner: &Inner, notice: impl Fn() -> Notice) -> Vec<Arc<Route>> {
+    fn tell_all(inner: &Inner, scope: &str, notice: impl Fn() -> Notice) -> Vec<Arc<Route>> {
         inner
             .routes
             .iter()
+            .filter(|route| &*route.scope == scope)
             .map(|route| {
                 route.inbox.lock().unwrap_or_else(|e| e.into_inner()).push_back(notice());
                 route.clone()
@@ -302,13 +334,15 @@ impl UsbHub {
             .collect()
     }
 
-    fn add(&self, owner: u64, info: Arc<str>) -> (u64, Vec<Arc<Route>>) {
+    /// `None`: `owner` is not a route of this hub.
+    fn add(&self, owner: u64, info: Arc<str>) -> Option<(u64, Vec<Arc<Route>>)> {
         let mut inner = self.lock();
+        let scope = inner.routes.iter().find(|r| r.id == owner)?.scope.clone();
         inner.next_device += 1;
         let id = inner.next_device;
-        inner.devices.push(Device { id, owner, info: info.clone() });
-        let wake = Self::tell_all(&inner, || Notice::Added(id, info.clone()));
-        (id, wake)
+        inner.devices.push(Device { id, owner, scope: scope.clone(), info: info.clone() });
+        let wake = Self::tell_all(&inner, &scope, || Notice::Added(id, info.clone()));
+        Some((id, wake))
     }
 
     fn remove_locked(inner: &mut Inner, id: u64) -> Vec<Arc<Route>> {
@@ -316,11 +350,18 @@ impl UsbHub {
         let device = inner.devices.remove(at);
         // The contexts' pipes to a removed device are closed by the removal itself, not by their going away.
         inner.wrapped.retain(|&(_, d)| d != id);
-        Self::tell_all(inner, || Notice::Removed(id, device.info.clone()))
+        Self::tell_all(inner, &device.scope, || Notice::Removed(id, device.info.clone()))
     }
 
-    fn remove(&self, id: u64) -> Vec<Arc<Route>> {
-        Self::remove_locked(&mut self.lock(), id)
+    /// Removes device `id` if it is in `route`'s scope.
+    fn remove(&self, route: u64, id: u64) -> Vec<Arc<Route>> {
+        let mut inner = self.lock();
+        let scope = inner.routes.iter().find(|r| r.id == route).map(|r| r.scope.clone());
+        if inner.devices.iter().any(|d| d.id == id && Some(&d.scope) == scope.as_ref()) {
+            Self::remove_locked(&mut inner, id)
+        } else {
+            Vec::new()
+        }
     }
 
     /// Removes the devices `owner` added (the Testing API's `reset()` is its own, not the context's).
@@ -332,15 +373,17 @@ impl UsbHub {
 
     fn wrap(&self, route: u64, id: u64) {
         let mut inner = self.lock();
-        if inner.devices.iter().any(|d| d.id == id) && !inner.wrapped.contains(&(route, id)) {
+        let scope = inner.routes.iter().find(|r| r.id == route).map(|r| r.scope.clone());
+        if inner.devices.iter().any(|d| d.id == id && Some(&d.scope) == scope.as_ref()) && !inner.wrapped.contains(&(route, id)) {
             inner.wrapped.push((route, id));
         }
     }
 
     /// `[[id, info], ...]`: each info is the JSON the device was added with.
-    fn list_json(&self) -> String {
+    fn list_json(&self, route: u64) -> String {
         let inner = self.lock();
-        let items: Vec<String> = inner.devices.iter().map(|d| format!("[{},{}]", d.id, d.info)).collect();
+        let scope = inner.routes.iter().find(|r| r.id == route).map(|r| r.scope.clone());
+        let items: Vec<String> = inner.devices.iter().filter(|d| Some(&d.scope) == scope.as_ref()).map(|d| format!("[{},{}]", d.id, d.info)).collect();
         format!("[{}]", items.join(","))
     }
 
@@ -433,7 +476,11 @@ pub(crate) fn dispose(page: &PageDom) {
     }
 }
 
+/// A registry of pages' realms (thread_state.rs): a page that was dropped without its dispose having run leaves its entry,
+/// which is dropped here (its route stays in the context's hub until the context goes, and a dead route is never
+/// delivered to); an entry whose page is alive names the static.
 pub(crate) fn thread_leftover() -> Option<&'static str> {
+    ROUTES.with(|routes| routes.borrow_mut().retain(|_, local| local.page.strong_count() > 0));
     ROUTES.with(|routes| !routes.borrow().is_empty()).then_some("usb::ROUTES")
 }
 
@@ -448,11 +495,11 @@ mod tests {
     #[test]
     fn a_device_reaches_every_route_and_goes_with_its_owner() {
         let hub = UsbHub::default();
-        let (a, b) = (hub.register(None), hub.register(None));
-        let (id, wake) = hub.add(a.id, "{}".into());
+        let (a, b) = (hub.register(None, "s".into()), hub.register(None, "s".into()));
+        let (id, wake) = hub.add(a.id, "{}".into()).unwrap();
         assert_eq!(wake.len(), 2);
         assert_eq!((pending(&a), pending(&b)), (1, 1));
-        assert_eq!(hub.list_json(), "[[1,{}]]");
+        assert_eq!(hub.list_json(a.id), "[[1,{}]]");
         // A context that made a USBDevice for it goes away: the adding context hears `Closed`.
         hub.wrap(b.id, id);
         let wake = hub.unregister(b.id);
@@ -460,16 +507,32 @@ mod tests {
         assert!(matches!(a.inbox.lock().unwrap().back(), Some(Notice::Closed(closed)) if *closed == id));
         // The owner goes away: so does the device.
         hub.unregister(a.id);
-        assert_eq!(hub.list_json(), "[]");
+        let c = hub.register(None, "s".into());
+        assert_eq!(hub.list_json(c.id), "[]");
     }
 
     #[test]
     fn reset_removes_only_the_devices_of_its_owner() {
         let hub = UsbHub::default();
-        let (a, b) = (hub.register(None), hub.register(None));
+        let (a, b) = (hub.register(None, "s".into()), hub.register(None, "s".into()));
         hub.add(a.id, "{}".into());
         hub.add(b.id, "{}".into());
         assert_eq!(hub.remove_all(a.id).len(), 2);
-        assert_eq!(hub.list_json(), "[[2,{}]]");
+        assert_eq!(hub.list_json(b.id), "[[2,{}]]");
+    }
+
+    #[test]
+    fn unrelated_scopes_never_see_each_others_devices() {
+        let hub = UsbHub::default();
+        let (a, b) = (hub.register(None, "top:https://a.test".into()), hub.register(None, "top:https://b.test".into()));
+        let (id, wake) = hub.add(a.id, "{}".into()).unwrap();
+        assert_eq!(wake.len(), 1);
+        assert_eq!((pending(&a), pending(&b)), (1, 0));
+        assert_eq!(hub.list_json(b.id), "[]");
+        // Another scope can neither remove nor claim a connection to it.
+        assert!(hub.remove(b.id, id).is_empty());
+        hub.wrap(b.id, id);
+        assert!(hub.unregister(b.id).is_empty());
+        assert_eq!(hub.list_json(a.id), "[[1,{}]]");
     }
 }
