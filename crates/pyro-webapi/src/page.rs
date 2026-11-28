@@ -527,6 +527,9 @@ pub struct PageDom {
     /// applied is a new sheet object, CSSOM) and whether it is origin-clean (not
     /// CORS-cross-origin, Fetch tainting "basic"/"cors"). `SheetOwner::rules` checks both.
     pub(crate) sheet_responses: RefCell<FxHashMap<NodeId, SheetResponse>>,
+    /// pyro: the URL each `<link>`'s current style sheet was requested at (CSSOM `href` is the
+    /// sheet's own location: the link's `href` attribute may name its next sheet already).
+    pub(crate) sheet_hrefs: RefCell<FxHashMap<NodeId, String>>,
     /// The constructed sheets each document or shadow root adopts
     /// (`adoptedStyleSheets`), in order; empty unless a script adopted one.
     pub(crate) adopted_sheets: RefCell<FxHashMap<NodeId, Vec<Rc<crate::css::Constructed>>>>,
@@ -1399,6 +1402,7 @@ impl PageDom {
             sheet_flags: RefCell::new(FxHashMap::default()),
             imported_sheets: RefCell::new(FxHashMap::default()),
             sheet_responses: RefCell::default(),
+            sheet_hrefs: RefCell::default(),
             adopted_sheets: RefCell::new(FxHashMap::default()),
             css_font_faces: RefCell::new(None),
             canvas_faces: RefCell::new((0, Rc::default())),
@@ -4359,6 +4363,14 @@ impl PageDom {
         drop(responses);
         // pyro: the link's new sheet object starts enabled (CSSOM; Chrome).
         crate::css::new_link_sheet(self, node);
+    }
+
+    /// pyro: the sheet of `node` (a `<link>`) is the one requested at `href`.
+    pub fn set_sheet_href(&self, node: NodeId, href: Option<&str>) {
+        match href {
+            Some(href) => self.sheet_hrefs.borrow_mut().insert(node, href.to_owned()),
+            None => self.sheet_hrefs.borrow_mut().remove(&node),
+        };
     }
 
     /// pyro: the response `node`'s sheet is of now (a `<style>`'s: generation 0, origin-clean).

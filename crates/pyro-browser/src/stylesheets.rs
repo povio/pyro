@@ -153,6 +153,8 @@ impl Browser {
             drop(state);
             self.doc_mut(page).expect("page").stylesheets.remove(node);
             bindings.unblock_rendering(node);
+            // No longer a stylesheet link: its next sheet is a new object at its own location.
+            bindings.set_sheet_href(node, None);
             remove_sheet(&bindings, node);
             self.queue_stylesheets_changed(page, loader);
             return;
@@ -303,6 +305,7 @@ impl Browser {
             cancel.disarm();
         }
         sheet.pending = false;
+        let request_url = sheet.url.clone();
         let parser_inserted = sheet.parser_inserted;
         let environment = link_environment(bindings, node);
         let quirks = bindings.dom.borrow().is_quirks_mode(bindings.document());
@@ -326,6 +329,7 @@ impl Browser {
             });
         let text = text.filter(|t| t.len() <= MAX_SHEET_BYTES && t.len() <= MAX_DOCUMENT_BYTES - sheets.bytes);
         let ok = text.is_some();
+        bindings.set_sheet_href(node, Some(&request_url));
         // The `@import`s the sheet starts with: its event waits for them (HTML: a sheet's
         // critical subresources).
         let imports: Vec<pyro_dom::cssom::ImportRequest> = text.as_deref().map_or_else(Vec::new, |text| {

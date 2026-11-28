@@ -3009,6 +3009,12 @@ impl JsClass for StyleSheet {
         );
         def.getter("href", |s, sh| match &sh.owner {
             SheetOwner::Node(h, _) => {
+                // The sheet's own location: a link whose `href` was set to another URL keeps the
+                // sheet it loaded until the next one arrives (WPT stylesheet-not-removed-until-next-
+                // stylesheet-loads).
+                if let Some(href) = h.page.sheet_hrefs.borrow().get(&h.id) {
+                    return Ok(s.string(href));
+                }
                 let dom = h.page.dom.borrow();
                 Ok(match dom.get_attribute(h.id, "href").js()? {
                     Some(href) => s.string(&crate::html::resolve_url(&dom, h.id, href)),
