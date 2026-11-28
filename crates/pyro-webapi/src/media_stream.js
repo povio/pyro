@@ -979,17 +979,9 @@
   };
 
   const elementSource = (el, kind, tainted) => {
-    const crossOrigin = () => {
-      // The response's own verdict (CORS, redirects) first; the URL's origin as well, for what it cannot tell.
-      if (tainted) return true;
-      try {
-        const src = el.currentSrc;
-        if (!src || src.startsWith('blob:') || src.startsWith('data:')) return false;
-        return new URL(src, location.href).origin !== location.origin && !el.crossOrigin && el.crossOrigin !== '';
-      } catch (e) {
-        return false;
-      }
-    };
+    // The response's own verdict (CORS, redirects), kept natively per load (`native.elementKinds`, bit 3): nothing
+    // the page can patch (`currentSrc`, `location`) takes part.
+    const crossOrigin = () => tainted;
     const source = {
       kind, label: '', tracks: new Set(), element: el, crossOrigin: crossOrigin(),
       capabilities: () => ({}),
@@ -1290,11 +1282,8 @@
   const SURFACES = ['monitor', 'window', 'browser'];
   const FOCUS_BEHAVIORS = ['focus-capturing-application', 'focus-captured-surface', 'no-focus-change'];
   const ElementC = typeof Element === 'function' ? Element : null;
-  const displayNative = () => {
-    const w = globalThis.innerWidth;
-    const h = globalThis.innerHeight;
-    return [MathC.max(1, w | 0), MathC.max(1, h | 0)];
-  };
+  // The viewport's size, read natively and clamped there (a page's own `innerWidth` getter takes no part).
+  const displayNative = () => native.displayViewport();
   const displayId = (surface) => hex64('display:' + surface);
   const pageBackground = () => {
     try {
@@ -1488,9 +1477,9 @@
         const restrict = st && st.restrict;
         const crop = st && st.crop;
         if (restrict && !eligibleForRestriction(restrict)) return null;
-        const win = globalThis;
         const [vw, vh] = displayNative();
-        const img = restrict ? native.displayFrame(restrict) : native.displayFrame(null, win.scrollX || 0, win.scrollY || 0, vw, vh);
+        // (The native side cuts the viewport out of the painted page, and refuses an element too big to paint.)
+        const img = native.displayFrame(restrict || null);
         if (!img) return null;
         const [iw, ih, bytes] = img;
         let sx = 0;
@@ -1682,6 +1671,35 @@
   // consumers (a <video> showing the track, a canvas, a processor) as bitmaps, audio samples as a
   // bounded buffer every reader of the track reads at its own position.
   const sleep = (ms) => new PromiseC((res) => setTimeoutC(res, ms));
+  const linearResample = (channel, count) => {
+    if (channel.length === count) return channel;
+    const out = new Float32Array(count);
+    const step = channel.length / count;
+    for (let i = 0; i < count; i++) {
+      const at = i * step;
+      const j = MathC.floor(at);
+      const f = at - j;
+      out[i] = channel[j] * (1 - f) + channel[MathC.min(j + 1, channel.length - 1)] * f;
+    }
+    return out;
+  };
+  // A reader of an audio track's samples: read(count, rate) -> one Float32Array of `count` samples per channel
+  // at `rate`, silence while the track is disabled, null while it has no samples (muted, ended). A source with
+  // a `cursor()` gives each reader its own position, so several readers do not split its samples.
+  const audioReader = (track) => {
+    const st = tracks.get(track);
+    const cursor = st.source.cursor ? st.source.cursor() : undefined;
+    return (count, rate) => {
+      if (st.readyState !== 'live' || st.muted || typeof st.source.pullAudio !== 'function') return null;
+      const native = st.source.sampleRate || AUDIO_RATE;
+      const need = native === rate ? count : MathC.max(1, MathC.ceil((count * native) / rate));
+      const got = st.source.pullAudio(need, cursor);
+      if (!got) return null;
+      const out = native === rate ? got : got.map((ch) => linearResample(ch, count));
+      if (!st.enabled) for (const ch of out) ch.fill(0);
+      return out;
+    };
+  };
   const AUDIO_CHUNK_MS = 10;
   const trackEndWatchers = (st, f) => {
     (st.watchers || (st.watchers = [])).push(f);

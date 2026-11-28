@@ -187,6 +187,9 @@ struct MediaState {
     /// A MediaStream with a video track and no frame yet: the metadata (`media_ready`) waits for the first one,
     /// as Chrome's player does (no `loadedmetadata`, readyState HAVE_NOTHING, before it).
     stream_meta_wait: Option<(u32, MediaInfo)>,
+    /// Whether every response this load fetched may be read back (not of another origin without CORS): kept per
+    /// load, whatever decoders the build has, for `captureStream()` (the capture of a tainted resource is black).
+    response_clean: bool,
 }
 
 /// A `<video>`'s resource, kept to decode frames from: the bytes until the
@@ -260,6 +263,7 @@ impl Default for MediaState {
             stream_frames: 0,
             stream_wait: None,
             stream_meta_wait: None,
+            response_clean: true,
         }
     }
 }
@@ -1019,6 +1023,7 @@ fn load(page: &Rc<PageDom>, node: NodeId) {
         st.stream_frame = None;
         st.stream_wait = None;
         st.stream_meta_wait = None;
+        st.response_clean = true;
     });
     update_pin(page, node);
     // The show poster flag is set again: no cue stays active.
@@ -1376,6 +1381,9 @@ fn fetched(
         st.fetch = None;
     });
     update_pin(page, node);
+    if result.as_ref().is_ok_and(|r| !r.clean) {
+        with(page, node, |st| st.response_clean = false);
+    }
     let mut body = None;
     let probed = match result {
         // A server that ignored the `Range` answers 200 from the start.
@@ -1941,7 +1949,7 @@ pub(crate) fn capture_kinds<'s>(s: &Scope<'s>, element: Value<'s>) -> JsResult<V
             return 0u32;
         }
         let video = st.video != (0, 0);
-        let tainted = st.frames.as_ref().is_some_and(|f| !f.clean);
+        let tainted = !st.response_clean;
         4 | u32::from(st.audio) | (u32::from(video) << 1) | (u32::from(tainted) << 3)
     });
     Ok(s.number(f64::from(kinds)))

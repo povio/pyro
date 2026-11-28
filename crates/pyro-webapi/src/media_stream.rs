@@ -61,8 +61,14 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     let frame = s.function("setStreamFrame", |s, _, a| crate::media::set_stream_frame(s, a.get(0), a.get(1), a.get(2), a.get(3)))?;
     native.set_atom("setStreamFrame", frame.value())?;
     // displayFrame(element | null): the page painted for a display capture (`getDisplayMedia()`).
-    let display = s.function("displayFrame", |s, _, a| display_frame(s, a.get(0), [a.get(1), a.get(2), a.get(3), a.get(4)]))?;
+    let display = s.function("displayFrame", |s, _, a| display_frame(s, a.get(0)))?;
     native.set_atom("displayFrame", display.value())?;
+    // displayViewport(): [width, height] of the viewport within the capture limits.
+    let viewport = s.function("displayViewport", |s, _, _| {
+        let (w, h) = display_viewport(&crate::target::page_of(s)?);
+        Ok(s.array(&[s.number(f64::from(w)), s.number(f64::from(h))])?.value())
+    })?;
+    native.set_atom("displayViewport", viewport.value())?;
     // canvasDrawn(canvas): whether anything was drawn on the canvas's 2D surface (a canvas read but never drawn on
     // has no bitmap, so `captureStream()` has no frame of it).
     let drawn = s.function("canvasDrawn", |s, _, a| {
@@ -83,13 +89,71 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     Ok(native)
 }
 
+/// Display capture limits: no paint, buffer or canvas of a capture is larger than this (a side, and the area in
+/// pixels), so a page cannot make a capture allocate by its own size.
+const DISPLAY_MAX_SIDE: u32 = 8192;
+const DISPLAY_MAX_PIXELS: u64 = 1 << 24;
+const ELEMENT_MAX_SIDE: u32 = 4096;
+
+/// A size within the capture limits (at least 1x1; the height gives way when the area is too big).
+fn clamp_display_size(w: u32, h: u32) -> (u32, u32) {
+    let w = w.clamp(1, DISPLAY_MAX_SIDE);
+    let mut h = h.clamp(1, DISPLAY_MAX_SIDE);
+    if u64::from(w) * u64::from(h) > DISPLAY_MAX_PIXELS {
+        h = ((DISPLAY_MAX_PIXELS / u64::from(w)) as u32).max(1);
+    }
+    (w, h)
+}
+
+/// The viewport's size for a display capture, read here (never through the page's own `innerWidth`).
+fn display_viewport(page: &PageDom) -> (u32, u32) {
+    page.sync_mobile_layout();
+    let (w, h) = page.layout().window_size();
+    clamp_display_size(w, h)
+}
+
+/// What a display capture takes of a painted image of `width` x `height` straight RGBA pixels: the part `view`
+/// = [x, y, width, height] of it (the viewport; `None`: all of it), as `(width, height, rgba)`. The cut is made
+/// FIRST and what the page must not read back (`taints`: an image or nested document of unknown origin in the
+/// paint) is replaced by opaque black at the cut size, so no buffer of the image's full size is made for it.
+/// `None` when there is nothing to take.
+fn display_pixels(rgba: &[u8], width: usize, height: usize, taints: bool, view: Option<[usize; 4]>) -> Option<(usize, usize, Vec<u8>)> {
+    if width == 0 || height == 0 || rgba.len() != width.checked_mul(height)?.checked_mul(4)? {
+        return None;
+    }
+    let (x, y, cw, ch) = match view {
+        Some([x, y, w, h]) => {
+            let (x, y) = (x.min(width), y.min(height));
+            (x, y, w.min(width - x), h.min(height - y))
+        }
+        None => (0, 0, width, height),
+    };
+    if cw == 0 || ch == 0 {
+        return None;
+    }
+    if taints {
+        return Some((cw, ch, [0u8, 0, 0, 255].repeat(cw * ch)));
+    }
+    if (cw, ch) == (width, height) {
+        return Some((cw, ch, rgba.to_vec()));
+    }
+    let mut cut = Vec::with_capacity(cw * ch * 4);
+    for row in y..y + ch {
+        let start = (row * width + x) * 4;
+        cut.extend_from_slice(&rgba[start..start + cw * 4]);
+    }
+    Some((cw, ch, cut))
+}
+
 /// What a display capture shows (`getDisplayMedia()`): the document element painted at one pixel per CSS
-/// px, cut to the viewport rectangle `view` = [x, y, width, height] (document coordinates: the scroll
-/// position and the viewport's size), or `element` painted alone (Element Capture, `view` ignored), as
-/// `[width, height, rgba]`; `null` when there is nothing to paint. This is the painter `drawElementImage`
-/// uses (`GeometrySource::element_image`); it runs only when a frame is asked for, never on a timer.
-/// Frames of same-origin iframes are refreshed first, as a screenshot does.
-fn display_frame<'s>(s: &Scope<'s>, element: Value<'s>, view: [Value<'s>; 4]) -> JsResult<Value<'s>> {
+/// px and cut to the viewport (the scroll position and size, read natively: nothing the page can patch or
+/// coerce is consulted, and no value is converted while the DOM is borrowed), or `element` painted alone
+/// (Element Capture), as `[width, height, rgba]`; `null` when there is nothing to paint or the paint would
+/// exceed the capture limits (a document or element larger than [`DISPLAY_MAX_PIXELS`] gives no frame).
+/// This is the painter `drawElementImage` uses (`GeometrySource::element_image`); it runs only when a
+/// frame is asked for, never on a timer. Frames of same-origin iframes are refreshed first, as a screenshot
+/// does. Painted content the page must not read back is black (see [`display_pixels`]).
+fn display_frame<'s>(s: &Scope<'s>, element: Value<'s>) -> JsResult<Value<'s>> {
     let page = crate::target::page_of(s)?;
     let target = if element.is_nullish() {
         None
@@ -116,6 +180,7 @@ fn display_frame<'s>(s: &Scope<'s>, element: Value<'s>, view: [Value<'s>; 4]) ->
             hooks.refresh_frame_documents(&owners);
         }
     }
+    let (vw, vh) = display_viewport(&page);
     let layout = page.layout();
     let dom = page.dom.borrow();
     let node = match target {
@@ -126,46 +191,79 @@ fn display_frame<'s>(s: &Scope<'s>, element: Value<'s>, view: [Value<'s>; 4]) ->
     if !dom.is_connected(node).unwrap_or(false) {
         return Ok(s.null());
     }
-    // (The rect query syncs the renderer's document, which the painting below reads.)
-    let _ = layout.bounding_client_rect(&dom, node);
+    // (The rect query syncs the renderer's document, which the painting below reads; it also bounds the paint.)
+    let rect = layout.bounding_client_rect(&dom, node);
+    // (An element captured alone is held to a few thousand pixels a side: it is a region of the page, not the page.)
+    let max_side = f64::from(if target.is_some() { ELEMENT_MAX_SIDE } else { DISPLAY_MAX_SIDE });
+    let too_big = |w: f64, h: f64| !(w <= max_side && h <= max_side && w * h <= DISPLAY_MAX_PIXELS as f64);
+    if too_big(rect.width, rect.height) {
+        return Ok(s.null());
+    }
     let key = pyro_dom::snapshot::render_key(node);
     let Some(image) = layout.synced_geometry_source(&dom).and_then(|source| source.element_image(key, 1.0)) else {
         return Ok(s.null());
     };
-    if image.pixel_width == 0 || image.pixel_height == 0 || image.rgba.len() != image.pixel_width as usize * image.pixel_height as usize * 4 {
+    let (width, height) = (image.pixel_width as usize, image.pixel_height as usize);
+    if too_big(width as f64, height as f64) {
         return Ok(s.null());
     }
-    // Content a page must not read back (an image or frame of unknown origin: the painter's `taints`) must
-    // not leave through the capture either: the frame is opaque black then, as a tainted video's is.
-    let black;
-    let pixels: &[u8] = if image.taints {
-        black = [0u8, 0, 0, 255].repeat(image.pixel_width as usize * image.pixel_height as usize);
-        &black
-    } else {
-        &image.rgba
-    };
-    let (mut width, mut height) = (image.pixel_width as usize, image.pixel_height as usize);
-    let mut rgba = std::borrow::Cow::Borrowed(pixels);
-    if target.is_none() {
-        // The viewport's part of the document: only that crosses into JS (a long page is not copied whole).
-        let n = |v: Value<'s>| v.to_number().map(|n| if n.is_finite() { n.max(0.0) as usize } else { 0 });
-        let (x, y, w, h) = (n(view[0])?.min(width), n(view[1])?.min(height), n(view[2])?, n(view[3])?);
-        let (cw, ch) = (w.min(width - x), h.min(height - y));
-        if cw == 0 || ch == 0 {
-            return Ok(s.null());
-        }
-        if (cw, ch) != (width, height) {
-            let mut cut = Vec::with_capacity(cw * ch * 4);
-            for row in y..y + ch {
-                let start = (row * width + x) * 4;
-                cut.extend_from_slice(&pixels[start..start + cw * 4]);
-            }
-            rgba = std::borrow::Cow::Owned(cut);
-            (width, height) = (cw, ch);
-        }
-    }
+    let view = target.is_none().then(|| {
+        let x = layout.scroll_x().max(0) as usize;
+        let y = layout.scroll_y().max(0) as usize;
+        [x, y, vw as usize, vh as usize]
+    });
+    let Some((w, h, rgba)) = display_pixels(&image.rgba, width, height, image.taints, view) else { return Ok(s.null()) };
     let bytes = crate::encoding::uint8_array(s, &rgba)?;
-    Ok(s.array(&[s.number(width as f64), s.number(height as f64), bytes])?.value())
+    Ok(s.array(&[s.number(w as f64), s.number(h as f64), bytes])?.value())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn image(w: usize, h: usize) -> Vec<u8> {
+        (0..w * h).flat_map(|i| [(i % 251) as u8 + 1, 7, 9, 255]).collect()
+    }
+
+    #[test]
+    fn tainted_content_becomes_opaque_black_at_the_cut_size() {
+        let rgba = image(100, 80);
+        let (w, h, out) = display_pixels(&rgba, 100, 80, true, Some([10, 20, 30, 40])).unwrap();
+        assert_eq!((w, h, out.len()), (30, 40, 30 * 40 * 4));
+        assert!(out.chunks_exact(4).all(|p| p == [0, 0, 0, 255]), "no source pixel survives");
+        // Past the image's end the cut shrinks, and black follows the shrunk size.
+        let (w, h, out) = display_pixels(&rgba, 100, 80, true, Some([90, 70, 50, 50])).unwrap();
+        assert_eq!((w, h, out.len()), (10, 10, 400));
+        // Nothing to take: no frame at all.
+        assert!(display_pixels(&rgba, 100, 80, true, Some([100, 0, 10, 10])).is_none());
+        assert!(display_pixels(&rgba, 100, 80, true, Some([0, 0, 0, 10])).is_none());
+    }
+
+    #[test]
+    fn a_huge_painted_image_is_cut_before_anything_the_size_of_the_image_is_made() {
+        // A viewport-sized black for a tall page: the buffer is the cut's, not the page's.
+        let rgba = vec![200u8; 50 * 4000 * 4];
+        let (w, h, out) = display_pixels(&rgba, 50, 4000, true, Some([0, 3000, 50, 20])).unwrap();
+        assert_eq!((w, h, out.len()), (50, 20, 50 * 20 * 4));
+    }
+
+    #[test]
+    fn clean_content_is_cut_to_the_view() {
+        let rgba = image(6, 4);
+        let (w, h, out) = display_pixels(&rgba, 6, 4, false, Some([2, 1, 3, 2])).unwrap();
+        assert_eq!((w, h), (3, 2));
+        assert_eq!(&out[..4], &rgba[(6 + 2) * 4..(6 + 2) * 4 + 4]);
+        assert_eq!(&out[3 * 4..3 * 4 + 4], &rgba[(2 * 6 + 2) * 4..(2 * 6 + 2) * 4 + 4]);
+        assert_eq!(display_pixels(&rgba, 6, 4, false, None).unwrap().2, rgba);
+        assert!(display_pixels(&rgba[..10], 6, 4, false, None).is_none(), "a short buffer is refused");
+    }
+
+    #[test]
+    fn display_sizes_are_clamped() {
+        assert_eq!(clamp_display_size(0, 0), (1, 1));
+        assert_eq!(clamp_display_size(100_000, 100_000), (8192, 2048));
+        assert_eq!(clamp_display_size(1280, 720), (1280, 720));
+    }
 }
 
 /// Calls helper `name` of this realm's media stream module.
