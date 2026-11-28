@@ -157,7 +157,9 @@ impl Task {
         let message = if f.name == "NetworkError" { crate::fedcm::UNIFORM.to_owned() } else { f.message };
         let outcome = Outcome::Dom { name: f.name, message };
         let Some(page) = self.page.upgrade() else { return };
-        if f.late {
+        // A `NetworkError` always waits out the rejection delay, `late` or not: one that arrived sooner would say
+        // the request got as far as the identity provider's answers, which only a logged-in user's does.
+        if f.late || f.name == "NetworkError" {
             let left = self.delay_left();
             if !left.is_zero() {
                 let task = self.clone();
@@ -1114,7 +1116,7 @@ pub(crate) fn start_disconnect(s: &Scope<'_>, page: &Rc<PageDom>, options: &str,
         Box::new(move |r| {
             let cfg = match r {
                 Ok(cfg) => cfg,
-                Err(e) => return t.fail(Fail { late: false, ..e }),
+                Err(e) => return t.fail(e),
             };
             let Some(page) = t.page.upgrade() else { return };
             if !page.context_services().fedcm.borrow().approved(&t.rp, &cfg.origin, None) {
@@ -1185,7 +1187,7 @@ pub(crate) fn start_user_info(s: &Scope<'_>, page: &Rc<PageDom>, options: &str, 
         Box::new(move |r| {
             let cfg = match r {
                 Ok(cfg) => cfg,
-                Err(e) => return t.fail(Fail { late: false, ..e }),
+                Err(e) => return t.fail(e),
             };
             let t2 = t.clone();
             let c = cfg.clone();
