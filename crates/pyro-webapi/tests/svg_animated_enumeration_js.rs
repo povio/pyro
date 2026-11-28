@@ -782,6 +782,27 @@ fn media_devices_list_no_device() {
     assert_eq!(env.eval("mediaDone"), "true|true|[object MediaDevices]|[]|NotFoundError|TypeError|function|true");
 }
 
+/// getDisplayMedia(): no user activation is an InvalidStateError; with one but without the embedder's
+/// fake-device switch (the stand-in for a user accepting the picker; off here, as in a normal run) the
+/// request is declined with NotAllowedError, and the activation is spent either way it got that far.
+#[test]
+fn get_display_media_needs_activation_and_the_embedder_switch() {
+    let env = Env::new("https://display.test/");
+    let call = r#"(async () => {
+        const out = [];
+        out.push(await navigator.mediaDevices.getDisplayMedia({ video: true }).then(() => "ok", (e) => e.name));
+        globalThis.displayDone = out.join("|");
+    })(), "started""#;
+    assert_eq!(env.eval(call), "started");
+    env.until("globalThis.displayDone !== undefined");
+    assert_eq!(env.eval("displayDone"), "InvalidStateError");
+    env.eval("globalThis.displayDone = undefined; 1");
+    env.page.notify_user_activation();
+    assert_eq!(env.eval(call), "started");
+    env.until("globalThis.displayDone !== undefined");
+    assert_eq!(env.eval("displayDone"), "NotAllowedError");
+}
+
 /// A class change on an element above a `:has()` anchor restyles the anchor when a complex selector
 /// inside the argument reaches it (WPT css/selectors is-pseudo-containing-complex-in-has).
 #[test]

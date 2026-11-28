@@ -135,8 +135,17 @@ fn display_frame<'s>(s: &Scope<'s>, element: Value<'s>, view: [Value<'s>; 4]) ->
     if image.pixel_width == 0 || image.pixel_height == 0 || image.rgba.len() != image.pixel_width as usize * image.pixel_height as usize * 4 {
         return Ok(s.null());
     }
+    // Content a page must not read back (an image or frame of unknown origin: the painter's `taints`) must
+    // not leave through the capture either: the frame is opaque black then, as a tainted video's is.
+    let black;
+    let pixels: &[u8] = if image.taints {
+        black = [0u8, 0, 0, 255].repeat(image.pixel_width as usize * image.pixel_height as usize);
+        &black
+    } else {
+        &image.rgba
+    };
     let (mut width, mut height) = (image.pixel_width as usize, image.pixel_height as usize);
-    let mut rgba = std::borrow::Cow::Borrowed(&image.rgba[..]);
+    let mut rgba = std::borrow::Cow::Borrowed(pixels);
     if target.is_none() {
         // The viewport's part of the document: only that crosses into JS (a long page is not copied whole).
         let n = |v: Value<'s>| v.to_number().map(|n| if n.is_finite() { n.max(0.0) as usize } else { 0 });
@@ -149,7 +158,7 @@ fn display_frame<'s>(s: &Scope<'s>, element: Value<'s>, view: [Value<'s>; 4]) ->
             let mut cut = Vec::with_capacity(cw * ch * 4);
             for row in y..y + ch {
                 let start = (row * width + x) * 4;
-                cut.extend_from_slice(&image.rgba[start..start + cw * 4]);
+                cut.extend_from_slice(&pixels[start..start + cw * 4]);
             }
             rgba = std::borrow::Cow::Owned(cut);
             (width, height) = (cw, ch);
