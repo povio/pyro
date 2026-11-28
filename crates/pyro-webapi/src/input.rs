@@ -1410,12 +1410,15 @@ fn follow_hyperlink(page: &Rc<PageDom>, el: NodeId) {
         // or same-origin URL downloads instead of navigating (browsers ignore
         // the attribute cross-origin).
         if let Some(filename) = dom.get_attribute(el, "download").ok().flatten().map(str::to_owned) {
-            let doc_url = dom.document_data(page.document()).map(|d| d.url.to_string()).unwrap_or_default();
-            let same_origin = |a: &str, b: &str| match (::url::Url::parse(a), ::url::Url::parse(b)) {
-                (Ok(a), Ok(b)) => a.origin().is_tuple() && a.origin() == b.origin(),
+            // The document's own origin, which an `about:srcdoc` or `about:blank` document has
+            // from its creator (its URL says none): the attribute is honoured for a link in a
+            // srcdoc frame to its embedder's origin (WPT iframe_sandbox_anchor_download_block_downloads).
+            let doc_origin = crate::storage::document_origin(page);
+            let same_origin = |a: &str| match ::url::Url::parse(a) {
+                Ok(a) => a.origin().is_tuple() && doc_origin.as_deref() == Some(a.origin().ascii_serialization().as_str()),
                 _ => false,
             };
-            if url.starts_with("blob:") || url.starts_with("data:") || same_origin(&url, &doc_url) {
+            if url.starts_with("blob:") || url.starts_with("data:") || same_origin(&url) {
                 // Bytes are captured now: pages revoke blob URLs right after click().
                 let data = if url.starts_with("blob:") {
                     match page.blob_url(&url) {

@@ -415,6 +415,94 @@ fn a_csp_sandboxed_popup_does_not_reuse_the_initial_window() {
     assert_eq!(eval(&t, two, "[origin, typeof testProperty].join()"), "null,undefined", "two policies");
 }
 
+fn eval_in(realm: &pyro_js::Realm, source: &str) -> String {
+    let s = realm.scope().unwrap();
+    s.eval(source, Some("popups-test.js"), 1)
+        .unwrap_or_else(|e| panic!("{source}: {}", e.details(&s).text()))
+        .to_string()
+        .unwrap()
+}
+
+/// The sandboxing flag bits of every popup requested so far (`PopupRequested::sandbox_bits`).
+fn popup_sandbox_bits(events: &Events) -> Vec<u32> {
+    events
+        .0
+        .borrow()
+        .iter()
+        .filter_map(|(_, e)| match e {
+            PageEvent::PopupRequested { sandbox_bits, .. } => Some(*sandbox_bits),
+            _ => None,
+        })
+        .collect()
+}
+
+/// HTML "popup sandboxing flag set": a popup of an attribute-sandboxed frame is sandboxed from its
+/// initial about:blank document on, which the creator may script (it keeps the creator's origin):
+/// a script it writes there opens popups that are sandboxed too, not ones with a real origin.
+#[test]
+fn a_popup_of_a_sandboxed_frame_is_sandboxed_from_its_initial_document() {
+    let (mut t, events) = setup();
+    let a = open_page(&mut t, "http://app.test/a");
+    eval(
+        &t,
+        a,
+        "globalThis.f = document.createElement('iframe'); f.sandbox = 'allow-scripts allow-popups'; \
+         f.srcdoc = '<p>kid</p>'; document.body.appendChild(f)",
+    );
+    settle(&mut t);
+    let child = t.browser.frames(a).into_iter().find(|f| f.parent.is_some()).unwrap();
+    let realm = t.browser.frame(a, &child.id).unwrap().main_realm().unwrap().clone();
+    eval_in(&realm, "globalThis.w = window.open()");
+    settle(&mut t);
+    assert_eq!(events.popups().len(), 1, "the sandboxed frame may open a popup (allow-popups)");
+    assert_ne!(popup_sandbox_bits(&events)[0], 0, "its request carries the sandbox flags");
+    let (opener, _, _, ticket) = events.popups().pop().unwrap();
+    let prebuilt = ticket.as_ref().and_then(|t| t.take_prebuilt()).expect("a prebuilt popup");
+    let popup = t.browser.create_page_with(DEFAULT_CONTEXT, prebuilt).expect("the prebuilt page");
+    t.browser.adopt_popup(popup, opener, ticket);
+    // The creator cannot script the initial document (an opaque origin of its own): the attack was
+    // to write a script there that opens a popup with a real origin.
+    assert_eq!(
+        eval_in(&realm, "try { w.document.write('<p>x</p>'); 'reachable' } catch (e) { e.name }"),
+        "SecurityError"
+    );
+    // Script of the popup itself opens sandboxed popups only.
+    assert_eq!(eval(&t, popup, "origin"), "null");
+    eval(&t, popup, "globalThis.grand = window.open()");
+    settle(&mut t);
+    assert_eq!(events.popups().len(), 2, "the popup opened one of its own");
+    assert_ne!(popup_sandbox_bits(&events)[1], 0, "a popup of the initial document is sandboxed too");
+}
+
+/// The same for a popup with no opener (`noopener`: no ticket, only the request's flag bits): the
+/// embedder gives the page the flags, and what it loads is sandboxed.
+#[test]
+fn a_noopener_popup_of_a_sandboxed_frame_takes_the_sandbox() {
+    let (mut t, events) = setup();
+    let a = open_page(&mut t, "http://app.test/a");
+    eval(
+        &t,
+        a,
+        "globalThis.f = document.createElement('iframe'); f.sandbox = 'allow-scripts allow-popups'; \
+         f.srcdoc = '<p>kid</p>'; document.body.appendChild(f)",
+    );
+    settle(&mut t);
+    let child = t.browser.frames(a).into_iter().find(|f| f.parent.is_some()).unwrap();
+    let realm = t.browser.frame(a, &child.id).unwrap().main_realm().unwrap().clone();
+    eval_in(&realm, "window.open('http://app.test/b', '_blank', 'noopener')");
+    settle(&mut t);
+    let bits = popup_sandbox_bits(&events);
+    assert_eq!(bits.len(), 1);
+    assert_ne!(bits[0], 0, "the flags reach a popup that has no ticket");
+    let (_, url, _, ticket) = events.popups().pop().unwrap();
+    assert!(ticket.is_none());
+    let popup = t.browser.create_page_in(DEFAULT_CONTEXT).unwrap();
+    t.browser.set_popup_sandbox_bits(popup, bits[0]);
+    t.browser.navigate(popup, NavigateOpts::address_bar(&url)).unwrap();
+    settle(&mut t);
+    assert_eq!(eval(&t, popup, "origin"), "null", "it has an opaque origin of its own");
+}
+
 /// A cross-origin popup's WindowProxy, as HTML's CrossOriginGetOwnPropertyHelper has it: its child
 /// windows by index and by name, its keys listed without page-observable hooks, a cross-origin
 /// `location` with only `href` (set) and `replace()` and a null prototype, and the functions handed

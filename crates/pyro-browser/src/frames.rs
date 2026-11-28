@@ -440,13 +440,26 @@ impl FrameHost {
         let from = self.frame(opener).ok_or(JsError::ContextDestroyed)?;
         let creator_secure = crate::window::frame_chain_secure(self, opener, &from.url);
         let id = PageId(self.next() as u32);
+        // The initial about:blank document has its creator's policy container, whose CSP `sandbox`
+        // directive sandboxes it too (an opaque origin of its own): HTML "initialize the Document
+        // object" for a document with a local-scheme URL, WPT sandbox-inherit-to-blank-document-unsandboxed.
+        let csp_sandbox = self.page_dom(opener).and_then(|creator| csp_sandbox_of(&pyro_webapi::csp::InheritedCsp::of(&creator)));
+        // HTML "popup sandboxing flag set": the creator's flags, unless it allows popups to escape.
+        // The initial about:blank document never commits, so they are applied to it here, as the
+        // creator may script it (`w.document.write(...)`).
+        let propagated = Some(from.sandbox).filter(|s| s.propagates_to_popups);
+        let csp_sandbox = match (propagated, csp_sandbox) {
+            (Some(a), Some(b)) => Some(Sandbox::from_bits(a.to_bits() | b.to_bits())),
+            (a, b) => a.or(b),
+        };
+        let opaque = csp_sandbox.is_some_and(|flags| flags.opaque);
         let frame = Frame {
             id: FrameId(format!("{:032X}", self.next())),
             parent: None,
             owner: None,
             name,
             base_url: from.base_url.clone(),
-            sandbox: Default::default(),
+            sandbox: csp_sandbox.unwrap_or_default(),
             fullscreen_container: Default::default(),
             url: "about:blank".into(),
             loader_id: LoaderId(format!("{:032X}", self.next())),
@@ -455,8 +468,8 @@ impl FrameHost {
             document: None,
             page_dom: None,
             network_idle: NetworkIdle::default(),
-            origin: from.origin.clone(),
-            opaque_origin: from.opaque_origin,
+            origin: if opaque { "null".to_owned() } else { from.origin.clone() },
+            opaque_origin: if opaque { self.next() } else { from.opaque_origin },
             dom_content_loaded: false,
             loaded: false,
             unreachable: None,
@@ -1522,6 +1535,15 @@ impl Sandbox {
             })
             .reduce(|a, b| Self::from_bits(a.to_bits() | b.to_bits()))
     }
+}
+/// The sandboxing flags of the enforced CSP `sandbox` directives of a policy container (CSP 3
+/// § 6.3.2.1; a `<meta>` policy and a report-only one have none).
+pub(crate) fn csp_sandbox_of(csp: &pyro_webapi::csp::InheritedCsp) -> Option<Sandbox> {
+    csp.policies
+        .iter()
+        .filter(|p| !p.report_only && !p.meta)
+        .filter_map(|p| Sandbox::from_csp(&p.text))
+        .reduce(|a, b| Sandbox::from_bits(a.to_bits() | b.to_bits()))
 }
 impl Browser {
     pub(crate) fn doc(&self, key: FrameKey) -> Option<DocumentRef<'_>> {

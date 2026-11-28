@@ -302,6 +302,22 @@ impl PopupData {
     }
 
     fn navigate(&self, url: &str) -> JsResult<()> {
+        // HTML "allowed by sandboxing to navigate": a sandboxed document (the sandboxed navigation
+        // browsing context flag, set by any `sandbox`) may navigate an auxiliary browsing context
+        // only when it is that context's one permitted sandboxed navigator, its creator. Script of
+        // another document that got hold of this object (a sandboxed frame of the opener) is not.
+        let entry = pyro_js::entry_realm();
+        let incumbent = entry
+            .as_ref()
+            .and_then(|realm| realm.scope().ok())
+            .and_then(|scope| crate::target::page_of(&scope).ok());
+        // (No incumbent window to judge: refused, not allowed.)
+        if incumbent.as_ref().is_none_or(|source| !Rc::ptr_eq(source, &self.page) && source.navigation_sandboxed()) {
+            return Err(JsError::dom(
+                "SecurityError",
+                "The frame attempting navigation is sandboxed and is not allowed to navigate this popup.",
+            ));
+        }
         let resolved = {
             let dom = self.page.dom.borrow();
             crate::html::resolve_url(&dom, self.page.document(), url)

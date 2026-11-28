@@ -379,6 +379,8 @@ struct PopupOpen {
     initiator_origin: String,
     /// The `window.open` ran with a user activation (URL text directives of its first load).
     user_gesture: bool,
+    /// The popup sandboxing flag set the creator hands the window (`Sandbox::to_bits`).
+    sandbox_bits: u32,
 }
 
 pub(crate) struct PageState {
@@ -1616,6 +1618,14 @@ impl Host for EngineHost {
     ) {
         let creation = handle.and_then(|h| h.downcast::<PopupOpen>().ok());
         let ticket = creation.as_ref().and_then(|c| c.ticket.clone());
+        // The popup's sandboxing flag set comes with this request: if it cannot be applied (the
+        // opener or the page is not known here) the page would run unsandboxed, so it is not kept.
+        if creation.as_ref().is_some_and(|c| c.sandbox_bits != 0)
+            && (self.pages.get(&opener).is_none() || self.pages.get(&page).is_none())
+        {
+            self.close_page(page);
+            return;
+        }
         if let (Some(opener_id), Some(id)) =
             (self.pages.get(&opener).map(|s| s.id), self.pages.get(&page).map(|s| s.id))
         {
@@ -1624,6 +1634,9 @@ impl Host for EngineHost {
                 self.thread.browser.set_popup_user_gesture(id, creation.user_gesture);
             }
             self.thread.browser.adopt_popup(id, opener_id, ticket.clone());
+            if let Some(creation) = &creation {
+                self.thread.browser.set_popup_sandbox_bits(id, creation.sandbox_bits);
+            }
         }
         if let Some(state) = self.pages.get_mut(&page) {
             state.popup_ticket = ticket;

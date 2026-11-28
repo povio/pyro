@@ -1412,6 +1412,9 @@ fn run_navigation(b: &mut Browser, task: NavigationTask, stops: Option<u64>, mut
         if let (Some(ticket), Some(sandbox)) = (request.popup.as_ref(), sandbox) {
             ticket.set_sandbox_bits(sandbox.to_bits());
         }
+        // A popup with no opener (`noopener`, so no ticket) takes the flags as well: a sandboxed
+        // document must not shed its sandbox by opening a window without an opener.
+        let sandbox_bits = sandbox.map_or(0, |s| s.to_bits());
         // The popup's `opener` is this frame's window, a child frame's too.
         if let Some(ticket) = request.popup.as_ref() {
             ticket.set_opener_child(page.child);
@@ -1452,6 +1455,7 @@ fn run_navigation(b: &mut Browser, task: NavigationTask, stops: Option<u64>, mut
                     referrer_policy: request.referrer_policy.or_else(|| b.doc(page)?.main_frame.page_dom.as_ref().map(|d| d.referrer_policy())),
                     // The opener's document started it, opaque or not (a referrer says nothing for an opaque one).
                     initiator_origin: b.doc(page).map_or_else(|| "null".into(), |p| p.main_frame.origin.clone()),
+                    sandbox_bits,
                 },
             );
             // HTML "rules for choosing a navigable" (`_blank`): creating the new navigable
@@ -1765,6 +1769,7 @@ pub(crate) fn create(
     bindings.set_bypass_service_worker(settings.bypass_service_worker);
     bindings.set_scripting_disabled(frame.sandbox.scripts_disabled);
     bindings.set_popups_sandboxed(frame.sandbox.popups_blocked);
+    bindings.set_navigation_sandboxed(frame.sandbox.navigation_blocked);
     bindings.set_document_domain_sandboxed(frame.sandbox.document_domain_blocked);
     bindings.set_forms_sandboxed(frame.sandbox.forms_blocked);
     bindings.set_storage_access_sandboxed(frame.sandbox.storage_access_blocked);

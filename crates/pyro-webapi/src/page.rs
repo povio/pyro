@@ -112,6 +112,9 @@ pub struct PageDom {
     /// The sandboxed auxiliary navigation browsing context flag: a sandboxed frame without
     /// `allow-popups` (or inside one) opens no new window. Set by the embedder.
     popups_sandboxed: Cell<bool>,
+    /// The sandboxed navigation browsing context flag (any `sandbox`): the document navigates no
+    /// browsing context but its own and its descendants'. Set by the embedder.
+    navigation_sandboxed: Cell<bool>,
     /// The sandboxed `document.domain` browsing context flag (any sandbox): setting
     /// `document.domain` throws. Set by the embedder.
     document_domain_sandboxed: Cell<bool>,
@@ -1225,6 +1228,7 @@ impl PageDom {
             document: Cell::new(document),
             scripting_disabled: Cell::new(false),
             popups_sandboxed: Cell::new(false),
+            navigation_sandboxed: Cell::new(false),
             document_domain_sandboxed: Cell::new(false),
             forms_sandboxed: Cell::new(false),
             storage_access_sandboxed: Cell::new(false),
@@ -1893,6 +1897,13 @@ impl PageDom {
     }
     pub fn popups_sandboxed(&self) -> bool {
         self.popups_sandboxed.get()
+    }
+    /// Browser-owned sandbox policy: the sandboxed navigation browsing context flag.
+    pub fn set_navigation_sandboxed(&self, sandboxed: bool) {
+        self.navigation_sandboxed.set(sandboxed);
+    }
+    pub fn navigation_sandboxed(&self) -> bool {
+        self.navigation_sandboxed.get()
     }
     /// Browser-owned sandbox policy: the sandboxed `document.domain` browsing context flag.
     pub fn set_document_domain_sandboxed(&self, sandboxed: bool) {

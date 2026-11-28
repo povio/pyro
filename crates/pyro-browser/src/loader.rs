@@ -710,7 +710,13 @@ impl ResourceLoader for NetLoader {
                 .as_deref()
                 .and_then(|id| browser.page(request.page)?.frames.key_of(id))
                 .and_then(|key| browser.doc(key))
-                .is_some_and(|d| d.main_frame.sandbox.downloads_blocked);
+                .is_some_and(|d| {
+                    // A popup's top-level frame takes its creator's flags at each commit, so before
+                    // its first one they are the page's `popup_sandbox`.
+                    d.main_frame.sandbox.downloads_blocked
+                        || (d.main_frame.owner.is_none()
+                            && browser.page(request.page).and_then(|p| p.popup_sandbox).is_some_and(|f| f.downloads_blocked))
+                });
         if let Some(start) = part.map(|p| p.start).filter(|&s| s > 0) {
             if let Ok(value) = pyro_net::http::HeaderValue::from_str(&format!("bytes={start}-")) {
                 req.headers.insert(pyro_net::http::header::RANGE, value);
@@ -3064,7 +3070,11 @@ impl Browser {
                         // reports net::ERR_ABORTED to Page.navigate).
                         b.navigation_failed(page, &opts, loader_id, "net::ERR_ABORTED".into());
                         // HTML: a document sandboxed without `allow-downloads` starts none.
-                        let sandboxed = b.doc(page).is_some_and(|p| p.main_frame.sandbox.downloads_blocked);
+                        let sandboxed = b.doc(page).is_some_and(|p| {
+                            p.main_frame.sandbox.downloads_blocked
+                                || (p.main_frame.owner.is_none()
+                                    && b.page(page.page).and_then(|pg| pg.popup_sandbox).is_some_and(|f| f.downloads_blocked))
+                        });
                         if let Some(frame_id) = b.doc(page).filter(|_| !sandboxed).map(|p| p.main_frame.id.clone()) {
                             let suggested = suggested_filename(
                                 resource
@@ -3679,6 +3689,15 @@ impl Browser {
                 kept_csp = Some(pyro_webapi::csp::InheritedCsp::of(&dom));
             }
         }
+        // A popup's top-level local-scheme document (its first about:blank navigation, `blob:`,
+        // `data:`) has its creator's policy container, CSP `sandbox` included (WPT
+        // sandbox-inherit-to-blank-document-unsandboxed).
+        if !bypass && page.child.is_none() && inherited_sandbox.is_none() && is_local_scheme(&resource.url) {
+            inherited_sandbox = self.page(page.page).and_then(|p| {
+                let creator = p.frames.creator_csp.borrow();
+                creator.as_ref().and_then(crate::frames::csp_sandbox_of)
+            });
+        }
         // The same container's embedder policy (HTML § 7.1.4) goes with it: a top-level local-scheme
         // document a script navigated to (`location = blobURL`) has the one of the document that did.
         let prior_embedder = (document_initiated && page.child.is_none() && is_local_scheme(&resource.url))
@@ -3883,6 +3902,9 @@ impl Browser {
             }
             if flags.popups_blocked {
                 page_dom.set_popups_sandboxed(true);
+            }
+            if flags.navigation_blocked {
+                page_dom.set_navigation_sandboxed(true);
             }
             page_dom.set_document_domain_sandboxed(true);
         }
@@ -5105,7 +5127,12 @@ impl Browser {
     pub(crate) fn start_download(&mut self, page: FrameKey, request: pyro_webapi::DownloadRequest) {
         // HTML "sandboxed downloads browsing context flag": no download from a document sandboxed
         // without `allow-downloads`.
-        if self.doc(page).is_some_and(|p| p.main_frame.sandbox.downloads_blocked) {
+        // (A popup's top-level frame also has its creator's flags, `popup_sandbox`.)
+        if self.doc(page).is_some_and(|p| {
+            p.main_frame.sandbox.downloads_blocked
+                || (p.main_frame.owner.is_none()
+                    && self.page(page.page).and_then(|pg| pg.popup_sandbox).is_some_and(|f| f.downloads_blocked))
+        }) {
             return;
         }
         let Some(frame_id) = self.doc(page).map(|p| p.main_frame.id.clone()) else { return };

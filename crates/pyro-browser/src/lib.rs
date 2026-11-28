@@ -387,6 +387,9 @@ pub enum PageEvent {
         referrer_policy: Option<pyro_net::ReferrerPolicy>,
         /// The serialized origin ("null" when opaque) of the document that called `window.open`.
         initiator_origin: String,
+        /// The popup sandboxing flag set the new window takes (`Sandbox::to_bits`, 0: none), a
+        /// window with no opener (`noopener`, no ticket) included.
+        sandbox_bits: u32,
     },
     /// The object `window.open` returned asked something of its popup. Comes
     /// after that popup's `PopupRequested`.
@@ -2107,8 +2110,68 @@ impl Browser {
             }
             ticket.attach_page(dom);
         }
-        p.popup = Some(ticket);
+        p.popup = Some(ticket.clone());
+        // The popup's sandboxing flag set applies to the document it shows now as well: its
+        // initial about:blank never commits, so `popup_sandbox` alone (read at a commit) would
+        // leave it, and whatever its creator scripts into it, unsandboxed.
+        if ticket.sandbox_bits() != 0 {
+            self.apply_popup_sandbox_now(page, frames::Sandbox::from_bits(ticket.sandbox_bits()));
+        }
         self.sync_root(page);
+    }
+
+    /// The popup sandboxing flag set of a popup page (HTML "rules for choosing a navigable": it
+    /// does not depend on the popup having an opener).
+    pub fn set_popup_sandbox_bits(&mut self, page: PageId, bits: u32) {
+        if bits != 0 {
+            self.apply_popup_sandbox_now(page, frames::Sandbox::from_bits(bits));
+            self.sync_root(page);
+        }
+    }
+
+    /// Records `flags` as popup `page`'s sandboxing flag set (taken by each document it commits)
+    /// and applies them to the document it shows now: the frame's flags, the document's switches
+    /// (scripts, popups, navigation, forms, storage access, `document.domain`) and, for the
+    /// sandboxed origin flag, an opaque origin of its own.
+    fn apply_popup_sandbox_now(&mut self, page: PageId, flags: frames::Sandbox) {
+        let token = self.next();
+        let Some(p) = self.page_mut(page) else { return };
+        p.popup_sandbox = Some(flags);
+        let cluster = p.frames.cluster_group.get();
+        let frame = &mut p.main_frame;
+        frame.sandbox = frames::Sandbox::from_bits(frame.sandbox.to_bits() | flags.to_bits());
+        let was_opaque = frame.origin == "null";
+        if flags.opaque && !was_opaque {
+            frame.origin = "null".to_owned();
+            frame.opaque_origin = token;
+            for realm in &frame.realms {
+                realm.realm.set_origin(Some("null".to_owned()));
+            }
+        }
+        let sandbox = frame.sandbox;
+        let (opaque, key) = (flags.opaque && !was_opaque, frames::frame_origin_key(frame));
+        if let Some(dom) = &frame.page_dom {
+            if sandbox.scripts_disabled {
+                dom.set_scripting_disabled(true);
+            }
+            if sandbox.popups_blocked {
+                dom.set_popups_sandboxed(true);
+            }
+            if sandbox.navigation_blocked {
+                dom.set_navigation_sandboxed(true);
+            }
+            if sandbox.forms_blocked {
+                dom.set_forms_sandboxed(true);
+            }
+            if sandbox.storage_access_blocked {
+                dom.set_storage_access_sandboxed(true);
+            }
+            dom.set_document_domain_sandboxed(true);
+            if opaque {
+                dom.set_opaque_origin_token(token);
+                dom.set_window_agent_cluster(cluster, key);
+            }
+        }
     }
 
     /// Whether the `window.open` that made popup `page` ran with a user activation (the popup's
