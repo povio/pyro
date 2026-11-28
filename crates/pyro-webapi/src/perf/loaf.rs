@@ -70,7 +70,6 @@ struct Inner {
     /// Sum over the open frame's tasks of what they ran over 50 ms, and the longest task.
     excess: f64,
     longest: f64,
-    first_ui: Option<f64>,
     /// UI events (`timeStamp`, processing start, processing end) noted while no frame was open:
     /// the one whose processing ran the frame's first script is its `firstUIEventTimestamp`.
     ui_pending: Vec<(f64, f64, f64)>,
@@ -117,11 +116,10 @@ pub(super) fn note_ui_event(page: &PageDom, time_stamp: f64) {
 /// [`note_ui_event`] for an event whose listeners ran from `processing_start` to `processing_end`.
 pub(super) fn note_ui_event_processed(page: &PageDom, time_stamp: f64, processing_start: f64, processing_end: f64) {
     let mut st = page.timeline().loaf.inner.borrow_mut();
-    if st.frame_start.is_some() {
-        st.first_ui.get_or_insert(time_stamp);
-    } else if st.ui_pending.len() < 16 {
-        st.ui_pending.push((time_stamp, processing_start, processing_end));
+    if st.ui_pending.len() >= 16 {
+        st.ui_pending.remove(0);
     }
+    st.ui_pending.push((time_stamp, processing_start, processing_end));
 }
 
 /// The `firstUIEventTimestamp` of a frame whose first task started at `task_start` and whose
@@ -134,7 +132,13 @@ fn pick_first_ui(pending: &[(f64, f64, f64)], task_start: f64, first_script: f64
     let ours = || pending.iter().filter(|(_, from, _)| *from >= task_start - eps);
     let earliest = |it: &mut dyn Iterator<Item = &(f64, f64, f64)>| it.map(|(ts, ..)| *ts).reduce(f64::min);
     if first_script.is_finite() {
-        let running = earliest(&mut ours().filter(|(_, from, to)| *from - eps <= first_script && first_script <= *to + eps));
+        // The event being processed when the script started: of several whose windows contain
+        // it (one clock tick apart), the one that began last (a click, not the pointerup before).
+        let tick = 0.1;
+        let running = ours()
+            .filter(|(_, from, to)| *from - tick <= first_script && first_script <= *to + tick)
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(ts, ..)| *ts);
         running.or_else(|| earliest(&mut ours().filter(|(_, from, _)| *from >= first_script - eps)))
     } else {
         earliest(&mut ours())
@@ -258,10 +262,6 @@ pub fn on_task(page: &Rc<PageDom>, task: &super::TaskInfo) {
             Some(start) => start,
             None => {
                 st.scripts.retain(|r| r.start >= task.start - SCRIPT_EPSILON_MS);
-                // A UI event of this very task (noted while it ran) belongs to the new frame.
-                let first_script = st.scripts.iter().map(|r| r.start).fold(f64::INFINITY, f64::min);
-                let pending = std::mem::take(&mut st.ui_pending);
-                st.first_ui = pick_first_ui(&pending, task.start, first_script);
                 st.frame_start = Some(task.start);
                 task.start
             }
@@ -321,7 +321,15 @@ pub fn on_frame(page: &Rc<PageDom>, frame: &FrameInfo) {
             Some(start) => {
                 let longest_over = (st.longest - LONG_TASK_MS).max(0.0);
                 let blocking = st.excess - longest_over + (st.longest + render - LONG_TASK_MS).max(0.0);
-                (start, blocking, st.first_ui)
+                // The UI event whose processing ran the frame's first script (events are kept
+                // until a frame closes; those before this frame's first task do not count).
+                let first_script = st
+                    .scripts
+                    .iter()
+                    .map(|r| r.start)
+                    .filter(|t| *t >= start - SCRIPT_EPSILON_MS)
+                    .fold(f64::INFINITY, f64::min);
+                (start, blocking, pick_first_ui(&st.ui_pending, start, first_script))
             }
             // No task before the update that ran script: the update alone is the frame, unless
             // script ran outside any loop task since (input the embedder dispatches directly, as
