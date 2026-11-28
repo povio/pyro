@@ -2186,7 +2186,16 @@ const SEC_SPECULATION_TAGS: header::HeaderName = header::HeaderName::from_static
 /// request of a document that is same-site with the top-level one and has no cross-site ancestor (a
 /// cross-site frame, or a subresource of one, cannot change what another site's login status is).
 fn login_status_allowed(req: &Request, url: &Url) -> bool {
-    if !crate::secure_context::is_potentially_trustworthy_url(url) || req.cross_site_ancestor {
+    // FedCM talks to https, and to a loopback host over http (a development IdP); never to `data:`, `file:` or the like.
+    let secure = match (url.scheme(), url.host()) {
+        ("https", Some(_)) => true,
+        ("http", Some(url::Host::Domain(d))) => d == "localhost" || d.ends_with(".localhost"),
+        ("http", Some(url::Host::Ipv4(a))) => a.is_loopback(),
+        ("http", Some(url::Host::Ipv6(a))) => a.is_loopback(),
+        _ => false,
+    };
+    // A credentialless document's requests, and a speculative prefetch's, are not the user's own: no login status.
+    if !secure || req.cross_site_ancestor || req.defaults.ephemeral_cookies.is_some() || req.cross_site_prefetch {
         return false;
     }
     match req.destination {
