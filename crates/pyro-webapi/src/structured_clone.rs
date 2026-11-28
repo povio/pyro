@@ -509,7 +509,8 @@ impl CodecResource {
             Self::Shared(memory) => {
                 // HTML StructuredDeserialize: a SharedArrayBuffer needs the receiving agent cluster to be
                 // cross-origin isolated and to be the one that serialized it.
-                if !memory.readable_in(&crate::target::page_of(s)?) {
+                let page = crate::target::page_of(s)?;
+                if !memory.readable_in(&page) {
                     return Err(JsError::dom("DataCloneError", "A SharedArrayBuffer cannot be delivered to this agent cluster."));
                 }
                 s.make_shared_buffer(&memory.handle)
