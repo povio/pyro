@@ -788,12 +788,21 @@ fn arm_timer(realm_weak: pyro_js::WeakRealm, w: &WindowData, timer: JsTimer, lev
         let outer = w.timer_nesting.replace(run_level);
         // Arguments are rooted by `args` (Persistent) while this call runs.
         let vals: Vec<Value<'_>> = timer.args.iter().map(|p| p.get(&scope)).collect();
+        // Long Animation Frames: the callback and its microtask checkpoint are one script entry.
+        let span = pyro_webapi::perf::script::ScriptSpan::begin(
+            &w.target.page,
+            &scope,
+            pyro_webapi::perf::script::ScriptKind::UserCallback,
+            pyro_webapi::perf::script::Invoker::Fixed(if repeat { "TimerHandler:setInterval" } else { "TimerHandler:setTimeout" }),
+            callee,
+        );
         let result = match compiled.map(|f| f.as_object()) {
             Err(e) => Err(e),
             Ok(None) => Ok(()),
             Ok(Some(f)) if run_level > TIMER_NESTING_LIMIT => call_nested_timer(&scope, w, f, &vals),
             Ok(Some(f)) => f.call(None, &vals).map(|_| ()),
         };
+        drop(span);
         w.timer_nesting.set(outer);
         if let Err(e) = result {
             report_in_callback_realm(&scope, callee, &e);
@@ -1090,7 +1099,16 @@ fn run_animation_frame(scope: &Scope<'_>, browser: &Browser) {
         let Some(f) = cb.get(scope).as_object() else { continue };
         // The callback (and the microtasks its return runs) descends from what requested it.
         pyro_runtime::set_ambient(attribution);
-        if let Err(e) = f.call(None, &[now]) {
+        let span = pyro_webapi::perf::script::ScriptSpan::begin(
+            &w.target.page,
+            scope,
+            pyro_webapi::perf::script::ScriptKind::UserCallback,
+            pyro_webapi::perf::script::Invoker::Fixed("FrameRequestCallback"),
+            Some(f),
+        );
+        let called = f.call(None, &[now]);
+        drop(span);
+        if let Err(e) = called {
             report_in_callback_realm(scope, Some(f), &e);
         }
     }

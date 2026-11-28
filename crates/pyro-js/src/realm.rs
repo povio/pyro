@@ -922,6 +922,17 @@ impl Realm {
         !ctx.is_null() && crate::engine::entered_since_reset(ctx as sys::JSContextRef)
     }
 
+    /// The long (5 ms or more) native promise settlements into this realm since the embedder last
+    /// called [`crate::reset_entered`], taken: the continuations promise reactions ran
+    /// ([`crate::SettleSpan`]).
+    pub fn take_settle_spans(&self) -> Vec<crate::SettleSpan> {
+        let ctx = self.inner.ctx.get();
+        if ctx.is_null() {
+            return Vec::new();
+        }
+        crate::engine::take_settle_spans(ctx as sys::JSContextRef)
+    }
+
     pub fn name(&self) -> &str {
         &self.inner.name
     }
@@ -1967,6 +1978,16 @@ impl<'s> Scope<'s> {
         call.call(None, &[callback.value(), self.undefined()])
     }
 
+    /// A function's own `name` as a data property (`""` for an accessor, a Proxy or no function):
+    /// no page script runs to read it.
+    pub fn function_name(&self, f: Object<'_>) -> String {
+        if !f.is_function() || f.value().has_proxy_target().unwrap_or(false) {
+            return String::new();
+        }
+        let Ok(helper) = self.realm.cached_helper(self, "functionName") else { return String::new() };
+        helper.call(None, &[f.value()]).ok().and_then(|v| v.as_string()).unwrap_or_default()
+    }
+
     /// Runs `f` inside a JavaScript frame (a helper calls it), so the
     /// microtasks the callbacks it invokes queue run when the frame returns,
     /// not after each callback (JavaScriptCore performs a checkpoint when the
@@ -2922,10 +2943,12 @@ impl Deferred {
     }
 
     pub fn resolve(&self, scope: &Scope<'_>, value: Value<'_>) -> JsResult<()> {
-        self.resolve.get(scope).as_object().expect("resolve").call(None, &[value]).map(|_| ())
+        let f = self.resolve.get(scope).as_object().expect("resolve");
+        crate::engine::timed_settle(scope.ctx, false, || f.call(None, &[value]).map(|_| ()))
     }
     pub fn reject(&self, scope: &Scope<'_>, value: Value<'_>) -> JsResult<()> {
-        self.reject.get(scope).as_object().expect("reject").call(None, &[value]).map(|_| ())
+        let f = self.reject.get(scope).as_object().expect("reject");
+        crate::engine::timed_settle(scope.ctx, true, || f.call(None, &[value]).map(|_| ()))
     }
 }
 

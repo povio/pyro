@@ -801,8 +801,72 @@ fn note_entered(ctx: sys::JSContextRef) {
 /// Forgets which contexts were entered ([`Realm::entered_since_reset`]): the embedder calls it
 /// at the boundaries of the units of work it attributes script to (event-loop tasks).
 pub fn reset_entered() {
+    let _ = SETTLES.try_with(|list| list.borrow_mut().clear());
     let _ = ENTERED_LAST.try_with(|last| last.set(0));
     let _ = ENTERED.try_with(|list| list.borrow_mut().clear());
+}
+
+/// Whether JavaScript is running on this thread under a native-to-JavaScript entry (a script, a
+/// callback or a promise settlement the embedder started): a call made now is nested in it, not an
+/// entry point of its own (Long Animation Frames records only entry points).
+pub fn in_script() -> bool {
+    !callback_tls().entry.get().is_null()
+}
+
+/// A promise settled natively (a `Deferred` resolved or rejected from outside script): the
+/// reactions it queued ran when the call returned (JavaScriptCore's microtask checkpoint), so the
+/// span is the time of the continuation, which Long Animation Frames report as a
+/// `resolve-promise` / `reject-promise` script. Only spans of [`SETTLE_SPAN_MIN`] or more are kept.
+#[derive(Clone, Copy)]
+pub struct SettleSpan {
+    pub reject: bool,
+    pub start: std::time::Instant,
+    pub end: std::time::Instant,
+}
+
+/// The shortest settle span kept (Long Animation Frames drop scripts under 5 ms).
+const SETTLE_SPAN_MIN: std::time::Duration = std::time::Duration::from_millis(5);
+/// The most spans kept between two [`reset_entered`] calls.
+const SETTLE_SPANS_MAX: usize = 32;
+
+thread_local! {
+    static SETTLES: RefCell<Vec<(usize, SettleSpan)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Runs a native promise settlement `f` in context `ctx`, keeping its span when it is an entry
+/// point and took long enough.
+pub(crate) fn timed_settle<R>(ctx: sys::JSContextRef, reject: bool, f: impl FnOnce() -> R) -> R {
+    if in_script() {
+        return f();
+    }
+    let start = std::time::Instant::now();
+    let out = f();
+    let end = std::time::Instant::now();
+    if end.saturating_duration_since(start) >= SETTLE_SPAN_MIN {
+        let _ = SETTLES.try_with(|list| {
+            let mut list = list.borrow_mut();
+            if list.len() < SETTLE_SPANS_MAX {
+                list.push((ctx as usize, SettleSpan { reject, start, end }));
+            }
+        });
+    }
+    out
+}
+
+/// Takes the settle spans of context `ctx` (see [`SettleSpan`]).
+pub(crate) fn take_settle_spans(ctx: sys::JSContextRef) -> Vec<SettleSpan> {
+    let ctx = ctx as usize;
+    SETTLES
+        .try_with(|list| {
+            let mut list = list.borrow_mut();
+            if list.is_empty() {
+                return Vec::new();
+            }
+            let (mine, rest): (Vec<_>, Vec<_>) = list.drain(..).partition(|(c, _)| *c == ctx);
+            *list = rest;
+            mine.into_iter().map(|(_, span)| span).collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Whether native code entered any context since [`reset_entered`]: one thread-local length read, no

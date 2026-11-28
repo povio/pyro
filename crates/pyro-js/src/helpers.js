@@ -543,6 +543,14 @@
     setName(fn, name) {
       try { defineProperty(fn, 'name', { __proto__: null, value: name }); } catch (_) {}
     },
+    // The own `name` data property of a function ('' for an accessor or a non-string): Long Animation
+    // Frames' sourceFunctionName, read without running page script (the caller excludes Proxies).
+    functionName(fn) {
+      try {
+        const d = reflectGOPD(fn, 'name');
+        return d && typeof d.value === 'string' ? d.value : '';
+      } catch (_) { return ''; }
+    },
     then(value, onFulfilled, onRejected) {
       apply(promiseThen, value === undefined ? microtaskSeed : promiseResolve(value), [onFulfilled, onRejected]);
     },

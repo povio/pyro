@@ -682,6 +682,15 @@ pub type GeometrySourceFactory = Rc<dyn Fn() -> Rc<dyn GeometrySource>>;
 
 thread_local! {
     static GEOMETRY_SOURCE: RefCell<Option<GeometrySourceFactory>> = const { RefCell::new(None) };
+    /// Microseconds this thread spent bringing a geometry source up to its document (style and
+    /// layout): Long Animation Frames' `forcedStyleAndLayoutDuration` is the share a script made.
+    static SYNC_MICROS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Microseconds all geometry-source syncs of this thread took so far; the difference around a
+/// script is the style and layout work it forced.
+pub fn sync_micros() -> u64 {
+    SYNC_MICROS.with(|t| t.get())
 }
 
 /// Installs the factory of geometry sources for this thread's new documents.
@@ -805,12 +814,14 @@ impl Layout {
             }
         }
         if self.external_synced.get() != Some(key) || source.layout_stale() || self.style.animations_changed_for_layout() {
+            let started = std::time::Instant::now();
             self.style.before_recalc(dom);
             source.sync(dom, self);
             self.external_synced.set(Some(key));
             self.syncs.set(self.syncs.get() + 1);
             self.style.engine_synced(dom);
             self.style.animations_laid_out();
+            SYNC_MICROS.with(|t| t.set(t.get().saturating_add(started.elapsed().as_micros() as u64)));
             if self.mobile.is_some() {
                 // Blink's contents size is whole px (`LayoutView::DocumentRect`).
                 self.contents_width.set(source.document_size().map(|(w, _)| w.round() as f32));

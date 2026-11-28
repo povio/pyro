@@ -5639,7 +5639,18 @@ impl Browser {
             dom.set_executing_classic_script(element.node);
             pyro_webapi::trusted_types::sync_compile_strings(&scope, dom);
         }
+        // Long Animation Frames: the script is an entry point named by its URL.
+        let span = bindings.as_deref().map(|dom| {
+            pyro_webapi::perf::script::ScriptSpan::begin(
+                dom,
+                &scope,
+                pyro_webapi::perf::script::ScriptKind::ClassicScript,
+                pyro_webapi::perf::script::Invoker::Url(url),
+                None,
+            )
+        });
         eval_and_report(&scope, text, url, i32::try_from(line).unwrap_or(i32::MAX));
+        drop(span);
         if let Some(dom) = &bindings {
             dom.set_current_script(outer);
         }
@@ -6125,6 +6136,16 @@ impl Browser {
 /// promise's rejection, so after the microtasks the evaluation queued (it
 /// runs inside a microtask, where they do not drain on return).
 fn run_module_graph(scope: &pyro_js::Scope<'_>, bindings: Option<&Rc<pyro_webapi::PageDom>>, url: &str, reported_error: Rc<dyn Fn()>) {
+    // Long Animation Frames: the module's evaluation (and the microtasks after it) is one entry.
+    let _span = bindings.map(|dom| {
+        pyro_webapi::perf::script::ScriptSpan::begin(
+            dom,
+            scope,
+            pyro_webapi::perf::script::ScriptKind::ModuleScript,
+            pyro_webapi::perf::script::Invoker::Url(url),
+            None,
+        )
+    });
     let evaluated = match bindings {
         Some(dom) => dom.with_destructive_writes_ignored(|| scope.link_and_evaluate_module(url)),
         None => scope.link_and_evaluate_module(url),
@@ -6339,11 +6360,19 @@ pub(crate) fn prepare_inserted_script(frame: &crate::Frame, node: NodeId) {
     let outer = bindings.current_script();
     bindings.set_executing_classic_script(node);
     pyro_webapi::trusted_types::sync_compile_strings(&scope, &bindings);
+    let span = pyro_webapi::perf::script::ScriptSpan::begin(
+        &bindings,
+        &scope,
+        pyro_webapi::perf::script::ScriptKind::ClassicScript,
+        pyro_webapi::perf::script::Invoker::Url(&frame.base_url),
+        None,
+    );
     realm.reenter_native_callback_hook(|| {
         if let Err(e) = scope.eval(&text, Some(&frame.base_url), line) {
             scope.report_exception(&e);
         }
     });
+    drop(span);
     bindings.set_current_script(outer);
 }
 

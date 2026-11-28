@@ -683,6 +683,15 @@ impl ListenerInvoker for Invoker<'_> {
         let in_shadow = self.in_shadow.contains(&current);
         let mut swapped: Option<Option<Value<'_>>> = None;
         let mut ev_root: Option<Value<'_>> = None;
+        // Long Animation Frames' script entry of this listener (the call and the microtask
+        // checkpoint it ends with; the exception report below is not part of it).
+        let span = crate::perf::script::ScriptSpan::begin(
+            self.page,
+            &s,
+            crate::perf::script::ScriptKind::EventListener,
+            crate::perf::script::Invoker::Listener { event: &**self.event, target: current, this: Some(this) },
+            Some(owner),
+        );
         let result = (|| -> JsResult<()> {
             let ev = wrap_event(&s, self.event)?;
             ev_root = Some(ev.value());
@@ -713,6 +722,7 @@ impl ListenerInvoker for Invoker<'_> {
             }
             Ok(())
         })();
+        drop(span);
         // The exception is reported while the event is still the current
         // one: the `error` event's listeners see it as `window.event`.
         if let Err(e) = result {

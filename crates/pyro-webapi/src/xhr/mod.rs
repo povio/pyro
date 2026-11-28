@@ -733,6 +733,8 @@ impl Xhr {
         let deadline = Instant::now() + timeout.unwrap_or(SYNC_WAIT).min(SYNC_WAIT);
         let watch = page.xhr_state.sync_watch.borrow().is_some();
         let mut timed_out = false;
+        // The script is paused while it waits (Long Animation Frames' `pauseDuration`).
+        let paused_from = Instant::now();
         let (head, bytes, terminal, chunks, frontier) = loop {
             let snapshot = wire.lock().unwrap().snapshot();
             if snapshot.2.is_some() {
@@ -763,6 +765,7 @@ impl Xhr {
                 }
             }
         };
+        crate::perf::script::note_pause(paused_from.elapsed());
         self.visible_chunks.set(chunks);
         page.network_delivery(id, frontier);
         if let Some(head) = head {

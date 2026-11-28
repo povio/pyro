@@ -173,6 +173,7 @@ pub mod loaf;
 pub mod longtask;
 pub mod paint;
 pub mod scan;
+pub mod script;
 pub mod shift;
 pub mod softnav;
 pub mod timeline;

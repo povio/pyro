@@ -19,12 +19,12 @@
 //! first task is more than [`GAP_MS`] before the update began is an earlier frame that never got
 //! to render (it was short): the update starts a new one.
 //!
-//! `scripts` is always empty: the engine has no hook that tells which function a task, a
-//! callback or a listener ran (`PerformanceScriptTiming` needs the invoker, source URL and
-//! function), and an invoker or duration made up from the event target alone would be a guess.
-//! `forcedStyleAndLayoutDuration` and `pauseDuration` hang off those entries, so they are absent
-//! too. Frames of invisible documents are not told apart (the engine has no visibility notion
-//! here), and an event loop spun by a nested task counts as a part of its outer task.
+//! `scripts`: the entry points of script of the frame that took 5 ms or more (`perf/script.rs`:
+//! listeners, timers, animation frame callbacks, scripts, promise reactions of natively settled
+//! promises), recorded by the code that calls into JavaScript with `ScriptSpan` and kept here
+//! until the frame closes. Frames of invisible documents are not told apart (the engine has no
+//! visibility notion here), and an event loop spun by a nested task counts as a part of its outer
+//! task.
 //!
 //! Cost with the module enabled and no observer: a task that ran no script costs one thread-local
 //! length read (`pyro_js::entered_any`) in `Browser::task_finished`, no document is visited and
@@ -40,6 +40,7 @@ use pyro_js::{ClassDef, IdentityKey, JsClass, JsResult, Scope, Value};
 use crate::page::PageDom;
 use crate::performance::{PerformanceEntry, PerformanceEntryData};
 
+use super::script::{self, ScriptRecord, MAX_SCRIPTS};
 use super::timeline::{self, TimelineEntry};
 use super::{FrameInfo, LONG_TASK_MS};
 
@@ -72,6 +73,8 @@ struct Inner {
     first_ui: Option<f64>,
     /// A rendering update was asked for the open frame.
     requested: bool,
+    /// The scripts (5 ms or more) that ran since the last frame closed, in the order they ended.
+    scripts: Vec<ScriptRecord>,
 }
 
 impl Inner {
@@ -86,6 +89,14 @@ pub struct LoafState {
     inner: RefCell<Inner>,
 }
 
+/// A script of `page`'s document ended (`perf/script.rs`): kept for the frame it is part of.
+pub(super) fn push_script(page: &PageDom, record: ScriptRecord) {
+    let mut st = page.timeline().loaf.inner.borrow_mut();
+    if st.scripts.len() < MAX_SCRIPTS {
+        st.scripts.push(record);
+    }
+}
+
 /// A trusted UI event (pointer, mouse, key, input) was processed at `time_stamp` (its `timeStamp`):
 /// the open frame's `firstUIEventTimestamp` if it has none. Called from `perf/event.rs`.
 pub(super) fn note_ui_event(page: &PageDom, time_stamp: f64) {
@@ -97,7 +108,7 @@ pub(super) fn is_untimed_ui_event(ty: &str) -> bool {
     matches!(ty, "pointermove" | "mousemove")
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Frame {
     start: f64,
     duration: f64,
@@ -106,6 +117,7 @@ struct Frame {
     blocking: f64,
     first_ui: f64,
     presentation: f64,
+    scripts: Rc<Vec<ScriptRecord>>,
 }
 
 impl TimelineEntry for Frame {
@@ -120,7 +132,7 @@ impl TimelineEntry for Frame {
     }
     fn wrap<'s>(&self, s: &Scope<'s>, key: IdentityKey) -> JsResult<Value<'s>> {
         let base = PerformanceEntryData::new("long-animation-frame", "long-animation-frame", self.start, self.duration);
-        Ok(s.wrap::<PerformanceLongAnimationFrameTiming>(FrameData { base, frame: *self }, Some(key))?.value())
+        Ok(s.wrap::<PerformanceLongAnimationFrameTiming>(FrameData { base, frame: self.clone() }, Some(key))?.value())
     }
 }
 
@@ -145,7 +157,7 @@ impl JsClass for PerformanceLongAnimationFrameTiming {
         def.getter("firstUIEventTimestamp", |s, d| Ok(s.number(d.frame.first_ui)));
         def.getter("paintTime", |s, d| Ok(s.number(d.frame.start + d.frame.duration)));
         def.getter("presentationTime", |s, d| Ok(s.number(d.frame.presentation)));
-        def.getter_this("scripts", |s, _d, this| scripts(s, this));
+        def.getter_this("scripts", |s, d, this| scripts(s, &d.frame, this));
         def.method_this("toJSON", 0, |s, d, this, _a| {
             let f = &d.frame;
             let o = s.object();
@@ -159,18 +171,18 @@ impl JsClass for PerformanceLongAnimationFrameTiming {
             o.set("firstUIEventTimestamp", s.number(f.first_ui))?;
             o.set("paintTime", s.number(f.start + f.duration))?;
             o.set("presentationTime", s.number(f.presentation))?;
-            o.set("scripts", scripts(s, this)?)?;
+            o.set("scripts", scripts(s, f, this)?)?;
             Ok(o.value())
         });
     }
 }
 
-/// `scripts`: the frozen empty array (one per wrapper, [SameObject]); see the module docs.
-fn scripts<'s>(s: &Scope<'s>, this: pyro_js::Object<'s>) -> JsResult<Value<'s>> {
+/// `scripts`: the frozen array of the frame's scripts (one per wrapper, [SameObject]).
+fn scripts<'s>(s: &Scope<'s>, frame: &Frame, this: pyro_js::Object<'s>) -> JsResult<Value<'s>> {
     if let Some(list) = s.get_hidden(this, SCRIPTS_KEY)?.filter(|v| !v.is_undefined()) {
         return Ok(list);
     }
-    let list = s.frozen_array(&[])?;
+    let list = script::wrap_scripts(s, &frame.scripts)?;
     s.set_hidden(this, SCRIPTS_KEY, list)?;
     Ok(list)
 }
@@ -178,6 +190,7 @@ fn scripts<'s>(s: &Scope<'s>, this: pyro_js::Object<'s>) -> JsResult<Value<'s>> 
 /// Registers the module's classes (`JsClass`es); called once per engine when ENABLED.
 pub fn register(engine: &pyro_js::Engine) {
     engine.register::<PerformanceLongAnimationFrameTiming>();
+    engine.register::<script::PerformanceScriptTiming>();
 }
 
 /// A task of the event loop ended; called when ENABLED, for every document.
@@ -186,6 +199,8 @@ pub fn on_task(page: &Rc<PageDom>, task: &super::TaskInfo) {
     if task.is_nested() || page.is_disposed() || !super::longtask::ran_script(page) {
         return;
     }
+    // The long promise reactions this task ran (natively settled promises: `scripts`).
+    settled_scripts(page);
     let ask = {
         let mut st = page.timeline().loaf.inner.borrow_mut();
         // The task that ran a frame's update started before that frame closed.
@@ -193,11 +208,16 @@ pub fn on_task(page: &Rc<PageDom>, task: &super::TaskInfo) {
             return;
         }
         if st.frame_start.is_some() && task.start - st.last_end > GAP_MS {
+            // The abandoned frame's scripts go with it; this task's stay.
+            let mut kept = std::mem::take(&mut st.scripts);
+            kept.retain(|r| r.start >= task.start - SCRIPT_EPSILON_MS);
             st.discard();
+            st.scripts = kept;
         }
         let start = match st.frame_start {
             Some(start) => start,
             None => {
+                st.scripts.retain(|r| r.start >= task.start - SCRIPT_EPSILON_MS);
                 // A UI event of this very task (noted while it ran) belongs to the new frame.
                 st.first_ui = st.first_ui.filter(|t| *t >= task.start);
                 st.frame_start = Some(task.start);
@@ -218,6 +238,37 @@ pub fn on_task(page: &Rc<PageDom>, task: &super::TaskInfo) {
     }
 }
 
+/// Clock quantization (0.1 ms) and the time between a task's start and its first script.
+const SCRIPT_EPSILON_MS: f64 = 1.0;
+
+/// The 5 ms or longer promise settlements of the task that ended (`pyro_js::SettleSpan`) as
+/// `resolve-promise` / `reject-promise` scripts: the reactions ran when the settling call returned.
+fn settled_scripts(page: &PageDom) {
+    let realms: Vec<_> = page.realms.borrow().values().filter_map(|r| r.upgrade()).collect();
+    let mut spans = Vec::new();
+    for realm in realms {
+        spans.extend(realm.take_settle_spans());
+    }
+    let Some(clock) = (!spans.is_empty()).then(|| page.clock_for_entries()).flatten() else { return };
+    for span in spans {
+        let (start, end) = (clock(span.start), clock(span.end));
+        push_script(
+            page,
+            ScriptRecord {
+                kind: if span.reject { script::ScriptKind::RejectPromise } else { script::ScriptKind::ResolvePromise },
+                invoker: if span.reject { "Promise.catch" } else { "Promise.then" }.to_owned(),
+                source_url: String::new(),
+                function_name: String::new(),
+                char_position: -1,
+                start,
+                duration: end - start,
+                pause: 0.0,
+                forced_style_and_layout: 0.0,
+            },
+        );
+    }
+}
+
 /// The end of a rendering update of `page`'s document: closes the open frame.
 pub fn on_frame(page: &Rc<PageDom>, frame: &FrameInfo) {
     let long = {
@@ -233,6 +284,8 @@ pub fn on_frame(page: &Rc<PageDom>, frame: &FrameInfo) {
             // No task before the update that ran script: the update alone is the frame.
             None => (frame.render_start, (render - LONG_TASK_MS).max(0.0), None),
         };
+        let mut scripts = std::mem::take(&mut st.scripts);
+        scripts.retain(|r| r.start >= start - SCRIPT_EPSILON_MS);
         st.discard();
         st.closed_until = frame.presented;
         let duration = (frame.paint_time - start).max(0.0);
@@ -244,6 +297,7 @@ pub fn on_frame(page: &Rc<PageDom>, frame: &FrameInfo) {
             blocking,
             first_ui: first_ui.unwrap_or(0.0),
             presentation: frame.presented,
+            scripts: Rc::new(scripts),
         })
     };
     if let Some(long) = long {
