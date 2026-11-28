@@ -1014,6 +1014,10 @@ pub struct Browser {
     /// The Document-Isolation-Policy of the document a frame's navigation is about to commit
     /// (`Browser::commit_document` takes it).
     isolation_next: Option<(FrameKey, u8)>,
+    /// The frame whose next commit follows a redirect chain that left its final origin (set by the
+    /// loader right before the commit, taken by `commit_document`): the navigation starts no
+    /// cross-document view transition and its `pageswap` has no activation.
+    cross_origin_redirect_next: Option<FrameKey>,
     /// The CSP `sandbox` flags the next document committed in this frame takes besides its
     /// response's (a `javascript:` result: those of the document it replaces, whose policies it
     /// has), taken by that commit.
@@ -1410,6 +1414,7 @@ impl BrowserThread {
             csp_inherit_next: None,
             popup_allowlist_guards: Vec::new(),
             isolation_next: None,
+            cross_origin_redirect_next: None,
             csp_sandbox_next: None,
             blank_initiator: None,
             document_rules: Default::default(),
@@ -2765,32 +2770,50 @@ impl Browser {
 
     /// HTML `pageswap` at the active document of `frame`, which a cross-document navigation to
     /// `url` (of origin `origin`) is about to replace. Its activation is null for a navigation to
-    /// another origin; an about:blank or srcdoc document takes its creator's origin, as the one it
-    /// replaces did. (Pyro does not track the origins of a navigation's redirects: a cross-origin
-    /// redirect back to the same origin still gets an activation.)
-    fn fire_page_swap(&mut self, frame: FrameKey, url: &str, history: HistoryHandling, origin: &str) {
+    /// another origin or one that went through a cross-origin redirect (`cross_redirect`); an
+    /// about:blank or srcdoc document takes its creator's origin, as the one it replaces did.
+    ///
+    /// A same-origin push, replace or traversal (no reload) away from a revealed document that opts
+    /// in with `@view-transition` also starts the outbound view transition (css-view-transitions-2):
+    /// the event carries it, and the old state it captured is returned for the new document.
+    fn fire_page_swap(
+        &mut self, frame: FrameKey, url: &str, history: HistoryHandling, origin: &str, cross_redirect: bool,
+    ) -> Option<pyro_webapi::lifecycle::Outbound> {
         if self.pageswap_fired.take() == Some(frame) {
-            return;
+            return None;
         }
-        let Some((dom, old_origin, realm)) = self.doc(frame).and_then(|d| {
+        let (dom, old_origin, realm) = self.doc(frame).and_then(|d| {
             Some((d.main_frame.page_dom.clone()?, d.main_frame.origin.clone(), d.main_frame.main_realm().cloned()?))
-        }) else {
-            return;
-        };
-        let same_origin = matches!(url, "about:blank" | "about:srcdoc") || (old_origin != "null" && old_origin == origin);
+        })?;
+        let local = matches!(url, "about:blank" | "about:srcdoc");
+        let same_origin = local || (old_origin != "null" && old_origin == origin && !cross_redirect);
         let ty = match history {
             HistoryHandling::Push => "push",
             HistoryHandling::Replace => "replace",
             HistoryHandling::Traverse => "traverse",
             HistoryHandling::Reload => "reload",
         };
-        pyro_webapi::lifecycle::page_swap(&dom, || {
-            if !same_origin {
-                return None;
-            }
-            let scope = realm.scope().ok()?;
-            window::navigation_activation(&scope, ty, url)
-        });
+        // (A document that replaces its own about:blank or a reload keeps no old state to show.)
+        let transitions = same_origin && !local && history != HistoryHandling::Reload;
+        let scope = realm.scope().ok();
+        let outbound = pyro_webapi::lifecycle::page_swap(
+            &dom,
+            scope.as_ref().filter(|_| transitions),
+            transitions.then_some(old_origin.as_str()),
+            || {
+                if !same_origin {
+                    return None;
+                }
+                let scope = realm.scope().ok()?;
+                window::navigation_activation(&scope, ty, url)
+            },
+            || {
+                if let Ok(scope) = realm.scope() {
+                    window::flush_frame_callbacks(&scope, self);
+                }
+            },
+        );
+        outbound
     }
 
     /// HTML "unload a document and its descendants" for the active document
@@ -2833,7 +2856,8 @@ impl Browser {
         let required_csp = self.doc_mut(page).and_then(|mut p| p.committing_required_csp.take());
         let csp_sandbox = self.doc_mut(page).and_then(|mut p| p.committing_csp_sandbox.take());
         // `pageswap` at the document being replaced, then it (and its frames) unloads.
-        self.fire_page_swap(page, &opts.url, history, origin);
+        let cross_redirect = self.cross_origin_redirect_next.take() == Some(page);
+        let outbound = self.fire_page_swap(page, &opts.url, history, origin, cross_redirect);
         let unload_start = clock::now();
         self.unload_documents(page);
         let unload_span = (unload_start, clock::now());
@@ -2915,6 +2939,15 @@ impl Browser {
         // Sub-resources of an external layout engine resolve against the
         // document's base (a srcdoc document inherits its parent's).
         page_dom.set_base_url(&base_url);
+        // The old state of an outbound view transition goes to a document of the same origin only
+        // (never an opaque one: a CSP-sandboxed response, a sandboxed frame's): its images are
+        // script-readable there, through the transition pseudo-elements' computed style and
+        // `getAnimations`.
+        if let Some(outbound) = outbound {
+            if actual_origin != "null" && !sandbox.opaque && actual_origin == outbound.origin() {
+                page_dom.set_inbound_transition(outbound);
+            }
+        }
         if let Some(previous) = self.doc(page).map(|p| p.main_frame.loader_id.clone()) {
             self.forget_network_activity(page, &previous);
         }

@@ -350,6 +350,131 @@ fn view_transition_failed_child_jobs_cannot_retry_or_deny_top() {
     assert_eq!(quota.reserve_job(false).unwrap().remaining.lock().unwrap().work, (1 << 18) - cost);
 }
 
+/// How long a document's captured old state waits for the document its navigation commits to be
+/// revealed (css-view-transitions-2 skips an outbound transition that the new document does not
+/// reveal in time; Chrome waits 4 s).
+const INBOUND_WAIT: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// The old state of a document whose navigation started an outbound cross-document view
+/// transition, handed to the document the navigation commits (`PageDom::set_inbound_transition`).
+/// It holds the captured images (bounded by the old document's reservation, which it outlives).
+pub struct Outbound {
+    old: Boxes,
+    /// The old document's snapshot containing block.
+    size: (u32, u32),
+    /// The origin of the old document: only a document of this origin takes the state.
+    origin: String,
+    created: std::time::Instant,
+}
+
+impl Outbound {
+    pub fn origin(&self) -> &str {
+        &self.origin
+    }
+}
+
+/// The document's resolved `@view-transition` rule (`(navigation is auto, types)`).
+fn rule_of(page: &PageDom) -> Option<(bool, Vec<String>)> {
+    let dom = page.dom.borrow();
+    let layout = page.layout();
+    let rule = layout.synced_geometry_source(&dom)?.view_transition_rule();
+    rule
+}
+
+/// The types of the outbound transition `page`'s document starts when a cross-document navigation
+/// replaces it, `None` when it starts none: it must be revealed (a document the user never saw
+/// has no state to transition from), visible and run script, and its rule must opt in.
+pub fn outbound_types(page: &PageDom) -> Option<Vec<String>> {
+    if !page.is_revealed() || page.is_hidden() || page.is_disposed() || page.scripting_disabled() { return None; }
+    let (auto, types) = rule_of(page)?;
+    auto.then_some(types)
+}
+
+/// The `ViewTransition` of a `pageswap` event (css-view-transitions-2 "setup the outbound
+/// transition"): created before the event, so its listeners can read `types` or skip it. `None`:
+/// the document admits no more transitions.
+pub fn start_outbound(s: &Scope<'_>, page: &Rc<PageDom>, types: &[String]) -> Option<pyro_js::Persistent> {
+    let document = page.document();
+    let root = page.dom.borrow().document_element(document).ok().flatten()?;
+    let scope = crate::node::wrap_node(s, page, document).ok()?.value();
+    let root = crate::node::wrap_node(s, page, root).ok()?.value();
+    let types: Vec<_> = types.iter().map(|ty| s.string(ty)).collect();
+    let types = s.array(&types).ok()?.value();
+    let transition = MODULE.helper(s, page, "startOutbound", &[scope, root, types]).ok()?;
+    transition.as_object().map(|_| pyro_js::Persistent::new(s, transition))
+}
+
+/// Captures the old state of the document once `pageswap`'s listeners ran (step "capture the old
+/// state"), and takes it from the document's captures for the next document. `None`: script skipped
+/// the transition, or the state cannot be captured.
+pub fn finish_outbound(s: &Scope<'_>, page: &Rc<PageDom>, transition: &pyro_js::Persistent, origin: &str) -> Option<Outbound> {
+    if !MODULE.helper(s, page, "captureOutbound", &[transition.get(s)]).ok()?.to_bool() { return None; }
+    let key = pyro_dom::snapshot::render_key(page.document());
+    let mut captures = page.transition_captures.borrow_mut();
+    let map = captures.as_mut()?;
+    let record = map.remove(&key)?;
+    if map.is_empty() { *captures = None; }
+    // (The old document's reservation goes with `record`: the images stay, bounded by it.)
+    let (old, size) = (record.old.clone(), record.size?);
+    Some(Outbound { old, size, origin: origin.to_owned(), created: std::time::Instant::now() })
+}
+
+/// Installs `from` as the old state of the document's own transition (the scope's capture).
+fn adopt(page: &Rc<PageDom>, from: &Outbound) -> bool {
+    let key = pyro_dom::snapshot::render_key(page.document());
+    let mut captures = page.transition_captures.borrow_mut();
+    if captures.as_ref().is_some_and(|map| map.contains_key(&key)) { return false; }
+    let Some(mut record) = admit(page.clone(), captures.as_ref().map_or(0, |map| map.len())) else { return false };
+    let pixels: u64 = from.old.iter().filter_map(|item| item.rgba.as_ref()).map(|img| img.len() as u64 / 4).sum();
+    let Some(reservation) = Arc::get_mut(&mut record.reservation) else { return false };
+    // The images count against this document's budget like ones it captured itself.
+    let limit: u64 = if reservation.child { 3 << 22 } else { 1 << 24 };
+    {
+        let mut used = reservation.quota.used.lock().unwrap();
+        if used.pixels + pixels > limit { return false; }
+        used.pixels += pixels;
+    }
+    reservation.pixels = pixels;
+    // The old boxes name elements of the old document: their keys mean nothing here (they could
+    // name an unrelated element of this one), so each gets a key no element has.
+    record.old = from.old.iter().enumerate().map(|(i, item)| { let mut item = item.clone(); item.key = u64::MAX - i as u64; item }).collect::<Vec<_>>().into();
+    record.size = Some(from.size);
+    captures.get_or_insert_with(Default::default).insert(key, record);
+    true
+}
+
+/// The `ViewTransition` of a `pagereveal` event (css-view-transitions-2 "setup the inbound
+/// transition"): the old document's state, when it is not stale, the document opts in and shows.
+/// The caller made sure the old document was of this document's origin.
+pub fn start_inbound(s: &Scope<'_>, page: &Rc<PageDom>, from: Outbound) -> Option<pyro_js::Persistent> {
+    if from.created.elapsed() > INBOUND_WAIT || page.is_hidden() { return None; }
+    let (auto, types) = rule_of(page)?;
+    if !auto || !adopt(page, &from) { return None; }
+    let document = page.document();
+    let started = (|| {
+        let root = page.dom.borrow().document_element(document).ok().flatten()?;
+        let scope = crate::node::wrap_node(s, page, document).ok()?.value();
+        let root = crate::node::wrap_node(s, page, root).ok()?.value();
+        let types: Vec<_> = types.iter().map(|ty| s.string(ty)).collect();
+        let types = s.array(&types).ok()?.value();
+        let transition = MODULE.helper(s, page, "startInbound", &[scope, root, types]).ok()?;
+        transition.as_object().map(|_| pyro_js::Persistent::new(s, transition))
+    })();
+    if started.is_none() {
+        let key = pyro_dom::snapshot::render_key(document);
+        if let Some(map) = page.transition_captures.borrow_mut().as_mut() { map.remove(&key); }
+    }
+    started
+}
+
+/// After `pagereveal`'s listeners ran: the inbound transition's update callback is done and its
+/// new state is captured.
+pub fn reveal_done(s: &Scope<'_>, page: &Rc<PageDom>, transition: &pyro_js::Persistent) {
+    if let Err(e) = MODULE.helper(s, page, "revealed", &[transition.get(s)]) {
+        s.report_exception(&e);
+    }
+}
+
 pub(crate) fn scope_id(node: &crate::node::NodeData) -> pyro_dom::NodeId {
     let dom = node.page().dom.borrow();
     dom.owner_document(node.id).ok().flatten().filter(|&doc| dom.document_element(doc).ok().flatten() == Some(node.id)).unwrap_or(node.id)

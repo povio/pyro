@@ -1031,6 +1031,17 @@ fn defer_frame_until_unblocked(scope: &Scope<'_>, w: &WindowData) {
     }));
 }
 
+/// The rendering update that follows a `pageswap`: the window's pending animation frame callbacks
+/// run now, before the old state of an outbound view transition is captured (a document with
+/// none costs one check).
+pub(crate) fn flush_frame_callbacks(scope: &Scope<'_>, browser: &Browser) {
+    let Some(w) = scope.global_data::<Window>() else { return };
+    if w.animation.borrow().callbacks.is_empty() {
+        return;
+    }
+    run_animation_frame(scope, browser);
+}
+
 /// HTML "prerendering": a document that is prerendering has no rendering opportunity, so its
 /// animation frame callbacks wait (and `pagereveal` does not fire) until it is activated, when
 /// the embedder asks for the frame they need ([`resume_frames`]).
@@ -1057,7 +1068,7 @@ fn run_animation_frame(scope: &Scope<'_>, browser: &Browser) {
     w.target.page.set_timeline_time(now_ms);
     // HTML "update the rendering": a document's first rendering update reveals it (`pagereveal`),
     // then autofocus candidates flush before the scroll steps.
-    pyro_webapi::lifecycle::reveal(&w.target.page);
+    pyro_webapi::lifecycle::reveal(&w.target.page, scope);
     // (Not while a script-blocking style sheet is pending: step 1 of "flush autofocus candidates";
     // `Browser::stylesheets_changed` asks for the frame that flushes them once it is gone.)
     if !w.frame_key().is_some_and(|key| browser.stylesheets_block_scripts(key)) {

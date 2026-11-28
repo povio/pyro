@@ -736,6 +736,10 @@ pub trait GeometrySource {
     fn set_transition_samples(&self, _root: u64, _values: &[(usize,usize,f64)]) -> bool { true }
     fn transition_animation_styles(&self, _root: u64) -> Option<Vec<(usize,String, style::servo_arc::Arc<style::properties::ComputedValues>)>> { Some(Vec::new()) }
     fn set_transition_boxes(&self, _root: u64, _old: &[TransitionBox], _new: &[TransitionBox]) -> bool { true }
+    /// The document's resolved `@view-transition` rule (css-view-transitions-2 "resolve the
+    /// view transition rule": the last one of the cascade, layers and media applied) as
+    /// `(navigation is auto, types)`; `None`: no rule.
+    fn view_transition_rule(&self) -> Option<(bool, Vec<String>)> { None }
     fn clear_transition_boxes(&self, _root: u64) {}
     /// Whether the painted subtree can participate in a named view transition.
     fn view_transition_names_valid(&self, _root: u64) -> bool { true }

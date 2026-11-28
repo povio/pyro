@@ -477,19 +477,31 @@ pub fn report_diagnostic(s: &Scope<'_>, error: &JsError) {
     page.error_reporting.set(was);
 }
 
+pub use crate::view_transition::Outbound;
+
 /// HTML "reveal" (update the rendering, before the animation frame callbacks): the first
 /// rendering update of a document fires `pagereveal` at its Window, once: a PageRevealEvent whose
-/// `viewTransition` is null (there are no view transitions here). A document that requests no
-/// animation frame gets one after its load when it listens ([`reveal_pending`]). Pyro has no
-/// back/forward cache, so no restored document is revealed again.
-pub fn reveal(page: &Rc<PageDom>) {
+/// `viewTransition` is the inbound cross-document view transition when the document was handed the
+/// old state of the document it replaced (`PageDom::set_inbound_transition`, of its origin) and
+/// opts in, else null. The transition's new state is captured right after the listeners ran, in the same
+/// update, before the animation frame callbacks (css-view-transitions-2 "setup the inbound
+/// transition"). A document that requests no animation frame gets one after its load when it
+/// listens ([`reveal_pending`]). Pyro has no back/forward cache, so no restored document is
+/// revealed again.
+pub fn reveal(page: &Rc<PageDom>, scope: &Scope<'_>) {
     // A prerendering document is revealed once it is activated.
     if page.is_prerendering() || page.revealed.replace(true) {
         return;
     }
+    let inbound = page.inbound_transition.take();
     let Some(w) = page.window_target() else { return };
     let ev = EventCore::trusted(page, EventInterface::PageRevealEvent, "pagereveal", false, false);
+    let transition = inbound.and_then(|from| crate::view_transition::start_inbound(scope, page, from));
+    ev.fields.borrow_mut().view_transition = transition.clone();
     fire(page, w, &ev);
+    if let Some(transition) = transition {
+        crate::view_transition::reveal_done(scope, page, &transition);
+    }
 }
 
 /// Whether the document is still to be revealed and its Window listens for `pagereveal`: the
@@ -499,24 +511,51 @@ pub fn reveal_pending(page: &PageDom) -> bool {
     !page.revealed.get()
         && !page.is_prerendering()
         && !page.is_disposed()
-        && page.window_target().is_some_and(|w| page.dom.try_borrow().is_ok_and(|dom| dom.has_listeners(w)))
+        && (page.has_inbound_transition()
+            || page.window_target().is_some_and(|w| page.dom.try_borrow().is_ok_and(|dom| dom.has_listeners(w))))
 }
 
 /// HTML `pageswap` at the Window of a document that a cross-document navigation is about to
 /// replace, before it unloads. `activation` makes the event's NavigationActivation (null for a
 /// navigation to another origin); it runs only when the Window has listeners, which is all the
 /// event costs otherwise.
-pub fn page_swap(page: &Rc<PageDom>, activation: impl FnOnce() -> Option<pyro_js::Persistent>) {
+///
+/// `outbound`: the origin of the document of a same-origin navigation (no cross-origin hop of its
+/// redirects) that may transition. When the document opts in (`@view-transition`) the event carries
+/// the outbound view transition, the old state is captured after the listeners ran (css-view-
+/// transitions-2 "setup the outbound transition"; also without a listener), after `before_capture`
+/// ran, and handed back for the document that replaces this one unless a listener skipped the
+/// transition.
+pub fn page_swap(
+    page: &Rc<PageDom>,
+    scope: Option<&Scope<'_>>,
+    outbound: Option<&str>,
+    activation: impl FnOnce() -> Option<pyro_js::Persistent>,
+    before_capture: impl FnOnce(),
+) -> Option<Outbound> {
     if page.is_disposed() || page.scripting_disabled() {
-        return;
+        return None;
     }
-    let Some(window) = page.window_target() else { return };
-    if !page.dom.try_borrow().is_ok_and(|dom| dom.has_listeners(window)) {
-        return;
+    let window = page.window_target()?;
+    let transition = match (scope, outbound) {
+        (Some(scope), Some(_)) => crate::view_transition::outbound_types(page)
+            .and_then(|types| crate::view_transition::start_outbound(scope, page, &types)),
+        _ => None,
+    };
+    if page.dom.try_borrow().is_ok_and(|dom| dom.has_listeners(window)) {
+        let ev = EventCore::trusted(page, EventInterface::PageSwapEvent, "pageswap", false, false);
+        {
+            let mut fields = ev.fields.borrow_mut();
+            fields.activation = activation();
+            fields.view_transition = transition.clone();
+        }
+        fire(page, window, &ev);
     }
-    let ev = EventCore::trusted(page, EventInterface::PageSwapEvent, "pageswap", false, false);
-    ev.fields.borrow_mut().activation = activation();
-    fire(page, window, &ev);
+    let (scope, origin, transition) = (scope?, outbound?, transition?);
+    // The rendering update that follows `pageswap` runs its animation frame callbacks before the
+    // old state is captured.
+    before_capture();
+    crate::view_transition::finish_outbound(scope, page, &transition, origin)
 }
 
 /// `popstate` at the window (history traversal / back-forward).

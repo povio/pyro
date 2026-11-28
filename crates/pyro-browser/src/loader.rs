@@ -4070,6 +4070,12 @@ impl Browser {
         // for Window reuse).
         let isolation = if is_local_scheme(&resource.url) { self.creator_isolation(page).unwrap_or(0) } else { resource.isolation_policy };
         self.isolation_next = Some((page, isolation));
+        // A redirect chain that left the origin it ended at never lends its document an old view
+        // transition state (Chrome: a "cross-origin redirect" navigation has none). The loader names
+        // each hop's origin in `coop` (none for a local-scheme document, which has no redirects).
+        if resource.coop.iter().any(|hop| hop.origin != origin) {
+            self.cross_origin_redirect_next = Some(page);
+        }
         let committed = self.commit_document(page, opts, loader_id.clone(), &origin, history, unreachable);
         if let Some(nav) = &nav {
             nav.set_incoming_fetch(None);

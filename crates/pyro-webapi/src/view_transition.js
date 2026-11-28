@@ -202,6 +202,38 @@
     promiseThen.call(st.updateDone.promise, () => st.finished.resolve(), (e) => st.finished.reject(e));
   }
 
+  // After the update callback: capture the new state, then run the transition's animations.
+  function animate(st) {
+    if (st.phase === 'done') return;
+    suppress(st, false);
+    // The new state is captured at the scope's own size.
+    if (st.marked) scopeState(st.scope, 1);
+    if (!capture(st)) return;
+    try { st.runs = transitionAnimations(st.root); } catch (_) { st.runs = null; }
+    if (!st.runs) { skip(st, new DOMException('Cannot animate transition boxes', 'InvalidStateError'), true); return; }
+    if (!native.sample(st.root, st.runs.sample())) { skip(st, abortError('Cannot sample transition boxes'), true); return; }
+    st.phase = 'animating';
+    st.readySettled = true;
+    st.ready.resolve();
+    let frames = 0;
+    later(function checkAnimations() {
+      if (st.phase !== 'animating') return;
+      const entries = transitionAnimations(st.root, true);
+      // The window was resized since the old state was captured: the transition is skipped.
+      if (sizeChanged(st.root, st.scope)) { skip(st, new DOMException('The snapshot containing block size changed', 'InvalidStateError')); return; }
+      if (entries === null || ++frames > 4096) { skip(st, abortError('Transition animation limit reached'), true); return; }
+      st.runs.sync(entries);
+      if (!native.sample(st.root, st.runs.sample())) { skip(st, abortError('Cannot sample transition boxes'), true); return; }
+      if (st.runs.active()) { st.idleFrames = 0; later(checkAnimations); return; }
+      // The frame that sees the animations done keeps the pseudo-elements and the active
+      // transition (script in that frame and its tasks still read them); the next frame cleans
+      // up and resolves `finished`, ahead of that frame's animation frame callbacks (Chrome).
+      if (!st.idleFrames++) { later(checkAnimations); return; }
+      st.animationDone = true;
+      finish(st);
+    });
+  }
+
   function callUpdate(st) {
     if (st.called) return;
     st.called = true;
@@ -220,34 +252,7 @@
       if (st.timer !== null) { clearTimeoutFn.call(global, st.timer); st.timer = null; }
       st.updateCallbackDone.resolve();
       st.updateDone.resolve();
-      if (st.phase === 'done') return;
-      suppress(st, false);
-      // The new state is captured at the scope's own size.
-      if (st.marked) scopeState(st.scope, 1);
-      if (!capture(st)) return;
-      try { st.runs = transitionAnimations(st.root); } catch (_) { st.runs = null; }
-      if (!st.runs) { skip(st, new DOMException('Cannot animate transition boxes', 'InvalidStateError'), true); return; }
-      if (!native.sample(st.root, st.runs.sample())) { skip(st, abortError('Cannot sample transition boxes'), true); return; }
-      st.phase = 'animating';
-      st.readySettled = true;
-      st.ready.resolve();
-      let frames = 0;
-      later(function checkAnimations() {
-        if (st.phase !== 'animating') return;
-        const entries = transitionAnimations(st.root, true);
-        // The window was resized since the old state was captured: the transition is skipped.
-        if (sizeChanged(st.root, st.scope)) { skip(st, new DOMException('The snapshot containing block size changed', 'InvalidStateError')); return; }
-        if (entries === null || ++frames > 4096) { skip(st, abortError('Transition animation limit reached'), true); return; }
-        st.runs.sync(entries);
-        if (!native.sample(st.root, st.runs.sample())) { skip(st, abortError('Cannot sample transition boxes'), true); return; }
-        if (st.runs.active()) { st.idleFrames = 0; later(checkAnimations); return; }
-        // The frame that sees the animations done keeps the pseudo-elements and the active
-        // transition (script in that frame and its tasks still read them); the next frame cleans
-        // up and resolves `finished`, ahead of that frame's animation frame callbacks (Chrome).
-        if (!st.idleFrames++) { later(checkAnimations); return; }
-        st.animationDone = true;
-        finish(st);
-      });
+      animate(st);
     }, (e) => {
       st.updateCallbackDone.reject(e);
       st.updateDone.reject(e);
@@ -316,5 +321,59 @@
     return self;
   }
 
-  return { start, ViewTransition, ViewTransitionTypeSet, active: scope => active.get(scope) || null };
+  // Cross-document view transitions (css-view-transitions-2 "setup the outbound transition" and
+  // "setup the inbound transition"): the outbound object `pageswap` carries, the old state of
+  // which Rust captures after the event (`captureOutbound`) and hands to the next document, and the
+  // inbound object `pagereveal` carries, which starts from that old state.
+  function crossDocument(scope, root, types) {
+    const self = Object.create(ViewTransition.prototype);
+    const st = {
+      self, scope, root, update: null, phase: 'update-callback-called', called: true, readySettled: false, inactive: false,
+      marked: false, types: typeSet(types), timer: null, waiting: 0, animationDone: false, idleFrames: 0, suppressing: false,
+      updateCallbackDone: deferred(), ready: deferred(), finished: deferred(), updateDone: deferred(), admitted: false,
+    };
+    handled(st.updateDone.promise);
+    states.set(self, st);
+    return st;
+  }
+  function startOutbound(scope, root, types) {
+    const prior = active.get(scope);
+    if (prior !== undefined) skip(states.get(prior), abortError('Old view transition aborted by new view transition.'));
+    const st = crossDocument(scope, root, types);
+    // The outbound transition has no update callback: it is done at once. It never becomes ready
+    // (the document unloads first), unless script skips it.
+    st.updateCallbackDone.resolve();
+    st.updateDone.resolve();
+    st.admitted = captureValid(root, false, false, scope, true);
+    if (!st.admitted) return null;
+    active.set(scope, st.self);
+    return st.self;
+  }
+  // The old state, once `pageswap`'s listeners ran: false when script skipped the transition or the
+  // state cannot be captured (the transition is skipped then).
+  function captureOutbound(self) {
+    const st = states.get(self);
+    if (st === undefined || st.phase === 'done') return false;
+    if (captureValid(st.root, true, false, st.scope)) return true;
+    skip(st, new DOMException('Cannot capture view transition state', 'InvalidStateError'));
+    return false;
+  }
+  // Rust installed the old state as the scope's capture before this call.
+  function startInbound(scope, root, types) {
+    const st = crossDocument(scope, root, types);
+    st.admitted = true;
+    active.set(scope, st.self);
+    return st.self;
+  }
+  // The inbound transition's update callback is done as soon as `pagereveal`'s listeners ran; the
+  // new state is captured in the same rendering update, before its animation frame callbacks.
+  function revealed(self) {
+    const st = states.get(self);
+    if (st === undefined) return;
+    st.updateCallbackDone.resolve();
+    st.updateDone.resolve();
+    animate(st);
+  }
+
+  return { start, startOutbound, captureOutbound, startInbound, revealed, ViewTransition, ViewTransitionTypeSet, active: scope => active.get(scope) || null };
 })

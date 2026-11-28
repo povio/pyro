@@ -64,6 +64,17 @@ pub(crate) struct Tree {
 }
 
 impl BaseDocument {
+    /// pyro: the document's resolved `@view-transition` rule as `(navigation is auto, types)`
+    /// (css-view-transitions-2 "resolve the view transition rule": the last effective rule, after
+    /// layers and media; the rule's own descriptors only, so its types do not cascade from an
+    /// earlier rule).
+    pub fn view_transition_rule(&self) -> Option<(bool, Vec<String>)> {
+        let rule = self.stylist.last_view_transition_rule()?;
+        let auto = rule.descriptors.navigation == Some(style::stylesheets::NavigationType::Auto);
+        let types = rule.descriptors.types.iter().flat_map(|types| types.iter()).map(|ident| ident.0.to_string()).collect();
+        Some((auto, types))
+    }
+
     /// pyro: whether element `id` can take layout containment (css-contain-2 § 3.2), as the scope
     /// of an element-scoped view transition must (css-view-transitions-2; else its transition is
     /// skipped with an InvalidStateError, as in Chrome): it has a box (not `display: none` or

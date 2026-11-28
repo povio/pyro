@@ -2158,6 +2158,11 @@ impl Renderer {
         mirror.doc.create_transition_tree(origin, &groups)
     }
 
+    /// pyro: the `@view-transition` rule of `page`'s document (`BaseDocument::view_transition_rule`).
+    pub fn view_transition_rule(&self, page: u64) -> Option<(bool, Vec<String>)> {
+        self.mirrors.get(&page)?.doc.view_transition_rule()
+    }
+
     /// pyro: whether element `key` of `page` can take layout containment, as the scope of an
     /// element-scoped view transition must (`BaseDocument::layout_containment_eligible`; `None`:
     /// no such element).

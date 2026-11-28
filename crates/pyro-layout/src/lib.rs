@@ -1365,6 +1365,10 @@ impl GeometrySource for BlitzGeometry {
         RENDERER.with(|renderer| renderer.try_borrow().ok().and_then(|renderer| renderer.as_ref().map(|renderer| renderer.view_transition_names(self.page, root).0)).unwrap_or(false))
     }
 
+    fn view_transition_rule(&self) -> Option<(bool, Vec<String>)> {
+        RENDERER.with(|renderer| renderer.try_borrow().ok()?.as_ref()?.view_transition_rule(self.page))
+    }
+
     fn layout_containment_eligible(&self, key: u64) -> bool {
         RENDERER.with(|renderer| renderer.try_borrow().ok().and_then(|renderer| renderer.as_ref()?.layout_containment_eligible(self.page, key))).unwrap_or(false)
     }

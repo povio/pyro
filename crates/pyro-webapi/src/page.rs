@@ -174,6 +174,10 @@ pub struct PageDom {
     js_profiling: Cell<bool>,
     /// HTML "has been revealed": the document's `pagereveal` event fired (`lifecycle::reveal`).
     pub(crate) revealed: Cell<bool>,
+    /// The old state of the document this one replaced, when a same-origin navigation started an
+    /// outbound view transition: the document's `pagereveal` takes it
+    /// (`view_transition::start_inbound`).
+    pub(crate) inbound_transition: Cell<Option<crate::view_transition::Outbound>>,
     pub(crate) selectors: RefCell<SelectorCache>,
     /// Attribute and tag names by JavaScript string identity (see `names`).
     pub(crate) names: crate::names::NameTable,
@@ -1280,6 +1284,7 @@ impl PageDom {
             fetched_scripts: RefCell::new(FxHashSet::default()),
             js_profiling: Cell::new(false),
             revealed: Cell::new(false),
+            inbound_transition: Cell::new(None),
             selectors: RefCell::new(SelectorCache::default()),
             names: Default::default(),
             collection_members: RefCell::default(),
@@ -1728,6 +1733,24 @@ impl PageDom {
         // BarProp.visible: false once the window has no browsing context (its frame was removed,
         // its popup discarded), as in Chrome (WPT the-window-object/BarProp); else not a popup.
         self.is_fully_active() && !self.window_chrome.get().0
+    }
+
+    /// Hands the document the old state of the one it replaces, for its `pagereveal`.
+    pub fn set_inbound_transition(&self, from: crate::view_transition::Outbound) {
+        self.inbound_transition.set(Some(from));
+    }
+
+    /// Whether an old state waits for the document's `pagereveal`.
+    pub fn has_inbound_transition(&self) -> bool {
+        let held = self.inbound_transition.take();
+        let has = held.is_some();
+        self.inbound_transition.set(held);
+        has
+    }
+
+    /// Whether the document was revealed (its `pagereveal` fired: HTML "has been revealed").
+    pub fn is_revealed(&self) -> bool {
+        self.revealed.get()
     }
 
     pub fn is_disposed(&self) -> bool {
