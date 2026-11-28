@@ -819,7 +819,8 @@
       d.tones = tones;
       d.duration = duration;
       d.gap = interToneGap;
-      if (d.timer === null && tones !== '') d.timer = setTimeoutC(() => dtmfStep(this, d), 0);
+      // Insert while a playout is scheduled only replaces the buffer; otherwise a playout is queued now.
+      if (d.timer === null) d.timer = setTimeoutC(() => dtmfStep(this, d), 0);
     }
   }
   const dtmfOf = (o, what) => {
@@ -836,13 +837,16 @@
       return;
     }
     if (d.tones === '') {
-      obj.dispatchEvent(new RTCDTMFToneChangeEvent('tonechange', { tone: '' }));
+      if (d.fired) obj.dispatchEvent(new RTCDTMFToneChangeEvent('tonechange', { tone: '' }));
+      d.fired = false;
       return;
     }
     const tone = d.tones[0];
     d.tones = d.tones.slice(1);
-    obj.dispatchEvent(new RTCDTMFToneChangeEvent('tonechange', { tone }));
+    d.fired = true;
+    // The next playout is queued before the event, so an insertDTMF() from the handler only swaps the buffer.
     d.timer = setTimeoutC(() => dtmfStep(obj, d), (tone === ',' ? 2000 : d.duration) + d.gap);
+    obj.dispatchEvent(new RTCDTMFToneChangeEvent('tonechange', { tone }));
   };
   handler(RTCDTMFSender, 'tonechange', (o) => dtmfOf(o, 'ontonechange'));
   idl(RTCDTMFSender, 'RTCDTMFSender');
@@ -1132,6 +1136,9 @@
       extPrefs: null, recvStreams: [], recvStreamIds: null, firedRecv: false, currentDirectionWasSending: false,
     };
     transceivers.set(obj, T);
+    // Header extension choices carry over from the first live transceiver of the kind (webrtc-extensions).
+    const first = P.transceivers.find((x) => x.kind === kind && !x.stopped && !x.stopping && x.extPrefs);
+    if (first) T.extPrefs = first.extPrefs.map((x) => O.assign({}, x));
     T.sender = makeSender(P, T, track, streams, encodings || defaultEncodings(kind));
     T.receiver = makeReceiver(P, T, kind);
     return T;
@@ -1215,7 +1222,7 @@
         if (x.uri !== cur[i].uri) throw dom('The header extension list changed order or content.', 'InvalidModificationError');
         if (cur[i].mandatory && x.direction !== 'sendrecv') throw dom('A mandatory header extension cannot be disabled.', 'InvalidModificationError');
       });
-      parsed.forEach((x, i) => { cur[i].direction = x.direction; });
+      parsed.forEach((x, i) => { cur[i].direction = x.direction; cur[i].userStopped = x.direction === 'stopped'; });
     }
     getNegotiatedHeaderExtensions() {
       const T = getTransceiver(this, 'getNegotiatedHeaderExtensions');
@@ -1480,7 +1487,7 @@
       const prefs = headerExtPrefs(T);
       for (const x of r.extmaps) {
         const pref = prefs.find((p) => p.uri === x.uri);
-        if (pref && pref.direction !== 'stopped') e.exts.push({ id: x.id, uri: x.uri, direction: null });
+        if (pref && !pref.userStopped) e.exts.push({ id: x.id, uri: x.uri, direction: null });
       }
       plan.push(e);
       const rs = r.setup || remote.parsed.session.setup || 'actpass';
@@ -1668,14 +1675,17 @@
     r.then((v) => finishOp(P, item, true, v), (e) => finishOp(P, item, false, e));
   };
   const finishOp = (P, item, ok, value) => {
-    P.chain.shift();
-    if (ok) item.resolve(value);
-    else item.reject(value);
-    if (P.chain.length) runChain(P);
-    else if (P.nnAfterChain) {
-      P.nnAfterChain = false;
-      updateNegotiationNeeded(P);
-    }
+    // The promise settles in a queued task (WebRTC 4.4.1.2), then the next operation starts.
+    task(() => {
+      P.chain.shift();
+      if (ok) item.resolve(value);
+      else item.reject(value);
+      if (P.chain.length) runChain(P);
+      else if (P.nnAfterChain) {
+        P.nnAfterChain = false;
+        updateNegotiationNeeded(P);
+      }
+    });
   };
 
   // Whether a new offer/answer exchange is needed (WebRTC 4.7.3 "check if negotiation is needed").
@@ -1897,7 +1907,9 @@
     if (P.gathering === 'complete' && !P.restartedCreds) return;
     P.restartedCreds = false;
     const gen = ++P.gatherGen;
-    task(() => {
+    // Gathering runs after the promise of the operation that started it has settled (two task hops: the
+    // operation's own settle task is queued right after this one).
+    task(() => task(() => {
       if (P.closed || gen !== P.gatherGen) return;
       setGathering(P, 'gathering');
       task(() => {
@@ -1906,7 +1918,7 @@
         fire(P.obj, new RTCPeerConnectionIceEvent('icecandidate', { candidate: null }));
         setGathering(P, 'complete');
       });
-    });
+    }));
   };
 
   const mlinesOf = (P, plan, old) => plan.map((e, i) => {
