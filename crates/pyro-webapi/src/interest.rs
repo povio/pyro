@@ -22,9 +22,10 @@ use rustc_hash::FxHashSet;
 use crate::event::{EventCore, EventInterface};
 use crate::page::PageDom;
 
-/// What `interest-delay-start`/`-end: normal` mean (Chromium's defaults).
-const DEFAULT_START_MS: f64 = 500.0;
-const DEFAULT_END_MS: f64 = 250.0;
+/// What `interest-delay-start`/`-end: normal` mean: Chrome 158 (headless, hover and focus alike)
+/// fires `interest` 250 ms after the pointer enters and `loseinterest` 150 ms after it leaves.
+const DEFAULT_START_MS: f64 = 250.0;
+const DEFAULT_END_MS: f64 = 150.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Trigger {
