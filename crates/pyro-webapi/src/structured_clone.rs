@@ -80,6 +80,14 @@ pub(crate) fn install(s: &Scope<'_>, page: &crate::page::PageDom, factory: pyro_
                     crate::audio_data::detach(s, value);
                     Ok(s.undefined())
                 }
+                // A VideoFrame was copied: its pixels now live in the message, which only an agent of the same
+                // cluster may read, so the message stays serialized until delivery.
+                19 => {
+                    if let Some(marker) = args.get(2).as_object() {
+                        marker.set_index(0, s.boolean(true))?;
+                    }
+                    Ok(s.undefined())
+                }
                 5 => prepare_stream_transfer(s, value),
                 6 => complete_stream_transfer(s, value, args.get(2)).map(|()| s.undefined()),
                 _ => crate::message_channel::complete_transfer(s, value, args.get(2)).map(|()| s.undefined()),
@@ -367,6 +375,64 @@ pub(crate) fn transfer_options<'s>(s: &Scope<'s>, arg: Option<pyro_js::Value<'s>
 enum CodecResource {
     Chunk(crate::encoded_chunks::EncodedChunk),
     Audio(crate::audio_data::AudioResource),
+    Frame(FrameResource),
+}
+
+/// A VideoFrame's state (video_frame.js `exportFrame`): JSON metadata and the pixel bytes, with the agent
+/// cluster that made it. A VideoFrame is plain script state, so the other parts of the resource are rebuilt by
+/// `importFrame` in the receiving realm.
+#[derive(Clone)]
+struct FrameResource {
+    meta: String,
+    data: bytes::Bytes,
+    cluster: crate::page::AgentCluster,
+}
+
+impl FrameResource {
+    /// Runs `exportFrame(value, probe)` in the realm that made `value` (which may not be `s`'s): `None` when
+    /// `value` is not a VideoFrame, else its result. A closed frame throws DataCloneError.
+    fn export<'s>(s: &Scope<'s>, value: pyro_js::Value<'s>, probe: Option<&str>) -> JsResult<Option<(pyro_js::Value<'s>, crate::page::AgentCluster)>> {
+        let Some(realm) = value.as_object().and_then(|o| s.object_realm(o)) else { return Ok(None) };
+        let scope = realm.scope()?;
+        let page = crate::target::page_of(&scope)?;
+        let Some(module) = crate::canvas::VIDEO_FRAMES.existing(&scope, &page)? else { return Ok(None) };
+        let export = module.get_atom("exportFrame")?.as_object().ok_or(JsError::ContextDestroyed)?;
+        let probe = probe.map_or_else(|| scope.undefined(), |p| scope.string(p));
+        let result = export.call(None, &[scope.rehome(value), probe])?;
+        if result.is_nullish() {
+            return Ok(None);
+        }
+        Ok(Some((Persistent::new(&scope, result).get(s), page.agent_cluster())))
+    }
+
+    /// Whether `value` is a live VideoFrame.
+    fn is_frame(s: &Scope<'_>, value: pyro_js::Value<'_>) -> JsResult<bool> {
+        Ok(Self::export(s, value, Some("probe"))?.is_some())
+    }
+
+    /// Closes a VideoFrame (a transferred one, once its message is serialized).
+    fn close(s: &Scope<'_>, value: pyro_js::Value<'_>) -> JsResult<bool> {
+        Ok(Self::export(s, value, Some("close"))?.is_some())
+    }
+
+    fn parts(s: &Scope<'_>, value: pyro_js::Value<'_>) -> JsResult<Option<Self>> {
+        let Some((parts, cluster)) = Self::export(s, value, None)? else { return Ok(None) };
+        let parts = parts.as_object().ok_or_else(|| JsError::dom("DataCloneError", "Malformed VideoFrame"))?;
+        let meta = parts.get_index(0)?.to_string()?;
+        let data = crate::encoding::buffer_source_bytes(s, parts.get_index(1)?)?
+            .ok_or_else(|| JsError::dom("DataCloneError", "Malformed VideoFrame"))?;
+        Ok(Some(Self { meta, data: bytes::Bytes::from(data), cluster }))
+    }
+
+    fn import<'s>(&self, s: &Scope<'s>) -> JsResult<pyro_js::Value<'s>> {
+        let page = crate::target::page_of(s)?;
+        crate::canvas::VIDEO_FRAMES.helper(
+            s,
+            &page,
+            "importFrame",
+            &[s.string(&self.meta), crate::encoding::uint8_array(s, &self.data)?],
+        )
+    }
 }
 
 impl CodecResource {
@@ -381,6 +447,7 @@ impl CodecResource {
         match self {
             Self::Chunk(chunk) => crate::encoded_chunks::wrap(s, chunk),
             Self::Audio(frame) => crate::audio_data::wrap(s, frame),
+            Self::Frame(frame) => frame.import(s),
         }
     }
 
@@ -388,6 +455,7 @@ impl CodecResource {
         match self {
             Self::Chunk(chunk) => chunk.readable_in(page),
             Self::Audio(frame) => frame.readable_in(page),
+            Self::Frame(frame) => frame.cluster == page.agent_cluster(),
         }
     }
 
@@ -395,6 +463,7 @@ impl CodecResource {
         match self {
             Self::Chunk(chunk) => chunk.byte_length(),
             Self::Audio(frame) => frame.byte_length(),
+            Self::Frame(frame) => frame.data.len() + frame.meta.len(),
         }
     }
 }
@@ -550,13 +619,16 @@ fn wire_host<'s>(s: &Scope<'s>, args: &pyro_js::Args<'s>) -> JsResult<pyro_js::V
             if crate::audio_data::parts(s, value)?.is_some() {
                 return Ok(s.string("A"));
             }
+            if FrameResource::is_frame(s, value)? {
+                return Ok(s.string("V"));
+            }
             Ok(match crate::canvas::canvas_object_of(s, value, true)? {
                 Some(_) => s.string("C"),
                 None => s.undefined(),
             })
         }
         9 => {
-            if !crate::audio_data::detach(s, value) {
+            if !crate::audio_data::detach(s, value) && !FrameResource::close(s, value)? {
                 crate::canvas::detach_canvas_object(s, value)?;
             }
             Ok(s.undefined())
@@ -581,6 +653,16 @@ fn wire_host<'s>(s: &Scope<'s>, args: &pyro_js::Args<'s>) -> JsResult<pyro_js::V
             let resource = WIRE_CODECS.with_borrow(|codecs| codecs.get(index).cloned())
                 .ok_or_else(|| JsError::dom("DataCloneError", "Malformed WebCodecs resource"))?;
             resource.wrap(s)
+        }
+        // A VideoFrame's state, stored beside the text; the 'Q' record it returns is restored by mode 12.
+        19 => {
+            let Some(frame) = FrameResource::parts(s, value)? else { return Ok(s.undefined()) };
+            let index = WIRE_CODECS.with_borrow_mut(|codecs| {
+                let index = codecs.len();
+                codecs.push(CodecResource::Frame(frame));
+                index
+            });
+            Ok(s.number(index as f64))
         }
         // The FileSystemHandle of a decoded 'O' tree (its index).
         18 => {

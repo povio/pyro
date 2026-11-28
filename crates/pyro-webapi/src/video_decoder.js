@@ -41,6 +41,9 @@
         return c;
       }
 
+      // Native I420 planes only come out for limited-range BT.709: from the configuration, or from the
+      // stream's own colour description when the configuration gave none.
+      const BT709_LIMITED = { primaries: 'bt709', transfer: 'bt709', matrix: 'bt709', fullRange: false };
       function output(record, c) {
         const { data, format, codedWidth, codedHeight, timestamp, duration } = record;
         let displayWidth = codedWidth, displayHeight = codedHeight;
@@ -53,10 +56,9 @@
         // after deriving the unrotated size from the stream's display aspect.
         const turns = Math.floor(((((c.rotation % 360) + 360) % 360) + 45) / 90);
         if (turns % 2) [displayWidth, displayHeight] = [displayHeight, displayWidth];
-        // Native I420 retains the source code values for an explicit override.
         // The ordinary RGBA output has already been converted to sRGB.
         return new Frame(data, { format, codedWidth, codedHeight, timestamp,
-          duration: duration ?? undefined, colorSpace: format === 'I420' ? c.colorSpace : undefined, displayWidth, displayHeight, rotation: c.rotation, flip: c.flip });
+          duration: duration ?? undefined, colorSpace: format === 'I420' ? BT709_LIMITED : undefined, displayWidth, displayHeight, rotation: c.rotation, flip: c.flip });
       }
 
       return { readConfig, output, isKey: native.isKeyChunk };

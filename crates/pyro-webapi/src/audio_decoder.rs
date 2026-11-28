@@ -65,7 +65,8 @@ fn create<'s>(s: &Scope<'s>, value: Value<'s>) -> JsResult<Value<'s>> {
             .ok_or_else(|| JsError::Type("Invalid codec description".into()))?)
     };
     let decoder = PacketDecoder::new(&config.codec, config.rate, config.channels, bytes.as_deref())
-        .map_err(|e| JsError::dom("NotSupportedError", e))?;
+        .map_err(|e| JsError::dom("NotSupportedError", e))?
+        .for_webcodecs();
     let active = RefCell::new(Some(decoder));
     let handle = s.function("audioPacketDecoder", move |s, _, args| {
         let operation = args.get(0).to_string()?;

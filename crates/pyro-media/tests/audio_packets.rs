@@ -94,12 +94,17 @@ fn g711_packets_expand_to_linear_samples() {
 #[test]
 fn opus_header_priming_uses_the_decoder_rate_and_survives_flush() {
     let mut head = b"OpusHead\x01\x01\x38\x01\x80\xbb\x00\x00\x00\x00\x00".to_vec();
-    // RFC 6716 20 ms silence packet. The 312-frame pre-skip shifts the
-    // output timestamp by 6.5 ms, including at a nonnegative origin.
+    // RFC 6716 20 ms silence packet. The 312-frame pre-skip shifts a negative
+    // origin forward by 6.5 ms; a nonnegative origin keeps its timestamp.
     for pts in [-42, 42] {
+        // WebCodecs keeps the whole first packet of a stream that starts at a nonnegative timestamp.
+        let mut web = PacketDecoder::new("opus", 44100, 1, Some(&head)).unwrap().for_webcodecs();
+        let out = web.decode(pts, Bytes::from_static(&[0xf8, 0xff, 0xfe])).unwrap().unwrap();
+        assert_eq!(out.timestamp, if pts < 0 { pts + 6500 } else { pts });
+        assert_eq!(planes(out).len(), if pts < 0 { 648 } else { 960 });
         let mut decoder = PacketDecoder::new("opus", 44100, 1, Some(&head)).unwrap();
         let out = decoder.decode(pts, Bytes::from_static(&[0xf8, 0xff, 0xfe])).unwrap().unwrap();
-        assert_eq!(out.timestamp, pts + 6500);
+        assert_eq!(out.timestamp, if pts < 0 { pts + 6500 } else { pts });
         let audio = planes(out);
         assert_eq!((audio.sample_rate, audio.len()), (48000, 648));
         decoder.flush().unwrap();

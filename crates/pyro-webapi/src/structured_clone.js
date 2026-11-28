@@ -83,10 +83,14 @@
     // canvas objects' and AudioData frames' copies.
     // A VideoFrame's copy (`new VideoFrame(frame)` shares the frame's resource); DataCloneError
     // for a closed frame.
-    function videoFrameCopy(frame) {
+    function videoFrameCopy(frame, clusterBound) {
         const VF = globalThis.VideoFrame;
         if (typeof VF !== 'function') fail('Object type is not supported');
-        try { return new VF(frame); } catch (_) { fail('A VideoFrame is closed and could not be cloned'); }
+        let copy;
+        try { copy = new VF(frame); } catch (_) { fail('A VideoFrame is closed and could not be cloned'); }
+        // Only an agent of this cluster may read the pixels: the message stays serialized until delivery.
+        if (clusterBound) host(copy, 19, clusterBound);
+        return copy;
     }
     function clone(value, options, ports, keep, streams, resources, forStorage = false, clusterBound) {
         const memory = new M(), buffers = [], moved = [];
@@ -150,7 +154,7 @@
                         // A VideoFrame (video_frame.js): a frame sharing its resource, the
                         // original closed once the whole value cloned.
                         if (call(objectTag, entry) === '[object VideoFrame]') {
-                            const frame = later(() => videoFrameCopy(entry));
+                            const frame = later(() => videoFrameCopy(entry, clusterBound));
                             if (frame === null) continue;
                             call(mapSet, memory, [entry, frame]);
                             if (!closing) closing = [];
@@ -316,7 +320,7 @@
                 // A VideoFrame is serializable (not for storage): a frame sharing its resource.
                 if (kind === '[object VideoFrame]') {
                     if (forStorage) fail('Object cannot be serialized for storage');
-                    return remember(source, videoFrameCopy(source));
+                    return remember(source, videoFrameCopy(source, clusterBound));
                 }
                 if (kind === '[object ImageData]') {
                     // Serializable: width, height, color space and a copy of the pixels, read

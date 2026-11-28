@@ -18,6 +18,15 @@ pub(super) struct H264 {
     length_size: usize,
     packet_mode: bool,
     native_planes: bool,
+    /// WebCodecs optimizeForLatency: release each picture at once instead of keeping the newest back,
+    /// when the stream's SPS says it has no reordering.
+    low_latency: bool,
+    no_reorder: bool,
+    /// WebCodecs: read each SPS (colour description, reordering depth).
+    follow_sps: bool,
+    /// The stream's SPS signals limited-range BT.709 (video_signal_type): its pictures keep their native
+    /// planes and the frame reports that colour space, as Chrome does.
+    vui_native: bool,
     parameter_sets: Vec<u8>,
     /// Annex B scratch.
     unit: Vec<u8>,
@@ -26,13 +35,15 @@ pub(super) struct H264 {
 impl H264 {
     pub(super) fn new(length_size: usize, parameter_sets: Vec<u8>) -> Option<H264> {
         let decoder = OpenH264::new().ok()?;
-        Some(H264 { decoder, length_size, packet_mode: false, native_planes: false, parameter_sets, unit: Vec::new() })
+        Some(H264 { decoder, length_size, packet_mode: false, native_planes: false, low_latency: false, no_reorder: false, follow_sps: false, vui_native: false, parameter_sets, unit: Vec::new() })
     }
 
-    pub(super) fn packets(length_size: usize, parameter_sets: Vec<u8>, native_planes: bool) -> Option<Self> {
+    pub(super) fn packets(length_size: usize, parameter_sets: Vec<u8>, native_planes: bool, webcodecs: bool, low_latency: bool) -> Option<Self> {
         let mut decoder = Self::new(length_size, parameter_sets)?;
         decoder.packet_mode = true;
         decoder.native_planes = native_planes;
+        decoder.follow_sps = webcodecs;
+        decoder.low_latency = low_latency;
         Some(decoder)
     }
 
@@ -49,9 +60,26 @@ impl H264 {
         let tag = info.uiOutYuvTimeStamp;
         // SAFETY: iBufferStatus == 1 identifies a completed system-memory picture.
         let buf = unsafe { info.UsrData.sSystemBuffer };
+        let native = self.native_i420();
         let image =
-            if want(tag, buf.iWidth as u32, buf.iHeight as u32) { convert(info, dst, self.packet_mode, self.native_planes) } else { None };
+            if want(tag, buf.iWidth as u32, buf.iHeight as u32) { convert(info, dst, self.packet_mode, native) } else { None };
         out.push(Decoded { tag, image });
+    }
+
+    /// Reads the SPS NAL units of an Annex B access unit (WebCodecs only).
+    fn scan_sps(&mut self, unit: &[u8]) {
+        let mut at = 0;
+        while let Some(start) = unit[at..].windows(3).position(|w| w == [0, 0, 1]).map(|p| at + p + 3) {
+            let end = unit[start..].windows(3).position(|w| w == [0, 0, 1]).map_or(unit.len(), |p| start + p);
+            let nal = &unit[start..end];
+            if nal.first().is_some_and(|b| b & 0x1f == 7) {
+                // Trailing zero bytes belong to the next start code, not the SPS.
+                let info = super::sps::parse(trim_zeros(nal));
+                self.vui_native = info.is_some_and(|i| i.bt709_limited);
+                self.no_reorder = info.is_some_and(|i| i.reorder.map_or(i.profile == 66, |n| n == 0));
+            }
+            at = end;
+        }
     }
 
     fn remaining(&mut self) -> usize {
@@ -62,6 +90,13 @@ impl H264 {
         }
         usize::try_from(n).unwrap_or(0)
     }
+}
+
+fn trim_zeros(mut nal: &[u8]) -> &[u8] {
+    while let [rest @ .., 0] = nal {
+        nal = rest;
+    }
+    nal
 }
 
 fn convert(info: &SBufferInfo, dst: &[*mut u8; 3], packet_output: bool, native_planes: bool) -> Option<(u32, u32, Vec<u8>)> {
@@ -123,21 +158,30 @@ impl Decoder for H264 {
             // tolerance for a partial final sample.
             let mut at = 0;
             let mut idr = false;
+            let mut recovery = false;
             while at + self.length_size <= sample.len() {
                 let len = sample[at..at + self.length_size].iter().fold(0usize, |v, &b| (v << 8) | usize::from(b));
                 at += self.length_size;
                 let Some(nal) = sample.get(at..at + len) else { break };
                 idr |= nal.first().is_some_and(|b| b & 0x1f == 5);
+                // A recovery point picture starts decoding like an IDR one: it needs the parameter sets.
+                recovery |= nal.first().is_some_and(|b| b & 0x1f == 6) && super::packet::sei_recovery_point(nal);
                 self.unit.extend_from_slice(&[0, 0, 0, 1]);
                 self.unit.extend_from_slice(nal);
                 at += len;
             }
-            if idr && !self.parameter_sets.is_empty() {
+            if (idr || recovery) && !self.parameter_sets.is_empty() {
                 self.unit.splice(0..0, self.parameter_sets.iter().copied());
             }
         }
         let mut dst = [null_mut::<u8>(); 3];
         let mut info = SBufferInfo { uiInBsTimeStamp: tag, ..Default::default() };
+        if self.follow_sps {
+            // Detach the scratch so `scan_sps` can borrow `self`.
+            let unit = std::mem::take(&mut self.unit);
+            self.scan_sps(if self.length_size == 0 { sample } else { &unit });
+            self.unit = unit;
+        }
         let unit = if self.length_size == 0 { sample } else { &self.unit };
         // SAFETY: the decoder reads `unit` and writes plane pointers and info.
         let state = unsafe {
@@ -149,7 +193,20 @@ impl Decoder for H264 {
             return Err(format!("H.264 decode error {state}"));
         }
         self.take(&info, &dst, want, out);
+        if self.packet_mode && self.low_latency && self.no_reorder {
+            // OpenH264 keeps the newest picture back until the next one arrives. A stream without
+            // reordering can release it now (WebCodecs optimizeForLatency).
+            let mut dst = [null_mut::<u8>(); 3];
+            let mut info = SBufferInfo::default();
+            // SAFETY: as in `finish`; a decode call has just marked the stream end for the flush.
+            unsafe { self.decoder.raw_api().flush_frame(dst.as_mut_ptr(), &mut info) };
+            self.take(&info, &dst, want, out);
+        }
         Ok(())
+    }
+
+    fn native_i420(&self) -> bool {
+        self.native_planes || self.vui_native
     }
 
     fn finish(&mut self, want: &mut dyn FnMut(u64, u32, u32) -> bool, out: &mut Vec<Decoded>) -> Result<(), String> {

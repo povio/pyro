@@ -83,6 +83,12 @@ pub struct PacketDecoder {
     pcm_frame_bytes: Option<usize>,
     first_mp3: bool,
     priming_frames: usize,
+    /// Timestamp of the first packet that produced no output (codec priming: Vorbis needs two packets,
+    /// Opus drops its pre-skip). Cleared by the next output and by `flush`.
+    primed_at: Option<i64>,
+    /// WebCodecs: `None` = pre-skip always applies (MSE, which positions its own audio); `Some(false)` = waiting
+    /// for the first packet of a stream, `Some(true)` = the stream has started.
+    webcodecs_start: Option<bool>,
 }
 
 impl PacketDecoder {
@@ -168,7 +174,14 @@ impl PacketDecoder {
                 Backend::Opus { decoder, channels, gain, scratch: vec![0.0; 5760 * channels] }
             }
         };
-        Ok(Self { backend, pcm_frame_bytes, first_mp3: matches!(codec, Codec::Mp3), priming_frames })
+        Ok(Self { backend, pcm_frame_bytes, first_mp3: matches!(codec, Codec::Mp3), priming_frames, primed_at: None, webcodecs_start: None })
+    }
+
+    /// Use WebCodecs output rules: an Opus stream that starts at a nonnegative timestamp keeps its first packet
+    /// whole (the decoder is also reset by `flush`, which starts a new stream).
+    pub fn for_webcodecs(mut self) -> Self {
+        self.webcodecs_start = Some(false);
+        self
     }
 
     /// A packet may only prime the decoder's overlap window and emit no
@@ -180,6 +193,15 @@ impl PacketDecoder {
         if let Some(width) = self.pcm_frame_bytes {
             if data.len() % width != 0 || data.len() / width > MAX_FRAMES {
                 return Err("PCM packet does not contain a supported number of complete frames".into());
+            }
+        }
+        // Opus pre-skip is only discarded when the stream starts before zero (Chrome): a stream that starts
+        // at a nonnegative timestamp keeps its first packet whole, so every output has the same size
+        // (WPT audio-encoder "Encoding and decoding" copies each output into a buffer sized by the first).
+        if self.webcodecs_start == Some(false) {
+            self.webcodecs_start = Some(true);
+            if timestamp >= 0 && matches!(self.backend, Backend::Opus { .. }) {
+                self.priming_frames = 0;
             }
         }
         let mut audio = match &mut self.backend {
@@ -217,6 +239,7 @@ impl PacketDecoder {
         let discard = audio.len().min(self.priming_frames);
         self.priming_frames -= discard;
         if discard == audio.len() {
+            self.primed_at.get_or_insert(timestamp);
             return Ok(None);
         }
         for plane in &mut audio.channels {
@@ -224,13 +247,22 @@ impl PacketDecoder {
         }
         let rate = i64::from(audio.sample_rate);
         let micros = (discard as i64 * 1_000_000 + rate / 2) / rate;
-        Ok(Some(PacketOutput { timestamp: timestamp.saturating_add(micros), audio: PacketAudio::Planar(audio) }))
+        // The first output keeps the stream's first timestamp when that is not negative (a packet that
+        // only primed the decoder, as in Vorbis, owns it), and a negative start moves forward by the
+        // primed duration: WPT audioDecoder-codec-specific "positive/negative timestamp".
+        let start = self.primed_at.take().unwrap_or(timestamp);
+        let timestamp = if start >= 0 { start } else { timestamp.saturating_add(micros) };
+        Ok(Some(PacketOutput { timestamp, audio: PacketAudio::Planar(audio) }))
     }
 
     /// These decoders have no delayed PCM to drain. Flush resets overlap
     /// and prediction history before the next key chunk; codec configuration
     /// priming is not reapplied.
     pub fn flush(&mut self) -> Result<(), String> {
+        self.primed_at = None;
+        if self.webcodecs_start.is_some() {
+            self.webcodecs_start = Some(false);
+        }
         match &mut self.backend {
             Backend::Linear { .. } => (),
             Backend::Audio(decoder) => decoder.reset(),
