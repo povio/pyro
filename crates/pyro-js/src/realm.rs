@@ -1988,6 +1988,16 @@ impl<'s> Scope<'s> {
         helper.call(None, &[f.value()]).ok().and_then(|v| v.as_string()).unwrap_or_default()
     }
 
+    /// The interface name of a host object (`XMLHttpRequest`, `MessagePort`, `Window`), `""` for
+    /// a Proxy or when none is found; no page script runs to read it.
+    pub fn interface_name(&self, o: Object<'_>) -> String {
+        if o.value().has_proxy_target().unwrap_or(false) {
+            return String::new();
+        }
+        let Ok(helper) = self.realm.cached_helper(self, "interfaceName") else { return String::new() };
+        helper.call(None, &[o.value()]).ok().and_then(|v| v.as_string()).unwrap_or_default()
+    }
+
     /// Runs `f` inside a JavaScript frame (a helper calls it), so the
     /// microtasks the callbacks it invokes queue run when the frame returns,
     /// not after each callback (JavaScriptCore performs a checkpoint when the

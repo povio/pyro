@@ -184,11 +184,7 @@ fn listener_invoker(page: &PageDom, scope: &Scope<'_>, target: TargetKey, ty: &s
         })
     };
     let name = element.unwrap_or_else(|| {
-        this.and_then(|o| o.get("constructor").ok())
-            .and_then(|c| c.as_object())
-            .map(|c| scope.function_name(c))
-            .filter(|n| !n.is_empty())
-            .unwrap_or_else(|| "EventTarget".to_owned())
+        this.map(|o| scope.interface_name(o)).filter(|n| !n.is_empty()).unwrap_or_else(|| "EventTarget".to_owned())
     });
     format!("{name}.on{ty}")
 }

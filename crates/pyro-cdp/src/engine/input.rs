@@ -179,6 +179,7 @@ impl EngineHost {
             self.thread.browser.page(native_id).and_then(|page| page.main_frame.page_dom.clone())
         }
         .ok_or_else(|| CdpError::server("input document bindings are unavailable"))?;
+        let started = std::time::Instant::now();
         match action {
             "insertText" => {
                 #[derive(Deserialize)]
@@ -497,6 +498,9 @@ impl EngineHost {
             }
             _ => return Err(CdpError::unsupported(&cmd.command.method)),
         }
+        // The event's script ran in this command, not in a loop task: tell the hooks (Long Tasks,
+        // Long Animation Frames) it was a task.
+        self.thread.browser.direct_task_finished(started, std::time::Instant::now());
         Ok(Some(json!({})))
     }
 }

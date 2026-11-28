@@ -551,6 +551,23 @@
         return d && typeof d.value === 'string' ? d.value : '';
       } catch (_) { return ''; }
     },
+    // The interface name of a host object ('XMLHttpRequest'): the `constructor.name` or
+    // @@toStringTag of the first prototype that has an own data property of either, read without
+    // running page script (the caller excludes Proxies).
+    interfaceName(o) {
+      try {
+        for (let p = getPrototypeOf(o), i = 0; p !== null && i < 8; p = getPrototypeOf(p), i++) {
+          const c = reflectGOPD(p, 'constructor');
+          if (c && typeof c.value === 'function') {
+            const n = reflectGOPD(c.value, 'name');
+            if (n && typeof n.value === 'string' && n.value !== '') return n.value;
+          }
+          const t = reflectGOPD(p, toStringTag);
+          if (t && typeof t.value === 'string' && t.value !== '') return t.value;
+        }
+      } catch (_) {}
+      return '';
+    },
     then(value, onFulfilled, onRejected) {
       apply(promiseThen, value === undefined ? microtaskSeed : promiseResolve(value), [onFulfilled, onRejected]);
     },

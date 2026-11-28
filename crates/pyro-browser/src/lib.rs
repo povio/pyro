@@ -1136,6 +1136,16 @@ impl Browser {
 
     /// Owner-thread safe point after synchronous host/inspector JavaScript.
     /// Call only after releasing DOM borrows. Event-loop tasks invoke it automatically.
+    /// Input an embedder dispatched itself (an automation client's click or key press) ran script
+    /// between `start` and `end` outside any event-loop task: the document sees it as the task it
+    /// is (Long Tasks and Long Animation Frames, whose hooks the loop calls for its own tasks).
+    /// Nothing happens inside a loop task, which is accounted when it ends.
+    pub fn direct_task_finished(&mut self, start: Instant, end: Instant) {
+        if pyro_runtime::task_depth() == 0 {
+            <Self as LoopState>::task_finished(self, start, end);
+        }
+    }
+
     pub fn checkpoint(&mut self) {
         let n = self.engine.drain_finalized();
         *self.released_payloads.borrow_mut() += n as u64;

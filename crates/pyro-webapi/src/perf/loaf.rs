@@ -281,8 +281,26 @@ pub fn on_frame(page: &Rc<PageDom>, frame: &FrameInfo) {
                 let blocking = st.excess - longest_over + (st.longest + render - LONG_TASK_MS).max(0.0);
                 (start, blocking, st.first_ui)
             }
-            // No task before the update that ran script: the update alone is the frame.
-            None => (frame.render_start, (render - LONG_TASK_MS).max(0.0), None),
+            // No task before the update that ran script: the update alone is the frame, unless
+            // script ran outside any loop task since (input the embedder dispatches directly, as
+            // an automation client's click does: no task hook runs for it). Such script is the
+            // frame's first task, as the event is processed before the update that follows it.
+            None => {
+                let pre = |r: &&ScriptRecord| {
+                    r.start < frame.render_start - SCRIPT_EPSILON_MS && frame.render_start - (r.start + r.duration) <= GAP_MS
+                };
+                let first = st.scripts.iter().filter(pre).map(|r| r.start).reduce(f64::min);
+                match first {
+                    Some(first) => {
+                        let over = |d: f64| (d - LONG_TASK_MS).max(0.0);
+                        let excess: f64 = st.scripts.iter().filter(pre).map(|r| over(r.duration)).sum();
+                        let longest = st.scripts.iter().filter(pre).map(|r| r.duration).fold(0.0, f64::max);
+                        let blocking = excess - over(longest) + (longest + render - LONG_TASK_MS).max(0.0);
+                        (first, blocking, st.first_ui.filter(|t| *t >= first - SCRIPT_EPSILON_MS))
+                    }
+                    None => (frame.render_start, (render - LONG_TASK_MS).max(0.0), None),
+                }
+            }
         };
         let mut scripts = std::mem::take(&mut st.scripts);
         scripts.retain(|r| r.start >= start - SCRIPT_EPSILON_MS);
