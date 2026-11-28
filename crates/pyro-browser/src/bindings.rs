@@ -1437,6 +1437,7 @@ fn run_navigation(b: &mut Browser, task: NavigationTask, stops: Option<u64>, mut
             b.popup_allowlist_guards.push((page.page, url.clone(), dom, guard));
         }
         if let Some((frame_id, false)) = frame {
+            let from_link_or_form = request.source.is_some();
             b.emit(
                 page.page,
                 crate::PageEvent::PopupRequested {
@@ -1456,8 +1457,9 @@ fn run_navigation(b: &mut Browser, task: NavigationTask, stops: Option<u64>, mut
             // HTML "rules for choosing a navigable" (`_blank`): creating the new navigable
             // consumes the opener's transient user activation.
             if let Some(dom) = b.doc(page).and_then(|p| p.main_frame.page_dom.clone()) {
-                // (A `window.open` consumed it in the call already: a user activation given since stays.)
-                if !dom.take_popup_activation_consumed() {
+                // (`window.open` consumed it in the call itself, `window::window_open`: a request with no
+                // source element is one, and a user activation given since stays.)
+                if from_link_or_form {
                     dom.consume_transient_activation();
                 }
             }

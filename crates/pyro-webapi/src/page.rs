@@ -325,9 +325,6 @@ pub struct PageDom {
     pub(crate) popups: RefCell<Vec<(String, Rc<crate::popup::PopupState>)>>,
     /// Document Picture-in-Picture: this document is a Picture-in-Picture window's.
     document_pip: Cell<bool>,
-    /// `window.open` calls that already consumed the transient activation (`note_popup_activation_consumed`)
-    /// whose popup request the embedder has not handled yet.
-    popup_activation_consumed: Cell<u32>,
     /// The top-level document this one shares user activation with: a Picture-in-Picture window's opener,
     /// or the Picture-in-Picture window an opener has open ([`PageDom::link_document_pip`]).
     pub(crate) pip_peer: RefCell<std::rc::Weak<PageDom>>,
@@ -1309,7 +1306,6 @@ impl PageDom {
             blob_storage_access: Cell::new(false),
             popups: RefCell::new(Vec::new()),
             document_pip: Cell::new(false),
-            popup_activation_consumed: Cell::new(0),
             pip_peer: RefCell::new(std::rc::Weak::new()),
             outgoing_messages: std::cell::Cell::new(0),
             blob_urls: RefCell::new(FxHashMap::default()),
@@ -3470,17 +3466,6 @@ impl PageDom {
     /// Whether this document is a Document Picture-in-Picture window's (`popup::open_document_pip`).
     pub fn is_document_pip(&self) -> bool {
         self.document_pip.get()
-    }
-    /// `window.open` created a window and consumed the transient activation itself.
-    pub(crate) fn note_popup_activation_consumed(&self) {
-        self.popup_activation_consumed.set(self.popup_activation_consumed.get().saturating_add(1));
-    }
-    /// The embedder handles a popup request: true when `window.open` consumed the activation for it already
-    /// (once per call), so the embedder does not consume again.
-    pub fn take_popup_activation_consumed(&self) -> bool {
-        let n = self.popup_activation_consumed.get();
-        self.popup_activation_consumed.set(n.saturating_sub(1));
-        n > 0
     }
     /// The opener of this Picture-in-Picture window's document.
     pub(crate) fn document_pip_opener(&self) -> Option<Rc<PageDom>> {

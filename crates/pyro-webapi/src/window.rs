@@ -1357,9 +1357,6 @@ pub(crate) fn window_open<'s>(s: &Scope<'s>, page: &Rc<PageDom>, a: &pyro_js::Ar
     // spends in both (WPT document-picture-in-picture/propagate-user-activation-*).
     if !same_context {
         page.consume_transient_activation();
-        // The embedder's own consumption for this request (later, in a task) must not spend an activation
-        // a user gave in between.
-        page.note_popup_activation_consumed();
     }
     match popup {
         Some(popup) => {
