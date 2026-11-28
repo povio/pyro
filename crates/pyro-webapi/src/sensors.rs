@@ -380,10 +380,12 @@ fn permitted(page: &PageDom, sensor: &str) -> bool {
     permissions(sensor).iter().all(|name| crate::navigator_extras::permission_state(page, name) != PermissionSetting::Denied)
 }
 
-/// When a reading made at `at` happened on `page`'s clock, in the steps of 100 microseconds that clock has.
+/// When a reading made at `at` happened on `page`'s clock, in the steps of 100 microseconds that clock has: cut
+/// down to a step as the clock itself is (rounding could put a reading a step after the `performance.now()` of
+/// a script that ran after it was made).
 fn reading_time(page: &PageDom, at: Instant) -> f64 {
     let age = at.elapsed().as_secs_f64() * 1000.0;
-    (((crate::event::page_now_ms(page) - age).max(0.0)) * 10.0).round() / 10.0
+    ((crate::event::page_now_ms(page) - age).max(0.0) * 10.0).floor() / 10.0
 }
 
 fn same_page(weak: &Weak<PageDom>, page: &Rc<PageDom>) -> bool {
