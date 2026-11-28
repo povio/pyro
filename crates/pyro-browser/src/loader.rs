@@ -727,18 +727,31 @@ impl ResourceLoader for NetLoader {
             // The embedder whose policy the navigation's response is checked for (a nested
             // navigation has no `origin`).
             req.defaults.embedder_origin = parent_origin(browser, request.page, request.frame_id.as_deref());
-            // Client Hints: the `Accept-CH` hints go to a frame whose document will have an origin to speak
-            // for, not to a sandboxed one (a `sandbox` without `allow-same-origin`: its documents are opaque)
-            // nor to one an opaque-origin document (a CSP-sandboxed page) embeds. The default-on UA hints stay.
-            let sandboxed_frame = request
-                .frame_id
-                .as_deref()
-                .and_then(|id| browser.page(request.page)?.frames.key_of(id))
-                .and_then(|key| browser.doc(key).map(|d| d.main_frame.fullscreen_container.sandboxed))
-                .unwrap_or(false);
-            if sandboxed_frame || req.defaults.embedder_origin.as_deref() == Some("null") {
-                req.defaults.no_accept_ch = true;
+            // Client Hints: a frame's navigation draws on the main frame's persisted hints only (never the
+            // target's own: it is keyed by origin and may hold what the target stored as a top-level site).
+            req.defaults.ch_top_origin = browser
+                .doc(crate::frames::FrameKey { page: request.page, child: None })
+                .map(|d| d.main_frame.origin.clone())
+                .filter(|o| o != "null");
+        }
+        // Client Hints: the `Accept-CH` hints go to a frame whose document will have an origin to speak for,
+        // not to a sandboxed one (a `sandbox` without `allow-same-origin`: its documents are opaque) nor to
+        // one an opaque-origin document (a CSP-sandboxed page) embeds; the default-on UA hints stay. This
+        // fails closed: a navigation whose frame cannot be found is treated as sandboxed, and a nested frame's
+        // other requests are held to the same rule.
+        if let Some(frame_id) = request.frame_id.as_deref() {
+            let key = browser.page(request.page).and_then(|p| p.frames.key_of(frame_id));
+            let nested = key.map_or(request.kind == ResourceKind::Iframe, |k| k.child.is_some());
+            if nested {
+                let sandboxed_frame = key
+                    .and_then(|k| browser.doc(k).map(|d| d.main_frame.fullscreen_container.sandboxed))
+                    .unwrap_or(true);
+                if sandboxed_frame || req.defaults.embedder_origin.as_deref() == Some("null") {
+                    req.defaults.no_accept_ch = true;
+                }
             }
+        } else if request.kind == ResourceKind::Iframe {
+            req.defaults.no_accept_ch = true;
         }
         // Resource Timing: an iframe navigation's entry goes to the parent,
         // so its TAO check runs against the parent's origin, not `origin`

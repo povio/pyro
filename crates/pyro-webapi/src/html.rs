@@ -5782,6 +5782,8 @@ pub(crate) fn document_write<'s>(s: &Scope<'s>, n: &NodeData, a: Args<'s>, ln: b
         open_document(page, n.id)?;
     }
     let blocked = writes_blocked(page, n.id);
+    // What the write makes the parser insert is script-made markup (a Delegate-CH `<meta>` among it is not trusted).
+    let was_writing = page.dom.borrow_mut().set_parsing_written(true);
     let Some(step) = with_parser(page, n.id, |p| {
         if blocked {
             p.push_input(&text);
@@ -5790,9 +5792,11 @@ pub(crate) fn document_write<'s>(s: &Scope<'s>, n: &NodeData, a: Args<'s>, ln: b
             p.feed(&text)
         }
     }) else {
+        page.dom.borrow_mut().set_parsing_written(was_writing);
         return Ok(s.undefined());
     };
     let result = drive_parser(page, n.id, step);
+    page.dom.borrow_mut().set_parsing_written(was_writing);
     // From a script the parser is running, its deferred close waits until the
     // outer write returns.
     if page.script_nesting.get() == 0 && !writes_blocked(page, n.id) && page.script_parser_close.take() {

@@ -308,6 +308,7 @@ fn entry_with_clock(report: &FetchReport, ms: impl Fn(Instant) -> f64) -> Resour
         e.redirect_start = 0.0;
         e.redirect_end = 0.0;
         e.redirect_count = 0;
+        e.critical_ch_restart = 0.0;
         return e;
     }
     e.server_timing.clone_from(&r.server_timing);

@@ -254,6 +254,9 @@ pub struct RequestDefaults {
     /// The requesting top-level document's `Permissions-Policy` delegation of client hints to other
     /// origins (`ch-device-memory=*`); `None`: its header names none.
     pub ch_delegation: Option<std::sync::Arc<crate::client_hints::HintDelegation>>,
+    /// For a nested navigation: the serialized origin of the page's main frame (`None`: opaque or unknown),
+    /// whose persisted hints its frames may draw on.
+    pub ch_top_origin: Option<String>,
 }
 
 #[derive(Clone, Debug)]

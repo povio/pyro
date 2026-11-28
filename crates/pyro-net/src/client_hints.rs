@@ -166,14 +166,15 @@ fn parse_hint_list(headers: &HeaderMap, name: &HeaderName) -> Option<Vec<&'stati
 /// Whether a `Clear-Site-Data` header names a type that drops the hints: "clientHints" and the
 /// types that stand for the origin's whole state ("cache", "cookies", "*"). "storage" does not
 /// (it is DOM storage; Chrome keeps the persisted hints: WPT client-hints/clear-site-data/
-/// clear-site-data-storage and set-*-after-clear-storage).
+/// clear-site-data-storage and set-*-after-clear-storage). Types are quoted strings, as the spec
+/// (and Chrome's header parser) have them; an unquoted token names nothing.
 pub(crate) fn clears_hints(headers: &HeaderMap) -> bool {
     headers
         .get_all(crate::dictionary::CLEAR_SITE_DATA)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(','))
-        .any(|t| matches!(t.trim().trim_matches('"'), "cache" | "cookies" | "clientHints" | "*"))
+        .any(|t| matches!(t.trim(), "\"cache\"" | "\"cookies\"" | "\"clientHints\"" | "\"*\""))
 }
 
 /// The hints a `<meta http-equiv="Accept-CH">` `content` lists (the same grammar as the header's;
@@ -511,6 +512,15 @@ mod tests {
         let mut h = HeaderMap::new();
         store.add_delegated(&top, &delegation, true, &mut h);
         assert!(h.is_empty());
+    }
+
+    #[test]
+    fn clear_site_data_types_must_be_quoted_strings() {
+        let mut h = HeaderMap::new();
+        h.insert(crate::dictionary::CLEAR_SITE_DATA, HeaderValue::from_static("cache, clientHints"));
+        assert!(!clears_hints(&h));
+        h.insert(crate::dictionary::CLEAR_SITE_DATA, HeaderValue::from_static("\"storage\", \"clientHints\""));
+        assert!(clears_hints(&h));
     }
 
     #[test]

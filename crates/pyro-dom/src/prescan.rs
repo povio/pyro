@@ -75,6 +75,9 @@ pub struct Prescan {
     /// too, so their end tags do not close foreign ones.
     foreign: Vec<Open>,
     base_seen: bool,
+    /// A start tag that ends the document's `<head>` (anything but the head's own elements) was seen:
+    /// a `<meta http-equiv>` after it is a body's, which the parser does not honour.
+    head_done: bool,
     stopped: bool,
 }
 
@@ -156,6 +159,11 @@ const VOID: &[&str] = &[
 /// Elements whose content is text up to their end tag (RAWTEXT, RCDATA,
 /// script data; `noscript` with scripting enabled).
 const RAW_TEXT: &[&str] = &["script", "style", "textarea", "title", "xmp", "iframe", "noembed", "noframes", "noscript"];
+
+/// Start tags that keep the tree builder in the document's head (HTML "in head", "after head" for the
+/// ones that still go into it): the first other one begins the body.
+const HEAD_ELEMENTS: &[&str] =
+    &["html", "head", "base", "basefont", "bgsound", "link", "meta", "title", "script", "style", "noscript", "template", "noframes"];
 
 /// HTML start tags that end foreign content (HTML "in foreign content").
 const BREAKOUT: &[&str] = &[
@@ -398,6 +406,9 @@ impl Prescan {
         emit: &mut impl FnMut(Prescanned),
     ) -> Option<&'static str> {
         let is = |tag: &str| name.eq_ignore_ascii_case(tag);
+        if !HEAD_ELEMENTS.iter().any(|t| is(t)) {
+            self.head_done = true;
+        }
         if let Some(raw) = RAW_TEXT.iter().find(|r| is(r)) {
             if is("script") && !self.inert() {
                 self.script(attrs, emit);
@@ -446,7 +457,7 @@ impl Prescan {
                         emit(Prescanned::ReferrerPolicy(content.to_owned()));
                     } else if attr(attrs, "http-equiv").is_some_and(|h| h.trim().eq_ignore_ascii_case("content-security-policy")) {
                         emit(Prescanned::ContentSecurityPolicy(content.to_owned()));
-                    } else if let Some(delegate) = attr(attrs, "http-equiv").and_then(|h| {
+                    } else if let Some(delegate) = attr(attrs, "http-equiv").filter(|_| !self.head_done).and_then(|h| {
                         if h.eq_ignore_ascii_case("accept-ch") {
                             Some(false)
                         } else if h.eq_ignore_ascii_case("delegate-ch") {
@@ -1031,6 +1042,22 @@ mod tests {
             <meta http-equiv=content-security-policy>"#,
         );
         assert_eq!(found, [Prescanned::ContentSecurityPolicy("img-src 'none'".into()), img("/a.png")]);
+    }
+
+    #[test]
+    fn client_hint_metas_are_reported_in_the_head_only() {
+        let found = scan(
+            r#"<meta http-equiv="Accept-CH" content="rtt"><script src="/a.js"></script><meta http-equiv="Delegate-CH" content="sec-ch-ua-model https://evil.test">
+            <div></div><meta http-equiv="Delegate-CH" content="dpr">"#,
+        );
+        assert_eq!(
+            found,
+            [
+                Prescanned::ClientHints { delegate: false, content: "rtt".into() },
+                script("/a.js"),
+                Prescanned::ClientHints { delegate: true, content: "sec-ch-ua-model https://evil.test".into() },
+            ]
+        );
     }
 
     #[test]

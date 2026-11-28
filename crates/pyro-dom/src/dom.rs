@@ -236,6 +236,9 @@ pub struct Dom {
     /// Bumped whenever a document's viewport `<meta>` changes
     /// (`Dom::viewport_meta_version`).
     pub(crate) viewport_meta_version: u64,
+    /// `document.write` is feeding the parser right now: a Delegate-CH `<meta>` it inserts is not trusted
+    /// (`Dom::note_client_hints_meta`).
+    pub(crate) parsing_written: bool,
     /// An `<audio>` or `<video>` element was created; until then no
     /// mutation looks for media load triggers (`media_element`).
     pub(crate) media_seen: bool,
@@ -446,6 +449,7 @@ impl Dom {
             pending_inline_handlers: Vec::new(),
             base_seen: false,
             viewport_meta_version: 0,
+            parsing_written: false,
             media_seen: false,
             canvas_seen: false,
             drawable_canvas_seen: false,
@@ -1101,6 +1105,7 @@ impl Dom {
             content_language: None,
             pragma_language: None,
             client_hint_metas: Vec::new(),
+            scanned_client_hint_metas: Vec::new(),
         };
         let idx = self.alloc(NodeKind::Document(Box::new(data)), NIL);
         // A document owns itself, and is connected.
@@ -1237,6 +1242,11 @@ impl Dom {
             Some(v) if v.eq_ignore_ascii_case("delegate-ch") => true,
             _ => return,
         };
+        // Chrome: an Accept-CH meta that `document.write` puts into the head counts (checked in Chrome 158), a
+        // Delegate-CH one does not (WPT meta-equiv-delegate-ch-injection).
+        if delegate && self.parsing_written {
+            return;
+        }
         let Some(content) = e.attr_local(&local_name!("content")).map(Box::<str>::from) else { return };
         let doc = n.owner_doc;
         // A child of the document's `<head>`, made by the parser (not by a fragment parse a script ran).
@@ -1255,17 +1265,44 @@ impl Dom {
     }
 
     /// [`Dom::note_client_hints_meta`] for a `<meta>` the preload scanner found in markup the parser
-    /// has not reached yet (so the requests it starts now carry the hints).
+    /// has not reached yet (so the requests it starts now carry the hints). Provisional: once the parser
+    /// has reached `<body>` only the metas it inserted itself count ([`Dom::client_hint_metas`]), so a
+    /// scanned one that the parser then did not treat as a head meta (markup in the body) is dropped.
     pub fn add_client_hint_meta(&mut self, doc: NodeId, delegate: bool, content: &str) {
-        if let Ok(i) = self.check(doc) {
-            self.push_client_hint_meta(i, delegate, content.into());
+        let Ok(i) = self.check(doc) else { return };
+        let d = self.doc_data_mut(i);
+        if d.body == NIL && d.scanned_client_hint_metas.len() < 16 {
+            d.scanned_client_hint_metas.push((delegate, content.into()));
         }
     }
 
+    /// Marks the parser as being fed by `document.write` (returns what it was, to restore).
+    pub fn set_parsing_written(&mut self, on: bool) -> bool {
+        std::mem::replace(&mut self.parsing_written, on)
+    }
+
+    /// A cheap stamp of what [`Dom::client_hint_metas`] would return: changes whenever it does.
+    pub fn client_hint_metas_stamp(&self, doc: NodeId) -> (usize, usize) {
+        self.document_data(doc).map_or((0, 0), |d| {
+            (d.client_hint_metas.len(), if d.body == NIL { d.scanned_client_hint_metas.len() } else { usize::MAX })
+        })
+    }
+
     /// The `<meta http-equiv="Accept-CH">` (`false`) and `"Delegate-CH"` (`true`) `content`s of `doc`
-    /// the parser inserted, in order.
-    pub fn client_hint_metas(&self, doc: NodeId) -> &[(bool, Box<str>)] {
-        self.document_data(doc).map_or(&[][..], |d| &d.client_hint_metas[..])
+    /// the parser inserted into its head, in order, and until the parser reaches `<body>` the ones the
+    /// preload scanner found ahead of it.
+    pub fn client_hint_metas(&self, doc: NodeId) -> Vec<(bool, Box<str>)> {
+        let Ok(d) = self.document_data(doc) else { return Vec::new() };
+        let mut out = d.client_hint_metas.clone();
+        if d.body == NIL {
+            for m in &d.scanned_client_hint_metas {
+                if !out.contains(m) {
+                    out.push(m.clone());
+                }
+            }
+        }
+        out.truncate(16);
+        out
     }
 
     pub(crate) fn is_html_meta(&self, idx: u32) -> bool {

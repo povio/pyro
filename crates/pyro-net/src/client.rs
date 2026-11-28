@@ -551,14 +551,25 @@ impl Shared {
                     h.entry(name).or_insert(value);
                 }
             }
-            if (same_origin || req.destination == Destination::Document) && !req.cross_site_prefetch && !req.defaults.no_accept_ch {
+            // A nested navigation has no origin of its own to be "same-origin" to: the target's persisted set (it
+            // is keyed by origin only, and may hold what the target stored as a top-level site) must not
+            // follow a third-party embed. The main frame's origin speaks for its frames: its own set goes to a
+            // frame of that origin embedded by a document of it, anything else only by delegation below.
+            let framed = matches!(req.destination, Destination::Iframe | Destination::Object | Destination::Embed);
+            let own_set_allowed = if framed {
+                let target = req.url.origin().ascii_serialization();
+                req.defaults.ch_top_origin.as_deref() == Some(target.as_str()) && req.defaults.embedder_origin.as_deref() == Some(target.as_str())
+            } else {
+                req.destination == Destination::Document || same_origin
+            };
+            if own_set_allowed && !req.cross_site_prefetch && !req.defaults.no_accept_ch {
                 let denied = req.defaults.ch_denied.as_deref().map_or(&[][..], |v| v.as_slice());
                 self.client_hints.lock().unwrap().add_to_unless(&req.url, default_agent, denied, &mut h);
             }
             // Another origin's request: the hints the requesting top-level document's own `Permissions-Policy`
             // header delegates to it (a document that names no `ch-*` feature delegates nothing).
             if let Some(delegation) = req.defaults.ch_delegation.as_deref() {
-                if !same_origin && req.destination != Destination::Document && !req.cross_site_prefetch && !req.defaults.no_accept_ch {
+                if (!same_origin || framed) && req.destination != Destination::Document && !req.cross_site_prefetch && !req.defaults.no_accept_ch {
                     self.client_hints.lock().unwrap().add_delegated(&req.url, delegation, default_agent, &mut h);
                 }
             }
@@ -569,7 +580,6 @@ impl Shared {
                     let denied = req.defaults.ch_denied.as_deref().map_or(&[][..], |v| v.as_slice());
                     // The requesting document: for a nested navigation the embedding one (the request itself has no
                     // origin), else the request's own; with neither, the request is the browser's own to its origin.
-                    let framed = matches!(req.destination, Destination::Iframe | Destination::Object | Destination::Embed);
                     let target = req.url.origin().ascii_serialization();
                     let doc_origin = if framed { req.defaults.embedder_origin.clone() } else { req.origin.clone() };
                     let doc_origin = doc_origin.or_else(|| (!framed && same_origin).then(|| target.clone()));
@@ -2356,6 +2366,8 @@ impl Io {
         // Client Hints "Critical-CH": the origins whose response already restarted this navigation (one
         // restart per origin, so a response that keeps naming hints the request lacks cannot loop).
         let mut critical_restarts: Vec<String> = Vec::new();
+        // Set by a restart: the next pass is the same request again, not a new one to announce to observers.
+        let mut restarted = false;
 
         // Resource Timing's TAO check runs against the requesting document's
         // origin. An iframe's navigation is checked against its parent, as
@@ -2429,7 +2441,7 @@ impl Io {
                 frame_id: req.frame_id.clone(),
                 loader_id: req.loader_id.clone(),
             };
-            if decided.is_none() {
+            if decided.is_none() && !std::mem::take(&mut restarted) {
                 self.shared.emit(NetEvent::RequestWillBeSent {
                     id,
                     request: Box::new(info(&headers)),
@@ -2978,13 +2990,15 @@ impl Io {
             self.shared.client_hints.lock().unwrap().response(
                 &url,
                 &resp_headers,
-                req.destination == Destination::Document,
+                // A cross-site prefetch's response persists nothing (it is no navigation the user made yet).
+                req.destination == Destination::Document && !req.cross_site_prefetch,
                 basic_tainting && req.destination != Destination::Iframe,
             );
             // Client Hints "Critical-CH" (a navigation's response, a redirect's included, with a safe method): hints it
             // names as critical that its origin has just enabled and the request lacked make the agent send the request
             // again, once per origin, with them (the first response is dropped; its cookies were stored above).
-            if let (Some(before), true) = (&hints_before, matches!(method, Method::GET | Method::HEAD | Method::OPTIONS | Method::TRACE)) {
+            let safe_method = |m: &Method| matches!(*m, Method::GET | Method::HEAD | Method::OPTIONS | Method::TRACE);
+            if let (Some(before), true) = (&hints_before, safe_method(&method) && safe_method(&req.method) && !req.cross_site_prefetch) {
                 let origin = url.origin().ascii_serialization();
                 if !critical_restarts.contains(&origin) {
                     let default_agent = req.defaults.user_agent.is_none()
@@ -2996,8 +3010,10 @@ impl Io {
                     if restart {
                         critical_restarts.push(origin);
                         crate::timing::note(|t| t.critical_ch_restart = Some(Instant::now()));
-                        drop(resp.into_body().collect().await);
+                        // The dropped response's body is not read (the connection goes with it).
+                        drop(resp);
                         drop(permit);
+                        restarted = true;
                         continue;
                     }
                 }

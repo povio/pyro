@@ -773,6 +773,7 @@ impl PageNav {
                 entry.redirect_start = 0.0;
                 entry.redirect_end = 0.0;
                 entry.redirect_count = 0;
+                entry.critical_ch_restart = 0.0;
             }
             Rc::new(entry)
         });

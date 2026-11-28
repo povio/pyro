@@ -183,6 +183,9 @@ pub struct DocumentData {
     /// elements the document's parser inserted (or its preload scan found) and their `content`, in
     /// order, at most 16 (`Dom::client_hint_metas`). Script-inserted ones are not trusted and not here.
     pub(crate) client_hint_metas: Vec<(bool, Box<str>)>,
+    /// What the preload scanner found in markup the parser had not reached: provisional, they count
+    /// only until the parser reaches `<body>` (then only the ones it inserted itself stand).
+    pub(crate) scanned_client_hint_metas: Vec<(bool, Box<str>)>,
 }
 
 #[derive(Debug, Clone)]
