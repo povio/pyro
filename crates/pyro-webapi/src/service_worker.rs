@@ -295,9 +295,22 @@ impl crate::navigator_extras::ContextServices {
         self.unregister_service_workers_where(|origin| crate::bounce_tracking::site_of_url(origin).as_deref() == Some(site))
     }
 
-    /// `Clear-Site-Data: "storage"`: unregisters the registrations of the one origin `origin` (serialized).
+    /// `Clear-Site-Data: "storage"`: removes the registrations of the one origin `origin` (serialized) at once:
+    /// unlike `unregister()`, which lets the versions serve the clients they control until those go, the clients
+    /// lose their controller now (`controllerchange`) and their requests go to the network, as in Chrome.
     pub fn unregister_origin_service_workers(&self, origin: &str) -> usize {
-        self.unregister_service_workers_where(|o| o == origin)
+        let doomed: Vec<Rc<Registration>> = self
+            .service_workers
+            .registrations
+            .borrow()
+            .iter()
+            .filter(|r| r.origin == origin)
+            .cloned()
+            .collect();
+        for registration in &doomed {
+            release_clients(self, registration);
+        }
+        doomed.iter().filter(|r| unregister(r)).count()
     }
 
     fn unregister_service_workers_where(&self, matches: impl Fn(&str) -> bool) -> usize {
@@ -1377,6 +1390,30 @@ fn forget_if_empty(registration: &Rc<Registration>) {
     if registration.newest().is_none() {
         if let Some(context) = registration.context.upgrade() {
             context.service_workers.remove(registration);
+        }
+    }
+}
+
+/// Every client controlled by a version of `registration` loses its controller, and its page hears of it
+/// (`controllerchange`).
+fn release_clients(context: &crate::navigator_extras::ContextServices, registration: &Registration) {
+    let versions: Vec<Rc<Version>> =
+        [&registration.installing, &registration.waiting, &registration.active].iter().filter_map(|slot| slot.borrow().clone()).collect();
+    let ours = |controller: &RefCell<Option<Rc<Version>>>| {
+        controller.borrow().as_ref().is_some_and(|c| versions.iter().any(|v| Rc::ptr_eq(v, c)))
+    };
+    for client in context.service_workers.live_clients() {
+        if !ours(&client.controller) {
+            continue;
+        }
+        set_controller(&client, None);
+        if let Some(page) = client.page.upgrade() {
+            post_to_module(&page, false, move |s, glue| call(s, glue, "controller", &[s.null(), s.boolean(true)]));
+        }
+    }
+    for worker in context.service_workers.live_worker_clients() {
+        if ours(&worker.controller) {
+            worker.set_controller(None);
         }
     }
 }
