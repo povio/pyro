@@ -684,6 +684,18 @@ fn notify(page: &Rc<PageDom>) {
     // Last remembered sizes are recorded immediately before ResizeObserver callbacks run (CSS
     // Sizing 4 § 5.1; WPT css-sizing `contain-intrinsic-size/auto-008`, `auto-001`).
     crate::layout_api::record_remembered_sizes(page);
+    // RO § 3.4 gathers and broadcasts in one rendering update. Here the records of the delivery
+    // task come from the checkpoint of an earlier task, and a task between the two may have laid
+    // the document out again (an iframe appended at DOMContentLoaded after the script that
+    // observed it): broadcasting those sizes and then finding the target changed at once is a
+    // loop the page did not make, whose `error` event fails the page (WPT css-sizing
+    // `responsive-iframe/responsive-iframe-navigation?origin=same`). Gather what changed since
+    // first, so the delivery reports the layout it is delivered at.
+    let stamp = observation_stamp(page);
+    if page.resizes.stamp.replace(Some(stamp)) != Some(stamp) {
+        page.resizes.deferred.set(false);
+        gather(page, page, None);
+    }
     let (mut skipped, mut gathered) = (false, false);
     while let Some(depth) = broadcast(page) {
         if page.is_disposed() {
