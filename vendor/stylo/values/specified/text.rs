@@ -2013,7 +2013,13 @@ impl Parse for TextCombineUpright {
             return Ok(Self::All);
         }
         input.expect_ident_matching("digits")?;
-        match input.try_parse(|i| i.expect_integer()).unwrap_or(2) {
+        // css-writing-modes-3: `<integer [2,4]>`, which may be a calc() (resolved here, as it has no
+        // percentages or font-relative units to wait for: the keyword stores the number, not the expression).
+        let digits = match input.try_parse(|i| Integer::parse(_context, i)) {
+            Ok(n) => n.resolve().ok_or(ParseError::custom(StyleParseErrorKind::UnspecifiedError))?,
+            Err(_) => 2,
+        };
+        match digits {
             2 => Ok(Self::Digits2),
             3 => Ok(Self::Digits3),
             4 => Ok(Self::Digits4),
