@@ -152,10 +152,12 @@ fn can_focus(page: &PageDom, el: NodeId) -> bool {
 }
 
 /// Chrome's keyboard-focusable scroller (`Element::IsScrollableContainerFocusable`, shipped with
-/// KeyboardFocusableScrollers): a scroll container that has something to scroll and no focusable
-/// descendant is focusable (`scroller.focus()` works, so the arrow keys, Space and PageUp/PageDown
-/// scroll it) even with no `tabindex`. Pyro takes it for `focus()` only: a press on it does not focus
-/// it, as in Chrome, and Tab navigation does not stop at it. Not the viewport's root or body.
+/// KeyboardFocusableScrollers): a scroll container that has something to scroll is focusable
+/// (`scroller.focus()` works, so the arrow keys, Space and PageUp/PageDown scroll it) even with no
+/// `tabindex`, also when it has focusable descendants (Chrome 158 focuses such a scroller with
+/// `focus()`; Tab skips it then, see [`is_carousel_tab_stop`]). Pyro takes it for `focus()` only,
+/// but for a carousel: a press on it does not focus it, as in Chrome, and Tab navigation does not
+/// stop at it. Not the viewport's root or body.
 fn is_keyboard_focusable_scroller(layout: &pyro_dom::layout::Layout, dom: &Dom, el: NodeId) -> bool {
     if !dom.element(el).is_ok() || !dom.is_connected(el).unwrap_or(false) || layout.is_root_container(dom, el) {
         return false;
@@ -163,11 +165,16 @@ fn is_keyboard_focusable_scroller(layout: &pyro_dom::layout::Layout, dom: &Dom, 
     let axes = layout.style().overflow_axes(dom, el);
     let overflows = (axes.y && layout.scroll_height(dom, el) > layout.client_height(dom, el))
         || (axes.x && layout.scroll_width(dom, el) > layout.client_width(dom, el));
-    if !overflows || !layout.is_visible(dom, el) {
-        return false;
-    }
-    let Ok(descendants) = dom.descendants(el) else { return false };
-    !descendants.skip(1).any(|d| dom.is_focusable(d).unwrap_or(false) || dom.is_delegates_focus_host(d))
+    overflows && layout.is_visible(dom, el)
+}
+
+/// A scroll container with a `::scroll-marker-group` (`scroll-marker-group: before | after`, a
+/// carousel) is a stop of sequential focus navigation, with or without focusable descendants
+/// (Chrome 158 Tab lands on it first, then on its items: WPT shadow-dom focus-navigation
+/// reading-flow `carousel-grid-order`). An ordinary scroller with focusable descendants is not.
+fn is_carousel_tab_stop(layout: &pyro_dom::layout::Layout, dom: &Dom, el: NodeId) -> bool {
+    // The cheap test first: Tab asks this of every element it passes.
+    layout.has_scroll_marker_group(dom, el) && is_keyboard_focusable_scroller(layout, dom, el) && !layout.style().is_inert(dom, el)
 }
 
 thread_local! {
@@ -3075,7 +3082,7 @@ fn focus_next(page: &Rc<PageDom>, _from: NodeId, backward: bool) {
         let layout = page.layout();
         let dom = page.dom.borrow();
         let doc = page.document();
-        let area = |n: NodeId| is_focusable_area(&layout, &dom, n) || default_summary_stop(&layout, &dom, n);
+        let area = |n: NodeId| is_focusable_area(&layout, &dom, n) || default_summary_stop(&layout, &dom, n) || is_carousel_tab_stop(&layout, &dom, n);
         let step = |cur: Option<NodeId>| dom.sequential_focus_target_with_layout(doc, cur, backward, &area, &layout);
         // HTML "sequential focus navigation starting point": with nothing focused, the node a
         // text directive scrolled to (still in the document) is where the Tab starts from.

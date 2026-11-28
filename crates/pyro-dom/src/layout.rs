@@ -5747,6 +5747,12 @@ impl Layout {
         Some((owner, self.scroll_marker_group_is_tabs(dom, owner)))
     }
 
+    /// Whether `el` has a `::scroll-marker-group` (`scroll-marker-group: before | after [tabs]`): one
+    /// lookup of its style, no string.
+    pub fn has_scroll_marker_group(&self, dom: &Dom, el: NodeId) -> bool {
+        self.style.stylo_style(dom, el).is_some_and(|style| style.get_box().slow_clone_scroll_marker_group().generates_group())
+    }
+
     /// Whether the `scroll-marker-group` of `owner` is in `tabs` mode.
     pub fn scroll_marker_group_is_tabs(&self, dom: &Dom, owner: NodeId) -> bool {
         self.style.computed_value(dom, owner, "scroll-marker-group").is_some_and(|v| v.split_whitespace().any(|w| w == "tabs"))
