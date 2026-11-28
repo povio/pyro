@@ -55,6 +55,11 @@ pub struct NetTiming {
     /// The request reached a service worker's `fetch` handling (`workerStart`): when the worker
     /// was asked, before whatever it did with the request.
     pub worker_start: Option<Instant>,
+    /// The response came from the HTTP cache (or a 304 confirmed the stored one): the body's size
+    /// over the network when it was stored, which Resource Timing's `encodedBodySize` reports.
+    pub stored_encoded_len: Option<u64>,
+    /// A conditional request was answered 304 (Resource Timing `deliveryType` "cache").
+    pub revalidated: bool,
 }
 
 /// The phases of opening a connection.

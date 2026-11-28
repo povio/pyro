@@ -138,6 +138,9 @@ pub(crate) struct Cached {
     pub headers: HeaderMap,
     pub body: Bytes,
     pub protocol: Version,
+    /// The body's size as it came over the network when stored (before decoding): Resource
+    /// Timing's `encodedBodySize` of a response served from the cache.
+    pub encoded_len: u64,
 }
 
 impl Cached {
@@ -177,6 +180,8 @@ struct Entry {
     protocol: Version,
     used: u64,
     size: usize,
+    /// [`Cached::encoded_len`].
+    encoded_len: u64,
     /// pyro: the request it answered carried credentials (cookies, HTTP authentication: a
     /// `credentials` mode of "include", or "same-origin" to its origin). A response is served
     /// only to a request of the same kind: a credentialed one never answers an anonymous CORS
@@ -252,7 +257,14 @@ impl Entry {
         if let Ok(v) = HeaderValue::from_str(&(age.floor() as u64).to_string()) {
             headers.insert(header::AGE, v);
         }
-        Cached { id: self.id, status: self.status, headers, body: self.body.clone(), protocol: self.protocol }
+        Cached {
+            id: self.id,
+            status: self.status,
+            headers,
+            body: self.body.clone(),
+            protocol: self.protocol,
+            encoded_len: self.encoded_len,
+        }
     }
 }
 
@@ -516,6 +528,7 @@ impl HttpCache {
         request_time: f64,
         response_time: f64,
         protocol: Version,
+        encoded_len: u64,
     ) {
         let Some(names) = vary_names(response) else { return };
         if body.len() > self.max_entry_bytes {
@@ -545,6 +558,7 @@ impl HttpCache {
             protocol,
             used,
             size,
+            encoded_len,
             credentialed,
             nvs,
             partition: partition.map(str::to_owned),
@@ -970,7 +984,7 @@ mod tests {
         let mut c = HttpCache::new(1 << 20, 1 << 20);
         let req = HeaderMap::new();
         let stale = h(&[("etag", "\"v1\""), ("cache-control", "max-age=0"), ("x-old", "1")]);
-        c.insert(None, &url("/a"), &req, false, StatusCode::OK, &stale, Bytes::from_static(b"anon"), T0, T0, Version::HTTP_11);
+        c.insert(None, &url("/a"), &req, false, StatusCode::OK, &stale, Bytes::from_static(b"anon"), T0, T0, Version::HTTP_11, 0);
         let Lookup::Revalidate(stale) = c.lookup(None, &url("/a"), &req, false, CacheMode::Default, T0 + 10.0) else { panic!("stale") };
         let not_modified = h(&[("etag", "\"v1\""), ("cache-control", "max-age=600"), ("x-auth", "secret")]);
         assert!(c.update_from_304(&url("/a"), stale.id, &not_modified, T0 + 10.0, T0 + 10.0, true).is_none());
@@ -990,10 +1004,10 @@ mod tests {
         let mut c = HttpCache::new(1 << 20, 1 << 20);
         let req = HeaderMap::new();
         let fresh = h(&[("cache-control", "max-age=100"), ("access-control-allow-origin", "*")]);
-        c.insert(None, &url("/me"), &req, true, StatusCode::OK, &fresh, Bytes::from_static(b"alice"), T0, T0, Version::HTTP_11);
+        c.insert(None, &url("/me"), &req, true, StatusCode::OK, &fresh, Bytes::from_static(b"alice"), T0, T0, Version::HTTP_11, 0);
         assert!(matches!(c.lookup(None, &url("/me"), &req, false, CacheMode::Default, T0), Lookup::Miss));
         assert!(matches!(c.lookup(None, &url("/me"), &req, true, CacheMode::Default, T0), Lookup::Hit(_)));
-        c.insert(None, &url("/me"), &req, false, StatusCode::OK, &fresh, Bytes::from_static(b"anon"), T0, T0, Version::HTTP_11);
+        c.insert(None, &url("/me"), &req, false, StatusCode::OK, &fresh, Bytes::from_static(b"anon"), T0, T0, Version::HTTP_11, 0);
         let Lookup::Hit(anon) = c.lookup(None, &url("/me"), &req, false, CacheMode::Default, T0) else { panic!() };
         let Lookup::Hit(cred) = c.lookup(None, &url("/me"), &req, true, CacheMode::Default, T0) else { panic!() };
         assert_eq!((&anon.body[..], &cred.body[..]), (&b"anon"[..], &b"alice"[..]), "both kept, each for its own kind");
@@ -1014,7 +1028,7 @@ mod tests {
                 Bytes::from_static(b"x"),
                 T0,
                 T0,
-                Version::HTTP_11,
+                Version::HTTP_11, 0,
             )
         };
         insert(&mut c, "/swr", "max-age=10, stale-while-revalidate=60");
@@ -1051,7 +1065,7 @@ mod tests {
             Bytes::from_static(b"x"),
             T0 + 1.0,
             T0 + 2.0,
-            Version::HTTP_11,
+            Version::HTTP_11, 0,
         );
         // corrected initial age = max(2, 10 + 1) = 11; at T0 + 2 + 88 the age is 99 < 100: fresh.
         assert!(
@@ -1070,7 +1084,7 @@ mod tests {
             Bytes::new(),
             T0,
             T0,
-            Version::HTTP_11,
+            Version::HTTP_11, 0,
         );
         assert!(matches!(c.lookup(None, &url("/e"), &req, true, CacheMode::Default, T0 + 59.0), Lookup::Hit(_)));
         assert!(matches!(c.lookup(None, &url("/e"), &req, true, CacheMode::Default, T0 + 61.0), Lookup::Revalidate(_)));
@@ -1084,7 +1098,7 @@ mod tests {
             Bytes::new(),
             T0,
             T0,
-            Version::HTTP_11,
+            Version::HTTP_11, 0,
         );
         assert!(matches!(c.lookup(None, &url("/z"), &req, true, CacheMode::Default, T0), Lookup::Revalidate(_)));
         // Request max-age / min-fresh constrain a fresh entry.
@@ -1157,9 +1171,9 @@ mod tests {
         ]);
         let en = h(&[("accept-language", "en")]);
         let de = h(&[("accept-language", "de")]);
-        c.insert(None, &url("/v"), &en, true, StatusCode::OK, &resp, Bytes::from_static(b"en"), T0, T0, Version::HTTP_11);
+        c.insert(None, &url("/v"), &en, true, StatusCode::OK, &resp, Bytes::from_static(b"en"), T0, T0, Version::HTTP_11, 0);
         assert!(matches!(c.lookup(None, &url("/v"), &de, true, CacheMode::Default, T0), Lookup::Miss));
-        c.insert(None, &url("/v"), &de, true, StatusCode::OK, &resp, Bytes::from_static(b"de"), T0, T0, Version::HTTP_11);
+        c.insert(None, &url("/v"), &de, true, StatusCode::OK, &resp, Bytes::from_static(b"de"), T0, T0, Version::HTTP_11, 0);
         let Lookup::Hit(hit) = c.lookup(None, &url("/v#frag"), &en, true, CacheMode::Default, T0) else { panic!() };
         assert_eq!(hit.body, "en");
         assert!(
@@ -1195,14 +1209,14 @@ mod tests {
         let fresh = h(&[("cache-control", "max-age=60")]);
         let none = HeaderMap::new();
         let mut c = HttpCache::new(3000, 1500);
-        c.insert(None, &url("/1"), &none, true, StatusCode::OK, &fresh, body.clone(), T0, T0, Version::HTTP_11);
-        c.insert(None, &url("/2"), &none, true, StatusCode::OK, &fresh, body.clone(), T0, T0, Version::HTTP_11);
+        c.insert(None, &url("/1"), &none, true, StatusCode::OK, &fresh, body.clone(), T0, T0, Version::HTTP_11, 0);
+        c.insert(None, &url("/2"), &none, true, StatusCode::OK, &fresh, body.clone(), T0, T0, Version::HTTP_11, 0);
         assert!(matches!(c.lookup(None, &url("/1"), &none, true, CacheMode::Default, T0), Lookup::Hit(_))); // /1 now more recent
-        c.insert(None, &url("/3"), &none, true, StatusCode::OK, &fresh, body.clone(), T0, T0, Version::HTTP_11);
+        c.insert(None, &url("/3"), &none, true, StatusCode::OK, &fresh, body.clone(), T0, T0, Version::HTTP_11, 0);
         assert!(c.usage().1 <= 3000);
         assert!(matches!(c.lookup(None, &url("/2"), &none, true, CacheMode::Default, T0), Lookup::Miss), "LRU evicted");
         assert!(matches!(c.lookup(None, &url("/1"), &none, true, CacheMode::Default, T0), Lookup::Hit(_)));
-        c.insert(None, &url("/big"), &none, true, StatusCode::OK, &fresh, Bytes::from(vec![0u8; 2000]), T0, T0, Version::HTTP_11);
+        c.insert(None, &url("/big"), &none, true, StatusCode::OK, &fresh, Bytes::from(vec![0u8; 2000]), T0, T0, Version::HTTP_11, 0);
         assert!(
             matches!(c.lookup(None, &url("/big"), &none, true, CacheMode::Default, T0), Lookup::Miss),
             "over the per-entry cap"
@@ -1233,7 +1247,7 @@ mod tests {
         let mut c = HttpCache::new(1 << 20, 1 << 20);
         let req = HeaderMap::new();
         let resp = h(&[("cache-control", "max-age=100")]);
-        c.insert(None, &url("/r?q=1#one"), &req, true, StatusCode::OK, &resp, Bytes::from_static(b"x"), T0, T0, Version::HTTP_11);
+        c.insert(None, &url("/r?q=1#one"), &req, true, StatusCode::OK, &resp, Bytes::from_static(b"x"), T0, T0, Version::HTTP_11, 0);
         assert!(matches!(c.lookup(None, &url("/r?q=1#two"), &req, true, CacheMode::Default, T0 + 1.0), Lookup::Hit(_)));
         assert!(matches!(c.lookup(None, &url("/r?q=1"), &req, true, CacheMode::Default, T0 + 1.0), Lookup::Hit(_)));
         assert!(matches!(c.lookup(None, &url("/r?q=2#one"), &req, true, CacheMode::Default, T0 + 1.0), Lookup::Miss));
@@ -1256,7 +1270,7 @@ mod tests {
 
         let heuristic = h(&[("date", date), ("last-modified", modified)]);
         assert!(c.storable(ok, &heuristic, &req, CacheMode::Default));
-        c.insert(None, &url("/h"), &req, true, ok, &heuristic, body(), T0, T0, Version::HTTP_11);
+        c.insert(None, &url("/h"), &req, true, ok, &heuristic, body(), T0, T0, Version::HTTP_11, 0);
         assert!(matches!(c.lookup(None, &url("/h"), &req, true, CacheMode::Default, T0 + 20.0), Lookup::Hit(_)));
         assert!(matches!(c.lookup(None, &url("/h"), &req, true, CacheMode::Default, T0 + 40.0), Lookup::Revalidate(_)));
         // A status that is not cacheable by default is stored only when the response is `public`.
@@ -1265,19 +1279,19 @@ mod tests {
         assert!(c.storable(StatusCode::from_u16(299).unwrap(), &public, &req, CacheMode::Default));
 
         let accepts = |v: &'static str| h(&[("cache-control", v)]);
-        c.insert(None, &url("/s"), &req, true, ok, &accepts("max-age=10"), body(), T0, T0, Version::HTTP_11);
+        c.insert(None, &url("/s"), &req, true, ok, &accepts("max-age=10"), body(), T0, T0, Version::HTTP_11, 0);
         let lookup = |c: &mut HttpCache, r: &HeaderMap, t: f64| c.lookup(None, &url("/s"), r, true, CacheMode::Default, T0 + t);
         assert!(matches!(lookup(&mut c, &accepts("max-stale=100"), 50.0), Lookup::Hit(_)), "40 s stale, 100 allowed");
         assert!(matches!(lookup(&mut c, &accepts("max-stale=100"), 200.0), Lookup::Miss), "190 s stale");
         assert!(matches!(lookup(&mut c, &accepts("max-stale"), 100000.0), Lookup::Hit(_)), "any staleness");
         assert!(matches!(lookup(&mut c, &req, 50.0), Lookup::Miss), "no max-stale: stale and nothing to validate");
-        c.insert(None, &url("/m"), &req, true, ok, &accepts("max-age=10, must-revalidate"), body(), T0, T0, Version::HTTP_11);
+        c.insert(None, &url("/m"), &req, true, ok, &accepts("max-age=10, must-revalidate"), body(), T0, T0, Version::HTTP_11, 0);
         let stale = c.lookup(None, &url("/m"), &accepts("max-stale"), true, CacheMode::Default, T0 + 50.0);
         assert!(matches!(stale, Lookup::Miss), "must-revalidate is not served stale");
 
         // A response stored under one top-level site answers no other site, nor the unpartitioned.
         let fresh = accepts("max-age=100");
-        c.insert(Some("https://a.test"), &url("/p"), &req, true, ok, &fresh, body(), T0, T0, Version::HTTP_11);
+        c.insert(Some("https://a.test"), &url("/p"), &req, true, ok, &fresh, body(), T0, T0, Version::HTTP_11, 0);
         let by = |c: &mut HttpCache, p: Option<&str>| c.lookup(p, &url("/p"), &req, true, CacheMode::Default, T0 + 1.0);
         assert!(matches!(by(&mut c, Some("https://a.test")), Lookup::Hit(_)));
         assert!(matches!(by(&mut c, Some("https://b.test")), Lookup::Miss));
@@ -1289,7 +1303,7 @@ mod tests {
 
         // `No-Vary-Search: params=("a")`: URLs differing only in `a` share the entry.
         let nvs = h(&[("cache-control", "max-age=100"), ("no-vary-search", "params=(\"a\")")]);
-        c.insert(None, &url("/n?a=1&b=2"), &req, true, ok, &nvs, body(), T0, T0, Version::HTTP_11);
+        c.insert(None, &url("/n?a=1&b=2"), &req, true, ok, &nvs, body(), T0, T0, Version::HTTP_11, 0);
         let at = |c: &mut HttpCache, u: &str| c.lookup(None, &url(u), &req, true, CacheMode::Default, T0 + 1.0);
         assert!(matches!(at(&mut c, "/n?a=9&b=2"), Lookup::Hit(_)));
         assert!(matches!(at(&mut c, "/n?b=2"), Lookup::Hit(_)));
@@ -1301,10 +1315,10 @@ mod tests {
 
         // A response's `Pragma: no-cache` keeps it from being reused, unless it is `immutable`.
         let pragma = h(&[("cache-control", "max-age=100"), ("pragma", "no-cache")]);
-        c.insert(None, &url("/pr"), &req, true, ok, &pragma, body(), T0, T0, Version::HTTP_11);
+        c.insert(None, &url("/pr"), &req, true, ok, &pragma, body(), T0, T0, Version::HTTP_11, 0);
         assert!(matches!(c.lookup(None, &url("/pr"), &req, true, CacheMode::Default, T0 + 1.0), Lookup::Miss));
         let immutable = h(&[("cache-control", "max-age=100, immutable"), ("pragma", "no-cache")]);
-        c.insert(None, &url("/im"), &req, true, ok, &immutable, body(), T0, T0, Version::HTTP_11);
+        c.insert(None, &url("/im"), &req, true, ok, &immutable, body(), T0, T0, Version::HTTP_11, 0);
         assert!(matches!(c.lookup(None, &url("/im"), &req, true, CacheMode::Default, T0 + 1.0), Lookup::Hit(_)));
     }
 }

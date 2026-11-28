@@ -2703,6 +2703,7 @@ impl Io {
                     headers: HeaderMap::new(),
                     body: Bytes::new(),
                     protocol: Version::HTTP_11,
+                    encoded_len: 0,
                 };
                 return self.serve_cached(id, &req, sink, &url, cached, hop, false, 0);
             }
@@ -2953,6 +2954,8 @@ impl Io {
                         Some(updated) => {
                             crate::timing::note_timing_allow(&url, &updated.headers, timing_origin.as_deref());
                             let hop = Hop { cors_cross, same_origin: basic_tainting, redirected: redirects > 0 };
+                            // Resource Timing: a revalidated response is delivered "cache".
+                            crate::timing::note(|t| t.revalidated = true);
                             return self.serve_cached(id, &req, sink, &url, updated, hop, false, 0);
                         }
                         None => {
@@ -2979,7 +2982,7 @@ impl Io {
                 if let Some(sent) = sent.as_ref() {
                     let mut cache = self.shared.cache.lock().unwrap();
                     if cache.storable(status, &resp_headers, sent, cache_mode) {
-                        cache.insert(partition.as_deref(), &url, sent, credentialed, status, &resp_headers, Bytes::new(), request_time, response_time, protocol);
+                        cache.insert(partition.as_deref(), &url, sent, credentialed, status, &resp_headers, Bytes::new(), request_time, response_time, protocol, 0);
                     }
                 }
                 // The redirect mode decides with or without a `Location`: only "follow" needs one.
@@ -3285,10 +3288,10 @@ impl Io {
                     if chunks.len() == 1 { chunks.into_iter().next().unwrap() } else { Bytes::from(chunks.concat()) };
                 if let Some(response) = store {
                     let mut cache = self.shared.cache.lock().unwrap();
-                    cache.insert(partition.as_deref(), &url, sent, credentialed, status, &response, body.clone(), request_time, response_time, protocol);
+                    cache.insert(partition.as_deref(), &url, sent, credentialed, status, &response, body.clone(), request_time, response_time, protocol, encoded);
                 }
                 if let (Some(s), Some(response)) = (shared_store, shared_response) {
-                    s.with(|c| c.insert(None, &url, sent, credentialed, status, &response, body, request_time, response_time, protocol));
+                    s.with(|c| c.insert(None, &url, sent, credentialed, status, &response, body, request_time, response_time, protocol, encoded));
                 }
             }
             self.shared.emit(NetEvent::LoadingFinished { id, encoded_len: encoded, timestamp: self.shared.now() });
@@ -3372,6 +3375,8 @@ impl Io {
                     .and_then(|v| io.shared.dictionaries.lock().unwrap().by_header(v));
                 let Ok(body) = read_whole_body(resp, encoding.as_deref(), offered.as_ref(), max_entry).await else { return };
                 let mut cache = io.shared.cache.lock().unwrap();
+                // (Its wire size is not tracked here: the decoded one stands for it.)
+                let encoded_len = body.len() as u64;
                 cache.insert(
                     partition.as_deref(),
                     &url,
@@ -3383,6 +3388,7 @@ impl Io {
                     request_time,
                     response_time,
                     protocol,
+                    encoded_len,
                 );
             };
             revalidation.await;
@@ -3420,6 +3426,9 @@ impl Io {
             return Err(NetError::TooLarge);
         }
         crate::timing::served_locally();
+        // Resource Timing reports the size the body had on the wire when it was stored.
+        let stored = cached.encoded_len;
+        crate::timing::note(|t| t.stored_encoded_len = Some(stored));
         let mut head = self.head(url, cached.status, cached.headers, kind, hop.redirected).over(cached.protocol);
         head.from_cache = from_cache;
         self.shared.emit(NetEvent::ResponseReceived {
