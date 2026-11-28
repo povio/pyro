@@ -28,10 +28,11 @@
   const INFO_DISABLED = 1;
 
   class RemotePlayback extends EventTargetC {
-    constructor(t, media) {
-      if (t !== token) throw illegal();
+    // length 0: the interface has no constructor; only the module's own `remoteOf` can make one.
+    constructor(...args) {
+      if (args[0] !== token) throw illegal();
       super();
-      slots.set(this, { media, callbacks: new Map(), nextId: 1 });
+      slots.set(this, { media: args[1], callbacks: new Map(), nextId: 1 });
     }
     watchAvailability(callback) {
       const st = slots.get(this);
@@ -106,27 +107,26 @@
   }
   for (const name of ['connecting', 'connect', 'disconnect']) {
     const attr = 'on' + name;
-    O.defineProperty(RemotePlayback.prototype, attr, {
-      get() {
+    // An object literal's accessor pair, so the functions are named `get onconnecting` / `set onconnecting`.
+    const pair = {
+      get [attr]() {
         if (!slots.has(this)) throw invocation(attr);
         return handlers.get(this)?.[name] ?? null;
       },
-      set(f) {
+      set [attr](f) {
         if (!slots.has(this)) throw invocation(attr);
         let h = handlers.get(this);
         if (!h) handlers.set(this, (h = {}));
         if (h[name]) this.removeEventListener(name, h[name]);
         if (typeof f === 'function' || (f !== null && typeof f === 'object')) {
-          // Chrome's wrapper calls an object handler's handleEvent like a listener does.
           h[name] = f;
           this.addEventListener(name, f);
         } else {
           h[name] = null;
         }
       },
-      configurable: true,
-      enumerable: true,
-    });
+    };
+    O.defineProperty(RemotePlayback.prototype, attr, { ...O.getOwnPropertyDescriptor(pair, attr), configurable: true, enumerable: true });
   }
   O.defineProperty(RemotePlayback.prototype, Symbol.toStringTag, { value: 'RemotePlayback', configurable: true });
   for (const k of O.getOwnPropertyNames(RemotePlayback.prototype)) {
