@@ -278,6 +278,7 @@ where
     crate::sensors::define_globals(def);
     crate::media_stream::define_globals(def);
     crate::media_recorder::define_globals(def);
+    crate::rtc::define_globals(def);
     crate::media_session::define_globals(def);
     crate::remote_playback::define_globals(def);
     crate::font_access::define_globals(def);

@@ -80,6 +80,7 @@ mod web_locks;
 mod media_devices;
 mod media_stream;
 mod media_recorder;
+mod rtc;
 mod media_session;
 mod remote_playback;
 mod font_access;

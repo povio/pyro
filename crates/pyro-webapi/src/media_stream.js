@@ -832,7 +832,7 @@
   // The state of track object `t` (made by createTrack, or by a constructor the page calls).
   const registerTrack = (t, Cls, kind, source, init) => {
     const st = {
-      object: t, cls: Cls, kind, id: uuid(), label: init.label !== undefined ? init.label : source.label || '',
+      object: t, cls: Cls, kind, id: init.id !== undefined ? init.id : uuid(), label: init.label !== undefined ? init.label : source.label || '',
       enabled: init.enabled !== undefined ? init.enabled : true, muted: !!init.muted,
       readyState: 'live', source, constraints: init.constraints || {}, settings: init.settings || source.settings(),
       contentHint: init.contentHint || '', statsObject: null, activeMs: 0, since: null, extra: init.extra,
@@ -2152,6 +2152,12 @@
   };
 
   return {
+    // For rtc_peer_connection.js (first in the list so that other lanes' additions at the end do not touch it):
+    // remote tracks and streams are made and changed by the user agent.
+    isTrack, isStream, makeStream: (id) => { const s = new MediaStream(); streams.get(s).id = id; return s; },
+    uaAddTrack, uaRemoveTrack,
+    endTrackByUA: (track) => { const st = tracks.get(track); if (st) endTrack(st, false); },
+    setTrackMuted: (track, muted) => { const st = tracks.get(track); if (st) setMuted(st, muted); },
     MediaStream, MediaStreamTrack, MediaStreamTrackEvent, CanvasCaptureMediaStreamTrack, OverconstrainedError,
     MediaStreamTrackVideoStats, MediaStreamTrackAudioStats,
     MediaDeviceInfo, InputDeviceInfo, ImageCapture,

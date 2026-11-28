@@ -1,0 +1,128 @@
+//! WebRTC signaling (`RTCPeerConnection`, `RTCSessionDescription`, `RTCRtpTransceiver`, ...), made in JS
+//! (rtc_peer_connection.js) on a realm's first use. The module is the JSEP layer only: it has no network
+//! transport (no ICE agent, DTLS or SCTP), so a connection never becomes `connected`. What it needs from
+//! the engine is small: the P-256 key and ECDSA signature of a self-signed certificate (the page may be an
+//! insecure context without `crypto.subtle`, and `generateCertificate()` works there), SHA-256 for the
+//! certificate fingerprint, and the media stream module (remote tracks are `MediaStreamTrack`s of it).
+//! Binary values cross as lowercase hex strings.
+
+use p256::ecdsa::signature::hazmat::PrehashSigner;
+use p256::ecdsa::{Signature, SigningKey};
+use p256::elliptic_curve::sec1::ToEncodedPoint;
+use p256::SecretKey;
+use pyro_js::{ClassDef, JsClass, JsError, JsResult, Object, Scope};
+use sha2::{Digest, Sha256};
+
+use crate::lazy_module::{lazy_globals, LazyModule};
+use crate::window::WindowHost;
+
+pub(crate) static MODULE: LazyModule = LazyModule {
+    key: "lpRtcPeerConnection",
+    source: include_str!("rtc_peer_connection.js"),
+    url: "pyro://internal/rtc_peer_connection.js",
+    natives: Some(natives),
+};
+
+pub(crate) fn define_globals<W: JsClass>(def: &mut ClassDef<W>)
+where
+    W::Data: WindowHost,
+{
+    lazy_globals!(
+        def,
+        MODULE,
+        "RTCPeerConnection",
+        "RTCSessionDescription",
+        "RTCIceCandidate",
+        "RTCRtpSender",
+        "RTCRtpReceiver",
+        "RTCRtpTransceiver",
+        "RTCDtlsTransport",
+        "RTCIceTransport",
+        "RTCSctpTransport",
+        "RTCDataChannel",
+        "RTCDataChannelEvent",
+        "RTCTrackEvent",
+        "RTCPeerConnectionIceEvent",
+        "RTCPeerConnectionIceErrorEvent",
+        "RTCError",
+        "RTCErrorEvent",
+        "RTCCertificate",
+        "RTCDTMFSender",
+        "RTCDTMFToneChangeEvent",
+        "MediaStreamEvent",
+    );
+}
+
+fn from_hex(s: &str) -> Vec<u8> {
+    (0..s.len() / 2).filter_map(|i| s.get(2 * i..2 * i + 2).and_then(|h| u8::from_str_radix(h, 16).ok())).collect()
+}
+
+fn to_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
+    let native = s.object();
+    // p256Generate(): "<private scalar hex>:<uncompressed public point hex>".
+    let generate = s.function("p256Generate", |s, _, _| {
+        let key = SecretKey::random(&mut rand_core::OsRng);
+        let public = key.public_key().to_encoded_point(false);
+        let secret = key.to_bytes();
+        Ok(s.string(&format!("{}:{}", to_hex(secret.as_slice()), to_hex(public.as_bytes()))))
+    })?;
+    native.set_atom("p256Generate", generate.value())?;
+    // p256Sign(privateHex, messageHex): ECDSA over SHA-256, as r || s (64 bytes) in hex.
+    let sign = s.function("p256Sign", |s, _, a| {
+        let operation = |m: &str| JsError::dom("OperationError", m.to_string());
+        let secret = SecretKey::from_slice(&from_hex(&a.get(0).to_string()?)).map_err(|_| operation("Invalid EC private key"))?;
+        let signing = SigningKey::from_bytes(&secret.to_bytes()).map_err(|_| operation("Invalid EC private key"))?;
+        let digest = Sha256::digest(from_hex(&a.get(1).to_string()?));
+        let signature: Signature = signing
+            .sign_prehash(digest.as_slice())
+            .map_err(|e: p256::ecdsa::Error| JsError::dom("OperationError", e.to_string()))?;
+        Ok(s.string(&to_hex(signature.to_bytes().as_slice())))
+    })?;
+    native.set_atom("p256Sign", sign.value())?;
+    // sha256(messageHex) -> digest hex (the certificate fingerprint).
+    let sha = s.function("sha256", |s, _, a| {
+        let digest = Sha256::digest(from_hex(&a.get(0).to_string()?));
+        Ok(s.string(&to_hex(digest.as_slice())))
+    })?;
+    native.set_atom("sha256", sha.value())?;
+    // mediaStream(): this realm's media stream module (media_stream.js): remote tracks and streams are its.
+    let media = s.function("mediaStream", |s, _, _| {
+        let page = crate::target::page_of(s)?;
+        Ok(crate::media_stream::MODULE.module(s, &page)?.value())
+    })?;
+    native.set_atom("mediaStream", media.value())?;
+    Ok(native)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hex_round_trips() {
+        let bytes = [0u8, 1, 0x7f, 0x80, 0xff];
+        assert_eq!(to_hex(&bytes), "00017f80ff");
+        assert_eq!(from_hex("00017f80ff"), bytes);
+        // A trailing odd digit and non-hex pairs are dropped, not guessed.
+        assert_eq!(from_hex("0a1"), vec![0x0a]);
+        assert_eq!(from_hex("zz0a"), vec![0x0a]);
+    }
+
+    #[test]
+    fn sha256_of_nothing_and_abc() {
+        assert_eq!(to_hex(Sha256::digest([]).as_slice()), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+        assert_eq!(
+            to_hex(Sha256::digest(from_hex("616263")).as_slice()),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+}
