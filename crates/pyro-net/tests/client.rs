@@ -1586,6 +1586,25 @@ mod clear_site_data {
     }
 
     #[test]
+    fn a_same_site_initiator_and_a_cross_site_ancestor_under_the_same_top_level_site_are_first_party() {
+        // Chrome clears (response origin, top-level site): the initiator's origin and the ancestor bit do not matter.
+        let s = start_server();
+        for (origin, ancestor) in [("http://localhost:1", false), ("http://other.test", true)] {
+            let (c, calls) = client_with_sink(&s);
+            let mut r = Request::get(url(&s, "/csd-bare"), Destination::Fetch);
+            r.mode = RequestMode::NoCors;
+            r.credentials = Credentials::Include;
+            r.origin = Some(origin.into());
+            r.top_level_site = pyro_net::cookies::partition_key(&url(&s, "/"));
+            r.cross_site_ancestor = ancestor;
+            let (_, _, _, e) = collect(&c, r);
+            assert_eq!(e, None);
+            assert_eq!(jar(&c, &s), "", "{origin} {ancestor}");
+            assert_eq!(calls.lock().unwrap().len(), 1, "{origin} {ancestor}");
+        }
+    }
+
+    #[test]
     fn a_credentialless_request_does_not_reach_the_contexts_storage() {
         let s = start_server();
         let (c, calls) = client_with_sink(&s);

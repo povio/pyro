@@ -3253,7 +3253,13 @@ impl Io {
                 && includes_credentials(req.hop_credentials(basic_tainting), basic_tainting)
                 && !cookies_blocked(&req, &url)
             {
-                let cross_site = cookie_partition_cross_site(&req, &url);
+                // Chrome (observed with a same-site sibling subdomain and with a cross-site iframe, both of a top-level
+                // page whose own origin they request): the partition cleared is (response origin, the request's
+                // top-level site); the initiator's origin and the cross-site-ancestor bit are not part of it. So a
+                // request is "cross-site" here when its top-level site is not the response's site; a same-site
+                // cross-origin initiator, or a cross-site frame inside the response site's own page, is first party.
+                let cross_site = req.destination != Destination::Document
+                    && req.top_level_site.as_deref().is_some_and(|top| crate::cookies::partition_key(&url).as_deref() != Some(top));
                 if clear.cookies {
                     let partition = request_cookie_partition(&req, &url).map(Cow::into_owned);
                     let only = cross_site.then_some(partition.as_deref().unwrap_or(""));
