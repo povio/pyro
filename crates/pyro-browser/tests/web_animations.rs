@@ -376,6 +376,42 @@ fn a_css_transition_listed_while_pending_finishes_when_it_ends_before_its_pendin
 }
 
 #[test]
+fn a_running_css_transition_over_by_the_clock_finishes_when_script_outside_a_task_restyles() {
+    // SloSki's FinanceTabExport: a react-aria menu closes (a 100 ms exit transition, whose
+    // `finished` the menu waits for before it unmounts), and the driver's next click opens a
+    // popover after the transition's end. The click runs script outside any task, where the
+    // engine read the clock afresh while script still read the document timeline's time an
+    // earlier read outside a task had left behind (25 ms old): the style change found the
+    // transition over and dropped it, the object still ran by script's clock and was canceled,
+    // `finished` rejected with an AbortError, and the closed menu stayed over the next click
+    // target ("<div> intercepts pointer events"). Over by the one clock, it finished.
+    let (mut t, root) = page();
+    eval(
+        &root,
+        "document.head.appendChild(document.createElement('style')).textContent =
+           '.box { opacity: 1; transition: opacity 300ms } .box.out { opacity: 0 }'; 0",
+    );
+    t.run_until_idle(Some(Instant::now() + Duration::from_millis(50)));
+    eval(
+        &root,
+        "globalThis.box = document.body.appendChild(document.createElement('div')); box.className = 'box';
+         globalThis.other = document.body.appendChild(document.createElement('div'));
+         box.offsetHeight; box.classList.add('out');
+         globalThis.list = box.getAnimations();
+         globalThis.result = String(list.length);
+         list[0].finished.then(a => result += ':finished:' + a.playState, e => result += ':' + e.name); 0",
+    );
+    run_until(&mut t, &root, "list[0].pending === false");
+    // Outside a task (as the driver's hit test and input are): a read of the timeline's time,
+    // then, with no task run, the next style change and `getAnimations()` after the end.
+    eval(&root, "result += ':' + list[0].playState; document.timeline.currentTime; 0");
+    std::thread::sleep(Duration::from_millis(350));
+    eval(&root, "other.style.width = '7px'; document.getAnimations(); 0");
+    run_until(&mut t, &root, "/finished|Error/.test(String(globalThis.result))");
+    assert_eq!(eval(&root, "result"), "1:running:finished:finished");
+}
+
+#[test]
 fn a_finished_css_transition_leaves_its_end_value() {
     // A drawer sliding in (react-aria, @povio/ui): the class that starts the transition, then
     // `getAnimations()` and `await finished`. Once every animation has finished the computed
