@@ -740,7 +740,10 @@ fn nested_workers_message_fail_end_and_give_their_places_back() {
     assert_eq!(pyro_webapi::live_nested_workers(), 0);
     let echo = data_url("onmessage = (e) => postMessage(`echo:${e.data}:${self.constructor.name}`);");
     let thrower = data_url("setInterval(() => {}, 1000); throw new Error('nested');");
-    let closer = data_url("postMessage('closing'); close(); postMessage('after-close');");
+    // HTML "close a worker" only discards the tasks queued on the worker's loop: the task that
+    // called close() runs to its end and what it posts to the owner is still delivered
+    // (real headless Chrome delivers `closing` and `after-close`, and never a timer's `late`).
+    let closer = data_url("postMessage('closing'); close(); postMessage('after-close'); setTimeout(() => postMessage('late'), 0);");
     let ticker = data_url("setInterval(() => postMessage('tick'), 1);");
     let parent = data_url(&format!(
         r#"const echo = new Worker({echo:?});
@@ -780,6 +783,7 @@ fn nested_workers_message_fail_end_and_give_their_places_back() {
     until_console(&mut t, &rec, "echo:hi:DedicatedWorkerGlobalScope");
     until_console(&mut t, &rec, "nested-error:ErrorEvent:Uncaught Error: nested");
     until_console(&mut t, &rec, "closer:closing");
+    until_console(&mut t, &rec, "closer:after-close");
     until_console(&mut t, &rec, "nested-load-failed:Event");
     until_console(&mut t, &rec, "terminated");
     // The threads of the closed, failed and terminated ones exited; echo's
@@ -789,7 +793,7 @@ fn nested_workers_message_fail_end_and_give_their_places_back() {
     eval(&t, page, "w.terminate();");
     until_nested_workers(&mut t, &rec, 0);
     let console = rec.console.borrow().join("\n");
-    assert!(!console.contains("after-close"), "{console}");
+    assert!(!console.contains("closer:late"), "{console}");
     assert!(!console.contains("after-terminate"), "{console}");
     drop(console);
     t.browser.close_all();
