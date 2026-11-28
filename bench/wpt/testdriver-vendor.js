@@ -219,9 +219,12 @@
     // time, for an element that is gone by then.
     const undo = [], mine = [];
     // `context` (`Actions.setContext(popup)`): the window the sequence is performed in, named to the runner by a mark on it
-    // (as the other commands' window arguments are); the page itself when it is absent or this window.
+    // (as the other commands' window arguments are); the page itself when it is absent, this window, or a frame of this
+    // tab (`setContext(frames[0])`, WPT infrastructure/testdriver/actions/iframe.html): a frame shares its tab's input
+    // state, so the sequence is performed in this page as before (`top` is readable across origins).
     let target = null;
-    if (context && context !== window) {
+    const sameTab = (w) => { try { return w.top === window.top; } catch { return false; } };
+    if (context && context !== window && !sameTab(context)) {
       if (!isWindow(context)) throw new Error('testdriver: invalid argument: a context must be a window');
       const id = String(++marks);
       try { context.__pyroTdWindow = id; undo.push(() => { try { delete context.__pyroTdWindow; } catch {} }); } catch { throw new Error('testdriver: cannot address a cross-origin window'); }
