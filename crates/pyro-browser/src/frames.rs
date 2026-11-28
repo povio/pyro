@@ -460,6 +460,13 @@ impl FrameHost {
             && !self.same_origin(key, FrameKey::from(self.page))
     }
 
+    /// HTML "obtain a similar-origin window agent": a top-level navigation that switched browsing context
+    /// groups (COOP) leaves its old group's agent clusters and origin-keying decisions for fresh ones.
+    pub(crate) fn enter_new_browsing_context_group(&self) {
+        self.cluster_group.set(pyro_webapi::AgentClusterGroup::default());
+        *self.origin_keying.borrow_mut() = Default::default();
+    }
+
     /// Joins `opener`'s browsing context group's key map (a popup adopted with its opener kept).
     pub(crate) fn share_origin_keying(&self, opener: &FrameHost) {
         let map = opener.origin_keying.borrow().clone();
@@ -2241,6 +2248,12 @@ pub(crate) fn isolation_of(f: &Frame) -> u8 {
 }
 
 /// A frame's origin key (`PageDom::origin_key`'s): its tuple origin, or `opaque:<token>`.
+/// The key of a document's agent cluster within its browsing context group: its origin, plus its
+/// Document-Isolation-Policy (`isolation`, 0 none) so documents with different policies never share one.
+pub(crate) fn agent_cluster_key(f: &Frame, isolation: u8) -> String {
+    if isolation == 0 { frame_origin_key(f) } else { format!("{}#isolation{isolation}", frame_origin_key(f)) }
+}
+
 pub(crate) fn frame_origin_key(f: &Frame) -> String {
     if f.origin == "null" { format!("opaque:{}", f.opaque_origin) } else { f.origin.clone() }
 }

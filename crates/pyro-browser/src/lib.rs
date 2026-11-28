@@ -2169,7 +2169,7 @@ impl Browser {
                 }
                 if let Some(dom) = &p.main_frame.page_dom {
                     dom.set_document_isolation(opener_isolation);
-                    dom.set_window_agent_cluster(p.frames.cluster_group.get(), frames::frame_origin_key(&p.main_frame));
+                    dom.set_window_agent_cluster(p.frames.cluster_group.get(), frames::agent_cluster_key(&p.main_frame, opener_isolation));
                     dom.set_base_url(&origin.2);
                     let site = pyro_net::Url::parse(&origin.0).ok().and_then(|url| pyro_net::cookies::partition_key(&url));
                     let context = if site.is_some() { pyro_net::cookies::SiteContext::SameSite } else { pyro_net::cookies::SiteContext::CrossSite };

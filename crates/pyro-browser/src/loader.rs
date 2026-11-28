@@ -3932,6 +3932,16 @@ impl Browser {
                         let left = host.coop_committed(last.enforced.value, last.origin.clone(), switched);
                         if switched {
                             self.sever_openees(&host);
+                            // The new document is in a new browsing context group, so in a new agent cluster:
+                            // `bindings.rs` keyed it before the COOP decision, with the old group.
+                            host.enter_new_browsing_context_group();
+                            if origin != "null" && !page_dom.has_opaque_origin() {
+                                let requested = resource.origin_agent_cluster && crate::window::frame_chain_secure(&host, page, &resource.url);
+                                host.record_origin_keying(&origin, requested);
+                            }
+                            if let Some(key) = host.with_frame(page, |f| crate::frames::agent_cluster_key(f, isolation)) {
+                                page_dom.set_window_agent_cluster(host.cluster_group.get(), key);
+                            }
                         }
                         let virtual_switch = switched || coop_reports.as_ref().is_some_and(|r| r.virtual_switch);
                         host.coop_note_commit(&last, &page_dom, virtual_switch);
@@ -4021,7 +4031,7 @@ impl Browser {
         page_dom.set_document_isolation(isolation);
         if isolation != 0 {
             if let Some(host) = self.page(page.page).map(|p| p.frames.clone()) {
-                if let Some(key) = host.with_frame(page, |f| format!("{}#isolation{isolation}", crate::frames::frame_origin_key(f))) {
+                if let Some(key) = host.with_frame(page, |f| crate::frames::agent_cluster_key(f, isolation)) {
                     page_dom.set_window_agent_cluster(host.cluster_group.get(), key);
                 }
             }
