@@ -375,6 +375,33 @@ fn a_css_transition_listed_while_pending_finishes_when_it_ends_before_its_pendin
     assert_eq!(eval(&root, "result"), "1:true:finished:finished");
 }
 
+#[test]
+fn a_finished_css_transition_leaves_its_end_value() {
+    // A drawer sliding in (react-aria, @povio/ui): the class that starts the transition, then
+    // `getAnimations()` and `await finished`. Once every animation has finished the computed
+    // value is the end value: Chrome 158 (checked 2026-11-28) reads `matrix(1, 0, 0, 1, 0, 0)`;
+    // pyro read the transition a few pixels short of it (`matrix(1, 0, 0, 1, 3.65793, 0)`).
+    let (mut t, root) = page();
+    eval(
+        &root,
+        "document.head.appendChild(document.createElement('style')).textContent =
+           '#d { width: 1000px; transform: translateX(100%); transition: transform 150ms ease-out } #d.in { transform: translateX(0) }';
+         globalThis.d = document.body.appendChild(document.createElement('div')); d.id = 'd'; 0",
+    );
+    t.run_until_idle(Some(Instant::now() + Duration::from_millis(50)));
+    eval(
+        &root,
+        "d.getBoundingClientRect(); d.classList.add('in');
+         requestAnimationFrame(async () => {
+           const list = document.getAnimations();
+           await Promise.all(list.map(a => a.finished));
+           globalThis.result = list.length + ':' + list.map(a => a.playState).join() + ':' + getComputedStyle(d).transform;
+         }); 0",
+    );
+    run_until(&mut t, &root, "globalThis.result !== undefined");
+    assert_eq!(eval(&root, "result"), "1:finished:matrix(1, 0, 0, 1, 0, 0)");
+}
+
 /// A page with the sheet `css`, listening for the transition events
 /// (`log`), with helpers to add a sheet and an element: `sheet(text)`,
 /// `el(id, class, parent)`. The sheet is registered in a task of its own:
