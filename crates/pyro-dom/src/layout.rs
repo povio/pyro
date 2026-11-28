@@ -4988,47 +4988,7 @@ impl Layout {
                 None => self.window_scroll,
             };
             let (tx, ty) = (Some(current.0 as i64), Some(current.1 as i64));
-            let mut alive = targets.map(|t| t.filter(|(el, _)| dom.is_connected(*el).unwrap_or(false)));
-            // Of the boxes that were aligned where it snapped, the one holding the focused element
-            // is preferred, then the one holding the `:target` (CSS Scroll Snap 1 § 6.2.3; WPT
-            // css-scroll-snap `snap-after-relayout/resnap-to-focused`); the innermost of several.
-            if let Some(peers) = self.snap_peers.get(&scroller) {
-                let doc = self.style.document();
-                let preferred = [dom.focused(doc).ok().flatten(), dom.url_target_element(doc)];
-                for axis in 0..2 {
-                    if alive[axis].is_none() {
-                        continue;
-                    }
-                    for node in preferred.into_iter().flatten() {
-                        // (One out of the snapport on the other axis cannot be the target a focus prefers.)
-                        let port = match scroller {
-                            Some(el) => {
-                                let r = self.bounding_client_rect(dom, el);
-                                [(r.left(), r.left() + r.width), (r.top(), r.top() + r.height)]
-                            }
-                            None => [(0.0, self.inner_width() as f64), (0.0, self.inner_height() as f64)],
-                        };
-                        let in_port = |a: NodeId| {
-                            let r = self.bounding_client_rect(dom, a);
-                            let (lo, hi) = if axis == 0 { (r.top(), r.top() + r.height) } else { (r.left(), r.left() + r.width) };
-                            hi >= port[1 - axis].0 && lo <= port[1 - axis].1
-                        };
-                        let holders: Vec<SnapBox> = peers[axis]
-                            .iter()
-                            .copied()
-                            .filter(|(a, _)| dom.is_connected(*a).unwrap_or(false) && dom.contains(*a, node).unwrap_or(false) && in_port(*a))
-                            .collect();
-                        let innermost = holders
-                            .iter()
-                            .copied()
-                            .find(|(a, _)| !holders.iter().any(|(b, _)| b != a && dom.contains(*a, *b).unwrap_or(false)));
-                        if let Some(holder) = innermost {
-                            alive[axis] = Some(holder);
-                            break;
-                        }
-                    }
-                }
-            }
+            let alive = targets.map(|t| t.filter(|(el, _)| dom.is_connected(*el).unwrap_or(false)));
             let (mut x, mut y, mut chosen) = self.snap_positions(dom, scroller, current, tx, ty, Some(alive), None);
             // The box it snapped to has no snap position any more: the nearest one.
             if chosen[0].is_none() && chosen[1].is_none() {
