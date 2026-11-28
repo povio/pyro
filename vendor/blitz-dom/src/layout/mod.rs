@@ -707,49 +707,21 @@ impl LayoutPassState<'_> {
             if vertical { taffy::Size { width: height, height: width } } else { taffy::Size { width, height } }
         };
         let style = self.child_layout_style(node);
-        // A replaced element keeps its natural aspect ratio (its natural sizes are gone): a size
-        // in one axis gives the other (WPT css-flexbox `canvas-contain-size`).
-        let natural_ratio = node.data.downcast_element().and_then(replaced::natural_ratio).map(|ratio| {
-            #[cfg(feature = "writing-mode")]
-            let vertical = self.layout_wm.is_vertical();
-            #[cfg(not(feature = "writing-mode"))]
-            let vertical = false;
-            if vertical { 1.0 / ratio } else { ratio }
-        });
+        // pyro: a replaced element has no natural aspect ratio here either (css-contain-2 § 3.1;
+        // `BaseDocument::layout_style` leaves it out under size containment): only a preferred one,
+        // `aspect-ratio: <ratio>` or the `auto <ratio>` its `width` and `height` attributes map
+        // to, which the leaf layout applies to the axis `auto` (WPT css-flexbox
+        // `canvas-contain-size`, css-contain `contain-size-replaced-007`; none: css-sizing
+        // `contain-intrinsic-size-033`, `-logical-003`, where a size in one axis leaves the other 0).
         let output = taffy::compute_leaf_layout(
             taffy::tree::LayoutInput { run_mode: RunMode::ComputeSize, ..inputs },
             &style,
             resolve_calc_value,
-            |known_dimensions, _available_space| match (known_dimensions.width, known_dimensions.height, natural_ratio) {
-                (Some(width), None, Some(ratio)) => taffy::Size { width, height: width / ratio },
-                (None, Some(height), Some(ratio)) => taffy::Size { width: height * ratio, height },
-                (width, height, _) => taffy::Size {
-                    width: width.unwrap_or(content.width),
-                    height: height.unwrap_or(content.height),
-                },
+            |known_dimensions, _available_space| taffy::Size {
+                width: known_dimensions.width.unwrap_or(content.width),
+                height: known_dimensions.height.unwrap_or(content.height),
             },
         );
-        // pyro: the measure saw no width (a `width` the leaf resolves after measuring): with a
-        // ratio, measured again at the width it resolved, the other axis follows from it (WPT
-        // css-contain `contain-size-replaced-007`: `width: 100px; height: auto` and `width`/`height`
-        // attributes).
-        if let Some(ratio) = natural_ratio
-            && inputs.known_dimensions.height.is_none()
-            && output.size.width > 0.0
-            && output.size.height == 0.0
-        {
-            let known = taffy::Size { width: Some(output.size.width), height: None };
-            let again = taffy::compute_leaf_layout(
-                taffy::tree::LayoutInput { run_mode: RunMode::ComputeSize, known_dimensions: known, ..inputs },
-                &style,
-                resolve_calc_value,
-                |known_dimensions, _available_space| match known_dimensions.width {
-                    Some(width) => taffy::Size { width, height: width / ratio },
-                    None => taffy::Size { width: content.width, height: content.height },
-                },
-            );
-            return Some(again.size);
-        }
         Some(output.size)
     }
 
@@ -940,6 +912,21 @@ impl LayoutPassState<'_> {
         let mut first = None;
         let contained = effective_size_containment(&style)
             .contains(style::values::computed::Contain::INLINE_SIZE | style::values::computed::Contain::BLOCK_SIZE);
+        // pyro: a size-contained list box whose `contain-intrinsic-height` is a length (or the last
+        // remembered size it takes) is as tall as that, not its rows (css-sizing-4 § 4.1: the
+        // override replaces the intrinsic size; `size_contained_size` gives it); `none` leaves the
+        // rows of the empty select (WPT css-sizing `contain-intrinsic-size-009`, `auto-007`).
+        if contained {
+            use style::values::generics::box_::ContainIntrinsicSize;
+            if remembered_intrinsic_size(node, &style, false).is_some()
+                || matches!(
+                    style.get_position().contain_intrinsic_height,
+                    ContainIntrinsicSize::Length(_) | ContainIntrinsicSize::AutoLength(_)
+                )
+            {
+                return None;
+            }
+        }
         let mut stack: Vec<blitz_traits::NodeId> =
             if contained { Vec::new() } else { node.children.iter().rev().copied().collect() };
         while let Some(c) = stack.pop() {
@@ -1504,10 +1491,36 @@ impl LayoutPassState<'_> {
                     } else {
                         2.0
                     };
-                    let content = taffy::Size {
+                    let mut content = taffy::Size {
                         width: compressible_min_content.unwrap_or_else(|| (chars as f32 * 0.5 * font_size + 21.0).ceil()),
                         height: line_height.map_or((font_size * 1.25).ceil(), |h| h + extra),
                     };
+                    // pyro: a size-contained drop-down is as large as its `contain-intrinsic-size` in an
+                    // axis where that is a length (or the last remembered size it takes), the size of
+                    // the empty select in one where it is `none` (css-sizing-4 § 4.1; WPT css-sizing
+                    // `contain-intrinsic-size-032`, `auto-007`). A vertical one is left as it was.
+                    if let Some(styles) = node.primary_styles().filter(|styles| !styles.writing_mode.is_vertical()) {
+                        use style::values::computed::Contain;
+                        use style::values::generics::box_::ContainIntrinsicSize;
+                        if node_size_containment(node, &styles).contains(Contain::INLINE_SIZE | Contain::BLOCK_SIZE) {
+                            let position = styles.get_position();
+                            let axis = |size: &style::values::computed::ContainIntrinsicSize, width: bool| {
+                                match (remembered_intrinsic_size(node, &styles, width), size) {
+                                    (Some(remembered), _) => Some(remembered),
+                                    (None, ContainIntrinsicSize::Length(length) | ContainIntrinsicSize::AutoLength(length)) => {
+                                        Some(length.0.px())
+                                    }
+                                    (None, _) => None,
+                                }
+                            };
+                            if let Some(width) = axis(&position.contain_intrinsic_width, true) {
+                                content.width = width;
+                            }
+                            if let Some(height) = axis(&position.contain_intrinsic_height, false) {
+                                content.height = height;
+                            }
+                        }
+                    }
                     let mut output =
                         compute_leaf_layout(inputs, &style, resolve_calc_value, |_known_size, _available_space| content);
                     // pyro: a width the preferred aspect ratio gives is no narrower than the

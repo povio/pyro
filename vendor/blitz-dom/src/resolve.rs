@@ -885,9 +885,11 @@ impl BaseDocument {
         let nodes = &mut self.nodes;
         self.cis_auto.retain(|&id| {
             let Some(node) = nodes.get_mut(id) else { return false };
+            // pyro: a disconnected element keeps its sizes until the next rendering update, which
+            // forgets them (`record_remembered_size`): one put back before it still has them (WPT
+            // css-sizing `auto-006`, "Disconnected element can briefly keep last remembered size").
             if !node.flags.is_in_document() {
-                node.layout_data_mut().remembered_size = [None; 2];
-                return false;
+                return true;
             }
             let Some(styles) = node.primary_styles() else { return true };
             let (width, height) = contain_intrinsic_auto(&styles);
@@ -966,6 +968,20 @@ impl BaseDocument {
                 if display.is_none() || (n == id && display.is_contents()) || skips_contents(node, &styles) {
                     return work;
                 }
+                // pyro: a non-atomic inline box has no box of its own to take a size from (its
+                // `final_layout` is the stale one of its last block box, or its line's): it keeps
+                // the size it remembered (WPT css-sizing `auto-006`, "Last remembered size
+                // survives becoming inline").
+                if n == id {
+                    use style::values::specified::box_::{DisplayInside, DisplayOutside};
+                    let atomic = node
+                        .data
+                        .downcast_element()
+                        .is_some_and(|el| crate::layout::replaced::is_replaced(el) || crate::layout::replaced::is_inline_box(el));
+                    if display.outside() == DisplayOutside::Inline && display.inside() == DisplayInside::Flow && !atomic {
+                        return work;
+                    }
+                }
             }
             at = node.parent;
         }
@@ -975,8 +991,13 @@ impl BaseDocument {
         let vertical = styles.writing_mode.is_vertical();
         drop(styles);
         let l = *node.final_layout();
-        let width = (l.size.width - l.border.left - l.border.right - l.padding.left - l.padding.right).max(0.0);
-        let height = (l.size.height - l.border.top - l.border.bottom - l.padding.top - l.padding.bottom).max(0.0);
+        // (Less its scrollbars: the content box is what `contain-intrinsic-size` stands for, and
+        // the scrollbar is added to it again; WPT css-sizing `contain-intrinsic-size/auto-007`,
+        // an `overflow: scroll` box 15px too large.)
+        let width = (l.size.width - l.border.left - l.border.right - l.padding.left - l.padding.right - l.scrollbar_size.width)
+            .max(0.0);
+        let height = (l.size.height - l.border.top - l.border.bottom - l.padding.top - l.padding.bottom - l.scrollbar_size.height)
+            .max(0.0);
         let (inline, block, auto_inline, auto_block) =
             if vertical { (height, width, auto_height, auto_width) } else { (width, height, auto_width, auto_height) };
         self.nodes[id].layout_data_mut().remembered_size = [auto_inline.then_some(inline), auto_block.then_some(block)];

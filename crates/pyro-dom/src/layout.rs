@@ -1654,12 +1654,14 @@ impl Layout {
         let border = |side: usize| self.layout_box(dom, el).map_or(0.0, |b| b.border[side] / zoom);
         match metric {
             Metric::OffsetTop | Metric::OffsetLeft | Metric::OffsetWidth | Metric::OffsetHeight => round_layout_unit(raw),
-            Metric::ScrollWidth | Metric::ClientWidth => {
-                snap_size_to_pixel(raw, self.offset_left(dom, el) / zoom + border(LEFT))
-            }
-            Metric::ScrollHeight | Metric::ClientHeight => {
-                snap_size_to_pixel(raw, self.offset_top(dom, el) / zoom + border(TOP))
-            }
+            // pyro: `clientWidth`/`clientHeight` are the padding box size rounded (half up) on its
+            // own, wherever the box is: Chrome 157 gives 36 for a 35.6px box at every fractional
+            // offset (and 35 for 35.4px), not the snapped size between the rounded edges
+            // `SnapSizeToPixel` gives (35 where the offset rounds the other way; WPT css-sizing
+            // `contain-intrinsic-size-033`, a fieldset 35.59px tall at y 255.59).
+            Metric::ClientWidth | Metric::ClientHeight => round_layout_unit(raw),
+            Metric::ScrollWidth => snap_size_to_pixel(raw, self.offset_left(dom, el) / zoom + border(LEFT)),
+            Metric::ScrollHeight => snap_size_to_pixel(raw, self.offset_top(dom, el) / zoom + border(TOP)),
         }
     }
 

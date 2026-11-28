@@ -651,6 +651,31 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
         }
     }
 
+    /// pyro: the servo build's twin of the gecko adjustment above: `content-visibility: auto`
+    /// gives `contain-intrinsic-width` and `-height` an `auto` (computed `auto 1000vmax`, not
+    /// `1000vmax`), whose last remembered size a skipped box then takes (WPT css-sizing
+    /// `contain-intrinsic-size/auto-013`).
+    #[cfg(feature = "servo")]
+    fn adjust_for_contain_intrinsic_size(&mut self) {
+        use crate::values::specified::box_::ContentVisibility;
+        if self.style.get_box().slow_clone_content_visibility() != ContentVisibility::Auto {
+            return;
+        }
+        let pos = self.style.get_position();
+        let new_width = pos.contain_intrinsic_width.add_auto_if_needed();
+        let new_height = pos.contain_intrinsic_height.add_auto_if_needed();
+        if new_width.is_none() && new_height.is_none() {
+            return;
+        }
+        let pos = self.style.mutate_position();
+        if let Some(width) = new_width {
+            pos.set_contain_intrinsic_width(width);
+        }
+        if let Some(height) = new_height {
+            pos.set_contain_intrinsic_height(height);
+        }
+    }
+
     /// Handles the relevant sections in:
     ///
     /// https://drafts.csswg.org/css-display/#unbox-html
@@ -1467,6 +1492,8 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
             self.adjust_for_contain();
             self.adjust_for_contain_intrinsic_size();
         }
+        #[cfg(feature = "servo")]
+        self.adjust_for_contain_intrinsic_size();
         self.adjust_for_justify_items();
         self.adjust_for_table_text_align();
         #[cfg(feature = "servo")]
