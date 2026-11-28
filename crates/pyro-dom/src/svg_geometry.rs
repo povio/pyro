@@ -79,15 +79,18 @@ impl Animated for Still {}
 /// `el`'s transform: its `transform` attribute, else its CSS `transform` as a matrix (SVG content
 /// without a CSS box places itself by it, with the origin at the viewport's 0 0: `transform-box:
 /// view-box`, `transform-origin: 0 0`; WPT intersection-observer `svg-transformed-rect-target`).
-/// A CSS transform that is not one 2D matrix (3D) is ignored.
+/// A CSS transform that is 3D, or has percentages, is ignored.
 fn transform_of(dom: &Dom, style: &StyleEngine, el: NodeId) -> Option<[f64; 6]> {
     if let Some(m) = dom.get_attribute(el, "transform").ok().flatten().and_then(parse_transform) {
         return Some(m);
     }
     let value = style.computed_value(dom, el, "transform")?;
-    let list = value.trim().strip_prefix("matrix(")?.strip_suffix(')')?;
-    let n: Vec<f64> = list.split(',').filter_map(|v| v.trim().parse().ok()).collect();
-    (n.len() == 6).then(|| [n[0], n[1], n[2], n[3], n[4], n[5]])
+    let value = value.trim();
+    // (A percentage needs the reference box; the list functions take lengths in px and angles in deg.)
+    if value == "none" || value.contains('%') || value.contains("3d") || value.contains("turn") || value.contains("rad") {
+        return None;
+    }
+    parse_transform(value)
 }
 
 /// `el`'s `transform` (animated: `animVal`) as a matrix with its supplemental motion transform applied after it

@@ -17,10 +17,12 @@ fn clip(rect: Rect, bounds: Rect, x: bool, y: bool) -> Option<Rect> {
 /// step 3).
 fn clip_by_ancestors(dom: &pyro_dom::Dom, layout: &pyro_dom::layout::Layout, node: NodeId, root: Option<NodeId>, rect: Rect, margin: &[options::Margin; 4]) -> Option<Rect> {
     // The target's own `clip-path` clips it too (WPT clip-path-animation).
-    let mut intersection = match clip_path_box(dom, layout, node) {
-        Some(shape) => clip(rect, options::expand(shape, margin), true, true),
+    let clipped = |shape: Option<Option<Rect>>, rect: Rect| match shape {
         None => Some(rect),
+        Some(None) => None,
+        Some(Some(shape)) => clip(rect, options::expand(shape, margin), true, true),
     };
+    let mut intersection = clipped(clip_path_box(dom, layout, node), rect);
     let mut ancestor = dom.parent_element(node).ok().flatten();
     while let (Some(node), Some(rect)) = (ancestor, intersection) {
         if Some(node) == root {
@@ -29,7 +31,7 @@ fn clip_by_ancestors(dom: &pyro_dom::Dom, layout: &pyro_dom::layout::Layout, nod
         // A `clip-path` clips the element and everything in it; its shape is expanded by the scroll
         // margin as a scroll container's clip is (WPT scroll-margin-clip-path).
         if let Some(shape) = clip_path_box(dom, layout, node) {
-            intersection = clip(rect, options::expand(shape, margin), true, true);
+            intersection = clipped(Some(shape), rect);
             ancestor = dom.parent_element(node).ok().flatten();
             // (An element with a `clip-path` may clip its overflow as well: go on with it below.)
             let Some(rect) = intersection else { break };
@@ -71,8 +73,8 @@ fn clip_overflow(dom: &pyro_dom::Dom, layout: &pyro_dom::layout::Layout, node: N
 
 /// The bounding box of an `inset()` `clip-path` of `el` (CSS Masking § 3, the border box as its
 /// reference box; a `round` does not change the box), or of the clip path an SVG element names, in
-/// client coordinates. Other shapes and `none` clip nothing here.
-fn clip_path_box(dom: &pyro_dom::Dom, layout: &pyro_dom::layout::Layout, el: NodeId) -> Option<Rect> {
+/// client coordinates; `Some(None)` clips everything away. Other shapes and `none` clip nothing here.
+fn clip_path_box(dom: &pyro_dom::Dom, layout: &pyro_dom::layout::Layout, el: NodeId) -> Option<Option<Rect>> {
     // (No serialization for the many elements that have none.)
     if !layout.has_clip_path(dom, el) {
         return None;
@@ -80,7 +82,7 @@ fn clip_path_box(dom: &pyro_dom::Dom, layout: &pyro_dom::layout::Layout, el: Nod
     // An SVG element's `clip-path: url(#clipPath)`: the box of that clip path (WPT
     // svg-clipped-rect-target).
     if dom.element(el).is_ok_and(|e| e.name.ns == markup5ever::ns!(svg)) {
-        return layout.svg_clip_path_rect(dom, el);
+        return layout.svg_clip_path_rect(dom, el).map(Some);
     }
     let value = layout.computed_style_value(dom, el, "clip-path");
     let inner = value.trim().strip_prefix("inset(")?;
@@ -105,8 +107,12 @@ fn clip_path_box(dom: &pyro_dom::Dom, layout: &pyro_dom::layout::Layout, el: Nod
         [a, b, c, d] => (length(a, vertical)?, length(b, horizontal)?, length(c, vertical)?, length(d, horizontal)?),
         _ => return None,
     };
-    // (A box that insets cross over is empty: it clips everything away.)
-    Some(Rect { x: reference.x + left, y: reference.y + top, width: reference.width - left - right, height: reference.height - top - bottom })
+    // (Insets that cross over leave an empty box: it clips everything away.)
+    let (width, height) = (reference.width - left - right, reference.height - top - bottom);
+    if width < 0.0 || height < 0.0 {
+        return Some(None);
+    }
+    Some(Some(Rect { x: reference.x + left, y: reference.y + top, width, height }))
 }
 
 /// Whether `root` is in the containing block chain of `target` (IntersectionObserver
