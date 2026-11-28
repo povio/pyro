@@ -167,6 +167,11 @@ pub struct PageDom {
     /// URLs of the classic scripts this document fetched CORS-cross-origin (tainting "opaque"):
     /// their errors are muted (HTML "muted errors": "Script error.", no location, no error).
     muted_scripts: RefCell<FxHashSet<String>>,
+    /// URLs of the classic scripts this document fetched (muted or not): what a `Profiler` of it may show of a
+    /// cross-origin script (`crate::profiler`).
+    fetched_scripts: RefCell<FxHashSet<String>>,
+    /// The document's `Document-Policy` allows `js-profiling` (`crate::profiler`).
+    js_profiling: Cell<bool>,
     /// HTML "has been revealed": the document's `pagereveal` event fired (`lifecycle::reveal`).
     pub(crate) revealed: Cell<bool>,
     pub(crate) selectors: RefCell<SelectorCache>,
@@ -1272,6 +1277,8 @@ impl PageDom {
             render_blocking: Default::default(),
             connected_iframes: RefCell::new(FxHashSet::default()),
             muted_scripts: RefCell::new(FxHashSet::default()),
+            fetched_scripts: RefCell::new(FxHashSet::default()),
+            js_profiling: Cell::new(false),
             revealed: Cell::new(false),
             selectors: RefCell::new(SelectorCache::default()),
             names: Default::default(),
@@ -1825,6 +1832,7 @@ impl PageDom {
     }
 
     fn release_activity(&self) {
+        crate::profiler::page_gone(self);
         self.web_tasks.clear();
         self.transition_captures.borrow_mut().take();
         crate::input::clear_document_focus(self);
@@ -2038,6 +2046,7 @@ impl PageDom {
     /// an exception thrown from such a script is reported with muted errors
     /// (`lifecycle::report_exception`); a CORS-same-origin fetch of the URL unmutes it.
     pub fn set_script_errors_muted(&self, url: &str, muted: bool) {
+        self.fetched_scripts.borrow_mut().insert(url.to_owned());
         let mut scripts = self.muted_scripts.borrow_mut();
         if muted {
             scripts.insert(url.to_owned());
@@ -2049,6 +2058,21 @@ impl PageDom {
     /// Whether exceptions from the script at `url` are reported with muted errors.
     pub fn script_errors_muted(&self, url: &str) -> bool {
         self.muted_scripts.borrow().contains(url)
+    }
+
+    /// The document's `Document-Policy: js-profiling` is in effect (JS Self-Profiling: a `Profiler` may be
+    /// constructed). It only lets the document ask: nothing is started for it until a `Profiler` is constructed.
+    pub fn set_js_profiling(&self, allowed: bool) {
+        self.js_profiling.set(allowed);
+    }
+
+    /// Whether this document fetched the classic script at `url` itself.
+    pub(crate) fn script_fetched(&self, url: &str) -> bool {
+        self.fetched_scripts.borrow().contains(url)
+    }
+
+    pub(crate) fn js_profiling_allowed(&self) -> bool {
+        self.js_profiling.get()
     }
 
     /// Automation activation (a CDP evaluation ran with `userGesture`): media may then play

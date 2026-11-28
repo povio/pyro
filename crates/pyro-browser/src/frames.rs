@@ -3076,7 +3076,7 @@ impl Browser {
             speculation_rules: Vec::new(),
             no_vary_search: None,
             referrer_policy: crate::loader::parent_referrer_policy(self, key),
-            origin_agent_cluster: false, force_load_at_top: false, isolation_policy: 0, ephemeral_jar: false,
+            origin_agent_cluster: false, force_load_at_top: false, js_profiling: false, isolation_policy: 0, ephemeral_jar: false,
             embedder_policy: pyro_net::EmbedderPolicy::UnsafeNone,
             embedder_reporting: Default::default(),
             coop: Vec::new(),
@@ -3168,7 +3168,7 @@ impl Browser {
                 speculation_rules: Vec::new(),
                 no_vary_search: None,
                 referrer_policy: crate::loader::parent_referrer_policy(self, key),
-                origin_agent_cluster: false, force_load_at_top: false, isolation_policy: 0, ephemeral_jar: false,
+                origin_agent_cluster: false, force_load_at_top: false, js_profiling: false, isolation_policy: 0, ephemeral_jar: false,
                 embedder_policy: pyro_net::EmbedderPolicy::UnsafeNone,
                 embedder_reporting: Default::default(),
                 // The result inherits the replaced document's Cross-Origin-Opener-Policy.

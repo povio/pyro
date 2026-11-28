@@ -321,6 +321,7 @@ where
     crate::sanitizer::define(def);
     crate::pressure::define(def);
     crate::idle_detection::define(def);
+    crate::profiler::define(def);
     crate::audio_encoder::define(def);
     crate::video_encoder::define(def);
     crate::image_decoder::define(def);

@@ -238,6 +238,13 @@ unsafe extern "C" {
     pub fn JSGlobalContextIsInspectable(ctx: JSGlobalContextRef) -> bool;
     pub fn JSGlobalContextSetInspectable(ctx: JSGlobalContextRef, inspectable: bool);
 
+    // JSContextRefPrivate.h: JavaScriptCore's sampling profiler (the engine of the JS Self-Profiling API).
+    // Enable returns false when this JavaScriptCore was built without it.
+    pub fn JSContextGroupEnableSamplingProfiler(group: JSContextGroupRef) -> bool;
+    pub fn JSContextGroupDisableSamplingProfiler(group: JSContextGroupRef);
+    /// The samples taken since the last call as a JSON string (+1 retained, null when there is no profiler).
+    pub fn JSContextGroupTakeSamplesFromSamplingProfiler(group: JSContextGroupRef) -> JSStringRef;
+
     // JSStringRef.h
     pub fn JSStringCreateWithCharacters(chars: *const JSChar, num_chars: usize) -> JSStringRef;
     pub fn JSStringCreateWithUTF8CString(string: *const c_char) -> JSStringRef;

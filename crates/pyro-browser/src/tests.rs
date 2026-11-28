@@ -1792,3 +1792,140 @@ fn a_javascript_result_keeps_the_coop_state_of_an_opaque_origin_document() {
     assert_eq!(host.coop_value(), loader::CoopValue::SameOrigin);
     assert_eq!(host.coop.borrow().origin, "http://app.test");
 }
+
+#[test]
+fn profiler_is_exposed_but_needs_the_document_policy() {
+    let (t, _rec, page) = setup();
+    // JS Self-Profiling: the interface exists everywhere; constructing needs `Document-Policy: js-profiling`,
+    // which a document without the header (the initial about:blank) lacks.
+    let out = eval_string(
+        &t,
+        page,
+        "let name = 'none';
+         try { new Profiler({ sampleInterval: 10, maxBufferSize: 10 }); } catch (e) { name = e.name; }
+         let missing = 'none';
+         try { new Profiler({ sampleInterval: 10 }); } catch (e) { missing = e.name; }
+         [typeof Profiler, Profiler.length, Profiler.prototype instanceof EventTarget, name, missing].join(',')",
+    );
+    assert_eq!(out, "function,1,true,NotAllowedError,TypeError");
+}
+
+/// JS Self-Profiling shares one sampler with every frame of the thread. A cross-origin frame that runs a uniquely
+/// named busy function (from a message listener; from `unload`, `pagehide` and `visibilitychange` listeners that the
+/// parent's own `iframe.remove()` runs, whose promise job JavaScriptCore drains inside the parent's entry) leaves
+/// nothing in the parent's profile: no frame name or resource of it, not even to a `JSON.parse`, `Map`, `URL` or array
+/// iterator the page replaced before it touched `Profiler`, and no sample at all while it ran.
+#[test]
+fn a_cross_origin_frames_execution_is_invisible_to_a_profiler() {
+    let (mut t, _rec, page) = setup();
+    let loader = Rc::new(StaticLoader::default());
+    let child = "<script>
+        function foreignSecretFunction() { const end = Date.now() + 300; while (Date.now() < end); }
+        addEventListener('message', e => { foreignSecretFunction(); e.source.postMessage('done', '*'); });
+        const job = () => { Promise.resolve().then(foreignSecretFunction); };
+        addEventListener('unload', job);
+        addEventListener('pagehide', job);
+        document.addEventListener('visibilitychange', job);
+        </script>";
+    loader.insert("http://b.test/child.html", "text/html", child, Duration::ZERO);
+    loader.insert("http://a.test/", "text/html", "<iframe src='http://b.test/child.html'></iframe>", Duration::ZERO);
+    t.browser.set_loader(Some(loader));
+    goto(&mut t, page, "http://a.test/");
+    // What the loader does for a response with `Document-Policy: js-profiling`.
+    t.browser.page(page).unwrap().main_frame.page_dom.clone().unwrap().set_js_profiling(true);
+    // Everything the profiler's page-side code could call is replaced first, and told what it is given.
+    eval(
+        &t,
+        page,
+        r#"
+        window.seen = [];
+        const push = Array.prototype.push, join = Array.prototype.join, slice = Array.prototype.slice, map = Array.prototype.map;
+        const note = (what, v) => {
+            try {
+                const text = typeof v === 'string' ? v : Array.isArray(v) ? join.call(map.call(slice.call(v, 0, 8), x => String(x)), '|') : String(v);
+                push.call(seen, what + ':' + text);
+            } catch (e) {}
+        };
+        const wrap = (o, k) => { const f = o[k]; o[k] = function (...a) { note(k, a[0]); return f.apply(this, a); }; };
+        wrap(JSON, 'parse'); wrap(Map.prototype, 'set'); wrap(Map.prototype, 'get'); wrap(Set.prototype, 'add'); wrap(Array, 'from');
+        const OrigURL = URL;
+        self.URL = function (...a) { note('URL', a[0]); return new OrigURL(...a); };
+        self.URL.prototype = OrigURL.prototype;
+        const iter = Array.prototype[Symbol.iterator];
+        Array.prototype[Symbol.iterator] = function () { note('iter', this); return iter.call(this); };
+        window.profiler = new Profiler({ sampleInterval: 10, maxBufferSize: 100000 });
+        "#,
+    );
+    // A later task: the sampler knows the thread's script thread from the first entry after it was made.
+    eval(
+        &t,
+        page,
+        r#"
+        window.result = 'running';
+        const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+        const spin = (ms) => { const end = performance.now() + ms; while (performance.now() < end); };
+        (async () => {
+            const frame = document.querySelector('iframe');
+            await sleep(30);
+            const ownFrom = performance.now(); spin(150); const ownTo = performance.now();
+            await sleep(30);
+            // The frame's message listener busy-loops in a task of its own.
+            const reply = new Promise(r => addEventListener('message', r, { once: true }));
+            const tPost = performance.now();
+            frame.contentWindow.postMessage('go', '*');
+            await reply;
+            const tReply = performance.now();
+            await sleep(30);
+            // Its unload, pagehide and visibilitychange listeners run inside this task; the promise jobs they queue run
+            // when this task's script returns, inside this realm's entry.
+            const tRemove = performance.now();
+            frame.remove();
+            const tEnd = performance.now();
+            await sleep(0);
+            const tAfter = performance.now();
+            await sleep(30);
+            const trace = await profiler.stop();
+            const all = JSON.stringify(trace) + '\n' + join.call(seen, '\n');
+            const leaked = all.match(/foreign\w*|Secret|b\.test/g);
+            const inside = (a, b) => trace.samples.filter(s => s.timestamp > a && s.timestamp < b).length;
+            window.result = JSON.stringify({
+                leaked: leaked && join.call(leaked, ','),
+                during_message: inside(tPost + 25, tReply - 25),
+                during_removal_jobs: inside(tEnd + 25, tAfter - 25),
+                own: inside(ownFrom - 1, ownTo + 1),
+                removal_window: tAfter - tEnd,
+                message_window: tReply - tPost,
+            });
+        })();
+        "#,
+    );
+    t.run_until_idle(Some(Instant::now() + Duration::from_secs(20)));
+    let result = eval_string(&t, page, "window.result");
+    let v: serde_json::Value = serde_json::from_str(&result).unwrap_or_else(|_| panic!("no result: {result}"));
+    assert_eq!(v["leaked"], serde_json::Value::Null, "{result}");
+    assert_eq!(v["during_message"], 0, "{result}");
+    assert_eq!(v["during_removal_jobs"], 0, "{result}");
+    assert!(v["own"].as_u64().unwrap() >= 1, "the parent's own spin is sampled: {result}");
+    assert!(v["message_window"].as_f64().unwrap() > 200.0, "the frame's busy loop ran inside the window: {result}");
+}
+
+/// A document that starts a `Profiler` and is navigated away from can never stop it: the sampler and the entry log
+/// (which every tab of the thread would pay for) go with the document, not with the next `Profiler`.
+#[test]
+fn a_profiler_left_running_by_a_navigation_stops_the_sampler() {
+    let (mut t, _rec, page) = setup();
+    let loader = Rc::new(StaticLoader::default());
+    loader.insert("http://a.test/", "text/html", "<p>a</p>", Duration::ZERO);
+    loader.insert("http://b.test/", "text/html", "<p>b</p>", Duration::ZERO);
+    t.browser.set_loader(Some(loader));
+    goto(&mut t, page, "http://a.test/");
+    assert!(!pyro_js::sampling_profiler_enabled() && !pyro_js::recording_entries(), "nothing starts before a Profiler");
+    // What the loader does for a response with `Document-Policy: js-profiling`: it only lets the document ask.
+    t.browser.page(page).unwrap().main_frame.page_dom.clone().unwrap().set_js_profiling(true);
+    assert!(!pyro_js::sampling_profiler_enabled(), "the policy alone starts nothing");
+    eval(&t, page, "window.profiler = new Profiler({ sampleInterval: 10, maxBufferSize: 100 });");
+    assert!(pyro_js::sampling_profiler_enabled() && pyro_js::recording_entries(), "a Profiler starts the sampler and the log");
+    goto(&mut t, page, "http://b.test/");
+    assert!(!pyro_js::sampling_profiler_enabled(), "the sampler stays on after its document went");
+    assert!(!pyro_js::recording_entries(), "entries are still logged after the document went");
+}

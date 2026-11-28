@@ -92,6 +92,7 @@ mod eme;
 mod payment;
 mod pip;
 pub mod pressure;
+mod profiler;
 mod credentials;
 mod fedcm;
 mod fedcm_flow;

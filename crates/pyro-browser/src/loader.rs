@@ -321,6 +321,9 @@ pub struct Resource {
     /// A document's response carries `Document-Policy: force-load-at-top`: no scroll to the fragment
     /// or text directive on load.
     pub force_load_at_top: bool,
+    /// A document's response carries `Document-Policy: js-profiling` (JS Self-Profiling): its scripts may
+    /// construct a `Profiler` (`PageDom::set_js_profiling`).
+    pub js_profiling: bool,
     /// A document's `Document-Isolation-Policy` (`pyro_webapi::coep_report::obtain_isolation_policy`): 0 none, 1 `isolate-and-require-corp`,
     /// 2 `isolate-and-credentialless`. Two same-origin documents of different policies are in different
     /// agent clusters: each sees the other as cross-origin (`frames::isolation_of`).
@@ -890,7 +893,7 @@ impl ResourceLoader for NetLoader {
                 speculation_rules: Vec::new(),
                 no_vary_search: None,
                 referrer_policy: None,
-                origin_agent_cluster: false, force_load_at_top: false, isolation_policy: 0, ephemeral_jar: false,
+                origin_agent_cluster: false, force_load_at_top: false, js_profiling: false, isolation_policy: 0, ephemeral_jar: false,
                 embedder_policy: pyro_net::EmbedderPolicy::UnsafeNone,
                 embedder_reporting: Default::default(),
                 coop: Vec::new(),
@@ -996,7 +999,7 @@ impl ResourceLoader for NetLoader {
                         speculation_rules: Vec::new(),
                         no_vary_search: None,
                         referrer_policy: None,
-                        origin_agent_cluster: false, force_load_at_top: false,
+                        origin_agent_cluster: false, force_load_at_top: false, js_profiling: false,
                         embedder_policy: pyro_net::EmbedderPolicy::UnsafeNone,
                         coop: Vec::new(),
                         sent_referrer: None,
@@ -1047,7 +1050,7 @@ impl ResourceLoader for NetLoader {
                     speculation_rules: Vec::new(),
                     no_vary_search: None,
                     referrer_policy: None,
-                    origin_agent_cluster: false, force_load_at_top: false, isolation_policy: 0, ephemeral_jar: false,
+                    origin_agent_cluster: false, force_load_at_top: false, js_profiling: false, isolation_policy: 0, ephemeral_jar: false,
                     embedder_policy: pyro_net::EmbedderPolicy::UnsafeNone,
                     embedder_reporting: Default::default(),
                     coop: Vec::new(),
@@ -1206,6 +1209,7 @@ impl ResourceLoader for NetLoader {
                         ),
                         origin_agent_cluster: document && origin_agent_cluster_requested(&h.headers),
                         force_load_at_top: document && force_load_at_top_policy(&h.headers),
+                        js_profiling: document && js_profiling_policy(&h.headers),
                         isolation_policy: if document { pyro_webapi::coep_report::obtain_isolation_policy(&h.headers, &h.url) } else { 0 },
                         ephemeral_jar,
                         embedder_policy: if document { obtain_embedder(&h.headers, &h.url).0 } else { pyro_net::EmbedderPolicy::UnsafeNone },
@@ -1590,6 +1594,96 @@ fn force_load_at_top_policy(headers: &http::HeaderMap) -> bool {
         }
     }
     forced
+}
+
+/// The members of a structured-field dictionary (RFC 8941 § 3.2): `key[=value][;parameters]`, split at the commas that
+/// are not inside a quoted string; the values are not checked here. `None` when it does not parse: an empty member, a
+/// key that is not a lowercase key, an unterminated string.
+fn dictionary_members(text: &str) -> Option<Vec<(String, Option<String>)>> {
+    let mut members = Vec::new();
+    let mut parts = Vec::new();
+    let (mut start, mut quoted, mut escaped) = (0, false, false);
+    for (i, c) in text.char_indices() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' if quoted => escaped = true,
+            '"' => quoted = !quoted,
+            ',' if !quoted => {
+                parts.push(&text[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if quoted {
+        return None;
+    }
+    parts.push(&text[start..]);
+    if text.trim().is_empty() {
+        return Some(members);
+    }
+    for part in parts {
+        let part = part.trim_matches(|c| c == ' ' || c == '\t');
+        // The parameters (`;name=value`) are not read; a `;` inside a quoted value is not theirs.
+        let mut end = part.len();
+        let mut in_string = false;
+        let mut skip = false;
+        for (i, c) in part.char_indices() {
+            match c {
+                _ if skip => skip = false,
+                '\\' if in_string => skip = true,
+                '"' => in_string = !in_string,
+                ';' if !in_string => {
+                    end = i;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let member = part[..end].trim_end_matches(|c| c == ' ' || c == '\t');
+        let (key, value) = match member.split_once('=') {
+            Some((k, v)) => (k, Some(v.to_owned())),
+            None => (member, None),
+        };
+        let mut chars = key.chars();
+        let first_ok = chars.next().is_some_and(|c| c.is_ascii_lowercase() || c == '*');
+        if !first_ok || !chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '-' | '.' | '*')) {
+            return None;
+        }
+        members.push((key.to_owned(), value));
+    }
+    Some(members)
+}
+
+/// The `Document-Policy` response header's `js-profiling` feature (JS Self-Profiling): a boolean, given as the bare
+/// key or `?1` (allowed) or `?0` (not), `no-js-profiling` being the bare negation. Its `js-profiling-mode`
+/// configuration point is the token `eager` or `lazy` and allows profiling too. The header is a structured
+/// dictionary, several header lines being one (the later member of a key wins); if it does not parse, or a member of
+/// the feature has a value of another type (`js-profiling=garbage`, `js-profiling-mode=unknown`), the whole policy is
+/// invalid and nothing is allowed. A document without the policy may not construct a `Profiler` (`NotAllowedError`:
+/// the default is off).
+fn js_profiling_policy(headers: &http::HeaderMap) -> bool {
+    let mut text = String::new();
+    for value in headers.get_all("document-policy").iter() {
+        let Ok(value) = value.to_str() else { return false };
+        if !text.is_empty() {
+            text.push_str(", ");
+        }
+        text.push_str(value);
+    }
+    let Some(members) = dictionary_members(&text) else { return false };
+    let mut allowed = false;
+    for (key, value) in members {
+        match (key.as_str(), value.as_deref()) {
+            ("js-profiling", None | Some("?1")) => allowed = true,
+            ("js-profiling", Some("?0")) | ("no-js-profiling", None) => allowed = false,
+            ("js-profiling", Some(_)) | ("no-js-profiling", Some(_)) => return false,
+            ("js-profiling-mode", Some("eager" | "lazy")) => allowed = true,
+            ("js-profiling-mode", _) => return false,
+            _ => {}
+        }
+    }
+    allowed
 }
 
 /// The `Origin-Agent-Cluster` response header is the structured-field boolean `?1` (HTML
@@ -2216,7 +2310,7 @@ impl ResourceLoader for StaticLoader {
                         speculation_rules: Vec::new(),
                         no_vary_search: None,
                         referrer_policy,
-                        origin_agent_cluster: false, force_load_at_top: false, isolation_policy: 0, ephemeral_jar: false,
+                        origin_agent_cluster: false, force_load_at_top: false, js_profiling: false, isolation_policy: 0, ephemeral_jar: false,
                         embedder_policy: pyro_net::EmbedderPolicy::UnsafeNone,
                         embedder_reporting: Default::default(),
                         coop: coop_response.clone().into_iter().collect(),
@@ -3684,7 +3778,7 @@ impl Browser {
             speculation_rules: Vec::new(),
             no_vary_search: None,
             referrer_policy: None,
-            origin_agent_cluster: false, force_load_at_top: false, isolation_policy: 0, ephemeral_jar: false,
+            origin_agent_cluster: false, force_load_at_top: false, js_profiling: false, isolation_policy: 0, ephemeral_jar: false,
             embedder_policy: pyro_net::EmbedderPolicy::UnsafeNone,
             embedder_reporting: Default::default(),
             coop: Vec::new(),
@@ -4054,6 +4148,8 @@ impl Browser {
             let directives = text_directive.take().filter(|(_, allowed)| *allowed).map(|(d, _)| d);
             pyro_webapi::highlights::begin_fragment_scroll(&page_dom, fragment.as_deref(), directives, resource.force_load_at_top);
         }
+        // JS Self-Profiling: whether the document may construct a `Profiler` (nothing is started for it before one is).
+        page_dom.set_js_profiling(resource.js_profiling && !error_document);
         // An activation the document did not use stays for a client redirect while it loads.
         if activation == Some(true) && !has_directive {
             if let Some(nav) = &nav {
@@ -6745,7 +6841,7 @@ mod disposition_tests {
             speculation_rules: Vec::new(),
             no_vary_search: None,
             referrer_policy: None,
-            origin_agent_cluster: false, force_load_at_top: false, isolation_policy: 0, ephemeral_jar: false,
+            origin_agent_cluster: false, force_load_at_top: false, js_profiling: false, isolation_policy: 0, ephemeral_jar: false,
             embedder_policy: pyro_net::EmbedderPolicy::UnsafeNone,
             embedder_reporting: Default::default(),
             coop: Vec::new(),
@@ -6810,4 +6906,71 @@ fn is_local_scheme(url: &str) -> bool {
     let bare = url.split(['?', '#']).next().unwrap_or(url);
     let scheme = bare.split(':').next().unwrap_or("").to_ascii_lowercase();
     matches!(scheme.as_str(), "blob" | "data") || bare.eq_ignore_ascii_case("about:blank") || bare.eq_ignore_ascii_case("about:srcdoc")
+}
+
+#[cfg(test)]
+mod js_profiling_policy_tests {
+    use super::js_profiling_policy;
+
+    fn allowed_in(lines: &[&str]) -> bool {
+        let mut headers = http::HeaderMap::new();
+        for line in lines {
+            headers.append("document-policy", line.parse().unwrap());
+        }
+        js_profiling_policy(&headers)
+    }
+
+    fn allowed(value: &str) -> bool {
+        allowed_in(&[value])
+    }
+
+    #[test]
+    fn document_policy_js_profiling() {
+        assert!(!js_profiling_policy(&http::HeaderMap::new()));
+        assert!(allowed("js-profiling"));
+        assert!(allowed("js-profiling=?1"));
+        assert!(allowed("force-load-at-top, js-profiling"));
+        assert!(allowed("js-profiling;report-to=x"));
+        assert!(!allowed("js-profiling=?0"));
+        assert!(!allowed("no-js-profiling"));
+        assert!(!allowed("force-load-at-top"));
+        assert!(!allowed(""));
+    }
+
+    #[test]
+    fn a_value_of_another_type_invalidates_the_header() {
+        assert!(!allowed("js-profiling=garbage"));
+        assert!(!allowed("js-profiling=1"));
+        assert!(!allowed("js-profiling=\"?1\""));
+        assert!(!allowed("js-profiling, js-profiling=garbage"));
+        assert!(!allowed("no-js-profiling=?1"));
+        // The configuration point: eager and lazy are valid and allow profiling, anything else is not.
+        assert!(allowed("js-profiling-mode=eager"));
+        assert!(allowed("js-profiling-mode=lazy"));
+        assert!(!allowed("js-profiling-mode=unknown"));
+        assert!(!allowed("js-profiling-mode=\"eager\""));
+        assert!(!allowed("js-profiling, js-profiling-mode=unknown"));
+    }
+
+    #[test]
+    fn splits_members_outside_quoted_strings() {
+        // The comma and the key-like text belong to another feature's string, not to the dictionary.
+        assert!(allowed("other=\"a, js-profiling=?0\", js-profiling"));
+        assert!(!allowed("other=\"a, js-profiling\""));
+        assert!(allowed("other=\"say \\\"hi, there\\\"\", js-profiling"));
+        // An unterminated string, an empty member and a key in capitals do not parse: nothing is allowed.
+        assert!(!allowed("other=\"x, js-profiling"));
+        assert!(!allowed("js-profiling,, other"));
+        assert!(!allowed("JS-Profiling"));
+    }
+
+    #[test]
+    fn header_lines_are_one_dictionary_and_the_later_member_wins() {
+        assert!(allowed_in(&["force-load-at-top", "js-profiling"]));
+        assert!(!allowed_in(&["js-profiling", "js-profiling=?0"]));
+        assert!(allowed_in(&["js-profiling=?0", "js-profiling"]));
+        // One bad line spoils the lot.
+        assert!(!allowed_in(&["js-profiling", "js-profiling-mode=unknown"]));
+        assert!(!allowed_in(&["js-profiling", "x=\"unterminated"]));
+    }
 }
