@@ -1060,6 +1060,7 @@ impl Browser {
             // the document changed since its last scan.
             let wanted = pyro_webapi::perf::paint::wants_frame(&bindings)
                 || pyro_webapi::perf::element::wants_frame(&bindings)
+                || pyro_webapi::perf::container::wants_frame(&bindings)
                 || pyro_webapi::perf::lcp::wants_frame(&bindings)
                 || pyro_webapi::perf::shift::wants_frame(&bindings);
             if wanted && !bindings.is_disposed() {

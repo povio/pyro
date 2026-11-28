@@ -165,6 +165,7 @@ use std::rc::Rc;
 use crate::event::EventData;
 use crate::page::PageDom;
 
+pub mod container;
 pub mod element;
 pub mod event;
 pub mod lcp;
@@ -257,8 +258,9 @@ pub fn task_accounted(depth: u32, duration: f64) -> f64 {
 const BASE_TYPES: [&str; 5] = ["mark", "measure", "navigation", "paint", "resource"];
 
 /// `(ENABLED, ENTRY_TYPES)` of every module.
-fn modules() -> [(bool, &'static [&'static str]); 8] {
+fn modules() -> [(bool, &'static [&'static str]); 9] {
     [
+        (container::ENABLED, container::ENTRY_TYPES),
         (paint::ENABLED, paint::ENTRY_TYPES),
         (lcp::ENABLED, lcp::ENTRY_TYPES),
         (element::ENABLED, element::ENTRY_TYPES),
@@ -294,6 +296,9 @@ pub fn register(engine: &pyro_js::Engine) {
     }
     if element::ENABLED {
         element::register(engine);
+    }
+    if container::ENABLED {
+        container::register(engine);
     }
     if shift::ENABLED {
         shift::register(engine);
@@ -351,6 +356,9 @@ pub fn rendering_update(page: &Rc<PageDom>, frame: &FrameInfo) {
     }
     if element::ENABLED {
         element::on_frame(page, frame);
+    }
+    if container::ENABLED {
+        container::on_frame(page, frame);
     }
     if lcp::ENABLED {
         lcp::on_frame(page, frame);

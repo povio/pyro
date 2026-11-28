@@ -130,6 +130,8 @@ pub struct TimelineBuffers {
     pub(super) event: super::event::EventTimingState,
     /// Long Animation Frames' open frame (`perf/loaf.rs`).
     pub(super) loaf: super::loaf::LoafState,
+    /// Container Timing's roots and what was painted in them (`perf/container.rs`).
+    pub(super) container: RefCell<super::container::ContainerState>,
 }
 
 /// Navigation ids are process-unique and never 0 (0 reads as "absent": a worker's entries).
@@ -177,6 +179,9 @@ impl TimelineBuffers {
     pub(crate) fn release_entries(&self) {
         let entries = std::mem::take(&mut *self.buffers.borrow_mut());
         drop(entries);
+        // (Container Timing's roots hold nodes too; released with no borrow of the state held.)
+        let roots = self.container.borrow_mut().take_roots();
+        drop(roots);
         self.paint.borrow_mut().clear();
     }
 
