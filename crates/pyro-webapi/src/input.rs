@@ -372,6 +372,19 @@ fn run_blur(page: &Rc<PageDom>, doc: NodeId, el: NodeId, related: Option<NodeId>
 /// FocusScope then sees two blurs). A `disabled` write elsewhere moves no
 /// focus, nor does one while the focused element is detached.
 pub(crate) fn blur_if_focus_disabled(page: &Rc<PageDom>, owner: NodeId, attribute: &str) {
+    if attribute.eq_ignore_ascii_case("inert") {
+        // HTML focus fixup rule: the focused element in a subtree that became inert is no longer a
+        // focusable area and loses focus at the next rendering opportunity (a task of its own here;
+        // WPT popovers/popover-focus-inert-invoker).
+        let inside = {
+            let dom = page.dom.borrow();
+            dom.focused(page.document()).ok().flatten().is_some_and(|f| dom.contains(owner, f).unwrap_or(false))
+        };
+        if inside {
+            schedule_focus_fixup(page);
+        }
+        return;
+    }
     if !attribute.eq_ignore_ascii_case("disabled") {
         return;
     }
