@@ -37,6 +37,9 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         crate::eme::request_access(s, &page, 2, a.get(0), a.get(1))
     })?;
     native.set_atom("requestAccess", access.value())?;
+    // Whether the realm is a secure context (a keySystemConfiguration needs one).
+    let page = crate::target::page_of(s)?;
+    native.set_atom("secureContext", s.boolean(crate::secure_context::secure(s, &page)))?;
     Ok(native)
 }
 
