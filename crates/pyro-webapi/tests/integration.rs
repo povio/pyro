@@ -30,6 +30,7 @@ mod messaging_js;
 mod module_scripts_js;
 mod move_before_js;
 mod observable_js;
+mod permission_element_js;
 mod popover_dialog_js;
 mod show_picker_js;
 mod storage_js;
