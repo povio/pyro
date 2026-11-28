@@ -901,8 +901,17 @@ impl Geometry {
             // The box's margins count in staying inside it: its margin box, not its border box, may
             // not leave the containing block's content box (css-position-3 § 3.4 "sticky view
             // rectangle"; WPT `position-sticky-margins`: stuck, the margin is irrelevant).
+            // An `auto` margin is no margin to keep: it takes the free space the box is aligned by
+            // (WPT `position-sticky-margins-002`/`-003`: the box still sticks), so it counts as 0.
             let m = doc.physical_unrounded_layout(id).margin;
-            let (mt, mr, mb, ml) = (m.top as f64, m.right as f64, m.bottom as f64, m.left as f64);
+            let margins = style.get_margin();
+            let fixed = |auto: bool, used: f32| if auto { 0.0 } else { used as f64 };
+            let (mt, mr, mb, ml) = (
+                fixed(margins.margin_top.is_auto(), m.top),
+                fixed(margins.margin_right.is_auto(), m.right),
+                fixed(margins.margin_bottom.is_auto(), m.bottom),
+                fixed(margins.margin_left.is_auto(), m.left),
+            );
             Some((
                 bx + l + dx + ml,
                 by + t + dy + mt,
