@@ -306,7 +306,9 @@ fn grant(s: &Scope<'_>, page: &Rc<PageDom>) -> JsResult<()> {
     if !crate::permissions_policy::check_feature(s, page, "storage-access") {
         return not_allowed("requestStorageAccess() is disabled by the storage-access permissions policy.");
     }
-    // Chrome grants a frame at the top-level site (below a cross-site one) without asking.
+    // Chrome grants a frame at the top-level site (below a cross-site one) without asking: cookies, and the
+    // first-party storage of a handle too (Chrome 158 headless: an A-B-A frame's `requestStorageAccess({localStorage: true})`
+    // resolves with no gesture or permission and its handle reads the first-party `localStorage`).
     let same_site_as_top = own_site(page).is_some() && own_site(page) == page.cookie_partition_key();
     if !same_site_as_top {
         match permission(page) {

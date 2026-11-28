@@ -493,7 +493,7 @@ pub(crate) fn form_submission(
         if url.scheme() != "javascript" {
             url.set_query(Some(&urlencode(&entries, enc)));
         }
-        let popup = crate::window::element_popup_ticket(page, target.as_deref(), noopener);
+        let popup = crate::window::element_popup_ticket(page, target.as_deref(), noopener, url.as_str());
         return Some(NavigationRequest {
             url: url.to_string(),
             target,

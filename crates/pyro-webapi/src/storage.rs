@@ -576,7 +576,8 @@ pub(crate) fn storage_origin(s: &Scope<'_>, page: &PageDom) -> JsResult<String> 
 /// one of its origin. (The Storage Access API's handle holds the unpartitioned key.)
 pub(crate) fn partitioned_key(page: &PageDom, origin: &str) -> String {
     if page.cookie_site_context() == pyro_net::cookies::SiteContext::CrossSite {
-        if let Some(top) = page.cookie_partition_key() {
+        // (A frame under a top-level document without a site is partitioned under that document.)
+        if let Some(top) = page.embedded_top_site() {
             return format!("{origin}^{top}");
         }
     }

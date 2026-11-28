@@ -1322,9 +1322,7 @@ fn follow_hyperlink(page: &Rc<PageDom>, el: NodeId) {
     if let Some(pings) = pings {
         send_pings(page, pings, &url, referrer_policy);
     }
-    // A link to a blob URL of another top-level site's storage partition opens its window `noopener`.
-    let noopener = noopener || page.blob_navigation_forces_noopener(&url);
-    let popup = crate::window::element_popup_ticket(page, target.as_deref(), noopener);
+    let popup = crate::window::element_popup_ticket(page, target.as_deref(), noopener, &url);
     page.navigate(crate::page::NavigationRequest {
         url,
         target,

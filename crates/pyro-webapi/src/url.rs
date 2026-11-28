@@ -42,6 +42,17 @@ pub(crate) struct SharedBlob {
 pub struct BlobUrlStore(std::sync::Arc<std::sync::Mutex<rustc_hash::FxHashMap<String, SharedBlob>>>);
 
 impl SharedBlob {
+    /// Whether a document whose origin key is `own_origin()` may navigate to the URL, which names the origin
+    /// `url_origin`: a tuple origin is the URL's own; an opaque origin has no name, so only a document of the
+    /// creator's very origin (its `opaque:` key) is, never another opaque origin that knows the URL.
+    pub(crate) fn navigable_from(&self, url_origin: &str, own_origin: impl FnOnce() -> String) -> bool {
+        if self.origin.starts_with("opaque") {
+            url_origin == "null" && own_origin() == self.origin
+        } else {
+            self.origin == url_origin
+        }
+    }
+
     /// Whether a global of storage partition `partition` resolves the entry: one of the creator's,
     /// or the document the URL itself names (a navigation to the blob URL made it, and Chrome gives
     /// such a document the entry's storage key, so it can fetch itself even when the navigation

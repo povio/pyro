@@ -574,6 +574,12 @@ pub struct PageDom {
     /// A `blob:` worker's origin is its owner's (HTML "run a worker": the worker's origin is the
     /// script URL's, a blob URL's being its creator's); set for an opaque one, which no URL says.
     origin_key_override: RefCell<Option<String>>,
+    /// For a frame (or a worker of one): the id of its top-level document, which stands for the top-level
+    /// site in its storage keys when that document has none (`PageDom::storage_top_site`). `None` for a
+    /// top-level document.
+    pub(crate) storage_top: Cell<Option<u64>>,
+    /// A worker of a top-level document: that document's id (the worker is no frame, `storage_top` stays `None`).
+    storage_top_root: Cell<Option<u64>>,
     /// HTML "planned navigation" of each form with one, per target (see
     /// [`planned_target`]): the number of its latest submission to it, whose queued task is the
     /// one that navigates.
@@ -1399,6 +1405,8 @@ impl PageDom {
             dispatching_load: Cell::new(false),
             opaque_origin_token: Cell::new(None),
             origin_key_override: RefCell::new(None),
+            storage_top: Cell::new(None),
+            storage_top_root: Cell::new(None),
             planned_navigations: RefCell::new(Vec::new()),
             navigation_started: Cell::new(0),
             planned_navigation_seq: Cell::new(0),
@@ -1489,6 +1497,32 @@ impl PageDom {
             },
         }
     }
+    /// The id of this document's top-level document (itself for one), see `storage_top`.
+    pub fn storage_top_id(&self) -> u64 {
+        self.storage_top.get().or(self.storage_top_root.get()).unwrap_or(self.id)
+    }
+    /// Set by the embedder for a frame: its parent's `storage_top_id`.
+    pub fn set_storage_top_id(&self, top: Option<u64>) {
+        self.storage_top.set(top);
+    }
+    /// A worker takes its creator's: `frame_top` (its `storage_top` when it is a frame's) and `top` (its
+    /// `storage_top_id`).
+    pub(crate) fn inherit_storage_top(&self, frame_top: Option<u64>, top: u64) {
+        self.storage_top.set(frame_top);
+        self.storage_top_root.set(Some(top));
+    }
+    /// The top-level site of the document's storage key for the areas keyed by it: its site, plus the
+    /// credentialless nonce (`storage_partition_key`); with no site (an opaque sandboxed popup, a
+    /// `data:` or `file:` top-level document, and everything below one) a stand-in unique to the
+    /// top-level document, so such a document or frame never shares storage with another opaque top
+    /// or with the first-party storage of its origin.
+    pub fn storage_top_site(&self) -> Option<String> {
+        Some(self.storage_partition_key().unwrap_or_else(|| format!("opaque-top:{}", self.storage_top_id())))
+    }
+    /// The top-level site a cross-site-embedded frame's areas are partitioned under (`storage::partitioned_key`).
+    pub(crate) fn embedded_top_site(&self) -> Option<String> {
+        self.cookie_partition_key().or_else(|| self.storage_top.get().map(|top| format!("opaque-top:{top}")))
+    }
     pub(crate) fn set_origin_key_override(&self, key: Option<String>) {
         *self.origin_key_override.borrow_mut() = key;
     }
@@ -1565,8 +1599,12 @@ impl PageDom {
     /// this document's [`PageDom::blob_partition`], as a frame of another top-level site has none.
     pub fn blob_url_for_navigation(&self, url: &str, url_origin: &str, top_level: bool) -> Option<(bytes::Bytes, String)> {
         let entry = self.context_services().blob_urls.get(url)?;
-        let origin_ok = entry.origin == url_origin || (url_origin == "null" && entry.origin.starts_with("opaque"));
-        if !origin_ok || (!top_level && entry.partition != self.blob_partition()) {
+        // An opaque origin is equal only to itself (every one serializes as "null"): its blob URLs navigate
+        // for a document of that origin (the creator, or a popup whose initial about:blank shares its token).
+        if !entry.navigable_from(url_origin, || self.origin_key()) {
+            return None;
+        }
+        if !top_level && entry.partition != self.blob_partition() {
             return None;
         }
         Some((entry.bytes, entry.mime))
@@ -1584,11 +1622,13 @@ impl PageDom {
     /// storage key plus its cross-site ancestor chain bit (an A-B-A frame's inner A does not share
     /// the blob URL store of the first-party A, as it has its own storage: `storage::partitioned_key`).
     pub fn blob_partition(&self) -> Option<String> {
-        let key = self.storage_partition_key();
+        // A top-level document without a site (opaque top) has a partition of its own, not the `None`
+        // that every such document would share.
+        let key = self.storage_top_site().expect("always a site");
         if self.cookie_site_context() == pyro_net::cookies::SiteContext::CrossSite {
-            return key.map(|key| format!("{key}#cross-site-ancestor"));
+            return Some(format!("{key}#cross-site-ancestor"));
         }
-        key
+        Some(key)
     }
 
     /// Number of live object URLs registered by the current document.

@@ -425,7 +425,7 @@ pub(crate) fn construct<'s>(
         top_level_site: (if unpartitioned {
             crate::storage_access::first_party_partition(&page)
         } else {
-            page.storage_partition_key()
+            page.storage_top_site()
         })
         .unwrap_or_else(|| format!("opaque-page:{}", page.id())),
         origin,
@@ -463,8 +463,19 @@ pub(crate) fn construct<'s>(
                 start.shared_worker = true;
                 // A shared worker is every connected document's: none's storage access is its own, but a
                 // handle's worker (of the first-party key) has its creator's.
-                start.storage_access = unpartitioned && page.storage_access_granted();
-                start.blob_access = unpartitioned && page.blob_storage_access.get();
+                start.storage_access = false;
+                start.blob_access = false;
+                // A handle's worker is of the first-party key, so it runs in the first-party context too
+                // (its cookies are the origin's site's, at a same-site context, and its storage and blob
+                // URLs those of the first-party key): not the embedded creator's partition, which
+                // first-party clients joining the worker would otherwise share. (Its CSP and
+                // cross-origin embedder policy stay the creator's: a blob script inherits them.)
+                if unpartitioned {
+                    start.cookie_partition_key = crate::storage_access::first_party_partition(&page);
+                    start.cookie_site_context = pyro_net::cookies::SiteContext::SameSite;
+                    start.storage_top = None;
+                    start.storage_top_id = 0;
+                }
                 // A Document-Isolation-Policy does not apply to a shared worker: it does not start with
                 // its creator's (a `blob:` one inherits the creator's COEP, which a DIP is not).
                 let reporting = &mut start.embedder_reporting;

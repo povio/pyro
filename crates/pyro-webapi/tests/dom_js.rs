@@ -50,13 +50,17 @@ impl pyro_render::Fetcher for NoFetch {
 }
 
 pub(crate) fn env(html: &str) -> Env {
+    env_at("http://localhost:5173/app", html)
+}
+
+pub(crate) fn env_at(url: &str, html: &str) -> Env {
     pyro_layout::install(std::sync::Arc::new(NoFetch));
     let engine = Engine::new().expect("engine");
     register(&engine);
     let window_class = engine.register::<TestWindow>();
     let dom: DomRef = Rc::new(RefCell::new(Dom::new()));
     dom.borrow_mut().set_resource_tracking(true);
-    let doc = parse_document(&dom, "http://localhost:5173/app", html);
+    let doc = parse_document(&dom, url, html);
     dom.borrow_mut().set_document_active(doc, true).unwrap();
     let page = PageDom::new(dom, doc);
     let mut vp = page.viewport();
@@ -8238,4 +8242,29 @@ fn origin_values_use_native_records_and_preserve_opaque_identity() {
          copy !== opaque, copy.isSameOrigin(opaque), copy.isSameSite(opaque),
          !copy.isSameOrigin(new Origin()), rejected, reads].join(',')
     "#), "true,true,true,true,true,true,true,0");
+}
+
+/// An opaque origin is equal only to itself: a blob URL of one navigates for a document of that origin (its
+/// creator, or a popup whose initial about:blank shares its token) and for no other opaque origin, though both
+/// serialize as "null" and the second one knows the URL.
+#[test]
+fn blob_urls_of_an_opaque_origin_navigate_only_for_that_origin() {
+    let a = env_at("data:text/html,a", "<body></body>");
+    let b = env_at("data:text/html,b", "<body></body>");
+    let popup = env_at("about:blank", "<body></body>");
+    let services = Rc::new(ContextServices::default());
+    for page in [&a.page, &b.page, &popup.page] {
+        page.set_context_services(services.clone());
+    }
+    a.page.set_opaque_origin_token(1);
+    b.page.set_opaque_origin_token(2);
+    popup.page.set_opaque_origin_token(1);
+    let url = eval(&a.main, "URL.createObjectURL(new Blob(['x']))");
+    assert!(url.starts_with("blob:null/"), "{url}");
+    assert!(a.page.blob_url_for_navigation(&url, "null", true).is_some(), "the creator navigates");
+    assert!(popup.page.blob_url_for_navigation(&url, "null", true).is_some(), "its popup shares the origin");
+    assert!(b.page.blob_url_for_navigation(&url, "null", true).is_none(), "another opaque origin does not");
+    assert!(b.page.blob_url(&url).is_none(), "nor does it fetch it");
+    // A tuple origin's URL still needs the URL's own origin.
+    assert!(a.page.blob_url_for_navigation("blob:https://x.test/none", "https://x.test", true).is_none());
 }

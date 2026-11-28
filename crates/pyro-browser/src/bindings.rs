@@ -1686,6 +1686,8 @@ pub(crate) fn create(
     let (top_level_site, same_site) = if page.child.is_some() {
         let parent = host.page_dom(host.parent_key(page)).ok_or(JsError::ContextDestroyed)?;
         let top = parent.cookie_partition_key();
+        // A frame under a top-level document without a site is partitioned under that document.
+        bindings.set_storage_top_id(Some(parent.storage_top_id()));
         let same = own_site.is_some() && own_site == top && parent.cookie_site_context() == pyro_net::cookies::SiteContext::SameSite;
         (top, same)
     } else {

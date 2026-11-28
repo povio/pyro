@@ -110,7 +110,7 @@ fn manager_key_in(s: &Scope<'_>, page: &PageDom, unpartitioned: bool) -> Option<
         top_level_site: if unpartitioned {
             crate::storage_access::first_party_partition(page)
         } else {
-            page.storage_partition_key()
+            page.storage_top_site()
         },
         cross_site_ancestor: !unpartitioned
             && page.cookie_site_context() == pyro_net::cookies::SiteContext::CrossSite,

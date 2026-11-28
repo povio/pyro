@@ -1379,10 +1379,15 @@ pub(crate) fn element_popup_ticket(
     page: &Rc<PageDom>,
     target: Option<&str>,
     noopener: bool,
+    url: &str,
 ) -> Option<Rc<crate::popup::PopupTicket>> {
     let target = target.filter(|t| !t.is_empty())?;
     let lower = target.to_ascii_lowercase();
-    let noopener = noopener || page.is_credentialless() || page.hooks().is_some_and(|h| h.coop_forces_noopener());
+    // (A navigation to a blob URL of another top-level site's partition has no opener, whatever starts it.)
+    let noopener = noopener
+        || page.is_credentialless()
+        || page.hooks().is_some_and(|h| h.coop_forces_noopener())
+        || page.blob_navigation_forces_noopener(url);
     if noopener || matches!(lower.as_str(), "_self" | "_top" | "_parent") {
         return None;
     }

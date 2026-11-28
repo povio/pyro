@@ -904,7 +904,7 @@ pub(crate) fn open_channel<'s>(
         name: name.clone(),
         origin,
         context: page.context_services().web_locks.identity(),
-        partition: if unpartitioned { crate::storage_access::first_party_partition(page) } else { page.storage_partition_key() },
+        partition: if unpartitioned { crate::storage_access::first_party_partition(page) } else { page.storage_top_site() },
         cross_site_ancestor: !unpartitioned && page.cookie_site_context() == pyro_net::cookies::SiteContext::CrossSite,
         closed: std::sync::atomic::AtomicBool::new(false),
         poster: page.remote_poster(),

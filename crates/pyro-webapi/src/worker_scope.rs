@@ -140,8 +140,8 @@ pub(crate) struct WorkerStart {
     pub(crate) owner_embedder: Option<OwnerEmbedder>,
     /// The creator's reporting parts of it: a `blob:` or `data:` worker inherits them with the policy.
     pub(crate) embedder_reporting: pyro_net::EmbedderReporting,
-    cookie_partition_key: Option<String>,
-    cookie_site_context: pyro_net::cookies::SiteContext,
+    pub(crate) cookie_partition_key: Option<String>,
+    pub(crate) cookie_site_context: pyro_net::cookies::SiteContext,
     /// The creator's credentialless partition (`crate::credentialless`): the worker's cookies and
     /// storage keys are the partition's.
     anonymous: Option<crate::credentialless::Anonymous>,
@@ -166,6 +166,10 @@ pub(crate) struct WorkerStart {
     pub(crate) storage_access: bool,
     /// Likewise its handle for blob URLs.
     pub(crate) blob_access: bool,
+    /// The creator's top-level document (`PageDom::storage_top_id`) and, for a frame's, its `storage_top`: a
+    /// worker's storage keys stand in for a top-level site the creator's top-level document has none of.
+    pub(crate) storage_top: Option<u64>,
+    pub(crate) storage_top_id: u64,
     /// `new Worker(url, {type: 'module'})`: the script is a module.
     pub(crate) module: bool,
     /// `WorkerOptions.credentials`: a module worker's main script and every
@@ -244,6 +248,8 @@ impl WorkerStart {
             blob_origin: blob_script.then(|| page.origin_key()),
             storage_access: page.storage_access_granted(),
             blob_access: page.blob_storage_access.get(),
+            storage_top: page.storage_top.get(),
+            storage_top_id: page.storage_top_id(),
             module: false,
             credentials: Credentials::SameOrigin,
             referrer: None,
@@ -306,6 +312,8 @@ impl WorkerStart {
             blob_origin: None,
             storage_access: false,
             blob_access: false,
+            storage_top: None,
+            storage_top_id: page.storage_top_id(),
             module,
             credentials: Credentials::SameOrigin,
             referrer: None,
@@ -902,6 +910,7 @@ fn set_up(event_loop: &EventLoop<WorkerLoop>, start: WorkerStart) -> JsResult<(W
     page.set_origin_key_override(start.blob_origin.clone());
     page.set_storage_access_granted(start.storage_access);
     page.blob_storage_access.set(start.blob_access);
+    page.inherit_storage_top(start.storage_top, start.storage_top_id);
     // A controlled worker's requests go through its controller (`service_worker::route`).
     crate::service_worker::set_worker_control(&page, start.control.clone());
     // The worker's time origin: `performance.now()`, `Event.timeStamp` and

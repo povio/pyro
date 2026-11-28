@@ -1312,3 +1312,60 @@ fn an_embedders_script_reads_a_responsive_iframe_at_its_content_size() {
         "a top-level document is not embedded"
     );
 }
+
+/// Storage partitioning (a cross-site frame, an A-B-A frame, and every frame under a top-level document that has no
+/// site) never reads or writes the first-party `localStorage` or IndexedDB of its origin: the first-party page of
+/// `https://other.test` writes both, the frames of `https://other.test` embedded elsewhere see neither, and what they
+/// write is not seen by the first-party page.
+#[test]
+fn cross_site_aba_and_opaque_top_frames_do_not_share_first_party_storage() {
+    for opaque_top in [false, true] {
+        let mut t = crate::browser_thread().unwrap();
+        let loader = Rc::new(StaticLoader::default());
+        let top_url = "https://app.example.test/page";
+        let first_party = "https://other.test/first";
+        let cross_url = "https://other.test/cross";
+        let middle_url = "https://other.test/middle";
+        let aba_url = "https://app.example.test/leaf";
+        loader.insert(first_party, "text/html", "<p>first party</p>", Duration::ZERO);
+        loader.insert(top_url, "text/html", &format!("<iframe src='{cross_url}'></iframe><iframe src='{middle_url}'></iframe>"), Duration::ZERO);
+        loader.insert(middle_url, "text/html", &format!("<iframe src='{aba_url}'></iframe>"), Duration::ZERO);
+        for url in [cross_url, aba_url] {
+            loader.insert(url, "text/html", "<p>frame</p>", Duration::ZERO);
+        }
+        if opaque_top {
+            // A sandbox without allow-same-origin: the top-level document's origin is opaque, it has no site.
+            loader.set_csp(top_url, "sandbox allow-scripts");
+        }
+        t.browser.set_loader(Some(loader));
+        let fp = t.browser.create_page().unwrap();
+        t.browser.navigate(fp, NavigateOpts::address_bar(first_party)).unwrap();
+        settle(&mut t);
+        let fp_realm = main_realm(&t, fp);
+        eval(&fp_realm, "localStorage.setItem('k', 'first-party'); window.idb = indexedDB.open('first-party-db'); 'ok'");
+        settle(&mut t);
+        let page = t.browser.create_page().unwrap();
+        t.browser.navigate(page, NavigateOpts::address_bar(top_url)).unwrap();
+        settle(&mut t);
+        if !opaque_top {
+            // The first-party page of app.example.test (an opaque top has no storage to write).
+            let top_realm = main_realm(&t, page);
+            eval(&top_realm, "localStorage.setItem('k', 'top-first-party'); indexedDB.open('first-party-db'); 'ok'");
+            settle(&mut t);
+        }
+        let frames = t.browser.frames(page);
+        for url in [cross_url, aba_url] {
+            let frame = frames.iter().find(|f| f.url == url).unwrap_or_else(|| panic!("{url} loaded"));
+            let realm = t.browser.frame(page, &frame.id).unwrap().main_realm().unwrap().clone();
+            assert_eq!(eval(&realm, "String(localStorage.getItem('k'))"), "null", "{url} opaque_top={opaque_top}");
+            eval(&realm, "localStorage.setItem('own', url = location.href); indexedDB.databases().then(d => { window.names = d.map(x => x.name).join(); }); 'ok'");
+            settle(&mut t);
+            assert_eq!(eval(&realm, "String(window.names)"), "", "{url} sees no first-party database, opaque_top={opaque_top}");
+        }
+        // The first-party page sees nothing the embedded frames wrote.
+        assert_eq!(eval(&fp_realm, "String(localStorage.getItem('own'))"), "null", "opaque_top={opaque_top}");
+        eval(&fp_realm, "indexedDB.databases().then(d => { window.names = d.map(x => x.name).join(); }); 'ok'");
+        settle(&mut t);
+        assert_eq!(eval(&fp_realm, "window.names"), "first-party-db");
+    }
+}
