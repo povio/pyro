@@ -57,6 +57,8 @@ const DEFAULT_MIN_FREQUENCY: f64 = 1.0;
 const DEFAULT_MAX_FREQUENCY: f64 = 60.0;
 /// The rate the event pumps ask their sensors for.
 const PUMP_FREQUENCY: f64 = 60.0;
+/// One sampling period of the platform sensors (60 Hz).
+const SAMPLING_TICK: std::time::Duration = std::time::Duration::from_millis(16);
 /// `DeviceMotionEvent.interval`: the pump period in milliseconds (Chrome's 16 ms).
 const MOTION_INTERVAL: f64 = 16.0;
 /// How often a `devicemotion` pump fires while a listener hears it and the document may receive readings: Chrome's
@@ -420,11 +422,19 @@ fn notify(services: &ContextServices, ty: &'static str) {
     };
     for page in pages {
         let weak = Rc::downgrade(&page);
-        page.post_task(Box::new(move || {
+        let task: Box<dyn FnOnce()> = Box::new(move || {
             if let Some(page) = weak.upgrade() {
                 run(&page, ty);
             }
-        }));
+        });
+        if ty.is_empty() {
+            // Focus or visibility changed: a platform sensor hands its latest reading to a document that may get it
+            // again on its next sampling tick, not in the task of the change, so the `reading` event is an event
+            // of its own after `visibilitychange` (the specification and Chrome order them, a tick apart).
+            page.post_delayed_task(SAMPLING_TICK, task);
+        } else {
+            page.post_task(task);
+        }
     }
 }
 
