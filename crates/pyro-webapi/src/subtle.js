@@ -177,29 +177,36 @@
   const RSA = ['RSASSA-PKCS1-v1_5', 'RSA-PSS', 'RSA-OAEP'];
   const ASYMMETRIC = [...RSA, 'ECDSA', 'ECDH', 'Ed25519', 'X25519'];
   const SHA = ['SHA-1', 'SHA-256', 'SHA-384', 'SHA-512'];
+  const KMAC = ['KMAC128', 'KMAC256'];
+  const isKmac = (name) => name === 'KMAC128' || name === 'KMAC256';
+  // Algorithms whose secret keys use "raw-secret" (not "raw") as their raw format.
+  const rawSecretOnly = (name) => name === CHACHA || isKmac(name);
+  // The Keccak digests of the Modern Algorithms spec; their parameters are dictionaries.
+  const XOF = { 'SHA3-256': '', 'SHA3-384': '', 'SHA3-512': '', cSHAKE128: 'CShakeParams', cSHAKE256: 'CShakeParams',
+    TurboSHAKE128: 'TurboShakeParams', TurboSHAKE256: 'TurboShakeParams', KT128: 'KangarooTwelveParams', KT256: 'KangarooTwelveParams' };
   const map = (names, type) => {
     const out = {};
     for (const name of names) out[name] = type;
     return out;
   };
   const cipher = { [CHACHA]: 'AeadParams', 'RSA-OAEP': 'RsaOaepParams', 'AES-CTR': 'AesCtrParams', 'AES-CBC': 'AesCbcParams', 'AES-GCM': 'AesGcmParams' };
-  const signer = { 'RSASSA-PKCS1-v1_5': '', 'RSA-PSS': 'RsaPssParams', ECDSA: 'EcdsaParams', Ed25519: '', HMAC: '' };
+  const signer = { 'RSASSA-PKCS1-v1_5': '', 'RSA-PSS': 'RsaPssParams', ECDSA: 'EcdsaParams', Ed25519: '', HMAC: '', ...map(KMAC, 'KmacParams') };
   const REGISTRY = {
     encrypt: cipher,
     decrypt: cipher,
     sign: signer,
     verify: signer,
-    digest: map(SHA, ''),
+    digest: { ...map(SHA, ''), ...XOF },
     generateKey: {
       ...map(RSA, 'RsaHashedKeyGenParams'), ECDSA: 'EcKeyGenParams', ECDH: 'EcKeyGenParams', Ed25519: '', X25519: '',
-      [CHACHA]: '', ...map(AES, 'AesKeyGenParams'), HMAC: 'HmacKeyGenParams',
+      [CHACHA]: '', ...map(AES, 'AesKeyGenParams'), HMAC: 'HmacKeyGenParams', ...map(KMAC, 'KmacKeyGenParams'),
     },
     deriveBits: { ECDH: 'EcdhKeyDeriveParams', X25519: 'EcdhKeyDeriveParams', HKDF: 'HkdfParams', PBKDF2: 'Pbkdf2Params' },
     importKey: {
       ...map(RSA, 'RsaHashedImportParams'), ECDSA: 'EcKeyImportParams', ECDH: 'EcKeyImportParams', Ed25519: '', X25519: '',
-      [CHACHA]: '', ...map(AES, ''), HMAC: 'HmacImportParams', HKDF: '', PBKDF2: '',
+      [CHACHA]: '', ...map(AES, ''), HMAC: 'HmacImportParams', HKDF: '', PBKDF2: '', ...map(KMAC, 'KmacImportParams'),
     },
-    exportKey: map([...ASYMMETRIC, ...AES, CHACHA, 'HMAC'], ''),
+    exportKey: map([...ASYMMETRIC, ...AES, CHACHA, 'HMAC', ...KMAC], ''),
     wrapKey: { 'AES-KW': '' },
     unwrapKey: { 'AES-KW': '' },
     // Key encapsulation: no algorithm of this build supports it (no ML-KEM), so every name is unrecognized.
@@ -228,6 +235,12 @@
     EcdhKeyDeriveParams: [['public', KEY]],
     HkdfParams: [['hash', HASH], ['info', BS], ['salt', BS]],
     Pbkdf2Params: [['hash', HASH], ['iterations', ULONG], ['salt', BS]],
+    CShakeParams: [['customization', BS_OPT], ['functionName', BS_OPT], ['outputLength', ULONG]],
+    TurboShakeParams: [['domainSeparation', OCTET_OPT], ['outputLength', ULONG]],
+    KangarooTwelveParams: [['customization', BS_OPT], ['outputLength', ULONG]],
+    KmacKeyGenParams: [['length', ULONG_OPT]],
+    KmacImportParams: [['length', ULONG_OPT]],
+    KmacParams: [['customization', BS_OPT], ['outputLength', ULONG]],
   };
   const algorithmName = (alg) => {
     if (!isObject(alg)) throw new TypeErrorC('Algorithm: the provided value is not an object');
@@ -235,10 +248,10 @@
     if (name === undefined) throw new TypeErrorC("Algorithm: required member 'name' is missing");
     return toString(name);
   };
-  function normalize(alg, op) {
-    if (!isObject(alg)) return normalize({ name: toString(alg) }, op);
+  const HASHES = map(SHA, '');
+  function normalize(alg, op, registered = REGISTRY[op]) {
+    if (!isObject(alg)) return normalize({ name: toString(alg) }, op, registered);
     const name = algorithmName(alg);
-    const registered = REGISTRY[op];
     const upper = asciiUpper(name);
     let found;
     // Own keys only: page code may add enumerable members to Object.prototype.
@@ -284,7 +297,8 @@
         }
       }
     }
-    if (hashes) for (let i = 0; i < hashes.length; i++) out[hashes[i]] = normalize(out[hashes[i]], 'digest');
+    // Keccak digests are registered for digest() only: HMAC, HKDF, PBKDF2 and RSA run over SHA-1 and SHA-2.
+    if (hashes) for (let i = 0; i < hashes.length; i++) out[hashes[i]] = normalize(out[hashes[i]], 'digest', HASHES);
     return out;
   }
   // wrapKey/unwrapKey: the algorithm's own operation, else encrypt/decrypt.
@@ -393,6 +407,8 @@
     'AES-GCM': ['encrypt', 'decrypt', 'wrapKey', 'unwrapKey'],
     'AES-KW': ['wrapKey', 'unwrapKey'],
     HMAC: ['sign', 'verify'],
+    KMAC128: ['sign', 'verify'],
+    KMAC256: ['sign', 'verify'],
     HKDF: ['deriveKey', 'deriveBits'],
     PBKDF2: ['deriveKey', 'deriveBits'],
   };
@@ -448,7 +464,7 @@
       return makeKey('secret', false, { name }, usages, copy(keyData.buffer));
     }
     let bytes;
-    if (format === (name === CHACHA ? 'raw-secret' : 'raw')) {
+    if (format === (rawSecretOnly(name) ? 'raw-secret' : 'raw')) {
       bytes = copy(keyData.buffer);
     } else if (format === 'jwk') {
       const jwk = keyData.jwk;
@@ -460,12 +476,14 @@
         if (jwk.alg !== undefined && jwk.alg !== 'C20P') throw data("The JWK 'alg' member must be 'C20P'");
       } else if (name === 'HMAC') {
         if (jwk.alg !== undefined && jwk.alg !== `HS${JWK_HASH[normalized.hash.name]}`) throw data("The JWK 'alg' member does not match the hash");
+      } else if (isKmac(name)) {
+        if (jwk.alg !== undefined && jwk.alg !== `K${name.slice(4)}`) throw data("The JWK 'alg' member does not match the algorithm");
       } else {
         const bits = bytes.length * 8;
         if (bits !== 128 && bits !== 192 && bits !== 256) throw data('AES key data must be 128, 192 or 256 bits');
         if (jwk.alg !== undefined && jwk.alg !== `A${bits}${name.slice(4)}`) throw data("The JWK 'alg' member does not match the key");
       }
-      jwkCommon(jwk, usages, extractable, name === 'HMAC' ? 'sig' : 'enc');
+      jwkCommon(jwk, usages, extractable, name === 'HMAC' || isKmac(name) ? 'sig' : 'enc');
     } else {
       throw notSupported(`${name} keys cannot be imported as '${format}'`);
     }
@@ -482,6 +500,17 @@
         length = normalized.length;
       }
       return makeKey('secret', extractable, { name, length, hash: normalized.hash.name }, usages, bytes);
+    }
+    if (isKmac(name)) {
+      // As for HMAC: the key is the data, and a length member may only trim the last byte's unused bits.
+      const bits = bytes.length * 8;
+      if (bits === 0) throw data('KMAC key data must not be empty');
+      let length = bits;
+      if (normalized.length !== undefined) {
+        if (normalized.length > bits || normalized.length <= bits - 8) throw data('The KMAC length does not match the key data');
+        length = normalized.length;
+      }
+      return makeKey('secret', extractable, { name, length }, usages, bytes);
     }
     const bits = bytes.length * 8;
     if (bits !== 128 && bits !== 192 && bits !== 256) throw data('AES key data must be 128, 192 or 256 bits');
@@ -544,7 +573,7 @@
   // Modern Web Crypto names raw formats by key type. Classic symmetric
   // and asymmetric algorithms retain raw as an alias for their existing format.
   function resolveKeyFormat(format, name) {
-    if (format === 'raw-secret' && name !== CHACHA && SECRET_USAGES[name]) return 'raw';
+    if (format === 'raw-secret' && !rawSecretOnly(name) && SECRET_USAGES[name]) return 'raw';
     if (format === 'raw-public' && !SECRET_USAGES[name]) return 'raw';
     return format;
   }
@@ -566,11 +595,12 @@
     if (!k.extractable) throw access('The key is not extractable');
     format = resolveKeyFormat(format, name);
     if (k.type === 'secret') {
-      if (format === (name === CHACHA ? 'raw-secret' : 'raw')) return copyOut(k.material);
+      if (format === (rawSecretOnly(name) ? 'raw-secret' : 'raw')) return copyOut(k.material);
       if (format !== 'jwk') throw notSupported(`${name} keys cannot be exported as '${format}'`);
       let alg;
       if (name === CHACHA) alg = 'C20P';
       else if (name === 'HMAC') alg = `HS${JWK_HASH[k.alg.hash]}`;
+      else if (isKmac(name)) alg = `K${name.slice(4)}`;
       else alg = `A${k.material.length * 8}${name.slice(4)}`;
       return { alg, ext: k.extractable, k: b64urlEncode(k.material), key_ops: [...k.usages], kty: 'oct' };
     }
@@ -617,6 +647,12 @@
         if (length === undefined) length = hmacBlockBits(normalized.hash.name);
         else if (length === 0) throw operation('The HMAC key length must not be zero');
         alg = { name, length, hash: normalized.hash.name };
+        bytes = view(N.random(mathTrunc((length + 7) / 8)));
+      } else if (isKmac(name)) {
+        let length = normalized.length;
+        if (length === undefined) length = name === 'KMAC128' ? 128 : 256;
+        else if (length === 0) throw operation('The KMAC key length must not be zero');
+        alg = { name, length };
         bytes = view(N.random(mathTrunc((length + 7) / 8)));
       } else {
         const length = normalized.length;
@@ -690,10 +726,35 @@
     throw notSupported(`${name} cannot ${encrypt ? 'encrypt' : 'decrypt'}`);
   }
 
+  // SHA-3, cSHAKE, TurboSHAKE, KangarooTwelve and KMAC over keccak.rs. `first` and `second` are the
+  // algorithm's two byte-string parameters (KMAC: the key and the customization string, KT: the
+  // customization); lengths are in bits and must be whole bytes. With `signature`: KMAC verification.
+  const NONE = new Uint8ArrayC(0);
+  function keccak(name, bytes, outputLength, first, second, domain, signature) {
+    if (outputLength !== undefined && outputLength % 8 !== 0) throw operation('The outputLength must be a whole number of bytes');
+    return N.keccak(name, bytes, outputLength === undefined ? 0 : outputLength / 8, first || NONE, second || NONE, domain || 0, signature);
+  }
+  function digestStep(n, bytes) {
+    switch (n.name) {
+      case 'cSHAKE128': case 'cSHAKE256':
+        return keccak(n.name, bytes, n.outputLength, n.functionName, n.customization);
+      case 'TurboSHAKE128': case 'TurboSHAKE256': {
+        const domain = n.domainSeparation === undefined ? 0x1f : n.domainSeparation;
+        if (domain < 0x01 || domain > 0x7f) throw operation('The domainSeparation must be between 0x01 and 0x7f');
+        return keccak(n.name, bytes, n.outputLength, undefined, undefined, domain);
+      }
+      case 'KT128': case 'KT256':
+        return keccak(n.name, bytes, n.outputLength, n.customization);
+      default:
+        return keccak(n.name, bytes);
+    }
+  }
+
   const signKind = (name) => (name === 'RSASSA-PKCS1-v1_5' ? 'PKCS1' : name === 'RSA-PSS' ? 'PSS' : asymKind(name));
   function signStep(normalized, k, bytes) {
     const name = normalized.name;
     if (name === 'HMAC') return N.hmac(k.alg.hash, k.material, bytes);
+    if (isKmac(name)) return keccak(name, bytes, normalized.outputLength, k.material, normalized.customization);
     if (k.type !== 'private') throw access('Signing needs a private key');
     const hash = name === 'ECDSA' ? normalized.hash.name : k.alg.hash;
     return N.signAsym(signKind(name), k.alg.namedCurve || '', hash, normalized.saltLength || 0, k.material, bytes);
@@ -701,6 +762,7 @@
   function verifyStep(normalized, k, signature, bytes) {
     const name = normalized.name;
     if (name === 'HMAC') return N.hmac(k.alg.hash, k.material, bytes, signature);
+    if (isKmac(name)) return keccak(name, bytes, normalized.outputLength, k.material, normalized.customization, 0, signature);
     if (k.type !== 'public') throw access('Verifying needs a public key');
     const hash = name === 'ECDSA' ? normalized.hash.name : k.alg.hash;
     return N.verifyAsym(signKind(name), k.alg.namedCurve || '', hash, normalized.saltLength || 0, k.material, signature, bytes);
@@ -763,6 +825,11 @@
       return false;
     }
     const name = n.name;
+    if (op === 'digest' || op === 'sign' || op === 'verify') {
+      // The parameter checks digestStep and the KMAC steps make before computing anything.
+      if (n.outputLength !== undefined && n.outputLength % 8 !== 0) return false;
+      if (n.domainSeparation !== undefined && (n.domainSeparation < 0x01 || n.domainSeparation > 0x7f)) return false;
+    }
     if (op === 'encrypt' || op === 'decrypt') validateCipher(n);
     if (op === 'get key length') { keyLength(n); return true; }
     if (op === 'generateKey') {
@@ -771,7 +838,7 @@
     }
     if (op === 'generateKey' || op === 'importKey') {
       if (name === 'ECDH' || name === 'ECDSA') return has(CURVES, n.namedCurve);
-      if (name === 'HMAC' && n.length === 0) return false;
+      if ((name === 'HMAC' || isKmac(name)) && n.length === 0) return false;
     }
     if (op === 'deriveBits') {
       if (name === 'HKDF' || name === 'PBKDF2') validateKdf(n, length);
@@ -852,6 +919,14 @@
       requireBuffer(args[2], 'parameter 3');
       normalize(args[0], 'decapsulate');
       throw notSupported('Key decapsulation is not supported');
+    },
+    // Reached for the digests crypto.rs does not run itself (SHA-3, cSHAKE, TurboSHAKE, KangarooTwelve) and
+    // for names that are none of them, which normalize() rejects.
+    digest(args) {
+      required(args, 2, 'digest');
+      const source = requireBuffer(args[1], 'parameter 2');
+      const normalized = normalize(args[0], 'digest');
+      return digestStep(normalized, copy(source));
     },
     encrypt(args) {
       required(args, 3, 'encrypt');

@@ -18,6 +18,7 @@ use rsa::{PrivateKey as RsaPrivateKey, PublicKey as RsaPublicKey};
 use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha384, Sha512};
 
+mod keccak;
 pub(crate) mod public_key;
 mod rsa;
 
@@ -808,6 +809,26 @@ pub(crate) fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         buffer(s, &bytes)
     });
     native!("digest", |s, a| buffer(s, &Hash::parse(a.get(0))?.digest(&bytes_arg(s, a.get(1))?)));
+    // keccak(name, data, outputBytes, first, second, domain[, signature]): SHA-3, cSHAKE, TurboSHAKE,
+    // KangarooTwelve and KMAC (keccak.rs). With a signature it is KMAC verification: a boolean.
+    native!("keccak", |s, a| {
+        let name = str_arg(a.get(0))?;
+        let data = bytes_arg(s, a.get(1))?;
+        let length = u32_arg(a.get(2))? as usize;
+        // The output is built in memory: 16 MiB is far beyond any use of a digest or MAC.
+        if length > 1 << 24 {
+            return Err(operation_error("The output length is too large"));
+        }
+        let (first, second) = (bytes_arg(s, a.get(3))?, bytes_arg(s, a.get(4))?);
+        let domain = u32_arg(a.get(5))? as u8;
+        let out = keccak::compute(&name, &data, length, &first, &second, domain)
+            .ok_or_else(|| JsError::dom("NotSupportedError", format!("Unrecognized algorithm '{name}'")))?;
+        if a.get(6).is_undefined() {
+            buffer(s, &out)
+        } else {
+            Ok(s.boolean(keccak::equal(&out, &bytes_arg(s, a.get(6))?)))
+        }
+    });
     native!("hmac", |s, a| {
         let hash = Hash::parse(a.get(0))?;
         let (key, data) = (bytes_arg(s, a.get(1))?, bytes_arg(s, a.get(2))?);

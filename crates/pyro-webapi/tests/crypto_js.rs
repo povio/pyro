@@ -116,6 +116,39 @@ fn hmac_aes_and_key_derivation_match_reference_vectors() {
 }
 
 #[test]
+fn keccak_digests_and_kmac_match_reference_vectors() {
+    let server = Server::new();
+    let env = Env::new(&server.url);
+    let out = run(
+        &env,
+        r#"const s=crypto.subtle, te=new TextEncoder(), out=[];
+        out.push(hex(await s.digest('SHA3-256',te.encode('abc'))));
+        // RFC 9861: KT128 and TurboSHAKE128 of the empty message.
+        out.push(hex(await s.digest({name:'KT128',outputLength:256},new Uint8Array(0))));
+        out.push(hex(await s.digest({name:'TurboSHAKE128',outputLength:256},new Uint8Array(0))));
+        // SP 800-185 cSHAKE sample 1 and KMAC sample 1.
+        out.push(hex(await s.digest({name:'cSHAKE128',outputLength:256,customization:te.encode('Email Signature')},new Uint8Array([0,1,2,3]))));
+        const key=await s.importKey('raw-secret',unhex('404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f'),'KMAC128',true,['sign','verify']);
+        const mac=await s.sign({name:'KMAC128',outputLength:256},key,new Uint8Array([0,1,2,3]));
+        out.push(hex(mac), await s.verify({name:'KMAC128',outputLength:256},key,mac,new Uint8Array([0,1,2,3])),
+          await s.verify({name:'KMAC128',outputLength:512},key,mac,new Uint8Array([0,1,2,3])),
+          key.algorithm.length, (await s.exportKey('jwk',key)).alg);
+        out.push(await fails(s.digest({name:'cSHAKE128'},new Uint8Array(0))), await fails(s.digest({name:'SHA3-224'},new Uint8Array(0))),
+          await fails(s.importKey('raw',new Uint8Array(16),{name:'HMAC',hash:'SHA3-256'},false,['sign'])));
+        return out.join('|');"#,
+    );
+    assert_eq!(
+        out,
+        "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532|\
+         1ac2d450fc3b4205d19da7bfca1b37513c0803577ac7167f06fe2ce1f0ef39e5|\
+         1e415f1c5983aff2169217277d17bb538cd945a397ddec541f1ce41af2c1b74c|\
+         c1c36925b6409a04f1b504fcbca9d82b4017277cb5ed2b2065fc1d3814d5aaf5|\
+         e5780b0d3ea6f7d3a429c5706aa43a00fadbd7d49628839e3187243f456ee14e|true|false|256|K128|\
+         TypeError|NotSupportedError|NotSupportedError"
+    );
+}
+
+#[test]
 fn subtle_reports_spec_error_names_in_spec_order() {
     let server = Server::new();
     let env = Env::new(&server.url);
