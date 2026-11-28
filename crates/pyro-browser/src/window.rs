@@ -1125,7 +1125,24 @@ fn run_animation_frame(scope: &Scope<'_>, browser: &Browser) {
     w.target.page.sync_frame_resources();
     // The performance-entry modules (`pyro_webapi::perf`): the end of the update is its
     // presentation. A presentation is later than its paint by at least one tick of the clock.
-    let presented = w.now_ms().max(paint_time + 0.1);
+    // Both clock reads are on the 0.1 ms grid of `performance.now()`, and a presentation must be
+    // later than its paint but never later than a `performance.now()` read after it (tests assert
+    // `renderTime <= performance.now()`). When the whole update fits one tick, wait out the rest
+    // of that tick (under 100 us) instead of inventing a time ahead of the clock: `paint_time +
+    // 0.1` is also off the grid by float error (31.8 + 0.1 = 31.900000000000002 > 31.9). A
+    // frozen page clock (virtual time policy) never moves: the bounded wait then falls back to
+    // the next grid value.
+    let mut presented = w.now_ms();
+    if presented <= paint_time {
+        let waited_from = std::time::Instant::now();
+        while presented <= paint_time && waited_from.elapsed() < std::time::Duration::from_micros(500) {
+            std::hint::spin_loop();
+            presented = w.now_ms();
+        }
+        if presented <= paint_time {
+            presented = ((paint_time * 10.0).round() + 1.0) / 10.0;
+        }
+    }
     let render_start = if pyro_webapi::perf::FRAME_STAGE_TIMES { render_start } else { now_ms };
     pyro_webapi::perf::rendering_update(&w.target.page, &pyro_webapi::perf::FrameInfo { start: now_ms, paint_time, presented, render_start, style_and_layout_start });
     // pyro: a smooth scroll still running asks for the next frame (its frame timers were cleared
