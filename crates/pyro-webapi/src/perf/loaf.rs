@@ -71,6 +71,9 @@ struct Inner {
     excess: f64,
     longest: f64,
     first_ui: Option<f64>,
+    /// UI events (`timeStamp`, processing start, processing end) noted while no frame was open:
+    /// the one whose processing ran the frame's first script is its `firstUIEventTimestamp`.
+    ui_pending: Vec<(f64, f64, f64)>,
     /// A rendering update was asked for the open frame.
     requested: bool,
     /// The scripts (5 ms or more) that ran since the last frame closed, in the order they ended.
@@ -108,7 +111,34 @@ pub fn ran_long_script_since(page: &PageDom, start: f64) -> bool {
 /// A trusted UI event (pointer, mouse, key, input) was processed at `time_stamp` (its `timeStamp`):
 /// the open frame's `firstUIEventTimestamp` if it has none. Called from `perf/event.rs`.
 pub(super) fn note_ui_event(page: &PageDom, time_stamp: f64) {
-    page.timeline().loaf.inner.borrow_mut().first_ui.get_or_insert(time_stamp);
+    note_ui_event_processed(page, time_stamp, time_stamp, time_stamp);
+}
+
+/// [`note_ui_event`] for an event whose listeners ran from `processing_start` to `processing_end`.
+pub(super) fn note_ui_event_processed(page: &PageDom, time_stamp: f64, processing_start: f64, processing_end: f64) {
+    let mut st = page.timeline().loaf.inner.borrow_mut();
+    if st.frame_start.is_some() {
+        st.first_ui.get_or_insert(time_stamp);
+    } else if st.ui_pending.len() < 16 {
+        st.ui_pending.push((time_stamp, processing_start, processing_end));
+    }
+}
+
+/// The `firstUIEventTimestamp` of a frame whose first task started at `task_start` and whose
+/// first script (5 ms or more) at `first_script` (infinite: none): the earliest UI event of the
+/// task whose processing ran that script (a click's listener, not the `pointerup` before it), else
+/// the earliest one at or after the script's start, else the earliest of the task.
+fn pick_first_ui(pending: &[(f64, f64, f64)], task_start: f64, first_script: f64) -> Option<f64> {
+    let eps = SCRIPT_EPSILON_MS;
+    // The events processed in this task (an event's `timeStamp` may precede it: it was queued).
+    let ours = || pending.iter().filter(|(_, from, _)| *from >= task_start - eps);
+    let earliest = |it: &mut dyn Iterator<Item = &(f64, f64, f64)>| it.map(|(ts, ..)| *ts).reduce(f64::min);
+    if first_script.is_finite() {
+        let running = earliest(&mut ours().filter(|(_, from, to)| *from - eps <= first_script && first_script <= *to + eps));
+        running.or_else(|| earliest(&mut ours().filter(|(_, from, _)| *from >= first_script - eps)))
+    } else {
+        earliest(&mut ours())
+    }
 }
 
 /// Whether `ty` is a UI event that Event Timing does not time but a frame notes.
@@ -219,15 +249,19 @@ pub fn on_task(page: &Rc<PageDom>, task: &super::TaskInfo) {
             // The abandoned frame's scripts go with it; this task's stay.
             let mut kept = std::mem::take(&mut st.scripts);
             kept.retain(|r| r.start >= task.start - SCRIPT_EPSILON_MS);
+            let pending = std::mem::take(&mut st.ui_pending);
             st.discard();
             st.scripts = kept;
+            st.ui_pending = pending;
         }
         let start = match st.frame_start {
             Some(start) => start,
             None => {
                 st.scripts.retain(|r| r.start >= task.start - SCRIPT_EPSILON_MS);
                 // A UI event of this very task (noted while it ran) belongs to the new frame.
-                st.first_ui = st.first_ui.filter(|t| *t >= task.start);
+                let first_script = st.scripts.iter().map(|r| r.start).fold(f64::INFINITY, f64::min);
+                let pending = std::mem::take(&mut st.ui_pending);
+                st.first_ui = pick_first_ui(&pending, task.start, first_script);
                 st.frame_start = Some(task.start);
                 task.start
             }
@@ -304,7 +338,7 @@ pub fn on_frame(page: &Rc<PageDom>, frame: &FrameInfo) {
                         let excess: f64 = st.scripts.iter().filter(pre).map(|r| over(r.duration)).sum();
                         let longest = st.scripts.iter().filter(pre).map(|r| r.duration).fold(0.0, f64::max);
                         let blocking = excess - over(longest) + (longest + render - LONG_TASK_MS).max(0.0);
-                        (first, blocking, st.first_ui.filter(|t| *t >= first - SCRIPT_EPSILON_MS))
+                        (first, blocking, pick_first_ui(&st.ui_pending, first - SCRIPT_EPSILON_MS, first))
                     }
                     None => (frame.render_start, (render - LONG_TASK_MS).max(0.0), None),
                 }

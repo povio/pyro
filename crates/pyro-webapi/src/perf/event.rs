@@ -360,7 +360,7 @@ fn entries_visible(page: &PageDom) -> bool {
 
 fn record(page: &PageDom, raw: Raw<'_>) {
     if super::loaf::ENABLED {
-        super::loaf::note_ui_event(page, raw.start);
+        super::loaf::note_ui_event_processed(page, raw.start, raw.processing_start, raw.processing_end);
     }
     let wanted = entries_visible(page);
     {
