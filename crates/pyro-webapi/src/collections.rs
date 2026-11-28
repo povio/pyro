@@ -2525,8 +2525,13 @@ impl SvgLengthData {
                         let abs = |n: &str| {
                             attr(n).and_then(|v| parse_svg_length(&v)).filter(|(_, k)| *k != 2 && *k != 3 && *k != 4)
                         };
-                        match (abs("width"), abs("height")) {
-                            (Some((w, kw)), Some((h, kh))) => (w * Self::unit_factor(page, Some((id, dir)), kw), h * Self::unit_factor(page, Some((id, dir)), kh)),
+                        // (A viewport with only a `width` still has percentages of that width: the
+                        // other side is only needed by the direction that is of it.)
+                        let side = |n: &str| abs(n).map(|(v, k)| v * Self::unit_factor(page, Some((id, dir)), k));
+                        match (side("width"), side("height"), dir) {
+                            (Some(w), Some(h), _) => (w, h),
+                            (Some(w), None, SvgLengthDir::Width) => (w, 0.0),
+                            (None, Some(h), SvgLengthDir::Height) => (0.0, h),
                             _ => return 0.0,
                         }
                     }
