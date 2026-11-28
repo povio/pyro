@@ -35,6 +35,7 @@ mod screencast;
 #[cfg(feature = "render")]
 mod screenshot;
 mod virtual_time;
+mod wallet;
 mod webauthn;
 mod fedcm;
 mod worker;
@@ -1145,6 +1146,7 @@ impl EngineHost {
                     "heap": stats,
                 })))
             }
+            "Pyro" if action == "setVirtualWalletBehavior" => self.virtual_wallet(cmd),
             "Pyro" => {
                 // Dialogs opened by driver steps do not block (dialog.rs).
                 self.collector.dialogs.driver_busy.set(true);

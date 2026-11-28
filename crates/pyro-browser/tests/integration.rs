@@ -14,6 +14,7 @@ mod cssom_and_attributes;
 mod custom_elements_parser;
 mod dbsc_initiators;
 mod detached_frame_script;
+mod digital_credentials;
 mod document_write;
 mod error_events;
 mod event_realms;

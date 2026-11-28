@@ -84,6 +84,7 @@ mod media_session;
 mod remote_playback;
 mod font_access;
 mod presentation;
+mod wallet;
 mod media_capabilities;
 mod network_information;
 mod eme;

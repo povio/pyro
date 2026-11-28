@@ -9,7 +9,10 @@
 // until its timeout or abort, as a browser waits for a security key nobody touches.
 //   native.active() -> fully active; native.frame() -> JSON {origin, host, same, policyGet, policyCreate,
 //   activation}; native.rpId(candidate) -> valid RP ID or null; native.consumeActivation();
-//   native.platform() -> JSON {uvpaa, conditional}; native.signal(json) -> JSON.
+//   native.platform() -> JSON {uvpaa, conditional}; native.signal(json) -> JSON;
+//   native.dcAcquire() -> request id (0: one is pending); native.dcRelease(id);
+//   native.digitalGate(kind, count), native.dcAllowed(kind, protocol), native.walletAction(),
+//   native.walletAnswer(kind, ...protocols), native.activation(), native.hasTuple(): the Digital Credentials decisions.
 (function (native) {
   'use strict';
   const token = Symbol('pyro');
@@ -523,6 +526,106 @@
   tag(IdentityCredential, 'IdentityCredential');
   const makeIdentityCredential = (tokenValue, isAutoSelected, configURL) => new IdentityCredential(token, { token: tokenValue, isAutoSelected, configURL });
 
+  // ---- Digital Credentials (https://w3c-fedid.github.io/digital-credentials/)
+
+  // `type` is 'digital'; `id` is empty. Only a wallet's answer makes one (below), so the constructor is illegal.
+  class DigitalCredential extends Credential {
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('DigitalCredential');
+      super(token);
+      credentialSlots.set(this, { id: '', type: 'digital', protocol: args[1], data: args[2] });
+    }
+    get protocol() { return slotOf(this).protocol; }
+    get data() { return slotOf(this).data; }
+    // [Default] toJSON: the regular attributes, inherited ones first.
+    toJSON() {
+      const s = slotOf(this);
+      return { id: s.id, type: s.type, protocol: s.protocol, data: s.data };
+    }
+    static userAgentAllowsProtocol(protocol) {
+      if (arguments.length < 1) throw typeError("Failed to execute 'userAgentAllowsProtocol' on 'DigitalCredential': 1 argument required, but only 0 present.");
+      const p = str(protocol);
+      return native.dcAllowed('any', p);
+    }
+  }
+  tag(DigitalCredential, 'DigitalCredential');
+
+  // "Request a digital credential" / "create a digital credential" up to the wallet. Every trust decision (policy,
+  // opaque origin, empty list, transient activation, the protocols supported and which one the wallet answers, the
+  // wallet's response) is made natively: this script runs after the page's, so any intrinsic it holds (JSON, Array,
+  // Promise, setTimeout) is what the page left, and is used here only to carry values and settle promises.
+  // The order is Chrome's: an empty list is a TypeError without needing activation, unsupported protocols and
+  // unserializable data are looked at only once there is activation.
+  const digitalGateError = (kind, gate) => {
+    const feature = `digital-credentials-${kind}`;
+    if (gate === 2) return dom('The origin of the document is opaque.', 'SecurityError');
+    if (gate === 1) return notAllowed(`The '${feature}' feature is not enabled in this document. Permissions Policy may be used to delegate Digital Credentials capabilities to cross-origin child frames.`);
+    if (gate === 4) return typeError('Digital Credentials API call with no well-formed allowed protocol requests.');
+    return notAllowed(`The '${feature}' feature requires transient activation.`);
+  };
+  const digitalRequest = (kind, requests, signal) => {
+    const gate = native.digitalGate(kind, requests.length);
+    if (gate !== 0) throw digitalGateError(kind, gate);
+    const protocols = [];
+    for (const r of requests) {
+      if (!native.dcAllowed(kind, r.protocol)) continue;
+      // "Serialize a JavaScript value to a JSON string": a cycle, a BigInt or a throwing toJSON is a TypeError.
+      JSONC.stringify(r.data);
+      protocols[protocols.length] = r.protocol;
+    }
+    if (protocols.length === 0) throw typeError('Digital Credentials API call with no well-formed allowed protocol requests.');
+    // One request at a time per top-level traversable: a second one is rejected from a task, not synchronously
+    // (a request whose document is gone no longer holds the slot).
+    const id = native.dcAcquire();
+    if (id === 0) {
+      return new PromiseC((resolvePromise, rejectPromise) => {
+        setTimeoutC(() => rejectPromise(notAllowed('Another Digital Credentials request is already pending.')), 0);
+      });
+    }
+    try {
+      native.consumeActivation();
+      return askWallet(id, kind, protocols, signal);
+    } catch (e) {
+      native.dcRelease(id);
+      throw e;
+    }
+  };
+
+  // The wallet's answer, from the context's virtual wallet; with none set the request waits for a choice nobody
+  // makes, until `signal` aborts. The answer comes from a task, so an abort in the same turn wins, and the
+  // wallet's response is read natively only then and reaches script only as the credential's `data`.
+  const askWallet = (id, kind, protocols, signal) => new PromiseC((resolvePromise, rejectPromise) => {
+    let timer;
+    let onAbort;
+    const settle = (fn, value) => {
+      native.dcRelease(id);
+      if (timer !== undefined) clearTimeoutC(timer);
+      if (signal !== undefined) apply(removeListener, signal, ['abort', onAbort]);
+      fn(value);
+    };
+    try {
+      if (signal !== undefined) {
+        onAbort = () => settle(rejectPromise, apply(signalReason, signal, []));
+        apply(addListener, signal, ['abort', onAbort]);
+      }
+      if (native.walletAction() !== 'wait') {
+        timer = setTimeoutC(() => {
+          try {
+            const answer = native.walletAnswer(kind, ...protocols);
+            if (answer.action === 'respond') settle(resolvePromise, new DigitalCredential(token, answer.protocol, answer.response));
+            else if (answer.action === 'decline') settle(rejectPromise, notAllowed('The user declined the request.'));
+            else if (answer.action === 'nomatch') settle(rejectPromise, notAllowed('The wallet holds nothing for the requested protocols.'));
+          } catch (e) {
+            settle(rejectPromise, e);
+          }
+        }, 0);
+      }
+    } catch (e) {
+      // Whatever went wrong, the request must not keep the slot.
+      settle(rejectPromise, e);
+    }
+  });
+
   // PasswordCredentialInit: an HTMLFormElement (its autocomplete fields) or PasswordCredentialData.
   const autocompleteTokens = (el) => {
     const value = el.getAttribute('autocomplete');
@@ -854,6 +957,14 @@
 
   // ---- CredentialsContainer
 
+  // DigitalCredentialGetRequest / DigitalCredentialCreateRequest: `data` (an object) and `protocol`, both required.
+  const digitalRequestInit = (v) => {
+    if (!isObj(v)) throw typeError("The provided value is not of type 'DigitalCredentialRequest'");
+    const data = required(v.data, 'data');
+    if (!isObj(data)) throw typeError("Failed to read the 'data' property: Failed to convert value to 'object'.");
+    return { data, protocol: str(required(v.protocol, 'protocol')) };
+  };
+
   const containers = new WeakSet();
   const containerCheck = (self) => { if (!containers.has(self)) throw invocation(); };
   const MEDIATION = ['silent', 'optional', 'conditional', 'required'];
@@ -863,10 +974,9 @@
     if (options !== undefined && options !== null && !isObj(options)) throw typeError("The provided value is not of type 'CredentialOptions'");
     const d = options === undefined || options === null ? {} : options;
     const out = { kinds: [], mediation: 'optional', signal: undefined, uiMode: undefined };
-    // Digital credentials: the request is converted (a non-empty `requests`), but no wallet answers it.
+    // Digital credentials: the requests are converted here (WebIDL), the client steps run in `digitalRequest`.
     if (d.digital !== undefined) {
-      const requests = sequence(required(dict(d.digital, 'digital').requests, 'digital.requests'), 'digital.requests');
-      if (requests.length === 0) throw typeError('digital.requests must not be empty');
+      out.digital = sequence(required(dict(d.digital, 'digital').requests, 'digital.requests'), 'digital.requests').map(digitalRequestInit);
       out.kinds.push('digital');
     }
     if (d.federated !== undefined) {
@@ -901,7 +1011,7 @@
     if (signal !== undefined && apply(signalAborted, signal, [])) throw apply(signalReason, signal, []);
   };
   const needTuple = () => {
-    if (info().origin === null) throw dom('The origin of the document is opaque.', 'SecurityError');
+    if (!native.hasTuple()) throw dom('The origin of the document is opaque.', 'SecurityError');
   };
 
   class CredentialsContainer {
@@ -919,16 +1029,17 @@
         needTuple();
         const kinds = o.kinds;
         const federatedPassword = kinds.length === 2 && kinds.includes('federated') && kinds.includes('password');
-        if (kinds.length === 0 || (kinds.length > 1 && !federatedPassword) || kinds.some((k) => k === 'identity' || k === 'otp' || k === 'digital')) {
+        if (kinds.length === 0 || (kinds.length > 1 && !federatedPassword) || kinds.some((k) => k === 'identity' || k === 'otp')) {
           throw dom('The options name no credential type this browser can request, or an unsupported combination.', 'NotSupportedError');
         }
+        if (kinds.includes('digital')) return digitalRequest('get', o.digital, o.signal);
         if (kinds.includes('publicKey')) return getPublicKey(o.publicKey, o.signal, o.mediation, o.uiMode);
         // Passwords and federated identities: there is no password manager or identity provider to ask, and headless
         // Chrome's get() for them resolves null the same way (checked against stable). A
         // request that is not silent needs the user's activation first (it would show the account chooser),
         // then finds nothing.
         if (o.mediation !== 'silent') {
-          if (!info().activation) throw notAllowed('A user activation is required to request a password or federated credential.');
+          if (!native.activation()) throw notAllowed('A user activation is required to request a password or federated credential.');
           native.consumeActivation();
         }
         return resolve(null);
@@ -962,7 +1073,7 @@
         needTuple();
         if (o.kinds.length !== 1) throw dom('The options must name exactly one credential type to create.', 'NotSupportedError');
         const kind = o.kinds[0];
-        if (kind === 'digital') throw dom('No wallet can issue a digital credential.', 'NotSupportedError');
+        if (kind === 'digital') return digitalRequest('create', o.digital, o.signal);
         if (kind === 'publicKey') return createPublicKey(o.publicKey, o.signal);
         if (kind === 'password') return resolve(new PasswordCredential(o.password));
         return resolve(new FederatedCredential(federatedInit(o.federated)));
@@ -988,7 +1099,7 @@
   tag(CredentialsContainer, 'CredentialsContainer');
 
   // WebIDL: operations and attributes are enumerable.
-  for (const C of [Credential, PasswordCredential, FederatedCredential, IdentityCredential, AuthenticatorResponse, AuthenticatorAttestationResponse, AuthenticatorAssertionResponse, PublicKeyCredential, CredentialsContainer]) {
+  for (const C of [Credential, PasswordCredential, FederatedCredential, IdentityCredential, DigitalCredential, AuthenticatorResponse, AuthenticatorAttestationResponse, AuthenticatorAssertionResponse, PublicKeyCredential, CredentialsContainer]) {
     for (const target of [C.prototype, C]) {
       for (const k of O.getOwnPropertyNames(target)) {
         if (k === 'constructor' || k === 'prototype' || k === 'length' || k === 'name') continue;
@@ -1005,6 +1116,7 @@
     PasswordCredential,
     FederatedCredential,
     IdentityCredential,
+    DigitalCredential,
     PublicKeyCredential,
     AuthenticatorResponse,
     AuthenticatorAttestationResponse,

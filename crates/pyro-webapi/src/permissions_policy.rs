@@ -80,6 +80,8 @@ const FEATURES: &[(&str, DefaultAllowlist)] = {
         ("compute-pressure", SelfOrigin),
         ("cross-origin-isolated", SelfOrigin),
         ("deferred-fetch", SelfOrigin),
+        ("digital-credentials-create", SelfOrigin),
+        ("digital-credentials-get", SelfOrigin),
         ("display-capture", SelfOrigin),
         ("encrypted-media", SelfOrigin),
         ("focus-without-user-activation", Star),

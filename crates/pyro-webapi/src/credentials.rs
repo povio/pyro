@@ -49,6 +49,7 @@ where
         "PasswordCredential",
         "FederatedCredential",
         "IdentityCredential",
+        "DigitalCredential",
         "PublicKeyCredential",
         "AuthenticatorResponse",
         "AuthenticatorAttestationResponse",
@@ -65,6 +66,33 @@ pub(crate) fn credentials<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Val
         return Ok(s.undefined());
     }
     MODULE.module(s, page)?.get("credentials")
+}
+
+/// The protocols the client supports: the presentation protocols (get) and issuance (create); matching is exact.
+const GET_PROTOCOLS: &[&str] = &["openid4vp-v1-unsigned", "openid4vp-v1-signed", "openid4vp-v1-multisigned", "org-iso-mdoc"];
+const CREATE_PROTOCOLS: &[&str] = &["openid4vci", "openid4vci-v1"];
+
+fn digital_protocol_allowed(kind: &str, protocol: &str) -> bool {
+    match kind {
+        "get" => GET_PROTOCOLS.contains(&protocol),
+        "create" => CREATE_PROTOCOLS.contains(&protocol),
+        "any" => GET_PROTOCOLS.contains(&protocol) || CREATE_PROTOCOLS.contains(&protocol),
+        _ => false,
+    }
+}
+
+/// The id the next Digital Credentials request gets (`dcAcquire`); never 0.
+static NEXT_DIGITAL_REQUEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// The top-level document of `page`'s frame tree.
+fn top_page(page: &Rc<PageDom>) -> Rc<PageDom> {
+    let mut current = page.clone();
+    // (Bounded: a frame tree is never this deep.)
+    for _ in 0..64 {
+        let FrameContainer::Frame(parent, _) = current.container() else { break };
+        current = parent;
+    }
+    current
 }
 
 /// A document's origin for a policy decision: the URL's, `None` when opaque.
@@ -301,6 +329,113 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         Ok(s.undefined())
     })?;
     native.set_atom("consumeActivation", consume.value())?;
+    // dcAcquire() -> the id of the request now in flight, or 0 when another one is: Digital Credentials allows one
+    // pending request per top-level traversable. A request whose document is gone or no longer fully active was
+    // abandoned (nothing tells this side when a document is destroyed), so it does not hold the slot.
+    let acquire = s.function("dcAcquire", |s, _, _| {
+        let page = crate::target::page_of(s)?;
+        let top = top_page(&page);
+        let mut slot = top.digital_request.borrow_mut();
+        if slot.as_ref().is_some_and(|(owner, _)| owner.upgrade().is_some_and(|p| !p.is_disposed() && p.is_fully_active())) {
+            return Ok(s.number(0.0));
+        }
+        let id = NEXT_DIGITAL_REQUEST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        *slot = Some((Rc::downgrade(&page), id));
+        Ok(s.number(id as f64))
+    })?;
+    native.set_atom("dcAcquire", acquire.value())?;
+    // dcRelease(id): the request `id` settled; the slot is free again (a newer request keeps it).
+    let release = s.function("dcRelease", |s, _, a| {
+        let page = crate::target::page_of(s)?;
+        let id = a.get(0).to_number()? as u64;
+        let top = top_page(&page);
+        let mut slot = top.digital_request.borrow_mut();
+        if slot.as_ref().is_some_and(|(_, current)| *current == id) {
+            *slot = None;
+        }
+        Ok(s.undefined())
+    })?;
+    native.set_atom("dcRelease", release.value())?;
+    // activation() -> transient user activation; hasTuple() -> the document's origin is not opaque. Decided here, as
+    // all the trust decisions are: this module's script runs after the page's and reads whatever JSON.parse it left.
+    let activation = s.function("activation", |s, _, _| Ok(s.boolean(crate::target::page_of(s)?.has_transient_activation())))?;
+    native.set_atom("activation", activation.value())?;
+    let has_tuple = s.function("hasTuple", |s, _, _| {
+        let page = crate::target::page_of(s)?;
+        Ok(s.boolean(crate::storage::tuple_origin(s, &page).is_some()))
+    })?;
+    native.set_atom("hasTuple", has_tuple.value())?;
+    // dcAllowed(kind, protocol) -> whether the client supports the protocol for `kind` ("get", "create" or "any"),
+    // by exact match.
+    let allowed = s.function("dcAllowed", |s, _, a| {
+        let kind = a.get(0).to_string()?;
+        let protocol = a.get(1).to_string()?;
+        Ok(s.boolean(digital_protocol_allowed(&kind, &protocol)))
+    })?;
+    native.set_atom("dcAllowed", allowed.value())?;
+    // digitalGate(kind, count) -> what stops a Digital Credentials request before the wallet: 0 nothing, 1 the
+    // permissions policy, 2 an opaque origin, 3 no transient activation, 4 an empty request list (`count` 0).
+    // The order is Chrome's: an empty list needs no activation, the policy comes before it.
+    let gate = s.function("digitalGate", |s, _, a| {
+        let page = crate::target::page_of(s)?;
+        let kind = a.get(0).to_string()?;
+        let feature = match kind.as_str() {
+            "get" => "digital-credentials-get",
+            "create" => "digital-credentials-create",
+            _ => return Err(JsError::Type("not a Digital Credentials request kind".into())),
+        };
+        let code = if crate::storage::tuple_origin(s, &page).is_none() {
+            2.0
+        } else if !crate::permissions_policy::check_feature(s, &page, feature) {
+            1.0
+        } else if a.get(1).to_number()? < 1.0 {
+            4.0
+        } else if !page.has_transient_activation() {
+            3.0
+        } else {
+            0.0
+        };
+        Ok(s.number(code))
+    })?;
+    native.set_atom("digitalGate", gate.value())?;
+    // walletAction() -> "decline", "respond" or "wait" (no virtual wallet set waits): whether the request settles.
+    let wallet_action = s.function("walletAction", |s, _, _| {
+        let action = crate::target::page_of(s)?.context_services().virtual_wallet().0;
+        Ok(s.string(action.unwrap_or("wait")))
+    })?;
+    native.set_atom("walletAction", wallet_action.value())?;
+    // walletAnswer(kind, ...protocols) -> {action: "decline" | "wait" | "nomatch"} or, when the virtual wallet answers
+    // a protocol among those requested (each one the client supports for `kind`), {action: "respond", protocol,
+    // response}: the response parsed by the engine's own JSON parser and handed over only now, at the answer.
+    let answer = s.function("walletAnswer", |s, _, a| {
+        let (action, protocol, response) = crate::target::page_of(s)?.context_services().virtual_wallet();
+        let kind = a.get(0).to_string()?;
+        let out = s.object();
+        let tag = match action {
+            Some("decline") => "decline",
+            Some("respond") => {
+                let wanted = protocol.unwrap_or_default();
+                let mut asked = false;
+                for i in 1..a.len() {
+                    let p = a.get(i).to_string()?;
+                    asked |= p == wanted && digital_protocol_allowed(&kind, &p);
+                }
+                let parsed = response.and_then(|r| s.parse_json(&r.to_string())).filter(|_| asked);
+                match parsed {
+                    Some(value) => {
+                        out.set_atom("protocol", s.string(&wanted))?;
+                        out.set_atom("response", value)?;
+                        "respond"
+                    }
+                    None => "nomatch",
+                }
+            }
+            _ => "wait",
+        };
+        out.set_atom("action", s.string(tag))?;
+        Ok(out.value())
+    })?;
+    native.set_atom("walletAnswer", answer.value())?;
     // authenticate(requestJson) -> responseJSON: one authenticator operation (create or get).
     let authenticate = s.function("authenticate", |s, _, a| {
         let page = crate::target::page_of(s)?;

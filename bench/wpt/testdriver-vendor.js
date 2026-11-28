@@ -178,6 +178,8 @@
   def('create_virtual_sensor'); def('update_virtual_sensor'); def('remove_virtual_sensor'); def('get_virtual_sensor_information');
   // WebDriver's Device Posture commands (td/posture.mjs).
   def('set_device_posture'); def('clear_device_posture');
+  // WebDriver's Set Virtual Wallet Behavior, for Digital Credentials (td/wallet.mjs).
+  def('set_virtual_wallet_behavior');
 
   // WebDriver BiDi (td/bidi.mjs). `subscribe` returns the function that removes the subscription.
   const bidiError = (m) => new Error(`invalid argument: ${m}`);

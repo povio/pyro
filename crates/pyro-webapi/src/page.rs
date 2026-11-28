@@ -122,6 +122,9 @@ pub struct PageDom {
     storage_access_sandboxed: Cell<bool>,
     /// The sandboxed presentation browsing context flag (`Sandbox::presentation_blocked`).
     presentation_sandboxed: Cell<bool>,
+    /// Digital Credentials' one request in flight per top-level traversable: the requesting document and the request's
+    /// id. Meaningful on a top-level page only (`credentials.rs` `dcAcquire`).
+    pub(crate) digital_request: RefCell<Option<(std::rc::Weak<PageDom>, u64)>>,
     /// The document's origin is opaque although its URL's is not (a sandboxed
     /// frame without `allow-same-origin`). Set by the embedder before the
     /// context services.
@@ -1226,6 +1229,7 @@ impl PageDom {
             forms_sandboxed: Cell::new(false),
             storage_access_sandboxed: Cell::new(false),
             presentation_sandboxed: Cell::new(false),
+            digital_request: RefCell::new(None),
             opaque_origin: Cell::new(false),
             csp_precursor_origin: RefCell::new(None),
             connection_allowlist: RefCell::new(None),

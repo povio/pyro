@@ -36,8 +36,9 @@ import * as storageAccess from './storage_access.mjs';
 import * as bounce from './bounce.mjs';
 import * as spc from './spc.mjs';
 import * as fedcm from './fedcm.mjs';
+import * as wallet from './wallet.mjs';
 
-const GROUPS = [core, cookies, bidi, report, pressure, webauthn, sensors, posture, aria, win, storageAccess, bounce, spc, fedcm];
+const GROUPS = [core, cookies, bidi, report, pressure, webauthn, sensors, posture, aria, win, storageAccess, bounce, spc, fedcm, wallet];
 
 export const commands = new Map();
 for (const g of GROUPS) {

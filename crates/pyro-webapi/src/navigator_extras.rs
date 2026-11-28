@@ -250,6 +250,8 @@ pub struct ContextServices {
     pub(crate) bounce: RefCell<crate::bounce_tracking::BounceTracker>,
     /// File API "blob URL store": the context's object URLs, shared by its documents and workers.
     pub(crate) blob_urls: crate::url::BlobUrlStore,
+    /// The Digital Credentials virtual wallet (`crate::wallet`).
+    pub(crate) wallet: RefCell<crate::wallet::VirtualWallet>,
 }
 
 /// A position `navigator.geolocation` reports. CDP's optional coordinates are
