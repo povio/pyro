@@ -510,7 +510,13 @@ pub(crate) fn thread_leftover() -> Option<&'static str> {
     let dead: Vec<(u64, Local)> = ROUTES.with(|routes| {
         let mut routes = routes.borrow_mut();
         let ids: Vec<u64> = routes.iter().filter(|(_, local)| local.page.strong_count() == 0).map(|(id, _)| *id).collect();
-        ids.into_iter().filter_map(|id| routes.remove(&id).map(|local| (id, local))).collect()
+        let mut gone = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(local) = routes.remove(&id) {
+                gone.push((id, local));
+            }
+        }
+        gone
     });
     for (id, local) in dead {
         let wake = local.hub.unregister(id);
