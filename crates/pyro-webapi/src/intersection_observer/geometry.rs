@@ -16,34 +16,97 @@ fn clip(rect: Rect, bounds: Rect, x: bool, y: bool) -> Option<Rect> {
 /// clips of `node`'s ancestors below `root` (HTML "compute the intersection",
 /// step 3).
 fn clip_by_ancestors(dom: &pyro_dom::Dom, layout: &pyro_dom::layout::Layout, node: NodeId, root: Option<NodeId>, rect: Rect, margin: &[options::Margin; 4]) -> Option<Rect> {
-    let mut intersection = Some(rect);
+    // The target's own `clip-path` clips it too (WPT clip-path-animation).
+    let mut intersection = match clip_path_box(dom, layout, node) {
+        Some(shape) => clip(rect, options::expand(shape, margin), true, true),
+        None => Some(rect),
+    };
     let mut ancestor = dom.parent_element(node).ok().flatten();
     while let (Some(node), Some(rect)) = (ancestor, intersection) {
         if Some(node) == root {
             break;
         }
+        // A `clip-path` clips the element and everything in it; its shape is expanded by the scroll
+        // margin as a scroll container's clip is (WPT scroll-margin-clip-path).
+        if let Some(shape) = clip_path_box(dom, layout, node) {
+            intersection = clip(rect, options::expand(shape, margin), true, true);
+            ancestor = dom.parent_element(node).ok().flatten();
+            // (An element with a `clip-path` may clip its overflow as well: go on with it below.)
+            let Some(rect) = intersection else { break };
+            if !layout.is_root_container(dom, node) {
+                let axes = layout.style().overflow_clip_axes(dom, node);
+                if axes.x || axes.y {
+                    intersection = clip_overflow(dom, layout, node, rect, margin, axes.x, axes.y);
+                }
+            }
+            continue;
+        }
         // Root containers propagate scrolling to the viewport in this layout.
         if !layout.is_root_container(dom, node) {
             let axes = layout.style().overflow_clip_axes(dom, node);
             if axes.x || axes.y {
-                // An overflow clip is the padding box: the border box inset by the border widths.
-                let b = layout.bounding_client_rect(dom, node);
-                let (bl, bt) = (layout.client_left(dom, node), layout.client_top(dom, node));
-                // (A table's overflow applies to its wrapper box, which has no border: CSS Tables "global style
-                // overrides"; its clip is the table's border box, WPT root-is-table-with-overflow-scroll.)
-                let table = matches!(layout.computed_style_value(dom, node, "display").trim(), "table" | "inline-table");
-                let b = if table {
-                    b
-                } else {
-                    Rect { x: b.x + bl, y: b.y + bt, width: layout.client_width(dom, node), height: layout.client_height(dom, node) }
-                };
-                let b = options::expand(b, margin);
-                intersection = clip(rect, b, axes.x, axes.y);
+                intersection = clip_overflow(dom, layout, node, rect, margin, axes.x, axes.y);
             }
         }
         ancestor = dom.parent_element(node).ok().flatten();
     }
     intersection
+}
+
+/// `rect` clipped by `node`'s overflow clip, the padding box expanded by `margin`.
+fn clip_overflow(dom: &pyro_dom::Dom, layout: &pyro_dom::layout::Layout, node: NodeId, rect: Rect, margin: &[options::Margin; 4], x: bool, y: bool) -> Option<Rect> {
+    // An overflow clip is the padding box: the border box inset by the border widths.
+    let b = layout.bounding_client_rect(dom, node);
+    let (bl, bt) = (layout.client_left(dom, node), layout.client_top(dom, node));
+    // (A table's overflow applies to its wrapper box, which has no border: CSS Tables "global style
+    // overrides"; its clip is the table's border box, WPT root-is-table-with-overflow-scroll.)
+    let table = matches!(layout.computed_style_value(dom, node, "display").trim(), "table" | "inline-table");
+    let b = if table {
+        b
+    } else {
+        Rect { x: b.x + bl, y: b.y + bt, width: layout.client_width(dom, node), height: layout.client_height(dom, node) }
+    };
+    clip(rect, options::expand(b, margin), x, y)
+}
+
+/// The bounding box of an `inset()` `clip-path` of `el` (CSS Masking § 3, the border box as its
+/// reference box; a `round` does not change the box), or of the clip path an SVG element names, in
+/// client coordinates. Other shapes and `none` clip nothing here.
+fn clip_path_box(dom: &pyro_dom::Dom, layout: &pyro_dom::layout::Layout, el: NodeId) -> Option<Rect> {
+    // (No serialization for the many elements that have none.)
+    if !layout.has_clip_path(dom, el) {
+        return None;
+    }
+    // An SVG element's `clip-path: url(#clipPath)`: the box of that clip path (WPT
+    // svg-clipped-rect-target).
+    if dom.element(el).is_ok_and(|e| e.name.ns == markup5ever::ns!(svg)) {
+        return layout.svg_clip_path_rect(dom, el);
+    }
+    let value = layout.computed_style_value(dom, el, "clip-path");
+    let inner = value.trim().strip_prefix("inset(")?;
+    let (args, rest) = inner.split_once(')')?;
+    if !matches!(rest.trim(), "" | "border-box") {
+        return None;
+    }
+    let args = args.split(" round").next()?;
+    let tokens: Vec<&str> = args.split_whitespace().collect();
+    let reference = layout.bounding_client_rect(dom, el);
+    let length = |token: &str, size: f64| -> Option<f64> {
+        match token.strip_suffix('%') {
+            Some(percent) => percent.parse::<f64>().ok().map(|p| p * size / 100.0),
+            None => token.strip_suffix("px")?.parse().ok(),
+        }
+    };
+    let (vertical, horizontal) = (reference.height, reference.width);
+    let (top, right, bottom, left) = match tokens.as_slice() {
+        [a] => (length(a, vertical)?, length(a, horizontal)?, length(a, vertical)?, length(a, horizontal)?),
+        [a, b] => (length(a, vertical)?, length(b, horizontal)?, length(a, vertical)?, length(b, horizontal)?),
+        [a, b, c] => (length(a, vertical)?, length(b, horizontal)?, length(c, vertical)?, length(b, horizontal)?),
+        [a, b, c, d] => (length(a, vertical)?, length(b, horizontal)?, length(c, vertical)?, length(d, horizontal)?),
+        _ => return None,
+    };
+    // (A box that insets cross over is empty: it clips everything away.)
+    Some(Rect { x: reference.x + left, y: reference.y + top, width: reference.width - left - right, height: reference.height - top - bottom })
 }
 
 /// Whether `root` is in the containing block chain of `target` (IntersectionObserver
@@ -102,7 +165,15 @@ fn geometry(bounds: Rect, target_rect: Rect, intersection: Option<Rect>) -> Geom
     } else {
         0.0
     };
-    Geometry { bounds, target: target_rect, intersection: rect, intersecting, ratio, visible: false }
+    Geometry { bounds, target: target_rect, intersection: rect, intersecting, ratio, visible: false, bounds_null: false }
+}
+
+/// Whether `target` is in a document of its own that is not shown (not the page's document, and not
+/// connected to it).
+pub(super) fn in_detached_document(target_page: &PageDom, target: NodeId) -> bool {
+    let dom = target_page.dom.borrow();
+    !dom.is_connected(target).unwrap_or(false)
+        && dom.node_document(target).ok().is_some_and(|doc| doc != target_page.document())
 }
 
 /// The observation of `target` (of `target_page`'s document) by an observer
@@ -162,11 +233,41 @@ fn is_visible(page: &PageDom, target: NodeId, intersection: Rect) -> bool {
     })
 }
 
+/// `getBoundingClientRect()`, and for an SVG shape the rect it paints: half its stroke lies outside
+/// its geometry, which the bounding rect leaves out and Chromium's observed rect has (WPT
+/// svg-stroke-change).
+fn painted_rect(dom: &pyro_dom::Dom, layout: &pyro_dom::layout::Layout, el: NodeId) -> Rect {
+    let rect = layout.bounding_client_rect(dom, el);
+    let is_shape = dom.element(el).is_ok_and(|e| {
+        e.name.ns == markup5ever::ns!(svg)
+            && matches!(&*e.name.local, "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon" | "path")
+    });
+    if !is_shape || matches!(layout.computed_style_value(dom, el, "stroke").trim(), "" | "none") {
+        return rect;
+    }
+    let width = layout.computed_style_value(dom, el, "stroke-width");
+    let width = width.trim().strip_suffix("px").unwrap_or(width.trim()).parse::<f64>().unwrap_or(0.0);
+    if !(width > 0.0) {
+        return rect;
+    }
+    // The stroke is in user units: scaled as the shape is by a `viewBox` or a transform.
+    let bbox = pyro_dom::svg_geometry::bbox(dom, layout.style(), el);
+    let scale = if bbox.width > 0.0 {
+        rect.width / bbox.width
+    } else if bbox.height > 0.0 {
+        rect.height / bbox.height
+    } else {
+        1.0
+    };
+    let half = width * scale / 2.0;
+    Rect { x: rect.x - half, y: rect.y - half, width: rect.width + 2.0 * half, height: rect.height + 2.0 * half }
+}
+
 fn measure_geometry(_page: &PageDom, options: &options::Options, target_page: &PageDom, target: NodeId) -> Geometry {
     let dom = target_page.dom.borrow();
     let layout = target_page.layout();
     let connected = dom.is_connected(target).unwrap_or(false);
-    let target_rect = if connected { layout.bounding_client_rect(&dom, target) } else { Rect::default() };
+    let target_rect = if connected { painted_rect(&dom, &layout, target) } else { Rect::default() };
     let visible = connected && layout.is_visible(&dom, target);
     if let Some(root_lease) = options.root.as_ref() {
         let root = root_lease.id;
@@ -195,11 +296,16 @@ fn measure_geometry(_page: &PageDom, options: &options::Options, target_page: &P
             .then(|| clip_by_ancestors(&dom, &layout, target, Some(root), target_rect, &options.scroll_margin))
             .flatten()
             .and_then(|rect| clip(rect, bounds, true, true));
-        return geometry(bounds, target_rect, intersection);
+        // A target that is not rendered, or that this root cannot contain (a removed one, one in
+        // another document: its own rect is empty then too), reports an empty root rect (WPT
+        // remove-element, cross-document-root).
+        let target_rect = if same_document { target_rect } else { Rect::default() };
+        return geometry(if valid { bounds } else { Rect::default() }, target_rect, intersection);
     }
     let document = target_page.document();
     let in_document = dom.node_document(target).ok() == Some(document);
-    let mut intersection = (visible && in_document)
+    let rendered = visible && in_document;
+    let mut intersection = rendered
         .then(|| clip_by_ancestors(&dom, &layout, target, None, target_rect, &options.scroll_margin))
         .flatten();
     // Up through the frames, in the coordinates of each document in turn.
@@ -209,19 +315,27 @@ fn measure_geometry(_page: &PageDom, options: &options::Options, target_page: &P
     drop(layout);
     drop(dom);
     let mut holds: Vec<Rc<PageDom>> = Vec::new();
-    let bounds = loop {
+    // A document's own viewport is a scroll container too: the scroll margin expands it (WPT
+    // scroll-and-root-margin, scroll-margin-iframe). Not for a lazy load, whose margin is the one.
+    let scrolled = |viewport: Rect| if options.lazy { viewport } else { options::expand(viewport, &options.scroll_margin) };
+    let (bounds, bounds_null) = loop {
         match container {
             crate::page::FrameContainer::Top => {
-                let bounds = options::expand(current_viewport, &options.margin);
-                intersection = intersection.and_then(|rect| clip(rect, bounds, true, true));
-                break bounds;
+                // A target of another origin than the top document sees no root margin and no root
+                // rect (IntersectionObserver "compute the intersection": rootBounds is null).
+                let cross_origin = !options.lazy && holds.last().is_some_and(|top| top.origin_key() != target_page.origin_key());
+                let bounds = if cross_origin { current_viewport } else { options::expand(current_viewport, &options.margin) };
+                // (The scroll margin adds to the root margin: WPT scroll-and-root-margin.)
+                intersection = intersection.and_then(|rect| clip(rect, scrolled(bounds), true, true));
+                // A target that is not rendered has an empty root rect (WPT display-none).
+                break if rendered { (bounds, cross_origin) } else { (Rect::default(), false) };
             }
             crate::page::FrameContainer::Detached => {
                 intersection = None;
-                break Rect::default();
+                break (Rect::default(), false);
             }
             crate::page::FrameContainer::Frame(parent, owner) => {
-                intersection = intersection.and_then(|rect| clip(rect, current_viewport, true, true));
+                intersection = intersection.and_then(|rect| clip(rect, scrolled(current_viewport), true, true));
                 let pdom = parent.dom.borrow();
                 let playout = parent.layout();
                 let owner_rect = playout.bounding_client_rect(&pdom, owner);
@@ -248,7 +362,7 @@ fn measure_geometry(_page: &PageDom, options: &options::Options, target_page: &P
     };
     // The intersection in the target document's coordinates.
     let intersection = intersection.map(|r| Rect { x: r.x - dx, y: r.y - dy, ..r });
-    geometry(bounds, target_rect, intersection)
+    Geometry { bounds_null, ..geometry(bounds, target_rect, intersection) }
 }
 
 #[cfg(test)]

@@ -69,6 +69,8 @@ struct Geometry {
     /// `isVisible` (IntersectionObserver v2): tracked, intersecting, and not affected by an
     /// opacity, filter or non-translation transform nor covered by another element.
     visible: bool,
+    /// `rootBounds` is null: the target is in a document of another origin than the top-level one.
+    bounds_null: bool,
 }
 struct PendingEntry {
     target: NodeLease,
@@ -243,7 +245,12 @@ impl JsClass for IntersectionObserverEntry {
         def.getter("boundingClientRect", |s, d| crate::canvas::rect_value(s, &d.target.page, true, d.geometry.target));
         def.getter("intersectionRect", |s, d| crate::canvas::rect_value(s, &d.target.page, true, d.geometry.intersection));
         def.getter("isVisible", |s, d| Ok(s.boolean(d.geometry.visible)));
-        def.getter("rootBounds", |s, d| crate::canvas::rect_value(s, &d.target.page, true, d.geometry.bounds));
+        def.getter("rootBounds", |s, d| {
+            if d.geometry.bounds_null {
+                return Ok(s.null());
+            }
+            crate::canvas::rect_value(s, &d.target.page, true, d.geometry.bounds)
+        });
     }
 }
 fn entries<'s>(s: &Scope<'s>, records: Vec<PendingEntry>) -> JsResult<Value<'s>> {
@@ -290,7 +297,7 @@ pub(crate) fn after_task(page: &PageDom) {
             // IntersectionObserver v2 `delay`: a tracking observer queues entries at most once per
             // `delay`; the observation is retried when it has passed (even with no frame).
             if observer.options.track_visibility {
-                let now = page.intersections.origin.get().map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
+                let now = crate::event::page_now_ms(page);
                 if let Some(wait) = observer.last_queued.get().map(|last| last + observer.options.delay - now).filter(|w| *w > 0.0) {
                     page.intersections.stamp.set(None);
                     if !observer.retry.replace(true) {
@@ -310,12 +317,25 @@ pub(crate) fn after_task(page: &PageDom) {
             }
             for target in observer.targets.borrow_mut().iter_mut() {
                 let Some(target_page) = target.node.page.upgrade() else { continue };
-                let geometry = geometry::measure(page, &observer.options, &target_page, target.node.id);
+                // A target still in a document that has no browsing context (one `createHTMLDocument`
+                // made) is not observed yet: it has no initial entry (WPT target-in-detached-document).
+                // One that was removed from the page's document is: its not-intersecting entry reports it.
+                if target.previous.is_none() && geometry::in_detached_document(&target_page, target.node.id) {
+                    continue;
+                }
+                let mut geometry = geometry::measure(page, &observer.options, &target_page, target.node.id);
                 let index = observer.options.thresholds.partition_point(|threshold| *threshold <= geometry.ratio);
+                // `isIntersecting` also needs the ratio to reach the first threshold (the spec's
+                // threshold index above 0: a target 40% in view is not intersecting for `threshold:
+                // 0.5`; WPT initial-observation-with-threshold, isIntersecting-threshold). The
+                // rect and the ratio stay what they are.
+                geometry.intersecting = geometry.intersecting && index > 0;
                 let state = (index, geometry.intersecting, geometry.visible);
                 if target.previous.replace(state) != Some(state) {
                     if let Ok(node) = NodeLease::new(&target_page, target.node.id) {
-                        let time = page.intersections.origin.get().map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
+                        // The observer's document's clock: `performance.now()`'s, which entry times are
+                        // relative to (WPT timestamp).
+                        let time = crate::event::page_now_ms(page);
                         observer.records.borrow_mut().push(PendingEntry { target: node, geometry, time });
                         observer.last_queued.set(Some(time));
                     }

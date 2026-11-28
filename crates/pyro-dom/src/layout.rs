@@ -2415,7 +2415,7 @@ impl Layout {
         }
         // SVG shapes retain their bbox mapping, rather than using the empty
         // CSS box returned for inline SVG content by the external engine.
-        let rect = if let Some(rect) = self.svg_client_rect_with(dom, el, |svg| {
+        let rect = if let Some(rect) = self.svg_client_rect_with(dom, el, false, |svg| {
             let bounds = *result.get(svg)?;
             Some((bounds, self.hit_test_client_rect(dom, result, svg, cache)))
         }) {
@@ -2473,25 +2473,47 @@ impl Layout {
     /// Chromium reports the painted geometry; visibility checks rely on
     /// it). None for other elements or without geometry.
     fn svg_client_rect(&self, dom: &Dom, el: NodeId) -> Option<Rect> {
-        self.svg_client_rect_with(dom, el, |svg| {
+        self.svg_client_rect_with(dom, el, false, |svg| {
             Some((self.layout_box(dom, svg)?, self.bounding_client_rect_for_visible(dom, svg)))
         })
     }
 
+    /// Whether `el` has a `clip-path` other than `none` (the property, or an SVG `clip-path`
+    /// attribute): a cheap test, no serialization, for a walk up many ancestors.
+    pub fn has_clip_path(&self, dom: &Dom, el: NodeId) -> bool {
+        self.style
+            .stylo_style(dom, el)
+            .is_some_and(|c| !matches!(c.slow_clone_clip_path(), style::values::computed::basic_shape::ClipPath::None))
+            || dom.get_attribute(el, "clip-path").ok().flatten().is_some()
+    }
+
+    /// The bounding box, in client coordinates, of the `clipPath` that an SVG element's `clip-path`
+    /// names (IntersectionObserver clips by it); None for other elements and without one.
+    pub fn svg_clip_path_rect(&self, dom: &Dom, el: NodeId) -> Option<Rect> {
+        self.sync_before_rect_query(dom);
+        self.svg_client_rect_with(dom, el, true, |svg| {
+            Some((self.layout_box(dom, svg)?, self.bounding_client_rect_for_visible(dom, svg)))
+        })
+    }
+
+    /// `clip`: the box of the element's `clip-path` rather than its own.
     fn svg_client_rect_with(
         &self,
         dom: &Dom,
         el: NodeId,
+        clip: bool,
         mut geometry: impl FnMut(NodeId) -> Option<(LayoutBox, Rect)>,
     ) -> Option<Rect> {
         if dom.element(el).ok()?.name.ns != markup5ever::ns!(svg) {
             return None;
         }
-        if dom.element(el).ok()?.name.local == local_name!("svg") {
-            return None;
-        }
         // The nearest `<svg>` laid out as a box.
         let mut svg = dom.parent_element(el).ok().flatten()?;
+        // An outermost `<svg>` is a CSS box; a nested one has none and is its viewport in the parent's
+        // user space.
+        if dom.element(el).ok()?.name.local == local_name!("svg") && dom.element(svg).ok()?.name.ns != markup5ever::ns!(svg) {
+            return None;
+        }
         let (b, origin) = loop {
             let e = dom.element(svg).ok()?;
             if e.name.ns != markup5ever::ns!(svg) {
@@ -2511,7 +2533,11 @@ impl Layout {
             (b.client_width - b.padding[LEFT] - b.padding[RIGHT]).max(0.0),
             (b.client_height - b.padding[TOP] - b.padding[BOTTOM]).max(0.0),
         );
-        let inner = crate::svg_geometry::client_bounds(dom, &self.style, el, svg, viewport)?;
+        let inner = if clip {
+            crate::svg_geometry::clip_client_bounds(dom, &self.style, el, svg, viewport)?
+        } else {
+            crate::svg_geometry::client_bounds(dom, &self.style, el, svg, viewport)?
+        };
         Some(Rect {
             x: origin.x + left + inner.x,
             y: origin.y + top + inner.y,

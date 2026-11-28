@@ -76,10 +76,24 @@ pub trait Animated {
 pub struct Still;
 impl Animated for Still {}
 
+/// `el`'s transform: its `transform` attribute, else its CSS `transform` as a matrix (SVG content
+/// without a CSS box places itself by it, with the origin at the viewport's 0 0: `transform-box:
+/// view-box`, `transform-origin: 0 0`; WPT intersection-observer `svg-transformed-rect-target`).
+/// A CSS transform that is not one 2D matrix (3D) is ignored.
+fn transform_of(dom: &Dom, style: &StyleEngine, el: NodeId) -> Option<[f64; 6]> {
+    if let Some(m) = dom.get_attribute(el, "transform").ok().flatten().and_then(parse_transform) {
+        return Some(m);
+    }
+    let value = style.computed_value(dom, el, "transform")?;
+    let list = value.trim().strip_prefix("matrix(")?.strip_suffix(')')?;
+    let n: Vec<f64> = list.split(',').filter_map(|v| v.trim().parse().ok()).collect();
+    (n.len() == 6).then(|| [n[0], n[1], n[2], n[3], n[4], n[5]])
+}
+
 /// `el`'s `transform` (animated: `animVal`) as a matrix with its supplemental motion transform applied after it
 /// (`transform` then motion: a point goes through the motion first, then through the attribute).
-fn placement(dom: &Dom, animated: &dyn Animated, el: NodeId) -> Option<[f64; 6]> {
-    let own = animated.transform(el).or_else(|| dom.get_attribute(el, "transform").ok().flatten().and_then(parse_transform));
+fn placement(dom: &Dom, style: &StyleEngine, animated: &dyn Animated, el: NodeId) -> Option<[f64; 6]> {
+    let own = animated.transform(el).or_else(|| transform_of(dom, style, el));
     match (own, animated.motion(el)) {
         (Some(own), Some(motion)) => Some(multiply(own, motion)),
         (own, None) => own,
@@ -103,10 +117,32 @@ pub fn bbox_animated(dom: &Dom, style: &StyleEngine, el: NodeId, animated: &dyn 
 /// and `preserveAspectRatio` scale into `viewport` (its content-box width
 /// and height). None when `el` has no supported geometry.
 pub fn client_bounds(dom: &Dom, style: &StyleEngine, el: NodeId, svg: NodeId, viewport: (f64, f64)) -> Option<Rect> {
-    let mut b = bounds(dom, style, &Still, el, 0)?;
+    // A nested `svg` is its viewport (x, y, width, height) in its parent's user space, not the
+    // union of what it holds.
+    let b = if local_name(dom, el).as_deref() == Some("svg") {
+        let (x, y) = (num_len(dom, style, el, "x"), num_len(dom, style, el, "y"));
+        let (w, h) = (num_len(dom, style, el, "width"), num_len(dom, style, el, "height"));
+        let mut b = Bounds::point(x, y);
+        b.add(x + w, y + h);
+        b
+    } else {
+        bounds(dom, style, &Still, el, 0)?
+    };
+    Some(to_client(dom, style, b, el, svg, viewport))
+}
+
+/// The box of the `clipPath` that `el`'s `clip-path` names, mapped as [`client_bounds`] maps `el`'s
+/// own (its user space is the clip's). None without one.
+pub fn clip_client_bounds(dom: &Dom, style: &StyleEngine, el: NodeId, svg: NodeId, viewport: (f64, f64)) -> Option<Rect> {
+    let b = clip_box(dom, style, el)?;
+    Some(to_client(dom, style, b, el, svg, viewport))
+}
+
+/// `b`, in `el`'s user space, in the content box of its `svg` ancestor.
+fn to_client(dom: &Dom, style: &StyleEngine, mut b: Bounds, el: NodeId, svg: NodeId, viewport: (f64, f64)) -> Rect {
     let mut cur = Some(el);
     while let Some(n) = cur.filter(|&n| n != svg) {
-        if let Some(m) = dom.get_attribute(n, "transform").ok().flatten().and_then(parse_transform) {
+        if let Some(m) = transform_of(dom, style, n) {
             b = transform_bounds(m, b);
         }
         cur = dom.parent_element(n).ok().flatten();
@@ -114,7 +150,7 @@ pub fn client_bounds(dom: &Dom, style: &StyleEngine, el: NodeId, svg: NodeId, vi
     if let Some(m) = view_box_transform(dom, svg, viewport) {
         b = transform_bounds(m, b);
     }
-    Some(b.rect())
+    b.rect()
 }
 
 /// The viewBox-to-viewport matrix of `svg` (SVG 2, 8.2), None without a
@@ -229,7 +265,7 @@ fn bounds(dom: &Dom, style: &StyleEngine, animated: &dyn Animated, el: NodeId, d
                     continue;
                 }
                 let Some(cb) = bounds(dom, style, animated, c, depth + 1) else { continue };
-                let cb = match placement(dom, animated, c) {
+                let cb = match placement(dom, style, animated, c) {
                     Some(m) => transform_bounds(m, cb),
                     None => cb,
                 };
@@ -1070,7 +1106,7 @@ pub fn ctm_animated(dom: &Dom, layout: &crate::layout::Layout, el: NodeId, anima
             }
         }
         if !is_outermost {
-            local = placement(dom, animated, id).map_or(kurbo::Affine::IDENTITY, kurbo::Affine::new) * local;
+            local = placement(dom, layout.style(), animated, id).map_or(kurbo::Affine::IDENTITY, kurbo::Affine::new) * local;
         }
         matrix = local * matrix;
     }
@@ -1386,8 +1422,8 @@ fn visit_graphics(
 
 /// The user-space box of the `clipPath` that `el`'s `clip-path` names (the union of its
 /// children's boxes), None without one (or without any shape in it).
-fn clip_box(dom: &Dom, layout: &crate::layout::Layout, el: NodeId) -> Option<Bounds> {
-    let value = layout.style().used_value(dom, el, "clip-path").filter(|v| v.contains('#'))
+fn clip_box(dom: &Dom, style: &StyleEngine, el: NodeId) -> Option<Bounds> {
+    let value = style.used_value(dom, el, "clip-path").filter(|v| v.contains('#'))
         .or_else(|| dom.get_attribute(el, "clip-path").ok().flatten().map(str::to_owned))?;
     let start = value.find('#')? + 1;
     let end = value[start..].find(['"', '\'', ')']).map_or(value.len(), |n| start + n);
@@ -1398,7 +1434,7 @@ fn clip_box(dom: &Dom, layout: &crate::layout::Layout, el: NodeId) -> Option<Bou
     }
     let mut union: Option<Bounds> = None;
     for child in dom.element_children(clip).ok()? {
-        let Some(b) = bounds(dom, layout.style(), &Still, child, 0) else { continue };
+        let Some(b) = bounds(dom, style, &Still, child, 0) else { continue };
         let b = match dom.get_attribute(child, "transform").ok().flatten().and_then(parse_transform) {
             Some(m) => transform_bounds(m, b),
             None => b,
@@ -1430,7 +1466,7 @@ fn leaf_matches(
     }
     // The clip path's box limits the part of the element that counts.
     let mut query = query;
-    let clipped = clip_box(dom, layout, el).map(|b| {
+    let clipped = clip_box(dom, layout.style(), el).map(|b| {
         let b = transform_bounds(to_svg.as_coeffs(), b);
         kurbo::Rect::new(b.min_x, b.min_y, b.max_x, b.max_y)
     });
