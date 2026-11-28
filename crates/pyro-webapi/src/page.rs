@@ -1869,6 +1869,11 @@ impl PageDom {
     pub fn set_completely_loaded(&self) {
         self.completely_loaded.set(true);
     }
+    /// A frame counts as completely loaded for its container's `load` handler, but not yet while its own
+    /// `pageshow` handlers run: a navigation they start still replaces the entry (see `lifecycle::finish_load`).
+    pub fn unset_completely_loaded(&self) {
+        self.completely_loaded.set(false);
+    }
     /// Whether this document has completely finished loading.
     pub fn is_completely_loaded(&self) -> bool {
         self.completely_loaded.get()

@@ -1139,6 +1139,20 @@ impl Hooks {
         } else {
             None
         };
+        // A `javascript:` URL aimed at another frame of the page takes no number there (it is no
+        // navigation of that document), but its task is superseded by a navigation asked for after it
+        // (a link's own, behind the `onclick` that submitted the form; WPT navigating-across-documents/008):
+        // the frame's number as it is now is what the task compares.
+        let target_started = target_started.or_else(|| {
+            if js_nav.is_none() || leaves {
+                return None;
+            }
+            let host = self.frames.upgrade()?;
+            let key = host.named_frame(page, request.target.as_deref()?).filter(|key| *key != page)?;
+            let dom = host.page_dom(key)?;
+            let number = dom.navigation_started();
+            Some((std::rc::Rc::downgrade(&dom), key, number))
+        });
         let task = NavigationTask { page, loader: loader.clone(), started, target_started, user_gesture, initiator };
         match proceed {
             None => {

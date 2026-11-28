@@ -237,6 +237,11 @@ pub fn load_event(page: &Rc<PageDom>, doc: NodeId) {
 
 /// The rest of [`load`]: `pageshow`, the SMIL clock and the document counting as completely loaded.
 pub fn finish_load(page: &Rc<PageDom>, doc: NodeId) {
+    // (A frame was counted as completely loaded for its container's `load`: its `pageshow` handlers
+    // still run before the document is, as HTML's "replace" while loading says.)
+    if doc == page.document() {
+        page.unset_completely_loaded();
+    }
     if let Some(w) = window_key(page, doc) {
         fire_for_document(page, w, doc, &page_transition_event(page, "pageshow"));
         // The SMIL clock of the document started with `load`: its animations begin.
