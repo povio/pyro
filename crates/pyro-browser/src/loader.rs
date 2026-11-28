@@ -6179,8 +6179,12 @@ fn eval_and_report(scope: &pyro_js::Scope<'_>, text: &str, url: &str, line: i32)
 /// An inline module script's source text placed at its document line: the engine numbers a module's
 /// lines from 1, so the lines before the script's own are blank ones (columns are kept; WPT
 /// html/semantics/scripting-1/the-script-element/module/evaluation-error-5 reports the document line).
+/// The engine puts its `import.meta.url = ...;` line ahead of the text
+/// (`pyro_js::realm::module_prefix`, one line of its own), which is line 1 of what it numbers:
+/// that line stands for one of the blank ones. A script on the document's first line has none to
+/// give up and is numbered one line late.
 fn at_start_line(text: &str, start_line: u32) -> String {
-    let before = start_line.saturating_sub(1).min(1_000_000) as usize;
+    let before = start_line.saturating_sub(2).min(1_000_000) as usize;
     let mut out = String::with_capacity(before + text.len());
     out.extend(std::iter::repeat('\n').take(before));
     out.push_str(text);
@@ -6246,6 +6250,21 @@ fn disposition_filename(value: &str) -> Option<String> {
         rest = next;
     }
     extended.or(plain).filter(|n| !n.is_empty())
+}
+
+#[cfg(test)]
+mod inline_module_line_tests {
+    use super::at_start_line;
+
+    /// The engine's `import.meta.url = ...;` line is line 1 of an inline module, so the text of a
+    /// script on document line N follows N - 2 blank lines (the first script line is then line N).
+    #[test]
+    fn an_inline_module_is_numbered_at_its_document_line() {
+        assert_eq!(at_start_line("a", 16), format!("{}a", "\n".repeat(14)));
+        assert_eq!(at_start_line("a", 2), "a");
+        assert_eq!(at_start_line("a", 1), "a");
+        assert_eq!(at_start_line("a", 0), "a");
+    }
 }
 
 #[cfg(test)]
