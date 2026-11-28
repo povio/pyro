@@ -1,6 +1,8 @@
 //! GeometryUtils across frames (CSSOM View): an A-B-A frame path must not give geometry through a
-//! document of another origin (a sandboxed frame has an opaque one), while the same-origin parts
-//! of the path keep working.
+//! document of another origin, while the same-origin parts of the path keep working.
+//!
+//! (No sandboxed-B variant: sandbox flags are inherited by nested frames, so the inner document
+//! of a sandboxed B is opaque-origin too and no node of it reaches the top document's script.)
 use pyro_browser::{BrowserThread, NavigateOpts, PageId};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
@@ -72,7 +74,9 @@ fn eval(t: &BrowserThread, page: PageId, script: &str) -> String {
 const PROBE: &str = r#"
 (() => {
   const top = document.getElementById('topnode');
-  const inner = document.getElementById('mid').contentWindow.frames[0].document.getElementById('innernode');
+  // (The inner A document hands its node up itself: a sandboxed or other-origin B between the two
+  // would not let the top document reach into it.)
+  const inner = window.innernode;
   const run = f => { try { const r = f(); return 'ok' + (Array.isArray(r) ? ':' + r.length : ''); } catch (e) { return e.name; } };
   return [
     run(() => inner.getBoxQuads({relativeTo: top})),
@@ -93,7 +97,9 @@ fn probe(top_markup: &str) -> String {
         "/top" => format!(
             "<style>body{{margin:0}}</style><div id=topnode style='width:50px;height:20px'></div>{markup}"
         ),
-        _ => "<style>body{margin:0}</style><div id=innernode style='width:30px;height:10px'></div>".to_string(),
+        _ => "<style>body{margin:0}</style><div id=innernode style='width:30px;height:10px'></div>\
+              <script>top.innernode = document.getElementById('innernode')</script>"
+            .to_string(),
     });
     let mut t = crate::browser_thread().unwrap();
     t.enable_network(Default::default()).unwrap();
@@ -105,6 +111,7 @@ fn probe(top_markup: &str) -> String {
         frames.len() == 3 && frames.iter().all(|f| f.loaded)
     });
     assert_eq!(outcome, pyro_runtime::RunOutcome::Done);
+    assert_eq!(eval(&t, page, "typeof window.innernode"), "object", "the inner A document ran its script");
     eval(&t, page, PROBE)
 }
 
@@ -114,15 +121,6 @@ fn a_b_a_frame_path_gives_no_geometry_between_the_a_documents() {
     // could learn where and how big B's frame is from the coordinates.
     assert_eq!(
         probe("<iframe id=mid src='MID'></iframe>"),
-        "SecurityError SecurityError SecurityError ok:1"
-    );
-}
-
-#[test]
-fn a_b_a_frame_path_with_a_sandboxed_b_gives_no_geometry_either() {
-    // A sandboxed document has an opaque origin, which is no origin of the A documents around it.
-    assert_eq!(
-        probe("<iframe id=mid sandbox='allow-scripts' src='MID'></iframe>"),
         "SecurityError SecurityError SecurityError ok:1"
     );
 }
