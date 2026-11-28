@@ -3,6 +3,9 @@
 //! frame reports where its function starts) and patch 0049 (a WebAssembly module source for a module
 //! request: the module joins a JavaScript module's graph). Skipped without the patched JavaScriptCore.
 
+// The private entry points below exist in the patched archive only (not in a system JavaScriptCore).
+#![cfg(pyro_jsc_static)]
+
 use pyro_jsc_sys::*;
 use std::ffi::{c_void, CString};
 use std::ptr;
