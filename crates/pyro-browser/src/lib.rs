@@ -1277,6 +1277,8 @@ impl BrowserThread {
 
     fn new_engine() -> Result<Engine, JsError> {
         let engine = Engine::new()?;
+        // HTML [[CanBlock]]: a document's thread (and a worklet's) may not block, so `Atomics.wait` throws there.
+        engine.set_atomics_wait_allowed(false);
         pyro_webapi::register(&engine);
         engine.register::<frames::CrossWindow>();
         engine.register::<frames::CrossLocation>();

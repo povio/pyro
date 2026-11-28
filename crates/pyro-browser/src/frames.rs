@@ -846,6 +846,8 @@ impl FrameHost {
         }
         realm.replace_global_data::<Window>(data)?;
         realm.set_origin(Some(frame.origin.clone()));
+        // The new document's isolation, not the initial about:blank one's.
+        realm.set_shared_array_buffer(dom.cross_origin_isolated());
         {
             let _setup = realm.setup_without_watchdog();
             let scope = realm.scope()?;
@@ -906,6 +908,8 @@ impl FrameHost {
             Rc::downgrade(self),
             key,
         ))?;
+        // HTML: `SharedArrayBuffer` is exposed only to a cross-origin isolated global, before any script runs.
+        realm.set_shared_array_buffer(dom.cross_origin_isolated());
         {
             // Engine code only, up to the bindings and init scripts below.
             let _setup = realm.setup_without_watchdog();
@@ -1115,12 +1119,8 @@ impl FrameHost {
             }
             // HTML "cross-origin isolated capability" of its initial about:blank document: the same rules as
             // a document that is loaded (its policies were inherited just above).
-            dom.set_cross_origin_isolated(crate::window::document_cross_origin_isolated(
-                self,
-                key,
-                &dom,
-                crate::window::frame_chain_secure(self, key, "about:blank"),
-            ));
+            // (Secure whenever its parent is isolated: an isolated document is a secure context.)
+            dom.set_cross_origin_isolated(crate::window::document_cross_origin_isolated(self, key, &dom, true));
             // The initial empty Document is already complete, including during
             // the interval before a non-blank src commits.
             dom.set_ready_state(dom.document(), "complete");

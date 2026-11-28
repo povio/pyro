@@ -68,8 +68,29 @@
     // ECMAScript has no getter for that: a view ending at its buffer's end is probed by growing
     // the buffer by up to 8 bytes and back (at its maximum, it counts as tracking).
     const abResize = AB.prototype.resize, typedByteLength = getter(typedProto, 'byteLength');
+    // SharedArrayBuffer.prototype's getters: through the global when the realm has one, else (not cross-origin
+    // isolated) through the buffer of a shared WebAssembly.Memory, found on first use.
+    const WasmMemory = typeof WebAssembly === 'object' ? WebAssembly.Memory : undefined;
+    let sabGetters;
+    const sab = () => sabGetters || (sabGetters = (() => {
+        let proto;
+        try {
+            proto = typeof SharedArrayBuffer === 'function' ? SharedArrayBuffer.prototype
+                : prototype(new WasmMemory({initial: 0, maximum: 0, shared: true}).buffer);
+        } catch (_) {}
+        if (!proto || proto === AB.prototype) return {};
+        return {growable: getter(proto, 'growable'), length: getter(proto, 'byteLength')};
+    })());
+    // A view of a growable SharedArrayBuffer tracks its length when it ends where the buffer does: growing a
+    // shared buffer cannot be undone, so it is not probed as a resizable ArrayBuffer is.
+    function sharedTracks(view, buffer, offset, viewBytes) {
+        const g = sab();
+        return !!g.growable && call(g.growable, buffer) && call(g.length, buffer) - offset - call(viewBytes, view) === 0;
+    }
     function tracksLength(view, buffer, offset, viewBytes) {
-        if (!call(abResizable, buffer)) return false;
+        let resizable;
+        try { resizable = call(abResizable, buffer); } catch (_) { return sharedTracks(view, buffer, offset, viewBytes); }
+        if (!resizable) return false;
         const length = call(abLength, buffer), before = call(viewBytes, view);
         const room = call(abMax, buffer) - length;
         if (length - offset - before >= 8 || length - offset - before < 0) return false;

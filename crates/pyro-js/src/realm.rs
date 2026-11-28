@@ -83,6 +83,45 @@ impl WrapperRef {
     }
 }
 
+/// The memory of a SharedArrayBuffer, outside any VM (patch 0045): what structured clone carries
+/// between realms and threads. Dropping it releases its share.
+pub struct SharedBufferHandle(*mut std::os::raw::c_void);
+
+// SAFETY: the handle owns a reference on a ThreadSafeRefCounted contents object; copying and releasing
+// it are thread-safe (patch 0045), and it is only read through `JSObjectMakeSharedArrayBufferFromHandle`.
+unsafe impl Send for SharedBufferHandle {}
+unsafe impl Sync for SharedBufferHandle {}
+
+impl Clone for SharedBufferHandle {
+    fn clone(&self) -> Self {
+        // A handle exists only when the entry points do (`Scope::shared_buffer_handle`).
+        let clone = sys::spi::get().clone_shared_buffer_handle.expect("shared buffer handles");
+        // SAFETY: a live handle.
+        SharedBufferHandle(unsafe { clone(self.0) })
+    }
+}
+
+impl Drop for SharedBufferHandle {
+    fn drop(&mut self) {
+        if let Some(release) = sys::spi::get().release_shared_buffer_handle {
+            // SAFETY: a live handle, released once.
+            unsafe { release(self.0) };
+        }
+    }
+}
+
+impl std::fmt::Debug for SharedBufferHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SharedBufferHandle")
+    }
+}
+
+/// Whether this JavaScriptCore has patch 0045 (SharedArrayBuffer handles, the `Atomics.wait` switch).
+pub fn shared_buffers_available() -> bool {
+    let spi = sys::spi::get();
+    spi.copy_shared_buffer_handle.is_some() && spi.set_atomics_wait_allowed.is_some()
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct RealmOptions {
     /// Debug/world name (`""` for the main world).
@@ -534,6 +573,8 @@ pub(crate) struct RealmInner {
     member_fns: RefCell<Vec<Box<class::MemberPayload>>>,
     helpers: RefCell<Option<Persistent>>,
     helper_cache: RefCell<rustc_hash::FxHashMap<&'static str, Persistent>>,
+    /// The `SharedArrayBuffer` global is defined (`Realm::set_shared_array_buffer`).
+    sab_exposed: Cell<bool>,
     /// The realm's `Object.prototype`, for the plain-object fast path of `is_plain_object`.
     object_proto: RefCell<Option<Persistent>>,
     /// The realm's `Function.prototype`: the prototype of the native
@@ -890,6 +931,29 @@ impl Realm {
     /// Without effect while JavaScript is on the stack.
     pub fn setup_without_watchdog(&self) -> impl Drop + '_ {
         crate::engine::WatchdogPause::new(&self.inner.engine)
+    }
+
+    /// Defines (or removes) the `SharedArrayBuffer` global of this realm: exposed only to a cross-origin
+    /// isolated agent (HTML "cross-origin isolated capability"). JavaScriptCore defines none (patch 0045 adds
+    /// the entry point; without it nothing changes and this reports false). A deferred realm is left alone:
+    /// its first entry runs the embedder's setup, which decides again. Returns whether the global is
+    /// defined afterwards.
+    pub fn set_shared_array_buffer(&self, exposed: bool) -> bool {
+        if self.inner.sab_exposed.get() == exposed {
+            return exposed;
+        }
+        let Ok(ctx) = self.inner.global_ctx() else { return self.inner.sab_exposed.get() };
+        if exposed {
+            let Some(expose) = sys::spi::get().expose_shared_array_buffer else { return false };
+            // SAFETY: the realm's live global context.
+            unsafe { expose(ctx) };
+            self.inner.sab_exposed.set(true);
+        } else if let Ok(scope) = self.scope() {
+            // A reused Window (an initial about:blank document's) that had it: the new document is not isolated.
+            let _ = scope.global().delete("SharedArrayBuffer");
+            self.inner.sab_exposed.set(false);
+        }
+        self.inner.sab_exposed.get()
     }
 
     pub fn set_unhandled_rejection_handler(&self, handler: UnhandledRejectionHandler) {
@@ -1421,6 +1485,34 @@ impl<'s> Scope<'s> {
     /// statistics SPI. Walks the heap: for a one-shot measurement, not a hot path.
     pub fn heap_size(&self) -> Option<u64> {
         self.realm.engine.heap_counts().map(|counts| counts.heap_size)
+    }
+
+    /// A handle on the memory of the SharedArrayBuffer `value` (patch 0045), or `None` when it is not
+    /// one (or this JavaScriptCore has no handles). The handle keeps the memory alive from any thread:
+    /// [`Scope::make_shared_buffer`] makes a SharedArrayBuffer over it in any realm of any VM.
+    pub fn shared_buffer_handle(&self, value: Value<'_>) -> Option<SharedBufferHandle> {
+        let spi = sys::spi::get();
+        let copy = spi.copy_shared_buffer_handle?;
+        spi.make_shared_buffer_from_handle?;
+        spi.clone_shared_buffer_handle?;
+        spi.release_shared_buffer_handle?;
+        let object = value.as_object()?;
+        // SAFETY: a live object of this context; null when it is not a SharedArrayBuffer.
+        let raw = unsafe { copy(self.ctx, object.raw) };
+        (!raw.is_null()).then_some(SharedBufferHandle(raw))
+    }
+
+    /// A new SharedArrayBuffer object over the memory of `handle`, in this scope's global.
+    pub fn make_shared_buffer(&self, handle: &SharedBufferHandle) -> JsResult<Value<'s>> {
+        let make = sys::spi::get()
+            .make_shared_buffer_from_handle
+            .ok_or(JsError::Unsupported(&"JSObjectMakeSharedArrayBufferFromHandle"))?;
+        // SAFETY: a live context and a live handle.
+        let raw = unsafe { make(self.ctx, handle.0) };
+        if raw.is_null() {
+            return Err(JsError::Type("SharedArrayBuffer could not be made".into()));
+        }
+        Ok(unsafe { Value::from_raw(self.ctx, raw as sys::JSValueRef) })
     }
 
     /// Scope for a native callback (JSC is on the stack; not counted).
@@ -3097,6 +3189,7 @@ fn allocate(engine: &Rc<EngineInner>, options: RealmOptions) -> JsResult<Realm> 
         member_fns: RefCell::new(Vec::new()),
         helpers: RefCell::new(None),
         helper_cache: RefCell::new(rustc_hash::FxHashMap::default()),
+        sab_exposed: Cell::new(false),
         object_proto: RefCell::new(None),
         function_proto: RefCell::new(None),
         fn_cache: RefCell::new(HashMap::new()),

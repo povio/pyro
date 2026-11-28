@@ -4116,7 +4116,13 @@ impl Browser {
         // HTML "cross-origin isolated capability" (`crossOriginIsolated`): decided now that the document's COEP,
         // Document-Isolation-Policy and permissions policy are all known, before any script of it runs.
         if let Some(host) = self.page(page.page).map(|p| p.frames.clone()) {
-            page_dom.set_cross_origin_isolated(crate::window::document_cross_origin_isolated(&host, page, &page_dom, secure));
+            let isolated = crate::window::document_cross_origin_isolated(&host, page, &page_dom, secure);
+            page_dom.set_cross_origin_isolated(isolated);
+            // The realms made while the document committed (before its headers were applied, or a reused initial
+            // about:blank Window's) get `SharedArrayBuffer` iff it is isolated; before any script of it runs.
+            for entry in host.with_frame(page, |f| f.realms.clone()).unwrap_or_default().iter() {
+                entry.realm.set_shared_array_buffer(isolated);
+            }
         }
         // `bindings::create` parses every `about:blank` document from the blank markup (html,
         // head, body). A document made from a body at that URL (a `javascript:` URL's string

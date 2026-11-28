@@ -662,6 +662,18 @@ pub mod spi {
     /// returns `false`, makes the delete fail (`false`, a `TypeError` in strict
     /// mode code) instead of running the ordinary `[[Delete]]`.
     pub type JSObjectRefuseDeletePropertyFn = unsafe extern "C" fn(ctx: JSContextRef);
+    /// Patch 0045: defines the SharedArrayBuffer constructor on a context's global object.
+    pub type JSGlobalContextExposeSharedArrayBufferFn = unsafe extern "C" fn(ctx: JSGlobalContextRef);
+    /// Patch 0045: whether `Atomics.wait` may block the thread of the group's VM (HTML [[CanBlock]]).
+    pub type JSContextGroupSetAtomicsWaitAllowedFn = unsafe extern "C" fn(group: JSContextGroupRef, allowed: bool);
+    /// Patch 0045: a handle on a SharedArrayBuffer's memory (null for any other object); a new
+    /// SharedArrayBuffer over a handle's memory in `ctx`'s global; a copy of a handle; release of one.
+    /// A handle is safe to use and release from any thread.
+    pub type JSObjectCopySharedArrayBufferHandleFn = unsafe extern "C" fn(ctx: JSContextRef, object: JSObjectRef) -> *mut c_void;
+    pub type JSObjectMakeSharedArrayBufferFromHandleFn =
+        unsafe extern "C" fn(ctx: JSContextRef, handle: *mut c_void) -> JSObjectRef;
+    pub type JSSharedArrayBufferHandleCloneFn = unsafe extern "C" fn(handle: *mut c_void) -> *mut c_void;
+    pub type JSSharedArrayBufferHandleReleaseFn = unsafe extern "C" fn(handle: *mut c_void);
 
     /// Patch 0040: called whenever a VM's deferred work (the settling of WebAssembly.compile,
     /// instantiate and their streaming forms) is scheduled, from any thread and with JavaScriptCore
@@ -1062,6 +1074,13 @@ pub mod spi {
         pub run_deferred_work: Option<JSContextGroupRunDeferredWorkFn>,
         /// Patch 0042: a `deleteProperty` callback refuses the delete.
         pub refuse_delete_property: Option<JSObjectRefuseDeletePropertyFn>,
+        /// Patch 0045: SharedArrayBuffer memory handles and the `Atomics.wait` switch.
+        pub set_atomics_wait_allowed: Option<JSContextGroupSetAtomicsWaitAllowedFn>,
+        pub expose_shared_array_buffer: Option<JSGlobalContextExposeSharedArrayBufferFn>,
+        pub copy_shared_buffer_handle: Option<JSObjectCopySharedArrayBufferHandleFn>,
+        pub make_shared_buffer_from_handle: Option<JSObjectMakeSharedArrayBufferFromHandleFn>,
+        pub clone_shared_buffer_handle: Option<JSSharedArrayBufferHandleCloneFn>,
+        pub release_shared_buffer_handle: Option<JSSharedArrayBufferHandleReleaseFn>,
         pub set_fast_getter: Option<JSObjectSetFastGetterFn>,
         pub set_constant_accessor: Option<JSObjectSetConstantAccessorFn>,
         pub set_lazy_constant_accessor: Option<JSObjectSetLazyConstantAccessorFn>,
@@ -1292,6 +1311,30 @@ pub mod spi {
             refuse_delete_property: resolve!("JSObjectRefuseDeleteProperty"),
             #[cfg(not(any(pyro_jsc_refuse_delete, not(pyro_jsc_static))))]
             refuse_delete_property: None,
+            #[cfg(any(pyro_jsc_shared_array_buffer, not(pyro_jsc_static)))]
+            set_atomics_wait_allowed: resolve!("JSContextGroupSetAtomicsWaitAllowed"),
+            #[cfg(not(any(pyro_jsc_shared_array_buffer, not(pyro_jsc_static))))]
+            set_atomics_wait_allowed: None,
+            #[cfg(any(pyro_jsc_shared_array_buffer, not(pyro_jsc_static)))]
+            expose_shared_array_buffer: resolve!("JSGlobalContextExposeSharedArrayBuffer"),
+            #[cfg(not(any(pyro_jsc_shared_array_buffer, not(pyro_jsc_static))))]
+            expose_shared_array_buffer: None,
+            #[cfg(any(pyro_jsc_shared_array_buffer, not(pyro_jsc_static)))]
+            copy_shared_buffer_handle: resolve!("JSObjectCopySharedArrayBufferHandle"),
+            #[cfg(not(any(pyro_jsc_shared_array_buffer, not(pyro_jsc_static))))]
+            copy_shared_buffer_handle: None,
+            #[cfg(any(pyro_jsc_shared_array_buffer, not(pyro_jsc_static)))]
+            make_shared_buffer_from_handle: resolve!("JSObjectMakeSharedArrayBufferFromHandle"),
+            #[cfg(not(any(pyro_jsc_shared_array_buffer, not(pyro_jsc_static))))]
+            make_shared_buffer_from_handle: None,
+            #[cfg(any(pyro_jsc_shared_array_buffer, not(pyro_jsc_static)))]
+            clone_shared_buffer_handle: resolve!("JSSharedArrayBufferHandleClone"),
+            #[cfg(not(any(pyro_jsc_shared_array_buffer, not(pyro_jsc_static))))]
+            clone_shared_buffer_handle: None,
+            #[cfg(any(pyro_jsc_shared_array_buffer, not(pyro_jsc_static)))]
+            release_shared_buffer_handle: resolve!("JSSharedArrayBufferHandleRelease"),
+            #[cfg(not(any(pyro_jsc_shared_array_buffer, not(pyro_jsc_static))))]
+            release_shared_buffer_handle: None,
             set_fast_getter: resolve!("JSObjectSetFastGetter"),
             set_constant_accessor: resolve!("JSObjectSetConstantAccessor"),
             set_lazy_constant_accessor: resolve!("JSObjectSetLazyConstantAccessor"),

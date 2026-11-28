@@ -36,8 +36,8 @@ pub use persistent::{HeldValue, Persistent, RootedVec};
 pub use realm::{
     inline_module_padding, pad_inline_module,
     Deferred, DeferredSetup, IdentityKey, LazyGlobalConstant, LazyGlobalInterface, ModuleFetcher, ModuleRequest, ModuleType, WorkletModule, WorkletModuleMap, NameUnits, NamedProperties,
-    NativeCallbackHook, Realm, RealmId, RealmOptions, Scope, UnhandledRejectionHandler, ValueDescription, WeakRealm,
-    WrapperRef,
+    NativeCallbackHook, Realm, RealmId, RealmOptions, Scope, SharedBufferHandle, UnhandledRejectionHandler, ValueDescription,
+    WeakRealm, WrapperRef, shared_buffers_available,
 };
 pub use string::{atom, JsString};
 pub use value::{Args, JsType, Object, StringUnits, Value};

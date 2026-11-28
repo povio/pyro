@@ -408,11 +408,14 @@ pub(crate) fn transfer_options<'s>(s: &Scope<'s>, arg: Option<pyro_js::Value<'s>
 
 /// WebCodecs serialization retains the media resource and its source agent
 /// cluster. Neither the JavaScript wrapper nor its detached state is shared.
+/// A SharedArrayBuffer is the same kind of thing: the memory is shared, not copied, and it is delivered only
+/// inside its agent cluster.
 #[derive(Clone)]
 enum CodecResource {
     Chunk(crate::encoded_chunks::EncodedChunk),
     Audio(crate::audio_data::AudioResource),
     Frame(FrameResource),
+    Shared(SharedMemory),
 }
 
 /// A VideoFrame's state (video_frame.js `exportFrame`): JSON metadata and the pixel bytes, with the agent
@@ -472,12 +475,30 @@ impl FrameResource {
     }
 }
 
+/// The memory of a SharedArrayBuffer (HTML StructuredSerializeInternal: a SharedArrayBuffer serializes to its
+/// data block, which the deserialization in the same agent cluster shares) and the cluster it was serialized in.
+#[derive(Clone)]
+struct SharedMemory {
+    handle: pyro_js::SharedBufferHandle,
+    cluster: crate::page::AgentCluster,
+}
+
 impl CodecResource {
     fn parts(s: &Scope<'_>, value: pyro_js::Value<'_>) -> JsResult<Option<Self>> {
         if let Some(chunk) = crate::encoded_chunks::parts(s, value) {
             return Ok(Some(Self::Chunk(chunk)));
         }
-        Ok(crate::audio_data::parts(s, value)?.map(Self::Audio))
+        if let Some(frame) = crate::audio_data::parts(s, value)? {
+            return Ok(Some(Self::Audio(frame)));
+        }
+        let Some(handle) = s.shared_buffer_handle(value) else { return Ok(None) };
+        // Chrome throws at serialization in a context that is not cross-origin isolated (only a shared
+        // WebAssembly.Memory's buffer can be one there).
+        let page = crate::target::page_of(s)?;
+        if !page.cross_origin_isolated() {
+            return Err(JsError::dom("DataCloneError", "A SharedArrayBuffer cannot be cloned in a context that is not cross-origin isolated."));
+        }
+        Ok(Some(Self::Shared(SharedMemory { handle, cluster: page.agent_cluster() })))
     }
 
     fn wrap<'s>(&self, s: &Scope<'s>) -> JsResult<pyro_js::Value<'s>> {
@@ -485,6 +506,14 @@ impl CodecResource {
             Self::Chunk(chunk) => crate::encoded_chunks::wrap(s, chunk),
             Self::Audio(frame) => crate::audio_data::wrap(s, frame),
             Self::Frame(frame) => frame.import(s),
+            Self::Shared(memory) => {
+                // HTML StructuredDeserialize: a SharedArrayBuffer needs the receiving agent cluster to be
+                // cross-origin isolated and to be the one that serialized it.
+                if !memory.readable_in(&crate::target::page_of(s)?) {
+                    return Err(JsError::dom("DataCloneError", "A SharedArrayBuffer cannot be delivered to this agent cluster."));
+                }
+                s.make_shared_buffer(&memory.handle)
+            }
         }
     }
 
@@ -493,6 +522,16 @@ impl CodecResource {
             Self::Chunk(chunk) => chunk.readable_in(page),
             Self::Audio(frame) => frame.readable_in(page),
             Self::Frame(frame) => frame.cluster == page.agent_cluster(),
+            Self::Shared(memory) => memory.readable_in(page),
+        }
+    }
+
+    /// Whether a message holding it can be deserialized in the realm `s` (of `page`): a WebCodecs
+    /// resource needs the interfaces exposed there.
+    fn deliverable_in(&self, s: &Scope<'_>, page: &crate::PageDom) -> bool {
+        match self {
+            Self::Shared(_) => self.readable_in(page),
+            _ => crate::encoded_chunks::exposed_in(s) && self.readable_in(page),
         }
     }
 
@@ -501,7 +540,15 @@ impl CodecResource {
             Self::Chunk(chunk) => chunk.byte_length(),
             Self::Audio(frame) => frame.byte_length(),
             Self::Frame(frame) => frame.data.len() + frame.meta.len(),
+            // Shared, not copied: the message holds no bytes of its own.
+            Self::Shared(_) => 0,
         }
+    }
+}
+
+impl SharedMemory {
+    fn readable_in(&self, page: &crate::PageDom) -> bool {
+        self.cluster == page.agent_cluster() && page.cross_origin_isolated()
     }
 }
 
@@ -837,8 +884,8 @@ pub(crate) fn decode_with_ports<'s>(
     // Reject an incompatible recipient before claiming any transferred ports.
     if !message.codecs.is_empty() {
         let page = crate::target::page_of(s)?;
-        if !crate::encoded_chunks::exposed_in(s) || message.codecs.iter().any(|resource| !resource.readable_in(&page)) {
-            return Err(JsError::dom("DataCloneError", "WebCodecs resources are not available to the receiving agent cluster"));
+        if message.codecs.iter().any(|resource| !resource.deliverable_in(s, &page)) {
+            return Err(JsError::dom("DataCloneError", "The message holds a resource that is not available to the receiving agent cluster"));
         }
     }
     let (_, decode) = wire_functions(s)?;

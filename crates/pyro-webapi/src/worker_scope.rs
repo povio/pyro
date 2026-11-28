@@ -850,6 +850,8 @@ fn run_collecting_when_quiet(event_loop: &mut EventLoop<WorkerLoop>, state: &mut
 /// The realm and, when it loaded, the script. A failed load was reported.
 fn set_up(event_loop: &EventLoop<WorkerLoop>, start: WorkerStart) -> JsResult<(WorkerLoop, Option<(String, String)>)> {
     let engine = Engine::new()?;
+    // HTML [[CanBlock]]: a dedicated or shared worker may block in `Atomics.wait`, a service worker may not.
+    engine.set_atomics_wait_allowed(start.service.is_none());
     // The VM's deferred work (WebAssembly.compile/instantiate settling, finished on a compilation
     // thread) runs in a task of this loop, as on the browser thread (JSC patch 0040). One task per
     // wake while none is queued.
@@ -983,6 +985,8 @@ fn set_up(event_loop: &EventLoop<WorkerLoop>, start: WorkerStart) -> JsResult<(W
             },
     );
     let realm = engine.create_realm(RealmOptions { name: String::new(), global_class: Some(class), origin })?;
+    // `SharedArrayBuffer` is exposed only to a cross-origin isolated global, before any script runs.
+    realm.set_shared_array_buffer(page.cross_origin_isolated());
     let scope = ScopeData {
         target: EventTargetData::window(&page, window),
         id: start.id,

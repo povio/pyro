@@ -1523,6 +1523,16 @@ impl Engine {
         }
     }
 
+    /// Whether `Atomics.wait` may block this engine's thread (HTML [[CanBlock]] of its agent): false for a
+    /// document's thread and a service worker's (it throws a TypeError), true for a dedicated or shared
+    /// worker's. JavaScriptCore allows it everywhere by default; no effect without patch 0045.
+    pub fn set_atomics_wait_allowed(&self, allowed: bool) {
+        if let Some(set) = sys::spi::get().set_atomics_wait_allowed {
+            // SAFETY: the group is alive and used by this thread only.
+            unsafe { set(self.inner.group, allowed) };
+        }
+    }
+
     /// Sets the time zone of `Date`, `Intl` and `Temporal` in this engine's VM,
     /// which covers all of its realms and no other engine. `None` returns to
     /// the host's zone. `Ok(false)`, changing nothing, for an ID `Intl` does not
