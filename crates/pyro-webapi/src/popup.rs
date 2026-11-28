@@ -788,6 +788,10 @@ pub(crate) fn close_document_pips(page: &PageDom) {
 /// A close the opener asked for has marked the popup closed already.
 pub(crate) fn document_pip_left(page: &PageDom) {
     let Some(opener) = page.document_pip_opener() else { return };
+    // Only the opener's current window: an older one that a new request replaced goes away on its own.
+    if !opener.pip_peer.borrow().upgrade().is_some_and(|current| std::ptr::eq(&*current, page)) {
+        return;
+    }
     let open: Vec<Rc<PopupState>> =
         opener.popups.borrow().iter().filter(|(_, p)| p.document_pip.get() && !p.is_closed()).map(|(_, p)| p.clone()).collect();
     for popup in open {

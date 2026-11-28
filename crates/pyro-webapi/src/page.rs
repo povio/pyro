@@ -327,7 +327,7 @@ pub struct PageDom {
     document_pip: Cell<bool>,
     /// The top-level document this one shares user activation with: a Picture-in-Picture window's opener,
     /// or the Picture-in-Picture window an opener has open ([`PageDom::link_document_pip`]).
-    pip_peer: RefCell<std::rc::Weak<PageDom>>,
+    pub(crate) pip_peer: RefCell<std::rc::Weak<PageDom>>,
     /// Messages this document's scripts posted (`postMessage` to any window) whose delivery task
     /// has not run yet: its `load` waits for them, as HTML queues `load` as a task after them.
     pub(crate) outgoing_messages: std::cell::Cell<u32>,
