@@ -592,6 +592,9 @@ impl FrameHost {
         let from_top = opener.child.is_none() || self.with_frame(FrameKey::from(self.page), |top| top.origin == from.origin).unwrap_or(false);
         let coop_origin = if from_top { from.origin.clone() } else { "null".to_owned() };
         host.set_coop(self.coop_for_popup(coop_origin));
+        // HTML "cross-origin isolated capability" of its initial about:blank document (the creator's
+        // policies, as for a child frame's).
+        dom.set_cross_origin_isolated(crate::window::document_cross_origin_isolated(&host, FrameKey::from(host.page), &dom, creator_secure));
         // Nothing loads into it: it is complete as made (as in browsers).
         dom.set_ready_state(dom.document(), "complete");
         nav.commit_document("about:blank", HistoryHandling::Replace, Some((host.dom.clone(), dom.document())));
@@ -1110,6 +1113,14 @@ impl FrameHost {
                 pyro_webapi::csp::InheritedCsp::of(creator).apply(&dom);
                 dom.set_document_isolation(creator.document_isolation());
             }
+            // HTML "cross-origin isolated capability" of its initial about:blank document: the same rules as
+            // a document that is loaded (its policies were inherited just above).
+            dom.set_cross_origin_isolated(crate::window::document_cross_origin_isolated(
+                self,
+                key,
+                &dom,
+                crate::window::frame_chain_secure(self, key, "about:blank"),
+            ));
             // The initial empty Document is already complete, including during
             // the interval before a non-blank src commits.
             dom.set_ready_state(dom.document(), "complete");

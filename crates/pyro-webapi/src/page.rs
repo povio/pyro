@@ -144,6 +144,10 @@ pub struct PageDom {
     /// The document's `Document-Isolation-Policy` (0 none, 1 `isolate-and-require-corp`, 2
     /// `isolate-and-credentialless`), which keys its agent cluster with its origin.
     isolation: Cell<u8>,
+    /// HTML "cross-origin isolated capability" of this document's (or worker's) settings object, decided when
+    /// it commits (`Browser::begin_document`) or starts: `crossOriginIsolated`, and the exposure of
+    /// `SharedArrayBuffer`.
+    cross_origin_isolated: Cell<bool>,
     /// The anonymous partition of a credentialless iframe tree this document belongs to
     /// (`crate::credentialless`).
     pub(crate) anonymous: RefCell<Option<crate::credentialless::Anonymous>>,
@@ -1249,6 +1253,7 @@ impl PageDom {
             }),
             cookie_partition_key: RefCell::new(cookie_partition_key),
             isolation: Cell::new(0),
+            cross_origin_isolated: Cell::new(false),
             anonymous: RefCell::new(None),
             credentialless_root: std::cell::OnceCell::new(),
             storage_access_granted: Cell::new(false),
@@ -1762,6 +1767,17 @@ impl PageDom {
 
     pub fn document_isolation(&self) -> u8 {
         self.isolation.get()
+    }
+
+    /// Records the document's cross-origin isolated capability (the embedder computes it from the
+    /// browsing context group's isolation, the document's COEP, DIP and permissions policy).
+    pub fn set_cross_origin_isolated(&self, isolated: bool) {
+        self.cross_origin_isolated.set(isolated);
+    }
+
+    /// `crossOriginIsolated` of this document or worker (false until the embedder decides).
+    pub fn cross_origin_isolated(&self) -> bool {
+        self.cross_origin_isolated.get()
     }
 
     pub fn set_reusable_window(&self, reusable: bool) {

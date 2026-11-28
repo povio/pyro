@@ -4113,6 +4113,11 @@ impl Browser {
         // The document's declared permissions policy (`Permissions-Policy`, and report-only); its
         // inherited one was set when the document was made (`bindings::create`).
         page_dom.set_permissions_policy_headers(resource.permissions_policy.as_deref());
+        // HTML "cross-origin isolated capability" (`crossOriginIsolated`): decided now that the document's COEP,
+        // Document-Isolation-Policy and permissions policy are all known, before any script of it runs.
+        if let Some(host) = self.page(page.page).map(|p| p.frames.clone()) {
+            page_dom.set_cross_origin_isolated(crate::window::document_cross_origin_isolated(&host, page, &page_dom, secure));
+        }
         // `bindings::create` parses every `about:blank` document from the blank markup (html,
         // head, body). A document made from a body at that URL (a `javascript:` URL's string
         // result replacing an about:blank document keeps its URL) must start empty: the parser

@@ -129,6 +129,9 @@ pub(crate) struct WorkerStart {
     origin: Option<String>,
     creator_cluster: Option<crate::page::AgentCluster>,
     creator_secure: bool,
+    /// The creating document's (or worker's) cross-origin isolated capability: a dedicated worker is in its
+    /// owner's agent cluster and so has the owner's.
+    owner_isolated: bool,
     /// The creator's Mixed Content / Upgrade Insecure Requests state: the worker's requests keep it.
     insecure: pyro_net::InsecurePolicy,
     /// The creator's cross-origin embedder policy (HTML § 7.1.4): a worker has its script response's, which an
@@ -237,6 +240,7 @@ impl WorkerStart {
             embedder_reporting: page.embedder_reporting(),
             creator_secure: s.global_data::<WorkerGlobalScope>()
                 .map_or_else(|| crate::secure_context::secure(s, page), |parent| parent.secure),
+            owner_isolated: page.cross_origin_isolated(),
             user_agent: page.identity.borrow().value.clone(),
             extra_headers: page.extra_http_headers(),
             cache_disabled: page.cache_disabled(),
@@ -298,6 +302,7 @@ impl WorkerStart {
             cookie_site_context: service.cookie_site_context,
             anonymous: None,
             creator_secure: true,
+            owner_isolated: false,
             insecure: page.insecure_policy(),
             embedder_policy: pyro_net::EmbedderPolicy::UnsafeNone,
             owner_embedder: None,
@@ -961,6 +966,20 @@ fn set_up(event_loop: &EventLoop<WorkerLoop>, start: WorkerStart) -> JsResult<(W
         start.origin.clone()
     };
     let origin = worker_origin.clone().or_else(|| Some(start.url.origin().ascii_serialization()));
+    // HTML "cross-origin isolated capability": a dedicated worker shares its owner's agent cluster (a script
+    // whose COEP does not suit an isolated owner failed to load above); a shared or service worker is in a
+    // cluster of its own, isolated by its own script response's COEP (`require-corp` or `credentialless`) in a
+    // secure context. Decided before the realm exists, for what the realm exposes.
+    let worker_secure = pyro_net::is_potentially_trustworthy_url(&url)
+        && (start.creator_secure || start.shared_worker || start.service.is_some());
+    page.set_cross_origin_isolated(
+        worker_secure
+            && if start.shared_worker || start.service.is_some() {
+                page.embedder_policy() != pyro_net::EmbedderPolicy::UnsafeNone
+            } else {
+                start.owner_isolated
+            },
+    );
     let realm = engine.create_realm(RealmOptions { name: String::new(), global_class: Some(class), origin })?;
     let scope = ScopeData {
         target: EventTargetData::window(&page, window),
@@ -1829,8 +1848,8 @@ impl JsClass for WorkerGlobalScope {
         // The worker's URL stands for its owner's context: a same-origin
         // script, or a blob:/data: URL whose origin is the creator's.
         def.getter("isSecureContext", |s, g| Ok(s.boolean(g.secure)));
-        // No COOP/COEP isolation here.
-        def.getter("crossOriginIsolated", |s, _g| Ok(s.boolean(false)));
+        // HTML "cross-origin isolated capability", decided when the worker started.
+        def.getter("crossOriginIsolated", |s, g| Ok(s.boolean(g.target.page.cross_origin_isolated())));
         // `crossOriginEmbedderPolicy`: the worker global's policy, its script response's (set before the script
         // runs) or its owner's for a `blob:`/`data:` script.
         def.getter("crossOriginEmbedderPolicy", |s, g| {

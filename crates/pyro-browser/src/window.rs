@@ -353,8 +353,8 @@ impl JsClass for Window {
         def.method_this("reportError", 1, |s, _w, this, a| {
             pyro_webapi::report_error::report_error(s, this, &a, "Window", true)
         });
-        // No COOP/COEP isolation here.
-        def.getter("crossOriginIsolated", |s, _w| Ok(s.boolean(false)));
+        // HTML "cross-origin isolated capability", decided when the document was made.
+        def.getter("crossOriginIsolated", |s, w| Ok(s.boolean(w.target.page.cross_origin_isolated())));
         // WindowOrWorkerGlobalScope `crossOriginEmbedderPolicy`: the document's own enforced policy.
         def.getter("crossOriginEmbedderPolicy", |s, w| {
             Ok(s.string(pyro_webapi::coep_report::embedder_policy_value(w.target.page.embedder_policy())))
@@ -667,6 +667,39 @@ pub(crate) fn ancestor_trustworthy(host: &crate::frames::FrameHost, mut key: cra
 /// (HTML "secure context" asks of the environment's origin), which an about:blank document inherits
 /// from its creator (a popup's initial document from an http page is not trustworthy, though
 /// about:blank URLs are); an opaque origin by its URL (data:, a sandboxed frame).
+/// HTML "cross-origin isolated capability" of the document `dom` of frame `key` (its settings object's), decided
+/// when the document is made, after its embedder policy, Document-Isolation-Policy and permissions policy are set.
+/// `secure`: it is a secure context (an insecure document is never isolated).
+///
+/// - A document with a Document-Isolation-Policy is in a cross-origin isolated agent cluster of its own and is
+///   isolated whether or not the `cross-origin-isolated` feature is delegated to it
+///   (WICG Document-Isolation-Policy, issue 12).
+/// - Any other needs a COEP of `require-corp` or `credentialless`, the `cross-origin-isolated` permissions policy
+///   feature enabled for it, and a browsing context group that is isolated: for a top-level document its own COOP
+///   is `same-origin` with such a COEP (`CoopValue::SameOriginPlusCoep`), for a frame its parent is isolated. A cross-origin frame therefore needs `allow="cross-origin-isolated"` from its parent, as in Chrome.
+pub(crate) fn document_cross_origin_isolated(
+    host: &crate::frames::FrameHost,
+    key: crate::frames::FrameKey,
+    dom: &pyro_webapi::PageDom,
+    secure: bool,
+) -> bool {
+    if !secure {
+        return false;
+    }
+    if dom.document_isolation() != 0 {
+        return true;
+    }
+    if dom.embedder_policy() == pyro_net::EmbedderPolicy::UnsafeNone
+        || !pyro_webapi::permissions_policy::feature_allowed(dom, "cross-origin-isolated")
+    {
+        return false;
+    }
+    match key.child {
+        None => host.coop_value() == crate::loader::CoopValue::SameOriginPlusCoep,
+        Some(_) => host.page_dom(host.parent_key(key)).is_some_and(|parent| parent.cross_origin_isolated()),
+    }
+}
+
 fn document_trustworthy(host: &crate::frames::FrameHost, key: crate::frames::FrameKey, url: &str) -> bool {
     let origin = host
         .with_frame(key, |f| pyro_net::Url::parse(&f.origin).ok().map(|u| u.origin()))
