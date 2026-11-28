@@ -1121,14 +1121,18 @@ impl CookieJar {
     /// every cookie that applies to the host of `url` (a host-only cookie of it, a domain cookie whose domain it
     /// matches), partitioned or not and whatever its path, Secure or SameSite, and tells the observers of the
     /// script-visible ones. Returns how many went.
-    pub fn delete_for_host(&mut self, url: &Url) -> usize {
+    ///
+    /// `only_partition`: remove only the cookies partitioned under that key (a cross-site request's own
+    /// partition; the empty key matches none), never the unpartitioned ones.
+    pub fn delete_for_host(&mut self, url: &Url, only_partition: Option<&str>) -> usize {
         let Some(host) = host_str(url).map(Cow::into_owned) else { return 0 };
         let mut removed = 0;
         let mut changes = Vec::new();
         let observing = !self.observers.is_empty();
         self.by_domain.retain(|_, list| {
             list.retain(|c| {
-                let doomed = domain_match(&host, c);
+                let doomed = domain_match(&host, c)
+                    && only_partition.is_none_or(|key| c.partition_key.as_deref() == Some(key));
                 if doomed {
                     removed += 1;
                     if observing && !c.http_only {
@@ -1191,7 +1195,8 @@ mod tests {
         assert!(jar.set_from_header(&a, "host=1", Access::Http, now));
         assert!(jar.set_from_header(&a, "wide=1; Domain=example.test; Path=/deep", Access::Http, now));
         assert!(jar.set_from_header(&b, "sibling=1", Access::Http, now));
-        assert_eq!(jar.delete_for_host(&a), 2);
+        assert_eq!(jar.delete_for_host(&a, Some("https://top.test")), 0);
+        assert_eq!(jar.delete_for_host(&a, None), 2);
         assert_eq!(jar.document_cookie(&a, now), "");
         assert_eq!(jar.document_cookie(&b, now), "sibling=1");
     }

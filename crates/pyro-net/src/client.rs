@@ -3238,15 +3238,23 @@ impl Io {
             // the origin has under credentials; a cookie-blocked third party has no access to them either).
             // The jar was written with this response's own Set-Cookie headers just above, so a cookie set by the
             // same response goes too, whatever the header order.
+            // A cross-site request (a third-party subresource or frame) is in a partition of its own in Chrome and
+            // clears only that partition's data, never the origin's unpartitioned data (WPT
+            // clear-site-data/no-cors-fetch-window): so it removes the cookies partitioned under its top-level
+            // site, and no storage at all (web storage here is not partitioned, so there is nothing of the
+            // partition to clear without taking the first party's).
             if (clear.cookies || clear.storage)
                 && crate::cookies::is_trustworthy(&url)
                 && includes_credentials(req.hop_credentials(basic_tainting), basic_tainting)
                 && !cookies_blocked(&req, &url)
             {
+                let cross_site = cookie_partition_cross_site(&req, &url);
                 if clear.cookies {
-                    jar_of(&req, &self.cookies).lock().unwrap().delete_for_host(&url);
+                    let partition = request_cookie_partition(&req, &url).map(Cow::into_owned);
+                    let only = cross_site.then_some(partition.as_deref().unwrap_or(""));
+                    jar_of(&req, &self.cookies).lock().unwrap().delete_for_host(&url, only);
                 }
-                if clear.storage {
+                if clear.storage && !cross_site {
                     let sink = self.shared.clear_storage.lock().unwrap().clone();
                     if let Some(sink) = sink {
                         sink(&url.origin().ascii_serialization());
