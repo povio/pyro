@@ -345,7 +345,9 @@ fn a_request_nobody_can_answer_ends_as_a_dismissal() {
 /// Navigates the page to `url` and waits for it.
 fn go(thread: &mut BrowserThread, page: PageId, url: &str, pathname: &str) {
     thread.browser.navigate(page, NavigateOpts::address_bar(url.to_owned())).unwrap();
-    until_answering(thread, page, &format!("document.readyState === 'complete' && location.pathname === '{pathname}'"), 5);
+    // (The address, not only the path: going back to `/` of another host, the document that is still there has the
+    // path already, and a request the test started on it would end with it when the navigation commits.)
+    until_answering(thread, page, &format!("document.readyState === 'complete' && location.pathname === '{pathname}' && location.href === '{url}'"), 5);
 }
 
 /// The relying party at `127.0.0.1` and the identity provider at `localhost` (another site), which the user has
