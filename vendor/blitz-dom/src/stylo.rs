@@ -568,6 +568,14 @@ impl crate::document::BaseDocument {
                 (styles.primary().clone(), eager)
             }
         };
+        // pyro: `::selection` is cascaded eagerly, from its originating element alone: its style is
+        // the highlight-inherited one (css-pseudo-4 § 3 highlight inheritance) like any other
+        // highlight's, the eager one standing only where nothing along the chain has a rule.
+        if !only_child && pseudo.is_eager() && Self::inherits_highlight(pseudo) {
+            if let Some(style) = self.inherited_highlight_style(node_id, pseudo) {
+                return Some(style);
+            }
+        }
         if eager.is_some() {
             return eager;
         }
@@ -719,7 +727,12 @@ impl crate::document::BaseDocument {
         // No rule for the pseudo-element in any sheet that applies here and no shadow sheet in the
         // document (whose `::slotted()`/`::part()` rules a light-tree ancestor chain can miss):
         // neither this element nor an ancestor has a highlight style, and the walk is skipped.
-        if self.shadow_sheet_hosts.is_empty() && !self.stylist.may_have_rules_for_pseudo(node, pseudo) {
+        // (An element of a shadow tree sees none of the document's rules, but its ancestors, the
+        // host and the nodes between, may have some: it walks up all the same.)
+        if self.shadow_sheet_hosts.is_empty()
+            && !self.stylist.may_have_rules_for_pseudo(node, pseudo)
+            && node.containing_shadow_host_id().is_none()
+        {
             return (None, false);
         }
         let generation = self.stylesheet_generation;
@@ -790,7 +803,10 @@ impl crate::document::BaseDocument {
             (Some(style), None) => Some(style),
             (None, Some(parent)) => {
                 let composite = inheriting_parent(&parent);
-                Some(style::properties::StyleBuilder::for_inheritance(self.stylist.device(), Some(&self.stylist), Some(&composite), Some(pseudo)).build())
+                let mut inherited = style::properties::StyleBuilder::for_inheritance(self.stylist.device(), Some(&self.stylist), Some(&composite), Some(pseudo)).build();
+                // (A style built by inheritance resets the properties that are not inherited.)
+                Self::inherit_highlight_resets(Arc::make_mut(&mut inherited), &parent, |_| false);
+                Some(inherited)
             }
             (Some(style), Some(parent)) => {
                 // Only the rules carry over: the visited style is never exposed.
@@ -803,22 +819,61 @@ impl crate::document::BaseDocument {
                 // `color: currentcolor` of a highlight is the originating element's colour, not the inherited one.
                 let originating_color = *primary.get_inherited_text().get_color();
                 let previous = style::values::specified::color::HIGHLIGHT_ORIGINATING_COLOR.replace(Some(originating_color));
-                let cascaded = self.stylist.compute_pseudo_element_style_with_inputs(inputs, pseudo, &guards, Some(&composite), Some(node));
+                let mut cascaded = self.stylist.compute_pseudo_element_style_with_inputs(inputs, pseudo, &guards, Some(&composite), Some(node));
                 style::values::specified::color::HIGHLIGHT_ORIGINATING_COLOR.set(previous);
+                // A property no rule declares is the parent's (the cascade resets those not inherited).
+                let declared: Vec<_> = Self::HIGHLIGHT_RESETS.iter().map(|&id| Self::rules_set_longhand(&cascaded, &guards, id)).collect();
+                Self::inherit_highlight_resets(Arc::make_mut(&mut cascaded), &parent, |id| {
+                    Self::HIGHLIGHT_RESETS.iter().position(|&reset| reset == id).is_some_and(|i| declared[i])
+                });
                 Some(cascaded)
             }
         };
         (result, explicit)
     }
 
+    /// The properties that apply to highlight pseudo-elements and are not inherited: a highlight
+    /// takes them from its parent element's highlight style all the same (css-pseudo-4 § 3.1,
+    /// highlight inheritance: `inherit` for every property that applies), the inherited ones
+    /// (`color`, `text-shadow`, ...) following from the parent style the cascade starts from.
+    const HIGHLIGHT_RESETS: [style::properties::LonghandId; 5] = {
+        use style::properties::LonghandId as L;
+        [L::BackgroundColor, L::TextDecorationLine, L::TextDecorationStyle, L::TextDecorationColor, L::TextDecorationThickness]
+    };
+
+    /// Sets the [`Self::HIGHLIGHT_RESETS`] of `style` to `parent`'s, except those `declared`.
+    fn inherit_highlight_resets(style: &mut ComputedValues, parent: &ComputedValues, declared: impl Fn(style::properties::LonghandId) -> bool) {
+        use style::properties::LonghandId as L;
+        if !declared(L::BackgroundColor) {
+            style.mutate_background().copy_background_color_from(parent.get_background());
+        }
+        if !declared(L::TextDecorationLine) {
+            style.mutate_text().copy_text_decoration_line_from(parent.get_text());
+        }
+        if !declared(L::TextDecorationStyle) {
+            style.mutate_text().copy_text_decoration_style_from(parent.get_text());
+        }
+        if !declared(L::TextDecorationColor) {
+            style.mutate_text().copy_text_decoration_color_from(parent.get_text());
+        }
+        if !declared(L::TextDecorationThickness) {
+            style.mutate_text().copy_text_decoration_thickness_from(parent.get_text());
+        }
+    }
+
     /// Whether a rule that `style` was cascaded from declares `color`.
     fn rules_set_color(style: &ComputedValues, guards: &StylesheetGuards) -> bool {
-        use style::properties::{LonghandId, PropertyDeclarationId};
+        Self::rules_set_longhand(style, guards, style::properties::LonghandId::Color)
+    }
+
+    /// Whether a rule that `style` was cascaded from declares `longhand`.
+    fn rules_set_longhand(style: &ComputedValues, guards: &StylesheetGuards, longhand: style::properties::LonghandId) -> bool {
+        use style::properties::PropertyDeclarationId;
         let Some(rules) = style.rules.as_ref() else { return false };
         rules.self_and_ancestors().any(|node| {
             node.style_source().is_some_and(|source| {
                 source.read(node.cascade_level().guard(guards)).declarations().iter().any(|declaration| {
-                    matches!(declaration.id(), PropertyDeclarationId::Longhand(LonghandId::Color))
+                    matches!(declaration.id(), PropertyDeclarationId::Longhand(id) if id == longhand)
                 })
             })
         })

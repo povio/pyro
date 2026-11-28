@@ -1301,7 +1301,14 @@ impl StyleEngine {
         self.owns(dom, el)?;
         self.engine_styled(dom)?;
         let external = self.external.borrow();
-        external.as_ref()?.0.element_pseudo_style(crate::snapshot::render_key(el), pseudo, generated_only)
+        let style = external.as_ref()?.0.element_pseudo_style(crate::snapshot::render_key(el), pseudo, generated_only)?;
+        // The pseudo-element of a visited link (`a:visited::selection`) reports its unvisited
+        // colours, as the element itself does (`stylo_style`; WPT css-pseudo highlight-cascade
+        // `highlight-pseudos-visited-computed-001`).
+        Some(match style.pyro_unvisited_view() {
+            Some(view) => style::servo_arc::Arc::new(view),
+            None => style,
+        })
     }
 
     /// `false` when no element of the document has a generated `::before` /
