@@ -49,6 +49,7 @@ const GLOBALS: &[&str] = &[
     "PressureRecord",
     "Keyboard",
     "VirtualKeyboard",
+    "Presentation", "PresentationRequest", "PresentationAvailability", "PresentationConnection", "PresentationConnectionAvailableEvent", "PresentationConnectionCloseEvent", "PresentationReceiver", "PresentationConnectionList",
     "DevicePosture", "WakeLock", "WakeLockSentinel", "BatteryManager", "GeolocationPosition", "GeolocationCoordinates",
     "Sensor", "SensorErrorEvent", "Accelerometer", "LinearAccelerationSensor", "GravitySensor", "Gyroscope", "AmbientLightSensor", "OrientationSensor", "AbsoluteOrientationSensor", "RelativeOrientationSensor", "DeviceMotionEvent", "DeviceOrientationEvent", "DeviceMotionEventAcceleration", "DeviceMotionEventRotationRate",
     // `[SecureContext] readonly attribute CacheStorage caches`: absent rather than an accessor
@@ -57,7 +58,7 @@ const GLOBALS: &[&str] = &[
     "caches",
 ];
 /// `Navigator` members that exist only in a secure context.
-const NAVIGATOR: &[&str] = &["serviceWorker", "locks", "storageBuckets", "mediaDevices", "credentials", "wakeLock", "devicePosture", "getBattery", "ml", "registerProtocolHandler", "unregisterProtocolHandler", "requestMediaKeySystemAccess", "keyboard", "virtualKeyboard", "deviceMemory"];
+const NAVIGATOR: &[&str] = &["serviceWorker", "locks", "storageBuckets", "mediaDevices", "credentials", "wakeLock", "devicePosture", "getBattery", "ml", "registerProtocolHandler", "unregisterProtocolHandler", "requestMediaKeySystemAccess", "keyboard", "virtualKeyboard", "deviceMemory", "presentation"];
 
 /// A secure context (HTML): the document and every ancestor document are potentially trustworthy,
 /// as the embedder reports it (`PageHooks::is_secure_context`); without one, the realm's origin or the

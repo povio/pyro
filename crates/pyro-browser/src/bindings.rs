@@ -1768,6 +1768,7 @@ pub(crate) fn create(
     bindings.set_document_domain_sandboxed(frame.sandbox.document_domain_blocked);
     bindings.set_forms_sandboxed(frame.sandbox.forms_blocked);
     bindings.set_storage_access_sandboxed(frame.sandbox.storage_access_blocked);
+    bindings.set_presentation_sandboxed(frame.sandbox.presentation_blocked);
     bindings.set_request_context(pyro_webapi::RequestContext {
         frame_id: Some(frame.id.0),
         loader_id: Some(loader.0.clone()),

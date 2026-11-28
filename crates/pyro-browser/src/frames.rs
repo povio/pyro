@@ -969,6 +969,7 @@ impl FrameHost {
         sandbox.propagates_to_popups |= ancestor.sandbox.propagates_to_popups;
         sandbox.downloads_blocked |= ancestor.sandbox.downloads_blocked;
         sandbox.storage_access_blocked |= ancestor.sandbox.storage_access_blocked;
+        sandbox.presentation_blocked |= ancestor.sandbox.presentation_blocked;
         // Blink's Page::kMaxNumberOfFrames: a page holds at most 1000 subframes.
         if self.children.borrow().len() >= 1000 {
             return Err(JsError::Range("child frame limit reached".into()));
@@ -1435,6 +1436,9 @@ pub(crate) struct Sandbox {
     /// The sandboxed storage access browsing context flag (no `allow-storage-access-by-user-activation`):
     /// `document.requestStorageAccess()` rejects.
     pub storage_access_blocked: bool,
+    /// The sandboxed presentation browsing context flag (no `allow-presentation`): `new PresentationRequest()`
+    /// throws SecurityError (Presentation API § 6.2.1 step 2).
+    pub presentation_blocked: bool,
 }
 impl Sandbox {
     pub fn parse(value: Option<&str>) -> Self {
@@ -1457,6 +1461,7 @@ impl Sandbox {
             propagates_to_popups: !tokens.iter().any(|t| t.eq_ignore_ascii_case("allow-popups-to-escape-sandbox")),
             downloads_blocked: !tokens.iter().any(|t| t.eq_ignore_ascii_case("allow-downloads")),
             storage_access_blocked: !tokens.iter().any(|t| t.eq_ignore_ascii_case("allow-storage-access-by-user-activation")),
+            presentation_blocked: !tokens.iter().any(|t| t.eq_ignore_ascii_case("allow-presentation")),
         }
     }
 
@@ -1475,6 +1480,7 @@ impl Sandbox {
             self.propagates_to_popups,
             self.downloads_blocked,
             self.storage_access_blocked,
+            self.presentation_blocked,
         ]
         .iter()
         .enumerate()
@@ -1495,6 +1501,7 @@ impl Sandbox {
             propagates_to_popups: set(9),
             downloads_blocked: set(10),
             storage_access_blocked: set(11),
+            presentation_blocked: set(12),
         }
     }
 
@@ -3067,6 +3074,32 @@ pub(crate) fn javascript_url_result(scope: &pyro_js::Scope<'_>, script: &str) ->
             scope.report_exception(&e);
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod sandbox_tests {
+    use super::Sandbox;
+
+    #[test]
+    fn presentation_is_blocked_unless_allow_presentation() {
+        assert!(!Sandbox::parse(None).presentation_blocked, "no sandbox attribute: nothing is blocked");
+        assert!(Sandbox::parse(Some("allow-scripts")).presentation_blocked);
+        assert!(Sandbox::parse(Some("")).presentation_blocked);
+        assert!(!Sandbox::parse(Some("allow-scripts allow-presentation")).presentation_blocked);
+        assert!(!Sandbox::parse(Some("ALLOW-PRESENTATION")).presentation_blocked);
+    }
+
+    #[test]
+    fn presentation_bit_round_trips_and_csp_sandbox_blocks_it() {
+        for flags in ["allow-scripts", "allow-scripts allow-presentation"] {
+            let s = Sandbox::parse(Some(flags));
+            assert_eq!(Sandbox::from_bits(s.to_bits()).presentation_blocked, s.presentation_blocked);
+            assert!(Sandbox::from_bits(s.to_bits()) == s);
+        }
+        assert!(Sandbox::from_csp("default-src 'self'; sandbox").unwrap().presentation_blocked);
+        assert!(!Sandbox::from_csp("sandbox allow-presentation").unwrap().presentation_blocked);
+        assert!(Sandbox::from_csp("default-src 'self'").is_none());
     }
 }
 

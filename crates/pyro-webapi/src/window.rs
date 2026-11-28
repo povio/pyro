@@ -281,6 +281,7 @@ where
     crate::media_session::define_globals(def);
     crate::remote_playback::define_globals(def);
     crate::font_access::define_globals(def);
+    crate::presentation::define_globals(def);
     crate::media_capabilities::define_globals(def);
     crate::network_information::define_globals(def);
     crate::paint_worklet::define_globals(def);
@@ -650,6 +651,7 @@ impl JsClass for Navigator {
         def.getter("wakeLock", |s, p| crate::wake_lock::wake_lock(s, p));
         def.getter("login", |s, p| crate::fedcm::login(s, p));
         def.getter("mediaSession", |s, p| crate::media_session::media_session(s, p));
+        def.getter("presentation", |s, p| crate::presentation::presentation(s, p));
         def.getter("mediaCapabilities", |s, p| crate::media_capabilities::media_capabilities(s, p));
         def.getter("connection", |s, p| crate::network_information::connection(s, p));
         // [SecureContext] (Device Memory API); removed from a non-secure window by `secure_context`.

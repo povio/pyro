@@ -47,6 +47,7 @@ mod own_names_review;
 mod paint_timing;
 mod performance_timeline;
 mod popups;
+mod presentation;
 mod preload_scanner;
 mod referrer;
 mod referrer_policy;

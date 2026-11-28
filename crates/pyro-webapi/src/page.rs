@@ -120,6 +120,8 @@ pub struct PageDom {
     forms_sandboxed: Cell<bool>,
     /// The sandboxed storage access browsing context flag (`Sandbox::storage_access_blocked`).
     storage_access_sandboxed: Cell<bool>,
+    /// The sandboxed presentation browsing context flag (`Sandbox::presentation_blocked`).
+    presentation_sandboxed: Cell<bool>,
     /// The document's origin is opaque although its URL's is not (a sandboxed
     /// frame without `allow-same-origin`). Set by the embedder before the
     /// context services.
@@ -1223,6 +1225,7 @@ impl PageDom {
             document_domain_sandboxed: Cell::new(false),
             forms_sandboxed: Cell::new(false),
             storage_access_sandboxed: Cell::new(false),
+            presentation_sandboxed: Cell::new(false),
             opaque_origin: Cell::new(false),
             csp_precursor_origin: RefCell::new(None),
             connection_allowlist: RefCell::new(None),
@@ -1900,6 +1903,13 @@ impl PageDom {
     }
     pub fn storage_access_sandboxed(&self) -> bool {
         self.storage_access_sandboxed.get()
+    }
+    /// Browser-owned sandbox policy: the sandboxed presentation browsing context flag.
+    pub fn set_presentation_sandboxed(&self, sandboxed: bool) {
+        self.presentation_sandboxed.set(sandboxed);
+    }
+    pub fn presentation_sandboxed(&self) -> bool {
+        self.presentation_sandboxed.get()
     }
     pub fn set_forms_sandboxed(&self, sandboxed: bool) {
         self.forms_sandboxed.set(sandboxed);

@@ -3867,12 +3867,16 @@ impl Browser {
                 sandbox.propagates_to_popups |= flags.propagates_to_popups;
                 sandbox.downloads_blocked |= flags.downloads_blocked;
                 sandbox.storage_access_blocked |= flags.storage_access_blocked;
+                sandbox.presentation_blocked |= flags.presentation_blocked;
             }
             if flags.forms_blocked {
                 page_dom.set_forms_sandboxed(true);
             }
             if flags.storage_access_blocked {
                 page_dom.set_storage_access_sandboxed(true);
+            }
+            if flags.presentation_blocked {
+                page_dom.set_presentation_sandboxed(true);
             }
             if flags.scripts_disabled {
                 page_dom.set_scripting_disabled(true);
