@@ -517,6 +517,8 @@ impl Browser {
         let (id, p) = (self.prerenders.entries[at].id, self.prerenders.entries[at].page);
         let origin = self.page(p)?.main_frame.origin.clone();
         self.fire_page_swap(page, &opts.url, history, &origin);
+        // (A script a listener removed takes its rule set, and so its prerender, away now.)
+        self.drain_dom_resources(page);
         let at = self.prerenders.entries.iter().position(|e| e.id == id);
         let at = match at {
             Some(at) if self.page(page.page).is_some() && self.page(p).is_some() => at,
