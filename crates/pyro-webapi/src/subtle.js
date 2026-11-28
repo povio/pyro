@@ -106,7 +106,9 @@
     } catch (_) {
       return new Uint8ArrayC(0);
     }
-    if (b[1] + b[2] > length) return new Uint8ArrayC(0);
+    // (A view over a buffer detached before it was read, as digest() sees after crypto.rs ran the
+    // algorithm's name getter, is zero bytes long: slicing a detached buffer would throw.)
+    if (b[1] + b[2] > length || b[2] === 0) return new Uint8ArrayC(0);
     return view(apply(abSlice, b[0], [b[1], b[1] + b[2]]));
   };
   const bytesOf = (v, what) => copy(requireBuffer(v, what));
