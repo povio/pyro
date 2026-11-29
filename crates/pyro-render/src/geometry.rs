@@ -808,8 +808,19 @@ impl Geometry {
     /// caller sets as [`StickyBox::cb`]).
     pub(crate) fn sticky_box(&self, doc: &BaseDocument, id: NodeId) -> (StickyBox, Option<NodeId>) {
         let Some(style) = doc.get_node(id).and_then(|n| n.primary_styles()) else { return (StickyBox::default(), None) };
+        use style::values::generics::position::GenericInset;
         let inset = |v: &style::values::computed::Inset| {
-            let style::values::generics::position::GenericInset::LengthPercentage(lp) = v else { return None };
+            let mut v = v;
+            // An `anchor()` is valid only in an absolutely positioned box (css-anchor-position-1
+            // § valid-anchor-function): in a sticky one it is its fallback, `auto` without one (WPT
+            // `sticky-anchor-position-invalid`).
+            for _ in 0..64 {
+                match v {
+                    GenericInset::AnchorFunction(func) => v = func.fallback.as_ref()?,
+                    _ => break,
+                }
+            }
+            let GenericInset::LengthPercentage(lp) = v else { return None };
             let px = lp.resolve(style::values::computed::Length::new(0.0)).px() as f64;
             let hundred = lp.resolve(style::values::computed::Length::new(100.0)).px() as f64;
             Some((px, (hundred - px) / 100.0))
