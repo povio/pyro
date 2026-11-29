@@ -291,6 +291,10 @@ pub fn focus_element_with_transition(page: &Rc<PageDom>, el: NodeId, token: &Foc
             .unwrap_or_else(|| !page.pointer_modality.get() || takes_typed_text(&dom, el));
         let _ = dom.set_focus_visible(doc, visible);
         let _ = dom.set_focused(doc, Some(el));
+        // `focusVisible: false` also keeps a text field from matching.
+        if FOCUS_VISIBLE_OPTION.with(std::cell::Cell::get) == Some(false) {
+            let _ = dom.set_focus_visible_off(doc, el);
+        }
         // The focusgroup's memory follows focus onto its items.
         if let Some((owner, flags)) = dom.focusgroup_owner_of(el) {
             if flags.memory {

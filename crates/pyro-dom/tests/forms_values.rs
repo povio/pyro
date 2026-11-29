@@ -391,4 +391,9 @@ fn a_clone_has_no_selection_direction_and_an_email_keeps_its_typed_spaces() {
     let c = el(&dom, d, "c");
     dom.set_value(c, "ActiveBorder").unwrap();
     assert_ne!(dom.value(c).unwrap(), "#000000");
+    // focus({focusVisible: false}) on a text field turns its typed-text `:focus-visible` off.
+    dom.set_focused(d, Some(t)).unwrap();
+    assert!(dom.focus_visible(d));
+    dom.set_focus_visible_off(d, t).unwrap();
+    assert!(!dom.focus_visible(d));
 }

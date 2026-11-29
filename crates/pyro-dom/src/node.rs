@@ -142,6 +142,9 @@ pub struct DocumentData {
     /// The focused element matches `:focus-visible` (Chrome's heuristics,
     /// decided by the bindings when focus moves).
     pub(crate) focus_visible: bool,
+    /// The element `focus({focusVisible: false})` focused: it does not match `:focus-visible`
+    /// even when it takes typed text (HTML focusing steps, `FocusOptions.focusVisible`).
+    pub(crate) focus_visible_off: u32,
     /// The focused element holds the focus for its `::scroll-marker-group` (a marker of it in tabs
     /// mode was pressed or tabbed to), whether that focus shows its ring: the active marker has
     /// `:focus`. Ends when the focused element changes.

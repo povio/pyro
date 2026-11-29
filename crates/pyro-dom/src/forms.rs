@@ -2255,6 +2255,7 @@ impl Dom {
         }
         let f = self.focused_idx(doc);
         f != NIL
+            && !matches!(&self.n(doc).kind, NodeKind::Document(d) if d.focus_visible_off == f)
             && match self.html_local(f).map(|l| &**l) {
                 Some("textarea") => true,
                 Some("input") => matches!(
@@ -2342,9 +2343,26 @@ impl Dom {
         Ok(())
     }
 
+    /// `focus({focusVisible: false})` focused `el`: it does not match `:focus-visible`, even a
+    /// text field (whose heuristic otherwise says yes). Call after [`Self::set_focused`].
+    pub fn set_focus_visible_off(&mut self, doc: NodeId, el: NodeId) -> DomResult<()> {
+        let d = self.check(doc)?;
+        let e = self.check(el)?;
+        if let NodeKind::Document(dd) = &mut self.n_mut(d).kind {
+            dd.focus_visible_off = e;
+        }
+        self.bump();
+        self.note(crate::dom::Change::Pseudo);
+        Ok(())
+    }
+
     /// Sets whether the focused element matches `:focus-visible`.
     pub fn set_focus_visible(&mut self, doc: NodeId, visible: bool) -> DomResult<()> {
         let d = self.check(doc)?;
+        // A new focusing decision ends an earlier `focusVisible: false`.
+        if let NodeKind::Document(dd) = &mut self.n_mut(d).kind {
+            dd.focus_visible_off = NIL;
+        }
         if self.focus_visible_flag(d) == visible {
             return Ok(());
         }
@@ -2476,6 +2494,8 @@ impl Dom {
         if let NodeKind::Document(dd) = &mut self.n_mut(d).kind {
             dd.focused = new;
             dd.marker_focus = None;
+            // `focusVisible: false` holds for the focus it was given with only.
+            dd.focus_visible_off = NIL;
         }
         // An explicit focus update (focus(), blur(), a click) cancels the `focusreset` the removal
         // of a focused element queued, in every document: the focus was set deliberately since.

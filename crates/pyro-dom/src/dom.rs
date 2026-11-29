@@ -1101,6 +1101,7 @@ impl Dom {
             activated: NIL,
             activated_alone: false,
             focus_visible: false,
+            focus_visible_off: NIL,
             marker_focus: None,
             design_mode: false,
             style_with_css: false,
