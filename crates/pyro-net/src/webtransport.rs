@@ -33,7 +33,7 @@ use tokio::sync::mpsc;
 use url::Url;
 
 use super::{Io, NetClient};
-use crate::h3wt::{self, ControlEvent, ControlStream, FrameReader, Gauge, InFlight, PeerSettings, SessionCapsules, SessionEvent};
+use crate::h3wt::{self, ControlEvent, ControlStream, FrameReader, Gauge, InFlight, PeerSettings, SessionCapsules, SessionEvent, UnreadStreams};
 use crate::request::RequestDefaults;
 
 /// How long the QUIC and HTTP/3 setup may take before the session fails.
@@ -337,8 +337,7 @@ struct Shared {
     /// Peer-opened streams the owner has not touched yet ([`MAX_UNREAD_STREAMS`]): a stream holds its place until the
     /// owner first uses it (reads, writes, resets or cancels it), also after the stream itself has ended, because the
     /// owner's object for it is still queued then.
-    unread: Gauge,
-    unread_streams: RefCell<HashMap<u64, InFlight>>,
+    unread: RefCell<UnreadStreams>,
     /// The peer's control stream was accepted (RFC 9114 6.2.1: a second one is an error).
     control_seen: Cell<bool>,
     settings: RefCell<Option<tokio::sync::oneshot::Sender<PeerSettings>>>,
@@ -358,7 +357,7 @@ impl Shared {
     /// Ends everything of the session: the connection, the stream tasks (their channels close), the parked streams.
     fn teardown(&self) {
         self.slots.borrow_mut().clear();
-        self.unread_streams.borrow_mut().clear();
+        self.unread.borrow_mut().clear();
         self.parked.borrow_mut().clear();
         self.parked_send.borrow_mut().clear();
         if let Some(conn) = self.conn.borrow_mut().take() {
@@ -383,8 +382,7 @@ impl Io {
             next_incoming: Cell::new(INCOMING_KEYS),
             pending_opens: Cell::new(0),
             datagrams: Gauge::new(MAX_DATAGRAMS_IN_FLIGHT),
-            unread: Gauge::new(MAX_UNREAD_STREAMS),
-            unread_streams: RefCell::default(),
+            unread: RefCell::new(UnreadStreams::new(MAX_UNREAD_STREAMS)),
             control_seen: Cell::new(false),
             settings: RefCell::new(None),
             parked: RefCell::default(),
@@ -898,7 +896,7 @@ fn release(live: LiveSession, shared: &Shared) {
 
 /// The owner has used stream `id`: it no longer counts as unread.
 fn touched(shared: &Shared, id: u64) {
-    shared.unread_streams.borrow_mut().remove(&id);
+    shared.unread.borrow_mut().touch(id);
 }
 
 /// Starts [`open_stream`], unless the session already has [`MAX_STREAMS`] streams and opens in flight: a page cannot
@@ -979,15 +977,14 @@ async fn accept_uni(conn: quinn::Connection, shared: Rc<Shared>) {
                         let _ = recv.stop(VarInt::from_u32(0x108)); // H3_ID_ERROR
                         return;
                     }
-                    let Some(unread) = shared.unread.enter() else {
+                    let id = shared.next_incoming.get();
+                    if !shared.unread.borrow_mut().admit(id) {
                         let _ = recv.stop(VarInt::from_u32(0x10b)); // H3_REQUEST_REJECTED
                         return;
-                    };
-                    let id = shared.next_incoming.get();
+                    }
                     shared.next_incoming.set(id + 1);
                     let (rtx, rrx) = mpsc::unbounded_channel();
                     shared.slots.borrow_mut().insert(id, Slot { send: None, recv: Some(rtx) });
-                    shared.unread_streams.borrow_mut().insert(id, unread);
                     shared.emit.send(WtEvent::Incoming { id, bidi: false });
                     recv_task(id, recv, Bytes::from(rest), rrx, shared).await;
                 }
@@ -1067,17 +1064,16 @@ async fn accept_bidi(conn: quinn::Connection, shared: Rc<Shared>) {
                 let _ = send.reset(VarInt::from_u32(0x108));
                 return;
             }
-            let Some(unread) = shared.unread.enter() else {
+            let id = shared.next_incoming.get();
+            if !shared.unread.borrow_mut().admit(id) {
                 let _ = recv.stop(VarInt::from_u32(0x10b)); // H3_REQUEST_REJECTED
                 let _ = send.reset(VarInt::from_u32(0x10b));
                 return;
-            };
-            let id = shared.next_incoming.get();
+            }
             shared.next_incoming.set(id + 1);
             let (stx, srx) = mpsc::unbounded_channel();
             let (rtx, rrx) = mpsc::unbounded_channel();
             shared.slots.borrow_mut().insert(id, Slot { send: Some(stx), recv: Some(rtx) });
-            shared.unread_streams.borrow_mut().insert(id, unread);
             shared.emit.send(WtEvent::Incoming { id, bidi: true });
             tokio::task::spawn_local(send_task(id, send, Vec::new(), srx, shared.clone()));
             recv_task(id, recv, Bytes::from(rest), rrx, shared).await;

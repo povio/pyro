@@ -633,8 +633,48 @@ impl Gauge {
         Some(InFlight(self.level.clone()))
     }
 
+    #[cfg(test)]
     pub fn level(&self) -> usize {
         self.level.load(Ordering::Relaxed)
+    }
+}
+
+/// The peer-opened streams the owner has not used yet, by key. A stream keeps its place when the stream itself ends
+/// (a server that opens a stream and resets it gets its QUIC credit back at once, but the owner's object for it is still
+/// queued); the place is given back when the owner first touches the key, or when the session ends (`clear`).
+pub struct UnreadStreams {
+    gauge: Gauge,
+    held: std::collections::HashMap<u64, InFlight>,
+}
+
+impl UnreadStreams {
+    pub fn new(max: usize) -> Self {
+        UnreadStreams { gauge: Gauge::new(max), held: Default::default() }
+    }
+
+    /// Counts stream `id`; `false` when the limit is reached (the caller refuses the stream).
+    pub fn admit(&mut self, id: u64) -> bool {
+        match self.gauge.enter() {
+            Some(place) => {
+                self.held.insert(id, place);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The owner used stream `id` (read, wrote, reset or cancelled it).
+    pub fn touch(&mut self, id: u64) {
+        self.held.remove(&id);
+    }
+
+    pub fn clear(&mut self) {
+        self.held.clear();
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.held.len()
     }
 }
 
@@ -1161,6 +1201,42 @@ mod tests {
         assert_eq!(gauge.level(), 0);
         assert!(gauge.enter().is_some());
         assert_eq!(gauge.level(), 0);
+    }
+
+    #[test]
+    fn untouched_peer_streams_are_counted_even_after_they_end() {
+        // The server opens and resets streams as fast as QUIC lets it (each reset returns its credit), and the page
+        // never reads: the 256th is the last one admitted, however many streams the peer opens afterwards.
+        let mut unread = UnreadStreams::new(256);
+        let mut admitted = 0;
+        for id in 0..10_000u64 {
+            // `id` is a key the session allocates only for admitted streams, as the accept tasks do; here the peer's
+            // stream ends (reset) right after being admitted, which does not touch the owner's place.
+            if unread.admit(1 << 40 | id) {
+                admitted += 1;
+            }
+        }
+        assert_eq!((admitted, unread.len()), (256, 256));
+        // The owner uses 10 of them (a read, a cancel, a write): their places are free again, and only those.
+        for id in 0..10u64 {
+            unread.touch(1 << 40 | id);
+        }
+        assert_eq!(unread.len(), 246);
+        let mut again = 0;
+        for id in 20_000..30_000u64 {
+            if unread.admit(1 << 40 | id) {
+                again += 1;
+            }
+        }
+        assert_eq!((again, unread.len()), (10, 256));
+        // Touching a key twice, or one that was never admitted, gives nothing back.
+        unread.touch(1 << 40);
+        unread.touch(7);
+        assert_eq!(unread.len(), 256);
+        // The end of the session frees everything.
+        unread.clear();
+        assert_eq!(unread.len(), 0);
+        assert!(unread.admit(1));
     }
 
     #[test]
