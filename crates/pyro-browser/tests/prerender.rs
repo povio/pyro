@@ -201,3 +201,68 @@ fn a_prerender_that_asked_to_leave_cannot_be_claimed_before_its_discard_runs() {
     assert_eq!(t.browser.pages.len(), 1);
     assert_eq!(eval(&t, tab, "[document.prerendering, location.href].join()"), "false,https://app.test/next");
 }
+
+/// A tab showing `init` whose first rendering update ran (only a revealed document has a state to
+/// transition from), a prerender of `next` (a response with `next_csp`, when given) and the navigation
+/// that activates it. Returns what the activated document's `pagereveal` listener (registered while it
+/// prerendered) saw: `"<viewTransition present>,<times fired>"`.
+fn activated_reveal(init: &str, next: &str, next_csp: Option<&str>) -> String {
+    let mut t = crate::browser_thread().unwrap();
+    let loader = Rc::new(StaticLoader::default());
+    loader.insert("https://app.test/init", "text/html", init, Duration::ZERO);
+    loader.insert("https://app.test/next", "text/html", next, Duration::ZERO);
+    if let Some(policy) = next_csp {
+        loader.set_csp("https://app.test/next", policy);
+    }
+    t.browser.set_loader(Some(loader));
+    let tab = t.browser.create_page().unwrap();
+    t.browser.navigate(tab, NavigateOpts::address_bar("https://app.test/init")).unwrap();
+    settle(&mut t);
+    eval(&t, tab, "requestAnimationFrame(() => { window.__frame = true }); 'ok'");
+    settle(&mut t);
+    assert_eq!(eval(&t, tab, "String(window.__frame)"), "true", "the initiator was never revealed");
+    eval(&t, tab, RULE);
+    settle(&mut t);
+    assert_eq!(t.browser.prerender_stats().started, 1);
+    eval(&t, tab, "location.href = 'https://app.test/next'; 'ok'");
+    settle(&mut t);
+    assert_eq!(t.browser.prerender_stats().activated, 1);
+    eval(&t, tab, "[window.__vt, window.__reveals].join()")
+}
+
+const OPT_IN: &str = "@view-transition { navigation: auto }";
+const REVEAL_PROBE: &str =
+    "addEventListener('pagereveal', e => { window.__vt = String(!!e.viewTransition); window.__reveals = (window.__reveals || 0) + 1; });";
+
+fn page_with(style: &str, script: &str) -> String {
+    format!("<style>{style}</style><script>{script}</script><p>page</p>")
+}
+
+#[test]
+fn an_activated_prerender_gets_the_old_documents_view_transition() {
+    let init = page_with(OPT_IN, "");
+    let next = page_with(OPT_IN, REVEAL_PROBE);
+    assert_eq!(activated_reveal(&init, &next, None), "true,1");
+}
+
+#[test]
+fn an_activated_prerender_that_did_not_opt_in_gets_no_view_transition() {
+    let init = page_with(OPT_IN, "");
+    let next = page_with("", REVEAL_PROBE);
+    assert_eq!(activated_reveal(&init, &next, None), "false,1");
+}
+
+#[test]
+fn a_document_that_did_not_opt_in_hands_nothing_to_an_activated_prerender() {
+    let init = page_with("", "");
+    let next = page_with(OPT_IN, REVEAL_PROBE);
+    assert_eq!(activated_reveal(&init, &next, None), "false,1");
+}
+
+#[test]
+fn a_prerender_sandboxed_by_its_response_gets_no_view_transition() {
+    // An opaque origin never takes the old document's pixels.
+    let init = page_with(OPT_IN, "");
+    let next = page_with(OPT_IN, REVEAL_PROBE);
+    assert_eq!(activated_reveal(&init, &next, Some("sandbox allow-scripts")), "false,1");
+}
