@@ -693,14 +693,26 @@ pub(crate) fn run_upgrades(page: &Rc<PageDom>) {
     if page.is_disposed() {
         return;
     }
+    let mut upgraded = false;
     loop {
         let batch = {
             let Ok(mut dom) = page.dom.try_borrow_mut() else { return };
             dom.take_upgrade_reactions()
         };
         if batch.is_empty() {
+            // The callbacks an upgrade queued (`formDisabledCallback`, `attributeChangedCallback`
+            // for its own attributes...) are in the same element queue as the upgrade: they run
+            // before the call that caused it returns, not at the next native call.
+            if upgraded {
+                upgraded = false;
+                run_reactions(page);
+                if page.dom.try_borrow().is_ok_and(|dom| dom.has_upgrade_candidates()) {
+                    continue;
+                }
+            }
             return;
         }
+        upgraded = true;
         // A child window's realm runs this too, while the frame inserting
         // its iframe is still creating it: that window cannot resolve the
         // windows of other documents yet, so candidates of another displayed

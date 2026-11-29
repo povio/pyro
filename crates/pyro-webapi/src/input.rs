@@ -568,15 +568,28 @@ pub fn blur_element(page: &Rc<PageDom>, el: NodeId) {
     if let Some(owner) = sibling_page_of(page, el) {
         return blur_element(&owner, el);
     }
-    if page.dom.borrow().focused(page.document()).ok().flatten() != Some(el) {
+    if !is_adjusted_focused_element(page, el) {
         return;
     }
     if let Some(token) = request_focus(page, FocusTarget::Blur(el), false) {
         // Owner callbacks may already have changed the active element.
-        if page.dom.borrow().focused(page.document()).ok().flatten() == Some(el) {
+        if is_adjusted_focused_element(page, el) {
             blur_document_with_transition(page, &token);
         }
     }
+}
+
+/// Whether `el` is the document's focused element retargeted against `el`'s own tree: the
+/// focused element itself, or the shadow host whose shadow tree holds it (an element with
+/// `delegatesFocus` is focused through its delegate). HTML "unfocusing steps" run for such a host,
+/// as for the element itself (Chrome `Element::blur`: `AdjustedFocusedElementInTreeScope() == this`).
+fn is_adjusted_focused_element(page: &PageDom, el: NodeId) -> bool {
+    let dom = page.dom.borrow();
+    let Some(focused) = dom.focused(page.document()).ok().flatten() else { return false };
+    if focused == el {
+        return true;
+    }
+    dom.root_node(el, false).ok().is_some_and(|root| dom.retarget_node(focused, root) == Some(el))
 }
 
 /// Runs `f` the way a DOM method called by page script runs: inside a native
