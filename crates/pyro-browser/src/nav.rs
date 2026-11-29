@@ -2337,14 +2337,10 @@ fn incumbent_page(s: &Scope<'_>) -> Option<Rc<pyro_webapi::PageDom>> {
     }
     let document_url = |page: &pyro_webapi::PageDom| {
         let dom = page.dom.borrow();
-        dom.document_data(page.document()).ok().map(|d| d.url.split(['#', '?']).next().unwrap_or_default().to_owned())
+        dom.document_data(page.document()).ok().map(|d| d.url.split('#').next().unwrap_or_default().to_owned())
     };
-    // (Without query and fragment on both sides: the engine names an inline script by its document's
-    // URL without the query, so a page loaded as `page.html?x=1` did not recognise its own function
-    // and the caller's realm was taken for the navigation's initiator. Two documents that differ in
-    // their query only count as the same URL: the entry realm stays, as for equal URLs.)
     let script = pyro_webapi::csp::running_script_location(s).map(|(url, ..)| url);
-    let script = script.as_deref().map(|url| url.split(['#', '?']).next().unwrap_or_default());
+    let script = script.as_deref().map(|url| url.split('#').next().unwrap_or_default());
     let is_own = script.is_some_and(|url| {
         !url.starts_with("about:")
             && document_url(&own).as_deref() == Some(url)

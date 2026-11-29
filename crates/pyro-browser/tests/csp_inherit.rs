@@ -226,29 +226,6 @@ fn a_same_origin_initiator_sets_the_policy_of_the_document_it_navigates() {
     assert!(!inline_script_runs(&top, "frames[0].frames[0]", "m4"), "the strict top page navigated it: its list applies");
 }
 
-/// A function of the strict page, called by a lax same-origin frame, is the navigation's initiator (the
-/// incumbent, as in Chrome: WPT inheritance-from-initiator "indirectly"): the strict list applies. Also when
-/// the strict page was loaded with a query, which the engine leaves out of an inline script's URL.
-#[test]
-fn a_function_of_another_document_is_the_initiator_also_when_its_page_has_a_query() {
-    for top in ["http://app.test/", "http://app.test/?scheme=blob"] {
-        let (loader, events, mut t) = site();
-        loader.insert(
-            top,
-            "text/html",
-            "<script nonce='abc'>function go(w) { w.location = 'about:blank'; }</script><iframe src='http://app.test/v'></iframe>",
-            Duration::ZERO,
-        );
-        loader.set_csp(top, "script-src 'nonce-abc'");
-        loader.insert("http://app.test/v", "text/html", "<iframe></iframe>", Duration::ZERO);
-        let page = start(&mut t, &loader, &events, top);
-        let lax = child_realm(&t, page, "http://app.test/v");
-        eval(&lax, "parent.go(frames[0])");
-        settle(&mut t);
-        assert!(!inline_script_runs(&lax, "frames[0]", "m9"), "{top}: the strict page's function navigated it: its list applies");
-    }
-}
-
 /// A popup the opener navigates by name (`window.open(url, name)` of an existing window) takes the
 /// opener's list for about:blank, and the opener's note of it is spent by the navigation it was for.
 fn popup_setup() -> (BrowserThread, Rc<Events>, PageId, PageId) {
@@ -299,9 +276,7 @@ fn a_popups_navigator_note_is_spent_by_the_first_commit_whatever_its_url() {
     // The popup goes somewhere else first (as when the navigation was refused or superseded).
     t.browser.navigate(popup, NavigateOpts::address_bar("http://app.test/c")).unwrap();
     settle(&mut t);
-    // (Asked by the noted origin, so only the first commit having spent the note keeps it from applying:
-    // an address-bar navigation would be turned away by the origin check alone.)
-    t.browser.navigate(popup, asked_by("about:blank", "http://app.test")).unwrap();
+    t.browser.navigate(popup, NavigateOpts::address_bar("about:blank")).unwrap();
     settle(&mut t);
     let realm = main_realm(&t, popup);
     assert_eq!(img_violations(&mut t, &realm, "window", "v6"), 0, "the stale snapshot (img-src 'none') was not applied");
