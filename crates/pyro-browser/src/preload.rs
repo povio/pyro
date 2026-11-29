@@ -470,6 +470,22 @@ impl Browser {
         opts: ScriptFetch,
         waiter: ModuleWaiter,
     ) {
+        // Integrity Policy: an import is a script request of its own (destination `script`, CORS), whatever
+        // the module map already holds. A preload that was fetched, or one that carried a valid hash, is
+        // not the importer's metadata, so the policy is asked here, before the map is read.
+        let mut opts = opts;
+        let document = self.doc(page).and_then(|p| p.main_frame.page_dom.clone());
+        if let Some(bindings) = document {
+            let metadata = opts.integrity.as_deref().unwrap_or_default();
+            if pyro_webapi::integrity_policy::blocks_script(&bindings, &url, metadata, true) {
+                let error = format!(
+                    "Integrity Policy: the module '{url}' has no valid integrity metadata and was blocked."
+                );
+                self.scheduler().post(TaskSource::Networking, move |b| waiter(b, Err(error)));
+                return;
+            }
+            opts.integrity_policy_checked = true;
+        }
         let Some(waiter) = self.preloaded_module_for(page, &url, waiter, true) else { return };
         let Some(mut doc) = self.doc_mut(page) else {
             self.fetch_script(page, url, ResourceKind::ModuleScript, opts, waiter);
@@ -660,6 +676,19 @@ impl Browser {
             return;
         }
         let module = kind == ResourceKind::ModuleScript;
+        // Integrity Policy: a modulepreload is a script request too (CORS), with the link's own metadata:
+        // an unhashed one fails the link (`error`) and fills no module map entry.
+        if module && pyro_webapi::integrity_policy::blocks_script(&bindings, &url, integrity.as_deref().unwrap_or_default(), true) {
+            let (hold, bindings) = (hold.clone(), bindings.clone());
+            self.scheduler().post(TaskSource::Networking, move |_| {
+                let _hold = hold;
+                if bindings.is_disposed() || bindings.document() != doc_id {
+                    return;
+                }
+                pyro_webapi::lifecycle::resource_loaded(&bindings, node, false);
+            });
+            return;
+        }
         if module {
             // The same module already preloaded (or preloading) in this
             // document: the link gets its event from that fetch.
@@ -1058,6 +1087,10 @@ impl Browser {
             match link.kind {
                 ResourceKind::Prefetch => self.prefetch_header(page, &frame, url, link.crossorigin),
                 ResourceKind::ModuleScript => {
+                    // Integrity Policy: the header preload is a script request with the link's metadata.
+                    if pyro_webapi::integrity_policy::blocks_script(&bindings, &url, link.integrity.as_deref().unwrap_or_default(), true) {
+                        continue;
+                    }
                     let Some(finish) = self.module_header(page, &frame, &url, link.integrity) else { continue };
                     self.fetch_header(page, &frame, &resource_loader, url, ResourceKind::ModuleScript, link.crossorigin, finish);
                 }

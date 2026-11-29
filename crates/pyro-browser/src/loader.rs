@@ -2191,6 +2191,8 @@ pub struct StaticLoader {
     allow_csp_from: RefCell<std::collections::HashMap<String, String>>,
     /// The `Cross-Origin-Opener-Policy` header value served with a URL.
     coop: RefCell<std::collections::HashMap<String, String>>,
+    /// The `Integrity-Policy` header value served with a URL.
+    integrity_policy: RefCell<std::collections::HashMap<String, String>>,
     /// Each request's URL and the `Sec-Required-CSP` the network loader would send with it.
     pub required_csp: RefCell<Vec<(String, Option<String>)>>,
     pub log: RefCell<Vec<String>>,
@@ -2218,6 +2220,9 @@ impl StaticLoader {
     /// Serves `url` with an `Allow-CSP-From: {value}` header.
     pub fn set_coop(&self, url: &str, value: &str) {
         self.coop.borrow_mut().insert(url.to_owned(), value.to_owned());
+    }
+    pub fn set_integrity_policy(&self, url: &str, value: &str) {
+        self.integrity_policy.borrow_mut().insert(url.to_string(), value.to_string());
     }
     pub fn set_allow_csp_from(&self, url: &str, value: &str) {
         self.allow_csp_from.borrow_mut().insert(url.to_string(), value.to_string());
@@ -2278,6 +2283,7 @@ impl ResourceLoader for StaticLoader {
             }
             Some(coop_response(&headers, &pyro_net::Url::parse(&request.url).ok()?, false))
         });
+        let integrity_policy = self.integrity_policy.borrow().get(&request.url).cloned().filter(|_| document);
         let url = request.url;
         let part = request.part;
         let delay = entry.as_ref().map_or(Duration::ZERO, |e| e.2);
@@ -2323,7 +2329,11 @@ impl ResourceLoader for StaticLoader {
                         reporting_endpoints: None, permissions_policy: None,
                         connection_allowlist: None,
                         link_fetches: Vec::new(),
-                        integrity_headers: None, integrity_policy: None,
+                        integrity_headers: None,
+                        integrity_policy: integrity_policy
+                            .clone()
+                            .and_then(|v| pyro_webapi::integrity_policy::IntegrityPolicy::from_headers(Some(v.as_str()), None))
+                            .map(std::sync::Arc::new),
                         x_frame_options: None,
                         allow_connection_allowlist_from: None,
                         dictionary_links: Vec::new(),
@@ -2996,6 +3006,9 @@ pub(crate) struct ScriptFetch {
     /// that joins the document's module fetches): its guard, attached as is, with no second
     /// check of the request.
     pub csp_checked: Option<std::sync::Arc<pyro_net::csp::RequestCsp>>,
+    /// The request's Integrity Policy check already ran (a module import: [`Browser::fetch_imported_module`]
+    /// asks before it consults the document's module map), so `fetch_script` neither decides nor reports again.
+    pub integrity_policy_checked: bool,
 }
 
 impl ScriptFetch {
@@ -3017,6 +3030,7 @@ impl ScriptFetch {
             parser_inserted: info.parser_inserted,
             descendant_nonce: None,
             csp_checked: None,
+            integrity_policy_checked: false,
         }
     }
 
@@ -4252,6 +4266,11 @@ impl Browser {
                 }
             }
         }
+        // `Page.setBypassCSP` is for CSP only: Chrome keeps enforcing a document's Integrity Policy under it,
+        // for its own header and for a local-scheme document's inherited one alike (checked in headless
+        // Chrome: a header document and a srcdoc child both still block an unhashed script with
+        // bypass on), so the inherited policy is taken below whatever `bypass_csp` and `header_csp` say.
+        let inherited_integrity = inherited.as_ref().and_then(|i| i.integrity_policy.clone());
         if let Some(inherited) = inherited.filter(|_| !bypass_csp && resource.header_csp.is_none()) {
             inherited.apply(&page_dom);
         }
@@ -4263,6 +4282,8 @@ impl Browser {
         // Likewise its own `Integrity-Policy` (a local-scheme document's inherited policy stands).
         if resource.integrity_policy.is_some() {
             page_dom.set_integrity_policy(resource.integrity_policy.clone());
+        } else if inherited_integrity.is_some() {
+            page_dom.set_integrity_policy(inherited_integrity);
         }
         if let Some(csp) = resource.header_csp.as_deref().filter(|_| !bypass_csp) {
             let (enforce, report_only) = csp.split_once('\n').unwrap_or((csp, ""));
@@ -4919,6 +4940,7 @@ impl Browser {
             parser_inserted,
             descendant_nonce,
             csp_checked,
+            integrity_policy_checked,
         } = opts;
         let referrer = referrer.or_else(|| self.doc(page).map(|p| p.main_frame.url.clone()));
         // A module response's `Referrer-Policy` is its imports' (by its request URL).
@@ -4967,7 +4989,7 @@ impl Browser {
         // Integrity Policy (`Integrity-Policy` header of the document): a script request with no valid
         // hash, or in `no-cors` mode, is a network error under the enforced header (reported under
         // both). Decided here, natively, from the document's own policy container.
-        if let Some(bindings) = &page_dom {
+        if let Some(bindings) = page_dom.as_ref().filter(|_| !integrity_policy_checked) {
             let metadata = integrity.as_deref().unwrap_or_default();
             if pyro_webapi::integrity_policy::blocks_script(bindings, &url, metadata, cors) {
                 let error = format!(

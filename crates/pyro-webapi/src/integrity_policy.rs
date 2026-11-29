@@ -94,7 +94,8 @@ impl Directive {
 /// report-only one. False at the cost of one test when the document has no policy.
 pub fn blocks_script(page: &Rc<PageDom>, url: &str, integrity: &str, cors: bool) -> bool {
     let Some(policy) = page.integrity_policy() else { return false };
-    let Ok(parsed) = url::Url::parse(url) else { return false };
+    // A URL that does not parse was never fetchable; it must not be a way around the policy.
+    let Ok(parsed) = url::Url::parse(url) else { return policy.enforce.is_some() };
     let mut blocked = false;
     if let Some(directive) = policy.enforce.as_ref().filter(|d| d.violated_by(&parsed, integrity, cors)) {
         report(page, directive, url, false);

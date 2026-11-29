@@ -668,3 +668,20 @@ fn subtle_crypto_is_absent_in_insecure_windows_only() {
         "true,object,true,true"
     );
 }
+
+/// The same in a dedicated worker of an insecure page: a worker of a non-secure creator is not a secure context
+/// either (WPT WebCryptoAPI/historical.any.worker.html).
+#[test]
+fn subtle_crypto_is_absent_in_insecure_workers() {
+    let env = Env::new("http://subtle.test/");
+    let script = r#"postMessage(['subtle' in crypto, typeof crypto.subtle, 'SubtleCrypto' in self, 'CryptoKey' in self, typeof SubtleCrypto, typeof CryptoKey, self.isSecureContext].join());"#;
+    env.eval(&format!(
+        "globalThis.msgs=[]; globalThis.w=new Worker(URL.createObjectURL(new Blob([{}],{{type:'text/javascript'}})));
+         w.onmessage=e=>msgs.push(e.data); w.onerror=e=>msgs.push('error:'+e.message);",
+        serde_json_string(script)
+    ));
+    env.until("msgs.length >= 1");
+    assert_eq!(env.eval("msgs[0]"), "false,undefined,false,false,undefined,undefined,false");
+    env.eval("w.terminate()");
+    assert!(join_stopped(Duration::from_secs(5)), "the worker thread ends after terminate()");
+}
