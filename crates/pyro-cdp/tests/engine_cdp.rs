@@ -8189,9 +8189,16 @@ mod screenshot {
                 h.run_for(10);
             }
             // (Time for a second request to come, were there one: the document's layout asks as it lays out.)
+            // (Settled by the layout's own asks: a layout read, then a capture, which waits for every load the
+            // layout still asks for; a second request for the import would be in by then.)
             let session = h.session.clone();
             h.call(Some(&session), "Runtime.evaluate", json!({"expression": "document.body.offsetWidth"}));
-            h.run_for(120);
+            let shot = h.call(Some(&session), "Page.captureScreenshot", json!({}));
+            assert!(shot["result"]["data"].as_str().is_some_and(|d| !d.is_empty()), "{shot}");
+            while h.browser.host().pending_layout_loads() != 0 {
+                assert!(Instant::now() < deadline, "document {n}: a layout load is still in flight");
+                h.run_for(10);
+            }
         }
         let hits = hits.lock().unwrap();
         let twice: Vec<_> = (0..50).filter(|n| hits.get(&format!("/c{n}.css")).copied().unwrap_or(0) != 1).collect();
@@ -8238,7 +8245,8 @@ mod screenshot {
                               <input type=image referrerpolicy=no-referrer src=/button.png>\
                               <input type=image src=/plain-button.png referrerpolicy=origin>\
                               <video poster=/poster.png referrerpolicy=no-referrer></video>\
-                              <video poster=/plain-poster.png></video>"
+                              <video poster=/plain-poster.png></video>\
+                              <img src=/img.png referrerpolicy=no-referrer>"
                                 .to_vec(),
                         )
                     } else {
@@ -8259,7 +8267,7 @@ mod screenshot {
         h.page("Page.enable", json!({}));
         h.page("Page.navigate", json!({"url": format!("http://{address}/page.html")}));
         let deadline = Instant::now() + Duration::from_secs(10);
-        while seen.lock().unwrap().len() < 4 {
+        while seen.lock().unwrap().len() < 5 {
             assert!(Instant::now() < deadline, "the images were not all requested: {:?}", seen.lock().unwrap());
             h.run_for(10);
         }
@@ -8271,13 +8279,210 @@ mod screenshot {
         let page = format!("http://{address}/page.html");
         let origin = format!("http://{address}/");
         // Every request of each carries the element's policy's Referer (the first request of an image
-        // button went out without the attribute, with the document's full URL); a poster is requested
-        // once. (An image the layout asks for again after the page's own request ended is a second
-        // request, as an `<img>`'s is: not asserted.)
+        // button went out without the attribute, with the document's full URL); the button and the
+        // poster with the attribute are requested once.
         assert!(seen["/button.png"].iter().all(|r| r.is_none()), "{seen:?}");
+        // (As many requests as an `<img>` of the same page has: this harness's layout asks again for an image
+        // whose first request ended, an `<img>`'s too; the served binary makes one for each.)
+        assert_eq!(seen["/button.png"].len(), seen["/img.png"].len(), "the button is requested as an <img> is: {seen:?}");
         assert!(seen["/plain-button.png"].iter().all(|r| r.as_deref() == Some(origin.as_str())), "{seen:?}");
         assert_eq!(seen["/poster.png"], [None], "{seen:?}");
         assert_eq!(seen["/plain-poster.png"], [Some(page)], "{seen:?}");
+    }
+
+    /// An import whose request ends without an answer lets go of its mark in flight, or a capture waits
+    /// its 10 s cap for a body that never comes: `window.stop()` (a failed load, which the layout does
+    /// not ask for again), a link's media that stops applying (its request goes on, its mark is let
+    /// go), `disabled`, a changed `href`, and the removal of the link or of the `<style>`; and a body that
+    /// comes late is not applied to the newer sheet. Counted at the layout slots, not by a clock; the
+    /// server never answers the imports (but one, which answers late).
+    #[test]
+    fn a_cancelled_import_leaves_no_layout_load_in_flight() {
+        use std::collections::HashMap;
+        use std::io::{Read, Write};
+        use std::sync::{Arc, Mutex};
+        let hits: Arc<Mutex<HashMap<String, usize>>> = Arc::default();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let counter = hits.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let counter = counter.clone();
+                std::thread::spawn(move || {
+                    let mut request = Vec::new();
+                    let mut chunk = [0; 1024];
+                    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match stream.read(&mut chunk) {
+                            Ok(n) if n > 0 => request.extend_from_slice(&chunk[..n]),
+                            _ => return,
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&request).into_owned();
+                    let path = text.split_whitespace().nth(1).unwrap_or("/").to_owned();
+                    *counter.lock().unwrap().entry(path.clone()).or_default() += 1;
+                    let (kind, body) = match path.as_str() {
+                        // The imports that never answer (for the test's length).
+                        p if p.starts_with("/hang") => {
+                            std::thread::sleep(Duration::from_secs(30));
+                            ("text/css", ".x { color: red }".to_owned())
+                        }
+                        // The one that answers late, with a colour the newer sheet must keep out.
+                        "/late.css" => {
+                            std::thread::sleep(Duration::from_millis(2500));
+                            *counter.lock().unwrap().entry("/late-sent".to_owned()).or_default() += 1;
+                            ("text/css", ".x { color: red }".to_owned())
+                        }
+                        "/p-hang.css" => ("text/css", "@import url(/hang-link.css);".to_owned()),
+                        "/p-late.css" => ("text/css", "@import url(/late.css);".to_owned()),
+                        "/p-ok.css" => ("text/css", ".x { color: green }".to_owned()),
+                        p if p.starts_with("/doc-link") => {
+                            let sheet = if p.contains("late") { "/p-late.css" } else { "/p-hang.css" };
+                            ("text/html", format!("<!doctype html><link id=L rel=stylesheet href={sheet}><p class=x id=x>x</p>"))
+                        }
+                        "/doc-style" => (
+                            "text/html",
+                            "<!doctype html><style id=S>@import url(/hang-style.css);</style><p class=x id=x>x</p>".to_owned(),
+                        ),
+                        _ => ("text/plain", String::new()),
+                    };
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.write_all(body.as_bytes());
+                });
+            }
+        });
+        let mut h = Harness::new();
+        h.page("Page.enable", json!({}));
+        let session = h.session.clone();
+        let run = |h: &mut Harness, expression: &str| -> Value {
+            let r = h.call(Some(&session), "Runtime.evaluate", json!({"expression": expression, "returnByValue": true}));
+            r["result"]["result"]["value"].clone()
+        };
+        // (A document's import in flight: the server was asked, and its mark is up.)
+        let in_flight = |h: &mut Harness, path: &str| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while hits.lock().unwrap().get(path).copied().unwrap_or(0) == 0 || h.browser.host().pending_layout_loads() == 0 {
+                assert!(Instant::now() < deadline, "{path}: never in flight");
+                h.run_for(10);
+            }
+        };
+        let settled = |h: &mut Harness, what: &str| {
+            // The layout reads and a capture: neither is held by a slot that nobody answers.
+            let session = h.session.clone();
+            h.call(Some(&session), "Runtime.evaluate", json!({"expression": "document.body.offsetWidth"}));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while h.browser.host().pending_layout_loads() != 0 {
+                assert!(Instant::now() < deadline, "{what}: a layout load is still marked in flight");
+                h.run_for(10);
+            }
+        };
+        let cases: [(&str, &str, &str); 6] = [
+            ("/doc-link-stop", "/hang-link.css", "window.stop()"),
+            ("/doc-link-media", "/hang-link.css", "document.getElementById('L').media = 'print'"),
+            ("/doc-link-disabled", "/hang-link.css", "document.getElementById('L').disabled = true"),
+            ("/doc-link-href", "/hang-link.css", "document.getElementById('L').href = '/p-ok.css'"),
+            ("/doc-link-remove", "/hang-link.css", "document.getElementById('L').remove()"),
+            ("/doc-style", "/hang-style.css", "document.getElementById('S').remove()"),
+        ];
+        for (document, import, mutation) in cases {
+            hits.lock().unwrap().clear();
+            h.page("Page.navigate", json!({"url": format!("http://{address}{document}")}));
+            in_flight(&mut h, import);
+            run(&mut h, mutation);
+            settled(&mut h, mutation);
+            let shot = h.call(Some(&session), "Page.captureScreenshot", json!({}));
+            assert!(shot["result"]["data"].as_str().is_some_and(|d| !d.is_empty()), "{mutation}: {shot}");
+        }
+        // A body that arrives late is not applied to the newer sheet: the link is repointed while its import
+        // is in flight; the old import answers (red) after the new sheet (green) applied.
+        hits.lock().unwrap().clear();
+        h.page("Page.navigate", json!({"url": format!("http://{address}/doc-link-late")}));
+        in_flight(&mut h, "/late.css");
+        run(&mut h, "document.getElementById('L').href = '/p-ok.css'");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while run(&mut h, "getComputedStyle(document.getElementById('x')).color") != json!("rgb(0, 128, 0)") {
+            assert!(Instant::now() < deadline, "the new sheet never applied");
+            h.run_for(20);
+        }
+        // (Until the server has sent the old import's body, and a moment for it to be taken, were it to be.)
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while hits.lock().unwrap().get("/late-sent").copied().unwrap_or(0) == 0 {
+            assert!(Instant::now() < deadline, "the old import was never answered");
+            h.run_for(20);
+        }
+        h.run_for(200);
+        assert_eq!(run(&mut h, "getComputedStyle(document.getElementById('x')).color"), json!("rgb(0, 128, 0)"), "the late body of the old import");
+        assert_eq!(h.browser.host().pending_layout_loads(), 0);
+    }
+
+    /// An import answered with another type than CSS is requested once (the page's request, which the
+    /// layout takes as a failure; Chrome makes one request, the layout made a second).
+    #[test]
+    fn an_import_answered_with_another_type_is_requested_once() {
+        use std::collections::HashMap;
+        use std::io::{Read, Write};
+        use std::sync::{Arc, Mutex};
+        let hits: Arc<Mutex<HashMap<String, usize>>> = Arc::default();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let counter = hits.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let counter = counter.clone();
+                std::thread::spawn(move || {
+                    let mut request = Vec::new();
+                    let mut chunk = [0; 1024];
+                    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match stream.read(&mut chunk) {
+                            Ok(n) if n > 0 => request.extend_from_slice(&chunk[..n]),
+                            _ => return,
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&request).into_owned();
+                    let path = text.split_whitespace().nth(1).unwrap_or("/").to_owned();
+                    *counter.lock().unwrap().entry(path.clone()).or_default() += 1;
+                    let (kind, body) = match path.as_str() {
+                        "/doc.html" => (
+                            "text/html",
+                            "<!doctype html><style>@import url(/plain.css); @import url(/missing.css);</style><p>x</p>".to_owned(),
+                        ),
+                        "/plain.css" => ("text/plain", "p { color: red }".to_owned()),
+                        _ => ("text/plain", String::new()),
+                    };
+                    let status = if path == "/missing.css" { "404 Not Found" } else { "200 OK" };
+                    let head = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.write_all(body.as_bytes());
+                });
+            }
+        });
+        let mut h = Harness::new();
+        h.page("Page.enable", json!({}));
+        h.page("Page.navigate", json!({"url": format!("http://{address}/doc.html")}));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while hits.lock().unwrap().get("/plain.css").copied().unwrap_or(0) == 0 {
+            assert!(Instant::now() < deadline, "the import was never requested");
+            h.run_for(10);
+        }
+        let session = h.session.clone();
+        h.call(Some(&session), "Runtime.evaluate", json!({"expression": "document.body.offsetWidth"}));
+        let shot = h.call(Some(&session), "Page.captureScreenshot", json!({}));
+        assert!(shot["result"]["data"].as_str().is_some_and(|d| !d.is_empty()), "{shot}");
+        while h.browser.host().pending_layout_loads() != 0 {
+            assert!(Instant::now() < deadline, "a layout load is still in flight");
+            h.run_for(10);
+        }
+        let hits = hits.lock().unwrap();
+        assert_eq!(hits["/plain.css"], 1, "{hits:?}");
+        assert_eq!(hits["/missing.css"], 1, "{hits:?}");
     }
 
     /// The load event waits for the CSS images the document still references: once the only

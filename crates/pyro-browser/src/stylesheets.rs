@@ -50,8 +50,11 @@ struct StyleImports {
     /// Blocks the parser's scripts while pending (HTML "contributes a
     /// script-blocking style sheet").
     script_blocking: bool,
-    /// Dropping one stops its request.
+    /// Dropping one stops its request (and lets go of its mark in flight).
     cancels: Vec<Option<ResourceCancellation>>,
+    /// The layout slots this sheet's fetches marked in flight (key, generation of the mark): failed
+    /// by `window.stop()` (`Browser::abort_style_imports`), let go when its media stop applying.
+    marks: Vec<(pyro_dom::layout::LayoutBodyKey, u64)>,
     /// The sheet is a `<link rel=stylesheet>`'s: any import that fails or is not CSS, however
     /// deep, makes its event `error` (as browsers do for links).
     link: bool,
@@ -89,6 +92,18 @@ impl Stylesheets {
             self.bytes -= sheet.bytes;
             // Dropping the cancellation handle stops the native request.
         }
+    }
+    /// A link's imports no longer wanted (its sheet is replaced, disabled or gone): their fetches are
+    /// cancelled and their marks in flight let go (dropping the handles does both).
+    fn drop_link_imports(&mut self, node: NodeId) -> bool {
+        if self.style_imports.get(&node).is_some_and(|e| e.link) {
+            return self.style_imports.remove(&node).is_some_and(|e| e.script_blocking);
+        }
+        false
+    }
+    /// `window.stop()`: the imports being fetched, for the caller to fail and cancel.
+    fn abort_imports(&mut self) -> Vec<(NodeId, StyleImports)> {
+        std::mem::take(&mut self.style_imports).into_iter().collect()
     }
 }
 impl Page {
@@ -196,8 +211,17 @@ impl Browser {
         };
         let Some(((url, shown_href), crossorigin, integrity, referrer_policy)) = config else {
             drop(state);
-            self.doc_mut(page).expect("page").stylesheets.remove(node);
+            // (Its imports go with it: cancelled, their marks in flight let go, `release_pending`.)
+            let blocked_scripts = {
+                let mut doc = self.doc_mut(page).expect("page");
+                doc.stylesheets.remove(node);
+                doc.stylesheets.drop_link_imports(node)
+            };
             bindings.unblock_rendering(node);
+            if blocked_scripts {
+                // (Its imports blocked the parser's scripts: they go on.)
+                self.queue_stylesheets_changed(page, loader.clone());
+            }
             // No longer a stylesheet link: its next sheet is a new object at its own location.
             bindings.set_sheet_href(node, None);
             remove_sheet(&bindings, node);
@@ -211,11 +235,32 @@ impl Browser {
                 .get(&node)
                 .is_some_and(|s| s.url == url && s.crossorigin == crossorigin && s.integrity == integrity)
         {
+            // pyro: an unchanged sheet whose media no longer match applies nothing: what its imports
+            // marked in flight is let go (their requests go on, and give their bodies when they come),
+            // so the layout, which meets them in the sheet's text, is not held for a sheet it does not use.
+            let applies = {
+                let dom = bindings.dom.borrow();
+                let media = owner_media(&dom, node);
+                media.is_empty() || pyro_dom::media::matches(&media, &bindings.viewport())
+            };
+            if !applies {
+                let slots = self.layout_bodies(page.page);
+                drop(state);
+                if let (Some(slots), Some(mut doc)) = (slots, self.doc_mut(page)) {
+                    if let Some(imports) = doc.stylesheets.style_imports.get_mut(&node) {
+                        for (key, generation) in std::mem::take(&mut imports.marks) {
+                            slots.release_pending(&key, Some(generation));
+                        }
+                    }
+                }
+            }
             return;
         }
         drop(state);
         let mut guard = self.doc_mut(page).expect("page");
         let sheets = &mut guard.stylesheets;
+        // (A replaced sheet's imports: cancelled, their marks let go.)
+        sheets.drop_link_imports(node);
         let replacing = sheets.entries.contains_key(&node);
         sheets.remove(node);
         if !replacing && sheets.entries.len() >= MAX_SHEETS {
@@ -413,6 +458,7 @@ impl Browser {
                         failed: false,
                         script_blocking,
                         cancels: Vec::new(),
+                        marks: Vec::new(),
                         link: true,
                     },
                 );
@@ -575,6 +621,7 @@ impl Browser {
                     failed: false,
                     script_blocking,
                     cancels: Vec::new(),
+                    marks: Vec::new(),
                     link: false,
                 },
             );
@@ -592,6 +639,35 @@ impl Browser {
         }
         self.style_imports_settled(page, &loader, node);
         true
+    }
+
+    /// `window.stop()`: every import still being fetched is cancelled (HTML "stop loading"), its mark in
+    /// flight let go, and what it blocked goes on.
+    pub(crate) fn abort_style_imports(&mut self, page: FrameKey) {
+        let Some(mut doc) = self.doc_mut(page) else { return };
+        let aborted = doc.stylesheets.abort_imports();
+        let bindings = doc.main_frame.page_dom.clone();
+        drop(doc);
+        let slots = self.layout_bodies(page.page);
+        for (node, imports) in aborted {
+            // A cancelled load is a failed one for the layout, which meets the import in the sheet's text
+            // and must not ask for it again (a capture would wait for that second request).
+            if let Some(slots) = &slots {
+                for (key, generation) in &imports.marks {
+                    slots.fail_request(key, Some(*generation));
+                }
+            }
+            let blocked = imports.script_blocking;
+            drop(imports);
+            if let Some(bindings) = &bindings {
+                bindings.unblock_rendering(node);
+            }
+            if blocked {
+                if let Some(loader) = self.doc(page).map(|d| d.main_frame.loader_id.clone()) {
+                    self.queue_stylesheets_changed(page, loader);
+                }
+            }
+        }
     }
 
     /// Fetches one sheet a `<style>`'s sheet imports, `depth` imports deep;
@@ -638,7 +714,8 @@ impl Browser {
         let request_key = pyro_dom::cssom::imported_sheet_key(parent, &pyro_dom::cssom::import_key(&url, &import));
         let document_origin = self.doc(page).map(|p| p.main_frame.origin.clone()).unwrap_or_else(|| "null".into());
         // pyro: the layout body key of the request as sent (set below, once it is built).
-        let layout_key: Rc<std::cell::RefCell<Option<pyro_dom::layout::LayoutBodyKey>>> = Rc::default();
+        // (With the generation of its mark in flight, `SubresourceBodies::start_request`.)
+        let layout_key: Rc<std::cell::RefCell<Option<(pyro_dom::layout::LayoutBodyKey, Option<u64>)>>> = Rc::default();
         let finish_layout_key = layout_key.clone();
         let finish = move |b: &mut Browser, result: Result<Resource, String>| {
             let layout_key = finish_layout_key.borrow_mut().take();
@@ -704,22 +781,33 @@ impl Browser {
         // pyro: this request is the import's one: marked in flight before it is queued or sent, so the
         // document's layout, which meets the same import in the sheet's text, does not make a second
         // request for it (it waits for this body, `Browser::provide_layout_body`).
-        if request.url.starts_with("http") {
-            if let Some(bodies) = self.layout_bodies(page.page) {
-                bodies.start(&key);
-            }
-        }
-        *layout_key.borrow_mut() = Some(key);
+        let started = if request.url.starts_with("http") {
+            // (A mark a cancelled load failed is started again: a sheet added after `window.stop()` loads.)
+            self.layout_bodies(page.page).and_then(|bodies| bodies.start_request(&key).or_else(|| bodies.restart_failed(&key)))
+        } else {
+            None
+        };
+        let mark = Some((key.clone(), started));
+        *layout_key.borrow_mut() = Some((key.clone(), started));
         let cancel = self.fetch_document_resource(page, &resource_loader, request, Box::new(finish));
+        // pyro: a request that ends without an answer (its handle dropped: `window.stop()`, the sheet's
+        // media, href, `disabled` or removal, a navigation, a newer generation) lets its mark go, or the
+        // layout would wait for a body that never comes (a capture waits its 10 s cap): the same start
+        // only, never a newer one's.
+        let cancel = match (cancel, started, self.layout_bodies(page.page)) {
+            (Some(cancel), Some(generation), Some(bodies)) => {
+                Some(cancel.on_cancel(move || bodies.release_pending(&key, Some(generation))))
+            }
+            (cancel, ..) => cancel,
+        };
         if let Some(mut doc) = self.doc_mut(page) {
-            if let Some(slot) = doc
-                .stylesheets
-                .style_imports
-                .get_mut(&node)
-                .filter(|e| e.generation == generation)
-                .and_then(|e| e.cancels.get_mut(index))
-            {
-                *slot = cancel;
+            if let Some(entry) = doc.stylesheets.style_imports.get_mut(&node).filter(|e| e.generation == generation) {
+                if let (Some(generation), Some((key, _))) = (started, mark.as_ref()) {
+                    entry.marks.push((key.clone(), generation));
+                }
+                if let Some(slot) = entry.cancels.get_mut(index) {
+                    *slot = cancel;
+                }
             }
         }
     }
@@ -740,20 +828,27 @@ impl Browser {
         environment: &str,
         result: Result<Resource, String>,
         request_key: &str,
-        // pyro: the layout body key of the request as sent (`layout_key_of`).
-        layout_key: Option<pyro_dom::layout::LayoutBodyKey>,
+        // pyro: the layout body key of the request as sent (`layout_key_of`), with its mark's generation.
+        layout_key: Option<(pyro_dom::layout::LayoutBodyKey, Option<u64>)>,
     ) {
         let ok = result.as_ref().is_ok_and(|r| (200..300).contains(&r.status));
+        let css_ok: bool;
         {
-            let Some(mut doc) = self.doc_mut(page).filter(|p| &p.main_frame.loader_id == loader) else { return };
+            let Some(mut doc) = self.doc_mut(page).filter(|p| &p.main_frame.loader_id == loader) else {
+                // (The document is gone or another one: its mark in flight is let go.)
+                if let (Some((key, started)), Some(bodies)) = (layout_key.as_ref(), self.layout_bodies(page.page)) {
+                    bodies.release_pending(key, *started);
+                }
+                return;
+            };
             let quirks = doc.main_frame.page_dom.as_ref().is_some_and(|b| b.dom.borrow().is_quirks_mode(b.document()));
             let document_url = doc.main_frame.url.clone();
             let Some(entry) = doc.stylesheets.style_imports.get_mut(&node).filter(|e| e.generation == generation)
             else {
                 // (A stale import: its mark in flight is let go, for a later ask to start it again.)
                 drop(doc);
-                if let (Some(key), Some(bodies)) = (layout_key.as_ref(), self.layout_bodies(page.page)) {
-                    bodies.release_pending(key);
+                if let (Some((key, started)), Some(bodies)) = (layout_key.as_ref(), self.layout_bodies(page.page)) {
+                    bodies.release_pending(key, *started);
                 }
                 return;
             };
@@ -766,6 +861,7 @@ impl Browser {
             let css = result.as_ref().is_ok_and(|r| stylesheet_mime_ok(r, quirks, &document_url));
             // A `<style>`'s own import also fails on a type that is not CSS (a text/plain sheet).
             entry.failed |= if entry.link { !ok || !css } else { (!ok || !css) && depth == 1 };
+            css_ok = css;
         }
         if let Some(r) = result.as_ref().ok().filter(|r| ok && r.mime.eq_ignore_ascii_case("text/css")) {
             let (text, encoding) = pyro_dom::cssom::decode_stylesheet(&r.body, r.charset.as_deref(), &[environment]);
@@ -778,7 +874,7 @@ impl Browser {
             // again (they read `file:` and `data:` URLs themselves), decoded
             // (they cannot know its environment encoding).
             // (Not a modified import's: the layouts key its request apart, by its modifiers.)
-            if let Some(layout_key) = layout_key.filter(|_| url.starts_with("http")) {
+            if let Some((layout_key, _)) = layout_key.filter(|_| url.starts_with("http")) {
                 self.provide_layout_body(page, layout_key, pyro_dom::layout::LayoutBody {
                     image_lease: None,
                     bytes: std::sync::Arc::new(pyro_dom::cssom::stylesheet_utf8_bytes(&text)),
@@ -795,11 +891,12 @@ impl Browser {
                     self.fetch_style_import(page, loader, node, generation, nested, depth + 1, &r.url, r.referrer_policy, request_key, encoding);
                 }
             }
-        } else if let (Some(key), Some(bodies)) = (layout_key.filter(|_| url.starts_with("http")), self.layout_bodies(page.page)) {
-            // pyro: a request that failed is a failure the layout's ask for it finds (it does not ask
-            // the network again); one that answered with another type than text/css is let go (the
-            // layout takes it as it always did: a quirks-mode document uses it).
-            if ok { bodies.release_pending(&key) } else { bodies.fail(&key) }
+        } else if let (Some((key, started)), Some(bodies)) = (layout_key.filter(|_| url.starts_with("http")), self.layout_bodies(page.page)) {
+            // pyro: a request that failed, or answered with a type the page rejected (not CSS, and no
+            // quirks-mode exception), is a failure the layout's ask for it finds: it does not ask the
+            // network again (Chrome makes one request). An answer of another type a quirks-mode
+            // document uses is let go, for the layout to take as it always did.
+            if ok && css_ok { bodies.release_pending(&key, started) } else { bodies.fail_request(&key, started) }
         }
         if self.style_imports_settled(page, loader, node) {
             // As in Chromium, the parser goes on before the event fires.

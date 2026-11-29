@@ -1079,6 +1079,12 @@ impl EngineHost {
         browser.document_images(pid).keys().any(|client| bodies.any_pending(client, |_| true))
     }
 
+    /// pyro: how many layout loads of the pages' documents are marked in flight (tests: a cancelled
+    /// import leaves none, which a capture would wait the 10 s cap for).
+    pub fn pending_layout_loads(&self) -> usize {
+        self.thread.browser.pending_layout_loads()
+    }
+
     /// pyro: how many times a PDF wait was parked on this connection (a wait parks again only after
     /// a fetch ended).
     pub fn pdf_parks(&self) -> u64 {

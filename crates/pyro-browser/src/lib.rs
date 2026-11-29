@@ -1938,6 +1938,11 @@ impl Browser {
         }
     }
 
+    /// pyro: how many layout loads (images, fonts, imported sheets) of every page are marked in flight.
+    pub fn pending_layout_loads(&self) -> usize {
+        self.pages.iter().map(|p| p.frames.layout_bodies.pending_count()).sum()
+    }
+
     /// pyro: the sub-resource bodies `page`'s documents' layouts fetched (their own fetches of
     /// CSS images, imported sheets and fonts), which a renderer of the page uses as they are.
     pub fn layout_bodies(&self, page: PageId) -> Option<std::sync::Arc<pyro_dom::layout::SubresourceBodies>> {

@@ -409,19 +409,29 @@ pub trait ResourceLoader {
 
 /// Browser-thread cancellation of an in-flight resource. Custom loaders may
 /// return this from `fetch_cancellable`; ordinary `fetch` remains unchanged.
-pub struct ResourceCancellation(Option<Box<dyn FnOnce()>>);
+pub struct ResourceCancellation(Option<Box<dyn FnOnce()>>, Option<Box<dyn FnOnce()>>);
 impl ResourceCancellation {
     pub fn new(cancel: impl FnOnce() + 'static) -> Self {
-        Self(Some(Box::new(cancel)))
+        Self(Some(Box::new(cancel)), None)
+    }
+    /// pyro: also runs `hook` when this is dropped armed (the request ended without an answer:
+    /// cancelled); never once disarmed (it was answered).
+    pub(crate) fn on_cancel(mut self, hook: impl FnOnce() + 'static) -> Self {
+        self.1 = Some(Box::new(hook));
+        self
     }
     pub fn disarm(mut self) {
         self.0.take();
+        self.1.take();
     }
 }
 impl Drop for ResourceCancellation {
     fn drop(&mut self) {
         if let Some(cancel) = self.0.take() {
             cancel();
+            if let Some(hook) = self.1.take() {
+                hook();
+            }
         }
     }
 }
@@ -5874,6 +5884,8 @@ impl Browser {
         state.main_frame.dom_content_loaded = true;
         state.main_frame.loaded = true;
         drop(state);
+        // HTML "stop loading": the imports of the document's sheets still being fetched are cancelled.
+        self.abort_style_imports(page);
         self.sync_root(page.page);
         // No load event comes: what waited for it is fetched now.
         self.start_dictionary_fetches(page);

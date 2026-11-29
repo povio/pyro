@@ -573,11 +573,31 @@ impl SubresourceBodies {
 
     /// pyro: forgets the load of `key` that is marked in flight when whoever marked it will not
     /// answer (a stale import): the next ask starts it again. A body or a failure stays.
-    pub fn release_pending(&self, key: &LayoutBodyKey) {
+    /// With `generation`, only the mark of that start (`start_request`): a newer one of the same key stays.
+    pub fn release_pending(&self, key: &LayoutBodyKey, generation: Option<u64>) {
         let mut slots = locked(&self.slots);
-        if matches!(slots.get(key), Some(Slot::Pending(_))) {
+        if matches!(slots.get(key), Some(Slot::Pending(id)) if generation.is_none_or(|expected| expected == *id)) {
             slots.remove(key);
         }
+    }
+
+    /// pyro: marks `key` in flight again when its load FAILED (a cancelled one: `window.stop()`), for a new
+    /// request of the page's to answer; `None` for any other state (a body, a load in flight).
+    pub fn restart_failed(&self, key: &LayoutBodyKey) -> Option<u64> {
+        let mut slots = locked(&self.slots);
+        if !matches!(slots.get(key), Some(Slot::Failed)) {
+            return None;
+        }
+        slots.remove(key);
+        let generation = self.next_request.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        slots.insert(key.clone(), Slot::Pending(generation));
+        Some(generation)
+    }
+
+    /// How many loads are marked in flight, whichever document's (tests: a cancelled import leaves none).
+    pub fn pending_count(&self) -> usize {
+        let slots = locked(&self.slots);
+        slots.other.iter().chain(slots.images.iter().map(|(k, slot)| (k, &slot.state))).filter(|(_, slot)| matches!(slot, Slot::Pending(_))).count()
     }
 
     /// `key`'s response arrived and passed its checks: its body, final URL, tainting and status,
