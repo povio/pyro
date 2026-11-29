@@ -273,7 +273,10 @@ impl Dom {
     }
 
     pub(crate) fn resource_kind(&self, idx: u32) -> Option<ResourceKind> {
-        let e = self.n(idx).element()?;
+        let Some(e) = self.n(idx).element() else {
+            // An `xml-stylesheet` processing instruction is a stylesheet owner like a link.
+            return self.is_xml_stylesheet_pi(idx).then_some(ResourceKind::Stylesheet);
+        };
         if e.name.ns == ns!(svg) && e.name.local == local_name!("script") {
             return Some(ResourceKind::Script);
         }
@@ -613,6 +616,12 @@ impl Dom {
 
     pub(crate) fn resources_after_text(&mut self, text_node: u32) {
         if !self.resources.enabled {
+            return;
+        }
+        // CSSOM / xml-stylesheet: a processing instruction's data changed, so what it links did
+        // (as a link's `href` change: the loader compares and fetches again).
+        if self.is_xml_stylesheet_pi(text_node) && self.connected_for_resources(text_node) {
+            self.push_resource(text_node, ResourceKind::Stylesheet, ResourceReason::AttrChanged);
             return;
         }
         let p = self.n(text_node).parent;

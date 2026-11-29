@@ -1234,7 +1234,57 @@ pub fn parse_document(dom: &mut Dom, url: &str, source: &str, content_type: &str
     document
 }
 
+/// What an `<?xml-stylesheet ...?>` processing instruction says about its style sheet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PiStylesheet {
+    /// The `href` pseudo-attribute, as written (resolved against the document by the loader).
+    pub href: String,
+    pub title: String,
+    pub media: String,
+    /// The `charset` pseudo-attribute: the sheet's environment encoding before its document's.
+    pub charset: String,
+    /// `alternate="yes"`.
+    pub alternate: bool,
+}
+
 impl Dom {
+    /// The style sheet link of `node` when it is an `xml-stylesheet` processing instruction that
+    /// links a CSS sheet (Associating Style Sheets with XML documents 1.0 and Chromium's
+    /// `ProcessingInstruction::CheckStyleSheet`): a child of the document, with an `href` that is
+    /// not a fragment-only reference (which would name an embedded sheet) and a `type` that is
+    /// absent, empty or `text/css`. HTML documents do not process them (their parser makes a comment).
+    pub fn pi_stylesheet(&self, node: NodeId) -> Option<PiStylesheet> {
+        let i = self.check(node).ok()?;
+        if !self.is_xml_stylesheet_pi(i) {
+            return None;
+        }
+        let NodeKind::ProcessingInstruction(pi) = &self.n(i).kind else { return None };
+        let attributes = crate::node::parse_pi_attributes(&pi.data)?;
+        let get = |name: &str| attributes.iter().find(|(key, _)| key == name).map(|(_, value)| value.as_str());
+        let href = get("href").filter(|href| !href.is_empty() && !href.starts_with('#'))?;
+        if get("type").is_some_and(|ty| !ty.is_empty() && !ty.trim().eq_ignore_ascii_case("text/css")) {
+            return None;
+        }
+        Some(PiStylesheet {
+            href: href.to_owned(),
+            title: get("title").unwrap_or_default().to_owned(),
+            media: get("media").unwrap_or_default().trim().to_owned(),
+            charset: get("charset").unwrap_or_default().trim().to_owned(),
+            alternate: get("alternate").is_some_and(|v| v.trim() == "yes"),
+        })
+    }
+
+    /// Whether node `i` is an `xml-stylesheet` processing instruction child of an XML document: the
+    /// owner of a style sheet if its data says so ([`Dom::pi_stylesheet`]; the loader decides, so a
+    /// change of the data that invalidates it drops the sheet). O(1): `resource_kind` asks it of
+    /// every node a subtree scan visits.
+    pub(crate) fn is_xml_stylesheet_pi(&self, i: u32) -> bool {
+        let n = self.n(i);
+        matches!(&n.kind, NodeKind::ProcessingInstruction(pi) if &*pi.target == "xml-stylesheet")
+            && n.parent != NIL
+            && matches!(&self.n(n.parent).kind, NodeKind::Document(d) if d.kind == DocumentKind::Xml)
+    }
+
     /// DOM "locate a namespace" (`lookupNamespaceURI`).
     pub fn lookup_namespace_uri(&self, node: NodeId, prefix: Option<&str>) -> crate::DomResult<Option<&str>> {
         let prefix = prefix.filter(|value| !value.is_empty());
@@ -1404,6 +1454,38 @@ mod fragment_tests {
         assert!(!bad(r#"<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" ""><html/>"#));
         assert!(!bad(r#"<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "x"><html/>"#));
         assert!(!bad(r#"<!DOCTYPE html SYSTEM "x"><html/>"#));
+    }
+
+    #[test]
+    fn xml_stylesheet_instruction_describes_its_sheet() {
+        let mut dom = Dom::new();
+        let source = "<?xml-stylesheet href=\"a.css?q=&#xE5;\" media=\" screen \" title=\"T\" alternate=\"yes\" charset=\"x\"?><r><?xml-stylesheet href=\"b.css\"?></r>";
+        let doc = parse_document(&mut dom, "about:blank", source, "text/xml");
+        let pi = dom.first_child(doc).unwrap().unwrap();
+        let sheet = dom.pi_stylesheet(pi).unwrap();
+        assert_eq!(
+            sheet,
+            PiStylesheet {
+                href: "a.css?q=\u{e5}".into(),
+                title: "T".into(),
+                media: "screen".into(),
+                charset: "x".into(),
+                alternate: true
+            }
+        );
+        // Only a child of the document links a sheet.
+        let root = dom.document_element(doc).unwrap().unwrap();
+        assert!(dom.pi_stylesheet(dom.first_child(root).unwrap().unwrap()).is_none());
+        let kind = |attributes: &str| {
+            let mut dom = Dom::new();
+            let doc = parse_document(&mut dom, "about:blank", &format!("<?xml-stylesheet {attributes}?><r/>"), "text/xml");
+            dom.pi_stylesheet(dom.first_child(doc).unwrap().unwrap()).is_some()
+        };
+        assert!(kind(r#"href="a" type="text/css""#));
+        assert!(kind(r#"href="a" type="""#));
+        assert!(!kind(r#"href="a" type="text/xsl""#));
+        assert!(!kind(r##"href="#embedded""##));
+        assert!(!kind(r#"type="text/css""#));
     }
 }
 

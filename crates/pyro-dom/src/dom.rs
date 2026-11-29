@@ -4261,7 +4261,17 @@ impl Dom {
 
     pub(crate) fn sheet_outside_preferred_set(&self, owner: NodeId) -> bool {
         let Ok(node) = self.node(owner) else { return false };
-        let Some(element) = node.element() else { return false };
+        let Some(element) = node.element() else {
+            // An `xml-stylesheet` processing instruction: the same rules, from its pseudo-attributes.
+            let Some(sheet) = self.pi_stylesheet(owner) else { return false };
+            let title = Some(sheet.title.as_str()).filter(|title| !title.is_empty());
+            let preferred = self.doc_data(node.owner_doc).preferred_sheet_name.as_deref();
+            return if sheet.alternate {
+                title.is_none() || title != preferred
+            } else {
+                title.is_some() && preferred.is_some() && title != preferred
+            };
+        };
         if !element.is_html() || !matches!(&*element.name.local, "style" | "link")
             || !node.in_document_tree() || element.link_explicitly_enabled {
             return false;

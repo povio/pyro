@@ -606,6 +606,10 @@ pub fn hashchange(page: &Rc<PageDom>, old_url: &str, new_url: &str) {
 /// `load` / `error` of a script, stylesheet, image or iframe element. Call
 /// from a separate task (the loader decides scheduling).
 pub fn resource_loaded(page: &Rc<PageDom>, el: NodeId, ok: bool) {
+    // An `xml-stylesheet` processing instruction's sheet has no load or error event (no element).
+    if page.dom.borrow().node_type(el).is_ok_and(|ty| ty == pyro_dom::NodeType::ProcessingInstruction) {
+        return;
+    }
     crate::input::fire_simple(page, el, if ok { "load" } else { "error" }, false, false);
 }
 

@@ -272,6 +272,9 @@ enum Step {
     Enter(u32, Scope),
     /// An adopted sheet, as a `<style>` element of that key.
     Adopted(u64, std::rc::Rc<str>),
+    /// pyro: the sheet of an `xml-stylesheet` processing instruction, as a `<style>` element of that
+    /// key (the node's own) with the instruction's `media`.
+    PiSheet(u64, std::rc::Rc<str>, String),
     Close,
     /// Text standing for element `.0`'s children.
     Synthetic(u32, String, TextKind),
@@ -617,6 +620,29 @@ impl Dom {
         }
     }
 
+    /// Pushes the `<style>` steps of the document's `xml-stylesheet` processing instructions that
+    /// have a sheet (`style_text` gives its text), so they render in document order ahead of
+    /// everything in the document element: a processing instruction is in the prolog, before the
+    /// root, so its sheet comes first in the cascade, as in Chrome.
+    fn push_pi_sheets(&self, stack: &mut Vec<Step>, opts: &RenderHtml<'_>, doc: u32) {
+        if doc == NIL || !matches!(self.n(doc).kind, NodeKind::Document(_)) {
+            return;
+        }
+        let mut sheets = Vec::new();
+        for c in self.child_idx_iter(doc) {
+            if !self.is_xml_stylesheet_pi(c) {
+                continue;
+            }
+            let id = self.id_of(c);
+            let Some(sheet) = self.pi_stylesheet(id) else { continue };
+            let Some(text) = (opts.style_text)(id).filter(|text| !text.is_empty()) else { continue };
+            sheets.push((render_key(id), std::rc::Rc::<str>::from(text), sheet.media));
+        }
+        for (key, text, media) in sheets.into_iter().rev() {
+            stack.push(Step::PiSheet(key, text, media));
+        }
+    }
+
     /// The render walk over the subtrees of `roots` (in order), outside any
     /// shadow tree. `root` is the document element (whose rendered children
     /// end with the document's adopted sheets), `NIL` when not walked.
@@ -652,6 +678,19 @@ impl Dom {
                 Step::Adopted(key, text) => {
                     let name = QualName::new(None, ns!(html), markup5ever::local_name!("style"));
                     sink.open(key, "style", &name, &[], false, false);
+                    sink.text(key | SYNTHETIC_TEXT, &text, TextKind::Style);
+                    sink.close("style");
+                    continue;
+                }
+                Step::PiSheet(key, text, media) => {
+                    let name = QualName::new(None, ns!(html), markup5ever::local_name!("style"));
+                    let media_attr = [RAttr {
+                        name: Cow::Owned(QualName::new(None, ns!(), "media".into())),
+                        value: Cow::Borrowed(media.as_str()),
+                        valueless: false,
+                    }];
+                    let attrs: &[RAttr<'_>] = if media.is_empty() { &[] } else { &media_attr };
+                    sink.open(key, "style", &name, attrs, false, false);
                     sink.text(key | SYNTHETIC_TEXT, &text, TextKind::Style);
                     sink.close("style");
                     continue;
@@ -1041,6 +1080,9 @@ impl Dom {
                             self.push_adopted(&mut stack, opts, self.n(n).parent, &mut emitted);
                         }
                         push_children(&mut stack, self.child_idx_iter(n).collect(), scope);
+                        if n == root {
+                            self.push_pi_sheets(&mut stack, opts, self.n(n).parent);
+                        }
                     }
                 }
             }
@@ -1059,6 +1101,11 @@ impl Dom {
         let d = self.check(doc).ok()?;
         // (User-agent shadow trees too: their nodes are not in the render tree.)
         if self.shadow_root_count() != 0 || opts.mark.is_some() || opts.adopted.is_some() {
+            return None;
+        }
+        // The sheets of `xml-stylesheet` instructions are rendered as `<style>`s in the document
+        // element, which a delta of its children would not list (as adopted sheets): the whole tree.
+        if self.child_idx_iter(d).any(|c| self.is_xml_stylesheet_pi(c)) {
             return None;
         }
         let mut changed: Vec<u32> = Vec::new();

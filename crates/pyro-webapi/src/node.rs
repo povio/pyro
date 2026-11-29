@@ -977,6 +977,8 @@ impl JsClass for ProcessingInstruction {
     type Parent = CharacterData;
     fn define(def: &mut ClassDef<Self>) {
         def.getter("target", |s, n| Ok(s.string(&n.page().dom.borrow().node_name(n.id).js()?)));
+        // LinkStyle: the sheet of an `xml-stylesheet` instruction (null for any other, and until loaded).
+        def.getter("sheet", crate::css::element_sheet);
         // `new ProcessingInstruction(target, data = "")` (DOM): as `createProcessingInstruction`
         // on the current document.
         def.constructor(1, |s, nt, a| {
