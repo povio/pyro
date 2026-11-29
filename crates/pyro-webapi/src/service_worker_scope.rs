@@ -770,7 +770,8 @@ fn respond_head(job: &mut FetchJob, info: &crate::response::RespondInfo, relay: 
     // A navigation's document is at the request's URL, whatever URL list the worker's response has
     // (a script's, a cache's, a same-origin network response's, a redirected one's): the URL, the base
     // URL and the origin of the document are the ones it was asked for (Chrome).
-    if navigation {
+    // (An opaque redirect is not a document: its own URL is what its `Location` is relative to.)
+    if navigation && kind != ResponseKind::OpaqueRedirect {
         url = None;
     }
     let (mime, charset) = headers
