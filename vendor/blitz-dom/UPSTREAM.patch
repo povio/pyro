@@ -9850,7 +9850,7 @@ diff --git a/packages/blitz-dom/src/layout/anchor.rs b/packages/blitz-dom/src/la
 new file mode 100644
 --- /dev/null
 +++ b/packages/blitz-dom/src/layout/anchor.rs
-@@ -0,0 +1,544 @@
+@@ -0,0 +1,549 @@
 +use crate::{BaseDocument, Node};
 +use stylo_taffy::{CopyStyleGetters, WritingModeExt};
 +use euclid::default::{Point3D, Transform3D};
@@ -10282,8 +10282,13 @@ new file mode 100644
 +    /// that sits in its layout subtree is laid out relative to `container` (css-position-3 §3).
 +    fn unhoisted_containing_block(&self, current: &Node, container: &Node) -> Option<crate::NodeId> {
 +        if current.oof_containing_block.get().is_some() { return None; }
++        // The root's own pass is the initial containing block's: it claims every absolute and fixed box left
++        // over, whatever the root element's own `position` (taffy `perform_oof_layout`, `ContainingBlockClaims::ALL`).
++        // Without this, an anchor of the root pass that sits below an in-flow `body` was measured through
++        // `body`'s offset (its margin) on the first layout: `left: anchor(right)` came out 8px too far (WPT
++        // `at-position-try-cssom`, `anchor-position-top-layer-007`).
 +        let claims = taffy::CoreStyle::is_containing_block(&container.layout_style());
-+        if !claims.for_position(current.taffy_position()) { return None; }
++        if !claims.for_position(current.taffy_position()) && container.parent != Some(self.root_node().id) { return None; }
 +        let mut at = current.layout_parent.get();
 +        for _ in 0..self.nodes.len() {
 +            let id = at?;
@@ -30482,7 +30487,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
          compute_cached_layout(self, node_id, inputs, |tree, node_id, inputs| {
              tree.compute_child_layout_internal(node_id, inputs, None)
          })
-@@ -693,22 +2867,429 @@
+@@ -693,22 +2867,441 @@
          Self: 'a;
  
      fn get_oof_item_style(&self, node_id: NodeId) -> Self::OofItemStyle<'_> {
@@ -30602,7 +30607,11 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
 +    fn oof_anchor_center(&self, id: NodeId, container: NodeId) -> taffy::Point<Option<f32>> {
 +        use style::values::specified::{align::AlignFlags,position::PositionAreaTrack};
 +        let none = taffy::Point { x:None,y:None };
-+        if !self.has_anchor_sources() { return none; }
++        // pyro: a `::before` / `::after` has its originating element as implicit anchor (css-anchor-position-1
++        // § 2.3), which needs no `anchor-name` or popover invoker: `position-area` spanning an axis centres on it
++        // (WPT `position-anchor-auto-pseudo-element-implicit-001`, `pseudo-element-implicit-anchor-center`).
++        let implicit = { let node = self.node_from_id(id); node.parent.is_some_and(|host| self.nodes[host].before() == Some(node.id) || self.nodes[host].after() == Some(node.id)) };
++        if !self.has_anchor_sources() && !implicit { return none; }
 +        let item = self.get_oof_item_style(id);
 +        let pos = item.style.get_position();
 +        let container = self.node_from_id(container);
@@ -30852,7 +30861,15 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
 +        let horizontal = if reverse { match horizontal { taffy::AlignSelf::START => taffy::AlignSelf::END, taffy::AlignSelf::END => taffy::AlignSelf::START, other => other } } else { horizontal };
 +        let dx = if !trial && axes.0 { shift.x } else { 0.0 };
 +        let dy = if !trial && axes.1 { shift.y } else { 0.0 };
-+        Some((wm.logical_size(taffy::Size { width: right-left, height: bottom-top }), wm.logical_point(taffy::Point { x:if reverse {mirror-right-dx} else {left+dx}, y:top+dy }), wm.logical_point(taffy::Point { x:horizontal, y:vertical })))
++        // The alignments above are physical (start = left/top). Taffy resolves them against the container's inline
++        // axis, which runs the other way along `x` when the container's Taffy direction is `rtl` (`direction: rtl`,
++        // or `sideways-lr` with `ltr`): flip that axis, or a box with the default alignment in a one-track area lands
++        // on the cell's far edge (css-anchor-position-1 § position-area; WPT `position-area-align-justify-wm-dir`).
++        let alignment = wm.logical_point(taffy::Point { x:horizontal, y:vertical });
++        let alignment = if stylo_taffy::WritingModeExt::direction(wm) == taffy::Direction::Rtl {
++            taffy::Point { x: match alignment.x { taffy::AlignSelf::START => taffy::AlignSelf::END, taffy::AlignSelf::END => taffy::AlignSelf::START, other => other }, y: alignment.y }
++        } else { alignment };
++        Some((wm.logical_size(taffy::Size { width: right-left, height: bottom-top }), wm.logical_point(taffy::Point { x:if reverse {mirror-right-dx} else {left+dx}, y:top+dy }), alignment))
 +    }
 +
 +    fn clear_anchor_geometry_dependencies(&mut self, node_id: NodeId) {
@@ -30915,7 +30932,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
      }
  
      fn add_hoisted_children(&mut self, node_id: NodeId, hoisted: &[NodeId]) {
-@@ -718,9 +3299,24 @@
+@@ -718,9 +3311,24 @@
              .borrow_mut()
              .extend(hoisted.iter().copied().map(dom_node_id));
          for &hoisted_id in hoisted {
@@ -30940,7 +30957,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
          }
      }
  
-@@ -732,6 +3328,148 @@
+@@ -732,6 +3340,148 @@
      }
  }
  
@@ -31089,7 +31106,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
  impl taffy::CacheTree for LayoutPassState<'_> {
      #[inline]
      fn cache_get(
-@@ -739,10 +3477,12 @@
+@@ -739,10 +3489,12 @@
          node_id: NodeId,
          inputs: &taffy::LayoutInput,
      ) -> Option<taffy::LayoutOutput> {
@@ -31106,7 +31123,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
      }
  
      #[inline]
-@@ -752,9 +3492,11 @@
+@@ -752,9 +3504,11 @@
          inputs: &taffy::LayoutInput,
          layout_output: taffy::LayoutOutput,
      ) {
@@ -31121,7 +31138,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
      }
  
      #[inline]
-@@ -782,16 +3524,256 @@
+@@ -782,16 +3536,256 @@
          self.child_layout_style(self.node_from_id(child_node_id))
      }
  
@@ -31382,7 +31399,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
      }
  }
  
-@@ -806,6 +3788,28 @@
+@@ -806,6 +3800,28 @@
      where
          Self: 'a;
  
@@ -31411,7 +31428,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
      fn get_flexbox_container_style(&self, node_id: NodeId) -> Self::FlexboxContainerStyle<'_> {
          self.get_core_container_style(node_id)
      }
-@@ -844,6 +3848,30 @@
+@@ -844,6 +3860,30 @@
              element.detailed_layout_info = DetailedLayoutInfo::Grid(Box::new(detailed_grid_info));
          }
      }
@@ -31442,7 +31459,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
  }
  
  impl RoundTree for LayoutPassState<'_> {
-@@ -852,7 +3880,19 @@
+@@ -852,7 +3892,19 @@
      }
  
      fn set_final_layout(&mut self, node_id: NodeId, layout: &Layout) {
@@ -31463,7 +31480,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
      }
  
      fn is_out_of_flow(&self, node_id: NodeId) -> bool {
-@@ -868,6 +3908,30 @@
+@@ -868,6 +3920,30 @@
      fn get_hoisted_child_id(&self, node_id: NodeId, index: usize) -> NodeId {
          taffy_node_id(self.node_from_id(node_id).hoisted_children.borrow()[index])
      }
@@ -31494,7 +31511,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
  }
  
  pub(crate) struct TaffyDebugTree<'doc>(pub(crate) &'doc BaseDocument);
-@@ -972,3 +4036,240 @@
+@@ -972,3 +4048,240 @@
          })
      }
  }
@@ -66404,7 +66421,7 @@ diff --git a/packages/blitz-dom/src/resolved_style.rs b/packages/blitz-dom/src/r
          format!(
              "matrix3d({}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {})",
              c(m.m11),
-@@ -342,6 +345,163 @@
+@@ -342,6 +345,180 @@
      /// `transform-origin`, `grid-template-rows`/`columns`) resolve to *used* values, so [`resolve`](Self::resolve) should be called
      /// before this method to ensure layout is up to date.
      pub fn resolved_style_value(&self, node_id: NodeId, property_name: &str) -> String {
@@ -66559,6 +66576,23 @@ diff --git a/packages/blitz-dom/src/resolved_style.rs b/packages/blitz-dom/src/r
 +        Some(self.physical_unrounded_layout(*child_id).size.height + if border_box { inset } else { 0.0 })
 +    }
 +
++    /// The style of the `position-try-fallbacks` option the latest layout chose for `node` (`None`: the
++    /// box's own declarations are in use).
++    /// pyro: the option the latest layout chose, also before a frame commits it (Chrome's getComputedStyle
++    /// flushes layout and reports the fallback it used).
++    fn rendered_position_try_style(&self, node_id: NodeId, node: &crate::Node, styles: &ComputedValues) -> Option<ServoArc<ComputedValues>> {
++        let rendered = if self.anchor_pending_options.contains(&node_id) {
++            self.anchor_last_option.get(&node_id).map(|(index, _)| *index)
++        } else {
++            self.anchor_rendered_options.get(&node_id).copied()
++        };
++        let index = rendered?;
++        let list = &styles.get_position().position_try_fallbacks;
++        let item = list.value.0.get(index)?;
++        let guard = self.guard.read();
++        self.stylist.resolve_position_try(styles, &style::shared_lock::StylesheetGuards::same(&guard), list.scope, node, item)
++    }
++
 +    fn resolved_style_value_with_style(
 +        &self,
 +        node_id: NodeId,
@@ -66568,15 +66602,27 @@ diff --git a/packages/blitz-dom/src/resolved_style.rs b/packages/blitz-dom/src/r
          let Some(node) = self.get_node(node_id) else {
              return String::new();
          };
-@@ -364,6 +524,7 @@
+@@ -364,6 +541,19 @@
              },
          };
  
 +        let styles = sampled_style.unwrap_or(styles);
++        // pyro: the sizing properties of an out-of-flow box with a rendered `position-try-fallbacks` option are
++        // the option's: `flip-start` swaps `width`/`height` and the `min-*`/`max-*` pairs, and an `@position-try`
++        // rule may set them (css-anchor-position-1 § try-tactic; WPT try-tactic-base, try-tactic-sizing).
++        let option_style = if matches!(property_name, "min-width" | "min-height" | "max-width" | "max-height")
++            && !styles.get_position().position_try_fallbacks.value.0.is_empty()
++            && node.is_out_of_flow()
++        {
++            self.rendered_position_try_style(node_id, node, styles)
++        } else {
++            None
++        };
++        let styles = option_style.as_deref().unwrap_or(styles);
          let display = styles.clone_display();
          // Non-atomic inline elements are laid out as style spans within their
          // inline root's text layout rather than as boxes of their own, so their
-@@ -398,6 +559,36 @@
+@@ -398,6 +588,36 @@
          let format_used_px = |px: f32| format_px(px / zoom);
  
          // Layout-dependent "used value" special cases
@@ -66613,7 +66659,7 @@ diff --git a/packages/blitz-dom/src/resolved_style.rs b/packages/blitz-dom/src/r
          match property_name {
              // Shorthands of longhands that resolve to used values
              "margin" | "margin-block" | "margin-inline" | "padding" | "padding-block"
-@@ -466,7 +657,7 @@
+@@ -466,7 +686,7 @@
              "width" | "height" if has_layout_box => {
                  // Used value: the layout size interpreted according to `box-sizing`
                  // (border-box size for `border-box`, content-box size for `content-box`)
@@ -66622,7 +66668,7 @@ diff --git a/packages/blitz-dom/src/resolved_style.rs b/packages/blitz-dom/src/r
                  let border_box = styles.get_position().box_sizing == BoxSizing::BorderBox;
                  let size = if property_name == "width" {
                      if border_box {
-@@ -493,6 +684,21 @@
+@@ -493,6 +713,21 @@
                  // Used value: the margin resolved by layout (percentages and
                  // `auto` margins resolved to lengths)
                  let layout = node.final_layout();
@@ -66644,7 +66690,7 @@ diff --git a/packages/blitz-dom/src/resolved_style.rs b/packages/blitz-dom/src/r
                  let margin = match property_name {
                      "margin-top" => layout.margin.top,
                      "margin-right" => layout.margin.right,
-@@ -620,7 +826,23 @@
+@@ -620,7 +855,11 @@
                              let cb_width = pl.size.width - pl.border.left - pl.border.right;
                              let cb_height = pl.size.height - pl.border.top - pl.border.bottom;
  
@@ -66652,24 +66698,12 @@ diff --git a/packages/blitz-dom/src/resolved_style.rs b/packages/blitz-dom/src/r
 +                            // The rendered `position-try-fallbacks` option replaces the box's own
 +                            // declarations (css-anchor-position-1 § 5: getComputedStyle reports the
 +                            // fallback style in use).
-+                            // pyro: the option the latest layout chose, also before a frame commits it (Chrome's
-+                            // getComputedStyle flushes layout and reports the fallback it used).
-+                            let rendered = if self.anchor_pending_options.contains(&node_id) {
-+                                self.anchor_last_option.get(&node_id).map(|(index, _)| *index)
-+                            } else {
-+                                self.anchor_rendered_options.get(&node_id).copied()
-+                            };
-+                            let try_style = rendered.and_then(|index| {
-+                                let list = &styles.get_position().position_try_fallbacks;
-+                                let item = list.value.0.get(index)?;
-+                                let guard = self.guard.read();
-+                                self.stylist.resolve_position_try(styles, &style::shared_lock::StylesheetGuards::same(&guard), list.scope, node, item)
-+                            });
++                            let try_style = self.rendered_position_try_style(node_id, node, styles);
 +                            let pos_styles = try_style.as_deref().unwrap_or(styles).get_position();
                              let (inset, basis) = match property_name {
                                  "top" => (&pos_styles.top, cb_height),
                                  "bottom" => (&pos_styles.bottom, cb_height),
-@@ -631,6 +853,12 @@
+@@ -631,6 +870,12 @@
                              if let Some(value) = resolve_inset(inset, basis) {
                                  return format_used_px(value);
                              }
@@ -66682,7 +66716,7 @@ diff --git a/packages/blitz-dom/src/resolved_style.rs b/packages/blitz-dom/src/r
  
                              let layout = node.final_layout();
                              let margin_box_top =
-@@ -641,11 +869,17 @@
+@@ -641,11 +886,17 @@
                                  layout.margin.left + layout.size.width + layout.margin.right;
                              let margin_box_height =
                                  layout.margin.top + layout.size.height + layout.margin.bottom;
@@ -66704,7 +66738,7 @@ diff --git a/packages/blitz-dom/src/resolved_style.rs b/packages/blitz-dom/src/r
                                  _ => unreachable!(),
                              };
                              return format_used_px(used);
-@@ -673,23 +907,40 @@
+@@ -673,23 +924,40 @@
                      return format_px(0.0);
                  }
              }

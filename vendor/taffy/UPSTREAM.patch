@@ -10023,7 +10023,7 @@ index bb954acf..a07ad780 100644
  }
  
 diff --git a/src/compute/oof.rs b/src/compute/oof.rs
-index 2c6179a4..7e8cae12 100644
+index 2c6179a4..6f8deda0 100644
 --- a/src/compute/oof.rs
 +++ b/src/compute/oof.rs
 @@ -23,7 +23,9 @@ use crate::{AxisStaticEdge, BoxSizing, Direction};
@@ -10534,11 +10534,47 @@ index 2c6179a4..7e8cae12 100644
          _ => {
              let measured_size = tree.measure_child_size_both(
                  candidate.node,
-@@ -702,14 +1016,44 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
+@@ -702,14 +1016,80 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
                  SizingMode::ContentSize,
                  Line::FALSE,
              );
 -            known_dimensions.unwrap_or(measured_size)
++            // pyro: an `anchor-size()` minimum or maximum of one axis of a replaced box with a natural ratio (an
++            // `<img>`) reaches the other axis through that ratio, so the box scales uniformly instead of being clamped
++            // on one axis alone: the measure above saw the box's own style, where `anchor-size()` resolves to nothing
++            // (CSS 2.1 § 10.4 with the resolved minimum/maximum; Chrome; WPT `anchor-size-replaced-001`). The measured
++            // size is the natural one here: no size was given in either axis.
++            let natural = measured_size.width > 0.0 && measured_size.height > 0.0
++                && is_replaced && aspect_ratio.is_none() && known_dimensions.width.is_none() && known_dimensions.height.is_none();
++            if let (true, Some(([_, min, max], _))) = (natural, sizes) {
++                let ratio = measured_size.width / measured_size.height;
++                let width_to_height = |width: f32| (width - box_sizing_adjustment.width).max(0.0) / ratio + box_sizing_adjustment.height;
++                let height_to_width = |height: f32| (height - box_sizing_adjustment.height).max(0.0) * ratio + box_sizing_adjustment.width;
++                if min.width.is_some() && min.height.is_none() {
++                    if let Some(width) = min_size.width {
++                        let height = width_to_height(width);
++                        min_size.height = Some(min_size.height.map_or(height, |own| own.max(height)));
++                    }
++                }
++                if min.height.is_some() && min.width.is_none() {
++                    if let Some(height) = min_size.height {
++                        let width = height_to_width(height);
++                        min_size.width = Some(min_size.width.map_or(width, |own| own.max(width)));
++                    }
++                }
++                if max.width.is_some() && max.height.is_none() {
++                    if let Some(width) = max_size.width {
++                        let height = width_to_height(width);
++                        max_size.height = Some(max_size.height.map_or(height, |own| own.min(height)));
++                    }
++                }
++                if max.height.is_some() && max.width.is_none() {
++                    if let Some(height) = max_size.height {
++                        let width = height_to_width(height);
++                        max_size.width = Some(max_size.width.map_or(width, |own| own.min(width)));
++                    }
++                }
++            }
 +            if is_table {
 +                // pyro: a table's `height` is a minimum (its rows make it taller; grid.rs lays it out so)
 +                Size {
@@ -10581,7 +10617,7 @@ index 2c6179a4..7e8cae12 100644
          parent_size: area_size.map(Some),
          available_space,
          sizing_mode: SizingMode::ContentSize,
-@@ -719,6 +1063,10 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
+@@ -719,6 +1099,10 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
      };
      before_layout(tree, &layout_input);
      let mut layout_output = tree.compute_child_layout(candidate.node, layout_input);
@@ -10592,7 +10628,7 @@ index 2c6179a4..7e8cae12 100644
  
      // Resolve auto margins <https://www.w3.org/TR/css-position-3/#abspos-margins>
      let horizontal_margin = horizontal.resolve_margins(final_size.width);
-@@ -731,17 +1079,27 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
+@@ -731,17 +1115,27 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
      };
  
      // Align the margin box within the IMCB <https://www.w3.org/TR/css-position-3/#abspos-alignment>
@@ -10625,7 +10661,7 @@ index 2c6179a4..7e8cae12 100644
  
      let layout = Layout {
          order: candidate.order,
-@@ -756,14 +1114,14 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
+@@ -756,14 +1150,14 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
      };
      tree.set_unrounded_layout(candidate.node, &layout);
  
@@ -10642,7 +10678,7 @@ index 2c6179a4..7e8cae12 100644
  }
  
  /// Perform final layout on the out-of-flow candidates for which the current node is the
-@@ -801,7 +1159,24 @@ pub(crate) fn perform_oof_layout(
+@@ -801,7 +1195,24 @@ pub(crate) fn perform_oof_layout(
      #[cfg_attr(not(feature = "content_size"), allow(unused_variables))] reversed: Point<bool>,
      hoisted: &mut Vec<NodeId>,
      unclaimed: &mut OofCandidates,
@@ -10667,7 +10703,7 @@ index 2c6179a4..7e8cae12 100644
      #[cfg_attr(not(feature = "content_size"), allow(unused_mut))]
      let mut absolute_overflow_rect = Rect::ZERO;
      #[cfg(feature = "content_size")]
-@@ -828,7 +1203,8 @@ pub(crate) fn perform_oof_layout(
+@@ -828,7 +1239,8 @@ pub(crate) fn perform_oof_layout(
      // to the work list (Blink-style re-sweep).
      let mut worklist: Vec<OofCandidate> = Vec::new();
      for candidate in candidates {
@@ -10677,7 +10713,7 @@ index 2c6179a4..7e8cae12 100644
              worklist.push(*candidate);
          } else {
              unclaimed.push(*candidate);
-@@ -851,17 +1227,22 @@ pub(crate) fn perform_oof_layout(
+@@ -851,17 +1263,22 @@ pub(crate) fn perform_oof_layout(
              overflow,
              #[cfg(feature = "content_size")]
              contain,
@@ -10711,7 +10747,7 @@ index 2c6179a4..7e8cae12 100644
          let location = layout.location;
          let final_size = layout.size;
  
-@@ -871,7 +1252,7 @@ pub(crate) fn perform_oof_layout(
+@@ -871,7 +1288,7 @@ pub(crate) fn perform_oof_layout(
          if !surfaced.is_empty() {
              surfaced.translate(location);
              for surfaced_candidate in surfaced.iter() {
@@ -10720,7 +10756,7 @@ index 2c6179a4..7e8cae12 100644
                      worklist.push(*surfaced_candidate);
                  } else {
                      unclaimed.push(*surfaced_candidate);
-@@ -900,7 +1281,7 @@ pub(crate) fn perform_oof_layout(
+@@ -900,7 +1317,7 @@ pub(crate) fn perform_oof_layout(
  
  #[cfg(test)]
  mod tests {
@@ -10729,7 +10765,7 @@ index 2c6179a4..7e8cae12 100644
      use crate::geometry::{Line, Point, Rect, Size};
      use crate::style::AlignmentSafety;
      use crate::tree::{AxisStaticAlign, AxisStaticEdge, AxisStaticPosition};
-@@ -963,6 +1344,38 @@ mod tests {
+@@ -963,6 +1380,38 @@ mod tests {
          assert_eq!(resolve_x(sp_x, 120.0, NO_MARGIN), -10.0);
      }
  
