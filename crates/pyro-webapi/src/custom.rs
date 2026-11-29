@@ -824,6 +824,11 @@ pub(crate) fn document_page(page: &Rc<PageDom>, doc: NodeId) -> Option<Rc<PageDo
     if page.document() == doc {
         return Some(page.clone());
     }
+    sibling_document_page(page, doc)
+}
+
+/// The bindings of the window that displays `doc`, another document of `page`'s frame tree.
+pub(crate) fn sibling_document_page(page: &PageDom, doc: NodeId) -> Option<Rc<PageDom>> {
     let realm = page.main_world_realm()?;
     let scope = realm.scope().ok()?;
     page.sibling_realms(&scope).iter().find_map(|sibling| {
