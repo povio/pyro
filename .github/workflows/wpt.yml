@@ -404,7 +404,8 @@ jobs:
   # some of those fallbacks with no job noticing (dynamic import nonces and event handler imports, 2026-11-23). This
   # job builds the browser against the system framework and gates the pages where the two differ most: script
   # elements and modules, event handlers and iframes (about 620 pages, about 2 minutes at --jobs 4), against
-  # bench/wpt/baseline-system-jsc.json, bootstrapped from this job's `wpt-system-jsc-baseline` artifact.
+  # bench/wpt/baseline-system-jsc.json, which does not exist yet: until it does the job only reports (see the step
+  # "Report that there is no baseline yet").
   wpt-system-jsc:
     needs: prepare
     if: ${{ !cancelled() && !failure() && inputs.suites != 'reftest' && inputs.suites != 'crashtest' }}
@@ -522,9 +523,29 @@ jobs:
             fi
           fi
           bun bench/wpt/gate.mjs check "${gate[@]}" wpt-system-jsc.json --summary "$GITHUB_STEP_SUMMARY" "${args[@]}"
+      # Report-only until bench/wpt/baseline-system-jsc.json exists: with no baseline `check` only reports (verdict
+      # "bootstrap") and this job passes. This run is restricted to PAGES, and `gate.mjs update` refuses to start a
+      # baseline from a restricted run ("a new baseline needs full runs over every page"), so the baseline cannot come
+      # from this job: it is one full run of the system build (`gate.mjs run --full --dirs all`, no --match), updated
+      # with `gate.mjs update --baseline bench/wpt/baseline-system-jsc.json`, committed separately (bench/wpt/README.md,
+      # "The system JavaScriptCore"). Once it exists this job gates PAGES against it and refreshes it as the others do.
+      - name: Report that there is no baseline yet
+        if: ${{ !cancelled() && steps.check.outputs.verdict == 'bootstrap' }}
+        run: |
+          {
+            echo
+            echo "**Report only:** there is no \`bench/wpt/baseline-system-jsc.json\`, so nothing here gates. This run covers only the pages above, and a baseline cannot start from a restricted run: it needs one full system-JavaScriptCore run (\`gate.mjs run --full\`, no \`--dirs\`/\`--match\`), committed separately. The results of this run are the \`wpt-system-jsc-results\` artifact."
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && steps.check.outputs.verdict == 'bootstrap' }}
+        with:
+          name: wpt-system-jsc-results
+          path: wpt-system-jsc.json
+          retention-days: 30
+          overwrite: true
       - name: Refresh the baseline
         id: refresh
-        if: ${{ !cancelled() && contains(fromJSON('["pass", "stale", "bootstrap", "rebaseline"]'), steps.check.outputs.verdict) }}
+        if: ${{ !cancelled() && contains(fromJSON('["pass", "stale", "rebaseline"]'), steps.check.outputs.verdict) }}
         run: |
           bun bench/wpt/gate.mjs update --baseline bench/wpt/baseline-system-jsc.json --flaky bench/wpt/flaky-system-jsc.json \
             wpt-system-jsc.json --out baseline-system-jsc.json

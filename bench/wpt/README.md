@@ -222,6 +222,15 @@ stop. Reftests, crashtests and the client job stay on lp-m1.
 with the reason, in `platform-split.json` (`{ "<url>": "<reason>" }`); `--strict` fails on any that is not, so
 moving the gate never drops coverage silently.
 
+## The system JavaScriptCore
+
+wpt.yml `wpt-system-jsc` builds the browser with `PYRO_JSC=system` (the macOS standard archives and the npm Intel
+browser link the system framework, without the patches) and runs the pages where the two linkages differ most
+(`html/semantics/scripting-1`, `html/webappapis/scripting`, the-iframe-element; about 620 pages). It only reports
+until `baseline-system-jsc.json` exists: a baseline must come from one full system-JSC run (`gate.mjs run --full`,
+no `--dirs`/`--match`, every page twice), updated with `gate.mjs update --baseline bench/wpt/baseline-system-jsc.json`
+and committed separately, because `update` cannot start a baseline from the job's restricted run.
+
 ## Before making it a required check
 
 The gate's false failures come from pages whose results depend on load. `flaky.json` started with the six such pages
