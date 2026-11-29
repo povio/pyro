@@ -1615,6 +1615,19 @@ fn mouse_offset(e: &EventData) -> (f64, f64) {
     if !layout.is_visible(&dom, el) {
         return (x, y);
     }
+    // CSSOM View: inside an `<svg>`, the position is relative to the outermost `<svg>` (a shape or
+    // text has no CSS box of its own; a `<foreignObject>`'s HTML content begins again; WPT cssom-view
+    // `mouseEvent-offsetXY-svg`).
+    let is_svg = |node| dom.element(node).is_ok_and(|e| e.name.ns == markup5ever::ns!(svg));
+    let mut el = el;
+    if is_svg(el) {
+        while let Some(parent) = dom.parent_element(el).ok().flatten() {
+            if !is_svg(parent) || dom.element(el).is_ok_and(|e| &*e.name.local == "foreignObject") {
+                break;
+            }
+            el = parent;
+        }
+    }
     let rect = layout.bounding_client_rect(&dom, el);
     (x - rect.left() - layout.client_left(&dom, el), y - rect.top() - layout.client_top(&dom, el))
 }

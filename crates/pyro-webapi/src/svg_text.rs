@@ -285,6 +285,13 @@ impl pyro_dom::svg_geometry::TextCells for PageTextCells {
         }
         cells
     }
+
+    fn bbox(&self, dom: &Dom, layout: &Layout, el: NodeId) -> Option<pyro_dom::layout::Rect> {
+        let page = self.page.upgrade()?;
+        let laid = layout_of(&page, dom, layout, el);
+        let (from, to) = laid.range(el);
+        laid.bbox(from, to)
+    }
 }
 
 /// Whether a `<textPath>` of the text `root` has its `path` or `startOffset` animated.

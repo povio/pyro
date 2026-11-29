@@ -134,6 +134,13 @@ pub fn client_bounds(dom: &Dom, style: &StyleEngine, el: NodeId, svg: NodeId, vi
     Some(to_client(dom, style, b, el, svg, viewport))
 }
 
+/// `rect`, a box in `el`'s user space (a text's glyph cells), mapped as [`client_bounds`] maps `el`'s own.
+pub fn client_rect_of(dom: &Dom, style: &StyleEngine, rect: Rect, el: NodeId, svg: NodeId, viewport: (f64, f64)) -> Rect {
+    let mut b = Bounds::point(rect.x, rect.y);
+    b.add(rect.x + rect.width, rect.y + rect.height);
+    to_client(dom, style, b, el, svg, viewport)
+}
+
 /// The box of the `clipPath` that `el`'s `clip-path` names, mapped as [`client_bounds`] maps `el`'s
 /// own (its user space is the clip's). None without one.
 pub fn clip_client_bounds(dom: &Dom, style: &StyleEngine, el: NodeId, svg: NodeId, viewport: (f64, f64)) -> Option<Rect> {
@@ -713,6 +720,11 @@ pub struct TextCell {
 pub trait TextCells {
     /// The cells of `text`'s characters, in document order (none for a text that is not rendered).
     fn cells(&self, dom: &Dom, layout: &crate::layout::Layout, text: NodeId) -> Vec<TextCell>;
+    /// The union of the glyph cells of the `<text>` or `<tspan>` `el` (what `getBBox()` reports),
+    /// in its user space; `None` when it has none or the source cannot tell.
+    fn bbox(&self, _dom: &Dom, _layout: &crate::layout::Layout, _el: NodeId) -> Option<Rect> {
+        None
+    }
 }
 
 /// [`TextCells`] with the layout it is asked under.

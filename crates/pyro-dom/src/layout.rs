@@ -2417,15 +2417,34 @@ impl Layout {
         }
         let Ok(mut cur) = dom.check(el) else { return (0.0, 0.0) };
         let (mut dx, mut dy) = (0.0, 0.0);
+        // pyro: an absolutely (fixed) positioned box is scrolled only by the scroll containers from
+        // its containing block up: one between them does not move it (CSSOM View
+        // `getBoundingClientRect`; WPT cssom-view `getBoundingClientRect-scroll`, where a fixed
+        // box in a will-change: transform stage is moved by that stage alone).
+        let mut escaping = Some(self.position_of(dom, el)).filter(|p| matches!(p, Position::Absolute | Position::Fixed));
         loop {
             let parent = dom.n(cur).parent;
             if parent == NIL {
                 return (dx, dy);
             }
-            if let Some(&(x, y)) = self.element_scroll.get(&dom.id_of(parent)) {
-                let (kx, ky) = self.scroller_scale(dom, dom.id_of(parent), (x, y));
-                dx += x as f64 * kx;
-                dy += y as f64 * ky;
+            let parent_id = dom.id_of(parent);
+            let held = match escaping {
+                None => true,
+                Some(out_of_flow) => {
+                    let c = self.computed(dom, parent_id);
+                    if out_of_flow == Position::Fixed { c.contains_fixed } else { c.contains_absolute }
+                }
+            };
+            if held {
+                if let Some(&(x, y)) = self.element_scroll.get(&parent_id) {
+                    let (kx, ky) = self.scroller_scale(dom, parent_id, (x, y));
+                    dx += x as f64 * kx;
+                    dy += y as f64 * ky;
+                }
+                if escaping.is_some() {
+                    // (The containing block, itself out of flow: its own is looked for next.)
+                    escaping = Some(self.position_of(dom, parent_id)).filter(|p| matches!(p, Position::Absolute | Position::Fixed));
+                }
             }
             cur = parent;
         }
@@ -2645,10 +2664,16 @@ impl Layout {
             (b.client_width - b.padding[LEFT] - b.padding[RIGHT]).max(0.0),
             (b.client_height - b.padding[TOP] - b.padding[BOTTOM]).max(0.0),
         );
-        let inner = if clip {
-            crate::svg_geometry::clip_client_bounds(dom, &self.style, el, svg, viewport)?
-        } else {
-            crate::svg_geometry::client_bounds(dom, &self.style, el, svg, viewport)?
+        // A `<text>` or `<tspan>` is the union of its characters' glyph cells from the text layout
+        // (the shaped advances: what `getBBox()` reports), not the estimate of the bounds of its string
+        // (CSSOM View; WPT cssom-view `cssom-getBoundingClientRect-003`).
+        let text_box = (!clip && dom.element(el).ok().is_some_and(|e| matches!(&*e.name.local, "text" | "tspan")))
+            .then(|| self.text_cells.as_deref().and_then(|cells| cells.bbox(dom, self, el)))
+            .flatten();
+        let inner = match text_box {
+            Some(rect) => crate::svg_geometry::client_rect_of(dom, &self.style, rect, el, svg, viewport),
+            None if clip => crate::svg_geometry::clip_client_bounds(dom, &self.style, el, svg, viewport)?,
+            None => crate::svg_geometry::client_bounds(dom, &self.style, el, svg, viewport)?,
         };
         Some(Rect {
             x: origin.x + left + inner.x,
