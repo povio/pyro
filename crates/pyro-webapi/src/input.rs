@@ -3584,10 +3584,13 @@ pub(crate) fn mouse_event(
         // frame's own space, truncated) though the pointer events before it kept their fractions
         // (WPT pointerevents/pointerevent_fractional_coordinates.html). Other mouse events stay.
         if matches!(ty, "click" | "auxclick" | "dblclick" | "contextmenu") {
-            f.client_x = f.client_x.floor();
-            f.client_y = f.client_y.floor();
-            f.screen_x = f.screen_x.floor();
-            f.screen_y = f.screen_y.floor();
+            // Snapped to 1/64 px first (Chrome's layout unit): a point mapped back through a
+            // frame's transform lands a rounding error below the whole pixel it came from.
+            let whole = |v: f64| ((v * 64.0).round() / 64.0).floor();
+            f.client_x = whole(f.client_x);
+            f.client_y = whole(f.client_y);
+            f.screen_x = whole(f.screen_x);
+            f.screen_y = whole(f.screen_y);
         }
         // A physical mouse move or a boundary crossing changes no button.
         // MouseEvent uses 0 here; PointerEvent reserves -1 for this case.

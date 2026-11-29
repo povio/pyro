@@ -143,7 +143,7 @@ fn xhtml_template_contents_are_reachable_through_content() {
              [t instanceof HTMLTemplateElement, t.childElementCount, t.content.firstChild.localName, t.content.ownerDocument !== x, \
               t.innerHTML, t.outerHTML].join('|')"
         ),
-        "true|0|test|true|<test></test>|<template xmlns=\"http://www.w3.org/1999/xhtml\"><test></test></template>"
+        "true|0|test|true|<test xmlns=\"http://www.w3.org/1999/xhtml\"></test>|<template xmlns=\"http://www.w3.org/1999/xhtml\"><test></test></template>"
     );
     assert_eq!(
         eval(
