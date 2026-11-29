@@ -8,6 +8,56 @@ use anyrender::filters::component_transfer::{
 };
 use anyrender::filters::{Filter, FilterEffect, color_transformation::ColorMatrix};
 
+/// pyro (SECURITY): the `filter` list of the element `node_id` as it may apply. A `filter` that
+/// names an SVG `<filter>` (`url()`) is not applied at all (the CSS functions beside it neither)
+/// to an element that holds, in its subtree, a frame whose document the embedder may not read: one
+/// of another origin than its parent's, or sandboxed without `allow-same-origin`, or one that itself
+/// holds such a frame. An SVG filter graph can feed a frame's pixels into `feImage`, a displacement
+/// map or a lighting map, and reshape them as the embedder chooses (Chromium's SVG filter
+/// security change; WPT svg/styling `svg-filter-render-*-frame`, which render the frame as if the
+/// element had no filter: checked in Chrome, `blur(5px) url(#f)` on a sandboxed frame draws it
+/// sharp). Nothing is asked of a page without a frame (`sub_document_node_ids` is empty) or of a
+/// filter list without a `url()`.
+pub(crate) fn applicable_filters<'a>(dom: &BaseDocument, node_id: blitz_dom::NodeId, filters: &'a [StyloFilter]) -> &'a [StyloFilter] {
+    if filters.iter().any(|f| matches!(f, StyloFilter::Url(_))) && holds_unreadable_frame(dom, node_id) {
+        &[]
+    } else {
+        filters
+    }
+}
+
+/// Whether the subtree of `node_id` (inclusive; the DOM children and the box tree's, which differ
+/// for slotted content) has a frame element that [`frame_exposes_foreign_document`].
+fn holds_unreadable_frame(dom: &BaseDocument, node_id: blitz_dom::NodeId) -> bool {
+    let frames = dom.sub_document_node_ids();
+    if frames.is_empty() {
+        return false;
+    }
+    let within = |mut id: blitz_dom::NodeId, up: &dyn Fn(&Node) -> Option<blitz_dom::NodeId>| loop {
+        if id == node_id {
+            return true;
+        }
+        match dom.get_node(id).and_then(up) {
+            Some(parent) => id = parent,
+            None => return false,
+        }
+    };
+    frames.into_iter().any(|frame| {
+        (within(frame, &|node| node.parent) || within(frame, &|node| node.layout_parent.get()))
+            && frame_exposes_foreign_document(dom, frame)
+    })
+}
+
+/// Whether the frame element `frame_id` of `dom` shows a document that is not the origin of `dom`
+/// (an opaque origin, a sandbox, another scheme/host/port), or one with such a frame in turn.
+fn frame_exposes_foreign_document(dom: &BaseDocument, frame_id: blitz_dom::NodeId) -> bool {
+    let Some(element) = dom.get_node(frame_id).and_then(|node| node.element_data()) else { return false };
+    let Some(document) = element.sub_doc_data() else { return false };
+    let document = document.inner();
+    !crate::render::Privacy::same_origin_frame(dom, &document, element)
+        || document.sub_document_node_ids().into_iter().any(|inner| frame_exposes_foreign_document(&document, inner))
+}
+
 /// pyro: the filter in device pixels: lengths are CSS px, and the layers the filter is applied
 /// to are drawn in device pixels (`scale` of them per CSS px) without a scale in their transform.
 /// `current_color` is the element's `color`, which a `drop-shadow()` without one has. A `url()`

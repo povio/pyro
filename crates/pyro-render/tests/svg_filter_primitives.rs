@@ -390,3 +390,26 @@ fn a_transparent_flood_is_a_flood() {
     assert_eq!(pixel(&img, 25, 25), WHITE, "moved away");
     assert_eq!(pixel(&img, 75, 25), GREEN);
 }
+
+/// A frame the embedder may not read (here: sandboxed without `allow-same-origin`) is painted as if
+/// its element had no `filter`, whenever the list has an SVG `url()` (Chromium; WPT svg/styling
+/// `svg-filter-render-sandbox-frame`): its pixels are not fed to a filter graph. A same-origin frame
+/// is filtered as before.
+#[test]
+fn an_svg_filter_does_not_apply_to_a_sandboxed_frame() {
+    let frame = |attrs: &str, filter: &str| {
+        render(&format!(
+            "<svg width='0' height='0'><filter id='f'><feGaussianBlur stdDeviation='5'/></filter></svg>\
+             <iframe {attrs} srcdoc=\"&lt;body style='margin:0'&gt;&lt;div style='width:20px;height:20px;background:#000'&gt;&lt;/div&gt;\" \
+              style='position:absolute;left:0;top:0;border:0;width:100px;height:100px;filter:{filter}'></iframe>"
+        ))
+    };
+    // A point on the square's right edge: black when drawn sharp, about half grey when blurred.
+    let (x, y) = (19, 10);
+    assert_eq!(pixel(&frame("sandbox", "url(#f)"), x, y), [0, 0, 0]);
+    // The CSS functions beside the `url()` go with it (as Chromium draws it).
+    assert_eq!(pixel(&frame("sandbox", "blur(5px) url(#f)"), x, y), [0, 0, 0]);
+    // A CSS-only filter still applies, and so does the SVG filter to a frame of the page's origin.
+    assert_ne!(pixel(&frame("sandbox", "blur(5px)"), x, y), [0, 0, 0]);
+    assert_ne!(pixel(&frame("", "url(#f)"), x, y), [0, 0, 0]);
+}

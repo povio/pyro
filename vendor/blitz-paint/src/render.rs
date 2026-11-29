@@ -1198,6 +1198,8 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             Some(style) => &style.get_effects().filter.0,
             None => &effects.filter.0,
         };
+        // pyro (SECURITY): no SVG filter reaches a frame the embedder may not read.
+        let filter_list = crate::filters::applicable_filters(self.dom, node.id, filter_list);
 
         // pyro (lane H2): a plane of a 3D rendering context, or a plane drawn through a
         // perspective, is recorded and drawn sorted by depth (`render/three_d.rs`).
@@ -2339,7 +2341,8 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                 return None;
             }
             let opacity = style.get_effects().opacity;
-            let filter = convert_filters(&style.get_effects().filter.0, self.scale, &style.clone_color(), self.dom).map(Arc::new);
+            let filters = crate::filters::applicable_filters(self.dom, span_id, &style.get_effects().filter.0);
+            let filter = convert_filters(filters, self.scale, &style.clone_color(), self.dom).map(Arc::new);
             Some((opacity, filter))
         });
         if let Some((opacity, filter)) = effect.clone() {
@@ -6572,8 +6575,8 @@ impl ElementCx<'_, '_> {
             let owned = clip_path::owned_hoisted(self.context.dom.as_ref(), child_id);
             let style = child.primary_styles().unwrap();
             let opacity = style.get_effects().opacity;
-            let filter = convert_filters(&style.get_effects().filter.0, self.scale, &style.clone_color(), self.context.dom)
-                .map(Arc::new);
+            let filters = crate::filters::applicable_filters(self.context.dom, child_id, &style.get_effects().filter.0);
+            let filter = convert_filters(filters, self.scale, &style.clone_color(), self.context.dom).map(Arc::new);
             drop(style);
             let viewport = Rect::new(0.0, 0.0, self.context.width as f64, self.context.height as f64);
             let grouped = opacity < 1.0 || filter.is_some();
