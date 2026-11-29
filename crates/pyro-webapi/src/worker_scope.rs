@@ -720,9 +720,11 @@ fn run(mut start: WorkerStart, ready: mpsc::SyncSender<LoopHandle<WorkerLoop>>) 
         return;
     }
     let (id, shared, poster, module) = (start.id, start.shared.clone(), start.poster.clone(), start.module);
-    // A module shared worker's graph is fetched and linked before it runs:
-    // a failure there is a failure to load, not an exception of the worker.
-    let phased = module && start.shared_worker;
+    // A module worker's graph is fetched and linked before it runs (HTML "run a worker": "fetch a module
+    // worker script graph"): a failure there, a script that does not parse included, is a failure to load
+    // (a plain `error` Event at its Worker/SharedWorker, WPT workers/modules/*-parse-error-failure), not an
+    // exception of the worker. A service worker's graph keeps the one step: its registration fails with it.
+    let phased = module && start.service.is_none();
     let classic_script = !module && start.service.is_none();
     let service = start.service.as_ref().map(|s| s.version);
     // A service worker's version learns whether its script ran.

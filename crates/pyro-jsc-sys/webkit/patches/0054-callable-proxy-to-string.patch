@@ -1,0 +1,58 @@
+Pyro patch 0054: Function.prototype.toString of a callable Proxy names what the Proxy wraps.
+
+A callable Proxy printed as `function ProxyObject() { [native code] }` (the class name of the Proxy cell). Interface
+objects of the embedder (Node, WorkerLocation, ...) are Proxies over the native constructors, so String(WorkerLocation)
+did not name the interface (Chrome: `function WorkerLocation() { [native code] }`, WPT workers/Worker-location.sub.any.js)
+and nine pages of the WPT suite fail on that text. A NativeFunction may carry any name (ECMA-262 CreateBuiltinFunction
+note): the Proxy now prints the own data property `name` of its (innermost) target, and none when the target has no such
+property, as V8 prints a Proxy of a user function (`function () { [native code] }`). Nothing runs: only an own data
+property is read, no getter, no lazily made name.
+
+diff --git a/Source/JavaScriptCore/runtime/FunctionPrototype.cpp b/Source/JavaScriptCore/runtime/FunctionPrototype.cpp
+index db5cbdcedf..69fc8ae431 100644
+--- a/Source/JavaScriptCore/runtime/FunctionPrototype.cpp
++++ b/Source/JavaScriptCore/runtime/FunctionPrototype.cpp
+@@ -28,6 +28,7 @@
+ #include "IntegrityInlines.h"
+ #include "JSBoundFunction.h"
+ #include "JSCInlines.h"
++#include "ProxyObject.h"
+ 
+ namespace JSC {
+ 
+@@ -97,8 +98,33 @@ JSC_DEFINE_HOST_FUNCTION(functionProtoFuncToString, (JSGlobalObject* globalObjec
+     if (thisValue.isObject()) {
+         JSObject* object = asObject(thisValue);
+         Integrity::auditStructureID(object->structureID());
+-        if (object->isCallable())
+-            RELEASE_AND_RETURN(scope, JSValue::encode(jsMakeNontrivialString(globalObject, "function "_s, object->classInfo()->className, "() {\n    [native code]\n}"_s)));
++        if (object->isCallable()) {
++            // A callable Proxy has no name of its own (its class name is "ProxyObject"): a NativeFunction
++            // takes the name of what it wraps, the way the embedder's interface objects (Proxies over native
++            // constructors) are named, and none when that has no name data property: `function () { [native code] }`,
++            // as V8 prints a Proxy of any function.
++            String name = object->classInfo()->className;
++            if (object->type() == ProxyObjectType) {
++                name = emptyString();
++                JSObject* target = object;
++                for (unsigned depth = 0; depth < 16 && target->type() == ProxyObjectType; ++depth) {
++                    auto* proxy = uncheckedDowncast<ProxyObject>(target);
++                    if (proxy->isRevoked()) {
++                        target = nullptr;
++                        break;
++                    }
++                    target = proxy->target();
++                }
++                if (target && target->type() != ProxyObjectType) {
++                    // An own data property only: no accessor and no lazily made name runs here.
++                    if (JSValue nameValue = target->getDirect(vm, vm.propertyNames->name); nameValue && nameValue.isString()) {
++                        name = asString(nameValue)->value(globalObject);
++                        RETURN_IF_EXCEPTION(scope, { });
++                    }
++                }
++            }
++            RELEASE_AND_RETURN(scope, JSValue::encode(jsMakeNontrivialString(globalObject, "function "_s, name, "() {\n    [native code]\n}"_s)));
++        }
+     }
+ 
+     return throwVMTypeError(globalObject, scope);

@@ -340,6 +340,29 @@ fn interface_objects_report_native_source() {
     );
 }
 
+/// Patch 0054: a callable Proxy prints the name of its target's own `name` data property, not the Proxy's class name.
+#[test]
+fn interface_objects_print_their_interface_name() {
+    let (_e, r) = realm();
+    // (Only the patched JavaScriptCore names them; the system's prints `ProxyObject`.)
+    let printed = eval(&r, "String(LzBase).replace(/\\s+/g, ' ')");
+    assert!(
+        printed == "function LzBase() { [native code] }" || printed == "function ProxyObject() { [native code] }",
+        "{printed}"
+    );
+    if printed != "function ProxyObject() { [native code] }" {
+        assert_eq!(eval(&r, "String(LzLeaf).replace(/\\s+/g, ' ')"), "function LzLeaf() { [native code] }");
+        // A Proxy of a function with no name data property: no name, as V8 prints it; of a Proxy: the innermost's.
+        assert_eq!(eval(&r, "String(new Proxy(() => 1, {})).replace(/\\s+/g, ' ')"), "function () { [native code] }");
+        assert_eq!(eval(&r, "String(new Proxy(new Proxy(LzLeaf, {}), {})).replace(/\\s+/g, ' ')"), "function LzLeaf() { [native code] }");
+        // A revoked callable Proxy has no target to name: printed without one, and nothing throws.
+        assert_eq!(
+            eval(&r, "const p = Proxy.revocable(LzLeaf, {}); p.revoke(); Function.prototype.toString.call(p.proxy).replace(/\\s+/g, ' ')"),
+            "function () { [native code] }"
+        );
+    }
+}
+
 /// Index keys reach the indexed getter however script spells them (the
 /// patched JSC takes them to a numeric callback; the stock framework parses
 /// the name), and the named lookups around them stay ordinary.
