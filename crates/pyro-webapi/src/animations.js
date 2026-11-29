@@ -51,6 +51,11 @@
   const setProperty = CSSStyleDeclaration.prototype.setProperty;
   const getPropertyValue = CSSStyleDeclaration.prototype.getPropertyValue;
   const computedStyle = globalThis.getComputedStyle;
+  // A computed style is its own `CSSStyleProperties` class, not a `CSSStyleDeclaration`: the
+  // declaration's `getPropertyValue` is an illegal invocation on it. Taken from the first one
+  // read (`underlying`).
+  const getProto = Reflect.getPrototypeOf;
+  let computedGetPropertyValue;
   // An element of any realm (another document's, an iframe's): its native `nodeType`.
   const nodeType = Object.getOwnPropertyDescriptor(Node.prototype, 'nodeType').get;
   const isElement = v => {
@@ -615,7 +620,9 @@
 
   function underlying(target, prop) {
     try {
-      return apply(getPropertyValue, computedStyle(target), [prop]);
+      const cs = computedStyle(target);
+      if (computedGetPropertyValue === undefined) computedGetPropertyValue = getProto(cs).getPropertyValue;
+      return apply(computedGetPropertyValue, cs, [prop]);
     } catch {
       return '';
     }
