@@ -41,74 +41,74 @@ const NOT_CONVERTED: &[(&str, u8, &str)] = &[
     ("service_worker_scope.js", 1, "respondWith takes the response's type, status and URL from page-visible properties; the worker script itself is page code (secsweep finding 2)"),
     ("credentials.js", 2, "create/get are re-checked natively (credentials.rs harden); signal* and the immediate-mediation activation read live JSON (secsweep findings 8, 9)"),
     ("navigator_extras.js", 2, "every decision (permissions, geolocation, clipboard, client hints) is native; the glue still reads live intrinsics for page-visible data"),
-    ("rtc_peer_connection.js", 2, "the certificate's private scalar is processed with live parseInt/slice/String; the connection cap is bumped before the constructor can throw (secsweep finding 7)"),
-    ("../../pyro-browser/src/window/idle.js", 3, "its decisions (policy, permission, activation, origin) are native; the glue reads live intrinsics for data the page can see"),
-    ("audio_worklet_global.js", 3, "its decisions (policy, permission, activation, origin) are native; the glue reads live intrinsics for data the page can see"),
-    ("cookie_store/api.js", 3, "its decisions (policy, permission, activation, origin) are native; the glue reads live intrinsics for data the page can see"),
-    ("cookie_store/events.js", 3, "its decisions (policy, permission, activation, origin) are native; the glue reads live intrinsics for data the page can see"),
-    ("cookie_store/subscriptions.js", 3, "its decisions (policy, permission, activation, origin) are native; the glue reads live intrinsics for data the page can see"),
-    ("eme.js", 3, "its decisions (policy, permission, activation, origin) are native; the glue reads live intrinsics for data the page can see"),
-    ("event_source.js", 3, "its decisions (policy, permission, activation, origin) are native; the glue reads live intrinsics for data the page can see"),
-    ("fedcm.js", 3, "its decisions (policy, permission, activation, origin) are native; the glue reads live intrinsics for data the page can see"),
-    ("font_access.js", 3, "its decisions (policy, permission, activation, origin) are native; the glue reads live intrinsics for data the page can see"),
-    ("idb.js", 3, "its decisions (policy, permission, activation, origin) are native; the glue reads live intrinsics for data the page can see"),
-    ("idle_detection.js", 3, "its decisions (policy, permission, activation, origin) are native; the glue reads live intrinsics for data the page can see"),
-    ("media_devices.js", 3, "its decisions (policy, permission, activation, origin) are native; the glue reads live intrinsics for data the page can see"),
-    ("media_recorder.js", 3, "its decisions (policy, permission, activation, origin) are native; the glue reads live intrinsics for data the page can see"),
-    ("media_session.js", 3, "its decisions (policy, permission, activation, origin) are native; the glue reads live intrinsics for data the page can see"),
-    ("media_source.js", 3, "its decisions (policy, permission, activation, origin) are native; the glue reads live intrinsics for data the page can see"),
-    ("media_stream.js", 3, "its decisions (policy, permission, activation, origin) are native; the glue reads live intrinsics for data the page can see"),
-    ("observable.js", 3, "its decisions (policy, permission, activation, origin) are native; the glue reads live intrinsics for data the page can see"),
-    ("opfs/handles.js", 3, "its decisions (policy, permission, activation, origin) are native; the glue reads live intrinsics for data the page can see"),
-    ("opfs/streams.js", 3, "its decisions (policy, permission, activation, origin) are native; the glue reads live intrinsics for data the page can see"),
-    ("payment.js", 3, "its decisions (policy, permission, activation, origin) are native; the glue reads live intrinsics for data the page can see"),
-    ("pip.js", 3, "its decisions (policy, permission, activation, origin) are native; the glue reads live intrinsics for data the page can see"),
-    ("presentation.js", 3, "its decisions (policy, permission, activation, origin) are native; the glue reads live intrinsics for data the page can see"),
-    ("pressure.js", 3, "its decisions (policy, permission, activation, origin) are native; the glue reads live intrinsics for data the page can see"),
-    ("profiler.js", 3, "its decisions (policy, permission, activation, origin) are native; the glue reads live intrinsics for data the page can see"),
-    ("remote_playback.js", 3, "its decisions (policy, permission, activation, origin) are native; the glue reads live intrinsics for data the page can see"),
-    ("reporting.js", 3, "its decisions (policy, permission, activation, origin) are native; the glue reads live intrinsics for data the page can see"),
-    ("sanitizer.js", 3, "its decisions (policy, permission, activation, origin) are native; the glue reads live intrinsics for data the page can see"),
-    ("sensors.js", 3, "its decisions (policy, permission, activation, origin) are native; the glue reads live intrinsics for data the page can see"),
-    ("service_worker.js", 3, "its decisions (policy, permission, activation, origin) are native; the glue reads live intrinsics for data the page can see"),
-    ("streams.js", 3, "its decisions (policy, permission, activation, origin) are native; the glue reads live intrinsics for data the page can see"),
-    ("text_tracks.js", 3, "its decisions (policy, permission, activation, origin) are native; the glue reads live intrinsics for data the page can see"),
-    ("usb.js", 3, "its decisions (policy, permission, activation, origin) are native; the glue reads live intrinsics for data the page can see"),
-    ("wake_lock.js", 3, "its decisions (policy, permission, activation, origin) are native; the glue reads live intrinsics for data the page can see"),
-    ("web_locks.js", 3, "its decisions (policy, permission, activation, origin) are native; the glue reads live intrinsics for data the page can see"),
-    ("websocket.js", 3, "its decisions (policy, permission, activation, origin) are native; the glue reads live intrinsics for data the page can see"),
-    ("animations.js", 4, "compute only: no origin, policy or secret handling"),
-    ("audio_decoder.js", 4, "compute only: no origin, policy or secret handling"),
-    ("audio_encoder.js", 4, "compute only: no origin, policy or secret handling"),
-    ("battery.js", 4, "compute only: no origin, policy or secret handling"),
-    ("canvas2d.js", 4, "compute only: no origin, policy or secret handling"),
-    ("decoder_queue.js", 4, "compute only: no origin, policy or secret handling"),
-    ("editing_globals.js", 4, "compute only: no origin, policy or secret handling"),
-    ("font_loading.js", 4, "compute only: no origin, policy or secret handling"),
-    ("geometry_utils.js", 4, "compute only: no origin, policy or secret handling"),
-    ("image_decoder.js", 4, "compute only: no origin, policy or secret handling"),
-    ("media.js", 4, "compute only: no origin, policy or secret handling"),
-    ("media_capabilities.js", 4, "compute only: no origin, policy or secret handling"),
-    ("network_information.js", 4, "compute only: no origin, policy or secret handling"),
-    ("paint_worklet.js", 4, "compute only: no origin, policy or secret handling"),
-    ("performance_observer.js", 4, "compute only: no origin, policy or secret handling"),
-    ("pseudo_element.js", 4, "compute only: no origin, policy or secret handling"),
-    ("typed_om.js", 4, "compute only: no origin, policy or secret handling"),
-    ("video_decoder.js", 4, "compute only: no origin, policy or secret handling"),
-    ("video_encoder.js", 4, "compute only: no origin, policy or secret handling"),
-    ("video_frame.js", 4, "compute only: no origin, policy or secret handling"),
-    ("view_transition.js", 4, "compute only: no origin, policy or secret handling"),
-    ("webaudio.js", 4, "compute only: no origin, policy or secret handling"),
-    ("webnn/activations.js", 4, "compute only: no origin, policy or secret handling"),
-    ("webnn/conv.js", 4, "compute only: no origin, policy or secret handling"),
-    ("webnn/core.js", 4, "compute only: no origin, policy or secret handling"),
-    ("webnn/elementwise.js", 4, "compute only: no origin, policy or secret handling"),
-    ("webnn/linear.js", 4, "compute only: no origin, policy or secret handling"),
-    ("webnn/norm.js", 4, "compute only: no origin, policy or secret handling"),
-    ("webnn/tensor_ops.js", 4, "compute only: no origin, policy or secret handling"),
-    ("webvtt_cue.js", 4, "compute only: no origin, policy or secret handling"),
-    ("webvtt_file.js", 4, "compute only: no origin, policy or secret handling"),
-    ("worker_wire.js", 2, "compiled on the first Worker, channel or IndexedDB use, it walks values with live Object.keys / Array.isArray / JSON; the bytes and flags of a CryptoKey no longer pass through it (native WIRE_KEYS) but everything else a message holds still does"),
+    ("rtc_peer_connection.js", 2, "harness-checked (a_certificates_private_key_is_never_handed_to_a_replaced_function): the certificate keys are native now; the connection cap is still bumped before the constructor can throw (secsweep finding 7) and the glue reads live intrinsics"),
+    ("../../pyro-browser/src/window/idle.js", 3, "read, not exercised by the harness (no lazy_globals! interface): its decisions (policy, permission, activation, origin) are native; the glue reads live intrinsics for data the page can see"),
+    ("audio_worklet_global.js", 3, "read, not exercised by the harness (no lazy_globals! interface): its decisions (policy, permission, activation, origin) are native; the glue reads live intrinsics for data the page can see"),
+    ("cookie_store/api.js", 3, "read, not exercised by the harness (no lazy_globals! interface): its decisions (policy, permission, activation, origin) are native; the glue reads live intrinsics for data the page can see"),
+    ("cookie_store/events.js", 3, "read, not exercised by the harness (no lazy_globals! interface): its decisions (policy, permission, activation, origin) are native; the glue reads live intrinsics for data the page can see"),
+    ("cookie_store/subscriptions.js", 3, "read, not exercised by the harness (no lazy_globals! interface): its decisions (policy, permission, activation, origin) are native; the glue reads live intrinsics for data the page can see"),
+    ("eme.js", 3, "harness-checked (every_lazy_interface_loads_the_same_under_hostile_script): its decisions (policy, permission, activation, origin) are native; the glue reads live intrinsics for data the page can see"),
+    ("event_source.js", 3, "read, not exercised by the harness (no lazy_globals! interface): its decisions (policy, permission, activation, origin) are native; the glue reads live intrinsics for data the page can see"),
+    ("fedcm.js", 3, "read, not exercised by the harness (no lazy_globals! interface): its decisions (policy, permission, activation, origin) are native; the glue reads live intrinsics for data the page can see"),
+    ("font_access.js", 3, "harness-checked (every_lazy_interface_loads_the_same_under_hostile_script): its decisions (policy, permission, activation, origin) are native; the glue reads live intrinsics for data the page can see"),
+    ("idb.js", 3, "harness-checked (every_lazy_interface_loads_the_same_under_hostile_script): its decisions (policy, permission, activation, origin) are native; the glue reads live intrinsics for data the page can see"),
+    ("idle_detection.js", 3, "read, not exercised by the harness (no lazy_globals! interface): its decisions (policy, permission, activation, origin) are native; the glue reads live intrinsics for data the page can see"),
+    ("media_devices.js", 3, "read, not exercised by the harness (no lazy_globals! interface): its decisions (policy, permission, activation, origin) are native; the glue reads live intrinsics for data the page can see"),
+    ("media_recorder.js", 3, "harness-checked (every_lazy_interface_loads_the_same_under_hostile_script): its decisions (policy, permission, activation, origin) are native; the glue reads live intrinsics for data the page can see"),
+    ("media_session.js", 3, "harness-checked (every_lazy_interface_loads_the_same_under_hostile_script): its decisions (policy, permission, activation, origin) are native; the glue reads live intrinsics for data the page can see"),
+    ("media_source.js", 3, "harness-checked (every_lazy_interface_loads_the_same_under_hostile_script): its decisions (policy, permission, activation, origin) are native; the glue reads live intrinsics for data the page can see"),
+    ("media_stream.js", 3, "harness-checked (every_lazy_interface_loads_the_same_under_hostile_script): its decisions (policy, permission, activation, origin) are native; the glue reads live intrinsics for data the page can see"),
+    ("observable.js", 3, "read, not exercised by the harness (no lazy_globals! interface): its decisions (policy, permission, activation, origin) are native; the glue reads live intrinsics for data the page can see"),
+    ("opfs/handles.js", 3, "read, not exercised by the harness (no lazy_globals! interface): its decisions (policy, permission, activation, origin) are native; the glue reads live intrinsics for data the page can see"),
+    ("opfs/streams.js", 3, "read, not exercised by the harness (no lazy_globals! interface): its decisions (policy, permission, activation, origin) are native; the glue reads live intrinsics for data the page can see"),
+    ("payment.js", 3, "harness-checked (every_lazy_interface_loads_the_same_under_hostile_script): its decisions (policy, permission, activation, origin) are native; the glue reads live intrinsics for data the page can see"),
+    ("pip.js", 3, "harness-checked (every_lazy_interface_loads_the_same_under_hostile_script): its decisions (policy, permission, activation, origin) are native; the glue reads live intrinsics for data the page can see"),
+    ("presentation.js", 3, "harness-checked (every_lazy_interface_loads_the_same_under_hostile_script): its decisions (policy, permission, activation, origin) are native; the glue reads live intrinsics for data the page can see"),
+    ("pressure.js", 3, "read, not exercised by the harness (no lazy_globals! interface): its decisions (policy, permission, activation, origin) are native; the glue reads live intrinsics for data the page can see"),
+    ("profiler.js", 3, "harness-checked (every_lazy_interface_loads_the_same_under_hostile_script): its decisions (policy, permission, activation, origin) are native; the glue reads live intrinsics for data the page can see"),
+    ("remote_playback.js", 3, "harness-checked (every_lazy_interface_loads_the_same_under_hostile_script): its decisions (policy, permission, activation, origin) are native; the glue reads live intrinsics for data the page can see"),
+    ("reporting.js", 3, "harness-checked (every_lazy_interface_loads_the_same_under_hostile_script): its decisions (policy, permission, activation, origin) are native; the glue reads live intrinsics for data the page can see"),
+    ("sanitizer.js", 3, "harness-checked (every_lazy_interface_loads_the_same_under_hostile_script): its decisions (policy, permission, activation, origin) are native; the glue reads live intrinsics for data the page can see"),
+    ("sensors.js", 3, "read, not exercised by the harness (no lazy_globals! interface): its decisions (policy, permission, activation, origin) are native; the glue reads live intrinsics for data the page can see"),
+    ("service_worker.js", 3, "read, not exercised by the harness (no lazy_globals! interface): its decisions (policy, permission, activation, origin) are native; the glue reads live intrinsics for data the page can see"),
+    ("streams.js", 3, "harness-checked (every_lazy_interface_loads_the_same_under_hostile_script): its decisions (policy, permission, activation, origin) are native; the glue reads live intrinsics for data the page can see"),
+    ("text_tracks.js", 3, "harness-checked (every_lazy_interface_loads_the_same_under_hostile_script): its decisions (policy, permission, activation, origin) are native; the glue reads live intrinsics for data the page can see"),
+    ("usb.js", 3, "read, not exercised by the harness (no lazy_globals! interface): its decisions (policy, permission, activation, origin) are native; the glue reads live intrinsics for data the page can see"),
+    ("wake_lock.js", 3, "read, not exercised by the harness (no lazy_globals! interface): its decisions (policy, permission, activation, origin) are native; the glue reads live intrinsics for data the page can see"),
+    ("web_locks.js", 3, "read, not exercised by the harness (no lazy_globals! interface): its decisions (policy, permission, activation, origin) are native; the glue reads live intrinsics for data the page can see"),
+    ("websocket.js", 3, "harness-checked (every_lazy_interface_loads_the_same_under_hostile_script): its decisions (policy, permission, activation, origin) are native; the glue reads live intrinsics for data the page can see"),
+    ("animations.js", 4, "harness-checked (every_lazy_interface_loads_the_same_under_hostile_script): compute only, no origin, policy or secret handling"),
+    ("audio_decoder.js", 4, "harness-checked (every_lazy_interface_loads_the_same_under_hostile_script): compute only, no origin, policy or secret handling"),
+    ("audio_encoder.js", 4, "harness-checked (every_lazy_interface_loads_the_same_under_hostile_script): compute only, no origin, policy or secret handling"),
+    ("battery.js", 4, "read, not exercised by the harness (no lazy_globals! interface): compute only, no origin, policy or secret handling"),
+    ("canvas2d.js", 4, "harness-checked (every_lazy_interface_loads_the_same_under_hostile_script): compute only, no origin, policy or secret handling"),
+    ("decoder_queue.js", 4, "harness-checked (every_lazy_interface_loads_the_same_under_hostile_script): compute only, no origin, policy or secret handling"),
+    ("editing_globals.js", 4, "read, not exercised by the harness (no lazy_globals! interface): compute only, no origin, policy or secret handling"),
+    ("font_loading.js", 4, "harness-checked (every_lazy_interface_loads_the_same_under_hostile_script): compute only, no origin, policy or secret handling"),
+    ("geometry_utils.js", 4, "read, not exercised by the harness (no lazy_globals! interface): compute only, no origin, policy or secret handling"),
+    ("image_decoder.js", 4, "harness-checked (every_lazy_interface_loads_the_same_under_hostile_script): compute only, no origin, policy or secret handling"),
+    ("media.js", 4, "harness-checked (every_lazy_interface_loads_the_same_under_hostile_script): compute only, no origin, policy or secret handling"),
+    ("media_capabilities.js", 4, "harness-checked (every_lazy_interface_loads_the_same_under_hostile_script): compute only, no origin, policy or secret handling"),
+    ("network_information.js", 4, "harness-checked (every_lazy_interface_loads_the_same_under_hostile_script): compute only, no origin, policy or secret handling"),
+    ("paint_worklet.js", 4, "read, not exercised by the harness (no lazy_globals! interface): compute only, no origin, policy or secret handling"),
+    ("performance_observer.js", 4, "read, not exercised by the harness (no lazy_globals! interface): compute only, no origin, policy or secret handling"),
+    ("pseudo_element.js", 4, "read, not exercised by the harness (no lazy_globals! interface): compute only, no origin, policy or secret handling"),
+    ("typed_om.js", 4, "harness-checked (every_lazy_interface_loads_the_same_under_hostile_script): compute only, no origin, policy or secret handling"),
+    ("video_decoder.js", 4, "harness-checked (every_lazy_interface_loads_the_same_under_hostile_script): compute only, no origin, policy or secret handling"),
+    ("video_encoder.js", 4, "harness-checked (every_lazy_interface_loads_the_same_under_hostile_script): compute only, no origin, policy or secret handling"),
+    ("video_frame.js", 4, "harness-checked (every_lazy_interface_loads_the_same_under_hostile_script): compute only, no origin, policy or secret handling"),
+    ("view_transition.js", 4, "read, not exercised by the harness (no lazy_globals! interface): compute only, no origin, policy or secret handling"),
+    ("webaudio.js", 4, "harness-checked (every_lazy_interface_loads_the_same_under_hostile_script): compute only, no origin, policy or secret handling"),
+    ("webnn/activations.js", 4, "harness-checked (every_lazy_interface_loads_the_same_under_hostile_script): compute only, no origin, policy or secret handling"),
+    ("webnn/conv.js", 4, "harness-checked (every_lazy_interface_loads_the_same_under_hostile_script): compute only, no origin, policy or secret handling"),
+    ("webnn/core.js", 4, "harness-checked (every_lazy_interface_loads_the_same_under_hostile_script): compute only, no origin, policy or secret handling"),
+    ("webnn/elementwise.js", 4, "harness-checked (every_lazy_interface_loads_the_same_under_hostile_script): compute only, no origin, policy or secret handling"),
+    ("webnn/linear.js", 4, "harness-checked (every_lazy_interface_loads_the_same_under_hostile_script): compute only, no origin, policy or secret handling"),
+    ("webnn/norm.js", 4, "harness-checked (every_lazy_interface_loads_the_same_under_hostile_script): compute only, no origin, policy or secret handling"),
+    ("webnn/tensor_ops.js", 4, "harness-checked (every_lazy_interface_loads_the_same_under_hostile_script): compute only, no origin, policy or secret handling"),
+    ("webvtt_cue.js", 4, "harness-checked (every_lazy_interface_loads_the_same_under_hostile_script): compute only, no origin, policy or secret handling"),
+    ("webvtt_file.js", 4, "harness-checked (every_lazy_interface_loads_the_same_under_hostile_script): compute only, no origin, policy or secret handling"),
+    ("worker_wire.js", 2, "harness-checked (a_crypto_key_posted_in_a_message_never_has_its_bytes_seen_by_a_replaced_function): compiled on the first Worker, channel or IndexedDB use, it walks values with live Object.keys / Array.isArray / JSON; the bytes and flags of a CryptoKey no longer pass through it (native WIRE_KEYS) but everything else a message holds still does"),
 ];
 
 fn collect(dir: &Path, base: &Path, out: &mut Vec<String>) {
@@ -694,6 +694,105 @@ fn a_crypto_key_posted_in_a_message_never_has_its_bytes_seen_by_a_replaced_funct
         run(&env, &body),
         "1,2,3,4,5|secret|false|encrypt,decrypt|{\"name\":\"AES-GCM\",\"length\":256}|InvalidAccessError|same|leaks=0"
     );
+}
+
+/// An RTCPeerConnection certificate is signed with a private key made when it is generated; a hex text of the scalar once
+/// went through `split` and `parseInt` of the realm. The only 64-digit hex values replaced functions are handed are public
+/// (the certificate's fingerprint), never the scalar.
+#[test]
+fn a_certificates_private_key_is_never_handed_to_a_replaced_function() {
+    let env = hostile("https://rtc.test/", "");
+    let body = format!(
+        r#"{NOTE_HELPERS}
+        clearNotes();
+        const cert = await RTCPeerConnection.generateCertificate({{ name: 'ECDSA', namedCurve: 'P-256' }});
+        const fingerprints = [];
+        const listed = cert.getFingerprints();
+        for (let i = 0; i < listed.length; i++) fingerprints.push(listed[i].value.split(':').join('').toLowerCase());
+        const pc = new RTCPeerConnection({{ certificates: [cert] }});
+        await pc.createOffer();
+        pc.close();
+        const texts = noted();
+        let foreign = 0;
+        for (let i = 0; i < texts.length; i++) if (texts[i].length === 64 && isHex(texts[i]) && fingerprints.indexOf(texts[i]) === -1) foreign++;
+        return 'fingerprints=' + fingerprints.length + ' other-64-digit-hex=' + foreign;"#
+    );
+    assert_eq!(run(&env, &body), "fingerprints=1 other-64-digit-hex=0");
+}
+
+/// The interface names a module adds to the window (`lazy_globals!` of the sources).
+fn lazy_interface_names() -> Vec<String> {
+    let mut names = Vec::new();
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    fn walk(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                out.push(path);
+            }
+        }
+    }
+    walk(&src, &mut files);
+    for file in files {
+        let text = std::fs::read_to_string(&file).unwrap();
+        let mut rest = text.as_str();
+        while let Some(at) = rest.find("lazy_globals!(") {
+            rest = &rest[at + "lazy_globals!(".len()..];
+            let end = rest.find(");").unwrap_or(rest.len());
+            for part in rest[..end].split('"').skip(1).step_by(2) {
+                if part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !names.contains(&part.to_owned()) {
+                    names.push(part.to_owned());
+                }
+            }
+        }
+    }
+    names.sort();
+    names
+}
+
+/// Interfaces that do not load, or load with another shape, once the page replaced the lookups they build themselves with:
+/// each is made of the page's own functions and fails or differs only for a page that broke them (no origin, policy or
+/// secret passes through them: see the module's entry above). The list can only shrink.
+const SHAPE_DIFFERS: &[&str] = &[
+    "Animation", "AnimationEffect", "AnimationPlaybackEvent", "AnimationTimeline", "CSSAnimation", "CSSTransition", "DOMMatrix",
+    "DocumentTimeline", "KeyframeEffect", "ML", "MLContext", "MLGraph", "MLGraphBuilder", "MLOperand", "MLTensor", "MediaError",
+    "ScrollTimeline", "TimelineTrigger", "ViewTimeline", "WebKitCSSMatrix",
+];
+
+/// Every interface a lazy module adds to the window is made here by its first read, after hostile page script (the
+/// spies and the liar) ran, and its shape (the names on its prototype) is compared with a realm nobody touched. A module
+/// whose interface differs is listed in `SHAPE_DIFFERS`; one that no longer differs must leave it.
+#[test]
+fn every_lazy_interface_loads_the_same_under_hostile_script() {
+    const SIG: &str = r#"
+      const own = Object.getOwnPropertyNames, apply = Reflect.apply, sort = Array.prototype.sort, join = Array.prototype.join;
+      globalThis.__sig = (n) => {
+        try {
+          const v = globalThis[n], p = v && v.prototype;
+          return typeof v + ':' + (p ? apply(join, apply(sort, own(p), []), [',']) : '');
+        } catch (e) { return 'threw ' + e.name; }
+      };
+      'ok'"#;
+    let names = lazy_interface_names();
+    assert!(names.len() > 150, "the scan of lazy_globals! found {} names", names.len());
+    let baseline = clean("https://shape.test/");
+    baseline.eval(SIG);
+    let hostile_realm = Env::with_engine("https://shape.test/", engine());
+    hostile_realm.eval(SIG);
+    hostile_realm.eval(PRELUDE);
+    hostile_realm.eval(LIAR);
+    let mut differing = Vec::new();
+    for name in &names {
+        let probe = format!("__sig({name:?})");
+        if baseline.eval(&probe) != hostile_realm.eval(&probe) {
+            differing.push(name.as_str());
+        }
+    }
+    differing.sort();
+    assert_eq!(differing, SHAPE_DIFFERS, "an interface's shape changed under hostile script (or one on the list no longer does: remove it)");
 }
 
 // Trusted Types: the same scenario in a realm nobody touched and in one a page rewrote first.
