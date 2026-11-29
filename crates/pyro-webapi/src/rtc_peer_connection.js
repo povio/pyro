@@ -859,12 +859,14 @@
   idl(RTCDtlsTransport, 'RTCDtlsTransport');
 
   class RTCSctpTransport extends EventTargetC {
-    constructor(t, dtls, max) {
+    // `dtlsOf` reads the connection's data-section DTLS transport when asked: it is bound (and, for a bundle,
+    // rebound) by later descriptions, after this object exists.
+    constructor(t, dtlsOf, max) {
       if (t !== token) throw illegal('RTCSctpTransport');
       super();
-      sctpTransports.set(this, { dtls, max });
+      sctpTransports.set(this, { dtlsOf, max });
     }
-    get transport() { return sctpT(this, 'transport').dtls; }
+    get transport() { return sctpT(this, 'transport').dtlsOf(); }
     get state() { sctpT(this, 'state'); return 'connecting'; }
     get maxMessageSize() { return sctpT(this, 'maxMessageSize').max; }
     get maxChannels() { sctpT(this, 'maxChannels'); return null; }
@@ -984,6 +986,7 @@
   };
 
   // [[SendEncodings]] entries with the members getParameters shows (RTCRtpEncodingParameters).
+  const DEGRADATION_PREFS = ['maintain-framerate', 'maintain-resolution', 'balanced', 'maintain-framerate-and-resolution'];
   const ENC_KEYS = ['active', 'maxBitrate', 'maxFramerate', 'rid', 'scaleResolutionDownBy', 'scalabilityMode', 'priority', 'networkPriority', 'adaptivePtime', 'codec'];
   const PRIORITIES = ['very-low', 'low', 'medium', 'high'];
   const readEncoding = (e, what, kind, init) => {
@@ -1022,7 +1025,7 @@
 
   const makeSender = (P, T, track, streams, encodings) => {
     const obj = new RTCRtpSender(token);
-    const S = { obj, P, t: T, track, streams: streams.slice(), encodings, lastReturned: null, dtmf: null, kind: T.kind };
+    const S = { obj, P, t: T, track, streams: streams.slice(), encodings, lastReturned: null, dtmf: null, kind: T.kind, degradation: undefined };
     senders.set(obj, S);
     if (T.kind === 'audio') S.dtmf = new RTCDTMFSender(token, S);
     return S;
@@ -1045,13 +1048,16 @@
         S.lastReturned = { id: uuid() };
         task(() => { S.lastReturned = null; });
       }
-      return {
+      const out = {
         transactionId: S.lastReturned.id,
         encodings: S.encodings.map((e) => O.assign({}, e)),
         headerExtensions: T.currentExts.map((x) => ({ uri: x.uri, id: x.id, encrypted: false })),
         rtcp: { cname: S.P.cname, reducedSize: T.currentCodecs.length > 0 && !!T.reducedSize },
         codecs: T.currentCodecs.map((c) => codecParam(T.kind, c)),
       };
+      // RTCRtpSendParameters.degradationPreference is an optional member: absent until set (any kind, as Chrome).
+      if (S.degradation !== undefined) out.degradationPreference = S.degradation;
+      return out;
     }
     setParameters(parameters) {
       let S;
@@ -1067,6 +1073,8 @@
         const what = "Failed to execute 'setParameters' on 'RTCRtpSender'";
         const encs = p.encodings === undefined ? [] : toSeq(p.encodings, what);
         const newEncs = encs.map((e) => readEncoding(e, what, S.kind, false));
+        const degradation = p.degradationPreference === undefined ? undefined
+          : toEnum(p.degradationPreference, DEGRADATION_PREFS, `${what}: Failed to read the 'degradationPreference' property from 'RTCRtpSendParameters'`);
         if (S.t.stopped || S.t.stopping) throw dom('The transceiver is stopped.', 'InvalidStateError');
         if (!S.lastReturned) throw dom('getParameters() needs to be called before setParameters().', 'InvalidStateError');
         const T = S.t;
@@ -1096,6 +1104,7 @@
         }
         // Validate the new values before anything is applied; the lastReturned parameters are consumed.
         S.lastReturned = null;
+        S.degradation = degradation;
         newEncs.forEach((e, i) => {
           const keep = S.encodings[i];
           const merged = { active: e.active !== undefined ? e.active : true };
@@ -1959,7 +1968,7 @@
     return true;
   };
   const snapshot = (P) => ({
-    mlines: P.mlines.slice(), creds: [P.ufrag, P.pwd], dataDtls: P.dataDtls,
+    mlines: P.mlines.slice(), creds: [P.ufrag, P.pwd], dataDtls: P.dataDtls, sctp: P.sctp, sctpMax: P.sctp ? sctpTransports.get(P.sctp).max : 0,
     t: P.transceivers.map((T) => [T, T.mid, T.dtls, T.firedRecv, T.recvStreamIds, T.direction]),
   });
   // Removes the track of a receiver from the remote streams it was added to (removetrack fires).
@@ -1978,6 +1987,8 @@
     if (s) {
       P.mlines = s.mlines;
       P.dataDtls = s.dataDtls;
+      P.sctp = s.sctp;
+      if (s.sctp) sctpTransports.get(s.sctp).max = s.sctpMax;
       const keep = new Set(s.t.map((x) => x[0]));
       for (const [T, mid, dtls, fired, ids] of s.t) {
         T.mid = mid;
@@ -2298,6 +2309,7 @@
         P.pendingLocal = { type, sdp: desc.sdp, parsed, plan };
       }
     }
+    ensureSctp(P);
     if (setSignaling(P, next)) fire(P.obj, new EventC('signalingstatechange'));
     if (plan.some((e) => !e.rejected)) gatherAfter(P);
     checkIceFailed(P);
@@ -2314,9 +2326,24 @@
     }
     for (const T of P.transceivers) if (T.stopping && !T.stopped) stopTransceiver(T);
     removeStopped(P);
-    const data = P.mlines.find((e) => e.data && !e.rejected);
-    if (data && !P.sctp) P.sctp = new RTCSctpTransport(token, P.dataDtls || transportFor(P, data.mid).dtls, 262144);
-    if (!data) P.sctp = null;
+    if (!P.mlines.some((e) => e.data && !e.rejected)) P.sctp = null;
+    else ensureSctp(P);
+  };
+  // WebRTC 4.4.1.6 (set the session description): an applied description with a live data section gives the
+  // connection its RTCSctpTransport, "connecting" and without any transport work, at setLocalDescription(offer)
+  // on the offerer and setRemoteDescription(offer) on the answerer, not only once an answer is in.
+  const ensureSctp = (P) => {
+    if (!P.sctp && P.mlines.some((e) => e.data && !e.rejected)) P.sctp = new RTCSctpTransport(token, () => P.dataDtls, SCTP_CAN_SEND);
+  };
+  // RFC 8841 6.1 / WebRTC maxMessageSize: the remote a=max-message-size N gives N, or our own send limit when 0
+  // (no limit), and 65536 when the attribute is missing; never more than we can send.
+  const SCTP_CAN_SEND = 262144;
+  const updateSctpMax = (P, parsed) => {
+    if (!P.sctp) return;
+    const s = parsed.sections.find((x, i) => P.mlines[i] && P.mlines[i].data && !P.mlines[i].rejected);
+    if (!s) return;
+    const n = s.maxMessageSize;
+    sctpTransports.get(P.sctp).max = n === null || n !== n ? MathC.min(65536, SCTP_CAN_SEND) : n === 0 ? SCTP_CAN_SEND : MathC.min(n, SCTP_CAN_SEND);
   };
   const setRemote = (P, init) => {
     const type = init.type;
@@ -2435,6 +2462,8 @@
         finishNegotiation(P);
       }
     }
+    ensureSctp(P);
+    updateSctpMax(P, parsed);
     if (parsed.sections.some((s) => s.port !== 0) && parsed.sections.every((s) => s.port === 0 || s.endOfCandidates)) P.remoteEnd = true;
     P.canTrickle = parsed.session.iceLite ? false : parsed.session.iceOptions ? parsed.session.iceOptions.includes('trickle')
       : parsed.sections.some((s) => s.iceOptions && s.iceOptions.includes('trickle'));
@@ -2814,7 +2843,8 @@
       if (!isTrackObj(track)) throw new TypeErrorC("Failed to execute 'addTrack' on 'RTCPeerConnection': parameter 1 is not of type 'MediaStreamTrack'.");
       for (const s of streams) if (!isStreamObj(s)) throw new TypeErrorC("Failed to execute 'addTrack' on 'RTCPeerConnection': parameter 2 is not of type 'MediaStream'.");
       if (P.closed) throw closedError();
-      if (P.transceivers.some((T) => !T.stopped && !T.stopping && T.sender.track === track && T.addedByAddTrack !== false && (sendOf(T.direction) || true) && T.sender.track !== null && T.sender.used !== false && T.sender.track === track)) {
+      // WebRTC 5.1 addTrack step 5: a sender (of any live transceiver, however it was made) that already has this track.
+      if (P.transceivers.some((T) => !T.stopped && !T.stopping && T.sender.track === track)) {
         throw dom('A sender already exists for the track.', 'InvalidAccessError');
       }
       const ss = uniqueStreams(streams);
@@ -2912,7 +2942,9 @@
       if (arguments.length < 1) throw new TypeErrorC(`${what}: 1 argument required, but only 0 present.`);
       const d = toDict(dataChannelDict, what);
       const lab = String(label).toWellFormed ? String(label).toWellFormed() : String(label);
-      const protocol = d.protocol === undefined ? '' : String(d.protocol);
+      // USVString: a lone surrogate becomes U+FFFD, like the label (WebIDL; Chrome: dc.protocol === '\uFFFD').
+      const rawProtocol = d.protocol === undefined ? '' : String(d.protocol);
+      const protocol = rawProtocol.toWellFormed ? rawProtocol.toWellFormed() : rawProtocol;
       const enc = new TextEncoder();
       if (enc.encode(lab).length > 65535) throw new TypeErrorC(`${what}: RTCDataChannel label too long.`);
       if (enc.encode(protocol).length > 65535) throw new TypeErrorC(`${what}: RTCDataChannel protocol too long.`);
@@ -2923,10 +2955,13 @@
         protocol, negotiated: d.negotiated === undefined ? false : !!d.negotiated,
         id: d.id === undefined ? null : toUnsigned(d.id, 16, `${what}: Failed to read the 'id' property`, true),
       };
+      // [[DataChannelId]] only exists for a negotiated channel (createDataChannel step 15); otherwise `id` is
+      // ignored (after the range conversion above) and stays null until the SCTP transport picks one.
+      if (!init.negotiated) init.id = null;
       if (P.closed) throw closedError();
       if (init.maxPacketLifeTime !== null && init.maxRetransmits !== null) throw new TypeErrorC(`${what}: Both maxPacketLifeTime and maxRetransmits cannot be set.`);
       if (init.negotiated && init.id === null) throw new TypeErrorC(`${what}: negotiated channels need an id.`);
-      if (init.id === 65535) throw new TypeErrorC(`${what}: The id 65535 is reserved.`);
+      if (init.negotiated && init.id === 65535) throw new TypeErrorC(`${what}: The id 65535 is reserved.`);
       if (init.id !== null && P.channelIds.has(init.id)) throw dom(`${what}: A data channel with this id exists.`, 'OperationError');
       if (P.channels.size >= MAX_CHANNELS) throw dom(`${what}: Too many data channels on this peer connection.`, 'NotSupportedError');
       const ch = new RTCDataChannel(token, P, lab, init);
