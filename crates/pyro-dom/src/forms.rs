@@ -1181,6 +1181,24 @@ impl Dom {
         }
         self.option_explicit(idx)
     }
+    /// [`Self::option_selected_idx`] for a walk over many options: the selected options of each
+    /// select are worked out once into `cache`, not once per option (that made rendering a select
+    /// with 100,000 options quadratic: WPT html/select/options-length-too-large.html). The DOM must
+    /// not change while the cache is in use.
+    pub(crate) fn option_selected_cached(
+        &self,
+        idx: u32,
+        cache: &mut rustc_hash::FxHashMap<u32, rustc_hash::FxHashSet<u32>>,
+    ) -> bool {
+        if self.html_local(idx) != Some(&local_name!("option")) {
+            return false;
+        }
+        let select = self.option_select(idx);
+        if select == NIL {
+            return self.option_explicit(idx);
+        }
+        cache.entry(select).or_insert_with(|| self.selected_options_idx(select).into_iter().collect()).contains(&idx)
+    }
     fn option_explicit(&self, idx: u32) -> bool {
         let e = self.n(idx).element().unwrap();
         match e.control.as_ref().and_then(|c| c.selected) {

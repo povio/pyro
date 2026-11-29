@@ -662,6 +662,8 @@ impl Dom {
         // counted once per parent: one pass over its children, however many it has.
         let mut light_indices: rustc_hash::FxHashMap<u32, usize> = Default::default();
         let mut light_counts: rustc_hash::FxHashMap<u32, usize> = Default::default();
+        // The selected options of each select met, worked out once (see `option_selected_cached`).
+        let mut selected_options: rustc_hash::FxHashMap<u32, rustc_hash::FxHashSet<u32>> = Default::default();
         let mut stack = Vec::new();
         push_children(&mut stack, roots, NONE);
         while let Some(step) = stack.pop() {
@@ -920,7 +922,7 @@ impl Dom {
                             });
                         }
                     }
-                    if html && local == "option" && self.option_selected(id).unwrap_or(false) {
+                    if html && local == "option" && self.option_selected_cached(n, &mut selected_options) {
                         attrs.push(RAttr { name: plain("selected"), value: Cow::Borrowed(""), valueless: true });
                     }
                     if let Some(states) = self.render_states(n) {
