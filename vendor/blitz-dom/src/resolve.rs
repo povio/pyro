@@ -791,18 +791,6 @@ impl BaseDocument {
                 node.insert_damage(ALL_DAMAGE);
                 if relevant {
                     self.unskip_contents(id);
-                } else {
-                    // pyro: it skips its contents again: its size (their end, or its
-                    // `contain-intrinsic-size`) and its ancestors' are laid out anew. The cached
-                    // layouts of both were made with the contents (WPT css-contain
-                    // `content-visibility-071`: a selection that moved away leaves the element
-                    // as high as its contents).
-                    let mut up = Some(id);
-                    while let Some(n) = up {
-                        let node = &mut self.nodes[n];
-                        node.clear_layout_cache();
-                        up = node.parent.or_else(|| node.layout_parent.get());
-                    }
                 }
                 // (The memos stand: no box moves until the next layout.)
                 changed = true;
