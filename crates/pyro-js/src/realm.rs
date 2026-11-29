@@ -1660,6 +1660,24 @@ impl<'s> Scope<'s> {
         Ok(messages.lines().map(str::to_owned).collect())
     }
 
+    /// The integrity metadata the realm's import map gives the module at `url` (HTML "resolve a module
+    /// integrity metadata"): the value of `integrity[url]`, `None` for a URL it does not list, a realm with no
+    /// import map, and a JavaScriptCore without patch 0052. Read natively, never through page script.
+    pub fn import_map_integrity(&self, url: &str) -> Option<String> {
+        if !self.realm.engine.caps.import_maps {
+            return None;
+        }
+        // SAFETY: the slice outlives the call, which copies it; the string comes back owned.
+        let raw = unsafe {
+            sys::modules::pyro_jsc_import_map_integrity(self.realm.global_ctx().ok()?, url.as_ptr().cast(), url.len())
+        };
+        if raw.is_null() {
+            return None;
+        }
+        let integrity = unsafe { JsString::from_raw_owned(raw) }.to_string();
+        (!integrity.is_empty()).then_some(integrity)
+    }
+
     /// Reports `message` as `console.warn` would, without running page code.
     pub fn console_warn(&self, message: &str) {
         if let Some(h) = self.realm.engine.hooks() {

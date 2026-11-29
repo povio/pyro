@@ -1416,6 +1416,9 @@ pub mod modules {
             base_len: usize,
             messages: *mut JSStringRef,
         ) -> c_int;
+        /// The integrity metadata the context's import map gives the module at `url` (patch 0052), owned by the
+        /// caller; null when it has none, and without the patch.
+        pub fn pyro_jsc_import_map_integrity(ctx: JSGlobalContextRef, url: *const c_char, url_len: usize) -> JSStringRef;
         pub fn pyro_jsc_module_script_create(
             ctx: JSGlobalContextRef,
             src: *const c_char,

@@ -2711,6 +2711,8 @@ impl ModuleFetcher for PageModuleFetcher {
                 referrer_policy: options.referrer_policy,
                 credentials: options.credentials,
                 descendant_nonce,
+                // HTML "resolve a module integrity metadata": an import carries none of its own.
+                integrity: b.import_map_integrity(page, &url),
                 ..ScriptFetch::default()
             };
             if let Some(credentials) = worklet_credentials {
@@ -3017,6 +3019,9 @@ pub(crate) struct ScriptFetch {
     /// The request's Integrity Policy check already ran (a module import: [`Browser::fetch_imported_module`]
     /// asks before it consults the document's module map), so `fetch_script` neither decides nor reports again.
     pub integrity_policy_checked: bool,
+    /// The element has an `integrity` attribute, even an empty or invalid one: it, not the import map, decides
+    /// the request's integrity metadata (HTML "prepare the script element").
+    pub integrity_attribute: bool,
 }
 
 impl ScriptFetch {
@@ -3039,6 +3044,7 @@ impl ScriptFetch {
             descendant_nonce: None,
             csp_checked: None,
             integrity_policy_checked: false,
+            integrity_attribute: info.integrity.is_some(),
         }
     }
 
@@ -4820,6 +4826,11 @@ impl Browser {
         opts: ScriptFetch,
         done: impl FnOnce(&mut Browser, Result<String, String>) + 'static,
     ) {
+        let mut opts = opts;
+        if kind == ResourceKind::ModuleScript && opts.integrity.is_none() && !opts.integrity_attribute {
+            // The import map's metadata (set here, before the join test: such a request is a fetch of its own).
+            opts.integrity = self.import_map_integrity(page, &url);
+        }
         let shared = kind == ResourceKind::ModuleScript
             && opts.integrity.is_none()
             && opts.referrer_policy.is_none()
@@ -4839,7 +4850,10 @@ impl Browser {
             };
             let options = self.script_fetch_options(page, &opts);
             self.note_script_fetch_options(page, &url, options);
-            let shared_opts = ScriptFetch { csp_checked: guard, ..ScriptFetch::default() };
+            // (An element with an `integrity` attribute, even an empty one, decides its own metadata: the
+            // map's is not consulted for it when the fetch joins the document's.)
+            let shared_opts =
+                ScriptFetch { csp_checked: guard, integrity_attribute: opts.integrity_attribute, ..ScriptFetch::default() };
             self.fetch_imported_module(page, url, shared_opts, Box::new(done));
         } else {
             self.fetch_script(page, url, kind, opts, done);
@@ -4962,7 +4976,13 @@ impl Browser {
             descendant_nonce,
             csp_checked,
             integrity_policy_checked,
+            integrity_attribute,
         } = opts;
+        // A module script's request takes the import map's metadata when its initiator gave none.
+        let integrity = match integrity {
+            None if kind == ResourceKind::ModuleScript && !integrity_attribute => self.import_map_integrity(page, &url),
+            integrity => integrity,
+        };
         let referrer = referrer.or_else(|| self.doc(page).map(|p| p.main_frame.url.clone()));
         // A module response's `Referrer-Policy` is its imports' (by its request URL).
         let module_key = (kind == ResourceKind::ModuleScript).then(|| url.clone());
@@ -5939,6 +5959,19 @@ impl Browser {
 
     fn main_realm(&self, page: FrameKey) -> Option<Realm> {
         self.doc(page)?.main_frame.main_realm().cloned()
+    }
+
+    /// HTML "resolve a module integrity metadata": the metadata `integrity[url]` of the page's import map, for
+    /// a module script fetch whose own options have none (an import, or an element without an `integrity`
+    /// attribute). Read natively from the realm's map, which page script cannot patch other than by adding
+    /// import maps, which is what the map is. A realm not made yet has no map.
+    pub(crate) fn import_map_integrity(&self, page: FrameKey, url: &str) -> Option<String> {
+        let realm = self.main_realm(page).filter(|realm| !realm.is_deferred())?;
+        let scope = realm.scope().ok()?;
+        // Metadata with no valid hash and no key is no metadata (as an attribute's: `ScriptFetch::of`).
+        scope
+            .import_map_integrity(url)
+            .filter(|v| !pyro_webapi::sri::is_empty(v) || !pyro_webapi::signature_sri::parse_keys(v).is_empty())
     }
 
     /// `line`: the line `text` starts at in its resource (an inline script's start line in its

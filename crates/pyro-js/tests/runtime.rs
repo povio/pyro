@@ -902,6 +902,36 @@ fn import_map_resolved_set_and_scope_order() {
 }
 
 #[test]
+fn import_map_integrity_is_readable_and_the_first_rule_stands() {
+    let e = engine();
+    if !e.capabilities().import_maps {
+        eprintln!("import maps need the patched JavaScriptCore; skipping");
+        return;
+    }
+    let r = e.create_realm(RealmOptions { origin: Some("http://site.test".into()), ..Default::default() }).unwrap();
+    let s = r.scope().unwrap();
+    // No map yet, so no integrity.
+    assert_eq!(s.import_map_integrity("http://cdn.test/i.js"), None);
+    s.add_import_map(
+        r#"{"integrity": {"http://cdn.test/i.js": "sha384-abc", "/rel.js": "sha256-rel"}}"#,
+        "http://site.test/dir/page.html",
+    )
+    .unwrap();
+    s.add_import_map(
+        r#"{"integrity": {"http://cdn.test/j.js": "sha256-xyz", "http://cdn.test/i.js": "sha384-ignored"}}"#,
+        "http://site.test/dir/page.html",
+    )
+    .unwrap();
+    // The metadata of the first rule for a URL stands (merge existing and new import maps, step 4); another URL
+    // has its own, a relative key is resolved against the map's base URL, an unlisted URL has none.
+    assert_eq!(s.import_map_integrity("http://cdn.test/i.js").as_deref(), Some("sha384-abc"));
+    assert_eq!(s.import_map_integrity("http://cdn.test/j.js").as_deref(), Some("sha256-xyz"));
+    assert_eq!(s.import_map_integrity("http://site.test/rel.js").as_deref(), Some("sha256-rel"));
+    assert_eq!(s.import_map_integrity("http://cdn.test/k.js"), None);
+    assert_eq!(s.import_map_integrity("not a url"), None);
+}
+
+#[test]
 fn import_maps_resolve_specifiers_like_the_html_spec() {
     let e = engine();
     if !e.capabilities().import_maps {

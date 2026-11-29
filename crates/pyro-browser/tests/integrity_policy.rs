@@ -189,3 +189,74 @@ fn report_only_reports_a_preloaded_module_once_and_blocks_nothing() {
     assert_eq!(eval(&realm, "String(globalThis.modRan)"), "1");
     assert_eq!(eval(&realm, "reports.join()"), "http://site.test/mod.js");
 }
+
+/// An import map's `integrity` section gives a module the metadata its importer lacks (HTML "resolve a module
+/// integrity metadata"), so under an enforced policy an import with a matching entry loads and one with a wrong
+/// or no entry does not.
+fn map(entries: &[(&str, String)]) -> String {
+    let body: Vec<String> = entries.iter().map(|(url, hash)| format!("\"{url}\": \"{hash}\"")).collect();
+    format!("<script type=importmap>{{\"integrity\": {{{}}}}}</script>", body.join(","))
+}
+
+#[test]
+fn an_import_with_a_matching_import_map_integrity_passes_the_enforced_policy() {
+    let good = map(&[("http://site.test/mod.js", hash_of(MODULE))]);
+    // Control: the same page without a policy.
+    {
+        let (mut t, page) = load(false, &good);
+        assert_eq!(import_module(&mut t, page), "resolved");
+    }
+    let (mut t, page) = load(true, &good);
+    assert_eq!(import_module(&mut t, page), "resolved", "the map's hash is the importer's metadata");
+    let realm = main_realm(&t, page);
+    assert_eq!(eval(&realm, "String(globalThis.modRan)"), "1");
+    assert_eq!(eval(&realm, "reports.length + ''"), "0");
+}
+
+#[test]
+fn an_import_with_a_wrong_or_missing_import_map_integrity_does_not_run() {
+    let wrong = map(&[("http://site.test/mod.js", hash_of("export const other = 1;"))]);
+    let unrelated = map(&[("http://site.test/ran.js", hash_of(CLASSIC))]);
+    for (name, body, policy) in [
+        // The hash fails SRI whether or not there is a policy.
+        ("wrong hash, no policy", &wrong, false),
+        ("wrong hash, policy", &wrong, true),
+        // No entry for the URL: no metadata, which the policy blocks (and the page without one allows).
+        ("no entry, policy", &unrelated, true),
+    ] {
+        let (mut t, page) = load(policy, body);
+        assert_eq!(import_module(&mut t, page), "rejected", "{name}");
+        assert_eq!(eval(&main_realm(&t, page), "String(globalThis.modRan)"), "undefined", "{name}: the module did not run");
+    }
+    let (mut t, page) = load(false, &unrelated);
+    assert_eq!(import_module(&mut t, page), "resolved", "no entry, no policy: loads");
+}
+
+#[test]
+fn a_module_script_and_a_static_import_take_the_import_map_integrity_unless_they_have_their_own() {
+    let good = map(&[("http://site.test/mod.js", hash_of(MODULE))]);
+    let wrong = map(&[("http://site.test/mod.js", hash_of("export const other = 1;"))]);
+    // How often `/mod.js` ran in a page of `body`; the page is dropped before the next (one engine per thread).
+    let ran = |policy: bool, body: &str| {
+        let (t, page) = load(policy, body);
+        eval(&main_realm(&t, page), "String(globalThis.modRan)")
+    };
+    for (name, tail) in [
+        ("script src", "<script type=module src=/mod.js onerror=\"globalThis.err = 'error'\"></script>"),
+        ("static import", "<script type=module>import '/mod.js';</script>"),
+    ] {
+        for policy in [false, true] {
+            assert_eq!(ran(policy, &format!("{good}{tail}")), "1", "{name}, policy {policy}: matching map integrity");
+            assert_eq!(ran(policy, &format!("{wrong}{tail}")), "undefined", "{name}, policy {policy}: wrong map integrity");
+        }
+    }
+    // The element's own `integrity` attribute decides, even an empty one (HTML "prepare the script element").
+    let own = format!("{wrong}<script type=module src=/mod.js integrity=\"{}\"></script>", hash_of(MODULE));
+    assert_eq!(ran(false, &own), "1", "the attribute's valid hash wins over the map's wrong one");
+    let empty = format!("{wrong}<script type=module src=/mod.js integrity=\"\"></script>");
+    assert_eq!(ran(false, &empty), "1", "an empty attribute is no metadata and the map is not consulted");
+    // A classic script is not a module script: the map's entry for its URL is not read.
+    let classic = format!("{}<script src=/ran.js></script>", map(&[("http://site.test/ran.js", hash_of("self.ran = 99;"))]));
+    let (t, page) = load(false, &classic);
+    assert_eq!(eval(&main_realm(&t, page), "String(globalThis.ran)"), "1", "classic script ignores the map");
+}

@@ -131,6 +131,10 @@ fn source_shim(lib: &Path) {
     if lib.parent().is_some_and(|dir| dir.join("inputs/patches/0039-module-fetch-referrer.patch").is_file()) {
         build.define("PYRO_JSC_MODULE_FETCH_REFERRER", None);
     }
+    // Patch 0052: the integrity metadata of an import map.
+    if lib.parent().is_some_and(|dir| dir.join("inputs/patches/0052-import-map-integrity-api.patch").is_file()) {
+        build.define("PYRO_JSC_IMPORT_MAP_INTEGRITY", None);
+    }
     build.compile("pyro_jsc_shim");
 }
 

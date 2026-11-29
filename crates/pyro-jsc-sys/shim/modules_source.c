@@ -33,6 +33,10 @@ JSObjectRef JSLoadModuleGraph(JSContextRef ctx, JSStringRef url, JSValueRef *exc
 JSObjectRef JSLinkAndEvaluateModule(JSContextRef ctx, JSStringRef url, JSValueRef *exception);
 #endif
 bool JSGlobalContextAddImportMap(JSGlobalContextRef ctx, JSStringRef source, JSStringRef baseURL, JSStringRef *messages);
+#ifdef PYRO_JSC_IMPORT_MAP_INTEGRITY
+// Patch 0052-import-map-integrity-api (build.rs defines this when the archive has it).
+JSStringRef JSGlobalContextCopyImportMapIntegrity(JSGlobalContextRef ctx, JSStringRef url);
+#endif
 #ifdef PYRO_JSC_INLINE_MODULE_BASES
 // Patch 0038-inline-module-bases (build.rs defines this when the archive has it).
 bool JSGlobalContextSetInlineModuleBase(JSGlobalContextRef ctx, JSStringRef identifier, JSStringRef baseURL);
@@ -121,6 +125,22 @@ int pyro_jsc_import_map_add(JSGlobalContextRef ctx, const char *src, size_t src_
     JSStringRelease(source);
     JSStringRelease(baseURL);
     return merged;
+}
+
+// The integrity metadata the context's import map gives the module at `url` (patch 0052), as an owned
+// string; NULL when it has none, and without the patch.
+JSStringRef pyro_jsc_import_map_integrity(JSGlobalContextRef ctx, const char *url, size_t url_len) {
+#ifdef PYRO_JSC_IMPORT_MAP_INTEGRITY
+    JSStringRef key = pyro_string(url, url_len);
+    JSStringRef integrity = JSGlobalContextCopyImportMapIntegrity(ctx, key);
+    JSStringRelease(key);
+    return integrity;
+#else
+    (void)ctx;
+    (void)url;
+    (void)url_len;
+    return NULL;
+#endif
 }
 
 // Registers `id` as an inline module script's registry identity resolving

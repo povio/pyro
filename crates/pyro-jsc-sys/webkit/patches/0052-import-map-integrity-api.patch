@@ -1,0 +1,46 @@
+Pyro patch 0052: JSGlobalContextCopyImportMapIntegrity, the integrity metadata an import map gives a module URL.
+
+An import map's "integrity" section is parsed (ImportMap::m_integrity, merged by "merge existing and new import
+maps") but nothing could read it: HTML "resolve a module integrity metadata" lets a module script fetch whose own
+options carry no integrity metadata take integrity[url] of its global's import map, which the embedder, who does
+the fetching, could not ask for. The new C API returns it for the exact URL (NULL: none). The decision to enforce
+it stays with the embedder's fetch.
+
+diff --git a/Source/JavaScriptCore/API/JSAPIGlobalObject.cpp b/Source/JavaScriptCore/API/JSAPIGlobalObject.cpp
+index 19b2a282b0..321997da5b 100644
+--- a/Source/JavaScriptCore/API/JSAPIGlobalObject.cpp
++++ b/Source/JavaScriptCore/API/JSAPIGlobalObject.cpp
+@@ -587,6 +587,17 @@ bool JSGlobalContextAddImportMap(JSGlobalContextRef ctx, JSStringRef source, JSS
+     return !!parsed;
+ }
+ 
++JSStringRef JSGlobalContextCopyImportMapIntegrity(JSGlobalContextRef ctx, JSStringRef url)
++{
++    JSGlobalObject* globalObject = toJS(ctx);
++    JSLockHolder locker(globalObject->vm());
++    auto* apiGlobalObject = dynamicDowncast<JSAPIGlobalObject>(globalObject);
++    if (!apiGlobalObject || !url)
++        return nullptr;
++    String integrity = apiGlobalObject->importMap().integrityForURL(URL { { }, url->string() });
++    return integrity.isEmpty() ? nullptr : OpaqueJSString::tryCreate(integrity).leakRef();
++}
++
+ bool JSGlobalContextSetInlineModuleBase(JSGlobalContextRef ctx, JSStringRef identifier, JSStringRef baseURL)
+ {
+     JSGlobalObject* globalObject = toJS(ctx);
+diff --git a/Source/JavaScriptCore/API/JSModuleLoaderRefPrivate.h b/Source/JavaScriptCore/API/JSModuleLoaderRefPrivate.h
+index 00e0b4b169..27ecbcda2c 100644
+--- a/Source/JavaScriptCore/API/JSModuleLoaderRefPrivate.h
++++ b/Source/JavaScriptCore/API/JSModuleLoaderRefPrivate.h
+@@ -62,6 +62,11 @@ JS_EXPORT bool JSGlobalContextSetModuleBaseURLCallback(JSGlobalContextRef ctx, J
+    caller. Contexts without a map never consult one when resolving. */
+ JS_EXPORT bool JSGlobalContextAddImportMap(JSGlobalContextRef ctx, JSStringRef source, JSStringRef baseURL, JSStringRef* messages);
+ 
++/* The integrity metadata the context's import map gives the module at `url` (HTML "resolve a module integrity
++   metadata"), a string the caller owns, or NULL when the map has none for that exact URL (or the context has no
++   map). The embedder uses it for a module script fetch whose own options have no integrity metadata. */
++JS_EXPORT JSStringRef JSGlobalContextCopyImportMapIntegrity(JSGlobalContextRef ctx, JSStringRef url);
++
+ /* Registers `identifier` as an inline module script's registry identity whose
+    specifiers resolve against `baseURL` (import maps included: its scope is
+    matched against `baseURL` as given, fragment and all). Loading `identifier`

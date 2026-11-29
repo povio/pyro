@@ -474,6 +474,9 @@ impl Browser {
         // the module map already holds. A preload that was fetched, or one that carried a valid hash, is
         // not the importer's metadata, so the policy is asked here, before the map is read.
         let mut opts = opts;
+        if opts.integrity.is_none() && !opts.integrity_attribute {
+            opts.integrity = self.import_map_integrity(page, &url);
+        }
         let document = self.doc(page).and_then(|p| p.main_frame.page_dom.clone());
         if let Some(bindings) = document {
             let metadata = opts.integrity.as_deref().unwrap_or_default();
@@ -625,6 +628,7 @@ impl Browser {
                         }
                         kind
                     };
+                    let integrity_attribute = attr("integrity").is_some();
                     let integrity = attr("integrity").filter(|v| !pyro_webapi::sri::is_empty(v));
                     let referrer_policy = crate::loader::element_referrer_policy(&dom, node);
                     // A compression dictionary alone (not also a preload or prefetch).
@@ -636,13 +640,13 @@ impl Browser {
                         Some(a) if a.eq_ignore_ascii_case("style") => pyro_js::ModuleType::Css,
                         _ => pyro_js::ModuleType::JavaScript,
                     });
-                    Some((url, kind, attr("crossorigin"), integrity, referrer_policy, dictionary, module_type))
+                    Some((url, kind, attr("crossorigin"), integrity, referrer_policy, dictionary, module_type, integrity_attribute))
                 })
                 .flatten()
         };
         let current = state.preloads.entries.get(&node).cloned();
         drop(state);
-        let Some((url, kind, crossorigin, integrity, referrer_policy, dictionary, module_type)) = config else {
+        let Some((url, kind, crossorigin, integrity, referrer_policy, dictionary, module_type, integrity_attribute)) = config else {
             if let Some(mut doc) = self.doc_mut(page) {
                 doc.preloads.entries.remove(&node);
             }
@@ -677,6 +681,11 @@ impl Browser {
             return;
         }
         let module = kind == ResourceKind::ModuleScript;
+        // HTML "modulepreload": a link without an `integrity` attribute takes the import map's metadata.
+        let integrity = match integrity {
+            None if module && !integrity_attribute => self.import_map_integrity(page, &url),
+            integrity => integrity,
+        };
         // Integrity Policy: a modulepreload is a script request too (CORS), with the link's own metadata:
         // an unhashed one fails the link (`error`) and fills no module map entry.
         // (`as=json` and `as=style` modulepreloads have other destinations: not governed.)

@@ -115,6 +115,14 @@ int pyro_jsc_import_map_add(JSGlobalContextRef ctx, const char *src, size_t src_
     return 0;
 }
 
+// An import map's integrity metadata is the source-built JavaScriptCore's (patch 0052).
+JSStringRef pyro_jsc_import_map_integrity(JSGlobalContextRef ctx, const char *url, size_t url_len) {
+    (void)ctx;
+    (void)url;
+    (void)url_len;
+    return NULL;
+}
+
 static NSString *pyro_nsstring(const char *utf8, size_t len) {
     return [[NSString alloc] initWithBytes:utf8 length:len encoding:NSUTF8StringEncoding];
 }
