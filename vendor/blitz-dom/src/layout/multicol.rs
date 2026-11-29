@@ -3167,8 +3167,24 @@ impl BaseDocument {
     /// `break-inside: avoid` (a section that may break is not repeated: Chromium, measured on Chrome
     /// 158; the CSS Tables 3 draft leaves repeating to the UA). Its rows' block range is that of
     /// their cells. `None` when it has neither.
-    fn table_repeated_sections(&self, id: crate::NodeId, top: f32) -> Option<Repeat> {
+    fn table_repeated_sections(&self, id: crate::NodeId, top: f32, container: Option<crate::NodeId>) -> Option<Repeat> {
         let node = &self.nodes[id];
+        // pyro: not in a box that clips its overflow (`overflow: clip`, `hidden`, a scroll container)
+        // between it and the container: that clip is of the box's strip rectangle, and a repeated
+        // section lies outside it (Chromium clips each fragment of the box, the section in it: WPT
+        // css-break `table/repeated-section/repeated-section-in-clipped-overflow-002`).
+        let mut at = node.layout_parent.get();
+        for _ in 0..64 {
+            let Some(parent) = at.filter(|&p| Some(p) != container) else { break };
+            let clips = self.nodes[parent].primary_styles().is_some_and(|style| {
+                let b = style.get_box();
+                !matches!(b.overflow_x, Overflow::Visible) || !matches!(b.overflow_y, Overflow::Visible)
+            });
+            if clips {
+                return None;
+            }
+            at = self.nodes[parent].layout_parent.get();
+        }
         let children = node.layout_children.borrow();
         let children = children.as_deref()?;
         // (The first group of a kind and the range of the cells in it.)
@@ -3700,7 +3716,7 @@ impl BaseDocument {
                 let mut parts = if style.writing_mode.is_vertical() { Vec::new() } else { self.table_cell_cuts(child_id, child_top) };
                 // (A row with a monolithic box in a cell, or whose cell must stay whole, is whole in
                 // every cell.)
-                let band_of = |top: f32| bands.iter().position(|b| top >= b.0 - EPSILON && top < b.1 + EPSILON);
+                let band_of = |top: f32| bands.iter().position(|b| top >= b.0 - EPSILON && top < b.1 - EPSILON);
                 let mut whole_bands = vec![false; bands.len()];
                 for &(_, cell_top, whole, mono) in &parts {
                     if let (true, Some(band)) = (whole || mono, band_of(cell_top)) {
@@ -3747,7 +3763,7 @@ impl BaseDocument {
                 }
                 // pyro: its header and footer groups that avoid breaks inside repeat in each
                 // fragment (`Breaks::repeats`).
-                if let Some(repeat) = self.table_repeated_sections(child_id, child_top) {
+                if let Some(repeat) = self.table_repeated_sections(child_id, child_top, found.container) {
                     found.repeats.push(repeat);
                 }
             } else {
