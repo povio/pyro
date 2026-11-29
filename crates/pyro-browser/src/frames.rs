@@ -1046,7 +1046,7 @@ impl FrameHost {
                 scope.function(name, move |s, _, _| {
                     let host = weak.upgrade().ok_or(JsError::ContextDestroyed)?;
                     let data = shield_data(&host, child, &key);
-                    Ok(answer_in_reader(s, |reader| cross_window_named(reader, &data, name))?.unwrap_or_else(|| s.undefined()))
+                    Ok(holder_read(s, &data, Key::Name(name))?.unwrap_or_else(|| s.undefined()))
                 })
             };
             for (name, length) in [("close", 0.0), ("focus", 0.0), ("blur", 0.0), ("postMessage", 1.0)] {
@@ -1057,12 +1057,9 @@ impl FrameHost {
                     let args: Vec<_> = args.iter().collect();
                     // The reader's own function, called in the reader's realm (so that it is the reader that
                     // sends, whatever realm the call came through).
-                    let result = answer_in_reader(s, |reader| {
-                        let function =
-                            cross_window_named(reader, &data, name)?.and_then(|f| f.as_object()).ok_or(JsError::ContextDestroyed)?;
-                        function.call(None, &args).map(Some)
-                    })?;
-                    Ok(result.unwrap_or_else(|| s.undefined()))
+                    let function = holder_read(s, &data, Key::Name(name))?.and_then(|f| f.as_object()).ok_or(JsError::ContextDestroyed)?;
+                    // Called with the reader's realm entered, so that it is the reader that sends.
+                    Ok(function.call(None, &args)?)
                 })?;
                 let length_descriptor = scope.object();
                 length_descriptor.set("value", scope.number(length))?;
@@ -2822,6 +2819,42 @@ fn cross_window_named<'s>(s: &pyro_js::Scope<'s>, w: &CrossWindowData, name: &st
         Ok(Some(value))
 }
 
+enum Key<'a> {
+    Name(&'a str),
+    Index(u32),
+}
+
+/// What a script of the origin that holds a shielded WindowProxy reads from it: what the same script reads
+/// from the cross-origin window it would be handed for the frame (the stand-in made for its realm, behind the
+/// Proxy that gives it every internal method of a cross-origin Window), read in its own realm. Fails for a
+/// script that is not of that origin (`holder_incumbent`).
+fn holder_read<'s>(
+    s: &pyro_js::Scope<'s>,
+    w: &CrossWindowData,
+    key: Key<'_>,
+) -> pyro_js::JsResult<Option<pyro_js::Value<'s>>> {
+    let denied = || JsError::dom("SecurityError", "Blocked cross-origin frame access");
+    let host = w.host.upgrade().ok_or(JsError::ContextDestroyed)?;
+    let source = w.source_of(&host).ok().flatten().ok_or_else(denied)?;
+    answer_in_reader(s, |reader| {
+        let data = CrossWindowData {
+            host: Rc::downgrade(&host),
+            source: Some(source),
+            from: None,
+            target: w.target,
+            foreign: false,
+            holder: None,
+        };
+        let window = cross_window(reader, data, pyro_js::IdentityKey(0x4652414d45505258, w.target.child.unwrap_or(0)))?;
+        let window = window.as_object().ok_or(JsError::ContextDestroyed)?;
+        match key {
+            Key::Name(name) => window.get(name),
+            Key::Index(index) => window.get_index(index),
+        }
+        .map(Some)
+    })
+}
+
 /// Runs `answer` for a stand-in a shielded WindowProxy reaches in the realm of the script that reads through
 /// the proxy, not in the shield realm that the stand-in lives in: the functions, errors and windows it makes
 /// are the reader's own, and nothing of the shield realm reaches the reader through them. The script that
@@ -2850,8 +2883,12 @@ impl pyro_js::JsClass for CrossWindow {
     fn define(def: &mut pyro_js::ClassDef<Self>) {
         def.not_exposed();
         def.named(true, |s, w, name| {
+            if let Some(property) = name.strip_prefix(pyro_webapi::ACCESS_NOTE) {
+                w.note_access(property);
+                return Ok(None);
+            }
             if w.holder.is_some() {
-                return answer_in_reader(s, |reader| cross_window_named(reader, w, name));
+                return holder_read(s, w, Key::Name(name));
             }
             cross_window_named(s, w, name)
         });
@@ -2859,7 +2896,7 @@ impl pyro_js::JsClass for CrossWindow {
         // accessing frame sees them.
         def.indexed(|s, w, index| {
             if w.holder.is_some() {
-                return answer_in_reader(s, |reader| cross_window_indexed(reader, w, index));
+                return holder_read(s, w, Key::Index(index));
             }
             cross_window_indexed(s, w, index)
         });
