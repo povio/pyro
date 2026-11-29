@@ -394,9 +394,13 @@ pub(crate) fn install(s: &Scope<'_>, start: &ServiceStart, poster: RemotePoster,
     let p = poster.clone();
     let head_fn = s.function("respondHead", move |s, _, a| {
         let key = a.get(0).to_number()? as u64;
+        // The head is the Response's own, read from its native state (not from properties).
+        let Some(info) = crate::response::respond_info(s, a.get(1)) else {
+            return Err(JsError::Type("respondWith() was given a value that is not a Response".into()));
+        };
         let Some(mut job) = PENDING.with(|p| p.borrow_mut().remove(&key)) else { return Ok(s.undefined()) };
         // Kept for the chunks and the end when the head went out; a refused head dropped the job.
-        if respond_head(s, &mut job, &a)? {
+        if respond_head(&mut job, &info) {
             // The page cancelling the response (its body's `cancel()`, an abort) reaches the
             // worker, which cancels the body it streams.
             let poster = p.clone();
@@ -406,38 +410,21 @@ pub(crate) fn install(s: &Scope<'_>, start: &ServiceStart, poster: RemotePoster,
         Ok(s.undefined())
     })?;
     native.set_atom("respondHead", head_fn.value())?;
-    // responseCorp(response): [`Cross-Origin-Resource-Policy`, URL] a network response arrived with
-    // (an opaque one hides both from script), for the embedder policy check of the answer to the
-    // client; null for a response a script made.
-    let corp_fn = s.function("responseCorp", |s, _, a| match crate::response::network_source(a.get(0), s) {
-        Some((corp, url)) => {
-            let corp = corp.map_or_else(|| s.null(), |c| s.string(&c));
-            Ok(s.array(&[corp, s.string(&url)])?.value())
-        }
-        None => Ok(s.null()),
+    // respondCheck(value): 'ok', 'not-response', 'error' (a network error) or 'used' (its body was).
+    let check_fn = s.function("respondCheck", |s, _, a| Ok(s.string(crate::response::respond_check(s, a.get(0)))))?;
+    native.set_atom("respondCheck", check_fn.value())?;
+    // respondOpaque(fetchId, response): whether `response` is an opaque one whose retained bytes
+    // this side relays to the page itself: its head, the bytes once they have arrived, the end. The
+    // bytes stay native, so nothing script replaces (a promise's `then`, a property) can read them.
+    let p = poster.clone();
+    let relay_fn = s.function("respondOpaque", move |s, _, a| {
+        let key = a.get(0).to_number()? as u64;
+        let Some(info) = crate::response::respond_info(s, a.get(1)) else { return Ok(s.boolean(false)) };
+        let poster = p.clone();
+        let done: crate::response::ChunksDone = Box::new(move |_, result| relay_opaque(key, version, &poster, &info, result));
+        Ok(s.boolean(crate::response::read_opaque_for_relay(s, a.get(1), done)))
     })?;
-    native.set_atom("responseCorp", corp_fn.value())?;
-    // What an opaque-redirect Response hides from script: its redirect's status and headers, as
-    // "status\nname:value\n..." (undefined for any other Response).
-    let internal_head = s.function("internalHead", |s, _, a| {
-        Ok(match crate::response::internal_head(s, a.get(0)) {
-            Some((status, headers)) => {
-                let mut text = status.to_string();
-                for (name, value) in headers {
-                    text.push('\n');
-                    text.push_str(&name);
-                    text.push(':');
-                    text.push_str(&value);
-                }
-                s.string(&text)
-            }
-            None => s.undefined(),
-        })
-    })?;
-    native.set_atom("internalHead", internal_head.value())?;
-    // An opaque response's bytes, which script's `body` hides: a promise of an ArrayBuffer.
-    let internal_body = s.function("internalBody", |s, _, a| crate::response::read_internal(s, a.get(0)))?;
-    native.set_atom("internalBody", internal_body.value())?;
+    native.set_atom("respondOpaque", relay_fn.value())?;
     let chunk_fn = s.function("respondChunk", |s, _, a| {
         let key = a.get(0).to_number()? as u64;
         let bytes = crate::encoding::buffer_source_bytes(s, a.get(1))?.map(Bytes::from).unwrap_or_default();
@@ -653,21 +640,53 @@ pub(crate) fn fetch_cancelled(s: &Scope<'_>, key: u64) {
     call(s, "cancelFetch", &[s.number(key as f64)]);
 }
 
-/// The head of the `respondWith` response, as the network would have given it
-/// (arguments: key, status, statusText, header list, url, type). `Ok(true)`: it
-/// went to the sink and the job awaits `respondChunk`/`respondEnd`; `Ok(false)`:
-/// refused (the request failed) or no longer there.
-fn respond_head(s: &Scope<'_>, job: &mut FetchJob, a: &pyro_js::Args<'_>) -> JsResult<bool> {
-    let (Some(request), Some(mut sink)) = (job.request.take(), job.sink.take()) else { return Ok(false) };
+/// The opaque response's bytes arrived (or failed): the page's answer is its head, the bytes, the
+/// end ([`respond_head`], `respondChunk`, `respondEnd`). A job that is gone (the page cancelled, the
+/// worker stopped) has nothing to answer.
+fn relay_opaque(
+    key: u64,
+    version: u64,
+    poster: &RemotePoster,
+    info: &crate::response::RespondInfo,
+    result: JsResult<Option<Vec<Bytes>>>,
+) {
+    let Some(mut job) = PENDING.with(|p| p.borrow_mut().remove(&key)) else { return };
+    let chunks = match result {
+        Ok(chunks) => chunks.unwrap_or_default(),
+        Err(error) => {
+            job.request.take();
+            if let Some(mut sink) = job.sink.take() {
+                sink(ResponseEvent::Failed(NetError::Other(format!("The service worker's response failed: {error}"))));
+            }
+            return;
+        }
+    };
+    if !respond_head(&mut job, info) {
+        return;
+    }
+    let poster = poster.clone();
+    job.net.on_cancel(job.id, Box::new(move || poster(Box::new(move || deliver(version, SwUp::CancelFetch(key))))));
+    for bytes in chunks.into_iter().filter(|b| !b.is_empty()) {
+        job.sent += bytes.len() as u64;
+        if let Some(sink) = job.sink.as_mut() {
+            sink(ResponseEvent::Data(bytes));
+        }
+    }
+    let len = job.sent;
+    if let Some(mut sink) = job.sink.take() {
+        sink(ResponseEvent::Finished { encoded_len: len, decoded_len: len });
+    }
+}
+
+/// The head of the `respondWith` response, as the network would have given it (`info`: the
+/// Response's own type, status, status text, header list and URL). `true`: it went to the sink and
+/// the job awaits `respondChunk`/`respondEnd`; `false`: refused (the request failed) or no longer there.
+fn respond_head(job: &mut FetchJob, info: &crate::response::RespondInfo) -> bool {
+    let (Some(request), Some(mut sink)) = (job.request.take(), job.sink.take()) else { return false };
     let fail = |mut sink: ResponseSink, reason: &str| {
         sink(ResponseEvent::Failed(NetError::Other(format!("The service worker's response failed: {reason}"))));
     };
-    let kind = match a.get(5).to_string()?.as_str() {
-        "opaque" => ResponseKind::Opaque,
-        "opaqueredirect" => ResponseKind::OpaqueRedirect,
-        "cors" => ResponseKind::Cors,
-        _ => ResponseKind::Basic,
-    };
+    let kind = info.kind;
     // Fetch's "handle fetch" checks: an opaque response only answers a no-cors
     // request, a CORS one not a same-origin request, an opaque redirect only a
     // manual-redirect one.
@@ -679,52 +698,41 @@ fn respond_head(s: &Scope<'_>, job: &mut FetchJob, a: &pyro_js::Args<'_>) -> JsR
     };
     if unsuitable {
         fail(sink, "its type does not suit the request's mode");
-        return Ok(false);
+        return false;
     }
-    let status = a.get(1).to_number()? as u16;
-    let status = match (StatusCode::from_u16(status), kind) {
-        // An opaque-redirect response keeps its redirect's own status (`internalHead`): the
+    let status = match (StatusCode::from_u16(info.status), kind) {
+        // An opaque-redirect response keeps its redirect's own status: the
         // navigation it answers follows the redirect it names.
         (Ok(status), ResponseKind::OpaqueRedirect) if status.is_redirection() => status,
         (_, ResponseKind::Opaque | ResponseKind::OpaqueRedirect) => StatusCode::OK,
         (Ok(status), _) => status,
         (Err(_), _) => {
             fail(sink, "invalid status");
-            return Ok(false);
+            return false;
         }
     };
     let mut headers = HeaderMap::new();
-    if let Some(list) = a.get(3).as_object() {
-        let count = list.get_atom("length")?.to_number()? as u32;
-        let mut i = 0;
-        while i + 1 < count {
-            let (name, value) = (list.get_index(i)?.to_string()?, list.get_index(i + 1)?.to_string()?);
-            if let (Ok(name), Ok(value)) = (HeaderName::from_bytes(name.as_bytes()), HeaderValue::from_str(&value)) {
-                headers.append(name, value);
-            }
-            i += 2;
+    for (name, value) in &info.headers {
+        if let (Ok(name), Ok(value)) = (HeaderName::from_bytes(name.as_bytes()), HeaderValue::from_str(value)) {
+            headers.append(name, value);
         }
     }
-    let url = a.get(4).to_string().ok().filter(|u| !u.is_empty()).and_then(|u| pyro_net::Url::parse(&u).ok());
+    let url = Some(info.url.as_str()).filter(|u| !u.is_empty()).and_then(|u| pyro_net::Url::parse(u).ok());
     // An opaque response hides its headers and URL from script; the ones it came with decide the
-    // check below. A response a script made (`null`) has neither and is the worker's own.
-    let source = a.get(6).as_object();
+    // check below. A response a script made (no source) has neither and is the worker's own.
     let mut checked = url.clone();
-    if let Some(source) = source.filter(|_| kind == ResponseKind::Opaque) {
-        let corp = source.get_index(0)?;
-        if !corp.is_nullish() {
-            if let Ok(value) = HeaderValue::from_str(&corp.to_string()?) {
-                headers.insert(HeaderName::from_static("cross-origin-resource-policy"), value);
-            }
+    if let Some((corp, source_url)) = info.source.as_ref().filter(|_| kind == ResponseKind::Opaque) {
+        if let Some(value) = corp.as_deref().and_then(|c| HeaderValue::from_str(c).ok()) {
+            headers.insert(HeaderName::from_static("cross-origin-resource-policy"), value);
         }
-        checked = pyro_net::Url::parse(&source.get_index(1)?.to_string()?).ok();
+        checked = pyro_net::Url::parse(source_url).ok();
     }
     // Fetch "main fetch": a no-cors request's response goes through the cross-origin resource policy
     // check whatever made it, the worker's included.
     if let Some(url) = &checked {
         if let Err(error) = pyro_net::client::corp_check(&request, url, &headers) {
             sink(ResponseEvent::Failed(error));
-            return Ok(false);
+            return false;
         }
     }
     let (mime, charset) = headers
@@ -735,7 +743,7 @@ fn respond_head(s: &Scope<'_>, job: &mut FetchJob, a: &pyro_js::Args<'_>) -> JsR
     let head = ResponseHead {
         url: url.unwrap_or_else(|| request.url.clone()),
         status,
-        status_text: a.get(2).to_string()?,
+        status_text: info.status_text.clone(),
         headers,
         mime,
         charset,
@@ -752,7 +760,7 @@ fn respond_head(s: &Scope<'_>, job: &mut FetchJob, a: &pyro_js::Args<'_>) -> JsR
     sink(ResponseEvent::Response(head));
     job.sink = Some(sink);
     job.head_sent = true;
-    Ok(true)
+    true
 }
 
 /// Moves this worker's own `state` (the browser thread's lifecycle step).

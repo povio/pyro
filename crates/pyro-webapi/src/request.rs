@@ -527,6 +527,22 @@ fn adopt_stream<'s>(s: &Scope<'s>, request: Value<'s>, stream: Value<'s>) -> JsR
     s.set_hidden(wrapper, STREAM, stream)
 }
 
+/// WebIDL `RequestInfo` for the cache: a genuine Request as it is, anything else through
+/// `new Request(input)`. A Proxy or a plain object with a Request's prototype is not one.
+pub(crate) fn request_info<'s>(s: &Scope<'s>, input: Value<'s>, init: Value<'s>) -> JsResult<Value<'s>> {
+    if init.is_undefined() && s.unwrap::<Request>(input).is_some() {
+        return Ok(input);
+    }
+    construct(s, None, input, init)
+}
+
+/// What the cache compares of a genuine Request, from its native state: URL (fragment included),
+/// method, and its header list. `None` for anything that is not a Request.
+pub(crate) fn cache_key(s: &Scope<'_>, value: Value<'_>) -> Option<(String, String, Vec<(String, String)>)> {
+    let d = s.unwrap::<Request>(value)?;
+    Some((d.url.clone(), d.method.clone(), d.header_pairs(s)))
+}
+
 /// The script ReadableStream that is `value`'s body when `value` is a Request made with one.
 pub(crate) fn script_body_stream<'s>(s: &Scope<'s>, value: Value<'s>) -> JsResult<Option<Value<'s>>> {
     match s.unwrap::<Request>(value) {
@@ -689,7 +705,7 @@ fn consume<'s>(s: &Scope<'s>, data: &RequestData, kind: ReadKind) -> JsResult<Va
             ReadKind::FormData | ReadKind::Blob => "package",
             ReadKind::Text => "text",
             ReadKind::Json => "json",
-            ReadKind::ArrayBuffer | ReadKind::Chunks | ReadKind::Internal => "arrayBuffer",
+            ReadKind::ArrayBuffer => "arrayBuffer",
             ReadKind::Bytes => "bytes",
         };
         data.used.set(true);

@@ -6,9 +6,13 @@
 //     (clientId), 'unregister', 'update', 'preload' (op, value: the registration's
 //     NavigationPreloadManager)), answered by reply(id, ok, json).
 //   postToClient(clientId, message, options) structured-serializes now.
-//   respondHead(fetchId, status, statusText, headers, url, type), respondChunk(fetchId, bytes),
-//   respondEnd(fetchId): the response to an intercepted request, event by event
-//   (a worker that goes away between head and end truncates the body)
+//   respondCheck(value) -> 'ok' | 'not-response' | 'error' | 'used': what `respondWith` may do with it.
+//   respondHead(fetchId, response), respondChunk(fetchId, bytes), respondEnd(fetchId): the response
+//   to an intercepted request, event by event (a worker that goes away between head and end
+//   truncates the body). The head (type, status, status text, URL, headers) is read from the
+//   Response's own native state, never from properties script can replace.
+//   respondOpaque(fetchId, response) -> whether the native side relays the body of an opaque
+//   response itself (head, bytes, end): its bytes never become a script-visible value.
 //   passthrough(fetchId), failFetch(fetchId, reason), startRace(fetchId) (the static router's
 //   race source: the network request starts now, the first good response wins)
 //   startPreload(fetchId): the navigation preload request of a job with `preload` (the header
@@ -34,13 +38,10 @@
   const ResponseC = Response;
   const RequestC = Request;
   const URLPatternC = typeof URLPattern === 'function' ? URLPattern : undefined;
-  const isResponse = (v) => v instanceof ResponseC;
   const responseBody = O.getOwnPropertyDescriptor(ResponseC.prototype, 'body').get;
   const getReader = ReadableStream.prototype.getReader;
   const readerRead = ReadableStreamDefaultReader.prototype.read;
   const readerCancel = ReadableStreamDefaultReader.prototype.cancel;
-  const headersEntries = Headers.prototype.entries;
-  const responseHeaders = O.getOwnPropertyDescriptor(ResponseC.prototype, 'headers').get;
   const illegal = (name) => new TypeErrorC(`Failed to construct '${name}': Illegal constructor`);
   const tag = (C, name) => defineProperty(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
   const global = (name, value) =>
@@ -524,24 +525,11 @@
   //                       and failFetch after the head means a truncated body: Rust's Drop of the job)
   // The browser-side half is `LoadRoute::dispatch` (service_worker.rs), which builds the
   // native `FetchJob`; sw-3 adds `preload` to `LoadRoute`/`FetchJob` there.
-  const sendHead = (id, response) => {
-    const headers = [];
-    let status = response.status;
-    const internal = response.type === 'opaqueredirect' ? native.internalHead(response) : undefined;
-    if (typeof internal === 'string') {
-      // An opaque-redirect response hides its redirect from script, not from the navigation it
-      // answers: that follows the `Location` it names.
-      const lines = internal.split('\n');
-      status = Number(lines[0]);
-      for (let i = 1; i < lines.length; i++) {
-        const colon = lines[i].indexOf(':');
-        if (colon > 0) headers.push(lines[i].slice(0, colon), lines[i].slice(colon + 1));
-      }
-    } else {
-      for (const pair of headersEntries.call(responseHeaders.call(response))) headers.push(pair[0], pair[1]);
-    }
-    native.respondHead(id, status, response.statusText, headers, response.url, response.type, native.responseCorp(response));
-  };
+  // The head is the Response's own: its type, status, status text, URL and headers come from its
+  // native state (an opaque-redirect response hides its redirect from script, not from the
+  // navigation it answers, which follows the `Location` it names), whatever properties, prototypes
+  // or Proxies script put around it.
+  const sendHead = (id, response) => { native.respondHead(id, response); };
 
   // Response bodies being streamed to the page, by fetch id: the page cancelling its side
   // (`cancelFetch`, from the browser thread) cancels the body's reader here.
@@ -560,27 +548,10 @@
   // a truncated body, not a network error before it). The reader is taken before the head goes,
   // so a locked body is the network error `respondWith` wants.
   function stream(id, response) {
-    if (response.type === 'opaque') {
-      // An opaque response has no `body` for script, but its bytes are the page's: head, the
-      // bytes once they have arrived, end.
-      const bytes = native.internalBody(response);
-      if (bytes !== undefined) {
-        const entry = { reader: null, cancelled: false };
-        streaming.set(id, entry);
-        bytes.then((buffer) => {
-          if (entry.cancelled) return;
-          streaming.delete(id);
-          sendHead(id, response);
-          if (buffer.byteLength > 0) native.respondChunk(id, new Uint8Array(buffer));
-          native.respondEnd(id);
-        }, (error) => {
-          if (entry.cancelled) return;
-          streaming.delete(id);
-          native.failFetch(id, String(error && error.message || error));
-        });
-        return;
-      }
-    }
+    // An opaque response has no `body` for script, but its bytes are the page's: the native side
+    // sends the head, the bytes once they have arrived, and the end (a page that cancels drops the
+    // job, which ends it). No script-visible value holds them.
+    if (native.respondOpaque(id, response)) return;
     const body = responseBody.call(response);
     const reader = body === null ? null : getReader.call(body);
     sendHead(id, response);
@@ -687,9 +658,10 @@
     native.observeFetch(id);
     d.response.then(
       (response) => {
-        if (!isResponse(response)) throw new TypeErrorC('respondWith() was given a value that is not a Response');
-        if (response.type === 'error') throw new TypeErrorC('respondWith() was given a network error');
-        if (response.bodyUsed) throw new TypeErrorC('respondWith() was given a Response whose body was used');
+        const check = native.respondCheck(response);
+        if (check === 'not-response') throw new TypeErrorC('respondWith() was given a value that is not a Response');
+        if (check === 'error') throw new TypeErrorC('respondWith() was given a network error');
+        if (check === 'used') throw new TypeErrorC('respondWith() was given a Response whose body was used');
         handledSettled(d);
         stream(id, response);
       },

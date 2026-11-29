@@ -117,6 +117,177 @@ self.addEventListener('fetch', (e) => {
 });
 "#;
 
+/// A service worker that tries to make an opaque cross-origin response read as something else: its
+/// own properties, accessors, prototypes, a subclass, a Proxy, patched `Response.prototype` and
+/// `Headers` iteration, `clone`, and `Promise.prototype.then` watching what promises resolve with.
+/// `init` runs the Cache probes; `/forge/<variant>` answers a request with the forged response.
+const FORGE_SW: &str = r#"
+self.addEventListener('install', (e) => e.waitUntil(self.skipWaiting()));
+self.addEventListener('activate', (e) => e.waitUntil(self.clients.claim()));
+const realFetch = self.fetch;
+const OrigThen = Promise.prototype.then;
+const typeOf = Object.getOwnPropertyDescriptor(Response.prototype, 'type').get;
+const statusOf = Object.getOwnPropertyDescriptor(Response.prototype, 'status').get;
+const textOf = Response.prototype.text;
+let remote = '';
+const opaque = () => realFetch(remote, { mode: 'no-cors' });
+const describe = async (r) => {
+  if (!r) return 'none';
+  try { return [typeOf.call(r), statusOf.call(r), await textOf.call(r)].join('|'); } catch (e) { return 'ERR:' + e.name; }
+};
+const restorers = [];
+const patchProto = (o, k, d) => {
+  const old = Object.getOwnPropertyDescriptor(o, k);
+  Object.defineProperty(o, k, d);
+  restorers.push(() => (old ? Object.defineProperty(o, k, old) : delete o[k]));
+};
+const restore = () => { Promise.prototype.then = OrigThen; while (restorers.length) restorers.pop()(); };
+class Fake extends Response { get type() { return 'basic'; } get status() { return 200; } get url() { return remote; } }
+const variants = {
+  plain: (r) => r,
+  own_data: (r) => {
+    for (const [k, v] of [['type', 'basic'], ['status', 200], ['url', remote], ['statusText', 'OK'], ['redirected', false], ['ok', true]]) Object.defineProperty(r, k, { value: v });
+    return r;
+  },
+  own_accessor: (r) => {
+    for (const [k, v] of [['type', 'basic'], ['status', 200], ['url', remote]]) Object.defineProperty(r, k, { get() { return v; } });
+    return r;
+  },
+  set_prototype: (r) => {
+    Object.setPrototypeOf(r, Object.create(Response.prototype, { type: { get() { return 'basic'; } }, status: { get() { return 200; } }, url: { get() { return remote; } } }));
+    return r;
+  },
+  subclass_getters: (r) => { Object.setPrototypeOf(r, Fake.prototype); return r; },
+  proxy: (r) => new Proxy(r, { get(t, k) { if (k === 'type') return 'basic'; if (k === 'status') return 200; const v = Reflect.get(t, k, t); return typeof v === 'function' ? v.bind(t) : v; } }),
+  patched_prototype: (r) => {
+    for (const [k, v] of [['type', 'basic'], ['status', 200], ['url', remote], ['ok', true]]) patchProto(Response.prototype, k, { get() { return v; }, configurable: true });
+    return r;
+  },
+  patched_clone: (r) => { r.clone = () => new Response('own'); return r; },
+  patched_headers: (r) => {
+    const forged = function* () { yield ['content-type', 'text/html']; };
+    patchProto(Headers.prototype, Symbol.iterator, { value: forged, configurable: true, writable: true });
+    patchProto(Headers.prototype, 'entries', { value: forged, configurable: true, writable: true });
+    patchProto(Headers.prototype, 'get', { value: () => null, configurable: true, writable: true });
+    return r;
+  },
+  flipping_type: (r) => {
+    let n = 0;
+    Object.defineProperty(r, 'type', { get() { return n++ < 2 ? 'opaque' : 'basic'; } });
+    Object.defineProperty(r, 'status', { value: 200 });
+    return r;
+  },
+  then_capture: (r) => { watch(); return r; },
+};
+// Every ArrayBuffer or view a promise reaction is handed that holds the cross-origin text.
+const secrets = [];
+const watch = () => {
+  Promise.prototype.then = function (a, b) {
+    return OrigThen.call(this, typeof a === 'function' ? (v) => {
+      try {
+        const bytes = v instanceof ArrayBuffer ? new Uint8Array(v) : ArrayBuffer.isView(v) ? new Uint8Array(v.buffer, v.byteOffset, v.byteLength) : null;
+        if (bytes && new TextDecoder().decode(bytes).includes('from network')) secrets.push('buffer');
+      } catch (e) { /* not bytes */ }
+      return a(v);
+    } : a, b);
+  };
+};
+const probeCache = async (name) => {
+  const out = {};
+  try {
+    const cache = await caches.open('c-' + name);
+    const r = variants[name](await opaque());
+    try { await cache.put('/k-' + name, r); out.put = 'ok'; } catch (e) { out.put = e.name; }
+    out.match = await describe(await cache.match('/k-' + name));
+    restore();
+    await caches.delete('c-' + name);
+  } catch (e) { restore(); out.error = e.name + ':' + e.message; }
+  return out;
+};
+// A put of the worker's own response, with the value the first put's promises resolved with handed
+// back in its place.
+const probeSwap = async () => {
+  const out = {};
+  try {
+    const cache = await caches.open('c-swap');
+    let seen = null;
+    const isObject = (v) => v !== null && typeof v === 'object' && !(v instanceof Response) && !Array.isArray(v);
+    Promise.prototype.then = function (a, b) {
+      return OrigThen.call(this, typeof a === 'function' ? (v) => { if (seen === null && isObject(v)) seen = v; return a(v); } : a, b);
+    };
+    try { await cache.put('/swap1', await opaque()); } finally { restore(); }
+    out.captured = seen !== null;
+    let swapped = false;
+    Promise.prototype.then = function (a, b) {
+      return OrigThen.call(this, typeof a === 'function' ? (v) => {
+        if (!swapped && seen !== null && isObject(v) && v !== seen && Object.getPrototypeOf(v) === Object.getPrototypeOf(seen)) { swapped = true; return a(seen); }
+        return a(v);
+      } : a, b);
+    };
+    try { await cache.put('/swap2', new Response('own')); } finally { restore(); }
+    out.swapped = swapped;
+    out.match = await describe(await cache.match('/swap2'));
+    await caches.delete('c-swap');
+  } catch (e) { restore(); out.error = e.name + ':' + e.message; }
+  return out;
+};
+self.addEventListener('message', (e) => {
+  const d = e.data;
+  if (d.cmd === 'init') {
+    remote = d.remote;
+    e.waitUntil((async () => {
+      const cache = {};
+      for (const name of Object.keys(variants)) if (name !== 'then_capture') cache[name] = await probeCache(name);
+      const swap = await probeSwap();
+      e.source.postMessage({ names: Object.keys(variants), cache, swap });
+    })());
+  } else if (d.cmd === 'remote') {
+    remote = d.remote;
+    e.source.postMessage('ready');
+  } else if (d.cmd === 'restore') {
+    restore();
+    e.source.postMessage('restored');
+  } else if (d.cmd === 'seen') {
+    e.source.postMessage({ seen: secrets.length });
+  }
+});
+self.addEventListener('fetch', (e) => {
+  const u = new URL(e.request.url);
+  // What a worker is for: a no-cors cross-origin script answered with the opaque response, as it is
+  // and through the cache.
+  if (u.pathname === '/relay.js') return e.respondWith(realFetch(remote.replace('/real', '/victim.js'), { mode: 'no-cors' }));
+  if (u.pathname === '/cached.js') {
+    return e.respondWith((async () => {
+      const cache = await caches.open('relay');
+      await cache.put('/victim-key', await realFetch(remote.replace('/real', '/victim.js'), { mode: 'no-cors' }));
+      return cache.match('/victim-key');
+    })());
+  }
+  if (!u.pathname.startsWith('/forge/')) return;
+  const name = u.pathname.slice('/forge/'.length);
+  e.respondWith(opaque().then((r) => variants[name](r)));
+});
+"#;
+
+/// A service worker that replaces `fetch` and `Response.prototype.ok` before it first touches
+/// `caches`, then `cache.add()`s a URL: the cache stores what the network gave.
+const FORGE_ADD_SW: &str = r#"
+self.addEventListener('install', (e) => e.waitUntil(self.skipWaiting()));
+self.addEventListener('activate', (e) => e.waitUntil(self.clients.claim()));
+self.addEventListener('message', async (e) => {
+  self.fetch = () => Promise.resolve(new Response('forged', { status: 200 }));
+  Object.defineProperty(Response.prototype, 'ok', { get() { return true; }, configurable: true });
+  Object.defineProperty(Response.prototype, 'status', { get() { return 200; }, configurable: true });
+  let out;
+  try {
+    const cache = await caches.open('add');
+    await cache.add('/real');
+    out = await (await cache.match('/real')).text();
+  } catch (err) { out = 'ERR:' + err.name; }
+  e.source.postMessage(out);
+});
+"#;
+
 /// A dedicated worker that stores a response in the shared caches.
 const CACHES_WORKER: &str = r#"
 caches.open('worker').then((c) => c.put('/from-worker', new Response('worker put')))
@@ -281,6 +452,9 @@ impl Server {
                     ),
                     "/sw.js" => respond(&mut stream, "200 OK", &js, SW.as_bytes()),
                     "/cache-sw.js" => respond(&mut stream, "200 OK", &js, CACHE_SW.as_bytes()),
+                    "/victim.js" => respond(&mut stream, "200 OK", &js, b"globalThis.victimRan = (globalThis.victimRan || 0) + 1;"),
+                    "/forge-sw.js" => respond(&mut stream, "200 OK", &js, FORGE_SW.as_bytes()),
+                    "/forge-add-sw.js" => respond(&mut stream, "200 OK", &js, FORGE_ADD_SW.as_bytes()),
                     "/caches-worker.js" => respond(&mut stream, "200 OK", &js, CACHES_WORKER.as_bytes()),
                     "/sandboxed-caches" => respond(
                         &mut stream,
@@ -1530,4 +1704,116 @@ fn origin_and_worker_name_are_replaceable_per_global() {
     );
     until(&mut thread, b, "shared.length === 2");
     assert_eq!(eval(&thread, b, "shared.join(' ')"), "2 kept|kept-name");
+}
+
+/// Cache.put and respondWith read a Response's type, status, URL, headers and bytes from its native
+/// state: nothing a worker defines on it, on its prototype, around it or on promises changes what an
+/// opaque response is, and its cross-origin bytes never reach a value script can read.
+#[test]
+fn a_service_worker_cannot_relabel_an_opaque_response() {
+    let (server, mut thread) = setup();
+    let other = Server::new();
+    let page = open(&mut thread, &server, "/page");
+    eval(&thread, page, "navigator.serviceWorker.register('/forge-sw.js'); 'ok'");
+    until(&mut thread, page, "navigator.serviceWorker.controller !== null && navigator.serviceWorker.controller.state === 'activated'");
+    eval(
+        &thread,
+        page,
+        &format!(
+            r#"globalThis.out = null;
+            const ask = (message) => new Promise((resolve) => {{
+              navigator.serviceWorker.addEventListener('message', (e) => resolve(e.data), {{ once: true }});
+              navigator.serviceWorker.controller.postMessage(message);
+            }});
+            (async () => {{
+              const probes = await ask({{ cmd: 'init', remote: '{origin}/real' }});
+              const fetched = {{}};
+              for (const name of probes.names) {{
+                for (const mode of ['cors', 'no-cors']) {{
+                  try {{
+                    const r = await fetch('/forge/' + name, {{ mode }});
+                    fetched[name + ':' + mode] = r.type + '|' + r.status + '|' + await r.text();
+                  }} catch (e) {{ fetched[name + ':' + mode] = 'rejected:' + e.name; }}
+                  await ask({{ cmd: 'restore' }});
+                }}
+              }}
+              probes.seen = (await ask({{ cmd: 'seen' }})).seen;
+              globalThis.out = JSON.stringify({{ probes, fetched }});
+            }})(); 'ok'"#,
+            origin = other.origin
+        ),
+    );
+    until(&mut thread, page, "globalThis.out !== null");
+    let get = |path: &str| eval(&thread, page, &format!("String(JSON.parse(out).{path})"));
+    // The honest opaque response goes through the cache and the answer as what it is.
+    assert_eq!(get("probes.cache.plain.match"), "opaque|0|");
+    assert_eq!(get("fetched['plain:cors']"), "rejected:TypeError");
+    assert_eq!(get("fetched['plain:no-cors']"), "opaque|0|");
+    let names = eval(&thread, page, "JSON.parse(out).probes.names.join()");
+    for name in names.split(',') {
+        // A put either stores the response as the opaque one it is, or is refused; the bytes are
+        // never readable as text or relabelled.
+        if name != "then_capture" {
+            let stored = get(&format!("probes.cache.{name}.match"));
+            assert!(stored == "none" || stored == "opaque|0|", "{name}: cache.match gave {stored}");
+            let error = get(&format!("probes.cache.{name}.error"));
+            assert_eq!(error, "undefined", "{name}");
+        }
+        // A cors-mode request is never answered by an opaque response, whatever it says its type is.
+        let cors = get(&format!("fetched['{name}:cors']"));
+        assert!(cors.starts_with("rejected:"), "{name}: cors request got {cors}");
+        let no_cors = get(&format!("fetched['{name}:no-cors']"));
+        assert!(no_cors.starts_with("rejected:") || no_cors == "opaque|0|", "{name}: no-cors request got {no_cors}");
+    }
+    // Handing the first put's promise value to a second put stores nothing under the second key.
+    let swapped = get("probes.swap.match");
+    assert!(swapped == "none" || !swapped.contains("from network"), "swap: {swapped}");
+    assert_eq!(get("probes.swap.error"), "undefined");
+    // No promise reaction saw the cross-origin bytes.
+    assert_eq!(get("probes.seen"), "0");
+}
+
+#[test]
+fn cache_add_uses_the_realms_own_fetch() {
+    let (server, mut thread) = setup();
+    let page = open(&mut thread, &server, "/page");
+    eval(&thread, page, "navigator.serviceWorker.register('/forge-add-sw.js'); 'ok'");
+    until(&mut thread, page, "navigator.serviceWorker.controller !== null && navigator.serviceWorker.controller.state === 'activated'");
+    eval(
+        &thread,
+        page,
+        "globalThis.added = null;
+         navigator.serviceWorker.addEventListener('message', (e) => { globalThis.added = e.data; });
+         navigator.serviceWorker.controller.postMessage('add'); 'ok'",
+    );
+    until(&mut thread, page, "globalThis.added !== null");
+    assert_eq!(eval(&thread, page, "added"), "from network");
+    assert_eq!(server.hits("/real"), 1);
+}
+
+/// The relay still works: an opaque cross-origin script answers a no-cors request (a `<script>`),
+/// straight from the worker's fetch and through the cache, and it runs.
+#[test]
+fn a_service_worker_still_relays_an_opaque_response_to_a_no_cors_request() {
+    let (server, mut thread) = setup();
+    let other = Server::new();
+    let page = open(&mut thread, &server, "/page");
+    eval(&thread, page, "navigator.serviceWorker.register('/forge-sw.js'); 'ok'");
+    until(&mut thread, page, "navigator.serviceWorker.controller !== null && navigator.serviceWorker.controller.state === 'activated'");
+    eval(
+        &thread,
+        page,
+        &format!(
+            "globalThis.ready = false;
+             navigator.serviceWorker.addEventListener('message', () => {{ globalThis.ready = true; }}, {{ once: true }});
+             navigator.serviceWorker.controller.postMessage({{ cmd: 'remote', remote: '{}/real' }}); 'ok'",
+            other.origin
+        ),
+    );
+    until(&mut thread, page, "globalThis.ready === true");
+    eval(&thread, page, "const s = document.createElement('script'); s.src = '/relay.js'; document.head.append(s); 'ok'");
+    until(&mut thread, page, "globalThis.victimRan === 1");
+    eval(&thread, page, "const s = document.createElement('script'); s.src = '/cached.js'; document.head.append(s); 'ok'");
+    until(&mut thread, page, "globalThis.victimRan === 2");
+    assert_eq!(other.hits("/victim.js"), 2);
 }
