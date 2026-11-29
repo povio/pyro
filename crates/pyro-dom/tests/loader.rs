@@ -459,3 +459,32 @@ fn a_late_non_ascii_byte_decides_the_encoding() {
     let plain = [b"<!doctype html><body>".as_slice(), pad(9000).as_bytes(), b"<p id=x>ok</p>".as_slice()].concat();
     assert_eq!(parsed_in_pieces(&plain, &[100, 5000], None, false), ("windows-1252".to_string(), "ok".to_string()));
 }
+
+/// The piece that has the first byte that is not ASCII is held from its start until the detector's
+/// window from that byte is there, so what is parsed of it has the detected encoding; the ASCII of the
+/// pieces before it is parsed at once, with the default one.
+#[test]
+fn the_piece_with_the_first_non_ascii_byte_is_parsed_with_the_detected_encoding() {
+    let (sj, _, _) = encoding_rs::SHIFT_JIS.encode("こんにちは、世界。日本語のテキストです。これは文字コードの検出のためのテキストです。");
+    let charset = |dom: &DomRef, doc: NodeId| dom.borrow().document_data(doc).unwrap().charset.to_string();
+    // The window (1024 bytes from the byte) is in the piece: decided before anything of it is parsed.
+    let body = sj.repeat(20);
+    assert!(body.len() > 1024);
+    let (dom, doc, mut p) = detecting_parser();
+    let head = format!("<!doctype html><p>ascii</p><!-- {} -->", "x".repeat(1100));
+    p.feed_bytes(head.as_bytes());
+    assert_eq!(charset(&dom, doc), "windows-1252");
+    p.feed_bytes(&[b"<p id=x>".as_slice(), &body].concat());
+    assert_eq!(charset(&dom, doc), "Shift_JIS");
+    // Less of the window than that: held, parsed at the end of the input.
+    let (dom, doc, mut p) = detecting_parser();
+    p.feed_bytes(head.as_bytes());
+    p.feed_bytes(&[b"<p>ascii</p><p id=x>".as_slice(), &sj].concat());
+    assert_eq!(charset(&dom, doc), "windows-1252");
+    assert!(dom.borrow().get_element_by_id(doc, "x").unwrap().is_none(), "nothing of the piece is parsed yet");
+    p.finish_bytes();
+    p.end();
+    assert_eq!(charset(&dom, doc), "Shift_JIS");
+    let x = dom.borrow().get_element_by_id(doc, "x").unwrap().unwrap();
+    assert!(dom.borrow().text_content(x).unwrap().unwrap().starts_with("こんにちは"));
+}
