@@ -1263,6 +1263,16 @@ fn next_source(page: &Rc<PageDom>, node: NodeId, generation: u32) {
 fn fetch_resource(page: &Rc<PageDom>, node: NodeId, generation: u32, resource: Resource, source: Option<NodeId>) {
     if let Resource::Url(url) = &resource {
         if url.starts_with("blob:") {
+            // CSP3 "Should request be blocked": a blob: URL is a media request like any other, so `media-src`
+            // governs it (blockedURI "blob"); the element gets its `error` (no fetch goes through the
+            // loader for a blob URL, which is where other media requests are checked).
+            let blocked = pyro_net::Url::parse(url).is_ok_and(|u| {
+                crate::csp::check_request(page, pyro_net::csp::CspRequest::new(u, pyro_net::csp::RequestDest::Media), None).is_err()
+            });
+            if blocked {
+                fetched(page, node, generation, source, Seek::default(), Err("blocked by Content Security Policy".into()));
+                return;
+            }
             if let Some(attached) = mse_playback::attach(page, node, generation, url) {
                 if !attached {
                     fetched(page, node, generation, source, Seek::default(), Err(FORMAT_ERROR.into()));
