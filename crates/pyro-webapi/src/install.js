@@ -620,8 +620,24 @@
     });
   })();
 
+  // rtc_peer_connection.js: the realm's pristine FinalizationRegistry, as functions of the registry. The module is made
+  // on first use; a page that replaced `FinalizationRegistry` before then would otherwise be handed the callback that
+  // frees a peer connection's slot together with the state it frees (and so lift the cap on live connections).
+  const rtcPrimitives = (() => {
+    const R = typeof FinalizationRegistry === 'function' ? FinalizationRegistry : null;
+    if (!R) return freeze({ __proto__: null, newRegistry: null });
+    const register = R.prototype.register, unregister = R.prototype.unregister;
+    return freeze({
+      __proto__: null,
+      newRegistry: (f) => new R(f),
+      register: (self, target, held) => { apply(register, self, [target, held, held]); },
+      unregister: (self, held) => { apply(unregister, self, [held]); },
+    });
+  })();
+
   return {
     highlightPrimitives,
+    rtcPrimitives,
     blobParts,
     encoding: { __proto__: null, viewBytes, encodeIntoCapacity, fixedByteView, privateDecoderView, chunkTransferList, copyChunkInput, copyChunkTo, webIdlNumber: value => +value },
     mutationOptions,

@@ -2487,25 +2487,18 @@
   const MAX_CHANNELS = 65534;
   const MAX_TONES = 4096;
   let livePcs = 0;
-  // A connection counts until it is closed or collected, once: `state.counted` is the one place that says so, and the
-  // registry methods are taken now, so patching FinalizationRegistry.prototype later changes nothing.
-  const ReflectApply = Reflect.apply;
-  const FinReg = typeof FinalizationRegistry === 'function' ? FinalizationRegistry : null;
-  const finRegister = FinReg && FinReg.prototype.register;
-  const finUnregister = FinReg && FinReg.prototype.unregister;
-  // Only a state this module made releases a slot: a page that replaced `FinalizationRegistry` before this module
-  // loaded is handed the registry's callback and could otherwise call it with objects of its own.
-  const WeakSetC = WeakSet;
-  const issuedStates = new WeakSetC();
-  const issuedAdd = WeakSetC.prototype.add;
-  const issuedHas = WeakSetC.prototype.has;
+  // A connection counts until it is closed or collected, once: `state.counted` is the one place that says so. The
+  // registry is the realm's pristine one (`native.primitives`, taken before any page script ran): this module is made
+  // on first use, and a `FinalizationRegistry` the page had replaced by then would receive both the callback below and
+  // each live connection's state, which is all it takes to free a slot while the connection lives.
+  const prim = native.primitives;
   const releasePc = (state) => {
-    if (isObj(state) && ReflectApply(issuedHas, issuedStates, [state]) && state.counted === true) {
+    if (state.counted === true) {
       state.counted = false;
       if (livePcs > 0) livePcs--;
     }
   };
-  const pcGone = FinReg ? new FinReg((state) => releasePc(state)) : null;
+  const pcGone = prim.newRegistry ? prim.newRegistry(releasePc) : null;
   const descObj = (d) => (d ? d.obj || (d.obj = makeDesc(d.type, d.sdp)) : null);
   const pendingOrCurrent = (a, b) => descObj(a || b);
   // ---- Statistics: what exists without a transport (WebRTC Statistics 8) ---------------------------
@@ -2578,8 +2571,7 @@
       if (livePcs >= MAX_PEER_CONNECTIONS) throw dom("Failed to construct 'RTCPeerConnection': too many peer connections in this page.", 'OperationError');
       livePcs++;
       const gcState = { counted: true };
-      ReflectApply(issuedAdd, issuedStates, [gcState]);
-      if (pcGone) ReflectApply(finRegister, pcGone, [this, gcState, gcState]);
+      if (pcGone) prim.register(pcGone, this, gcState);
       const P = {
         obj: this, config, closed: false, signalingState: 'stable', iceConnectionState: 'new', connectionState: 'new', gathering: 'new',
         gcState, transceivers: [], channels: new Set(), channelIds: new Set(), remoteStreams: new Map(), pendingLocal: null, pendingRemote: null, currentLocal: null, currentRemote: null,
@@ -2949,7 +2941,7 @@
       if (P.closed) return;
       P.closed = true;
       releasePc(P.gcState);
-      if (pcGone) ReflectApply(finUnregister, pcGone, [P.gcState]);
+      if (pcGone) prim.unregister(pcGone, P.gcState);
       P.signalingState = 'closed';
       P.nnFlag = false;
       for (const T of P.transceivers) {

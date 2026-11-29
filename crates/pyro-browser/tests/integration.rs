@@ -56,6 +56,7 @@ mod referrer;
 mod referrer_policy;
 mod remote_ordering;
 mod resource_timing;
+mod rtc_connection_cap;
 mod runloop_idle_finalization;
 mod script_inserted;
 mod selection_pointer_timing;

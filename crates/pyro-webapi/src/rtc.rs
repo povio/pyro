@@ -69,6 +69,10 @@ fn to_hex(bytes: &[u8]) -> String {
 
 fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     let native = s.object();
+    // The realm's pristine FinalizationRegistry, captured with its intrinsics (lib.rs `install`): the module is made
+    // after page script ran, and the registry's callback frees a connection slot.
+    let primitives = s.kept_value("rtc primitives").ok_or_else(|| JsError::type_error("WebRTC is not available in this realm"))?;
+    native.set_atom("primitives", primitives)?;
     // p256Generate(): "<private scalar hex>:<uncompressed public point hex>".
     let generate = s.function("p256Generate", |s, _, _| {
         let key = SecretKey::random(&mut rand_core::OsRng);

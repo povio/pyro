@@ -490,6 +490,8 @@ fn install_page<'s>(scope: &Scope<'s>, page: Rc<PageDom>) -> JsResult<Object<'s>
     let helpers = install_helpers(scope)?;
     // highlights.js's pristine primitives: it is made on first use, after page script ran.
     scope.keep_value("highlight primitives", helpers.get_atom("highlightPrimitives")?);
+    // rtc_peer_connection.js's pristine FinalizationRegistry, for the same reason.
+    scope.keep_value("rtc primitives", helpers.get_atom("rtcPrimitives")?);
     file::install(scope, helpers.get_atom("blobParts")?)?;
     mutation_observer::install(scope, &page, helpers.get_atom("mutationOptions")?)?;
     intersection_observer::install(scope, &page, helpers.get_atom("intersection")?)?;
