@@ -39,6 +39,7 @@ mod messaging;
 mod microtask_species;
 mod named_access;
 mod navigation_api;
+mod navigation_intercept_origin;
 mod navigation_lifecycle;
 mod navigation_supersession;
 mod navigation_tasks;

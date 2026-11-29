@@ -32,7 +32,7 @@ use url::Url;
 /// A history entry's serialized state (StructuredSerializeForStorage).
 /// Entries compare by identity of their state, never by its content.
 #[derive(Clone)]
-struct HistoryState(Rc<pyro_webapi::WireMessage>);
+pub(crate) struct HistoryState(Rc<pyro_webapi::WireMessage>);
 
 impl PartialEq for HistoryState {
     fn eq(&self, other: &Self) -> bool {
@@ -985,6 +985,15 @@ impl PageNav {
     /// Initial iframe attribute processing updates the existing blank entry
     /// for about:blank URLs with a query or fragment, without a new Document.
     pub(crate) fn update_initial_blank_url(&self, url: &str) {
+        // Only about:blank with a query or fragment: the origin is the document's own. (Both
+        // callers have matched it already: `initial_iframe_load` and `announce_initial_document`.)
+        if !crate::matches_about_blank(url) {
+            return;
+        }
+        self.rename_current_entry(url);
+    }
+
+    fn rename_current_entry(&self, url: &str) {
         let mut state = self.state.borrow_mut();
         let index = state.index;
         if let Some(entry) = state.entries.get_mut(index) { entry.url = url.to_owned(); }
@@ -993,9 +1002,10 @@ impl PageNav {
     }
 
     /// `document.open()` gave the document its entry document's URL: the
-    /// current entry takes it, without a new entry or a navigation.
+    /// current entry takes it, without a new entry or a navigation. (The DOM took it only from a
+    /// document of the same origin: `entry_document_url` in pyro-webapi's html.rs.)
     pub(crate) fn document_opened_url(&self, url: &str) {
-        self.update_initial_blank_url(url);
+        self.rename_current_entry(url);
         // Frame::url (what CDP reports) follows at the next checkpoint
         // (`Browser::apply_same_document_url`), as for a same-document change.
         *self.pending_frame_url.borrow_mut() = Some(url.to_string());
@@ -1008,8 +1018,68 @@ impl PageNav {
         }
     }
 
-    /// Same-document navigation (pushState/replaceState/fragment).
-    fn same_document(&self, url: &str, state: Option<HistoryState>, kind: SameDocumentKind) {
+    /// Whether the document may take `url` as its URL without a fetch
+    /// ([`same_document_url_allowed`] against the URL it has now). A URL that does not parse
+    /// is refused.
+    pub(crate) fn may_rewrite_to(&self, url: &str) -> bool {
+        match (Url::parse(&self.url()), Url::parse(url)) {
+            (Ok(document), Ok(target)) => same_document_url_allowed(&document, &target) && self.origin_allows(&target),
+            _ => false,
+        }
+    }
+
+    /// Whether a traversal inside the document may show `entry_url`: the URL passes the same
+    /// predicate as any same-document URL change ([`same_document_url_allowed`] against the
+    /// document's URL now, with the origin the document was created with). `document.open()` and the
+    /// initial about:blank rename change the URL between about:blank and the opener's URL, so an
+    /// entry on either side of such a rename (an about:blank one, or the document's current URL
+    /// being one) needs the origin only.
+    pub(crate) fn traversal_url_allowed(&self, entry_url: &str) -> bool {
+        let (Ok(document), Ok(entry)) = (Url::parse(&self.url()), Url::parse(entry_url)) else { return false };
+        self.origin_allows(&entry)
+            && (same_document_url_allowed(&document, &entry)
+                || crate::matches_about_blank(entry_url)
+                || crate::matches_about_blank(document.as_str()))
+    }
+
+    /// An http(s) URL is only ever the URL of a document whose origin it is: compared with the
+    /// origin the document was created with (`Frame::origin`, kept by the realm), which no
+    /// same-document navigation changes. A document with an opaque origin (a sandbox, a `data:`
+    /// URL, `about:blank` of those) has none to compare ("null"): true is safe there, because
+    /// [`same_document_url_allowed`] still pins scheme, host, port and credentials to the
+    /// document's own URL. Read from the realm, not the DOM (which may be borrowed, and whose URL
+    /// is what is being decided). When the realm's origin cannot be read (no page, no realm), the
+    /// origin of the document's current URL stands in; when that is no tuple origin either, the
+    /// answer is no.
+    fn origin_allows(&self, target: &Url) -> bool {
+        if !matches!(target.scheme(), "http" | "https") {
+            return true;
+        }
+        let realm_origin = self.page_dom.borrow().upgrade().and_then(|page| page.main_world_realm()).and_then(|realm| realm.origin());
+        match realm_origin {
+            Some(origin) if origin == "null" => true,
+            Some(origin) => realm_origin_is(&origin, target),
+            None => Url::parse(&self.url()).is_ok_and(|document| {
+                matches!(document.origin(), url::Origin::Tuple(..)) && document.origin() == target.origin()
+            }),
+        }
+    }
+
+    /// Same-document navigation (pushState/replaceState/fragment). The one place a document that
+    /// stays gets a new URL: a URL its origin or components may not move to is refused here
+    /// (every caller has checked already; this is the last line), and `false` returned.
+    /// A debug build asserts the origin only: that never changes under a caller, while the URL's
+    /// components can (a `navigate` listener that calls `document.open()` between a caller's
+    /// check and this call), which must stay a refusal and never a panic.
+    pub(crate) fn same_document(&self, url: &str, state: Option<HistoryState>, kind: SameDocumentKind) -> bool {
+        if !self.may_rewrite_to(url) {
+            debug_assert!(
+                Url::parse(url).is_ok_and(|target| self.origin_allows(&target)),
+                "same-document navigation to {url} leaves the origin of {}",
+                self.url()
+            );
+            return false;
+        }
         // Soft Navigations see the URL change (the old URL is read only while a context is followed).
         let softnav = pyro_webapi::perf::softnav::ENABLED && pyro_runtime::ambient() != 0;
         let old_url = if softnav { self.state.borrow().url.clone() } else { String::new() };
@@ -1075,6 +1145,7 @@ impl PageNav {
         if softnav && old_url != url {
             self.softnav_url_changed(url, if kind == SameDocumentKind::Replace { "replace" } else { "push" });
         }
+        true
     }
 
     /// Tells the Soft Navigations module the document's URL changed without a navigation
@@ -1813,7 +1884,7 @@ impl PageNav {
                     && if navigation_type == "traverse" { traversal_stays } else { t.fragment().is_some() },
                 // A traversal to another document cannot be intercepted (a same-document one of a
                 // child frame can, though its event is not cancelable).
-                can_rewrite_url(c, t) && (navigation_type != "traverse" || traversal_stays),
+                same_document_url_allowed(c, t) && self.origin_allows(t) && (navigation_type != "traverse" || traversal_stays),
             ),
             _ => (false, false),
         };
@@ -1851,8 +1922,13 @@ impl PageNav {
             ];
             match f.call(None, &args).and_then(|v| v.to_string()) {
                 Ok(answer) if answer == "cancel" => decision = NavigateDecision::Cancel,
+                // The hook runs in script the page can rewrite: its answer to intercept counts
+                // only for a navigation the document could intercept (`can_intercept`, computed
+                // above from the real URLs); any other proceeds as if `intercept()` was never called.
                 Ok(answer) if answer == "intercept" && decision != NavigateDecision::Cancel => {
-                    decision = NavigateDecision::Intercept
+                    if can_intercept {
+                        decision = NavigateDecision::Intercept
+                    }
                 }
                 Ok(_) => {}
                 Err(e) => s.report_exception(&e),
@@ -1885,8 +1961,9 @@ impl PageNav {
     /// does, then the handlers run.
     pub(crate) fn commit_intercepted(&self, url: &str, navigation_type: &'static str) {
         let kind = if navigation_type == "replace" { SameDocumentKind::Replace } else { SameDocumentKind::Push };
-        if navigation_type != "reload" {
-            self.same_document(url, None, kind);
+        // A URL the document may not take is not committed, and nothing about it is announced.
+        if navigation_type != "reload" && (!self.may_rewrite_to(url) || !self.same_document(url, None, kind)) {
+            return;
         }
         // HTML "inner navigate event firing": an intercepted navigation is the navigable's ongoing one
         // now, so a cross-document navigation still fetching for this frame is stopped (it must not
@@ -2085,6 +2162,12 @@ fn apply_traversal(
             _ => {}
         }
     }
+    // A traversal inside the document only ever shows URLs the document could have taken: the
+    // entries were made by same-document navigations that checked it; checked again here, and
+    // refused.
+    if entry.doc == current_doc && !nav.traversal_url_allowed(&entry.url) {
+        return false;
+    }
     nav.persist_scroll();
     {
         let mut state = nav.state.borrow_mut();
@@ -2196,6 +2279,23 @@ fn can_rewrite_url(document: &Url, target: &Url) -> bool {
         return false;
     }
     matches!(target.scheme(), "http" | "https") || document.path() == target.path()
+}
+
+/// Whether a document with URL `document` may take `target` as its URL without a fetch
+/// (pushState, fragment navigations, intercepted navigations, traversals within the document):
+/// the URL "can be rewritten" and, for a document with a tuple origin, the origin stays the
+/// same one. Decided here from parsed URLs, never from anything page script can replace.
+fn same_document_url_allowed(document: &Url, target: &Url) -> bool {
+    can_rewrite_url(document, target)
+        && (!matches!(document.origin(), url::Origin::Tuple(..)) || document.origin() == target.origin())
+}
+
+/// Whether the origin string a realm carries (its serialization, or "null") is the origin of
+/// `target`: compared as parsed tuples, so that spellings of one origin agree (default ports,
+/// letter case, IDN and punycode hosts, IPv6 literals) and anything that is no tuple origin
+/// matches nothing.
+pub(crate) fn realm_origin_is(realm_origin: &str, target: &Url) -> bool {
+    Url::parse(realm_origin).is_ok_and(|url| matches!(url.origin(), url::Origin::Tuple(..)) && url.origin() == target.origin())
 }
 
 fn same_document_except_fragment(a: &Url, b: &Url) -> bool {
@@ -2732,7 +2832,7 @@ fn change_state<'s>(s: &Scope<'s>, n: &PageNav, a: pyro_js::Args<'s>, kind: Same
             };
             // HTML: a URL that fails to parse is a SecurityError here.
             let target = parse_str(n, &href).map_err(|_| rejected(&href))?;
-            if !current.as_ref().is_some_and(|c| can_rewrite_url(c, &target)) {
+            if !current.as_ref().is_some_and(|c| same_document_url_allowed(c, &target)) || !n.origin_allows(&target) {
                 return Err(rejected(target.as_str()));
             }
             target.to_string()
@@ -2748,7 +2848,9 @@ fn change_state<'s>(s: &Scope<'s>, n: &PageNav, a: pyro_js::Args<'s>, kind: Same
     if n.navigate_event_to(navigation_type, &url, true, None, &source) == NavigateDecision::Cancel {
         return Ok(s.undefined());
     }
-    n.same_document(&url, state, kind);
+    if !n.same_document(&url, state, kind) {
+        return Ok(s.undefined());
+    }
     // The Navigation API state is separate from `history.state`: the entry a pushState or
     // replaceState makes has none (`entry.getState()` is undefined), whatever the entry had.
     n.set_navigation_state(None);
@@ -3270,7 +3372,29 @@ pub(crate) fn navigation_module<'s>(s: &Scope<'s>, nav: &Rc<PageNav>) -> JsResul
     // (an absolute URL): what `redirect()` may target.
     native!("canRewrite", |s, nav, a| {
         let target = parse_str(&nav, &a.get(0).to_string()?)?;
-        Ok(s.boolean(Url::parse(&nav.url()).is_ok_and(|current| can_rewrite_url(&current, &target))))
+        Ok(s.boolean(nav.may_rewrite_to(target.as_str())))
+    });
+    // classify(url, type) -> [canIntercept, hashChange, sameDocument] of a navigation the page
+    // starts through the Navigation API, from the document's real URL and origin (`url`: absolute;
+    // a reload is of the document's own URL). The module takes these from here, never from `URL`
+    // or `location` it could read through objects the page replaced.
+    native!("classify", |s, nav, a| {
+        let reload = a.get(1).to_string()? == "reload";
+        let current = Url::parse(&nav.url()).ok();
+        let target = if reload { current.clone() } else { Some(parse_str(&nav, &a.get(0).to_string()?)?) };
+        let (can_intercept, hash_change, same_document) = match (&current, &target) {
+            (Some(c), Some(t)) => {
+                let hash = |u: &Url| u.fragment().filter(|f| !f.is_empty()).map(str::to_owned);
+                let same_except_fragment = same_document_except_fragment(c, t);
+                (
+                    nav.may_rewrite_to(t.as_str()),
+                    !reload && hash(t).is_some() && hash(t) != hash(c) && same_except_fragment,
+                    !reload && t.fragment().is_some() && same_except_fragment,
+                )
+            }
+            _ => (false, false, false),
+        };
+        Ok(s.array(&[s.boolean(can_intercept), s.boolean(hash_change), s.boolean(same_document)])?.value())
     });
     // navigate(url, replace, stateJSON?) -> whether it stayed in the
     // document. Its `navigate` event was fired by the caller.
@@ -3298,11 +3422,25 @@ pub(crate) fn navigation_module<'s>(s: &Scope<'s>, nav: &Rc<PageNav>) -> JsResul
     // commit(url, type, stateJSON?): an intercepted navigation's
     // same-document commit.
     native!("commit", |s, nav, a| {
-        let url = a.get(0).to_string()?;
         let navigation_type = match a.get(1).to_string()?.as_str() {
             "replace" => "replace",
             "reload" => "reload",
             _ => "push",
+        };
+        // The URL committed is the one parsed here, and only one the document may take (HTML
+        // "can have its URL rewritten", with its own origin): this is called from script the page
+        // can have rewritten, which decided `canIntercept` itself. A reload keeps the URL.
+        let url = if navigation_type == "reload" {
+            nav.url()
+        } else {
+            let target = parse_str(&nav, &a.get(0).to_string()?)?;
+            if !nav.may_rewrite_to(target.as_str()) {
+                return Err(JsError::dom(
+                    "SecurityError",
+                    format!("A navigation to '{target}' cannot be committed in a document with URL '{}'", nav.url()),
+                ));
+            }
+            target.to_string()
         };
         let state = a.opt(2).filter(|v| !v.is_undefined()).map(|v| v.to_string()).transpose()?;
         let outer = nav.navigation_api_call.replace(true);
