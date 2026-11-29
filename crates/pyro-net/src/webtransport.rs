@@ -407,6 +407,14 @@ impl Io {
     {
         let host = req.url.host_str().ok_or("the URL has no host")?.trim_matches(['[', ']']).to_owned();
         let port = req.url.port_or_known_default().unwrap_or(443);
+        // The owner checks the port too; the network layer does not rely on that (Fetch "bad port", as WebSockets do).
+        if super::websocket::is_bad_port(port) {
+            return Err("net::ERR_UNSAFE_PORT".into());
+        }
+        // Network.emulateNetworkConditions({offline}) applies to every connection the context makes.
+        if self.shared.settings.lock().unwrap_or_else(|e| e.into_inner()).offline {
+            return Err("net::ERR_INTERNET_DISCONNECTED".into());
+        }
         // No WebTransport through an HTTP proxy: QUIC is UDP. The embedder's host rules say the host is reachable.
         let mapped = host_rules().and_then(|rules| rules.map(&host));
         if mapped.is_none() && self.shared.proxy.as_ref().is_some_and(|p| p.applies_to(&req.url)) {
