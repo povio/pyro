@@ -197,6 +197,18 @@ pub fn serialize(style: &ComputedValues, name: &str) -> Option<String> {
                     return Some(out);
                 }
             }
+            // pyro: a computed `outline-offset` length is serialized unzoomed, as every length is
+            // (Chrome: `zoom: 3; outline-offset: 10px` reads `10px`; WPT css-viewport
+            // `zoom/explicit-inherit/all-length-properties`).
+            if name.eq_ignore_ascii_case("outline-offset") {
+                if let style::values::computed::OutlineOffset::Length(length) = style.get_outline().outline_offset {
+                    let mut out = String::new();
+                    let px = style.effective_zoom.unzoom(length.px());
+                    style_traits::ToCss::to_css(&CSSPixelLength::new(px), &mut style_traits::CssWriter::new(&mut out))
+                        .ok()?;
+                    return Some(out);
+                }
+            }
             if name.eq_ignore_ascii_case("shape-outside") {
                 if let Some(value) = shape_outside_with_absolute_path(style) {
                     return Some(value);
