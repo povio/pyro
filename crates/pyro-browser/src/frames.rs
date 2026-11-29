@@ -1115,12 +1115,19 @@ impl FrameHost {
             .map(|name| scope.string(name))
             .collect();
             let keep = scope.array(&keep)?;
+            // (The global is passed in: the sweep deletes `globalThis` and `Object` too, and must not look either up
+            // by name once they are gone.)
             let sweep = scope.eval(
-                "(function (keep) { for (const k of Object.getOwnPropertyNames(globalThis)) { if (!keep.includes(k)) { try { delete globalThis[k]; } catch (e) {} } } })",
+                "(function (keep, g, names, del) { for (const k of names(g)) { if (!keep.includes(k)) { try { del(g, k); } catch (e) {} } } })",
                 Some("shield.js"),
                 1,
             )?;
-            sweep.as_object().ok_or(JsError::ContextDestroyed)?.call(None, &[keep.value()])?;
+            let names = object.get("getOwnPropertyNames")?;
+            let del = scope.eval("(function (g, k) { return delete g[k]; })", Some("shield.js"), 1)?;
+            sweep.as_object().ok_or(JsError::ContextDestroyed)?.call(
+                None,
+                &[keep.value(), scope.global().value(), names, del],
+            )?;
         }
         if !shield.adopt_global_proxy(&kept.proxy)? {
             return Err(JsError::ContextDestroyed);
