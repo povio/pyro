@@ -66,6 +66,21 @@ self.addEventListener('message', async (e) => {
 });
 "#;
 
+/// A worker that reports what its own `self.registration` showed: at evaluation, on `updatefound`
+/// and on `install`, and when asked.
+const REGISTRATION_SW: &str = r#"
+const name = (w) => (w ? w.state : 'none');
+const events = [];
+const boot = 'active:' + name(self.registration.active) + ',installing:' + name(self.registration.installing);
+self.registration.addEventListener('updatefound', () => events.push('updatefound:' + name(self.registration.installing)));
+self.addEventListener('install', () => events.push('install:' + name(self.registration.installing)));
+self.addEventListener('message', (e) => e.source.postMessage({
+  boot, events,
+  now: 'active:' + name(self.registration.active) + ',waiting:' + name(self.registration.waiting)
+    + ',installing:' + name(self.registration.installing),
+}));
+"#;
+
 /// A worker for `/nav/`: answers the document `/nav/doc` and its script,
 /// stylesheet and iframe, records every fetch event, and leaves the rest
 /// (`/nav/net`, the image) to the network.
@@ -543,6 +558,11 @@ impl Server {
                           </script>",
                     ),
                     "/sw.js" => respond(&mut stream, "200 OK", &js, SW.as_bytes()),
+                    // A new script on every fetch, so an update finds a new version.
+                    "/registration-sw.js" => {
+                        let n = seen.lock().unwrap().iter().filter(|p| *p == "/registration-sw.js").count();
+                        respond(&mut stream, "200 OK", &js, format!("// fetch {n}\n{REGISTRATION_SW}").as_bytes())
+                    }
                     "/cache-sw.js" => respond(&mut stream, "200 OK", &js, CACHE_SW.as_bytes()),
                     "/doc-href" => respond(
                         &mut stream,
@@ -1186,6 +1206,62 @@ fn sandboxed_frame_is_not_a_service_worker_client() {
     eval(&thread, page, "navigator.serviceWorker.getRegistrations().then((l) => globalThis.regs = l.length); 'ok'");
     until(&mut thread, page, "globalThis.regs !== undefined");
     assert_eq!(eval(&thread, page, "String(regs)"), "1");
+}
+
+#[test]
+fn a_workers_own_registration_follows_the_other_versions() {
+    let (server, mut thread) = setup();
+    let page = open(&mut thread, &server, "/page");
+    eval(
+        &thread,
+        page,
+        "navigator.serviceWorker.register('/registration-sw.js').then((r) => globalThis.reg = r); 'ok'",
+    );
+    until(&mut thread, page, "globalThis.reg && reg.active && reg.active.state === 'activated'");
+    // Version 2 is found by update(); with no controlled client it activates as soon as it installs.
+    eval(&thread, page, "globalThis.found = false; reg.addEventListener('updatefound', () => { found = true; }); reg.update(); 'ok'");
+    until(&mut thread, page, "found && !reg.installing && !reg.waiting && reg.active.state === 'activated'");
+    assert_eq!(server.hits("/registration-sw.js"), 2);
+    eval(
+        &thread,
+        page,
+        "globalThis.report = undefined;
+         navigator.serviceWorker.onmessage = (e) => { globalThis.report = JSON.stringify(e.data); };
+         reg.active.postMessage('report'); 'ok'",
+    );
+    until(&mut thread, page, "globalThis.report !== undefined");
+    let report = eval(&thread, page, "report");
+    // The worker that now runs saw the first one active while it evaluated and installed, the
+    // `updatefound` of its own installation, and itself active afterwards.
+    assert!(report.contains(r#""boot":"active:activated,installing:none""#), "{report}");
+    assert!(report.contains(r#""events":["updatefound:installing","install:installing"]"#), "{report}");
+    assert!(report.contains(r#""now":"active:activated,waiting:none,installing:none""#), "{report}");
+}
+
+#[test]
+fn srcdoc_frame_is_its_creators_client_and_controlled() {
+    let (server, mut thread) = setup();
+    let page = open(&mut thread, &server, "/page");
+    register(&mut thread, page);
+    // The creator's origin and controller: a container, the controller, and an intercepted fetch.
+    eval(
+        &thread,
+        page,
+        "addEventListener('message', (e) => { (globalThis.reports ||= []).push(e.data); });
+         const f = document.createElement('iframe');
+         f.srcdoc = '<script>(async () => { const s = navigator.serviceWorker;
+           const r = await fetch(\"/api/srcdoc\").then((r) => r.status, (e) => e.name);
+           parent.postMessage([typeof s, !!s.controller, r].join(), \"*\"); })()</script>';
+         document.body.append(f);
+         const g = document.createElement('iframe');
+         g.setAttribute('sandbox', 'allow-scripts');
+         g.srcdoc = '<script>let a; try { a = typeof navigator.serviceWorker; } catch (e) { a = e.name; }
+           parent.postMessage(\"sandboxed:\" + a, \"*\")</script>';
+         document.body.append(g); 'ok'",
+    );
+    until(&mut thread, page, "globalThis.reports && reports.length === 2");
+    let reports = eval(&thread, page, "reports.slice().sort().join('|')");
+    assert_eq!(reports, "object,true,201|sandboxed:SecurityError");
 }
 
 #[test]
