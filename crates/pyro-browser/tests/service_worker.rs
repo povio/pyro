@@ -210,6 +210,7 @@ const probeSwap = async () => {
   const out = {};
   try {
     const cache = await caches.open('c-swap');
+    const other = await caches.open('c-swap-other');
     let seen = null;
     const isObject = (v) => v !== null && typeof v === 'object' && !(v instanceof Response) && !Array.isArray(v);
     Promise.prototype.then = function (a, b) {
@@ -217,23 +218,57 @@ const probeSwap = async () => {
     };
     try { await cache.put('/swap1', await opaque()); } finally { restore(); }
     out.captured = seen !== null;
-    let swapped = false;
-    Promise.prototype.then = function (a, b) {
-      return OrigThen.call(this, typeof a === 'function' ? (v) => {
-        if (!swapped && seen !== null && isObject(v) && v !== seen && Object.getPrototypeOf(v) === Object.getPrototypeOf(seen)) { swapped = true; return a(seen); }
-        return a(v);
-      } : a, b);
+    // The captured operation handed to later puts in its place: the same cache, another cache.
+    const replay = async (target, key) => {
+      let swapped = false;
+      Promise.prototype.then = function (a, b) {
+        return OrigThen.call(this, typeof a === 'function' ? (v) => {
+          if (!swapped && seen !== null && isObject(v) && v !== seen && Object.getPrototypeOf(v) === Object.getPrototypeOf(seen)) { swapped = true; return a(seen); }
+          return a(v);
+        } : a, b);
+      };
+      let error = 'none';
+      try { await target.put(key, new Response('own')); } catch (e) { error = e.name; } finally { restore(); }
+      return { swapped, error };
     };
-    try { await cache.put('/swap2', new Response('own')); } finally { restore(); }
-    out.swapped = swapped;
+    out.sameCache = await replay(cache, '/swap2');
+    out.otherCache = await replay(other, '/swap3');
     out.match = await describe(await cache.match('/swap2'));
+    out.matchFirst = await describe(await cache.match('/swap1'));
+    out.matchOther = await describe(await other.match('/swap3'));
+    out.matchOtherFirst = await describe(await other.match('/swap1'));
     await caches.delete('c-swap');
+    await caches.delete('c-swap-other');
   } catch (e) { restore(); out.error = e.name + ':' + e.message; }
+  return out;
+};
+// What a response's headers show, as the cache keeps them: a cors response's unexposed headers and
+// Set-Cookie never; a script response's own mutations, which its guard allows.
+const probeHeaders = async () => {
+  const out = {};
+  const cors = remote.replace('/real', '/cors-resource');
+  const cache = await caches.open('c-headers');
+  const r = await realFetch(cors, { mode: 'cors' });
+  out.seen = [r.type, r.headers.get('x-secret'), r.headers.get('set-cookie'), r.headers.get('content-type')].join('|');
+  try { r.headers.set('x-added', '1'); out.immutable = 'allowed'; } catch (err) { out.immutable = err.name; }
+  await cache.put('/cors', r);
+  const m = await cache.match('/cors');
+  out.cached = [m.type, m.headers.get('x-secret'), m.headers.get('set-cookie'), m.headers.get('x-added'), m.headers.get('content-type')].join('|');
+  const own = new Response('own', { headers: { 'x-a': '1' } });
+  own.headers.set('x-b', '2');
+  own.headers.append('set-cookie', 'dropped=1');
+  await cache.put('/own', own);
+  const o = await cache.match('/own');
+  out.own = [o.type, o.headers.get('x-a'), o.headers.get('x-b'), o.headers.get('set-cookie')].join('|');
+  await caches.delete('c-headers');
   return out;
 };
 self.addEventListener('message', (e) => {
   const d = e.data;
-  if (d.cmd === 'init') {
+  if (d.cmd === 'headers') {
+    remote = d.remote;
+    e.waitUntil(probeHeaders().then((out) => e.source.postMessage(out), (err) => e.source.postMessage({ error: err.name + ':' + err.message })));
+  } else if (d.cmd === 'init') {
     remote = d.remote;
     e.waitUntil((async () => {
       const cache = {};
@@ -255,6 +290,14 @@ self.addEventListener('fetch', (e) => {
   const u = new URL(e.request.url);
   // What a worker is for: a no-cors cross-origin script answered with the opaque response, as it is
   // and through the cache.
+  // A cors response, and a script response whose headers were changed: answers whose head is the
+  // headers the response shows.
+  if (u.pathname === '/cors-answer') return e.respondWith(realFetch(remote.replace('/real', '/cors-resource'), { mode: 'cors' }));
+  if (u.pathname === '/mutated') {
+    const r = new Response('mutated', { headers: { 'x-a': '1' } });
+    r.headers.set('x-b', '2');
+    return e.respondWith(r);
+  }
   if (u.pathname === '/relay.js') return e.respondWith(realFetch(remote.replace('/real', '/victim.js'), { mode: 'no-cors' }));
   if (u.pathname === '/cached.js') {
     return e.respondWith((async () => {
@@ -452,6 +495,19 @@ impl Server {
                     ),
                     "/sw.js" => respond(&mut stream, "200 OK", &js, SW.as_bytes()),
                     "/cache-sw.js" => respond(&mut stream, "200 OK", &js, CACHE_SW.as_bytes()),
+                    "/cors-resource" => respond(
+                        &mut stream,
+                        "200 OK",
+                        &[
+                            ("Content-Type", "text/plain"),
+                            ("Access-Control-Allow-Origin", "*"),
+                            ("Access-Control-Expose-Headers", "x-exposed"),
+                            ("X-Exposed", "yes"),
+                            ("X-Secret", "hidden"),
+                            ("Set-Cookie", "leak=1"),
+                        ],
+                        b"cors body",
+                    ),
                     "/victim.js" => respond(&mut stream, "200 OK", &js, b"globalThis.victimRan = (globalThis.victimRan || 0) + 1;"),
                     "/forge-sw.js" => respond(&mut stream, "200 OK", &js, FORGE_SW.as_bytes()),
                     "/forge-add-sw.js" => respond(&mut stream, "200 OK", &js, FORGE_ADD_SW.as_bytes()),
@@ -1765,10 +1821,15 @@ fn a_service_worker_cannot_relabel_an_opaque_response() {
         let no_cors = get(&format!("fetched['{name}:no-cors']"));
         assert!(no_cors.starts_with("rejected:") || no_cors == "opaque|0|", "{name}: no-cors request got {no_cors}");
     }
-    // Handing the first put's promise value to a second put stores nothing under the second key.
-    let swapped = get("probes.swap.match");
-    assert!(swapped == "none" || !swapped.contains("from network"), "swap: {swapped}");
+    // A put's operation handed to later puts in its place (the same cache, another cache) is used
+    // once and only for the cache it was made for; whatever is stored is opaque, never readable.
     assert_eq!(get("probes.swap.error"), "undefined");
+    assert_eq!(get("probes.swap.sameCache.error"), "TypeError");
+    assert_eq!(get("probes.swap.otherCache.error"), "TypeError");
+    for key in ["match", "matchFirst", "matchOther", "matchOtherFirst"] {
+        let stored = get(&format!("probes.swap.{key}"));
+        assert!(stored == "none" || stored == "opaque|0|", "swap {key}: {stored}");
+    }
     // No promise reaction saw the cross-origin bytes.
     assert_eq!(get("probes.seen"), "0");
 }
@@ -1816,4 +1877,48 @@ fn a_service_worker_still_relays_an_opaque_response_to_a_no_cors_request() {
     eval(&thread, page, "(() => { const s = document.createElement('script'); s.src = '/cached.js'; document.head.append(s); })(); 'ok'");
     until(&mut thread, page, "globalThis.victimRan === 2");
     assert!(other.hits("/victim.js") >= 1);
+}
+
+/// The head `respondWith` gives and the entry `cache.put` keeps carry the headers the response
+/// shows script, not the network's: a cors response's unexposed headers and `Set-Cookie` are not
+/// there, a script response's own header changes are, and an immutable guard still refuses writes.
+#[test]
+fn a_service_worker_answers_and_caches_with_the_headers_its_response_shows() {
+    let (server, mut thread) = setup();
+    let other = Server::new();
+    let page = open(&mut thread, &server, "/page");
+    eval(&thread, page, "navigator.serviceWorker.register('/forge-sw.js'); 'ok'");
+    until(&mut thread, page, "navigator.serviceWorker.controller !== null && navigator.serviceWorker.controller.state === 'activated'");
+    eval(
+        &thread,
+        page,
+        &format!(
+            "globalThis.out = null;
+             navigator.serviceWorker.addEventListener('message', (e) => {{ globalThis.probe = e.data; }}, {{ once: true }});
+             navigator.serviceWorker.controller.postMessage({{ cmd: 'headers', remote: '{}/real' }});
+             (async () => {{
+               while (!globalThis.probe) await new Promise((r) => setTimeout(r, 10));
+               const answered = {{}};
+               for (const path of ['/cors-answer', '/mutated']) {{
+                 const r = await fetch(path);
+                 answered[path] = [r.type, r.headers.get('x-secret'), r.headers.get('set-cookie'), r.headers.get('x-a'), r.headers.get('x-b'), r.headers.get('content-type')].join('|');
+               }}
+               globalThis.out = JSON.stringify({{ probe: globalThis.probe, answered }});
+             }})(); 'ok'",
+            other.origin
+        ),
+    );
+    until(&mut thread, page, "globalThis.out !== null");
+    let get = |path: &str| eval(&thread, page, &format!("String(JSON.parse(out).{path})"));
+    assert_eq!(get("probe.error"), "undefined");
+    // The worker's own view of a cors response: unexposed and cookie headers are not there.
+    assert_eq!(get("probe.seen"), "cors|null|null|text/plain");
+    assert_eq!(get("probe.immutable"), "TypeError");
+    // Through the cache: the same list, no write that the guard refused, Set-Cookie of a script
+    // response dropped by its own guard, its other changes kept.
+    assert_eq!(get("probe.cached"), "cors|null|null|null|text/plain");
+    assert_eq!(get("probe.own"), "default|1|2|null");
+    // Through respondWith to a page's fetch.
+    assert_eq!(get("answered['/cors-answer']"), "cors|null|null|null|null|text/plain");
+    assert_eq!(get("answered['/mutated']"), "basic|null|null|1|2|text/plain;charset=UTF-8");
 }

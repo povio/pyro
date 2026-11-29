@@ -7,10 +7,10 @@
 //   match(handle | null, url | null, method, headers, ignoreSearch,
 //     ignoreMethod, ignoreVary, first) -> new Responses (null: every cache).
 //   keys(handle, url | null, method, headers, ...options) -> [[url, method, [[n, v]]]].
-//   request(input) -> a Request (a genuine one as it is, anything else through `new Request`).
+//   request(input, init) -> a Request (a genuine one as it is, anything else through `new Request`).
 //   requestInfo(request) -> [url, method, [name, value, ...], scheme] from the Request's own state.
 //   fetch(request) -> the engine's own fetch (not the global one, which script can replace).
-//   stage(request, response, 'put' | 'add') -> promise of an opaque `PutOp`: the checks of the
+//   stage(request, response, 'put' | 'add', handle) -> promise of an opaque `PutOp` (for that cache, used once): the checks of the
 //     operation and everything stored (type, URL, status, headers, bytes) are read from the
 //     Request's and Response's native state, never from properties script can replace.
 //   batch(handle, operations) -> whether each delete removed something; a put is a `PutOp`.
@@ -107,7 +107,7 @@
           if (k[1] !== 'GET') throw new TypeErrorC(`Failed to execute 'addAll' on 'Cache': Request method '${k[1]}' is unsupported`);
           return r;
         });
-        return all(list.map((r) => native.fetch(r).then((response) => native.stage(r, response, 'add')))).then((ops) => {
+        return all(list.map((r) => native.fetch(r).then((response) => native.stage(r, response, 'add', h)))).then((ops) => {
           native.batch(h, ops);
         });
       });
@@ -118,7 +118,7 @@
         need(arguments.length, 2, 'Cache', 'put');
         // The checks (a Response, a GET Request, an http(s) URL, not 206, no `Vary: *`, an unused
         // body) and the snapshot of the pair are one native step over their internal state.
-        return native.stage(request, response, 'put').then((op) => {
+        return native.stage(request, response, 'put', h).then((op) => {
           native.batch(h, [op]);
         });
       });

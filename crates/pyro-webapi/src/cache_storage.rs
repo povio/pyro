@@ -265,14 +265,19 @@ impl JsClass for CacheHandle {
     }
 }
 
-/// A `put` of one request/response pair as `addAll` batches it: made natively from the Request
-/// and Response objects (their own state, never a property script can replace), so no script value
-/// can name the type, URL, status or bytes it stores. Script only chooses which of the puts the
-/// engine made go into a batch.
+/// A `put` of one request/response pair as a batch takes it: made natively from the Request and
+/// Response objects (their own state, never a property script can replace), so no script value can
+/// name the type, URL, status or bytes it stores. It is bound to the cache it was made for and
+/// used once: all script can do with one (a promise reaction sees it) is hand it to the batch it
+/// was made for, which stores exactly what the engine read.
 pub struct PutOp;
+pub struct PutData {
+    entry: std::cell::RefCell<Option<Entry>>,
+    cache: CacheRef,
+}
 impl JsClass for PutOp {
     const NAME: &'static str = "PutOp";
-    type Data = Entry;
+    type Data = PutData;
     type Parent = NoParent;
     fn define(def: &mut ClassDef<Self>) {
         def.not_exposed();
@@ -666,12 +671,14 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     native.set_atom("requestInfo", f.value())?;
     // fetch(request): the engine's own fetch, which page script cannot replace.
     native.set_atom("fetch", crate::fetch::pristine_fetch(s)?.value())?;
-    // stage(request, response, 'put' | 'add'): the validation `put` or `add` makes of the pair, from
-    // their native state, and a promise of the `PutOp` made once the body has arrived. A response
+    // stage(request, response, 'put' | 'add', handle): the validation `put` or `add` makes of the pair, from
+    // their native state, and a promise of the `PutOp` (for cache `handle`, used once by `batch`)
+    // made once the body has arrived. A response
     // that is not a genuine Response is a TypeError. The body goes from the response to the op
     // natively, whatever script does to promises, prototypes or properties in between.
     let f = s.function("stage", |s, _, a| {
         let via = if a.get(2).to_string()? == "put" { Via::Put } else { Via::Add };
+        let cache = cache_of(s, a.get(3))?;
         let deferred = Rc::new(s.deferred()?);
         let promise = deferred.promise.get(s);
         let settle = deferred.clone();
@@ -684,7 +691,8 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
                 // No prototype: resolving the promise with it cannot find a `then` that script put
                 // on `Object.prototype`, which would be handed the settling functions.
                 let made = entry.and_then(|entry| {
-                    let op = s.wrap::<PutOp>(entry, None)?;
+                    let data = PutData { entry: std::cell::RefCell::new(Some(entry)), cache };
+                    let op = s.wrap::<PutOp>(data, None)?;
                     op.set_prototype(s.null());
                     Ok(op.value())
                 });
@@ -708,8 +716,12 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         let mut ops = Vec::with_capacity(count as usize);
         for i in 0..count {
             let item = list.get_index(i)?;
-            if let Some(entry) = s.unwrap::<PutOp>(item) {
-                ops.push(Op::Put((*entry).clone()));
+            if let Some(op) = s.unwrap::<PutOp>(item) {
+                if !Arc::ptr_eq(&op.cache, &cache) {
+                    return Err(JsError::Type("The cache operation was made for another cache".into()));
+                }
+                let entry = op.entry.borrow_mut().take();
+                ops.push(Op::Put(entry.ok_or_else(|| JsError::Type("The cache operation was already used".into()))?));
                 continue;
             }
             let op = item.as_object().ok_or_else(|| JsError::Type("operation".into()))?;
