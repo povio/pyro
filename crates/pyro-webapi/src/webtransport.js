@@ -10,7 +10,7 @@
 (native => {
   'use strict';
   const { connect, open, write, finish, reset, stopReceive, pull, priority, sendDatagram, maxDatagramSize, stats,
-    close, abort, closeReason, streamConstructors } = native;
+    close, abort, closeReason, streamConstructors, accepted } = native;
   const apply = Reflect.apply;
   const define = Object.defineProperty;
   const getOwn = Object.getOwnPropertyDescriptor;
@@ -56,6 +56,14 @@
     if (!isFinite_(x)) return 0;
     x = trunc(x) % 4294967296;
     return x < 0 ? x + 4294967296 : x;
+  }
+  // `incomingMaxBufferedDatagrams` / `outgoingMaxBufferedDatagrams`: an `unsigned long` of at least 1 (Chrome keeps any such
+  // value, up to 2^32 - 1) that Pyro limits to 65,536 datagrams: the queue is in the page's own heap, and a value of 2^32 - 1
+  // lets a server's flood of datagrams grow it by gigabytes. The getter reports the limit that is in force.
+  const MAX_BUFFERED_DATAGRAMS = 65536;
+  function bufferedLimit(v) {
+    const n = toULong(v);
+    return n < 1 ? 1 : n > MAX_BUFFERED_DATAGRAMS ? MAX_BUFFERED_DATAGRAMS : n;
   }
   // WebIDL `[Clamp] unsigned long` (round half to even).
   function clampULong(v) {
@@ -497,9 +505,9 @@
       d.outgoingAge = v;
     }
     get incomingMaxBufferedDatagrams() { return datagramsOf(this).datagrams.incomingMax; }
-    set incomingMaxBufferedDatagrams(value) { datagramsOf(this).datagrams.incomingMax = Math.max(1, toULong(value)); }
+    set incomingMaxBufferedDatagrams(value) { datagramsOf(this).datagrams.incomingMax = bufferedLimit(value); }
     get outgoingMaxBufferedDatagrams() { return datagramsOf(this).datagrams.outgoingMax; }
-    set outgoingMaxBufferedDatagrams(value) { datagramsOf(this).datagrams.outgoingMax = Math.max(1, toULong(value)); }
+    set outgoingMaxBufferedDatagrams(value) { datagramsOf(this).datagrams.outgoingMax = bufferedLimit(value); }
   }
   function datagramsOf(o) {
     const t = isObject(o) ? apply(wmGet, DATAGRAMS, [o]) : undefined;
@@ -691,7 +699,10 @@
     }
     if (t.state !== 'connected' && t.state !== 'draining') return P.reject(new DOMEx('The transport is not connected.', 'InvalidStateError'));
     if (side.queue.length > 0) {
-      side.controller.enqueue(side.queue.shift());
+      const next = side.queue.shift();
+      // The stream leaves the queue the engine bounds (a peer that opens and resets streams cannot grow it).
+      accepted(t.key, next.id);
+      side.controller.enqueue(next.stream);
       return undefined;
     }
     side.waiting = deferred();
@@ -812,9 +823,9 @@
         if (b) {
           const readable = createReceiveStream(t, id);
           const writable = createSendStream(t, id, null, 0);
-          enqueueIncoming(t.incomingBidi, new WebTransportBidirectionalStream(CREATE, readable, writable));
+          enqueueIncoming(t, t.incomingBidi, new WebTransportBidirectionalStream(CREATE, readable, writable), id);
         } else {
-          enqueueIncoming(t.incomingUni, createReceiveStream(t, id));
+          enqueueIncoming(t, t.incomingUni, createReceiveStream(t, id), id);
         }
         break;
       }
@@ -902,13 +913,14 @@
       }
     }
   }
-  function enqueueIncoming(side, stream) {
+  function enqueueIncoming(t, side, stream, id) {
     if (side.waiting) {
       const w = side.waiting;
       side.waiting = null;
+      accepted(t.key, id);
       try { side.controller.enqueue(stream); } catch (_) { /* closed */ }
       w.resolve();
-    } else side.queue.push(stream);
+    } else side.queue.push({ stream, id });
   }
 
   // WebIDL shapes: enumerable members, @@toStringTag.

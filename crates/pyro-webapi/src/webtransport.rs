@@ -462,6 +462,13 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         Ok(s.undefined())
     })?;
     natives.set_atom("stopReceive", stop.value())?;
+    // accepted(key, id): script took the peer-opened stream `id` out of the incoming-streams queue.
+    let accepted = s.function("accepted", |s, _, a| {
+        let (key, id) = (a.get(0).to_number()? as u64, a.get(1).to_number()? as u64);
+        with_handle(key, |h| h.accepted(id));
+        Ok(s.undefined())
+    })?;
+    natives.set_atom("accepted", accepted.value())?;
     // pull(key, id, max): the next bytes of a receive stream.
     let pull = s.function("pull", |s, _, a| {
         let (key, id) = (a.get(0).to_number()? as u64, a.get(1).to_number()? as u64);

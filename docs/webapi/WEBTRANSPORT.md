@@ -20,10 +20,11 @@ this wins over the next case), or the context ignores certificate errors (`Secur
 | sessions per context | 64, counted until the UDP socket is closed (QUIC's closing period, up to minutes against a hostile peer) |
 | open file descriptors | the soft limit is raised to min(hard, 10,240) at start (unix) |
 | response field section | 128 fields, 64 KiB; 8 informational responses; our SETTINGS says so |
-| control stream | one SETTINGS frame first, frames of at most 4 KiB, one control stream |
+| control stream | one SETTINGS frame first, frames of at most 4 KiB, PUSH_PROMISE / MAX_PUSH_ID / reserved HTTP/2 frame types refused (H3_FRAME_UNEXPECTED), closing it is H3_CLOSED_CRITICAL_STREAM; one control stream and one QPACK encoder and decoder stream (a second is H3_STREAM_CREATION_ERROR) |
 | session stream | frames of at most 1 MiB, capsules of at most 64 KiB; one DRAIN event, one CLOSE |
 | datagrams | 256 posted to the page and not yet handled per session, the rest dropped (RFC 9221); 1 MiB QUIC buffers |
-| peer-opened streams | 256 the page has not touched, the rest refused (H3_REQUEST_REJECTED); 1,024 concurrent per direction |
+| peer-opened streams | 256 the page has neither taken from `incomingBidirectionalStreams` / `incomingUnidirectionalStreams` nor used, the rest refused (H3_REQUEST_REJECTED), whether or not the peer has reset them; 1,024 concurrent per direction |
+| `incomingMaxBufferedDatagrams`, `outgoingMaxBufferedDatagrams` | page-settable, kept at 65,536 at most (Chrome accepts up to 2^32 - 1; the queue is in the page's heap) |
 | streams of a session | 16K open or waiting for credit |
 | receive memory | QUIC windows of 2 MiB per connection and 512 KiB per stream; reads are pull driven |
 
@@ -37,13 +38,17 @@ link-local hosts are allowed, as for fetch and WebSocket: Pyro has no private-ne
 applies to the URL fails the session (QUIC cannot use an HTTP proxy). `PYRO_HOST_RESOLVER_RULES` (`MAP` rules, Chrome's
 `--host-resolver-rules` syntax) maps hosts and skips that check, and is honoured only with `PYRO_TEST_APIS=1`.
 
-## CDP and embedder network controls do NOT apply to WebTransport after the session is set up
+## CDP and embedder network controls
 
-* `Network.emulateNetworkConditions({offline})` is checked when the session is opened; an open session keeps working.
-* `Network.setBlockedURLs`, `Fetch.enable` interception and authentication, `Network.setExtraHTTPHeaders` and the
-  `Network.*` events do not see WebTransport at all. An embedder that uses URL blocking or interception as a security
-  control must not rely on it for WebTransport.
-* CSP `connect-src` and the Connection-Allowlist do apply (checked before any packet).
+* `Fetch.enable` interception is the only request-blocking facility Pyro has (`Network.setBlockedURLs` answers "not supported
+  by pyro" for every request, fetch included, so there is no blocklist to escape). Interception cannot see a QUIC session, so
+  a context that has an interceptor **refuses every WebTransport session** (the generic failure, `ERR_BLOCKED_BY_CLIENT`
+  inside) and closes the ones that are open when the interceptor is installed: a page that cannot `fetch()` a host must not
+  be able to reach it over WebTransport. WebSockets are different: they do not consult the interceptor today (a
+  pre-existing gap, not changed here).
+* `Network.emulateNetworkConditions({offline: true})` refuses new sessions and closes open ones (as a lost connection).
+* `Network.setExtraHTTPHeaders` and the `Network.*` events do not see WebTransport at all.
+* CSP `connect-src` and the Connection-Allowlist apply (checked before any packet).
 * `tracing` is compiled out of release builds (`release_max_level_off`), so quinn's internal events are never logged.
 
 ## Not implemented
