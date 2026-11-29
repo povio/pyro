@@ -876,6 +876,33 @@ impl Writer<'_> {
         out
     }
 
+    /// A `<path>` of the data of a `<textPath path="...">` in `defs` (SVG 2 text.html
+    /// #TextPathElementPathAttribute: the data is the path the text follows, whatever its
+    /// `href` names; usvg reads `href` only), as the id `textPath` takes for its `href`. Path
+    /// data is used up to its first error (paths.html#PathDataErrorHandling); none valid is an
+    /// empty path, which no text follows.
+    fn text_path_definition(&mut self, path: &str) -> String {
+        let mut d = String::new();
+        for segment in svgtypes::SimplifyingPathParser::from(path) {
+            let Ok(segment) = segment else {
+                break;
+            };
+            use svgtypes::SimplePathSegment::*;
+            let _ = match segment {
+                MoveTo { x, y } => write!(d, "M{} {}", num(x), num(y)),
+                LineTo { x, y } => write!(d, "L{} {}", num(x), num(y)),
+                CurveTo { x1, y1, x2, y2, x, y } => {
+                    write!(d, "C{} {} {} {} {} {}", num(x1), num(y1), num(x2), num(y2), num(x), num(y))
+                }
+                Quadratic { x1, y1, x, y } => write!(d, "Q{} {} {} {}", num(x1), num(y1), num(x), num(y)),
+                ClosePath => write!(d, "Z"),
+            };
+        }
+        let id = self.new_id("textpath");
+        let _ = write!(self.defs, "<path id=\"{id}\" d=\"{d}\"/>");
+        id
+    }
+
     fn new_id(&mut self, kind: &str) -> String {
         self.next_id += 1;
         format!("__pyro_{kind}_{}", self.next_id)
@@ -1276,8 +1303,16 @@ impl Writer<'_> {
             && data.attr(markup5ever::LocalName::from("viewBox")).is_some_and(is_degenerate_view_box);
         let disabled = disabled || invalid_server;
         let mut style_attr = None;
+        // `<textPath path>` is written as the `href` of a path of its data.
+        let text_path = match data.attr(markup5ever::LocalName::from("path")) {
+            Some(path) if is_svg && tag == "textPath" => Some(self.text_path_definition(path)),
+            _ => None,
+        };
         for attr in data.attrs() {
             let local: &str = attr.name.local.as_ref();
+            if text_path.is_some() && matches!(local, "path" | "href") {
+                continue;
+            }
             if is_svg && matches!(tag, "image" | "feImage") && local == "href" && !attr.value.starts_with('#') && !attr.value.get(..5).is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:")) && styles.as_ref().is_some_and(|style| crate::util::image_unoriented(style)) {
                 self.write_attr(&attr.name, &format!("pyro-unoriented:{}", attr.value), None);
                 continue;
@@ -1313,6 +1348,9 @@ impl Writer<'_> {
                 continue;
             }
             self.write_attr(&attr.name, &attr.value, current_color.as_deref());
+        }
+        if let Some(id) = &text_path {
+            let _ = write!(self.out, " href=\"#{id}\"");
         }
         for rewrite in rewrites.iter().filter(|r| !r.in_style) {
             if let Some(value) = &rewrite.value {
