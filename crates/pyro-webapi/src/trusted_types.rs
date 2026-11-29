@@ -344,7 +344,23 @@ pub fn javascript_url_script(s: &Scope<'_>, page: &Rc<PageDom>, source: &str) ->
         return Some(source.to_owned());
     }
     match compliant_string(s, page, Kind::Script, s.string(source), "Location href", false) {
-        Ok(script) => Some(script),
+        Ok(script) => {
+            // Trusted Types "Should navigation request of type be blocked by Trusted Types?" step 7: what the
+            // default policy made must still be a javascript: URL ("javascript:" + the string parses);
+            // else the original script is the sample of a sink violation, and an enforced policy
+            // blocks the navigation without an exception.
+            if script != source && url::Url::parse(&format!("javascript:{script}")).is_err() {
+                match sink_violation(s, page, "Location href", source) {
+                    Ok(true) => return None,
+                    Ok(false) => {}
+                    Err(e) => {
+                        s.report_exception(&e);
+                        return None;
+                    }
+                }
+            }
+            Some(script)
+        }
         Err(e) => {
             // A policy that throws reports its exception; a missing one is a violation only.
             if !matches!(e, JsError::Type(_)) {
