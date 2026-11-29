@@ -602,7 +602,9 @@
   const TOKEN = /^[!#$%&'*+\-.0-9A-Z^_`a-z{|}~]+$/;
   // Bounds on what one description may make this realm do (every list below is walked more than once).
   const MAX_SDP_CHARS = 256 * 1024;
-  const MAX_SDP_LINES = 2000;
+  // A remote description is bounded by MAX_SDP_CHARS too; 2000 lines was less than the 22 video sections (87 lines each)
+  // of a peer that added eleven transceivers per side (WPT perfect-negotiation-stress-glare), which Chrome accepts.
+  const MAX_SDP_LINES = 12000;
   const MAX_SECTIONS = 1024;
   const MAX_PER_SECTION = 128;
   // `own`: a description this connection made itself (size is its transceivers', not the page's).
@@ -611,7 +613,7 @@
     if (!own && text.length > MAX_SDP_CHARS) throw sdpError('Failed to parse SessionDescription: the SDP is longer than 256 KiB', 1);
     const lines = text.split(/\r\n|\n/);
     if (lines.length && lines[lines.length - 1] === '') lines.pop();
-    if (!own && lines.length > MAX_SDP_LINES) throw sdpError('Failed to parse SessionDescription: the SDP has more than 2000 lines', MAX_SDP_LINES + 1);
+    if (!own && lines.length > MAX_SDP_LINES) throw sdpError('Failed to parse SessionDescription: the SDP has more than ' + MAX_SDP_LINES + ' lines', MAX_SDP_LINES + 1);
     // `list.push(item)` for a per-section list, refusing the 129th entry.
     const add = (list, item, n) => {
       if (list.length >= MAX_PER_SECTION) throw sdpError(`Failed to parse SessionDescription: more than ${MAX_PER_SECTION} entries of one kind in a media section (line ${n})`, n);
@@ -2009,8 +2011,10 @@
         T.firedRecv = fired;
         T.recvStreamIds = ids;
       }
-      const gone = P.transceivers.filter((T) => !keep.has(T));
-      P.transceivers = P.transceivers.filter((T) => keep.has(T));
+      // Only what the rolled back description created goes (WebRTC 4.4.1.6 rollback: transceivers it made for
+      // remote m-sections); an addTransceiver()/addTrack() made while it was pending stays, without its mid.
+      const gone = P.transceivers.filter((T) => !keep.has(T) && T.fromRemote);
+      P.transceivers = P.transceivers.filter((T) => keep.has(T) || !T.fromRemote);
       for (const T of gone) {
         dropFromStreams(T);
         T.mid = null;

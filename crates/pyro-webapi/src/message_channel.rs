@@ -379,7 +379,11 @@ impl JsClass for MessagePort {
                     }
                 }
                 None => {
-                    crate::structured_clone::clone_value(s, a.get(0), options)?;
+                    // A sender realm that can no longer clone (its document went away, or this is a lingering
+                    // realm of a navigated frame) has nothing to serialize, and nothing observable follows.
+                    if crate::structured_clone::realm_clone(s).is_ok() {
+                        crate::structured_clone::clone_value(s, a.get(0), options)?;
+                    }
                 }
             }
             Ok(s.undefined())
