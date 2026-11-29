@@ -179,6 +179,8 @@ struct Writer<'a> {
     root: &'a Node,
     /// The local names of its elements, by id (the first of an id), when needed.
     ids: Option<HashMap<String, String>>,
+    /// The nodes of its elements, by id (the first of an id), when needed (paint server templates).
+    node_ids: Option<HashMap<String, NodeId>>,
     pass: Pass,
     /// Set in the first pass: some element needs its fill or stroke box.
     needs_boxes: bool,
@@ -274,6 +276,7 @@ pub(crate) fn svg_source(root: &Node) -> String {
         guard,
         root,
         ids: None,
+        node_ids: None,
         pass: Pass::Boxes,
         needs_boxes: false,
         box_ids: HashMap::new(),
@@ -743,6 +746,23 @@ fn is_degenerate_view_box(value: &str) -> bool {
     numbers.next().is_none() && w.is_finite() && h.is_finite() && w >= 0.0 && h >= 0.0 && (w == 0.0 || h == 0.0)
 }
 
+/// Whether a `gradientTransform`/`patternTransform` attribute value is specified: a transform
+/// list that is not blank. Anything else is an invalid CSS declaration, which is ignored, so the
+/// paint server's template (`href`) supplies the value (SVG 2 pservers.html#PaintServerTemplates).
+fn is_specified_transform(value: &str) -> bool {
+    !value.trim().is_empty() && is_transform_list(value)
+}
+
+/// Whether the transform list `value` can be inverted: a paint server whose transform cannot is
+/// invalid (CSS Transforms 1: a non-invertible matrix cannot map the paint), and paints its
+/// fallback.
+fn is_invertible_transform(value: &str) -> bool {
+    value.parse::<svgtypes::Transform>().map_or(true, |t| {
+        let determinant = t.a * t.d - t.b * t.c;
+        determinant.is_finite() && determinant != 0.0
+    })
+}
+
 /// An SVG `transform` attribute value as a CSS `matrix()`, or `None` when it is no transform
 /// list. SVG's list takes unitless angles (`rotate(45)`, `skewX(10)`) and three-argument
 /// `rotate`, which CSS's grammar does not, so the list is flattened by svgtypes first.
@@ -1179,9 +1199,36 @@ impl Writer<'_> {
                 }
             }
         }
+        // A paint server whose transform cannot be inverted is invalid and paints its fallback;
+        // written without its stops (patterns: content) it is no paint server to usvg, which
+        // takes the fallback then.
+        let mut invalid_server = false;
         if is_svg && !is_root {
             self.external_reference_rewrites(data, &mut rewrites);
             self.invalid_reference_rewrites(data, &mut rewrites);
+            // The transform of a paint server is the attribute when it is a (non-blank)
+            // transform list, else the template's: usvg takes no template's.
+            let server_transform = match tag {
+                "linearGradient" | "radialGradient" => Some("gradientTransform"),
+                "pattern" => Some("patternTransform"),
+                _ => None,
+            };
+            if let Some(name) = server_transform
+                && !rewrites.iter().any(|r| r.name == name)
+            {
+                let own = data.attr(markup5ever::LocalName::from(name));
+                let effective = match own {
+                    Some(value) if is_specified_transform(value) => Some(value.to_string()),
+                    _ => {
+                        let inherited = self.inherited_server_transform(data, tag, name);
+                        if inherited.is_some() || own.is_some() {
+                            rewrites.push(Rewrite { name, value: inherited.clone(), in_style: false });
+                        }
+                        inherited
+                    }
+                };
+                invalid_server = effective.is_some_and(|value| !is_invertible_transform(&value));
+            }
             // A transform attribute that is no transform list (`rotate(90,)`) is ignored, as
             // in Chromium; usvg reads some of them.
             for name in ["transform", "patternTransform", "gradientTransform"] {
@@ -1220,6 +1267,14 @@ impl Writer<'_> {
         for rewrite in rewrites.iter().filter(|r| r.in_style) {
             let _ = write!(declarations, "{}:{};", rewrite.name, rewrite.value.as_deref().unwrap_or("none"));
         }
+        // SVG 2 (coords.html#ViewBoxAttribute) and Chrome: a `viewBox` of zero width or height
+        // disables the rendering of the element (an `<svg>`, `<symbol>`, `<marker>` or
+        // `<pattern>`), where usvg would ignore the `viewBox` and draw the content. An element
+        // written without its content draws nothing (a pattern of none is no paint server).
+        let disabled = is_svg
+            && matches!(tag, "svg" | "symbol" | "marker" | "pattern")
+            && data.attr(markup5ever::LocalName::from("viewBox")).is_some_and(is_degenerate_view_box);
+        let disabled = disabled || invalid_server;
         let mut style_attr = None;
         for attr in data.attrs() {
             let local: &str = attr.name.local.as_ref();
@@ -1232,6 +1287,11 @@ impl Writer<'_> {
                 continue;
             }
             if attr.name.ns == ns!() && rewrites.iter().any(|r| r.name == local) {
+                continue;
+            }
+            // A disabled paint server takes nothing from its template either (usvg would find
+            // the template's stops or content).
+            if disabled && local == "href" && matches!(tag, "pattern" | "linearGradient" | "radialGradient") {
                 continue;
             }
             // The outermost `<svg>`'s `transform` attribute is a presentation attribute of its
@@ -1305,13 +1365,6 @@ impl Writer<'_> {
             }
         }
 
-        // SVG 2 (coords.html#ViewBoxAttribute) and Chrome: a `viewBox` of zero width or height
-        // disables the rendering of the element (an `<svg>`, `<symbol>`, `<marker>` or
-        // `<pattern>`), where usvg would ignore the `viewBox` and draw the content. An element
-        // written without its content draws nothing (a pattern of none is no paint server).
-        let disabled = is_svg
-            && matches!(tag, "svg" | "symbol" | "marker" | "pattern")
-            && data.attr(markup5ever::LocalName::from("viewBox")).is_some_and(is_degenerate_view_box);
         if node.children.is_empty() || foreign_object || unsized_foreign_object || disabled {
             self.out.push_str(" />");
         } else {
@@ -1964,6 +2017,48 @@ impl Writer<'_> {
             ids
         });
         ids.get(id).map(String::as_str)
+    }
+
+    /// The `gradientTransform` (`patternTransform`) a `<linearGradient>`/`<radialGradient>`
+    /// (`<pattern>`) takes from the template its `href` chain names, when it specifies none:
+    /// usvg reads the attribute of the element itself only. The first template that specifies
+    /// one supplies it; a chain ends at an element that is no paint server of the kind.
+    fn inherited_server_transform(&mut self, data: &ElementData, tag: &str, name: &'static str) -> Option<String> {
+        let root = self.root;
+        let tree = root.tree();
+        let ids = self.node_ids.get_or_insert_with(|| {
+            let mut ids = HashMap::new();
+            let mut stack = vec![root];
+            while let Some(node) = stack.pop() {
+                if let Some(data) = node.element_data() {
+                    if let Some(id) = data.attr(local_name!("id")).filter(|id| !id.is_empty()) {
+                        ids.entry(id.to_string()).or_insert(node.id);
+                    }
+                }
+                // In tree order: the first of an id wins.
+                stack.extend(node.children.iter().rev().map(|&child| &tree[child]));
+            }
+            ids
+        });
+        let mut href = data.attr(local_name!("href")).map(str::to_string);
+        // A bounded walk: a cycle of templates ends it.
+        for _ in 0..32 {
+            let fragment = href.as_deref()?.trim().strip_prefix('#')?;
+            let linked = tree[*ids.get(fragment)?].element_data()?;
+            let same_kind = linked.name.ns == ns!(svg)
+                && match tag {
+                    "pattern" => &*linked.name.local == "pattern",
+                    _ => matches!(&*linked.name.local, "linearGradient" | "radialGradient"),
+                };
+            if !same_kind {
+                return None;
+            }
+            if let Some(value) = linked.attr(markup5ever::LocalName::from(name)).filter(|v| is_specified_transform(v)) {
+                return Some(value.to_string());
+            }
+            href = linked.attr(local_name!("href")).map(str::to_string);
+        }
+        None
     }
 
     /// `clip-path` and `mask` references (attributes, or as CSS wrote them) to an element of
