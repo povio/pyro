@@ -292,6 +292,13 @@ self.addEventListener('fetch', (e) => {
   // and through the cache.
   // A cors response, and a script response whose headers were changed: answers whose head is the
   // headers the response shows.
+  // A document answered by the worker's own response that carries a URL of another origin.
+  if (u.pathname === '/forged-doc') {
+    const r = new Response('<!doctype html><script>parent.postMessage(location.origin, "*")</script>', { headers: { 'content-type': 'text/html' } });
+    Object.defineProperty(r, 'url', { value: remote.replace('/real', '/victim.html') });
+    Object.defineProperty(r, 'type', { value: 'basic' });
+    return e.respondWith(r);
+  }
   if (u.pathname === '/cors-answer') return e.respondWith(realFetch(remote.replace('/real', '/cors-resource'), { mode: 'cors' }));
   if (u.pathname === '/mutated') {
     const r = new Response('mutated', { headers: { 'x-a': '1' } });
@@ -1922,4 +1929,35 @@ fn a_service_worker_answers_and_caches_with_the_headers_its_response_shows() {
     // Through respondWith to a page's fetch.
     assert_eq!(get("answered['/cors-answer']"), "||||text/plain");
     assert_eq!(get("answered['/mutated']"), "||1|2|text/plain;charset=UTF-8");
+}
+
+/// A document the worker answers a navigation with is of the origin it was asked for, whatever URL
+/// the response says it has: the worker's own response is not a victim origin's document.
+#[test]
+fn a_service_worker_cannot_give_a_document_another_origin_by_a_response_url() {
+    let (server, mut thread) = setup();
+    let other = Server::new();
+    let page = open(&mut thread, &server, "/page");
+    eval(&thread, page, "navigator.serviceWorker.register('/forge-sw.js'); 'ok'");
+    until(&mut thread, page, "navigator.serviceWorker.controller !== null && navigator.serviceWorker.controller.state === 'activated'");
+    eval(
+        &thread,
+        page,
+        &format!(
+            "globalThis.ready = false;
+             navigator.serviceWorker.addEventListener('message', () => {{ globalThis.ready = true; }}, {{ once: true }});
+             navigator.serviceWorker.controller.postMessage({{ cmd: 'remote', remote: '{}/real' }}); 'ok'",
+            other.origin
+        ),
+    );
+    until(&mut thread, page, "globalThis.ready === true");
+    eval(
+        &thread,
+        page,
+        "globalThis.framed = null;
+         addEventListener('message', (e) => { globalThis.framed = e.data; });
+         const f = document.createElement('iframe'); f.src = '/forged-doc'; document.body.append(f); 'ok'",
+    );
+    until(&mut thread, page, "globalThis.framed !== null");
+    assert_eq!(eval(&thread, page, "framed === location.origin"), "true");
 }

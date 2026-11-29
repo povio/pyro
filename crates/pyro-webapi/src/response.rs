@@ -540,6 +540,9 @@ pub(crate) struct RespondInfo {
     pub url: String,
     /// The `Cross-Origin-Resource-Policy` and URL a network response arrived with ([`network_source`]).
     pub source: Option<(Option<String>, String)>,
+    /// An opaque response whose bytes the worker's fetch kept: only [`read_opaque_for_relay`]
+    /// answers with it, never a body script streams.
+    pub opaque_with_bytes: bool,
 }
 
 /// "ok", "not-response", "error" (a network error) or "used" (its body was used): Service Worker
@@ -567,6 +570,7 @@ pub(crate) fn respond_info(s: &Scope<'_>, response: Value<'_>) -> Option<Respond
         headers,
         url: url_of(&d).to_owned(),
         source: network_source(response, s),
+        opaque_with_bytes: d.origin == Origin::Network && d.head.kind == ResponseKind::Opaque && !d.body.no_bytes(),
     };
     if let Some((status, headers)) = internal_head(s, response) {
         info.status = status;

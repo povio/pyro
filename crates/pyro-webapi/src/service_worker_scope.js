@@ -658,6 +658,8 @@
     native.observeFetch(id);
     d.response.then(
       (response) => {
+        // `respondHead` / `respondOpaque` decide again on the Response's native state at that moment;
+        // this only refuses early, before the worker takes the body's reader.
         const check = native.respondCheck(response);
         if (check === 'not-response') throw new TypeErrorC('respondWith() was given a value that is not a Response');
         if (check === 'error') throw new TypeErrorC('respondWith() was given a network error');

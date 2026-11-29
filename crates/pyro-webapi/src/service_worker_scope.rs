@@ -394,13 +394,12 @@ pub(crate) fn install(s: &Scope<'_>, start: &ServiceStart, poster: RemotePoster,
     let p = poster.clone();
     let head_fn = s.function("respondHead", move |s, _, a| {
         let key = a.get(0).to_number()? as u64;
-        // The head is the Response's own, read from its native state (not from properties).
-        let Some(info) = crate::response::respond_info(s, a.get(1)) else {
-            return Err(JsError::Type("respondWith() was given a value that is not a Response".into()));
-        };
+        // The head is the Response's own, read from its native state (not from properties), and
+        // the checks on it are made here, on the state now: not on what an earlier check saw.
+        let info = respond_state(s, a.get(1))?;
         let Some(mut job) = PENDING.with(|p| p.borrow_mut().remove(&key)) else { return Ok(s.undefined()) };
         // Kept for the chunks and the end when the head went out; a refused head dropped the job.
-        if respond_head(&mut job, &info) {
+        if respond_head(&mut job, &info, false) {
             // The page cancelling the response (its body's `cancel()`, an abort) reaches the
             // worker, which cancels the body it streams.
             let poster = p.clone();
@@ -419,7 +418,7 @@ pub(crate) fn install(s: &Scope<'_>, start: &ServiceStart, poster: RemotePoster,
     let p = poster.clone();
     let relay_fn = s.function("respondOpaque", move |s, _, a| {
         let key = a.get(0).to_number()? as u64;
-        let Some(info) = crate::response::respond_info(s, a.get(1)) else { return Ok(s.boolean(false)) };
+        let info = respond_state(s, a.get(1))?;
         let poster = p.clone();
         let done: crate::response::ChunksDone = Box::new(move |_, result| relay_opaque(key, version, &poster, &info, result));
         Ok(s.boolean(crate::response::read_opaque_for_relay(s, a.get(1), done)))
@@ -640,6 +639,19 @@ pub(crate) fn fetch_cancelled(s: &Scope<'_>, key: u64) {
     call(s, "cancelFetch", &[s.number(key as f64)]);
 }
 
+/// What `respondWith` may answer with `response`, read from its native state now: a TypeError for a
+/// value that is not a Response, a network error, or one whose body was used. The glue's earlier
+/// `respondCheck` only picks the error early; this is the decision.
+fn respond_state(s: &Scope<'_>, response: Value<'_>) -> JsResult<crate::response::RespondInfo> {
+    match crate::response::respond_check(s, response) {
+        "not-response" => Err(JsError::Type("respondWith() was given a value that is not a Response".into())),
+        "error" => Err(JsError::Type("respondWith() was given a network error".into())),
+        "used" => Err(JsError::Type("respondWith() was given a Response whose body was used".into())),
+        _ => crate::response::respond_info(s, response)
+            .ok_or_else(|| JsError::Type("respondWith() was given a value that is not a Response".into())),
+    }
+}
+
 /// The opaque response's bytes arrived (or failed): the page's answer is its head, the bytes, the
 /// end ([`respond_head`], `respondChunk`, `respondEnd`). A job that is gone (the page cancelled, the
 /// worker stopped) has nothing to answer.
@@ -661,7 +673,7 @@ fn relay_opaque(
             return;
         }
     };
-    if !respond_head(&mut job, info) {
+    if !respond_head(&mut job, info, true) {
         return;
     }
     let poster = poster.clone();
@@ -681,12 +693,19 @@ fn relay_opaque(
 /// The head of the `respondWith` response, as the network would have given it (`info`: the
 /// Response's own type, status, status text, header list and URL). `true`: it went to the sink and
 /// the job awaits `respondChunk`/`respondEnd`; `false`: refused (the request failed) or no longer there.
-fn respond_head(job: &mut FetchJob, info: &crate::response::RespondInfo) -> bool {
+fn respond_head(job: &mut FetchJob, info: &crate::response::RespondInfo, relay: bool) -> bool {
     let (Some(request), Some(mut sink)) = (job.request.take(), job.sink.take()) else { return false };
     let fail = |mut sink: ResponseSink, reason: &str| {
         sink(ResponseEvent::Failed(NetError::Other(format!("The service worker's response failed: {reason}"))));
     };
     let kind = info.kind;
+    // An opaque response's bytes only ever go on through the native relay, never with a head and a
+    // body script streams.
+    if info.opaque_with_bytes && !relay {
+        fail(sink, "an opaque response's body is relayed natively");
+        return false;
+    }
+
     // Fetch's "handle fetch" checks: an opaque response only answers a no-cors
     // request, a CORS one not a same-origin request, an opaque redirect only a
     // manual-redirect one.
@@ -717,7 +736,7 @@ fn respond_head(job: &mut FetchJob, info: &crate::response::RespondInfo) -> bool
             headers.append(name, value);
         }
     }
-    let url = Some(info.url.as_str()).filter(|u| !u.is_empty()).and_then(|u| pyro_net::Url::parse(u).ok());
+    let mut url = Some(info.url.as_str()).filter(|u| !u.is_empty()).and_then(|u| pyro_net::Url::parse(u).ok());
     // An opaque response hides its headers and URL from script; the ones it came with decide the
     // check below. A response a script made (no source) has neither and is the worker's own.
     let mut checked = url.clone();
@@ -734,6 +753,11 @@ fn respond_head(job: &mut FetchJob, info: &crate::response::RespondInfo) -> bool
             sink(ResponseEvent::Failed(error));
             return false;
         }
+    }
+    // A navigation's document never moves to another origin because of the URL the worker's
+    // response carries (a cross-origin fetch's): it stays where it was asked for, with that origin.
+    if request.mode == pyro_net::RequestMode::Navigate && url.as_ref().is_some_and(|u| u.origin() != request.url.origin()) {
+        url = None;
     }
     let (mime, charset) = headers
         .get(pyro_net::http::header::CONTENT_TYPE)
