@@ -472,6 +472,8 @@ impl Browser {
             referrer_policy: Some(policy),
             initiator_origin: Some(frame.origin.clone()),
             initiator_document: Some(initiator_document),
+            // (A prerender's URL is a network one.)
+            initiator_csp: None,
         };
         if self.navigate_frame_with_handling(FrameKey::from(p), opts, HistoryHandling::Push).is_err() {
             self.prerender_discard(id);
@@ -1061,6 +1063,7 @@ mod tests {
             referrer_policy: None,
             initiator_origin: Some("http://a.test".into()),
             initiator_document: Some(1),
+            initiator_csp: None,
         }
     }
 

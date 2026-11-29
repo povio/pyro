@@ -138,6 +138,11 @@ pub struct PopupState {
     /// The popup is a Document Picture-in-Picture window (`open_document_pip`): it closes when it is
     /// navigated to another document.
     document_pip: Cell<bool>,
+    /// The policy container of the document that asked this popup to navigate to a local-scheme `url`
+    /// (`window.open(url, name)`, a link, `popup.location`), taken by that navigation's commit: its CSP is
+    /// the new document's (HTML "determining navigation params policy container"; the embedder, which
+    /// starts the load, knows nothing of it).
+    navigator_csp: RefCell<Option<(String, std::sync::Arc<crate::csp::InheritedCsp>)>>,
 }
 
 impl std::fmt::Debug for PopupState {
@@ -161,6 +166,17 @@ impl PopupState {
     /// parent and top; afterwards `opener`, `parent` and `top` read null.
     pub(crate) fn is_discarded(&self) -> bool {
         self.is_closed() && self.attached.get() && self.page().is_none()
+    }
+
+    /// `navigator`'s document asks this popup to navigate to `url`: a local-scheme one (`about:blank`,
+    /// `blob:`, `data:`) will take that document's policy container, which is noted now (as the navigation
+    /// begins), not read when it commits. Any other URL notes nothing, and drops an earlier note.
+    pub(crate) fn note_navigator(&self, navigator: &PageDom, url: &str) {
+        let local = ["about:blank", "blob:", "data:"]
+            .iter()
+            .any(|scheme| url.get(..scheme.len()).is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme)));
+        *self.navigator_csp.borrow_mut() =
+            local.then(|| (url.to_owned(), std::sync::Arc::new(crate::csp::InheritedCsp::of(navigator))));
     }
 
     /// The popup's live document, if the page exists (and the opener may still reach it).
@@ -191,6 +207,7 @@ impl PopupTicket {
             sandbox: Cell::new(0),
             opener_child: Cell::new(None),
             document_pip: Cell::new(false),
+            navigator_csp: RefCell::new(None),
         });
         (Rc::new(Self(state.clone())), state)
     }
@@ -264,6 +281,17 @@ impl PopupTicket {
     /// The popup page made ahead, once.
     pub fn take_prebuilt(&self) -> Option<Box<dyn std::any::Any>> {
         self.0.prebuilt.borrow_mut().take()
+    }
+
+    /// The policy container of the document that asked the popup to navigate to exactly `url` (a
+    /// local-scheme one), once: the navigation that commits it is that document's (`note_navigator`).
+    pub fn take_navigator_csp(&self, url: &str) -> Option<std::sync::Arc<crate::csp::InheritedCsp>> {
+        let mut slot = self.0.navigator_csp.borrow_mut();
+        if slot.as_ref().is_some_and(|(noted, _)| noted == url) {
+            slot.take().map(|(_, csp)| csp)
+        } else {
+            None
+        }
     }
 }
 
@@ -354,6 +382,7 @@ impl PopupData {
             // `PopupCommand::OpenNamed`, `PopupAction::Navigate`, `NavigateOpts` and the loader to
             // `Request` (four crates). A placeholder referrer URL would leak into COOP reports.
             // A Picture-in-Picture window closes rather than show another document.
+            self.popup.note_navigator(&self.page, &resolved);
             let command = document_pip_command(
                 &self.popup,
                 PopupCommand::OpenNamed {
@@ -868,6 +897,7 @@ pub fn navigate_named_popup(page: &Rc<PageDom>, name: &str, url: &str) -> bool {
     if crate::csp::allowlist_refuses_navigation(page, url) {
         return true;
     }
+    popup.note_navigator(page, url);
     page.popup_command(
         popup,
         PopupCommand::OpenNamed {
