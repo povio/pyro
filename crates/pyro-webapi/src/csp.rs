@@ -352,6 +352,7 @@ pub fn inserted_script_allowed(page: &Rc<PageDom>, nonce: &str, source: &str, ta
 /// violations at its element. Nothing to do (one `RefCell` check) without them; nothing either
 /// while the DOM is borrowed (the next read or task runs them).
 pub fn resolve_inline_styles(page: &Rc<PageDom>) {
+    resolve_base_uri(page);
     let pending = {
         let Ok(mut dom) = page.dom.try_borrow_mut() else { return };
         if !dom.has_pending_style_checks() {
@@ -375,6 +376,33 @@ pub fn resolve_inline_styles(page: &Rc<PageDom>) {
         let allowed = inline_allowed_in(page, list.as_deref(), InlineKind::StyleAttribute, "", &text, Some(el));
         page.dom.borrow_mut().set_style_attribute_blocked(el, (!allowed).then_some(text.as_str()));
     }
+}
+
+/// CSP3 §6.3.2 "Does a base-uri check pass": the first `<base href>` of `page`'s document, once per
+/// element and URL it resolves to. A violation is reported at the document (Chrome's
+/// `AllowBaseURI` names no element); a `<base>` the policies refuse is ignored (the document
+/// base URL stays the fallback: [`pyro_dom::Dom::document_base_url`] reads the verdict, and
+/// ignores one that is not in yet). Nothing to do (one `RefCell` check) without a pending check.
+pub fn resolve_base_uri(page: &Rc<PageDom>) {
+    let (el, url) = {
+        let Ok(mut dom) = page.dom.try_borrow_mut() else { return };
+        if !dom.has_pending_base_checks() {
+            return;
+        }
+        match dom.take_pending_base_checks(page.document()) {
+            Some(pending) => pending,
+            None => return,
+        }
+    };
+    let allowed = match policy_list(page) {
+        Some(list) => {
+            let outcome = list.base_uri_check(&url);
+            report(page, outcome.violations, None);
+            !outcome.blocked
+        }
+        None => true,
+    };
+    page.dom.borrow_mut().set_base_verdict(page.document(), el, url.as_str(), allowed);
 }
 
 /// CSP3 "Should element's inline type behavior be blocked?" for the HTML `<style>` `el` of

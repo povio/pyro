@@ -2889,7 +2889,7 @@ impl PageDom {
     /// pyro: runs the inline style CSP checks that wait ([`crate::csp::resolve_inline_styles`])
     /// before styles are read; one `RefCell` check when none waits (any page without a policy).
     pub(crate) fn resolve_inline_styles(&self) {
-        if !self.dom.try_borrow().is_ok_and(|d| d.has_pending_style_checks()) {
+        if !self.dom.try_borrow().is_ok_and(|d| d.has_pending_style_checks() || d.has_pending_base_checks()) {
             return;
         }
         if let Some(page) = self.this.upgrade() {

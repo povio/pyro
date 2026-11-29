@@ -4618,6 +4618,8 @@ impl Browser {
         // queued delivery runs at once).
         if let Some(bindings) = self.doc(page).and_then(|p| p.main_frame.page_dom.clone()) {
             pyro_webapi::mutation_observer::checkpoint(&bindings);
+            // CSP3 §6.3.2: the script's URLs resolve against a `<base>` the policies allow.
+            pyro_webapi::csp::resolve_base_uri(&bindings);
         }
         if self.doc(page).is_some_and(|d| d.main_frame.sandbox.scripts_disabled) {
             return;

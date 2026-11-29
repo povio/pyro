@@ -51,6 +51,14 @@ pub(crate) struct NonceState {
     style_element_checks: FxHashMap<NodeId, (u32, bool)>,
     /// A CSSOM write of an inline style is under way: it records no check.
     cssom_style_write: bool,
+    /// Documents whose first `<base href>` (or its fallback base URL) changed while a policy of
+    /// theirs has a `base-uri` directive: its check waits for the embedder
+    /// ([`Dom::take_pending_base_checks`]).
+    pending_base: Vec<NodeId>,
+    /// The outcome of each such document's last `base-uri` check: the `<base>` element, the
+    /// URL it resolved to, and whether the policies allow it. No entry (or another element or
+    /// URL) means the `<base>` is not checked yet: it is ignored until it is.
+    base_verdicts: FxHashMap<NodeId, (NodeId, Box<str>, bool)>,
 }
 
 /// The CSP checks of inline styles waiting in a document ([`Dom::take_pending_style_checks`]).
@@ -149,6 +157,13 @@ impl Dom {
         if !policies.is_empty() {
             self.nonces.trusted_types.entry(doc).or_default().extend(policies);
         }
+        // CSP3 §6.3.2: a `base-uri` directive that joins the list applies to the `<base>` already
+        // there: its base URL is read again, and checked.
+        if self.base_seen {
+            if let Ok(i) = self.check(doc) {
+                self.html_base_changed(i);
+            }
+        }
     }
 
     /// `doc`'s policies that have Trusted Types directives (headers and `<meta>`).
@@ -201,6 +216,79 @@ impl Dom {
             self.nonces.blocked_style_attrs.remove(&id);
         }
         r
+    }
+
+    /// Whether a policy of `doc` has a `base-uri` directive (CSP3 §6.3.2): its `<base href>` is
+    /// then subject to a check. One map lookup, none without a policy.
+    pub(crate) fn has_base_uri_policy(&self, doc: NodeId) -> bool {
+        !self.nonces.policies.is_empty()
+            && self.nonces.policies.get(&doc).is_some_and(|all| {
+                all.iter().any(|p| {
+                    p.text.split(';').any(|d| d.split_ascii_whitespace().next().is_some_and(|n| n.eq_ignore_ascii_case("base-uri")))
+                })
+            })
+    }
+
+    /// `doc`'s base URL candidate (its first `<base href>`) changed: with a `base-uri` policy,
+    /// its check is recorded, and what it held is no longer known to be allowed.
+    pub(crate) fn note_base_changed(&mut self, doc: u32) {
+        if self.nonces.policies.is_empty() {
+            return;
+        }
+        let id = self.id_of(doc);
+        if self.has_base_uri_policy(id) && !self.nonces.pending_base.contains(&id) {
+            self.nonces.pending_base.push(id);
+        }
+    }
+
+    /// Whether `base-uri` checks wait for `doc` (or for another document of this DOM).
+    #[inline]
+    pub fn has_pending_base_checks(&self) -> bool {
+        !self.nonces.pending_base.is_empty()
+    }
+
+    /// Takes the `base-uri` check that waits for `doc`: its first `<base href>` element and the
+    /// URL it resolves to; `None` when it has none (any verdict it had goes). Documents without
+    /// a `base-uri` policy any more go too; other documents keep waiting.
+    pub fn take_pending_base_checks(&mut self, doc: NodeId) -> Option<(NodeId, url::Url)> {
+        let pos = self.nonces.pending_base.iter().position(|d| *d == doc)?;
+        self.nonces.pending_base.swap_remove(pos);
+        let candidate = self.base_candidate(doc);
+        let Some((el, url)) = candidate.filter(|_| self.has_base_uri_policy(doc)) else {
+            if self.nonces.base_verdicts.remove(&doc).is_some() {
+                self.clear_base_cache(doc);
+            }
+            return None;
+        };
+        // Checked (and reported) already for this element and URL: not again.
+        if self.base_verdict(doc, el, url.as_str()).is_some() {
+            return None;
+        }
+        Some((el, url))
+    }
+
+    /// Records the `base-uri` check of `doc`'s `<base>` `el` that resolved to `url`: whether the
+    /// policies `allowed` it. A blocked `<base>` leaves the fallback base URL.
+    pub fn set_base_verdict(&mut self, doc: NodeId, el: NodeId, url: &str, allowed: bool) {
+        self.nonces.base_verdicts.insert(doc, (el, url.into(), allowed));
+        self.clear_base_cache(doc);
+    }
+
+    /// The `<base>` verdict recorded for `doc`: whether its candidate `el` that resolves to `url`
+    /// is allowed (`None`: not checked, or checked for another element or URL).
+    pub(crate) fn base_verdict(&self, doc: NodeId, el: NodeId, url: &str) -> Option<bool> {
+        match self.nonces.base_verdicts.get(&doc) {
+            Some((e, u, allowed)) if *e == el && **u == *url => Some(*allowed),
+            _ => None,
+        }
+    }
+
+    fn clear_base_cache(&mut self, doc: NodeId) {
+        if let Ok(i) = self.check(doc) {
+            if let crate::node::NodeKind::Document(d) = &mut self.n_mut(i).kind {
+                d.html_base.take();
+            }
+        }
     }
 
     /// Whether inline style CSP checks wait for `doc` (or for another document of this DOM).

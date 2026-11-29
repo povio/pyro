@@ -547,6 +547,8 @@ impl JsClass for Node {
             Ok(s.boolean(n.page().dom.borrow().is_connected(n.id).js()?))
         });
         def.getter("baseURI", |s, n| {
+            // A `<base>` a `base-uri` policy has not checked yet is ignored (CSP3 §6.3.2).
+            crate::csp::resolve_base_uri(n.page());
             let dom = n.page().dom.borrow();
             let doc = dom.node_document(n.id).js()?;
             Ok(s.string(dom.document_base_url(doc).js()?))

@@ -897,6 +897,15 @@ impl Browser {
         for key in host.keys() {
             self.reselect_responsive_images(key);
         }
+        // CSP3 §6.3.2: a `<base>` the parser or a script made is checked against `base-uri` before the
+        // requests it retargets (one `RefCell` read without one waiting).
+        if host.dom.borrow().has_pending_base_checks() {
+            for key in host.keys() {
+                if let Some(bindings) = host.page_dom(key) {
+                    pyro_webapi::csp::resolve_base_uri(&bindings);
+                }
+            }
+        }
         // Runs at every checkpoint: leave early when nothing is queued.
         let (iframe_events, resource_events) = {
             let dom = host.dom.borrow();

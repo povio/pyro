@@ -1240,6 +1240,7 @@ impl Dom {
         if let NodeKind::Document(d) = &mut self.n_mut(doc).kind {
             d.html_base.take();
         }
+        self.note_base_changed(doc);
     }
 
     /// Client Hints Infrastructure, "Accept-CH" / "Delegate-CH" `<meta http-equiv>`: one the HTML
@@ -1696,15 +1697,27 @@ impl Dom {
             (e.is_html() && *e.local_name() == *"base").then(|| self.get_attribute(id, "target").ok().flatten().map(str::to_owned))?
         })
     }
-    fn first_base_href(&self, doc: NodeId) -> Option<Box<str>> {
-        let href = self.descendants(doc).ok()?.find_map(|id| {
+    /// The first `<base>` of `doc` with an `href`, and the URL that `href` makes (HTML "set the frozen
+    /// base URL"): a `data:` or `javascript:` one is ignored.
+    pub(crate) fn base_candidate(&self, doc: NodeId) -> Option<(NodeId, url::Url)> {
+        let (el, href) = self.descendants(doc).ok()?.find_map(|id| {
             let e = self.element(id).ok()?;
-            (e.is_html() && *e.local_name() == *"base").then(|| self.get_attribute(id, "href").ok().flatten())?
+            (e.is_html() && *e.local_name() == *"base").then(|| self.get_attribute(id, "href").ok().flatten().map(|href| (id, href)))?
         })?;
         let fallback = url::Url::parse(self.document_fallback_base_url(doc).ok()?).ok();
         let url = url::Url::options().base_url(fallback.as_ref()).parse(href).ok()?;
-        // HTML: a data: or javascript: <base> is ignored.
-        (!matches!(url.scheme(), "data" | "javascript")).then(|| url.as_str().into())
+        (!matches!(url.scheme(), "data" | "javascript")).then_some((el, url))
+    }
+    fn first_base_href(&self, doc: NodeId) -> Option<Box<str>> {
+        let (el, url) = self.base_candidate(doc)?;
+        // CSP3 §6.3.2 / HTML "document base URL": a `<base>` the `base-uri` check refuses leaves the
+        // fallback base URL (not the next `<base>`: Chrome's `Document::UpdateBaseURL`). One not
+        // checked yet is ignored too (the embedder checks it before it reads a URL: stricter
+        // than trusting a URL no policy has seen).
+        if self.has_base_uri_policy(doc) && self.base_verdict(doc, el, url.as_str()) != Some(true) {
+            return None;
+        }
+        Some(url.as_str().into())
     }
     /// Makes `doc` an XML or HTML document of `content_type` (a navigation
     /// whose response decided it) decoded as `charset`.
