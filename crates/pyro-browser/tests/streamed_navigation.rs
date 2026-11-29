@@ -48,6 +48,10 @@ struct Server {
 }
 
 fn chunk(stream: &mut TcpStream, text: &str) -> std::io::Result<()> {
+    // (An empty chunk would end the body.)
+    if text.is_empty() {
+        return Ok(());
+    }
     write!(stream, "{:x}\r\n{text}\r\n", text.len())?;
     stream.flush()
 }
