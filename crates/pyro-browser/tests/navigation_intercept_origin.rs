@@ -16,14 +16,13 @@ fn settle(t: &mut BrowserThread) {
 }
 
 fn load() -> (BrowserThread, PageId, Rc<StaticLoader>) {
+    load_html("<body><script>window.marker = 'kept'; window.seen = [];</script></body>")
+}
+
+fn load_html(html: &str) -> (BrowserThread, PageId, Rc<StaticLoader>) {
     let mut t = crate::browser_thread().unwrap();
     let loader = Rc::new(StaticLoader::default());
-    loader.insert(
-        "http://site.test/app",
-        "text/html",
-        "<body><script>window.marker = 'kept'; window.seen = [];</script></body>",
-        Duration::ZERO,
-    );
+    loader.insert("http://site.test/app", "text/html", html, Duration::ZERO);
     loader.insert("http://site.test/x", "text/plain", "same-origin", Duration::ZERO);
     loader.insert("http://victim.test/x", "text/plain", "victim", Duration::ZERO);
     loader.insert("http://victim.test/forged", "text/html", "<p>victim</p>", Duration::ZERO);
@@ -245,4 +244,112 @@ fn document_open_takes_the_url_of_a_same_origin_entry_document_only() {
     assert_eq!(eval(&t, page, "const d = same.contentDocument; d.open(); d.close(); d.URL"), "http://site.test/app");
     // ... and a cross-origin child is out of reach of the parent's script altogether.
     assert_eq!(eval(&t, page, "try { other.contentDocument.open(); 'opened' } catch (e) { e.name }"), "TypeError");
+}
+
+/// What the victim site's cookie jar holds, written by a page of that site in the same context.
+fn victim_cookie(t: &mut BrowserThread) {
+    let victim = t.browser.create_page().unwrap();
+    t.browser.navigate(victim, NavigateOpts::address_bar("http://victim.test/forged")).unwrap();
+    settle(t);
+    eval(t, victim, "document.cookie = 'victim=secret; path=/'");
+}
+
+const FORGED_LINKS: &str = "<body><a id=link href='http://victim.test/forged'>x</a>\
+    <a id=dl href='http://victim.test/forged' download=saved.txt>x</a>\
+    <form id=f method=post action='http://victim.test/forged'><input name=a value=1></form>\
+    <script>window.marker = 'kept'; window.seen = [];</script></body>";
+
+/// A page whose module believes everything can be intercepted and answers intercept to every
+/// `navigate` event, reaches the victim's URL through each way a navigation starts. What a loading
+/// navigation leaves is the victim's own fetched document (its origin, its URL), what a download
+/// or a refused commit leaves is the document untouched: never this document under the victim's URL.
+fn forged_start(script: &str) -> (BrowserThread, PageId, Rc<StaticLoader>) {
+    let (mut t, page, loader) = load_html(FORGED_LINKS);
+    victim_cookie(&mut t);
+    loader.log.borrow_mut().clear();
+    loader.referers.borrow_mut().clear();
+    eval(
+        &t,
+        page,
+        &format!(
+            "{FORGE_CAN_INTERCEPT} \
+             navigation.addEventListener('navigate', (e) => {{ try {{ e.intercept({{ handler() {{}} }}); }} catch (err) {{}} }}); \
+             {script}"
+        ),
+    );
+    settle(&mut t);
+    (t, page, loader)
+}
+
+fn assert_loaded_the_victims_own_document(t: &BrowserThread, page: PageId, loader: &StaticLoader) {
+    assert_eq!(loader.log.borrow().as_slice(), ["http://victim.test/forged"]);
+    // The request names the site that started it (this one), as for any navigation.
+    let referer = loader.referer_of("http://victim.test/forged").flatten().unwrap_or_default();
+    assert!(referer.starts_with("http://site.test"), "the Referer names this document's site: {referer:?}");
+    assert_eq!(
+        eval(t, page, "[location.href, document.baseURI, location.origin, origin, typeof marker].join()"),
+        "http://victim.test/forged,http://victim.test/forged,http://victim.test,http://victim.test,undefined"
+    );
+}
+
+#[test]
+fn a_forged_intercept_of_a_link_click_loads_the_victims_document() {
+    let (t, page, loader) = forged_start("link.click()");
+    assert_loaded_the_victims_own_document(&t, page, &loader);
+}
+
+#[test]
+fn a_forged_intercept_of_a_form_submission_loads_the_victims_document() {
+    let (t, page, loader) = forged_start("f.requestSubmit()");
+    assert_loaded_the_victims_own_document(&t, page, &loader);
+}
+
+#[test]
+fn a_forged_intercept_of_a_location_assignment_loads_the_victims_document() {
+    let (t, page, loader) = forged_start("location.assign('http://victim.test/forged')");
+    assert_loaded_the_victims_own_document(&t, page, &loader);
+}
+
+#[test]
+fn a_forged_intercept_of_a_download_leaves_the_document_alone() {
+    let (t, page, _loader) = forged_start("dl.click()");
+    assert_eq!(eval(&t, page, STATE), UNMOVED);
+    assert_eq!(eval(&t, page, "document.cookie"), "");
+}
+
+#[test]
+fn a_forged_navigation_api_commit_and_redirect_leave_the_document_alone() {
+    let (t, page, loader) = forged_start(
+        "navigation.navigate('http://victim.test/forged').finished.catch(() => {}); \
+         navigation.addEventListener('navigate', (e) => { e.intercept({ precommitHandler(c) { try { c.redirect('http://victim.test/forged'); } catch (err) { seen.push(err.name); } }, handler() {} }); }, { once: true }); \
+         navigation.navigate('/p').finished.catch(() => {});",
+    );
+    assert_eq!(eval(&t, page, "seen.join()"), "SecurityError");
+    assert_eq!(eval(&t, page, "[location.origin, document.baseURI, document.cookie].join()"), "http://site.test,http://site.test/p,");
+    assert!(loader.log.borrow().is_empty(), "nothing was fetched: {:?}", loader.log.borrow());
+}
+
+#[test]
+fn a_traversal_after_a_refused_commit_goes_to_the_entry_before_it() {
+    let (mut t, page, _loader) = forged_start("history.pushState(null, '', '/a'); navigation.navigate('http://victim.test/forged').finished.catch(() => {});");
+    assert_eq!(eval(&t, page, "[location.href, navigation.entries().length].join()"), "http://site.test/a,2");
+    eval(&t, page, "history.back()");
+    settle(&mut t);
+    assert_eq!(eval(&t, page, "[location.href, document.baseURI, location.origin].join()"), "http://site.test/app,http://site.test/app,http://site.test");
+}
+
+#[test]
+fn a_child_that_inherited_the_parents_origin_keeps_it_through_history_changes() {
+    let (mut t, page, _loader) = load_html("<body><iframe id=c></iframe><script>window.marker = 'kept';</script></body>");
+    settle(&mut t);
+    let probe = "const w = c.contentWindow; const r = []; \
+        for (const u of ['#x', 'http://site.test/p', 'http://victim.test/p', 'about:blank?q']) { \
+          try { w.history.pushState(null, '', u); r.push(w.location.href); } catch (e) { r.push(e.name); } } \
+        r.join()";
+    assert_eq!(eval(&t, page, probe), "about:blank#x,SecurityError,SecurityError,about:blank?q");
+    // Once the parent opened the child's document it has the parent's URL, and still its origin.
+    let opened = "const d = c.contentDocument; d.open(); d.close(); const w2 = c.contentWindow; const r2 = [w2.location.href]; \
+        for (const u of ['/p', 'http://victim.test/p']) { try { w2.history.pushState(null, '', u); r2.push(w2.location.href); } catch (e) { r2.push(e.name); } } \
+        r2.join()";
+    assert_eq!(eval(&t, page, opened), "http://site.test/app,http://site.test/p,SecurityError");
 }

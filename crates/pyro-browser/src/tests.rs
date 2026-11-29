@@ -2015,3 +2015,31 @@ fn a_same_document_navigation_never_leaves_the_documents_origin() {
         assert_eq!(nav.url(), "http://site.test/app", "{url}");
     }
 }
+
+/// The origin string a frame carries (`loader::origin_of`) and the origin of a target URL agree in
+/// every spelling of one origin, and never for another: default ports, case, IDN and punycode
+/// hosts, IPv6 literals, trailing-dot hosts, opaque origins.
+#[test]
+fn the_frames_origin_string_and_a_targets_origin_compare_as_parsed_tuples() {
+    let same = |document: &str, target: &str| {
+        let origin = crate::loader::origin_of(document);
+        crate::nav::realm_origin_is(&origin, &url::Url::parse(target).unwrap())
+    };
+    assert!(same("https://a.test:443/p", "https://a.test/q"));
+    assert!(same("https://a.test/p", "https://a.test:443/q?x#y"));
+    assert!(same("http://a.test:8080/p", "http://a.test:8080/q"));
+    assert!(same("http://A.TEST/p", "http://a.test/q"));
+    assert!(same("http://a.test/p", "http://A.Test:80/q"));
+    assert!(same("http://[::1]:8080/p", "http://[0:0:0:0:0:0:0:1]:8080/q"));
+    assert!(same("http://b\u{fc}cher.test/p", "http://xn--bcher-kva.test/q"));
+    assert!(same("http://xn--bcher-kva.test/p", "http://b\u{fc}cher.test/q"));
+    assert!(!same("http://a.test/p", "https://a.test/p"));
+    assert!(!same("https://a.test/p", "https://a.test:8443/p"));
+    assert!(!same("http://a.test/p", "http://a.test./p"), "a trailing dot is another host");
+    assert!(!same("http://a.test/p", "http://a.test.victim.test/p"));
+    assert!(!same("http://a.test/p", "http://user@b.test/p"));
+    assert!(!same("data:text/html,x", "http://a.test/p"), "an opaque origin is no tuple");
+    assert!(!same("not a url", "http://a.test/p"));
+    assert!(!crate::nav::realm_origin_is("null", &url::Url::parse("http://a.test/").unwrap()));
+    assert!(!crate::nav::realm_origin_is("", &url::Url::parse("http://a.test/").unwrap()));
+}

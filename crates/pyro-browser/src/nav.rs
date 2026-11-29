@@ -985,9 +985,9 @@ impl PageNav {
     /// Initial iframe attribute processing updates the existing blank entry
     /// for about:blank URLs with a query or fragment, without a new Document.
     pub(crate) fn update_initial_blank_url(&self, url: &str) {
-        // Only about:blank with a query or fragment: the origin is the document's own.
+        // Only about:blank with a query or fragment: the origin is the document's own. (Both
+        // callers have matched it already: `initial_iframe_load` and `announce_initial_document`.)
         if !crate::matches_about_blank(url) {
-            debug_assert!(false, "initial blank document renamed to {url}");
             return;
         }
         self.rename_current_entry(url);
@@ -1031,25 +1031,39 @@ impl PageNav {
     /// An http(s) URL is only ever the URL of a document whose origin it is: compared with the
     /// origin the document was created with (`Frame::origin`, kept by the realm), which no
     /// same-document navigation changes. A document with an opaque origin (a sandbox, a `data:`
-    /// URL, `about:blank` of those) has none to compare ("null"). Read from the realm, not the DOM
-    /// (which may be borrowed, and whose URL is what is being decided).
+    /// URL, `about:blank` of those) has none to compare ("null"): true is safe there, because
+    /// [`same_document_url_allowed`] still pins scheme, host, port and credentials to the
+    /// document's own URL. Read from the realm, not the DOM (which may be borrowed, and whose URL
+    /// is what is being decided). When the realm's origin cannot be read (no page, no realm), the
+    /// origin of the document's current URL stands in; when that is no tuple origin either, the
+    /// answer is no.
     fn origin_allows(&self, target: &Url) -> bool {
         if !matches!(target.scheme(), "http" | "https") {
             return true;
         }
-        let Some(page) = self.page_dom.borrow().upgrade() else { return true };
-        match page.main_world_realm().and_then(|realm| realm.origin()) {
-            Some(origin) if origin != "null" => origin == target.origin().ascii_serialization(),
-            _ => true,
+        let realm_origin = self.page_dom.borrow().upgrade().and_then(|page| page.main_world_realm()).and_then(|realm| realm.origin());
+        match realm_origin {
+            Some(origin) if origin == "null" => true,
+            Some(origin) => realm_origin_is(&origin, target),
+            None => Url::parse(&self.url()).is_ok_and(|document| {
+                matches!(document.origin(), url::Origin::Tuple(..)) && document.origin() == target.origin()
+            }),
         }
     }
 
     /// Same-document navigation (pushState/replaceState/fragment). The one place a document that
     /// stays gets a new URL: a URL its origin or components may not move to is refused here
     /// (every caller has checked already; this is the last line), and `false` returned.
+    /// A debug build asserts the origin only: that never changes under a caller, while the URL's
+    /// components can (a `navigate` listener that calls `document.open()` between a caller's
+    /// check and this call), which must stay a refusal and never a panic.
     pub(crate) fn same_document(&self, url: &str, state: Option<HistoryState>, kind: SameDocumentKind) -> bool {
         if !self.may_rewrite_to(url) {
-            debug_assert!(false, "same-document navigation to {url} from {}", self.url());
+            debug_assert!(
+                Url::parse(url).is_ok_and(|target| self.origin_allows(&target)),
+                "same-document navigation to {url} leaves the origin of {}",
+                self.url()
+            );
             return false;
         }
         // Soft Navigations see the URL change (the old URL is read only while a context is followed).
@@ -2135,9 +2149,9 @@ fn apply_traversal(
         }
     }
     // A traversal inside the document only ever shows URLs of the document's own origin: the
-    // entries were made by same-document navigations that checked it; checked again here.
+    // entries were made by same-document navigations that checked it; checked again here, and
+    // refused (an entry can predate a `document.open()` rename of the document's URL).
     if entry.doc == current_doc && !Url::parse(&entry.url).is_ok_and(|url| nav.origin_allows(&url)) {
-        debug_assert!(false, "traversal to {} leaves the document's origin", entry.url);
         return false;
     }
     nav.persist_scroll();
@@ -2260,6 +2274,14 @@ fn can_rewrite_url(document: &Url, target: &Url) -> bool {
 fn same_document_url_allowed(document: &Url, target: &Url) -> bool {
     can_rewrite_url(document, target)
         && (!matches!(document.origin(), url::Origin::Tuple(..)) || document.origin() == target.origin())
+}
+
+/// Whether the origin string a realm carries (its serialization, or "null") is the origin of
+/// `target`: compared as parsed tuples, so that spellings of one origin agree (default ports,
+/// letter case, IDN and punycode hosts, IPv6 literals) and anything that is no tuple origin
+/// matches nothing.
+pub(crate) fn realm_origin_is(realm_origin: &str, target: &Url) -> bool {
+    Url::parse(realm_origin).is_ok_and(|url| matches!(url.origin(), url::Origin::Tuple(..)) && url.origin() == target.origin())
 }
 
 fn same_document_except_fragment(a: &Url, b: &Url) -> bool {
