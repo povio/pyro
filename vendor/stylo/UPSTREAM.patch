@@ -2367,7 +2367,7 @@ diff -ruN a/properties/counted_unknown_properties.py b/properties/counted_unknow
      "-webkit-app-region",
 diff -ruN a/properties/data.py b/properties/data.py
 --- a/properties/data.py	2026-11-11 19:55:57
-+++ b/properties/data.py	2026-11-27 21:31:57
++++ b/properties/data.py	2026-11-28 23:01:13
 @@ -248,6 +248,21 @@
      return name.replace(logical, physical).replace("inset-", "")
  
@@ -2420,7 +2420,7 @@ diff -ruN a/properties/data.py b/properties/data.py
          Property.__init__(
              self,
              name=name,
-@@ -502,12 +529,42 @@
+@@ -502,12 +529,44 @@
              ty = "Box<{}>".format(ty)
          return ty
  
@@ -2436,6 +2436,8 @@ diff -ruN a/properties/data.py b/properties/data.py
 +        return self.predefined_type.rsplit("::", 1)[-1] in {
 +            "AnimationRangeEnd",
 +            "AnimationRangeStart",
++            "TriggerActiveRangeEnd",
++            "TriggerActiveRangeStart",
 +            "BackgroundSize",
 +            "BaselineShift",
 +            "BorderCornerRadius",
@@ -2464,7 +2466,7 @@ diff -ruN a/properties/data.py b/properties/data.py
              "BorderSpacing",
              "BoxShadow",
              "Filter",
-@@ -583,6 +640,7 @@
+@@ -583,6 +642,7 @@
                  "MaskType",
                  "ObjectFit",
                  "BoxSizing",
@@ -2472,7 +2474,7 @@ diff -ruN a/properties/data.py b/properties/data.py
                  "FlexDirection",
                  "ListStylePosition",
                  "TextWrapStyle",
-@@ -591,6 +649,7 @@
+@@ -591,6 +651,7 @@
                  "TextRendering",
                  "TextCombineUpright",
                  "RubyAlign",
@@ -2480,7 +2482,7 @@ diff -ruN a/properties/data.py b/properties/data.py
                  "TextSizeAdjust",
                  "Hyphens",
                  "EmptyCells",
-@@ -600,16 +659,27 @@
+@@ -600,16 +661,27 @@
                  "ShapeRendering",
                  "TextAnchor",
                  "ImageOrientation",
@@ -2508,7 +2510,7 @@ diff -ruN a/properties/data.py b/properties/data.py
                  "TopLayer",
                  "FloatEdge",
                  "ImageLayerAttachment",
-@@ -670,6 +740,7 @@
+@@ -670,6 +742,7 @@
                  "OverscrollBehavior",
                  "PageOrientation",
                  "PointerEvents",
@@ -2516,7 +2518,7 @@ diff -ruN a/properties/data.py b/properties/data.py
                  "PositionTryOrder",
                  "PositionVisibility",
                  "PrintColorAdjust",
-@@ -681,11 +752,18 @@
+@@ -681,11 +754,18 @@
                  "ScrollSnapAlign",
                  "ScrollSnapAxis",
                  "ScrollSnapStop",
@@ -2535,7 +2537,7 @@ diff -ruN a/properties/data.py b/properties/data.py
                  "TextBoxEdge",
                  "TextBoxTrim",
                  "TextDecorationLine",
-@@ -1323,8 +1401,17 @@
+@@ -1323,8 +1403,17 @@
                  "cursor",
                  "direction",
                  "hyphens",
@@ -2666,7 +2668,25 @@ diff -ruN a/properties/font_face_descriptors.toml b/properties/font_face_descrip
  [font-display]
 diff -ruN a/properties/helpers/animated_properties.mako.rs b/properties/helpers/animated_properties.mako.rs
 --- a/properties/helpers/animated_properties.mako.rs	2026-11-11 19:55:57
-+++ b/properties/helpers/animated_properties.mako.rs	2026-11-28 18:40:36
++++ b/properties/helpers/animated_properties.mako.rs	2026-11-28 23:39:04
+@@ -12,7 +12,8 @@
+ #[cfg(feature = "gecko")] use crate::gecko_bindings::structs::NonCustomCSSPropertyId;
+ use crate::properties::{
+     longhands::{
+-        self, display::computed_value::T as Display,
++        self, content_visibility::computed_value::T as ContentVisibility,
++        display::computed_value::T as Display,
+         visibility::computed_value::T as Visibility,
+     },
+     CSSWideKeyword, LonghandId,
+@@ -20,7 +21,6 @@
+ };
+ #[cfg(feature = "gecko")] use crate::properties::{
+     gecko,
+-    longhands::content_visibility::computed_value::T as ContentVisibility,
+     NonCustomPropertyId,
+ };
+ use std::ptr;
 @@ -183,6 +183,20 @@
  }
  
@@ -2702,25 +2722,23 @@ diff -ruN a/properties/helpers/animated_properties.mako.rs b/properties/helpers/
              ${" |\n".join("PropertyDeclaration::{}(ref value)".format(prop.camel_case) for prop in props)} => {
                  let decl_repr = unsafe {
                      &*(decl as *const _ as *const PropertyDeclarationVariantRepr<${specified_ty}>)
-@@ -290,12 +305,18 @@
-                 if let Some(sf) = value.get_system() {
+@@ -291,10 +306,16 @@
                      gecko::system_font::resolve_system_font(sf, context)
                  }
-+                % endif
+                 % endif
 +                % if font_affecting:
 +                let previous_font_basis = std::mem::replace(&mut context.for_font_affecting_property, true);
-                 % endif
++                % endif
                  % if boxed:
                  let value = (**value).to_computed_value(context);
                  % else:
                  let value = value.to_computed_value(context);
-                 % endif
++                % endif
 +                % if font_affecting:
 +                context.for_font_affecting_property = previous_font_basis;
-+                % endif
+                 % endif
                  % if to_animated:
                  let value = value.to_animated_value(&crate::values::animated::Context { style });
-                 % endif
 @@ -510,6 +531,31 @@
      }
  }
@@ -2753,6 +2771,49 @@ diff -ruN a/properties/helpers/animated_properties.mako.rs b/properties/helpers/
  fn animate_discrete<T: Clone>(this: &T, other: &T, procedure: Procedure) -> Result<T, ()> {
      if let Procedure::Interpolate { progress } = procedure {
          Ok(if progress < 0.5 { this.clone() } else { other.clone() })
+@@ -689,21 +735,23 @@
+ }
+ 
+ /// <https://drafts.csswg.org/css-contain-3/#content-visibility-animation>
+-#[cfg(feature = "gecko")]
++/// Discrete, but `visible` (and `auto`) for the whole open interval when the other end is
++/// `hidden`, as `visibility` (Chrome; WPT css-contain `content-visibility-interpolation`).
+ impl Animate for ContentVisibility {
+     #[inline]
+     fn animate(&self, other: &Self, procedure: Procedure) -> Result<Self, ()> {
+         match procedure {
+-            Procedure::Interpolate { .. } => {
++            Procedure::Interpolate { progress } => {
+                 let (this_weight, other_weight) = procedure.weights();
+                 match (*self, *other) {
++                    (ContentVisibility::Hidden, ContentVisibility::Hidden) => Ok(*self),
+                     (ContentVisibility::Hidden, _) => {
+                         Ok(if other_weight > 0.0 { *other } else { *self })
+                     },
+                     (_, ContentVisibility::Hidden) => {
+                         Ok(if this_weight > 0.0 { *self } else { *other })
+                     },
+-                    _ => Err(()),
++                    _ => Ok(if progress < 0.5 { *self } else { *other }),
+                 }
+             },
+             _ => Err(()),
+@@ -711,7 +759,6 @@
+     }
+ }
+ 
+-#[cfg(feature = "gecko")]
+ impl ComputeSquaredDistance for ContentVisibility {
+     #[inline]
+     fn compute_squared_distance(&self, other: &Self) -> Result<SquaredDistance, ()> {
+@@ -719,7 +766,6 @@
+     }
+ }
+ 
+-#[cfg(feature = "gecko")]
+ impl ToAnimatedZero for ContentVisibility {
+     #[inline]
+     fn to_animated_zero(&self) -> Result<Self, ()> {
 @@ -734,7 +780,10 @@
          use crate::values::computed::LengthOrAuto;
          let animate_component = |this: &LengthOrAuto, other: &LengthOrAuto| {
@@ -2953,7 +3014,7 @@ diff -ruN a/properties/helpers.mako.rs b/properties/helpers.mako.rs
                  self.${shorthand.sub_properties[i].ident},
 diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 --- a/properties/longhands.toml	2026-11-11 19:55:57
-+++ b/properties/longhands.toml	2026-11-28 20:48:00
++++ b/properties/longhands.toml	2026-11-28 23:39:04
 @@ -129,7 +129,6 @@
  type = "ColorOrAuto"
  initial = "generics::color::ColorOrAuto::Auto"
@@ -2988,7 +3049,26 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  affects = ""
  
  [animation-fill-mode]
-@@ -325,7 +325,9 @@
+@@ -314,6 +314,18 @@
+ animation_type = "none"
+ extra_prefixes = ["moz:layout.css.prefixes.animations", "webkit"]
+ spec = "https://drafts.csswg.org/css-transitions/#propdef-animation-timing-function"
++affects = ""
++
++[animation-trigger]
++type = "AnimationTrigger"
++initial = "computed::AnimationTrigger::none()"
++struct = "ui"
++vector = { need_index = true }
++animation_type = "none"
++gecko_pref = "layout.css.scroll-driven-animations.enabled"
++servo_pref = "layout.css.scroll-driven-animations.enabled"
++spec = "https://drafts.csswg.org/css-animations-2/#animation-trigger"
++rule_types_allowed = ["style"]
+ affects = ""
+ 
+ [appearance]
+@@ -325,7 +337,9 @@
  spec = "https://drafts.csswg.org/css-ui-4/#propdef-appearance"
  animation_type = "discrete"
  gecko_ffi_name = "mAppearance"
@@ -2999,7 +3079,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  
  [aspect-ratio]
  type = "AspectRatio"
-@@ -473,7 +475,6 @@
+@@ -473,7 +487,6 @@
  type = "BreakBetween"
  initial = "computed::BreakBetween::Auto"
  struct = "box"
@@ -3007,7 +3087,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/css-break/#propdef-break-after"
  animation_type = "discrete"
  affects = "layout"
-@@ -482,7 +483,6 @@
+@@ -482,7 +495,6 @@
  type = "BreakBetween"
  initial = "computed::BreakBetween::Auto"
  struct = "box"
@@ -3015,7 +3095,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/css-break/#propdef-break-before"
  animation_type = "discrete"
  affects = "layout"
-@@ -491,11 +491,28 @@
+@@ -491,11 +503,28 @@
  type = "BreakWithin"
  initial = "computed::BreakWithin::Auto"
  struct = "box"
@@ -3045,7 +3125,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [caption-side]
  type = "table::CaptionSide"
  initial = "computed::table::CaptionSide::Top"
-@@ -509,11 +526,23 @@
+@@ -509,11 +538,23 @@
  type = "color::CaretColor"
  initial = "generics::color::CaretColor::auto()"
  struct = "inherited_ui"
@@ -3069,7 +3149,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [clear]
  type = "Clear"
  initial = "computed::Clear::None"
-@@ -545,7 +574,6 @@
+@@ -545,7 +586,6 @@
  type = "FillRule"
  initial = "Default::default()"
  struct = "inherited_svg"
@@ -3077,7 +3157,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  animation_type = "discrete"
  spec = "https://svgwg.org/svg2-draft/masking.html#ClipRuleProperty"
  affects = "paint"
-@@ -569,6 +597,62 @@
+@@ -569,6 +609,62 @@
  servo_restyle_damage = "repaint"
  affects = "paint"
  
@@ -3140,7 +3220,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [column-count]
  type = "ColumnCount"
  initial = "computed::ColumnCount::Auto"
-@@ -588,32 +672,101 @@
+@@ -588,32 +684,101 @@
  affects = "layout"
  
  [column-rule-color]
@@ -3252,7 +3332,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [column-width]
  type = "length::NonNegativeLengthOrAuto"
  initial = "computed::length::NonNegativeLengthOrAuto::auto()"
-@@ -636,39 +789,39 @@
+@@ -636,39 +801,39 @@
  type = "ContainIntrinsicSize"
  initial = "computed::ContainIntrinsicSize::None"
  struct = "position"
@@ -3296,21 +3376,19 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  
  [container-name]
  type = "ContainerName"
-@@ -701,7 +854,8 @@
+@@ -701,7 +866,7 @@
  type = "ContentVisibility"
  initial = "computed::ContentVisibility::Visible"
  struct = "box"
 -engine = "gecko"
 +servo_restyle_damage = "rebuild_box"
-+animation_type = "discrete"
  spec = "https://drafts.csswg.org/css-contain/#content-visibility"
  affects = "layout"
  
-@@ -758,6 +912,15 @@
- spec = "https://drafts.csswg.org/css-display/#propdef-display"
+@@ -759,6 +924,15 @@
  servo_restyle_damage = "rebuild_box"
  affects = "layout"
-+
+ 
 +[dynamic-range-limit]
 +type = "color::DynamicRangeLimit"
 +initial = "computed::color::DynamicRangeLimit::no_limit()"
@@ -3319,10 +3397,11 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +spec = "https://drafts.csswg.org/css-color-hdr/#the-dynamic-range-limit-property"
 +affects = "paint"
 +servo_restyle_damage = "repaint"
- 
++
  [fill]
  type = "SVGPaint"
-@@ -844,7 +1007,6 @@
+ initial = "crate::values::computed::SVGPaint::BLACK"
+@@ -844,7 +1018,6 @@
  type = "Color"
  initial = "computed::Color::BLACK"
  struct = "svg"
@@ -3330,7 +3409,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.fxtf.org/filter-effects-1/#FloodColorProperty"
  affects = "paint"
  
-@@ -852,7 +1014,6 @@
+@@ -852,7 +1025,6 @@
  type = "Opacity"
  initial = "1.0"
  struct = "svg"
@@ -3338,7 +3417,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.fxtf.org/filter-effects-1/#FloodOpacityProperty"
  affects = "paint"
  
-@@ -890,8 +1051,7 @@
+@@ -890,8 +1062,7 @@
  type = "FontPalette"
  initial = "computed::FontPalette::normal()"
  struct = "font"
@@ -3348,7 +3427,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/css-fonts/#font-palette-prop"
  affects = "layout"
  
-@@ -1255,7 +1415,6 @@
+@@ -1255,7 +1426,6 @@
  type = "Color"
  initial = "computed::Color::WHITE"
  struct = "svg"
@@ -3356,7 +3435,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.fxtf.org/filter-effects-1#LightingColorProperty"
  affects = "paint"
  
-@@ -1281,6 +1440,7 @@
+@@ -1281,6 +1451,7 @@
  [list-style-image]
  type = "Image"
  initial = "computed::Image::None"
@@ -3364,7 +3443,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  struct = "list"
  animation_type = "discrete"
  spec = "https://drafts.csswg.org/css-lists/#propdef-list-style-image"
-@@ -1300,7 +1460,6 @@
+@@ -1300,7 +1471,6 @@
  type = "url::UrlOrNone"
  initial = "computed::url::UrlOrNone::none()"
  struct = "inherited_svg"
@@ -3372,7 +3451,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  animation_type = "discrete"
  spec = "https://svgwg.org/svg2-draft/painting.html#VertexMarkerProperties"
  affects = "layout"
-@@ -1309,7 +1468,6 @@
+@@ -1309,7 +1479,6 @@
  type = "url::UrlOrNone"
  initial = "computed::url::UrlOrNone::none()"
  struct = "inherited_svg"
@@ -3380,7 +3459,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  animation_type = "discrete"
  spec = "https://svgwg.org/svg2-draft/painting.html#VertexMarkerProperties"
  affects = "layout"
-@@ -1318,7 +1476,6 @@
+@@ -1318,7 +1487,6 @@
  type = "url::UrlOrNone"
  initial = "computed::url::UrlOrNone::none()"
  struct = "inherited_svg"
@@ -3388,7 +3467,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  animation_type = "discrete"
  spec = "https://svgwg.org/svg2-draft/painting.html#VertexMarkerProperties"
  affects = "layout"
-@@ -1425,13 +1582,22 @@
+@@ -1425,13 +1593,22 @@
  struct = "position"
  boxed = true
  spec = "https://drafts.csswg.org/css-images-3/#the-object-position"
@@ -3412,7 +3491,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  flags = "CAN_ANIMATE_ON_COMPOSITOR SCROLL_LINKED_EFFECTIVE"
  spec = "https://drafts.fxtf.org/motion-1/#offset-anchor-property"
  servo_restyle_damage = "rebuild_box"
-@@ -1442,7 +1608,6 @@
+@@ -1442,7 +1619,6 @@
  type = "LengthPercentage"
  initial = "computed::LengthPercentage::zero()"
  struct = "box"
@@ -3420,7 +3499,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  flags = "CAN_ANIMATE_ON_COMPOSITOR SCROLL_LINKED_EFFECTIVE"
  spec = "https://drafts.fxtf.org/motion-1/#offset-distance-property"
  servo_restyle_damage = "rebuild_box"
-@@ -1462,7 +1627,6 @@
+@@ -1462,7 +1638,6 @@
  type = "OffsetPosition"
  initial = "computed::OffsetPosition::normal()"
  struct = "box"
@@ -3428,7 +3507,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  flags = "CAN_ANIMATE_ON_COMPOSITOR SCROLL_LINKED_EFFECTIVE"
  spec = "https://drafts.fxtf.org/motion-1/#offset-position-property"
  servo_restyle_damage = "rebuild_box"
-@@ -1473,7 +1637,6 @@
+@@ -1473,7 +1648,6 @@
  type = "OffsetRotate"
  initial = "computed::OffsetRotate::auto()"
  struct = "box"
@@ -3436,10 +3515,11 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  flags = "CAN_ANIMATE_ON_COMPOSITOR SCROLL_LINKED_EFFECTIVE"
  spec = "https://drafts.fxtf.org/motion-1/#offset-rotate-property"
  servo_restyle_damage = "rebuild_box"
-@@ -1488,6 +1651,23 @@
+@@ -1487,6 +1661,23 @@
+ spec = "https://drafts.csswg.org/css-color/#transparency"
  servo_restyle_damage = "repaint"
  affects = "paint"
- 
++
 +[reading-flow]
 +type = "ReadingFlow"
 +engine = "servo"
@@ -3456,11 +3536,10 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +struct = "position"
 +spec = "https://drafts.csswg.org/css-display-4/#propdef-reading-order"
 +affects = ""
-+
+ 
  [order]
  type = "Integer"
- initial = "0"
-@@ -1498,8 +1678,9 @@
+@@ -1498,8 +1689,9 @@
  affects = "layout"
  
  [outline-color]
@@ -3472,7 +3551,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  struct = "outline"
  ignored_when_colors_disabled = true
  spec = "https://drafts.csswg.org/css-ui/#propdef-outline-color"
-@@ -1507,8 +1688,9 @@
+@@ -1507,8 +1699,9 @@
  affects = "paint"
  
  [outline-offset]
@@ -3484,7 +3563,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  struct = "outline"
  spec = "https://drafts.csswg.org/css-ui/#propdef-outline-offset"
  servo_restyle_damage = "repaint"
-@@ -1536,7 +1718,6 @@
+@@ -1536,7 +1729,6 @@
  type = "OverflowAnchor"
  initial = "computed::OverflowAnchor::Auto"
  struct = "box"
@@ -3492,7 +3571,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  gecko_pref = "layout.css.scroll-anchoring.enabled"
  spec = "https://drafts.csswg.org/css-scroll-anchoring/#exclusion-api"
  animation_type = "discrete"
-@@ -1557,6 +1738,7 @@
+@@ -1557,6 +1749,7 @@
  type = "OverflowClipMargin"
  initial = "computed::OverflowClipMargin::zero()"
  struct = "margin"
@@ -3500,7 +3579,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/css-overflow/#propdef-overflow-clip-margin"
  affects = "overflow"
  
-@@ -1647,7 +1829,6 @@
+@@ -1647,7 +1840,6 @@
  type = "PageName"
  initial = "computed::PageName::auto()"
  struct = "page"
@@ -3508,7 +3587,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/css-page-3/#using-named-pages"
  animation_type = "discrete"
  affects = "layout"
-@@ -1656,7 +1837,6 @@
+@@ -1656,7 +1848,6 @@
  type = "PageOrientation"
  initial = "computed::PageOrientation::Upright"
  struct = "page"
@@ -3516,7 +3595,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/css-page-3/#page-orientation-prop"
  animation_type = "none"
  rule_types_allowed = ["page"]
-@@ -1666,7 +1846,6 @@
+@@ -1666,7 +1857,6 @@
  type = "SVGPaintOrder"
  initial = "computed::SVGPaintOrder::normal()"
  struct = "inherited_svg"
@@ -3524,7 +3603,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  animation_type = "discrete"
  spec = "https://svgwg.org/svg2-draft/painting.html#PaintOrder"
  affects = "paint"
-@@ -1761,7 +1940,7 @@
+@@ -1761,7 +1951,7 @@
  
  [position-visibility]
  type = "PositionVisibility"
@@ -3533,7 +3612,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  struct = "position"
  servo_pref = "layout.css.anchor-positioning.enabled"
  animation_type = "discrete"
-@@ -1791,7 +1970,6 @@
+@@ -1791,7 +1981,6 @@
  type = "Resize"
  initial = "computed::Resize::None"
  struct = "box"
@@ -3541,7 +3620,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  animation_type = "discrete"
  gecko_ffi_name = "mResize"
  spec = "https://drafts.csswg.org/css-ui/#propdef-resize"
-@@ -1843,7 +2021,6 @@
+@@ -1843,7 +2032,6 @@
  type = "ScrollSnapAlign"
  initial = "computed::ScrollSnapAlign::none()"
  struct = "box"
@@ -3549,15 +3628,15 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#scroll-snap-align"
  animation_type = "discrete"
  affects = "paint"
-@@ -1852,16 +2029,44 @@
+@@ -1852,16 +2040,44 @@
  type = "ScrollSnapStop"
  initial = "computed::ScrollSnapStop::Normal"
  struct = "box"
 -engine = "gecko"
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#scroll-snap-stop"
-+animation_type = "discrete"
-+affects = "paint"
-+
+ animation_type = "discrete"
+ affects = "paint"
+ 
 +[scroll-initial-target]
 +type = "ScrollInitialTarget"
 +initial = "computed::ScrollInitialTarget::None"
@@ -3583,11 +3662,11 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +initial = "computed::ScrollTargetGroup::None"
 +struct = "box"
 +engine = "servo"
- animation_type = "discrete"
++animation_type = "discrete"
 +servo_restyle_damage = "repaint"
 +spec = "https://drafts.csswg.org/css-overflow-5/#scroll-target-group"
- affects = "paint"
- 
++affects = "paint"
++
  [scroll-snap-type]
  type = "ScrollSnapType"
  initial = "computed::ScrollSnapType::none()"
@@ -3596,7 +3675,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#scroll-snap-type"
  animation_type = "discrete"
  affects = "paint"
-@@ -1932,7 +2137,6 @@
+@@ -1932,7 +2148,6 @@
  type = "ScrollbarGutter"
  initial = "computed::ScrollbarGutter::AUTO"
  struct = "box"
@@ -3604,7 +3683,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  animation_type = "discrete"
  spec = "https://drafts.csswg.org/css-overflow-3/#scrollbar-gutter-property"
  affects = "layout"
-@@ -1941,7 +2145,6 @@
+@@ -1941,7 +2156,6 @@
  type = "Opacity"
  initial = "0.0"
  struct = "box"
@@ -3612,7 +3691,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/css-shapes/#shape-image-threshold-property"
  affects = "layout"
  
-@@ -1949,7 +2152,6 @@
+@@ -1949,7 +2163,6 @@
  type = "NonNegativeLengthPercentage"
  initial = "computed::NonNegativeLengthPercentage::zero()"
  struct = "box"
@@ -3620,7 +3699,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/css-shapes/#shape-margin-property"
  affects = "layout"
  
-@@ -1957,7 +2159,6 @@
+@@ -1957,7 +2170,6 @@
  type = "basic_shape::ShapeOutside"
  initial = "generics::basic_shape::ShapeOutside::None"
  struct = "box"
@@ -3628,7 +3707,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/css-shapes/#shape-outside-property"
  affects = "layout"
  
-@@ -1965,7 +2166,6 @@
+@@ -1965,7 +2177,6 @@
  type = "PageSize"
  initial = "computed::PageSize::auto()"
  struct = "page"
@@ -3636,7 +3715,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/css-page-3/#page-size-prop"
  animation_type = "none"
  rule_types_allowed = ["page"]
-@@ -1975,7 +2175,6 @@
+@@ -1975,7 +2186,6 @@
  type = "Color"
  initial = "computed::Color::BLACK"
  struct = "svg"
@@ -3644,7 +3723,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://svgwg.org/svg2-draft/pservers.html#StopColorProperties"
  affects = "paint"
  
-@@ -1983,7 +2182,6 @@
+@@ -1983,7 +2193,6 @@
  type = "Opacity"
  initial = "1.0"
  struct = "svg"
@@ -3652,7 +3731,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://svgwg.org/svg2-draft/pservers.html#StopOpacityProperty"
  affects = "paint"
  
-@@ -2107,7 +2305,6 @@
+@@ -2107,7 +2316,6 @@
  type = "Transform"
  initial = "generics::transform::Transform::none()"
  struct = "box"
@@ -3660,7 +3739,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  flags = "CAN_ANIMATE_ON_COMPOSITOR SCROLL_LINKED_EFFECTIVE"
  spec = "https://drafts.csswg.org/css-transforms/#propdef-transform"
  servo_restyle_damage = "recalculate_overflow"
-@@ -2117,7 +2314,6 @@
+@@ -2117,7 +2325,6 @@
  type = "TransformBox"
  initial = "computed::TransformBox::ViewBox"
  struct = "box"
@@ -3668,7 +3747,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/css-transforms/#transform-box"
  animation_type = "discrete"
  affects = "overflow"
-@@ -2150,8 +2346,24 @@
+@@ -2150,6 +2357,22 @@
  vector = { need_index = true }
  animation_type = "none"
  spec = "https://drafts.csswg.org/css-transitions-2/#transition-behavior-property"
@@ -3680,20 +3759,18 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +struct = "ui"
 +animation_type = "normal"
 +spec = "https://open-ui.org/components/interest-invokers.explainer/"
- affects = ""
- 
++affects = ""
++
 +[interest-delay-end]
 +type = "InterestDelay"
 +initial = "computed::InterestDelay::normal()"
 +struct = "ui"
 +animation_type = "normal"
 +spec = "https://open-ui.org/components/interest-invokers.explainer/"
-+affects = ""
-+
+ affects = ""
+ 
  [transition-delay]
- type = "Time"
- initial = "computed::Time::zero()"
-@@ -2272,10 +2484,10 @@
+@@ -2272,10 +2495,10 @@
  type = "ScrollAxis"
  initial = "computed::ScrollAxis::default()"
  struct = "ui"
@@ -3705,7 +3782,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/scroll-animations-1/#scroll-timeline-axis"
  rule_types_allowed = ["style"]
  affects = ""
-@@ -2284,10 +2496,10 @@
+@@ -2284,10 +2507,10 @@
  type = "TimelineName"
  initial = "computed::TimelineName::none()"
  struct = "ui"
@@ -3717,7 +3794,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/scroll-animations-1/#scroll-timeline-name"
  rule_types_allowed = ["style"]
  affects = ""
-@@ -2296,10 +2508,10 @@
+@@ -2296,10 +2519,10 @@
  type = "ScrollAxis"
  initial = "computed::ScrollAxis::default()"
  struct = "ui"
@@ -3729,7 +3806,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/scroll-animations-1/#view-timeline-axis"
  rule_types_allowed = ["style"]
  affects = ""
-@@ -2308,10 +2520,10 @@
+@@ -2308,10 +2531,10 @@
  type = "ViewTimelineInset"
  initial = "computed::ViewTimelineInset::default()"
  struct = "ui"
@@ -3741,7 +3818,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/scroll-animations-1/#view-timeline-axis"
  rule_types_allowed = ["style"]
  affects = ""
-@@ -2320,10 +2532,10 @@
+@@ -2320,10 +2543,10 @@
  type = "TimelineName"
  initial = "computed::TimelineName::none()"
  struct = "ui"
@@ -3753,7 +3830,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/scroll-animations-1/#view-timeline-name"
  rule_types_allowed = ["style"]
  affects = ""
-@@ -2335,6 +2547,16 @@
+@@ -2335,6 +2558,16 @@
  servo_pref = "layout.css.view-transitions.enabled"
  animation_type = "discrete"
  spec = "https://drafts.csswg.org/css-view-transitions-2/#view-transition-class-prop"
@@ -3770,7 +3847,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  affects = ""
  
  [view-transition-name]
-@@ -2350,7 +2572,6 @@
+@@ -2350,7 +2583,6 @@
  type = "VectorEffect"
  initial = "computed::VectorEffect::none()"
  struct = "svg"
@@ -3778,7 +3855,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  animation_type = "discrete"
  spec = "https://svgwg.org/svg2-draft/coords.html#VectorEffects"
  affects = "layout"
-@@ -2521,7 +2742,6 @@
+@@ -2521,7 +2753,6 @@
  type = "Color"
  initial = "computed_value::T::currentcolor()"
  struct = "inherited_text"
@@ -3786,7 +3863,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  ignored_when_colors_disabled = true
  spec = "https://compat.spec.whatwg.org/#the-webkit-text-stroke-color"
  affects = "paint"
-@@ -2530,7 +2750,6 @@
+@@ -2530,7 +2761,6 @@
  type = "LineWidth"
  initial = "app_units::Au(0)"
  struct = "inherited_text"
@@ -3794,7 +3871,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://compat.spec.whatwg.org/#the-webkit-text-stroke-width"
  animation_type = "discrete"
  affects = "overflow"
-@@ -2586,8 +2805,58 @@
+@@ -2586,8 +2816,58 @@
  struct = "inherited_text"
  spec = "https://drafts.csswg.org/css-text-3/#tab-size-property"
  extra_gecko_aliases = ["-moz-tab-size"]
@@ -3808,8 +3885,8 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +engine = "servo"
 +spec = "https://drafts.csswg.org/css-text-3/#hanging-punctuation-property"
 +servo_restyle_damage = "rebuild_box"
-+affects = "layout"
-+
+ affects = "layout"
+ 
 +[text-group-align]
 +type = "TextGroupAlign"
 +initial = "computed::text::TextGroupAlign::None"
@@ -3828,8 +3905,8 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +engine = "servo"
 +spec = "https://drafts.csswg.org/css-text-4/#wrap-inside"
 +servo_restyle_damage = "rebuild_box"
- affects = "layout"
- 
++affects = "layout"
++
 +[white-space-trim]
 +type = "WhiteSpaceTrim"
 +initial = "computed::text::WhiteSpaceTrim::NONE"
@@ -3853,10 +3930,12 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [text-autospace]
  type = "TextAutospace"
  initial = "computed::text::TextAutospace::NO_AUTOSPACE"
-@@ -2599,6 +2868,28 @@
+@@ -2597,6 +2877,28 @@
+ gecko_pref = "layout.css.text-autospace.enabled"
+ has_effect_on_gecko_scrollbars = false
  spec = "https://drafts.csswg.org/css-text-4/#text-autospace-property"
- affects = "layout"
- 
++affects = "layout"
++
 +# pyro: CSS Text 4 `text-spacing-trim` (fullwidth punctuation trimming), for Servo: blitz-dom
 +# passes it to parley's shaping and line breaking.
 +[text-spacing-trim]
@@ -3877,12 +3956,10 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +engine = "servo"
 +animation_type = "discrete"
 +spec = "https://drafts.csswg.org/css-text-5/#text-fit-property"
-+affects = "layout"
-+
+ affects = "layout"
+ 
  [text-autospace-size]
- type = "Number"
- initial = "0.125"
-@@ -2635,7 +2926,6 @@
+@@ -2635,7 +2937,6 @@
  type = "TextDecorationSkipInk"
  initial = "computed::TextDecorationSkipInk::Auto"
  struct = "inherited_text"
@@ -3890,7 +3967,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  animation_type = "discrete"
  spec = "https://drafts.csswg.org/css-text-decor-4/#text-decoration-skip-ink-property"
  affects = "overflow"
-@@ -2665,6 +2955,7 @@
+@@ -2665,6 +2966,7 @@
  servo_pref = "layout.css.text-emphasis.enabled"
  animation_type = "discrete"
  spec = "https://drafts.csswg.org/css-text-decor/#propdef-text-emphasis-style"
@@ -3898,7 +3975,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  affects = "overflow"
  
  [text-underline-offset]
-@@ -3173,6 +3464,14 @@
+@@ -3173,6 +3475,14 @@
  logical = true
  affects = "paint"
  
@@ -3913,7 +3990,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [corner-top-left-shape]
  type = "CornerShape"
  initial = "computed::CornerShape::round()"
-@@ -3383,9 +3682,9 @@
+@@ -3383,9 +3693,9 @@
  type = "MarginTrim"
  initial = "computed::MarginTrim::empty()"
  struct = "margin"
@@ -3924,7 +4001,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/css-box-4/#propdef-margin-trim"
  affects = "layout"
  
-@@ -3393,7 +3692,6 @@
+@@ -3393,7 +3703,6 @@
  type = "Length"
  initial = "computed::Length::zero()"
  struct = "margin"
@@ -3932,7 +4009,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical_group = "scroll-margin"
  gecko_ffi_name = "mScrollMargin.0"
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-margin-top"
-@@ -3403,7 +3701,6 @@
+@@ -3403,7 +3712,6 @@
  type = "Length"
  initial = "computed::Length::zero()"
  struct = "margin"
@@ -3940,7 +4017,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical_group = "scroll-margin"
  gecko_ffi_name = "mScrollMargin.1"
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-margin-right"
-@@ -3413,7 +3710,6 @@
+@@ -3413,7 +3721,6 @@
  type = "Length"
  initial = "computed::Length::zero()"
  struct = "margin"
@@ -3948,7 +4025,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical_group = "scroll-margin"
  gecko_ffi_name = "mScrollMargin.2"
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-margin-bottom"
-@@ -3423,7 +3719,6 @@
+@@ -3423,7 +3730,6 @@
  type = "Length"
  initial = "computed::Length::zero()"
  struct = "margin"
@@ -3956,7 +4033,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical_group = "scroll-margin"
  gecko_ffi_name = "mScrollMargin.3"
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-margin-left"
-@@ -3433,7 +3728,6 @@
+@@ -3433,7 +3739,6 @@
  type = "Length"
  initial = "computed::Length::zero()"
  struct = "margin"
@@ -3964,7 +4041,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical = true
  logical_group = "scroll-margin"
  gecko_ffi_name = "mScrollMargin.4"
-@@ -3444,7 +3738,6 @@
+@@ -3444,7 +3749,6 @@
  type = "Length"
  initial = "computed::Length::zero()"
  struct = "margin"
@@ -3972,7 +4049,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical = true
  logical_group = "scroll-margin"
  gecko_ffi_name = "mScrollMargin.5"
-@@ -3455,7 +3748,6 @@
+@@ -3455,7 +3759,6 @@
  type = "Length"
  initial = "computed::Length::zero()"
  struct = "margin"
@@ -3980,7 +4057,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical = true
  logical_group = "scroll-margin"
  gecko_ffi_name = "mScrollMargin.6"
-@@ -3466,7 +3758,6 @@
+@@ -3466,7 +3769,6 @@
  type = "Length"
  initial = "computed::Length::zero()"
  struct = "margin"
@@ -3988,7 +4065,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical = true
  logical_group = "scroll-margin"
  gecko_ffi_name = "mScrollMargin.7"
-@@ -3567,7 +3858,6 @@
+@@ -3567,7 +3869,6 @@
  type = "NonNegativeLengthPercentageOrAuto"
  initial = "computed::NonNegativeLengthPercentageOrAuto::auto()"
  struct = "padding"
@@ -3996,7 +4073,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical_group = "scroll-padding"
  gecko_ffi_name = "mScrollPadding.0"
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-padding-top"
-@@ -3577,7 +3867,6 @@
+@@ -3577,7 +3878,6 @@
  type = "NonNegativeLengthPercentageOrAuto"
  initial = "computed::NonNegativeLengthPercentageOrAuto::auto()"
  struct = "padding"
@@ -4004,7 +4081,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical_group = "scroll-padding"
  gecko_ffi_name = "mScrollPadding.1"
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-padding-right"
-@@ -3587,7 +3876,6 @@
+@@ -3587,7 +3887,6 @@
  type = "NonNegativeLengthPercentageOrAuto"
  initial = "computed::NonNegativeLengthPercentageOrAuto::auto()"
  struct = "padding"
@@ -4012,7 +4089,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical_group = "scroll-padding"
  gecko_ffi_name = "mScrollPadding.2"
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-padding-bottom"
-@@ -3597,7 +3885,6 @@
+@@ -3597,7 +3896,6 @@
  type = "NonNegativeLengthPercentageOrAuto"
  initial = "computed::NonNegativeLengthPercentageOrAuto::auto()"
  struct = "padding"
@@ -4020,7 +4097,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical_group = "scroll-padding"
  gecko_ffi_name = "mScrollPadding.3"
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-padding-left"
-@@ -3607,7 +3894,6 @@
+@@ -3607,7 +3905,6 @@
  type = "NonNegativeLengthPercentageOrAuto"
  initial = "computed::NonNegativeLengthPercentageOrAuto::auto()"
  struct = "padding"
@@ -4028,7 +4105,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical = true
  logical_group = "scroll-padding"
  gecko_ffi_name = "mScrollPadding.4"
-@@ -3618,7 +3904,6 @@
+@@ -3618,7 +3915,6 @@
  type = "NonNegativeLengthPercentageOrAuto"
  initial = "computed::NonNegativeLengthPercentageOrAuto::auto()"
  struct = "padding"
@@ -4036,7 +4113,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical = true
  logical_group = "scroll-padding"
  gecko_ffi_name = "mScrollPadding.5"
-@@ -3629,7 +3914,6 @@
+@@ -3629,7 +3925,6 @@
  type = "NonNegativeLengthPercentageOrAuto"
  initial = "computed::NonNegativeLengthPercentageOrAuto::auto()"
  struct = "padding"
@@ -4044,7 +4121,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical = true
  logical_group = "scroll-padding"
  gecko_ffi_name = "mScrollPadding.6"
-@@ -3640,7 +3924,6 @@
+@@ -3640,7 +3935,6 @@
  type = "NonNegativeLengthPercentageOrAuto"
  initial = "computed::NonNegativeLengthPercentageOrAuto::auto()"
  struct = "padding"
@@ -4052,7 +4129,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical = true
  logical_group = "scroll-padding"
  gecko_ffi_name = "mScrollPadding.7"
-@@ -3694,6 +3977,7 @@
+@@ -3694,6 +3988,7 @@
  [box-decoration-break]
  struct = "border"
  spec = "https://drafts.csswg.org/css-break/#propdef-box-decoration-break"
@@ -4060,14 +4137,10 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  animation_type = "discrete"
  affects = "layout"
  type = "BoxDecorationBreak"
-@@ -3726,10 +4010,31 @@
- spec = "Internal (not web-exposed)"
- animation_type = "none"
- enabled_in = "ua"
-+affects = "layout"
-+type = "TopLayer"
-+initial = "computed::TopLayer::None"
-+
+@@ -3730,6 +4025,27 @@
+ type = "TopLayer"
+ initial = "computed::TopLayer::None"
+ 
 +# pyro: css-position-4 `overlay`, for Servo: whether an element in the top layer is rendered there
 +# (`auto`). The UA sheet sets it on top-layer elements; a discrete transition keeps it, and the element in
 +# the top layer, past their removal (pyro-dom, blitz-paint).
@@ -4076,10 +4149,10 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +engine = "servo"
 +spec = "https://drafts.csswg.org/css-position-4/#overlay"
 +animation_type = "discrete"
- affects = "layout"
- type = "TopLayer"
- initial = "computed::TopLayer::None"
- 
++affects = "layout"
++type = "TopLayer"
++initial = "computed::TopLayer::None"
++
 +[scroll-axis-lock]
 +struct = "box"
 +engine = "servo"
@@ -4092,7 +4165,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [scroll-behavior]
  struct = "box"
  servo_pref = "layout.css.scroll-behavior.enabled"
-@@ -3770,13 +4075,31 @@
+@@ -3770,13 +4086,31 @@
  
  [column-fill]
  struct = "column"
@@ -4125,7 +4198,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [column-span]
  struct = "column"
  spec = "https://drafts.csswg.org/css-multicol/#propdef-column-span"
-@@ -3845,7 +4168,7 @@
+@@ -3845,7 +4179,7 @@
  
  [math-shift]
  struct = "font"
@@ -4134,7 +4207,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://w3c.github.io/mathml-core/#the-math-shift"
  animation_type = "discrete"
  affects = "layout"
-@@ -3865,6 +4188,15 @@
+@@ -3865,6 +4199,15 @@
  type = "FontSmoothing"
  initial = "computed::FontSmoothing::Auto"
  
@@ -4150,10 +4223,11 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [visibility]
  struct = "inherited_box"
  spec = "https://drafts.csswg.org/css-box/#propdef-visibility"
-@@ -3873,6 +4205,15 @@
+@@ -3872,6 +4215,15 @@
+ gecko_ffi_name = "mVisible"
  type = "Visibility"
  initial = "computed::Visibility::Visible"
- 
++
 +[interpolate-size]
 +struct = "inherited_box"
 +engine = "servo"
@@ -4162,11 +4236,10 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +affects = "layout"
 +type = "InterpolateSize"
 +initial = "computed::InterpolateSize::NumericOnly"
-+
+ 
  [direction]
  struct = "inherited_box"
- spec = "https://drafts.csswg.org/css-writing-modes/#propdef-direction"
-@@ -3901,9 +4242,9 @@
+@@ -3901,9 +4253,9 @@
  type = "TextOrientation"
  initial = "computed::TextOrientation::Mixed"
  
@@ -4177,7 +4250,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/css-images/#propdef-image-orientation"
  animation_type = "discrete"
  affects = "layout"
-@@ -3912,7 +4253,6 @@
+@@ -3912,7 +4264,6 @@
  
  [text-anchor]
  struct = "inherited_svg"
@@ -4185,7 +4258,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://svgwg.org/svg2-draft/text.html#TextAnchorProperty"
  animation_type = "discrete"
  affects = "layout"
-@@ -3921,7 +4261,6 @@
+@@ -3921,7 +4272,6 @@
  
  [color-interpolation]
  struct = "inherited_svg"
@@ -4193,7 +4266,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://svgwg.org/svg2-draft/painting.html#ColorInterpolationProperty"
  animation_type = "discrete"
  affects = "paint"
-@@ -3930,7 +4269,6 @@
+@@ -3930,7 +4280,6 @@
  
  [color-interpolation-filters]
  struct = "inherited_svg"
@@ -4201,7 +4274,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://svgwg.org/svg2-draft/painting.html#ColorInterpolationFiltersProperty"
  animation_type = "discrete"
  affects = "paint"
-@@ -3939,7 +4277,6 @@
+@@ -3939,7 +4288,6 @@
  
  [shape-rendering]
  struct = "inherited_svg"
@@ -4209,7 +4282,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://svgwg.org/svg2-draft/painting.html#ShapeRenderingProperty"
  animation_type = "discrete"
  affects = "paint"
-@@ -4001,6 +4338,16 @@
+@@ -4001,6 +4349,16 @@
  type = "TextSizeAdjust"
  initial = "computed::TextSizeAdjust::Auto"
  
@@ -4226,7 +4299,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [ruby-align]
  struct = "inherited_text"
  servo_pref = "layout.css.ruby.enabled"
-@@ -4010,6 +4357,16 @@
+@@ -4010,6 +4368,16 @@
  type = "RubyAlign"
  initial = "computed::RubyAlign::SpaceAround"
  
@@ -4243,11 +4316,10 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [text-combine-upright]
  struct = "inherited_text"
  servo_pref = "layout.css.text-combine-upright.enabled"
-@@ -4092,6 +4449,17 @@
- servo_restyle_damage = "rebuild_box"
+@@ -4093,6 +4461,17 @@
  type = "BoxSizing"
  initial = "computed::BoxSizing::ContentBox"
-+
+ 
 +# pyro: css-sizing-4 `frame-sizing` (responsive iframes), for Servo: blitz-dom gives an iframe the size of
 +# its embedded document's content (`data-pyro-frame-content-size`, from pyro) on the axis its value names.
 +[frame-sizing]
@@ -4258,10 +4330,11 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +affects = "layout"
 +type = "FrameSizing"
 +initial = "computed::FrameSizing::Auto"
- 
++
  [object-fit]
  struct = "position"
-@@ -4110,6 +4478,61 @@
+ spec = "https://drafts.csswg.org/css-images/#propdef-object-fit"
+@@ -4110,6 +4489,61 @@
  type = "MaskType"
  initial = "computed::MaskType::Luminance"
  
@@ -4323,7 +4396,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [mask-mode]
  struct = "svg"
  servo_pref = "layout.css.masking.enabled"
-@@ -4249,7 +4672,7 @@
+@@ -4249,7 +4683,7 @@
  
  [field-sizing]
  struct = "ui"
@@ -4332,11 +4405,10 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/css-ui/#field-sizing"
  animation_type = "discrete"
  affects = "layout"
-@@ -4289,7 +4712,62 @@
- aliases = ["-webkit-box-orient"]
+@@ -4290,6 +4724,61 @@
  type = "BoxOrient"
  initial = "computed::BoxOrient::Horizontal"
-+
+ 
 +# pyro: `-webkit-box-orient` for the servo engine (the gecko one is `-moz-box-orient`'s alias):
 +# with `display: -webkit-box` and `-webkit-line-clamp` it makes the legacy line clamp apply
 +# (`StyleAdjuster::adjust_for_webkit_box`).
@@ -4361,7 +4433,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +servo_restyle_damage = "rebuild_box"
 +type = "BoxAlign"
 +initial = "computed::BoxAlign::Stretch"
- 
++
 +[-webkit-box-pack]
 +struct = "box"
 +engine = "servo"
@@ -4395,7 +4467,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [-moz-box-pack]
  struct = "xul"
  engine = "gecko"
-@@ -4344,8 +4822,8 @@
+@@ -4344,8 +4833,92 @@
  type = "ScopedName"
  initial = "computed::ScopedName::none()"
  struct = "ui"
@@ -4405,10 +4477,108 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +servo_pref = "layout.css.scroll-driven-animations.enabled"
  spec = "https://drafts.csswg.org/scroll-animations-1/#timeline-scope"
  affects = ""
++
++# pyro: css-animations-2 / scroll-animations-1 timeline triggers (`timeline-trigger*`, `trigger-scope`): parsed and computed; the trigger engine reads them in pyro-dom/pyro-webapi.
++
++[timeline-trigger-name]
++type = "TimelineName"
++initial = "computed::TimelineName::none()"
++struct = "ui"
++vector = { need_index = true }
++animation_type = "none"
++gecko_pref = "layout.css.scroll-driven-animations.enabled"
++servo_pref = "layout.css.scroll-driven-animations.enabled"
++spec = "https://drafts.csswg.org/css-animations-2/#timeline-trigger-name"
++rule_types_allowed = ["style"]
++affects = ""
++
++[timeline-trigger-source]
++type = "AnimationTimeline"
++initial = "computed::AnimationTimeline::auto()"
++struct = "ui"
++vector = { need_index = true }
++animation_type = "none"
++gecko_pref = "layout.css.scroll-driven-animations.enabled"
++servo_pref = "layout.css.scroll-driven-animations.enabled"
++spec = "https://drafts.csswg.org/css-animations-2/#timeline-trigger-source"
++rule_types_allowed = ["style"]
++affects = ""
++
++[timeline-trigger-activation-range-start]
++type = "AnimationRangeStart"
++initial = "computed::AnimationRangeStart::normal()"
++struct = "ui"
++vector = { need_index = true }
++animation_type = "none"
++gecko_pref = "layout.css.scroll-driven-animations.enabled"
++servo_pref = "layout.css.scroll-driven-animations.enabled"
++spec = "https://drafts.csswg.org/css-animations-2/#timeline-trigger-activation-range-start"
++rule_types_allowed = ["style"]
++affects = ""
++
++[timeline-trigger-activation-range-end]
++type = "AnimationRangeEnd"
++initial = "computed::AnimationRangeEnd::normal()"
++struct = "ui"
++vector = { need_index = true }
++animation_type = "none"
++gecko_pref = "layout.css.scroll-driven-animations.enabled"
++servo_pref = "layout.css.scroll-driven-animations.enabled"
++spec = "https://drafts.csswg.org/css-animations-2/#timeline-trigger-activation-range-end"
++rule_types_allowed = ["style"]
++affects = ""
++
++[timeline-trigger-active-range-start]
++type = "TriggerActiveRangeStart"
++initial = "computed::TriggerActiveRangeStart::auto()"
++struct = "ui"
++vector = { need_index = true }
++animation_type = "none"
++gecko_pref = "layout.css.scroll-driven-animations.enabled"
++servo_pref = "layout.css.scroll-driven-animations.enabled"
++spec = "https://drafts.csswg.org/css-animations-2/#timeline-trigger-active-range-start"
++rule_types_allowed = ["style"]
++affects = ""
++
++[timeline-trigger-active-range-end]
++type = "TriggerActiveRangeEnd"
++initial = "computed::TriggerActiveRangeEnd::auto()"
++struct = "ui"
++vector = { need_index = true }
++animation_type = "none"
++gecko_pref = "layout.css.scroll-driven-animations.enabled"
++servo_pref = "layout.css.scroll-driven-animations.enabled"
++spec = "https://drafts.csswg.org/css-animations-2/#timeline-trigger-active-range-end"
++rule_types_allowed = ["style"]
++affects = ""
++
++[trigger-scope]
++type = "ScopedName"
++initial = "computed::ScopedName::none()"
++struct = "ui"
++animation_type = "none"
++gecko_pref = "layout.css.scroll-driven-animations.enabled"
++servo_pref = "layout.css.scroll-driven-animations.enabled"
++spec = "https://drafts.csswg.org/css-animations-2/#trigger-scope"
++affects = ""
 diff -ruN a/properties/mod.rs b/properties/mod.rs
 --- a/properties/mod.rs	2026-11-11 19:55:57
-+++ b/properties/mod.rs	2026-11-23 06:58:46
-@@ -853,11 +853,16 @@
++++ b/properties/mod.rs	2026-11-28 23:39:04
+@@ -668,8 +668,11 @@
+     /// Returns whether this property is animatable in a discrete way.
+     #[inline]
+     pub fn is_discrete_animatable(self) -> bool {
+-        // `display` is discrete but has a custom Animate impl, so it's not in the set.
+-        LonghandIdSet::discrete_animatable().contains(self) || self == LonghandId::Display
++        // `display` and `content-visibility` are discrete but have a custom Animate impl, so
++        // they are not in the set.
++        LonghandIdSet::discrete_animatable().contains(self)
++            || self == LonghandId::Display
++            || self == LonghandId::ContentVisibility
+     }
+ 
+     /// Converts from a LonghandId to an adequate NonCustomCSSPropertyId.
+@@ -853,11 +856,16 @@
      }
      saw_arbitrary_substitution_functions =
          saw_arbitrary_substitution_functions || input.seen_arbitrary_substitution_functions();
@@ -4749,12 +4919,11 @@ diff -ruN a/properties/properties.mako.rs b/properties/properties.mako.rs
  size_of_test!(Option<Arc<ComputedValues>>, 8);
 diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
 --- a/properties/shorthands.rs	2026-11-11 19:55:57
-+++ b/properties/shorthands.rs	2026-11-27 21:31:57
-@@ -268,7 +268,153 @@
-         }
++++ b/properties/shorthands.rs	2026-11-28 23:01:13
+@@ -269,6 +269,152 @@
      }
  }
-+
+ 
 +/// pyro: `mask-border` (css-masking-1 §8.6): `border-image`'s grammar plus `<'mask-border-mode'>`.
 +pub mod mask_border {
 +    pub use crate::properties::generated::shorthands::mask_border::*;
@@ -4764,7 +4933,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
 +        mask_border_mode, mask_border_outset, mask_border_repeat, mask_border_slice,
 +        mask_border_source, mask_border_width,
 +    };
- 
++
 +    pub fn parse_value(
 +        context: &ParserContext,
 +        input: &mut Parser,
@@ -4999,16 +5168,16 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
          where
              W: fmt::Write,
          {
--            if self.column_width.is_auto() {
--                return self.column_count.to_css(dest);
 +            // pyro: a `column-wrap` other than `auto` cannot be expressed by `columns`.
 +            if *self.column_wrap != column_wrap::get_initial_specified_value() {
 +                return Ok(());
-             }
++            }
+             if self.column_width.is_auto() {
+-                return self.column_count.to_css(dest);
+-            }
 -            self.column_width.to_css(dest)?;
 -            if !self.column_count.is_auto() {
 -                dest.write_char(' ')?;
-+            if self.column_width.is_auto() {
                  self.column_count.to_css(dest)?;
 +            } else {
 +                self.column_width.to_css(dest)?;
@@ -5071,7 +5240,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
 +impl ToCss for GapRule {
 +    fn to_css<W: Write>(&self, dest: &mut CssWriter<W>) -> fmt::Result {
 +        serialize_directional_border(dest, &self.0, &self.1, &self.2)
-     }
++    }
 +}
 +
 +pub fn parse_gap_rules(context: &ParserContext, input: &mut Parser) -> Result<(RuleWidth, RuleStyle, RuleColor), ParseError> {
@@ -5090,7 +5259,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
 +            }
 +            _ => return Ok(()),
 +        });
-+    }
+     }
 +    RuleList(rules.into_boxed_slice()).to_css(dest)
  }
  
@@ -5175,7 +5344,378 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
  pub mod animation_range {
      pub use crate::properties::generated::shorthands::animation_range::*;
  
-@@ -2092,7 +2300,13 @@
+@@ -1874,7 +2082,370 @@
+         }
+     }
+ }
++
++// pyro: timeline triggers (css-animations-2): `timeline-trigger-activation-range`, the same
++// shape as `animation-range` (an omitted end is the start's range name at 100%, else `normal`).
++pub mod timeline_trigger_activation_range {
++    pub use crate::properties::generated::shorthands::timeline_trigger_activation_range::*;
+ 
++    use super::*;
++    use crate::properties::longhands::{
++        timeline_trigger_activation_range_end, timeline_trigger_activation_range_start,
++    };
++    use crate::values::specified::LengthPercentage;
++
++    pub fn parse_value(
++        context: &ParserContext,
++        input: &mut Parser,
++    ) -> Result<Longhands, ParseError> {
++        let mut starts = Vec::with_capacity(1);
++        let mut ends = Vec::with_capacity(1);
++        input.parse_comma_separated(|input| {
++            let start = timeline_trigger_activation_range_start::single_value::parse(context, input)?;
++            let end = input
++                .try_parse(|i| timeline_trigger_activation_range_end::single_value::parse(context, i))
++                .unwrap_or_else(|_| {
++                    use crate::values::generics::animation::AnimationRangeEnd;
++                    use crate::values::specified::animation::{
++                        AnimationRangeValue, TimelineRangeName,
++                    };
++
++                    let name = if start.0.name.is_none() {
++                        TimelineRangeName::Normal
++                    } else {
++                        start.0.name
++                    };
++                    AnimationRangeEnd(AnimationRangeValue::new(
++                        name,
++                        LengthPercentage::hundred_percent(),
++                    ))
++                });
++
++            starts.push(start);
++            ends.push(end);
++            Ok(())
++        })?;
++
++        Ok(expanded! {
++            timeline_trigger_activation_range_start: timeline_trigger_activation_range_start::SpecifiedValue(starts.into()),
++            timeline_trigger_activation_range_end: timeline_trigger_activation_range_end::SpecifiedValue(ends.into()),
++        })
++    }
++
++    impl<'a> ToCss for LonghandsToSerialize<'a> {
++        fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
++        where
++            W: fmt::Write,
++        {
++            use crate::values::specified::length::EqualsPercentage;
++            let starts = &self.timeline_trigger_activation_range_start.0;
++            let ends = &self.timeline_trigger_activation_range_end.0;
++            if starts.len() != ends.len() {
++                return Ok(());
++            }
++
++            for (i, (start, end)) in std::iter::zip(starts.iter(), ends.iter()).enumerate() {
++                if i != 0 {
++                    dest.write_str(", ")?;
++                }
++                start.to_css(dest)?;
++                let can_omit_end = (start.0.name == end.0.name && end.0.lp.equals_percentage(1.0))
++                    || (start.0.name.is_none() && end.0.name.is_normal());
++                if !can_omit_end {
++                    dest.write_char(' ')?;
++                    end.to_css(dest)?;
++                }
++            }
++            Ok(())
++        }
++    }
++}
++
++// pyro: `timeline-trigger-active-range`: like `animation-range`, with `auto` (the initial end) as
++// what an omitted end stands for after `auto`, `normal` or a bare length-percentage.
++pub mod timeline_trigger_active_range {
++    pub use crate::properties::generated::shorthands::timeline_trigger_active_range::*;
++
++    use super::*;
++    use crate::properties::longhands::{
++        timeline_trigger_active_range_end, timeline_trigger_active_range_start,
++    };
++    use crate::values::specified::LengthPercentage;
++
++    pub fn parse_value(
++        context: &ParserContext,
++        input: &mut Parser,
++    ) -> Result<Longhands, ParseError> {
++        let mut starts = Vec::with_capacity(1);
++        let mut ends = Vec::with_capacity(1);
++        input.parse_comma_separated(|input| {
++            let start = timeline_trigger_active_range_start::single_value::parse(context, input)?;
++            let end = input
++                .try_parse(|i| timeline_trigger_active_range_end::single_value::parse(context, i))
++                .unwrap_or_else(|_| {
++                    use crate::values::generics::animation::TriggerActiveRangeEnd;
++                    use crate::values::specified::animation::{
++                        AnimationRangeValue, TimelineRangeName,
++                    };
++
++                    // A named start gives the same name at 100%; anything else the initial `auto`.
++                    let name = match start.0.name {
++                        TimelineRangeName::Auto
++                        | TimelineRangeName::Normal
++                        | TimelineRangeName::None => TimelineRangeName::Auto,
++                        name => name,
++                    };
++                    TriggerActiveRangeEnd(AnimationRangeValue::new(
++                        name,
++                        LengthPercentage::hundred_percent(),
++                    ))
++                });
++
++            starts.push(start);
++            ends.push(end);
++            Ok(())
++        })?;
++
++        Ok(expanded! {
++            timeline_trigger_active_range_start: timeline_trigger_active_range_start::SpecifiedValue(starts.into()),
++            timeline_trigger_active_range_end: timeline_trigger_active_range_end::SpecifiedValue(ends.into()),
++        })
++    }
++
++    impl<'a> ToCss for LonghandsToSerialize<'a> {
++        fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
++        where
++            W: fmt::Write,
++        {
++            use crate::values::specified::animation::TimelineRangeName;
++            use crate::values::specified::length::EqualsPercentage;
++            let starts = &self.timeline_trigger_active_range_start.0;
++            let ends = &self.timeline_trigger_active_range_end.0;
++            if starts.len() != ends.len() {
++                return Ok(());
++            }
++
++            for (i, (start, end)) in std::iter::zip(starts.iter(), ends.iter()).enumerate() {
++                if i != 0 {
++                    dest.write_str(", ")?;
++                }
++                start.to_css(dest)?;
++                // pyro: Chrome leaves out a trailing `auto` end whatever the start (WPT
++                // timeline-trigger-active-range-shorthand), and the end a named start implies.
++                let can_omit_end = end.0.name == TimelineRangeName::Auto
++                    || (!matches!(start.0.name, TimelineRangeName::Normal | TimelineRangeName::None)
++                        && start.0.name == end.0.name
++                        && end.0.lp.equals_percentage(1.0));
++                if !can_omit_end {
++                    dest.write_char(' ')?;
++                    end.to_css(dest)?;
++                }
++            }
++            Ok(())
++        }
++    }
++}
++
++// pyro: `timeline-trigger`: `<name> [<source> [<activation-range> [/ <active-range>]?]?]?`, a comma
++// list. The name may be left out when the source is a `scroll()`/`view()` function.
++pub mod timeline_trigger {
++    pub use crate::properties::generated::shorthands::timeline_trigger::*;
++
++    use super::*;
++    use crate::properties::longhands::{
++        timeline_trigger_activation_range_end, timeline_trigger_activation_range_start,
++        timeline_trigger_active_range_end, timeline_trigger_active_range_start,
++        timeline_trigger_name, timeline_trigger_source,
++    };
++    use crate::values::specified::animation::TimelineRangeName;
++    use crate::values::specified::LengthPercentage;
++
++    pub fn parse_value(
++        context: &ParserContext,
++        input: &mut Parser,
++    ) -> Result<Longhands, ParseError> {
++        let mut names = Vec::with_capacity(1);
++        let mut sources = Vec::with_capacity(1);
++        let mut activation_starts = Vec::with_capacity(1);
++        let mut activation_ends = Vec::with_capacity(1);
++        let mut active_starts = Vec::with_capacity(1);
++        let mut active_ends = Vec::with_capacity(1);
++        input.parse_comma_separated(|input| {
++            use crate::values::generics::animation::{
++                AnimationRangeEnd, TriggerActiveRangeEnd,
++            };
++            use crate::values::specified::animation::AnimationRangeValue;
++
++            let state = input.state();
++            let function_first = matches!(input.next(), Ok(&cssparser::Token::Function(_)));
++            input.reset(&state);
++            let name = if function_first {
++                timeline_trigger_name::single_value::get_initial_specified_value()
++            } else {
++                timeline_trigger_name::single_value::parse(context, input)?
++            };
++            let source = input
++                .try_parse(|i| timeline_trigger_source::single_value::parse(context, i))
++                .unwrap_or_else(|_| timeline_trigger_source::single_value::get_initial_specified_value());
++
++            let (activation_start, activation_end) = match input
++                .try_parse(|i| timeline_trigger_activation_range_start::single_value::parse(context, i))
++            {
++                Ok(start) => {
++                    let end = input
++                        .try_parse(|i| timeline_trigger_activation_range_end::single_value::parse(context, i))
++                        .unwrap_or_else(|_| {
++                            if start.0.name.is_none() {
++                                timeline_trigger_activation_range_end::single_value::get_initial_specified_value()
++                            } else {
++                                AnimationRangeEnd(AnimationRangeValue::new(
++                                    start.0.name,
++                                    LengthPercentage::hundred_percent(),
++                                ))
++                            }
++                        });
++                    (start, end)
++                },
++                Err(_) => (
++                    timeline_trigger_activation_range_start::single_value::get_initial_specified_value(),
++                    timeline_trigger_activation_range_end::single_value::get_initial_specified_value(),
++                ),
++            };
++
++            let (active_start, active_end) = if input.try_parse(|i| i.expect_delim('/')).is_ok() {
++                let start = timeline_trigger_active_range_start::single_value::parse(context, input)?;
++                let end = input
++                    .try_parse(|i| timeline_trigger_active_range_end::single_value::parse(context, i))
++                    .unwrap_or_else(|_| match start.0.name {
++                        TimelineRangeName::Auto | TimelineRangeName::Normal | TimelineRangeName::None => {
++                            timeline_trigger_active_range_end::single_value::get_initial_specified_value()
++                        },
++                        name => TriggerActiveRangeEnd(AnimationRangeValue::new(
++                            name,
++                            LengthPercentage::hundred_percent(),
++                        )),
++                    });
++                (start, end)
++            } else {
++                (
++                    timeline_trigger_active_range_start::single_value::get_initial_specified_value(),
++                    timeline_trigger_active_range_end::single_value::get_initial_specified_value(),
++                )
++            };
++
++            names.push(name);
++            sources.push(source);
++            activation_starts.push(activation_start);
++            activation_ends.push(activation_end);
++            active_starts.push(active_start);
++            active_ends.push(active_end);
++            Ok(())
++        })?;
++
++        Ok(expanded! {
++            timeline_trigger_name: timeline_trigger_name::SpecifiedValue(names.into()),
++            timeline_trigger_source: timeline_trigger_source::SpecifiedValue(sources.into()),
++            timeline_trigger_activation_range_start: timeline_trigger_activation_range_start::SpecifiedValue(activation_starts.into()),
++            timeline_trigger_activation_range_end: timeline_trigger_activation_range_end::SpecifiedValue(activation_ends.into()),
++            timeline_trigger_active_range_start: timeline_trigger_active_range_start::SpecifiedValue(active_starts.into()),
++            timeline_trigger_active_range_end: timeline_trigger_active_range_end::SpecifiedValue(active_ends.into()),
++        })
++    }
++
++    impl<'a> ToCss for LonghandsToSerialize<'a> {
++        fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
++        where
++            W: fmt::Write,
++        {
++            use crate::values::specified::length::EqualsPercentage;
++            let names = &self.timeline_trigger_name.0;
++            let sources = &self.timeline_trigger_source.0;
++            let activation_starts = &self.timeline_trigger_activation_range_start.0;
++            let activation_ends = &self.timeline_trigger_activation_range_end.0;
++            let active_starts = &self.timeline_trigger_active_range_start.0;
++            let active_ends = &self.timeline_trigger_active_range_end.0;
++            let len = names.len();
++            if sources.len() != len
++                || activation_starts.len() != len
++                || activation_ends.len() != len
++                || active_starts.len() != len
++                || active_ends.len() != len
++            {
++                return Ok(());
++            }
++
++            for i in 0..len {
++                if i != 0 {
++                    dest.write_str(", ")?;
++                }
++                let name = &names[i];
++                let source = &sources[i];
++                let activation_start = &activation_starts[i];
++                let activation_end = &activation_ends[i];
++                let active_start = &active_starts[i];
++                let active_end = &active_ends[i];
++
++                let activation_initial =
++                    activation_start.0.name.is_normal() && activation_end.0.name.is_normal();
++                let active_initial = active_start.0.name == TimelineRangeName::Auto
++                    && active_end.0.name == TimelineRangeName::Auto;
++                let source_is_function = matches!(
++                    source,
++                    specified::AnimationTimeline::Scroll(..) | specified::AnimationTimeline::View(..)
++                );
++                let show_name = !(name.value.is_none() && source_is_function);
++                let show_activation = !activation_initial || !active_initial;
++                let show_source = !source.is_auto() || show_activation;
++
++                let mut wrote = false;
++                if show_name {
++                    name.to_css(dest)?;
++                    wrote = true;
++                }
++                if show_source {
++                    if wrote {
++                        dest.write_char(' ')?;
++                    }
++                    source.to_css(dest)?;
++                    wrote = true;
++                }
++                if show_activation && !activation_initial {
++                    if wrote {
++                        dest.write_char(' ')?;
++                    }
++                    activation_start.to_css(dest)?;
++                    let can_omit_end = (activation_start.0.name == activation_end.0.name
++                        && activation_end.0.lp.equals_percentage(1.0))
++                        || (activation_start.0.name.is_none() && activation_end.0.name.is_normal());
++                    if !can_omit_end {
++                        dest.write_char(' ')?;
++                        activation_end.to_css(dest)?;
++                    }
++                    wrote = true;
++                }
++                if !active_initial {
++                    if wrote {
++                        dest.write_char(' ')?;
++                    }
++                    dest.write_str("/ ")?;
++                    active_start.to_css(dest)?;
++                    let can_omit_end = active_end.0.name == TimelineRangeName::Auto
++                        || (!matches!(
++                            active_start.0.name,
++                            TimelineRangeName::Normal | TimelineRangeName::None
++                        ) && active_start.0.name == active_end.0.name
++                            && active_end.0.lp.equals_percentage(1.0));
++                    if !can_omit_end {
++                        dest.write_char(' ')?;
++                        active_end.to_css(dest)?;
++                    }
++                }
++            }
++            Ok(())
++        }
++    }
++}
++
+ pub mod transition {
+     pub use crate::properties::generated::shorthands::transition::*;
+ 
+@@ -2092,7 +2663,13 @@
              return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
          }
          Ok(expanded! {
@@ -5190,7 +5730,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
              outline_style: unwrap_or_initial!(outline_style, style),
              outline_width: unwrap_or_initial!(outline_width, width),
          })
-@@ -2103,15 +2317,17 @@
+@@ -2103,15 +2680,17 @@
          where
              W: fmt::Write,
          {
@@ -5212,7 +5752,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
              }
              if !writer.has_written() {
                  self.outline_style.to_css(dest)?;
-@@ -2455,7 +2671,7 @@
+@@ -2455,7 +3034,7 @@
          let mut variant_caps = None;
          let mut weight = None;
          let mut width = None;
@@ -5221,7 +5761,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
              return Ok(Longhands {
                  font_family: font_family::SpecifiedValue::system_font(sys),
                  font_size: font_size::SpecifiedValue::system_font(sys),
-@@ -2555,12 +2771,6 @@
+@@ -2555,12 +3134,6 @@
          where
              W: fmt::Write,
          {
@@ -5234,7 +5774,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
              #[cfg(feature = "gecko")]
              if self.font_optical_sizing != &font_optical_sizing::get_initial_specified_value() {
                  return Ok(());
-@@ -2635,6 +2845,12 @@
+@@ -2635,6 +3208,12 @@
                  return Ok(());
              }
  
@@ -5247,7 +5787,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
              let font_width = match self.font_width {
                  FontWidth::Keyword(kw) => *kw,
                  FontWidth::Width(percentage) => {
-@@ -2700,7 +2916,7 @@
+@@ -2700,7 +3279,7 @@
                  ($v:expr) => {
                      match $v.get_system() {
                          Some(s) => {
@@ -5256,7 +5796,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
                              sys = Some(s);
                          },
                          None => {
-@@ -3399,8 +3615,9 @@
+@@ -3399,8 +3978,9 @@
                      dest.write_str(", ")?;
                  }
  
@@ -5268,7 +5808,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
                  let has_timing_function = !self.animation_timing_function.0[i].is_ease();
                  let has_delay = !self.animation_delay.0[i].is_zero();
                  let has_iteration_count = !self.animation_iteration_count.0[i].is_one();
-@@ -3455,6 +3672,10 @@
+@@ -3455,6 +4035,10 @@
      pub use crate::properties::generated::shorthands::mask::*;
  
      use super::*;
@@ -5279,7 +5819,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
      use crate::parser::Parse;
      use crate::properties::longhands::{
          mask_clip, mask_composite, mask_mode, mask_origin, mask_position_x, mask_position_y,
-@@ -3581,6 +3802,12 @@
+@@ -3581,6 +4165,12 @@
             mask_origin: mask_origin::SpecifiedValue(mask_origin.into()),
             mask_clip: mask_clip::SpecifiedValue(mask_clip.into()),
             mask_composite: mask_composite::SpecifiedValue(mask_composite.into()),
@@ -5292,7 +5832,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
          })
      }
  
-@@ -3594,6 +3821,15 @@
+@@ -3594,6 +4184,15 @@
              use style_traits::values::SequenceWriter;
  
              let len = self.mask_image.0.len();
@@ -5308,7 +5848,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
              if len == 0 {
                  return Ok(());
              }
-@@ -3682,18 +3918,8 @@
+@@ -3682,18 +4281,8 @@
                      writer.item(repeat)?;
                  }
  
@@ -5331,7 +5871,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
                  if has_clip && *clip != From::from(*origin) {
 diff -ruN a/properties/shorthands.toml b/properties/shorthands.toml
 --- a/properties/shorthands.toml	2026-11-11 19:55:57
-+++ b/properties/shorthands.toml	2026-11-27 21:31:57
++++ b/properties/shorthands.toml	2026-11-28 23:01:13
 @@ -1,3 +1,78 @@
 +[column-rule-inset]
 +sub_properties = ["column-rule-inset-cap-start", "column-rule-inset-cap-end", "column-rule-inset-junction-start", "column-rule-inset-junction-end"]
@@ -5525,7 +6065,7 @@ diff -ruN a/properties/shorthands.toml b/properties/shorthands.toml
  sub_properties = ["marker-start", "marker-end", "marker-mid"]
  spec = "https://svgwg.org/svg2-draft/painting.html#MarkerShorthand"
  
-@@ -361,22 +433,22 @@
+@@ -361,23 +433,41 @@
  rule_types_allowed = ["style"]
  
  [scroll-timeline]
@@ -5549,9 +6089,28 @@ diff -ruN a/properties/shorthands.toml b/properties/shorthands.toml
  gecko_pref = "layout.css.scroll-driven-animations.enabled"
 +servo_pref = "layout.css.scroll-driven-animations.enabled"
  
++[timeline-trigger-activation-range]
++sub_properties = ["timeline-trigger-activation-range-start", "timeline-trigger-activation-range-end"]
++spec = "https://drafts.csswg.org/css-animations-2/#timeline-trigger-activation-range"
++gecko_pref = "layout.css.scroll-driven-animations.enabled"
++servo_pref = "layout.css.scroll-driven-animations.enabled"
++
++[timeline-trigger-active-range]
++sub_properties = ["timeline-trigger-active-range-start", "timeline-trigger-active-range-end"]
++spec = "https://drafts.csswg.org/css-animations-2/#timeline-trigger-active-range"
++gecko_pref = "layout.css.scroll-driven-animations.enabled"
++servo_pref = "layout.css.scroll-driven-animations.enabled"
++
++[timeline-trigger]
++sub_properties = ["timeline-trigger-name", "timeline-trigger-source", "timeline-trigger-activation-range-start", "timeline-trigger-activation-range-end", "timeline-trigger-active-range-start", "timeline-trigger-active-range-end"]
++spec = "https://drafts.csswg.org/css-animations-2/#timeline-trigger"
++gecko_pref = "layout.css.scroll-driven-animations.enabled"
++servo_pref = "layout.css.scroll-driven-animations.enabled"
++
  [list-style]
  sub_properties = ["list-style-position", "list-style-image", "list-style-type"]
-@@ -388,7 +460,7 @@
+ spec = "https://drafts.csswg.org/css-lists/#propdef-list-style"
+@@ -388,7 +478,7 @@
  spec = "https://drafts.csswg.org/css-backgrounds-4/#the-background-position"
  
  [mask]
@@ -5560,7 +6119,7 @@ diff -ruN a/properties/shorthands.toml b/properties/shorthands.toml
  spec = "https://drafts.fxtf.org/css-masking/#propdef-mask"
  extra_prefixes = ["webkit"]
  servo_pref = "layout.css.masking.enabled"
-@@ -471,16 +543,58 @@
+@@ -471,16 +561,58 @@
  spec = "https://drafts.csswg.org/css-ui/#propdef-outline"
  
  [columns]
@@ -5622,7 +6181,7 @@ diff -ruN a/properties/shorthands.toml b/properties/shorthands.toml
  [text-decoration]
  sub_properties = ["text-decoration-color", "text-decoration-line", "text-decoration-style", "text-decoration-thickness"]
  spec = "https://drafts.csswg.org/css-text-decor/#propdef-text-decoration"
-@@ -550,13 +664,11 @@
+@@ -550,13 +682,11 @@
  derive_value_info = false
  
  [-webkit-text-stroke]
@@ -7466,7 +8025,7 @@ diff -ruN a/servo/media_features.rs b/servo/media_features.rs
 +]);
 diff -ruN a/servo/restyle_damage.rs b/servo/restyle_damage.rs
 --- a/servo/restyle_damage.rs	2026-11-11 19:55:57
-+++ b/servo/restyle_damage.rs	2026-11-23 06:58:46
++++ b/servo/restyle_damage.rs	2026-11-28 23:39:04
 @@ -66,7 +66,14 @@
              };
          }
@@ -7497,8 +8056,31 @@ diff -ruN a/servo/restyle_damage.rs b/servo/restyle_damage.rs
  
          let change = if any_style_changed {
              StyleChange::Changed {
-@@ -161,6 +167,9 @@
+@@ -154,13 +160,32 @@
+     }
+ }
+ 
++/// The `k` of each corner's `corner-shape` (`superellipse(k)`), top-left first.
++fn corner_shapes(style: &ComputedValues) -> [f32; 4] {
++    let border = style.get_border();
++    [
++        border.corner_top_left_shape.k,
++        border.corner_top_right_shape.k,
++        border.corner_bottom_right_shape.k,
++        border.corner_bottom_left_shape.k,
++    ]
++}
++
+ fn augmented_restyle_damage_rebuild_box(old: &ComputedValues, new: &ComputedValues) -> bool {
+     let old_box = old.get_box();
+     let new_box = new.get_box();
+     restyle_damage_rebuild_box(old, new)
          || old_box.original_display != new_box.original_display
++        // pyro: `shape-outside: <box>` is the box's contour, corner shapes included: a float
++        // whose corners change shape wraps its neighbours' lines anew (`corner-shape` is `paint`
++        // damage otherwise).
++        || (!matches!(new_box.shape_outside, crate::values::computed::basic_shape::ShapeOutside::None)
++            && corner_shapes(old) != corner_shapes(new))
          || old_box.has_transform_or_perspective() != new_box.has_transform_or_perspective()
          || old.get_effects().filter.0.is_empty() != new.get_effects().filter.0.is_empty()
 +        // pyro: a `backdrop-filter` makes a containing block for fixed boxes, as a
@@ -7507,7 +8089,7 @@ diff -ruN a/servo/restyle_damage.rs b/servo/restyle_damage.rs
  }
  
  fn augmented_restyle_damage_rebuild_stacking_context(
-@@ -169,8 +178,20 @@
+@@ -169,8 +194,20 @@
  ) -> bool {
      restyle_damage_rebuild_stacking_context(old, new)
          || old.guarantees_stacking_context() != new.guarantees_stacking_context()
@@ -7528,7 +8110,7 @@ diff -ruN a/servo/restyle_damage.rs b/servo/restyle_damage.rs
  fn compute_damage(old: &ComputedValues, new: &ComputedValues) -> ServoRestyleDamage {
      // Damage flags higher up the if-else chain imply damage flags lower down the if-else chain,
      // so we can skip the diffing process for later flags if an earlier flag is true
-@@ -203,6 +224,17 @@
+@@ -203,6 +240,17 @@
  }
  
  impl style_structs::Box {
@@ -7548,7 +8130,7 @@ diff -ruN a/servo/restyle_damage.rs b/servo/restyle_damage.rs
          !self.transform.0.is_empty()
 diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
 --- a/servo/selector_parser.rs	2026-11-11 19:55:57
-+++ b/servo/selector_parser.rs	2026-11-28 22:16:24
++++ b/servo/selector_parser.rs	2026-11-29 00:18:31
 @@ -24,7 +24,6 @@
  use selectors::attr::{AttrSelectorOperation, CaseSensitivity, NamespaceConstraint};
  use selectors::parser::SelectorParseErrorKind;
@@ -7566,7 +8148,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
  )]
  #[allow(missing_docs)]
  #[repr(u8)]
-@@ -45,11 +44,58 @@
+@@ -45,11 +44,66 @@
      // APPLIES_TO_PLACEHOLDER properties expect!
      FirstLetter,
      FirstLine,
@@ -7622,10 +8204,18 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
 +    WebkitScrollbarButton,
 +    WebkitScrollbarCorner,
 +    WebkitResizer,
++    /// pyro: a `::-webkit-<name>` Chrome does not implement, in its lowercase name (the
++    /// identifier, unescaped). Valid so a rule that names one keeps its other selectors
++    /// (Selectors 4 § 3.3 compat; WPT css/selectors/webkit-pseudo-element); it styles nothing.
++    UnknownWebkit(#[ignore_malloc_size_of = "Atom"] Atom),
++    /// pyro: WebVTT's `::cue` without an argument, valid wherever a pseudo-element is (it follows
++    /// `::part()`, WPT css-shadow part/pseudo-elements-after-part); no cue is rendered, so it styles
++    /// nothing. (`::cue(<selector>)` is the DOM's own selector parser's, `select.rs`.)
++    Cue,
  
      // Implemented pseudos. These pseudo elements are representing the
      // elements within an UA shadow DOM, and matching the elements with
-@@ -76,8 +122,73 @@
+@@ -76,8 +130,73 @@
  }
  
  /// The count of all pseudo-elements.
@@ -7700,7 +8290,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
  impl ToCss for PseudoElement {
      fn to_css<W>(&self, dest: &mut W) -> fmt::Result
      where
-@@ -93,6 +204,54 @@
+@@ -93,6 +212,59 @@
              Backdrop => "::backdrop",
              DetailsContent => "::details-content",
              Marker => "::marker",
@@ -7752,10 +8342,15 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
 +            WebkitScrollbarButton => "::-webkit-scrollbar-button",
 +            WebkitScrollbarCorner => "::-webkit-scrollbar-corner",
 +            WebkitResizer => "::-webkit-resizer",
++            Cue => "::cue",
++            UnknownWebkit(ref name) => {
++                dest.write_str("::")?;
++                return serialize_identifier(name, dest);
++            },
              ColorSwatch => "::color-swatch",
              FileSelectorButton => "::file-selector-button",
              Placeholder => "::placeholder",
-@@ -113,31 +272,100 @@
+@@ -113,31 +285,125 @@
  }
  
  impl ::selectors::parser::PseudoElement for PseudoElement {
@@ -7766,6 +8361,19 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
      fn parses_as_element_backed(&self) -> bool {
          matches!(self, Self::DetailsContent)
      }
++
++    // pyro: `::picker(select)` is followed by the pseudo-elements of its own boxes and by another
++    // `::picker(select)` (`::picker(select)::before`, WPT css-forms parsing/picker-select-pseudo-element)
++    // but is not styled as an element-backed pseudo-element (`is_element_backed`).
++    fn allows_pseudo_element_after(&self) -> bool {
++        matches!(self, Self::PickerSelect)
++    }
++
++    // pyro: `::search-text:current` (the match find-in-page is on, CSS Pseudo-Elements 4 § 3.6) is
++    // the one state pseudo-class a highlight pseudo-element takes; it never matches here.
++    fn accepts_highlight_state(&self) -> bool {
++        matches!(self, Self::SearchText)
++    }
 +
 +    // pyro: `::before::marker` and `::after::marker` (CSS Pseudo-Elements 4 § 4.1): the marker
 +    // of a `::before` or `::after` box that is a list item.
@@ -7784,23 +8392,35 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
 +    // does not (`::column:hover` is invalid, Multi-column 2 § 4.8): `::column::scroll-marker:target-current`
 +    // stays valid because the selector parser lets a stateful pseudo-element clear the flag.
 +    fn accepts_state_pseudo_classes(&self) -> bool {
-+        self.is_in_pseudo_element_tree() || self.is_scroll_marker() || self.is_scroll_button() || matches!(self, Self::FileSelectorButton | Self::WebkitScrollbar | Self::WebkitScrollbarThumb | Self::WebkitScrollbarTrack | Self::WebkitScrollbarTrackPiece | Self::WebkitScrollbarButton | Self::WebkitScrollbarCorner | Self::WebkitResizer)
++        self.is_in_pseudo_element_tree() || self.is_scroll_marker() || self.is_scroll_button() || matches!(self, Self::UnknownWebkit(_) | Self::FileSelectorButton | Self::WebkitScrollbar | Self::WebkitScrollbarThumb | Self::WebkitScrollbarTrack | Self::WebkitScrollbarTrackPiece | Self::WebkitScrollbarButton | Self::WebkitScrollbarCorner | Self::WebkitResizer)
 +    }
 +
 +    // pyro: `::slotted()` can be followed by a tree-abiding pseudo-element (CSS Scoping 1 § 3.2.2),
 +    // and, as in Blink, by the pseudo-elements of form controls and `<details>`
 +    // (`::slotted(span)::before`, `::slotted(*)::placeholder`). Upstream (the trait's default)
-+    // dropped such rules.
++    // dropped such rules. `::backdrop` is tree-abiding too (CSS Position 4 § 4.3; WPT css-position
++    // `backdrop-tree-abiding-slotted`).
++    //
++    // pyro: and the pseudo-elements CSS Forms 1 and CSS Overflow 5 add (`::slotted(*)::checkmark`,
++    // `::picker-icon`, `::picker(select)`, `::scroll-marker-group`, `::scroll-marker`,
++    // `::scroll-button()`; WPT css-shadow slotted-parsing).
 +    fn valid_after_slotted(&self) -> bool {
-+        matches!(
-+            self,
-+            Self::Before
-+                | Self::After
-+                | Self::Marker
-+                | Self::Placeholder
-+                | Self::FileSelectorButton
-+                | Self::DetailsContent
-+        )
++        self.is_scroll_button()
++            || matches!(
++                self,
++                Self::Before
++                    | Self::After
++                    | Self::Marker
++                    | Self::Backdrop
++                    | Self::Placeholder
++                    | Self::FileSelectorButton
++                    | Self::DetailsContent
++                    | Self::Checkmark
++                    | Self::PickerIcon
++                    | Self::PickerSelect
++                    | Self::ScrollMarkerGroup
++                    | Self::ScrollMarker
++            )
 +    }
  }
  
@@ -7860,7 +8480,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
      }
  
      /// Creates a pseudo-element from an eager index.
-@@ -145,8 +373,18 @@
+@@ -145,8 +411,18 @@
      pub fn from_eager_index(i: usize) -> Self {
          const _: () = assert!(EAGER_PSEUDO_COUNT <= (u8::MAX as usize));
          assert!(i < EAGER_PSEUDO_COUNT);
@@ -7880,7 +8500,16 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
          result
      }
  
-@@ -168,6 +406,56 @@
+@@ -159,7 +435,7 @@
+     /// Whether this is an unknown ::-webkit- pseudo-element.
+     #[inline]
+     pub fn is_unknown_webkit_pseudo_element(&self) -> bool {
+-        false
++        matches!(self, PseudoElement::UnknownWebkit(_))
+     }
+ 
+     /// Whether this pseudo-element is the ::marker pseudo.
+@@ -168,6 +444,56 @@
          *self == PseudoElement::Marker
      }
  
@@ -7937,7 +8566,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
      /// Whether this pseudo-element is the ::selection pseudo.
      #[inline]
      pub fn is_selection(&self) -> bool {
-@@ -249,6 +537,9 @@
+@@ -249,6 +575,9 @@
              | PseudoElement::Before
              | PseudoElement::FirstLetter
              | PseudoElement::FirstLine
@@ -7947,7 +8576,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              | PseudoElement::Selection => PseudoElementCascadeType::Eager,
              PseudoElement::Backdrop
              | PseudoElement::ColorSwatch
-@@ -261,7 +552,34 @@
+@@ -261,7 +590,36 @@
              | PseudoElement::SliderTrack
              | PseudoElement::MozProgressBar
              | PseudoElement::ServoTextControlInnerContainer
@@ -7979,11 +8608,13 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
 +            | PseudoElement::WebkitScrollbarButton
 +            | PseudoElement::WebkitScrollbarCorner
 +            | PseudoElement::WebkitResizer
++            | PseudoElement::UnknownWebkit(_)
++            | PseudoElement::Cue
 +            | PseudoElement::Highlight(_) => PseudoElementCascadeType::Lazy,
              PseudoElement::ServoAnonymousBox
              | PseudoElement::ServoAnonymousTable
              | PseudoElement::ServoAnonymousTableCell
-@@ -292,7 +610,10 @@
+@@ -292,7 +650,10 @@
                  PropertyFlags::APPLIES_TO_MARKER
              },
              PseudoElement::Placeholder => PropertyFlags::APPLIES_TO_PLACEHOLDER,
@@ -7995,7 +8626,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              _ => PropertyFlags::empty(),
          }
      }
-@@ -313,19 +634,22 @@
+@@ -313,19 +674,22 @@
  
      /// Whether this pseudo-element is the ::highlight pseudo.
      pub fn is_highlight(&self) -> bool {
@@ -8021,7 +8652,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
      }
  
      /// Whether this is a highlight pseudo-element that is styled lazily during
-@@ -341,7 +665,10 @@
+@@ -341,7 +705,10 @@
      #[inline]
      pub fn is_element_backed(&self) -> bool {
          use selectors::parser::PseudoElement;
@@ -8032,7 +8663,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              || matches!(
                  self,
                  Self::Placeholder
-@@ -356,7 +683,27 @@
+@@ -356,6 +723,26 @@
              )
      }
  }
@@ -8051,16 +8682,15 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
 +pub const INTEREST_SOURCE: ElementState = ElementState::BUFFERING;
 +/// pyro: the element state `:interest-target` matches (the target of an invoker that has interest).
 +pub const INTEREST_TARGET: ElementState = ElementState::STALLED;
- 
++
 +// pyro: permission elements (WICG PEPC, tentative; html/semantics/permission-element), a block of
 +// its own: `:granted` matches an element whose permission is granted (a Servo-unused media bit).
 +/// pyro: the element state `:granted` matches.
 +pub const GRANTED: ElementState = ElementState::SEEKING;
-+
+ 
  /// The type used for storing `:lang` arguments.
  pub type Lang = Box<str>;
- 
-@@ -364,6 +711,25 @@
+@@ -364,6 +751,25 @@
  #[derive(Clone, Debug, Eq, Hash, MallocSizeOf, PartialEq, ToCss, ToShmem)]
  pub struct CustomState(pub AtomIdent);
  
@@ -8086,7 +8716,14 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
  /// A non tree-structural pseudo-class.
  /// See https://drafts.csswg.org/selectors-4/#structural-pseudos
  #[derive(Clone, Debug, Eq, Hash, MallocSizeOf, PartialEq, ToShmem)]
-@@ -376,6 +742,9 @@
+@@ -373,9 +779,16 @@
+     AnyLink,
+     Autofill,
+     Checked,
++    /// pyro: `:current` (Selectors 4 § 12.2), on its own or as the state of `::search-text` (the
++    /// match find-in-page is on). Pyro has no find-in-page and no timeline whose current element
++    /// there could be: nothing is ever current, so it evaluates to false.
++    Current,
      /// The :state` pseudo-class.
      CustomState(CustomState),
      Default,
@@ -8096,7 +8733,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
      Defined,
      Disabled,
      Enabled,
-@@ -395,6 +764,15 @@
+@@ -395,9 +808,19 @@
      MozMeterSubOptimum,
      MozMeterSubSubOptimum,
      MozTopmostModal,
@@ -8112,7 +8749,11 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
      Open,
      Optional,
      OutOfRange,
-@@ -405,6 +783,17 @@
++    PictureInPicture,
+     PlaceholderShown,
+     PopoverOpen,
+     ReadOnly,
+@@ -405,6 +828,17 @@
      Required,
      ServoNonZeroBorder,
      Target,
@@ -8130,7 +8771,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
      UserInvalid,
      UserValid,
      Valid,
-@@ -417,11 +806,24 @@
+@@ -417,14 +851,32 @@
          matches!(*self, NonTSPseudoClass::Active | NonTSPseudoClass::Hover)
      }
  
@@ -8156,7 +8797,15 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
          )
      }
  
-@@ -441,6 +843,20 @@
++    #[inline]
++    fn is_highlight_state(&self) -> bool {
++        matches!(*self, NonTSPseudoClass::Current)
++    }
++
+     fn visit<V>(&self, _: &mut V) -> bool {
+         true
+     }
+@@ -441,12 +893,27 @@
              serialize_identifier(lang, dest)?;
              return dest.write_char(')');
          }
@@ -8177,7 +8826,14 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
  
          dest.write_str(match *self {
              Self::Active => ":active",
-@@ -471,21 +887,30 @@
+             Self::AnyLink => ":any-link",
+             Self::Autofill => ":autofill",
+             Self::Checked => ":checked",
++            Self::Current => ":current",
+             Self::CustomState(ref state) => {
+                 dest.write_str(":state(")?;
+                 state.0.to_css(dest)?;
+@@ -471,21 +938,31 @@
              Self::MozMeterSubOptimum => ":-moz-meter-sub-optimum",
              Self::MozMeterSubSubOptimum => ":-moz-meter-sub-sub-optimum",
              Self::MozTopmostModal => ":-moz-topmost-modal",
@@ -8185,6 +8841,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              Self::Open => ":open",
              Self::Optional => ":optional",
              Self::OutOfRange => ":out-of-range",
++            Self::PictureInPicture => ":picture-in-picture",
              Self::PlaceholderShown => ":placeholder-shown",
 +            Self::InterestSource => ":interest-source",
 +            Self::InterestTarget => ":interest-target",
@@ -8209,7 +8866,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
          })
      }
  }
-@@ -518,20 +943,33 @@
+@@ -518,20 +995,35 @@
              Self::MozMeterSubOptimum => ElementState::SUB_OPTIMUM,
              Self::MozMeterSubSubOptimum => ElementState::SUB_SUB_OPTIMUM,
              Self::MozTopmostModal => ElementState::TOPMOST_MODAL,
@@ -8217,6 +8874,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              Self::Open => ElementState::OPEN,
              Self::Optional => ElementState::OPTIONAL_,
              Self::OutOfRange => ElementState::OUTOFRANGE,
++            Self::PictureInPicture => ElementState::PICTURE_IN_PICTURE,
              Self::PlaceholderShown => ElementState::PLACEHOLDER_SHOWN,
 +            Self::InterestSource => INTEREST_SOURCE,
 +            Self::InterestTarget => INTEREST_TARGET,
@@ -8234,7 +8892,8 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              Self::Valid => ElementState::VALID,
              Self::Visited => ElementState::VISITED,
 -            Self::CustomState(_) | Self::Lang(_) | Self::ServoNonZeroBorder => {
-+            Self::CustomState(_)
++            Self::Current
++            | Self::CustomState(_)
 +            | Self::ScrollbarVertical
 +            | Self::ScrollbarHorizontal
 +            | Self::Lang(_)
@@ -8244,7 +8903,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
                  ElementState::empty()
              },
          }
-@@ -567,6 +1005,11 @@
+@@ -567,6 +1059,11 @@
      /// The style of the originating element in order to evaluate @container
      /// size queries affecting pseudo-elements.
      pub originating_element_style: Option<&'a ComputedValues>,
@@ -8256,7 +8915,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
  }
  
  impl ::selectors::SelectorImpl for SelectorImpl {
-@@ -621,7 +1064,9 @@
+@@ -621,8 +1118,11 @@
          let pseudo_class = match_ignore_ascii_case! { &name,
              "active" => NonTSPseudoClass::Active,
              "any-link" => NonTSPseudoClass::AnyLink,
@@ -8265,10 +8924,15 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
 +            // pseudo-classes/autofill.html); it serializes as `:autofill`.
 +            "autofill" | "-webkit-autofill" => NonTSPseudoClass::Autofill,
              "checked" => NonTSPseudoClass::Checked,
++            "current" => NonTSPseudoClass::Current,
              "default" => NonTSPseudoClass::Default,
              "defined" => NonTSPseudoClass::Defined,
-@@ -642,10 +1087,19 @@
+             "disabled" => NonTSPseudoClass::Disabled,
+@@ -640,12 +1140,22 @@
+             "open" => NonTSPseudoClass::Open,
+             "optional" => NonTSPseudoClass::Optional,
              "out-of-range" => NonTSPseudoClass::OutOfRange,
++            "picture-in-picture" => NonTSPseudoClass::PictureInPicture,
              "placeholder-shown" => NonTSPseudoClass::PlaceholderShown,
              "popover-open" => NonTSPseudoClass::PopoverOpen,
 +            "interest-source" => NonTSPseudoClass::InterestSource,
@@ -8287,7 +8951,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              "user-invalid" => NonTSPseudoClass::UserInvalid,
              "user-valid" => NonTSPseudoClass::UserValid,
              "valid" => NonTSPseudoClass::Valid,
-@@ -669,6 +1123,14 @@
+@@ -669,6 +1179,14 @@
                  }
                  NonTSPseudoClass::MozTopmostModal
              },
@@ -8302,7 +8966,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              "-servo-nonzero-border" => {
                  if !self.in_user_agent_stylesheet() {
                      return Err(ParseError::custom(
-@@ -687,15 +1149,38 @@
+@@ -687,15 +1205,38 @@
          &self,
          name: &str,
          parser: &mut CssParser<'i>,
@@ -8343,7 +9007,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              },
              _ => return Err(ParseError::custom(SelectorParseErrorKind::UnexpectedIdent)),
          };
-@@ -714,8 +1199,27 @@
+@@ -714,8 +1255,28 @@
              "first-letter" => FirstLetter,
              "first-line" if crate::pref!("layout.css.first-line.enabled") => FirstLine,
              "marker" => Marker,
@@ -8355,6 +9019,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
 +            "grammar-error" => GrammarError,
 +            "search-text" => SearchText,
 +            "checkmark" => Checkmark,
++            "cue" => Cue,
 +            "view-transition" => ViewTransition,
              "details-content" => DetailsContent,
              "color-swatch" => ColorSwatch,
@@ -8371,7 +9036,26 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              "placeholder" => Placeholder,
              "-servo-text-control-inner-container" => {
                  if !self.in_user_agent_stylesheet() {
-@@ -776,6 +1280,43 @@
+@@ -769,13 +1330,61 @@
+                 }
+                 ServoTableWrapper
+             },
+-            _ => return Err(ParseError::custom(SelectorParseErrorKind::UnexpectedIdent))
++            // pyro: Blink and Gecko take any `::-webkit-<ident>` and match nothing with it (Blink
++            // not in `@supports selector()`).
++            _ => {
++                if !self.for_supports_rule
++                    && name.len() > 8
++                    && name.get(..8).is_some_and(|prefix| prefix.eq_ignore_ascii_case("-webkit-"))
++                {
++                    UnknownWebkit(Atom::from(name.to_ascii_lowercase().as_str()))
++                } else {
++                    return Err(ParseError::custom(SelectorParseErrorKind::UnexpectedIdent))
++                }
++            }
+ 
+         };
+ 
          Ok(pseudo_element)
      }
  
@@ -8444,11 +9128,13 @@ diff -ruN a/sharing/checks.rs b/sharing/checks.rs
  }
 diff -ruN a/style_adjuster.rs b/style_adjuster.rs
 --- a/style_adjuster.rs	2026-11-11 19:55:57
-+++ b/style_adjuster.rs	2026-11-28 22:16:24
-@@ -186,6 +186,84 @@
++++ b/style_adjuster.rs	2026-11-28 23:39:03
+@@ -184,8 +184,89 @@
+         self.style
+             .mutate_box()
              .set_adjusted_display(new_display, false);
-     }
- 
++    }
++
 +    /// pyro: `display: -webkit-box` in the servo engine, which has no legacy box layout. With
 +    /// `-webkit-box-orient: vertical` and a line clamp the box is a block container whose lines
 +    /// are clamped, as in Blink and Gecko (above); the style keeps that in
@@ -8505,12 +9191,15 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
 +            }));
 +            self.style.add_flags(ComputedValueFlags::IS_WEBKIT_BOX);
 +        }
-+        self.style.mutate_box().set_adjusted_display(new_display, true);
++        // (`original_display` stays `-webkit-box`: CSSOM's computed `display` is that keyword unless
++        // the line clamp applies, as in Blink and Gecko; its outside is what the flex or block
++        // display has, so the hypothetical-box users of it see no difference.)
++        self.style.mutate_box().set_adjusted_display(new_display, false);
 +        if clamps {
 +            self.style.add_flags(ComputedValueFlags::WEBKIT_LINE_CLAMP_APPLIES);
 +        }
-+    }
-+
+     }
+ 
 +    /// pyro: a child of a legacy horizontal `-webkit-box` (laid out as flex) flexes by
 +    /// `-webkit-box-flex`, growing and shrinking alike, and its `align-self` does nothing (the
 +    /// box's `-webkit-box-align` aligns it): Blink's `LayoutDeprecatedFlexibleBox`.
@@ -8530,7 +9219,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
      /// CSS 2.1 section 9.7:
      ///
      ///    If 'position' has the value 'absolute' or 'fixed', [...] the computed
-@@ -197,6 +275,26 @@
+@@ -197,6 +278,26 @@
          }
      }
  
@@ -8557,7 +9246,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
      /// Whether we should skip any item-based display property blockification on
      /// this element.
      fn skip_item_display_fixup<E>(&self, element: Option<E>) -> bool
-@@ -392,7 +490,8 @@
+@@ -392,7 +493,8 @@
          let parent_writing_mode = *layout_parent_style.get_inherited_box().get_writing_mode();
  
          if our_writing_mode != parent_writing_mode
@@ -8567,10 +9256,13 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
          {
              // TODO(emilio): Figure out if we can just set the adjusted display
              // on Gecko too and unify this code path.
-@@ -406,6 +505,51 @@
-         }
-     }
- 
+@@ -403,7 +505,52 @@
+             } else {
+                 self.style.mutate_box().set_display(Display::InlineBlock);
+             }
++        }
++    }
++
 +    /// pyro: `text-combine-upright: all` on an inline box in a vertical (not sideways) line: its
 +    /// text is combined into one upright 1em square (CSS Writing Modes 4 § 9.1.1). Laid out as an
 +    /// inline-block of `horizontal-tb` writing (`adjust_for_writing_mode` below makes it one), 1em
@@ -8584,7 +9276,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
 +        use crate::values::specified::text::TextWrapMode;
 +        if self.style.get_inherited_text().text_combine_upright != TextCombineUpright::All {
 +            return;
-+        }
+         }
 +        let parent = layout_parent_style.writing_mode;
 +        if !parent.is_vertical() || parent.is_sideways() || self.style.get_box().get_display().without_ruby() != Display::Inline {
 +            return;
@@ -8614,12 +9306,10 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
 +        self.style
 +            .mutate_font()
 +            .set_line_height(crate::values::computed::LineHeight::Length(NonNegative(Length::new(em.px()))));
-+    }
-+
+     }
+ 
      /// CSS overflow-x and overflow-y require some fixup as well in some cases.
-     /// https://drafts.csswg.org/css-overflow-3/#overflow-properties
-     /// "Computed value: as specified, except with `visible`/`clip` computing to
-@@ -419,9 +563,14 @@
+@@ -419,9 +566,14 @@
          }
  
          if overflow_x.is_scrollable() != overflow_y.is_scrollable() {
@@ -8636,7 +9326,39 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
          }
      }
  
-@@ -793,7 +942,9 @@
+@@ -502,6 +654,31 @@
+         }
+     }
+ 
++    /// pyro: the servo build's twin of the gecko adjustment above: `content-visibility: auto`
++    /// gives `contain-intrinsic-width` and `-height` an `auto` (computed `auto 1000vmax`, not
++    /// `1000vmax`), whose last remembered size a skipped box then takes (WPT css-sizing
++    /// `contain-intrinsic-size/auto-013`).
++    #[cfg(feature = "servo")]
++    fn adjust_for_contain_intrinsic_size(&mut self) {
++        use crate::values::specified::box_::ContentVisibility;
++        if self.style.get_box().slow_clone_content_visibility() != ContentVisibility::Auto {
++            return;
++        }
++        let pos = self.style.get_position();
++        let new_width = pos.contain_intrinsic_width.add_auto_if_needed();
++        let new_height = pos.contain_intrinsic_height.add_auto_if_needed();
++        if new_width.is_none() && new_height.is_none() {
++            return;
++        }
++        let pos = self.style.mutate_position();
++        if let Some(width) = new_width {
++            pos.set_contain_intrinsic_width(width);
++        }
++        if let Some(height) = new_height {
++            pos.set_contain_intrinsic_height(height);
++        }
++    }
++
+     /// Handles the relevant sections in:
+     ///
+     /// https://drafts.csswg.org/css-display/#unbox-html
+@@ -793,7 +970,9 @@
              a => a,
          };
  
@@ -8647,7 +9369,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
              if *self.style.get_font().get_line_height() == LineHeight::normal() {
                  return;
              }
-@@ -821,6 +972,200 @@
+@@ -821,6 +1000,200 @@
      /// for web-compat reasons.
      /// We intentionally don't check 'list-style-image' below since we want it to use
      /// the same font as its fallback ('list-style-type') in case it fails to load.
@@ -8848,7 +9570,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
      #[cfg(feature = "gecko")]
      fn adjust_for_marker_pseudo(&mut self, author_or_user_specified_properties: &LonghandIdSet) {
          use crate::values::computed::counters::Content;
-@@ -1032,6 +1377,31 @@
+@@ -1032,6 +1405,31 @@
          }
      }
  
@@ -8880,7 +9602,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
      /// Adjusts the style to account for various fixups that don't fit naturally into the cascade.
      #[allow(unused_variables)]
      pub fn adjust<E>(
-@@ -1064,7 +1434,20 @@
+@@ -1064,7 +1462,20 @@
          //     "Should always have an element around for non-pseudo styles"
          // );
  
@@ -8901,7 +9623,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
          self.adjust_for_prohibited_display_contents(element);
          #[cfg(feature = "gecko")]
          {
-@@ -1072,6 +1455,8 @@
+@@ -1072,6 +1483,8 @@
              self.adjust_for_text_control_editing_root();
          }
          self.adjust_for_top_layer();
@@ -8910,8 +9632,12 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
          self.blockify_if_necessary(layout_parent_style, element);
          #[cfg(feature = "gecko")]
          self.adjust_for_webkit_line_clamp();
-@@ -1084,12 +1469,21 @@
+@@ -1082,14 +1495,25 @@
+             self.adjust_for_contain();
+             self.adjust_for_contain_intrinsic_size();
          }
++        #[cfg(feature = "servo")]
++        self.adjust_for_contain_intrinsic_size();
          self.adjust_for_justify_items();
          self.adjust_for_table_text_align();
 +        #[cfg(feature = "servo")]
@@ -10007,7 +10733,7 @@ diff -ruN a/stylesheets/stylesheet.rs b/stylesheets/stylesheet.rs
  }
 diff -ruN a/stylesheets/supports_rule.rs b/stylesheets/supports_rule.rs
 --- a/stylesheets/supports_rule.rs	2026-11-11 19:55:57
-+++ b/stylesheets/supports_rule.rs	2026-11-20 21:05:37
++++ b/stylesheets/supports_rule.rs	2026-11-28 23:39:03
 @@ -241,14 +241,22 @@
      unsafe { bindings::Gecko_IsFontTechSupported(*flag) }
  }
@@ -10035,12 +10761,16 @@ diff -ruN a/stylesheets/supports_rule.rs b/stylesheets/supports_rule.rs
  }
  
  /// supports_condition | declaration
-@@ -483,6 +491,6 @@
+@@ -483,6 +491,10 @@
      /// <https://drafts.csswg.org/css-conditional-5/#typedef-supports-named-feature-fn>
      #[cfg(feature = "servo")]
      pub fn eval(self) -> bool {
 -        false
-+        matches!(self, Self::AnchorPositionFollowsTransforms)
++        // Pyro's layout engine implements both: an anchor follows its transforms, and a box scrolling
++        // on one axis and clipping (`overflow: clip`) on the other is a single-axis scroll container
++        // (sticky and snap areas attach per axis; WPT css-position
++        // `sticky/position-sticky-single-axis-basic`).
++        matches!(self, Self::AnchorPositionFollowsTransforms | Self::SingleAxisScrollContainer)
      }
  }
 diff -ruN a/stylist.rs b/stylist.rs
@@ -12539,8 +13269,16 @@ diff -ruN a/values/animated/transform.rs b/values/animated/transform.rs
      fn animate_mismatched_transforms(
 diff -ruN a/values/computed/animation.rs b/values/computed/animation.rs
 --- a/values/computed/animation.rs	2026-11-11 19:55:57
-+++ b/values/computed/animation.rs	2026-11-28 20:48:00
-@@ -23,6 +23,29 @@
++++ b/values/computed/animation.rs	2026-11-28 23:01:13
+@@ -16,13 +16,36 @@
+ 
+ pub use crate::values::specified::animation::{
+     AnimationComposition, AnimationDirection, AnimationFillMode, AnimationName, AnimationPlayState,
+-    ScrollAxis, TimelineName, TransitionBehavior, TransitionProperty, ViewTransitionClass,
++    AnimationTrigger, ScrollAxis, TimelineName, TransitionBehavior, TransitionProperty, ViewTransitionClass,
+     ViewTransitionName,
+ };
+ 
  /// A computed value for the `animation-duration` property.
  pub type AnimationDuration = generics::GenericAnimationDuration<Time>;
  
@@ -12570,6 +13308,32 @@ diff -ruN a/values/computed/animation.rs b/values/computed/animation.rs
  impl AnimationDuration {
      /// Returns the amount of seconds this time represents.
      #[inline]
+@@ -122,3 +145,25 @@
+         ))
+     }
+ }
++
++/// A computed value for the `timeline-trigger-active-range-start` property.
++pub type TriggerActiveRangeStart = generics::GenericTriggerActiveRangeStart<LengthPercentage>;
++impl TriggerActiveRangeStart {
++    /// The `auto` value.
++    pub fn auto() -> Self {
++        Self(generics::GenericAnimationRangeValue::auto(
++            LengthPercentage::zero_percent(),
++        ))
++    }
++}
++
++/// A computed value for the `timeline-trigger-active-range-end` property.
++pub type TriggerActiveRangeEnd = generics::GenericTriggerActiveRangeEnd<LengthPercentage>;
++impl TriggerActiveRangeEnd {
++    /// The `auto` value.
++    pub fn auto() -> Self {
++        Self(generics::GenericAnimationRangeValue::auto(
++            LengthPercentage::hundred_percent(),
++        ))
++    }
++}
 diff -ruN a/values/computed/basic_shape.rs b/values/computed/basic_shape.rs
 --- a/values/computed/basic_shape.rs	2026-11-11 19:55:57
 +++ b/values/computed/basic_shape.rs	2026-11-16 16:33:29
@@ -13604,14 +14368,14 @@ diff -ruN a/values/computed/length_percentage.rs b/values/computed/length_percen
 +}
 diff -ruN a/values/computed/mod.rs b/values/computed/mod.rs
 --- a/values/computed/mod.rs	2026-11-11 19:55:57
-+++ b/values/computed/mod.rs	2026-11-27 21:31:57
++++ b/values/computed/mod.rs	2026-11-28 23:01:13
 @@ -51,7 +51,8 @@
  pub use self::animation::{
      AnimationComposition, AnimationDirection, AnimationDuration, AnimationFillMode,
      AnimationIterationCount, AnimationName, AnimationPlayState, AnimationRangeEnd,
 -    AnimationRangeStart, AnimationTimeline, ScrollAxis, TimelineName, TransitionBehavior,
-+    AnimationRangeStart, AnimationTimeline, InterestDelay, ScrollAxis, TimelineName,
-+    TransitionBehavior,
++    AnimationRangeStart, AnimationTimeline, AnimationTrigger, InterestDelay, ScrollAxis, TimelineName,
++    TransitionBehavior, TriggerActiveRangeEnd, TriggerActiveRangeStart,
      TransitionProperty, ViewTimelineInset, ViewTransitionClass, ViewTransitionName,
  };
  pub use self::background::{
@@ -13901,7 +14665,7 @@ diff -ruN a/values/computed/ui.rs b/values/computed/ui.rs
  
 diff -ruN a/values/generics/animation.rs b/values/generics/animation.rs
 --- a/values/generics/animation.rs	2026-11-11 19:55:57
-+++ b/values/generics/animation.rs	2026-11-28 20:48:00
++++ b/values/generics/animation.rs	2026-11-28 23:01:13
 @@ -7,6 +7,7 @@
  use crate::Zero;
  use crate::derives::*;
@@ -13975,6 +14739,92 @@ diff -ruN a/values/generics/animation.rs b/values/generics/animation.rs
  impl<T> AnimationDuration<T> {
      /// Returns the `auto` value.
      pub fn auto() -> Self {
+@@ -261,6 +320,12 @@
+         Self::new(TimelineRangeName::Normal, lp)
+     }
+ 
++    /// Returns the "auto" value (`timeline-trigger-active-range-*`).
++    #[inline]
++    pub fn auto(lp: LengthPercent) -> Self {
++        Self::new(TimelineRangeName::Auto, lp)
++    }
++
+     /// Returns Self as a LengthPercentage.
+     #[inline]
+     pub fn length_percentage(lp: LengthPercent) -> Self {
+@@ -312,6 +377,9 @@
+     if matches!(value.name, TimelineRangeName::Normal) {
+         return dest.write_str("normal");
+     }
++    if matches!(value.name, TimelineRangeName::Auto) {
++        return dest.write_str("auto");
++    }
+     if matches!(value.name, TimelineRangeName::None) {
+         return value.lp.to_css(dest);
+     }
+@@ -361,3 +429,62 @@
+         to_css_with_default(&self.0, dest, 1.0)
+     }
+ }
++
++/// A value for timeline-trigger-active-range-start: `auto | normal | <length-percentage> |
++/// <timeline-range-name> <length-percentage>?`.
++///
++/// https://drafts.csswg.org/css-animations-2/#propdef-timeline-trigger-active-range-start
++#[derive(
++    Clone,
++    Debug,
++    MallocSizeOf,
++    PartialEq,
++    SpecifiedValueInfo,
++    ToComputedValue,
++    ToResolvedValue,
++    ToShmem,
++    ToTyped,
++)]
++#[repr(transparent)]
++#[typed(todo_derive_fields)]
++pub struct GenericTriggerActiveRangeStart<LengthPercent>(pub GenericAnimationRangeValue<LengthPercent>);
++
++pub use self::GenericTriggerActiveRangeStart as TriggerActiveRangeStart;
++
++impl<LengthPercent: ToCss + EqualsPercentage> ToCss for TriggerActiveRangeStart<LengthPercent> {
++    fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
++    where
++        W: Write,
++    {
++        to_css_with_default(&self.0, dest, 0.0)
++    }
++}
++
++/// A value for timeline-trigger-active-range-end (see [`GenericTriggerActiveRangeStart`]).
++///
++/// https://drafts.csswg.org/css-animations-2/#propdef-timeline-trigger-active-range-end
++#[derive(
++    Clone,
++    Debug,
++    MallocSizeOf,
++    PartialEq,
++    SpecifiedValueInfo,
++    ToComputedValue,
++    ToResolvedValue,
++    ToShmem,
++    ToTyped,
++)]
++#[repr(transparent)]
++#[typed(todo_derive_fields)]
++pub struct GenericTriggerActiveRangeEnd<LengthPercent>(pub GenericAnimationRangeValue<LengthPercent>);
++
++pub use self::GenericTriggerActiveRangeEnd as TriggerActiveRangeEnd;
++
++impl<LengthPercent: ToCss + EqualsPercentage> ToCss for TriggerActiveRangeEnd<LengthPercent> {
++    fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
++    where
++        W: Write,
++    {
++        to_css_with_default(&self.0, dest, 1.0)
++    }
++}
 diff -ruN a/values/generics/background.rs b/values/generics/background.rs
 --- a/values/generics/background.rs	2026-11-11 19:55:57
 +++ b/values/generics/background.rs	2026-11-23 06:58:46
@@ -15327,10 +16177,14 @@ diff -ruN a/values/generics/position.rs b/values/generics/position.rs
      Debug,
 diff -ruN a/values/generics/text.rs b/values/generics/text.rs
 --- a/values/generics/text.rs	2026-11-11 19:55:57
-+++ b/values/generics/text.rs	2026-11-23 06:58:46
-@@ -9,6 +9,18 @@
++++ b/values/generics/text.rs	2026-11-29 00:17:19
+@@ -7,8 +7,21 @@
+ use crate::Zero;
+ use crate::derives::*;
  use std::fmt::{self, Write};
- use style_traits::{CssWriter, ToCss};
+-use style_traits::{CssWriter, ToCss};
++use crate::values::computed::ToComputedValue;
++use style_traits::{CssWriter, ParseError, ToCss};
  
 +/// Text inflation control: a keyword or a non-negative percentage.
 +#[allow(missing_docs)]
@@ -15347,10 +16201,16 @@ diff -ruN a/values/generics/text.rs b/values/generics/text.rs
  /// A generic value that is either a number or `auto`.
  #[derive(
      Animate,
-@@ -84,6 +96,103 @@
-     }
- }
- 
+@@ -78,8 +91,161 @@
+                 dest.write_char(' ')?;
+                 self.post_hyphen_length.to_css(dest)?;
+             }
++        }
++
++        Ok(())
++    }
++}
++
 +/// pyro: how `text-fit` (CSS Text 5) scales a block's text: not at all, up or down.
 +#[derive(
 +    Clone,
@@ -15387,11 +16247,9 @@ diff -ruN a/values/generics/text.rs b/values/generics/text.rs
 +    Eq,
 +    Hash,
 +    MallocSizeOf,
-+    Parse,
 +    PartialEq,
 +    SpecifiedValueInfo,
 +    ToComputedValue,
-+    ToCss,
 +    ToResolvedValue,
 +    ToShmem,
 +    ToTyped,
@@ -15400,10 +16258,44 @@ diff -ruN a/values/generics/text.rs b/values/generics/text.rs
 +pub enum TextFitTarget {
 +    /// `consistent`
 +    Consistent,
++    /// `consistent` as written: the specified value serializes it (`grow consistent` stays), as
++    /// Chromium does; the computed value is `Consistent`. (A variant, not a field, to keep the
++    /// size of `PropertyDeclaration`.)
++    ConsistentWritten,
 +    /// `per-line`
 +    PerLine,
 +    /// `per-line-all`
 +    PerLineAll,
++}
++
++impl crate::parser::Parse for TextFitTarget {
++    fn parse(_: &crate::parser::ParserContext, input: &mut cssparser::Parser) -> Result<Self, ParseError> {
++        TextFitTarget::parse_keyword(input)
++    }
++}
++
++impl TextFitTarget {
++    /// `consistent | per-line | per-line-all`; `consistent` is `ConsistentWritten`.
++    pub fn parse_keyword(input: &mut cssparser::Parser) -> Result<Self, ParseError> {
++        try_match_ident_ignore_ascii_case! { input,
++            "consistent" => Ok(TextFitTarget::ConsistentWritten),
++            "per-line" => Ok(TextFitTarget::PerLine),
++            "per-line-all" => Ok(TextFitTarget::PerLineAll),
++        }
++    }
++}
++
++impl ToCss for TextFitTarget {
++    fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
++    where
++        W: Write,
++    {
++        dest.write_str(match self {
++            TextFitTarget::Consistent | TextFitTarget::ConsistentWritten => "consistent",
++            TextFitTarget::PerLine => "per-line",
++            TextFitTarget::PerLineAll => "per-line-all",
++        })
++    }
 +}
 +
 +/// pyro: a generic value for the `text-fit` property:
@@ -15414,7 +16306,6 @@ diff -ruN a/values/generics/text.rs b/values/generics/text.rs
 +    MallocSizeOf,
 +    PartialEq,
 +    SpecifiedValueInfo,
-+    ToComputedValue,
 +    ToResolvedValue,
 +    ToShmem,
 +    ToTyped,
@@ -15428,6 +16319,31 @@ diff -ruN a/values/generics/text.rs b/values/generics/text.rs
 +    pub target: TextFitTarget,
 +    /// The limit on the scale factor (`100%` is 1).
 +    pub limit: Option<Percentage>,
++}
++
++// Written by hand: the computed value forgets whether `consistent` was written
++// (`getComputedStyle` gives `grow`, `element.style` keeps `grow consistent`).
++impl<Percentage: ToComputedValue> ToComputedValue for GenericTextFit<Percentage> {
++    type ComputedValue = GenericTextFit<Percentage::ComputedValue>;
++
++    fn to_computed_value(&self, context: &crate::values::computed::Context) -> Self::ComputedValue {
++        GenericTextFit {
++            kind: self.kind,
++            target: match self.target {
++                TextFitTarget::ConsistentWritten => TextFitTarget::Consistent,
++                other => other,
++            },
++            limit: self.limit.as_ref().map(|limit| limit.to_computed_value(context)),
+         }
++    }
+ 
++    fn from_computed_value(computed: &Self::ComputedValue) -> Self {
++        GenericTextFit {
++            kind: computed.kind,
++            target: computed.target,
++            limit: computed.limit.as_ref().map(Percentage::from_computed_value),
++        }
++    }
 +}
 +
 +impl<Percentage: ToCss> ToCss for GenericTextFit<Percentage> {
@@ -15444,14 +16360,10 @@ diff -ruN a/values/generics/text.rs b/values/generics/text.rs
 +            dest.write_char(' ')?;
 +            limit.to_css(dest)?;
 +        }
-+        Ok(())
-+    }
-+}
-+
- /// A generic value for the `initial-letter` property.
- #[derive(
-     Clone,
-@@ -103,8 +212,36 @@
+         Ok(())
+     }
+ }
+@@ -103,8 +269,36 @@
      pub size: Number,
      /// The sink, >=1, if specified, 0 otherwise.
      pub sink: Integer,
@@ -15488,7 +16400,7 @@ diff -ruN a/values/generics/text.rs b/values/generics/text.rs
  pub use self::GenericInitialLetter as InitialLetter;
  impl<N: Zero, I: Zero> InitialLetter<N, I> {
      /// Returns `normal`.
-@@ -113,6 +250,7 @@
+@@ -113,6 +307,7 @@
          InitialLetter {
              size: N::zero(),
              sink: I::zero(),
@@ -15496,7 +16408,7 @@ diff -ruN a/values/generics/text.rs b/values/generics/text.rs
          }
      }
  }
-@@ -126,6 +264,11 @@
+@@ -126,6 +321,11 @@
              return dest.write_str("normal");
          }
          self.size.to_css(dest)?;
@@ -15810,7 +16722,7 @@ diff -ruN a/values/specified/align.rs b/values/specified/align.rs
          f(&["left", "right"]);
 diff -ruN a/values/specified/animation.rs b/values/specified/animation.rs
 --- a/values/specified/animation.rs	2026-11-11 19:55:57
-+++ b/values/specified/animation.rs	2026-11-23 06:58:46
++++ b/values/specified/animation.rs	2026-11-28 23:01:13
 @@ -166,6 +166,18 @@
      }
  }
@@ -15842,6 +16754,176 @@ diff -ruN a/values/specified/animation.rs b/values/specified/animation.rs
      /// Returns the `none` value.
      pub fn none() -> Self {
          Self(AtomIdent::new(atom!("none")))
+@@ -878,6 +895,10 @@
+     /// Represents the full range of the scroll container on which the view progress timeline is
+     /// defined.
+     Scroll,
++    /// pyro: the `auto` value of `timeline-trigger-active-range-start`/`-end` (no range of its
++    /// own: it follows the activation range).
++    #[css(skip)]
++    Auto,
+ }
+ 
+ impl TimelineRangeName {
+@@ -901,7 +922,12 @@
+     context: &ParserContext,
+     input: &mut Parser,
+     default: LengthPercentage,
++    allow_auto: bool,
+ ) -> Result<AnimationRangeValue, ParseError> {
++    if allow_auto && input.try_parse(|i| i.expect_ident_matching("auto")).is_ok() {
++        return Ok(AnimationRangeValue::auto(default));
++    }
++
+     if input
+         .try_parse(|i| i.expect_ident_matching("normal"))
+         .is_ok()
+@@ -925,7 +951,7 @@
+ 
+ impl Parse for AnimationRangeStart {
+     fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
+-        parse_animation_range(context, input, LengthPercentage::zero_percent()).map(Self)
++        parse_animation_range(context, input, LengthPercentage::zero_percent(), false).map(Self)
+     }
+ }
+ 
+@@ -934,6 +960,135 @@
+ 
+ impl Parse for AnimationRangeEnd {
+     fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
+-        parse_animation_range(context, input, LengthPercentage::hundred_percent()).map(Self)
++        parse_animation_range(context, input, LengthPercentage::hundred_percent(), false).map(Self)
+     }
+ }
++
++/// A specified value for `timeline-trigger-active-range-start`.
++pub type TriggerActiveRangeStart = generics::GenericTriggerActiveRangeStart<LengthPercentage>;
++
++impl Parse for TriggerActiveRangeStart {
++    fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
++        parse_animation_range(context, input, LengthPercentage::zero_percent(), true).map(Self)
++    }
++}
++
++/// A specified value for `timeline-trigger-active-range-end`.
++pub type TriggerActiveRangeEnd = generics::GenericTriggerActiveRangeEnd<LengthPercentage>;
++
++impl Parse for TriggerActiveRangeEnd {
++    fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
++        parse_animation_range(context, input, LengthPercentage::hundred_percent(), true).map(Self)
++    }
++}
++
++/// An `<animation-action>` of `animation-trigger`.
++///
++/// https://drafts.csswg.org/css-animations-2/#typedef-animation-action
++#[derive(
++    Clone,
++    Copy,
++    Debug,
++    Eq,
++    MallocSizeOf,
++    Parse,
++    PartialEq,
++    SpecifiedValueInfo,
++    ToComputedValue,
++    ToCss,
++    ToResolvedValue,
++    ToShmem,
++    ToTyped,
++)]
++#[repr(u8)]
++pub enum AnimationTriggerAction {
++    /// Plays the animation (forwards), resuming a paused one.
++    Play,
++    /// Plays the animation once, never again after it finished.
++    PlayOnce,
++    /// Plays the animation forwards (reverses a backwards one).
++    PlayForwards,
++    /// Plays the animation backwards.
++    PlayBackwards,
++    /// Pauses the animation.
++    Pause,
++    /// Pauses the animation and resets it to its start.
++    Reset,
++    /// Plays the animation again from its start.
++    Replay,
++}
++
++/// A value for `<single-animation-trigger>`: `none | <dashed-ident> <animation-action>{1,2}`
++/// (the trigger's name, the action of entering its range and the action of leaving it).
++///
++/// https://drafts.csswg.org/css-animations-2/#animation-trigger
++#[derive(
++    Clone,
++    Debug,
++    MallocSizeOf,
++    PartialEq,
++    SpecifiedValueInfo,
++    ToComputedValue,
++    ToResolvedValue,
++    ToShmem,
++)]
++#[repr(u8)]
++pub enum AnimationTrigger {
++    /// The animation is not attached to a trigger.
++    None,
++    /// A trigger and the action of its range being entered (leaving it does nothing).
++    Trigger(DashedIdent, AnimationTriggerAction),
++    /// A trigger, the action of entering its range and the action of leaving it.
++    TriggerPair(DashedIdent, AnimationTriggerAction, AnimationTriggerAction),
++}
++
++impl AnimationTrigger {
++    /// Returns the `none` value.
++    pub fn none() -> Self {
++        Self::None
++    }
++
++    /// Returns true if it is `none`.
++    pub fn is_none(&self) -> bool {
++        matches!(*self, Self::None)
++    }
++}
++
++impl Parse for AnimationTrigger {
++    fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
++        if input.try_parse(|i| i.expect_ident_matching("none")).is_ok() {
++            return Ok(Self::None);
++        }
++        let name = DashedIdent::parse(context, input)?;
++        let enter = AnimationTriggerAction::parse(input)?;
++        match input.try_parse(|i| AnimationTriggerAction::parse(i)) {
++            Ok(exit) => Ok(Self::TriggerPair(name, enter, exit)),
++            Err(_) => Ok(Self::Trigger(name, enter)),
++        }
++    }
++}
++
++impl ToCss for AnimationTrigger {
++    fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
++    where
++        W: Write,
++    {
++        match *self {
++            Self::None => dest.write_str("none"),
++            Self::Trigger(ref name, ref enter) => {
++                name.to_css(dest)?;
++                dest.write_char(' ')?;
++                enter.to_css(dest)
++            },
++            Self::TriggerPair(ref name, ref enter, ref exit) => {
++                name.to_css(dest)?;
++                dest.write_char(' ')?;
++                enter.to_css(dest)?;
++                dest.write_char(' ')?;
++                exit.to_css(dest)
++            },
++        }
++    }
++}
++
++impl ToTyped for AnimationTrigger {}
 diff -ruN a/values/specified/background.rs b/values/specified/background.rs
 --- a/values/specified/background.rs	2026-11-11 19:55:57
 +++ b/values/specified/background.rs	2026-11-18 13:46:01
@@ -16187,7 +17269,7 @@ diff -ruN a/values/specified/border.rs b/values/specified/border.rs
      #[inline]
 diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 --- a/values/specified/box.rs	2026-11-11 19:55:57
-+++ b/values/specified/box.rs	2026-11-27 21:47:02
++++ b/values/specified/box.rs	2026-11-29 00:17:19
 @@ -15,7 +15,7 @@
      GenericLineClamp, GenericOverflowClipMargin, GenericPerspective, GenericScrollbarInset,
      MaxLines, OverflowClipMarginBox,
@@ -16313,10 +17395,12 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      pub const WebkitInlineBox: Self = Self(
          ((DisplayOutside::Inline as u16) << Self::OUTSIDE_SHIFT) | DisplayInside::WebkitBox as u16,
      );
-@@ -370,6 +398,31 @@
+@@ -368,8 +396,33 @@
+     #[inline]
+     pub fn is_inline_flow(&self) -> bool {
          self.outside() == DisplayOutside::Inline && self.inside() == DisplayInside::Flow
-     }
- 
++    }
++
 +    /// pyro: whether this is `display: run-in` (see [`Self::RUN_IN_MASK`]).
 +    #[inline]
 +    pub const fn is_run_in(&self) -> bool {
@@ -16327,8 +17411,8 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 +    #[inline]
 +    pub const fn is_pyro_ruby(&self) -> bool {
 +        (self.0 & Self::RUBY_MASK) != 0
-+    }
-+
+     }
+ 
 +    /// pyro: whether this is `display: ruby-text` (see [`Self::RUBY_TEXT_MASK`]).
 +    #[inline]
 +    pub const fn is_pyro_ruby_text(&self) -> bool {
@@ -16511,7 +17595,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      ToShmem,
      ToComputedValue,
      ToResolvedValue,
-@@ -801,31 +916,98 @@
+@@ -801,29 +916,96 @@
      /// Use the text-under baseline.
      TextBottom,
      /// Use the alphabetic baseline.
@@ -16559,8 +17643,8 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 +    #[cfg(feature = "servo")]
 +    #[css(skip)]
 +    VerticalAlignTextTop,
- }
- 
++}
++
 +#[cfg(feature = "servo")]
 +impl AlignmentBaseline {
 +    /// pyro: the value `vertical-align` sets for a keyword of this longhand (see
@@ -16610,11 +17694,9 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 +            Self::VerticalAlignTextBottom | Self::VerticalAlignMiddle | Self::VerticalAlignTextTop => unreachable!(),
 +        })
 +    }
-+}
-+
+ }
+ 
  /// A specified value for the `baseline-source` property.
- /// https://drafts.csswg.org/css-inline-3/#baseline-source
- #[derive(
 @@ -889,6 +1071,8 @@
      Block,
      Inline,
@@ -16633,15 +17715,34 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      fn parse(_context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
          if input
              .try_parse(|input| input.expect_ident_matching("none"))
-@@ -1093,6 +1277,35 @@
- pub enum ScrollSnapStop {
-     Normal,
+@@ -1095,6 +1279,9 @@
      Always,
-+}
-+
+ }
+ 
 +/// pyro: the `scroll-initial-target` property (CSS Scroll Snap 2): `none | nearest`. With
 +/// `nearest`, the element's nearest scroll container starts scrolled to it.
 +/// https://drafts.csswg.org/css-scroll-snap-2/#scroll-initial-target
+ #[allow(missing_docs)]
+ #[derive(
+     Clone,
+@@ -1102,6 +1289,8 @@
+     Debug,
+     Deserialize,
+     Eq,
++    FromPrimitive,
++    Hash,
+     MallocSizeOf,
+     Parse,
+     PartialEq,
+@@ -1114,6 +1303,30 @@
+     ToTyped,
+ )]
+ #[repr(u8)]
++pub enum ScrollInitialTarget {
++    None,
++    Nearest,
++}
++
 +#[allow(missing_docs)]
 +#[derive(
 +    Clone,
@@ -16649,8 +17750,6 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 +    Debug,
 +    Deserialize,
 +    Eq,
-+    FromPrimitive,
-+    Hash,
 +    MallocSizeOf,
 +    Parse,
 +    PartialEq,
@@ -16663,12 +17762,9 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 +    ToTyped,
 +)]
 +#[repr(u8)]
-+pub enum ScrollInitialTarget {
-+    None,
-+    Nearest,
- }
- 
- #[allow(missing_docs)]
+ pub enum OverscrollBehavior {
+     Auto,
+     Contain,
 @@ -1336,11 +1549,17 @@
      ToShmem,
      ToTyped,
@@ -16733,10 +17829,13 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      overlapping_bits
  ))]
  #[repr(C)]
-@@ -1410,6 +1643,25 @@
-     }
- }
- 
+@@ -1407,7 +1640,26 @@
+         const CONTENT = 1 << 6 | Contain::LAYOUT.bits() | Contain::STYLE.bits() | Contain::PAINT.bits();
+         /// `strict` variant, turns on all types of containment
+         const STRICT = 1 << 7 | Contain::LAYOUT.bits() | Contain::STYLE.bits() | Contain::PAINT.bits() | Contain::SIZE.bits();
++    }
++}
++
 +impl crate::values::computed::ToComputedValue for Contain {
 +    type ComputedValue = Self;
 +
@@ -16749,16 +17848,14 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 +        } else {
 +            *self
 +        }
-+    }
+     }
 +
 +    fn from_computed_value(value: &Self) -> Self {
 +        *value
 +    }
-+}
-+
+ }
+ 
  impl Parse for ContainIntrinsicSize {
-     /// none | <length> | auto <length>
-     fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
 @@ -1593,7 +1845,7 @@
  )]
  #[css(bitflags(
@@ -16777,7 +17874,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      }
  }
  
-@@ -2013,8 +2267,12 @@
+@@ -2013,8 +2267,17 @@
      Auto,
      Page,
      Avoid,
@@ -16787,33 +17884,48 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      Right,
 +    /// pyro: `column` (CSS Fragmentation 3), forces a column break.
 +    Column,
++    /// css-break-4 `recto`: a forced page break to a right page (the page side follows the root's
++    /// direction and writing mode), forcing the page break like `page` does here.
++    Recto,
++    /// css-break-4 `verso`: a forced page break to a left page.
++    Verso,
  }
  
  impl BreakBetween {
-@@ -2030,7 +2288,9 @@
+@@ -2030,7 +2293,12 @@
              BreakBetween::Auto | BreakBetween::Avoid | BreakBetween::Left | BreakBetween::Right => {
                  Ok(break_value)
              },
 -            BreakBetween::Page => Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError)),
-+            BreakBetween::Page | BreakBetween::AvoidPage | BreakBetween::AvoidColumn | BreakBetween::Column => {
-+                Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError))
-+            },
++            BreakBetween::Page
++            | BreakBetween::AvoidPage
++            | BreakBetween::AvoidColumn
++            | BreakBetween::Column
++            | BreakBetween::Recto
++            | BreakBetween::Verso => Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError)),
          }
      }
  
-@@ -2047,7 +2307,7 @@
+@@ -2047,7 +2315,12 @@
                  self.to_css(dest)
              },
              BreakBetween::Page => dest.write_str("always"),
 -            BreakBetween::Always => Ok(()),
-+            BreakBetween::Always | BreakBetween::AvoidPage | BreakBetween::AvoidColumn | BreakBetween::Column => Ok(()),
++            BreakBetween::Always
++            | BreakBetween::AvoidPage
++            | BreakBetween::AvoidColumn
++            | BreakBetween::Column
++            | BreakBetween::Recto
++            | BreakBetween::Verso => Ok(()),
          }
      }
  }
-@@ -2293,6 +2553,15 @@
+@@ -2291,6 +2564,15 @@
+ pub enum ScrollBehavior {
+     Auto,
      Smooth,
- }
- 
++}
++
 +#[allow(missing_docs)]
 +#[derive(Clone, Copy, Debug, Deserialize, Eq, FromPrimitive, Hash, MallocSizeOf, Parse, PartialEq,
 +         Serialize, SpecifiedValueInfo, ToComputedValue, ToCss, ToResolvedValue, ToShmem, ToTyped)]
@@ -16821,12 +17933,10 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 +pub enum ScrollAxisLock {
 +    Auto,
 +    None,
-+}
-+
+ }
+ 
  /// https://drafts.fxtf.org/compositing/#isolation
- #[allow(missing_docs)]
- #[derive(
-@@ -2320,6 +2589,16 @@
+@@ -2320,6 +2602,16 @@
      Isolate,
  }
  
@@ -16843,7 +17953,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
  /// https://drafts.csswg.org/css-transforms/#backface-visibility-property
  #[allow(missing_docs)]
  #[derive(
-@@ -2457,7 +2736,7 @@
+@@ -2457,7 +2749,7 @@
  pub enum TextOrientation {
      Mixed,
      Upright,
@@ -16852,12 +17962,10 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      Sideways,
  }
  
-@@ -2486,8 +2765,41 @@
- pub enum ImageOrientation {
-     FromImage,
+@@ -2488,6 +2780,39 @@
      None,
-+}
-+
+ }
+ 
 +/// CSS Display 4 reading-flow keyword selected on a container.
 +#[allow(missing_docs)]
 +#[derive(Clone, Copy, Debug, Eq, MallocSizeOf, Parse, PartialEq, SpecifiedValueInfo, ToComputedValue, ToCss, ToResolvedValue, ToShmem, ToTyped)]
@@ -16870,8 +17978,8 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 +    GridRows,
 +    GridColumns,
 +    GridOrder,
- }
- 
++}
++
 +/// Whether the element's text is rendered aurally (CSS Speech Level 1).
 +#[allow(missing_docs)]
 +#[derive(Clone, Copy, Debug, Eq, MallocSizeOf, Parse, PartialEq, SpecifiedValueInfo, ToComputedValue, ToCss, ToResolvedValue, ToShmem, ToTyped)]
@@ -16894,11 +18002,10 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
  /// Nonstandard (https://developer.mozilla.org/en-US/docs/Web/CSS/box-align)
  #[allow(missing_docs)]
  #[derive(
-@@ -2628,4 +2940,132 @@
- pub enum DirectionProperty {
+@@ -2629,3 +2954,131 @@
      Ltr,
      Rtl,
-+}
+ }
 +
 +/// pyro: the `scroll-marker-group` property (CSS Overflow 5): whether a scroll container
 +/// generates a `::scroll-marker-group` box, and on which side of its own box it goes.
@@ -16939,7 +18046,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 +        /// The markers are tabs (the focus model).
 +        const TABS = 1 << 3;
 +    }
- }
++}
 +
 +impl Parse for ScrollMarkerGroup {
 +    fn parse(_: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
@@ -18436,14 +19543,14 @@ diff -ruN a/values/specified/list.rs b/values/specified/list.rs
              .try_parse(|input| input.expect_ident_matching("none"))
 diff -ruN a/values/specified/mod.rs b/values/specified/mod.rs
 --- a/values/specified/mod.rs	2026-11-11 19:55:57
-+++ b/values/specified/mod.rs	2026-11-27 21:31:57
++++ b/values/specified/mod.rs	2026-11-28 23:01:13
 @@ -30,7 +30,8 @@
  pub use self::animation::{
      AnimationComposition, AnimationDirection, AnimationDuration, AnimationFillMode,
      AnimationIterationCount, AnimationName, AnimationPlayState, AnimationRangeEnd,
 -    AnimationRangeStart, AnimationTimeline, ScrollAxis, TimelineName, TransitionBehavior,
-+    AnimationRangeStart, AnimationTimeline, InterestDelay, ScrollAxis, TimelineName,
-+    TransitionBehavior,
++    AnimationRangeStart, AnimationTimeline, AnimationTrigger, InterestDelay, ScrollAxis, TimelineName,
++    TransitionBehavior, TriggerActiveRangeEnd, TriggerActiveRangeStart,
      TransitionProperty, ViewTimelineInset, ViewTransitionClass, ViewTransitionName,
  };
  pub use self::background::{
@@ -18800,7 +19907,7 @@ diff -ruN a/values/specified/random.rs b/values/specified/random.rs
  }
 diff -ruN a/values/specified/text.rs b/values/specified/text.rs
 --- a/values/specified/text.rs	2026-11-11 19:55:57
-+++ b/values/specified/text.rs	2026-11-27 21:31:57
++++ b/values/specified/text.rs	2026-11-29 00:17:19
 @@ -25,6 +25,23 @@
  use style_traits::{CssWriter, ParseError, StyleParseErrorKind, ToCss};
  use style_traits::{KeywordsCollectFn, SpecifiedValueInfo};
@@ -18813,7 +19920,7 @@ diff -ruN a/values/specified/text.rs b/values/specified/text.rs
 +        use crate::values::generics::text::{TextFitKind, TextFitTarget};
 +        let kind = TextFitKind::parse(input)?;
 +        let target = input
-+            .try_parse(TextFitTarget::parse)
++            .try_parse(TextFitTarget::parse_keyword)
 +            .unwrap_or(TextFitTarget::Consistent);
 +        let limit = input
 +            .try_parse(|i| crate::values::specified::Percentage::parse_non_negative(context, i))
