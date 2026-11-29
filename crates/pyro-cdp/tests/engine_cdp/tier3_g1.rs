@@ -732,7 +732,10 @@ fn virtual_time_pause_holds_the_clock_and_timers_until_a_budget_advances_them() 
     let start = paused[1].as_f64().unwrap();
     assert!((now[0].as_f64().unwrap() - (start + 2000.0)).abs() < 1e-6, "exactly the budget passed: {now}");
     assert_eq!(now[1][0][0], "t1000", "{now}");
-    assert_eq!(now[1][0][1].as_f64(), Some((start + 1000.0).round()), "the timer ran at its virtual time: {now}");
+    // The page rounds with Math.round (halves go up) and `start` is not a whole number: compare the
+    // rounded value within a millisecond instead of repeating the page's rounding here.
+    let fired_at = now[1][0][1].as_f64().unwrap_or_else(|| panic!("{now}"));
+    assert!((fired_at - (start + 1000.0)).abs() <= 1.0, "the timer ran at its virtual time: {now}");
     assert_eq!(now[1].as_array().map(Vec::len), Some(1), "{now}");
     h.run_for(100);
     assert!(
