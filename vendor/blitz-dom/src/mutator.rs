@@ -2247,7 +2247,13 @@ impl<'doc> DocumentMutator<'doc> {
         let is_img = node.element_data().is_some_and(|e| e.name.local == local_name!("img"));
         // An image button (`<input type=image>`) shows its `alt` text while it has no image too.
         let shows_alt = is_img || node.element_data().is_some_and(crate::layout::replaced::is_image_input);
-        let usable = node.attr(attr.clone()).filter(|src| !src.is_empty()).is_some_and(|src| self.doc.resolve_url(src).is_some());
+        // pyro: a `srcset` is a pending request too (HTML "update the image data": an image whose
+        // `srcset` or `src` is set has a request, and is not broken while it is made; Chromium keeps
+        // the replaced box meanwhile), so an `<img srcset>` without `src` is no alt text box (WPT
+        // html/semantics/embedded-content/the-img-element/update-the-image-data
+        // `not-broken-while-load-task-scheduled`). (`<input type=image>` has no `srcset`.)
+        let usable = node.attr(attr.clone()).filter(|src| !src.is_empty()).is_some_and(|src| self.doc.resolve_url(src).is_some())
+            || (is_img && node.attr(local_name!("srcset")).is_some_and(|srcset| !srcset.trim().is_empty()));
         if shows_alt && node.element_data().is_some_and(|e| e.image_broken) && usable {
             let alt_children = std::mem::take(&mut self.doc.nodes[target_id].children);
             for child in alt_children {
