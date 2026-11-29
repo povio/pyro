@@ -40,6 +40,8 @@ use crate::zstd::Zstd;
 
 #[path = "websocket.rs"]
 pub mod websocket;
+#[path = "webtransport.rs"]
+pub mod webtransport;
 // Device Bound Session Credentials' requests (registration, refresh); the state is `crate::dbsc`.
 #[path = "dbsc_io.rs"]
 mod dbsc_io;
@@ -311,6 +313,7 @@ enum Cmd {
     Fetch(RequestId, Box<Request>, ResponseSink, Instant, Option<Staged>),
     Cancel(RequestId),
     WebSocket(Box<websocket::Start>),
+    WebTransport(Box<webtransport::Start>),
 }
 
 struct Inner {
@@ -1869,6 +1872,9 @@ fn io_main(mut rx: mpsc::UnboundedReceiver<Cmd>, shared: Arc<Shared>, cookies: A
                 }
                 Cmd::WebSocket(start) => {
                     tokio::task::spawn_local(io.clone().websocket(*start));
+                }
+                Cmd::WebTransport(start) => {
+                    tokio::task::spawn_local(io.clone().webtransport(*start));
                 }
                 Cmd::Cancel(id) => {
                     // Release the map borrow before awaiting task destruction.

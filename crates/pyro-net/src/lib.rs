@@ -14,6 +14,7 @@ pub mod cors;
 pub mod csp;
 pub mod data_url;
 mod h2_probe;
+mod h3wt;
 mod inflate;
 pub mod nel;
 pub mod nvs;
@@ -36,6 +37,9 @@ pub use client::set_idle_release;
 pub use client::websocket::{
     accept_key as websocket_accept_key, is_bad_port, WebSocketActivity, WebSocketHandle, WebSocketRequest, WsEvent,
     WsSink,
+};
+pub use client::webtransport::{
+    DatagramError as WebTransportDatagramError, WebTransportHandle, WebTransportRequest, WtEvent, WtSink, WtStats,
 };
 pub use client::{
     AuthChallenge, AuthDecision, InterceptDecision, Interceptor, NetActivity, NetClient, NetConfig, NetEvent,
