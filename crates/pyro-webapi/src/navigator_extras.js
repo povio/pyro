@@ -1,7 +1,8 @@
 // navigator.userAgentData, navigator.permissions, navigator.clipboard,
 // ClipboardItem and Notification for one realm, made on first use. `native` reads the page's
 // client hints, its context's permission table and clipboard:
-//   uaData() -> JSON {brands, fullVersionList, mobile, platform, ...}
+//   uaLow() -> {brands, mobile, platform} (the low-entropy client hints)
+//   uaHigh(names) -> the requested high-entropy hints the permissions policy lets this document see ({} when none)
 //   permissionState(name) -> 'granted' | 'denied' | 'prompt'
 //   watchPermissions(refresh): refresh() runs in a task after a permission
 //     change (once per realm, from the first status with a change listener)
@@ -17,7 +18,7 @@
   const O = Object;
   const freeze = O.freeze;
   const defineProperty = O.defineProperty;
-  const parse = JSON.parse;
+  const parse = JSON.parse;  // (clipboard contents only: client hints never pass through JSON in script)
   const stringify = JSON.stringify;
   const PromiseC = Promise;
   const DateC = Date;
@@ -36,16 +37,6 @@
   const ownTag = (o, name) => defineProperty(o, Symbol.toStringTag, { value: name, configurable: true });
   const iterable = (v) => v !== null && typeof v === 'object' && typeof v[Symbol.iterator] === 'function';
 
-  let uaJson = null;
-  let uaParsed = null;
-  const ua = () => {
-    const json = native.uaData();
-    if (json !== uaJson) {
-      uaJson = json;
-      uaParsed = parse(json);
-    }
-    return uaParsed;
-  };
   // Chrome returns fresh brand objects each time: a frozen array from
   // `brands`, a plain one from getHighEntropyValues.
   const brandList = (list) => list.map((b) => ({ brand: b.brand, version: b.version }));
@@ -55,13 +46,13 @@
       if (t !== token) throw illegal('NavigatorUAData');
     }
     get brands() {
-      return freeze(brandList(ua().brands));
+      return freeze(brandList(native.uaLow().brands));
     }
     get mobile() {
-      return ua().mobile;
+      return native.uaLow().mobile;
     }
     get platform() {
-      return ua().platform;
+      return native.uaLow().platform;
     }
     getHighEntropyValues(hints) {
       if (arguments.length === 0) {
@@ -70,24 +61,15 @@
       if (!iterable(hints)) {
         return rejected(new TypeErrorC("Failed to execute 'getHighEntropyValues' on 'NavigatorUAData': The provided value cannot be converted to a sequence."));
       }
-      const data = ua();
+      const data = native.uaLow();
       const values = { brands: this.brands, mobile: data.mobile, platform: data.platform };
       // UA Client Hints: the `ch-ua-high-entropy-values` policy-controlled feature gates everything but the
-      // low-entropy values (the requested hints are still read, so their conversion errors surface).
-      const highEntropy = native.policy('ch-ua-high-entropy-values');
-      for (const hint of hints) {
-        if (!highEntropy) { String(hint); continue; }
-        switch (String(hint)) {
-          case 'architecture': values.architecture = data.architecture; break;
-          case 'bitness': values.bitness = data.bitness; break;
-          case 'formFactors': values.formFactors = data.formFactors.slice(); break;
-          case 'fullVersionList': values.fullVersionList = brandList(data.fullVersionList); break;
-          case 'model': values.model = data.model; break;
-          case 'platformVersion': values.platformVersion = data.platformVersion; break;
-          case 'uaFullVersion': values.uaFullVersion = data.uaFullVersion; break;
-          case 'wow64': values.wow64 = data.wow64; break;
-        }
-      }
+      // low-entropy values. The hints are converted first (their conversion errors surface in order), then the
+      // native answers only the requested ones, and only if the policy allows: this script never held the rest.
+      const names = [];
+      for (const hint of hints) names[names.length] = String(hint);
+      const high = native.uaHigh(names);
+      for (const key of O.keys(high)) values[key] = high[key];
       // Chrome reports the keys in sorted order.
       const out = {};
       for (const key of O.keys(values).sort()) out[key] = values[key];
