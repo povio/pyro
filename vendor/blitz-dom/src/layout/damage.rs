@@ -997,12 +997,21 @@ impl BaseDocument {
             let Content::Items(items) = &style.get_counters().content else { return None };
             let [ContentItem::Image(image)] = &items.items[..] else { return None };
             match crate::util::unfiltered_image(image) {
-                StyloImage::Url(ComputedUrl::Valid(url, _)) => {
-                    Some((url.as_str().to_string(), crate::util::image_resolution(image)))
+                StyloImage::Url(ComputedUrl::Valid(url, modifiers)) => {
+                    // pyro: requested as its `url()` says: the style sheet it was written in as
+                    // referrer under that sheet's policy (`net::url_fetch_options`).
+                    let options = self.request_options(crate::net::url_fetch_options(
+                        modifiers.as_deref(),
+                        Some(&self.inline_urls),
+                        Some(&self.sheet_policies),
+                    ));
+                    Some((url.as_str().to_string(), crate::util::image_resolution(image), options))
                 }
                 _ => None,
             }
         });
+        let wanted_options = wanted.as_ref().map(|(_, _, options)| options.clone()).unwrap_or_default();
+        let wanted = wanted.map(|(url, density, _)| (url, density));
         // pyro: one gradient: the element shows it, as an image without a natural size.
         let gradient = node.primary_styles().is_some_and(|style| crate::util::content_gradient(&style).is_some())
             && matches!(element.special_data, SpecialElementData::None)
@@ -1016,7 +1025,7 @@ impl BaseDocument {
             node.mark_damaged();
             return;
         }
-        if element.content_image == wanted {
+        if element.content_image == wanted && element.content_image_options == wanted_options {
             return;
         }
         let had = element.content_image.is_some();
@@ -1032,11 +1041,12 @@ impl BaseDocument {
         let element = node.element_data_mut().unwrap();
         element.special_data = SpecialElementData::None;
         element.content_image = wanted.clone();
+        element.content_image_options = wanted_options.clone();
         node.clear_layout_cache();
         node.insert_damage(ALL_DAMAGE);
         node.mark_damaged();
         if let Some((url, _)) = wanted {
-            self.load_generated_image(node_id, &url);
+            self.load_generated_image(node_id, &url, &wanted_options);
         }
     }
 

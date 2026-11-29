@@ -81,8 +81,9 @@ impl PartialEq for CounterInputs {
 pub(crate) enum Piece {
     Text(String),
     /// An image's URL and its pixels per CSS px (an `image-set()` option's resolution, as the
-    /// bits of an `f32`: pieces are compared).
-    Image(String, u32),
+    /// bits of an `f32`: pieces are compared), and how it is requested: its `url()` modifiers and
+    /// the style sheet it was written in as referrer (`net::url_fetch_options`).
+    Image(String, u32, blitz_traits::net::FetchOptions),
 }
 
 /// The generated content of an element's `::after` (0) and `::before` (1), the pseudo-element
@@ -364,8 +365,20 @@ impl Walk {
                 }
                 ContentItem::Image(image) => {
                     // pyro: an `image-set()` is the option it selected.
-                    if let Image::Url(ComputedUrl::Valid(url, _)) = crate::util::unfiltered_image(image) {
-                        pieces.push(Piece::Image(url.as_str().to_string(), crate::util::image_resolution(image).to_bits()));
+                    if let Image::Url(ComputedUrl::Valid(url, modifiers)) = crate::util::unfiltered_image(image) {
+                        // (An inline sheet's `url()` leaves the referrer to the document; one of an
+                        // external or imported sheet is requested with that sheet as referrer and
+                        // under its policy, as a background image is.)
+                        let options = doc.request_options(crate::net::url_fetch_options(
+                            modifiers.as_deref(),
+                            Some(&doc.inline_urls),
+                            Some(&doc.sheet_policies),
+                        ));
+                        pieces.push(Piece::Image(
+                            url.as_str().to_string(),
+                            crate::util::image_resolution(image).to_bits(),
+                            options,
+                        ));
                     }
                 }
             }
@@ -500,25 +513,29 @@ impl BaseDocument {
 
 impl BaseDocument {
     /// Fetches the image of a generated `img` box (`content: url()`), as an `<img src>` loads.
-    pub(crate) fn load_generated_image(&mut self, node_id: NodeId, url: &str) {
-        if let Some(image) = self.image_cache.get(url) {
+    /// pyro: `options`: how its `content: url()` asks for it (`net::url_fetch_options`: the sheet
+    /// it was written in as referrer, with that sheet's policy), kept apart from the same URL
+    /// requested otherwise (its cache key), as a background image is.
+    pub(crate) fn load_generated_image(&mut self, node_id: NodeId, url: &str, options: &blitz_traits::net::FetchOptions) {
+        let key = options.cache_key(url);
+        if let Some(image) = self.image_cache.get(&key) {
             let image = Box::new(image.clone());
             if let Some(element) = self.nodes[node_id].element_data_mut() {
                 element.special_data = SpecialElementData::Image(image);
             }
             return;
         }
-        if let Some(waiting) = self.pending_images.get_mut(url) {
+        if let Some(waiting) = self.pending_images.get_mut(&key) {
             waiting.push((node_id, ImageType::Image));
             return;
         }
         let Ok(parsed) = url::Url::parse(url) else {
             return;
         };
-        self.pending_images.insert(url.to_string(), vec![(node_id, ImageType::Image)]);
+        self.pending_images.insert(key, vec![(node_id, ImageType::Image)]);
         let doc_id = self.id();
         let mut request = self.build_request(parsed);
-        request.options.destination = blitz_traits::net::Destination::Image;
+        request.options = options.clone().for_destination(blitz_traits::net::Destination::Image);
         self.net_provider.fetch(
             doc_id,
             request,
@@ -527,7 +544,7 @@ impl BaseDocument {
                 doc_id,
                 None,
                 self.shell_provider.clone(),
-                ImageHandler::new(ImageType::Image, &self.raster_budget).document(&self.url),
+                ImageHandler::new(ImageType::Image, &self.raster_budget).options(options.clone()).document(&self.url),
             ),
         );
     }

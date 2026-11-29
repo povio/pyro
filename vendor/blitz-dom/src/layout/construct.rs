@@ -1480,10 +1480,11 @@ fn sync_generated_children(
                 let child = &doc.nodes[child];
                 match piece {
                     Piece::Text(text) => child.text_data().is_some_and(|data| data.content == *text),
-                    Piece::Image(url, density) => child.element_data().is_some_and(|element| {
+                    Piece::Image(url, density, options) => child.element_data().is_some_and(|element| {
                         element.name.local == local_name!("img")
                             && element.attr(local_name!("src")) == Some(url.as_str())
                             && element.content_image.as_ref().is_some_and(|(_, d)| d.to_bits() == *density)
+                            && element.content_image_options == *options
                     }),
                 }
             })
@@ -1509,7 +1510,7 @@ fn sync_generated_children(
     for piece in pieces {
         let child = match piece {
             Piece::Text(text) => doc.create_text_node(text),
-            Piece::Image(url, density) => {
+            Piece::Image(url, density, options) => {
                 let src = crate::node::Attribute {
                     name: QualName::new(None, ns!(), local_name!("src")),
                     value: url.clone(),
@@ -1534,8 +1535,9 @@ fn sync_generated_children(
                 }
                 if let Some(element) = doc.nodes[child].element_data_mut() {
                     element.content_image = Some((url.clone(), f32::from_bits(*density)));
+                    element.content_image_options = options.clone();
                 }
-                doc.load_generated_image(child, url);
+                doc.load_generated_image(child, url, options);
                 child
             }
         };

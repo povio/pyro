@@ -152,6 +152,10 @@ pub struct ElementData {
     /// of a generated `img` box (`content: url()` of `::before`/`::after`), or of an element
     /// whose own `content` is one image (it is laid out as an `<img>` of it).
     pub content_image: Option<(String, f32)>,
+    /// pyro: how [`Self::content_image`] was requested: the `url()` modifiers of its `content`
+    /// and the style sheet it was written in as referrer (CSS Values 5 § 4.5.4, Blink
+    /// `CSSImageValue::PrepareFetch`); the defaults for the document's own CSS.
+    pub(crate) content_image_options: blitz_traits::net::FetchOptions,
     pub(crate) source_image_request: Option<Box<(String, blitz_traits::net::FetchOptions)>>,
     /// pyro: an `<img>` whose image failed to load (or has no source) and that has non-empty
     /// `alt` text: it represents its alt text, laid out as a non-replaced box holding it
@@ -527,6 +531,7 @@ impl Clone for ElementData {
             list_style_images: self.list_style_images.clone(),
             shape_images: self.shape_images.clone(),
             content_image: self.content_image.clone(),
+            content_image_options: self.content_image_options.clone(),
             source_image_request: self.source_image_request.clone(),
             image_broken: self.image_broken,
             image_failed: self.image_failed,
@@ -674,6 +679,7 @@ impl ElementData {
             list_style_images: ThinVec::new(),
             shape_images: ThinVec::new(),
             content_image: None,
+            content_image_options: Default::default(),
             source_image_request: None,
             image_broken: false,
             image_failed: false,

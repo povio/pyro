@@ -247,7 +247,16 @@ impl LayoutBodyKey {
             SubresourceKind::CorsImage => SubresourceKind::Image,
             other => other,
         };
-        LayoutBodyKey { document: document.to_owned(), url: url.to_owned(), options: options.clone(), destination }
+        let mut options = options.clone();
+        // pyro: a font is one body per document and URL, whichever style sheet's `@font-face`
+        // asked for it: its request carries that sheet as referrer under its policy, which the
+        // request makes and the key leaves out (the page's font lookups, `font_load` and
+        // `font_bytes`, name the font by its URL), as Chrome's font cache is by URL.
+        if destination == SubresourceKind::Font {
+            options.referrer = None;
+            options.referrer_policy = None;
+        }
+        LayoutBodyKey { document: document.to_owned(), url: url.to_owned(), options, destination }
     }
     pub fn document(&self) -> &str {
         &self.document

@@ -2302,6 +2302,16 @@ impl Node {
         /// property's value (`property` is its name): the declarations of a
         /// shorthand's longhands (`overflow`), or the longhand's.
         fn parse_svg_presentation_attr(property: &str, value: &str) -> Vec<PropertyDeclaration> {
+            parse_presentation_attr_with(property, value, &crate::url::DocumentUrl::default().url_extra_data())
+        }
+
+        /// pyro: [`parse_svg_presentation_attr`] with the URL data its `url()`s are written with
+        /// (the style sheet each one remembers as its request's referrer).
+        fn parse_presentation_attr_with(
+            property: &str,
+            value: &str,
+            url_data: &style::stylesheets::UrlExtraData,
+        ) -> Vec<PropertyDeclaration> {
             use style::properties::{PropertyId, SourcePropertyDeclaration, parse_one_declaration_into};
             use style::stylesheets::{CssRuleType, Origin};
             use style_traits::ParsingMode;
@@ -2315,7 +2325,7 @@ impl Node {
                 property,
                 value,
                 Origin::Author,
-                &crate::url::DocumentUrl::default().url_extra_data(),
+                url_data,
                 None,
                 // A number is a length in user units (CSS px), as Gecko parses
                 // presentation attributes.
@@ -3038,7 +3048,19 @@ impl Node {
                     let mut css = String::from("url(");
                     let _ = cssparser::serialize_string(url.as_str(), &mut css);
                     css.push(')');
-                    for decl in parse_svg_presentation_attr("background-image", &css) {
+                    // The `url()` is the document's own CSS (HTML "the page": the attribute is
+                    // the document's), so its image is requested with the document as referrer
+                    // under its policy: parsed with the document's own URL data object, which
+                    // `net::url_fetch_options` knows by identity, not with a placeholder.
+                    let decls = match &self.tree().inline_url_data {
+                        Some(own) => parse_presentation_attr_with(
+                            "background-image",
+                            &css,
+                            &style::stylesheets::UrlExtraData(own.clone()),
+                        ),
+                        None => parse_svg_presentation_attr("background-image", &css),
+                    };
+                    for decl in decls {
                         push_style(decl);
                     }
                 }

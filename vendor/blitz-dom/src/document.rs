@@ -996,6 +996,7 @@ impl BaseDocument {
         // `quirks-mode-stylesheet-dynamic-add-001`).
         let stylist = Stylist::new(device, if nodes.quirks_mode { QuirksMode::Quirks } else { QuirksMode::NoQuirks });
         nodes.base_url = without_fragment(base_url.as_str()).to_owned();
+        nodes.inline_url_data = Some(base_url.inline_url_data().clone());
 
         let net_provider = config
             .net_provider
@@ -1286,6 +1287,7 @@ impl BaseDocument {
         self.stylist.device_mut().set_document_url(self.fragment_document.as_ref().unwrap_or(&self.url).inline_url_data().clone());
         crate::net::adopt_inline(&self.inline_urls, self.url.inline_url_data());
         self.nodes.base_url = without_fragment(self.url.as_str()).to_owned();
+        self.nodes.inline_url_data = Some(self.url.inline_url_data().clone());
     }
 
     /// The base url used for resolving linked resources (stylesheets, images, fonts, etc)
@@ -2398,7 +2400,7 @@ impl BaseDocument {
                 }
             }
             if let Some((url, _)) = &element.content_image {
-                out.push((url.clone(), Default::default()));
+                out.push((url.clone(), element.content_image_options.clone()));
             }
             for slot in element
                 .background_images
@@ -2459,6 +2461,16 @@ impl BaseDocument {
             options.client = self.request_client();
         }
         options
+    }
+
+    /// pyro: where this document's `@font-face` rules were written, for their requests
+    /// (`net::FontOrigin`).
+    pub(crate) fn font_origin(&self) -> crate::net::FontOrigin {
+        crate::net::FontOrigin {
+            inline: Some(self.inline_urls.clone()),
+            policies: self.sheet_policies.clone(),
+            client: self.request_client(),
+        }
     }
 
     /// pyro: the client this document's requests with other than the defaults name: its frame's
@@ -2597,6 +2609,7 @@ impl BaseDocument {
             self.stylesheet_generation += 1;
         }
         self.remove_shadow_stylesheet(node_id);
+        let font_origin = self.font_origin();
         if let Some(host) = host {
             crate::net::fetch_font_face(
                 self.tx.clone(),
@@ -2609,6 +2622,7 @@ impl BaseDocument {
                 self.abort_signal.as_ref(),
                 Some(self.stylist.device()),
                 Some(&mut self.pending_fonts),
+                &font_origin,
             );
             let element = &mut self.nodes[node_id].element_data_mut().unwrap();
             element.special_data = SpecialElementData::Stylesheet(stylesheet.clone());
@@ -2634,6 +2648,7 @@ impl BaseDocument {
             self.abort_signal.as_ref(),
             Some(self.stylist.device()),
             Some(&mut self.pending_fonts),
+            &font_origin,
         );
 
         // Store data on element
@@ -3355,7 +3370,12 @@ impl BaseDocument {
                         continue;
                     }
                     // pyro: the image of its `content: url()` stands for its own (`src`, `poster`).
-                    if element.content_image.as_ref().is_some_and(|(content, _)| content != url) {
+                    // (`url` is the request's key: its URL when asked for with the defaults.)
+                    if element
+                        .content_image
+                        .as_ref()
+                        .is_some_and(|(content, _)| element.content_image_options.cache_key(content) != url)
+                    {
                         continue;
                     }
                     // pyro: an `<object>` shows only some images (`replaced::object_shows_image`).

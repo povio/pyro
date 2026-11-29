@@ -344,8 +344,11 @@ impl PageFetcher {
         options.client.get_or_insert_with(|| self.client.clone());
         // pyro: the same request's key in the requesting document's layout bodies (its own fetch).
         let key = self.key(&url, &source);
-        options.referrer.clone_from(&key.options().referrer);
-        options.referrer_policy = key.options().referrer_policy.as_deref().and_then(pyro_net::ReferrerPolicy::parse);
+        // (A font's key leaves its referrer and policy out, `LayoutBodyKey::new`: its request keeps its own.)
+        if kind != ResourceKind::Font {
+            options.referrer.clone_from(&key.options().referrer);
+            options.referrer_policy = key.options().referrer_policy.as_deref().and_then(pyro_net::ReferrerPolicy::parse);
+        }
         // A closed loop drops `done`: the render stops waiting at its deadline.
         let request = CaptureRequest {
             page,

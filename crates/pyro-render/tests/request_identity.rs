@@ -313,6 +313,45 @@ fn an_external_sheet_at_the_documents_url_is_still_the_referrer() {
     assert_eq!(of("s.png"), None, "a style attribute's plain url() is a default request: {referrers:?}");
 }
 
+/// The requests a style sheet makes other than by a `background-image`: the image of a `content:
+/// url()` and an `@font-face` font have the sheet as their referrer (WPT referrer-policy/
+/// css-integration/{image,font-face}/external-stylesheet); the same `content: url()` of the
+/// document's own CSS and `<body background>` (a presentation attribute, the document's own) leave
+/// the referrer to the document: they are default requests, which a `<body background>` was not
+/// (it had a placeholder `data:` URL as its sheet, which no referrer can come from).
+#[test]
+fn content_images_and_fonts_have_their_sheet_as_referrer_and_the_body_background_the_document() {
+    let recorder = Arc::new(Recorder::default());
+    let fetcher: Arc<dyn Fetcher> = Arc::new(Shared(recorder.clone()));
+    let mut sheets = std::collections::HashMap::new();
+    sheets.insert(
+        "S".to_owned(),
+        "#g::before { content: url(\"http://test/gen.png\") }\
+         @font-face { font-family: F; src: url(\"http://test/f.woff\") }"
+            .to_owned(),
+    );
+    let snapshot = Snapshot {
+        html: "<!doctype html><link rel=stylesheet href='http://sheets.test/dir/s.css' data-pyro-sheet=S>\
+               <style>#i::before { content: url(\"i.png\") }</style>\
+               <body background='http://test/body.png'><div id=g></div><div id=i></div>"
+            .into(),
+        base_url: "http://test/doc.html".into(),
+        sheets,
+        width: 100,
+        height: 50,
+        device_scale_factor: 1.0,
+        ..Default::default()
+    };
+    Renderer::new().render(&snapshot, Area::Viewport, Backend::Cpu, &fetcher).unwrap();
+    let referrers = recorder.2.lock().unwrap().clone();
+    let of = |name: &str| referrers.iter().find(|(url, _)| url.ends_with(name)).map(|(_, r)| r.clone());
+    let sheet = Some(Some("http://sheets.test/dir/s.css".to_owned()));
+    assert_eq!(of("gen.png"), sheet, "content: url() of an external sheet: the sheet: {referrers:?}");
+    assert_eq!(of("f.woff"), sheet, "@font-face of an external sheet: the sheet: {referrers:?}");
+    assert_eq!(of("i.png"), None, "content: url() of the document's own CSS: a default request: {referrers:?}");
+    assert_eq!(of("body.png"), None, "<body background>: a default request, the document's: {referrers:?}");
+}
+
 /// Serves `a.css` as redirected to `http://elsewhere.test/dir/a.css`, whose body imports
 /// `b.css`; records every URL asked for.
 #[derive(Default)]
