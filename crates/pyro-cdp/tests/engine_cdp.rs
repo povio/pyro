@@ -8322,7 +8322,8 @@ mod screenshot {
                     let path = text.split_whitespace().nth(1).unwrap_or("/").to_owned();
                     *counter.lock().unwrap().entry(path.clone()).or_default() += 1;
                     let (kind, body) = match path.as_str() {
-                        // The imports that never answer (for the test's length).
+                        // The imports that never answer, whichever request (for the test's length): a sheet that
+                        // stays in the layout (a media that stops applying) must not be asked for again by it either.
                         p if p.starts_with("/hang") => {
                             std::thread::sleep(Duration::from_secs(30));
                             ("text/css", ".x { color: red }".to_owned())
@@ -8396,6 +8397,8 @@ mod screenshot {
             settled(&mut h, mutation);
             let shot = h.call(Some(&session), "Page.captureScreenshot", json!({}));
             assert!(shot["result"]["data"].as_str().is_some_and(|d| !d.is_empty()), "{mutation}: {shot}");
+            // The layout, which meets the import in the sheet's text, does not ask for it again.
+            assert_eq!(hits.lock().unwrap()[import], 1, "{mutation}: one request for the import");
         }
         // A body that arrives late is not applied to the newer sheet: the link is repointed while its import
         // is in flight; the old import answers (red) after the new sheet (green) applied.
@@ -8417,6 +8420,96 @@ mod screenshot {
         h.run_for(200);
         assert_eq!(run(&mut h, "getComputedStyle(document.getElementById('x')).color"), json!("rgb(0, 128, 0)"), "the late body of the old import");
         assert_eq!(h.browser.host().pending_layout_loads(), 0);
+    }
+
+    /// Two imports of one key (the same URL, the same parent) that the server answers differently (one
+    /// with CSS, one with 404, in either order) leave the sheet rendered: the request that does not own the
+    /// layout's mark neither fails nor releases the owner's, and the CSS body is taken whichever came first.
+    #[test]
+    fn two_identical_imports_with_different_answers_render_the_sheet() {
+        use std::collections::HashMap;
+        use std::io::{Read, Write};
+        use std::sync::{Arc, Mutex};
+        let hits: Arc<Mutex<HashMap<String, usize>>> = Arc::default();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let counter = hits.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let counter = counter.clone();
+                std::thread::spawn(move || {
+                    let mut request = Vec::new();
+                    let mut chunk = [0; 1024];
+                    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match stream.read(&mut chunk) {
+                            Ok(n) if n > 0 => request.extend_from_slice(&chunk[..n]),
+                            _ => return,
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&request).into_owned();
+                    let path = text.split_whitespace().nth(1).unwrap_or("/").to_owned();
+                    let nth = {
+                        let mut hits = counter.lock().unwrap();
+                        let n = hits.entry(path.clone()).or_default();
+                        *n += 1;
+                        *n
+                    };
+                    let (status, kind, body) = match (path.as_str(), nth) {
+                        // CSS first (slow), 404 second (at once), and the reverse.
+                        ("/diff-a.css", 1) => {
+                            std::thread::sleep(Duration::from_millis(400));
+                            ("200 OK", "text/css", ".x { color: green }".to_owned())
+                        }
+                        ("/diff-a.css", _) => ("404 Not Found", "text/plain", String::new()),
+                        ("/diff-b.css", 1) => ("404 Not Found", "text/plain", String::new()),
+                        ("/diff-b.css", _) => {
+                            std::thread::sleep(Duration::from_millis(400));
+                            ("200 OK", "text/css", ".x { color: green }".to_owned())
+                        }
+                        (p, _) if p.starts_with("/doc-") => {
+                            let css = &p["/doc-".len()..];
+                            (
+                                "200 OK",
+                                "text/html",
+                                format!(
+                                    "<!doctype html><style>@import url(/{css});</style><style>@import url(/{css});</style><p class=x id=x>x</p>"
+                                ),
+                            )
+                        }
+                        _ => ("404 Not Found", "text/plain", String::new()),
+                    };
+                    let head = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.write_all(body.as_bytes());
+                });
+            }
+        });
+        let mut h = Harness::new();
+        h.page("Page.enable", json!({}));
+        let session = h.session.clone();
+        for css in ["diff-a.css", "diff-b.css"] {
+            h.page("Page.navigate", json!({"url": format!("http://{address}/doc-{css}")}));
+            let deadline = Instant::now() + Duration::from_secs(10);
+            // Both answered, and the layout settled on what it has.
+            while hits.lock().unwrap().get(&format!("/{css}")).copied().unwrap_or(0) < 2 {
+                assert!(Instant::now() < deadline, "{css}: the two imports were not both requested");
+                h.run_for(10);
+            }
+            let colour = loop {
+                let r = h.call(Some(&session), "Runtime.evaluate", json!({"expression": "getComputedStyle(document.getElementById('x')).color", "returnByValue": true}));
+                let colour = r["result"]["result"]["value"].clone();
+                if colour == json!("rgb(0, 128, 0)") || Instant::now() > deadline {
+                    break colour;
+                }
+                h.run_for(20);
+            };
+            assert_eq!(colour, json!("rgb(0, 128, 0)"), "{css}: the sheet the page accepted renders");
+            assert_eq!(h.browser.host().pending_layout_loads(), 0, "{css}");
+        }
     }
 
     /// An import answered with another type than CSS is requested once (the page's request, which the

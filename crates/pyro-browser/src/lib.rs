@@ -1979,7 +1979,9 @@ impl Browser {
         // script that measures right after the document's load sees the layout with the body, not
         // one that still waits for a second request (an `@import` a frame's layout reached before
         // the import event did).
-        if p.frames.layout_bodies.start(&key) || p.frames.layout_bodies.pending(&key) {
+        // (A key whose mark was failed while its request went on, a sheet whose media stopped applying, takes
+        // the body when it comes.)
+        if p.frames.layout_bodies.start(&key) || p.frames.layout_bodies.pending(&key) || p.frames.layout_bodies.restart_failed(&key).is_some() {
             p.frames.layout_bodies.finish(key, body);
         }
     }
