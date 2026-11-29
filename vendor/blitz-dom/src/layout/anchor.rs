@@ -429,8 +429,13 @@ impl BaseDocument {
     /// that sits in its layout subtree is laid out relative to `container` (css-position-3 §3).
     fn unhoisted_containing_block(&self, current: &Node, container: &Node) -> Option<crate::NodeId> {
         if current.oof_containing_block.get().is_some() { return None; }
+        // The root's own pass is the initial containing block's: it claims every absolute and fixed box left
+        // over, whatever the root element's own `position` (taffy `perform_oof_layout`, `ContainingBlockClaims::ALL`).
+        // Without this, an anchor of the root pass that sits below an in-flow `body` was measured through
+        // `body`'s offset (its margin) on the first layout: `left: anchor(right)` came out 8px too far (WPT
+        // `at-position-try-cssom`, `anchor-position-top-layer-007`).
         let claims = taffy::CoreStyle::is_containing_block(&container.layout_style());
-        if !claims.for_position(current.taffy_position()) { return None; }
+        if !claims.for_position(current.taffy_position()) && container.parent != Some(self.root_node().id) { return None; }
         let mut at = current.layout_parent.get();
         for _ in 0..self.nodes.len() {
             let id = at?;

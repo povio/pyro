@@ -7027,7 +7027,9 @@ impl Layout {
                     self.style.computed_value(dom, el, min).is_some_and(|v| !matches!(v.as_str(), "0px" | "auto"))
                         || self.style.computed_value(dom, el, max).is_some_and(|v| v != "none")
                 };
-                if !self.style.style_overridden() && (self.is_flex_item(dom, el) || constrained()) {
+                // (a fallback option may swap or resize it: the renderer's used size)
+                let try_fallbacks = || matches!(self.position_of(dom, el), Position::Absolute | Position::Fixed) && self.has_position_try_fallbacks(dom, el);
+                if !self.style.style_overridden() && (self.is_flex_item(dom, el) || constrained() || try_fallbacks()) {
                     if let Some(used) = self.synced_geometry_source(dom)
                         .and_then(|source| source.resolved_style_value(crate::snapshot::render_key(el), name))
                         .filter(|value| value.ends_with("px"))
@@ -7049,7 +7051,10 @@ impl Layout {
         // pyro: an `auto` or percentage margin of a rendered box resolves to its used value (Blink
         // reports the used margin then; WPT css-flexbox `auto-margins-001`)
         if let (Some(side), Some(value)) = (margin_side(name), declared.as_deref()) {
-            if value == "auto" || value.contains('%') || value.contains('(') {
+            // (and a margin of a box with `position-try-fallbacks`: the option in use may have changed it, WPT
+            // `position-try-004`)
+            if value == "auto" || value.contains('%') || value.contains('(')
+                || (matches!(self.position_of(dom, el), Position::Absolute | Position::Fixed) && self.has_position_try_fallbacks(dom, el)) {
                 // An `auto` margin of a position-area / anchor-center box with a valid anchor is 0.
                 if value == "auto" && matches!(self.position_of(dom, el), Position::Absolute | Position::Fixed) {
                     let zero = self.synced_geometry_source(dom)
@@ -7212,8 +7217,12 @@ impl Layout {
     fn resolved_value(&self, dom: &Dom, el: NodeId, name: &str, value: &str, zoom: f32) -> Option<String> {
         let position = || self.position_of(dom, el);
         match name {
-            "min-width" | "min-height" | "max-width" | "max-height" if value.contains("anchor-size(") => {
-                self.synced_geometry_source(dom)?.resolved_style_value(crate::snapshot::render_key(el),name)
+            // (a box with `position-try-fallbacks` reports the sizes of the option in use: `flip-start` swaps the
+            // `min-*`/`max-*` pairs and an `@position-try` rule may set them)
+            "min-width" | "min-height" | "max-width" | "max-height"
+                if value.contains("anchor-size(")
+                    || (matches!(position(), Position::Absolute | Position::Fixed) && self.has_position_try_fallbacks(dom, el)) => {
+                self.synced_geometry_source(dom)?.resolved_style_value(crate::snapshot::render_key(el),name).filter(|used| !used.is_empty())
             }
             "min-width" | "min-height" if value == "auto" => {
                 // The box's parent: display:contents ancestors generate none.
