@@ -456,7 +456,10 @@ pub(crate) fn schedule_focus_fixup(page: &Rc<PageDom>) {
 /// Elements that take typed text (text controls, editable content): mouse
 /// focus on them still matches `:focus-visible`, as in Chrome.
 fn takes_typed_text(dom: &Dom, el: NodeId) -> bool {
-    is_text_control(dom, el) || crate::editing::editing_host(dom, el).is_some()
+    // (A range or color input is no text field: a press on it leaves no `:focus-visible` ring, as in
+    // Chrome; WPT css/selectors `focus-visible-003`, `-004`.)
+    (is_text_control(dom, el) && !matches!(dom.input_type(el), Ok(InputType::Range | InputType::Color)))
+        || crate::editing::editing_host(dom, el).is_some()
 }
 
 /// Whether `select` is a listbox (display size above 1) of base appearance (`appearance:
