@@ -774,11 +774,19 @@ fn respond_head(job: &mut FetchJob, info: &crate::response::RespondInfo, relay: 
     if navigation && kind != ResponseKind::OpaqueRedirect {
         url = None;
     }
-    let (mime, charset) = headers
+    let (mut mime, mut charset) = headers
         .get(pyro_net::http::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .map(pyro_net::parse_content_type)
         .unwrap_or_default();
+    // A navigation's document is of the type the network decided for the internal response (which
+    // may carry two `Content-Type` lines), not of the first of them.
+    if navigation {
+        if let Some((internal_mime, internal_charset)) = &info.internal_mime {
+            mime = internal_mime.clone();
+            charset = internal_charset.clone();
+        }
+    }
     let head = ResponseHead {
         url: url.unwrap_or_else(|| request.url.clone()),
         status,

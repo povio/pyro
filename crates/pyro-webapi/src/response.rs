@@ -576,6 +576,9 @@ pub(crate) struct RespondInfo {
     /// which the worker's own fetch applied already. `None` for a response a script made or a cache
     /// returned (it has no other list than `headers`).
     pub internal_headers: Option<Vec<(String, String)>>,
+    /// The MIME type and charset the network decided for the internal response (a response with two
+    /// `Content-Type` lines has one of them, not the two joined): what the navigation's document is.
+    pub internal_mime: Option<(String, Option<String>)>,
 }
 
 /// "ok", "not-response", "error" (a network error) or "used" (its body was used): Service Worker
@@ -605,6 +608,7 @@ pub(crate) fn respond_info(s: &Scope<'_>, response: Value<'_>) -> Option<Respond
         source: network_source(response, s),
         opaque_with_bytes: d.origin == Origin::Network && d.head.kind == ResponseKind::Opaque && !d.body.no_bytes(),
         redirected: redirected_of(&d),
+        internal_mime: d.native_headers.then(|| (d.head.mime.clone(), d.head.charset.clone())),
         internal_headers: d.native_headers.then(|| {
             d.head
                 .headers
