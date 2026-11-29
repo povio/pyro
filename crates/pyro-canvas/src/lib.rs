@@ -270,6 +270,10 @@ pub struct Surface {
     /// outermost first. The fields above are the innermost layer's (transparent black when
     /// it starts), so every draw goes to the open layer without the callers knowing.
     layers: Vec<(Option<Bitmap>, Option<Box<Batch>>)>,
+    /// pyro: `getContext('2d', {alpha: false})` (HTML "opaque" canvas): the bitmap starts as opaque
+    /// black, `clearRect` and `reset()` leave opaque black, and no draw makes a pixel transparent
+    /// ([`Surface::force_opaque`]). A layer `beginLayer` opens is transparent as always.
+    opaque: bool,
 }
 
 /// Bytes of the process's live [`Bitmap`]s: surfaces' bitmaps and every
@@ -365,7 +369,41 @@ pub fn valid_size(width: u32, height: u32) -> bool {
 
 impl Surface {
     pub fn new(width: u32, height: u32) -> Surface {
-        Surface { width, height, pixmap: None, batch: None, generation: 0, straight: None, layers: Vec::new() }
+        Surface { width, height, pixmap: None, batch: None, generation: 0, straight: None, layers: Vec::new(), opaque: false }
+    }
+
+    /// Makes the surface opaque: its context was created with `alpha: false`. Called before
+    /// anything is drawn; the bitmap is opaque black from now on.
+    pub fn set_opaque(&mut self) {
+        self.opaque = true;
+        let _ = self.reserve();
+    }
+
+    /// Whether the context was created with `alpha: false`.
+    pub fn is_opaque(&self) -> bool {
+        self.opaque
+    }
+
+    /// Opaque black, premultiplied: what an opaque canvas starts and clears to.
+    fn opaque_black(pixmap: &mut Pixmap) {
+        for pixel in pixmap.data_as_u8_slice_mut().chunks_exact_mut(4) {
+            pixel.copy_from_slice(&[0, 0, 0, 255]);
+        }
+    }
+
+    /// An opaque canvas's bitmap after a draw that may have made pixels transparent (`copy`,
+    /// `destination-out`, `clearRect`, `putImageData`): what is left is what shows over black
+    /// (the premultiplied colour), as Chromium's opaque surfaces keep it. Nothing for other canvases
+    /// and for a layer (transparent until `endLayer` draws it).
+    fn force_opaque(&mut self) {
+        if !self.opaque || !self.layers.is_empty() {
+            return;
+        }
+        if let Some(pixmap) = self.pixmap.as_mut().and_then(|b| Arc::get_mut(&mut b.pixmap)) {
+            for pixel in pixmap.data_as_u8_slice_mut().chunks_exact_mut(4) {
+                pixel[3] = 255;
+            }
+        }
     }
 
     pub fn width(&self) -> u32 {
@@ -378,7 +416,9 @@ impl Surface {
 
     /// Whether the bitmap exists (something was drawn or written).
     pub fn is_allocated(&self) -> bool {
-        self.pixmap.is_some()
+        // (An opaque canvas shows black before anything is drawn.)
+        self.opaque
+            || self.pixmap.is_some()
             || self.batch.as_ref().is_some_and(|b| b.ops > 0)
             || self.layers.iter().any(|(pixmap, _)| pixmap.is_some())
     }
@@ -426,6 +466,10 @@ impl Surface {
         self.straight = None;
         self.layers.clear();
         self.generation += 1;
+        // An opaque canvas is opaque black again.
+        if self.opaque {
+            let _ = self.reserve();
+        }
     }
 
     fn drawable(&self) -> Option<(u16, u16)> {
@@ -450,7 +494,15 @@ impl Surface {
         if !unique {
             let pixmap = match &self.pixmap {
                 Some(shared) => Pixmap::clone(&shared.pixmap),
-                None => Pixmap::new(w, h),
+                None => {
+                    let mut pixmap = Pixmap::new(w, h);
+                    // An opaque canvas starts as opaque black; what is drawn composites over it.
+                    // (Not a layer, which `beginLayer` opens transparent.)
+                    if self.opaque && self.layers.is_empty() {
+                        Self::opaque_black(&mut pixmap);
+                    }
+                    pixmap
+                }
             };
             self.pixmap = Some(Bitmap::new(pixmap)?);
         }
@@ -468,6 +520,8 @@ impl Surface {
             }
             batch.ctx.reset();
             batch.ops = 0;
+            // (Source-over onto opaque black stays opaque, but for the rounding of the blend.)
+            self.force_opaque();
         }
         self.batch = Some(batch);
     }
@@ -678,11 +732,18 @@ impl Surface {
                 batch.ctx.reset();
                 batch.ops = 0;
             }
+            let opaque = self.opaque && self.layers.is_empty();
             match self.pixmap.as_mut().and_then(|b| Arc::get_mut(&mut b.pixmap)) {
+                Some(pixmap) if opaque => Self::opaque_black(pixmap),
                 Some(pixmap) => pixmap.data_as_u8_slice_mut().fill(0),
                 // Shared with a snapshot: no bitmap reads as transparent
-                // black, and the next draw allocates a new one.
-                None => self.pixmap = None,
+                // black, and the next draw allocates a new one (an opaque canvas's, at once).
+                None => {
+                    self.pixmap = None;
+                    if opaque {
+                        let _ = self.reserve();
+                    }
+                }
             }
             self.changed();
             return;
@@ -695,6 +756,8 @@ impl Surface {
         let mask = self.clip_mask(clip);
         let Some(pixmap) = self.pixmap_mut() else { return };
         composite::clear(pixmap.data_as_u8_slice_mut(), &coverage, mask.as_deref());
+        // (An opaque canvas clears to opaque black: the premultiplied colour is 0 there.)
+        self.force_opaque();
         self.changed();
     }
 
@@ -767,6 +830,7 @@ impl Surface {
             dst.copy_from_slice(src);
             premultiply(dst);
         }
+        self.force_opaque();
         self.changed();
     }
 
@@ -850,6 +914,7 @@ impl Surface {
             composite::apply(pixmap.data_as_u8_slice_mut(), &shadow, alpha, op, mask.as_deref());
         }
         composite::apply(pixmap.data_as_u8_slice_mut(), source.data_as_u8_slice(), alpha, op, mask.as_deref());
+        self.force_opaque();
         self.changed();
     }
 

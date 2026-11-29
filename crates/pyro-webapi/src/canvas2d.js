@@ -665,13 +665,14 @@
   // CanvasRenderingContext2DSettings converted member by member in
   // dictionary order (alpha, colorSpace, colorType, desynchronized,
   // willReadFrequently): the color space, followed by " float16" for
-  // colorType "float16". A DOMString conversion of a Symbol throws TypeError.
+  // colorType "float16" and " opaque" for alpha false. A DOMString conversion of a Symbol throws TypeError.
   function contextSettings(options) {
     // getContext's options is `any`: a value that is not an object (false, 123, 'test', a
     // Symbol) gives the default settings, as Chromium converts it, not a TypeError (WPT
     // 2d.canvas.context.extraargs.{create,cache}).
     const d = options !== null && (typeof options === 'object' || typeof options === 'function') ? options : {};
-    void !!d.alpha;
+    // `alpha` (default true): false makes an opaque canvas, the word " opaque" of the result.
+    const alpha = d.alpha === undefined ? true : !!d.alpha;
     const raw = d.colorSpace;
     const space = raw === undefined ? 'srgb' : `${raw}`;
     if (!COLOR_SPACES.includes(space)) throw new TypeErrorC(`The provided value '${space}' is not a valid enum value of type PredefinedColorSpace.`);
@@ -680,7 +681,7 @@
     if (type !== 'unorm8' && type !== 'float16') throw new TypeErrorC(`The provided value '${type}' is not a valid enum value of type CanvasColorType.`);
     void !!d.desynchronized;
     void !!d.willReadFrequently;
-    return type === 'float16' ? `${space} float16` : space;
+    return (type === 'float16' ? `${space} float16` : space) + (alpha ? '' : ' opaque');
   }
   function colorSpace(settings) {
     const o = dict(settings);
