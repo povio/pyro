@@ -54,6 +54,10 @@ impl Matcher {
 /// One parsed header: the enforced or the report-only one.
 pub struct ConnectionAllowlist {
     matchers: Vec<Matcher>,
+    /// What each matcher was made from (`o` for `response-origin`, `p` and the pattern string),
+    /// which [`ConnectionAllowlist::subsumed_by`] compares: a pattern's own text is all there is to
+    /// compare two patterns by.
+    entries: Vec<(char, String)>,
     allow_redirects: bool,
     report_to: Option<String>,
     disposition: Disposition,
@@ -206,16 +210,23 @@ impl ConnectionAllowlist {
     pub fn parse(value: &str, disposition: Disposition, response_url: &Url) -> Option<ConnectionAllowlist> {
         let (items, params) = parse_inner_list(value)?;
         let mut matchers = Vec::new();
+        let mut entries: Vec<(char, String)> = Vec::new();
         for item in items {
             match item {
                 Item::Token(token) if token == "response-origin" => {
                     if let url::Origin::Tuple(scheme, host, port) = response_url.origin() {
                         matchers.push(Matcher::Origin { scheme, host: host.to_string(), port });
+                        entries.push(('o', String::new()));
                     }
                 }
                 Item::Token(_) => {}
                 // A pattern that does not parse allows nothing.
-                Item::Str(pattern) => matchers.extend(compile(&pattern)),
+                Item::Str(pattern) => {
+                    if let Some(matcher) = compile(&pattern) {
+                        matchers.push(matcher);
+                        entries.push(('p', pattern));
+                    }
+                }
             }
         }
         let mut allow_redirects = false;
@@ -227,7 +238,16 @@ impl ConnectionAllowlist {
                 _ => {}
             }
         }
-        Some(ConnectionAllowlist { matchers, allow_redirects, report_to, disposition, text: value.trim().to_owned() })
+        Some(ConnectionAllowlist { matchers, entries, allow_redirects, report_to, disposition, text: value.trim().to_owned() })
+    }
+
+    /// Whether this list allows nothing `required` does not: each of its entries is one of
+    /// `required`'s (`response-origin` is the origin of the response either was parsed for, which
+    /// is the same document's for a list a framed document delivers against the one its embedder
+    /// requires; a pattern is compared by its text, so a narrower pattern is never taken for a
+    /// subset: it errs towards refusing), and it follows redirects only where `required` does.
+    pub fn subsumed_by(&self, required: &ConnectionAllowlist) -> bool {
+        (!self.allow_redirects || required.allow_redirects) && self.entries.iter().all(|e| required.entries.contains(e))
     }
 
     /// Whether a request for `url` may be made. `redirected`: `url` is a redirect's target.
@@ -266,12 +286,19 @@ impl ConnectionAllowlist {
     }
 }
 
-/// A document's allowlists: the enforced one and the report-only one (either may be missing).
+/// A document's allowlists: the enforced ones and the report-only one. A response delivers at most
+/// one enforced list; a frame whose embedder requires one ([`ConnectionPolicy::with_required`]) has
+/// that too, and a request must pass EVERY enforced list (the intersection), so a requirement can
+/// only narrow what a document restricted itself to, never widen it.
 #[derive(Debug)]
 pub struct ConnectionPolicy {
-    enforce: Option<ConnectionAllowlist>,
-    report_only: Option<ConnectionAllowlist>,
+    enforce: Vec<Arc<ConnectionAllowlist>>,
+    report_only: Option<Arc<ConnectionAllowlist>>,
 }
+
+/// The longest value an iframe's `connectionallowlist` attribute may have (and so the longest
+/// `Sec-Required-Connection-Allowlist` the browser sends).
+pub const MAX_REQUIRED_LENGTH: usize = 8192;
 
 impl ConnectionPolicy {
     /// The policy of a response from `response_url` with these header values (`None`: absent),
@@ -279,14 +306,45 @@ impl ConnectionPolicy {
     pub fn from_headers(enforce: Option<&str>, report_only: Option<&str>, response_url: &Url) -> Option<Arc<ConnectionPolicy>> {
         let enforce = enforce.and_then(|v| ConnectionAllowlist::parse(v, Disposition::Enforce, response_url));
         let report_only = report_only.and_then(|v| ConnectionAllowlist::parse(v, Disposition::Report, response_url));
-        (enforce.is_some() || report_only.is_some()).then(|| Arc::new(ConnectionPolicy { enforce, report_only }))
+        (enforce.is_some() || report_only.is_some()).then(|| {
+            Arc::new(ConnectionPolicy { enforce: enforce.into_iter().map(Arc::new).collect(), report_only: report_only.map(Arc::new) })
+        })
+    }
+
+    /// Whether one of the enforced lists of this policy is at least as strict as `required`, a value
+    /// of the embedding `iframe`'s `connectionallowlist` attribute read against `response_url`
+    /// (Embedded Enforcement: a framed document delivers a list that subsumes it; the lists are
+    /// intersected, so one subset is enough). No enforced list, or a `required` that is not a valid
+    /// value: not subsumed.
+    pub fn subsumes(&self, required: &str, response_url: &Url) -> bool {
+        let Some(required) = ConnectionAllowlist::parse(required, Disposition::Enforce, response_url) else { return false };
+        self.enforce.iter().any(|own| own.subsumed_by(&required))
+    }
+
+    /// This policy (`None`: a document with none) with `required` added as one more enforced list
+    /// (a framed document that opted in to its embedder's requirement, or a local-scheme one that
+    /// has it): what it already enforced, its `redirects` and `report-to` parameters and its
+    /// report-only list stay. `None` when `required` is not a valid value.
+    pub fn with_required(this: Option<&Arc<ConnectionPolicy>>, required: &str, response_url: &Url) -> Option<Arc<ConnectionPolicy>> {
+        let required = Arc::new(ConnectionAllowlist::parse(required, Disposition::Enforce, response_url)?);
+        let mut enforce = this.map(|p| p.enforce.clone()).unwrap_or_default();
+        enforce.push(required);
+        Some(Arc::new(ConnectionPolicy { enforce, report_only: this.and_then(|p| p.report_only.clone()) }))
+    }
+
+    /// Whether `value` is a Structured Field inner list `Connection-Allowlist` reads (an iframe's
+    /// `connectionallowlist` attribute is held to the same grammar and to
+    /// [`MAX_REQUIRED_LENGTH`]: CR, LF and anything else that is not one list never become a
+    /// request header).
+    pub fn is_valid_value(value: &str) -> bool {
+        value.len() <= MAX_REQUIRED_LENGTH && parse_inner_list(value).is_some()
     }
 
     /// The check of a request for `url`, which started as one for `original_url` (a redirect's
-    /// violation names the URL before its redirects). Blocked when the enforced list refuses it.
+    /// violation names the URL before its redirects). Blocked when an enforced list refuses it.
     pub fn check(&self, url: &Url, original_url: &Url, redirected: bool) -> CheckOutcome {
         let mut outcome = CheckOutcome::default();
-        for list in [&self.enforce, &self.report_only].into_iter().flatten() {
+        for list in self.enforce.iter().chain(self.report_only.iter()) {
             if !list.allows(url, redirected) {
                 outcome.violations.push(list.violation(original_url));
                 if list.disposition == Disposition::Enforce {
@@ -324,6 +382,57 @@ mod tests {
         // WebSocket schemes count as HTTP ones.
         assert!(allowed("(response-origin \"http://a.test:9000\")", "ws://a.test:9000/echo"));
         assert!(allowed("(response-origin)", "ws://a.test:8000/echo"));
+    }
+
+    #[test]
+    fn embedded_enforcement_subsumption() {
+        let url = Url::parse("http://a.test:8000/page").unwrap();
+        // A framed document's delivered list subsumes the embedder's requirement when it allows
+        // nothing the requirement does not (WPT connection-allowlist iframe-connectionallowlist-embedded-enforcement).
+        assert!(policy("(response-origin)").subsumes("(response-origin)", &url));
+        assert!(policy("()").subsumes("(response-origin)", &url));
+        assert!(!policy("(response-origin \"https://extra.test/\")").subsumes("(response-origin)", &url));
+        assert!(policy("(response-origin \"https://extra.test/\")").subsumes("(response-origin \"https://extra.test/\")", &url));
+        assert!(!policy("(response-origin);redirects=allow").subsumes("(response-origin)", &url));
+        assert!(policy("(response-origin)").subsumes("(response-origin);redirects=allow", &url));
+        // No enforced list, or a requirement that is not a list: nothing is subsumed.
+        let report_only = ConnectionPolicy::from_headers(None, Some("(response-origin)"), &url).unwrap();
+        assert!(!report_only.subsumes("(response-origin)", &url));
+        assert!(!policy("(response-origin)").subsumes("not a list", &url));
+        assert!(ConnectionPolicy::is_valid_value("(\"https://example.test/\")"));
+        assert!(!ConnectionPolicy::is_valid_value("(\"https://example.test/\")\nX-Injected: evil"));
+        // An opted-in document enforces the requirement.
+        let enforced = ConnectionPolicy::with_required(None, "(response-origin)", &url).unwrap();
+        let blocked = Url::parse("http://www.a.test:8000/").unwrap();
+        assert!(enforced.check(&blocked, &blocked, false).blocked);
+        assert!(enforced.check(&url, &url, false).allowed());
+        // The attribute is capped.
+        assert!(!ConnectionPolicy::is_valid_value(&format!("(\"http://a.test/{}\")", "x".repeat(MAX_REQUIRED_LENGTH))));
+    }
+
+    /// A requirement narrows, never widens: a document that restricted itself to b.test and whose
+    /// embedder requires c.test may connect to neither, and keeps its own `redirects` and `report-to`.
+    #[test]
+    fn required_list_is_added_to_the_delivered_one() {
+        let url = Url::parse("http://a.test:8000/page").unwrap();
+        let delivered = policy("(\"http://b.test:8000/*\");redirects=allow;report-to=ep");
+        let both = ConnectionPolicy::with_required(Some(&delivered), "(\"http://c.test:8000/*\")", &url).unwrap();
+        let (b, c, own) = (
+            Url::parse("http://b.test:8000/x").unwrap(),
+            Url::parse("http://c.test:8000/x").unwrap(),
+            Url::parse("http://a.test:8000/x").unwrap(),
+        );
+        // Alone, the delivered list allows b and the requirement allows c.
+        assert!(delivered.check(&b, &b, false).allowed());
+        assert!(ConnectionPolicy::with_required(None, "(\"http://c.test:8000/*\")", &url).unwrap().check(&c, &c, false).allowed());
+        // Together neither does, nor the document's own origin.
+        for target in [&b, &c, &own] {
+            assert!(both.check(target, target, false).blocked);
+        }
+        // A redirect needs both lists to allow redirects: the requirement does not.
+        assert!(both.check(&b, &b, true).blocked);
+        let violations = both.check(&c, &c, false).violations;
+        assert!(violations.iter().any(|v| v.report_to.as_deref() == Some("ep")));
     }
 
     #[test]

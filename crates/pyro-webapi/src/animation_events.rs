@@ -110,6 +110,12 @@ pub(crate) struct Timeline {
     /// pyro: a CSS animation's `animation-timeline` and range as last handed to script (`None`:
     /// time-based), to tell its object of a change.
     timeline_text: Option<(String, String, String)>,
+    /// pyro: a triggered animation: its `animationend` fired by playing backwards, so that the
+    /// phase it left is `before` and not `after`.
+    ended_before: Cell<bool>,
+    /// pyro: a triggered animation: the timeline trigger its `animation-trigger` resolved to as
+    /// last handed to script, to tell its object of a change.
+    trigger_seen: Option<(NodeId, Vec<String>)>,
 }
 
 impl Timeline {
@@ -244,9 +250,11 @@ pub(crate) struct Run {
     pub keyframe_easing: String,
     /// The local time an animation paused by its style holds.
     pub paused_at: Option<f64>,
-    /// pyro: an animation's `animation-trigger` item, the element declaring the timeline trigger
-    /// it names and that `timeline-trigger` item (`None`: no trigger, or none of that name).
-    pub trigger: Option<(String, NodeId, String)>,
+    /// pyro: an animation's `animation-trigger` item (`<name> <action>...`), the element declaring
+    /// the timeline trigger it names with that trigger's computed values (`[name, source,
+    /// activation range start and end, active range start and end]`; `None`: no trigger of that
+    /// name is visible to it) and whether its `animation-play-state` is `paused`. `None`: no trigger.
+    pub trigger: Option<(String, Option<(NodeId, Vec<String>)>, bool)>,
 }
 
 impl State {
@@ -447,11 +455,15 @@ fn plan_transition(t: &mut Timeline, local: f64, rate: f64, held: bool, planned:
 fn plan_animation(t: &mut Timeline, local: f64, rate: f64, held: bool, planned: &mut Vec<Planned>) {
     t.epoch.set(false);
     t.epoch = Rc::new(Cell::new(true));
-    let progress = t.progress.get();
-    if !t.live.get() || progress == ENDED {
+    if !t.live.get() {
         return;
     }
     let (delay, duration, iterations) = (t.delay_ms, t.duration_ms, t.iterations);
+    // pyro: an animation attached to a trigger is sought, reversed and played again by its actions,
+    // so its events follow its phases (CSS Animations 2 § event dispatch: before to active
+    // `animationstart`, active to after or before `animationend`, after or before to the other
+    // phase both, after to active `animationstart`) and not only its forward time.
+    let tracked = t.timing.as_ref().is_some_and(|x| x.trigger.is_some());
     let moving = !held && rate > 0.0;
     let at = |time: f64| {
         if time <= local {
@@ -487,6 +499,59 @@ fn plan_animation(t: &mut Timeline, local: f64, rate: f64, held: bool, planned: 
             run: Some(t.id),
         }
     };
+    if tracked {
+        let end = delay + duration * iterations;
+        // (One held at its start is before it: a triggered animation waits there.)
+        let phase = if local > end || (local == end && rate >= 0.0) {
+            2
+        } else if local < delay || (local == delay && (rate < 0.0 || held)) {
+            0
+        } else {
+            1
+        };
+        let progress = t.progress.get();
+        let was = if progress == ENDED {
+            if t.ended_before.get() { 0 } else { 2 }
+        } else if progress >= 1 {
+            1
+        } else {
+            0
+        };
+        if was != phase {
+            let (start, finish) = match (was, phase) {
+                (0, 1) | (2, 1) => (true, false),
+                (0, 2) | (2, 0) => (true, true),
+                (1, 2) | (1, 0) => (false, true),
+                _ => (false, false),
+            };
+            // (One that ended and is active again starts afresh.)
+            if progress == ENDED {
+                t.progress.set(0);
+                t.ended.set(false);
+            }
+            if start {
+                planned.push(event("animationstart", 0.0, (-delay).max(0.0), 1));
+            }
+            if finish {
+                t.ended_before.set(phase == 0);
+                planned.push(event("animationend", 0.0, if phase == 2 { duration * iterations } else { 0.0 }, ENDED));
+            }
+        }
+    }
+    let progress = t.progress.get();
+    if progress == ENDED {
+        return;
+    }
+    if tracked {
+        t.ended_before.set(rate < 0.0);
+        if rate < 0.0 {
+            // Playing backwards: it ends where it gets to its start.
+            if !held && local > delay {
+                planned.push(event("animationend", (local - delay) / -rate, 0.0, ENDED));
+            }
+            return;
+        }
+    }
     if progress < 1 {
         if let Some(at_ms) = at(delay) {
             planned.push(event("animationstart", at_ms, (-delay).max(0.0), 1));
@@ -651,6 +716,17 @@ fn update(page: &Rc<PageDom>, defer: bool) {
                     timing.index = animation.index;
                     changed = true;
                 }
+                // pyro: its `animation-trigger` changed, or the timeline trigger it names (the
+                // element declaring it, or the values it computes to): its object binds anew.
+                let item_changed = timing.trigger != animation.trigger;
+                let seen = animation.trigger.as_deref().and_then(|item| resolve_trigger(&rules, &dom, page.document(), el, item, &style_of));
+                if item_changed || seen != known.trigger_seen {
+                    known.timing.as_mut().unwrap().trigger = animation.trigger.clone();
+                    known.trigger_seen = seen;
+                    changed = true;
+                    scripted_changed = true;
+                    any_trigger |= animation.trigger.is_some();
+                }
                 // pyro: new times change the run, which goes on from its start (CSS Animations 1
                 // § 3), its events planned again.
                 if !known.timing.as_ref().unwrap().same_times(&animation) {
@@ -745,12 +821,15 @@ fn update(page: &Rc<PageDom>, defer: bool) {
                 keyframes: None,
                 styles: None,
                 reversing: None,
+                ended_before: Cell::new(false),
+                trigger_seen: animation.trigger.as_deref().and_then(|item| resolve_trigger(&rules, &dom, page.document(), el, item, &style_of)),
             };
             // Held at 0 when paused: it starts only where a negative delay
             // put it in its active phase already, and goes no further. (A scroll-driven one has
             // no time-based events.)
             if !timeline.driven {
-                plan_animation(&mut timeline, 0.0, 1.0, paused, &mut planned);
+                // (A triggered one waits just before its start: no `animationstart` yet.)
+                plan_animation(&mut timeline, if triggered { -1e-6 } else { 0.0 }, 1.0, paused, &mut planned);
             }
             animations.push(timeline);
         }
@@ -954,17 +1033,34 @@ pub(crate) fn runs(page: &Rc<PageDom>) -> Vec<Run> {
                 },
                 keyframe_easing: style.and_then(|s| s.easing.as_deref()).map_or_else(|| "ease".into(), pyro_dom::timing::shown_easing),
                 paused_at: t.paused_at,
-                trigger: t.timing.as_ref().and_then(|timing| timing.trigger.clone()).and_then(|item| {
-                    let name = item.split_whitespace().next()?.to_owned();
-                    let layout = page.try_layout()?;
-                    let style = layout.style();
-                    let style_of = |e: NodeId| style.stylo_style(&dom, e);
-                    let (source, decl) = rules.as_ref()?.timeline_trigger(&dom, page.document(), t.el, &name, &style_of)?;
-                    Some((item, source, decl))
+                trigger: t.timing.as_ref().and_then(|timing| {
+                    let item = timing.trigger.clone()?;
+                    let resolved = (|| {
+                        let layout = page.try_layout()?;
+                        let style = layout.style();
+                        let style_of = |e: NodeId| style.stylo_style(&dom, e);
+                        resolve_trigger(rules.as_ref()?, &dom, page.document(), t.el, &item, &style_of)
+                    })();
+                    Some((item, resolved, timing.style.paused))
                 }),
             }
         })
         .collect()
+}
+
+/// pyro: the timeline trigger the `animation-trigger` item (`<name> <action>...`) of `el` names:
+/// the element declaring it and its computed values (`TimingRules::timeline_trigger`); `None`:
+/// no trigger of that name is visible to `el`.
+fn resolve_trigger(
+    rules: &TimingRules,
+    dom: &pyro_dom::Dom,
+    doc: NodeId,
+    el: NodeId,
+    item: &str,
+    style_of: pyro_dom::timing::StyleOf<'_>,
+) -> Option<(NodeId, Vec<String>)> {
+    let name = item.split_whitespace().next()?;
+    rules.timeline_trigger(dom, doc, el, name, style_of)
 }
 
 /// Script read `el`'s computed style: a style flush, as any layout read.
@@ -1796,6 +1892,8 @@ fn start_transitions_of(
                 keyframes: pyro_dom::timing::transition_keyframes(&from, now, longhand).map(std::sync::Arc::new),
                 styles: Some((from, now.clone())),
                 reversing,
+                ended_before: Cell::new(false),
+                trigger_seen: None,
             };
             let (delay, duration) = (delay_ms, duration_ms);
             // (`transitionstart` and `transitionend` belong to the transition's plan, which script
@@ -1923,13 +2021,13 @@ fn schedule(page: &Rc<PageDom>, planned: Vec<Planned>, defer: bool) {
         }
         let delay = event.after;
         if delay.is_zero() && !defer {
-            fire(page, &event);
+            deliver(page, event);
             continue;
         }
         let weak = Rc::downgrade(page);
         let task: Box<dyn FnOnce()> = Box::new(move || {
             if let Some(page) = weak.upgrade() {
-                fire(&page, &event);
+                deliver(&page, event);
             }
         });
         if delay.is_zero() {
@@ -1938,6 +2036,28 @@ fn schedule(page: &Rc<PageDom>, planned: Vec<Planned>, defer: bool) {
             page.post_delayed_task(delay, task);
         }
     }
+}
+
+/// [`fire`], but not while a view transition suppresses the document's rendering: "update animations
+/// and send events" is a step of "update the rendering" (HTML), which a suppressed document does
+/// not run (css-view-transitions-1 "rendering suppression"; WPT css-view-transitions
+/// `no-css-animation-while-render-blocked`). The event waits a frame at a time and fires once the
+/// transition's update callback is done (a transition ends its suppression at 4 s at the latest);
+/// events held back keep the order they were planned in (equal delays run in order).
+fn deliver(page: &Rc<PageDom>, event: Planned) {
+    if page.is_disposed() || !page.view_transition_suppressed() {
+        fire(page, &event);
+        return;
+    }
+    let weak = Rc::downgrade(page);
+    page.post_delayed_task(
+        FRAME,
+        Box::new(move || {
+            if let Some(page) = weak.upgrade() {
+                deliver(&page, event);
+            }
+        }),
+    );
 }
 
 /// Dispatches one event at its element, unless its timeline was canceled or

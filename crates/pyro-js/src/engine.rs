@@ -743,6 +743,8 @@ pub(crate) struct CallbackTls {
     /// realm whose script is running, which the embedder reads as the
     /// incumbent realm (`window.postMessage`'s source). See [`entry_realm`].
     pub entry: Cell<sys::JSContextRef>,
+    /// Entries are being logged ([`record_entries`]): a JS Self-Profiling `Profiler` runs on this thread.
+    recording: Cell<bool>,
     creation_turn_observed: Cell<bool>,
     creation_turn: Cell<u64>,
 }
@@ -752,6 +754,7 @@ thread_local! {
     static CALLBACK: CallbackTls =
         const { CallbackTls {
             depth: Cell::new(0), terminating: Cell::new(false), entry: Cell::new(std::ptr::null()),
+            recording: Cell::new(false),
             creation_turn_observed: Cell::new(false), creation_turn: Cell::new(1),
         } };
     /// Asked at each watchdog poll while JavaScript runs on this thread;
@@ -767,8 +770,79 @@ impl EntryGuard {
     #[inline]
     pub(crate) fn enter(ctx: sys::JSContextRef) -> Self {
         note_entered(ctx);
-        Self(callback_tls().entry.replace(ctx))
+        let tls = callback_tls();
+        let outer = tls.entry.replace(ctx);
+        if tls.recording.get() {
+            log_entry(ctx);
+        }
+        Self(outer)
     }
+}
+
+thread_local! {
+    /// While [`record_entries`] is on: when the running entry changed, as (monotonic seconds, global context
+    /// address of the entered realm, 0 for none). Bounded.
+    static ENTRY_LOG: RefCell<Vec<(f64, Option<crate::RealmId>)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The most changes kept between two [`take_entry_log`] calls.
+const ENTRY_LOG_MAX: usize = 1 << 16;
+
+fn log_entry(ctx: sys::JSContextRef) {
+    // The realm is found now, while its context is live: an address looked up at drain time could belong to a realm
+    // made since (a freed context's address can be reused), and old samples would go to the new one.
+    let global = if ctx.is_null() {
+        None
+    } else {
+        // SAFETY: `ctx` is a live context (the one being entered).
+        let global = unsafe { sys::JSContextGetGlobalContext(ctx) };
+        current_inner().and_then(|e| e.realm_for_global(global)).map(|r| r.id)
+    };
+    let now = crate::sampling::monotonic_seconds();
+    let _ = ENTRY_LOG.try_with(|log| {
+        let mut log = log.borrow_mut();
+        // The same realm again (a nested entry of the realm already running) changes nothing.
+        if log.last().is_some_and(|(_, last)| *last == global) {
+            return;
+        }
+        if log.len() >= ENTRY_LOG_MAX {
+            log.drain(..ENTRY_LOG_MAX / 2);
+        }
+        log.push((now, global));
+    });
+}
+
+/// Starts or stops logging which realm's script is entered, for JS Self-Profiling: the sampler sees the whole
+/// thread, and a sample belongs to the realm that was running at its time ([`take_entry_log`]). Off: one
+/// thread-local flag read per entry. Turning it on logs the entry running now; turning it off forgets the log.
+pub fn record_entries(on: bool) {
+    let tls = callback_tls();
+    if tls.recording.replace(on) == on {
+        return;
+    }
+    let _ = ENTRY_LOG.try_with(|log| log.borrow_mut().clear());
+    if on {
+        log_entry(tls.entry.get());
+    }
+}
+
+/// The entry changes logged since the last call (the last one stays as the next call's first), oldest first, as
+/// (monotonic seconds, the realm entered from then on: `None` for no script or a realm that is gone).
+pub fn take_entry_log() -> Vec<(f64, Option<crate::RealmId>)> {
+    ENTRY_LOG
+        .try_with(|log| {
+            let mut log = log.borrow_mut();
+            let all = log.clone();
+            let keep = log.len().saturating_sub(1);
+            log.drain(..keep);
+            all
+        })
+        .unwrap_or_default()
+}
+
+/// Whether [`record_entries`] is on for this thread.
+pub fn recording_entries() -> bool {
+    callback_tls().recording.get()
 }
 
 thread_local! {
@@ -801,8 +875,72 @@ fn note_entered(ctx: sys::JSContextRef) {
 /// Forgets which contexts were entered ([`Realm::entered_since_reset`]): the embedder calls it
 /// at the boundaries of the units of work it attributes script to (event-loop tasks).
 pub fn reset_entered() {
+    let _ = SETTLES.try_with(|list| list.borrow_mut().clear());
     let _ = ENTERED_LAST.try_with(|last| last.set(0));
     let _ = ENTERED.try_with(|list| list.borrow_mut().clear());
+}
+
+/// Whether JavaScript is running on this thread under a native-to-JavaScript entry (a script, a
+/// callback or a promise settlement the embedder started): a call made now is nested in it, not an
+/// entry point of its own (Long Animation Frames records only entry points).
+pub fn in_script() -> bool {
+    !callback_tls().entry.get().is_null()
+}
+
+/// A promise settled natively (a `Deferred` resolved or rejected from outside script): the
+/// reactions it queued ran when the call returned (JavaScriptCore's microtask checkpoint), so the
+/// span is the time of the continuation, which Long Animation Frames report as a
+/// `resolve-promise` / `reject-promise` script. Only spans of [`SETTLE_SPAN_MIN`] or more are kept.
+#[derive(Clone, Copy)]
+pub struct SettleSpan {
+    pub reject: bool,
+    pub start: std::time::Instant,
+    pub end: std::time::Instant,
+}
+
+/// The shortest settle span kept (Long Animation Frames drop scripts under 5 ms).
+const SETTLE_SPAN_MIN: std::time::Duration = std::time::Duration::from_millis(5);
+/// The most spans kept between two [`reset_entered`] calls.
+const SETTLE_SPANS_MAX: usize = 32;
+
+thread_local! {
+    static SETTLES: RefCell<Vec<(usize, SettleSpan)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Runs a native promise settlement `f` in context `ctx`, keeping its span when it is an entry
+/// point and took long enough.
+pub(crate) fn timed_settle<R>(ctx: sys::JSContextRef, reject: bool, f: impl FnOnce() -> R) -> R {
+    if in_script() {
+        return f();
+    }
+    let start = std::time::Instant::now();
+    let out = f();
+    let end = std::time::Instant::now();
+    if end.saturating_duration_since(start) >= SETTLE_SPAN_MIN {
+        let _ = SETTLES.try_with(|list| {
+            let mut list = list.borrow_mut();
+            if list.len() < SETTLE_SPANS_MAX {
+                list.push((ctx as usize, SettleSpan { reject, start, end }));
+            }
+        });
+    }
+    out
+}
+
+/// Takes the settle spans of context `ctx` (see [`SettleSpan`]).
+pub(crate) fn take_settle_spans(ctx: sys::JSContextRef) -> Vec<SettleSpan> {
+    let ctx = ctx as usize;
+    SETTLES
+        .try_with(|list| {
+            let mut list = list.borrow_mut();
+            if list.is_empty() {
+                return Vec::new();
+            }
+            let (mine, rest): (Vec<_>, Vec<_>) = list.drain(..).partition(|(c, _)| *c == ctx);
+            *list = rest;
+            mine.into_iter().map(|(_, span)| span).collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Whether native code entered any context since [`reset_entered`]: one thread-local length read, no
@@ -822,6 +960,9 @@ impl Drop for EntryGuard {
     fn drop(&mut self) {
         let tls = callback_tls();
         tls.entry.set(self.0);
+        if tls.recording.get() {
+            log_entry(self.0);
+        }
         if self.0.is_null() && tls.creation_turn_observed.replace(false) {
             tls.creation_turn.set(tls.creation_turn.get().wrapping_add(1));
         }
@@ -858,6 +999,17 @@ pub(crate) fn engine_for_ctx(ctx: sys::JSContextRef) -> Option<Rc<EngineInner>> 
     // SAFETY: ctx is a live context passed by the caller.
     let group = unsafe { sys::JSContextGetGroup(ctx) };
     (!e.is_shut_down() && e.group == group).then_some(e)
+}
+
+thread_local! {
+    /// How many times this thread's watchdog terminated running script.
+    static TERMINATIONS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// How many times the watchdog terminated script on this thread (a count, never reset): a caller
+/// that ran script compares it before and after to learn whether the script was cut short.
+pub fn terminations() -> u64 {
+    TERMINATIONS.with(Cell::get)
 }
 
 /// The thread's callback state, as a reference that outlives the call. The
@@ -1931,11 +2083,21 @@ const WATCHDOG_INTERVAL_SECS: f64 = 0.05;
 /// difference between trailing Chrome on a locator and matching it; it costs
 /// memory while script runs, about 14 MB of `ps` RSS on a loaded mid-size SPA.
 /// `JSC_smallHeapSize=1048576` in the environment restores the old trade.
+///
+/// `JSC_sampleInterval=10000`: the period (microseconds) of JavaScriptCore's sampling profiler, which only the JS
+/// Self-Profiling API starts (`Scope::sampling_profiler_enable`). 10 ms is the finest `Profiler` sampleInterval
+/// Chrome gives, and the profiler's thread (which stays after its first use, paused) wakes a hundred times a second
+/// instead of a thousand.
 pub fn configure_process() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         for (name, value) in
-            [("JSC_usePollingTraps", "true"), ("JSC_heapGrowthMaxIncrease", "1"), ("JSC_smallHeapSize", "4194304")]
+            [
+                ("JSC_usePollingTraps", "true"),
+                ("JSC_heapGrowthMaxIncrease", "1"),
+                ("JSC_smallHeapSize", "4194304"),
+                ("JSC_sampleInterval", "10000"),
+            ]
         {
             if std::env::var_os(name).is_none() {
                 std::env::set_var(name, value);
@@ -2131,6 +2293,7 @@ unsafe extern "C" fn should_terminate(ctx: sys::JSContextRef, data: *mut c_void)
     if state.requested.swap(false, Ordering::SeqCst) {
         state.ever.store(true, Ordering::SeqCst);
         callback_tls().terminating.set(true);
+        TERMINATIONS.with(|n| n.set(n.get().wrapping_add(1)));
         return true;
     }
     // JSC does not re-arm the limit after the callback declines; re-arming

@@ -535,7 +535,8 @@ pub(crate) fn extract_mime(value: &str) -> Option<Mime> {
 /// not hold, which includes every other document's, stays unresolved and the
 /// client fails it like a revoked one.
 pub(crate) fn attach_blob(page: &PageDom, request: &mut Request) {
-    if request.url.scheme() == "blob" {
+    // (A `Request` or an XHR's `open()` took the blob already: a later revoke does not undo it.)
+    if request.url.scheme() == "blob" && request.blob.is_none() {
         request.blob = page.blob_url(request.url.as_str()).map(|(bytes, mime)| pyro_net::BlobBody { bytes, mime });
     }
 }
@@ -584,6 +585,9 @@ pub(crate) fn parse_request<'s>(
     }
     url.set_fragment(None);
     let mut request = Request::get(url, Destination::Fetch);
+    if let Some(r) = &request_input {
+        request.blob = r.blob.clone();
+    }
     let method = string_option(s, init, "method", &default_string("method", "GET"))?;
     let upper = method.to_ascii_uppercase();
     if matches!(upper.as_str(), "CONNECT" | "TRACE" | "TRACK") {
@@ -638,12 +642,19 @@ pub(crate) fn parse_request<'s>(
         return Err(JsError::Type("Invalid no-cors method".into()));
     }
     let headers_init = option(s, init, "headers")?;
+    // Fetch "Request constructor" step 33 runs only when init is not empty: `fetch(request)` keeps
+    // the request's header list as it is. A script could not have made a header forbidden (the
+    // constructor drops them); only the browser's own request a service worker's FetchEvent shows
+    // can hold one (`Sec-Purpose: prefetch`), and `fetch(event.request)` must send it on. Any init
+    // (even `{referrer}`) refills the headers through the guard and drops it, as Chrome does.
+    // (An init that is an empty object counts as non-empty here: the stricter answer.)
+    let inherited = request_input.is_some() && (init.is_undefined() || init.is_null());
     let header_pairs = match (&request_input, headers_init.is_undefined()) {
         (Some(r), true) => r.header_pairs(s),
         _ => headers::from_init(s, headers_init)?.pairs(),
     };
     for (name, value) in header_pairs {
-        if forbidden_header(&name) {
+        if forbidden_header(&name) && !(inherited && name == "sec-purpose") {
             continue;
         }
         if matches!(name.as_str(), "x-http-method" | "x-http-method-override" | "x-method-override")
@@ -786,6 +797,12 @@ pub(crate) fn parse_request<'s>(
     request.origin = Some(s.realm().origin().unwrap_or_else(|| {
         page.document_url_parsed().map(|u| u.origin().ascii_serialization()).unwrap_or_else(|| "null".into())
     }));
+    // A navigation request script re-issues (a service worker's `fetch(event.request)`) is started by that script:
+    // the net layer takes a navigation's initiator from `initiator_origin` alone (Device Bound Session Credentials'
+    // allowed refresh initiators), and without one it would count as the browser's own.
+    if matches!(request.destination, Destination::Document | Destination::Iframe) {
+        request.initiator_origin = request.origin.clone();
+    }
     let context = page.fetch_state.context.borrow();
     request.frame_id = context.frame_id.clone();
     request.loader_id = context.loader_id.clone();

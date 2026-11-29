@@ -19,7 +19,11 @@
 // style.
 (native => {
   'use strict';
-  const { now, schedule, cssName, report: reportState, reportKey } = native;
+  const { now, schedule: scheduleTask, cssName, report: reportState, reportKey } = native;
+  // (Counts the tasks asked for, so that a pending task may join the one queued last only while no
+  // other task was queued after it: the order of tasks stays as it was asked for.)
+  let scheduled = 0;
+  const schedule = (ms, fn) => { scheduled++; return scheduleTask(ms, fn); };
   const apply = Reflect.apply;
   const P = Promise;
   const promiseThen = P.prototype.then;
@@ -369,6 +373,8 @@
   // ----- keyframes ----------------------------------------------------------
 
   const COMPOSITES = ['replace', 'add', 'accumulate'];
+  // IterationCompositeOperation (Web Animations 2): `add` is a composite operation only.
+  const ITERATION_COMPOSITES = ['replace', 'accumulate'];
   // Properties no animation type is defined for (CSS Animations / Transitions, contain, writing
   // mode and the like): members naming them are not read when processing keyframes.
   const NOT_ANIMATABLE = /^(?:animation|transition|scroll-timeline|view-timeline|timeline-scope)(?:-|$)|^(?:contain|direction|text-combine-upright|text-orientation|unicode-bidi|will-change|writing-mode)$/;
@@ -964,7 +970,13 @@
     }
     updateTiming(timing) {
       const st = brand(effects, this, 'an AnimationEffect');
-      st.timing = updateTimingFrom(st.timing, timing, false);
+      const next = updateTimingFrom(st.timing, timing, false);
+      // An animation on a progress-based timeline repeats within a finite range: no infinite
+      // iteration count (Chromium; WPT scroll-animations `scroll-timelines/effect-updateTiming`).
+      if (st.animation && progressBased(st.animation) && next.iterations === Infinity) {
+        throw new TypeError("Failed to execute 'updateTiming' on 'AnimationEffect': iterations cannot be Infinity on a progress-based timeline.");
+      }
+      st.timing = next;
       if (st.animation) {
         st.animation.scripted = true;
         // (CSS no longer sets the timing properties script set: CSS Animations 2 § 4.2.)
@@ -1090,6 +1102,12 @@
             if (!COMPOSITES.includes(c)) throw new TypeError(`'${c}' is not a valid value for composite`);
             st.composite = c;
           }
+          // (Dictionary members in lexicographic order: composite, iterationComposite, pseudoElement.)
+          if (options.iterationComposite !== undefined) {
+            const c = String(options.iterationComposite);
+            if (!ITERATION_COMPOSITES.includes(c)) throw new TypeError(`'${c}' is not a valid value for iterationComposite`);
+            st.iterationComposite = c;
+          }
           if (options.pseudoElement !== undefined && options.pseudoElement !== null) {
             st.pseudo = pseudoElement(options.pseudoElement);
           }
@@ -1124,7 +1142,8 @@
     set iterationComposite(value) {
       const st = brand(effects, this, 'a KeyframeEffect');
       const c = String(value);
-      if (COMPOSITES.includes(c)) st.iterationComposite = c;
+      if (ITERATION_COMPOSITES.includes(c)) st.iterationComposite = c;
+      effectChanged(st);
     }
     getKeyframes() {
       const st = brand(effects, this, 'a KeyframeEffect');
@@ -1248,6 +1267,7 @@
 
   function cancelPending(a) {
     a.pending = null;
+    a.pauseAligned = false;
     a.pendingGen++;
   }
 
@@ -1282,8 +1302,26 @@
     // (At the start of that frame, before its callbacks that script requested later, as the
     // frame's "update animations" step.)
     if (progressBased(a) && requestFrame !== null) apply(requestFrame, globalThis, [attempt]);
-    else schedule(0, attempt);
+    else if (pendingBatch !== null && pendingBatch.at === scheduled) pendingBatch.run.push(attempt);
+    else {
+      // Pending play and pause tasks of animations made together run together, in one task that
+      // reads the timeline once: they start at one time, as the animations made in one frame do
+      // when the next "update animations and send events" runs their tasks (Web Animations 1,
+      // "play an animation": "schedule a task to run as soon as the animation is ready").
+      const run = [attempt];
+      schedule(0, () => {
+        if (pendingBatch !== null && pendingBatch.run === run) pendingBatch = null;
+        // (One that throws does not keep the others from running, as separate tasks would not.)
+        let failure = null;
+        for (const task of run) {
+          try { task(); } catch (e) { if (failure === null) failure = { e }; }
+        }
+        if (failure !== null) throw failure.e;
+      });
+      pendingBatch = { run, at: scheduled };
+    }
   }
+  let pendingBatch = null;
 
   // Animations on progress-based timelines whose state may change as the page scrolls (their
   // finished state, a pending task waiting for an active timeline): looked at again after each
@@ -1298,27 +1336,37 @@
     apply(addListener, globalThis, ['scroll', progressChanged, { capture: true, passive: true }]);
   }
   function progressChanged() {
+    // At the scroll event, which the frame dispatches before its animation frame callbacks: the
+    // timelines take the scroll position then and the animations on them update with it
+    // ("update animations and send events"; a frame callback sees a finished animation running
+    // again after scrolling back, WPT scroll-animations `scroll-timelines/scroll-animation`).
+    progressPass();
     if (progressQueued) return;
     progressQueued = true;
-    // After the next frame: a scroll moves the timelines then (their times hold still until it).
+    // And again after the next frame: a view timeline's ranges and a scroll timeline's offset
+    // are laid out by then, so an animation that reached its end or left it only now (WPT
+    // scroll-animations `view-timelines/animation-events`, `scroll-timelines/
+    // play-state-unresolved-timeline`) finishes, and its events fire, then.
     const later = fn => (requestFrame !== null ? apply(requestFrame, globalThis, [() => schedule(0, fn)]) : schedule(16, fn));
     later(() => {
       progressQueued = false;
-      // (A frame passed since the scroll: scroll timelines take its scroll position.)
-      pushScroll();
-      for (const a of [...progressWatched]) {
-        if (a.pending !== null) {
-          if (timelineTime(a.timeline) !== null) {
-            if (a.pending === 'play') runPendingPlay(a); else runPendingPause(a);
-          }
-          continue;
-        }
-        // (Its finished state first: one that left its range finishes now.) An idle one stops
-        // being watched; a finished one stays (scrolling back plays it again).
-        updateFinished(a, false, false);
-        if (playStateOf(a) === 'idle' || !a.effect) progressWatched.delete(a);
-      }
+      progressPass();
     });
+  }
+  function progressPass() {
+    pushScroll();
+    for (const a of [...progressWatched]) {
+      if (a.pending !== null) {
+        if (timelineTime(a.timeline) !== null) {
+          if (a.pending === 'play') runPendingPlay(a); else runPendingPause(a);
+        }
+        continue;
+      }
+      // (Its finished state first: one that left its range finishes now.) An idle one stops
+      // being watched; a finished one stays (scrolling back plays it again).
+      updateFinished(a, false, false);
+      if (playStateOf(a) === 'idle' || !a.effect) progressWatched.delete(a);
+    }
   }
 
   function runPendingPlay(a, ready = timelineTime(a.timeline)) {
@@ -1357,6 +1405,11 @@
   function runPendingPause(a) {
     const ready = timelineTime(a.timeline);
     if (a.startTime !== null && a.holdTime === null) a.holdTime = (ready - a.startTime) * a.rate;
+    else if (a.startTime === null && a.holdTime === null && a.pauseAligned && progressBased(a)) {
+      const range = rangeOffsets(a) || [0, 100];
+      a.holdTime = (ready - (a.rate >= 0 ? range[0] : range[1])) * a.rate;
+    }
+    a.pauseAligned = false;
     applyPendingRate(a);
     a.startTime = null;
     a.pending = null;
@@ -1400,8 +1453,14 @@
     if (a.pending === 'pause') return;
     if (playStateOf(a) === 'paused') return;
     let seek = null;
+    let align = false;
     if (currentTimeOf(a) === null) {
-      if (a.rate >= 0) seek = 0;
+      if (progressBased(a) && timelineTime(a.timeline) === null) {
+        // On an inactive progress-based timeline the animation has no time yet: the pending
+        // pause gives it the timeline's when it becomes active (Web Animations 2, auto-aligned
+        // start time).
+        align = true;
+      } else if (a.rate >= 0) seek = 0;
       else {
         if (endOf(a) === Infinity) throw invalidState('Cannot pause reversed Animation with infinite target effect end.');
         seek = endOf(a);
@@ -1415,6 +1474,7 @@
     }
     if (!hasPendingReady) a.ready = deferred();
     schedulePending(a, 'pause');
+    a.pauseAligned = align;
     track(a);
     updateFinished(a, false, false);
   }
@@ -1521,6 +1581,8 @@
       gone ? 1 : 0, pseudo, scrollRef,
       // A CSS run's object whose keyframes script replaced (even with none).
       a.css !== undefined && e.cssFrames == null && !e.cssFrameSource ? 1 : 0,
+      // (Only a keyframe effect has an iteration composite operation; a CSS run's own keeps `replace`.)
+      e.iterationComposite === 'accumulate' ? 1 : 0,
     ]);
   }
 
@@ -1549,8 +1611,8 @@
 
   // Events are dispatched as tasks of their own, after the promise
   // reactions of the step that queued them.
-  function queueEvent(a, type, currentTime) {
-    let tt = timelineTime(a.timeline);
+  function queueEvent(a, type, currentTime, time = timelineTime(a.timeline)) {
+    let tt = time;
     // (On a progress-based timeline the times are percentages: CSSNumberish.)
     if (progressBased(a)) {
       if (currentTime !== null) currentTime = percent(currentTime);
@@ -1594,6 +1656,10 @@
   }
 
   function cancel(a) {
+    // (A canceled animation is not attached to its trigger any more.)
+    // CSS does not bind it again: a style change that re-applies `animation-trigger` leaves the
+    // canceled animation alone (only a new animation object attaches; `cssFollow`).
+    if (a.trigger) { if (a.trigger.css) a.triggerCancelled = true; unbindTrigger(a); }
     if (playStateOf(a) !== 'idle') {
       if (a.pending !== null) {
         cancelPending(a);
@@ -1651,9 +1717,10 @@
     }
     // The remove events go out in composite order, after the finish events of the same tick (one
     // more task hop, so the finishes of animations ending together are dispatched first).
+    // (Their timeline time is the one of the update that removed them, as the finish events'.)
     for (let i = removed.length - 1; i >= 0; i--) {
-      const a = removed[i], ct = currentTimeOf(a);
-      schedule(0, () => queueEvent(a, 'remove', ct));
+      const a = removed[i], ct = currentTimeOf(a), tt = timelineTime(a.timeline);
+      schedule(0, () => queueEvent(a, 'remove', ct, tt));
     }
   }
 
@@ -1725,6 +1792,13 @@
       if (v !== null && !timelines.has(v)) throw new TypeError("The provided value is not of type 'AnimationTimeline'.");
       override(a, 'timeline');
       if (v === a.timeline) return;
+      // Web Animations 2 "setting the timeline of an animation": to or from a progress-based
+      // timeline the animation's times are converted (a time becomes a progress, an
+      // auto-aligned start time follows the timeline), as CSS sets it (`setTimelineOf`).
+      if (progressBased(a) || timelines.get(v)?.scroll === true) {
+        setTimelineOf(a, v);
+        return;
+      }
       const previous = playStateOf(a);
       const ct = currentTimeOf(a);
       a.timeline = v;
@@ -1788,6 +1862,20 @@
       a.scripted = true;
       const rate = toDouble(v, 'playbackRate');
       a.pendingRate = null;
+      // A running animation on a progress-based timeline keeps its (auto-aligned) start time: its
+      // current time scales with the rate, and a reversal reflects the start time within the
+      // attachment range (Web Animations 2; WPT scroll-animations `scroll-timelines/
+      // setting-playback-rate`).
+      if (progressBased(a) && a.startTime !== null && a.holdTime === null && a.pending === null) {
+        if (a.rate !== 0 && rate !== 0 && (a.rate < 0) !== (rate < 0)) {
+          const range = rangeOffsets(a) || [0, 100];
+          a.startTime = range[0] + range[1] - a.startTime;
+        }
+        a.rate = rate;
+        track(a);
+        updateFinished(a, false, false);
+        return;
+      }
       const previous = currentTimeOf(a);
       a.rate = rate;
       if (previous !== null) seekTo(a, previous);
@@ -1885,7 +1973,12 @@
       }
       const values = animatedValues(effect);
       const style = inlineStyle(target);
-      for (const [prop, value] of values) apply(setProperty, style, [prop, value]);
+      for (const [prop, value] of values) {
+        // A transform is what the engine interpolated (functions of different kinds meet in
+        // `translate()`, `rotate3d()`, `scale3d()`), not the keyframes' numbers.
+        const sampled = prop === 'transform' ? native.computedList(target, prop) : null;
+        apply(setProperty, style, [prop, sampled !== null && sampled !== 'none' ? sampled : value]);
+      }
     }
   }
   for (const type of HANDLERS) {
@@ -2155,120 +2248,165 @@
     return object;
   }
   // ----- animation triggers (CSS Animations 2 `animation-trigger`, `timeline-trigger`) ----
-  // pyro: a CSS animation with an `animation-trigger` naming a timeline trigger waits, held
-  // just before its start (its backwards fill shows), until the trigger's timeline enters the
-  // trigger's activation range: then its first action runs; leaving the active range (the
-  // `/`-given one, else the activation range) runs its second. Actions: play, play-once (once),
-  // play-forwards, play-backwards, pause, reset, replay, none. Its object controls it from then
-  // on (script's: `playState` overridden). `trigger-scope` is not supported.
-  const triggered = new Set();
+  // pyro: an animation attached to a timeline trigger (a CSS animation whose `animation-trigger`
+  // names one, or one script gave to `TimelineTrigger.addAnimation()`) waits, held just before its
+  // start (a CSS one: its backwards fill shows) or paused at 0, until the trigger's timeline enters
+  // the trigger's activation range: then its first action runs; leaving the active range (the
+  // `auto` one is the activation range) runs its second. Actions: play, play-once, play-forwards,
+  // play-backwards, pause, reset, replay, none. The trigger keeps controlling the animation until
+  // it is canceled (script), its CSS binding changes, or its trigger is gone.
+  //
+  // A trigger unit is one trigger's state (`idle`, `active`, `inactive`: entered the activation
+  // range and not left the active range since) with the animations attached to it: a script
+  // `TimelineTrigger`'s, or one CSS animation's own resolution of the trigger it names (the
+  // engine hands over the element declaring it and its computed values: `trigger-scope` decides
+  // which, `animation_events.rs` `resolve_trigger`).
+  const triggerUnits = new Set();
   let triggerListening = false;
-  function parseTriggerRanges(text) {
-    // `<range-start> <range-end>`: each `[<name>] [<length-percentage>]`; a lone name covers it.
-    const tokens = text.trim().split(/\s+/).filter(Boolean);
-    const groups = [];
-    for (const tok of tokens) {
-      const last = groups[groups.length - 1];
-      if (RANGE_NAMES.includes(tok) || last === undefined || last.offset !== null) groups.push({ name: null, offset: null });
-      const g = groups[groups.length - 1];
-      if (RANGE_NAMES.includes(tok)) g.name = tok; else g.offset = tok;
-    }
-    const text1 = g => [g.name, g.offset].filter(x => x !== null).join(' ');
-    if (groups.length === 0) return ['normal', 'normal'];
-    if (groups.length === 1) {
-      const g = groups[0];
-      if (g.offset === null) return [g.name + ' 0%', g.name + ' 100%'];
-      return [text1(g), 'normal'];
-    }
-    return [text1(groups[0]), text1(groups[1])];
+  const TRIGGER_ACTIONS = ['none', 'play', 'play-once', 'play-forwards', 'play-backwards', 'pause', 'reset', 'replay'];
+  const isTimeBased = timeline => timeline === null || timelines.get(timeline).scroll !== true;
+  function newTriggerUnit(spec) {
+    return { spec, state: 'idle', members: [] };
   }
-  function parseTrigger(decl, source) {
-    let rest = decl.trim().replace(/^\S+\s*/, '');
-    let timelineText;
-    const fn = /^(view|scroll)\(/.exec(rest);
-    if (fn) {
-      const close = rest.indexOf(')');
-      timelineText = rest.slice(0, close + 1);
-      rest = rest.slice(close + 1);
-    } else {
-      const m = /^(\S+)\s*/.exec(rest);
-      timelineText = m ? m[1] : 'auto';
-      rest = rest.slice(m ? m[0].length : 0);
-    }
-    const [enter, exit] = rest.split('/');
-    const parse = (pair, isEnd) => {
-      try { return parseRange(pair, isEnd, isEnd ? 'rangeEnd' : 'rangeStart'); } catch { return 'normal'; }
+  // A trigger's timeline and ranges as texts (`as` .. `ve`: activation start and end, active
+  // start and end): `{ timeline, range, exitRange }` with ranges as `parseRange` reads them.
+  // An activation range left `normal` is the active range when that is given, and the active
+  // range left `auto` is the activation range (css-animations-2 `timeline-trigger`).
+  function triggerSpec(timeline, as, ae, vs, ve) {
+    const parse = (text, isEnd) => {
+      try { return parseRange(text, isEnd, isEnd ? 'rangeEnd' : 'rangeStart'); } catch { return 'normal'; }
     };
-    const [es, ee] = parseTriggerRanges(enter || '');
-    const range = [parse(es, false), parse(ee, true)];
-    let exitRange = range;
-    if (exit !== undefined) {
-      const [xs, xe] = parseTriggerRanges(exit);
-      exitRange = [parse(xs, false), parse(xe, true)];
-    }
-    return { timeline: cssTimeline(timelineText, source, null), range, exitRange };
+    const startText = as === 'normal' && vs !== 'auto' ? vs : as;
+    const endText = ae === 'normal' && ve !== 'auto' ? ve : ae;
+    const exitStart = vs === 'auto' ? startText : vs;
+    const exitEnd = ve === 'auto' ? endText : ve;
+    return {
+      timeline,
+      range: [parse(startText, false), parse(endText, true)],
+      exitRange: [parse(exitStart, false), parse(exitEnd, true)],
+    };
   }
-  function armTrigger(a, [actionsText, source, decl], held) {
-    const words = actionsText.trim().split(/\s+/).slice(1);
-    let t;
-    try { t = parseTrigger(decl, source); } catch { t = null; }
-    a.trigger = { enter: words[0] || 'play', exit: words[1] || 'none', state: 'idle', spec: t, once: false };
-    a.triggerKey = JSON.stringify([actionsText, decl]);
-    a.triggerSource = source;
-    a.scripted = true;
-    override(a, 'playState');
-    // Untriggered: just before its start (Chromium shows only its backwards fill).
-    a.startTime = null;
-    a.holdTime = held !== null && held < 0 ? held : -1e-6;
-    track(a);
-    updateFinished(a, true, false);
-    triggered.add(a);
-    evaluateTriggers();
+  // A CSS trigger's spec: `decl` is `[name, source, as, ae, vs, ve]` (computed values) and `source`
+  // the element declaring the trigger. A `none` source has no timeline (the trigger never trips),
+  // `auto` is the document timeline (it trips at once).
+  function cssTriggerSpec(decl, source) {
+    const [, text, as, ae, vs, ve] = decl;
+    let timeline;
+    if (text === 'none') timeline = null;
+    else if (text === 'auto') timeline = documentTimeline;
+    else timeline = cssTimeline(text, source, null);
+    return triggerSpec(timeline, as, ae, vs, ve);
+  }
+  function triggerWithin(spec, [rs, re]) {
+    if (isTimeBased(spec.timeline)) return true;
+    const now = timelineTime(spec.timeline);
+    if (now === null) return false;
+    const r = rangeOffsets({ timeline: spec.timeline, rangeStart: rs, rangeEnd: re }) || [0, 100];
+    return now >= r[0] && now <= r[1];
+  }
+  // Detaches `a` from its trigger, leaving it as it is.
+  function unbindTrigger(a) {
+    const tr = a.trigger;
+    if (!tr) return;
+    a.trigger = null;
+    const unit = tr.unit;
+    unit.members = unit.members.filter(m => m !== a);
+    if (unit.members.length === 0) triggerUnits.delete(unit);
+  }
+  function listenForTriggers() {
     if (!triggerListening) {
       triggerListening = true;
-      apply(addListener, globalThis, ['scroll', () => {
-        const later = fn => (requestFrame !== null ? apply(requestFrame, globalThis, [() => schedule(0, fn)]) : schedule(16, fn));
-        later(evaluateTriggers);
-      }, { capture: true, passive: true }]);
+      // (At each scroll event, as a frame's timeline snapshot sees the position: a scroll and
+      // the scroll back in between are two transitions.)
+      apply(addListener, globalThis, ['scroll', () => evaluateTriggers(), { capture: true, passive: true }]);
     }
     // (At the next frame: its timeline has the layout then.)
     if (requestFrame !== null) apply(requestFrame, globalThis, [evaluateTriggers]); else schedule(16, evaluateTriggers);
   }
+  function armTrigger(a, [actionsText, source, decl, paused], held, fresh = true) {
+    unbindTrigger(a);
+    const words = actionsText.trim().split(/\s+/).slice(1);
+    let spec = null;
+    if (decl !== null && decl !== undefined && source) {
+      try { spec = cssTriggerSpec(decl, source); } catch { spec = null; }
+    }
+    const unit = newTriggerUnit(spec);
+    a.trigger = { unit, enter: words[0] || 'play', exit: words[1] || 'none', once: false, css: true, cssPaused: !!paused, pausedByCss: false };
+    a.triggerKey = JSON.stringify([actionsText, decl]);
+    a.triggerSource = source;
+    a.scripted = true;
+    override(a, 'playState');
+    // Untriggered: just before its start (Chromium shows only its backwards fill). (An animation
+    // bound anew, to another trigger or to none, is as it is.)
+    if (fresh) {
+      a.startTime = null;
+      a.holdTime = held !== null && held < 0 ? held : -1e-6;
+      track(a);
+      updateFinished(a, true, false);
+    }
+    unit.members.push(a);
+    triggerUnits.add(unit);
+    evaluateTriggers();
+    listenForTriggers();
+  }
   function evaluateTriggers() {
     pushScroll();
-    for (const a of [...triggered]) {
-      if (!a.effect || !isConnected(a.effect.target)) { triggered.delete(a); continue; }
-      const tr = a.trigger;
-      const spec = tr.spec;
-      if (!spec || spec.timeline === null) continue;
-      const now = timelineTime(spec.timeline);
-      if (now === null) continue;
-      const within = ([rs, re]) => {
-        const r = rangeOffsets({ timeline: spec.timeline, rangeStart: rs, rangeEnd: re }) || [0, 100];
-        return now >= r[0] && now <= r[1];
-      };
-      if (tr.state !== 'active' && within(spec.range)) {
-        if (tr.state === 'idle' && a.holdTime === -1e-6) a.holdTime = 0;
-        tr.state = 'active';
-        runTriggerAction(a, tr.enter);
-      } else if (tr.state === 'active' && !within(spec.exitRange)) {
-        tr.state = 'inactive';
-        runTriggerAction(a, tr.exit);
-      }
+    for (const unit of [...triggerUnits]) {
+      // (A CSS animation whose target left the document no longer waits for its trigger.)
+      unit.members = unit.members.filter(a => a.trigger && a.trigger.unit === unit && (!a.trigger.css || (a.effect && isConnected(a.effect.target))));
+      if (unit.members.length === 0) { triggerUnits.delete(unit); continue; }
+      stepTrigger(unit);
     }
+  }
+  function stepTrigger(unit) {
+    const spec = unit.spec;
+    if (!spec || spec.timeline === null) return;
+    // (An inactive timeline, a view timeline whose subject left the document, has no position: it
+    // neither enters nor leaves a range.)
+    if (!isTimeBased(spec.timeline) && timelineTime(spec.timeline) === null) return;
+    if (unit.state !== 'active' && triggerWithin(spec, spec.range)) {
+      unit.state = 'active';
+      for (const a of [...unit.members]) fireTrigger(a, 'enter');
+    } else if (unit.state === 'active' && !triggerWithin(spec, spec.exitRange)) {
+      unit.state = 'inactive';
+      for (const a of [...unit.members]) fireTrigger(a, 'exit');
+    }
+  }
+  function fireTrigger(a, which) {
+    const tr = a.trigger;
+    if (!tr) return;
+    if (which === 'enter' && a.holdTime === -1e-6) a.holdTime = 0;
+    runTriggerAction(a, tr[which]);
   }
   function runTriggerAction(a, action) {
     const tr = a.trigger;
+    const state = playStateOf(a);
+    // (`animation-play-state: paused` holds a CSS animation: its trigger's actions that play it
+    // wait until the style runs it again.)
+    if (tr.cssPaused && /^play|^replay/.test(action)) {
+      if (action === 'replay') silentlySetCurrentTime(a, effectiveRate(a) < 0 ? endOf(a) : 0);
+      return;
+    }
+    // (Played again from a finished or idle state only where the action says: a finished
+    // animation stays finished for `play`, `play-once` and the direction it already plays.)
+    const run = () => { play(a, state === 'idle'); };
     switch (action) {
-      case 'play': play(a, false); break;
-      case 'play-once': if (!tr.once) { tr.once = true; play(a, false); } break;
+      case 'play':
+        if (state !== 'finished') run();
+        break;
+      case 'play-once':
+        if (!tr.once) {
+          tr.once = true;
+          if (state !== 'finished') run();
+        }
+        break;
       case 'play-forwards':
-        if (effectiveRate(a) < 0) a.pendingRate = -effectiveRate(a);
-        play(a, false);
+        if (effectiveRate(a) < 0) { a.pendingRate = -effectiveRate(a); run(); }
+        else if (state !== 'finished') run();
         break;
       case 'play-backwards':
-        if (effectiveRate(a) > 0) a.pendingRate = -effectiveRate(a);
-        play(a, false);
+        if (effectiveRate(a) > 0) { a.pendingRate = -effectiveRate(a); run(); }
+        else if (state !== 'finished') run();
         break;
       case 'pause': pause(a); break;
       case 'reset':
@@ -2283,6 +2421,106 @@
       default: break;
     }
   }
+
+  // `TimelineTrigger`: a trigger script makes (Web Animations 2 `AnimationTrigger`): one range of a
+  // timeline, to `addAnimation()` animations to.
+  const triggers = new WeakMap();
+  // A range of a trigger's init as text (`null`: not given; `auto` where the active range allows it).
+  const rangeText = (v, isEnd, auto, what) => {
+    if (v === undefined) return null;
+    if (typeof CSSKeywordValue === 'function' && v instanceof CSSKeywordValue) v = v.value;
+    if (typeof v === 'string' && auto && v.trim().toLowerCase() === 'auto') return 'auto';
+    const parsed = parseRange(v, isEnd, what);
+    if (parsed === 'normal') return 'normal';
+    const unit = parsed.offset[1] === 'percent' ? '%' : 'px';
+    const offset = `${parsed.offset[0]}${unit}`;
+    return parsed.rangeName === null ? offset : `${parsed.rangeName} ${offset}`;
+  };
+  const triggerActionOf = (v, what) => {
+    const text = String(v);
+    if (!TRIGGER_ACTIONS.includes(text)) {
+      throw new TypeError(`Failed to execute 'addAnimation' on 'TimelineTrigger': The provided value '${text}' is not a valid enum value of type ${what}.`);
+    }
+    return text;
+  };
+  class TimelineTrigger {
+    constructor(ranges) {
+      const self = Reflect.construct(Object, [], new.target);
+      let list = [];
+      if (ranges !== undefined) {
+        if (!isObject(ranges) || typeof ranges[Symbol.iterator] !== 'function') {
+          throw new TypeError("Failed to construct 'TimelineTrigger': The provided value cannot be converted to a sequence.");
+        }
+        list = [...ranges];
+      }
+      if (list.length > 1) throw new TypeError("Failed to construct 'TimelineTrigger': Only one timeline range is supported.");
+      const parsed = list.map(init => {
+        if (!isObject(init)) throw new TypeError("Failed to construct 'TimelineTrigger': The provided value is not of type 'TimelineTriggerRange'.");
+        let timeline = documentTimeline;
+        if (init.timeline !== undefined && init.timeline !== null) {
+          if (!timelines.has(init.timeline)) throw new TypeError("Failed to construct 'TimelineTrigger': Failed to read the 'timeline' property: The provided value is not of type 'AnimationTimeline'.");
+          timeline = init.timeline;
+        }
+        const given = {
+          as: rangeText(init.activationRangeStart, false, false, 'activationRangeStart'),
+          ae: rangeText(init.activationRangeEnd, true, false, 'activationRangeEnd'),
+          vs: rangeText(init.activeRangeStart, false, true, 'activeRangeStart'),
+          ve: rangeText(init.activeRangeEnd, true, true, 'activeRangeEnd'),
+        };
+        const as = given.as === null ? 'normal' : given.as, ae = given.ae === null ? 'normal' : given.ae;
+        const vs = given.vs === null ? 'auto' : given.vs, ve = given.ve === null ? 'auto' : given.ve;
+        // (As read back: the activation range left out is the active range, and the other way.)
+        const view = Object.freeze({
+          timeline,
+          activationRangeStart: given.as === null && vs !== 'auto' ? vs : as,
+          activationRangeEnd: given.ae === null && ve !== 'auto' ? ve : ae,
+          activeRangeStart: given.vs === null && as !== 'normal' ? as : vs,
+          activeRangeEnd: given.ve === null && ae !== 'normal' ? ae : ve,
+        });
+        return { timeline, as, ae, vs, ve, view };
+      });
+      const spec = parsed.length === 0 ? null : triggerSpec(parsed[0].timeline, parsed[0].as, parsed[0].ae, parsed[0].vs, parsed[0].ve);
+      triggers.set(self, { ranges: Object.freeze(parsed.map(r => r.view)), unit: newTriggerUnit(spec) });
+      return self;
+    }
+    get ranges() { return brand(triggers, this, 'a TimelineTrigger').ranges; }
+    addAnimation(animation, enter, exit) {
+      const data = brand(triggers, this, 'a TimelineTrigger');
+      const a = animations.get(animation);
+      if (!a) throw new TypeError("Failed to execute 'addAnimation' on 'TimelineTrigger': parameter 1 is not of type 'Animation'.");
+      if (enter === undefined) throw new TypeError("Failed to execute 'addAnimation' on 'TimelineTrigger': 2 arguments required, but only 1 present.");
+      const enterAction = triggerActionOf(enter, 'AnimationAction');
+      const exitAction = exit === undefined ? 'none' : triggerActionOf(exit, 'AnimationAction');
+      const unit = data.unit;
+      if (a.trigger && a.trigger.unit !== unit) {
+        throw new DOMEx('The animation is already attached to another trigger.', 'NotSupportedError');
+      }
+      if (a.trigger) {
+        // (Attached to this one already: its actions change.)
+        a.trigger.enter = enterAction;
+        a.trigger.exit = exitAction;
+        return;
+      }
+      a.trigger = { unit, enter: enterAction, exit: exitAction, once: false, css: false };
+      unit.members.push(a);
+      triggerUnits.add(unit);
+      // Tripped already (the timeline is in the activation range, or has no range to enter, as the
+      // document timeline): the animation plays at once; else it waits, paused at its start.
+      pushScroll();
+      const spec = unit.spec;
+      const tripped = spec !== null && spec.timeline !== null && (unit.state === 'active' || triggerWithin(spec, spec.range));
+      if (!tripped) pause(a);
+      if (tripped && unit.state !== 'active') unit.state = 'active';
+      if (tripped) fireTrigger(a, 'enter');
+      listenForTriggers();
+    }
+    getAnimations() {
+      const data = brand(triggers, this, 'a TimelineTrigger');
+      return data.unit.members.filter(a => a.trigger && a.trigger.unit === data.unit).map(a => a.self);
+    }
+  }
+  Object.defineProperty(TimelineTrigger.prototype, Symbol.toStringTag, { value: 'TimelineTrigger', configurable: true });
+
   // A frame of the engine's (animation_frame.rs, `FRAME_MS`).
   const FRAME_MS = 16;
   // The engine's runs now ([id, target, transition, name, start, delay,
@@ -2313,7 +2551,7 @@
       const gone = animations.get(object);
       if (gone) {
         gone.cssOwner = null;
-        triggered.delete(gone);
+        unbindTrigger(gone);
         if (endedWhilePending(gone)) finishEndedCss(gone);
         else if (gone.css === CSS_ANIMATION || playStateOf(gone) !== 'finished') cancel(gone);
       }
@@ -2390,19 +2628,36 @@
     // trigger's timeline follows that element) binds the run to it anew; none, or a run that
     // became scroll-driven (no trigger applies to it), unbinds it.
     const wanted = trigger && !timelineText ? trigger : null;
+    // (A trigger script attached the animation to stays: only CSS's binding follows its style.)
+    const cssBound = !!a.trigger && a.trigger.css;
     const bound = wanted
-      ? a.trigger && a.triggerKey === JSON.stringify([wanted[0], wanted[2]]) && a.triggerSource === wanted[1]
-      : !a.trigger;
-    if (!bound) {
+      ? cssBound && a.triggerKey === JSON.stringify([wanted[0], wanted[2]]) && a.triggerSource === wanted[1]
+      : !cssBound;
+    if (!bound && !a.triggerCancelled) {
       if (wanted) {
-        armTrigger(a, wanted, null);
-      } else if (a.trigger) {
-        triggered.delete(a);
-        a.trigger = null;
+        armTrigger(a, wanted, null, false);
+      } else if (cssBound) {
+        unbindTrigger(a);
         a.triggerKey = null;
         a.triggerSource = null;
         if (a.overrides) a.overrides.delete('playState');
         play(a, false);
+      }
+    }
+    // A triggered CSS animation follows `animation-play-state` too: paused holds a running one
+    // (and its trigger's playing actions wait), running again goes on (CSS Animations 2 § triggers).
+    if (wanted && a.trigger && a.trigger.css) {
+      const paused = !!wanted[3];
+      if (paused !== a.trigger.cssPaused) {
+        a.trigger.cssPaused = paused;
+        if (paused) {
+          if (playStateOf(a) === 'running') { pause(a); a.trigger.pausedByCss = true; }
+        } else {
+          const wasPaused = a.trigger.pausedByCss;
+          a.trigger.pausedByCss = false;
+          // (Its trigger tripped while the style held it: it plays now.)
+          if (wasPaused || (a.trigger.unit.state === 'active' && playStateOf(a) === 'paused' && a.holdTime !== -1e-6)) play(a, false);
+        }
       }
     }
     const scrollDriven = timelineText !== null && timelineText !== undefined;
@@ -2597,7 +2852,7 @@
 
   // WebIDL: the attributes and operations of an interface are enumerable properties of its prototype.
   for (const C of [Animation, AnimationEffect, KeyframeEffect, AnimationTimeline, DocumentTimeline, AnimationPlaybackEvent,
-    ScrollTimeline, ViewTimeline, CSSAnimation, CSSTransition]) {
+    ScrollTimeline, ViewTimeline, TimelineTrigger, CSSAnimation, CSSTransition]) {
     for (const key of Reflect.ownKeys(C.prototype)) {
       if (key === 'constructor' || typeof key === 'symbol') continue;
       const d = Object.getOwnPropertyDescriptor(C.prototype, key);
@@ -2607,7 +2862,7 @@
 
   return {
     Animation, AnimationEffect, KeyframeEffect, AnimationTimeline, DocumentTimeline, AnimationPlaybackEvent,
-    ScrollTimeline, ViewTimeline,
+    ScrollTimeline, ViewTimeline, TimelineTrigger,
     CSSAnimation, CSSTransition,
     validateEventAnimation(value, transition) {
       if (animations.get(value)?.css !== (transition ? CSS_TRANSITION : CSS_ANIMATION))

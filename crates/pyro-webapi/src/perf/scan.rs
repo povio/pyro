@@ -34,13 +34,21 @@
 //!   natural size; `url` is the resolved current source. `VideoPoster`: a
 //!   `<video poster>` Resource Timing reports as fetched (no natural size; no frames
 //!   are decoded: a poster is painted, a video frame never is).
-//! - `BackgroundImage`: an element whose computed `background-image` has a `url()`
-//!   (gradients are not candidates, as in the specs). Pyro does not track the load
+//! - `BackgroundImage`: an element whose computed `background-image`, `border-image-source` (with a
+//!   width) or `mask-image` has a `url()` (gradients are not candidates, as in the specs; a
+//!   `background-size` of no area paints nothing). Pyro does not track the load
 //!   of CSS images: it is loaded when Resource Timing has a finished entry for the
 //!   URL (`load_time` its `responseEnd`); `data:` URLs count as loaded at once.
 //! - `Text`: the non-whitespace text nodes of one block container (the nearest
-//!   non-inline ancestor): `visible` is the union of their line boxes, each clipped.
-//! - `Svg`: an `<svg>` root with a painted shape or text below it. `Canvas`: a
+//!   non-inline ancestor; MathML elements are blocks): `visible` is the union of their line
+//!   boxes, each clipped. A text that is one letter under a `::first-letter` of `opacity: 0` shows
+//!   nothing. The text a `::before`/`::after` generates (`content` strings, `attr()`, counters) joins
+//!   its block container's candidate, with the pseudo-element's box (the element's when the engine
+//!   gives an inline pseudo-element none); a `url()` in its `content` or `background-image` is an
+//!   `Image` / `BackgroundImage` candidate of the originating element. A pseudo-element with its own
+//!   `visibility: hidden` or `opacity: 0` shows nothing (`display: none` generates no box).
+//! - `Svg`: an `<svg>` root with a painted shape or text below it (not one that only sits in
+//!   `<defs>`, and not a hidden one). `Canvas`: a
 //!   `<canvas>` something was drawn on (2D contexts; there is no WebGL).
 //!
 //! Not candidates: `display: none`, `visibility: hidden` (the element itself; a
@@ -54,7 +62,8 @@
 //! reports (a `scale(0)` box has no area, a translated-away one is outside).
 //! Not done: content boxes of replaced elements (`object-fit`), `clip-path`/`mask`
 //! clipping, backface visibility, shadow trees (the walk stays in the light tree),
-//! subframes (each frame's document scans itself: a frame's content does not count
+//! `::first-letter`/`::first-line` backgrounds, SVG `<image>` (the document keeps no natural size
+//! or box for it), decoded video frames (there are none), subframes (each frame's document scans itself: a frame's content does not count
 //! for its embedder's candidates, as for FCP and LCP).
 //!
 //! # Identity and "first painted"
@@ -80,6 +89,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use pyro_dom::layout::Rect;
+use pyro_dom::stylo::PseudoElement;
 use pyro_dom::style::CheckVisibilityOptions;
 use pyro_dom::{Dom, NodeId, NodeType};
 use rustc_hash::FxHashMap;
@@ -97,7 +107,11 @@ pub(crate) const WANTED: bool = super::paint::ENABLED || super::lcp::ENABLED || 
 /// not rescan forever.
 const MAX_WAIT_WALKS: u32 = 120;
 
+/// The most nodes a subtree check ([`painted_candidates_in`]) looks at: the rest of a huge subtree is not judged.
+pub const SUBTREE_NODE_CAP: usize = 20_000;
+
 const SVG_NS: &str = "http://www.w3.org/2000/svg";
+const MATHML_NS: &str = "http://www.w3.org/1998/Math/MathML";
 
 /// What a candidate paints.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -178,6 +192,8 @@ pub(crate) struct ScanState {
     /// Identity -> `presented` of the frame it was first painted in.
     first: FxHashMap<(NodeId, Kind, Option<String>), f64>,
     walks: u64,
+    /// Elements whose CSS image properties walks read as strings (a counter: tests assert on it, never on time).
+    css_image_reads: u64,
     /// The scan `paint` last judged (first paint, first contentful paint): the same scan again is
     /// the same document, so it is not judged again ([`judge_paint`]).
     paint_judged: Option<Rc<FrameScan>>,
@@ -214,6 +230,13 @@ pub(crate) fn note_fetch_finished(page: &PageDom) {
 /// How many times the document was walked (a counter: tests assert on it, never on time).
 pub fn walks(page: &PageDom) -> u64 {
     page.timeline().scan.borrow().walks
+}
+
+/// How many elements' CSS image properties (`background-image`, `content`, ...) the walks read as
+/// strings (a counter: tests assert on it, never on time): the elements whose style names an image,
+/// not every element of a document whose sheets mention `url(`.
+pub fn css_image_reads(page: &PageDom) -> u64 {
+    page.timeline().scan.borrow().css_image_reads
 }
 
 /// How many scans `paint` judged: its own walks of the document (text controls, boxes that paint)
@@ -284,7 +307,7 @@ pub fn painted_candidates(page: &Rc<PageDom>, frame: &FrameInfo) -> Rc<FrameScan
             return last;
         }
     }
-    let scan = Rc::new(walk(page, frame));
+    let scan = Rc::new(walk(page, frame, None));
     let mut state = page.timeline().scan.borrow_mut();
     let changed = stamp != Some(now_stamp) || state.dirty;
     state.wait_walks = if state.waiting && !changed { state.wait_walks + 1 } else { 0 };
@@ -300,23 +323,45 @@ pub fn painted_candidates(page: &Rc<PageDom>, frame: &FrameInfo) -> Rc<FrameScan
 enum Found {
     Image(NodeId, Kind),
     Background(NodeId),
+    /// An element's generated `::before` (1) or `::after` (2) box.
+    Pseudo(NodeId, u8),
     Svg(NodeId),
     Canvas(NodeId),
     Text(NodeId),
 }
 
-fn walk(page: &Rc<PageDom>, frame: &FrameInfo) -> FrameScan {
+/// The painted candidates inside the subtrees of `roots` (connected nodes; others are skipped) as the
+/// document shows them now, in no particular order and not memoized: Soft Navigations asks whether
+/// what a user interaction modified was painted, and a walk of the whole document per frame for that
+/// would cost O(document) where the answer lies in a few nodes. It does not move the scan's state (no
+/// identity is recorded: every candidate reads `first_painted == frame.presented`), so it never changes
+/// what [`painted_candidates`] reports. Cost: the nodes of the subtrees plus a style read for those
+/// that can paint a background image; the caller bounds the roots.
+pub fn painted_candidates_in(page: &Rc<PageDom>, frame: &FrameInfo, roots: &[NodeId]) -> FrameScan {
+    walk(page, frame, Some(roots))
+}
+
+fn walk(page: &Rc<PageDom>, frame: &FrameInfo, roots: Option<&[NodeId]>) -> FrameScan {
     // Pass 1 (DOM only): which elements and text nodes could paint something.
     let mut found: Vec<Found> = Vec::new();
     {
         let dom = page.dom.borrow();
         let document = page.document();
-        let Ok(nodes) = dom.descendants(document) else { return FrameScan { presented: frame.presented, ..Default::default() } };
         // A `background-image` url comes from a sheet, a `style` attribute or the `background` attribute;
         // without one in any sheet, only elements with the latter two need their style read.
+        let layout = page.layout();
         let mut sheets_have_url = false;
-        page.layout().style().for_each_author_sheet(&dom, &mut |text| sheets_have_url |= text.contains("url("));
-        for id in nodes {
+        // (An `image-set("a.png" 1x)` names its image as a bare string: no `url(` in the sheet.)
+        layout.style().for_each_author_sheet(&dom, &mut |text| sheets_have_url |= text.contains("url(") || text.contains("image-set("));
+        // `::before` / `::after` boxes: one flag read says whether any rule of the document
+        // generates one; only then is each element asked (a lookup in the engine, no serialization).
+        let may_have_pseudo = layout.style().may_have_generated_before_after(&dom);
+        let mut budget = if roots.is_some() { SUBTREE_NODE_CAP } else { usize::MAX };
+        let mut visit = |id: NodeId| {
+            if budget == 0 {
+                return;
+            }
+            budget -= 1;
             match dom.node_type(id) {
                 Ok(NodeType::Text) => {
                     if dom.char_data(id).is_ok_and(|d| !d.trim().is_empty()) {
@@ -324,7 +369,7 @@ fn walk(page: &Rc<PageDom>, frame: &FrameInfo) -> FrameScan {
                     }
                 }
                 Ok(NodeType::Element) => {
-                    let Ok(el) = dom.element(id) else { continue };
+                    let Ok(el) = dom.element(id) else { return };
                     let svg = &*el.name.ns == SVG_NS;
                     match (&*el.name.local, svg) {
                         ("img", false) => found.push(Found::Image(id, Kind::Image)),
@@ -341,11 +386,39 @@ fn walk(page: &Rc<PageDom>, frame: &FrameInfo) -> FrameScan {
                         }
                         _ => {}
                     }
-                    if sheets_have_url || el.attr("background").is_some() || el.attr("style").is_some_and(|style| style.contains("url(")) {
+                    // (A sheet's `url(` only matters on an element whose own style names an image: a field
+                    // test on its computed values, not two serialized properties per element.)
+                    if (sheets_have_url && layout.style_names_image(&dom, id))
+                        || el.attr("background").is_some()
+                        || el.attr("style").is_some_and(|style| style.contains("url(") || style.contains("image-set("))
+                    {
                         found.push(Found::Background(id));
+                    }
+                    if may_have_pseudo && !svg {
+                        for (which, pseudo) in [(1u8, PseudoElement::Before), (2, PseudoElement::After)] {
+                            if layout.style().stylo_pseudo_style(&dom, id, &pseudo, true).is_some() {
+                                found.push(Found::Pseudo(id, which));
+                            }
+                        }
                     }
                 }
                 _ => {}
+            }
+        };
+        match roots {
+            None => {
+                let Ok(nodes) = dom.descendants(document) else { return FrameScan { presented: frame.presented, ..Default::default() } };
+                nodes.for_each(&mut visit);
+            }
+            Some(roots) => {
+                for &root in roots {
+                    if !dom.is_connected(root).unwrap_or(false) {
+                        continue;
+                    }
+                    if let Ok(nodes) = dom.descendants(root) {
+                        nodes.for_each(&mut visit);
+                    }
+                }
             }
         }
     }
@@ -386,6 +459,7 @@ fn walk(page: &Rc<PageDom>, frame: &FrameInfo) -> FrameScan {
     let shown = CheckVisibilityOptions { check_visibility: true, check_opacity: true };
     let visible_el = |el: NodeId| layout.check_visibility(&dom, el, shown);
     let mut waiting = false;
+    let mut image_reads = 0u64;
     let mut candidates: Vec<Candidate> = Vec::new();
     let mut undrawn: Vec<NodeId> = Vec::new();
     let mut texts: Vec<(NodeId, Rect, Rect)> = Vec::new();
@@ -420,11 +494,31 @@ fn walk(page: &Rc<PageDom>, frame: &FrameInfo) -> FrameScan {
                 candidates.push(Candidate { node: el, kind, url, natural: Some((nw, nh)), border_box, visible, area: visible.width * visible.height, load_time, first_painted: 0.0 });
             }
             Found::Background(el) => {
+                image_reads += 1;
                 let value = layout.computed_style_value(&dom, el, "background-image");
                 // An element whose `content` is an image is a replaced element showing it (an `img` with
                 // `content: url()`): a contentful image of its own, whatever its background.
                 let content = layout.computed_style_value(&dom, el, "content");
-                for (url, kind) in [(first_url(&value), Kind::BackgroundImage), (first_url(&content), Kind::Image)] {
+                // A background image painted into a tile of no area paints nothing (`background-size: 0 0`).
+                let background = if zero_sized_tiles(&layout.computed_style_value(&dom, el, "background-size")) { None } else { first_url(&value) };
+                // `border-image-source` and `mask-image` paint images too (a border image of width 0
+                // paints nothing).
+                let border = layout.computed_style_value(&dom, el, "border-image-source");
+                let border = if border.contains("url(")
+                    && !zero_widths(&layout.computed_style_value(&dom, el, "border-image-width"))
+                    && ["top", "right", "bottom", "left"].iter().any(|side| !zero_widths(&layout.computed_style_value(&dom, el, &format!("border-{side}-width"))))
+                {
+                    first_url(&border)
+                } else {
+                    None
+                };
+                let mask = first_url(&layout.computed_style_value(&dom, el, "mask-image"));
+                for (url, kind) in [
+                    (background, Kind::BackgroundImage),
+                    (first_url(&content), Kind::Image),
+                    (border, Kind::BackgroundImage),
+                    (mask, Kind::BackgroundImage),
+                ] {
                     let Some(url) = url else { continue };
                     if !visible_el(el) {
                         continue;
@@ -442,8 +536,51 @@ fn walk(page: &Rc<PageDom>, frame: &FrameInfo) -> FrameScan {
                     candidates.push(Candidate { node: el, kind, url: Some(url), natural: None, border_box, visible, area: visible.width * visible.height, load_time, first_painted: 0.0 });
                 }
             }
+            Found::Pseudo(el, which) => {
+                if !visible_el(el) {
+                    continue;
+                }
+                let pseudo = if which == 1 { PseudoElement::Before } else { PseudoElement::After };
+                let style = |name: &str| layout.computed_pseudo_style_value(&dom, el, &pseudo, name);
+                // A generated box shows only if its own `visibility` and `opacity` do (`display: none`
+                // generates none: pass 1 found no box).
+                if style("visibility") != "visible" || style("opacity").trim().parse::<f64>().is_ok_and(|o| o <= 0.0) {
+                    continue;
+                }
+                let content = style("content");
+                let background = if zero_sized_tiles(&style("background-size")) { None } else { first_url(&style("background-image")) };
+                let text = content_paints_text(&content);
+                if !text && background.is_none() && first_url(&content).is_none() {
+                    continue;
+                }
+                let block = *blocks.entry(el).or_insert_with(|| block_container(&dom, &layout, el));
+                // Its own box; an inline one has none from the engine (its content is laid out inside
+                // the element's): the element's box then, or its block container's.
+                let (rect, clip_from) = match layout.pseudo_client_rect(&dom, el, which) {
+                    Some(rect) => (rect, Some(el)),
+                    None => {
+                        let own = layout.laid_out_client_rect(&dom, el);
+                        let rect = if own.width > 0.0 && own.height > 0.0 { own } else { layout.laid_out_client_rect(&dom, block) };
+                        (rect, clipping_parent(&dom, &layout, el))
+                    }
+                };
+                let Some(visible) = visible_rect_from(&dom, &layout, clip_from, rect, view) else { continue };
+                if text {
+                    texts.push((block, rect, visible));
+                }
+                for (url, kind) in [(first_url(&content), Kind::Image), (background, Kind::BackgroundImage)] {
+                    let Some(url) = url else { continue };
+                    let url = crate::html::resolve_url(&dom, el, &url);
+                    let load_time = if url.starts_with("data:") { Some(0.0) } else { finished.get(&url).copied() };
+                    if load_time.is_none() {
+                        waiting |= !failed.contains(&url);
+                        continue;
+                    }
+                    candidates.push(Candidate { node: el, kind, url: Some(url), natural: None, border_box: rect, visible, area: visible.width * visible.height, load_time, first_painted: 0.0 });
+                }
+            }
             Found::Svg(el) => {
-                if !visible_el(el) || !has_painted_shape(&dom, el) {
+                if !visible_el(el) || !has_painted_shape(&dom, &layout, el) {
                     continue;
                 }
                 let border_box = layout.laid_out_client_rect(&dom, el);
@@ -464,7 +601,7 @@ fn walk(page: &Rc<PageDom>, frame: &FrameInfo) -> FrameScan {
             }
             Found::Text(text) => {
                 let Some(parent) = dom.parent_element(text).ok().flatten() else { continue };
-                if !visible_el(parent) {
+                if !visible_el(parent) || first_letter_hidden(&dom, &layout, text, parent) {
                     continue;
                 }
                 let Some(line_box) = layout.text_rect(&dom, text) else { continue };
@@ -495,6 +632,15 @@ fn walk(page: &Rc<PageDom>, frame: &FrameInfo) -> FrameScan {
     // Document order of the elements (text blocks come where their container does).
     drop(state);
     drop(layout);
+    if roots.is_some() {
+        // A subtree check: the candidates of overlapping roots are one (an element is met once per
+        // root that holds it), and nothing is remembered.
+        candidates.dedup_by(|a, b| a.node == b.node && a.kind == b.kind && a.url == b.url);
+        for c in &mut candidates {
+            c.first_painted = frame.presented;
+        }
+        return FrameScan { presented: frame.presented, viewport, candidates, waiting };
+    }
     // (Nothing to put in order below two candidates: a document that shows nothing, or one thing,
     // does not number every node.)
     if candidates.len() > 1 {
@@ -509,6 +655,7 @@ fn walk(page: &Rc<PageDom>, frame: &FrameInfo) -> FrameScan {
     let mut state = page.timeline().scan.borrow_mut();
     state.undrawn = undrawn;
     state.waiting = waiting;
+    state.css_image_reads += image_reads;
     state.first.retain(|(node, _, _), _| page.dom.borrow().is_alive(*node));
     state.loaded.retain(|(node, _), _| page.dom.borrow().is_alive(*node));
     for c in &mut candidates {
@@ -544,16 +691,119 @@ fn is_svg(dom: &Dom, el: NodeId) -> bool {
     dom.element(el).is_ok_and(|e| &*e.name.ns == SVG_NS)
 }
 
-/// An `<svg>` with something below it that paints (shapes, text, images, `<use>`).
-fn has_painted_shape(dom: &Dom, svg: NodeId) -> bool {
+/// An `<svg>` with something below it that paints (shapes, text, images, `<use>`): not inside the
+/// containers that only define (`<defs>`, `<symbol>`, clip paths, masks, markers, patterns, gradients),
+/// and not hidden itself (`display: none`, `visibility: hidden`). The first few shapes are asked.
+fn has_painted_shape(dom: &Dom, layout: &pyro_dom::layout::Layout, svg: NodeId) -> bool {
+    const ASKED: usize = 64;
+    let shown = CheckVisibilityOptions { check_visibility: true, check_opacity: true };
     let Ok(nodes) = dom.descendants(svg) else { return false };
-    nodes.skip(1).any(|n| {
-        dom.element(n).is_ok_and(|e| {
-            &*e.name.ns == SVG_NS
-                && matches!(&*e.name.local, "path" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon" | "text" | "image" | "use" | "foreignObject")
-                && e.attr("fill").is_none_or(|f| f != "none")
-        })
-    })
+    let mut asked = 0;
+    for n in nodes.skip(1) {
+        let Ok(e) = dom.element(n) else { continue };
+        if &*e.name.ns != SVG_NS
+            || !matches!(&*e.name.local, "path" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon" | "text" | "image" | "use" | "foreignObject")
+            || e.attr("fill").is_some_and(|f| f == "none")
+        {
+            continue;
+        }
+        let mut defining = false;
+        let mut up = dom.parent_element(n).ok().flatten();
+        while let Some(p) = up.filter(|&p| p != svg) {
+            if dom.element(p).is_ok_and(|e| {
+                &*e.name.ns == SVG_NS
+                    && matches!(&*e.name.local, "defs" | "symbol" | "clipPath" | "mask" | "marker" | "pattern" | "linearGradient" | "radialGradient" | "filter")
+            }) {
+                defining = true;
+                break;
+            }
+            up = dom.parent_element(p).ok().flatten();
+        }
+        if defining {
+            continue;
+        }
+        if layout.check_visibility(dom, n, shown) {
+            return true;
+        }
+        asked += 1;
+        if asked >= ASKED {
+            // (Too many hidden shapes to ask of all: the rest count.)
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `text` is the one letter of `parent`'s `::first-letter` and that pseudo-element is
+/// invisible (`opacity: 0`): nothing of the text shows (Chrome). A cheap test of the text first, the
+/// style lookup only for a one-letter text that starts its block.
+fn first_letter_hidden(dom: &Dom, layout: &pyro_dom::layout::Layout, text: NodeId, parent: NodeId) -> bool {
+    let Ok(data) = dom.char_data(text) else { return false };
+    let mut chars = data.trim().chars();
+    let (Some(letter), None) = (chars.next(), chars.next()) else { return false };
+    if !letter.is_alphanumeric() || dom.first_child(parent).ok().flatten() != Some(text) {
+        return false;
+    }
+    layout.computed_pseudo_style_value(dom, parent, &PseudoElement::FirstLetter, "opacity").trim().parse::<f64>().is_ok_and(|o| o <= 0.0)
+}
+
+/// Whether a computed `content` value puts text on the page: a non-empty string, `attr()`, a
+/// counter or a quote (images, `url()`, are the caller's).
+fn content_paints_text(content: &str) -> bool {
+    // Without its `url(...)`s (their quoted strings are no text).
+    let mut rest = content.trim();
+    let mut without = String::new();
+    while let Some(i) = rest.find("url(") {
+        without.push_str(&rest[..i]);
+        let mut quote = None;
+        let mut end = rest.len();
+        for (at, ch) in rest[i..].char_indices() {
+            match (quote, ch) {
+                (Some(q), c) if c == q => quote = None,
+                (None, '"' | '\'') => quote = Some(ch),
+                (None, ')') => {
+                    end = i + at + 1;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        rest = &rest[end..];
+    }
+    without.push_str(rest);
+    if without.contains("attr(") || without.contains("counter(") || without.contains("counters(") || without.contains("quote") {
+        return true;
+    }
+    let (mut quote, mut length) = (None, 0usize);
+    for ch in without.chars() {
+        match quote {
+            Some(q) if ch == q => {
+                if length > 0 {
+                    return true;
+                }
+                quote = None;
+            }
+            Some(_) => length += 1,
+            None if ch == '"' || ch == '\'' => {
+                quote = Some(ch);
+                length = 0;
+            }
+            None => {}
+        }
+    }
+    false
+}
+
+/// A computed `background-size` of which every layer has a side of no length: no tile, nothing painted.
+fn zero_sized_tiles(size: &str) -> bool {
+    let zero = |token: &str| token.trim_end_matches("px").trim_end_matches('%').parse::<f64>().is_ok_and(|n| n == 0.0);
+    !size.trim().is_empty() && size.split(',').all(|layer| layer.split_whitespace().any(zero))
+}
+
+/// A computed length list (`border-image-width`, a border width) of nothing but zeros.
+fn zero_widths(widths: &str) -> bool {
+    let zero = |token: &str| token.trim_end_matches("px").parse::<f64>().is_ok_and(|n| n == 0.0);
+    widths.split_whitespace().all(zero)
 }
 
 /// Whether `el`'s background image is the canvas background (CSS Backgrounds § 2.11.2): `html`'s,
@@ -574,7 +824,7 @@ fn paints_canvas(dom: &Dom, layout: &pyro_dom::layout::Layout, el: NodeId) -> bo
 }
 
 /// The first `url(...)` of a computed `background-image` (gradients have none).
-fn first_url(value: &str) -> Option<String> {
+pub(super) fn first_url(value: &str) -> Option<String> {
     let start = value.find("url(")? + 4;
     let rest = value[start..].trim_start();
     let (quote, rest) = match rest.chars().next()? {
@@ -592,7 +842,9 @@ fn first_url(value: &str) -> Option<String> {
 fn block_container(dom: &Dom, layout: &pyro_dom::layout::Layout, mut el: NodeId) -> NodeId {
     loop {
         let display = layout.computed_style_value(dom, el, "display");
-        if !matches!(display.as_str(), "inline" | "contents") {
+        // (MathML elements are blocks of the math layout whatever their `display`: the text of an
+        // `<mi>` belongs to the `<mi>`.)
+        if !matches!(display.as_str(), "inline" | "contents") || dom.element(el).is_ok_and(|e| &*e.name.ns == MATHML_NS) {
             return el;
         }
         match dom.parent_element(el).ok().flatten() {
@@ -643,7 +895,7 @@ fn clipping_parent(dom: &Dom, layout: &pyro_dom::layout::Layout, el: NodeId) -> 
 }
 
 /// [`visible_rect`] starting the clip chain at `start` (inclusive).
-fn visible_rect_from(dom: &Dom, layout: &pyro_dom::layout::Layout, start: Option<NodeId>, rect: Rect, view: Rect) -> Option<Rect> {
+pub(super) fn visible_rect_from(dom: &Dom, layout: &pyro_dom::layout::Layout, start: Option<NodeId>, rect: Rect, view: Rect) -> Option<Rect> {
     if !(rect.width > 0.0 && rect.height > 0.0) {
         return None;
     }
@@ -681,4 +933,33 @@ fn visible_rect_from(dom: &Dom, layout: &pyro_dom::layout::Layout, start: Option
         ancestor = clipping_parent(dom, layout, node);
     }
     intersect(rect, view)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generated_content_is_text_unless_it_is_only_an_image_or_empty() {
+        assert!(content_paints_text("\"TEXT\""));
+        assert!(content_paints_text("attr(data-text)"));
+        assert!(content_paints_text("url(\"a.png\") \"x\""));
+        assert!(!content_paints_text("\"\""));
+        assert!(!content_paints_text("url(\"a.png\")"));
+        assert!(!content_paints_text("none"));
+        assert!(!content_paints_text("normal"));
+    }
+
+    #[test]
+    fn a_tile_with_a_zero_side_paints_nothing() {
+        assert!(zero_sized_tiles("0px 0px"));
+        assert!(zero_sized_tiles("0px auto, 0px 0px"));
+        assert!(!zero_sized_tiles("100% 100%"));
+        assert!(!zero_sized_tiles("0px 0px, cover"));
+        assert!(!zero_sized_tiles("cover"));
+        assert!(!zero_sized_tiles(""));
+        assert!(zero_widths("0px"));
+        assert!(zero_widths("0px 0px 0px 0px"));
+        assert!(!zero_widths("30px"));
+    }
 }

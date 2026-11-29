@@ -292,14 +292,30 @@ impl crate::navigator_extras::ContextServices {
     /// Bounce Tracking Mitigations: unregisters the registrations of the origins at `site`, as
     /// `ServiceWorkerRegistration.unregister()` does. Returns how many there were.
     pub fn unregister_site_service_workers(&self, site: &str) -> usize {
+        self.unregister_service_workers_where(|origin| crate::bounce_tracking::site_of_url(origin).as_deref() == Some(site))
+    }
+
+    /// `Clear-Site-Data: "storage"`: removes the registrations of the one origin `origin` (serialized) at once:
+    /// unlike `unregister()`, which lets the versions serve the clients they control until those go, the clients
+    /// lose their controller now (`controllerchange`) and their requests go to the network, as in Chrome.
+    pub fn unregister_origin_service_workers(&self, origin: &str) -> usize {
         let doomed: Vec<Rc<Registration>> = self
             .service_workers
             .registrations
             .borrow()
             .iter()
-            .filter(|r| crate::bounce_tracking::site_of_url(&r.origin).as_deref() == Some(site))
+            .filter(|r| r.origin == origin)
             .cloned()
             .collect();
+        for registration in &doomed {
+            release_clients(self, registration);
+        }
+        doomed.iter().filter(|r| unregister(r)).count()
+    }
+
+    fn unregister_service_workers_where(&self, matches: impl Fn(&str) -> bool) -> usize {
+        let doomed: Vec<Rc<Registration>> =
+            self.service_workers.registrations.borrow().iter().filter(|r| matches(&r.origin[..])).cloned().collect();
         doomed.iter().filter(|r| unregister(r)).count()
     }
 
@@ -485,6 +501,9 @@ pub(crate) struct Version {
     /// The hooks that announced its CDP target (they outlive the page that
     /// registered it, which may go first), until the end is told.
     announced: RefCell<Option<Rc<dyn crate::page::PageHooks>>>,
+    /// The document that registered it: the owner policy's violations of its module graph's static
+    /// imports are reported there.
+    owner: Weak<PageDom>,
 }
 
 type Evaluated = Box<dyn FnOnce(bool)>;
@@ -751,6 +770,7 @@ fn set_controller(client: &ClientInner, version: Option<Rc<Version>>) {
     *client.controller.borrow_mut() = version;
     if let Some(page) = client.page.upgrade() {
         page.sw_controlled.set(controlled);
+        page.sw_controller_epoch.set(page.sw_controller_epoch.get().wrapping_add(1));
     }
 }
 
@@ -791,6 +811,7 @@ pub(crate) fn document_created(page: &Rc<PageDom>) {
 pub(crate) fn client_gone(page: &PageDom) {
     let Some(client) = page.sw_client.take() else { return };
     page.sw_controlled.set(false);
+    page.sw_controller_epoch.set(page.sw_controller_epoch.get().wrapping_add(1));
     let controller = client.controller.take();
     drop(client);
     let Some(registration) = controller.and_then(|v| v.registration.upgrade()) else { return };
@@ -950,7 +971,7 @@ pub fn prefetch_redirect_stop(services: &ContextServices) -> pyro_net::PrefetchR
         .filter(|r| !r.uninstalling.get() && r.site == SiteContext::SameSite && r.active.borrow().is_some())
         .map(|r| (r.partition.clone(), r.scope.clone()))
         .collect();
-    pyro_net::PrefetchRedirectStop { scopes, navigation: false, site_bound: false, initiator_site: None }
+    pyro_net::PrefetchRedirectStop { scopes, navigation: false, site_bound: false, initiator_site: None, initiator_origin: None }
 }
 
 /// The scopes of the context's registrations with an active worker, for the redirects of a
@@ -963,7 +984,7 @@ pub fn navigation_redirect_stop(services: &ContextServices) -> pyro_net::Prefetc
         .filter(|r| !r.uninstalling.get() && r.active.borrow().is_some())
         .map(|r| (r.partition.clone(), r.scope.clone()))
         .collect();
-    pyro_net::PrefetchRedirectStop { scopes, navigation: true, site_bound: false, initiator_site: None }
+    pyro_net::PrefetchRedirectStop { scopes, navigation: true, site_bound: false, initiator_site: None, initiator_origin: None }
 }
 
 /// A request of an `<embed>` or `<object>` (their content, a document included): the browser
@@ -977,6 +998,11 @@ impl PageDom {
     /// A service worker controls this document (its requests go through the worker's `fetch` event).
     pub fn is_service_worker_controlled(&self) -> bool {
         self.sw_controlled.get()
+    }
+
+    /// How many times this document's service worker controller changed.
+    pub fn service_worker_epoch(&self) -> u32 {
+        self.sw_controller_epoch.get()
     }
 }
 
@@ -1375,6 +1401,30 @@ fn forget_if_empty(registration: &Rc<Registration>) {
     }
 }
 
+/// Every client controlled by a version of `registration` loses its controller, and its page hears of it
+/// (`controllerchange`).
+fn release_clients(context: &crate::navigator_extras::ContextServices, registration: &Registration) {
+    let versions: Vec<Rc<Version>> =
+        [&registration.installing, &registration.waiting, &registration.active].iter().filter_map(|slot| slot.borrow().clone()).collect();
+    let ours = |controller: &RefCell<Option<Rc<Version>>>| {
+        controller.borrow().as_ref().is_some_and(|c| versions.iter().any(|v| Rc::ptr_eq(v, c)))
+    };
+    for client in context.service_workers.live_clients() {
+        if !ours(&client.controller) {
+            continue;
+        }
+        set_controller(&client, None);
+        if let Some(page) = client.page.upgrade() {
+            post_to_module(&page, false, move |s, glue| call(s, glue, "controller", &[s.null(), s.boolean(true)]));
+        }
+    }
+    for worker in context.service_workers.live_worker_clients() {
+        if ours(&worker.controller) {
+            worker.set_controller(None);
+        }
+    }
+}
+
 fn unregister(registration: &Rc<Registration>) -> bool {
     if registration.uninstalling.replace(true) {
         return false;
@@ -1534,6 +1584,32 @@ fn register(
                 "{prefix}: The origin of the provided scope ('{}') does not match the current origin ('{}').",
                 scope_url.origin().ascii_serialization(),
                 client.origin
+            ),
+        ));
+    }
+    // CSP3 "Does request violate policy?" for the registering document's policies, as for
+    // `new Worker`: `worker-src`, then `child-src`, `script-src`, `default-src`. A blocked script
+    // is a SecurityError (Chrome) and the violation is reported at the document. The script
+    // fetch's own redirects are an error mode here, so no guard is needed past this check.
+    // The creator's `Connection-Allowlist` is not part of this check: it governs the script's
+    // fetch (`allowlist_guard` in `update`), which fails the registration with a TypeError.
+    let blocked = crate::csp::policy_list(page).is_some_and(|list| {
+        let mut policies = (*list).clone();
+        policies.allowlist = None;
+        !policies.is_empty()
+            && crate::csp::check_request_with(
+                page,
+                std::sync::Arc::new(policies),
+                pyro_net::csp::CspRequest::new(script_url.clone(), pyro_net::csp::RequestDest::ServiceWorker),
+                None,
+            )
+            .is_err()
+    });
+    if blocked {
+        return Err(JsError::dom(
+            "SecurityError",
+            format!(
+                "{prefix}: Refused to load the service worker script '{script_url}' because it violates the document's Content Security Policy."
             ),
         ));
     }
@@ -1863,7 +1939,10 @@ fn fetched_script(
     // The worker's own embedder policy is its script response's (HTML "run a worker"): its fetches
     // and the `Cache` it reads are subject to it.
     let embedder = crate::coep_report::obtain_embedder(&head.headers, &head.url);
-    start_version(page, registration, script_url, body, allowlist, embedder, settle);
+    // ... and so is its CSP list (CSP3 §4.2.2): `eval`, `importScripts`, `fetch` and WebAssembly in the
+    // worker follow it, and a service worker inherits nothing from the page that registered it.
+    let csp = crate::csp::response_policies(&head.headers);
+    start_version(page, registration, script_url, body, allowlist, embedder, csp, settle);
 }
 
 fn start_version(
@@ -1873,6 +1952,7 @@ fn start_version(
     script: Bytes,
     allowlist: Option<Arc<pyro_net::connection_allowlist::ConnectionPolicy>>,
     embedder: (pyro_net::EmbedderPolicy, pyro_net::EmbedderReporting),
+    csp: (String, String),
     settle: Settle,
 ) {
     if VERSIONS.with(|v| v.borrow().len()) >= MAX_VERSIONS {
@@ -1880,7 +1960,9 @@ fn start_version(
         end_update(registration);
         return;
     }
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    // A version's id is drawn from the workers' counter: it is a key of the up-messages that
+    // `worker::deliver_up` routes, which a dedicated worker's id must not share.
+    let id = crate::worker::NEXT_WORKER.fetch_add(1, Ordering::Relaxed);
     let shared = crate::worker::new_shared();
     let service = ServiceStart {
         version: id,
@@ -1891,6 +1973,8 @@ fn start_version(
         scope: registration.scope.clone(),
         script_url: script_url.to_string(),
         update_via_cache: registration.update_via_cache.clone(),
+        csp_enforce: csp.0,
+        csp_report_only: csp.1,
     };
     let start = WorkerStart::for_service(
         id,
@@ -1908,6 +1992,12 @@ fn start_version(
         return;
     };
     start.csp.inherited_allowlist = allowlist;
+    // The static imports of a module service worker answer to the registering document's policies
+    // (`worker-src`), as a dedicated worker's do; it inherits no policy from it otherwise.
+    if let Some(list) = crate::csp::policy_list(page) {
+        start.csp.owner = Some(list);
+        start.csp.dest = pyro_net::csp::RequestDest::ServiceWorker;
+    }
     (start.embedder_policy, start.embedder_reporting) = embedder;
     let version = Rc::new(Version {
         id,
@@ -1921,6 +2011,7 @@ fn start_version(
         evaluated: RefCell::new(None),
         queued: Arc::new(AtomicUsize::new(0)),
         announced: RefCell::new(None),
+        owner: Rc::downgrade(page),
     });
     VERSIONS.with(|v| v.borrow_mut().insert(id, Rc::downgrade(&version)));
     // The registration holds it until the job decides, then its slots do.
@@ -1964,6 +2055,15 @@ fn start_version(
                 next(false);
             }
         }
+    }
+}
+
+/// Violations of the registering document's CSP that version `id`'s thread found, reported at
+/// that document (if it is still there).
+pub(crate) fn deliver_violations(id: u64, violations: Vec<pyro_net::csp::Violation>) {
+    let version = VERSIONS.with(|v| v.borrow().get(&id).and_then(Weak::upgrade));
+    if let Some(page) = version.and_then(|v| v.owner.upgrade()).filter(|p| !p.is_disposed()) {
+        crate::csp::report(&page, violations, None);
     }
 }
 

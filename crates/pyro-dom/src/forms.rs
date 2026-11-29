@@ -791,6 +791,35 @@ impl Dom {
         self.check(id).is_ok_and(|i| self.button_type_is_submit_idx(i))
     }
 
+    /// HTML `:default` for a submit button: `idx` is its form's default button, the first submit
+    /// button in tree order whose form owner is that form (a `<button>` that is a select's button
+    /// does not count, as it only opens the picker). Stops at the first submit button owned by
+    /// the form; non-buttons cost one local-name check.
+    pub(crate) fn is_default_button_idx(&self, idx: u32) -> bool {
+        let submit = |i: u32| match self.html_local(i).map(|l| &**l) {
+            Some("button") => self.button_type_is_submit_idx(i) && !self.is_select_button_idx(i),
+            Some("input") => matches!(self.input_type_idx(i), InputType::Submit | InputType::Image),
+            _ => false,
+        };
+        if !submit(idx) {
+            return false;
+        }
+        let form = self.form_owner_idx(idx);
+        if form == NIL {
+            return false;
+        }
+        let root = self.reference_scope_idx(form);
+        let cross_scope = root != self.root_idx(form);
+        let mut node = root;
+        while node != NIL {
+            if submit(node) && self.form_owner_idx(node) == form {
+                return node == idx;
+            }
+            node = if cross_scope { self.next_shadow_including(node, root) } else { self.following_in(node, root) };
+        }
+        false
+    }
+
     pub(crate) fn is_form_control_idx(&self, idx: u32) -> bool {
         matches!(
             self.html_local(idx).map(|l| &**l),
@@ -2335,6 +2364,11 @@ impl Dom {
                 // the focus (customizable select).
                 "button" => !self.is_select_button_idx(i),
                 "select" | "textarea" | "iframe" => true,
+                // A media element showing its controls takes the focus itself (Chrome's
+                // `HTMLMediaElement::SupportsFocus`; its internal controls are not separate stops here).
+                "video" | "audio" => e.attr_local(&local_name!("controls")).is_some(),
+                // Permission elements are buttons (WICG PEPC; `Dom::tab_index` is 0 too).
+                "geolocation" | "install" | "usermedia" | "camera" | "microphone" => true,
                 // An object showing a document is a navigable container, focusable as an iframe.
                 "object" => self.is_document_object(id),
                 // An option is focusable while its select's picker is open.
@@ -2411,6 +2445,9 @@ impl Dom {
             dd.focused = new;
             dd.marker_focus = None;
         }
+        // An explicit focus update (focus(), blur(), a click) cancels the `focusreset` the removal
+        // of a focused element queued, in every document: the focus was set deliberately since.
+        self.focus_reset.clear();
         // :focus / :focus-within participate in style matching (the style
         // cache compares the focused elements).
         self.bump();

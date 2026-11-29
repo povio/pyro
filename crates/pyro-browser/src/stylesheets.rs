@@ -23,6 +23,9 @@ const MAX_STYLE_IMPORTS: usize = 64;
 struct Sheet {
     node: Rc<ResourceNode>,
     url: String,
+    /// What CSSOM `href` reports for the sheet: the link's `href` as the document resolves it
+    /// (its encoding applies), taken when the request starts.
+    shown_href: String,
     crossorigin: Option<String>,
     /// `integrity` metadata with a recognized hash (checked on completion).
     integrity: Option<String>,
@@ -140,8 +143,9 @@ impl Browser {
                     // `<base href>` aware; the referrer stays the frame's URL.
                     let base = crate::loader::node_base_url(&dom, node).unwrap_or_else(|| referrer.clone());
                     let url = url::Url::parse(&base).ok()?.join(href).ok()?.to_string();
+                    let shown = pyro_webapi::html::resolve_url(&dom, node, href);
                     Some((
-                        url,
+                        (url, shown),
                         attr("crossorigin").map(str::to_owned),
                         attr("integrity").filter(|v| !pyro_webapi::sri::is_empty(v)).map(str::to_owned),
                         crate::loader::element_referrer_policy(&dom, node),
@@ -149,10 +153,12 @@ impl Browser {
                 })
                 .flatten()
         };
-        let Some((url, crossorigin, integrity, referrer_policy)) = config else {
+        let Some(((url, shown_href), crossorigin, integrity, referrer_policy)) = config else {
             drop(state);
             self.doc_mut(page).expect("page").stylesheets.remove(node);
             bindings.unblock_rendering(node);
+            // No longer a stylesheet link: its next sheet is a new object at its own location.
+            bindings.set_sheet_href(node, None);
             remove_sheet(&bindings, node);
             self.queue_stylesheets_changed(page, loader);
             return;
@@ -188,6 +194,7 @@ impl Browser {
             Sheet {
                 node: hold,
                 url: url.clone(),
+                shown_href,
                 crossorigin: crossorigin.clone(),
                 integrity: integrity.clone(),
                 generation,
@@ -255,6 +262,8 @@ impl Browser {
         let mut request = FetchRequest {
             csp: None,
             required_csp: None,
+            required_connection_allowlist: None,
+            initiator_origin: None,
             purpose: None,
             parser_priority: blocker.is_some(),
             credentials: None,
@@ -301,6 +310,7 @@ impl Browser {
             cancel.disarm();
         }
         sheet.pending = false;
+        let request_url = sheet.shown_href.clone();
         let parser_inserted = sheet.parser_inserted;
         let environment = link_environment(bindings, node);
         let quirks = bindings.dom.borrow().is_quirks_mode(bindings.document());
@@ -324,6 +334,7 @@ impl Browser {
             });
         let text = text.filter(|t| t.len() <= MAX_SHEET_BYTES && t.len() <= MAX_DOCUMENT_BYTES - sheets.bytes);
         let ok = text.is_some();
+        bindings.set_sheet_href(node, Some(&request_url));
         // The `@import`s the sheet starts with: its event waits for them (HTML: a sheet's
         // critical subresources).
         let imports: Vec<pyro_dom::cssom::ImportRequest> = text.as_deref().map_or_else(Vec::new, |text| {
@@ -628,6 +639,8 @@ impl Browser {
         let request = FetchRequest {
             csp: None,
             required_csp: None,
+            required_connection_allowlist: None,
+            initiator_origin: None,
             purpose: None,
             parser_priority: self.stylesheets_block_scripts(page),
             credentials: None,

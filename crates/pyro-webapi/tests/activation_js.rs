@@ -156,9 +156,10 @@ fn a_click_has_one_activation_target() {
         )),
         "false,true,false"
     );
-    // A button that does nothing (type=button), a text input or a label still
-    // is the activation target: the link, submit button or details around it
-    // is not activated.
+    // A label, and a control inside a submit button or a summary, is the activation target: the submit
+    // button or details around it is not activated. A `type=button` button and a text input have no
+    // activation behavior of their own that handles the click, so the link around them IS followed once each
+    // (Chrome 158 and WPT controls-inside-link-activation; the old pin of "no navigation" was wrong).
     assert_eq!(
         e.eval(&format!(
             "{PRELUDE} (() => {{
@@ -177,7 +178,7 @@ fn a_click_has_one_activation_target() {
         )),
         "0,false"
     );
-    assert_eq!(e.navigations(), Vec::<String>::new());
+    assert_eq!(e.navigations(), vec!["GET http://localhost:5173/followed"; 2]);
     // The link itself, or content of it without activation behavior, follows it.
     e.eval(&format!(
         "{PRELUDE} (() => {{

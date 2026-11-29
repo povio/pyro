@@ -196,7 +196,13 @@ fn child_of_frame_id(id: &str) -> Option<u64> {
 /// own global data (every frame realm gets it in `make_realm`). Says nothing
 /// about whether the frame is still live; see [`Browser::has_live_realm`].
 pub fn realm_page(scope: &pyro_js::Scope<'_>) -> Option<PageId> {
-    scope.global_data::<Window>()?.frame_key().map(|key| key.page)
+    let window = scope.global_data::<Window>()?;
+    let key = window.frame_key()?;
+    // A prerendered page that was activated is the tab the embedder knows (`prerender.rs`).
+    Some(match window.frame_host() {
+        Some(host) => crate::reported_page(&host.observer, key.page),
+        None => key.page,
+    })
 }
 
 /// Frame keys of one page without a heap allocation for up to four frames.
@@ -368,10 +374,10 @@ impl FrameHost {
     /// chain's, each with the origin that sent it) have these COOPs puts it in a new browsing
     /// context group (HTML "enforce a response's cross-origin opener policy"): each response is
     /// matched against the one before it, the first against the active document's.
-    pub(crate) fn coop_requires_switch(&self, responses: &[crate::loader::CoopResponse]) -> bool {
+    pub(crate) fn coop_requires_switch(&self, responses: &[crate::loader::CoopResponse], initial_blank: bool) -> bool {
         let state = self.coop.borrow();
         let mut active = (state.value, state.origin.as_str());
-        let mut initial_blank = state.initial_blank;
+        let mut initial_blank = initial_blank;
         let mut switch = false;
         for response in responses {
             let (value, origin) = (response.enforced.value, response.origin.as_str());
@@ -380,6 +386,46 @@ impl FrameHost {
             (initial_blank, active) = (false, (value, origin));
         }
         switch
+    }
+
+    /// The policies a `javascript:` result (a document with no response of its own) has when it
+    /// replaces this page's top-level document: the active document's COOP, matched as a response
+    /// from its own origin, so that it stays in the browsing context group and keeps its policy
+    /// (HTML "navigate": a `javascript:` URL inherits the active document's cross-origin opener
+    /// policy). Empty for an opaque origin, which matches nothing: the caller keeps the state.
+    pub(crate) fn coop_inherited(&self, url: &str) -> Vec<crate::loader::CoopResponse> {
+        // An opaque origin matches nothing, itself included: that document would leave its own group
+        // (the caller then keeps the document's state as it is, `Browser::begin_document_with`).
+        if self.coop.borrow().origin == "null" {
+            return Vec::new();
+        }
+        vec![self.coop_state_response(url)]
+    }
+
+    /// The active top-level document's policies as a response from its own origin.
+    pub(crate) fn coop_state_response(&self, url: &str) -> crate::loader::CoopResponse {
+        let state = self.coop.borrow();
+        crate::loader::CoopResponse {
+            enforced: crate::loader::CoopPolicy { value: state.value, report_to: state.report_to.clone() },
+            report_only: state.report_only.clone(),
+            origin: state.origin.clone(),
+            url: url.to_owned(),
+            endpoints: Vec::new(),
+        }
+    }
+
+    /// Whether the active top-level document is still a popup's initial about:blank one, which has
+    /// its creator's policy: not once `document.open()` or `write()` made it a document of its own
+    /// (HTML "document open steps"; Chrome crbug 1216244, WPT
+    /// coop-same-origin-allow-popups-document-write).
+    pub(crate) fn coop_initial_blank(&self, state: &crate::loader::CoopState) -> bool {
+        state.initial_blank && self.root_nav.is_initial_blank()
+    }
+
+    /// [`Self::coop_initial_blank`] of the state now.
+    pub(crate) fn coop_initial_blank_now(&self) -> bool {
+        let initial = self.coop.borrow().initial_blank;
+        initial && self.root_nav.is_initial_blank()
     }
 
     /// A top-level document with COOP `value` and `origin` committed. When its navigation needed
@@ -420,6 +466,13 @@ impl FrameHost {
             && !self.same_origin(key, FrameKey::from(self.page))
     }
 
+    /// HTML "obtain a similar-origin window agent": a top-level navigation that switched browsing context
+    /// groups (COOP) leaves its old group's agent clusters and origin-keying decisions for fresh ones.
+    pub(crate) fn enter_new_browsing_context_group(&self) {
+        self.cluster_group.set(pyro_webapi::AgentClusterGroup::default());
+        *self.origin_keying.borrow_mut() = Default::default();
+    }
+
     /// Joins `opener`'s browsing context group's key map (a popup adopted with its opener kept).
     pub(crate) fn share_origin_keying(&self, opener: &FrameHost) {
         let map = opener.origin_keying.borrow().clone();
@@ -440,13 +493,26 @@ impl FrameHost {
         let from = self.frame(opener).ok_or(JsError::ContextDestroyed)?;
         let creator_secure = crate::window::frame_chain_secure(self, opener, &from.url);
         let id = PageId(self.next() as u32);
+        // The initial about:blank document has its creator's policy container, whose CSP `sandbox`
+        // directive sandboxes it too (an opaque origin of its own): HTML "initialize the Document
+        // object" for a document with a local-scheme URL, WPT sandbox-inherit-to-blank-document-unsandboxed.
+        let csp_sandbox = self.page_dom(opener).and_then(|creator| csp_sandbox_of(&pyro_webapi::csp::InheritedCsp::of(&creator)));
+        // HTML "popup sandboxing flag set": the creator's flags, unless it allows popups to escape.
+        // The initial about:blank document never commits, so they are applied to it here, as the
+        // creator may script it (`w.document.write(...)`).
+        let propagated = Some(from.sandbox).filter(|s| s.propagates_to_popups);
+        let csp_sandbox = match (propagated, csp_sandbox) {
+            (Some(a), Some(b)) => Some(Sandbox::from_bits(a.to_bits() | b.to_bits())),
+            (a, b) => a.or(b),
+        };
+        let opaque = csp_sandbox.is_some_and(|flags| flags.opaque);
         let frame = Frame {
             id: FrameId(format!("{:032X}", self.next())),
             parent: None,
             owner: None,
             name,
             base_url: from.base_url.clone(),
-            sandbox: Default::default(),
+            sandbox: csp_sandbox.unwrap_or_default(),
             fullscreen_container: Default::default(),
             url: "about:blank".into(),
             loader_id: LoaderId(format!("{:032X}", self.next())),
@@ -455,8 +521,8 @@ impl FrameHost {
             document: None,
             page_dom: None,
             network_idle: NetworkIdle::default(),
-            origin: from.origin.clone(),
-            opaque_origin: from.opaque_origin,
+            origin: if opaque { "null".to_owned() } else { from.origin.clone() },
+            opaque_origin: if opaque { self.next() } else { from.opaque_origin },
             dom_content_loaded: false,
             loaded: false,
             unreachable: None,
@@ -531,7 +597,14 @@ impl FrameHost {
             dom.set_document_isolation(creator.document_isolation());
             *host.creator_csp.borrow_mut() = Some(inherited);
         }
-        host.set_coop(self.coop_for_popup(from.origin.clone()));
+        // HTML "check if COOP values require a browsing context group switch": the popup's initial
+        // about:blank document has the opener TOP-LEVEL document's policy, and a popup keeps its
+        // opener only when its response is same-origin with both that document and the frame that
+        // called `window.open` (Chrome severs a popup of a child frame that is not same-origin with
+        // its top-level document, whatever the popup's own origin). An opaque origin matches nothing.
+        let from_top = opener.child.is_none() || self.with_frame(FrameKey::from(self.page), |top| top.origin == from.origin).unwrap_or(false);
+        let coop_origin = if from_top { from.origin.clone() } else { "null".to_owned() };
+        host.set_coop(self.coop_for_popup(coop_origin));
         // Nothing loads into it: it is complete as made (as in browsers).
         dom.set_ready_state(dom.document(), "complete");
         nav.commit_document("about:blank", HistoryHandling::Replace, Some((host.dom.clone(), dom.document())));
@@ -969,6 +1042,7 @@ impl FrameHost {
         sandbox.propagates_to_popups |= ancestor.sandbox.propagates_to_popups;
         sandbox.downloads_blocked |= ancestor.sandbox.downloads_blocked;
         sandbox.storage_access_blocked |= ancestor.sandbox.storage_access_blocked;
+        sandbox.presentation_blocked |= ancestor.sandbox.presentation_blocked;
         // Blink's Page::kMaxNumberOfFrames: a page holds at most 1000 subframes.
         if self.children.borrow().len() >= 1000 {
             return Err(JsError::Range("child frame limit reached".into()));
@@ -1177,6 +1251,21 @@ impl FrameHost {
             stack.extend(children);
         }
         out
+    }
+    /// The frame `key` and its descendants are being removed: each aborts the Navigation API's
+    /// ongoing navigation now, while its document is still fully active (see `PageNav::navigation_detaching`).
+    pub(crate) fn abort_navigations_of_subtree(&self, key: FrameKey) {
+        let mut keys = Vec::new();
+        let mut stack = vec![key];
+        while let Some(k) = stack.pop() {
+            keys.push(k);
+            stack.extend(self.child_keys(k));
+        }
+        for k in keys {
+            if let Some(nav) = self.nav(k) {
+                nav.navigation_detaching();
+            }
+        }
     }
     /// The lazy load check let the deferred iframe go: a queued attribute processing navigates it.
     pub(crate) fn approve_lazy_frame(&self, key: FrameKey, loader: LoaderId) {
@@ -1420,6 +1509,9 @@ pub(crate) struct Sandbox {
     /// The sandboxed storage access browsing context flag (no `allow-storage-access-by-user-activation`):
     /// `document.requestStorageAccess()` rejects.
     pub storage_access_blocked: bool,
+    /// The sandboxed presentation browsing context flag (no `allow-presentation`): `new PresentationRequest()`
+    /// throws SecurityError (Presentation API § 6.2.1 step 2).
+    pub presentation_blocked: bool,
 }
 impl Sandbox {
     pub fn parse(value: Option<&str>) -> Self {
@@ -1442,6 +1534,7 @@ impl Sandbox {
             propagates_to_popups: !tokens.iter().any(|t| t.eq_ignore_ascii_case("allow-popups-to-escape-sandbox")),
             downloads_blocked: !tokens.iter().any(|t| t.eq_ignore_ascii_case("allow-downloads")),
             storage_access_blocked: !tokens.iter().any(|t| t.eq_ignore_ascii_case("allow-storage-access-by-user-activation")),
+            presentation_blocked: !tokens.iter().any(|t| t.eq_ignore_ascii_case("allow-presentation")),
         }
     }
 
@@ -1460,6 +1553,7 @@ impl Sandbox {
             self.propagates_to_popups,
             self.downloads_blocked,
             self.storage_access_blocked,
+            self.presentation_blocked,
         ]
         .iter()
         .enumerate()
@@ -1480,6 +1574,7 @@ impl Sandbox {
             propagates_to_popups: set(9),
             downloads_blocked: set(10),
             storage_access_blocked: set(11),
+            presentation_blocked: set(12),
         }
     }
 
@@ -1500,6 +1595,15 @@ impl Sandbox {
             })
             .reduce(|a, b| Self::from_bits(a.to_bits() | b.to_bits()))
     }
+}
+/// The sandboxing flags of the enforced CSP `sandbox` directives of a policy container (CSP 3
+/// § 6.3.2.1; a `<meta>` policy and a report-only one have none).
+pub(crate) fn csp_sandbox_of(csp: &pyro_webapi::csp::InheritedCsp) -> Option<Sandbox> {
+    csp.policies
+        .iter()
+        .filter(|p| !p.report_only && !p.meta)
+        .filter_map(|p| Sandbox::from_csp(&p.text))
+        .reduce(|a, b| Sandbox::from_bits(a.to_bits() | b.to_bits()))
 }
 impl Browser {
     pub(crate) fn doc(&self, key: FrameKey) -> Option<DocumentRef<'_>> {
@@ -1622,6 +1726,81 @@ impl FrameHost {
         }
         nav.set_ancestor_origins(list);
     }
+    /// Long Tasks: how a task that only frame `culprit` ran script in is attributed in frame
+    /// `observer`'s observers: the entry's `name` and the container element of its attribution
+    /// (`TaskAttributionTiming`). `culprit` is None when several frames ran script
+    /// (`multiple-contexts`). An ancestor culprit has no container; a descendant's is the child
+    /// frame element of the observer's own document on the way down, a same-origin frame beside
+    /// the observer its own frame element (the observer may see it when that element's document
+    /// is same-origin with it); a cross-origin frame that is neither ancestor nor descendant is
+    /// `cross-origin-unreachable`.
+    pub(crate) fn longtask_view(
+        &self,
+        observer: FrameKey,
+        culprit: Option<FrameKey>,
+    ) -> (&'static str, Option<pyro_webapi::perf::longtask::Container>) {
+        let Some(culprit) = culprit else { return ("multiple-contexts", None) };
+        let same = self.same_origin(observer, culprit);
+        // The frames from `culprit` up to the top: is `observer` one of them, and which one is
+        // directly below it.
+        let mut below = culprit;
+        let mut descendant = false;
+        loop {
+            let parent = self.parent_key(below);
+            if parent == below {
+                break;
+            }
+            if parent == observer {
+                descendant = true;
+                break;
+            }
+            below = parent;
+        }
+        let mut ancestor = false;
+        let mut up = observer;
+        loop {
+            let parent = self.parent_key(up);
+            if parent == up {
+                break;
+            }
+            if parent == culprit {
+                ancestor = true;
+                break;
+            }
+            up = parent;
+        }
+        let name = match (same, ancestor, descendant) {
+            (true, true, _) => "same-origin-ancestor",
+            (true, _, true) => "same-origin-descendant",
+            (true, _, _) => "same-origin",
+            (false, true, _) => "cross-origin-ancestor",
+            (false, _, true) => "cross-origin-descendant",
+            (false, _, _) => "cross-origin-unreachable",
+        };
+        if ancestor || name == "cross-origin-unreachable" {
+            return (name, None);
+        }
+        // The element the task is attributed to, in the document that holds it.
+        let element = |frame: FrameKey| -> Option<pyro_webapi::perf::longtask::Container> {
+            let (owner, parent) = self.with_frame(frame, |f| (f.owner, f.parent.clone()))?;
+            let (owner, parent) = (owner?, self.key(&parent?)?);
+            let holder = self.page_dom(parent)?;
+            let dom = holder.dom.try_borrow().ok()?;
+            let kind = dom.tag_name(owner).ok()?.to_ascii_lowercase();
+            let attr = |name: &str| dom.get_attribute(owner, name).ok().flatten().unwrap_or("").to_owned();
+            let src = attr(if kind == "object" { "data" } else { "src" });
+            Some(pyro_webapi::perf::longtask::Container { kind, src, id: attr("id"), name: attr("name") })
+        };
+        let container = if descendant {
+            element(below)
+        } else if self.parent_key(culprit) == culprit || !self.same_origin(self.parent_key(culprit), observer) {
+            None
+        } else {
+            element(culprit)
+        };
+        (name, container)
+    }
+
     pub(crate) fn parent_key(&self, key: FrameKey) -> FrameKey {
         self.frame(key).and_then(|f| f.parent).and_then(|id| self.key(&id)).unwrap_or(key)
     }
@@ -1788,8 +1967,22 @@ impl FrameHost {
         s: &pyro_js::Scope<'s>,
         key: FrameKey,
     ) -> pyro_js::JsResult<pyro_js::Value<'s>> {
+        if key.child.is_some() {
+            return Ok(s.null());
+        }
+        self.opener_window_as(s, key)
+    }
+
+    /// `window.opener` of this page's top-level window, as the window `mine` of this page (the realm
+    /// `s` runs in) reads it: `opener` is one of the properties a cross-origin window shows (a frame
+    /// of the popup reads its parent's).
+    pub(crate) fn opener_window_as<'s>(
+        self: &Rc<Self>,
+        s: &pyro_js::Scope<'s>,
+        mine: FrameKey,
+    ) -> pyro_js::JsResult<pyro_js::Value<'s>> {
         // A popup whose opener set `popup.opener = null` before it existed.
-        if key.child.is_some() || self.popup.borrow().as_ref().is_some_and(|t| t.opener_cleared()) {
+        if self.popup.borrow().as_ref().is_some_and(|t| t.opener_cleared()) {
             return Ok(s.null());
         }
         let Some(opener) = self.opener.borrow().as_ref().and_then(std::rc::Weak::upgrade) else { return Ok(s.null()) };
@@ -1798,16 +1991,16 @@ impl FrameHost {
             .get()
             .filter(|k| k.page == opener.page && opener.frame(*k).is_some())
             .unwrap_or_else(|| FrameKey::from(opener.page));
-        let (Some(mine), Some(theirs)) = (self.frame(key), opener.frame(target)) else { return Ok(s.null()) };
-        let same_origin = frames_same_origin(&mine, &theirs);
+        let (Some(mine_frame), Some(theirs)) = (self.frame(mine), opener.frame(target)) else { return Ok(s.null()) };
+        let same_origin = frames_same_origin(&mine_frame, &theirs);
         if same_origin {
-            let world = self.world_of(key, s.realm().id())?;
+            let world = self.world_of(mine, s.realm().id())?;
             let realm = opener.realm(target, world.as_deref())?;
             let scope = realm.scope()?;
             let value = pyro_js::Persistent::new(&scope, scope.global().value());
             return Ok(value.get(s));
         }
-        opener_proxy(s, &opener, target, Some((Rc::downgrade(self), key)))
+        opener_proxy(s, &opener, target, Some((Rc::downgrade(self), mine)))
     }
     pub fn relation<'s>(
         self: &Rc<Self>,
@@ -2061,6 +2254,12 @@ pub(crate) fn isolation_of(f: &Frame) -> u8 {
 }
 
 /// A frame's origin key (`PageDom::origin_key`'s): its tuple origin, or `opaque:<token>`.
+/// The key of a document's agent cluster within its browsing context group: its origin, plus its
+/// Document-Isolation-Policy (`isolation`, 0 none) so documents with different policies never share one.
+pub(crate) fn agent_cluster_key(f: &Frame, isolation: u8) -> String {
+    if isolation == 0 { frame_origin_key(f) } else { format!("{}#isolation{isolation}", frame_origin_key(f)) }
+}
+
 pub(crate) fn frame_origin_key(f: &Frame) -> String {
     if f.origin == "null" { format!("opaque:{}", f.opaque_origin) } else { f.origin.clone() }
 }
@@ -2219,7 +2418,10 @@ impl pyro_js::JsClass for CrossWindow {
                 ("top", Some(source)) => host.window_value(s, source, host.page.into())?,
                 ("length", _) => s.number(host.child_keys(w.target).len() as f64),
                 ("closed", _) => s.boolean(host.frame(w.target).is_none() || host.container_removed(w.target)),
-                // Not tracked across origins: a frame's window has none.
+                // A top-level window's opener, as a frame of its page (the popup's iframe reading
+                // `parent.opener`) sees it; a frame's own window has none, and a window of another
+                // page is not tracked.
+                ("opener", Some(source)) if w.target.child.is_none() => host.opener_window_as(s, source)?,
                 ("opener", _) => s.null(),
                 ("focus", _) => {
                     let weak = w.host.clone();
@@ -2609,6 +2811,14 @@ impl Browser {
                 } else {
                     HistoryHandling::Replace
                 };
+                // HTML "navigate": a push to the document's own URL becomes a replace only for an
+                // initiator of the same origin, which can see that URL (WPT navigating-across-documents/
+                // navigate-cross-origin-iframe-to-same-url).
+                if handling == HistoryHandling::Push && parent.origin != frame.origin {
+                    if let Some(nav) = host.nav(key) {
+                        nav.keep_push_to_same_url();
+                    }
+                }
                 self.navigate_frame_with_handling(
                     key,
                     NavigateOpts {
@@ -2618,6 +2828,8 @@ impl Browser {
                         cdp_request_id: None,
                         referrer: parent.navigation_referrer(),
                         referrer_policy,
+                        // The embedding document starts a frame's `src` navigation.
+                        initiator_origin: Some(parent.origin.clone()),
                     },
                     handling,
                 )
@@ -2825,6 +3037,8 @@ impl Browser {
             cdp_request_id: None,
             referrer: Some(referrer),
             referrer_policy: None,
+            // `about:srcdoc` is no request.
+            initiator_origin: None,
         };
         self.emit(
             key.page,
@@ -2856,11 +3070,13 @@ impl Browser {
             connection_allowlist: None,
             link_fetches: Vec::new(),
             integrity_headers: None,
+            x_frame_options: None,
+            allow_connection_allowlist_from: None,
             dictionary_links: Vec::new(),
             speculation_rules: Vec::new(),
             no_vary_search: None,
             referrer_policy: crate::loader::parent_referrer_policy(self, key),
-            origin_agent_cluster: false, force_load_at_top: false, isolation_policy: 0, ephemeral_jar: false,
+            origin_agent_cluster: false, force_load_at_top: false, js_profiling: false, isolation_policy: 0, ephemeral_jar: false,
             embedder_policy: pyro_net::EmbedderPolicy::UnsafeNone,
             embedder_reporting: Default::default(),
             coop: Vec::new(),
@@ -2872,6 +3088,10 @@ impl Browser {
         };
         let (resource, enforce) =
             crate::csp_embedded::judge(self, key, requirement.as_ref(), resource).map_err(JsError::type_error)?;
+        // Connection-Allowlist embedded enforcement: likewise, its creator's allowlist plus the requirement.
+        let required_allowlist = crate::ca_embedded::requirement(self, key);
+        let resource =
+            crate::ca_embedded::judge(self, key, required_allowlist.as_deref(), resource).map_err(JsError::type_error)?;
         self.prepare_required_csp(key, requirement.map(|r| r.policy), enforce);
         self.begin_document(key, &opts, loader.clone(), resource, history)?;
         Ok(loader)
@@ -2903,6 +3123,8 @@ impl Browser {
             cdp_request_id: None,
             referrer_policy: referrer.as_ref().map(|_| pyro_net::ReferrerPolicy::UnsafeUrl),
             referrer,
+            // The result of a `javascript:` URL replaces the document in place: no request.
+            initiator_origin: None,
         };
         self.emit(
             key.page,
@@ -2940,14 +3162,17 @@ impl Browser {
                 connection_allowlist: None,
                 link_fetches: Vec::new(),
                 integrity_headers: None,
+                x_frame_options: None,
+                allow_connection_allowlist_from: None,
                 dictionary_links: Vec::new(),
                 speculation_rules: Vec::new(),
                 no_vary_search: None,
                 referrer_policy: crate::loader::parent_referrer_policy(self, key),
-                origin_agent_cluster: false, force_load_at_top: false, isolation_policy: 0, ephemeral_jar: false,
+                origin_agent_cluster: false, force_load_at_top: false, js_profiling: false, isolation_policy: 0, ephemeral_jar: false,
                 embedder_policy: pyro_net::EmbedderPolicy::UnsafeNone,
                 embedder_reporting: Default::default(),
-                coop: Vec::new(),
+                // The result inherits the replaced document's Cross-Origin-Opener-Policy.
+                coop: if key.child.is_none() { host.coop_inherited(&opts.url) } else { Vec::new() },
                 sent_referrer: None,
                 timing: None,
                 partial: None,
@@ -3013,6 +3238,32 @@ pub(crate) fn javascript_url_result(scope: &pyro_js::Scope<'_>, script: &str) ->
             scope.report_exception(&e);
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod sandbox_tests {
+    use super::Sandbox;
+
+    #[test]
+    fn presentation_is_blocked_unless_allow_presentation() {
+        assert!(!Sandbox::parse(None).presentation_blocked, "no sandbox attribute: nothing is blocked");
+        assert!(Sandbox::parse(Some("allow-scripts")).presentation_blocked);
+        assert!(Sandbox::parse(Some("")).presentation_blocked);
+        assert!(!Sandbox::parse(Some("allow-scripts allow-presentation")).presentation_blocked);
+        assert!(!Sandbox::parse(Some("ALLOW-PRESENTATION")).presentation_blocked);
+    }
+
+    #[test]
+    fn presentation_bit_round_trips_and_csp_sandbox_blocks_it() {
+        for flags in ["allow-scripts", "allow-scripts allow-presentation"] {
+            let s = Sandbox::parse(Some(flags));
+            assert_eq!(Sandbox::from_bits(s.to_bits()).presentation_blocked, s.presentation_blocked);
+            assert!(Sandbox::from_bits(s.to_bits()) == s);
+        }
+        assert!(Sandbox::from_csp("default-src 'self'; sandbox").unwrap().presentation_blocked);
+        assert!(!Sandbox::from_csp("sandbox allow-presentation").unwrap().presentation_blocked);
+        assert!(Sandbox::from_csp("default-src 'self'").is_none());
     }
 }
 

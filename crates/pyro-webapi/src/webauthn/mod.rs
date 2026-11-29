@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 
 use crate::page::PageDom;
 
-pub(crate) use authenticator::State;
+pub(crate) use authenticator::{b64u, unb64, State};
 
 /// How a `WebAuthn.*` command failed, for the embedder to turn into its protocol error.
 pub enum WebAuthnError {
@@ -60,4 +60,12 @@ pub(crate) fn signal(page: &Rc<PageDom>, request: &Value) -> Value {
     let services = page.context_services();
     let mut state = services.webauthn.borrow_mut();
     state.signal(request)
+}
+
+/// Whether the context's authenticators hold a payment credential of `rp_id` named by one of `ids`:
+/// Secure Payment Confirmation's "can make payment".
+pub(crate) fn has_payment_credential(page: &Rc<PageDom>, rp_id: &str, ids: &[Vec<u8>]) -> bool {
+    let services = page.context_services();
+    let state = services.webauthn.borrow();
+    state.has_payment_credential(rp_id, ids)
 }

@@ -245,3 +245,48 @@ fn submit_and_reset_of_a_nested_form_stop_at_the_outer_form() {
     // Other events bubble through forms.
     assert_eq!(run("change", inner), vec![4, 1, 2, 3, 5]);
 }
+
+/// `listener_count_for` counts one event type on one target, capture and bubble listeners alike (the sensor pump
+/// of `devicemotion` restarts when a listener is the window's only one), and a `once` listener is gone from the
+/// count before its callback runs.
+#[test]
+fn listener_count_for_counts_one_type_on_one_target() {
+    let (dom, d) = doc("<p id=a></p><p id=b></p>");
+    let (a, b) = {
+        let dm = dom.borrow();
+        let key = |id: &str| dm.node_key(dm.get_element_by_id(d, id).unwrap().unwrap()).unwrap();
+        (key("a"), key("b"))
+    };
+    assert_eq!(dom.borrow().listener_count_for(a, "devicemotion"), 0);
+    {
+        let mut dm = dom.borrow_mut();
+        dm.add_listener(a, "devicemotion", ListenerHandle(1), BUBBLE);
+        dm.add_listener(a, "devicemotion", ListenerHandle(2), AddOptions { capture: true, ..BUBBLE });
+        dm.add_listener(a, "devicemotion", ListenerHandle(3), AddOptions { once: true, ..BUBBLE });
+        dm.add_listener(a, "deviceorientation", ListenerHandle(4), BUBBLE);
+        dm.add_listener(b, "devicemotion", ListenerHandle(5), BUBBLE);
+    }
+    assert_eq!(dom.borrow().listener_count_for(a, "devicemotion"), 3);
+    assert_eq!(dom.borrow().listener_count_for(a, "deviceorientation"), 1);
+    assert_eq!(dom.borrow().listener_count_for(b, "devicemotion"), 1);
+    let ev = event("devicemotion", false, None);
+    let mut seen_during = Vec::new();
+    struct Counting<'a> {
+        dom: &'a DomRef,
+        at: TargetKey,
+        seen: &'a mut Vec<usize>,
+    }
+    impl ListenerInvoker for Counting<'_> {
+        fn invoke(&mut self, cb: ListenerHandle, _current: TargetKey, _target: TargetKey) {
+            if cb.0 == 3 {
+                self.seen.push(self.dom.borrow().listener_count_for(self.at, "devicemotion"));
+            }
+        }
+    }
+    dispatch(&dom, a, &ev, &mut Counting { dom: &dom, at: a, seen: &mut seen_during });
+    assert_eq!(seen_during, vec![2], "the once listener left the list before it ran");
+    assert_eq!(dom.borrow().listener_count_for(a, "devicemotion"), 2);
+    dom.borrow_mut().remove_listener(a, "devicemotion", ListenerHandle(1), false);
+    dom.borrow_mut().remove_listener(a, "devicemotion", ListenerHandle(2), true);
+    assert_eq!(dom.borrow().listener_count_for(a, "devicemotion"), 0);
+}

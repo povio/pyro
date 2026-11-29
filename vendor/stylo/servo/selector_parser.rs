@@ -86,6 +86,9 @@ pub enum PseudoElement {
     // `::-webkit-slider-thumb`: parsed (so `@supports selector()` knows them) but styled by nothing.
     PickerSelect,
     PickerIcon,
+    // pyro: a permission element's icon (WICG PEPC, tentative): `getComputedStyle(el, "::permission-icon")`
+    // reads the style it would have (its `fill` is the element's text color unless set).
+    PermissionIcon,
     WebkitSliderThumb,
     WebkitScrollbarThumb,
     WebkitScrollbarTrack,
@@ -93,6 +96,14 @@ pub enum PseudoElement {
     WebkitScrollbarButton,
     WebkitScrollbarCorner,
     WebkitResizer,
+    /// pyro: a `::-webkit-<name>` Chrome does not implement, in its lowercase name (the
+    /// identifier, unescaped). Valid so a rule that names one keeps its other selectors
+    /// (Selectors 4 § 3.3 compat; WPT css/selectors/webkit-pseudo-element); it styles nothing.
+    UnknownWebkit(#[ignore_malloc_size_of = "Atom"] Atom),
+    /// pyro: WebVTT's `::cue` without an argument, valid wherever a pseudo-element is (it follows
+    /// `::part()`, WPT css-shadow part/pseudo-elements-after-part); no cue is rendered, so it styles
+    /// nothing. (`::cue(<selector>)` is the DOM's own selector parser's, `select.rs`.)
+    Cue,
 
     // Implemented pseudos. These pseudo elements are representing the
     // elements within an UA shadow DOM, and matching the elements with
@@ -240,6 +251,7 @@ impl ToCss for PseudoElement {
             },
             PickerSelect => "::picker(select)",
             PickerIcon => "::picker-icon",
+            PermissionIcon => "::permission-icon",
             WebkitSliderThumb => "::-webkit-slider-thumb",
             WebkitScrollbar | WebkitScrollbarVertical | WebkitScrollbarHorizontal => "::-webkit-scrollbar",
             WebkitScrollbarThumb => "::-webkit-scrollbar-thumb",
@@ -248,6 +260,11 @@ impl ToCss for PseudoElement {
             WebkitScrollbarButton => "::-webkit-scrollbar-button",
             WebkitScrollbarCorner => "::-webkit-scrollbar-corner",
             WebkitResizer => "::-webkit-resizer",
+            Cue => "::cue",
+            UnknownWebkit(ref name) => {
+                dest.write_str("::")?;
+                return serialize_identifier(name, dest);
+            },
             ColorSwatch => "::color-swatch",
             FileSelectorButton => "::file-selector-button",
             Placeholder => "::placeholder",
@@ -276,10 +293,23 @@ impl ::selectors::parser::PseudoElement for PseudoElement {
         matches!(self, Self::DetailsContent)
     }
 
+    // pyro: `::picker(select)` is followed by the pseudo-elements of its own boxes and by another
+    // `::picker(select)` (`::picker(select)::before`, WPT css-forms parsing/picker-select-pseudo-element)
+    // but is not styled as an element-backed pseudo-element (`is_element_backed`).
+    fn allows_pseudo_element_after(&self) -> bool {
+        matches!(self, Self::PickerSelect)
+    }
+
+    // pyro: `::search-text:current` (the match find-in-page is on, CSS Pseudo-Elements 4 § 3.6) is
+    // the one state pseudo-class a highlight pseudo-element takes; it never matches here.
+    fn accepts_highlight_state(&self) -> bool {
+        matches!(self, Self::SearchText)
+    }
+
     // pyro: `::before::marker` and `::after::marker` (CSS Pseudo-Elements 4 § 4.1): the marker
     // of a `::before` or `::after` box that is a list item.
     fn valid_after_before_or_after(&self) -> bool {
-        matches!(self, Self::Marker | Self::ScrollMarker)
+        matches!(self, Self::Marker | Self::ScrollMarker | Self::Column)
     }
 
     // pyro: `::column` lets `::scroll-marker` follow it as `::before` and `::after` let
@@ -290,26 +320,38 @@ impl ::selectors::parser::PseudoElement for PseudoElement {
 
     // pyro: `::scroll-marker:target-current`, `::scroll-button(*):disabled`, and the user action
     // states, match the pseudo-element's own state (its box node's, `blitz-dom`). `::column`
-    // accepts them too, or the parser would reject them after its `::scroll-marker` as well
-    // (`::column::scroll-marker:target-current`: the state the first pseudo-element sets stays).
+    // does not (`::column:hover` is invalid, Multi-column 2 § 4.8): `::column::scroll-marker:target-current`
+    // stays valid because the selector parser lets a stateful pseudo-element clear the flag.
     fn accepts_state_pseudo_classes(&self) -> bool {
-        self.is_in_pseudo_element_tree() || self.is_scroll_marker() || self.is_scroll_button() || matches!(self, Self::FileSelectorButton | Self::Column | Self::WebkitScrollbar | Self::WebkitScrollbarThumb | Self::WebkitScrollbarTrack | Self::WebkitScrollbarTrackPiece | Self::WebkitScrollbarButton | Self::WebkitScrollbarCorner | Self::WebkitResizer)
+        self.is_in_pseudo_element_tree() || self.is_scroll_marker() || self.is_scroll_button() || matches!(self, Self::UnknownWebkit(_) | Self::FileSelectorButton | Self::WebkitScrollbar | Self::WebkitScrollbarThumb | Self::WebkitScrollbarTrack | Self::WebkitScrollbarTrackPiece | Self::WebkitScrollbarButton | Self::WebkitScrollbarCorner | Self::WebkitResizer)
     }
 
     // pyro: `::slotted()` can be followed by a tree-abiding pseudo-element (CSS Scoping 1 § 3.2.2),
     // and, as in Blink, by the pseudo-elements of form controls and `<details>`
     // (`::slotted(span)::before`, `::slotted(*)::placeholder`). Upstream (the trait's default)
-    // dropped such rules.
+    // dropped such rules. `::backdrop` is tree-abiding too (CSS Position 4 § 4.3; WPT css-position
+    // `backdrop-tree-abiding-slotted`).
+    //
+    // pyro: and the pseudo-elements CSS Forms 1 and CSS Overflow 5 add (`::slotted(*)::checkmark`,
+    // `::picker-icon`, `::picker(select)`, `::scroll-marker-group`, `::scroll-marker`,
+    // `::scroll-button()`; WPT css-shadow slotted-parsing).
     fn valid_after_slotted(&self) -> bool {
-        matches!(
-            self,
-            Self::Before
-                | Self::After
-                | Self::Marker
-                | Self::Placeholder
-                | Self::FileSelectorButton
-                | Self::DetailsContent
-        )
+        self.is_scroll_button()
+            || matches!(
+                self,
+                Self::Before
+                    | Self::After
+                    | Self::Marker
+                    | Self::Backdrop
+                    | Self::Placeholder
+                    | Self::FileSelectorButton
+                    | Self::DetailsContent
+                    | Self::Checkmark
+                    | Self::PickerIcon
+                    | Self::PickerSelect
+                    | Self::ScrollMarkerGroup
+                    | Self::ScrollMarker
+            )
     }
 }
 
@@ -393,7 +435,7 @@ impl PseudoElement {
     /// Whether this is an unknown ::-webkit- pseudo-element.
     #[inline]
     pub fn is_unknown_webkit_pseudo_element(&self) -> bool {
-        false
+        matches!(self, PseudoElement::UnknownWebkit(_))
     }
 
     /// Whether this pseudo-element is the ::marker pseudo.
@@ -567,6 +609,7 @@ impl PseudoElement {
             | PseudoElement::ViewTransition | PseudoElement::ViewTransitionGroup(_) | PseudoElement::ViewTransitionPair(_) | PseudoElement::ViewTransitionOld(_) | PseudoElement::ViewTransitionNew(_)
             | PseudoElement::PickerSelect
             | PseudoElement::PickerIcon
+            | PseudoElement::PermissionIcon
             | PseudoElement::WebkitSliderThumb
             | PseudoElement::WebkitScrollbarThumb
             | PseudoElement::WebkitScrollbarTrack
@@ -574,6 +617,8 @@ impl PseudoElement {
             | PseudoElement::WebkitScrollbarButton
             | PseudoElement::WebkitScrollbarCorner
             | PseudoElement::WebkitResizer
+            | PseudoElement::UnknownWebkit(_)
+            | PseudoElement::Cue
             | PseudoElement::Highlight(_) => PseudoElementCascadeType::Lazy,
             PseudoElement::ServoAnonymousBox
             | PseudoElement::ServoAnonymousTable
@@ -687,6 +732,18 @@ pub const TARGET_BEFORE: ElementState = ElementState::DEVTOOLS_HIGHLIGHTED;
 /// pyro: the element state `:target-after` matches (a Gecko-only bit Servo never sets otherwise).
 pub const TARGET_AFTER: ElementState = ElementState::REVEALED;
 
+// pyro: interest invokers (html/semantics/interestfor). Two media bits Servo never sets stand for
+// the states (a block of its own, apart from the ones above).
+/// pyro: the element state `:interest-source` matches (an invoker that has interest).
+pub const INTEREST_SOURCE: ElementState = ElementState::BUFFERING;
+/// pyro: the element state `:interest-target` matches (the target of an invoker that has interest).
+pub const INTEREST_TARGET: ElementState = ElementState::STALLED;
+
+// pyro: permission elements (WICG PEPC, tentative; html/semantics/permission-element), a block of
+// its own: `:granted` matches an element whose permission is granted (a Servo-unused media bit).
+/// pyro: the element state `:granted` matches.
+pub const GRANTED: ElementState = ElementState::SEEKING;
+
 /// The type used for storing `:lang` arguments.
 pub type Lang = Box<str>;
 
@@ -722,6 +779,10 @@ pub enum NonTSPseudoClass {
     AnyLink,
     Autofill,
     Checked,
+    /// pyro: `:current` (Selectors 4 § 12.2), on its own or as the state of `::search-text` (the
+    /// match find-in-page is on). Pyro has no find-in-page and no timeline whose current element
+    /// there could be: nothing is ever current, so it evaluates to false.
+    Current,
     /// The :state` pseudo-class.
     CustomState(CustomState),
     Default,
@@ -750,9 +811,16 @@ pub enum NonTSPseudoClass {
     /// pyro: `:-pyro-active-view-transition-scope` (UA sheets only): an element whose
     /// element-scoped view transition is active (css-view-transitions-2).
     PyroActiveViewTransitionScope,
+    /// pyro: `:interest-source`, the invoker of an interest invoker pair that has interest.
+    InterestSource,
+    /// pyro: `:interest-target`, the target of an invoker that has interest.
+    InterestTarget,
+    /// pyro: `:granted`, a permission element whose permission is granted.
+    Granted,
     Open,
     Optional,
     OutOfRange,
+    PictureInPicture,
     PlaceholderShown,
     PopoverOpen,
     ReadOnly,
@@ -804,6 +872,11 @@ impl ::selectors::parser::NonTSPseudoClass for NonTSPseudoClass {
         )
     }
 
+    #[inline]
+    fn is_highlight_state(&self) -> bool {
+        matches!(*self, NonTSPseudoClass::Current)
+    }
+
     fn visit<V>(&self, _: &mut V) -> bool {
         true
     }
@@ -840,6 +913,7 @@ impl ToCss for NonTSPseudoClass {
             Self::AnyLink => ":any-link",
             Self::Autofill => ":autofill",
             Self::Checked => ":checked",
+            Self::Current => ":current",
             Self::CustomState(ref state) => {
                 dest.write_str(":state(")?;
                 state.0.to_css(dest)?;
@@ -868,7 +942,11 @@ impl ToCss for NonTSPseudoClass {
             Self::Open => ":open",
             Self::Optional => ":optional",
             Self::OutOfRange => ":out-of-range",
+            Self::PictureInPicture => ":picture-in-picture",
             Self::PlaceholderShown => ":placeholder-shown",
+            Self::InterestSource => ":interest-source",
+            Self::InterestTarget => ":interest-target",
+            Self::Granted => ":granted",
             Self::PopoverOpen => ":popover-open",
             Self::ReadOnly => ":read-only",
             Self::ReadWrite => ":read-write",
@@ -921,7 +999,11 @@ impl NonTSPseudoClass {
             Self::Open => ElementState::OPEN,
             Self::Optional => ElementState::OPTIONAL_,
             Self::OutOfRange => ElementState::OUTOFRANGE,
+            Self::PictureInPicture => ElementState::PICTURE_IN_PICTURE,
             Self::PlaceholderShown => ElementState::PLACEHOLDER_SHOWN,
+            Self::InterestSource => INTEREST_SOURCE,
+            Self::InterestTarget => INTEREST_TARGET,
+            Self::Granted => GRANTED,
             Self::PopoverOpen => ElementState::POPOVER_OPEN,
             Self::ReadOnly => ElementState::READONLY,
             Self::ReadWrite => ElementState::READWRITE,
@@ -934,7 +1016,8 @@ impl NonTSPseudoClass {
             Self::UserValid => ElementState::USER_VALID,
             Self::Valid => ElementState::VALID,
             Self::Visited => ElementState::VISITED,
-            Self::CustomState(_)
+            Self::Current
+            | Self::CustomState(_)
             | Self::ScrollbarVertical
             | Self::ScrollbarHorizontal
             | Self::Lang(_)
@@ -1039,6 +1122,7 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
             // pseudo-classes/autofill.html); it serializes as `:autofill`.
             "autofill" | "-webkit-autofill" => NonTSPseudoClass::Autofill,
             "checked" => NonTSPseudoClass::Checked,
+            "current" => NonTSPseudoClass::Current,
             "default" => NonTSPseudoClass::Default,
             "defined" => NonTSPseudoClass::Defined,
             "disabled" => NonTSPseudoClass::Disabled,
@@ -1056,8 +1140,12 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
             "open" => NonTSPseudoClass::Open,
             "optional" => NonTSPseudoClass::Optional,
             "out-of-range" => NonTSPseudoClass::OutOfRange,
+            "picture-in-picture" => NonTSPseudoClass::PictureInPicture,
             "placeholder-shown" => NonTSPseudoClass::PlaceholderShown,
             "popover-open" => NonTSPseudoClass::PopoverOpen,
+            "interest-source" => NonTSPseudoClass::InterestSource,
+            "interest-target" => NonTSPseudoClass::InterestTarget,
+            "granted" => NonTSPseudoClass::Granted,
             "read-only" => NonTSPseudoClass::ReadOnly,
             "read-write" => NonTSPseudoClass::ReadWrite,
             "required" => NonTSPseudoClass::Required,
@@ -1175,10 +1263,12 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
             "grammar-error" => GrammarError,
             "search-text" => SearchText,
             "checkmark" => Checkmark,
+            "cue" => Cue,
             "view-transition" => ViewTransition,
             "details-content" => DetailsContent,
             "color-swatch" => ColorSwatch,
             "picker-icon" => PickerIcon,
+            "permission-icon" => PermissionIcon,
             "-webkit-slider-thumb" => WebkitSliderThumb,
             "-webkit-scrollbar" => WebkitScrollbar,
             "-webkit-scrollbar-thumb" => WebkitScrollbarThumb,
@@ -1240,7 +1330,18 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
                 }
                 ServoTableWrapper
             },
-            _ => return Err(ParseError::custom(SelectorParseErrorKind::UnexpectedIdent))
+            // pyro: Blink and Gecko take any `::-webkit-<ident>` and match nothing with it (Blink
+            // not in `@supports selector()`).
+            _ => {
+                if !self.for_supports_rule
+                    && name.len() > 8
+                    && name.get(..8).is_some_and(|prefix| prefix.eq_ignore_ascii_case("-webkit-"))
+                {
+                    UnknownWebkit(Atom::from(name.to_ascii_lowercase().as_str()))
+                } else {
+                    return Err(ParseError::custom(SelectorParseErrorKind::UnexpectedIdent))
+                }
+            }
 
         };
 

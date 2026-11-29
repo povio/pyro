@@ -51,10 +51,19 @@ impl Namespace {
     /// Bounce Tracking Mitigations: removes the caches of the origins at `site`, and the entries of
     /// the ones a `Cache` object still holds. Returns whether any existed.
     pub(crate) fn clear_site(&self, site: &str) -> bool {
+        self.clear_matching(|origin| crate::bounce_tracking::site_of_url(origin).as_deref() == Some(site))
+    }
+
+    /// `Clear-Site-Data: "storage"`: the same for the one origin (serialized).
+    pub(crate) fn clear_origin(&self, origin: &str) -> bool {
+        self.clear_matching(|o| o == origin)
+    }
+
+    fn clear_matching(&self, matches: impl Fn(&str) -> bool) -> bool {
         let mut directory = lock(&self.directory);
         let mut cleared = false;
         directory.origins.retain(|origin, caches| {
-            if crate::bounce_tracking::site_of_url(origin).as_deref() != Some(site) {
+            if !matches(&origin[..]) {
                 return true;
             }
             for (_, cache) in caches.iter() {
@@ -667,6 +676,17 @@ pub(crate) fn caches<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Value<'s
 /// Cache prototypes. Its caller keeps it on its owning StorageBucket.
 pub(crate) fn bucket_caches<'s>(s: &Scope<'s>, page: &Rc<PageDom>, bucket: &Bucket) -> JsResult<Value<'s>> {
     let native = storage_natives(s, Some((bucket.caches.clone(), bucket.origin.clone())))?;
+    let make = module(s, page)?.get_atom("bucketCaches")?.as_object().ok_or_else(unavailable)?;
+    make.call(None, &[native.value()])
+}
+
+/// `StorageAccessHandle.caches`: the caches of the document's origin in its unpartitioned storage
+/// key (the first-party one), through this realm's ordinary CacheStorage and Cache prototypes.
+pub(crate) fn handle_caches<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Value<'s>> {
+    let origin = crate::storage::tuple_origin(s, page).ok_or_else(|| {
+        JsError::dom("SecurityError", "Cache storage is unavailable for an opaque origin.")
+    })?;
+    let native = storage_natives(s, Some((page.local_storage.borrow().caches(), origin)))?;
     let make = module(s, page)?.get_atom("bucketCaches")?.as_object().ok_or_else(unavailable)?;
     make.call(None, &[native.value()])
 }

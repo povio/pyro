@@ -72,7 +72,11 @@
       }
       const data = ua();
       const values = { brands: this.brands, mobile: data.mobile, platform: data.platform };
+      // UA Client Hints: the `ch-ua-high-entropy-values` policy-controlled feature gates everything but the
+      // low-entropy values (the requested hints are still read, so their conversion errors surface).
+      const highEntropy = native.policy('ch-ua-high-entropy-values');
       for (const hint of hints) {
+        if (!highEntropy) { String(hint); continue; }
         switch (String(hint)) {
           case 'architecture': values.architecture = data.architecture; break;
           case 'bitness': values.bitness = data.bitness; break;
@@ -172,6 +176,9 @@
       if (t !== token) throw illegal('Permissions');
     }
     query(descriptor) {
+      // Permissions "query": a document that is not fully active rejects InvalidStateError (in this realm's
+      // DOMException) before the descriptor is looked at.
+      if (!native.active()) return rejected(new DOMExceptionC("Failed to execute 'query' on 'Permissions': The document is not fully active.", 'InvalidStateError'));
       if (arguments.length === 0) return rejected(queryError('1 argument required, but only 0 present.'));
       if (descriptor === null || typeof descriptor !== 'object') {
         return rejected(queryError('parameter 1 is not of type \'object\'.'));
@@ -183,7 +190,13 @@
       if (!NAMES.has(String(name))) {
         return rejected(queryError(`Failed to read the 'name' property from 'PermissionDescriptor': The provided value '${String(name)}' is not a valid enum value of type PermissionName.`));
       }
-      if (String(name) === 'push' && !descriptor.userVisibleOnly) {
+      // "query": the descriptor is converted twice, first to PermissionDescriptor and then to the dictionary of its
+      // name's descriptor type: a type with members of its own (midi's sysex, push's userVisibleOnly) reads `name`
+      // again, which a page observes through a getter (permissions/midi-permission.html).
+      let typed = descriptor;
+      if (String(name) === 'midi') typed = { name: descriptor.name, sysex: !!descriptor.sysex };
+      else if (String(name) === 'push') typed = { name: descriptor.name, userVisibleOnly: !!descriptor.userVisibleOnly };
+      if (String(name) === 'push' && !typed.userVisibleOnly) {
         return rejected(new DOMExceptionC("Failed to execute 'query' on 'Permissions': Push Permission without userVisibleOnly:true isn't supported yet.", 'NotSupportedError'));
       }
       return resolved(new PermissionStatus(token, String(name)));
@@ -341,44 +354,105 @@
 
   // No location source of its own: without a granted permission the request
   // fails as a declined prompt would, without an override as unavailable.
+  // WebIDL attributes are enumerable accessors on the prototype (getter named
+  // `get <name>`), read from the instance's slot; a foreign receiver throws.
+  const slotOf = (map, self) => {
+    const d = map.get(self);
+    if (d === undefined) throw new TypeErrorC('Illegal invocation');
+    return d;
+  };
+  const attribute = (C, map, name, read) => {
+    const d = O.getOwnPropertyDescriptor({ get [name]() { return read(slotOf(map, this)); } }, name);
+    d.enumerable = true;
+    defineProperty(C.prototype, name, d);
+  };
+  const operation = (C, name) => {
+    const d = O.getOwnPropertyDescriptor(C.prototype, name);
+    d.enumerable = true;
+    defineProperty(C.prototype, name, d);
+  };
+  const coordinateKeys = ['accuracy', 'latitude', 'longitude', 'altitude', 'altitudeAccuracy', 'heading', 'speed'];
+  const coordinatesData = new WeakMap();
   class GeolocationCoordinates {
     constructor(t, c) {
       if (t !== token) throw illegal('GeolocationCoordinates');
-      for (const k of ['latitude', 'longitude', 'accuracy', 'altitude', 'altitudeAccuracy', 'heading', 'speed']) {
-        defineProperty(this, k, { value: c[k], enumerable: true });
-      }
+      coordinatesData.set(this, c);
+    }
+    // [Default] toJSON: the attributes as a plain object.
+    toJSON() {
+      const c = slotOf(coordinatesData, this);
+      const out = {};
+      for (const k of coordinateKeys) out[k] = c[k];
+      return out;
     }
   }
+  for (const k of coordinateKeys) attribute(GeolocationCoordinates, coordinatesData, k, (c) => c[k]);
+  operation(GeolocationCoordinates, 'toJSON');
   tag(GeolocationCoordinates, 'GeolocationCoordinates');
+  const positionData = new WeakMap();
   class GeolocationPosition {
     constructor(t, coords) {
       if (t !== token) throw illegal('GeolocationPosition');
-      defineProperty(this, 'coords', { value: coords, enumerable: true });
-      defineProperty(this, 'timestamp', { value: DateC.now(), enumerable: true });
+      positionData.set(this, { coords, timestamp: DateC.now() });
+    }
+    toJSON() {
+      const p = slotOf(positionData, this);
+      return { coords: p.coords.toJSON(), timestamp: p.timestamp };
     }
   }
+  attribute(GeolocationPosition, positionData, 'coords', (p) => p.coords);
+  attribute(GeolocationPosition, positionData, 'timestamp', (p) => p.timestamp);
+  operation(GeolocationPosition, 'toJSON');
   tag(GeolocationPosition, 'GeolocationPosition');
+  const errorData = new WeakMap();
   class GeolocationPositionError {
     constructor(t, code, message) {
       if (t !== token) throw illegal('GeolocationPositionError');
-      defineProperty(this, 'code', { value: code, enumerable: true });
-      defineProperty(this, 'message', { value: message, enumerable: true });
+      errorData.set(this, { code, message });
     }
   }
+  attribute(GeolocationPositionError, errorData, 'code', (e) => e.code);
+  attribute(GeolocationPositionError, errorData, 'message', (e) => e.message);
   for (const [i, name] of ['PERMISSION_DENIED', 'POSITION_UNAVAILABLE', 'TIMEOUT'].entries()) {
     defineProperty(GeolocationPositionError, name, { value: i + 1, enumerable: true });
     defineProperty(GeolocationPositionError.prototype, name, { value: i + 1, enumerable: true });
   }
   tag(GeolocationPositionError, 'GeolocationPositionError');
+  // WebIDL `[Clamp] unsigned long`: NaN is 0, the value is clamped to
+  // 0..2^32-1 and rounded to the nearest integer, ties to even.
+  const clampUnsignedLong = (value) => {
+    const x = Number(value);
+    if (x !== x || x <= 0) return 0;
+    if (x >= 4294967295) return 4294967295;
+    const r = Math.round(x);
+    return x % 1 === 0.5 && r % 2 === 1 ? r - 1 : r;
+  };
   class Geolocation {
     #next = 1;
     #watches = new Set();
     constructor(t) {
       if (t !== token) throw illegal('Geolocation');
     }
-    #request(success, error, stillWanted) {
-      if (typeof success !== 'function') {
-        throw new TypeErrorC("Failed to execute 'getCurrentPosition' on 'Geolocation': parameter 1 is not a function.");
+    // Arguments are converted as WebIDL does, in order, before anything is
+    // reported: a bad one throws a TypeError from the call itself.
+    #request(method, count, success, error, options, stillWanted) {
+      const where = `Failed to execute '${method}' on 'Geolocation'`;
+      if (count === 0) throw new TypeErrorC(`${where}: 1 argument required, but only 0 present.`);
+      if (typeof success !== 'function') throw new TypeErrorC(`${where}: parameter 1 is not of type 'Function'.`);
+      if (error !== undefined && error !== null && typeof error !== 'function') {
+        throw new TypeErrorC(`${where}: parameter 2 is not of type 'Function'.`);
+      }
+      if (options !== undefined && options !== null && typeof options !== 'object' && typeof options !== 'function') {
+        throw new TypeErrorC(`${where}: parameter 3 ('options') is not an object.`);
+      }
+      // PositionOptions members are read in lexicographic order; only `timeout` changes the outcome here
+      // (enableHighAccuracy and maximumAge: there is one source and no cache of positions).
+      let timeout = 4294967295;
+      if (options !== undefined && options !== null) {
+        void options.enableHighAccuracy;
+        void options.maximumAge;
+        const limit = options.timeout;
+        if (limit !== undefined) timeout = clampUnsignedLong(limit);
       }
       // Permissions Policy `geolocation`: asked (and a refusal reported) in the call, where the caller is on the stack.
       const policyAllows = native.policy('geolocation');
@@ -389,26 +463,42 @@
         };
         if (!policyAllows) return fail(1, 'Geolocation has been disabled in this document by permissions policy.');
         if (native.permissionState('geolocation') !== 'granted') return fail(1, 'User denied Geolocation');
+        // Request a position (Geolocation API): a timeout of 0 has run out before any position can be
+        // acquired, and nothing is cached to satisfy it.
+        if (timeout === 0) return fail(3, 'Timeout expired');
         const position = native.geolocationPosition();
         if (position === null) return fail(2, 'Position update is unavailable');
         success(new GeolocationPosition(token, new GeolocationCoordinates(token, position)));
       });
     }
-    getCurrentPosition(success, error) {
-      this.#request(success, error, () => true);
+    getCurrentPosition(success, error = undefined, options = undefined) {
+      this.#request('getCurrentPosition', arguments.length, success, error, options, () => true);
     }
     // One report per watch: an override changing later does not call back.
-    watchPosition(success, error) {
-      const id = this.#next++;
-      this.#watches.add(id);
-      this.#request(success, error, () => this.#watches.has(id));
+    watchPosition(success, error = undefined, options = undefined) {
+      const watches = this.#watches;
+      const id = this.#next;
+      this.#request('watchPosition', arguments.length, success, error, options, () => watches.has(id));
+      // The id is taken only once the arguments were accepted.
+      this.#next++;
+      watches.add(id);
       return id;
     }
     clearWatch(id) {
-      this.#watches.delete(id);
+      if (arguments.length === 0) {
+        throw new TypeErrorC("Failed to execute 'clearWatch' on 'Geolocation': 1 argument required, but only 0 present.");
+      }
+      this.#watches.delete(id | 0);
     }
   }
+  operation(Geolocation, 'getCurrentPosition');
+  operation(Geolocation, 'watchPosition');
+  operation(Geolocation, 'clearWatch');
   tag(Geolocation, 'Geolocation');
+  // None of the four has a constructor (WebIDL: the interface object's length is 0, the token argument is ours).
+  for (const C of [Geolocation, GeolocationPosition, GeolocationCoordinates, GeolocationPositionError]) {
+    defineProperty(C, 'length', { value: 0, configurable: true });
+  }
 
   // Notification (non-persistent). Nothing is displayed: a notification of
   // a document whose 'notifications' permission is granted reports 'show'
@@ -581,15 +671,255 @@
   if (native.worker) delete Notification.requestPermission;
   tag(Notification, 'Notification');
 
+  // WebIDL: operations and attributes of an interface are enumerable properties of its prototype, and an interface
+  // without a constructor operation has an interface object of length 0 (these classes take a private token).
+  const enumerate = (C) => {
+    for (const k of O.getOwnPropertyNames(C.prototype)) {
+      if (k === 'constructor') continue;
+      const d = O.getOwnPropertyDescriptor(C.prototype, k);
+      d.enumerable = true;
+      defineProperty(C.prototype, k, d);
+    }
+    defineProperty(C, 'length', { value: 0, configurable: true });
+  };
+  // An `on<type>` EventHandler attribute of an EventTarget of this module; `records` maps each instance to
+  // its `{ handler, installed }`. The accessors are made with computed names so they read `get on<type>`.
+  const defineHandler = (C, type, records) => {
+    const name = 'on' + type;
+    const bad = (what) => new TypeErrorC(`Failed to ${what} the '${name}' property on '${C.name}': Illegal invocation`);
+    const d = O.getOwnPropertyDescriptor({
+      get [name]() {
+        const r = records.get(this);
+        if (r === undefined) throw bad('read');
+        return r.handler;
+      },
+      set [name](v) {
+        const r = records.get(this);
+        if (r === undefined) throw bad('set');
+        // EventHandler is a callback function type: anything that is not callable becomes null.
+        r.handler = typeof v === 'function' ? v : null;
+        if (r.handler !== null && !r.installed) {
+          r.installed = true;
+          addListener.call(this, type, (e) => {
+            const h = r.handler;
+            if (h !== null) h.call(this, e);
+          });
+        }
+      },
+    }, name);
+    d.enumerable = true;
+    defineProperty(C.prototype, name, d);
+  };
+  const illegalOp = (what, iface) => new TypeErrorC(`Failed to execute '${what}' on '${iface}': Illegal invocation`);
+
+  // Keyboard Lock (https://wicg.github.io/keyboard-lock/) and Keyboard Map (https://wicg.github.io/keyboard-map/).
+  // A headless Pyro has no shell that claims keys (Escape, F11, Ctrl+W, ...): every key already reaches the page, so a
+  // lock request is the promise state machine the spec defines plus the set of locked codes it records, exactly what
+  // headless Chrome reports. The layout is the US layout Pyro's own key dispatcher types (pyro-cdp engine/keyboard.rs),
+  // printable keys only, as Chrome reports them.
+  const LAYOUT = (() => {
+    const entries = [];
+    for (const c of 'abcdefghijklmnopqrstuvwxyz') entries.push(['Key' + c.toUpperCase(), c]);
+    for (const c of '0123456789') entries.push(['Digit' + c, c]);
+    entries.push(['Backquote', '`'], ['Minus', '-'], ['Equal', '='], ['BracketLeft', '['], ['BracketRight', ']'],
+      ['Backslash', '\\'], ['Semicolon', ';'], ['Quote', "'"], ['Comma', ','], ['Period', '.'], ['Slash', '/']);
+    return entries;
+  })();
+  const MapC = Map;
+  const mapData = new WeakMap();
+  const mapOf = (self, what) => {
+    const m = mapData.get(self);
+    if (m === undefined) throw illegalOp(what, 'KeyboardLayoutMap');
+    return m;
+  };
+  class KeyboardLayoutMap {
+    constructor(t, entries) {
+      if (t !== token) throw illegal('KeyboardLayoutMap');
+      mapData.set(this, new MapC(entries));
+    }
+    get size() {
+      return mapOf(this, 'size').size;
+    }
+    entries() {
+      return mapOf(this, 'entries').entries();
+    }
+    keys() {
+      return mapOf(this, 'keys').keys();
+    }
+    values() {
+      return mapOf(this, 'values').values();
+    }
+    forEach(callback, thisArg = undefined) {
+      const m = mapOf(this, 'forEach');
+      if (arguments.length === 0) throw new TypeErrorC("Failed to execute 'forEach' on 'KeyboardLayoutMap': 1 argument required, but only 0 present.");
+      if (typeof callback !== 'function') throw new TypeErrorC("Failed to execute 'forEach' on 'KeyboardLayoutMap': The callback provided as parameter 1 is not a function.");
+      for (const [k, v] of m) callback.call(thisArg, v, k, this);
+    }
+    get(key) {
+      const m = mapOf(this, 'get');
+      if (arguments.length === 0) throw new TypeErrorC("Failed to execute 'get' on 'KeyboardLayoutMap': 1 argument required, but only 0 present.");
+      return m.get(`${key}`);
+    }
+    has(key) {
+      const m = mapOf(this, 'has');
+      if (arguments.length === 0) throw new TypeErrorC("Failed to execute 'has' on 'KeyboardLayoutMap': 1 argument required, but only 0 present.");
+      return m.has(`${key}`);
+    }
+  }
+  defineProperty(KeyboardLayoutMap.prototype, Symbol.iterator, {
+    value: KeyboardLayoutMap.prototype.entries, writable: true, configurable: true,
+  });
+  enumerate(KeyboardLayoutMap);
+  tag(KeyboardLayoutMap, 'KeyboardLayoutMap');
+
+  const keyboardData = new WeakMap();
+  // WebIDL `sequence<DOMString>` (a string, null or a non-iterable object is no sequence).
+  const keyCodesOf = (v) => {
+    if (v === null || typeof v !== 'object' || typeof v[Symbol.iterator] !== 'function') {
+      throw new TypeErrorC("Failed to execute 'lock' on 'Keyboard': The provided value cannot be converted to a sequence.");
+    }
+    const out = [];
+    for (const code of v) out.push(`${code}`);
+    return out;
+  };
+  class Keyboard extends EventTargetC {
+    constructor(t) {
+      if (t !== token) throw illegal('Keyboard');
+      super();
+      ownTag(this, 'Keyboard');
+      // locked: the codes of the settled request (null: none; an empty set: every key); request: the pending
+      // lock() ({ reject, cancelled }), map: the getLayoutMap() promise while it is pending.
+      keyboardData.set(this, { handler: null, installed: false, locked: null, request: null, map: null });
+    }
+    // Keyboard Lock: "lock keyboard" and the outermost-frame rule (the request may only come from the document of a
+    // top-level browsing context that is fully active).
+    lock(keyCodes = []) {
+      const d = keyboardData.get(this);
+      if (d === undefined) return rejected(illegalOp('lock', 'Keyboard'));
+      let codes;
+      try {
+        codes = keyCodesOf(keyCodes);
+      } catch (e) {
+        return rejected(e);
+      }
+      if (!native.active() || !native.topLevel()) {
+        return rejected(new DOMExceptionC("Failed to execute 'lock' on 'Keyboard': lock() may only be called from the outermost main frame.", 'InvalidStateError'));
+      }
+      // A newer request supersedes the pending one (which is rejected, as Chrome does).
+      const previous = d.request;
+      d.request = null;
+      if (previous !== null) previous.reject(new DOMExceptionC('This request was superseded by a subsequent lock() call.', 'AbortError'));
+      return new PromiseC((resolve, reject) => {
+        const request = { reject, cancelled: false };
+        d.request = request;
+        // The request is applied after the calling script, so a second lock() in the same task finds the first
+        // one still pending.
+        resolved().then(() => {
+          if (d.request !== request) return;
+          d.request = null;
+          if (!request.cancelled) d.locked = new Set(codes);
+          resolve(undefined);
+        });
+      });
+    }
+    // "Cancel keyboard lock": the locked codes go; a request still pending resolves but is not applied.
+    unlock() {
+      const d = keyboardData.get(this);
+      if (d === undefined) throw illegalOp('unlock', 'Keyboard');
+      if (d.request !== null) d.request.cancelled = true;
+      d.locked = null;
+    }
+    // Keyboard Map: every document that may use `keyboard-map` (the default allowlist is 'self': a cross-origin frame
+    // needs `allow="keyboard-map"`); concurrent calls get the same pending promise.
+    getLayoutMap() {
+      const d = keyboardData.get(this);
+      if (d === undefined) return rejected(illegalOp('getLayoutMap', 'Keyboard'));
+      if (!native.active()) {
+        return rejected(new DOMExceptionC("Failed to execute 'getLayoutMap' on 'Keyboard': The document is not fully active.", 'InvalidStateError'));
+      }
+      if (!native.policy('keyboard-map')) {
+        return rejected(new DOMExceptionC("Failed to execute 'getLayoutMap' on 'Keyboard': getLayoutMap() must be called from a top-level browsing context or allowed by the permissions policy.", 'SecurityError'));
+      }
+      if (d.map === null) {
+        const promise = new PromiseC((resolve) => {
+          resolved().then(() => {
+            d.map = null;
+            resolve(new KeyboardLayoutMap(token, LAYOUT));
+          });
+        });
+        d.map = promise;
+      }
+      return d.map;
+    }
+  }
+  defineHandler(Keyboard, 'layoutchange', keyboardData);
+  enumerate(Keyboard);
+  tag(Keyboard, 'Keyboard');
+
+  // Virtual Keyboard API (https://w3c.github.io/virtual-keyboard/): there is no on-screen keyboard on a headless
+  // desktop, so (as in headless Chrome) its geometry is the empty rect at the origin and show()/hide() have no keyboard
+  // to move. `overlaysContent` is the page's opt-in; without a keyboard the env(keyboard-inset-*) values stay 0.
+  const virtualData = new WeakMap();
+  class VirtualKeyboard extends EventTargetC {
+    constructor(t) {
+      if (t !== token) throw illegal('VirtualKeyboard');
+      super();
+      ownTag(this, 'VirtualKeyboard');
+      virtualData.set(this, { handler: null, installed: false, overlays: false });
+    }
+    get boundingRect() {
+      if (!virtualData.has(this)) throw new TypeErrorC("Failed to read the 'boundingRect' property from 'VirtualKeyboard': Illegal invocation");
+      return new DOMRect(0, 0, 0, 0);
+    }
+    get overlaysContent() {
+      const d = virtualData.get(this);
+      if (d === undefined) throw new TypeErrorC("Failed to read the 'overlaysContent' property from 'VirtualKeyboard': Illegal invocation");
+      return d.overlays;
+    }
+    set overlaysContent(v) {
+      const d = virtualData.get(this);
+      if (d === undefined) throw new TypeErrorC("Failed to set the 'overlaysContent' property on 'VirtualKeyboard': Illegal invocation");
+      d.overlays = !!v;
+    }
+    show() {
+      if (!virtualData.has(this)) throw illegalOp('show', 'VirtualKeyboard');
+    }
+    hide() {
+      if (!virtualData.has(this)) throw illegalOp('hide', 'VirtualKeyboard');
+    }
+  }
+  defineHandler(VirtualKeyboard, 'geometrychange', virtualData);
+  enumerate(VirtualKeyboard);
+  tag(VirtualKeyboard, 'VirtualKeyboard');
+
+  enumerate(Permissions);
+  enumerate(PermissionStatus);
+
+  // The navigator's [SameObject] members, made when first read.
+  let keyboard = null;
+  let virtualKeyboard = null;
   return {
     geolocation: new Geolocation(token),
+    Geolocation,
+    GeolocationPosition,
+    GeolocationCoordinates,
+    GeolocationPositionError,
     userAgentData: new NavigatorUAData(token),
     permissions: new Permissions(token),
     clipboard: new Clipboard(token),
+    get keyboard() {
+      return keyboard ??= new Keyboard(token);
+    },
+    get virtualKeyboard() {
+      return virtualKeyboard ??= new VirtualKeyboard(token);
+    },
     ClipboardItem,
     Notification,
     Clipboard,
     Permissions,
     PermissionStatus,
+    Keyboard,
+    KeyboardLayoutMap,
+    VirtualKeyboard,
   };
 })

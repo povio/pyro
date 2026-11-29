@@ -48,9 +48,19 @@ pub(super) fn parse(data: &[u8], moof: u64, payload: u64, tracks: &BTreeMap<u32,
             Some(1) => u64at(tfdt, 4)?,
             _ => return Err(Error::Unsupported),
         };
-        let scale = f64::from(info.track.timescale);
+        // Timestamps are whole microseconds, rounded to the nearest, as Chrome's MP4 parser holds
+        // them: the frame at 296850/90000 s starts at 3.298333, the 6-digit position WPT's manifests
+        // give and seeks use (exact seconds would start it 0.3 us later, outside that seek). A frame's
+        // end is quantized the same way and its duration is the difference, so `pts + duration` is
+        // within half a microsecond of the exact end (SourceBuffer-appendWindowEnd-rounding.html
+        // compares `buffered.end` with the exact sum to 1 us; truncating pts and duration apart
+        // misses it by 1.3 us).
+        let scale = info.track.timescale as f64;
+        let edit = (info.edit * 1e6).round();
+        let micros = |ticks: i128| (ticks as f64 * 1e6 / scale).round() + edit;
         let first = spans.len();
         let mut offset = base;
+        let mut last_delta: Option<u32> = None;
         for item in Boxes(traf) {
             let (kind, b) = item?;
             if kind != b"trun" {
@@ -76,17 +86,28 @@ pub(super) fn parse(data: &[u8], moof: u64, payload: u64, tracks: &BTreeMap<u32,
                 let sf = r.optional(flags, 0x400, if i == 0 { first_flags } else { default_flags })?;
                 let cto = r.optional(flags, 0x800, 0)?;
                 let cto = if version == 1 { i64::from(cto as i32) } else { i64::from(cto) };
-                if length == 0 || delta == 0 {
+                // A zero duration is the usual way a muxer closes a stream whose last frame has no
+                // successor to measure (WPT's test-boxes-video.mp4 ends with one). Chrome's MP4
+                // parser estimates such a frame from the one before it; a first frame has none.
+                let delta = match (delta, last_delta) {
+                    (0, Some(previous)) => previous,
+                    (0, None) => return Err(Error::Unsupported),
+                    (delta, _) => delta,
+                };
+                last_delta = Some(delta);
+                if length == 0 {
                     return Err(Error::Unsupported);
                 }
                 if length as usize > MAX_BOX {
                     return Err(Error::Quota);
                 }
+                let pts_ticks = i128::from(time) + i128::from(cto);
+                let pts = micros(pts_ticks);
                 let sample = Sample {
                     track_id: id,
-                    dts: time as f64 / scale + info.edit,
-                    pts: (i128::from(time) + i128::from(cto)) as f64 / scale + info.edit,
-                    duration: f64::from(delta) / scale,
+                    dts: micros(i128::from(time)) / 1e6,
+                    pts: pts / 1e6,
+                    duration: ((micros(pts_ticks + i128::from(delta)) - pts) / 1e6).max(1e-6),
                     key: sf & 0x10000 == 0,
                     data: Bytes::new(),
                     enc: None,

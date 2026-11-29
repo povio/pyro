@@ -68,6 +68,9 @@ struct AnimationFrame {
     /// Handle, callback, and how many frame callbacks it was requested
     /// from in a chain (0: from outside a frame).
     callbacks: Vec<(u32, Persistent, u32)>,
+    /// The `pyro_runtime::ambient` attribution (Soft Navigations' user interaction) each callback
+    /// was requested under: only those requested under one have an entry.
+    attribution: Vec<(u32, u64)>,
     native_callbacks: Vec<Rc<Cell<bool>>>,
     timer: Option<TimerId>,
     /// With an eager frame (an idle timer, run when nothing else is ready): the frame interval's
@@ -80,6 +83,10 @@ struct AnimationFrame {
     /// (`request_rendering_frame`): nothing else waits for it. Any other request
     /// (`schedule_animation_frame`) clears it.
     rendering_only: bool,
+    /// A waiter for the end of render-blocking is registered (`defer_frame_until_unblocked`): a
+    /// frame that is due again while it waits registers no second one, so a page that keeps asking
+    /// for frames while blocked cannot grow the list.
+    deferred: bool,
 }
 
 pub struct WindowData {
@@ -342,7 +349,9 @@ impl JsClass for Window {
         });
         def.method("requestIdleCallback", 1, idle::request);
         def.method("cancelIdleCallback", 1, idle::cancel);
-        def.accessor("IdleDeadline", idle::interface, idle::replace_interface);
+        // An interface object made on first use, which reads as the plain data property Web IDL has (idlharness: "should
+        // not have a getter"), as the other lazily made interfaces do.
+        def.global_value_accessor("IdleDeadline", idle::interface, idle::replace_interface);
         // HTML obsolete APIs: they do nothing.
         def.method("captureEvents", 0, |s, _w, _a| Ok(s.undefined()));
         def.getter("external", |s, w| pyro_webapi::window::external(s, &w.target.page));
@@ -352,6 +361,10 @@ impl JsClass for Window {
         });
         // No COOP/COEP isolation here.
         def.getter("crossOriginIsolated", |s, _w| Ok(s.boolean(false)));
+        // WindowOrWorkerGlobalScope `crossOriginEmbedderPolicy`: the document's own enforced policy.
+        def.getter("crossOriginEmbedderPolicy", |s, w| {
+            Ok(s.string(pyro_webapi::coep_report::embedder_policy_value(w.target.page.embedder_policy())))
+        });
         // HTML "credentialless": the document is in a credentialless iframe tree.
         def.getter("credentialless", |s, w| Ok(s.boolean(w.target.page.is_credentialless())));
         def.method("queueMicrotask", 1, |s, _w, a| {
@@ -408,8 +421,10 @@ impl JsClass for Window {
             "NavigationActivation",
             "NavigationPrecommitController"
         );
-        // [Replaceable], as in Chrome: assignment shadows it on the window.
-        def.accessor(
+        // [Replaceable], as in Chrome: assignment shadows it on the window. A [Global] interface's
+        // attributes are on the global itself, not on Window.prototype (idlharness: "The prototype
+        // object should not have a property"), hence a global accessor.
+        def.global_accessor(
             "performance",
             |s, w| Ok(performance_object(s, w)?.value()),
             |s, w, v| pyro_webapi::window::replace_window_attribute(s, &w.target.page, "performance", v),
@@ -577,7 +592,7 @@ impl JsClass for Window {
         def.method("__lpNow", 0, |s, w, _a| Ok(s.number(w.now_ms())));
         // Window post message steps: from the window whose script is running.
         def.method("postMessage", 1, |s, w, a| {
-            pyro_webapi::note_window_access(&w.target.page, "postMessage");
+            pyro_webapi::note_window_call(&w.target.page, "postMessage");
             match (w.frames.upgrade(), w.frame) {
                 (Some(host), Some(key)) => {
                     crate::frames::post_message(s, &a, crate::frames::incumbent_window(), &host, key)?
@@ -631,6 +646,27 @@ pub(crate) fn frame_chain_secure(host: &crate::frames::FrameHost, mut key: crate
         let Some(nav) = host.nav(key) else { return false };
         url = nav.url();
     }
+}
+
+/// Whether any ancestor frame's document of frame `key` is potentially trustworthy (Mixed Content
+/// § 4.3 for a document of an opaque origin, `PageHooks::embedder_trustworthy`).
+pub(crate) fn ancestor_trustworthy(host: &crate::frames::FrameHost, mut key: crate::frames::FrameKey) -> bool {
+    while key.child.is_some() {
+        let parent = host.parent_key(key);
+        if parent == key {
+            return false;
+        }
+        key = parent;
+        // The ancestor's tuple origin only: an opaque one (a `data:` ancestor) is not trustworthy.
+        let origin = host
+            .with_frame(key, |f| pyro_net::Url::parse(&f.origin).ok().map(|u| u.origin()))
+            .flatten()
+            .filter(|o| o.is_tuple());
+        if origin.is_some_and(|o| pyro_net::is_potentially_trustworthy_origin(&o)) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether the document of frame `key` at `url` is potentially trustworthy: by its tuple origin
@@ -758,12 +794,21 @@ fn arm_timer(realm_weak: pyro_js::WeakRealm, w: &WindowData, timer: JsTimer, lev
         let outer = w.timer_nesting.replace(run_level);
         // Arguments are rooted by `args` (Persistent) while this call runs.
         let vals: Vec<Value<'_>> = timer.args.iter().map(|p| p.get(&scope)).collect();
+        // Long Animation Frames: the callback and its microtask checkpoint are one script entry.
+        let span = pyro_webapi::perf::script::ScriptSpan::begin(
+            &w.target.page,
+            &scope,
+            pyro_webapi::perf::script::ScriptKind::UserCallback,
+            pyro_webapi::perf::script::Invoker::Fixed(if repeat { "TimerHandler:setInterval" } else { "TimerHandler:setTimeout" }),
+            callee,
+        );
         let result = match compiled.map(|f| f.as_object()) {
             Err(e) => Err(e),
             Ok(None) => Ok(()),
             Ok(Some(f)) if run_level > TIMER_NESTING_LIMIT => call_nested_timer(&scope, w, f, &vals),
             Ok(Some(f)) => f.call(None, &vals).map(|_| ()),
         };
+        drop(span);
         w.timer_nesting.set(outer);
         if let Err(e) = result {
             report_in_callback_realm(&scope, callee, &e);
@@ -843,6 +888,10 @@ fn request_animation_frame<'s>(s: &Scope<'s>, w: &WindowData, cb: Persistent) ->
     let mut frame = w.animation.borrow_mut();
     let depth = frame.running.map_or(0, |d| d.saturating_add(1));
     frame.callbacks.push((handle, cb, depth));
+    let attribution = pyro_runtime::ambient();
+    if attribution != 0 {
+        frame.attribution.push((handle, attribution));
+    }
     schedule_animation_frame(s, w, &mut frame);
     Ok(s.number(handle as f64))
 }
@@ -898,6 +947,26 @@ pub(crate) fn request_frame(realm: &Realm) {
     schedule_animation_frame(&scope, window, &mut frame);
 }
 
+/// Whether an `requestAnimationFrame` callback of the realm's window waits for its next frame.
+pub(crate) fn animation_frame_pending(realm: &Realm) -> bool {
+    let Ok(scope) = realm.scope() else { return false };
+    let Some(w) = scope.global_data::<Window>() else { return false };
+    w.animation.try_borrow().is_ok_and(|frame| !frame.callbacks.is_empty())
+}
+
+/// Asks for the frame a just activated prerender's document had no opportunity for while it
+/// prerendered: its animation frame callbacks and `pagereveal`. Nothing for a document with
+/// neither.
+pub(crate) fn resume_frames(realm: &Realm) {
+    let Ok(scope) = realm.scope() else { return };
+    let Some(window) = scope.global_data::<Window>() else { return };
+    let mut frame = window.animation.borrow_mut();
+    let wanted = !(frame.callbacks.is_empty() && frame.native_callbacks.is_empty()) || pyro_webapi::lifecycle::reveal_pending(&window.target.page);
+    if wanted {
+        schedule_animation_frame(&scope, window, &mut frame);
+    }
+}
+
 /// Runs a rendering update of the realm's window soon for the performance-entry modules
 /// (`pyro_webapi::perf::timeline::request_rendering`): a plain frame timer, never one of the
 /// client-activity eager frames, and none when a frame is already waiting.
@@ -943,12 +1012,16 @@ pub(crate) fn navigation_activation(scope: &Scope<'_>, ty: &str, url: &str) -> O
 /// transition's rendering suppression): its timers are dropped, the callbacks stay queued.
 fn defer_frame_until_unblocked(scope: &Scope<'_>, w: &WindowData) {
     clear_frame_timers(w);
+    if std::mem::replace(&mut w.animation.borrow_mut().deferred, true) {
+        return;
+    }
     let realm_weak = scope.realm().downgrade();
     w.target.page.when_render_unblocked(Box::new(move || {
         let Some(realm) = realm_weak.upgrade() else { return };
         let Ok(scope) = realm.scope() else { return };
         let Some(w) = scope.global_data::<Window>() else { return };
         let mut frame = w.animation.borrow_mut();
+        frame.deferred = false;
         // (A smooth scroll that was running when rendering blocked needs a frame too, though
         // no callback asks for one: it would stall otherwise.)
         if frame.timer.is_none()
@@ -966,8 +1039,41 @@ fn defer_frame_until_unblocked(scope: &Scope<'_>, w: &WindowData) {
     }));
 }
 
+/// Frees the old view transition state a document was handed if it is not revealed within the wait
+/// (`view_transition::INBOUND_WAIT`, 4 s): a document that never reveals (render-blocked for good)
+/// must not hold the old document's images. The next commit in its frame frees them too (the
+/// document goes). The timer does not keep the loop alive.
+pub(crate) fn expire_inbound_transition(realm: &Realm, page: &Rc<pyro_webapi::PageDom>) {
+    let Ok(scope) = realm.scope() else { return };
+    let Some(w) = scope.global_data::<Window>() else { return };
+    let weak = Rc::downgrade(page);
+    w.sched.set_timer(Duration::from_secs(4), false, false, move |_: &mut Browser| {
+        if let Some(page) = weak.upgrade() {
+            page.drop_inbound_transition();
+        }
+    });
+}
+
+/// The rendering update that follows a `pageswap`: the window's pending animation frame callbacks
+/// run now, before the old state of an outbound view transition is captured (a document with
+/// none costs one check).
+pub(crate) fn flush_frame_callbacks(scope: &Scope<'_>, browser: &Browser) {
+    let Some(w) = scope.global_data::<Window>() else { return };
+    if w.animation.borrow().callbacks.is_empty() {
+        return;
+    }
+    run_animation_frame(scope, browser);
+}
+
+/// HTML "prerendering": a document that is prerendering has no rendering opportunity, so its
+/// animation frame callbacks wait (and `pagereveal` does not fire) until it is activated, when
+/// the embedder asks for the frame they need ([`resume_frames`]).
 fn run_animation_frame(scope: &Scope<'_>, browser: &Browser) {
     let Some(w) = scope.global_data::<Window>() else { return };
+    if w.target.page.is_prerendering() {
+        clear_frame_timers(w);
+        return;
+    }
     // A render-blocked document (a pending render-blocking stylesheet or
     // script, an unresolved `<link rel=expect>`) has no rendering
     // opportunity: the frame runs as soon as rendering is unblocked.
@@ -977,9 +1083,15 @@ fn run_animation_frame(scope: &Scope<'_>, browser: &Browser) {
     }
     // The rendering update starts here (long animation frames' `renderStart`).
     let render_start = if pyro_webapi::perf::FRAME_STAGE_TIMES { w.now_ms() } else { 0.0 };
+    // The update's timestamp: the `requestAnimationFrame` callbacks' time and the document
+    // timeline's current time for everything this frame does (Web Animations 1, "update
+    // animations and send events"). Taken first, so that the animation update below, which
+    // reads the timeline, cannot cache an earlier clock reading than the callbacks get.
+    let now_ms = w.now_ms();
+    w.target.page.set_timeline_time(now_ms);
     // HTML "update the rendering": a document's first rendering update reveals it (`pagereveal`),
     // then autofocus candidates flush before the scroll steps.
-    pyro_webapi::lifecycle::reveal(&w.target.page);
+    pyro_webapi::lifecycle::reveal(&w.target.page, scope);
     // (Not while a script-blocking style sheet is pending: step 1 of "flush autofocus candidates";
     // `Browser::stylesheets_changed` asks for the frame that flushes them once it is gone.)
     if !w.frame_key().is_some_and(|key| browser.stylesheets_block_scripts(key)) {
@@ -1008,16 +1120,17 @@ fn run_animation_frame(scope: &Scope<'_>, browser: &Browser) {
     // pyro: the `contentvisibilityautostatechange` events of the relevance the frame determined,
     // before its callbacks (CSS Contain 2 § 4.1; none, and no layout, without a listener).
     pyro_webapi::layout_api::content_visibility_events(&w.target.page);
+    clear_frame_timers(w);
+    // HTML video frame callbacks run before the animation frame callbacks, and an animation frame
+    // callback they request runs in this same frame (with the same time).
+    pyro_webapi::media::run_video_frame_callbacks(&w.target.page, now_ms);
     let (handles, native): (Vec<u32>, _) = {
-        clear_frame_timers(w);
         let mut frame = w.animation.borrow_mut();
         (frame.callbacks.iter().map(|(h, _, _)| *h).collect(), std::mem::take(&mut frame.native_callbacks))
     };
-    let now_ms = w.now_ms();
-    // HTML video frame callbacks run before the animation frame callbacks.
-    pyro_webapi::media::run_video_frame_callbacks(&w.target.page, now_ms);
     let now = scope.number(now_ms);
     let mut suppressed = false;
+    let outer_attribution = pyro_runtime::ambient();
     for handle in handles {
         // A callback that began a view transition's rendering suppression (the update callback runs
         // after its old state was captured, at the start of this frame's callbacks): the callbacks
@@ -1027,18 +1140,35 @@ fn run_animation_frame(scope: &Scope<'_>, browser: &Browser) {
             break;
         }
         // A callback may cancel a later one of the same frame.
-        let cb = {
+        let (cb, attribution) = {
             let mut frame = w.animation.borrow_mut();
             let Some(i) = frame.callbacks.iter().position(|(h, _, _)| *h == handle) else { continue };
             let (_, cb, depth) = frame.callbacks.remove(i);
             frame.running = Some(depth);
-            cb
+            let at = frame.attribution.iter().position(|(h, _)| *h == handle);
+            let attribution = match at {
+                Some(at) => frame.attribution.swap_remove(at).1,
+                None => 0,
+            };
+            (cb, attribution)
         };
         let Some(f) = cb.get(scope).as_object() else { continue };
-        if let Err(e) = f.call(None, &[now]) {
+        // The callback (and the microtasks its return runs) descends from what requested it.
+        pyro_runtime::set_ambient(attribution);
+        let span = pyro_webapi::perf::script::ScriptSpan::begin(
+            &w.target.page,
+            scope,
+            pyro_webapi::perf::script::ScriptKind::UserCallback,
+            pyro_webapi::perf::script::Invoker::Fixed("FrameRequestCallback"),
+            Some(f),
+        );
+        let called = f.call(None, &[now]);
+        drop(span);
+        if let Err(e) = called {
             report_in_callback_realm(scope, Some(f), &e);
         }
     }
+    pyro_runtime::set_ambient(outer_attribution);
     w.animation.borrow_mut().running = None;
     for ready in native {
         ready.set(true);
@@ -1061,12 +1191,32 @@ fn run_animation_frame(scope: &Scope<'_>, browser: &Browser) {
     // HTML "update the rendering": the focused element loses focus when it is no longer
     // rendered (the focus fixup rule, after the frame's style update).
     pyro_webapi::input::run_rendering_focus_fixup(&w.target.page);
+    // HTML "update the rendering": the ResizeObserver step, after the callbacks' and the style
+    // update's changes (no work without an observer, or when the layout did not change).
+    pyro_webapi::resize_observer::rendering_step(&w.target.page);
     // HTML-in-Canvas: the `paint` events of `<canvas content=drawable>` (none without one).
     pyro_webapi::html_in_canvas::run_paint_step(&w.target.page);
     w.target.page.sync_frame_resources();
     // The performance-entry modules (`pyro_webapi::perf`): the end of the update is its
     // presentation. A presentation is later than its paint by at least one tick of the clock.
-    let presented = w.now_ms().max(paint_time + 0.1);
+    // Both clock reads are on the 0.1 ms grid of `performance.now()`, and a presentation must be
+    // later than its paint but never later than a `performance.now()` read after it (tests assert
+    // `renderTime <= performance.now()`). When the whole update fits one tick, wait out the rest
+    // of that tick (under 100 us) instead of inventing a time ahead of the clock: `paint_time +
+    // 0.1` is also off the grid by float error (31.8 + 0.1 = 31.900000000000002 > 31.9). A
+    // frozen page clock (virtual time policy) never moves: the bounded wait then falls back to
+    // the next grid value.
+    let mut presented = w.now_ms();
+    if presented <= paint_time {
+        let waited_from = std::time::Instant::now();
+        while presented <= paint_time && waited_from.elapsed() < std::time::Duration::from_micros(500) {
+            std::hint::spin_loop();
+            presented = w.now_ms();
+        }
+        if presented <= paint_time {
+            presented = ((paint_time * 10.0).round() + 1.0) / 10.0;
+        }
+    }
     let render_start = if pyro_webapi::perf::FRAME_STAGE_TIMES { render_start } else { now_ms };
     pyro_webapi::perf::rendering_update(&w.target.page, &pyro_webapi::perf::FrameInfo { start: now_ms, paint_time, presented, render_start, style_and_layout_start });
     // pyro: a smooth scroll still running asks for the next frame (its frame timers were cleared
@@ -1094,6 +1244,7 @@ fn cancel_animation_frame<'s>(s: &Scope<'s>, w: &WindowData, a: Args<'s>) -> JsR
         let mut frame = w.animation.borrow_mut();
         if let Some(i) = frame.callbacks.iter().position(|(h, _, _)| *h == handle) {
             frame.callbacks.remove(i);
+            frame.attribution.retain(|(h, _)| *h != handle);
             if frame.callbacks.is_empty() && frame.native_callbacks.is_empty() {
                 for id in [frame.timer.take(), frame.backup.take()].into_iter().flatten() {
                     w.sched.clear_timer(id);
@@ -1116,6 +1267,7 @@ pub(crate) fn cancel_timers(realm: &Realm) {
         }
         let mut frame = w.animation.borrow_mut();
         frame.callbacks.clear();
+        frame.attribution.clear();
         for ready in frame.native_callbacks.drain(..) {
             ready.set(true);
         }

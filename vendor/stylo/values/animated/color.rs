@@ -23,11 +23,23 @@ impl Animate for AbsoluteColor {
 
         let (left_weight, right_weight) = procedure.weights();
 
+        // pyro: the alpha of a legacy `rgb()` colour is held in eight bits (Chrome: `rgba(0, 0, 255, 0.5)`
+        // is 128/255), so the premultiplied mix rounds as Chrome's does (WPT css-backgrounds
+        // animations/background-color-interpolation `currentcolor` to `rgba(0, 255, 0, 0.75)` at 0.75).
+        let eight_bit = |color: &AbsoluteColor| {
+            let mut color = *color;
+            if color.color_space == crate::color::ColorSpace::Srgb && color.is_legacy_syntax() {
+                color.alpha = (color.alpha * 255.0).round() / 255.0;
+            }
+            color
+        };
+        let (this, that) = (eight_bit(self), eight_bit(other));
+
         Ok(mix::mix_many(
             ColorInterpolationMethod::best_interpolation_between(self, other),
             [
-                mix::ColorMixItem::new(*self, left_weight),
-                mix::ColorMixItem::new(*other, right_weight),
+                mix::ColorMixItem::new(this, left_weight),
+                mix::ColorMixItem::new(that, right_weight),
             ],
             ColorMixFlags::empty(),
         ))

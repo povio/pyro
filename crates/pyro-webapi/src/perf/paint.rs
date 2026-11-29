@@ -27,8 +27,7 @@
 //! for a CSS image or poster to finish loading (nothing in the document says when), then
 //! stops: a blank page that sits still pays nothing.
 //!
-//! Not done: pseudo-element content (`::before` text and images, `::first-letter`),
-//! `border-image`, `mask-image`, WebGL canvases and decoded video frames (there are none).
+//! Not done: `::first-letter` backgrounds, WebGL canvases and decoded video frames (there are none).
 
 use std::rc::Rc;
 

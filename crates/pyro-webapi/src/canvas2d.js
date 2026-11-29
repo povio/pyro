@@ -957,7 +957,7 @@
   class OffscreenCanvas {
     constructor(width, height) {
       if (arguments.length < 2) throw new TypeErrorC(`Failed to construct 'OffscreenCanvas': 2 arguments required, but only ${arguments.length} present.`);
-      offscreens.set(this, { width: offscreenSize(width, 'width'), height: offscreenSize(height, 'height'), context: null, renderer: null, detached: false, placeholder: null });
+      offscreens.set(this, { width: offscreenSize(width, 'width'), height: offscreenSize(height, 'height'), context: null, renderer: null, detached: false, placeholder: null, lang: natives.inheritedLang() });
     }
     get width() { return oc(this).width; }
     set width(v) { const o = live(this); o.width = offscreenSize(v, 'width'); if (o.context) natives.resizeContext(o.context, o.width, o.height); }
@@ -982,7 +982,7 @@
       // argument of a cached context is converted and then ignored).
       const space = contextSettings(options);
       if (!o.context) {
-        o.context = natives.offscreenContext(this, o.width, o.height, o.placeholder, space);
+        o.context = natives.offscreenContext(this, o.width, o.height, o.placeholder, space, o.lang);
       }
       return o.context;
     }
@@ -1031,11 +1031,306 @@
     'actualBoundingBoxAscent', 'actualBoundingBoxDescent', 'emHeightAscent', 'emHeightDescent', 'hangingBaseline',
     'alphabeticBaseline', 'ideographicBaseline',
   ];
+  // ---- Text clusters, hit testing and ShapedText (canvas text API) ---------------------
+  // A measurement keeps `snap`, what canvas.rs `text_snapshot` made of the text and the context's
+  // text state when it was taken: [text, family, size, weight, italic, letterSpacing, wordSpacing,
+  // lang, variantCaps, kerning, rtl (the resolved direction), align (resolved to left|center|right),
+  // baseline, font, textAlign as set]. The text is
+  // shaped again (`natives.textAnalysis`) the first time one of the methods below needs the
+  // clusters of the line, so measureText on its own costs what it did.
+  const snapshots = new WeakMap();
+  const analyses = new WeakMap();
+  const clusterParts = new WeakMap();
+  const shapedTexts = new WeakMap();
+  const TEXT_ALIGNS = ['start', 'end', 'left', 'right', 'center'];
+  const TEXT_BASELINES = ['top', 'hanging', 'middle', 'alphabetic', 'ideographic', 'bottom'];
+  // The line of a snapshot: its clusters in visual order (`visual`, each with its index `vi`) and
+  // in logical order (`logical`), the font's ascent and descent and the baselines, and `dx`, where
+  // the line starts relative to the point its alignment names.
+  function analysis(snap) {
+    let a = analyses.get(snap);
+    if (a) return a;
+    const v = natives.textAnalysis(snap);
+    const visual = [];
+    for (let i = 0, n = v[5]; i < n; i++) {
+      const o = 6 + i * 10;
+      visual.push({ vi: i, start: v[o], end: v[o + 1], x: v[o + 2], width: v[o + 3], rtl: v[o + 4] !== 0, run: v[o + 5],
+        ink: v[o + 6] === v[o + 6] ? [v[o + 6], v[o + 7], v[o + 8], v[o + 9]] : null });
+    }
+    const frac = snap[11] === 'center' ? 0.5 : snap[11] === 'right' ? 1 : 0;
+    a = { snap, width: v[0], ascent: v[1], descent: v[2], hanging: v[3], ideographic: v[4], visual,
+      logical: visual.slice().sort((p, q) => p.start - q.start), length: snap[0].length, dx: -v[0] * frac };
+    analyses.set(snap, a);
+    return a;
+  }
+  // How far below the alphabetic baseline baseline `b` is (canvas.rs `baseline_shift`).
+  function baselineShift(a, b) {
+    switch (b) {
+      case 'top': return a.ascent;
+      case 'hanging': return a.hanging;
+      case 'middle': return (a.ascent - a.descent) / 2;
+      case 'ideographic': return a.ideographic;
+      case 'bottom': return -a.descent;
+      default: return 0;
+    }
+  }
+  function alignFraction(snap, align) {
+    if (align === 'center') return 0.5;
+    if (align === 'right') return 1;
+    if (align === 'start') return snap[10] ? 1 : 0;
+    if (align === 'end') return snap[10] ? 0 : 1;
+    return 0;
+  }
+  // Web IDL [EnforceRange] unsigned long.
+  function ulong(value, what) {
+    const n = +value;
+    if (!isFinite(n)) throw new TypeErrorC(`${what} is not a finite number.`);
+    const t = MathC.trunc(n);
+    if (t < 0 || t > 4294967295) throw new TypeErrorC(`${what} is outside the range of an unsigned long.`);
+    return t;
+  }
+  // The `start` and `end` of a call: both missing for the whole text where `optional`; an
+  // IndexSizeError when they name text the line lacks (a selection may start at its end).
+  function indexRange(a, args, method, optional, selection) {
+    if (!optional && args.length < 2) throw new TypeErrorC(`Failed to execute '${method}': 2 arguments required, but only ${args.length} present.`);
+    if (optional && args[0] === undefined && args[1] === undefined) return [0, a.length];
+    const start = args[0] === undefined ? 0 : ulong(args[0], 'start');
+    const end = args[1] === undefined ? a.length : ulong(args[1], 'end');
+    if (end > a.length || (selection ? start > a.length : start > end)) {
+      throw domError('IndexSizeError', `Failed to execute '${method}': The provided index is out of range.`);
+    }
+    return [start, end];
+  }
+  function overlapping(a, start, end) {
+    return a.logical.filter((c) => c.start < end && c.end > start);
+  }
+  function inkRect(list) {
+    let r = null;
+    for (const c of list) {
+      if (!c.ink) continue;
+      r = r ? [MathC.min(r[0], c.ink[0]), MathC.min(r[1], c.ink[1]), MathC.max(r[2], c.ink[2]), MathC.max(r[3], c.ink[3])] : c.ink.slice();
+    }
+    return r;
+  }
+  // The caret at UTF-16 offset `i`, as an x on the line.
+  function caretX(a, i) {
+    for (const c of a.visual) if (c.start === i && c.end > c.start) return c.rtl ? c.x + c.width : c.x;
+    for (const c of a.visual) if (c.end === i && c.end > c.start) return c.rtl ? c.x : c.x + c.width;
+    for (const c of a.visual) if (c.start < i && i < c.end) return c.x;
+    return 0;
+  }
+  // The offset of the caret nearest to `x` on the line (the middle of a cluster belongs to its
+  // leading side); beyond the line, the caret at the edge of its first or last cluster.
+  function indexAt(a, x) {
+    const v = a.visual;
+    if (!v.length) return 0;
+    const first = v[0], last = v[v.length - 1];
+    if (x < first.x) return first.rtl ? first.end : first.start;
+    if (x >= last.x + last.width) return last.rtl ? last.start : last.end;
+    for (const c of v) {
+      if (x < c.x + c.width) return ((x - c.x <= c.width / 2) !== c.rtl) ? c.start : c.end;
+    }
+    return last.rtl ? last.start : last.end;
+  }
+  function boundingBox(a, start, end) {
+    const r = inkRect(start === 0 && end === a.length ? a.logical : overlapping(a, start, end));
+    const shift = baselineShift(a, a.snap[12]);
+    return r ? new DOMRect(a.dx + r[0], r[1] + shift, r[2] - r[0], r[3] - r[1]) : new DOMRect(a.dx, shift, 0, 0);
+  }
+  // The rectangles of a selection of the text: one per visually contiguous stretch, as high as the
+  // font's ascent and descent. A selection that ends before it starts is the empty one at its end.
+  function selectionRects(a, args, method) {
+    const [s, e] = indexRange(a, args, method, false, true);
+    const start = MathC.min(s, e);
+    const top = baselineShift(a, a.snap[12]) - a.ascent;
+    const height = a.ascent + a.descent;
+    if (start === e) return [new DOMRect(a.dx + caretX(a, e), top, 0, height)];
+    const stretches = [];
+    for (const c of overlapping(a, start, e).sort((p, q) => p.x - q.x)) {
+      const last = stretches[stretches.length - 1];
+      // A rectangle for each stretch of one direction (a bidi run), as a Range's are.
+      if (last && last.rtl === c.rtl && MathC.abs(last.right - c.x) < 0.01) last.right = c.x + c.width;
+      else stretches.push({ rtl: c.rtl, left: c.x, right: c.x + c.width });
+    }
+    return stretches.map((r) => new DOMRect(a.dx + r.left, top, r.right - r.left, height));
+  }
+  // The values of the TextMetrics of the clusters `list` taken as a text of their own.
+  function rangeMetrics(a, list) {
+    const snap = a.snap;
+    let width = 0, from = Infinity;
+    for (const c of list) { width += c.width; from = MathC.min(from, c.x); }
+    const dx = -width * (snap[11] === 'center' ? 0.5 : snap[11] === 'right' ? 1 : 0);
+    const ink = inkRect(list) || [from, 0, from, 0];
+    const shift = baselineShift(a, snap[12]);
+    return [width, -(dx + ink[0] - from), dx + ink[2] - from, a.ascent - shift, a.descent + shift, -ink[1] - shift, ink[3] + shift,
+      a.ascent - shift, a.descent + shift, a.hanging - shift, -shift, a.ideographic - shift];
+  }
+  function dictionary(value, what) {
+    if (value === undefined || value === null) return {};
+    if (typeof value !== 'object' && typeof value !== 'function') throw new TypeErrorC(`${what} is not an object.`);
+    return value;
+  }
+  function enumMember(value, list, type) {
+    const v = String(value);
+    if (!list.includes(v)) throw new TypeErrorC(`The provided value '${v}' is not a valid enum value of type ${type}.`);
+    return v;
+  }
+  function partsOf(self, kind) {
+    const p = clusterParts.get(self);
+    if (!p || p.kind !== kind) throw new TypeErrorC('Illegal invocation');
+    return p;
+  }
+  // A cluster of `measureText(text).getTextClusters()`: where it is drawn from, in the alignment
+  // and baseline its position is for (x from the left edge of the text, y from its top).
+  class TextCluster {
+    constructor(token, parts) {
+      if (token !== secret) throw illegal();
+      clusterParts.set(this, parts);
+    }
+    get x() { return partsOf(this, 'cluster').x; }
+    get y() { return partsOf(this, 'cluster').y; }
+    get start() { return partsOf(this, 'cluster').c.start; }
+    get end() { return partsOf(this, 'cluster').c.end; }
+    get align() { return partsOf(this, 'cluster').align; }
+    get baseline() { return partsOf(this, 'cluster').baseline; }
+    get font() { return partsOf(this, 'cluster').font; }
+  }
+  webidl(TextCluster, 'TextCluster');
+  // Glyphs of a ShapedText placed by the alignment of the context at shapeText() time; a
+  // GlyphCluster is the run of one cluster.
+  class GlyphRun {
+    constructor(token, parts) {
+      if (token !== secret) throw illegal();
+      clusterParts.set(this, parts);
+    }
+    get x() { return partsOf(this, 'glyphs').x; }
+    get y() { return 0; }
+    get width() { return partsOf(this, 'glyphs').width; }
+    textMetrics() {
+      const p = partsOf(this, 'glyphs');
+      return new TextMetrics(secret, rangeMetrics(p.a, p.list), p.a.snap);
+    }
+  }
+  class GlyphCluster extends GlyphRun {
+    get start() { return partsOf(this, 'glyphs').list[0].start; }
+    get end() { return partsOf(this, 'glyphs').list[0].end; }
+  }
+  webidl(GlyphRun, 'GlyphRun');
+  webidl(GlyphCluster, 'GlyphCluster');
+  function shaped(self) {
+    const s = shapedTexts.get(self);
+    if (!s) throw new TypeErrorC('Illegal invocation');
+    return analysis(s);
+  }
+  class ShapedText {
+    constructor(token, snap) {
+      if (token !== secret) throw illegal();
+      shapedTexts.set(this, snap);
+    }
+    get width() { return shaped(this).width; }
+    glyphClusters(...args) {
+      const a = shaped(this);
+      const [start, end] = indexRange(a, args, 'glyphClusters', true);
+      return overlapping(a, start, end).map((c) => new GlyphCluster(secret,
+        { kind: 'glyphs', a, list: [c], x: a.dx + c.x, width: c.width }));
+    }
+    glyphRuns() {
+      const a = shaped(this);
+      const runs = new Map();
+      for (const c of a.visual) {
+        if (!runs.has(c.run)) runs.set(c.run, []);
+        runs.get(c.run).push(c);
+      }
+      return [...runs.values()].map((list) => new GlyphRun(secret,
+        { kind: 'glyphs', a, list, x: a.dx + list[0].x, width: list.reduce((w, c) => w + c.width, 0) }));
+    }
+    advanceToPosition(x) {
+      const a = shaped(this);
+      return indexAt(a, finite(x, 'x') - a.dx);
+    }
+    positionToAdvance(index) {
+      const a = shaped(this);
+      const i = ulong(index, 'index');
+      if (i > a.length) throw domError('IndexSizeError', `Failed to execute 'positionToAdvance': The provided index is out of range.`);
+      return a.dx + caretX(a, i);
+    }
+    actualBoundingBox(...args) {
+      const a = shaped(this);
+      const [start, end] = indexRange(a, args, 'actualBoundingBox', false);
+      return boundingBox(a, start, end);
+    }
+    selectionRects(...args) { return selectionRects(shaped(this), args, 'selectionRects'); }
+  }
+  webidl(ShapedText, 'ShapedText');
+  function measured(self) {
+    const snap = snapshots.get(self);
+    if (!snap) throw new TypeErrorC('Illegal invocation');
+    return analysis(snap);
+  }
   class TextMetrics {
-    constructor(token, values) {
+    constructor(token, values, snap) {
       if (token !== secret) throw illegal();
       metrics.set(this, values);
+      snapshots.set(this, snap);
     }
+    getActualBoundingBox(...args) {
+      const a = measured(this);
+      const [start, end] = indexRange(a, args, 'getActualBoundingBox', false);
+      return boundingBox(a, start, end);
+    }
+    getSelectionRects(...args) { return selectionRects(measured(this), args, 'getSelectionRects'); }
+    getIndexFromOffset(offset) {
+      if (arguments.length < 1) throw new TypeErrorC(`Failed to execute 'getIndexFromOffset': 1 argument required, but only 0 present.`);
+      const a = measured(this);
+      return indexAt(a, finite(offset, 'offset') - a.dx);
+    }
+    getTextClusters(...args) {
+      const a = measured(this);
+      let start = 0, end = a.length, options;
+      if (args.length <= 1 && (args[0] === undefined || args[0] === null || typeof args[0] === 'object')) options = dictionary(args[0], 'options');
+      else {
+        [start, end] = indexRange(a, args, 'getTextClusters', true);
+        options = dictionary(args[2], 'options');
+      }
+      const snap = a.snap;
+      const align = options.align === undefined ? snap[14] : enumMember(options.align, TEXT_ALIGNS, 'CanvasTextAlign');
+      const baseline = options.baseline === undefined ? snap[12] : enumMember(options.baseline, TEXT_BASELINES, 'CanvasTextBaseline');
+      const font = options.font === undefined ? snap[13] : String(options.font);
+      const y = baselineShift(a, snap[12]) - baselineShift(a, baseline);
+      const fraction = alignFraction(snap, align);
+      return overlapping(a, start, end).map((c) => new TextCluster(secret,
+        { kind: 'cluster', a, c, x: a.dx + c.x + fraction * c.width, y, align, baseline, font }));
+    }
+  }
+  // What fillTextCluster, fillGlyphRun, fillGlyphRuns and their stroke forms draw (canvas.rs
+  // `draw_text_parts`), each part [snapshot, visual indexes of its clusters, the x of the start of
+  // the line and the y of its alphabetic baseline, maxWidth or 0]; null draws nothing.
+  function drawParts(kind, args) {
+    const x = +args[1], y = +args[2];
+    if (!isFinite(x) || !isFinite(y)) return null;
+    if (kind === 'cluster') {
+      const p = partsOf(args[0], 'cluster');
+      const o = dictionary(args[3], 'options');
+      const align = o.align === undefined ? p.align : enumMember(o.align, TEXT_ALIGNS, 'CanvasTextAlign');
+      const baseline = o.baseline === undefined ? p.baseline : enumMember(o.baseline, TEXT_BASELINES, 'CanvasTextBaseline');
+      const xe = o.x === undefined ? p.x : +o.x;
+      const ye = o.y === undefined ? p.y : +o.y;
+      const max = o.maxWidth === undefined ? 0 : +o.maxWidth;
+      if (!isFinite(xe) || !isFinite(ye) || (o.maxWidth !== undefined && !(max > 0 && isFinite(max)))) return null;
+      const a = p.a;
+      return [[a.snap, [p.c.vi], x + xe - alignFraction(a.snap, align) * p.c.width - p.c.x, y + ye + baselineShift(a, baseline), max]];
+    }
+    let list = [args[0]];
+    if (kind === 'runs') {
+      if (args[0] === null || args[0] === undefined || typeof args[0][Symbol.iterator] !== 'function') {
+        throw new TypeErrorC('The provided value cannot be converted to a sequence.');
+      }
+      list = [...args[0]];
+    }
+    return list.map((run) => {
+      const p = partsOf(run, 'glyphs');
+      return [p.a.snap, p.list.map((c) => c.vi), x + p.a.dx, y + baselineShift(p.a, p.a.snap[12]), 0];
+    });
   }
   METRICS.forEach((name, index) => {
     defineProperty(TextMetrics.prototype, name, {
@@ -1048,6 +1343,179 @@
     });
   });
   webidl(TextMetrics, 'TextMetrics');
+
+
+  // ---- CanvasFilter -----------------------------------------------------
+  // `new CanvasFilter(init)`: filter primitives as dictionaries (a dictionary or a sequence of
+  // them, applied in order), checked as Chrome does and kept as the SVG <filter> that draws
+  // them: canvas.rs renders a draw through it as it does through `url(#id)` (`filterMarkup`).
+  // The primitives work in sRGB, as a canvas filter does.
+  const filters = new WeakMap();
+  const FILTER_ID = 'pyro-canvas-filter';
+  const hasOwn = Object.prototype.hasOwnProperty;
+  const ArrayFrom = Array.from;
+  const StringC = String;
+  function isObject(v) { return v !== null && (typeof v === 'object' || typeof v === 'function'); }
+  function isSequence(v) { return isObject(v) && typeof v[Symbol.iterator] === 'function'; }
+  function nonNegative(n) { return n < 0 ? 0 : n; }
+  function filterAttr(v) { return StringC(v).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;'); }
+  // A `double` member: the value must convert to a finite number.
+  function filterDouble(v, what) {
+    const n = +v;
+    if (!isFinite(n)) throw new TypeErrorC(`The provided value for '${what}' is not a finite number.`);
+    return n;
+  }
+  // A member that may be left out (`fallback`); one that is present, even as undefined, must be valid.
+  function filterNumber(dict, key, fallback) {
+    return key in dict ? filterDouble(dict[key], key) : fallback;
+  }
+  // sequence<double>.
+  function filterSequence(v, what) {
+    if (!isSequence(v)) throw new TypeErrorC(`The provided value for '${what}' is not a sequence.`);
+    return ArrayFrom(v, (x) => filterDouble(x, what));
+  }
+  // (double or sequence<double>): an iterable object is a sequence of at most two numbers, any
+  // other value is one number.
+  function filterNumbers(v, what) {
+    if (!isSequence(v)) return [filterDouble(v, what)];
+    const list = filterSequence(v, what);
+    if (list.length > 2) throw new TypeErrorC(`The provided value for '${what}' has more than two numbers.`);
+    return list.length ? list : [0];
+  }
+  function filterEnum(dict, key, values, fallback) {
+    if (!(key in dict)) return fallback;
+    const value = StringC(dict[key]);
+    if (!values.includes(value)) throw new TypeErrorC(`The provided value '${value}' is not a valid enum value for '${key}'.`);
+    return value;
+  }
+  const NO_EFFECT = '<feOffset dx="0" dy="0"/>';
+  // Each primitive of a CanvasFilter: its dictionary to the markup of the SVG primitive.
+  const PRIMITIVES = {
+    gaussianBlur(o) {
+      if (!('stdDeviation' in o)) throw new TypeErrorC("A gaussianBlur filter needs a 'stdDeviation'.");
+      const [x, y = x] = filterNumbers(o.stdDeviation, 'stdDeviation');
+      return `<feGaussianBlur stdDeviation="${nonNegative(x)} ${nonNegative(y)}"/>`;
+    },
+    dropShadow(o) {
+      const dx = filterNumber(o, 'dx', 2);
+      const dy = filterNumber(o, 'dy', 2);
+      const [sx, sy = sx] = 'stdDeviation' in o ? filterNumbers(o.stdDeviation, 'stdDeviation') : [2];
+      const opacity = filterNumber(o, 'floodOpacity', 1);
+      let color = 'black';
+      if ('floodColor' in o) {
+        const given = o.floodColor;
+        const parsed = typeof given === 'string' ? parseColor(given) : null;
+        if (parsed === null) throw new TypeErrorC(`The provided value for 'floodColor' is not a color.`);
+        color = parsed;
+      }
+      return `<feDropShadow dx="${dx}" dy="${dy}" stdDeviation="${nonNegative(sx)} ${nonNegative(sy)}" flood-color="${filterAttr(color)}" flood-opacity="${opacity < 0 ? 0 : opacity > 1 ? 1 : opacity}"/>`;
+    },
+    colorMatrix(o) {
+      const type = filterEnum(o, 'type', ['matrix', 'saturate', 'hueRotate', 'luminanceToAlpha'], 'matrix');
+      if (type === 'luminanceToAlpha') return '<feColorMatrix type="luminanceToAlpha"/>';
+      if (type === 'matrix') {
+        if (!('values' in o)) throw new TypeErrorC("A colorMatrix filter of type 'matrix' needs 'values'.");
+        const values = filterSequence(o.values, 'values');
+        if (values.length !== 20) throw new TypeErrorC("The 'values' of a colorMatrix filter of type 'matrix' must have 20 numbers.");
+        return `<feColorMatrix type="matrix" values="${values.join(' ')}"/>`;
+      }
+      const value = filterNumber(o, 'values', type === 'saturate' ? 1 : 0);
+      return `<feColorMatrix type="${type}" values="${type === 'saturate' ? nonNegative(value) : value}"/>`;
+    },
+    componentTransfer(o) {
+      let out = '';
+      for (const member of ['funcR', 'funcG', 'funcB', 'funcA']) {
+        const f = o[member];
+        if (f === undefined) continue;
+        if (!isObject(f)) throw new TypeErrorC(`The provided value for '${member}' is not a dictionary.`);
+        let type = filterEnum(f, 'type', ['identity', 'table', 'discrete', 'linear', 'gamma'], 'identity');
+        let attrs = '';
+        if ('tableValues' in f) {
+          const table = filterSequence(f.tableValues, 'tableValues');
+          // One entry is the constant it names (Skia's table), which the SVG table of a single
+          // value (no interval to interpolate in) does not give: the same value twice does.
+          if (table.length === 1) table.push(table[0]);
+          // An empty table is the identity (SVG feFunc).
+          if (table.length) attrs += ` tableValues="${table.join(' ')}"`;
+          else if (type === 'table' || type === 'discrete') type = 'identity';
+        } else if (type === 'table' || type === 'discrete') {
+          type = 'identity';
+        }
+        for (const key of ['slope', 'intercept', 'amplitude', 'exponent', 'offset']) {
+          if (key in f) attrs += ` ${key}="${filterDouble(f[key], key)}"`;
+        }
+        out += `<feFunc${member.slice(4)} type="${type}"${attrs}/>`;
+      }
+      return `<feComponentTransfer>${out}</feComponentTransfer>`;
+    },
+    convolveMatrix(o) {
+      if (!('kernelMatrix' in o)) throw new TypeErrorC("A convolveMatrix filter needs a 'kernelMatrix'.");
+      if (!isSequence(o.kernelMatrix)) throw new TypeErrorC("The 'kernelMatrix' is not a sequence.");
+      const rows = ArrayFrom(o.kernelMatrix, (row) => filterSequence(row, 'kernelMatrix'));
+      const height = rows.length;
+      const width = height ? rows[0].length : 0;
+      if (height === 0 || (width === 0 && height > 1) || rows.some((row) => row.length !== width)) {
+        throw new TypeErrorC("The 'kernelMatrix' must be a non-empty, rectangular matrix.");
+      }
+      const divisor = filterNumber(o, 'divisor', undefined);
+      if (divisor === 0) throw new TypeErrorC("The 'divisor' of a convolveMatrix filter cannot be 0.");
+      const bias = filterNumber(o, 'bias', 0);
+      const target = (key, size) => {
+        if (!(key in o)) return MathC.floor(size / 2);
+        const n = MathC.trunc(filterDouble(o[key], key));
+        if (n < 0 || n >= size) throw new TypeErrorC(`The '${key}' of a convolveMatrix filter is outside its kernel.`);
+        return n;
+      };
+      const targetX = target('targetX', width);
+      const targetY = target('targetY', height);
+      const edgeMode = filterEnum(o, 'edgeMode', ['duplicate', 'wrap', 'none'], 'duplicate');
+      const preserveAlpha = 'preserveAlpha' in o ? !!o.preserveAlpha : false;
+      // A kernel without cells changes nothing.
+      if (width === 0) return NO_EFFECT;
+      return `<feConvolveMatrix order="${width} ${height}" kernelMatrix="${rows.flat().join(' ')}"${divisor === undefined ? '' : ` divisor="${divisor}"`} bias="${bias}" targetX="${targetX}" targetY="${targetY}" edgeMode="${edgeMode}" preserveAlpha="${preserveAlpha}"/>`;
+    },
+    turbulence(o) {
+      const [fx, fy = fx] = 'baseFrequency' in o ? filterNumbers(o.baseFrequency, 'baseFrequency') : [0];
+      if (fx < 0 || fy < 0) throw new TypeErrorC("The 'baseFrequency' of a turbulence filter cannot be negative.");
+      let octaves = 1;
+      if ('numOctaves' in o) {
+        octaves = filterDouble(o.numOctaves, 'numOctaves');
+        if (octaves < 0) throw new TypeErrorC("The 'numOctaves' of a turbulence filter cannot be negative.");
+        // Octaves past the 24th add less than one 8-bit step.
+        octaves = MathC.min(MathC.trunc(octaves), 24);
+      }
+      const seed = filterNumber(o, 'seed', 0);
+      const stitch = filterEnum(o, 'stitchTiles', ['stitch', 'noStitch'], 'noStitch');
+      const type = filterEnum(o, 'type', ['fractalNoise', 'turbulence'], 'turbulence');
+      return `<feTurbulence baseFrequency="${fx} ${fy}" numOctaves="${octaves}" seed="${seed}" stitchTiles="${stitch}" type="${type}"/>`;
+    },
+  };
+  // The primitives of `init` (a dictionary or a sequence of them) as SVG markup. A dictionary
+  // naming no filter is an error for `new CanvasFilter` and, `lenient` (the `filter` option of
+  // beginLayer, which also takes a CSS string), left out, so that the option names no filter.
+  function filterPrimitives(init, lenient) {
+    let markup = '';
+    for (const item of isSequence(init) ? ArrayFrom(init) : [init]) {
+      const name = isObject(item) && 'name' in item ? item.name : undefined;
+      if (typeof name !== 'string' || !hasOwn.call(PRIMITIVES, name)) {
+        if (lenient) return null;
+        throw new TypeErrorC(isObject(item) ? 'A filter needs the name of a known filter.' : 'A filter must be a dictionary.');
+      }
+      markup += PRIMITIVES[name](item);
+    }
+    return markup;
+  }
+  // The filter region is the canvas (the bounding box of the picture it filters): what a primitive
+  // moves or spreads past the canvas could not show.
+  function filterElement(primitives) {
+    return `<filter id="${FILTER_ID}" x="0" y="0" width="1" height="1" color-interpolation-filters="sRGB">${primitives || NO_EFFECT}</filter>`;
+  }
+  class CanvasFilter {
+    constructor(init = []) {
+      filters.set(this, filterElement(filterPrimitives(init, false)));
+    }
+  }
+  webidl(CanvasFilter, 'CanvasFilter');
 
   return {
     DOMRectList, DOMRectReadOnly, DOMRect, SVGRect: DOMRect, DOMQuad, DOMPointReadOnly, DOMPoint, DOMMatrixReadOnly, DOMMatrix, WebKitCSSMatrix: DOMMatrix,
@@ -1081,7 +1549,7 @@
     svgRectValue(x,y,width,height) { return new SvgRectValue(x,y,width,height); },
     viewBoxRect,
     rectValue(x,y,width,height,readonly) { return readonly ? new DOMRectReadOnly(x,y,width,height) : new DOMRect(x,y,width,height); },
-    Path2D, ImageData, CanvasGradient, CanvasPattern, TextMetrics,
+    Path2D, ImageData, CanvasGradient, CanvasPattern, TextMetrics, CanvasFilter,
     ImageBitmap, ImageBitmapRenderingContext, OffscreenCanvas, createImageBitmap,
     // Helpers for canvas.rs.
     // A <canvas>'s bitmaprenderer context, and what one shows ([handle, width, height] or null).
@@ -1089,7 +1557,9 @@
     rendererImage,
     gradient(kind, args) { return new CanvasGradient(secret, kind, args); },
     pattern(repetition, image) { return new CanvasPattern(secret, repetition, image); },
-    textMetrics(values) { return new TextMetrics(secret, values); },
+    textMetrics(values, snap) { return new TextMetrics(secret, values, snap); },
+    shapedText(snap) { return new ShapedText(secret, snap); },
+    drawParts,
     imageData(width, height, settings) { return new ImageData(width, height, settings); },
     // createImageData: ImageDataSettings with the context's color space as
     // the default; the 8-bit copy of an ImageData's data (putImageData);
@@ -1149,9 +1619,10 @@
     // The ImageBitmap of `made` ([handle, width, height]).
     bitmapOf(made) { return newBitmap(made); },
     // An OffscreenCanvas showing on `placeholder` (a native handle or null).
-    offscreenOf(width, height, placeholder) {
+    offscreenOf(width, height, placeholder, lang) {
       const canvas = new OffscreenCanvas(width, height);
       oc(canvas).placeholder = placeholder;
+      if (lang !== undefined) oc(canvas).lang = lang;
       return canvas;
     },
     // [width, height, data, colorSpace] of an ImageData, or null.
@@ -1167,6 +1638,26 @@
       return [m[0], m[1], m[4], m[5], m[12], m[13]];
     },
     matrix(a, b, c, d, e, f) { return make(DOMMatrix, from2D(a, b, c, d, e, f), true); },
+    // The <filter> markup of a CanvasFilter (`ctx.filter = value`), or null for any other value.
+    filterMarkup(value) { const markup = filters.get(value); return markup === undefined ? null : markup; },
+    // The `filter` of beginLayer's options: undefined without one, else `[0, css]` for a value
+    // taken as a CSS filter, `[1, markup]` for a CanvasFilter or filter dictionaries. Throws a
+    // TypeError for options that are not a dictionary and for an invalid filter dictionary.
+    layerFilter(options) {
+      if (options !== undefined && options !== null && !isObject(options)) {
+        throw new TypeErrorC("The provided value is not of type 'CanvasLayerOptions'.");
+      }
+      const value = options === undefined || options === null ? undefined : options.filter;
+      if (value === undefined) return undefined;
+      if (isObject(value)) {
+        const made = filters.get(value);
+        if (made !== undefined) return [1, made];
+        const primitives = filterPrimitives(value, true);
+        if (primitives) return [1, filterElement(primitives)];
+        // (DOMString or CanvasFilter): any other object is its string.
+      }
+      return [0, StringC(value)];
+    },
     pathOps(value) { return paths.get(value) || null; },
     isFillStyle(value) { return gradients.has(value) || patterns.has(value); },
     imageSize(value) { const s = images.get(value); return s ? [s.width, s.height, s.colorSpace, s.pixelFormat] : null; },

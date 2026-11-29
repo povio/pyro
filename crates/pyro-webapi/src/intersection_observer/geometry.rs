@@ -16,34 +16,103 @@ fn clip(rect: Rect, bounds: Rect, x: bool, y: bool) -> Option<Rect> {
 /// clips of `node`'s ancestors below `root` (HTML "compute the intersection",
 /// step 3).
 fn clip_by_ancestors(dom: &pyro_dom::Dom, layout: &pyro_dom::layout::Layout, node: NodeId, root: Option<NodeId>, rect: Rect, margin: &[options::Margin; 4]) -> Option<Rect> {
-    let mut intersection = Some(rect);
+    // The target's own `clip-path` clips it too (WPT clip-path-animation).
+    let clipped = |shape: Option<Option<Rect>>, rect: Rect| match shape {
+        None => Some(rect),
+        Some(None) => None,
+        Some(Some(shape)) => clip(rect, options::expand(shape, margin), true, true),
+    };
+    let mut intersection = clipped(clip_path_box(dom, layout, node), rect);
     let mut ancestor = dom.parent_element(node).ok().flatten();
     while let (Some(node), Some(rect)) = (ancestor, intersection) {
         if Some(node) == root {
             break;
         }
+        // A `clip-path` clips the element and everything in it; its shape is expanded by the scroll
+        // margin as a scroll container's clip is (WPT scroll-margin-clip-path).
+        if let Some(shape) = clip_path_box(dom, layout, node) {
+            intersection = clipped(Some(shape), rect);
+            ancestor = dom.parent_element(node).ok().flatten();
+            // (An element with a `clip-path` may clip its overflow as well: go on with it below.)
+            let Some(rect) = intersection else { break };
+            if !layout.is_root_container(dom, node) {
+                let axes = layout.style().overflow_clip_axes(dom, node);
+                if axes.x || axes.y {
+                    intersection = clip_overflow(dom, layout, node, rect, margin, axes.x, axes.y);
+                }
+            }
+            continue;
+        }
         // Root containers propagate scrolling to the viewport in this layout.
         if !layout.is_root_container(dom, node) {
             let axes = layout.style().overflow_clip_axes(dom, node);
             if axes.x || axes.y {
-                // An overflow clip is the padding box: the border box inset by the border widths.
-                let b = layout.bounding_client_rect(dom, node);
-                let (bl, bt) = (layout.client_left(dom, node), layout.client_top(dom, node));
-                // (A table's overflow applies to its wrapper box, which has no border: CSS Tables "global style
-                // overrides"; its clip is the table's border box, WPT root-is-table-with-overflow-scroll.)
-                let table = matches!(layout.computed_style_value(dom, node, "display").trim(), "table" | "inline-table");
-                let b = if table {
-                    b
-                } else {
-                    Rect { x: b.x + bl, y: b.y + bt, width: layout.client_width(dom, node), height: layout.client_height(dom, node) }
-                };
-                let b = options::expand(b, margin);
-                intersection = clip(rect, b, axes.x, axes.y);
+                intersection = clip_overflow(dom, layout, node, rect, margin, axes.x, axes.y);
             }
         }
         ancestor = dom.parent_element(node).ok().flatten();
     }
     intersection
+}
+
+/// `rect` clipped by `node`'s overflow clip, the padding box expanded by `margin`.
+fn clip_overflow(dom: &pyro_dom::Dom, layout: &pyro_dom::layout::Layout, node: NodeId, rect: Rect, margin: &[options::Margin; 4], x: bool, y: bool) -> Option<Rect> {
+    // An overflow clip is the padding box: the border box inset by the border widths.
+    let b = layout.bounding_client_rect(dom, node);
+    let (bl, bt) = (layout.client_left(dom, node), layout.client_top(dom, node));
+    // (A table's overflow applies to its wrapper box, which has no border: CSS Tables "global style
+    // overrides"; its clip is the table's border box, WPT root-is-table-with-overflow-scroll.)
+    let table = matches!(layout.computed_style_value(dom, node, "display").trim(), "table" | "inline-table");
+    let b = if table {
+        b
+    } else {
+        Rect { x: b.x + bl, y: b.y + bt, width: layout.client_width(dom, node), height: layout.client_height(dom, node) }
+    };
+    clip(rect, options::expand(b, margin), x, y)
+}
+
+/// The bounding box of an `inset()` `clip-path` of `el` (CSS Masking § 3, the border box as its
+/// reference box; a `round` does not change the box), or of the clip path an SVG element names, in
+/// client coordinates; `Some(None)` clips everything away. Other shapes and `none` clip nothing here.
+fn clip_path_box(dom: &pyro_dom::Dom, layout: &pyro_dom::layout::Layout, el: NodeId) -> Option<Option<Rect>> {
+    // (No serialization for the many elements that have none.)
+    if !layout.has_clip_path(dom, el) {
+        return None;
+    }
+    // An SVG element's `clip-path: url(#clipPath)`: the box of that clip path (WPT
+    // svg-clipped-rect-target).
+    if dom.element(el).is_ok_and(|e| e.name.ns == markup5ever::ns!(svg)) {
+        return layout.svg_clip_path_rect(dom, el).map(Some);
+    }
+    let value = layout.computed_style_value(dom, el, "clip-path");
+    let inner = value.trim().strip_prefix("inset(")?;
+    let (args, rest) = inner.split_once(')')?;
+    if !matches!(rest.trim(), "" | "border-box") {
+        return None;
+    }
+    let args = args.split(" round").next()?;
+    let tokens: Vec<&str> = args.split_whitespace().collect();
+    let reference = layout.bounding_client_rect(dom, el);
+    let length = |token: &str, size: f64| -> Option<f64> {
+        match token.strip_suffix('%') {
+            Some(percent) => percent.parse::<f64>().ok().map(|p| p * size / 100.0),
+            None => token.strip_suffix("px")?.parse().ok(),
+        }
+    };
+    let (vertical, horizontal) = (reference.height, reference.width);
+    let (top, right, bottom, left) = match tokens.as_slice() {
+        [a] => (length(a, vertical)?, length(a, horizontal)?, length(a, vertical)?, length(a, horizontal)?),
+        [a, b] => (length(a, vertical)?, length(b, horizontal)?, length(a, vertical)?, length(b, horizontal)?),
+        [a, b, c] => (length(a, vertical)?, length(b, horizontal)?, length(c, vertical)?, length(b, horizontal)?),
+        [a, b, c, d] => (length(a, vertical)?, length(b, horizontal)?, length(c, vertical)?, length(d, horizontal)?),
+        _ => return None,
+    };
+    // (Insets that cross over leave an empty box: it clips everything away.)
+    let (width, height) = (reference.width - left - right, reference.height - top - bottom);
+    if width < 0.0 || height < 0.0 {
+        return Some(None);
+    }
+    Some(Some(Rect { x: reference.x + left, y: reference.y + top, width, height }))
 }
 
 /// Whether `root` is in the containing block chain of `target` (IntersectionObserver
@@ -102,7 +171,15 @@ fn geometry(bounds: Rect, target_rect: Rect, intersection: Option<Rect>) -> Geom
     } else {
         0.0
     };
-    Geometry { bounds, target: target_rect, intersection: rect, intersecting, ratio, visible: false }
+    Geometry { bounds, target: target_rect, intersection: rect, intersecting, ratio, visible: false, bounds_null: false }
+}
+
+/// Whether `target` is in a document of its own that is not shown (not the page's document, and not
+/// connected to it).
+pub(super) fn in_detached_document(target_page: &PageDom, target: NodeId) -> bool {
+    let dom = target_page.dom.borrow();
+    !dom.is_connected(target).unwrap_or(false)
+        && dom.node_document(target).ok().is_some_and(|doc| doc != target_page.document())
 }
 
 /// The observation of `target` (of `target_page`'s document) by an observer
@@ -116,27 +193,160 @@ fn geometry(bounds: Rect, target_rect: Rect, intersection: Option<Rect>) -> Geom
 /// target document's coordinates (IntersectionObserver "compute the
 /// intersection"). A document no longer shown in a page intersects nothing.
 pub(super) fn measure(page: &PageDom, options: &options::Options, target_page: &PageDom, target: NodeId) -> Geometry {
-    let mut geometry = measure_geometry(page, options, target_page, target);
-    geometry.visible = options.track_visibility && geometry.intersecting && is_visible(target_page, target, geometry.intersection);
+    let (mut geometry, frames) = measure_geometry(page, options, target_page, target);
+    geometry.visible =
+        options.track_visibility && geometry.intersecting && is_visible(target_page, target, geometry.intersection, &frames);
     geometry
 }
 
+/// A frame the target's document is shown in: the parent document, the frame's owner element in it,
+/// and where the target document's origin is in the parent's client coordinates.
+struct FrameHop {
+    page: Rc<PageDom>,
+    owner: NodeId,
+    offset: (f64, f64),
+}
+
 /// Whether a tracked target is "visible" (IntersectionObserver v2): no opacity below 1, filter
-/// or transform other than a 2D translation on it or an ancestor, and the hit test inside its
-/// intersection finds it (or a descendant) at the centre and the quarter points. Occlusion
-/// that only paints (box-shadow, filters, 3D z-order) cannot be seen by a hit test.
-fn is_visible(page: &PageDom, target: NodeId, intersection: Rect) -> bool {
-    let dom = page.dom.borrow();
-    let layout = page.layout();
-    let mut node = Some(target);
-    while let Some(el) = node {
-        let value = |name: &str| layout.computed_style_value(&dom, el, name);
-        let opacity = value("opacity");
-        if !opacity.is_empty() && opacity.parse::<f64>().map_or(false, |o| o != 1.0) {
+/// or transform other than a 2D translation on it or an ancestor (in its document and in the
+/// documents it is framed in), and the hit test inside its intersection finds it (or a
+/// descendant) at the centre and the quarter points, in its document and in each document above
+/// (an element of the parent that is over the frame occludes what is in it). Occlusion that only
+/// paints (box-shadow, filters, 3D z-order) cannot be seen by a hit test.
+fn is_visible(page: &PageDom, target: NodeId, intersection: Rect, frames: &[FrameHop]) -> bool {
+    let covered = |dom: &pyro_dom::Dom, layout: &pyro_dom::layout::Layout, rect: Rect, owner: NodeId| {
+        if rect.width <= 0.0 || rect.height <= 0.0 {
             return false;
         }
-        if ["filter", "rotate", "scale"].into_iter().any(|name| !matches!(value(name).trim(), "" | "none")) {
+        ![(0.5, 0.5), (0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)].into_iter().all(|(fx, fy)| {
+            let (x, y) = (rect.x + rect.width * fx, rect.y + rect.height * fy);
+            // A point the hit test cannot answer for (outside the viewport) does not count as covered,
+            // nor does one over an element that paints nothing (opacity 0, visibility hidden).
+            layout.element_from_point(dom, x, y).map_or(true, |hit| {
+                hit == owner || dom.contains(owner, hit).unwrap_or(false) || !paints(dom, layout, hit)
+            })
+        })
+    };
+    {
+        let dom = page.dom.borrow();
+        let layout = page.layout();
+        if has_visual_effects(&dom, &layout, target)
+            || covered(&dom, &layout, intersection, target)
+            || shadowed(page, &dom, &layout, target, intersection)
+        {
             return false;
+        }
+    }
+    frames.iter().all(|hop| {
+        let dom = hop.page.dom.borrow();
+        let layout = hop.page.layout();
+        let rect = Rect { x: intersection.x + hop.offset.0, y: intersection.y + hop.offset.1, ..intersection };
+        !has_visual_effects(&dom, &layout, hop.owner)
+            && !covered(&dom, &layout, rect, hop.owner)
+            && !shadowed(&hop.page, &dom, &layout, hop.owner, rect)
+    })
+}
+
+/// Whether `el` paints anything: not at opacity 0 (itself or an ancestor), not `visibility: hidden`.
+fn paints(dom: &pyro_dom::Dom, layout: &pyro_dom::layout::Layout, el: NodeId) -> bool {
+    if matches!(layout.computed_style_value(dom, el, "visibility").trim(), "hidden" | "collapse") {
+        return false;
+    }
+    let mut node = Some(el);
+    while let Some(n) = node {
+        if layout.computed_style_value(dom, n, "opacity").trim().parse::<f64>().is_ok_and(|o| o == 0.0) {
+            return false;
+        }
+        node = dom.parent_element(n).ok().flatten();
+    }
+    true
+}
+
+/// How many elements of a document the occluder scan reads, and how many shadowed ones it keeps: a
+/// large document pays for one pass per layout change of a page with a tracking observer, no more.
+const OCCLUDER_SCAN: usize = 20_000;
+const OCCLUDERS_KEPT: usize = 256;
+
+/// The elements of `page`'s document that paint outside their box, with those rects (tree order), as
+/// of the current layout; kept until it changes. Only a page that observes with `trackVisibility`
+/// ever asks.
+fn occluders(page: &PageDom, dom: &pyro_dom::Dom, layout: &pyro_dom::layout::Layout) -> Rc<Vec<(NodeId, Vec<Rect>)>> {
+    let key = layout.observation_stamp(dom);
+    if let Some((cached, list)) = page.intersections.occluders.borrow().as_ref() {
+        if *cached == key {
+            return list.clone();
+        }
+    }
+    let doc = page.document();
+    let mut found = Vec::new();
+    let (mut scanned, mut node) = (0, dom.first_child(doc).ok().flatten());
+    while let Some(n) = node {
+        if dom.element(n).is_ok() {
+            if scanned >= OCCLUDER_SCAN || found.len() >= OCCLUDERS_KEPT {
+                break;
+            }
+            scanned += 1;
+            let rects = layout.shadow_rects(dom, n);
+            if !rects.is_empty() {
+                found.push((n, rects));
+            }
+        }
+        // The next element in tree order.
+        node = match dom.first_child(n).ok().flatten() {
+            Some(child) => Some(child),
+            None => {
+                let mut up = n;
+                loop {
+                    if let Some(next) = dom.next_sibling(up).ok().flatten() {
+                        break Some(next);
+                    }
+                    match dom.parent(up).ok().flatten() {
+                        Some(parent) if parent != doc => up = parent,
+                        _ => break None,
+                    }
+                }
+            }
+        };
+    }
+    page.intersections.occluder_scanned.set(page.intersections.occluder_scanned.get() + scanned as u64);
+    let list = Rc::new(found);
+    *page.intersections.occluders.borrow_mut() = Some((key, list.clone()));
+    list
+}
+
+/// Whether what an element after `target` paints outside its box (an outset shadow, a drop shadow, the
+/// shadow of its text) reaches over `intersection`: occlusion no hit test sees (WPT v2 `box-shadow`,
+/// `border-radius-shadow-occlusion`, the SVG filter pages). An element is taken for painted after
+/// the target when it follows it in tree order and is not in its subtree or above it, and has no
+/// negative `z-index`: a stacking order the page sets otherwise is not looked at.
+fn shadowed(page: &PageDom, dom: &pyro_dom::Dom, layout: &pyro_dom::layout::Layout, target: NodeId, intersection: Rect) -> bool {
+    if intersection.width <= 0.0 || intersection.height <= 0.0 {
+        return false;
+    }
+    let list = occluders(page, dom, layout);
+    list.iter().any(|(el, rects)| {
+        rects.iter().any(|r| {
+            r.x < intersection.right() && intersection.x < r.right() && r.y < intersection.bottom() && intersection.y < r.bottom()
+        }) && *el != target
+            && !dom.contains(*el, target).unwrap_or(true)
+            && !dom.contains(target, *el).unwrap_or(true)
+            && dom.compare_document_position(target, *el).is_ok_and(|p| p & pyro_dom::position::FOLLOWING != 0)
+            && !layout.computed_style_value(dom, *el, "z-index").trim().parse::<i64>().is_ok_and(|z| z < 0)
+            && paints(dom, layout, *el)
+    })
+}
+
+/// An opacity below 1, a filter, or a transform other than a 2D translation on `el` or an ancestor.
+fn has_visual_effects(dom: &pyro_dom::Dom, layout: &pyro_dom::layout::Layout, target: NodeId) -> bool {
+    let mut node = Some(target);
+    while let Some(el) = node {
+        let value = |name: &str| layout.computed_style_value(dom, el, name);
+        let opacity = value("opacity");
+        if !opacity.is_empty() && opacity.parse::<f64>().map_or(false, |o| o != 1.0) {
+            return true;
+        }
+        if ["filter", "rotate", "scale"].into_iter().any(|name| !matches!(value(name).trim(), "" | "none")) {
+            return true;
         }
         let transform = value("transform");
         let transform = transform.trim();
@@ -147,31 +357,54 @@ fn is_visible(page: &PageDom, target: NodeId, intersection: Rect) -> bool {
                 .map(|list| list.split(',').filter_map(|n| n.trim().parse().ok()).collect());
             // matrix(a, b, c, d, tx, ty) with the linear part the identity: a translation.
             if !numbers.is_some_and(|n| n.len() == 6 && n[0] == 1.0 && n[1] == 0.0 && n[2] == 0.0 && n[3] == 1.0) {
-                return false;
+                return true;
             }
         }
         node = dom.parent_element(el).ok().flatten();
     }
-    if intersection.width <= 0.0 || intersection.height <= 0.0 {
-        return true;
-    }
-    [(0.5, 0.5), (0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)].into_iter().all(|(fx, fy)| {
-        let (x, y) = (intersection.x + intersection.width * fx, intersection.y + intersection.height * fy);
-        // A point the hit test cannot answer for (outside the viewport) does not count as covered.
-        layout.element_from_point(&dom, x, y).map_or(true, |hit| hit == target || dom.contains(target, hit).unwrap_or(false))
-    })
+    false
 }
 
-fn measure_geometry(_page: &PageDom, options: &options::Options, target_page: &PageDom, target: NodeId) -> Geometry {
+/// `getBoundingClientRect()`, and for an SVG shape the rect it paints: half its stroke lies outside
+/// its geometry, which the bounding rect leaves out and Chromium's observed rect has (WPT
+/// svg-stroke-change).
+fn painted_rect(dom: &pyro_dom::Dom, layout: &pyro_dom::layout::Layout, el: NodeId) -> Rect {
+    let rect = layout.bounding_client_rect(dom, el);
+    let is_shape = dom.element(el).is_ok_and(|e| {
+        e.name.ns == markup5ever::ns!(svg)
+            && matches!(&*e.name.local, "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon" | "path")
+    });
+    if !is_shape || matches!(layout.computed_style_value(dom, el, "stroke").trim(), "" | "none") {
+        return rect;
+    }
+    let width = layout.computed_style_value(dom, el, "stroke-width");
+    let width = width.trim().strip_suffix("px").unwrap_or(width.trim()).parse::<f64>().unwrap_or(0.0);
+    if !(width > 0.0) {
+        return rect;
+    }
+    // The stroke is in user units: scaled as the shape is by a `viewBox` or a transform.
+    let bbox = pyro_dom::svg_geometry::bbox(dom, layout.style(), el);
+    let scale = if bbox.width > 0.0 {
+        rect.width / bbox.width
+    } else if bbox.height > 0.0 {
+        rect.height / bbox.height
+    } else {
+        1.0
+    };
+    let half = width * scale / 2.0;
+    Rect { x: rect.x - half, y: rect.y - half, width: rect.width + 2.0 * half, height: rect.height + 2.0 * half }
+}
+
+fn measure_geometry(_page: &PageDom, options: &options::Options, target_page: &PageDom, target: NodeId) -> (Geometry, Vec<FrameHop>) {
     let dom = target_page.dom.borrow();
     let layout = target_page.layout();
     let connected = dom.is_connected(target).unwrap_or(false);
-    let target_rect = if connected { layout.bounding_client_rect(&dom, target) } else { Rect::default() };
+    let target_rect = if connected { painted_rect(&dom, &layout, target) } else { Rect::default() };
     let visible = connected && layout.is_visible(&dom, target);
     if let Some(root_lease) = options.root.as_ref() {
         let root = root_lease.id;
         // The root's own document (an explicit root may belong to another document than the observer).
-        let Some(root_page) = root_lease.page.upgrade() else { return geometry(Rect::default(), target_rect, None) };
+        let Some(root_page) = root_lease.page.upgrade() else { return (geometry(Rect::default(), target_rect, None), Vec::new()) };
         let same_document = target_page.id() == root_page.id();
         // A Document root is its viewport.
         let root_is_document = dom.node_type(root).ok() == Some(pyro_dom::NodeType::Document);
@@ -195,11 +428,16 @@ fn measure_geometry(_page: &PageDom, options: &options::Options, target_page: &P
             .then(|| clip_by_ancestors(&dom, &layout, target, Some(root), target_rect, &options.scroll_margin))
             .flatten()
             .and_then(|rect| clip(rect, bounds, true, true));
-        return geometry(bounds, target_rect, intersection);
+        // A target that is not rendered, or that this root cannot contain (a removed one, one in
+        // another document: its own rect is empty then too), reports an empty root rect (WPT
+        // remove-element, cross-document-root).
+        let target_rect = if same_document { target_rect } else { Rect::default() };
+        return (geometry(if valid { bounds } else { Rect::default() }, target_rect, intersection), Vec::new());
     }
     let document = target_page.document();
     let in_document = dom.node_document(target).ok() == Some(document);
-    let mut intersection = (visible && in_document)
+    let rendered = visible && in_document;
+    let mut intersection = rendered
         .then(|| clip_by_ancestors(&dom, &layout, target, None, target_rect, &options.scroll_margin))
         .flatten();
     // Up through the frames, in the coordinates of each document in turn.
@@ -209,19 +447,28 @@ fn measure_geometry(_page: &PageDom, options: &options::Options, target_page: &P
     drop(layout);
     drop(dom);
     let mut holds: Vec<Rc<PageDom>> = Vec::new();
-    let bounds = loop {
+    let mut hops: Vec<FrameHop> = Vec::new();
+    // A document's own viewport is a scroll container too: the scroll margin expands it (WPT
+    // scroll-and-root-margin, scroll-margin-iframe). Not for a lazy load, whose margin is the one.
+    let scrolled = |viewport: Rect| if options.lazy { viewport } else { options::expand(viewport, &options.scroll_margin) };
+    let (bounds, bounds_null) = loop {
         match container {
             crate::page::FrameContainer::Top => {
-                let bounds = options::expand(current_viewport, &options.margin);
-                intersection = intersection.and_then(|rect| clip(rect, bounds, true, true));
-                break bounds;
+                // A target of another origin than the top document sees no root margin and no root
+                // rect (IntersectionObserver "compute the intersection": rootBounds is null).
+                let cross_origin = !options.lazy && holds.last().is_some_and(|top| top.origin_key() != target_page.origin_key());
+                let bounds = if cross_origin { current_viewport } else { options::expand(current_viewport, &options.margin) };
+                // (The scroll margin adds to the root margin: WPT scroll-and-root-margin.)
+                intersection = intersection.and_then(|rect| clip(rect, scrolled(bounds), true, true));
+                // A target that is not rendered has an empty root rect (WPT display-none).
+                break if rendered { (bounds, cross_origin) } else { (Rect::default(), false) };
             }
             crate::page::FrameContainer::Detached => {
                 intersection = None;
-                break Rect::default();
+                break (Rect::default(), false);
             }
             crate::page::FrameContainer::Frame(parent, owner) => {
-                intersection = intersection.and_then(|rect| clip(rect, current_viewport, true, true));
+                intersection = intersection.and_then(|rect| clip(rect, scrolled(current_viewport), true, true));
                 let pdom = parent.dom.borrow();
                 let playout = parent.layout();
                 let owner_rect = playout.bounding_client_rect(&pdom, owner);
@@ -242,13 +489,14 @@ fn measure_geometry(_page: &PageDom, options: &options::Options, target_page: &P
                 drop(playout);
                 drop(pdom);
                 container = parent.container();
+                hops.push(FrameHop { page: parent.clone(), owner, offset: (dx, dy) });
                 holds.push(parent);
             }
         }
     };
     // The intersection in the target document's coordinates.
     let intersection = intersection.map(|r| Rect { x: r.x - dx, y: r.y - dy, ..r });
-    geometry(bounds, target_rect, intersection)
+    (Geometry { bounds_null, ..geometry(bounds, target_rect, intersection) }, hops)
 }
 
 #[cfg(test)]

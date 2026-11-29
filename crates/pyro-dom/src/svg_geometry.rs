@@ -76,10 +76,27 @@ pub trait Animated {
 pub struct Still;
 impl Animated for Still {}
 
+/// `el`'s transform: its `transform` attribute, else its CSS `transform` as a matrix (SVG content
+/// without a CSS box places itself by it, with the origin at the viewport's 0 0: `transform-box:
+/// view-box`, `transform-origin: 0 0`; WPT intersection-observer `svg-transformed-rect-target`).
+/// A CSS transform that is 3D, or has percentages, is ignored.
+fn transform_of(dom: &Dom, style: &StyleEngine, el: NodeId) -> Option<[f64; 6]> {
+    if let Some(m) = dom.get_attribute(el, "transform").ok().flatten().and_then(parse_transform) {
+        return Some(m);
+    }
+    let value = style.computed_value(dom, el, "transform")?;
+    let value = value.trim();
+    // (A percentage needs the reference box; the list functions take lengths in px and angles in deg.)
+    if value == "none" || value.contains('%') || value.contains("3d") || value.contains("turn") || value.contains("rad") {
+        return None;
+    }
+    parse_transform(value)
+}
+
 /// `el`'s `transform` (animated: `animVal`) as a matrix with its supplemental motion transform applied after it
 /// (`transform` then motion: a point goes through the motion first, then through the attribute).
-fn placement(dom: &Dom, animated: &dyn Animated, el: NodeId) -> Option<[f64; 6]> {
-    let own = animated.transform(el).or_else(|| dom.get_attribute(el, "transform").ok().flatten().and_then(parse_transform));
+fn placement(dom: &Dom, style: &StyleEngine, animated: &dyn Animated, el: NodeId) -> Option<[f64; 6]> {
+    let own = animated.transform(el).or_else(|| transform_of(dom, style, el));
     match (own, animated.motion(el)) {
         (Some(own), Some(motion)) => Some(multiply(own, motion)),
         (own, None) => own,
@@ -103,10 +120,32 @@ pub fn bbox_animated(dom: &Dom, style: &StyleEngine, el: NodeId, animated: &dyn 
 /// and `preserveAspectRatio` scale into `viewport` (its content-box width
 /// and height). None when `el` has no supported geometry.
 pub fn client_bounds(dom: &Dom, style: &StyleEngine, el: NodeId, svg: NodeId, viewport: (f64, f64)) -> Option<Rect> {
-    let mut b = bounds(dom, style, &Still, el, 0)?;
+    // A nested `svg` is its viewport (x, y, width, height) in its parent's user space, not the
+    // union of what it holds.
+    let b = if local_name(dom, el).as_deref() == Some("svg") {
+        let (x, y) = (num_len(dom, style, el, "x"), num_len(dom, style, el, "y"));
+        let (w, h) = (num_len(dom, style, el, "width"), num_len(dom, style, el, "height"));
+        let mut b = Bounds::point(x, y);
+        b.add(x + w, y + h);
+        b
+    } else {
+        bounds(dom, style, &Still, el, 0)?
+    };
+    Some(to_client(dom, style, b, el, svg, viewport))
+}
+
+/// The box of the `clipPath` that `el`'s `clip-path` names, mapped as [`client_bounds`] maps `el`'s
+/// own (its user space is the clip's). None without one.
+pub fn clip_client_bounds(dom: &Dom, style: &StyleEngine, el: NodeId, svg: NodeId, viewport: (f64, f64)) -> Option<Rect> {
+    let b = clip_box(dom, style, el)?;
+    Some(to_client(dom, style, b, el, svg, viewport))
+}
+
+/// `b`, in `el`'s user space, in the content box of its `svg` ancestor.
+fn to_client(dom: &Dom, style: &StyleEngine, mut b: Bounds, el: NodeId, svg: NodeId, viewport: (f64, f64)) -> Rect {
     let mut cur = Some(el);
     while let Some(n) = cur.filter(|&n| n != svg) {
-        if let Some(m) = dom.get_attribute(n, "transform").ok().flatten().and_then(parse_transform) {
+        if let Some(m) = transform_of(dom, style, n) {
             b = transform_bounds(m, b);
         }
         cur = dom.parent_element(n).ok().flatten();
@@ -114,7 +153,7 @@ pub fn client_bounds(dom: &Dom, style: &StyleEngine, el: NodeId, svg: NodeId, vi
     if let Some(m) = view_box_transform(dom, svg, viewport) {
         b = transform_bounds(m, b);
     }
-    Some(b.rect())
+    b.rect()
 }
 
 /// The viewBox-to-viewport matrix of `svg` (SVG 2, 8.2), None without a
@@ -229,7 +268,7 @@ fn bounds(dom: &Dom, style: &StyleEngine, animated: &dyn Animated, el: NodeId, d
                     continue;
                 }
                 let Some(cb) = bounds(dom, style, animated, c, depth + 1) else { continue };
-                let cb = match placement(dom, animated, c) {
+                let cb = match placement(dom, style, animated, c) {
                     Some(m) => transform_bounds(m, cb),
                     None => cb,
                 };
@@ -656,6 +695,32 @@ fn transform_bounds(m: [f64; 6], b: Bounds) -> Bounds {
     out
 }
 
+/// One character cell of an SVG `<text>` for hit testing: the glyph box of a character in the text's
+/// user space, the element its text node is in (the `<text>`, a `<tspan>`, an `<a>`, a `<textPath>`:
+/// the one whose `pointer-events`, `visibility` and paint decide whether the cell is hit), and the
+/// character's origin and `rotate` (degrees) the box turns about.
+#[derive(Clone, Debug)]
+pub struct TextCell {
+    pub owner: NodeId,
+    /// `[x, y, width, height]`.
+    pub rect: [f64; 4],
+    pub origin: (f64, f64),
+    pub rotate: f64,
+}
+
+/// Where the characters of an SVG `<text>` are: the text layout lives with the shaper, above this
+/// crate.
+pub trait TextCells {
+    /// The cells of `text`'s characters, in document order (none for a text that is not rendered).
+    fn cells(&self, dom: &Dom, layout: &crate::layout::Layout, text: NodeId) -> Vec<TextCell>;
+}
+
+/// [`TextCells`] with the layout it is asked under.
+pub(crate) struct TextHit<'a> {
+    pub source: &'a dyn TextCells,
+    pub layout: &'a crate::layout::Layout,
+}
+
 /// Hit-test SVG graphics in reverse paint order. The caller has resolved
 /// the viewport's position among the surrounding CSS boxes.
 pub(crate) fn hit_test(
@@ -665,13 +730,14 @@ pub(crate) fn hit_test(
     viewport: (f64, f64),
     x: f64,
     y: f64,
+    text: Option<&TextHit<'_>>,
 ) -> Option<NodeId> {
     use kurbo::{Affine, Point};
     if x < 0. || y < 0. || x > viewport.0 || y > viewport.1 {
         return None;
     }
     let transform = view_box_transform(dom, svg, viewport).map(Affine::new).unwrap_or(Affine::IDENTITY);
-    hit_children(dom, style, svg, Point::new(x, y), transform, 0)
+    hit_children(dom, style, svg, Point::new(x, y), transform, 0, text)
 }
 
 fn hit_children(
@@ -681,6 +747,7 @@ fn hit_children(
     point: kurbo::Point,
     parent_transform: kurbo::Affine,
     depth: u8,
+    text: Option<&TextHit<'_>>,
 ) -> Option<NodeId> {
     if depth >= 64 {
         return None;
@@ -695,16 +762,21 @@ fn hit_children(
         let tag = &*element.name.local;
         if !matches!(
             tag,
-            "g" | "a" | "rect" | "circle" | "ellipse" | "line" | "polygon" | "polyline" | "path" | "text" | "image"
+            "g" | "a" | "svg" | "rect" | "circle" | "ellipse" | "line" | "polygon" | "polyline" | "path" | "text" | "image"
         ) {
             continue;
         }
         let Some(computed) = style.stylo_style(dom, el) else { continue };
-        // A clipped subtree needs its clip geometry to select a target.
-        // Leave it to the existing viewport hit until that geometry is available.
-        if computed.get_box().display.is_none()
-            || !matches!(computed.slow_clone_clip_path(), style::values::computed::basic_shape::ClipPath::None)
-        {
+        // A `clip-path` that names a `<clipPath>` clips by that element's shapes (below); another
+        // clip geometry (a basic shape, a geometry box) is not known here: leave it to the existing
+        // viewport hit until it is.
+        use style::values::computed::basic_shape::ClipPath;
+        let clip_url = match computed.slow_clone_clip_path() {
+            ClipPath::None => false,
+            ClipPath::Url(_) => true,
+            _ => continue,
+        };
+        if computed.get_box().display.is_none() {
             continue;
         }
         let transform = match dom.get_attribute(el, "transform").ok().flatten().and_then(parse_transform) {
@@ -715,11 +787,47 @@ fn hit_children(
         if !p.x.is_finite() || !p.y.is_finite() {
             continue;
         }
+        // The clip covers the element and what it contains (SVG 2: Masking, `clip-path`).
+        if clip_url && !inside_clip_path(dom, style, el, &computed, p) {
+            continue;
+        }
+        // A nested viewport (SVG 1.1 7.11): its content is placed at (x, y), mapped through its
+        // `viewBox` into its width and height, and clipped to that box unless `overflow` shows it.
+        let mut transform = transform;
+        if tag == "svg" {
+            let (x0, y0) = (num(dom, el, "x"), num(dom, el, "y"));
+            let size = attr(dom, el, "width").zip(attr(dom, el, "height"));
+            let overflow = computed.get_box();
+            use style::values::computed::Overflow;
+            let clips = overflow.overflow_x != Overflow::Visible || overflow.overflow_y != Overflow::Visible;
+            if let Some((w, h)) = size.filter(|_| clips) {
+                let q = p - kurbo::Vec2::new(x0, y0);
+                if q.x < 0. || q.y < 0. || q.x > w || q.y > h {
+                    continue;
+                }
+            }
+            let map = size.and_then(|size| view_box_transform(dom, el, size)).map(kurbo::Affine::new);
+            transform = transform * kurbo::Affine::translate((x0, y0)) * map.unwrap_or(kurbo::Affine::IDENTITY);
+            if let Some(hit) = hit_children(dom, style, el, point, transform, depth + 1, text) {
+                return Some(hit);
+            }
+            continue;
+        }
+        // The characters of a `<text>` are hit one by one, each under the style of the element that
+        // holds it (a `<tspan>` can paint where its `<text>` does not).
+        if tag == "text" {
+            if let Some(text) = text {
+                if let Some(hit) = hit_text(dom, style, &computed, el, p, text) {
+                    return Some(hit);
+                }
+                continue;
+            }
+        }
         // Non-graphics elements such as defs, clipPath and mask do not
         // participate in the viewport's painting order.
         let container = matches!(tag, "g" | "a");
         if container {
-            if let Some(hit) = hit_children(dom, style, el, point, transform, depth + 1) {
+            if let Some(hit) = hit_children(dom, style, el, point, transform, depth + 1, text) {
                 return Some(hit);
             }
         }
@@ -779,7 +887,7 @@ fn hit_children(
                     } else {
                         (path, p)
                     };
-                if path_hit(&kurbo::stroke(path.iter(), &outline, &Default::default(), 0.01), stroke_point, false) {
+                if path_hit_within(&kurbo::stroke(path.iter(), &outline, &Default::default(), 0.01), stroke_point, false, STROKE_SLACK) {
                     return Some(el);
                 }
             }
@@ -810,14 +918,175 @@ fn fill_hit(path: &kurbo::BezPath, p: kurbo::Point, evenodd: bool) -> bool {
 }
 
 fn path_hit(path: &kurbo::BezPath, p: kurbo::Point, evenodd: bool) -> bool {
+    path_hit_within(path, p, evenodd, 1e-6)
+}
+
+/// The distance a point may lie outside a stroke's outline and still be on it: the outline is built
+/// to within the tolerance `kurbo::stroke` is given (0.01), so a point on the stroke's true edge (a
+/// circle's inner edge at an integer radius, WPT `ellipse-hittest`) can be that far off the
+/// outline's.
+const STROKE_SLACK: f64 = 0.01;
+
+/// [`path_hit`] counting a point within `slack` of the path as on it.
+fn path_hit_within(path: &kurbo::BezPath, p: kurbo::Point, evenodd: bool, slack: f64) -> bool {
     use kurbo::{ParamCurveNearest, Shape};
     let bounds = path.bounding_box();
-    if p.x < bounds.x0 - 1e-6 || p.x > bounds.x1 + 1e-6 || p.y < bounds.y0 - 1e-6 || p.y > bounds.y1 + 1e-6 {
+    if p.x < bounds.x0 - slack || p.x > bounds.x1 + slack || p.y < bounds.y0 - slack || p.y > bounds.y1 + slack {
         return false;
     }
     let winding = path.winding(p);
     (if evenodd { winding % 2 != 0 } else { winding != 0 })
-        || path.segments().any(|s| s.nearest(p, 0.001).distance_sq < 1e-12)
+        || path.segments().any(|s| s.nearest(p, 0.001).distance_sq < slack * slack)
+}
+
+/// Whether `p` (in `el`'s user space) is inside the region its `clip-path: url(#id)` leaves: the union
+/// of the fill areas of the shapes of the `<clipPath>` (its `transform`, `clipPathUnits` and the
+/// shapes' `transform` and `clip-rule`). A reference to nothing, or to what is no `<clipPath>`, clips
+/// nothing: the element is drawn as it is (Chrome). A `clip-path` of the `<clipPath>` or of its
+/// shapes, `<use>` and `<text>` shapes are not read.
+fn inside_clip_path(dom: &Dom, style: &StyleEngine, el: NodeId, computed: &style::properties::ComputedValues, p: kurbo::Point) -> bool {
+    use kurbo::Affine;
+    let css = crate::stylo::serialize(computed, "clip-path").unwrap_or_default();
+    let Some(id) = css.rfind('#').map(|i| css[i + 1..].trim_end_matches(|c: char| matches!(c, ')' | '"' | '\'')).to_owned()) else {
+        return true;
+    };
+    let Ok(doc) = dom.node_document(el) else { return true };
+    let clip = dom
+        .get_element_by_id(doc, &id)
+        .ok()
+        .flatten()
+        .filter(|&c| local_name(dom, c).as_deref() == Some("clipPath"));
+    let Some(clip) = clip else { return true };
+    let mut local = dom
+        .get_attribute(clip, "transform")
+        .ok()
+        .flatten()
+        .and_then(parse_transform)
+        .map_or(Affine::IDENTITY, Affine::new);
+    if dom.get_attribute(clip, "clipPathUnits").ok().flatten().map(str::trim) == Some("objectBoundingBox") {
+        // The shapes' coordinates are fractions of the element's bounding box.
+        let Some(b) = bounds(dom, style, &Still, el, 0) else { return false };
+        let (w, h) = (b.max_x - b.min_x, b.max_y - b.min_y);
+        if w <= 0.0 || h <= 0.0 {
+            return false;
+        }
+        local = local * Affine::translate((b.min_x, b.min_y)) * Affine::scale_non_uniform(w, h);
+    }
+    let mut child = dom.last_child(clip).ok().flatten();
+    while let Some(c) = child {
+        child = dom.prev_sibling(c).ok().flatten();
+        let Some(tag) = local_name(dom, c) else { continue };
+        if !matches!(tag.as_str(), "rect" | "circle" | "ellipse" | "polygon" | "polyline" | "path") {
+            continue;
+        }
+        let Some(shape_style) = style.stylo_style(dom, c) else { continue };
+        if shape_style.get_box().display.is_none() {
+            continue;
+        }
+        let own = dom.get_attribute(c, "transform").ok().flatten().and_then(parse_transform).map_or(Affine::IDENTITY, Affine::new);
+        let total = local * own;
+        if total.determinant().abs() < 1e-12 {
+            continue;
+        }
+        let q = total.inverse() * p;
+        let Some(path) = shape_path(dom, c, &tag, false, |name| attr(dom, c, name)) else { continue };
+        if q.x.is_finite() && q.y.is_finite() && fill_hit(&path, q, crate::stylo::serialize(&shape_style, "clip-rule").as_deref() == Some("evenodd")) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The element of the `<text>` `el` whose character cell holds `p` (in the text's user space), the
+/// topmost (later in document order) first; for `pointer-events: bounding-box` the text itself where
+/// `p` is in the box of all its cells.
+fn hit_text(
+    dom: &Dom,
+    style: &StyleEngine,
+    computed: &style::properties::ComputedValues,
+    el: NodeId,
+    p: kurbo::Point,
+    text: &TextHit<'_>,
+) -> Option<NodeId> {
+    use style::computed_values::pointer_events::T as Pe;
+    let cells = text.source.cells(dom, text.layout, el);
+    for cell in cells.iter().rev() {
+        // The point in the (unrotated) frame of the character's origin.
+        let (dx, dy) = (p.x - cell.origin.0, p.y - cell.origin.1);
+        let (sin, cos) = (-cell.rotate).to_radians().sin_cos();
+        let (x, y) = (cell.origin.0 + dx * cos - dy * sin, cell.origin.1 + dx * sin + dy * cos);
+        let [rx, ry, rw, rh] = cell.rect;
+        if x < rx || x > rx + rw || y < ry || y > ry + rh {
+            continue;
+        }
+        if style.stylo_style(dom, cell.owner).is_some_and(|owner| text_cell_hittable(&owner)) {
+            return Some(cell.owner);
+        }
+    }
+    if computed.get_inherited_ui().pointer_events == Pe::BoundingBox {
+        let mut b: Option<Bounds> = None;
+        for cell in &cells {
+            let [x, y, w, h] = cell.rect;
+            let mut cb = Bounds::point(x, y);
+            cb.add(x + w, y + h);
+            b = Some(Bounds::union(b, cb));
+        }
+        if b.is_some_and(|b| p.x >= b.min_x && p.x <= b.max_x && p.y >= b.min_y && p.y <= b.max_y) {
+            return Some(el);
+        }
+    }
+    None
+}
+
+/// Whether a character cell is hit under the style of the element holding it: `pointer-events`,
+/// `visibility`, and the fill and stroke the value asks to be painted (the same rules as a shape's).
+fn text_cell_hittable(computed: &style::properties::ComputedValues) -> bool {
+    use style::computed_values::pointer_events::T as Pe;
+    use style::values::generics::svg::SVGPaintKind;
+    let pe = computed.get_inherited_ui().pointer_events;
+    if pe == Pe::None {
+        return false;
+    }
+    if pe == Pe::BoundingBox {
+        return true;
+    }
+    if matches!(pe, Pe::Auto | Pe::Visiblepainted | Pe::Visiblefill | Pe::Visiblestroke | Pe::Visible)
+        && computed.get_inherited_box().visibility != style::computed_values::visibility::T::Visible
+    {
+        return false;
+    }
+    let svg = computed.get_inherited_svg();
+    let painted = matches!(pe, Pe::Auto | Pe::Visiblepainted | Pe::Painted);
+    let fill = !matches!(pe, Pe::Stroke | Pe::Visiblestroke) && (!painted || !matches!(svg.fill.kind, SVGPaintKind::None));
+    let stroke = !matches!(pe, Pe::Fill | Pe::Visiblefill) && (!painted || !matches!(svg.stroke.kind, SVGPaintKind::None));
+    fill || stroke
+}
+
+/// The resolved value `getComputedStyle` reports for the `width` or `height` of a `rect`, `image` or
+/// `foreignObject` (SVG 2 geometry.html "Sizing"): the used size, `auto` being 0 and a percentage or
+/// `calc()` resolved against the nearest viewport. None: the computed value stands.
+pub fn resolved_geometry_value(
+    dom: &Dom,
+    layout: &crate::layout::Layout,
+    el: NodeId,
+    name: &str,
+    declared: Option<&str>,
+) -> Option<String> {
+    let tag = local_name(dom, el)?;
+    if !matches!(name, "width" | "height") || !matches!(tag.as_str(), "rect" | "image" | "foreignObject") {
+        return None;
+    }
+    let value = declared.map(str::trim).filter(|v| !v.is_empty() && *v != "auto");
+    let Some(value) = value else { return Some("0px".to_owned()) };
+    let context = length_context(dom, layout, el);
+    let (px, percent) = crate::computed::resolve_len(value, &context)?;
+    let size = if percent == 0.0 {
+        px
+    } else {
+        let (width, height) = user_viewport(dom, layout, el)?;
+        px + percent * if name == "height" { height } else { width } / 100.0
+    };
+    Some(format!("{}px", crate::computed::fmt_num(size.max(0.0))))
 }
 
 /// The SVG elements from `el` up to the outermost one (`el` first): below the first ancestor that
@@ -867,7 +1136,7 @@ pub fn ctm_animated(dom: &Dom, layout: &crate::layout::Layout, el: NodeId, anima
             }
         }
         if !is_outermost {
-            local = placement(dom, animated, id).map_or(kurbo::Affine::IDENTITY, kurbo::Affine::new) * local;
+            local = placement(dom, layout.style(), animated, id).map_or(kurbo::Affine::IDENTITY, kurbo::Affine::new) * local;
         }
         matrix = local * matrix;
     }
@@ -1183,8 +1452,8 @@ fn visit_graphics(
 
 /// The user-space box of the `clipPath` that `el`'s `clip-path` names (the union of its
 /// children's boxes), None without one (or without any shape in it).
-fn clip_box(dom: &Dom, layout: &crate::layout::Layout, el: NodeId) -> Option<Bounds> {
-    let value = layout.style().used_value(dom, el, "clip-path").filter(|v| v.contains('#'))
+fn clip_box(dom: &Dom, style: &StyleEngine, el: NodeId) -> Option<Bounds> {
+    let value = style.used_value(dom, el, "clip-path").filter(|v| v.contains('#'))
         .or_else(|| dom.get_attribute(el, "clip-path").ok().flatten().map(str::to_owned))?;
     let start = value.find('#')? + 1;
     let end = value[start..].find(['"', '\'', ')']).map_or(value.len(), |n| start + n);
@@ -1195,7 +1464,7 @@ fn clip_box(dom: &Dom, layout: &crate::layout::Layout, el: NodeId) -> Option<Bou
     }
     let mut union: Option<Bounds> = None;
     for child in dom.element_children(clip).ok()? {
-        let Some(b) = bounds(dom, layout.style(), &Still, child, 0) else { continue };
+        let Some(b) = bounds(dom, style, &Still, child, 0) else { continue };
         let b = match dom.get_attribute(child, "transform").ok().flatten().and_then(parse_transform) {
             Some(m) => transform_bounds(m, b),
             None => b,
@@ -1227,7 +1496,7 @@ fn leaf_matches(
     }
     // The clip path's box limits the part of the element that counts.
     let mut query = query;
-    let clipped = clip_box(dom, layout, el).map(|b| {
+    let clipped = clip_box(dom, layout.style(), el).map(|b| {
         let b = transform_bounds(to_svg.as_coeffs(), b);
         kurbo::Rect::new(b.min_x, b.min_y, b.max_x, b.max_y)
     });
@@ -1355,6 +1624,11 @@ impl MotionPath {
         Some(MotionPath { path, length, points })
     }
 
+    /// The path's length in user units.
+    pub fn length(&self) -> f64 {
+        self.length
+    }
+
     /// The end points of the path's segments, in order (the first is its `moveto`).
     pub fn points(&self) -> &[(f64, f64)] {
         &self.points
@@ -1448,7 +1722,7 @@ fn length_context(dom: &Dom, layout: &crate::layout::Layout, el: NodeId) -> crat
     }
 }
 
-fn user_viewport(dom: &Dom, layout: &crate::layout::Layout, el: NodeId) -> Option<(f64, f64)> {
+pub(crate) fn user_viewport(dom: &Dom, layout: &crate::layout::Layout, el: NodeId) -> Option<(f64, f64)> {
     let mut ancestor = dom.parent_element(el).ok()?;
     let mut viewports = Vec::new();
     let mut basis = (f64::from(layout.inner_width()), f64::from(layout.inner_height()));
@@ -1607,6 +1881,317 @@ fn shape_path(dom: &Dom, el: NodeId, tag: &str, allow_degenerate: bool, length: 
         _ => return None,
     };
     Some(path)
+}
+
+/// One `SVGPathSegment` of the SVG Paths path data API: a command letter (case = absolute or
+/// relative) and its values; an arc's two flags are 0 or 1.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PathSeg {
+    pub cmd: char,
+    pub values: Vec<f64>,
+}
+
+/// The number of values of path command `cmd` (None for a letter that is no command).
+pub fn path_command_arity(cmd: char) -> Option<usize> {
+    Some(match cmd.to_ascii_uppercase() {
+        'M' | 'L' | 'T' => 2,
+        'H' | 'V' => 1,
+        'C' => 6,
+        'S' | 'Q' => 4,
+        'A' => 7,
+        'Z' => 0,
+        _ => return None,
+    })
+}
+
+/// SVG Paths "parse path data" for `getPathData()`: the segments of `d` up to the first error
+/// (SVG 2 §9.5 error handling: render up to the error), with the implicit commands after a
+/// moveto/lineto/curve written out. Data that does not begin with a moveto has no segments.
+pub fn parse_path_data(d: &str) -> Vec<PathSeg> {
+    use svgtypes::PathSegment as S;
+    let mut out = Vec::new();
+    for segment in svgtypes::PathParser::from(d) {
+        let Ok(segment) = segment else { break };
+        let values = match segment {
+            S::MoveTo { x, y, .. } | S::LineTo { x, y, .. } | S::SmoothQuadratic { x, y, .. } => vec![x, y],
+            S::HorizontalLineTo { x, .. } => vec![x],
+            S::VerticalLineTo { y, .. } => vec![y],
+            S::CurveTo { x1, y1, x2, y2, x, y, .. } => vec![x1, y1, x2, y2, x, y],
+            S::SmoothCurveTo { x2, y2, x, y, .. } | S::Quadratic { x1: x2, y1: y2, x, y, .. } => vec![x2, y2, x, y],
+            S::EllipticalArc { rx, ry, x_axis_rotation, large_arc, sweep, x, y, .. } => {
+                vec![rx, ry, x_axis_rotation, f64::from(u8::from(large_arc)), f64::from(u8::from(sweep)), x, y]
+            }
+            S::ClosePath { .. } => Vec::new(),
+        };
+        // A closepath is "Z" whichever case it was written in (SVG Paths: it takes no values, so
+        // the case carries nothing).
+        let cmd = if values.is_empty() { 'Z' } else { char::from(segment.command()) };
+        out.push(PathSeg { cmd, values });
+    }
+    out
+}
+
+/// `d` text for `setPathData()`: commands and values separated by spaces, the values as the
+/// `float`s they were converted to, and a closepath always as "Z".
+pub fn serialize_path_data(segments: &[PathSeg]) -> String {
+    let mut out = String::new();
+    for segment in segments {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push(if segment.cmd == 'z' { 'Z' } else { segment.cmd });
+        for &value in &segment.values {
+            out.push(' ');
+            out.push_str(&(value as f32).to_string());
+        }
+    }
+    out
+}
+
+/// The cubic Béziers (control 1, control 2, end) of the SVG elliptical arc from `from` to `to`
+/// (SVG 2 appendix B.2.4 endpoint-to-center conversion, at most a quarter turn each). `None` for
+/// an arc that is a straight line (a zero radius): the caller draws a line. An arc whose
+/// endpoints coincide is omitted.
+fn arc_to_cubics(from: (f64, f64), to: (f64, f64), rx: f64, ry: f64, rotation: f64, large: bool, sweep: bool) -> Option<Vec<[f64; 6]>> {
+    if from == to {
+        return Some(Vec::new());
+    }
+    let svg_arc = kurbo::SvgArc {
+        from: kurbo::Point::new(from.0, from.1),
+        to: kurbo::Point::new(to.0, to.1),
+        radii: kurbo::Vec2::new(rx, ry),
+        x_rotation: rotation.to_radians(),
+        large_arc: large,
+        sweep,
+    };
+    let arc = kurbo::Arc::from_svg_arc(&svg_arc)?;
+    let (sin_r, cos_r) = arc.x_rotation.sin_cos();
+    let (rx, ry) = (arc.radii.x, arc.radii.y);
+    let point = |a: f64| {
+        let (s, c) = a.sin_cos();
+        (arc.center.x + cos_r * rx * c - sin_r * ry * s, arc.center.y + sin_r * rx * c + cos_r * ry * s)
+    };
+    let tangent = |a: f64| {
+        let (s, c) = a.sin_cos();
+        (-cos_r * rx * s - sin_r * ry * c, -sin_r * rx * s + cos_r * ry * c)
+    };
+    let count = ((arc.sweep_angle.abs() / std::f64::consts::FRAC_PI_2) - 1e-6).ceil().max(1.0) as usize;
+    let step = arc.sweep_angle / count as f64;
+    let k = 4.0 / 3.0 * (step / 4.0).tan();
+    let mut out = Vec::with_capacity(count);
+    for j in 0..count {
+        let a0 = arc.start_angle + step * j as f64;
+        let a1 = a0 + step;
+        let (p0, p3) = (point(a0), point(a1));
+        let (t0, t1) = (tangent(a0), tangent(a1));
+        let end = if j + 1 == count { to } else { p3 };
+        out.push([p0.0 + k * t0.0, p0.1 + k * t0.1, p3.0 - k * t1.0, p3.1 - k * t1.1, end.0, end.1]);
+    }
+    Some(out)
+}
+
+/// What `getPathData({normalize: true})` reduces `segments` to: absolute M, L, C and Z only
+/// (H/V become L, Q/T/S/A become C; a leading relative moveto is relative to the origin, so also
+/// absolute). Each output segment comes with the index of the input segment it was made from.
+fn normalize_with_origin(segments: &[PathSeg]) -> Vec<(usize, PathSeg)> {
+    let mut out = Vec::new();
+    let (mut x, mut y) = (0.0f64, 0.0f64);
+    let (mut start_x, mut start_y) = (0.0f64, 0.0f64);
+    // The reflection points of S/s and T/t: the previous C/S's second control point and the
+    // previous Q/T's control point (the current point when the previous command is another).
+    let mut last_cubic: Option<(f64, f64)> = None;
+    let mut last_quad: Option<(f64, f64)> = None;
+    let mut push = |index: usize, cmd: char, values: Vec<f64>| out.push((index, PathSeg { cmd, values }));
+    for (index, segment) in segments.iter().enumerate() {
+        let v = &segment.values;
+        if path_command_arity(segment.cmd) != Some(v.len()) {
+            continue;
+        }
+        let (ox, oy) = if segment.cmd.is_ascii_lowercase() { (x, y) } else { (0.0, 0.0) };
+        let mut cubic = None;
+        let mut quad = None;
+        match segment.cmd.to_ascii_uppercase() {
+            'M' => {
+                (x, y) = (ox + v[0], oy + v[1]);
+                (start_x, start_y) = (x, y);
+                push(index, 'M', vec![x, y]);
+            }
+            'L' => {
+                (x, y) = (ox + v[0], oy + v[1]);
+                push(index, 'L', vec![x, y]);
+            }
+            'H' => {
+                x = ox + v[0];
+                push(index, 'L', vec![x, y]);
+            }
+            'V' => {
+                y = oy + v[0];
+                push(index, 'L', vec![x, y]);
+            }
+            'C' => {
+                let c = [ox + v[0], oy + v[1], ox + v[2], oy + v[3], ox + v[4], oy + v[5]];
+                cubic = Some((c[2], c[3]));
+                (x, y) = (c[4], c[5]);
+                push(index, 'C', c.to_vec());
+            }
+            'S' => {
+                let (c1x, c1y) = last_cubic.map_or((x, y), |(px, py)| (2.0 * x - px, 2.0 * y - py));
+                let c = [c1x, c1y, ox + v[0], oy + v[1], ox + v[2], oy + v[3]];
+                cubic = Some((c[2], c[3]));
+                (x, y) = (c[4], c[5]);
+                push(index, 'C', c.to_vec());
+            }
+            'Q' | 'T' => {
+                let (control, end) = if segment.cmd.eq_ignore_ascii_case(&'Q') {
+                    ((ox + v[0], oy + v[1]), (ox + v[2], oy + v[3]))
+                } else {
+                    (last_quad.map_or((x, y), |(px, py)| (2.0 * x - px, 2.0 * y - py)), (ox + v[0], oy + v[1]))
+                };
+                // A quadratic raised to a cubic: the controls are 2/3 of the way to its control point.
+                let c = [
+                    x + 2.0 / 3.0 * (control.0 - x),
+                    y + 2.0 / 3.0 * (control.1 - y),
+                    end.0 + 2.0 / 3.0 * (control.0 - end.0),
+                    end.1 + 2.0 / 3.0 * (control.1 - end.1),
+                    end.0,
+                    end.1,
+                ];
+                quad = Some(control);
+                (x, y) = end;
+                push(index, 'C', c.to_vec());
+            }
+            'A' => {
+                let end = (ox + v[5], oy + v[6]);
+                match arc_to_cubics((x, y), end, v[0], v[1], v[2], v[3] != 0.0, v[4] != 0.0) {
+                    Some(cubics) => {
+                        for c in cubics {
+                            push(index, 'C', c.to_vec());
+                        }
+                    }
+                    None => push(index, 'L', vec![end.0, end.1]),
+                }
+                (x, y) = end;
+            }
+            _ => {
+                (x, y) = (start_x, start_y);
+                push(index, 'Z', Vec::new());
+            }
+        }
+        last_cubic = cubic;
+        last_quad = quad;
+    }
+    out
+}
+
+/// `getPathData({normalize: true})`: see [`normalize_with_origin`].
+pub fn normalize_path_data(segments: &[PathSeg]) -> Vec<PathSeg> {
+    normalize_with_origin(segments).into_iter().map(|(_, segment)| segment).collect()
+}
+
+/// `getPathSegmentAtLength()`: the index of the segment of `segments` that contains `distance`
+/// along the path, measured as the path is drawn (a moveto adds no length). The first segment
+/// whose end is at or past `distance`, so a distance on a boundary is in the earlier segment, a
+/// negative one in the first and one past the end in the last. None for an empty path.
+pub fn path_segment_index_at_length(segments: &[PathSeg], distance: f64) -> Option<usize> {
+    use kurbo::ParamCurveArclen;
+    if segments.is_empty() {
+        return None;
+    }
+    let mut lengths = vec![0.0f64; segments.len()];
+    let (mut x, mut y) = (0.0f64, 0.0f64);
+    let (mut start_x, mut start_y) = (0.0f64, 0.0f64);
+    for (index, segment) in normalize_with_origin(segments) {
+        let v = &segment.values;
+        lengths[index] += match segment.cmd {
+            'M' => {
+                (x, y) = (v[0], v[1]);
+                (start_x, start_y) = (x, y);
+                0.0
+            }
+            'L' => {
+                let length = (v[0] - x).hypot(v[1] - y);
+                (x, y) = (v[0], v[1]);
+                length
+            }
+            'C' => {
+                let curve = kurbo::CubicBez::new((x, y), (v[0], v[1]), (v[2], v[3]), (v[4], v[5]));
+                (x, y) = (v[4], v[5]);
+                curve.arclen(1e-6)
+            }
+            _ => {
+                let length = (start_x - x).hypot(start_y - y);
+                (x, y) = (start_x, start_y);
+                length
+            }
+        };
+    }
+    let mut end = 0.0;
+    for (index, length) in lengths.iter().enumerate() {
+        end += length;
+        if distance <= end {
+            return Some(index);
+        }
+    }
+    Some(segments.len() - 1)
+}
+
+#[cfg(test)]
+mod path_data_tests {
+    use super::*;
+
+    fn seg(cmd: char, values: &[f64]) -> PathSeg {
+        PathSeg { cmd, values: values.to_vec() }
+    }
+
+    #[test]
+    fn parse_stops_at_the_first_error_and_expands_implicit_commands() {
+        assert_eq!(parse_path_data("M 10 20 L"), vec![seg('M', &[10., 20.])]);
+        assert!(parse_path_data("Z").is_empty());
+        assert_eq!(
+            parse_path_data("M 0 0 100 100 L 10 10 20 20"),
+            vec![seg('M', &[0., 0.]), seg('L', &[100., 100.]), seg('L', &[10., 10.]), seg('L', &[20., 20.])]
+        );
+        assert_eq!(parse_path_data("m1 2a5 5 0 1010 10"), vec![seg('m', &[1., 2.]), seg('a', &[5., 5., 0., 1., 0., 10., 10.])]);
+    }
+
+    #[test]
+    fn normalize_reduces_to_absolute_m_l_c_z() {
+        let n = normalize_path_data(&parse_path_data("m 10 20 l 30 0 H 0 z"));
+        assert_eq!(n, vec![seg('M', &[10., 20.]), seg('L', &[40., 20.]), seg('L', &[0., 20.]), seg('Z', &[])]);
+        let n = normalize_path_data(&parse_path_data("M 0 0 Q 30 30 30 60 t 30 0"));
+        assert_eq!(n[1].values, vec![20., 20., 30., 40., 30., 60.]);
+        assert_eq!(n[2].values, vec![30., 80., 40., 80., 60., 60.]);
+        let n = normalize_path_data(&parse_path_data("M 6 10 A 10 10 10 0 0 15 10"));
+        let expected = [8.8305, 11.4263, 12.1695, 11.4263, 15.0, 10.0];
+        assert_eq!(n.len(), 2);
+        for (got, want) in n[1].values.iter().zip(expected) {
+            assert!((got - want).abs() < 0.0005, "{got} vs {want}");
+        }
+        let n = normalize_path_data(&parse_path_data("M 0 0 A 10 10 0 1 0 20 0"));
+        assert!(n.len() > 2 && n[1..].iter().all(|s| s.cmd == 'C'));
+        assert_eq!(&n.last().unwrap().values[4..], &[20., 0.]);
+    }
+
+    #[test]
+    fn segment_at_length_prefers_the_earlier_segment_on_a_boundary() {
+        let d = parse_path_data("M 0 0 L 100 0 L 100 100");
+        assert_eq!(path_segment_index_at_length(&d, 0.0), Some(0));
+        assert_eq!(path_segment_index_at_length(&d, 100.0), Some(1));
+        assert_eq!(path_segment_index_at_length(&d, 150.0), Some(2));
+        assert_eq!(path_segment_index_at_length(&d, -10.0), Some(0));
+        assert_eq!(path_segment_index_at_length(&d, 1000.0), Some(2));
+        assert_eq!(path_segment_index_at_length(&[], 1.0), None);
+        let z = parse_path_data("M 0 0 L 100 0 Z M 200 0 L 300 0");
+        assert_eq!(path_segment_index_at_length(&z, 150.0), Some(2));
+        assert_eq!(path_segment_index_at_length(&z, 250.0), Some(4));
+    }
+
+    #[test]
+    fn serialize_spaces_commands_and_writes_closepath_upper_case() {
+        let segments = vec![seg('m', &[5., 5.]), seg('l', &[3., 4.]), seg('z', &[])];
+        assert_eq!(serialize_path_data(&segments), "m 5 5 l 3 4 Z");
+        assert_eq!(serialize_path_data(&[seg('A', &[25., 25., 0., 1., 1., 50., 50.])]), "A 25 25 0 1 1 50 50");
+    }
 }
 
 #[cfg(test)]

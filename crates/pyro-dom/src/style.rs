@@ -33,8 +33,8 @@
 //!
 //! Inheritance: `visibility`, `pointer-events` and the display:none/opacity:0
 //! "in hidden subtree" bits inherit along the flat tree (shadow content from
-//! its host); `touch-action` blocking ORs with ancestors; `text-transform`
-//! inherits along `parentElement`. The others are the element's own value.
+//! its host); `touch-action` is the element's own (the ancestors' count at a touch);
+//! `text-transform` inherits along `parentElement`. The others are the element's own value.
 //!
 //! Memoization: computed values are cached per element and dropped whenever
 //! `Dom::version()`, the engine's own generation (sheets, viewport, popover
@@ -511,27 +511,13 @@ fn is_custom_property(name: &str) -> bool {
     name.starts_with("--")
 }
 
-/// StyleManager.zig:1578-1597: the axes a touch may pan along.
-fn parse_touch_action(value: &str) -> Option<(bool, bool)> {
-    if value.eq_ignore_ascii_case("auto") || value.eq_ignore_ascii_case("manipulation") {
-        return Some((true, true));
-    }
-    if value.eq_ignore_ascii_case("none") {
-        return Some((false, false));
-    }
-    let (mut x, mut y) = (false, false);
-    for t in value.split(is_ascii_ws_char).filter(|s| !s.is_empty()) {
-        let ci = |k: &str| t.eq_ignore_ascii_case(k);
-        if ci("pan-x") || ci("pan-left") || ci("pan-right") {
-            x = true;
-        } else if ci("pan-y") || ci("pan-up") || ci("pan-down") {
-            y = true;
-        } else if !ci("pinch-zoom") {
-            return None;
-        }
-    }
-    Some((x, y))
-}
+/// The scroll directions `touch-action` can deny a touch pan along (Pointer Events 3, "the
+/// touch-action CSS property"): a bit per direction the content would scroll toward, so a finger
+/// moving right scrolls left (`pan-left`) and a finger moving up scrolls down (`pan-down`).
+pub const TOUCH_PAN_LEFT: u8 = 1;
+pub const TOUCH_PAN_RIGHT: u8 = 2;
+pub const TOUCH_PAN_UP: u8 = 4;
+pub const TOUCH_PAN_DOWN: u8 = 8;
 
 /// StyleManager.zig:1536-1540 (`overlay` is Chrome's legacy alias of auto).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -657,6 +643,12 @@ pub struct ComputedStyle {
     pub in_display_none: bool,
     /// Own `content-visibility: hidden`: the descendants are skipped content.
     content_hidden: bool,
+    /// Own `content-visibility: hidden` on a box that skips its contents (containment applies to
+    /// it: not `display: contents`, an inline box, a table or a form control).
+    pub skips_contents: bool,
+    /// An ancestor skips its contents so: this element is in skipped contents (it is displayed,
+    /// unlike under `display: none`, but its text is not rendered text).
+    pub in_hidden_contents: bool,
     /// This element or a flat-tree ancestor has opacity:0.
     pub in_opacity_zero: bool,
     pub overflow_x_scrolls: bool,
@@ -670,9 +662,11 @@ pub struct ComputedStyle {
     pub overscroll_y_contains: bool,
     pub width: Length,
     pub height: Length,
-    /// touch-action, intersected with the ancestors'.
-    pub pan_x_blocked: bool,
-    pub pan_y_blocked: bool,
+    /// The scroll directions (`TOUCH_PAN_*`) this element's own `touch-action` denies; 0 when it
+    /// is `auto` or does not apply to the element. Not intersected with the ancestors': the
+    /// effective value depends on the scroll containers between them and the touch target (see
+    /// `touch_pan_denied` in pyro-webapi's input.rs).
+    pub pan_denied: u8,
     /// Own cascaded text-transform (`Inherit` takes the parent's).
     pub text_transform: TextTransform,
     pub white_space: WhiteSpace,
@@ -1307,7 +1301,14 @@ impl StyleEngine {
         self.owns(dom, el)?;
         self.engine_styled(dom)?;
         let external = self.external.borrow();
-        external.as_ref()?.0.element_pseudo_style(crate::snapshot::render_key(el), pseudo, generated_only)
+        let style = external.as_ref()?.0.element_pseudo_style(crate::snapshot::render_key(el), pseudo, generated_only)?;
+        // The pseudo-element of a visited link (`a:visited::selection`) reports its unvisited
+        // colours, as the element itself does (`stylo_style`; WPT css-pseudo highlight-cascade
+        // `highlight-pseudos-visited-computed-001`).
+        Some(match style.pyro_unvisited_view() {
+            Some(view) => style::servo_arc::Arc::new(view),
+            None => style,
+        })
     }
 
     /// `false` when no element of the document has a generated `::before` /
@@ -1489,6 +1490,14 @@ impl StyleEngine {
     /// them). A `::before` / `::after` that is not `display: inline` is
     /// padded with a space on each side.
     pub fn css_content(&self, dom: &Dom, el: NodeId, pseudo: Option<PseudoElement>) -> Option<String> {
+        self.css_content_in(dom, el, pseudo, false)
+    }
+
+    /// [`Self::css_content`]; `chrome_alt`: the alternative text of a pseudo-element is padded
+    /// with a space on each side whatever its `display`, as Chrome's accessible name has it
+    /// (`::before { content: "" / "S" }` names a button "S label", also when the text has no
+    /// space of its own), where Playwright's does not.
+    pub fn css_content_in(&self, dom: &Dom, el: NodeId, pseudo: Option<PseudoElement>, chrome_alt: bool) -> Option<String> {
         use style::values::generics::counters::{Content, ContentItem};
         use style::values::specified::box_::Display as D;
         let style = match pseudo {
@@ -1510,13 +1519,26 @@ impl StyleEngine {
             return None;
         };
         let mut text = String::new();
-        for item in chosen {
-            match item {
-                ContentItem::String(s) => text.push_str(s),
+        if !alt.is_empty() && alt.iter().any(|i| matches!(i, ContentItem::Counter(..) | ContentItem::Counters(..))) {
+            // CSS Content 3 § 2.1: the alternative text may read counters, which the layout
+            // engine's counter walk evaluated at the pseudo-element (the style holds the items).
+            let before = match pseudo {
+                Some(PseudoElement::Before) => true,
+                Some(PseudoElement::After) => false,
                 _ => return None,
+            };
+            let external = self.external.borrow();
+            text = external.as_ref()?.0.generated_alt_text(crate::snapshot::render_key(el), before)?;
+        } else {
+            for item in chosen {
+                match item {
+                    ContentItem::String(s) => text.push_str(s),
+                    _ => return None,
+                }
             }
         }
-        Some(if pseudo.is_some() && b.display.without_ruby() != D::Inline { format!(" {text} ") } else { text })
+        let padded = pseudo.is_some() && (b.display.without_ruby() != D::Inline || (chrome_alt && !alt.is_empty()));
+        Some(if padded { format!(" {text} ") } else { text })
     }
 
     /// [`ComputedStyle`] from Stylo's computed values, memoized per style
@@ -1569,8 +1591,10 @@ impl StyleEngine {
         let e = dom.n(idx).element().expect("element");
         let mut c = derive_computed(style, e, above);
         // A drop-down select's children (its options) keep their computed
-        // `display` but generate no box, as in Chromium's menu list.
-        if parent.is_some_and(|p| dom.element(p).is_ok_and(is_menu_list)) {
+        // `display` but generate no box, as in Chromium's menu list; those of a customizable
+        // select whose picker is open are rendered (laid out in the picker: the renderer's
+        // `element_displayed` agrees), so they are focusable areas (`option.focus()`).
+        if parent.is_some_and(|p| dom.element(p).is_ok_and(is_menu_list) && !dom.is_select_picker_open(p)) {
             c.in_display_none = true;
         }
         // A modal dialog blocks its document: the root is inert and the
@@ -2050,6 +2074,29 @@ impl StyleEngine {
         external.as_ref()?.0.element_displayed(crate::snapshot::render_key(el))
     }
 
+    /// pyro: whether `el` skips its own contents (CSS Contain 2 § 4.1): `content-visibility: hidden`
+    /// on it, or `auto` while the layout engine finds it not relevant to the user.
+    pub fn skips_own_contents(&self, dom: &Dom, el: NodeId) -> bool {
+        self.computed(dom, el).is_some_and(|c| c.skips_contents) || self.engine_skips_contents(dom, el, false)
+    }
+
+    /// pyro: whether `el` is in contents an ancestor skips, or skips its own
+    /// ([`Self::skips_own_contents`]).
+    pub fn in_skipped_contents(&self, dom: &Dom, el: NodeId) -> bool {
+        self.computed(dom, el).is_some_and(|c| c.skips_contents || c.in_hidden_contents)
+            || self.engine_skips_contents(dom, el, true)
+    }
+
+    /// Whether the layout engine's `content-visibility: auto` state, as of its last sync, has `el`
+    /// skipping its contents (`ancestors`: or one of its ancestors).
+    fn engine_skips_contents(&self, dom: &Dom, el: NodeId, ancestors: bool) -> bool {
+        if self.owns(dom, el).is_none() {
+            return false;
+        }
+        let external = self.external.borrow();
+        external.as_ref().is_some_and(|(source, _)| source.content_visibility_skipped(crate::snapshot::render_key(el), ancestors))
+    }
+
     /// StyleManager.zig:638-644.
     pub fn rendering(&self, dom: &Dom, el: NodeId) -> Rendering {
         match self.computed(dom, el) {
@@ -2127,11 +2174,6 @@ impl StyleEngine {
     pub fn overscroll_contain_axes(&self, dom: &Dom, el: NodeId) -> ScrollAxes {
         self.computed(dom, el)
             .map_or(ScrollAxes::default(), |c| ScrollAxes { x: c.overscroll_x_contains, y: c.overscroll_y_contains })
-    }
-
-    /// StyleManager.zig:722-727.
-    pub fn touch_pan_blocked_axes(&self, dom: &Dom, el: NodeId) -> ScrollAxes {
-        self.computed(dom, el).map_or(ScrollAxes::default(), |c| ScrollAxes { x: c.pan_x_blocked, y: c.pan_y_blocked })
     }
 
     /// The element's inline declaration of `name` (the `el.style` view),
@@ -2259,8 +2301,18 @@ impl StyleEngine {
                 return list.clone();
             }
         }
-        let Ok(desc) = dom.descendants(self.doc) else { return Vec::new() };
-        let list: Vec<NodeId> = desc
+        // pyro: the shadow trees' `<style>` elements too (a shadow tree's `@keyframes` and rules
+        // count for the same task they were inserted in, as the layout engine's styles do): the
+        // plain walk does not enter shadow roots, so it is the walk only while there are none.
+        let nodes: Vec<NodeId> = if dom.shadow_root_count() == 0 {
+            let Ok(desc) = dom.descendants(self.doc) else { return Vec::new() };
+            desc.collect()
+        } else {
+            let Ok(all) = dom.shadow_including_nodes(self.doc) else { return Vec::new() };
+            all
+        };
+        let list: Vec<NodeId> = nodes
+            .into_iter()
             .filter(|&n| {
                 dom.node(n)
                     .ok()
@@ -2378,6 +2430,8 @@ fn containing_block_claims(
         || !matches!(b.rotate, Rotate::None)
         || !matches!(b.scale, Scale::None)
         || !matches!(b.perspective, Perspective::None)
+        // (A computed `preserve-3d` too, as `stylo_taffy::convert::establishes_fixed_containing_block`.)
+        || b.transform_style == style::computed_values::transform_style::T::Preserve3d
         || b.will_change.bits.intersects(
             WillChangeBits::TRANSFORM
                 | WillChangeBits::PERSPECTIVE
@@ -2420,11 +2474,42 @@ fn derive_computed(
         _ => Overflow::Scroll,
     };
     let (ox, oy) = (overflow(b.overflow_x), overflow(b.overflow_y));
-    // The initial values typed, anything else through its serialization.
-    let (pan_x, pan_y) = if b.touch_action == TouchAction::AUTO {
-        (true, true)
-    } else {
-        parse_touch_action(&get("touch-action")).unwrap_or((true, true))
+    // touch-action applies to every element but non-replaced inline boxes, table rows, columns
+    // and their groups (Pointer Events 3), and to none that has no box (Chrome's StyleAdjuster).
+    // The SVG elements' own `display: inline` is not such a box.
+    let touch_action_applies = !(d == D::Contents
+        || d == D::TableRow
+        || d == D::TableRowGroup
+        || d == D::TableHeaderGroup
+        || d == D::TableFooterGroup
+        || d == D::TableColumn
+        || d == D::TableColumnGroup
+        || (d == D::Inline
+            && e.is_html()
+            && !matches!(&*e.name.local, "img" | "video" | "audio" | "canvas" | "iframe" | "embed" | "object")));
+    // A direction is denied unless a keyword of its axis allows it (`pan-x` both ways, `pan-left`
+    // one way); `auto` and `manipulation` allow every pan, `none` and `pinch-zoom` none.
+    let pan_denied = {
+        let ta = b.touch_action;
+        if !touch_action_applies || ta.intersects(TouchAction::AUTO | TouchAction::MANIPULATION) {
+            0
+        } else {
+            let allows = |flags: TouchAction| ta.intersects(flags);
+            let mut denied = 0;
+            if !allows(TouchAction::PAN_X | TouchAction::PAN_LEFT) {
+                denied |= TOUCH_PAN_LEFT;
+            }
+            if !allows(TouchAction::PAN_X | TouchAction::PAN_RIGHT) {
+                denied |= TOUCH_PAN_RIGHT;
+            }
+            if !allows(TouchAction::PAN_Y | TouchAction::PAN_UP) {
+                denied |= TOUCH_PAN_UP;
+            }
+            if !allows(TouchAction::PAN_Y | TouchAction::PAN_DOWN) {
+                denied |= TOUCH_PAN_DOWN;
+            }
+            denied
+        }
     };
     let overscroll =
         |o: OverscrollBehavior, name: &str| o != OverscrollBehavior::Auto && overscroll_contains(&get(name));
@@ -2448,6 +2533,18 @@ fn derive_computed(
         host_inert: above.host_inert || (e.is_html() && e.attr("inert").is_some()),
         in_display_none: display == Display::None || above.in_display_none || above.content_hidden,
         content_hidden: b.slow_clone_content_visibility() == style::values::specified::box_::ContentVisibility::Hidden,
+        skips_contents: {
+            use style::values::specified::box_::{ContentVisibility, DisplayInside, DisplayOutside};
+            let display = b.display;
+            b.slow_clone_content_visibility() == ContentVisibility::Hidden
+                && !display.is_contents()
+                && !display.is_none()
+                && !(display.outside() == DisplayOutside::Inline && display.inside() == DisplayInside::Flow)
+                && display.inside() != DisplayInside::Table
+                && display.outside() != DisplayOutside::InternalTable
+                && !(e.is_html() && matches!(&*e.name.local, "input" | "textarea" | "select"))
+        },
+        in_hidden_contents: above.in_hidden_contents || above.skips_contents,
         in_opacity_zero: above.in_opacity_zero || effects.opacity == 0.0,
         overflow_x_scrolls: ox == Overflow::Scroll,
         overflow_x_clips: ox != Overflow::Visible,
@@ -2459,8 +2556,7 @@ fn derive_computed(
         overscroll_y_contains: overscroll(b.overscroll_behavior_y, "overscroll-behavior-y"),
         width: size(&position.width, "width"),
         height: size(&position.height, "height"),
-        pan_x_blocked: !pan_x || above.pan_x_blocked,
-        pan_y_blocked: !pan_y || above.pan_y_blocked,
+        pan_denied,
         text_transform: if style.get_inherited_text().text_transform.is_empty() {
             TextTransform::None
         } else {

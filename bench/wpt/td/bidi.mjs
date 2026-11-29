@@ -2,8 +2,9 @@
 // exceptionThrown), permissions.setPermission (Browser.setPermission), and the
 // emulation overrides with a CDP method behind them that the engine evaluates: geolocation
 // (Emulation.setGeolocationOverride), locale (setLocaleOverride), touch (setTouchEmulationEnabled) and the media
-// features the engine's media evaluation has (setEmulatedMedia: prefers-color-scheme, prefers-reduced-motion). The
-// other emulation overrides (screen orientation, scrollbar type, viewport meta, client hints) and speculation are not
+// features the engine's media evaluation has (setEmulatedMedia: prefers-color-scheme, prefers-reduced-motion), and the
+// screen orientation (Emulation.setDeviceMetricsOverride's screenOrientation, which `screen.orientation` reports). The
+// other emulation overrides (scrollbar type, viewport meta, client hints) and speculation are not
 // registered: the engine has nothing behind them.
 
 // The pages a command's `contexts` names: none/null is the calling page.
@@ -162,6 +163,29 @@ const emulationCommands = {
   },
   async 'bidi.emulation.set_locale_override'(ctx, [p]) {
     await eachPage(ctx, p, (s) => s.send('Emulation.setLocaleOverride', p.locale ? { locale: p.locale } : {}));
+  },
+  // emulation.setScreenOrientationOverride: BiDi's {natural, type} is the screen's natural orientation and the
+  // current one; the Web API reports {type, angle}, and the angle is the type's place in the natural orientation's
+  // list (Screen Orientation "screen orientation values lists": for a natural portrait screen portrait-primary is
+  // 0, landscape-primary 90, portrait-secondary 180, landscape-secondary 270; for a landscape one landscape-primary
+  // 0, portrait-primary 90, landscape-secondary 180, portrait-secondary 270). No orientation clears the override.
+  async 'bidi.emulation.set_screen_orientation_override'(ctx, [p]) {
+    const o = p.screenOrientation;
+    const lists = {
+      portrait: ['portrait-primary', 'landscape-primary', 'portrait-secondary', 'landscape-secondary'],
+      landscape: ['landscape-primary', 'portrait-primary', 'landscape-secondary', 'portrait-secondary'],
+    };
+    let angle = 0, type = '';
+    if (o != null) {
+      const at = lists[o.natural]?.indexOf(o.type) ?? -1;
+      if (at < 0) throw new Error(`invalid argument: screenOrientation ${JSON.stringify(o)}`);
+      angle = at * 90;
+      type = o.type.replace(/-(\w)/, (_, c) => c.toUpperCase());
+    }
+    await eachPage(ctx, p, (s) => o != null
+      // Zero sizes and scale keep the page's own: only the orientation is overridden.
+      ? s.send('Emulation.setDeviceMetricsOverride', { width: 0, height: 0, deviceScaleFactor: 0, mobile: false, screenOrientation: { type, angle } })
+      : s.send('Emulation.clearDeviceMetricsOverride'));
   },
   async 'bidi.emulation.set_touch_override'(ctx, [p]) {
     await eachPage(ctx, p, (s) => s.send('Emulation.setTouchEmulationEnabled', p.maxTouchPoints != null ? { enabled: true, maxTouchPoints: p.maxTouchPoints } : { enabled: false }));

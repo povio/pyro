@@ -387,6 +387,9 @@ pub(crate) struct ClearSiteData {
     /// `"prefetchCache"`, which `"cache"` and `"*"` include: the origin's speculation-rules
     /// prefetches (`NetClient::prefetch_cache_cleared_since`) are dropped.
     pub prefetch_cache: bool,
+    /// `"storage"` (and `"*"`): the origin's Web Storage, IndexedDB, Cache Storage, file system, storage
+    /// buckets and service worker registrations.
+    pub storage: bool,
 }
 
 pub(crate) fn clear_site_data(headers: &HeaderMap) -> ClearSiteData {
@@ -394,9 +397,11 @@ pub(crate) fn clear_site_data(headers: &HeaderMap) -> ClearSiteData {
     for t in headers.get_all(CLEAR_SITE_DATA).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(',')) {
         match t.trim() {
             "\"cache\"" => (out.cache, out.prefetch_cache) = (true, true),
-            "\"prefetchCache\"" => out.prefetch_cache = true,
+            // (`"prerenderCache"` also drops the origin's prefetches: the stricter reading, one flag.)
+            "\"prefetchCache\"" | "\"prerenderCache\"" => out.prefetch_cache = true,
             "\"cookies\"" => out.cookies = true,
-            "\"*\"" => (out.cache, out.cookies, out.prefetch_cache) = (true, true, true),
+            "\"storage\"" => out.storage = true,
+            "\"*\"" => (out.cache, out.cookies, out.prefetch_cache, out.storage) = (true, true, true, true),
             _ => {}
         }
     }
@@ -469,11 +474,11 @@ mod tests {
         assert!(d.best(Some("https://other.test"), &url, "", 0.0).is_none());
         let mut h = HeaderMap::new();
         h.insert(CLEAR_SITE_DATA, HeaderValue::from_static("\"storage\""));
-        assert_eq!(clear_site_data(&h), ClearSiteData::default());
+        assert_eq!(clear_site_data(&h), ClearSiteData { storage: true, ..Default::default() });
         h.insert(CLEAR_SITE_DATA, HeaderValue::from_static("\"storage\", \"cookies\""));
-        assert_eq!(clear_site_data(&h), ClearSiteData { cache: false, cookies: true, prefetch_cache: false });
+        assert_eq!(clear_site_data(&h), ClearSiteData { cookies: true, storage: true, ..Default::default() });
         h.insert(CLEAR_SITE_DATA, HeaderValue::from_static("\"*\""));
-        assert_eq!(clear_site_data(&h), ClearSiteData { cache: true, cookies: true, prefetch_cache: true });
+        assert_eq!(clear_site_data(&h), ClearSiteData { cache: true, cookies: true, prefetch_cache: true, storage: true });
         d.clear_origin(&url);
         assert!(best(&d).is_none());
     }

@@ -61,6 +61,9 @@ pub enum Destination {
     AudioWorklet,
     /// `CSS.paintWorklet.addModule()` (`Sec-Fetch-Dest: paintworklet`, CORS mode).
     PaintWorklet,
+    /// A FedCM request the browser makes for an identity provider (`Sec-Fetch-Dest: webidentity`): the
+    /// well-known file, config, accounts, client metadata, ID assertion and disconnect endpoints.
+    WebIdentity,
     Other,
 }
 
@@ -95,6 +98,7 @@ impl Destination {
             Destination::EventSource => "EventSource",
             Destination::WebSocket => "WebSocket",
             Destination::Beacon | Destination::Report => "Ping",
+            Destination::WebIdentity => "FedCM",
             Destination::CompressionDictionary
             | Destination::SpeculationRules
             | Destination::Object
@@ -248,6 +252,15 @@ pub struct RequestDefaults {
     /// (`ch-device-memory`, ...) to its own origin: the `Accept-CH` hints they name are left off
     /// its same-origin requests (Client Hints: a hint goes only where its `ch-*` feature allows).
     pub ch_denied: Option<std::sync::Arc<Vec<String>>>,
+    /// The requesting document's `<meta http-equiv="Accept-CH">` / `"Delegate-CH"` elements (its parser's):
+    /// the hints they enable for this request (`None`: the document has none).
+    pub ch_meta: Option<std::sync::Arc<crate::client_hints::ClientHintsMeta>>,
+    /// The requesting top-level document's `Permissions-Policy` delegation of client hints to other
+    /// origins (`ch-device-memory=*`); `None`: its header names none.
+    pub ch_delegation: Option<std::sync::Arc<crate::client_hints::HintDelegation>>,
+    /// For a nested navigation: the serialized origin of the page's main frame (`None`: opaque or unknown),
+    /// whose persisted hints its frames may draw on.
+    pub ch_top_origin: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -318,6 +331,11 @@ pub struct Request {
     /// layer does not check it (the page's fetch holds the response until it has), a service worker's
     /// `FetchEvent.request` shows it.
     pub integrity: String,
+    /// The serialized origin ("null" when opaque) of the document that started a navigation
+    /// (`Document` or `Iframe`), which has no `origin` of its own. `None`: nobody did (a typed or
+    /// automated navigation); Device Bound Session Credentials treat a nested navigation without one
+    /// as opaque and only a top-level one as the browser's.
+    pub initiator_origin: Option<String>,
     /// The request's keepalive flag (`Request.keepalive`), for a service worker's `FetchEvent.request`.
     pub keepalive: bool,
 }
@@ -380,12 +398,18 @@ pub struct PrefetchRedirectStop {
     /// fails instead, before that hop is sent (the navigation fetches normally later).
     pub site_bound: bool,
     pub initiator_site: Option<String>,
+    /// A prerender's: no redirect hop may leave this origin (serialized), a stricter bound than
+    /// the site: its document runs with the user's credentials for the initiator's origin only.
+    pub initiator_origin: Option<String>,
 }
 
 impl PrefetchRedirectStop {
     /// Whether a `site_bound` prefetch may not follow the redirect from `from` to `target`: the
     /// target is cross-site to the initiator or to the hop that redirected.
     pub fn crosses_site(&self, from: &Url, target: &Url) -> bool {
+        if self.initiator_origin.as_deref().is_some_and(|o| target.origin().ascii_serialization() != o) {
+            return true;
+        }
         if !self.site_bound {
             return false;
         }
@@ -474,6 +498,7 @@ impl Request {
             prefetch_redirect_stop: None,
             integrity: String::new(),
             keepalive: false,
+            initiator_origin: None,
         }
     }
 }

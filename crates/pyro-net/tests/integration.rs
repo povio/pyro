@@ -5,6 +5,8 @@
 mod auth;
 mod cache;
 mod client;
+mod client_hints;
+mod dbsc;
 mod h2;
 mod idle_release;
 mod proxy;

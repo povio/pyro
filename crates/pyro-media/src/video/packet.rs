@@ -14,7 +14,7 @@ pub struct PacketConfig(Format);
 #[derive(Clone, Debug)]
 enum Format {
     Av1(Option<Av1Color>),
-    Avc { length_size: usize, parameter_sets: Vec<u8>, limited_bt709: bool },
+    Avc { length_size: usize, parameter_sets: Vec<u8>, limited_bt709: bool, webcodecs: bool, low_latency: bool },
 }
 
 /// Explicit SDR codec parameters used when the AV1 sequence leaves a
@@ -130,7 +130,7 @@ impl PacketConfig {
                 (size, sets)
             }
         };
-        Some(Self(Format::Avc { length_size, parameter_sets, limited_bt709: false }))
+        Some(Self(Format::Avc { length_size, parameter_sets, limited_bt709: false, webcodecs: false, low_latency: false }))
     }
 
     /// Keep native AVC planes for an explicit limited-range BT.709 override.
@@ -138,6 +138,17 @@ impl PacketConfig {
         let Format::Avc { limited_bt709, .. } = &mut self.0 else { return None };
         *limited_bt709 = true;
         Some(self)
+    }
+
+    /// WebCodecs output rules for H.264: a stream whose SPS signals limited-range BT.709 keeps its native
+    /// planes and the frame reports that colour space; with `low_latency` (`optimizeForLatency`) a stream
+    /// without reordering is output picture by picture. Media Source decoding does not use this.
+    pub fn for_webcodecs(mut self, low_latency: bool) -> Self {
+        if let Format::Avc { webcodecs, low_latency: latency, .. } = &mut self.0 {
+            *webcodecs = true;
+            *latency = low_latency;
+        }
+        self
     }
 
     fn limited_bt709(&self) -> bool {
@@ -149,8 +160,8 @@ impl PacketConfig {
             #[cfg(feature = "av1")]
             Format::Av1(color) => Some(Box::new(super::av1::Av1::open(Some(MAX_PICTURE_PIXELS), *color)?)),
             #[cfg(feature = "h264")]
-            Format::Avc { length_size, parameter_sets, limited_bt709 } => {
-                Some(Box::new(super::h264::H264::packets(*length_size, parameter_sets.clone(), *limited_bt709)?))
+            Format::Avc { length_size, parameter_sets, limited_bt709, webcodecs, low_latency } => {
+                Some(Box::new(super::h264::H264::packets(*length_size, parameter_sets.clone(), *limited_bt709, *webcodecs, *low_latency)?))
             }
             #[allow(unreachable_patterns)]
             _ => None,
@@ -176,15 +187,19 @@ impl PacketConfig {
                 let mut first_vcl_is_key = None;
                 let mut sps = !parameter_sets.is_empty();
                 let mut pps = !parameter_sets.is_empty();
+                let mut recovery = false;
                 let mut visit = |nal: &[u8]| {
                     let header = *nal.first()?;
                     if header & 0x80 != 0 {
                         return None;
                     }
                     match header & 0x1f {
+                        // A recovery point SEI before the first slice makes a non-IDR picture a random
+                        // access point (Chrome, WPT videoDecoder-h264-sei).
                         1..=5 if first_vcl_is_key.is_none() => {
-                            first_vcl_is_key = Some(header & 0x1f == 5 && sps && pps)
+                            first_vcl_is_key = Some((header & 0x1f == 5 || recovery) && sps && pps)
                         }
+                        6 => recovery |= sei_recovery_point(nal),
                         7 => sps = true,
                         8 => pps = true,
                         _ => {}
@@ -213,6 +228,33 @@ impl PacketConfig {
             }
         }
     }
+}
+
+/// True when an SEI NAL unit (header byte included) carries a recovery point message
+/// (payloadType 6, ISO/IEC 14496-10 7.3.2.3.1). Malformed lengths read as "no".
+pub(super) fn sei_recovery_point(nal: &[u8]) -> bool {
+    let mut rest = nal.get(1..).unwrap_or_default();
+    // The last byte of the RBSP is the trailing-bits 0x80.
+    while rest.len() > 1 {
+        let mut kind = 0usize;
+        let mut size = 0usize;
+        for value in [&mut kind, &mut size] {
+            loop {
+                let Some((&b, tail)) = rest.split_first() else { return false };
+                rest = tail;
+                *value += usize::from(b);
+                if b != 0xff {
+                    break;
+                }
+            }
+        }
+        if kind == 6 {
+            return true;
+        }
+        let Some(tail) = rest.get(size..) else { return false };
+        rest = tail;
+    }
+    false
 }
 
 // ISO/IEC 14496-10 Annex B: the three-byte start-code prefix may be
@@ -286,21 +328,22 @@ impl PacketDecoder {
             self.backend = self.config.backend();
         }
         let backend = self.backend.as_mut().ok_or("Could not start video decoder")?;
-        collect(self.config.limited_bt709(), |want, out| backend.feed(data, tag, want, out))
+        let decoded = collect(|want, out| backend.feed(data, tag, want, out))?;
+        packet_frames(self.config.limited_bt709() || backend.native_i420(), decoded)
     }
 
     /// Drains delayed pictures in display order. A subsequent decode opens a
     /// fresh codec context; the caller must supply a key access unit first.
     pub fn flush(&mut self) -> Result<Vec<PacketFrame>, String> {
         let Some(mut backend) = self.backend.take() else { return Ok(Vec::new()) };
-        collect(self.config.limited_bt709(), |want, out| backend.finish(want, out))
+        let decoded = collect(|want, out| backend.finish(want, out))?;
+        packet_frames(self.config.limited_bt709() || backend.native_i420(), decoded)
     }
 }
 
 fn collect(
-    limited_bt709: bool,
     run: impl FnOnce(&mut dyn FnMut(u64, u32, u32) -> bool, &mut Vec<Decoded>) -> Result<(), String>,
-) -> Result<Vec<PacketFrame>, String> {
+) -> Result<Vec<Decoded>, String> {
     let mut remaining = MAX_OUTPUT_PIXELS;
     let mut out = Vec::new();
     run(
@@ -314,10 +357,16 @@ fn collect(
         },
         &mut out,
     )?;
-    out.into_iter()
+    Ok(out)
+}
+
+/// `native`: the decoder kept limited-range BT.709 I420 planes instead of converting to RGBA.
+fn packet_frames(native: bool, decoded: Vec<Decoded>) -> Result<Vec<PacketFrame>, String> {
+    decoded
+        .into_iter()
         .map(|frame| {
             let (width, height, bytes) = frame.image.ok_or("Unsupported video picture or output size")?;
-            let pixels = if limited_bt709 { PacketPixels::I420LimitedBt709(bytes) } else { PacketPixels::Rgba(bytes) };
+            let pixels = if native { PacketPixels::I420LimitedBt709(bytes) } else { PacketPixels::Rgba(bytes) };
             Ok(PacketFrame { tag: frame.tag, width, height, pixels })
         })
         .collect()

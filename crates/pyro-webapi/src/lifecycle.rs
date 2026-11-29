@@ -213,6 +213,14 @@ fn autofocus_target(page: &Rc<PageDom>, el: NodeId) -> Option<(Rc<PageDom>, Node
 /// readyState=complete, then `load` and `pageshow` at the window (with
 /// `doc` as their target).
 pub fn load(page: &Rc<PageDom>, doc: NodeId) {
+    load_event(page, doc);
+    finish_load(page, doc);
+}
+
+/// [`load`] up to the window's `load` event: readyState "complete" and `load`. A frame's container
+/// gets its own `load` event next, and the document's `pageshow` follows that ([`finish_load`]; Chrome
+/// and WPT navigation-api/ordering-and-transition/navigate-cross-document-event-order).
+pub fn load_event(page: &Rc<PageDom>, doc: NodeId) {
     set_ready_state(page, doc, "complete");
     page.start_font_loads();
     if let Some(w) = window_key(page, doc) {
@@ -224,6 +232,17 @@ pub fn load(page: &Rc<PageDom>, doc: NodeId) {
         fire_for_document(page, w, doc, &ev);
         page.dispatching_load.set(outer);
         page.note_timing(|t| &mut t.load_end);
+    }
+}
+
+/// The rest of [`load`]: `pageshow`, the SMIL clock and the document counting as completely loaded.
+pub fn finish_load(page: &Rc<PageDom>, doc: NodeId) {
+    // (A frame was counted as completely loaded for its container's `load`: its `pageshow` handlers
+    // still run before the document is, as HTML's "replace" while loading says.)
+    if doc == page.document() {
+        page.unset_completely_loaded();
+    }
+    if let Some(w) = window_key(page, doc) {
         fire_for_document(page, w, doc, &page_transition_event(page, "pageshow"));
         // The SMIL clock of the document started with `load`: its animations begin.
         if doc == page.document() {
@@ -290,6 +309,26 @@ pub fn unload(page: &Rc<PageDom>) {
     unload_document(page, true);
 }
 
+/// HTML "prerendering navigable activation" at one document of the activated tree: it is no longer
+/// prerendering (so its visibility state follows its window), `activation_start` (ms since its time
+/// origin) is what `PerformanceNavigationTiming.activationStart` reports, `prerenderingchange` fires
+/// at the document (not bubbling, not cancelable), then the calls its APIs delayed while it
+/// prerendered run in the order they were made. The embedder calls it for every document of the
+/// tree, top-level first. A document that was not prerendering is left alone.
+pub fn activate_prerender(page: &Rc<PageDom>, activation_start: f64) {
+    if page.is_disposed() || !page.is_prerendering() {
+        return;
+    }
+    page.finish_prerendering(activation_start);
+    crate::sensors::state_changed(page);
+    if !page.scripting_disabled() && page.window_target().is_some() {
+        crate::input::fire_simple(page, page.document(), "prerenderingchange", false, false);
+    }
+    for work in page.take_activation_queue() {
+        work();
+    }
+}
+
 /// HTML "update the visibility state" for a document whose window was minimized or restored
 /// (`Browser.setWindowBounds` with a `windowState`): `document.visibilityState` / `hidden` change and
 /// `visibilitychange` fires at the document (bubbling to the Window) when the state really changed. A
@@ -299,10 +338,19 @@ pub fn set_window_hidden(page: &Rc<PageDom>, hidden: bool) {
         return;
     }
     page.set_window_hidden_state(hidden);
-    if page.scripting_disabled() || page.window_target().is_none() {
-        return;
+    // A document that was hidden before it was revealed starts no inbound view transition, even if it
+    // is visible again by then (css-view-transitions-2; Chrome skips it when the page hides while waiting).
+    if hidden {
+        page.drop_inbound_transition();
     }
-    crate::input::fire_simple(page, page.document(), "visibilitychange", true, false);
+    if !page.scripting_disabled() && page.window_target().is_some() {
+        crate::input::fire_simple(page, page.document(), "visibilitychange", true, false);
+    }
+    // Generic Sensor "focused area and visibility": a reading withheld from the hidden document is delivered
+    // when it is visible again, and the sensors stop receiving when it hides. `state_changed` posts a task, so a
+    // delivered `reading` event is queued after the `visibilitychange` event fired above (the spec's
+    // "update the visibility state" runs the event, then the sensors' "visible" steps).
+    crate::sensors::state_changed(page);
 }
 
 /// The events of a document whose frame was removed from its parent (its iframe left the document),
@@ -320,6 +368,8 @@ fn unload_document(page: &Rc<PageDom>, fire_unload: bool) {
     if page.is_disposed() || page.is_unloaded() || !page.start_unloading() {
         return;
     }
+    // A document that is going away shows no payment sheet (the top-level page's other frames may show theirs).
+    crate::payment::release_document(page);
     let window = page.window_target().filter(|_| !page.scripting_disabled());
     let Some(window) = window else { return page.set_hidden(true) };
     let doc = page.document();
@@ -432,18 +482,31 @@ pub fn report_diagnostic(s: &Scope<'_>, error: &JsError) {
     page.error_reporting.set(was);
 }
 
+pub use crate::view_transition::Outbound;
+
 /// HTML "reveal" (update the rendering, before the animation frame callbacks): the first
 /// rendering update of a document fires `pagereveal` at its Window, once: a PageRevealEvent whose
-/// `viewTransition` is null (there are no view transitions here). A document that requests no
-/// animation frame gets one after its load when it listens ([`reveal_pending`]). Pyro has no
-/// back/forward cache, so no restored document is revealed again.
-pub fn reveal(page: &Rc<PageDom>) {
-    if page.revealed.replace(true) {
+/// `viewTransition` is the inbound cross-document view transition when the document was handed the
+/// old state of the document it replaced (`PageDom::set_inbound_transition`, of its origin) and
+/// opts in, else null. The transition's new state is captured right after the listeners ran, in the same
+/// update, before the animation frame callbacks (css-view-transitions-2 "setup the inbound
+/// transition"). A document that requests no animation frame gets one after its load when it
+/// listens ([`reveal_pending`]). Pyro has no back/forward cache, so no restored document is
+/// revealed again.
+pub fn reveal(page: &Rc<PageDom>, scope: &Scope<'_>) {
+    // A prerendering document is revealed once it is activated.
+    if page.is_prerendering() || page.revealed.replace(true) {
         return;
     }
+    let inbound = page.inbound_transition.take();
     let Some(w) = page.window_target() else { return };
     let ev = EventCore::trusted(page, EventInterface::PageRevealEvent, "pagereveal", false, false);
+    let transition = inbound.and_then(|from| crate::view_transition::start_inbound(scope, page, from));
+    ev.fields.borrow_mut().view_transition = transition.clone();
     fire(page, w, &ev);
+    if let Some(transition) = transition {
+        crate::view_transition::reveal_done(scope, page, &transition);
+    }
 }
 
 /// Whether the document is still to be revealed and its Window listens for `pagereveal`: the
@@ -451,25 +514,59 @@ pub fn reveal(page: &Rc<PageDom>) {
 /// never requests an animation frame is revealed too.
 pub fn reveal_pending(page: &PageDom) -> bool {
     !page.revealed.get()
+        && !page.is_prerendering()
         && !page.is_disposed()
-        && page.window_target().is_some_and(|w| page.dom.try_borrow().is_ok_and(|dom| dom.has_listeners(w)))
+        && (page.has_inbound_transition()
+            || page.window_target().is_some_and(|w| page.dom.try_borrow().is_ok_and(|dom| dom.has_listeners(w))))
 }
 
 /// HTML `pageswap` at the Window of a document that a cross-document navigation is about to
 /// replace, before it unloads. `activation` makes the event's NavigationActivation (null for a
 /// navigation to another origin); it runs only when the Window has listeners, which is all the
 /// event costs otherwise.
-pub fn page_swap(page: &Rc<PageDom>, activation: impl FnOnce() -> Option<pyro_js::Persistent>) {
+///
+/// `outbound`: the origin of the document of a same-origin navigation (no cross-origin hop of its
+/// redirects) that may transition. When the document opts in (`@view-transition`) the event carries
+/// the outbound view transition, the old state is captured after the listeners ran (css-view-
+/// transitions-2 "setup the outbound transition"; also without a listener), after `before_capture`
+/// ran, and handed back for the document that replaces this one unless a listener skipped the
+/// transition.
+pub fn page_swap(
+    page: &Rc<PageDom>,
+    scope: Option<&Scope<'_>>,
+    outbound: Option<&str>,
+    activation: impl FnOnce() -> Option<pyro_js::Persistent>,
+    before_capture: impl FnOnce(),
+) -> Option<Outbound> {
     if page.is_disposed() || page.scripting_disabled() {
-        return;
+        return None;
     }
-    let Some(window) = page.window_target() else { return };
-    if !page.dom.try_borrow().is_ok_and(|dom| dom.has_listeners(window)) {
-        return;
+    let window = page.window_target()?;
+    let started = std::time::Instant::now();
+    let terminations = pyro_js::terminations();
+    let transition = match (scope, outbound) {
+        (Some(scope), Some(_)) => crate::view_transition::outbound_types(page)
+            .and_then(|types| crate::view_transition::start_outbound(scope, page, &types)),
+        _ => None,
+    };
+    if page.dom.try_borrow().is_ok_and(|dom| dom.has_listeners(window)) {
+        let ev = EventCore::trusted(page, EventInterface::PageSwapEvent, "pageswap", false, false);
+        {
+            let mut fields = ev.fields.borrow_mut();
+            fields.activation = activation();
+            fields.view_transition = transition.clone();
+        }
+        fire(page, window, &ev);
     }
-    let ev = EventCore::trusted(page, EventInterface::PageSwapEvent, "pageswap", false, false);
-    ev.fields.borrow_mut().activation = activation();
-    fire(page, window, &ev);
+    let (scope, origin, transition) = (scope?, outbound?, transition?);
+    // A dispatch the watchdog cut short (a runaway listener) aborts the transition, as one that took too long.
+    if pyro_js::terminations() != terminations {
+        return None;
+    }
+    // The rendering update that follows `pageswap` runs its animation frame callbacks before the
+    // old state is captured.
+    before_capture();
+    crate::view_transition::finish_outbound(scope, page, &transition, origin, started)
 }
 
 /// `popstate` at the window (history traversal / back-forward).

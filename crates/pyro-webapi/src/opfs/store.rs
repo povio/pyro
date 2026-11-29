@@ -260,9 +260,18 @@ impl Namespace {
     /// Bounce Tracking Mitigations: empties the file systems of the origins at `site` (a handle script
     /// still holds then finds nothing). Returns whether any file system existed.
     pub(crate) fn clear_site(&self, site: &str) -> bool {
+        self.clear_matching(|o| crate::bounce_tracking::site_of_url(o).as_deref() == Some(site))
+    }
+
+    /// `Clear-Site-Data: "storage"`: the same for the one origin (serialized).
+    pub(crate) fn clear_origin(&self, origin: &str) -> bool {
+        self.clear_matching(|o| o == origin)
+    }
+
+    fn clear_matching(&self, matches: impl Fn(&str) -> bool) -> bool {
         let doomed: Vec<_> = {
             let mut origins = lock(&self.origins);
-            let keys: Vec<String> = origins.keys().filter(|o| crate::bounce_tracking::site_of_url(o).as_deref() == Some(site)).cloned().collect();
+            let keys: Vec<String> = origins.keys().filter(|o| matches(&o[..])).cloned().collect();
             keys.into_iter().filter_map(|key| origins.remove(&key)).collect()
         };
         for tree in &doomed {

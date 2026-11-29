@@ -141,6 +141,11 @@ pub enum PseudoClass {
     Open,
     Modal,
     PopoverOpen,
+    /// An interest invoker that has interest, and its target (`Dom::set_interest`).
+    InterestSource,
+    InterestTarget,
+    /// A permission element whose permission is granted (`Dom::set_granted`).
+    Granted,
     InRange,
     OutOfRange,
     UserValid,
@@ -200,6 +205,9 @@ impl ToCss for PseudoClass {
             Open => ":open",
             Modal => ":modal",
             PopoverOpen => ":popover-open",
+            InterestSource => ":interest-source",
+            InterestTarget => ":interest-target",
+            Granted => ":granted",
             InRange => ":in-range",
             OutOfRange => ":out-of-range",
             UserValid => ":user-valid",
@@ -302,6 +310,9 @@ impl<'i> selectors::parser::Parser<'i> for SelParser<'_> {
                 ("open", Open),
                 ("modal", Modal),
                 ("popover-open", PopoverOpen),
+                ("interest-source", InterestSource),
+                ("interest-target", InterestTarget),
+                ("granted", Granted),
                 ("in-range", InRange),
                 ("out-of-range", OutOfRange),
                 ("user-valid", UserValid),
@@ -341,6 +352,13 @@ impl<'i> selectors::parser::Parser<'i> for SelParser<'_> {
         // `-webkit-` prefixed ones browsers accept (and never match).
         if !KNOWN_PSEUDO_ELEMENTS.contains(&lower.as_str()) && !lower.starts_with("-webkit-") {
             return Err(ParseError::custom(SelectorParseErrorKind::UnsupportedPseudoClassOrElement));
+        }
+        // The name is the identifier unescaped: `::-webkit-\ x` serializes with its escape.
+        if lower.starts_with("-webkit-") {
+            let mut text = String::new();
+            cssparser::serialize_identifier(&lower, &mut text)
+                .map_err(|_| ParseError::custom(SelectorParseErrorKind::UnsupportedPseudoClassOrElement))?;
+            return Ok(PseudoElement(text));
         }
         Ok(PseudoElement(lower))
     }
@@ -469,6 +487,7 @@ const KNOWN_PSEUDO_ELEMENTS: &[&str] = &[
     "cue",
     "checkmark",
     "picker-icon",
+    "permission-icon",
     "scroll-marker",
     "scroll-marker-group",
     "search-text",
@@ -966,6 +985,8 @@ impl Dom {
                     || (e.is_html()
                         && e.name.local == local_name!("option")
                         && e.attr_local(&local_name!("selected")).is_some())
+                    // A form's default button (HTML: "the form's default button").
+                    || (e.is_html() && matches!(&*e.name.local, "button" | "input") && self.is_default_button_idx(idx))
             }
             Empty => false,
             InRange | OutOfRange => self.range_state_idx(idx).is_some_and(|in_range| in_range == (*pc == InRange)),
@@ -1012,6 +1033,9 @@ impl Dom {
                     && self.is_modal_idx(idx)
             }
             PopoverOpen => self.is_popover_showing_idx(idx),
+            InterestSource => self.is_interest_source_idx(idx),
+            InterestTarget => self.is_interest_target_idx(idx),
+            Granted => self.is_granted_idx(idx),
         }
     }
 

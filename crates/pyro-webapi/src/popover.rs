@@ -51,12 +51,19 @@ pub(crate) struct PopoverState {
     /// Pending `toggle` events by element and kind: a dialog's (`true`) are coalesced apart from
     /// its popover's (HTML gives each its own toggle task tracker).
     toggles: RefCell<FxHashMap<(NodeId, bool), PendingToggle>>,
+    /// Toggle tasks cut loose from their element's tracker (by `seq`): they still fire, but a
+    /// later change does not coalesce with them ([`detach_pending_toggle`]).
+    detached: RefCell<FxHashMap<u64, PendingToggle>>,
     /// Numbers the queued toggle tasks (`PendingToggle::seq`).
     toggle_seq: Cell<u64>,
     /// The element focused when a dialog or an auto/hint popover was shown.
     previously_focused: RefCell<FxHashMap<NodeId, NodeId>>,
     /// Popovers being shown or hidden ("popover showing or hiding").
     busy: RefCell<FxHashSet<NodeId>>,
+    /// How many closing `beforetoggle` events are being fired by the hide steps right now: a
+    /// popover cannot be shown from one (Chrome throws InvalidStateError from `showPopover()`,
+    /// so a handler cannot reopen or open what the hide in progress is closing).
+    hiding: Cell<u32>,
     /// The window's close watcher manager (`close_watcher.rs`): dialogs opened with
     /// `show()`/`showModal()`, showing auto/hint popovers, open select pickers and
     /// `CloseWatcher` objects, in groups.
@@ -64,6 +71,9 @@ pub(crate) struct PopoverState {
     /// HTML "popover pointerdown target" and the dialog one.
     pointerdown_popover: Cell<Option<NodeId>>,
     pointerdown_dialog: Cell<Option<NodeId>>,
+    /// The press now down lost its target to a `pointerdown` listener: its release dismisses
+    /// nothing (reset by the next press).
+    pointerdown_void: Cell<bool>,
     /// An element the focusing steps focus although it is not focusable
     /// (a dialog without a focusable descendant).
     forced_focus: Cell<Option<NodeId>>,
@@ -175,14 +185,28 @@ fn queue_toggle_of(
         let Some(page) = weak.upgrade() else { return };
         let t = {
             let mut toggles = page.popover.toggles.borrow_mut();
-            if toggles.get(&(el, dialog)).is_none_or(|t| t.seq != seq) {
-                return;
+            if toggles.get(&(el, dialog)).is_some_and(|t| t.seq == seq) {
+                toggles.remove(&(el, dialog))
+            } else {
+                // Cut loose by `detach_pending_toggle`, else cancelled by a later one.
+                page.popover.detached.borrow_mut().remove(&seq)
             }
-            toggles.remove(&(el, dialog))
         };
         let Some(t) = t else { return };
         fire_toggle(&page, el, "toggle", t.old_open, t.new_open, false, t.source);
     }));
+}
+
+/// The popover attribute's removal (or change to an invalid value) while it shows ends the
+/// element's popover data in Chromium, with its toggle task tracker: the `toggle` event the hide
+/// queued is still fired, and what the element does afterwards (the show steps go on after a
+/// focus or blur handler removed the attribute) queues its own, not one coalesced with it
+/// (WPT popovers popover-events, popover-remove-attribute-during-focusing-steps).
+pub(crate) fn detach_pending_toggle(page: &PageDom, el: NodeId) {
+    let t = page.popover.toggles.borrow_mut().remove(&(el, false));
+    if let Some(t) = t {
+        page.popover.detached.borrow_mut().insert(t.seq, t);
+    }
 }
 
 /// Queues the `toggle` events of the details elements pyro-dom recorded.
@@ -206,7 +230,7 @@ fn focused(page: &PageDom) -> Option<NodeId> {
 
 /// Focuses `el` even when it is not a focusable area (the dialog focusing
 /// steps' fallback to the dialog itself).
-fn focus_forced(page: &Rc<PageDom>, el: NodeId) {
+pub(crate) fn focus_forced(page: &Rc<PageDom>, el: NodeId) {
     focus_forced_with(page, el, false);
 }
 
@@ -260,6 +284,10 @@ pub(crate) fn check_popover_validity(page: &PageDom, el: NodeId, expect_showing:
     }
     if dom.is_popover_showing(el) != expect_showing {
         return Ok(false);
+    }
+    // A hide in progress (its closing `beforetoggle` event is being handled) refuses any show.
+    if !expect_showing && page.popover.hiding.get() > 0 {
+        return fail("InvalidStateError", "Cannot show a popover while another popover is being hidden.");
     }
     if !dom.is_connected(el).unwrap_or(false) || dom.node_document(el).ok() != Some(page.document()) {
         return fail("InvalidStateError", "Invalid on disconnected popover elements.");
@@ -399,6 +427,11 @@ fn close_stack_until(
     loop {
         let top = page.dom.borrow().popover_stack(stack).last().copied();
         let Some(top) = top.filter(|&t| Some(t) != endpoint) else { break };
+        // HTML "hide all popovers until": an endpoint a handler hid meanwhile is no longer the
+        // stopping point, and the popovers below it stay (they are not above anything hidden).
+        if endpoint.is_some_and(|e| !page.dom.borrow().popover_stack(stack).contains(&e)) {
+            break;
+        }
         if budget == 0 {
             // A script that keeps opening popovers as these close: the rest go without events.
             for el in above(page).into_iter().rev() {
@@ -554,6 +587,12 @@ pub(crate) fn show_popover(page: &Rc<PageDom>, el: NodeId, throw: bool, invoker:
         // Once: an open dialog that is also shown as a popover is one watcher entry.
         page.popover.watchers.establish(Watcher::Element(el));
     }
+    // The popover is showing: a focus or blur handler that hides it from here (removing the
+    // `popover` attribute, `hidePopover()`) is a hide of its own with its events, as Chromium has it
+    // (WPT popover-events), not one nested in this show.
+    if !nested {
+        page.popover.busy.borrow_mut().remove(&el);
+    }
     // Popover focusing steps.
     if let Some(control) = autofocus_delegate(page, el) {
         crate::input::focus_element(page, control);
@@ -633,10 +672,21 @@ pub(crate) fn hide_showing_popover(
     }
     page.dom.borrow_mut().set_popover_invoker(el, None);
     if fire_events {
+        page.popover.hiding.set(page.popover.hiding.get() + 1);
         fire_toggle(page, el, "beforetoggle", true, false, false, source);
+        page.popover.hiding.set(page.popover.hiding.get() - 1);
         if !still_showing() {
             return Ok(());
         }
+    }
+    // Interest invokers whose target this is lose interest (`loseinterest` first, when events
+    // fire; a silent hide, as by the attribute changing during `beforetoggle`, fires none),
+    // while the popover still shows. Its listener may open a popover above this one, closed next.
+    crate::interest::popover_hiding(page, el, fire_events);
+    if !still_showing() {
+        return Ok(());
+    }
+    if fire_events {
         if let Some(stack) = stack.filter(|&stack| page.dom.borrow().popover_stack(stack).contains(&el)) {
             // A handler may have opened another popover above this one.
             close_stack_until(page, stack, Some(el), focus_previous, false);
@@ -857,6 +907,13 @@ fn nearest_clicked_dialog(page: &PageDom, target: NodeId, x: f64, y: f64) -> Opt
 /// HTML "light dismiss open popovers" and "light dismiss open dialogs"
 /// for a trusted `pointerdown` (`down`) or `pointerup` at `target`.
 pub(crate) fn light_dismiss(page: &Rc<PageDom>, target: NodeId, x: f64, y: f64, down: bool) {
+    if down {
+        page.popover.pointerdown_void.set(false);
+    } else if page.popover.pointerdown_void.take() {
+        page.popover.pointerdown_popover.set(None);
+        page.popover.pointerdown_dialog.set(None);
+        return;
+    }
     watch_open_dialogs(page);
     if page.popover.watchers.elements().is_empty() {
         return;
@@ -889,6 +946,12 @@ pub(crate) fn light_dismiss(page: &Rc<PageDom>, target: NodeId, x: f64, y: f64, 
     } else if page.popover.pointerdown_dialog.take() == ancestor && ancestor != Some(topmost) {
         request_close_dialog(page, topmost, None, None);
     }
+}
+
+/// The press whose `pointerdown` just ran lost its target to a listener: its release is no
+/// light dismiss.
+pub(crate) fn light_dismiss_void(page: &Rc<PageDom>) {
+    page.popover.pointerdown_void.set(true);
 }
 
 /// Establishes the close watcher of each open dialog that has none: one that is open from the

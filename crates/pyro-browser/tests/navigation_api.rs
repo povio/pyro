@@ -113,6 +113,25 @@ fn a_canceled_navigate_event_stops_the_navigation() {
 }
 
 #[test]
+fn window_stop_aborts_the_ongoing_navigate_event() {
+    // HTML "stop loading" informs the Navigation API: a cross-document navigation() that has not left
+    // yet is aborted (its signal, its promise), and nothing is fetched afterwards.
+    let (mut t, page, loader) = load(APP);
+    eval(
+        &t,
+        page,
+        "window.stopped = []; \
+         navigation.addEventListener('navigate', e => { e.signal.onabort = () => stopped.push('abort'); }, {once: true}); \
+         navigation.navigate('/other').committed.catch(e => stopped.push(e.name)); \
+         window.stop();",
+    );
+    settle(&mut t);
+    assert_eq!(eval(&t, page, "stopped.join()"), "abort,AbortError");
+    assert_eq!(eval(&t, page, "[marker, location.href].join()"), "kept,http://site.test/app");
+    assert!(loader.log.borrow().is_empty());
+}
+
+#[test]
 fn navigate_and_traverse_promises() {
     let (mut t, page, _loader) = load(APP);
     eval(

@@ -40,6 +40,9 @@ use crate::zstd::Zstd;
 
 #[path = "websocket.rs"]
 pub mod websocket;
+// Device Bound Session Credentials' requests (registration, refresh); the state is `crate::dbsc`.
+#[path = "dbsc_io.rs"]
+mod dbsc_io;
 
 /// Consumer of one request's events; wrap it to post to the browser loop.
 ///
@@ -421,6 +424,13 @@ struct Shared {
     /// `Clear-Site-Data` that named the prefetch cache (`"prefetchCache"`, `"cache"`, `"*"`): the
     /// serialized origin of the response and when it arrived (the newest 64).
     prefetch_clears: Mutex<Vec<(String, Instant)>>,
+    /// Where `Clear-Site-Data: "storage"` goes (called on the network thread with the serialized origin of the
+    /// response; the embedder posts the clearing to wherever the storage lives).
+    clear_storage: Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
+    /// Device Bound Session Credentials: this context's sessions and the key maker.
+    dbsc: Mutex<crate::dbsc::State>,
+    /// Whether `dbsc` holds a session: until then no request looks at it.
+    dbsc_active: std::sync::atomic::AtomicBool,
     epoch: Instant,
     /// `Security.setIgnoreCertificateErrors`: HTTPS requests skip certificate
     /// verification (handshake signatures are still checked).
@@ -551,9 +561,41 @@ impl Shared {
                     h.entry(name).or_insert(value);
                 }
             }
-            if (same_origin || req.destination == Destination::Document) && !req.cross_site_prefetch && !req.defaults.no_accept_ch {
+            // A nested navigation has no origin of its own to be "same-origin" to: the target's persisted set (it
+            // is keyed by origin only, and may hold what the target stored as a top-level site) must not
+            // follow a third-party embed. The main frame's origin speaks for its frames: its own set goes to a
+            // frame of that origin embedded by a document of it, anything else only by delegation below.
+            let framed = matches!(req.destination, Destination::Iframe | Destination::Object | Destination::Embed);
+            let own_set_allowed = if framed {
+                let target = req.url.origin().ascii_serialization();
+                req.defaults.ch_top_origin.as_deref() == Some(target.as_str()) && req.defaults.embedder_origin.as_deref() == Some(target.as_str())
+            } else {
+                req.destination == Destination::Document || same_origin
+            };
+            if own_set_allowed && !req.cross_site_prefetch && !req.defaults.no_accept_ch {
                 let denied = req.defaults.ch_denied.as_deref().map_or(&[][..], |v| v.as_slice());
                 self.client_hints.lock().unwrap().add_to_unless(&req.url, default_agent, denied, &mut h);
+            }
+            // Another origin's request: the hints the requesting top-level document's own `Permissions-Policy`
+            // header delegates to it (a document that names no `ch-*` feature delegates nothing).
+            if let Some(delegation) = req.defaults.ch_delegation.as_deref() {
+                if (!same_origin || framed) && req.destination != Destination::Document && !req.cross_site_prefetch && !req.defaults.no_accept_ch {
+                    self.client_hints.lock().unwrap().add_delegated(&req.url, delegation, default_agent, &mut h);
+                }
+            }
+            // The document's own `<meta http-equiv="Accept-CH">` / `"Delegate-CH"` elements: its requests, not a
+            // navigation's, which a meta cannot reach.
+            if let Some(meta) = req.defaults.ch_meta.as_deref() {
+                if req.destination != Destination::Document && !req.cross_site_prefetch && !req.defaults.no_accept_ch {
+                    let denied = req.defaults.ch_denied.as_deref().map_or(&[][..], |v| v.as_slice());
+                    // The requesting document: for a nested navigation the embedding one (the request itself has no
+                    // origin), else the request's own; with neither, the request is the browser's own to its origin.
+                    let target = req.url.origin().ascii_serialization();
+                    let doc_origin = if framed { req.defaults.embedder_origin.clone() } else { req.origin.clone() };
+                    let doc_origin = doc_origin.or_else(|| (!framed && same_origin).then(|| target.clone()));
+                    let to_own_origin = doc_origin.as_deref() == Some(target.as_str());
+                    meta.add_to(&req.url, doc_origin.as_deref(), to_own_origin, framed, default_agent, denied, &mut h);
+                }
             }
         }
         // Fetch: a ranged request asks for the bytes as stored.
@@ -618,22 +660,7 @@ impl Shared {
         // (`same_origin` is the hop's response tainting being "basic": `includes_credentials`.)
         let send_cookies = includes_credentials(req.hop_credentials(same_origin), same_origin);
         if send_cookies && !req.cross_site_prefetch && !h.contains_key(header::COOKIE) && !cookies_blocked(req, &req.url) {
-            let top = matches!(req.destination, Destination::Document);
-            let safe = matches!(req.method, Method::GET | Method::HEAD);
-            let ancestor = cookie_partition_cross_site(req, &req.url);
-            let ctx = if !top && (req.cross_site_ancestor || req.destination == Destination::Iframe && ancestor) {
-                SiteContext::CrossSite
-            } else if req.mode == RequestMode::Navigate && req.origin.is_none() {
-                SiteContext::SameSite
-            } else if req.origin.is_some() && origin_url.is_none() {
-                if top && safe {
-                    SiteContext::CrossSiteTopLevelSafe
-                } else {
-                    SiteContext::CrossSite
-                }
-            } else {
-                site_context(origin_url, &req.url, top, safe)
-            };
+            let (ctx, ancestor) = cookie_site_context(req, origin_url);
             let cookie = {
                 let mut jar = jar_of(req, cookies).lock().unwrap();
                 if jar.is_empty() {
@@ -692,6 +719,23 @@ fn request_cookie_partition<'a>(request: &'a Request, url: &Url) -> Option<Cow<'
     }
 }
 
+/// Fetch "HTTP cache partitions" key of a hop to `url`: the top-level site and the site of the frame
+/// that makes the request (Chrome's network isolation key), so that a cross-site iframe's loads of
+/// its own URLs are not the embedder's (an embedder could probe what its frame loaded). A
+/// navigation's frame site is its target's. `None` when either is unknown (an opaque-origin
+/// document, a document the loader could not find): such a request is not cached.
+///
+/// `initiator_site`: the site of the request's origin as it was handed in (a CORS redirect to another
+/// origin taints `request.origin` to "null" for the later hops, which are still the same frame's).
+fn cache_partition(request: &Request, url: &Url, initiator_site: Option<&str>) -> Option<String> {
+    let top = request_cookie_partition(request, url)?;
+    let frame = match request.destination {
+        Destination::Document | Destination::Iframe => crate::cookies::partition_key(url)?,
+        _ => initiator_site?.to_owned(),
+    };
+    Some(format!("{top}\n{frame}"))
+}
+
 /// The jar a request reads its cookies from and stores them in: the ephemeral one of a credentialless
 /// context (`RequestDefaults::ephemeral_cookies`), else the client's.
 fn jar_of<'a>(req: &'a Request, client: &'a Mutex<CookieJar>) -> &'a Mutex<CookieJar> {
@@ -703,6 +747,29 @@ fn jar_of<'a>(req: &'a Request, client: &'a Mutex<CookieJar>) -> &'a Mutex<Cooki
 /// every request of a context that set no rule.
 fn cookies_blocked(request: &Request, url: &Url) -> bool {
     request.defaults.cookie_blocking.as_ref().is_some_and(|b| b.blocks(url))
+}
+
+/// The SameSite context a request's cookies are chosen in, and whether it runs below a cross-site
+/// ancestor (the partition test): shared by the `Cookie` header and Device Bound Session
+/// Credentials' "is a bound cookie missing from this request".
+fn cookie_site_context(req: &Request, origin_url: Option<&Url>) -> (SiteContext, bool) {
+    let top = matches!(req.destination, Destination::Document);
+    let safe = matches!(req.method, Method::GET | Method::HEAD);
+    let ancestor = cookie_partition_cross_site(req, &req.url);
+    let ctx = if !top && (req.cross_site_ancestor || req.destination == Destination::Iframe && ancestor) {
+        SiteContext::CrossSite
+    } else if req.mode == RequestMode::Navigate && req.origin.is_none() {
+        SiteContext::SameSite
+    } else if req.origin.is_some() && origin_url.is_none() {
+        if top && safe {
+            SiteContext::CrossSiteTopLevelSafe
+        } else {
+            SiteContext::CrossSite
+        }
+    } else {
+        site_context(origin_url, &req.url, top, safe)
+    };
+    (ctx, ancestor)
 }
 
 fn cookie_partition_cross_site(request: &Request, url: &Url) -> bool {
@@ -748,7 +815,8 @@ fn own_headers(received: &HeaderMap) -> HeaderMap {
         if own != value.as_bytes() {
             continue;
         }
-        // SAFETY: `own` holds the bytes of `value`, a valid header value.
+        // SAFETY: `own` holds the bytes of `value`, which hyper built from a parsed header (no NUL, CR or LF;
+        // vendor/httparse also lets other C0 controls through, which `HeaderValue::from_bytes` would refuse).
         let mut own = unsafe { HeaderValue::from_maybe_shared_unchecked(own) };
         own.set_sensitive(value.is_sensitive());
         *value = own;
@@ -846,6 +914,9 @@ impl NetClient {
             basic_auth_stored: std::sync::atomic::AtomicBool::new(false),
             client_hints: Mutex::default(),
             prefetch_clears: Mutex::default(),
+            clear_storage: Mutex::default(),
+            dbsc: Mutex::default(),
+            dbsc_active: std::sync::atomic::AtomicBool::new(false),
             epoch: Instant::now(),
             ignore_certificate_errors: std::sync::atomic::AtomicBool::new(false),
             proxy,
@@ -885,12 +956,27 @@ impl NetClient {
     /// URL the user has any cookie for, as its credential-less response would stand in for the
     /// logged-in page).
     pub fn has_cookies_for(&self, url: &Url) -> bool {
+        // Stored Basic credentials for the URL count as well: a navigation would send them, so a
+        // credential-less response must not stand in for it.
+        if self.inner.shared.basic_auth_stored.load(std::sync::atomic::Ordering::Relaxed)
+            && self.inner.shared.basic_auth.lock().unwrap().knows(url)
+        {
+            return true;
+        }
         let mut jar = self.inner.cookies.lock().unwrap();
         if jar.is_empty() {
             return false;
         }
         let partition = crate::cookies::partition_key(url);
         jar.header_for_context(url, SiteContext::SameSite, crate::cookies::now_secs(), partition.as_deref(), false).is_some()
+    }
+    /// The `Cookie` header a same-site navigation to `url` would send now (`None`: none): what a
+    /// prerender is compared against at activation, so a cookie added, changed or removed since
+    /// (a logout elsewhere, `Clear-Site-Data: "cookies"`) is seen whatever its attributes.
+    pub fn cookie_fingerprint(&self, url: &Url) -> Option<String> {
+        let mut jar = self.inner.cookies.lock().unwrap();
+        let partition = crate::cookies::partition_key(url);
+        jar.header_for_context(url, SiteContext::SameSite, crate::cookies::now_secs(), partition.as_deref(), false)
     }
     /// Stores the cookies a cross-site prefetch's responses carried (`Request::deferred_cookies`),
     /// as the responses' own hops would have: a navigation uses the prefetch.
@@ -968,6 +1054,17 @@ impl NetClient {
     /// ([`crate::nel::ReportingSink`]); `None`: neither is looked at.
     pub fn set_reporting_sink(&self, sink: Option<Arc<dyn crate::nel::ReportingSink>>) {
         self.inner.shared.nel.set_sink(sink);
+    }
+    /// Where the origin (serialized) of a response with `Clear-Site-Data: "storage"` goes: the storage (Web
+    /// Storage, IndexedDB, Cache Storage, ...) is not the network layer's, so the embedder clears it. Called on
+    /// the network thread, before the response reaches its consumer; `None`: the type is ignored.
+    pub fn set_clear_storage_sink(&self, sink: Option<Arc<dyn Fn(&str) + Send + Sync>>) {
+        *self.inner.shared.clear_storage.lock().unwrap() = sink;
+    }
+    /// Where the key pairs of Device Bound Session Credentials come from; `None` (the default):
+    /// `Secure-Session-Registration` is ignored.
+    pub fn set_dbsc_keys(&self, keys: Option<Arc<dyn crate::dbsc::KeyFactory>>) {
+        self.inner.shared.dbsc.lock().unwrap_or_else(|e| e.into_inner()).keys = keys;
     }
     /// Network.clearBrowserCache: drops every HTTP cache entry of this context.
     pub fn clear_http_cache(&self) {
@@ -1480,7 +1577,13 @@ fn http_client(
     // HTTP/1 header names go out Title-Case (`Origin`, `Referer`, `X-Empty`), as Chrome writes them and as WPT's echo
     // handlers compare them (fetch/api/basic/request-headers-case, xhr/setrequestheader-*, xhr/open-referer). `http`
     // lowercases every `HeaderName`, so without this hyper writes `origin:`; HTTP/2 lowercases on the wire anyway.
-    Client::builder(TokioExecutor::new()).pool_idle_timeout(Duration::from_secs(30)).http1_title_case_headers(true).build(connector)
+    // hyper stops at 100 response headers ("message head is too large"); Chrome limits the head's bytes only, and WPT
+    // fetch/api/headers/header-values reads 254 echoed headers back. The head is still capped by the 400 KB buffer.
+    Client::builder(TokioExecutor::new())
+        .pool_idle_timeout(Duration::from_secs(30))
+        .http1_title_case_headers(true)
+        .http1_max_headers(1024)
+        .build(connector)
 }
 
 /// Every client of the process, for [`suspend_for_fork`].
@@ -2087,10 +2190,41 @@ const SEC_FETCH_USER: header::HeaderName = header::HeaderName::from_static("sec-
 const SEC_PURPOSE: header::HeaderName = header::HeaderName::from_static("sec-purpose");
 const SEC_SPECULATION_TAGS: header::HeaderName = header::HeaderName::from_static("sec-speculation-tags");
 
+/// FedCM "set the login status": the header counts in the response to a top-level navigation, or to a
+/// request of a document that is same-site with the top-level one and has no cross-site ancestor (a
+/// cross-site frame, or a subresource of one, cannot change what another site's login status is).
+fn login_status_allowed(req: &Request, url: &Url) -> bool {
+    // FedCM talks to https, and to a loopback host over http (a development IdP); never to `data:`, `file:` or the like.
+    let secure = match (url.scheme(), url.host()) {
+        ("https", Some(_)) => true,
+        ("http", Some(url::Host::Domain(d))) => d == "localhost" || d.ends_with(".localhost"),
+        ("http", Some(url::Host::Ipv4(a))) => a.is_loopback(),
+        ("http", Some(url::Host::Ipv6(a))) => a.is_loopback(),
+        _ => false,
+    };
+    // A credentialless document's requests, and a speculative prefetch's, are not the user's own: no login status.
+    if !secure || req.cross_site_ancestor || req.defaults.ephemeral_cookies.is_some() || req.cross_site_prefetch {
+        return false;
+    }
+    match req.destination {
+        Destination::Document => true,
+        // A nested navigation (frame, fenced frame, object, embed) is not the top-level one.
+        Destination::Iframe | Destination::Object | Destination::Embed => false,
+        _ => req.top_level_site.is_some() && req.top_level_site == crate::cookies::partition_key(url),
+    }
+}
+
 /// The `Sec-Fetch-Site` relation of one hop: to the requesting document's
 /// origin, else (a navigation a document started) its referrer, else none
 /// (one the browser or automation started).
 fn hop_site(req: &Request, origin_url: Option<&Url>) -> FetchSite {
+    // A FedCM request the browser makes for a document under a cross-site ancestor is cross-site for the IdP
+    // whatever its origin is (the ID assertion POST names the relying party's origin in `Origin`, which can be
+    // the IdP's own): it carries no `SameSite=Lax` cookie either (fedcm.rs `fetch`), and `Sec-Fetch-Site` must not
+    // tell the IdP it is a same-origin request when the cookies were kept back as for a cross-site one.
+    if req.destination == Destination::WebIdentity && req.cross_site_ancestor {
+        return FetchSite::CrossSite;
+    }
     match (&req.origin, &req.referrer) {
         (Some(_), _) => FetchSite::of(origin_url, &req.url),
         (None, Some(referrer)) => FetchSite::of(Some(referrer), &req.url),
@@ -2288,6 +2422,8 @@ impl Io {
         mut staged: Option<Staged>,
     ) -> Result<(), NetError> {
         let origin_url = req.origin.as_deref().and_then(|o| Url::parse(o).ok());
+        // The requesting frame's site, before a cross-origin redirect taints `req.origin`.
+        let initiator_site = origin_url.as_ref().and_then(crate::cookies::partition_key);
         let max_body = req.max_body.unwrap_or(self.shared.config.max_body);
         if let Some(report) = req.defaults.corp_report.as_mut() {
             report.first_url.get_or_insert_with(|| req.url.clone());
@@ -2305,6 +2441,11 @@ impl Io {
         let mut no_cors_opaque = false;
         let mut unconditional = false; // a 304 no longer matched its entry: refetch without validators
         let mut pause_response: Option<RequestInfo> = None; // set by `PauseResponse`: the final hop's response is paused
+        // Client Hints "Critical-CH": the origins whose response already restarted this navigation (one
+        // restart per origin, so a response that keeps naming hints the request lacks cannot loop).
+        let mut critical_restarts: Vec<String> = Vec::new();
+        // Set by a restart: the next pass is the same request again, not a new one to announce to observers.
+        let mut restarted = false;
 
         // Resource Timing's TAO check runs against the requesting document's
         // origin. An iframe's navigation is checked against its parent, as
@@ -2323,7 +2464,7 @@ impl Io {
                 // Authorization belongs to this response. Local or intercepted
                 // responses must not inherit a grant from a preceding hop.
                 t.timing_allow_checked = false;
-                t.fetch_start = if redirects == 0 { t.start } else { Some(Instant::now()) };
+                t.fetch_start = if redirects == 0 && critical_restarts.is_empty() { t.start } else { Some(Instant::now()) };
                 t.connection = None;
                 t.request_start = None;
                 t.response_start = None;
@@ -2366,6 +2507,36 @@ impl Io {
                     None,
                 ),
             };
+            // Device Bound Session Credentials: a session whose bound cookie is missing holds this
+            // request until its refresh ran (§8.5), then the cookies are chosen again.
+            if decided.is_none()
+                && self.shared.dbsc_active.load(Ordering::Relaxed)
+                && matches!(req.url.scheme(), "http" | "https")
+                && includes_credentials(req.hop_credentials(basic_tainting), basic_tainting)
+                && !req.cross_site_prefetch
+                && req.defaults.ephemeral_cookies.is_none()
+                && !req.headers.contains_key(header::COOKIE)
+                && !cookies_blocked(&req, &req.url)
+                && self.dbsc_refresh_hop(&req, origin_url.as_ref()).await
+            {
+                let fresh = self.shared.build_headers(
+                    &self.cookies,
+                    &req,
+                    referrer.referrer.as_ref(),
+                    origin_url.as_ref(),
+                    cors_cross,
+                    site,
+                    basic_tainting,
+                );
+                match fresh.get(header::COOKIE) {
+                    Some(v) => {
+                        headers.insert(header::COOKIE, v.clone());
+                    }
+                    None => {
+                        headers.remove(header::COOKIE);
+                    }
+                }
+            }
             let cache_mode = self.shared.cache_mode(&req, &mut headers);
             // The request as sent, made for each consumer (the observers here,
             // an interceptor below) instead of copied for both up front.
@@ -2378,7 +2549,7 @@ impl Io {
                 frame_id: req.frame_id.clone(),
                 loader_id: req.loader_id.clone(),
             };
-            if decided.is_none() {
+            if decided.is_none() && !std::mem::take(&mut restarted) {
                 self.shared.emit(NetEvent::RequestWillBeSent {
                     id,
                     request: Box::new(info(&headers)),
@@ -2421,7 +2592,8 @@ impl Io {
             }
             // Fetch "main fetch": a no-cors request that is not same-origin with basic tainting
             // may only follow redirects (`redirect: "manual"` would expose an opaque redirect).
-            if req.mode == RequestMode::NoCors && !basic_tainting && req.redirect != RedirectMode::Follow {
+            // (A FedCM request is the browser's own: nothing of its response reaches a page, and it never follows a redirect.)
+            if req.mode == RequestMode::NoCors && !basic_tainting && req.redirect != RedirectMode::Follow && req.destination != Destination::WebIdentity {
                 return Err(NetError::Cors("Cross-origin no-cors request whose redirect mode is not follow".into()));
             }
 
@@ -2532,7 +2704,12 @@ impl Io {
             // A response to be paused is neither served from nor stored in it.
             // A cross-site speculation prefetch (made without the user's credentials) neither
             // reads nor writes it: its response must not answer another request.
+            // Fetch "HTTP cache partitions": the top-level site and the requesting frame's site this
+            // hop was made under (`cache_partition`). Without both the request neither reads nor
+            // fills the cache: an unknown site must not be one bucket for every document that has none.
+            let partition = cache_partition(&req, &url, initiator_site.as_deref());
             let cacheable = method == Method::GET
+                && partition.is_some()
                 && !req.cross_site_prefetch
                 && body.is_none()
                 && !headers.contains_key(header::RANGE)
@@ -2554,8 +2731,14 @@ impl Io {
             // A stored redirect: followed below as a network one would be.
             let mut cached_redirect = None;
             if cacheable {
-                let lookup =
-                    self.shared.cache.lock().unwrap().lookup(&url, &headers, credentialed, cache_mode, request_time);
+                let lookup = self.shared.cache.lock().unwrap().lookup(
+                    partition.as_deref(),
+                    &url,
+                    &headers,
+                    credentialed,
+                    cache_mode,
+                    request_time,
+                );
                 match lookup {
                     crate::cache::Lookup::Hit(cached) if cached.status.is_redirection() => {
                         cached_redirect = Some(cached);
@@ -2569,7 +2752,7 @@ impl Io {
                     crate::cache::Lookup::StaleWhileRevalidate(cached) => {
                         // RFC 5861: served stale, revalidated in the background.
                         let cookies = includes_credentials(req.hop_credentials(basic_tainting), basic_tainting);
-                        self.revalidate_in_background(&req, &url, &headers, &cached, credentialed, cookies);
+                        self.revalidate_in_background(&req, &url, &headers, &cached, partition.as_deref(), credentialed, cookies);
                         crate::timing::note_timing_allow(&url, &cached.headers, timing_origin.as_deref());
                         let hop = Hop { cors_cross, same_origin: basic_tainting, redirected: redirects > 0 };
                         return self.serve_cached(id, &req, sink, &url, cached, hop, true, 0);
@@ -2667,7 +2850,7 @@ impl Io {
                 .as_ref()
                 .filter(|_| cacheable && crate::cache::shared_request_eligible(&headers));
             if let (Some(store), None) = (shared_assets, revalidating.as_ref()) {
-                let lookup = store.with(|c| c.lookup(&url, &headers, credentialed, cache_mode, request_time));
+                let lookup = store.with(|c| c.lookup(None, &url, &headers, credentialed, cache_mode, request_time));
                 if let crate::cache::Lookup::Hit(cached) = lookup {
                     crate::timing::note_timing_allow(&url, &cached.headers, timing_origin.as_deref());
                     let hop = Hop { cors_cross, same_origin: basic_tainting, redirected: redirects > 0 };
@@ -2676,6 +2859,21 @@ impl Io {
             }
             if cache_mode == CacheMode::OnlyIfCached && revalidating.is_none() {
                 return Err(NetError::Other("net::ERR_CACHE_MISS".into()));
+            }
+            // RFC 9111 §5.2.1.7: a request that asks for a stored response only (`Cache-Control:
+            // only-if-cached`, as opposed to the Fetch cache mode above) that the cache cannot answer
+            // as it is (nothing stored, or stale: it may not be revalidated) gets a 504.
+            if cacheable && crate::cache::Directives::parse(&headers, true).only_if_cached {
+                let hop = Hop { cors_cross, same_origin: basic_tainting, redirected: redirects > 0 };
+                let cached = crate::cache::Cached {
+                    id: 0,
+                    status: StatusCode::GATEWAY_TIMEOUT,
+                    headers: HeaderMap::new(),
+                    body: Bytes::new(),
+                    protocol: Version::HTTP_11,
+                    encoded_len: 0,
+                };
+                return self.serve_cached(id, &req, sink, &url, cached, hop, false, 0);
             }
 
             let permit = self.origin_semaphore(&url).acquire_owned().await;
@@ -2692,6 +2890,9 @@ impl Io {
                         && self.shared.basic_auth.lock().unwrap().knows(&url)));
             // The credentials a retry sent: stored once the server accepts them.
             let mut basic_sent: Option<(String, HeaderValue)> = None;
+            // Client Hints "Critical-CH": the hints the origin had enabled when this navigation request was made.
+            let hints_before = (req.destination == Destination::Document)
+                .then(|| self.shared.client_hints.lock().unwrap().hints_of(&url));
             let resp = loop {
                 // Ordinary traffic does not need retry copies of the header map.
                 let sent = if auth_interceptor.is_some() || basic_retry {
@@ -2879,7 +3080,11 @@ impl Io {
             }
             // pyro: the same decision as the cookies sent (`includes_credentials`): a tainted hop
             // (a no-cors chain that went through another origin) neither sends nor stores.
-            self.store_cookies(&req, &url, &resp_headers, includes_credentials(req.hop_credentials(basic_tainting), basic_tainting));
+            let stores_cookies = includes_credentials(req.hop_credentials(basic_tainting), basic_tainting);
+            self.store_cookies(&req, &url, &resp_headers, stores_cookies);
+            // Device Bound Session Credentials: a registration, a pushed challenge, or the end of
+            // sessions (`Clear-Site-Data`) in this response.
+            self.dbsc_response(&req, &url, &resp_headers, stores_cookies).await;
             // Network Error Logging: this exchange (each redirect hop and each revalidation is one) is reported
             // when a policy of the origin asks for it; its `Report-To` and `NEL` headers count first. A response
             // the HTTP cache serves never gets here.
@@ -2893,19 +3098,50 @@ impl Io {
                     crate::nel::Outcome::Response { status: status.as_u16(), protocol },
                 );
             }
+            // FedCM login status (https://w3c-fedid.github.io/FedCM/#idp-login-status-header): an IdP's `Set-Login`.
+            if let Some(value) = resp_headers.get("set-login").and_then(|v| v.to_str().ok()) {
+                if login_status_allowed(&req, &url) {
+                    self.shared.nel.set_login(&url, value);
+                }
+            }
             // Client Hints: a top-level document's `Accept-CH` (a redirect's too) replaces the origin's
             // set; `Clear-Site-Data` clears it from a navigation or a same-origin fetch, not a subframe's.
             self.shared.client_hints.lock().unwrap().response(
                 &url,
                 &resp_headers,
-                req.destination == Destination::Document,
+                // A cross-site prefetch's response persists nothing (it is no navigation the user made yet).
+                req.destination == Destination::Document && !req.cross_site_prefetch,
                 basic_tainting && req.destination != Destination::Iframe,
             );
+            // Client Hints "Critical-CH" (a navigation's response, a redirect's included, with a safe method): hints it
+            // names as critical that its origin has just enabled and the request lacked make the agent send the request
+            // again, once per origin, with them (the first response is dropped; its cookies were stored above).
+            let safe_method = |m: &Method| matches!(*m, Method::GET | Method::HEAD | Method::OPTIONS | Method::TRACE);
+            if let (Some(before), true) = (&hints_before, safe_method(&method) && safe_method(&req.method) && !req.cross_site_prefetch) {
+                let origin = url.origin().ascii_serialization();
+                if !critical_restarts.contains(&origin) {
+                    let default_agent = req.defaults.user_agent.is_none()
+                        && self.shared.settings.lock().unwrap().user_agent.is_none()
+                        && req.defaults.client_hints.is_none();
+                    let denied = req.defaults.ch_denied.as_deref().map_or(&[][..], |v| v.as_slice());
+                    let restart = !req.defaults.no_accept_ch
+                        && self.shared.client_hints.lock().unwrap().critical_restart(&url, &resp_headers, before, default_agent, denied);
+                    if restart {
+                        critical_restarts.push(origin);
+                        crate::timing::note(|t| t.critical_ch_restart = Some(Instant::now()));
+                        // The dropped response's body is not read (the connection goes with it).
+                        drop(resp);
+                        drop(permit);
+                        restarted = true;
+                        continue;
+                    }
+                }
+            }
             let response_time = wall_time();
             if !matches!(method, Method::GET | Method::HEAD | Method::OPTIONS | Method::TRACE)
                 && (status.is_success() || status.is_redirection())
             {
-                self.invalidate_after_unsafe(&url, &resp_headers);
+                self.invalidate_after_unsafe(partition.as_deref(), &url, &resp_headers);
             }
             if status == StatusCode::NOT_MODIFIED {
                 if let Some(cached) = revalidating.take() {
@@ -2924,6 +3160,8 @@ impl Io {
                         Some(updated) => {
                             crate::timing::note_timing_allow(&url, &updated.headers, timing_origin.as_deref());
                             let hop = Hop { cors_cross, same_origin: basic_tainting, redirected: redirects > 0 };
+                            // Resource Timing: a revalidated response is delivered "cache".
+                            crate::timing::note(|t| t.revalidated = true);
                             return self.serve_cached(id, &req, sink, &url, updated, hop, false, 0);
                         }
                         None => {
@@ -2950,7 +3188,7 @@ impl Io {
                 if let Some(sent) = sent.as_ref() {
                     let mut cache = self.shared.cache.lock().unwrap();
                     if cache.storable(status, &resp_headers, sent, cache_mode) {
-                        cache.insert(&url, sent, credentialed, status, &resp_headers, Bytes::new(), request_time, response_time, protocol);
+                        cache.insert(partition.as_deref(), &url, sent, credentialed, status, &resp_headers, Bytes::new(), request_time, response_time, protocol, 0);
                     }
                 }
                 // The redirect mode decides with or without a `Location`: only "follow" needs one.
@@ -3096,12 +3334,62 @@ impl Io {
             // 200 to a GET without a range, from a potentially trustworthy URL,
             // with Use-As-Dictionary registers its whole decoded body as one.
             let clear = crate::dictionary::clear_site_data(&resp_headers);
-            if clear.cache || clear.cookies {
+            // Never for a speculation-rules prefetch (as for cookies and storage below): a page that merely lists a
+            // victim's URL in a prefetch rule must not make the victim's response wipe the victim's cache.
+            let speculative = req.cross_site_prefetch || req.headers.contains_key(SEC_PURPOSE);
+            if (clear.cache || clear.cookies) && !speculative {
                 self.shared.dictionaries.lock().unwrap().clear_origin(&url);
             }
             // Clear-Site-Data "cache": the origin's responses in the HTTP cache go too.
-            if clear.cache {
+            if clear.cache && !speculative {
                 self.shared.cache.lock().unwrap().clear_origin(&url);
+            }
+            // Clear-Site-Data "cookies" and "storage" (https://w3c.github.io/webappsec-clear-site-data/): only for a
+            // response from a potentially trustworthy URL, and only to a request that carries credentials, as the
+            // cookies it stored are (a credential-less or tainted request cannot make the user agent forget what
+            // the origin has under credentials; a cookie-blocked third party has no access to them either).
+            // The jar was written with this response's own Set-Cookie headers just above, so a cookie set by the
+            // same response goes too, whatever the header order.
+            // Never for a speculation-rules prefetch (any `Sec-Purpose`, same-site or not, on any hop): nobody
+            // navigated to it, so a page that merely lists a victim's URL in a prefetch rule could otherwise make
+            // the victim's response wipe the victim's cookies and storage (`/logout` style endpoints).
+            // A cross-site request (a third-party subresource or frame) is in a partition of its own in Chrome and
+            // clears only that partition's data, never the origin's unpartitioned data (WPT
+            // clear-site-data/no-cors-fetch-window): so it removes the cookies partitioned under its top-level
+            // site, and no storage at all (web storage here is not partitioned, so there is nothing of the
+            // partition to clear without taking the first party's).
+            if (clear.cookies || clear.storage)
+                && !req.cross_site_prefetch
+                && !req.headers.contains_key(SEC_PURPOSE)
+                && crate::cookies::is_trustworthy(&url)
+                && includes_credentials(req.hop_credentials(basic_tainting), basic_tainting)
+                && !cookies_blocked(&req, &url)
+            {
+                // Chrome (observed with a same-site sibling subdomain and with a cross-site iframe, both of a top-level
+                // page whose own origin they request): the partition cleared is (response origin, the request's
+                // top-level site); the initiator's origin and the cross-site-ancestor bit are not part of it. So a
+                // request is "cross-site" here when its top-level site is not the response's site; a same-site
+                // cross-origin initiator, or a cross-site frame inside the response site's own page, is first party.
+                let cross_site = req.destination != Destination::Document
+                    && req.top_level_site.as_deref().is_some_and(|top| crate::cookies::partition_key(&url).as_deref() != Some(top));
+                if clear.cookies {
+                    let partition = request_cookie_partition(&req, &url).map(Cow::into_owned);
+                    let only = cross_site.then_some(partition.as_deref().unwrap_or(""));
+                    jar_of(&req, &self.cookies).lock().unwrap().delete_for_host(&url, only);
+                }
+                // (A credentialless context keeps its cookies in an ephemeral jar and its storage in partitions
+                // this sink cannot name: it clears neither the persistent context's origin storage.)
+                // Device Bound Session Credentials end with the data they protect, under the same conditions
+                // as the origin's own (not a third-party partition's, not a credentialless context's).
+                if !cross_site && req.defaults.ephemeral_cookies.is_none() && self.shared.dbsc_active.load(Ordering::Relaxed) {
+                    self.dbsc_end_sessions(&url, clear.cookies, clear.storage);
+                }
+                if clear.storage && !cross_site && req.defaults.ephemeral_cookies.is_none() {
+                    let sink = self.shared.clear_storage.lock().unwrap().clone();
+                    if let Some(sink) = sink {
+                        sink(&url.origin().ascii_serialization());
+                    }
+                }
             }
             if clear.prefetch_cache {
                 let mut clears = self.shared.prefetch_clears.lock().unwrap();
@@ -3256,10 +3544,10 @@ impl Io {
                     if chunks.len() == 1 { chunks.into_iter().next().unwrap() } else { Bytes::from(chunks.concat()) };
                 if let Some(response) = store {
                     let mut cache = self.shared.cache.lock().unwrap();
-                    cache.insert(&url, sent, credentialed, status, &response, body.clone(), request_time, response_time, protocol);
+                    cache.insert(partition.as_deref(), &url, sent, credentialed, status, &response, body.clone(), request_time, response_time, protocol, encoded);
                 }
                 if let (Some(s), Some(response)) = (shared_store, shared_response) {
-                    s.with(|c| c.insert(&url, sent, credentialed, status, &response, body, request_time, response_time, protocol));
+                    s.with(|c| c.insert(None, &url, sent, credentialed, status, &response, body, request_time, response_time, protocol, encoded));
                 }
             }
             self.shared.emit(NetEvent::LoadingFinished { id, encoded_len: encoded, timestamp: self.shared.now() });
@@ -3270,7 +3558,7 @@ impl Io {
 
     /// RFC 9111 §4.4: a non-error response to an unsafe method invalidates the
     /// target URI, and same-origin Location / Content-Location targets.
-    fn invalidate_after_unsafe(&self, url: &Url, headers: &HeaderMap) {
+    fn invalidate_after_unsafe(&self, partition: Option<&str>, url: &Url, headers: &HeaderMap) {
         let mut targets = vec![url.clone()];
         for name in [header::LOCATION, header::CONTENT_LOCATION] {
             if let Some(target) = headers.get(name).and_then(|v| v.to_str().ok()).and_then(|v| url.join(v).ok()) {
@@ -3281,11 +3569,11 @@ impl Io {
         }
         let mut cache = self.shared.cache.lock().unwrap();
         for target in &targets {
-            cache.invalidate(target);
+            cache.invalidate(partition, target);
         }
         drop(cache);
         if let Some(s) = &self.shared.config.shared_asset_cache {
-            s.with(|c| targets.iter().for_each(|t| c.invalidate(t)));
+            s.with(|c| targets.iter().for_each(|t| c.invalidate(None, t)));
         }
     }
 
@@ -3299,6 +3587,7 @@ impl Io {
         url: &Url,
         sent: &HeaderMap,
         cached: &crate::cache::Cached,
+        partition: Option<&str>,
         credentialed: bool,
         cookies: bool,
     ) {
@@ -3312,6 +3601,7 @@ impl Io {
             conditional.insert(name, value);
         }
         let (req, url, sent, cached_id) = (req.clone(), url.clone(), sent.clone(), cached.id);
+        let partition = partition.map(str::to_owned);
         tokio::task::spawn_local(async move {
             let revalidation = async {
                 let request_time = wall_time();
@@ -3341,7 +3631,10 @@ impl Io {
                     .and_then(|v| io.shared.dictionaries.lock().unwrap().by_header(v));
                 let Ok(body) = read_whole_body(resp, encoding.as_deref(), offered.as_ref(), max_entry).await else { return };
                 let mut cache = io.shared.cache.lock().unwrap();
+                // (Its wire size is not tracked here: the decoded one stands for it.)
+                let encoded_len = body.len() as u64;
                 cache.insert(
+                    partition.as_deref(),
                     &url,
                     &sent,
                     credentialed,
@@ -3351,6 +3644,7 @@ impl Io {
                     request_time,
                     response_time,
                     protocol,
+                    encoded_len,
                 );
             };
             revalidation.await;
@@ -3388,6 +3682,9 @@ impl Io {
             return Err(NetError::TooLarge);
         }
         crate::timing::served_locally();
+        // Resource Timing reports the size the body had on the wire when it was stored.
+        let stored = cached.encoded_len;
+        crate::timing::note(|t| t.stored_encoded_len = Some(stored));
         let mut head = self.head(url, cached.status, cached.headers, kind, hop.redirected).over(cached.protocol);
         head.from_cache = from_cache;
         self.shared.emit(NetEvent::ResponseReceived {
@@ -3658,7 +3955,12 @@ pub fn corp_check(req: &Request, url: &Url, headers: &HeaderMap) -> Result<(), N
     let violation = |report: &CorpReport, report_only| CorpViolation {
         kind: "corp",
         blocked_url: report.first_url.as_ref().unwrap_or(&req.url).as_str().to_owned(),
-        destination: Some(crate::referrer::fetch_dest(req.destination)),
+        // The report body carries the Fetch request destination (HTML § 7.1.4), where a fetch(),
+        // XHR or EventSource has the empty string; `Sec-Fetch-Dest`'s "empty" is only the header's word.
+        destination: Some(match crate::referrer::fetch_dest(req.destination) {
+            "empty" => "",
+            destination => destination,
+        }),
         report_only,
     };
     if let Some(report) = report.filter(|r| r.report_only != EmbedderPolicy::UnsafeNone) {

@@ -8,7 +8,7 @@
 (structuredCloneFactory) => {
   const getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor, defineProperty = Object.defineProperty;
   const create = Object.create, setPrototypeOf = Object.setPrototypeOf, getPrototypeOf = Object.getPrototypeOf;
-  const freeze = Object.freeze, ownKeys = Reflect.ownKeys, apply = Reflect.apply;
+  const freeze = Object.freeze, ownKeys = Reflect.ownKeys, apply = Reflect.apply, reflectConstruct = Reflect.construct;
   const symbolIterator = Symbol.iterator, toStringTag = Symbol.toStringTag, symbolUnscopables = Symbol.unscopables;
   const symbolToPrimitive = Symbol.toPrimitive, objectValueOf = Object.prototype.valueOf;
   const TypeError_ = TypeError, RangeError_ = RangeError, String_ = String, isFinite_ = Number.isFinite;
@@ -431,6 +431,39 @@
     return [hook, install];
   };
 
+  const NativeModule = typeof WebAssembly === 'object' && WebAssembly !== null ? WebAssembly.Module : undefined;
+  // WebAssembly.Module is serializable (HTML "serializable objects", WebAssembly Web API
+  // "serialization"): JavaScriptCore keeps no copy of a module's bytes, so every module a
+  // realm makes (compile, instantiate's `module`, the constructor) is recorded here with a copy
+  // of the bytes it was made from, out of reach of page script. The clone and the wire
+  // format (structured_clone.rs, `wasmModules`) read them back and make a module from them
+  // in the receiving realm: a new object each time, never the same one.
+  const modules = new WeakMap();
+  // A copy of the bytes of a BufferSource, `undefined` for anything else.
+  const sourceBytes = (value) => {
+    try {
+      const view = viewBytes(value);
+      if (view !== null) return new Uint8Array_(view);
+      if (value === null || typeof value !== 'object') return undefined;
+      apply(bufferLength, value, []);
+      return new Uint8Array_(new Uint8Array_(value));
+    } catch (_) { return undefined; }
+  };
+  const track = (module, bytes) => {
+    // (A module over 64 MiB is not recorded, so it cannot be cloned either: the record is a second copy of its bytes.)
+    if (bytes !== undefined && bytes.length <= 64 * 1024 * 1024 && module !== null && typeof module === 'object') apply(weakMapSet, modules, [module, bytes]);
+    return module;
+  };
+  const tracker = {
+    __proto__: null,
+    // The bytes the module was made from (a Uint8Array), or undefined.
+    bytesOf: (module) => (module !== null && typeof module === 'object' ? apply(weakMapGet, modules, [module]) : undefined),
+    // A new module of `bytes` (a Uint8Array nothing else holds), made with the realm's own native constructor.
+    // (Cluster-internal: the receiving realm is in the sender's agent cluster, checked at delivery, so this does not
+    // go through the wasm CSP gate a script's own compile does.)
+    make: (bytes) => track(reflectConstruct(NativeModule, [bytes]), bytes),
+  };
+
   // fetch.rs `install_wasm_streaming`: WebAssembly.compileStreaming and
   // instantiateStreaming (WebAssembly Web API), which JavaScriptCore leaves to
   // its host (JSAPIGlobalObject's method table has no compileStreaming hook,
@@ -471,6 +504,23 @@
       try { apply(bufferLength, value, []); return true; } catch (_) { return false; }
     };
 
+    // `compile` and `instantiate` as they record the modules they make.
+    const tracking = {
+      compile() {
+        const bytes = sourceBytes(arguments[0]);
+        const promise = apply(compile, this, arguments);
+        return bytes === undefined ? promise : apply(then, promise, [(module) => track(module, bytes)]);
+      },
+      instantiate() {
+        const bytes = sourceBytes(arguments[0]);
+        const promise = apply(instantiate, this, arguments);
+        return bytes === undefined ? promise : apply(then, promise, [(result) => {
+          if (result !== null && typeof result === 'object') track(result.module, bytes);
+          return result;
+        }]);
+      },
+    };
+
     if (!('compileStreaming' in wasm)) {
       // Spec: "a promise resolved with source", then the response's bytes.
       const bytesOf = (source, method) =>
@@ -479,14 +529,14 @@
         compileStreaming(source, options) {
           if (blocked()) return rejection('WebAssembly.compileStreaming()');
           return apply(then, bytesOf(source, 'compileStreaming'),
-            [bytes => apply(compile, wasm, options === undefined ? [bytes] : [bytes, options])]);
+            [bytes => apply(tracking.compile, wasm, options === undefined ? [bytes] : [bytes, options])]);
         },
         instantiateStreaming(source, importObject, options) {
           if (blocked()) return rejection('WebAssembly.instantiateStreaming()');
           if (importObject !== undefined && (importObject === null || (typeof importObject !== 'object' && typeof importObject !== 'function')))
             return new Promise_((_, reject) => reject(new TypeError_("Failed to execute 'instantiateStreaming' on 'WebAssembly': Argument 1 must be an object")));
           return apply(then, bytesOf(source, 'instantiateStreaming'),
-            [bytes => apply(instantiate, wasm, options === undefined ? [bytes, importObject] : [bytes, importObject, options])]);
+            [bytes => apply(tracking.instantiate, wasm, options === undefined ? [bytes, importObject] : [bytes, importObject, options])]);
         },
       };
       for (const name of ['compileStreaming', 'instantiateStreaming']) {
@@ -506,52 +556,50 @@
       defineProperty(object, name, { __proto__: null, value: replacement, writable: own.writable, enumerable: own.enumerable, configurable: own.configurable });
       return true;
     };
-    return () => {
-      if (armed) return;
-      armed = true;
-      if (typeof compile === 'function') {
-        replace(wasm, 'compile', compile, {
-          compile() {
-            if (blocked()) return rejection('WebAssembly.compile()');
-            return apply(compile, this, arguments);
-          },
-        }.compile);
+    if (typeof compile === 'function') {
+      replace(wasm, 'compile', compile, {
+        compile() {
+          if (blocked()) return rejection('WebAssembly.compile()');
+          return apply(tracking.compile, this, arguments);
+        },
+      }.compile);
+    }
+    if (typeof instantiate === 'function') {
+      replace(wasm, 'instantiate', instantiate, {
+        instantiate(source, importObject) {
+          // (Anything else, a Module or a bad argument, goes to the native: its TypeErrors first.)
+          const imports = importObject === undefined
+            || (importObject !== null && (typeof importObject === 'object' || typeof importObject === 'function'));
+          if (imports && isBufferSource(source) && blocked()) return rejection('WebAssembly.instantiate()');
+          return apply(tracking.instantiate, this, arguments);
+        },
+      }.instantiate);
+    }
+    if (typeof Module === 'function') {
+      const prototype = Module.prototype;
+      const Gated = function (bytes) {
+        'use strict';
+        // Called without new: the native's TypeError.
+        if (new.target === undefined) return apply(Module, this, arguments);
+        if (blocked()) throw refusal('WebAssembly.Module()');
+        const copy = sourceBytes(arguments[0]);
+        return track(construct(Module, arguments, new.target), copy);
+      };
+      // The statics (exports, imports, customSections) and prototype, as
+      // the native has them, so instanceof and the IDL checks hold.
+      for (const key of ownKeys(Module)) {
+        if (key === 'length' || key === 'name') continue;
+        const descriptor = getOwnPropertyDescriptor(Module, key);
+        descriptor.__proto__ = null;
+        defineProperty(Gated, key, descriptor);
       }
-      if (typeof instantiate === 'function') {
-        replace(wasm, 'instantiate', instantiate, {
-          instantiate(source, importObject) {
-            // (Anything else, a Module or a bad argument, goes to the native: its TypeErrors first.)
-            const imports = importObject === undefined
-              || (importObject !== null && (typeof importObject === 'object' || typeof importObject === 'function'));
-            if (imports && isBufferSource(source) && blocked()) return rejection('WebAssembly.instantiate()');
-            return apply(instantiate, this, arguments);
-          },
-        }.instantiate);
+      if (replace(wasm, 'Module', Module, Gated) && prototype !== null && typeof prototype === 'object') {
+        const own = getOwnPropertyDescriptor(prototype, 'constructor');
+        if (own !== undefined && own.value === Module)
+          defineProperty(prototype, 'constructor', { __proto__: null, value: Gated, writable: own.writable, enumerable: own.enumerable, configurable: own.configurable });
       }
-      if (typeof Module === 'function') {
-        const prototype = Module.prototype;
-        const Gated = function (bytes) {
-          'use strict';
-          // Called without new: the native's TypeError.
-          if (new.target === undefined) return apply(Module, this, arguments);
-          if (blocked()) throw refusal('WebAssembly.Module()');
-          return construct(Module, arguments, new.target);
-        };
-        // The statics (exports, imports, customSections) and prototype, as
-        // the native has them, so instanceof and the IDL checks hold.
-        for (const key of ownKeys(Module)) {
-          if (key === 'length' || key === 'name') continue;
-          const descriptor = getOwnPropertyDescriptor(Module, key);
-          descriptor.__proto__ = null;
-          defineProperty(Gated, key, descriptor);
-        }
-        if (replace(wasm, 'Module', Module, Gated) && prototype !== null && typeof prototype === 'object') {
-          const own = getOwnPropertyDescriptor(prototype, 'constructor');
-          if (own !== undefined && own.value === Module)
-            defineProperty(prototype, 'constructor', { __proto__: null, value: Gated, writable: own.writable, enumerable: own.enumerable, configurable: own.configurable });
-        }
-      }
-    };
+    }
+    return () => { armed = true; };
   };
 
   // highlights.js: the realm's pristine Set and Map operations as functions of the receiver, and the
@@ -572,8 +620,24 @@
     });
   })();
 
+  // rtc_peer_connection.js: the realm's pristine FinalizationRegistry, as functions of the registry. The module is made
+  // on first use; a page that replaced `FinalizationRegistry` before then would otherwise be handed the callback that
+  // frees a peer connection's slot together with the state it frees (and so lift the cap on live connections).
+  const rtcPrimitives = (() => {
+    const R = typeof FinalizationRegistry === 'function' ? FinalizationRegistry : null;
+    if (!R) return freeze({ __proto__: null, newRegistry: null });
+    const register = R.prototype.register, unregister = R.prototype.unregister;
+    return freeze({
+      __proto__: null,
+      newRegistry: (f) => new R(f),
+      register: (self, target, held) => { apply(register, self, [target, held, held]); },
+      unregister: (self, held) => { apply(unregister, self, [held]); },
+    });
+  })();
+
   return {
     highlightPrimitives,
+    rtcPrimitives,
     blobParts,
     encoding: { __proto__: null, viewBytes, encodeIntoCapacity, fixedByteView, privateDecoderView, chunkTransferList, copyChunkInput, copyChunkTo, webIdlNumber: value => +value },
     mutationOptions,
@@ -586,7 +650,7 @@
       const descriptor = getOwnPropertyDescriptor({ get canConstructInDedicatedWorker() { return false; } }, 'canConstructInDedicatedWorker');
       defineProperty(constructor, 'canConstructInDedicatedWorker', descriptor);
     },
-    structuredClone: structuredCloneFactory,
+    structuredClone: (guard, fail, domException) => structuredCloneFactory(guard, fail, domException, tracker),
     wasmStreaming,
     // Element's own [Unscopable] `slot` (DOM) joins ChildNode's and ParentNode's.
     unscopables: [unscopable([...child, ...parent, 'slot']), unscopable(child), unscopable(child), unscopable([...parent, 'fullscreen']), unscopable(parent)],

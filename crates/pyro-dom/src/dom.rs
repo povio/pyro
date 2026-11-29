@@ -236,6 +236,9 @@ pub struct Dom {
     /// Bumped whenever a document's viewport `<meta>` changes
     /// (`Dom::viewport_meta_version`).
     pub(crate) viewport_meta_version: u64,
+    /// `document.write` is feeding the parser right now: a Delegate-CH `<meta>` it inserts is not trusted
+    /// (`Dom::note_client_hints_meta`).
+    pub(crate) parsing_written: bool,
     /// An `<audio>` or `<video>` element was created; until then no
     /// mutation looks for media load triggers (`media_element`).
     pub(crate) media_seen: bool,
@@ -307,6 +310,11 @@ pub struct Dom {
     pub(crate) mutation: MutationState,
     /// Ranges to adjust on mutation (`crate::live_range`); empty when none exists.
     pub(crate) live_ranges: Vec<std::rc::Weak<crate::live_range::LiveRange>>,
+    /// pyro: the document selection's live range, which `content-visibility: auto` relevance
+    /// follows (`crate::live_range`), and whether the layout engine asks for its changes to be
+    /// journaled (it tracks such an element: otherwise a selection change costs no sync).
+    pub(crate) selection_hint: Option<std::rc::Weak<crate::live_range::LiveRange>>,
+    pub(crate) selection_tracked: std::cell::Cell<bool>,
     /// Only controls with registered ranges have an entry. Weak references
     /// let unobserved ranges die independently of their control.
     pub(crate) value_ranges: rustc_hash::FxHashMap<u32, Vec<std::rc::Weak<crate::forms::OpaqueRange>>>,
@@ -342,6 +350,10 @@ pub struct Dom {
     /// Elements to try to upgrade to custom elements (see `crate::upgrade`).
     pub(crate) upgrades: crate::upgrade::UpgradeQueue,
     pub(crate) slot_state: crate::slots::SlotState,
+    /// Documents whose focused element was removed (the focus fixup rule) and that still owe a
+    /// `focusreset` event (whatwg/html#13050): the bindings fire it from the mutation observer
+    /// microtask. Any explicit focus update (`set_focused` changing the focus) cancels all of them.
+    pub(crate) focus_reset: Vec<u32>,
     pub(crate) events: crate::events::ListenerStore,
     pub(crate) resources: crate::script::ResourceQueue,
     pub(crate) iframes: crate::iframe::IframeQueue,
@@ -442,6 +454,7 @@ impl Dom {
             pending_inline_handlers: Vec::new(),
             base_seen: false,
             viewport_meta_version: 0,
+            parsing_written: false,
             media_seen: false,
             canvas_seen: false,
             drawable_canvas_seen: false,
@@ -450,6 +463,8 @@ impl Dom {
             media: Default::default(),
             mutation: MutationState::default(),
             live_ranges: Vec::new(),
+            selection_hint: None,
+            selection_tracked: std::cell::Cell::new(false),
             value_ranges: Default::default(),
             pending_input_value_attr: None,
             selectedcontent_seen: false,
@@ -463,6 +478,7 @@ impl Dom {
             creation_docs: Default::default(),
             upgrades: Default::default(),
             slot_state: Default::default(),
+            focus_reset: Vec::new(),
             events: Default::default(),
             resources: Default::default(),
             iframes: Default::default(),
@@ -1095,6 +1111,8 @@ impl Dom {
             responsive_embedding_policy: None,
             content_language: None,
             pragma_language: None,
+            client_hint_metas: Vec::new(),
+            scanned_client_hint_metas: Vec::new(),
         };
         let idx = self.alloc(NodeKind::Document(Box::new(data)), NIL);
         // A document owns itself, and is connected.
@@ -1217,6 +1235,81 @@ impl Dom {
         if let NodeKind::Document(d) = &mut self.n_mut(doc).kind {
             d.html_base.take();
         }
+    }
+
+    /// Client Hints Infrastructure, "Accept-CH" / "Delegate-CH" `<meta http-equiv>`: one the HTML
+    /// parser just inserted into the document tree is remembered for the document's requests
+    /// ([`Dom::client_hint_metas`]). One a script inserts or edits is not (Chrome ignores
+    /// `setAttribute`, `innerHTML` and the like: only the parser's, or the preload scanner's, count).
+    pub(crate) fn note_client_hints_meta(&mut self, idx: u32) {
+        let n = self.n(idx);
+        let Some(e) = n.element() else { return };
+        let delegate = match e.attr_local(&local_name!("http-equiv")) {
+            Some(v) if v.eq_ignore_ascii_case("accept-ch") => false,
+            Some(v) if v.eq_ignore_ascii_case("delegate-ch") => true,
+            _ => return,
+        };
+        // Chrome: an Accept-CH meta that `document.write` puts into the head counts (checked in Chrome 158), a
+        // Delegate-CH one does not (WPT meta-equiv-delegate-ch-injection).
+        if delegate && self.parsing_written {
+            return;
+        }
+        let Some(content) = e.attr_local(&local_name!("content")).map(Box::<str>::from) else { return };
+        let doc = n.owner_doc;
+        // A child of the document's `<head>`, made by the parser (not by a fragment parse a script ran).
+        let in_head = e.flags & element_flags::PARSER_INSERTED != 0 && self.doc_data(doc).head != NIL && n.parent == self.doc_data(doc).head;
+        if !in_head || !self.is_connected_idx(idx) {
+            return;
+        }
+        self.push_client_hint_meta(doc, delegate, content);
+    }
+
+    fn push_client_hint_meta(&mut self, doc: u32, delegate: bool, content: Box<str>) {
+        let metas = &mut self.doc_data_mut(doc).client_hint_metas;
+        if metas.len() < 16 && !metas.iter().any(|(d, c)| *d == delegate && *c == content) {
+            metas.push((delegate, content));
+        }
+    }
+
+    /// [`Dom::note_client_hints_meta`] for a `<meta>` the preload scanner found in markup the parser
+    /// has not reached yet (so the requests it starts now carry the hints). Provisional: once the parser
+    /// has reached `<body>` only the metas it inserted itself count ([`Dom::client_hint_metas`]), so a
+    /// scanned one that the parser then did not treat as a head meta (markup in the body) is dropped.
+    pub fn add_client_hint_meta(&mut self, doc: NodeId, delegate: bool, content: &str) {
+        let Ok(i) = self.check(doc) else { return };
+        let d = self.doc_data_mut(i);
+        if d.body == NIL && d.scanned_client_hint_metas.len() < 16 {
+            d.scanned_client_hint_metas.push((delegate, content.into()));
+        }
+    }
+
+    /// Marks the parser as being fed by `document.write` (returns what it was, to restore).
+    pub fn set_parsing_written(&mut self, on: bool) -> bool {
+        std::mem::replace(&mut self.parsing_written, on)
+    }
+
+    /// A cheap stamp of what [`Dom::client_hint_metas`] would return: changes whenever it does.
+    pub fn client_hint_metas_stamp(&self, doc: NodeId) -> (usize, usize) {
+        self.document_data(doc).map_or((0, 0), |d| {
+            (d.client_hint_metas.len(), if d.body == NIL { d.scanned_client_hint_metas.len() } else { usize::MAX })
+        })
+    }
+
+    /// The `<meta http-equiv="Accept-CH">` (`false`) and `"Delegate-CH"` (`true`) `content`s of `doc`
+    /// the parser inserted into its head, in order, and until the parser reaches `<body>` the ones the
+    /// preload scanner found ahead of it.
+    pub fn client_hint_metas(&self, doc: NodeId) -> Vec<(bool, Box<str>)> {
+        let Ok(d) = self.document_data(doc) else { return Vec::new() };
+        let mut out = d.client_hint_metas.clone();
+        if d.body == NIL {
+            for m in &d.scanned_client_hint_metas {
+                if !out.contains(m) {
+                    out.push(m.clone());
+                }
+            }
+        }
+        out.truncate(16);
+        out
     }
 
     pub(crate) fn is_html_meta(&self, idx: u32) -> bool {
@@ -3342,7 +3435,12 @@ impl Dom {
             if i == node {
                 break true;
             }
-            i = self.n(i).parent;
+            let p = self.n(i).parent;
+            // The top of a shadow tree continues at its host: removing the host removes the tree.
+            i = match &self.n(i).kind {
+                NodeKind::Fragment(f) if p == NIL && f.shadow.is_some() => f.host,
+                _ => p,
+            };
             if i == NIL {
                 break false;
             }
@@ -3353,7 +3451,37 @@ impl Dom {
         if let NodeKind::Document(d) = &mut self.n_mut(doc).kind {
             d.focused = NIL;
         }
+        // HTML focus fixup rule (whatwg/html#13050): the document is queued for `focusreset`;
+        // several resets before the event coalesce into one.
+        if !self.focus_reset.contains(&doc) {
+            self.focus_reset.push(doc);
+        }
+        // The post-callback hook must look: the reset rides the mutation observer microtask.
+        self.touch_hook();
         self.note(Change::Pseudo);
+    }
+
+    /// Queues `focusreset` for `doc`: its focused element is about to leave it and the script-level
+    /// removal blurred it first (Chromium's blur before removal), so the fixup rule finds nothing
+    /// focused when the node goes.
+    pub fn queue_focus_reset(&mut self, doc: NodeId) {
+        if let Ok(d) = self.check(doc) {
+            if !self.focus_reset.contains(&d) {
+                self.focus_reset.push(d);
+                self.touch_hook();
+            }
+        }
+    }
+
+    /// Whether a document's focused element was removed and its `focusreset` is still to be fired.
+    pub fn has_focus_resets(&self) -> bool {
+        !self.focus_reset.is_empty()
+    }
+
+    /// The documents to fire `focusreset` at, in removal order; cleared.
+    pub fn take_focus_resets(&mut self) -> Vec<NodeId> {
+        let docs = std::mem::take(&mut self.focus_reset);
+        docs.into_iter().map(|d| self.id_of(d)).collect()
     }
 
     /// Changes the node document of `node`'s inclusive descendants (incl.
@@ -3543,6 +3671,32 @@ impl Dom {
     }
     pub fn take_pending_inline_handlers(&mut self) -> Vec<NodeId> {
         std::mem::take(&mut self.pending_inline_handlers)
+    }
+
+    /// The pending entries whose node document is `doc`. One `Dom` holds the documents of every
+    /// frame of a page, each drained by its own window: an entry of another active document stays
+    /// queued for that one (taking the whole list would lose a child frame's handlers whenever
+    /// the parent drained first). Entries of a document that is not active (a template's inert
+    /// contents: adoption notes them again, in the document they move to) and of dead nodes go.
+    pub fn take_pending_inline_handlers_of(&mut self, doc: NodeId) -> Vec<NodeId> {
+        let pending = std::mem::take(&mut self.pending_inline_handlers);
+        let mut mine = Vec::new();
+        // A node is noted once per tree it entered (a fragment parse, then its adoption into the
+        // document): it must be checked and installed once, or an inline handler under CSP
+        // reports its violation twice.
+        let mut seen = std::collections::HashSet::new();
+        for id in pending {
+            if !seen.insert(id) {
+                continue;
+            }
+            let Ok(owner) = self.node_document(id) else { continue };
+            if owner == doc {
+                mine.push(id);
+            } else if self.document_data(owner).is_ok_and(|d| d.active) {
+                self.pending_inline_handlers.push(id);
+            }
+        }
+        mine
     }
 
     pub fn clone_node(&mut self, node: NodeId, deep: bool, doc: Option<NodeId>) -> DomResult<NodeId> {

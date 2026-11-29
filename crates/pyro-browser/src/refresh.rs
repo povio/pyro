@@ -156,6 +156,7 @@ impl Browser {
         self.scheduler().set_timer(delay, false, time <= 1, move |b| {
             let Some(doc) = b.doc(page).filter(|d| d.main_frame.loader_id == loader) else { return };
             let referrer = doc.main_frame.url.clone();
+            let initiator = doc.main_frame.origin.clone();
             drop(doc);
             let opts = NavigateOpts {
                 post: None,
@@ -164,6 +165,7 @@ impl Browser {
                 cdp_request_id: None,
                 referrer: Some(referrer),
                 referrer_policy: None,
+                initiator_origin: Some(initiator),
             };
             let history = if time <= 1 { HistoryHandling::Replace } else { HistoryHandling::Push };
             let _ = b.navigate_frame_with_handling(page, opts, history);

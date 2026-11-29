@@ -661,6 +661,10 @@ impl Io {
         if self.shared.settings.lock().unwrap().offline {
             return Err("net::ERR_INTERNET_DISCONNECTED".into());
         }
+        // Device Bound Session Credentials: the handshake is a request in scope of a session too.
+        if self.shared.dbsc_active.load(std::sync::atomic::Ordering::Relaxed) {
+            self.dbsc_refresh_websocket(req, &http_url).await;
+        }
         if secure {
             match self.ws_open_h2(req, &http_url, delivery).await {
                 H2Attempt::Opened(opened) => return Ok(opened),

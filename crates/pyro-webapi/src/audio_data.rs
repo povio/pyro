@@ -404,7 +404,13 @@ pub(crate) fn decoded_pcm<'s>(
     wrap(s, &resource)
 }
 
-pub(crate) fn decoded<'s>(s: &Scope<'s>, timestamp: i64, decoded: pyro_media::audio::Decoded) -> JsResult<Value<'s>> {
+/// `interleaved`: the codec's output is f32 (Opus, as Chrome gives it), not f32-planar.
+pub(crate) fn decoded<'s>(
+    s: &Scope<'s>,
+    timestamp: i64,
+    decoded: pyro_media::audio::Decoded,
+    interleaved: bool,
+) -> JsResult<Value<'s>> {
     let channels =
         u32::try_from(decoded.channels.len()).map_err(|_| JsError::Range("Too many audio channels".into()))?;
     let frames = u32::try_from(decoded.len()).map_err(|_| JsError::Range("Too many audio frames".into()))?;
@@ -417,16 +423,24 @@ pub(crate) fn decoded<'s>(s: &Scope<'s>, timestamp: i64, decoded: pyro_media::au
         .ok_or_else(|| JsError::Range("Decoded audio is too large".into()))?;
     let mut bytes = Vec::new();
     bytes.try_reserve_exact(size).map_err(|_| JsError::Range("Decoded audio is too large".into()))?;
-    for plane in decoded.channels {
-        if plane.len() != frames as usize {
-            return Err(JsError::Type("Unequal decoded audio plane lengths".into()));
+    if decoded.channels.iter().any(|plane| plane.len() != frames as usize) {
+        return Err(JsError::Type("Unequal decoded audio plane lengths".into()));
+    }
+    if interleaved {
+        for frame in 0..frames as usize {
+            for plane in &decoded.channels {
+                bytes.extend_from_slice(&plane[frame].to_ne_bytes());
+            }
         }
-        for sample in plane {
-            bytes.extend_from_slice(&sample.to_ne_bytes());
+    } else {
+        for plane in decoded.channels {
+            for sample in plane {
+                bytes.extend_from_slice(&sample.to_ne_bytes());
+            }
         }
     }
     let resource = AudioResource {
-        format: Format { encoding: Encoding::F32, planar: true },
+        format: Format { encoding: Encoding::F32, planar: !interleaved },
         rate: decoded.sample_rate as f32,
         channels,
         frames,

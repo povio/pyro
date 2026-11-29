@@ -50,13 +50,28 @@ impl pyro_render::Fetcher for NoFetch {
 }
 
 pub(crate) fn env(html: &str) -> Env {
-    pyro_layout::install(std::sync::Arc::new(NoFetch));
+    env_at("http://localhost:5173/app", html)
+}
+
+pub(crate) fn env_at(url: &str, html: &str) -> Env {
     let engine = Engine::new().expect("engine");
     register(&engine);
+    let (page, main) = page_in(&engine, url, html);
+    Env { engine, page, main }
+}
+
+/// Another document (page and realm) on `env`'s engine: a thread has one engine, so a test that needs several
+/// documents makes them here, not with a second `env_at`.
+pub(crate) fn page_on(env: &Env, url: &str, html: &str) -> (Rc<PageDom>, Realm) {
+    page_in(&env.engine, url, html)
+}
+
+fn page_in(engine: &Engine, url: &str, html: &str) -> (Rc<PageDom>, Realm) {
+    pyro_layout::install(std::sync::Arc::new(NoFetch));
     let window_class = engine.register::<TestWindow>();
     let dom: DomRef = Rc::new(RefCell::new(Dom::new()));
     dom.borrow_mut().set_resource_tracking(true);
-    let doc = parse_document(&dom, "http://localhost:5173/app", html);
+    let doc = parse_document(&dom, url, html);
     dom.borrow_mut().set_document_active(doc, true).unwrap();
     let page = PageDom::new(dom, doc);
     let mut vp = page.viewport();
@@ -64,8 +79,8 @@ pub(crate) fn env(html: &str) -> Env {
     vp.height = 900;
     page.set_viewport(vp);
     page.layout.borrow_mut().style_mut().discover_style_elements(&page.dom.borrow());
-    let main = new_realm(&engine, window_class, &page, "");
-    Env { engine, page, main }
+    let main = new_realm(engine, window_class, &page, "");
+    (page, main)
 }
 
 fn new_realm(engine: &Engine, class: pyro_js::ClassId, page: &Rc<PageDom>, name: &str) -> Realm {
@@ -209,6 +224,11 @@ fn attribute_reflection_kinds() {
     }
     // inputMode is global, nonce never reaches the content attribute.
     assert_eq!(eval(r, "const u = document.createElement('foo'); u.inputMode = 'TEL'; u.inputMode"), "tel");
+    // virtualKeyboardPolicy is limited to its two keywords: "" when missing or invalid, the content attribute kept.
+    assert_eq!(eval(r, "u.virtualKeyboardPolicy"), "");
+    assert_eq!(eval(r, "u.setAttribute('virtualkeyboardpolicy', 'MANUAL'); u.virtualKeyboardPolicy"), "manual");
+    assert_eq!(eval(r, "u.virtualKeyboardPolicy = 'bogus'; u.virtualKeyboardPolicy + ':' + u.getAttribute('virtualkeyboardpolicy')"), ":bogus");
+    assert_eq!(eval(r, "u.removeAttribute('virtualkeyboardpolicy'); u.virtualKeyboardPolicy"), "");
     assert_eq!(eval(r, "u.nonce = 'a'; u.nonce + ':' + u.getAttribute('nonce')"), "a:null");
     assert_eq!(eval(r, "u.setAttribute('nonce', 'b'); u.nonce"), "b");
     assert_eq!(eval(r, "u.nonce = 'c'; u.nonce + ':' + u.getAttribute('nonce')"), "c:b");
@@ -2862,11 +2882,11 @@ fn resize_observer_initial_changes_hidden_and_disconnect() {
     e.page.after_task();
     assert_eq!(eval(&e.main, "seen.length"), "0", "delivered as a separate task, not inline");
     tasks.drain();
-    assert_eq!(eval(&e.main, "seen.join()"), "t:100x40:100/40:true", "hidden 0x0 target has no initial entry");
+    assert_eq!(eval(&e.main, "seen.join()"), "t:100x40:100/40:true,z:0x0:0/0:true", "a hidden target is reported once as 0x0 (Chromium)");
     // No change -> no entry.
     e.page.after_task();
     tasks.drain();
-    assert_eq!(eval(&e.main, "seen.length"), "1");
+    assert_eq!(eval(&e.main, "seen.length"), "2");
     // Style change resizes; display:none reports 0x0; shown again reports its size.
     eval(&e.main, "t.style.width='250px'");
     e.page.after_task();
@@ -2877,14 +2897,14 @@ fn resize_observer_initial_changes_hidden_and_disconnect() {
     eval(&e.main, "z.style.display='block'; z.style.width='7px'; z.style.height='3px'");
     e.page.after_task();
     tasks.drain();
-    assert_eq!(eval(&e.main, "seen.slice(1).join()"), "t:250x40:250/40:true,t:0x0:0/0:true,z:7x3:7/3:true");
+    assert_eq!(eval(&e.main, "seen.slice(2).join()"), "t:250x40:250/40:true,t:0x0:0/0:true,z:7x3:7/3:true");
     eval(&e.main, "ro.unobserve(z); z.style.width='9px'");
     e.page.after_task();
     tasks.drain();
     eval(&e.main, "ro.disconnect(); t.style.display='block'");
     e.page.after_task();
     tasks.drain();
-    assert_eq!(eval(&e.main, "seen.length"), "4");
+    assert_eq!(eval(&e.main, "seen.length"), "5");
     assert_eq!(eval(&e.main, "try { new ResizeObserver(1) } catch (x) { x instanceof TypeError }"), "true");
     e.page.dispose();
 }
@@ -2924,10 +2944,9 @@ fn resize_observer_reports_the_flow_content_box() {
 }
 
 #[test]
-fn resize_observer_entries_report_each_box_and_skip_disconnected_targets() {
+fn resize_observer_entries_report_each_box_and_a_removed_target_as_empty() {
     // Gap 47: a 150px content-box div with 4px padding reported
-    // borderBoxSize 142 (Chromium 158), and a detached target that was never
-    // unobserved got an entry with contentRect.width 0.
+    // borderBoxSize 142 (Chromium 158).
     let e = env(
         "<body style='margin:0'><div id=a style='width:150px;height:20px;padding:4px 4px 2px;border:1px solid'></div><div id=b style='width:30px;height:10px'></div></body>",
     );
@@ -2953,11 +2972,69 @@ fn resize_observer_entries_report_each_box_and_skip_disconnected_targets() {
     e.page.after_task();
     tasks.drain();
     assert_eq!(eval(&e.main, "seen.join(' ')"), "b:1,1,30,10:30x10:32x12:30x10");
-    // A removed target that is still observed delivers nothing.
+    // A removed target that is still observed is 0x0 (reported once: Chromium, WPT `notify` test2),
+    // not the size it had when removed.
     assert_eq!(eval(&e.main, "seen.length = 0; a.style.width = '10px'; a.remove(); a.isConnected"), "false");
     e.page.after_task();
     tasks.drain();
-    assert_eq!(eval(&e.main, "seen.length"), "0");
+    assert_eq!(eval(&e.main, "seen.join(' ')"), "a:0,0,0,0:0x0:0x0:0x0");
+    e.page.after_task();
+    tasks.drain();
+    assert_eq!(eval(&e.main, "seen.length"), "1", "reported once");
+    e.page.dispose();
+}
+
+#[test]
+fn resize_observer_boxes_follow_the_targets_writing_mode_zoom_and_inline_box() {
+    // WPT resize-observer observe-012, zoom, observe-017: the sizes are inline then block in the
+    // target's writing mode, lengths are in its own `zoom` (but the device pixel box), and a
+    // non-replaced inline element is 0x0. (Chrome 158 gives the same.)
+    let e = env(
+        "<body style='margin:0'><div style='writing-mode:vertical-rl;width:100px;height:100px'><div id=a style='inline-size:50px;block-size:75px'></div></div>\
+         <div id=z style='zoom:2;width:100px;height:100px;border:5px solid;padding:5px;box-sizing:border-box'></div><span id=s>text</span></body>",
+    );
+    let tasks = Rc::new(ObserverTasks::default());
+    e.page.set_hooks(Some(tasks.clone()));
+    eval(
+        &e.main,
+        "window.seen=[]; const box = s => s[0].inlineSize + 'x' + s[0].blockSize;
+         window.ro = new ResizeObserver(l => { for (const en of l) { const r = en.contentRect;
+           seen.push(en.target.id + ':' + [r.x, r.y, r.width, r.height].join(',') + ':' + box(en.contentBoxSize) + ':' + box(en.borderBoxSize) + ':' + box(en.devicePixelContentBoxSize)) } });
+         for (const id of ['a', 'z', 's']) ro.observe(document.getElementById(id)); 'ok'",
+    );
+    e.page.after_task();
+    tasks.drain();
+    assert_eq!(
+        eval(&e.main, "seen.join(' ')"),
+        "a:0,0,75,50:50x75:50x75:50x75 z:5,5,80,80:80x80:100x100:160x160 s:0,0,0,0:0x0:0x0:0x0"
+    );
+    e.page.dispose();
+}
+
+#[test]
+fn intersection_observer_v2_occluder_scan_is_bounded_and_idle_without_tracking() {
+    // 60,000 elements, one with a shadow: the scan of a tracking observer reads at most 20,000 of them
+    // per layout change, nothing without a tracking observer or while the layout stays as it was.
+    let mut html = String::from("<body style='margin:0'><div id=t style='width:50px;height:50px'></div>");
+    for _ in 0..60_000 {
+        html.push_str("<i></i>");
+    }
+    html.push_str("<div id=s style='width:10px;height:10px;box-shadow:0 0 0 5px red'></div></body>");
+    let e = env(&html);
+    let tasks = Rc::new(ObserverTasks::default());
+    e.page.set_hooks(Some(tasks.clone()));
+    eval(&e.main, "var t=document.getElementById('t'); new IntersectionObserver(()=>{}).observe(t); 'ok'");
+    e.page.after_task();
+    tasks.drain();
+    assert_eq!(e.page.intersection_occluder_scanned(), 0, "no tracking observer: no scan");
+    eval(&e.main, "new IntersectionObserver(()=>{}, {trackVisibility: true, delay: 100}).observe(t); 'ok'");
+    e.page.after_task();
+    tasks.drain();
+    let first = e.page.intersection_occluder_scanned();
+    assert!(first > 0 && first <= 20_000, "{first}");
+    e.page.after_task();
+    tasks.drain();
+    assert_eq!(e.page.intersection_occluder_scanned(), first, "an unchanged layout is not scanned again");
     e.page.dispose();
 }
 
@@ -2979,10 +3056,34 @@ fn element_metrics_are_whole_pixels_like_chromium() {
             &e.main,
             "var b = document.getElementById('b'); [b.offsetLeft, b.offsetWidth, b.clientWidth, b.scrollWidth, b.offsetHeight, b.clientHeight].join()"
         ),
-        "11,21,20,20,11,11"
+        // (Chrome 158 for this markup: 11,21,21,21,11,11. clientWidth is the 20.59375px padding box rounded on its
+        // own, 21, not the 20 between the snapped edges of x 10.59375; scrollWidth of a box with no overflow is
+        // clientWidth.)
+        "11,21,21,21,11,11"
     );
     // getBoundingClientRect keeps the fractional geometry.
     assert_eq!(eval(&e.main, "b.getBoundingClientRect().width"), "20.59375");
+    // Scroll sizes of overflowing content round on their own as well (Chrome 158, same markup but for the
+    // overflow): [margin-left, margin-top, content width, content height] -> clientWidth,clientHeight,scrollWidth,scrollHeight.
+    for (ml, mt, iw, ih, want) in [
+        (10.6, 0.0, 40.6, 30.6, "21,10,41,31"),
+        (10.4, 0.3, 40.4, 30.4, "21,10,40,30"),
+        (0.5, 0.6, 60.5, 30.5, "20,11,61,31"),
+        (0.7, 0.8, 40.7, 30.7, "21,11,41,31"),
+    ] {
+        let (w, h) = if ml == 0.5 { (20.4, 10.6) } else if ml == 0.7 { (20.7, 10.7) } else { (20.6, 10.4) };
+        let (page, realm) = page_on(
+            &e,
+            "http://localhost:5173/app",
+            &format!("<body style='margin:0'><div id=d style='overflow:hidden;margin-left:{ml}px;margin-top:{mt}px;width:{w}px;height:{h}px'><div style='width:{iw}px;height:{ih}px'></div></div></body>"),
+        );
+        assert_eq!(
+            eval(&realm, "var d = document.getElementById('d'); [d.clientWidth, d.clientHeight, d.scrollWidth, d.scrollHeight].join()"),
+            want,
+            "ml {ml} mt {mt}"
+        );
+        page.dispose();
+    }
     e.page.dispose();
 }
 
@@ -4126,6 +4227,36 @@ fn data_transfer_store_items_and_files() {
     "#
         ),
         "none|none|true|0|0|hello|<b>x</b>|true|text/html,text/plain|true|file|text/plain|text/html,text/plain,Files|3|1|a.txt|3|5|true|a.txt||NotSupportedError|TypeError|text/plain,Files|Files|1|true||0|0|none|none|copy|copyMove|https://a.example/|text/uri-list|0|0"
+    );
+}
+
+#[test]
+fn data_transfer_types_and_items_keep_identity_until_the_list_changes() {
+    let e = env("<body>");
+    assert_eq!(
+        eval(
+            &e.main,
+            r#"
+        const dt = new DataTransfer();
+        const out = [];
+        dt.setData('text/plain', 'a');
+        const t0 = dt.types;
+        out.push(dt.types === t0);
+        dt.setData('text/plain', 'b');
+        out.push(dt.types !== t0);
+        const t1 = dt.types;
+        dt.clearData('text/uri-list');
+        out.push(dt.types === t1);
+        dt.items.remove(42);
+        out.push(dt.types === t1);
+        out.push(dt.items[0] === dt.items[0]);
+        out.push(Object.getOwnPropertyNames(DataTransferItemList.prototype).sort().join());
+        dt.setData(' URL ', '# c\nhttps://a.example/');
+        out.push(dt.getData('url'));
+        out.join('|')
+    "#
+        ),
+        "true|true|true|true|true|add,clear,constructor,length,remove|https://a.example/"
     );
 }
 
@@ -6288,7 +6419,10 @@ fn intersection_observer_fractional_full_containment_is_exact_and_partial_clippi
     eval(&e.main, "clipper.style.width='30px'");
     e.page.after_task();
     tasks.drain();
-    assert_eq!(eval(&e.main, "records.length===2 && records[1].isIntersecting && records[1].intersectionRatio>0 && records[1].intersectionRatio<1 && records[1].intersectionRect.width===30"), "true");
+    // Below the only threshold (1) the target overlaps the root but `isIntersecting` is false: it needs
+    // the ratio to reach the first threshold (WPT intersection-observer/isIntersecting-threshold.html, as
+    // Chrome); the notification is still the crossing of that threshold.
+    assert_eq!(eval(&e.main, "records.length===2 && !records[1].isIntersecting && records[1].intersectionRatio>0 && records[1].intersectionRatio<1 && records[1].intersectionRect.width===30"), "true");
 
     eval(&e.main, "clipper.style.width='208px'");
     e.page.after_task();
@@ -8146,4 +8280,29 @@ fn origin_values_use_native_records_and_preserve_opaque_identity() {
          copy !== opaque, copy.isSameOrigin(opaque), copy.isSameSite(opaque),
          !copy.isSameOrigin(new Origin()), rejected, reads].join(',')
     "#), "true,true,true,true,true,true,true,0");
+}
+
+/// An opaque origin is equal only to itself: a blob URL of one navigates for a document of that origin (its
+/// creator, or a popup whose initial about:blank shares its token) and for no other opaque origin, though both
+/// serialize as "null" and the second one knows the URL.
+#[test]
+fn blob_urls_of_an_opaque_origin_navigate_only_for_that_origin() {
+    let a = env_at("data:text/html,a", "<body></body>");
+    let (b_page, _b_main) = page_on(&a, "data:text/html,b", "<body></body>");
+    let (popup_page, _popup_main) = page_on(&a, "about:blank", "<body></body>");
+    let services = Rc::new(ContextServices::default());
+    for page in [&a.page, &b_page, &popup_page] {
+        page.set_context_services(services.clone());
+    }
+    a.page.set_opaque_origin_token(1);
+    b_page.set_opaque_origin_token(2);
+    popup_page.set_opaque_origin_token(1);
+    let url = eval(&a.main, "URL.createObjectURL(new Blob(['x']))");
+    assert!(url.starts_with("blob:null/"), "{url}");
+    assert!(a.page.blob_url_for_navigation(&url, "null", true).is_some(), "the creator navigates");
+    assert!(popup_page.blob_url_for_navigation(&url, "null", true).is_some(), "its popup shares the origin");
+    assert!(b_page.blob_url_for_navigation(&url, "null", true).is_none(), "another opaque origin does not");
+    assert!(b_page.blob_url(&url).is_none(), "nor does it fetch it");
+    // A tuple origin's URL still needs the URL's own origin.
+    assert!(a.page.blob_url_for_navigation("blob:https://x.test/none", "https://x.test", true).is_none());
 }

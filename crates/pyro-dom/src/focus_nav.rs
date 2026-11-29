@@ -44,6 +44,8 @@ impl Dom {
         let default_zero = if el.is_html() {
             match &*el.name.local {
                 "a" | "area" | "button" | "frame" | "iframe" | "input" | "object" | "select" | "textarea" => true,
+                // Permission elements are buttons: a tab stop (the user may focus them).
+                "geolocation" | "install" | "usermedia" | "camera" | "microphone" => true,
                 "summary" => self.is_details_summary(id),
                 _ => false,
             }
@@ -60,6 +62,17 @@ impl Dom {
             && self.element_children(parent).ok().and_then(|mut children| {
                 children.find(|&child| self.element(child).is_ok_and(|e| e.is_html() && e.name.local == local_name!("summary")))
             }) == Some(el)
+    }
+
+    /// An HTML `<details>` with no `<summary>` child. Chrome renders such a details with a UA-made
+    /// default summary in its shadow tree: sequential navigation stops on it (the stop shows as the
+    /// details itself, retargeted) and Enter/Space toggle it, while its `tabIndex` stays -1 and
+    /// `focus()` does nothing (WPT html/semantics/popovers/popover-focus-5).
+    pub fn is_summaryless_details(&self, el: NodeId) -> bool {
+        self.element(el).is_ok_and(|e| e.is_html() && e.name.local == local_name!("details"))
+            && !self.element_children(el).is_ok_and(|mut children| {
+                children.any(|child| self.element(child).is_ok_and(|e| e.is_html() && e.name.local == local_name!("summary")))
+            })
     }
 
     fn delegates_focus_idx(&self, i: u32) -> bool {
@@ -263,12 +276,17 @@ impl<'a> FocusNavigation<'a> {
             let id = self.id_of(i);
             let style = layout.style().stylo_style(self.dom, id);
             if flow == ReadingFlow::GridOrder && style.as_ref().is_some_and(|s| s.get_box().display.inside() == DisplayInside::Contents) {
-                if let Some((reading, order)) = self.contents_order(i, layout) { return (reading, (0, 0), order); }
+                if let Some((reading, order)) = self.contents_order(i, layout) { return (false, reading, (0, 0), order); }
             }
             let reading = style.as_ref().map_or(0, |s| s.get_position().reading_order);
-            let order = if flow == ReadingFlow::SourceOrder { 0 } else { style.as_ref().map_or(0, |s| s.get_position().order) };
+            // CSS Display 4 reading-flow: a box out of the grid's flow (absolutely positioned) is
+            // no grid item: it is visited after every item that is in flow, in DOM order within
+            // its `reading-order` (its `order` does not place it).
+            let out_of_flow = flow == ReadingFlow::GridOrder
+                && style.as_ref().is_some_and(|s| s.get_box().position.is_absolutely_positioned());
+            let order = if flow == ReadingFlow::SourceOrder || out_of_flow { 0 } else { style.as_ref().map_or(0, |s| s.get_position().order) };
             let position = placements.get(&crate::snapshot::render_key(id)).copied().unwrap_or_default();
-            (reading, position, order)
+            (out_of_flow, reading, position, order)
         });
     }
 
@@ -407,7 +425,13 @@ impl<'a> FocusNavigation<'a> {
 
     /// Navigation enters a scope owner unless its tabindex is negative.
     fn enters(&self, i: u32) -> bool {
-        self.is_scope_owner(i) && self.tabindex_attr(i).unwrap_or(0) >= 0
+        // A shadow host with a negative tabindex is no barrier inside a focusgroup: the items of
+        // its shadow tree and slotted content are the group's too, and Tab can enter the group
+        // through them (WPT focusgroup `focusgroupstart-shadow-tabindex`).
+        self.is_scope_owner(i)
+            && (self.tabindex_attr(i).unwrap_or(0) >= 0
+                || (self.n(i).element().is_some_and(|e| e.shadow_root != NIL)
+                    && self.focusgroup_owner_of(self.id_of(i)).is_some()))
     }
 
     /// Sequential navigation lands on `i`: a focusable area with a

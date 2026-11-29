@@ -165,6 +165,9 @@ struct MediaState {
     mse: Option<mse_playback::Attachment>,
     /// `requestVideoFrameCallback` callbacks: handle, realm, callback.
     frame_callbacks: Vec<(u32, WeakRealm, Persistent)>,
+    /// The handles of the batch being run that did not run yet: a callback cancelled by an earlier one of
+    /// the same batch is dropped from here and does not run (HTML "run the video frame request callbacks").
+    running_callbacks: Vec<u32>,
     next_frame_callback: u32,
     /// The frame (its index, or the position for a video without a
     /// decoder) last presented to frame callbacks, and how many were.
@@ -181,6 +184,12 @@ struct MediaState {
     stream_frames: usize,
     /// The load (generation) whose HAVE_CURRENT_DATA waits for the stream's first frame.
     stream_wait: Option<u32>,
+    /// A MediaStream with a video track and no frame yet: the metadata (`media_ready`) waits for the first one,
+    /// as Chrome's player does (no `loadedmetadata`, readyState HAVE_NOTHING, before it).
+    stream_meta_wait: Option<(u32, MediaInfo)>,
+    /// Whether every response this load fetched may be read back (not of another origin without CORS): kept per
+    /// load, whatever decoders the build has, for `captureStream()` (the capture of a tainted resource is black).
+    response_clean: bool,
 }
 
 /// A `<video>`'s resource, kept to decode frames from: the bytes until the
@@ -244,6 +253,7 @@ impl Default for MediaState {
             frames: None,
             mse: None,
             frame_callbacks: Vec::new(),
+            running_callbacks: Vec::new(),
             next_frame_callback: 1,
             presented: None,
             presented_frames: 0,
@@ -252,6 +262,8 @@ impl Default for MediaState {
             stream_frame: None,
             stream_frames: 0,
             stream_wait: None,
+            stream_meta_wait: None,
+            response_clean: true,
         }
     }
 }
@@ -663,12 +675,14 @@ fn handle(page: &Rc<PageDom>, event: &MediaEvent) {
                     return;
                 }
                 let connected = page.dom.borrow().is_connected(node).unwrap_or(false);
-                if !connected && !peek(&page, node, |st| st.paused) {
+                // A video in Picture-in-Picture keeps playing in its window when it leaves the document.
+                if !connected && !crate::pip::is_element(&page, node) && !peek(&page, node, |st| st.paused) {
                     internal_pause(&page, node);
                 }
             };
             removed_at_stable_state(page, pause);
         }
+        MediaChange::DisablePictureInPicture => crate::pip::attribute_changed(page, node),
         MediaChange::SourceRemoved { source, previous } => source_removed(page, node, source, previous),
         MediaChange::SourceInserted(_) => {
             let (network, awaiting, generation) =
@@ -1010,6 +1024,8 @@ fn load(page: &Rc<PageDom>, node: NodeId) {
         st.presented = None;
         st.stream_frame = None;
         st.stream_wait = None;
+        st.stream_meta_wait = None;
+        st.response_clean = true;
     });
     update_pin(page, node);
     // The show poster flag is set again: no cue stays active.
@@ -1137,6 +1153,14 @@ fn select(page: &Rc<PageDom>, node: NodeId, generation: u32) {
     with(page, node, |st| st.network = NETWORK_LOADING);
     queue_event(page, node, generation, "loadstart");
     if let Some(object) = object {
+        // A MediaStream with no track that can deliver data (no tracks, ended ones, or the remote tracks of a
+        // connection that has no transport) has nothing to play: the element stays at HAVE_NOTHING with no
+        // metadata, as in Chrome, until it is given another stream.
+        if object.is_none() && peek(page, node, |st| st.stream.is_some_and(|i| !i.audio && i.video.is_none())) {
+            with(page, node, |st| st.network = NETWORK_IDLE);
+            set_delaying(page, node, false);
+            return;
+        }
         let resource = match object {
             Some(bytes) => Resource::Bytes(bytes),
             None => match peek(page, node, |st| st.stream) {
@@ -1252,9 +1276,13 @@ fn fetch_resource(page: &Rc<PageDom>, node: NodeId, generation: u32, resource: R
         start_fetch(page, node, generation, resource, source, Seek::default());
         return;
     }
+    // A blob: URL names data this page already holds, so there is no network load to defer: Chrome
+    // resolves it at once (a revoked or corrupted one fires `error` under preload=none as well, which
+    // media-source/mediasource-preload.html expects). A MediaSource URL took the branch above.
+    let local = matches!(&resource, Resource::Url(url) if url.starts_with("blob:"));
     let preload_none =
         page.dom.borrow().get_attribute(node, "preload").ok().flatten().is_some_and(|p| p.eq_ignore_ascii_case("none"));
-    if preload_none && !attr(page, node, "autoplay") && peek(page, node, |st| st.paused) {
+    if preload_none && !local && !attr(page, node, "autoplay") && peek(page, node, |st| st.paused) {
         with(page, node, |st| st.suspended = Some((resource, source)));
         queue(page, node, generation, move |page| {
             if peek(page, node, |st| st.suspended.is_none()) {
@@ -1363,6 +1391,9 @@ fn fetched(
         st.fetch = None;
     });
     update_pin(page, node);
+    if result.as_ref().is_ok_and(|r| !r.clean) {
+        with(page, node, |st| st.response_clean = false);
+    }
     let mut body = None;
     let probed = match result {
         // A server that ignored the `Range` answers 200 from the start.
@@ -1418,6 +1449,13 @@ fn fetched(
 
 /// The metadata is known: the ready states follow, one task each.
 fn media_ready(page: &Rc<PageDom>, node: NodeId, generation: u32, info: MediaInfo) {
+    // A MediaStream's video track that has delivered no frame: the first one brings the metadata
+    // ([`set_stream_frame`] resumes here with that frame's size).
+    if peek(page, node, |st| st.stream.is_some_and(|i| i.video.is_some()) && st.stream_frame.is_none()) {
+        with(page, node, |st| st.stream_meta_wait = Some((generation, info)));
+        set_delaying(page, node, false);
+        return;
+    }
     let video = is_video(page, node);
     let size = if video { info.video.unwrap_or((0, 0)) } else { (0, 0) };
     if !fire(page, node, generation, "progress") {
@@ -1506,9 +1544,15 @@ pub(crate) fn set_stream_frame<'s>(
         if resized {
             st.video = (w, h);
         }
-        Some((resized, st.stream_wait.take(), st.generation))
+        Some((resized, st.stream_wait.take(), st.stream_meta_wait.take(), st.generation))
     });
-    let Some((resized, waiting, generation)) = stored else { return Ok(s.boolean(false)) };
+    let Some((resized, waiting, meta, generation)) = stored else { return Ok(s.boolean(false)) };
+    if let Some((wait_generation, info)) = meta {
+        if wait_generation == generation {
+            let info = MediaInfo { video: Some((w, h)), ..info };
+            queue(&page, node, generation, move |page| media_ready(page, node, generation, info));
+        }
+    }
     if resized {
         page.dom.borrow_mut().set_natural_size(node, Some((f64::from(w), f64::from(h))));
         queue_event(&page, node, generation, "resize");
@@ -1830,10 +1874,20 @@ pub fn run_video_frame_callbacks(page: &Rc<PageDom>, now_ms: f64) {
             }
             st.presented = Some(key);
             st.presented_frames += 1;
-            Some((std::mem::take(&mut st.frame_callbacks), st.presented_frames))
+            let batch = std::mem::take(&mut st.frame_callbacks);
+            st.running_callbacks = batch.iter().map(|(handle, _, _)| *handle).collect();
+            Some((batch, st.presented_frames))
         });
         let Some((callbacks, presented)) = due else { continue };
-        for (_, realm, callback) in callbacks {
+        for (handle, realm, callback) in callbacks {
+            // Cancelled by a callback that ran earlier in this batch.
+            if !with(page, node, |st| {
+                let before = st.running_callbacks.len();
+                st.running_callbacks.retain(|h| *h != handle);
+                st.running_callbacks.len() != before
+            }) {
+                continue;
+            }
             let Some(realm) = realm.upgrade() else { continue };
             let Ok(s) = realm.scope() else { continue };
             let call = || -> JsResult<()> {
@@ -1872,6 +1926,14 @@ pub(crate) fn video_size(n: &NodeData) -> (u32, u32) {
     })
 }
 
+/// What Picture-in-Picture asks of a video (`pip.rs`): its readyState, whether it has a video track (known with
+/// its metadata) and the size of the picture.
+pub(crate) fn pip_info(n: &NodeData) -> (u8, bool, u32, u32) {
+    let (width, height) = video_size(n);
+    let ready = peek(n.page(), n.id, |st| st.ready);
+    (ready, ready >= HAVE_METADATA && (width, height) != (0, 0), width, height)
+}
+
 /// The element's MediaError in this realm: one object per error.
 fn error_value<'s>(s: &Scope<'s>, n: &NodeData) -> JsResult<Value<'s>> {
     let Some((code, message, serial)) = peek(n.page(), n.id, |st| st.error) else { return Ok(s.null()) };
@@ -1895,7 +1957,9 @@ pub(crate) fn mse_time_ranges<'s>(s: &Scope<'s>, flat: Value<'s>) -> JsResult<Va
 }
 
 /// What `captureStream()` (media_stream.js) can capture from a media element now: bit 0 an audio
-/// track, bit 1 a video track, bit 2 the metadata is loaded.
+/// track, bit 1 a video track, bit 2 the metadata is loaded, bit 3 the video may not be read back (the
+/// response is of another origin without CORS, the same test that taints a canvas `drawImage` draws it on:
+/// the capture must then be black and muted).
 pub(crate) fn capture_kinds<'s>(s: &Scope<'s>, element: Value<'s>) -> JsResult<Value<'s>> {
     let n = s.unwrap::<crate::node::Node>(element).ok_or_else(|| JsError::Type("The provided value is not of type 'HTMLMediaElement'.".into()))?;
     let kinds = peek(n.page(), n.id, |st| {
@@ -1903,7 +1967,8 @@ pub(crate) fn capture_kinds<'s>(s: &Scope<'s>, element: Value<'s>) -> JsResult<V
             return 0u32;
         }
         let video = st.video != (0, 0);
-        4 | u32::from(st.audio) | (u32::from(video) << 1)
+        let tainted = !st.response_clean;
+        4 | u32::from(st.audio) | (u32::from(video) << 1) | (u32::from(tainted) << 3)
     });
     Ok(s.number(f64::from(kinds)))
 }
@@ -2001,6 +2066,8 @@ pub(crate) fn define(def: &mut ClassDef<HtmlMediaElement>) {
         });
         time_ranges(s, n, &ranges)
     });
+    // Remote Playback: `[SameObject] readonly attribute RemotePlayback remote` (remote_playback.js).
+    def.getter("remote", |s, n| crate::remote_playback::remote(s, n));
     def.getter("textTracks", |s, n| crate::text_tracks::element_helper(s, n, "syncMedia", &[]));
     def.method("addTextTrack", 1, |s, n, a| {
         a.require(1, "addTextTrack")?;
@@ -2154,6 +2221,16 @@ pub(crate) fn define(def: &mut ClassDef<HtmlMediaElement>) {
         let wrapper = node_value(s, n.page(), Some(n.id))?;
         crate::media_stream::stream_helper(s, n.page(), "captureElement", &[wrapper])
     });
+    // Audio Output Devices: the element's recorded output device (media_stream.js).
+    def.getter("sinkId", |s, n| {
+        let wrapper = node_value(s, n.page(), Some(n.id))?;
+        crate::media_stream::stream_helper(s, n.page(), "mediaSinkId", &[wrapper])
+    });
+    def.method("setSinkId", 1, |s, n, a| {
+        a.require(1, "HTMLMediaElement.setSinkId")?;
+        let wrapper = node_value(s, n.page(), Some(n.id))?;
+        crate::media_stream::stream_helper(s, n.page(), "mediaSetSinkId", &[wrapper, a.get(0)])
+    });
     def.accessor(
         "onencrypted",
         |s, n| crate::target::event_handler(s, &n.target, "encrypted"),
@@ -2165,7 +2242,7 @@ pub(crate) fn define(def: &mut ClassDef<HtmlMediaElement>) {
         |s, n, v| crate::target::set_event_handler(s, &n.target, "waitingforkey", v),
     );
     def.getter("mediaKeys", |s, n| crate::eme::media_keys(s, n.page(), n.id));
-    def.method("setMediaKeys", 1, |s, n, a| {
+    def.promise_method("setMediaKeys", 1, |s, n, a| {
         let page = page_rc(n);
         crate::eme::set_media_keys(s, &page, n.id, a.get(0), a.len())
     });
@@ -2275,13 +2352,18 @@ pub(crate) fn define_video(def: &mut ClassDef<crate::html::HtmlVideoElement>) {
     def.method("cancelVideoFrameCallback", 1, |s, n, a| {
         a.require(1, "HTMLVideoElement.cancelVideoFrameCallback")?;
         let handle = a.get(0).to_number()?;
-        if peek(n.page(), n.id, |st| !st.frame_callbacks.is_empty()) {
-            with(n.page(), n.id, |st| st.frame_callbacks.retain(|(h, _, _)| f64::from(*h) != handle));
+        if peek(n.page(), n.id, |st| !st.frame_callbacks.is_empty() || !st.running_callbacks.is_empty()) {
+            with(n.page(), n.id, |st| {
+                st.frame_callbacks.retain(|(h, _, _)| f64::from(*h) != handle);
+                st.running_callbacks.retain(|h| f64::from(*h) != handle);
+            });
         }
         Ok(s.undefined())
     });
     def.method("getVideoPlaybackQuality", 0, |s, n, _a| {
-        let total = peek(n.page(), n.id, |st| st.presented_frames);
+        // A MediaStream's frames are counted as the track delivered them (nothing else presents them when no
+        // requestVideoFrameCallback is waiting); other media counts the frames it presented.
+        let total = peek(n.page(), n.id, |st| if st.stream.is_some() { st.stream_frames as u32 } else { st.presented_frames });
         MODULE.helper(s, n.page(), "playbackQuality", &[s.number(now(n.page())), s.number(f64::from(total))])
     });
 }

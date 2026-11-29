@@ -179,6 +179,7 @@ impl EngineHost {
             self.thread.browser.page(native_id).and_then(|page| page.main_frame.page_dom.clone())
         }
         .ok_or_else(|| CdpError::server("input document bindings are unavailable"))?;
+        let started = std::time::Instant::now();
         match action {
             "insertText" => {
                 #[derive(Deserialize)]
@@ -331,9 +332,21 @@ impl EngineHost {
                     pen,
                     ..MouseInput::default()
                 };
+                // The left press's chain of documents (see `press_chain`): set by the press, spent by the release.
+                let press_chain = self.pages.get(&cmd.page).map(|state| state.press_chain.clone()).unwrap_or_default();
+                if p.button.as_deref() == Some("left") && matches!(kind, MouseKind::Pressed | MouseKind::Released) {
+                    if let Some(state) = self.pages.get_mut(&cmd.page) {
+                        state.press_chain = if kind == MouseKind::Pressed {
+                            frames.iter().map(|(d, _, _, owner)| (d.clone(), *owner)).collect()
+                        } else {
+                            Vec::new()
+                        };
+                    }
+                }
                 // The documents around the innermost one hear the pointer too: the frames it left see it go, the
                 // parents see it over the frame's element.
-                if kind != MouseKind::Wheel {
+                // (None while the engine drives a drag: Chrome sends the page no mouse or pointer events then.)
+                if kind != MouseKind::Wheel && self.pages.get(&cmd.page).is_none_or(|state| state.native_drag.is_none()) {
                     self.update_frame_hover(cmd.page, &frames, &mouse);
                 }
                 let intercept = self.pages.get(&cmd.page).is_some_and(|state| state.intercept_drags);
@@ -341,17 +354,55 @@ impl EngineHost {
                 // target under the pointer and the release drops (Chrome's own drag loop).
                 let native = self.pages.get_mut(&cmd.page).and_then(|state| state.native_drag.take());
                 if let Some((source, data)) = native {
+                    // The document that last had the drag over it (the source's, to begin with).
+                    let was_over = self.pages.get_mut(&cmd.page).and_then(|state| state.native_drag_over.take());
+                    if kind != MouseKind::Pressed && kind != MouseKind::Wheel && source.is_disposed() {
+                        // The source document went away (a reload or navigation in `dragstart`): Chrome's drag
+                        // belongs to the tab and goes on. The document now under the pointer gets it as a drag
+                        // entering from outside, with the data the source left, and the drop lands there.
+                        let result = match kind {
+                            MouseKind::Moved => input::dispatch_drag(&page, DragKind::Over, mouse.x, mouse.y, &data, mouse.modifiers),
+                            _ => input::dispatch_drag(&page, DragKind::Drop, mouse.x, mouse.y, &data, mouse.modifiers),
+                        };
+                        if kind == MouseKind::Moved && result.is_ok() {
+                            if let Some(state) = self.pages.get_mut(&cmd.page) {
+                                state.native_drag = Some((page.clone(), data));
+                                state.native_drag_over = Some(page.clone());
+                            }
+                        }
+                        return Ok(Some(json!({})));
+                    }
                     if source.is_disposed() || kind == MouseKind::Pressed {
                         let _ = input::dispatch_drag(&source, DragKind::Cancel, mouse.x, mouse.y, &data, mouse.modifiers);
+                        if let Some(over) = was_over.filter(|o| !Rc::ptr_eq(o, &source) && !o.is_disposed()) {
+                            input::dispatch_drag_leave(&over, mouse.x, mouse.y, &data, mouse.modifiers);
+                        }
                     } else {
+                        // The drag follows the pointer into other documents of the page (frames, or the
+                        // page around one): the one it left hears it leave, the one it is over gets it
+                        // as a drag entering from outside, and the source still ends it.
+                        if let Some(over) = was_over.filter(|o| !Rc::ptr_eq(o, &page) && !Rc::ptr_eq(o, &source) && !o.is_disposed()) {
+                            input::dispatch_drag_leave(&over, mouse.x, mouse.y, &data, mouse.modifiers);
+                        }
                         let result = match kind {
-                            MouseKind::Moved => input::dispatch_drag(&source, DragKind::Over, mouse.x, mouse.y, &data, mouse.modifiers),
-                            MouseKind::Released => input::dispatch_drag(&source, DragKind::Drop, mouse.x, mouse.y, &data, mouse.modifiers),
+                            MouseKind::Moved if Rc::ptr_eq(&page, &source) => {
+                                input::dispatch_drag(&source, DragKind::Over, mouse.x, mouse.y, &data, mouse.modifiers)
+                            }
+                            MouseKind::Moved => {
+                                input::dispatch_drag_across(&source, &page, DragKind::Over, mouse.x, mouse.y, &data, mouse.modifiers)
+                            }
+                            MouseKind::Released if Rc::ptr_eq(&page, &source) => {
+                                input::dispatch_drag(&source, DragKind::Drop, mouse.x, mouse.y, &data, mouse.modifiers)
+                            }
+                            MouseKind::Released => {
+                                input::dispatch_drag_across(&source, &page, DragKind::Drop, mouse.x, mouse.y, &data, mouse.modifiers)
+                            }
                             _ => Ok(()),
                         };
                         if kind != MouseKind::Released && result.is_ok() {
                             if let Some(state) = self.pages.get_mut(&cmd.page) {
                                 state.native_drag = Some((source, data));
+                                state.native_drag_over = Some(page.clone());
                             }
                         } else if kind == MouseKind::Released {
                             // (A drop that failed has nothing left to end.)
@@ -360,16 +411,48 @@ impl EngineHost {
                         return Ok(Some(json!({})));
                     }
                 }
+                // A move with the left button down may start the drag of a press that landed in another document
+                // of the page (Chrome captures the mouse to the pressed frame): the drag source lives there,
+                // wherever the pointer already is, and the move is not an event of the document under it.
+                let mut drag_doc = page.clone();
+                let mut started = None;
+                if let Some((press, _)) = press_chain.last().filter(|(d, _)| !Rc::ptr_eq(d, &page)) {
+                    if kind == MouseKind::Released {
+                        input::clear_pending_drag(press);
+                    } else if kind == MouseKind::Moved && p.buttons & 1 != 0 && input::drag_pending(press) {
+                        // The pointer in the press document's viewport coordinates: down the chain's inverse transforms.
+                        let mut at = Some((p.x, p.y));
+                        for (doc, owner) in &press_chain[..press_chain.len() - 1] {
+                            at = at.and_then(|(x, y)| {
+                                super::dom::FrameTransform::of_owner(doc, (*owner)?)?.inverse_point(x, y)
+                            });
+                        }
+                        if let Some((x, y)) = at {
+                            started = input::start_pending_drag(press, &MouseInput { x, y, ..mouse.clone() });
+                            if started.is_some() {
+                                drag_doc = press.clone();
+                            }
+                        }
+                    }
+                }
                 // Without interception a drag that starts is still started, and driven here.
-                let dragged = input::dispatch_mouse_intercepting_drags(&page, kind, &mouse, true)
-                    .map_err(CdpError::server)?;
+                let dragged = match started {
+                    Some(data) => Some(data),
+                    None => input::dispatch_mouse_intercepting_drags(&page, kind, &mouse, true).map_err(CdpError::server)?,
+                };
                 if let Some(data) = dragged {
                     if intercept {
                         self.event("Input.dragIntercepted", &drag_data_json(&data), cmd.session_id);
                     } else {
-                        let _ = input::dispatch_drag(&page, DragKind::Enter, mouse.x, mouse.y, &data, mouse.modifiers);
+                        // The drag is over the document under the pointer, which may not be its source's.
+                        let _ = if Rc::ptr_eq(&drag_doc, &page) {
+                            input::dispatch_drag(&page, DragKind::Enter, mouse.x, mouse.y, &data, mouse.modifiers)
+                        } else {
+                            input::dispatch_drag_across(&drag_doc, &page, DragKind::Enter, mouse.x, mouse.y, &data, mouse.modifiers)
+                        };
                         if let Some(state) = self.pages.get_mut(&cmd.page) {
-                            state.native_drag = Some((page.clone(), data));
+                            state.native_drag = Some((drag_doc, data));
+                            state.native_drag_over = Some(page.clone());
                         }
                     }
                 }
@@ -415,6 +498,9 @@ impl EngineHost {
             }
             _ => return Err(CdpError::unsupported(&cmd.command.method)),
         }
+        // The event's script ran in this command, not in a loop task: tell the hooks (Long Tasks,
+        // Long Animation Frames) it was a task.
+        self.thread.browser.direct_task_finished(started, std::time::Instant::now());
         Ok(Some(json!({})))
     }
 }

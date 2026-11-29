@@ -491,6 +491,10 @@ impl NamedFeature {
     /// <https://drafts.csswg.org/css-conditional-5/#typedef-supports-named-feature-fn>
     #[cfg(feature = "servo")]
     pub fn eval(self) -> bool {
-        matches!(self, Self::AnchorPositionFollowsTransforms)
+        // Pyro's layout engine implements both: an anchor follows its transforms, and a box scrolling
+        // on one axis and clipping (`overflow: clip`) on the other is a single-axis scroll container
+        // (sticky and snap areas attach per axis; WPT css-position
+        // `sticky/position-sticky-single-axis-basic`).
+        matches!(self, Self::AnchorPositionFollowsTransforms | Self::SingleAxisScrollContainer)
     }
 }

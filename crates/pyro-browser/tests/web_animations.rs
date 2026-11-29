@@ -659,6 +659,34 @@ fn review_a_large_document_with_no_observer_costs_no_per_element_work_per_frame(
 }
 
 #[test]
+fn review_a_url_sheet_makes_the_scan_read_the_boxes_with_images_only() {
+    // Count work, not time: a sheet that mentions `url(` used to make every walk of the paint scan
+    // read two serialized style properties of each of a document's elements; now only an element
+    // whose own style names an image is read. 20,000 empty spans and one box with a background image.
+    let mut t = crate::browser_thread().unwrap();
+    let id = t.browser.create_page().unwrap();
+    let root = t.browser.page(id).unwrap().main_frame.main_realm().unwrap().clone();
+    let page_dom = t.browser.page(id).unwrap().main_frame.page_dom.clone().unwrap();
+    eval(
+        &root,
+        "const s = document.createElement('style');
+         s.textContent = '.i { background-image: url(data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAACAkQBADs=) }';
+         document.head.appendChild(s);
+         const f = document.createDocumentFragment(); for (let i = 0; i < 20000; i++) f.appendChild(document.createElement('span'));
+         document.body.appendChild(f);
+         const a = document.body.appendChild(document.createElement('div')); a.className = 'i'; a.style.cssText = 'width:10px;height:10px';
+         globalThis.frames = (n) => { globalThis.ticks = 0; const tick = () => { a.style.width = (10 + ticks) + 'px'; if (++ticks < n) requestAnimationFrame(tick); }; requestAnimationFrame(tick); };
+         frames(6); 0",
+    );
+    run_until(&mut t, &root, "globalThis.ticks >= 6");
+    t.run_until_idle(Some(Instant::now() + Duration::from_millis(60)));
+    let walks = pyro_webapi::perf::scan::walks(&page_dom);
+    let reads = pyro_webapi::perf::scan::css_image_reads(&page_dom);
+    assert!(walks > 0, "the scan walked {walks} times");
+    assert!(reads <= 4 * walks, "{reads} elements read as strings in {walks} walks of 20,000 empty spans and one image box");
+}
+
+#[test]
 fn review_the_spans_of_one_long_paragraph_are_indexed_once_per_layout() {
     // Count work, not time: measuring each of 1,200 sibling spans of one paragraph walked the whole
     // paragraph's fragments for every span. The fragments are indexed once per layout, and a change

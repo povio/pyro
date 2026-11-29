@@ -23,7 +23,7 @@
 // a beeping microphone whose frames and samples are computed here.
 // `native.active()` tells whether the realm's document is fully active, `native.fakeDevices()`
 // whether the embedder enabled the fake devices, `native.elementKinds(el)` what a media element
-// has loaded (bit 0 audio, bit 1 video, bit 2 metadata loaded).
+// has loaded (bit 0 audio, bit 1 video, bit 2 metadata loaded, bit 3 its video is tainted).
 (function (native) {
   'use strict';
   const token = Symbol('pyro');
@@ -37,7 +37,7 @@
   const setTimeoutC = setTimeout;
   // (A page may have removed or replaced the global before this module is first used.)
   const queueMicrotaskC = typeof queueMicrotask === 'function' ? queueMicrotask : (f) => { PromiseC.resolve().then(f); };
-  const perfNow = () => performance.now();
+  const perfNow = () => native.now();
   const resolve = (v) => PromiseC.resolve(v);
   const reject = (e) => PromiseC.reject(e);
   const task = (f) => {
@@ -146,6 +146,11 @@
     sampleRate: ULONG, sampleSize: ULONG, echoCancellation: BOOLSTR, autoGainControl: BOOL, noiseSuppression: BOOL,
     voiceIsolation: BOOL, latency: NUM, channelCount: ULONG, deviceId: STR, groupId: STR,
   };
+  // What a display capture track can be constrained by (Screen Capture's MediaTrackConstraintSet members).
+  const DISPLAY_PROPS = {
+    width: ULONG, height: ULONG, aspectRatio: NUM, frameRate: NUM, resizeMode: STR, deviceId: STR, groupId: STR,
+    displaySurface: STR, logicalSurface: BOOL, cursor: STR,
+  };
   // Names getSupportedConstraints() reports (the audio and video ones, and Image Capture's).
   const SUPPORTED = [
     'width', 'height', 'aspectRatio', 'frameRate', 'facingMode', 'resizeMode', 'sampleRate', 'sampleSize',
@@ -153,6 +158,8 @@
     'deviceId', 'groupId', 'whiteBalanceMode', 'exposureMode', 'focusMode', 'pointsOfInterest',
     'exposureCompensation', 'exposureTime', 'colorTemperature', 'iso', 'brightness', 'contrast', 'saturation',
     'sharpness', 'focusDistance', 'pan', 'tilt', 'zoom', 'torch',
+    // Screen Capture's partial MediaTrackSupportedConstraints.
+    'displaySurface', 'logicalSurface', 'cursor', 'restrictOwnAudio', 'suppressLocalAudioPlayback',
   ];
   const ECHO_MODES = ['all', 'remote-only'];
   const isObj = (v) => v !== null && (typeof v === 'object' || typeof v === 'function');
@@ -226,10 +233,10 @@
     }
     return set;
   };
-  const parseConstraints = (dict, kind) => {
+  const parseConstraints = (dict, kind, propsOverride) => {
     if (dict === undefined || dict === null) dict = {};
     if (!isObj(dict)) throw new TypeErrorC("Failed to execute 'applyConstraints' on 'MediaStreamTrack': The provided value is not of type 'MediaTrackConstraints'.");
-    const props = kind === 'video' ? VIDEO_PROPS : AUDIO_PROPS;
+    const props = propsOverride || (kind === 'video' ? VIDEO_PROPS : AUDIO_PROPS);
     const out = { set: parseSet(dict, props), advanced: [] };
     const adv = dict.advanced;
     if (adv !== undefined) {
@@ -606,6 +613,8 @@
     source.tracks.delete(st);
     if (source.tracks.size === 0 && typeof source.stop === 'function') source.stop();
     if (!byUser) fire(st.object, new EventC('ended'));
+    // Processors reading the track close their streams.
+    if (st.watchers) for (const f of st.watchers.splice(0)) f();
   };
 
   class MediaStreamTrackEvent extends EventC {
@@ -712,8 +721,9 @@
   };
 
   class MediaStreamTrack extends EventTargetC {
-    constructor(t) {
-      if (t !== token) throw illegal('MediaStreamTrack');
+    // (No declared parameters: the interface object's length is 0, as for an interface without a constructor.)
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('MediaStreamTrack');
       super();
     }
     get kind() { return trackOf(this, 'kind').kind; }
@@ -738,6 +748,9 @@
     }
     get stats() {
       const st = trackOf(this, 'stats');
+      // Media Capture Extensions: only a track of a capture device (or display) has stats; a canvas, an
+      // element or a generator is not one.
+      if (!st.source.device && !st.source.display) return null;
       if (!st.statsObject) {
         const obj = new (st.kind === 'video' ? MediaStreamTrackVideoStats : MediaStreamTrackAudioStats)(token);
         statsObjects.set(obj, { st, snap: null, latencies: { sum: 0, count: 0, min: 0, max: 0 } });
@@ -754,6 +767,11 @@
         label: st.label, enabled: st.enabled, muted: st.muted, settings: O.assign({}, st.settings), constraints: copyConstraints(st.constraints),
         contentHint: st.contentHint, extra: st.extra, ended: st.readyState === 'ended',
       });
+      // A clone of a cropped or restricted track keeps the target (and can change it on its own).
+      const cs = tracks.get(c);
+      cs.crop = st.crop;
+      cs.restrict = st.restrict;
+      if (generators.has(this)) generators.set(c, generators.get(this));
       return c;
     }
     getCapabilities() {
@@ -770,7 +788,7 @@
       let st;
       try {
         st = trackOf(this, 'applyConstraints');
-        const norm = parseConstraints(constraints, st.kind);
+        const norm = parseConstraints(constraints, st.kind, st.source.props);
         const settings = reconfigure(st, norm);
         return new PromiseC((res) => {
           queueMicrotaskC(() => {
@@ -810,10 +828,11 @@
     return null;
   };
 
-  const createTrack = (Cls, kind, source, init) => {
-    const t = new Cls(token, init.extra);
+  const createTrack = (Cls, kind, source, init) => registerTrack(new Cls(token, init.extra), Cls, kind, source, init);
+  // The state of track object `t` (made by createTrack, or by a constructor the page calls).
+  const registerTrack = (t, Cls, kind, source, init) => {
     const st = {
-      object: t, cls: Cls, kind, id: uuid(), label: init.label !== undefined ? init.label : source.label || '',
+      object: t, cls: Cls, kind, id: init.id !== undefined ? init.id : uuid(), label: init.label !== undefined ? init.label : source.label || '',
       enabled: init.enabled !== undefined ? init.enabled : true, muted: !!init.muted,
       readyState: 'live', source, constraints: init.constraints || {}, settings: init.settings || source.settings(),
       contentHint: init.contentHint || '', statsObject: null, activeMs: 0, since: null, extra: init.extra,
@@ -834,10 +853,10 @@
   const trackSource = (track) => trackOf(track, 'trackSource').source;
 
   class CanvasCaptureMediaStreamTrack extends MediaStreamTrack {
-    constructor(t, extra) {
-      if (t !== token) throw illegal('CanvasCaptureMediaStreamTrack');
-      super(t);
-      canvasOf.set(this, extra);
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('CanvasCaptureMediaStreamTrack');
+      super(token);
+      canvasOf.set(this, args[1]);
     }
     get canvas() {
       if (!canvasOf.has(this)) throw invocation('canvas', 'CanvasCaptureMediaStreamTrack');
@@ -949,25 +968,20 @@
         return s;
       },
       frameRate: frameRate === undefined ? NATIVE_FPS : frameRate,
-      // The canvas as it is now (a snapshot: what drawing into it did so far).
+      // The canvas as it is now (a snapshot: what drawing into it did so far). A canvas nothing was drawn on
+      // has produced no frame (a getImageData() of it is no frame either, Chrome): nothing to show yet.
       pullFrame: () => {
-        if (!canvas.width || !canvas.height) return null;
+        if (!canvas.width || !canvas.height || !native.canvasDrawn(canvas)) return null;
         return createImageBitmap(canvas);
       },
     };
     return source;
   };
 
-  const elementSource = (el, kind) => {
-    const crossOrigin = () => {
-      try {
-        const src = el.currentSrc;
-        if (!src || src.startsWith('blob:') || src.startsWith('data:')) return false;
-        return new URL(src, location.href).origin !== location.origin && !el.crossOrigin && el.crossOrigin !== '';
-      } catch (e) {
-        return false;
-      }
-    };
+  const elementSource = (el, kind, tainted) => {
+    // The response's own verdict (CORS, redirects), kept natively per load (`native.elementKinds`, bit 3): nothing
+    // the page can patch (`currentSrc`, `location`) takes part.
+    const crossOrigin = () => tainted;
     const source = {
       kind, label: '', tracks: new Set(), element: el, crossOrigin: crossOrigin(),
       capabilities: () => ({}),
@@ -992,6 +1006,8 @@
     } else {
       // An element's audio is not decoded on its own (nothing plays it): no samples ever arrive, so a track of
       // it is `muted` (a live track whose source delivers nothing, per spec) and never unmutes.
+      // (Invariant for whoever decodes element audio later: a cross-origin element (`source.crossOrigin`) must
+      // keep returning null here, as its video frames are black.)
       source.pullAudio = () => null;
       source.noSamples = true;
     }
@@ -1029,7 +1045,7 @@
       if (!(kinds & 4) || el.ended) return;
       for (const [kind, bit] of [['video', 2], ['audio', 1]]) {
         if (!(kinds & bit) || live[kind]) continue;
-        const source = elementSource(el, kind);
+        const source = elementSource(el, kind, !!(kinds & 8));
         const track = createTrack(MediaStreamTrack, kind, source, { muted: source.crossOrigin || !!source.noSamples });
         live[kind] = track;
         uaAddTrack(stream, track);
@@ -1039,9 +1055,25 @@
     el.addEventListener('ended', drop);
     el.addEventListener('emptied', drop);
     el.addEventListener('error', drop);
+    // HTML: a media element that is playing is not garbage collected, whatever the page still references
+    // (its events, and the tracks that follow them, must go on). The page may hold only the stream.
+    const keep = { el, stream };
+    const hold = () => playingCaptures.add(keep);
+    const release = () => playingCaptures.delete(keep);
+    el.addEventListener('play', hold);
+    el.addEventListener('playing', hold);
+    el.addEventListener('pause', () => {
+      if (!el.ended) release();
+    });
+    // (After the removetrack events the ended event leads to: a page listening only for those is not left to the GC.)
+    el.addEventListener('ended', () => task(() => task(() => task(() => { if (el.paused) release(); }))));
+    el.addEventListener('emptied', release);
+    el.addEventListener('error', release);
+    if (!el.paused) hold();
     sync();
     return stream;
   };
+  const playingCaptures = new Set();
 
   // Fake camera: a moving test pattern with a frame counter, drawn per request from the track's
   // own timeline (frame index = elapsed time x native rate).
@@ -1165,6 +1197,20 @@
     }
     return out;
   };
+  // The ids `enumerateDevices()` currently gives the audio outputs (none until a device kind was exposed),
+  // for Web Audio's `sinkId` validation.
+  const outputDeviceIds = () => enumerate().filter((d) => d.kind === 'audiooutput').map((d) => d.deviceId).filter((id) => id !== '');
+  // HTMLMediaElement.sinkId / setSinkId() (Audio Output Devices): the choice is only recorded, an element
+  // has no real output device here. An unknown id rejects NotFoundError; the new value is set in a task.
+  const mediaSinks = new WeakMap();
+  const mediaSinkId = (el) => mediaSinks.get(el) || '';
+  const mediaSetSinkId = (el, sinkId) => {
+    const id = `${sinkId}`;
+    if (id !== '' && !outputDeviceIds().includes(id)) {
+      return PromiseC.reject(new DOMExceptionC('The device was not found.', 'NotFoundError'));
+    }
+    return new PromiseC((resolve) => setTimeoutC(() => { mediaSinks.set(el, id); resolve(); }, 0));
+  };
   const supportedConstraints = () => {
     const o = {};
     for (const name of SUPPORTED) o[name] = true;
@@ -1224,6 +1270,696 @@
     return stream;
   };
 
+  // ---- Display capture: getDisplayMedia(), CaptureController, CropTarget, RestrictionTarget ----------
+  // A headless browser has one thing a user could share: the page's own viewport. Its frames are real:
+  // `native.displayFrame(element)` paints the document (or `element` alone) with the renderer, so a
+  // screenshot, a <video> showing the stream and a canvas drawing it all show the page. Frames are made
+  // when something asks (a <video> pulling, grabFrame()), at most `frameRate` per second: no timer runs
+  // for an idle capture. Not captured: system audio, the cursor, another window or monitor (every
+  // surface type is the viewport; `displaySurface` reports the type that was asked for), and
+  // position:fixed content while the page is scrolled.
+  const DISPLAY_FPS = 30;
+  const SURFACES = ['monitor', 'window', 'browser'];
+  const FOCUS_BEHAVIORS = ['focus-capturing-application', 'focus-captured-surface', 'no-focus-change'];
+  const ElementC = typeof Element === 'function' ? Element : null;
+  // The viewport's size, read natively and clamped there (a page's own `innerWidth` getter takes no part).
+  const displayNative = () => native.displayViewport();
+  const displayId = (surface) => hex64('display:' + surface);
+  const pageBackground = () => {
+    try {
+      for (const el of [document.documentElement, document.body]) {
+        const c = el && getComputedStyle(el).backgroundColor;
+        if (c && c !== 'transparent' && c !== 'rgba(0, 0, 0, 0)') return c;
+      }
+    } catch (e) {
+      /* no document */
+    }
+    return '#fff';
+  };
+
+  // CaptureController (Screen Capture): the page's handle on a capture it started. Without a window
+  // system there is nothing to focus, so setFocusBehavior() only validates and records.
+  const controllers = new WeakMap();
+  const controllerOf = (c, what) => {
+    const st = controllers.get(c);
+    if (!st) throw invocation(what, 'CaptureController');
+    return st;
+  };
+  class CaptureController extends EventTargetC {
+    constructor() {
+      super();
+      // state: unbound -> pending (getDisplayMedia() is running) -> active (the stream was made) | failed.
+      controllers.set(this, { state: 'unbound', track: null, surface: null, opportunity: false, focus: null, focusSet: false });
+    }
+    setFocusBehavior(focusBehavior) {
+      const c = controllerOf(this, 'setFocusBehavior');
+      if (arguments.length < 1) throw new TypeErrorC("Failed to execute 'setFocusBehavior' on 'CaptureController': 1 argument required, but only 0 present.");
+      const value = String(focusBehavior);
+      if (!FOCUS_BEHAVIORS.includes(value)) {
+        throw new TypeErrorC(`Failed to execute 'setFocusBehavior' on 'CaptureController': The provided value '${value}' is not a valid enum value of type CaptureStartFocusBehavior.`);
+      }
+      const bad = (message) => new DOMExceptionC(`Failed to execute 'setFocusBehavior' on 'CaptureController': ${message}`, 'InvalidStateError');
+      if (c.state === 'failed') throw bad('The capture did not start.');
+      if (c.state === 'active') {
+        if (tracks.get(c.track).readyState !== 'live') throw bad('The capture has stopped.');
+        // Only a window or a tab can be focused, and only in the task that got the stream, once.
+        if (c.surface === 'monitor') throw bad('Focus behavior cannot be set when capturing a monitor.');
+        if (!c.opportunity) throw bad('The window of opportunity to set the focus behavior has closed.');
+      }
+      if (c.state !== 'unbound' && c.focusSet) throw bad('The focus behavior was already set.');
+      c.focus = value;
+      if (c.state !== 'unbound') c.focusSet = true;
+    }
+  }
+  idl(CaptureController, 'CaptureController');
+
+  // CropTarget (Region Capture) and RestrictionTarget (Element Capture): opaque tokens naming an element.
+  const regionTargets = new WeakMap(); // token -> element
+  const elementTargets = new WeakMap(); // element -> { crop, restrict }
+  const isElement = (v) => ElementC !== null && isObj(v) && v instanceof ElementC;
+  const targetFor = (cls, kind, el) => {
+    let rec = elementTargets.get(el);
+    if (!rec) elementTargets.set(el, (rec = {}));
+    if (!rec[kind]) {
+      rec[kind] = new cls(token);
+      regionTargets.set(rec[kind], el);
+    }
+    return rec[kind];
+  };
+  class CropTarget {
+    constructor(t) {
+      if (t !== token) throw illegal('CropTarget');
+    }
+    static fromElement(element) {
+      try {
+        if (arguments.length < 1) throw new TypeErrorC("Failed to execute 'fromElement' on 'CropTarget': 1 argument required, but only 0 present.");
+        if (!isElement(element)) throw new TypeErrorC("Failed to execute 'fromElement' on 'CropTarget': parameter 1 is not of type 'Element'.");
+        return resolve(targetFor(CropTarget, 'crop', element));
+      } catch (e) {
+        return reject(e);
+      }
+    }
+  }
+  idl(CropTarget, 'CropTarget');
+  class RestrictionTarget {
+    constructor(t) {
+      if (t !== token) throw illegal('RestrictionTarget');
+    }
+    static fromElement(element) {
+      try {
+        if (arguments.length < 1) throw new TypeErrorC("Failed to execute 'fromElement' on 'RestrictionTarget': 1 argument required, but only 0 present.");
+        if (!isElement(element)) throw new TypeErrorC("Failed to execute 'fromElement' on 'RestrictionTarget': parameter 1 is not of type 'Element'.");
+        return resolve(targetFor(RestrictionTarget, 'restrict', element));
+      } catch (e) {
+        return reject(e);
+      }
+    }
+  }
+  idl(RestrictionTarget, 'RestrictionTarget');
+  // Web IDL static operations are enumerable.
+  for (const cls of [CropTarget, RestrictionTarget]) {
+    O.defineProperty(cls, 'fromElement', { enumerable: true });
+  }
+
+  // Element Capture "elements eligible for restriction": the element is a stacking context and has one
+  // box fragment (an element split over columns, pages or lines cannot be painted alone).
+  const makesStackingContext = (el) => {
+    let cs;
+    try {
+      cs = globalThis.getComputedStyle(el);
+    } catch (e) {
+      return false;
+    }
+    if (cs.opacity !== '' && cs.opacity !== '1') return true;
+    for (const p of ['transform', 'filter', 'backdrop-filter', 'perspective', 'clip-path', 'mask-image', 'scale', 'rotate', 'translate']) {
+      const v = cs.getPropertyValue(p);
+      if (v && v !== 'none') return true;
+    }
+    if (cs.isolation === 'isolate') return true;
+    if (cs.mixBlendMode && cs.mixBlendMode !== 'normal') return true;
+    if (cs.position === 'fixed' || cs.position === 'sticky') return true;
+    if (cs.zIndex !== 'auto' && cs.zIndex !== '' && (cs.position !== 'static' || /flex|grid/.test(getComputedStyle(el.parentElement || el).display))) return true;
+    if (/paint|layout|strict|content/.test(cs.contain || '')) return true;
+    return /size/.test(cs.containerType || '');
+  };
+  const eligibleForRestriction = (el) => {
+    if (!el.isConnected || !makesStackingContext(el)) return false;
+    return el.getClientRects().length <= 1;
+  };
+
+  // The source of a display capture track.
+  const displaySource = (surface) => {
+    const caps = () => {
+      const [w, h] = displayNative();
+      return {
+        width: { min: 1, max: w },
+        height: { min: 1, max: h },
+        aspectRatio: { min: 1 / h, max: w },
+        frameRate: { min: 1, max: DISPLAY_FPS },
+        resizeMode: ['none', 'crop-and-scale'],
+        deviceId: displayId(surface),
+        displaySurface: surface,
+        logicalSurface: surface !== 'monitor',
+        cursor: ['never'],
+      };
+    };
+    // The size and rate under a parsed constraint set: a capture is only ever scaled down, keeping the
+    // aspect ratio (Chrome), so one asked dimension decides the other.
+    const settingsFor = (norm) => {
+      const [nw, nh] = displayNative();
+      const cw = norm.set.width;
+      const ch = norm.set.height;
+      let k = 1;
+      if (cw) {
+        const w = pickNum(cw, 1, nw, true, undefined);
+        if (w === null) throw overconstrained('width');
+        k = MathC.min(k, w / nw);
+      }
+      if (ch) {
+        const h = pickNum(ch, 1, nh, true, undefined);
+        if (h === null) throw overconstrained('height');
+        k = MathC.min(k, h / nh);
+      }
+      let w = MathC.max(1, MathC.round(nw * k));
+      let h = MathC.max(1, MathC.round(nh * k));
+      if (cw && !ch) w = pickNum(cw, 1, nw, true, undefined);
+      if (ch && !cw) h = pickNum(ch, 1, nh, true, undefined);
+      let frameRate = DISPLAY_FPS;
+      if (norm.set.frameRate) {
+        frameRate = pickNum(norm.set.frameRate, 1, DISPLAY_FPS, false, DISPLAY_FPS);
+        if (frameRate === null) throw overconstrained('frameRate');
+      }
+      const ar = norm.set.aspectRatio;
+      if (ar && pickNum(ar, 1 / nh, nw, false, undefined) === null) throw overconstrained('aspectRatio');
+      for (const name of ['displaySurface', 'logicalSurface', 'cursor']) {
+        const c = norm.set[name];
+        if (c && c.exact !== undefined && !(name === 'logicalSurface' ? c.exact === (surface !== 'monitor') : c.exact.includes(name === 'cursor' ? 'never' : surface))) {
+          throw overconstrained(name);
+        }
+      }
+      return {
+        width: w, height: h, aspectRatio: w / h, frameRate, deviceId: displayId(surface), resizeMode: 'none',
+        displaySurface: surface, logicalSurface: surface !== 'monitor', cursor: 'never',
+        screenPixelRatio: globalThis.devicePixelRatio || 1,
+      };
+    };
+    const source = {
+      kind: 'video', label: 'web-contents-media-stream://' + surface, tracks: new Set(), display: true, props: DISPLAY_PROPS,
+      frameRate: DISPLAY_FPS,
+      capabilities: caps,
+      select: (norm) => settingsFor(norm),
+      initial: (norm) => settingsFor(norm),
+      settings: () => settingsFor({ set: {}, advanced: [] }),
+      // The viewport as it is now (cropTo(): the cropped element's box in it; restrictTo(): the element
+      // alone), scaled to the track's size. Null when there is nothing to show (an element that is gone,
+      // empty or not eligible).
+      pullFrame(settings, st) {
+        const restrict = st && st.restrict;
+        const crop = st && st.crop;
+        if (restrict && !eligibleForRestriction(restrict)) return null;
+        const [vw, vh] = displayNative();
+        // (The native side cuts the viewport out of the painted page, and refuses an element too big to paint.)
+        const img = native.displayFrame(restrict || null);
+        if (!img) return null;
+        const [iw, ih, bytes] = img;
+        let sx = 0;
+        let sy = 0;
+        let sw = iw;
+        let sh = ih;
+        if (!restrict) {
+          // (the image is the viewport's part of the page, from its top left)
+          sw = vw;
+          sh = vh;
+          if (crop) {
+            if (!crop.isConnected) return null;
+            const r = crop.getBoundingClientRect();
+            const x0 = MathC.max(0, r.left);
+            const y0 = MathC.max(0, r.top);
+            const x1 = MathC.min(vw, r.right);
+            const y1 = MathC.min(vh, r.bottom);
+            if (!(x1 > x0 && y1 > y0)) return null;
+            sx += x0;
+            sy += y0;
+            sw = x1 - x0;
+            sh = y1 - y0;
+          }
+        }
+        const k = settings && settings.width ? MathC.min(1, settings.width / vw) : 1;
+        const ow = MathC.max(1, MathC.round(sw * k));
+        const oh = MathC.max(1, MathC.round(sh * k));
+        const full = new OffscreenCanvas(iw, ih);
+        full.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(bytes.buffer, bytes.byteOffset, bytes.byteLength), iw, ih), 0, 0);
+        const out = new OffscreenCanvas(ow, oh);
+        const ctx = out.getContext('2d');
+        if (!restrict) {
+          // Where the document paints nothing (a page shorter than the viewport) the canvas background shows:
+          // the root's or the body's. The image is the viewport's part of the page; a cropped capture shows
+          // the element's box of it.
+          ctx.fillStyle = pageBackground();
+          ctx.fillRect(0, 0, ow, oh);
+          ctx.drawImage(full, 0, 0, iw, ih, -sx * k, -sy * k, iw * k, ih * k);
+        } else {
+          ctx.drawImage(full, 0, 0, iw, ih, 0, 0, ow, oh);
+        }
+        return resolve(out.transferToImageBitmap());
+      },
+    };
+    return source;
+  };
+
+  class BrowserCaptureMediaStreamTrack extends MediaStreamTrack {
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('BrowserCaptureMediaStreamTrack');
+      super(token);
+    }
+    cropTo(cropTarget) {
+      try {
+        const st = trackOf(this, 'cropTo');
+        if (arguments.length < 1) throw new TypeErrorC("Failed to execute 'cropTo' on 'BrowserCaptureMediaStreamTrack': 1 argument required, but only 0 present.");
+        if (cropTarget !== null && !(isObj(cropTarget) && cropTarget instanceof CropTarget && regionTargets.has(cropTarget))) {
+          throw new TypeErrorC("Failed to execute 'cropTo' on 'BrowserCaptureMediaStreamTrack': parameter 1 is not of type 'CropTarget'.");
+        }
+        if (st.readyState === 'ended') throw new DOMExceptionC('The track is ended.', 'InvalidStateError');
+        st.crop = cropTarget === null ? undefined : regionTargets.get(cropTarget);
+        // Settled in a later task: a frame already being made when the call came is out by then.
+        return new PromiseC((res) => task(() => res(undefined)));
+      } catch (e) {
+        return reject(e);
+      }
+    }
+    restrictTo(restrictionTarget) {
+      try {
+        const st = trackOf(this, 'restrictTo');
+        if (arguments.length < 1) throw new TypeErrorC("Failed to execute 'restrictTo' on 'BrowserCaptureMediaStreamTrack': 1 argument required, but only 0 present.");
+        if (restrictionTarget !== null && !(isObj(restrictionTarget) && restrictionTarget instanceof RestrictionTarget && regionTargets.has(restrictionTarget))) {
+          throw new TypeErrorC("Failed to execute 'restrictTo' on 'BrowserCaptureMediaStreamTrack': parameter 1 is not of type 'RestrictionTarget'.");
+        }
+        if (st.readyState === 'ended') throw new DOMExceptionC('The track is ended.', 'InvalidStateError');
+        st.restrict = restrictionTarget === null ? undefined : regionTargets.get(restrictionTarget);
+        return new PromiseC((res) => task(() => res(undefined)));
+      } catch (e) {
+        return reject(e);
+      }
+    }
+    clone() {
+      return super.clone();
+    }
+  }
+  idl(BrowserCaptureMediaStreamTrack, 'BrowserCaptureMediaStreamTrack');
+
+  const ENUMS = {
+    audioSelection: ['AudioSelectionPreferenceEnum', ['preferred']],
+    monitorTypeSurfaces: ['MonitorTypeSurfacesEnum', ['include', 'exclude']],
+    selfBrowserSurface: ['SelfCapturePreferenceEnum', ['include', 'exclude']],
+    surfaceSwitching: ['SurfaceSwitchingPreferenceEnum', ['include', 'exclude']],
+    systemAudio: ['SystemAudioPreferenceEnum', ['include', 'exclude']],
+    windowAudio: ['WindowAudioPreferenceEnum', ['system', 'window', 'exclude']],
+  };
+  // MediaDevices.getDisplayMedia(): Web IDL conversion of the dictionary, the Permissions Policy
+  // (`display-capture`), transient activation (consumed), then the options the spec rejects.
+  const getDisplayMedia = (options) => {
+    if (options === undefined || options === null) options = {};
+    if (!isObj(options)) throw new TypeErrorC("Failed to execute 'getDisplayMedia' on 'MediaDevices': The provided value is not of type 'DisplayMediaStreamOptions'.");
+    const read = {};
+    // Members are read in lexicographic order (Web IDL).
+    const names = ['audio', 'audioSelection', 'controller', 'monitorTypeSurfaces', 'selfBrowserSurface', 'surfaceSwitching', 'systemAudio', 'video', 'windowAudio'];
+    for (const name of names) {
+      const v = options[name];
+      if (v === undefined) continue;
+      if (ENUMS[name]) {
+        const s = String(v);
+        if (!ENUMS[name][1].includes(s)) {
+          throw new TypeErrorC(`Failed to execute 'getDisplayMedia' on 'MediaDevices': Failed to read the '${name}' property from 'DisplayMediaStreamOptions': The provided value '${s}' is not a valid enum value of type ${ENUMS[name][0]}.`);
+        }
+        read[name] = s;
+      } else if (name === 'controller') {
+        if (!isObj(v) || !controllers.has(v)) {
+          throw new TypeErrorC("Failed to execute 'getDisplayMedia' on 'MediaDevices': Failed to read the 'controller' property from 'DisplayMediaStreamOptions': The provided value is not of type 'CaptureController'.");
+        }
+        read.controller = v;
+      } else {
+        read[name] = v;
+      }
+    }
+    if (!native.policy('display-capture')) throw new DOMExceptionC('Access to the feature "display-capture" is disallowed by permissions policy.', 'NotAllowedError');
+    if (!native.consumeActivation()) throw new DOMExceptionC('getDisplayMedia() requires transient activation (a user gesture).', 'InvalidStateError');
+    // No one is there to pick a surface: as with the fake devices, the embedder opts in (Chrome's
+    // --use-fake-device-for-media-stream / PYRO_FAKE_MEDIA_DEVICES, which also auto-accepts the picker);
+    // otherwise the request is declined as a user who dismisses the picker does.
+    if (!native.fakeDevices()) throw new DOMExceptionC('Permission denied', 'NotAllowedError');
+    const ctl = read.controller ? controllers.get(read.controller) : null;
+    if (ctl) {
+      if (ctl.state !== 'unbound') throw new DOMExceptionC("The CaptureController is already bound to a capture.", 'InvalidStateError');
+      ctl.state = 'pending';
+    }
+    try {
+      const rawVideo = read.video === undefined ? true : read.video;
+      let norm;
+      if (!isObj(rawVideo)) {
+        if (!rawVideo) throw new TypeErrorC("Failed to execute 'getDisplayMedia' on 'MediaDevices': Video cannot be disabled for a display capture.");
+        norm = { set: {}, advanced: [], raw: {} };
+      } else {
+        norm = parseConstraints(rawVideo, 'video', DISPLAY_PROPS);
+        norm.raw = rawVideo;
+      }
+      if (norm.advanced.length) throw new TypeErrorC("Failed to execute 'getDisplayMedia' on 'MediaDevices': Advanced constraints are not allowed for a display capture.");
+      for (const name of ['width', 'height', 'frameRate']) {
+        const c = norm.set[name];
+        if (c && (c.min !== undefined || c.exact !== undefined)) {
+          throw new TypeErrorC(`Failed to execute 'getDisplayMedia' on 'MediaDevices': Constraints min and exact are not allowed for '${name}' of a display capture.`);
+        }
+      }
+      // The surface type: asked for by displaySurface, else the tab itself.
+      let surface = 'browser';
+      const want = norm.set.displaySurface;
+      const wanted = want ? (want.exact || want.ideal || []).filter((x) => SURFACES.includes(x)) : [];
+      if (read.monitorTypeSurfaces === 'exclude' && want && (want.exact || want.ideal || []).includes('monitor')) {
+        throw new TypeErrorC("Failed to execute 'getDisplayMedia' on 'MediaDevices': A monitor was requested while monitor surfaces are excluded.");
+      }
+      if (want && want.exact !== undefined && wanted.length === 0) throw overconstrained('displaySurface');
+      if (wanted.length) surface = wanted[0];
+      const source = displaySource(surface);
+      const settings = source.initial(norm);
+      const Cls = surface === 'browser' ? BrowserCaptureMediaStreamTrack : MediaStreamTrack;
+      const track = createTrack(Cls, 'video', source, { constraints: copyConstraints(norm.raw), settings });
+      const stream = new MediaStream();
+      streams.get(stream).tracks.push(track);
+      if (ctl) {
+        ctl.track = track;
+        ctl.surface = surface;
+        // The window of opportunity to set the focus behavior: the task that got the stream.
+        queueMicrotaskC(() => {
+          ctl.state = 'active';
+          ctl.opportunity = true;
+          task(() => {
+            ctl.opportunity = false;
+          });
+        });
+      }
+      return stream;
+    } catch (e) {
+      if (ctl) ctl.state = 'failed';
+      throw e;
+    }
+  };
+
+  // ---- Insertable streams: MediaStreamTrackProcessor, MediaStreamTrackGenerator -------------------
+  // Processor: a ReadableStream of VideoFrame / AudioData pulled from a track. It pulls only while a read
+  // is pending (no queue, no timer of its own while nobody reads), at the track's frame rate for video
+  // and in 10 ms chunks for audio, and closes when the track ends.
+  // Generator: a MediaStreamTrack whose frames are what its WritableStream is given: video frames reach
+  // consumers (a <video> showing the track, a canvas, a processor) as bitmaps, audio samples as a
+  // bounded buffer every reader of the track reads at its own position.
+  const sleep = (ms) => new PromiseC((res) => setTimeoutC(res, ms));
+  const linearResample = (channel, count) => {
+    if (channel.length === count) return channel;
+    const out = new Float32Array(count);
+    const step = channel.length / count;
+    for (let i = 0; i < count; i++) {
+      const at = i * step;
+      const j = MathC.floor(at);
+      const f = at - j;
+      out[i] = channel[j] * (1 - f) + channel[MathC.min(j + 1, channel.length - 1)] * f;
+    }
+    return out;
+  };
+  // A reader of an audio track's samples: read(count, rate) -> one Float32Array of `count` samples per channel
+  // at `rate`, silence while the track is disabled, null while it has no samples (muted, ended). A source with
+  // a `cursor()` gives each reader its own position, so several readers do not split its samples.
+  const audioReader = (track) => {
+    const st = tracks.get(track);
+    const cursor = st.source.cursor ? st.source.cursor() : undefined;
+    return (count, rate) => {
+      if (st.readyState !== 'live' || st.muted || typeof st.source.pullAudio !== 'function') return null;
+      const native = st.source.sampleRate || AUDIO_RATE;
+      const need = native === rate ? count : MathC.max(1, MathC.ceil((count * native) / rate));
+      const got = st.source.pullAudio(need, cursor);
+      if (!got) return null;
+      const out = native === rate ? got : got.map((ch) => linearResample(ch, count));
+      if (!st.enabled) for (const ch of out) ch.fill(0);
+      return out;
+    };
+  };
+  const AUDIO_CHUNK_MS = 10;
+  const trackEndWatchers = (st, f) => {
+    (st.watchers || (st.watchers = [])).push(f);
+  };
+  class MediaStreamTrackProcessor {
+    constructor(init) {
+      if (arguments.length < 1) throw new TypeErrorC("Failed to construct 'MediaStreamTrackProcessor': 1 argument required, but only 0 present.");
+      if (!isObj(init)) throw new TypeErrorC("Failed to construct 'MediaStreamTrackProcessor': The provided value is not of type 'MediaStreamTrackProcessorInit'.");
+      // Chrome also takes the track itself (the form Element Capture's tests use).
+      if (isTrack(init)) init = { track: init };
+      const track = init.track;
+      if (!isTrack(track)) throw new TypeErrorC("Failed to construct 'MediaStreamTrackProcessor': Failed to read the 'track' property from 'MediaStreamTrackProcessorInit': The provided value is not of type 'MediaStreamTrack'.");
+      let max = 1;
+      if (init.maxBufferSize !== undefined) {
+        const n = +init.maxBufferSize;
+        if (!(n >= 0 && n <= 65535)) throw new TypeErrorC("Failed to construct 'MediaStreamTrackProcessor': Failed to read the 'maxBufferSize' property from 'MediaStreamTrackProcessorInit': Value is outside the 'unsigned short' value range.");
+        max = MathC.max(1, MathC.trunc(n));
+      }
+      processors.set(this, { track, readable: null, maxBufferSize: max });
+    }
+    get readable() {
+      const p = processors.get(this);
+      if (!p) throw invocation('readable', 'MediaStreamTrackProcessor');
+      if (!p.readable) p.readable = processorStream(tracks.get(p.track));
+      return p.readable;
+    }
+  }
+  const processors = new WeakMap();
+  idl(MediaStreamTrackProcessor, 'MediaStreamTrackProcessor');
+  const processorStream = (st) => {
+    let ctrl = null;
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      try {
+        ctrl.close();
+      } catch (e) {
+        /* already closed or errored */
+      }
+    };
+    trackEndWatchers(st, finish);
+    const t0 = perfNow();
+    let last = null;
+    let reader = null;
+    let seen = 0;
+    const pullVideo = async () => {
+      for (;;) {
+        if (done) return;
+        if (st.readyState !== 'live') return finish();
+        const gap = 1000 / (st.settings.frameRate || st.source.frameRate || NATIVE_FPS);
+        if (last !== null && perfNow() - last < gap) await sleep(MathC.max(1, last + gap - perfNow()));
+        if (done) return;
+        if (st.readyState !== 'live') return finish();
+        let p = null;
+        if (!st.muted) {
+          if (st.source.pullAfter) {
+            const next = st.source.pullAfter(seen);
+            if (next) {
+              seen = next.seq;
+              p = st.enabled ? next.bitmap : blackFrame(st.settings.width || 1, st.settings.height || 1);
+            }
+          } else if (!st.enabled) p = blackFrame(st.settings.width || 1, st.settings.height || 1);
+          else if (st.source.pullFrame) p = st.source.pullFrame(st.settings, st);
+        }
+        last = perfNow();
+        if (!p) {
+          // Nothing to show right now (muted, no frame written yet, a restricted element that is gone).
+          await sleep(MathC.max(1, gap));
+          continue;
+        }
+        let bitmap = null;
+        try {
+          bitmap = await p;
+        } catch (e) {
+          continue;
+        }
+        if (!bitmap) continue;
+        const VF = globalThis.VideoFrame;
+        let frame;
+        try {
+          frame = new VF(bitmap, { timestamp: MathC.round((perfNow() - t0) * 1000) });
+        } finally {
+          if (bitmap.close) bitmap.close();
+        }
+        if (done || st.readyState !== 'live') {
+          frame.close();
+          return finish();
+        }
+        ctrl.enqueue(frame);
+        return;
+      }
+    };
+    const pullAudioChunk = async () => {
+      if (reader === null) reader = audioReader(st.object);
+      const rate = st.source.sampleRate || st.settings.sampleRate || AUDIO_RATE;
+      const count = MathC.max(1, MathC.round((rate * AUDIO_CHUNK_MS) / 1000));
+      for (;;) {
+        if (done) return;
+        if (st.readyState !== 'live') return finish();
+        if (last !== null && perfNow() - last < AUDIO_CHUNK_MS) await sleep(MathC.max(1, last + AUDIO_CHUNK_MS - perfNow()));
+        if (done) return;
+        if (st.readyState !== 'live') return finish();
+        last = perfNow();
+        const planes = reader(count, rate);
+        if (!planes || !planes.length) {
+          await sleep(AUDIO_CHUNK_MS);
+          continue;
+        }
+        const frames = planes[0].length;
+        const data = new Float32Array(frames * planes.length);
+        planes.forEach((ch, i) => data.set(ch, i * frames));
+        ctrl.enqueue(new AudioData({
+          format: 'f32-planar', sampleRate: rate, numberOfFrames: frames, numberOfChannels: planes.length,
+          timestamp: MathC.round((perfNow() - t0) * 1000), data,
+        }));
+        return;
+      }
+    };
+    return new ReadableStream({
+      start(c) {
+        ctrl = c;
+        if (st.readyState !== 'live') finish();
+      },
+      pull() {
+        return st.kind === 'video' ? pullVideo() : pullAudioChunk();
+      },
+      cancel() {
+        done = true;
+      },
+    }, { highWaterMark: 0 });
+  };
+
+  const generators = new WeakMap(); // MediaStreamTrackGenerator -> { writable }
+  const FRAME_LOG = 8;
+  const STREAM_BUFFER_FRAMES = 96000;
+  // The source of a generator track. Video: the last frames written (as bitmaps, closed as they age out);
+  // audio: a bounded buffer of samples.
+  const generatorSource = (kind) => {
+    const source = {
+      kind, label: '', tracks: new Set(), generated: true,
+      capabilities: () => ({}),
+      settings: () => ({}),
+      frameRate: NATIVE_FPS,
+    };
+    if (kind === 'video') {
+      source.log = [];
+      source.seq = 0;
+      // The latest frame, as its own bitmap.
+      source.pullFrame = () => {
+        const newest = source.log[source.log.length - 1];
+        return newest ? createImageBitmap(newest.bitmap) : null;
+      };
+      // The frame written after sequence number `seen`, if any, as a bitmap of its own (a processor takes
+      // every written frame once; a <video> or grabFrame() takes the newest).
+      source.pullAfter = (seen) => {
+        const next = source.log.find((e) => e.seq > seen);
+        return next ? { seq: next.seq, bitmap: createImageBitmap(next.bitmap) } : null;
+      };
+      source.stop = () => {
+        for (const e of source.log.splice(0)) e.bitmap.close();
+      };
+    } else {
+      source.sampleRate = AUDIO_RATE;
+      source.chunks = [];
+      source.head = 0;
+      source.cursor = () => ({ pos: source.head });
+      source.pullAudio = (count, cursor) => {
+        const oldest = source.head - source.chunks.reduce((n, c) => n + c.channels[0].length, 0);
+        if (cursor.pos < oldest) cursor.pos = oldest;
+        const have = Math.min(count, source.head - cursor.pos);
+        if (have <= 0) return null;
+        const channels = source.chunks[0].channels.length;
+        const out = [];
+        for (let ch = 0; ch < channels; ch++) out.push(new Float32Array(count));
+        let at = oldest;
+        for (const c of source.chunks) {
+          const len = c.channels[0].length;
+          const from = MathC.max(cursor.pos, at);
+          const to = MathC.min(cursor.pos + have, at + len);
+          for (let ch = 0; ch < channels; ch++) {
+            if (to > from) out[ch].set(c.channels[MathC.min(ch, c.channels.length - 1)].subarray(from - at, to - at), from - cursor.pos);
+          }
+          at += len;
+        }
+        cursor.pos += have;
+        return out;
+      };
+    }
+    return source;
+  };
+  class MediaStreamTrackGenerator extends MediaStreamTrack {
+    constructor(init) {
+      if (init === token) {
+        // A clone (createTrack): the source and the writable are shared with the original.
+        super(token);
+        return;
+      }
+      if (arguments.length < 1) throw new TypeErrorC("Failed to construct 'MediaStreamTrackGenerator': 1 argument required, but only 0 present.");
+      // The legacy constructor takes the kind itself or {kind}.
+      const kind = typeof init === 'string' ? init : isObj(init) ? init.kind : undefined;
+      if (kind !== 'audio' && kind !== 'video') {
+        throw new TypeErrorC("Failed to construct 'MediaStreamTrackGenerator': The provided kind is not 'audio' or 'video'.");
+      }
+      super(token);
+      const source = generatorSource(kind);
+      registerTrack(this, MediaStreamTrackGenerator, kind, source, {});
+      const st = tracks.get(this);
+      const wrong = () => new TypeErrorC(`The chunk is not a ${kind === 'video' ? 'VideoFrame' : 'AudioData'}.`);
+      generators.set(this, {
+        writable: new WritableStream({
+          async write(chunk) {
+            const Want = kind === 'video' ? globalThis.VideoFrame : globalThis.AudioData;
+            if (!isObj(chunk) || typeof Want !== 'function' || !(chunk instanceof Want)) throw wrong();
+            try {
+              if (st.readyState !== 'live') return;
+              if (kind === 'video') {
+                let bitmap;
+                try {
+                  bitmap = await createImageBitmap(chunk);
+                } catch (e) {
+                  const canvas = new OffscreenCanvas(MathC.max(1, chunk.displayWidth), MathC.max(1, chunk.displayHeight));
+                  canvas.getContext('2d').drawImage(chunk, 0, 0);
+                  bitmap = canvas.transferToImageBitmap();
+                }
+                const log = source.log;
+                log.push({ seq: ++source.seq, bitmap });
+                while (log.length > FRAME_LOG) log.shift().bitmap.close();
+                st.settings = { width: bitmap.width, height: bitmap.height, aspectRatio: bitmap.height ? bitmap.width / bitmap.height : 0 };
+              } else {
+                const planes = chunk.numberOfChannels;
+                const channels = [];
+                for (let ch = 0; ch < planes; ch++) {
+                  const plane = new Float32Array(chunk.numberOfFrames);
+                  chunk.copyTo(plane, { planeIndex: ch, format: 'f32-planar' });
+                  channels.push(plane);
+                }
+                if (source.chunks.length === 0) source.sampleRate = chunk.sampleRate;
+                source.chunks.push({ channels });
+                source.head += chunk.numberOfFrames;
+                let total = source.chunks.reduce((n, c) => n + c.channels[0].length, 0);
+                while (total > STREAM_BUFFER_FRAMES && source.chunks.length > 1) total -= source.chunks.shift().channels[0].length;
+                st.settings = { sampleRate: source.sampleRate, channelCount: planes };
+              }
+            } finally {
+              // The generator takes ownership of what is written.
+              chunk.close();
+            }
+          },
+        }),
+      });
+    }
+    get writable() {
+      const g = generators.get(this);
+      if (!g) throw invocation('writable', 'MediaStreamTrackGenerator');
+      return g.writable;
+    }
+  }
+  idl(MediaStreamTrackGenerator, 'MediaStreamTrackGenerator');
+
   // ---- ImageCapture ---------------------------------------------------------------------------
   const captures = new WeakMap();
   const capturerOf = (c, what) => {
@@ -1246,7 +1982,7 @@
         const st = tracks.get(capturerOf(this, 'grabFrame').track);
         if (st.readyState !== 'live') throw new DOMExceptionC('The associated Track is in an invalid state.', 'InvalidStateError');
         if (!st.enabled || st.muted) throw new DOMExceptionC('The associated Track is in an invalid state.', 'InvalidStateError');
-        const frame = st.source.pullFrame ? st.source.pullFrame(st.settings) : null;
+        const frame = st.source.pullFrame ? st.source.pullFrame(st.settings, st) : null;
         if (!frame) throw new DOMExceptionC('Failed to grab a frame: the track has no frame yet.', 'UnknownError');
         return resolve(frame);
       } catch (e) {
@@ -1272,6 +2008,8 @@
       try {
         const st = tracks.get(capturerOf(this, 'getPhotoSettings').track);
         if (st.readyState !== 'live') throw new DOMExceptionC('The associated Track is in an invalid state.', 'InvalidStateError');
+        // A generated track has no photo settings to report: an empty PhotoSettings (Chrome).
+        if (st.source.generated) return resolve({});
         if (!photoSupport(st)) throw new DOMExceptionC('Photo settings are not available for this track.', 'NotSupportedError');
         return resolve({ fillLightMode: 'off', imageHeight: st.settings.height, imageWidth: st.settings.width, redEyeReduction: false });
       } catch (e) {
@@ -1285,6 +2023,8 @@
           throw new TypeErrorC("Failed to execute 'takePhoto' on 'ImageCapture': The provided value is not of type 'PhotoSettings'.");
         }
         if (st.readyState !== 'live') throw new DOMExceptionC('The associated Track is in an invalid state.', 'InvalidStateError');
+        // No camera behind a generated track: the platform cannot take the photo.
+        if (st.source.generated) throw new DOMExceptionC('takePhoto() failed: the track has no photo source.', 'UnknownError');
         if (!photoSupport(st)) throw new DOMExceptionC('takePhoto() is not supported by this track.', 'NotSupportedError');
         const w = (photoSettings && photoSettings.imageWidth) || st.settings.width;
         const h = (photoSettings && photoSettings.imageHeight) || st.settings.height;
@@ -1311,7 +2051,14 @@
       const st = tracks.get(t);
       if (st.kind !== 'video' || st.readyState !== 'live' || st.muted || !st.source.pullFrame) continue;
       if (!st.enabled) return blackFrame(st.settings.width || 1, st.settings.height || 1);
-      return st.source.pullFrame(st.settings);
+      // A display capture delivers at its frameRate, not once per rendering update (painting the page is
+      // the expensive part).
+      if (st.source.display) {
+        const now = perfNow();
+        if (st.lastPull !== undefined && now - st.lastPull < (1000 / (st.settings.frameRate || DISPLAY_FPS)) * 0.9) return null;
+        st.lastPull = now;
+      }
+      return st.source.pullFrame(st.settings, st);
     }
     return null;
   };
@@ -1392,6 +2139,8 @@
     for (const t of streams.get(obj).tracks) {
       const st = tracks.get(t);
       if (st.readyState !== 'live') continue;
+      // A track whose source can never deliver data (a receiver without a transport) gives the element nothing.
+      if (st.source.noData) continue;
       if (st.kind === 'audio') audio++;
       else {
         video++;
@@ -1405,10 +2154,18 @@
   };
 
   return {
+    // For rtc_peer_connection.js (first in the list so that other lanes' additions at the end do not touch it):
+    // remote tracks and streams are made and changed by the user agent.
+    isTrack, isStream, makeStream: (id) => { const s = new MediaStream(); streams.get(s).id = id; return s; },
+    uaAddTrack, uaRemoveTrack,
+    endTrackByUA: (track) => { const st = tracks.get(track); if (st) endTrack(st, false); },
+    setTrackMuted: (track, muted) => { const st = tracks.get(track); if (st) setMuted(st, muted); },
     MediaStream, MediaStreamTrack, MediaStreamTrackEvent, CanvasCaptureMediaStreamTrack, OverconstrainedError,
     MediaStreamTrackVideoStats, MediaStreamTrackAudioStats,
     MediaDeviceInfo, InputDeviceInfo, ImageCapture,
+    CaptureController, CropTarget, RestrictionTarget, BrowserCaptureMediaStreamTrack, getDisplayMedia,
+    MediaStreamTrackProcessor, MediaStreamTrackGenerator,
     captureCanvas, captureElement, getUserMedia, enumerate, supportedConstraints, streamInfo, attachElement,
-    makeTrack, trackSource,
+    makeTrack, trackSource, outputDeviceIds, mediaSinkId, mediaSetSinkId,
   };
 });

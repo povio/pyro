@@ -249,7 +249,10 @@
       try {
         // Retain the source before detaching anything: an allocation or quota
         // failure leaves every supplied transfer buffer owned by the caller.
-        if (!stream) append(source, input);
+        // The native append takes a bytes pointer, which pins the ArrayBuffer so it can never be detached
+        // (the later `transfer` step and the caller's own `transfer()` would silently copy instead). Hand it
+        // a private copy (WebCodecs "Test transfering ArrayBuffer to ImageDecoder").
+        if (!stream) append(source, new U8(input));
         native.copyChunkInput(new U8(0), transfers);
       } catch (error) {
         source.close();

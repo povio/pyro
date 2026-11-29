@@ -239,9 +239,21 @@ pub struct ContextServices {
     pub(crate) webauthn: RefCell<crate::webauthn::State>,
     /// The virtual sensors (`crate::sensors`).
     pub(crate) sensors: RefCell<crate::sensors::SensorHub>,
+    /// What the automation answers at the Secure Payment Confirmation dialog (`crate::payment`).
+    pub(crate) spc_mode: Cell<crate::payment::SpcMode>,
+    /// The payment sheets showing, one per top-level page (`crate::payment`).
+    pub(crate) payment_sheets: RefCell<Vec<crate::payment::Sheet>>,
+    /// FedCM: login status, connected accounts, the dialog (`crate::fedcm`).
+    pub(crate) fedcm: RefCell<crate::fedcm::State>,
+    /// The WebUSB Testing API's fake devices (`crate::usb`), shared with the context's workers.
+    pub(crate) usb: crate::usb::UsbHub,
     /// Bounce Tracking Mitigations: the sites its top-level navigations bounced through and the ones
     /// the user activated (`crate::bounce_tracking`).
     pub(crate) bounce: RefCell<crate::bounce_tracking::BounceTracker>,
+    /// File API "blob URL store": the context's object URLs, shared by its documents and workers.
+    pub(crate) blob_urls: crate::url::BlobUrlStore,
+    /// The Digital Credentials virtual wallet (`crate::wallet`).
+    pub(crate) wallet: RefCell<crate::wallet::VirtualWallet>,
 }
 
 /// A position `navigator.geolocation` reports. CDP's optional coordinates are
@@ -258,8 +270,14 @@ pub struct GeolocationFix {
 }
 
 impl ContextServices {
-    pub(crate) fn for_worker(permissions: PermissionTable, web_locks: crate::web_locks::LockService, pressure: crate::pressure::PressureHub) -> Self {
-        Self { permissions, web_locks, pressure, ..Self::default() }
+    pub(crate) fn for_worker(
+        permissions: PermissionTable,
+        web_locks: crate::web_locks::LockService,
+        pressure: crate::pressure::PressureHub,
+        blob_urls: crate::url::BlobUrlStore,
+        usb: crate::usb::UsbHub,
+    ) -> Self {
+        Self { permissions, web_locks, pressure, blob_urls, usb, ..Self::default() }
     }
 
     /// The context's pressure sources: what `PressureObserver` reads and `Emulation.setPressure*Override` drives.
@@ -381,11 +399,15 @@ impl ContextServices {
                         }
                     }
                 }
+                // Permission elements (`:granted`) follow the new settings.
+                crate::permission_element::permissions_changed(&page);
             }));
         }
     }
 
-    fn watch(&self, page: &Rc<PageDom>) {
+    /// Registers `page` to be told when a permission changes (a document with PermissionStatus
+    /// listeners, or with a permission element).
+    pub(crate) fn watch(&self, page: &Rc<PageDom>) {
         let mut watchers = self.watchers.borrow_mut();
         if !watchers.iter().any(|w| std::ptr::eq(w.as_ptr(), Rc::as_ptr(page))) {
             watchers.push(Rc::downgrade(page));
@@ -444,6 +466,14 @@ pub(crate) fn member<'s>(s: &Scope<'s>, page: &Rc<PageDom>, name: &str) -> JsRes
     extras.get(name)
 }
 
+/// Interface `name` of this realm's extras as the window's global: the first read makes the accessor
+/// a plain data property, as an interface object is (WebIDL "interface object" property attributes).
+pub(crate) fn global<'s>(s: &Scope<'s>, page: &Rc<PageDom>, name: &str) -> JsResult<Value<'s>> {
+    let value = member(s, page, name)?;
+    crate::lazy_module::replace(s, page, name, value)?;
+    Ok(value)
+}
+
 fn make<'s>(s: &Scope<'s>) -> JsResult<pyro_js::Object<'s>> {
     let native = s.object();
     native.set_atom("worker", s.boolean(crate::worker_scope::is_worker(s)))?;
@@ -460,9 +490,22 @@ fn make<'s>(s: &Scope<'s>) -> JsResult<pyro_js::Object<'s>> {
     let state = s.function("permissionState", |s, _, args| {
         let page = crate::target::page_of(s)?;
         let name = args.get(0).to_string()?;
+        // Permissions "permission state": a permission whose policy-controlled feature the document's permissions
+        // policy does not allow (a cross-origin frame without `allow="geolocation"`) is "denied".
+        if !crate::permissions_policy::feature_allowed(&page, &name) {
+            return Ok(s.string("denied"));
+        }
         Ok(s.string(permission_state(&page, &name).as_str()))
     })?;
     native.set_atom("permissionState", state.value())?;
+    // active(): the realm's document is fully active. topLevel(): it is the document of a top-level browsing
+    // context (Keyboard Lock only works from one).
+    let active = s.function("active", |s, _, _| Ok(s.boolean(crate::target::page_of(s)?.is_fully_active())))?;
+    native.set_atom("active", active.value())?;
+    let top_level = s.function("topLevel", |s, _, _| {
+        Ok(s.boolean(matches!(crate::target::page_of(s)?.container(), crate::page::FrameContainer::Top)))
+    })?;
+    native.set_atom("topLevel", top_level.value())?;
     // policy(feature): whether the document's permissions policy lets it use `feature`; a refusal is
     // also reported (`crate::permissions_policy::check_feature`).
     let policy = s.function("policy", |s, _, args| {

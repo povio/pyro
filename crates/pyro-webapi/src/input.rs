@@ -93,12 +93,25 @@ fn live_element(page: &PageDom, doc: NodeId, el: NodeId) -> bool {
     dom.node_document(el).ok() == Some(doc) && dom.is_connected(el).unwrap_or(false)
 }
 
+/// [`live_element`] and still being rendered (not in a `display: none` subtree). A text control a
+/// `keydown`, `keypress` or `beforeinput` listener hid takes no more of the user input (Chrome:
+/// the hidden control is no longer an editor, WPT editing/other
+/// edit-in-textcontrol-immediately-after-hidden).
+fn live_rendered_element(page: &PageDom, doc: NodeId, el: NodeId) -> bool {
+    live_element(page, doc, el) && page.layout().is_visible(&page.dom.borrow(), el)
+}
+
 /// The sibling page (an iframe's document sharing this `Dom`) whose document
 /// `el` belongs to, when that is not `page`'s own. A node created by one
 /// document and adopted into a frame's keeps its wrapper's page, so its
 /// `focus()`/`blur()` must be applied by the page that owns it now.
 pub(crate) fn sibling_page_of(page: &Rc<PageDom>, el: NodeId) -> Option<Rc<PageDom>> {
     let doc = page.dom.borrow().node_document(el).ok()?;
+    sibling_page_of_document(page, doc)
+}
+
+/// [`sibling_page_of`] for the document node `doc` itself.
+pub(crate) fn sibling_page_of_document(page: &Rc<PageDom>, doc: NodeId) -> Option<Rc<PageDom>> {
     if doc == page.document() {
         return None;
     }
@@ -139,10 +152,12 @@ fn can_focus(page: &PageDom, el: NodeId) -> bool {
 }
 
 /// Chrome's keyboard-focusable scroller (`Element::IsScrollableContainerFocusable`, shipped with
-/// KeyboardFocusableScrollers): a scroll container that has something to scroll and no focusable
-/// descendant is focusable (`scroller.focus()` works, so the arrow keys, Space and PageUp/PageDown
-/// scroll it) even with no `tabindex`. Pyro takes it for `focus()` only: a press on it does not focus
-/// it, as in Chrome, and Tab navigation does not stop at it. Not the viewport's root or body.
+/// KeyboardFocusableScrollers): a scroll container that has something to scroll is focusable
+/// (`scroller.focus()` works, so the arrow keys, Space and PageUp/PageDown scroll it) even with no
+/// `tabindex`, also when it has focusable descendants (Chrome 158 focuses such a scroller with
+/// `focus()`; Tab skips it then, see [`is_carousel_tab_stop`]). Pyro takes it for `focus()` only,
+/// but for a carousel: a press on it does not focus it, as in Chrome, and Tab navigation does not
+/// stop at it. Not the viewport's root or body.
 fn is_keyboard_focusable_scroller(layout: &pyro_dom::layout::Layout, dom: &Dom, el: NodeId) -> bool {
     if !dom.element(el).is_ok() || !dom.is_connected(el).unwrap_or(false) || layout.is_root_container(dom, el) {
         return false;
@@ -150,11 +165,16 @@ fn is_keyboard_focusable_scroller(layout: &pyro_dom::layout::Layout, dom: &Dom, 
     let axes = layout.style().overflow_axes(dom, el);
     let overflows = (axes.y && layout.scroll_height(dom, el) > layout.client_height(dom, el))
         || (axes.x && layout.scroll_width(dom, el) > layout.client_width(dom, el));
-    if !overflows || !layout.is_visible(dom, el) {
-        return false;
-    }
-    let Ok(descendants) = dom.descendants(el) else { return false };
-    !descendants.skip(1).any(|d| dom.is_focusable(d).unwrap_or(false) || dom.is_delegates_focus_host(d))
+    overflows && layout.is_visible(dom, el)
+}
+
+/// A scroll container with a `::scroll-marker-group` (`scroll-marker-group: before | after`, a
+/// carousel) is a stop of sequential focus navigation, with or without focusable descendants
+/// (Chrome 158 Tab lands on it first, then on its items: WPT shadow-dom focus-navigation
+/// reading-flow `carousel-grid-order`). An ordinary scroller with focusable descendants is not.
+fn is_carousel_tab_stop(layout: &pyro_dom::layout::Layout, dom: &Dom, el: NodeId) -> bool {
+    // The cheap test first: Tab asks this of every element it passes.
+    layout.has_scroll_marker_group(dom, el) && is_keyboard_focusable_scroller(layout, dom, el) && !layout.style().is_inert(dom, el)
 }
 
 thread_local! {
@@ -205,6 +225,10 @@ pub fn focus_element_with_options(page: &Rc<PageDom>, el: NodeId, prevent_scroll
     }
     let doc = page.document();
     if !live_element(page, doc, el) {
+        return;
+    }
+    // A permission element takes focus only with user activation (`permission_element`).
+    if crate::permission_element::focus_refused(page, el) {
         return;
     }
     // HTML focusing steps: a `delegatesFocus` host forwards focus to its
@@ -295,6 +319,8 @@ pub fn focus_element_with_transition(page: &Rc<PageDom>, el: NodeId, token: &Foc
     }
     fire_focus_event(page, el, "focusin", true, focus_related);
     if live_document(page, doc, token) {
+        // Interest invokers: focus moved into (or out of) an invoker or its target.
+        crate::interest::focus_changed(page, prev, Some(el));
         for target in scrolled {
             let node = match target {
                 pyro_dom::layout::ScrollTarget::Viewport => None,
@@ -346,6 +372,19 @@ fn run_blur(page: &Rc<PageDom>, doc: NodeId, el: NodeId, related: Option<NodeId>
 /// FocusScope then sees two blurs). A `disabled` write elsewhere moves no
 /// focus, nor does one while the focused element is detached.
 pub(crate) fn blur_if_focus_disabled(page: &Rc<PageDom>, owner: NodeId, attribute: &str) {
+    if attribute.eq_ignore_ascii_case("inert") {
+        // HTML focus fixup rule: the focused element in a subtree that became inert is no longer a
+        // focusable area and loses focus at the next rendering opportunity (a task of its own here;
+        // WPT popovers/popover-focus-inert-invoker).
+        let inside = {
+            let dom = page.dom.borrow();
+            dom.focused(page.document()).ok().flatten().is_some_and(|f| dom.contains(owner, f).unwrap_or(false))
+        };
+        if inside {
+            schedule_focus_fixup(page);
+        }
+        return;
+    }
     if !attribute.eq_ignore_ascii_case("disabled") {
         return;
     }
@@ -384,6 +423,15 @@ pub fn blur_before_removal(page: &Rc<PageDom>, node: NodeId, children_only: bool
         f
     };
     blur_element(page, focused);
+    // The blur left nothing focused and the removal follows: this is the focus fixup rule's reset
+    // (the removal itself will find the element unfocused), so queue `focusreset` for the document
+    // the element was in (whatwg/html#13050). A blur handler that focused something else cancels it.
+    let mut dom = page.dom.borrow_mut();
+    if let Ok(doc) = dom.node_document(focused) {
+        if dom.focused(doc).ok().flatten().is_none() {
+            dom.queue_focus_reset(doc);
+        }
+    }
 }
 
 /// HTML's focus fixup rule for a focused element that `moveBefore` moved:
@@ -454,6 +502,17 @@ pub(crate) fn is_focusable_area(layout: &pyro_dom::layout::Layout, dom: &Dom, el
     layout.check_visibility(dom, el, opts)
 }
 
+/// A `<details>` with no `<summary>` child, rendered and not inert: Chrome's UA-made default
+/// summary is a stop of sequential navigation although the details is no focusable area for
+/// `focus()` (its `tabIndex` is -1; [`Dom::is_summaryless_details`]). Tab focuses it with the
+/// forced-focus path ([`focus_next`]).
+fn default_summary_stop(layout: &pyro_dom::layout::Layout, dom: &Dom, el: NodeId) -> bool {
+    dom.is_summaryless_details(el)
+        && dom.is_connected(el).unwrap_or(false)
+        && !layout.style().is_inert(dom, el)
+        && layout.check_visibility(dom, el, pyro_dom::style::CheckVisibilityOptions { check_visibility: true, check_opacity: false })
+}
+
 /// Blurs the focused element when it is not a focusable area any more:
 /// disconnected, disabled, inert, or not being rendered.
 pub fn run_focus_fixup(page: &Rc<PageDom>) {
@@ -464,9 +523,10 @@ pub fn run_focus_fixup(page: &Rc<PageDom>) {
         let layout = page.layout();
         let dom = page.dom.borrow();
         let Some(f) = dom.focused(page.document()).ok().flatten() else { return };
-        let focusable = (node_focusable(&layout, &dom, f) || is_keyboard_focusable_scroller(&layout, &dom, f))
+        let focusable = ((node_focusable(&layout, &dom, f) || is_keyboard_focusable_scroller(&layout, &dom, f))
             && !layout.style().is_inert(&dom, f)
-            && layout.is_visible(&dom, f);
+            && layout.is_visible(&dom, f))
+            || default_summary_stop(&layout, &dom, f);
         (!focusable).then_some(f)
     };
     if let Some(f) = lost {
@@ -484,6 +544,9 @@ pub fn run_rendering_focus_fixup(page: &Rc<PageDom>) {
     if page.is_disposed() {
         return;
     }
+    // Permission elements: a change of their look or place restarts their click cooldown (one
+    // empty-map test without any).
+    crate::permission_element::observe(page);
     if page.dom.borrow().focused(page.document()).ok().flatten().is_none() {
         return;
     }
@@ -582,7 +645,17 @@ pub fn script_blur(page: &Rc<PageDom>, el: NodeId) {
 
 pub fn focus_window(page: &Rc<PageDom>) {
     if let Some(token) = request_focus(page, FocusTarget::Window, false) {
-        focus_window_with_transition(page, &token);
+        // A script's `window.focus()` leaves the document's own focused element alone (Chrome: the
+        // frame becomes the focused one, `document.activeElement` stays); only one that is a frame
+        // owner, because the focus was in that child frame and has now come back, is cleared (WPT
+        // focus/activeelement-after-calling-window-focus).
+        let in_child_frame = {
+            let dom = page.dom.borrow();
+            dom.focused(page.document()).ok().flatten().is_some_and(|el| is_frame_owner(&dom, el))
+        };
+        if in_child_frame {
+            focus_window_with_transition(page, &token);
+        }
     }
 }
 
@@ -601,6 +674,9 @@ pub fn blur_document_with_transition(page: &Rc<PageDom>, token: &FocusTransition
     let prev = page.dom.borrow().focused(doc).ok().flatten();
     if let Some(prev) = prev {
         run_blur(page, doc, prev, None, token);
+        if live_document(page, doc, token) {
+            crate::interest::focus_changed(page, Some(prev), None);
+        }
     }
 }
 
@@ -697,10 +773,19 @@ fn local(dom: &Dom, id: NodeId) -> Option<String> {
 }
 
 /// The `href` of an SVG `a` element (`href`, else `xlink:href`): a hyperlink
-/// as an HTML `a` is (SVG 2 "Links out of SVG content").
+/// as an HTML `a` is (SVG 2 "Links out of SVG content"); or of a MathML `a`
+/// with an `href`, which is one too (HTML "Links" lists it among the elements
+/// that create hyperlinks, MathML Core "Attributes common to HTML and MathML
+/// elements": a click follows it by the same activation behavior; no `xlink`).
 fn svg_link_href(dom: &Dom, el: NodeId) -> Option<&str> {
     let e = dom.element(el).ok()?;
-    if e.name.ns != markup5ever::ns!(svg) || &*e.name.local != "a" {
+    if &*e.name.local != "a" {
+        return None;
+    }
+    if e.name.ns == markup5ever::ns!(mathml) {
+        return dom.get_attribute(el, "href").ok().flatten();
+    }
+    if e.name.ns != markup5ever::ns!(svg) {
         return None;
     }
     dom.get_attribute(el, "href")
@@ -722,9 +807,64 @@ fn has_activation_behavior(dom: &Dom, el: NodeId) -> bool {
         // without one the click activates what is around it, such as a button or link it is in
         // (`run_activation_behavior`).
         Some("button" | "label") => true,
+        // A permission element asks for its capability when the user clicks it.
+        Some("geolocation" | "install" | "usermedia" | "camera" | "microphone") => true,
         Some("a" | "area") => dom.has_attribute(el, "href").unwrap_or(false),
         Some("summary") => dom.is_details_summary(el),
         _ => svg_link_href(dom, el).is_some(),
+    }
+}
+
+/// An `a` or `area` (HTML), or an SVG or MathML `a`: whatever its `href` is.
+fn is_link_element(dom: &Dom, el: NodeId) -> bool {
+    match local(dom, el).as_deref() {
+        Some("a" | "area") => true,
+        Some(_) => false,
+        None => dom.element(el).is_ok_and(|e| &*e.name.local == "a"),
+    }
+}
+
+/// A link a click follows now: an `a`/`area` with an `href`, or an SVG or MathML link.
+fn is_live_link(dom: &Dom, el: NodeId) -> bool {
+    match local(dom, el).as_deref() {
+        Some("a" | "area") => dom.has_attribute(el, "href").unwrap_or(false),
+        Some(_) => false,
+        None => svg_link_href(dom, el).is_some(),
+    }
+}
+
+/// The first of `nodes` (an event path, innermost first) that is a live link.
+fn first_live_link(page: &Rc<PageDom>, nodes: &[NodeId]) -> Option<NodeId> {
+    let dom = page.dom.borrow();
+    let link = nodes.iter().copied().find(|&n| is_live_link(&dom, n));
+    link
+}
+
+/// The link a control that did not handle its click lets be followed: the first live link of
+/// `nodes` (the event path after that control), unless an element with activation behavior of its
+/// own is in between. That one is the activation target of the click's path from there up (DOM
+/// "dispatch": one activation target, the nearest), so the link beyond it is not followed: a
+/// `<label>` around a `<button type=button>` in a link (WPT dom/events
+/// Event-dispatch-single-activation-behavior). Only the control itself, being plain, steps aside
+/// for the link around it (Chrome follows `<a><button type=button>`).
+fn first_live_link_beyond_control(page: &Rc<PageDom>, nodes: &[NodeId]) -> Option<NodeId> {
+    let dom = page.dom.borrow();
+    for &n in nodes {
+        if is_live_link(&dom, n) {
+            return Some(n);
+        }
+        if has_activation_behavior(&dom, n) {
+            return None;
+        }
+    }
+    None
+}
+
+/// A followed link's activation behavior; an editable link does not navigate (as Chrome's
+/// `IsLiveLink`).
+fn follow_link(page: &Rc<PageDom>, link: NodeId) {
+    if !crate::editing::is_editable(&page.dom.borrow(), link) {
+        follow_hyperlink(page, link);
     }
 }
 
@@ -817,8 +957,14 @@ fn dispatch_click(page: &Rc<PageDom>, target: NodeId, ev: &EventData, handled: b
         && matches!(ev.iface, EventInterface::MouseEvent | EventInterface::PointerEvent);
     let Some(key) = key_of(page, target) else { return true };
     if !is_click {
-        // (An auxclick at a child of a disabled control stops below it as a click does.)
-        let stop = if ev.state.borrow().is_trusted { disabled_control_of(page, target).and_then(|control| key_of(page, control)) } else { None };
+        // (A dblclick at a child of a disabled control stops below it as a click does; an
+        // auxclick is dispatched all the way: Chromium sends it to a disabled control and its
+        // ancestors, WPT disabled-elements/disabled-event-dispatch-additional.)
+        let stop = if ev.state.borrow().is_trusted && &*ev.state.borrow().ty != "auxclick" {
+            disabled_control_of(page, target).and_then(|control| key_of(page, control))
+        } else {
+            None
+        };
         return crate::target::fire_with(page, key, stop, ev, &mut |_| {});
     }
     let (bubbles, trusted) = {
@@ -831,39 +977,114 @@ fn dispatch_click(page: &Rc<PageDom>, target: NodeId, ev: &EventData, handled: b
     // only counts when the event bubbles. Its legacy-pre-activation behavior
     // runs before the first listener.
     let mut activation: Option<ActivationTarget> = None;
+    // The event path's elements as dispatched (a click's default actions walk it again after
+    // the listeners ran, for a link the click listeners gave an `href`).
+    let mut chain: Vec<NodeId> = Vec::new();
     // A trusted click on a child of a disabled form control stops below the control.
     let stop = if trusted { disabled_control_of(page, target).and_then(|control| key_of(page, control)) } else { None };
     let not_canceled = crate::target::fire_with(page, key, stop, ev, &mut |path| {
         if handled {
             return;
         }
-        let (el, rest) = {
+        let (pos, nodes) = {
             let dom = page.dom.borrow();
-            let mut items = path
+            let nodes: Vec<NodeId> = path
                 .iter()
                 .filter(|item| bubbles || item.at_target())
-                .filter_map(|item| dom.key_node(item.invocation_target));
-            let el = items.by_ref().find(|&el| {
+                .filter_map(|item| dom.key_node(item.invocation_target))
+                .collect();
+            let pos = nodes.iter().position(|&el| {
                 // A user's click is not dispatched at a disabled form control
                 // (HTML): it does not activate one it reaches either.
                 let skipped = trusted && dom.is_disabled(el).unwrap_or(false);
                 !skipped && has_activation_behavior(&dom, el)
             });
-            (el, items.collect::<Vec<_>>())
+            (pos, nodes)
         };
-        activation = el.map(|el| ActivationTarget { el, legacy: legacy_pre_activation(page, el), rest });
+        activation = pos.map(|i| ActivationTarget {
+            el: nodes[i],
+            legacy: legacy_pre_activation(page, nodes[i]),
+            rest: nodes[i + 1..].to_vec(),
+        });
+        chain = nodes;
     });
-    let Some(ActivationTarget { el, legacy, rest }) = activation else { return not_canceled };
+    let (el, legacy, rest) = match activation {
+        Some(ActivationTarget { el, legacy, rest }) => (Some(el), legacy, rest),
+        None => (None, LegacyPreActivation::None, Vec::new()),
+    };
     if !not_canceled {
-        legacy_canceled_activation(page, el, legacy);
+        if let Some(el) = el {
+            legacy_canceled_activation(page, el, legacy);
+        }
         return false;
+    }
+    // Chromium's default event handlers run after the listeners, on what the path is then: a
+    // link the listeners gave an `href` is followed though it had none when the click was
+    // dispatched (WPT the-button-element controls-inside-link-activation), and one that lost it
+    // is not. A control that handles the click (a form's submit or reset button, a checkbox)
+    // stops it there; every other one lets a link around it be followed.
+    // A pointer click on a details with no `<summary>`, in the first line (Chrome's UA default
+    // summary): it toggles `open` (WPT details-toggle-source "click details"). A keyboard or script
+    // click (pointer id -1) does not (`keyboard_click` does it for keys).
+    if trusted && el.is_none() && target_is_default_summary_hit(page, target, ev) {
+        let _ = page.dom.borrow_mut().toggle_attribute(target, "open", None);
+    }
+    let el_is_link = el.is_some_and(|el| is_link_element(&page.dom.borrow(), el));
+    // Where a link is looked for: the whole path when a link (or nothing) was the activation
+    // target, else what is after the control that did not handle the click.
+    let link_from_start = el.is_none() || el_is_link;
+    let start_link = if link_from_start { first_live_link(page, &chain) } else { None };
+    if el.is_none() && start_link.is_none() {
+        return true;
     }
     // The navigation the activation behavior starts is user-initiated (`NavigateEvent.userInitiated`)
     // when the click is the user's (trusted), not script's (`a.click()`).
     let outer = TRUSTED_ACTIVATION.with(|flag| flag.replace(trusted));
-    run_activation_behavior(page, el, legacy, target, ev, &rest);
+    // Soft Navigations: what a followed link or a submitted form starts descends from the click.
+    let interaction = if trusted && crate::perf::softnav::ENABLED { crate::perf::softnav::activation_begin(page, ev) } else { None };
+    match el {
+        Some(el) if !link_from_start => {
+            if !run_activation_behavior(page, el, legacy, target, ev, &rest) {
+                if let Some(link) = first_live_link_beyond_control(page, &rest) {
+                    follow_link(page, link);
+                }
+            }
+        }
+        // A link is the activation target (or none was when the click was dispatched): the first
+        // link that is one now, from the click's target up.
+        _ => {
+            if let Some(link) = start_link {
+                follow_link(page, link);
+            }
+        }
+    }
+    if let Some(token) = interaction {
+        crate::perf::softnav::activation_end(page, token);
+    }
     TRUSTED_ACTIVATION.with(|flag| flag.set(outer));
     true
+}
+
+/// Whether the click `ev` hit the UA default summary of the `<details>` `target` has no summary
+/// child: the first line of its box (pyro does not lay the summary row out; the box of a closed
+/// details is that line, an open one's starts with it).
+fn target_is_default_summary_hit(page: &Rc<PageDom>, target: NodeId, ev: &EventData) -> bool {
+    if !page.dom.borrow().is_summaryless_details(target) {
+        return false;
+    }
+    let (y, positionless) = {
+        let f = ev.fields.borrow();
+        (f.client_y, f.pointer_id == -1)
+    };
+    if positionless || !matches!(ev.iface, EventInterface::MouseEvent | EventInterface::PointerEvent) {
+        return false;
+    }
+    let layout = page.layout();
+    let dom = page.dom.borrow();
+    let rect = layout.bounding_client_rect(&dom, target).layout_units();
+    let px = |name: &str| layout.computed_style_value(&dom, target, name).trim_end_matches("px").parse::<f64>().ok();
+    let line = px("line-height").or_else(|| px("font-size").map(|f| f * 1.2)).unwrap_or(18.0);
+    y >= rect.top() && y < rect.top() + line.max(1.0)
 }
 
 thread_local! {
@@ -878,7 +1099,10 @@ pub(crate) fn user_initiated_navigation() -> bool {
 }
 
 /// HTML activation behavior of `el`, the activation target of the click
-/// `ev` dispatched at `target`.
+/// `ev` dispatched at `target`. Whether it handled the click: false for a control that did
+/// nothing a link around it would not also do (a plain button, a `popovertarget` or command
+/// button, a text field, a submit button without a form: Chromium follows the link then, WPT
+/// the-button-element controls-inside-link-activation), true for the rest.
 fn run_activation_behavior(
     page: &Rc<PageDom>,
     el: NodeId,
@@ -886,20 +1110,21 @@ fn run_activation_behavior(
     target: NodeId,
     ev: &EventData,
     rest: &[NodeId],
-) {
+) -> bool {
     let Some(name) = local(&page.dom.borrow(), el) else {
         if svg_link_href(&page.dom.borrow(), el).is_some() {
             follow_hyperlink(page, el);
         }
-        return;
+        return true;
     };
     match name.as_str() {
         "input" => {
             let (ty, disabled, connected) = {
                 let dom = page.dom.borrow();
-                let Ok(ty) = dom.input_type(el) else { return };
+                let Ok(ty) = dom.input_type(el) else { return true };
                 (ty, dom.is_disabled(el).unwrap_or(false), dom.is_connected(el).unwrap_or(false))
             };
+            let mut handled = true;
             match ty {
                 // A checkbox or radio button need not be mutable; a detached
                 // one fires nothing.
@@ -916,17 +1141,21 @@ fn run_activation_behavior(
                     let form = page.dom.borrow().form_owner(el).ok().flatten();
                     if let Some(f) = form {
                         match image_button_coordinate(page, el, ev) {
-                            Some((x, y)) => crate::formdata::with_selected_coordinate(page, el, x, y, || {
+                            Some((xy, exact)) => crate::formdata::with_selected_coordinate(page, el, xy, exact, || {
                                 submit_form(page, f, Some(el), true)
                             }),
                             None => submit_form(page, f, Some(el), true),
                         }
+                    } else {
+                        handled = false;
                     }
                 }
                 InputType::Reset => {
                     let form = page.dom.borrow().form_owner(el).ok().flatten();
                     if let Some(f) = form {
                         reset_form_by_activation(page, f);
+                    } else {
+                        handled = false;
                     }
                 }
                 InputType::File => {
@@ -935,11 +1164,13 @@ fn run_activation_behavior(
                         h.file_chooser(el, multiple);
                     }
                 }
-                _ => {}
+                // A button or a text field: nothing a link around it would not also do.
+                _ => handled = false,
             }
             if !disabled && matches!(ty, InputType::Submit | InputType::Image | InputType::Reset | InputType::Button) {
                 crate::popover::popover_target_activation(page, el, target);
             }
+            handled
         }
         "button" => {
             let (disabled, form, ty) = {
@@ -951,27 +1182,40 @@ fn run_activation_behavior(
                 )
             };
             if disabled {
-                return;
+                return true;
             }
             // With a form owner, a submit or reset button does only that and
             // the Auto state (no valid `type`) does nothing; only
             // `type=button` goes on to its command.
             if let Some(f) = form {
                 match ty.as_deref() {
-                    Some("reset") => return reset_form_by_activation(page, f),
+                    Some("reset") => {
+                        reset_form_by_activation(page, f);
+                        return true;
+                    }
                     Some("button") => {}
                     _ if crate::popover::button_is_submit(&page.dom.borrow(), el) => {
-                        return submit_form(page, f, Some(el), true);
+                        submit_form(page, f, Some(el), true);
+                        return true;
                     }
-                    _ => return,
+                    _ => return true,
                 }
             }
-            // `commandfor`, else `popovertarget`.
+            // `commandfor`, else `popovertarget`; a link around the button is followed too.
             crate::popover::button_activation(page, el, target);
+            false
+        }
+        "geolocation" | "install" | "usermedia" | "camera" | "microphone" => {
+            crate::permission_element::activate(page, el, ev, target);
+            // It handles the click (a permission request), whatever surrounds it.
+            true
         }
         // As Chrome's `IsLiveLink`: an editable link does not navigate.
-        "a" | "area" if crate::editing::is_editable(&page.dom.borrow(), el) => {}
-        "a" | "area" => follow_hyperlink(page, el),
+        "a" | "area" if crate::editing::is_editable(&page.dom.borrow(), el) => true,
+        "a" | "area" => {
+            follow_hyperlink(page, el);
+            true
+        }
         "label" => {
             let control = crate::html::labeled_control(&page.dom.borrow(), el);
             if let Some(c) = control {
@@ -994,6 +1238,7 @@ fn run_activation_behavior(
                     page.pointer_modality.set(true);
                     focus_element(page, c);
                 }
+                true
             } else {
                 // No labeled control (now, after the listeners: one may have been given or taken
                 // during the click): as Chromium, the click activates the nearest ancestor with
@@ -1014,22 +1259,24 @@ fn run_activation_behavior(
                                 || !matches!(dom.input_type(rest[i]), Ok(InputType::Checkbox | InputType::Radio))
                         })
                 };
-                if let Some(i) = next {
-                    run_activation_behavior(page, rest[i], LegacyPreActivation::None, target, ev, &rest[i + 1..]);
+                match next {
+                    Some(i) => run_activation_behavior(page, rest[i], LegacyPreActivation::None, target, ev, &rest[i + 1..]),
+                    None => false,
                 }
             }
         }
         "summary" => {
             if !page.dom.borrow().is_details_summary(el) {
-                return;
+                return false;
             }
             let details = page.dom.borrow().parent(el).ok().flatten();
             // pyro-dom queues the `toggle` event of the attribute change.
             if let Some(d) = details {
                 let _ = page.dom.borrow_mut().toggle_attribute(d, "open", None);
             }
+            true
         }
-        _ => {}
+        _ => false,
     }
 }
 
@@ -1057,7 +1304,7 @@ fn radio_group_checked(dom: &Dom, el: NodeId) -> Vec<NodeId> {
 /// image's border box, floored, as Chrome computes it; (0, 0) for a click
 /// without a position (`click()` and keyboard activation, which set
 /// `pointerId` -1). `None` for every other submitter.
-fn image_button_coordinate(page: &Rc<PageDom>, el: NodeId, ev: &EventData) -> Option<(i64, i64)> {
+fn image_button_coordinate(page: &Rc<PageDom>, el: NodeId, ev: &EventData) -> Option<((i64, i64), (f64, f64))> {
     {
         let dom = page.dom.borrow();
         if local(&dom, el).as_deref() != Some("input") || dom.input_type(el).ok()? != InputType::Image {
@@ -1069,10 +1316,18 @@ fn image_button_coordinate(page: &Rc<PageDom>, el: NodeId, ev: &EventData) -> Op
         (f.client_x, f.client_y, f.pointer_id == -1)
     };
     if positionless || !matches!(ev.iface, EventInterface::MouseEvent | EventInterface::PointerEvent) {
-        return Some((0, 0));
+        return Some(((0, 0), (0.0, 0.0)));
     }
-    let rect = page.layout().bounding_client_rect(&page.dom.borrow(), el).layout_units();
-    Some(((client_x - rect.left()).floor() as i64, (client_y - rect.top()).floor() as i64))
+    let layout = page.layout();
+    let dom = page.dom.borrow();
+    let rect = layout.bounding_client_rect(&dom, el).layout_units();
+    // The exact pair is `offsetX`/`offsetY` (from the padding edge, as `event::mouse_offset`).
+    let raw = layout.bounding_client_rect(&dom, el);
+    let exact = (
+        client_x - raw.left() - layout.client_left(&dom, el),
+        client_y - raw.top() - layout.client_top(&dom, el),
+    );
+    Some((((client_x - rect.left()).floor() as i64, (client_y - rect.top()).floor() as i64), exact))
 }
 
 /// `HTMLElement.click()`: synthetic (untrusted) PointerEvent click. As in
@@ -1136,6 +1391,8 @@ fn space_clickable(dom: &Dom, el: NodeId) -> bool {
     match local(dom, el).as_deref() {
         Some("button") => true,
         Some("summary") => dom.is_details_summary(el),
+        // The default summary of a details with none (`default_summary_stop`).
+        Some("details") => dom.is_summaryless_details(el),
         Some("input") => matches!(
             dom.input_type(el),
             Ok(InputType::Checkbox
@@ -1158,7 +1415,13 @@ fn keyboard_click(page: &Rc<PageDom>, el: NodeId) {
     let ev = EventCore::trusted(page, EventInterface::PointerEvent, "click", true, true);
     ev.state.borrow_mut().composed = true;
     ev.fields.borrow_mut().pointer_id = -1;
-    dispatch_with_activation(page, el, &ev);
+    let not_canceled = dispatch_with_activation(page, el, &ev);
+    // A details with no `<summary>`: the key press clicks its UA default summary, whose
+    // activation behavior toggles `open` (a click elsewhere inside the details does not, so this
+    // is not an activation behavior of the details itself). pyro-dom queues the `toggle` event.
+    if not_canceled && page.dom.borrow().is_summaryless_details(el) {
+        let _ = page.dom.borrow_mut().toggle_attribute(el, "open", None);
+    }
     page.end_click(el);
 }
 
@@ -1180,12 +1443,15 @@ fn follow_hyperlink(page: &Rc<PageDom>, el: NodeId) {
         // or same-origin URL downloads instead of navigating (browsers ignore
         // the attribute cross-origin).
         if let Some(filename) = dom.get_attribute(el, "download").ok().flatten().map(str::to_owned) {
-            let doc_url = dom.document_data(page.document()).map(|d| d.url.to_string()).unwrap_or_default();
-            let same_origin = |a: &str, b: &str| match (::url::Url::parse(a), ::url::Url::parse(b)) {
-                (Ok(a), Ok(b)) => a.origin().is_tuple() && a.origin() == b.origin(),
+            // The document's own origin, which an `about:srcdoc` or `about:blank` document has
+            // from its creator (its URL says none): the attribute is honoured for a link in a
+            // srcdoc frame to its embedder's origin (WPT iframe_sandbox_anchor_download_block_downloads).
+            let doc_origin = crate::storage::document_origin(page);
+            let same_origin = |a: &str| match ::url::Url::parse(a) {
+                Ok(a) => a.origin().is_tuple() && doc_origin.as_deref() == Some(a.origin().ascii_serialization().as_str()),
                 _ => false,
             };
-            if url.starts_with("blob:") || url.starts_with("data:") || same_origin(&url, &doc_url) {
+            if url.starts_with("blob:") || url.starts_with("data:") || same_origin(&url) {
                 // Bytes are captured now: pages revoke blob URLs right after click().
                 let data = if url.starts_with("blob:") {
                     match page.blob_url(&url) {
@@ -1204,7 +1470,13 @@ fn follow_hyperlink(page: &Rc<PageDom>, el: NodeId) {
                 if let Some(pings) = pings {
                     send_pings(page, pings, &url, None);
                 }
-                page.download(crate::page::DownloadRequest { url, filename, data });
+                page.download(crate::page::DownloadRequest {
+                    url,
+                    filename,
+                    data,
+                    source: Some(el),
+                    user_initiated: user_initiated_navigation(),
+                });
                 return;
             }
         }
@@ -1226,7 +1498,7 @@ fn follow_hyperlink(page: &Rc<PageDom>, el: NodeId) {
     if let Some(pings) = pings {
         send_pings(page, pings, &url, referrer_policy);
     }
-    let popup = crate::window::element_popup_ticket(page, target.as_deref(), noopener);
+    let popup = crate::window::element_popup_ticket(page, target.as_deref(), noopener, &url);
     page.navigate(crate::page::NavigationRequest {
         url,
         target,
@@ -1292,7 +1564,13 @@ pub fn submit_form(page: &Rc<PageDom>, form: NodeId, submitter: Option<NodeId>, 
     if page.forms_sandboxed() {
         return;
     }
-    if !page.begin_submit(form) {
+    // HTML "submit" step 3, "firing submission events": a `submit` event's own listener asking
+    // for another one (`requestSubmit()`) is dropped. `submit()` fires no event and is not
+    // dropped, as in Chrome (`HTMLFormElement::PrepareForSubmission` alone is guarded): inside
+    // the `submit` listener of a canceled event it is the way to submit anyway, and it plans
+    // a navigation that replaces the ones planned before it (WPT form-double-submit-*).
+    let guarded = request;
+    if guarded && !page.begin_submit(form) {
         return;
     }
     let proceed = if request {
@@ -1327,10 +1605,12 @@ pub fn submit_form(page: &Rc<PageDom>, form: NodeId, submitter: Option<NodeId>, 
     } else if proceed {
         let req = crate::formdata::form_submission(page, form, submitter);
         if let Some(req) = req {
-            page.plan_form_navigation(form, req);
+            page.plan_form_navigation(form, req, request);
         }
     }
-    page.end_submit(form);
+    if guarded {
+        page.end_submit(form);
+    }
 }
 
 /// `form.reset()`: fires `reset`, then restores default values.
@@ -1680,6 +1960,10 @@ fn default_key_action(page: &Rc<PageDom>, target: NodeId, k: &KeyInput) {
     // Escape in a filled search field clears it first (Chromium's
     // SearchInputType: `input`, then `search`); no close request follows.
     if k.key == "Escape" && clear_search_field(page, target) {
+        return;
+    }
+    // The lose interest hotkey: invokers with interest lose it at once (the key is then taken).
+    if k.key == "Escape" && crate::interest::lose_interest_hotkey(page) {
         return;
     }
     // A close request: the newest open dialog or auto popover closes.
@@ -2476,7 +2760,7 @@ fn fire_control_change(page: &Rc<PageDom>, el: NodeId) {
 /// it or removed the document or element; else whether the value changed.
 fn number_step(page: &Rc<PageDom>, el: NodeId, up: bool) -> Option<bool> {
     let doc = page.document();
-    if !fire_input_event(page, el, "beforeinput", "", None, true) || page.document() != doc || !live_element(page, doc, el) {
+    if !fire_input_event(page, el, "beforeinput", "", None, true) || page.document() != doc || !live_rendered_element(page, doc, el) {
         return None;
     }
     Some(step_by_key(page, el, |dom| dom.step_value(el, 1.0, up)))
@@ -2823,7 +3107,7 @@ fn delete(page: &Rc<PageDom>, el: NodeId, input_type: &str, backward: bool) {
     if !fire_input_event(page, el, "beforeinput", input_type, None, true)
         || page.document() != doc
         || !accepts_keyboard(page)
-        || !live_element(page, doc, el)
+        || !live_rendered_element(page, doc, el)
     {
         return;
     }
@@ -2860,8 +3144,11 @@ fn enter_key(page: &Rc<PageDom>, target: NodeId) {
                 ImplicitSubmission::Nothing => {}
             }
         }
-        Some("a") | Some("button") => element_click(page, target),
-        Some("summary") => keyboard_click(page, target),
+        // Enter on a link or a button: the user agent's simulated click is trusted, as `keyboard_click` makes it (HTML
+        // "activation behavior"; Chrome `DispatchSimulatedClick(kFromUserAgent)`). Event Timing sees it only so, and it
+        // takes the keydown's interaction id.
+        Some("a") | Some("button") => click_with_trust(page, target, true),
+        Some("summary" | "details") => keyboard_click(page, target),
         _ => {}
     }
 }
@@ -2922,7 +3209,7 @@ fn insert_text_at(page: &Rc<PageDom>, el: NodeId, text: &str) {
     if !fire_input_event(page, el, "beforeinput", input_type, data, true)
         || page.document() != doc
         || !accepts_keyboard(page)
-        || !live_element(page, doc, el)
+        || !live_rendered_element(page, doc, el)
     {
         return;
     }
@@ -3009,7 +3296,7 @@ fn focus_next(page: &Rc<PageDom>, _from: NodeId, backward: bool) {
         let layout = page.layout();
         let dom = page.dom.borrow();
         let doc = page.document();
-        let area = |n: NodeId| is_focusable_area(&layout, &dom, n);
+        let area = |n: NodeId| is_focusable_area(&layout, &dom, n) || default_summary_stop(&layout, &dom, n) || is_carousel_tab_stop(&layout, &dom, n);
         let step = |cur: Option<NodeId>| dom.sequential_focus_target_with_layout(doc, cur, backward, &area, &layout);
         // HTML "sequential focus navigation starting point": with nothing focused, the node a
         // text directive scrolled to (still in the document) is where the Tab starts from.
@@ -3017,6 +3304,24 @@ fn focus_next(page: &Rc<PageDom>, _from: NodeId, backward: bool) {
         let current = dom.focused(doc).ok().flatten().or(start);
         let owner_of = |n: NodeId| dom.focusgroup_owner_of(n).map(|(o, _)| o);
         let leaving = current.and_then(owner_of);
+        // Tab out of the end of a popover its invoker opened continues after the invoker, whose
+        // focusgroup is one tab stop: the rest of that group's items are passed over too
+        // (Shift+Tab back to the invoker lands on it, as it is entered from the popover).
+        let popover_exit = if backward || leaving.is_some() {
+            None
+        } else {
+            let mut cur = current;
+            let mut owner = None;
+            while let Some(n) = cur {
+                if let Some(invoker) = dom.popover_invoker(n) {
+                    owner = owner_of(invoker);
+                    break;
+                }
+                cur = flat_parent_element(&dom, n);
+            }
+            owner
+        };
+        let passing = leaving.or(popover_exit);
         let mut next = step(current);
         // Tab from an item that keeps the arrow keys goes to the adjacent
         // item of its focusgroup, the way out of it. An element past the
@@ -3029,7 +3334,7 @@ fn focus_next(page: &Rc<PageDom>, _from: NodeId, backward: bool) {
         }
         let mut guard = 0usize;
         // Pass over the rest of the segment being left.
-        while let (Some(n), Some(o)) = (next, leaving) {
+        while let (Some(n), Some(o)) = (next, passing) {
             if owner_of(n) != Some(o) || guard > 100_000 {
                 break;
             }
@@ -3065,7 +3370,20 @@ fn focus_next(page: &Rc<PageDom>, _from: NodeId, backward: bool) {
         }
     };
     match next {
-        Some(n) => focus_element(page, n),
+        Some(n) => {
+            // The stop on a default summary is no focusable area for `focus()`: Tab focuses the
+            // details through the forced path, as the dialog focusing steps do.
+            let default_stop = {
+                let layout = page.layout();
+                let dom = page.dom.borrow();
+                !is_focusable_area(&layout, &dom, n) && default_summary_stop(&layout, &dom, n)
+            };
+            if default_stop {
+                crate::popover::focus_forced(page, n);
+            } else {
+                focus_element(page, n);
+            }
+        }
         // Past the last (or first) focusable area focus moves to the
         // browser's UI (the page keeps its focused element): a Space held
         // on the control no longer activates it, as when it blurs.
@@ -3558,6 +3876,11 @@ fn dispatch_boundary_events(
             }
         }
     }
+    // Interest invokers (`interestfor`) gain interest from what the pointer entered and lose it
+    // when it left them and their targets; a touch tap is no hover.
+    if touch.is_none() {
+        crate::interest::hover_changed(page, &entered, Some(target));
+    }
 }
 
 /// The pointer left this document for another frame's content (CDP routes a mouse event to the innermost frame
@@ -3601,6 +3924,7 @@ pub fn pointer_left_document(page: &Rc<PageDom>, fallback: &MouseInput) {
             }
         }
     }
+    crate::interest::hover_changed(page, &[], None);
 }
 
 /// The pointer is over a child frame's content: in this (the parent) document it is over the frame's owner element
@@ -3706,6 +4030,108 @@ fn press_selects_text(dom: &Dom, target: NodeId) -> bool {
         cur = dom.parent_element(e).ok().flatten();
     }
     true
+}
+
+/// The text of the selection of text control `el`, when it is not empty.
+fn control_selected_text(dom: &Dom, el: NodeId) -> Option<String> {
+    if !is_text_control(dom, el) {
+        return None;
+    }
+    let (start, end) = dom.selection(el).ok().filter(|(s, e)| s < e)?;
+    let value = dom.value(el).ok()?;
+    let units: Vec<u16> = value.encode_utf16().collect();
+    let text = units.get(start as usize..(end as usize).min(units.len()))?;
+    Some(String::from_utf16_lossy(text))
+}
+
+/// The text of the document selection when the point (`x`, `y`) on `target` is on a word inside it:
+/// what a drag from there carries. (Text controls keep their own selection: [`control_selection_drag`].)
+fn doc_selection_drag(page: &Rc<PageDom>, target: NodeId, x: f64, y: f64) -> Option<String> {
+    let (a, f) = crate::editing::selection(page)?;
+    let (start, end) = {
+        let dom = page.dom.borrow();
+        // (Editable content places its caret at the press: no selection is left to drag.)
+        if crate::editing::editing_host(&dom, target).is_some() || !press_selects_text(&dom, target) {
+            return None;
+        }
+        let (start, end) = if crate::range::compare_boundary_points_dom(&dom, a, f) <= 0 { (a, f) } else { (f, a) };
+        if start == end {
+            return None;
+        }
+        let layout = page.layout();
+        let (node, offset, on_text) = layout.caret_from_point(&dom, target, x, y, &|_| true)?;
+        let at = (node, offset);
+        if !on_text
+            || crate::range::compare_boundary_points_dom(&dom, start, at) > 0
+            || crate::range::compare_boundary_points_dom(&dom, at, end) > 0
+        {
+            return None;
+        }
+        (start, end)
+    };
+    let text = crate::edit_commands::selection_text(page, start, end);
+    (!text.is_empty()).then_some(text)
+}
+
+/// The text control a press at `m` on `target` lands on the selected text of: its selection is what
+/// a drag from there carries (`text/plain`), dragstart going to the control.
+fn control_selection_drag(page: &Rc<PageDom>, target: NodeId, m: &MouseInput) -> Option<NodeId> {
+    let dom = page.dom.borrow();
+    let (start, end) = dom.selection(target).ok().filter(|(s, e)| s < e)?;
+    control_selected_text(&dom, target)?;
+    let layout = page.layout();
+    // A point past the end of the text resolves to the end of the value (Blink asks whether the
+    // selection contains the position under the point): when the selection runs to the end, the
+    // blank space after the last line's text, up to the control's edge, is on it.
+    let at_end = end == pyro_dom::dom::utf16_len(&dom.value(target).ok()?);
+    let right = layout.client_rect(&dom, target).map_or(f64::MIN, |r| r.x + r.width);
+    let rects = layout.value_range_rects(&dom, target, start, end);
+    let last = rects.len().saturating_sub(1);
+    rects
+        .iter()
+        .enumerate()
+        .any(|(i, r)| {
+            let edge = if at_end && i == last { (r.x + r.width).max(right) } else { r.x + r.width };
+            m.x >= r.x && m.x < edge && m.y >= r.y && m.y < r.y + r.height
+        })
+        .then_some(target)
+}
+
+/// Whether a press at `m` on `target` is on a word of the text of an editing host or a textarea that
+/// `source` (the draggable element the press would drag) is, or contains. A `draggable` element
+/// inside the host does not count: it is dragged as usual. An `<input>` is not part of this: Chrome
+/// drags a draggable text input from its text as well (measured; WPT draggable_input_text fails there).
+fn press_on_editable_text(page: &Rc<PageDom>, source: NodeId, target: NodeId, m: &MouseInput) -> bool {
+    let dom = page.dom.borrow();
+    let textarea = {
+        let mut cur = Some(target);
+        let mut found = None;
+        while let Some(c) = cur {
+            if dom.element(c).is_ok_and(|e| e.is_html() && &*e.name.local == "textarea") {
+                found = Some(c);
+                break;
+            }
+            cur = dom.parent_element(c).ok().flatten();
+        }
+        found
+    };
+    if let Some(ta) = textarea {
+        if source != ta && !dom.contains(source, ta).unwrap_or(false) {
+            return false;
+        }
+        // The value is not a laid-out text node: its lines' boxes are the text.
+        let layout = page.layout();
+        return layout
+            .value_range_rects(&dom, ta, 0, u32::MAX)
+            .iter()
+            .any(|r| r.width > 0.0 && m.x >= r.x && m.x < r.x + r.width && m.y >= r.y && m.y < r.y + r.height);
+    }
+    let Some(host) = crate::editing::editing_host(&dom, target) else { return false };
+    if source != host && !dom.contains(source, host).unwrap_or(false) {
+        return false;
+    }
+    let layout = page.layout();
+    matches!(layout.caret_from_point(&dom, target, m.x, m.y, &|_| true), Some((_, _, true)))
 }
 
 /// The anchor of a native text selection drag: the caret at the press, its
@@ -3995,6 +4421,11 @@ fn dispatch_mouse_inner(
             } else {
                 touch.is_some() || fire_mouse(page, tkey, EventInterface::PointerEvent, "pointerdown", m, true, pseudo)
             };
+            // A press whose target a `pointerdown` listener removed is not part of a light dismiss
+            // (Chromium records the popover under the press after the event, and the node is gone).
+            if touch.is_none() && !chorded && !page.dom.borrow().is_connected(target).unwrap_or(false) {
+                crate::popover::light_dismiss_void(page);
+            }
             let (target, tkey) = live_target(page, target, tkey);
             let md = !pd
                 || fire_mouse(page, tkey, EventInterface::MouseEvent, "mousedown", m, true, pseudo);
@@ -4044,8 +4475,32 @@ fn dispatch_mouse_inner(
             // selection drag, and with Shift extends the selection; on a link Shift does not extend.
             let caret_only = matches!(m.button, MouseButton::Middle | MouseButton::Right) && pd && md;
             // A canceled mousedown prevents dragging, as in Chrome.
-            let source =
-                (m.button == MouseButton::Left && pd && md).then(|| drag_source(&page.dom.borrow(), target)).flatten();
+            // The drag source is what is under the press point once the `mousedown` listeners ran
+            // (Blink hit-tests the press position when the drag starts, not the event's target): a
+            // listener that moves the pressed node out of its draggable ancestor leaves the ancestor
+            // the source (WPT html/editing/dnd/platform/mousedown-move-inner-when-dragging-*).
+            let drag_hit = if locked.is_none() && !page.is_disposed() {
+                pointer_target(page, m.x, m.y, true).unwrap_or(target)
+            } else {
+                target
+            };
+            let source = (m.button == MouseButton::Left && pd && md)
+                .then(|| drag_source(&page.dom.borrow(), drag_hit))
+                .flatten();
+            // A press on the text of an editing host places the caret and starts a selection
+            // instead of dragging the host, or an element around it, even when that is
+            // `draggable` (Chrome; a press on its border or padding still drags).
+            let source = source.filter(|&s| !press_on_editable_text(page, s, drag_hit, m));
+            // A press on the selected text of a text control drags that selection (Blink checks the
+            // selection before any `draggable` element), whatever its own `draggable` says.
+            // (A double or triple press and a shift press select, they do not drag.)
+            let source = if m.button == MouseButton::Left && pd && md && m.click_count <= 1 && !m.modifiers.shift {
+                control_selection_drag(page, drag_hit, m)
+                    .or_else(|| doc_selection_drag(page, drag_hit, m.x, m.y).map(|_| drag_hit))
+                    .or(source)
+            } else {
+                source
+            };
             page.drag_candidate.set(source.map(|s| (s, m.x, m.y)));
             // Default action of mousedown: focus the nearest focusable ancestor.
             if pd && md && !pseudo_focused {
@@ -4077,7 +4532,8 @@ fn dispatch_mouse_inner(
                     Some(f) => {
                         page.pointer_modality.set(true);
                         page.sequential_start.set(None);
-                        focus_element_with_options(page, f, true)
+                        // A mouse focus is a click, not interest (`interest::focus_changed`).
+                        crate::interest::pointer_focus(page, |page| focus_element_with_options(page, f, true))
                     }
                     None => {
                         page.pointer_modality.set(false);
@@ -4142,7 +4598,14 @@ fn dispatch_mouse_inner(
             if m.button == MouseButton::Left {
                 range_release(page);
             }
-            page.drag_candidate.set(None);
+            // A press on selected document text that did not become a drag is a click in it: the
+            // selection collapses to the caret there (it waited, for the drag, at the press).
+            if let Some((src, x0, y0)) = page.drag_candidate.take() {
+                let plain = drag_source(&page.dom.borrow(), src).is_none();
+                if plain && !page.is_disposed() && doc_selection_drag(page, src, x0, y0).is_some() {
+                    text_select_press(page, src, &MouseInput { x: x0, y: y0, ..m.clone() });
+                }
+            }
             page.text_drag.set(None);
             // A release while another button stays down is a `pointermove` carrying the released
             // button: no `pointerup`, the pointer capture stays, and the click goes with the last
@@ -4164,14 +4627,17 @@ fn dispatch_mouse_inner(
                 crate::pointer_capture::process_pending_capture(page, m);
             }
             let (target, tkey) = live_target(page, target, tkey);
-            if m.button != MouseButton::Right && locked.is_none() {
-                crate::popover::light_dismiss(page, target, m.x, m.y, false);
-            }
             // Only a canceled pointerdown holds back the mouseup (an app's
             // pointerup handler that calls preventDefault does not).
             // (No mouseup, no mouseup default handling: nor a pick.)
             let suppressed = if chorded { page.compat_mouse_suppressed.get() } else { page.compat_mouse_suppressed.replace(false) };
             let mouseup_ok = !suppressed && fire_mouse(page, tkey, EventInterface::MouseEvent, "mouseup", m, true, pseudo);
+            // Light dismiss runs once `mouseup` was dispatched, before the click (Chromium; WPT
+            // popovers light-dismiss-event-ordering), whatever the listeners did to the event.
+            if m.button != MouseButton::Right && locked.is_none() {
+                let (target, _) = live_target(page, target, tkey);
+                crate::popover::light_dismiss(page, target, m.x, m.y, false);
+            }
             // A release on an option of a customizable select's open picker picks it.
             if mouseup_ok && m.button == MouseButton::Left && !page.is_disposed() {
                 select_picker_option_release(page, target);
@@ -4186,9 +4652,10 @@ fn dispatch_mouse_inner(
                 Some(p) => common_ancestor(&page.dom.borrow(), p, target),
                 None => None,
             };
-            // No click (nor auxclick, dblclick) at a disabled form control; one inside it stops
-            // below the control (`dispatch_click`, `fire_mouse`).
-            let click_target = click_target.filter(|&ct| disabled_control_of(page, ct) != Some(ct));
+            // No click (nor dblclick) at a disabled form control; one inside it stops below the
+            // control (`dispatch_click`, `fire_mouse`). An auxclick (another button) goes to it.
+            let aux = !matches!(m.button, MouseButton::Left | MouseButton::None);
+            let click_target = click_target.filter(|&ct| aux || disabled_control_of(page, ct) != Some(ct));
             if let Some(ct) = click_target {
                 let name = match m.button {
                     MouseButton::Left | MouseButton::None => "click",
@@ -4331,10 +4798,15 @@ pub struct TouchSequence {
     /// pointerdown was canceled: the tap fires no compatibility mouse events.
     mouse_suppressed: bool,
     next_pointer_id: i32,
-    /// The first touch's `touch-action` pan restrictions (x, y blocked), read when it came down:
-    /// later changes of the style do not matter (WPT pointerevents
-    /// `pointerevent_touch-action-modified_touch`).
-    pan_blocked: (bool, bool),
+    /// The first touch's target and its flat-tree ancestors with the scroll directions each one's
+    /// own `touch-action` denies, read when it came down: later changes of the style do not
+    /// matter (WPT pointerevents `pointerevent_touch-action-modified_touch`). Empty when none
+    /// denies a pan (the usual `auto`).
+    pan_chain: Vec<(NodeId, u8)>,
+    /// The sequence's first move out of the slop region did not pan (`touch-action` denied its
+    /// direction): Chrome decides this once, at the gesture's start, so later moves in another
+    /// direction do not start one (WPT pointerevents `touch-action-with-swipe-dir-change`).
+    no_pan: bool,
     /// The pan that scrolls for the sequence's single touch, once it began.
     pan: Option<TouchPan>,
 }
@@ -4607,19 +5079,65 @@ fn fire_touch_event(
     fire(page, key, &ev)
 }
 
-/// The `touch-action` pan restrictions of `target` (x, y blocked).
-fn touch_pan_blocked(page: &PageDom, target: NodeId) -> (bool, bool) {
-    let style = page.layout().style().computed(&page.dom.borrow(), target);
-    style.map_or((false, false), |c| (c.pan_x_blocked, c.pan_y_blocked))
+/// `target` and its flat-tree ancestors (the root last), each with the scroll directions its own
+/// `touch-action` denies; empty when none denies any (every pan is allowed, nothing to check).
+fn touch_pan_chain(page: &PageDom, target: NodeId) -> Vec<(NodeId, u8)> {
+    let layout = page.layout();
+    let dom = page.dom.borrow();
+    let mut chain = Vec::new();
+    let mut cur = Some(target);
+    while let Some(el) = cur {
+        chain.push((el, layout.style().computed(&dom, el).map_or(0, |c| c.pan_denied)));
+        cur = flat_parent_element(&dom, el);
+    }
+    if chain.iter().all(|&(_, denied)| denied == 0) {
+        chain.clear();
+    }
+    chain
 }
 
-/// Whether `touch-action` (`blocked`: x, y) lets a move by (dx, dy) scroll.
-fn touch_pans(blocked: (bool, bool), dx: f64, dy: f64) -> bool {
-    if dx.abs() > dy.abs() {
-        !blocked.0
-    } else {
-        !blocked.1
+/// The scroll directions (`TOUCH_PAN_*`) `touch-action` denies a pan that scrolls `scroller` (`None`:
+/// the viewport): the intersection of the values from the touch target up to and including that
+/// scroll container. The ones above it do not count: a scroll container re-enables panning along
+/// its own axes inside an ancestor's `touch-action: none` (Pointer Events 3, "determining
+/// supported direct manipulation behavior"; WPT `touch-action-single-axis`).
+fn touch_pan_denied(chain: &[(NodeId, u8)], scroller: Option<NodeId>) -> u8 {
+    let mut denied = 0;
+    for &(node, own) in chain {
+        denied |= own;
+        if Some(node) == scroller {
+            break;
+        }
     }
+    denied
+}
+
+/// The direction the content scrolls toward when the finger moves by `finger` along `axis` (0: x):
+/// a finger moving right scrolls it left, one moving down scrolls it up.
+fn touch_pan_direction(axis: usize, finger: f64) -> u8 {
+    use pyro_dom::style::{TOUCH_PAN_DOWN, TOUCH_PAN_LEFT, TOUCH_PAN_RIGHT, TOUCH_PAN_UP};
+    match (axis, finger > 0.0) {
+        (0, true) => TOUCH_PAN_LEFT,
+        (0, false) => TOUCH_PAN_RIGHT,
+        (_, true) => TOUCH_PAN_UP,
+        (_, false) => TOUCH_PAN_DOWN,
+    }
+}
+
+/// Whether `touch-action` lets a finger that moved by (dx, dy) out of the slop region start a pan:
+/// its dominant axis, in its direction, as the scroller it would scroll first allows it.
+fn touch_pan_starts(page: &PageDom, chain: &[(NodeId, u8)], target: NodeId, dx: f64, dy: f64) -> bool {
+    use pyro_dom::layout::ScrollTarget;
+    if chain.is_empty() {
+        return true;
+    }
+    let axis = if dx.abs() > dy.abs() { 0 } else { 1 };
+    let axes = pyro_dom::style::ScrollAxes { x: axis == 0, y: axis == 1 };
+    let scroller = match page.layout().scroll_container(&page.dom.borrow(), target, axes) {
+        ScrollTarget::Container(c) => Some(c),
+        ScrollTarget::Viewport => None,
+    };
+    (touch_pan_denied(chain, scroller) & touch_pan_direction(axis, if axis == 0 { dx } else { dy })) == 0
 }
 
 /// A fling's reach: how long the finger's release velocity goes on, in seconds (one jump, as
@@ -4634,7 +5152,11 @@ const FLING_MIN_VELOCITY: f64 = 100.0;
 /// contains the overscroll, and the first that moves latches the axis for the rest of the
 /// gesture (Chrome's scroll latching). Moves are neither snapped nor smooth; snapping is the
 /// pan's end ([`finish_touch_pan`]). Queues `scroll` for each box that moved.
-fn pan_scroll(page: &Rc<PageDom>, start: NodeId, pan: &mut TouchPan, finger: (f64, f64)) {
+///
+/// `chain` is the touch-action of `start` and its ancestors ([`touch_pan_chain`]): an axis moves no
+/// scroller whose effective value denies the finger's direction, and a denied pan does not chain
+/// to an ancestor (it would be denied there too).
+fn pan_scroll(page: &Rc<PageDom>, start: NodeId, pan: &mut TouchPan, finger: (f64, f64), chain: &[(NodeId, u8)]) {
     use pyro_dom::layout::ScrollTarget;
     let mut moved: Vec<ScrollTarget> = Vec::new();
     {
@@ -4658,18 +5180,31 @@ fn pan_scroll(page: &Rc<PageDom>, start: NodeId, pan: &mut TouchPan, finger: (f6
                 continue;
             }
             let latched = pan.latch[axis];
+            let direction = touch_pan_direction(axis, d);
+            let allowed = |scroller: Option<NodeId>| chain.is_empty() || (touch_pan_denied(chain, scroller) & direction) == 0;
             let hit = match latched {
-                Some(latched) => latched.filter(|&t| step(&mut *layout, t, axis, amount)),
+                Some(latched) => latched.filter(|&t| {
+                    let node = match t {
+                        ScrollTarget::Viewport => None,
+                        ScrollTarget::Container(n) => Some(n),
+                    };
+                    allowed(node) && step(&mut *layout, t, axis, amount)
+                }),
                 None => {
                     let axes = pyro_dom::style::ScrollAxes { x: axis == 0, y: axis == 1 };
                     let mut chosen = None;
                     let mut contained = false;
+                    let mut denied = false;
                     let mut cur = Some(start);
                     while let Some(el) = cur {
                         let c = match layout.scroll_container(&dom, el, axes) {
                             ScrollTarget::Container(c) => c,
                             ScrollTarget::Viewport => break,
                         };
+                        if !allowed(Some(c)) {
+                            denied = true;
+                            break;
+                        }
                         if step(&mut *layout, ScrollTarget::Container(c), axis, amount) {
                             chosen = Some(ScrollTarget::Container(c));
                             break;
@@ -4680,7 +5215,7 @@ fn pan_scroll(page: &Rc<PageDom>, start: NodeId, pan: &mut TouchPan, finger: (f6
                         }
                         cur = flat_parent_element(&dom, c);
                     }
-                    if chosen.is_none() && !contained && step(&mut *layout, ScrollTarget::Viewport, axis, amount) {
+                    if chosen.is_none() && !contained && !denied && allowed(None) && step(&mut *layout, ScrollTarget::Viewport, axis, amount) {
                         chosen = Some(ScrollTarget::Viewport);
                     }
                     if chosen.is_some() || contained {
@@ -4868,7 +5403,12 @@ pub fn dispatch_touch(
             }
             // An uncanceled touchmove out of the slop region starts a scroll
             // (unless touch-action forbids it), which cancels the pointer.
-            if !seq.multi && !seq.scrolling && !canceled && touch_pans(seq.pan_blocked, dx, dy) {
+            let mut starts = false;
+            if !seq.multi && !seq.scrolling && !seq.no_pan && !canceled {
+                starts = touch_pan_starts(page, &seq.pan_chain, seq.active[0].target, dx, dy);
+                seq.no_pan = !starts;
+            }
+            if starts {
                 seq.scrolling = true;
                 seq.pan = Some(TouchPan {
                     last: seq.start,
@@ -4884,15 +5424,14 @@ pub fn dispatch_touch(
             if seq.scrolling && !seq.multi && !page.is_disposed() && seq.doc == Some(page.document()) {
                 if let Some(first) = seq.active.first() {
                     let (x, y, start) = (first.input.x, first.input.y, first.target);
-                    let blocked = seq.pan_blocked;
                     if let Some(pan) = seq.pan.as_mut() {
-                        let finger = (if blocked.0 { 0.0 } else { x - pan.last.0 }, if blocked.1 { 0.0 } else { y - pan.last.1 });
-                        pan.last = (if blocked.0 { x } else { pan.last.0 + finger.0.round() }, if blocked.1 { y } else { pan.last.1 + finger.1.round() });
+                        let finger = (x - pan.last.0, y - pan.last.1);
+                        pan.last = (pan.last.0 + finger.0.round(), pan.last.1 + finger.1.round());
                         pan.samples.push((std::time::Instant::now(), x, y));
                         if pan.samples.len() > 8 {
                             pan.samples.remove(0);
                         }
-                        pan_scroll(page, start, pan, finger);
+                        pan_scroll(page, start, pan, finger, &seq.pan_chain);
                     }
                 }
             }
@@ -4905,7 +5444,7 @@ pub fn dispatch_touch(
             seq.start = (input.x, input.y);
             // touch-action is what it is as the touch comes down (before pointerdown's
             // listeners run).
-            seq.pan_blocked = touch_pan_blocked(page, target);
+            seq.pan_chain = touch_pan_chain(page, target);
         } else {
             seq.multi = true;
         }
@@ -5031,6 +5570,25 @@ pub struct DragData {
     pub from_source: bool,
 }
 
+/// Whether a press in `page` may still start a drag (it is on a draggable and the pointer has not
+/// moved far enough yet).
+pub fn drag_pending(page: &PageDom) -> bool {
+    page.drag_candidate.get().is_some()
+}
+
+/// A left-button move at `m` (in `page`'s viewport) while the pointer is over another document:
+/// starts the drag of `page`'s pending press if the move is past the drag threshold. The move is
+/// no mouse event of `page`, only the drag's start (`pointercancel` goes to the drag source).
+pub fn start_pending_drag(page: &Rc<PageDom>, m: &MouseInput) -> Option<DragData> {
+    let (source, _, _) = page.drag_candidate.get()?;
+    start_drag(page, source, m)
+}
+
+/// The press in `page` was released over another document: it can no longer start a drag.
+pub fn clear_pending_drag(page: &PageDom) {
+    page.drag_candidate.set(None);
+}
+
 /// CDP `Input.dispatchDragEvent` types.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum DragKind {
@@ -5062,8 +5620,27 @@ use crate::data_transfer::{Mode, NativeTransfer};
 /// found before the link around it.
 fn drag_source(dom: &Dom, target: NodeId) -> Option<NodeId> {
     let mut cur = Some(target);
+    let mut in_option = false;
     while let Some(c) = cur {
         if let Ok(e) = dom.element(c) {
+            if e.is_html() {
+                match &*e.name.local {
+                    "option" | "optgroup" => in_option = true,
+                    // Chrome never starts an element drag from a press in a drop-down select (its
+                    // press opens the picker), nor from an option of a list box (the press picks
+                    // it); only the border of a list box still drags an element (WPT
+                    // html/editing/dnd/interactiveelements/*select*, measured in Chrome).
+                    "select" => {
+                        let multiple = dom.has_attribute(c, "multiple").unwrap_or(false);
+                        let size = dom.get_attribute(c, "size").ok().flatten().and_then(|s| s.trim().parse::<u32>().ok());
+                        let listbox = multiple || size.is_some_and(|s| s > 1);
+                        if !listbox || in_option {
+                            return None;
+                        }
+                    }
+                    _ => {}
+                }
+            }
             let draggable = e.attr("draggable");
             if draggable.is_some_and(|d| d.eq_ignore_ascii_case("true")) {
                 return Some(c);
@@ -5185,14 +5762,27 @@ fn accepted_operation(transfer: &NativeTransfer, mask: i64) -> Option<&'static s
     named.iter().find(|(name, _)| *name == drop_effect).and_then(|&(name, bit)| (ops & bit != 0).then_some(name))
 }
 
-fn drag_event(page: &Rc<PageDom>, ty: &str, m: &MouseInput, cancelable: bool, transfer: &NativeTransfer) -> EventData {
+fn drag_event(
+    page: &Rc<PageDom>,
+    ty: &str,
+    m: &MouseInput,
+    cancelable: bool,
+    transfer: &NativeTransfer,
+    related: Option<NodeId>,
+) -> EventData {
     let ev = mouse_event(page, EventInterface::DragEvent, ty, m, cancelable);
-    ev.fields.borrow_mut().data_transfer = Some(transfer.reference.clone());
+    {
+        let mut f = ev.fields.borrow_mut();
+        f.data_transfer = Some(transfer.reference.clone());
+        f.related_target = related.and_then(|r| key_of(page, r));
+    }
     ev
 }
 
 /// Fires `ty` on `target` with `transfer` in `mode`, disabling the store
-/// afterwards. Returns false if the event was canceled.
+/// afterwards. Returns false if the event was canceled. `related` is the event's
+/// `relatedTarget` (HTML: the previous drag target for `dragenter`, the new one for `dragleave`).
+#[allow(clippy::too_many_arguments)]
 fn fire_drag(
     page: &Rc<PageDom>,
     target: NodeId,
@@ -5201,10 +5791,11 @@ fn fire_drag(
     cancelable: bool,
     transfer: &NativeTransfer,
     mode: Mode,
+    related: Option<NodeId>,
 ) -> bool {
     let Some(key) = key_of(page, target) else { return true };
     transfer.set_mode(mode);
-    let not_canceled = fire(page, key, &drag_event(page, ty, m, cancelable, transfer));
+    let not_canceled = fire(page, key, &drag_event(page, ty, m, cancelable, transfer, related));
     transfer.set_mode(Mode::Disabled);
     not_canceled
 }
@@ -5243,10 +5834,17 @@ fn start_drag(page: &Rc<PageDom>, pointer_target: NodeId, m: &MouseInput) -> Opt
     if defaults.is_empty() {
         defaults = image_items(page, source);
     }
+    if defaults.is_empty() {
+        // The selected text of a text control, or of the document, under the press.
+        let text = control_selected_text(&page.dom.borrow(), source).or_else(|| doc_selection_drag(page, source, x0, y0));
+        if let Some(text) = text {
+            defaults = vec![DragItem { mime_type: "text/plain".into(), data: text, title: None, base_url: None }];
+        }
+    }
     let strings: Vec<_> = defaults.iter().map(|i| (i.mime_type.clone(), i.data.clone())).collect();
     let transfer = Rc::new(NativeTransfer::new(page, &strings, "uninitialized", Mode::ReadWrite)?);
     let doc = page.document();
-    if !fire_drag(page, source, "dragstart", m, true, &transfer, Mode::ReadWrite)
+    if !fire_drag(page, source, "dragstart", m, true, &transfer, Mode::ReadWrite, None)
         || page.is_disposed()
         || page.document() != doc
     {
@@ -5256,10 +5854,29 @@ fn start_drag(page: &Rc<PageDom>, pointer_target: NodeId, m: &MouseInput) -> Opt
     if let Some(key) = key_of(page, pointer_target) {
         let released = MouseInput { buttons: 0, ..m.clone() };
         fire(page, key, &mouse_event(page, EventInterface::PointerEvent, "pointercancel", &released, false));
+        // Pointer Events "suppressing a pointer event stream": the cancel is followed by
+        // `pointerout` and `pointerleave` (relatedTarget null) as for any pointer that ceases to
+        // exist over its target, `pointerleave` along the target's whole ancestor chain.
+        if !page.is_disposed() {
+            if !crate::target::unheard(page, "pointerout") {
+                fire(page, key, &mouse_event(page, EventInterface::PointerEvent, "pointerout", &released, true));
+            }
+            if !crate::target::unheard(page, "pointerleave") {
+                let chain = hover_chain(page, pointer_target);
+                for n in chain {
+                    if !page.dom.borrow().is_connected(n).unwrap_or(false) {
+                        continue;
+                    }
+                    if let Some(k) = key_of(page, n) {
+                        fire(page, k, &mouse_event(page, EventInterface::PointerEvent, "pointerleave", &released, false));
+                    }
+                }
+            }
+        }
     }
     page.take_press_target();
     let items = transfer
-        .strings()
+        .drag_strings()
         .into_iter()
         .map(|(mime_type, data)| {
             // Prefilled link entries keep Chrome's title/baseURL metadata.
@@ -5294,7 +5911,7 @@ fn target_strings(data: &DragData) -> Vec<(String, String)> {
 
 fn fire_source_drag(page: &Rc<PageDom>, source: &Option<(NodeId, Rc<NativeTransfer>)>, m: &MouseInput) {
     if let Some((node, transfer)) = source {
-        fire_drag(page, *node, "drag", m, true, transfer, Mode::Protected);
+        fire_drag(page, *node, "drag", m, true, transfer, Mode::Protected, None);
     }
 }
 
@@ -5331,11 +5948,11 @@ fn update_drag(
     if target != current {
         if let Some(t) = target {
             fire_source_drag(page, &source, m);
-            accepted = !fire_drag(page, t, "dragenter", m, true, &transfer, Mode::Protected);
+            accepted = !fire_drag(page, t, "dragenter", m, true, &transfer, Mode::Protected, current);
         }
         if let Some(c) = current {
             transfer.set_drop_effect("none");
-            fire_drag(page, c, "dragleave", m, false, &transfer, Mode::Protected);
+            fire_drag(page, c, "dragleave", m, false, &transfer, Mode::Protected, target);
         }
         if target.is_some() {
             only_dragover = true;
@@ -5344,7 +5961,7 @@ fn update_drag(
         if !only_dragover {
             fire_source_drag(page, &source, m);
         }
-        accepted = !fire_drag(page, t, "dragover", m, true, &transfer, Mode::Protected);
+        accepted = !fire_drag(page, t, "dragover", m, true, &transfer, Mode::Protected, None);
         only_dragover = false;
     }
     let operation =
@@ -5361,7 +5978,7 @@ fn end_drag(page: &Rc<PageDom>, source: &Option<(NodeId, Rc<NativeTransfer>)>, m
     if let Some((node, transfer)) = source {
         transfer.set_drop_effect(effect);
         let released = MouseInput { buttons: 0, ..m.clone() };
-        fire_drag(page, *node, "dragend", &released, false, transfer, Mode::Protected);
+        fire_drag(page, *node, "dragend", &released, false, transfer, Mode::Protected, None);
     }
 }
 
@@ -5390,12 +6007,26 @@ pub fn dispatch_drag_files(
     files: &[crate::file::FileEntry],
     modifiers: Modifiers,
 ) -> Result<(), String> {
+    drag_step(page, kind, x, y, data, files, modifiers).map(|_| ())
+}
+
+/// [`dispatch_drag_files`], reporting the operation a `Drop` carried out (`None` for any other
+/// kind, and for a drop nobody accepted).
+fn drag_step(
+    page: &Rc<PageDom>,
+    kind: DragKind,
+    x: f64,
+    y: f64,
+    data: &DragData,
+    files: &[crate::file::FileEntry],
+    modifiers: Modifiers,
+) -> Result<Option<&'static str>, String> {
     // (The drag the engine drives is a held left button: Chrome's drag events carry it until the
     // `dragend`, which `end_drag` sends without.)
     let m = MouseInput { x, y, modifiers, buttons: u16::from(data.from_source), ..MouseInput::default() };
     if page.drag.borrow().is_none() {
         match kind {
-            DragKind::Cancel => return Ok(()),
+            DragKind::Cancel => return Ok(None),
             DragKind::Drop => return Err("no drag in progress".into()),
             DragKind::Enter | DragKind::Over => {}
         }
@@ -5410,13 +6041,14 @@ pub fn dispatch_drag_files(
             if data.from_source && page.drag.borrow().as_ref().is_some_and(|s| s.only_dragover) {
                 update_drag(page, &m, data, files)?;
             }
-            Ok(())
+            Ok(None)
         }
         DragKind::Drop => {
             if page.drag.borrow().as_ref().is_some_and(|s| s.only_dragover) {
                 update_drag(page, &m, data, files)?;
             }
-            let Some(session) = page.drag.borrow_mut().take() else { return Ok(()) };
+            let Some(session) = page.drag.borrow_mut().take() else { return Ok(None) };
+            let mut dropped = None;
             match (session.operation, session.target) {
                 (Some(operation), Some(target)) => {
                     let transfer = NativeTransfer::with_files(
@@ -5428,8 +6060,9 @@ pub fn dispatch_drag_files(
                     )
                     .ok_or("no script context for the drag")?;
                     transfer.set_drop_effect(operation);
-                    fire_drag(page, target, "drop", &m, true, &transfer, Mode::ReadOnly);
+                    fire_drag(page, target, "drop", &m, true, &transfer, Mode::ReadOnly, None);
                     end_drag(page, &session.source, &m, operation);
+                    dropped = Some(operation);
                 }
                 (_, target) => {
                     fire_source_drag(page, &session.source, &m);
@@ -5441,19 +6074,99 @@ pub fn dispatch_drag_files(
                             &target_effect_allowed(&session.source, data, false),
                             Mode::Protected,
                         ) {
-                            fire_drag(page, t, "dragleave", &m, false, &transfer, Mode::Protected);
+                            fire_drag(page, t, "dragleave", &m, false, &transfer, Mode::Protected, None);
                         }
                     }
                     end_drag(page, &session.source, &m, "none");
                 }
             }
-            Ok(())
+            Ok(dropped)
         }
         DragKind::Cancel => {
             if let Some(session) = page.drag.borrow_mut().take() {
                 end_drag(page, &session.source, &m, "none");
             }
+            Ok(None)
+        }
+    }
+}
+
+/// The drag in `page` leaves its current drop target: `dragleave` there, and the next update
+/// enters afresh. The session stays (a drag entering from another document has no source and is
+/// dropped by [`dispatch_drag_leave`]).
+fn leave_drag_target(page: &Rc<PageDom>, data: &DragData, m: &MouseInput) {
+    let (source, target) = match page.drag.borrow().as_ref() {
+        Some(s) => (s.source.clone(), s.target),
+        None => return,
+    };
+    let Some(target) = target else { return };
+    if let Some(transfer) = NativeTransfer::with_files(
+        page,
+        &target_strings(data),
+        &[],
+        &target_effect_allowed(&source, data, false),
+        Mode::Protected,
+    ) {
+        transfer.set_drop_effect("none");
+        fire_drag(page, target, "dragleave", m, false, &transfer, Mode::Protected, None);
+    }
+    if let Some(s) = page.drag.borrow_mut().as_mut() {
+        s.target = None;
+        s.only_dragover = false;
+        s.operation = None;
+    }
+}
+
+/// An engine-driven drag whose pointer went on to another document (another frame of the page):
+/// `page` is told it left, as Chrome's per-frame drag controllers are (`dragleave` at its drop
+/// target). A document the drag only entered from elsewhere has nothing more to keep.
+pub fn dispatch_drag_leave(page: &Rc<PageDom>, x: f64, y: f64, data: &DragData, modifiers: Modifiers) {
+    let m = MouseInput { x, y, modifiers, buttons: u16::from(data.from_source), ..MouseInput::default() };
+    leave_drag_target(page, data, &m);
+    if page.drag.borrow().as_ref().is_some_and(|s| s.source.is_none()) {
+        *page.drag.borrow_mut() = None;
+    }
+}
+
+/// An engine-driven drag started in `source` whose pointer is over `over`, another document of the
+/// same page (a frame, or the page around one), at (`x`, `y`) in `over`'s viewport. Chrome runs one
+/// drag for the whole tab: `over` gets the drag as one entering from outside (a fresh DataTransfer
+/// from the drag's data), and `source` still gets its `dragend` with the operation `over` carried out.
+pub fn dispatch_drag_across(
+    source: &Rc<PageDom>,
+    over: &Rc<PageDom>,
+    kind: DragKind,
+    x: f64,
+    y: f64,
+    data: &DragData,
+    modifiers: Modifiers,
+) -> Result<(), String> {
+    // The same drag, as seen by a document it is not from: held button, the source's allowed operations.
+    let entering = DragData { from_source: true, ..data.clone() };
+    let m = MouseInput { x, y, modifiers, buttons: 1, ..MouseInput::default() };
+    // (Its own drop target hears the pointer leave it, whichever of the two comes next.)
+    leave_drag_target(source, data, &m);
+    match kind {
+        DragKind::Enter | DragKind::Over => {
+            // The source still hears its `drag` while the pointer is elsewhere.
+            let src = source.drag.borrow().as_ref().and_then(|s| s.source.clone());
+            fire_source_drag(source, &src, &m);
+            drag_step(over, kind, x, y, &entering, &[], modifiers).map(|_| ())
+        }
+        DragKind::Drop => {
+            if over.drag.borrow().is_none() {
+                drag_step(over, DragKind::Over, x, y, &entering, &[], modifiers)?;
+            }
+            let operation = drag_step(over, DragKind::Drop, x, y, &entering, &[], modifiers)?;
+            let session = source.drag.borrow_mut().take();
+            if let Some(session) = session {
+                end_drag(source, &session.source, &m, operation.unwrap_or("none"));
+            }
             Ok(())
+        }
+        DragKind::Cancel => {
+            dispatch_drag_leave(over, x, y, data, modifiers);
+            dispatch_drag(source, DragKind::Cancel, x, y, data, modifiers)
         }
     }
 }

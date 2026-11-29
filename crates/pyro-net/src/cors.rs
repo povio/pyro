@@ -102,6 +102,14 @@ fn has_unsafe_byte(v: &[u8]) -> bool {
     })
 }
 
+/// ASCII digits with at most one `.` between or after them (`35`, `1.0`, `2.`): a client-hint number.
+fn is_decimal_number(v: &[u8]) -> bool {
+    !v.is_empty()
+        && v[0].is_ascii_digit()
+        && v.iter().all(|&b| b.is_ascii_digit() || b == b'.')
+        && v.iter().filter(|&&b| b == b'.').count() <= 1
+}
+
 /// CORS-safelisted request-header check.
 pub fn is_safelisted_header(name: &str, value: &HeaderValue) -> bool {
     let v = value.as_bytes();
@@ -114,6 +122,14 @@ pub fn is_safelisted_header(name: &str, value: &HeaderValue) -> bool {
             v.iter().all(|&b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'*' | b',' | b'-' | b'.' | b';' | b'='))
         }
         "content-type" => !has_unsafe_byte(v) && safelisted_content_type(v),
+        // Client-hint request headers (Network Information, Device Memory, Save-Data and the viewport
+        // hints) are safelisted by Chrome (cors/client-hint-request-headers-2.tentative.htm): a page
+        // sends them in a simple cross-origin request without a preflight. Only the value shapes a
+        // browser sends are accepted (stricter than "no unsafe byte"), so a script cannot carry
+        // free text through them without a preflight.
+        "save-data" => v == b"on",
+        "device-memory" | "dpr" | "width" | "viewport-width" | "rtt" | "downlink" => is_decimal_number(v),
+        "ect" => matches!(v, b"slow-2g" | b"2g" | b"3g" | b"4g"),
         _ => false,
     }
 }
@@ -137,14 +153,39 @@ fn is_sri_accept_signature(name: &str, value: &HeaderValue) -> bool {
         && value.to_str().is_ok_and(|v| v.starts_with("sig0=(\"unencoded-digest\";sf);keyid=\"") && v.ends_with("tag=\"ed25519-integrity\""))
 }
 
+/// Fetch: the most bytes the values of all CORS-safelisted request headers of a request may add up to.
+const MAX_SAFELISTED_BYTES: usize = 1024;
+
 /// Fetch "CORS-unsafe request-header names" of `headers`: those that need a
 /// preflight, lowercased and sorted.
+///
+/// Fetch step 2.4-2.5: the values of the safelisted headers together may not exceed 1024 bytes; past that
+/// every header counts as unsafe, safelisted or not (a script cannot spread a long payload over many
+/// safelisted headers to avoid a preflight).
 pub fn cors_unsafe_header_names(headers: &HeaderMap) -> Vec<String> {
+    let mut safelisted_bytes = 0usize;
     let mut names: Vec<String> = headers
         .iter()
-        .filter(|(n, v)| !is_cors_safelisted_header(n.as_str(), v) && !is_sri_accept_signature(n.as_str(), v))
+        .filter(|(n, v)| {
+            if is_sri_accept_signature(n.as_str(), v) {
+                return false;
+            }
+            let safe = is_cors_safelisted_header(n.as_str(), v);
+            if safe {
+                safelisted_bytes = safelisted_bytes.saturating_add(v.len());
+            }
+            !safe
+        })
         .map(|(n, _)| n.as_str().to_owned())
         .collect();
+    if safelisted_bytes > MAX_SAFELISTED_BYTES {
+        names.extend(
+            headers
+                .iter()
+                .filter(|(n, v)| is_cors_safelisted_header(n.as_str(), v) && !is_sri_accept_signature(n.as_str(), v))
+                .map(|(n, _)| n.as_str().to_owned()),
+        );
+    }
     names.sort();
     names.dedup();
     names
@@ -175,7 +216,15 @@ pub fn is_cors_request(req: &Request, _origin_url: Option<&Url>) -> bool {
 
 pub fn needs_preflight(req: &Request) -> bool {
     let simple_method = matches!(req.method, Method::GET | Method::HEAD | Method::POST);
-    !simple_method || !cors_unsafe_header_names(&req.headers).is_empty()
+    if !simple_method {
+        return true;
+    }
+    // Script cannot add a header to an EventSource request. Of what its list holds, `Last-Event-ID` (set
+    // from the stream's own `id` fields on a reconnection) and `Cache-Control` (a client that still puts it
+    // there) are the user agent's own, not author request headers that call for a preflight; Chrome sends
+    // none for them. Only these two names are exempt: any other unsafe header still makes one.
+    let own = |name: &str| req.destination == Destination::EventSource && matches!(name, "last-event-id" | "cache-control");
+    cors_unsafe_header_names(&req.headers).iter().any(|name| !own(name))
 }
 
 pub fn preflight_request_headers(req: &Request, origin: &str) -> HeaderMap {
@@ -367,4 +416,75 @@ pub fn exposed_response_headers(headers: &HeaderMap, credentials: Credentials) -
     out.sort();
     out.dedup();
     out
+}
+
+#[cfg(test)]
+mod preflight_tests {
+    use super::*;
+
+    fn get(destination: Destination, headers: &[(&'static str, &'static str)]) -> Request {
+        let mut req = Request::get(Url::parse("https://other.test/stream").unwrap(), destination);
+        for (name, value) in headers {
+            req.headers.insert(header::HeaderName::from_static(name), HeaderValue::from_static(value));
+        }
+        req
+    }
+
+    #[test]
+    fn only_the_headers_the_browser_adds_to_an_event_source_are_exempt() {
+        let own = [("last-event-id", "7"), ("cache-control", "no-cache")];
+        assert!(!needs_preflight(&get(Destination::EventSource, &own)));
+        // The same headers on a fetch() still preflight, and so does any other header on an EventSource.
+        assert!(needs_preflight(&get(Destination::Fetch, &own)));
+        assert!(needs_preflight(&get(Destination::EventSource, &[("last-event-id", "7"), ("x-custom", "1")])));
+        assert!(needs_preflight(&get(Destination::EventSource, &[("authorization", "x")])));
+        assert!(!needs_preflight(&get(Destination::EventSource, &[])));
+    }
+}
+
+#[cfg(test)]
+mod client_hint_tests {
+    use super::*;
+
+    fn safe(name: &str, value: &str) -> bool {
+        is_safelisted_header(name, &HeaderValue::from_str(value).unwrap())
+    }
+
+    #[test]
+    fn safelisted_values_over_1024_bytes_in_total_make_every_safelisted_header_unsafe() {
+        let long = |c: char| HeaderValue::from_str(&c.to_string().repeat(128)).unwrap();
+        let number = HeaderValue::from_str(&format!("2.{}", "0".repeat(126))).unwrap();
+        let mut h = HeaderMap::new();
+        h.insert(header::ACCEPT, long('a'));
+        h.insert(header::ACCEPT_LANGUAGE, long('b'));
+        h.insert(header::CONTENT_LANGUAGE, long('c'));
+        for name in ["device-memory", "dpr", "width", "viewport-width"] {
+            h.insert(header::HeaderName::from_static(name), number.clone());
+        }
+        // 7 x 128 = 896 bytes: within the limit, nothing needs a preflight.
+        assert!(cors_unsafe_header_names(&h).is_empty());
+        // Two more bring it to 1152: every one of them is unsafe now, and an unsafe header still is.
+        h.insert(header::HeaderName::from_static("rtt"), number.clone());
+        h.insert(header::HeaderName::from_static("downlink"), number);
+        h.insert(header::HeaderName::from_static("x-custom"), HeaderValue::from_static("1"));
+        let names = cors_unsafe_header_names(&h);
+        assert_eq!(names.len(), 10, "{names:?}");
+        assert!(names.contains(&"accept".to_owned()) && names.contains(&"x-custom".to_owned()));
+    }
+
+    #[test]
+    fn client_hint_request_headers_are_safelisted_with_browser_shaped_values() {
+        assert!(safe("save-data", "on"));
+        assert!(safe("device-memory", "1.0"));
+        assert!(safe("dpr", "2.0"));
+        assert!(safe("width", "35"));
+        assert!(safe("viewport-width", "42"));
+        assert!(safe("rtt", "1"));
+        assert!(safe("downlink", "1.0"));
+        assert!(safe("ect", "2g"));
+        assert!(!safe("save-data", "off"));
+        assert!(!safe("width", "wide"));
+        assert!(!safe("dpr", "1.2.3"));
+        assert!(!safe("ect", "5g"));
+    }
 }

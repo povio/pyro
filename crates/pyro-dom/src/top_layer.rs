@@ -59,6 +59,10 @@ pub(crate) struct TopLayer {
     /// Fullscreen elements a removal took out of fullscreen (their document at that time, the
     /// element), until the embedder queues the `fullscreenchange` the removing steps owe.
     removed_fullscreen: Vec<(NodeId, NodeId)>,
+    /// The element in Picture-in-Picture of each document (`:picture-in-picture`; the embedder keeps the
+    /// state): documents of one store (a page's frames) each have their own. It is not in the top layer: the
+    /// window is the browser's, not the page's.
+    picture_in_picture: rustc_hash::FxHashMap<NodeId, NodeId>,
     /// Popovers whose visibility state is "showing".
     popovers: FxHashSet<NodeId>,
     /// Showing elements whose popover attribute changed state during a DOM write.
@@ -83,6 +87,11 @@ pub(crate) struct TopLayer {
     /// The element that showed each showing popover (`popovertarget`,
     /// `commandfor`, `showPopover({source})`).
     invokers: FxHashMap<NodeId, NodeId>,
+    /// Interest invokers that have interest, each with its target (`:interest-source`,
+    /// `:interest-target`; [`Dom::set_interest`]).
+    interest: FxHashMap<NodeId, NodeId>,
+    /// Permission elements whose permission is granted (`:granted`; [`Dom::set_granted`]).
+    granted: FxHashSet<NodeId>,
     /// Elements no longer modal or showing that stay in `order` while an `overlay` transition
     /// runs (css-position-4 "remove from the top layer later"; [`Dom::keep_in_top_layer`]).
     pending: FxHashSet<NodeId>,
@@ -197,6 +206,37 @@ impl Dom {
         !self.top_layer.fullscreen.is_empty() && self.top_layer.fullscreen.contains(&self.id_of(idx))
     }
 
+    /// Makes `el` the element `:picture-in-picture` matches in its document (which then has no other), or
+    /// (with `on` false) clears it when it is that element (Picture-in-Picture: the video in the
+    /// Picture-in-Picture window). Styles that read the state start over.
+    pub fn set_picture_in_picture(&mut self, el: NodeId, on: bool) -> DomResult<()> {
+        self.check(el)?;
+        let doc = self.node_document(el)?;
+        let changed = if on {
+            self.top_layer.picture_in_picture.insert(doc, el) != Some(el)
+        } else {
+            let before = self.top_layer.picture_in_picture.len();
+            self.top_layer.picture_in_picture.retain(|_, &mut v| v != el);
+            self.top_layer.picture_in_picture.len() != before
+        };
+        if changed {
+            self.bump();
+        }
+        Ok(())
+    }
+
+    /// The element in Picture-in-Picture in `document`, if any.
+    pub fn picture_in_picture_element(&self, document: NodeId) -> Option<NodeId> {
+        self.top_layer.picture_in_picture.get(&document).copied()
+    }
+
+    pub(crate) fn is_picture_in_picture_idx(&self, idx: u32) -> bool {
+        !self.top_layer.picture_in_picture.is_empty() && {
+            let id = self.id_of(idx);
+            self.top_layer.picture_in_picture.values().any(|&el| el == id)
+        }
+    }
+
     /// Whether the dialog was shown with `showModal()` and not closed since.
     pub fn is_modal(&self, el: NodeId) -> bool {
         self.top_layer.modal.contains(&el)
@@ -306,6 +346,74 @@ impl Dom {
             self.note(crate::dom::Change::State(i));
         }
         Ok(())
+    }
+
+    /// Gives an interest invoker interest in its target (`Some`), or takes it away (`None`): the
+    /// invoker matches `:interest-source` and the target `:interest-target` meanwhile. The
+    /// bindings run the steps around it (`pyro-webapi/src/interest.rs`). One invoker has one
+    /// target at a time, a target can have several invokers interested.
+    pub fn set_interest(&mut self, invoker: NodeId, target: Option<NodeId>) -> DomResult<()> {
+        let ii = self.check(invoker)?;
+        let old = match target {
+            Some(t) => {
+                let ti = self.check(t)?;
+                let old = self.top_layer.interest.insert(invoker, t);
+                if old == Some(t) {
+                    return Ok(());
+                }
+                self.note(crate::dom::Change::State(ti));
+                old
+            }
+            None => self.top_layer.interest.remove(&invoker),
+        };
+        if let Some(old) = old.filter(|&o| Some(o) != target) {
+            if let Ok(oi) = self.check(old) {
+                self.note(crate::dom::Change::State(oi));
+            }
+        }
+        if old.is_some() || target.is_some() {
+            self.bump();
+            self.note(crate::dom::Change::State(ii));
+        }
+        Ok(())
+    }
+
+    /// Whether a permission element's permission is granted (`:granted`; the bindings keep it
+    /// up to date, `pyro-webapi/src/permission_element.rs`). Only a change restyles.
+    pub fn set_granted(&mut self, el: NodeId, granted: bool) -> DomResult<()> {
+        let i = self.check(el)?;
+        let changed = if granted { self.top_layer.granted.insert(el) } else { self.top_layer.granted.remove(&el) };
+        if changed {
+            self.bump();
+            self.note(crate::dom::Change::State(i));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn is_granted_idx(&self, idx: u32) -> bool {
+        !self.top_layer.granted.is_empty() && self.top_layer.granted.contains(&self.id_of(idx))
+    }
+
+    /// The target `invoker` has interest in.
+    pub fn interest_target_of(&self, invoker: NodeId) -> Option<NodeId> {
+        self.top_layer.interest.get(&invoker).copied()
+    }
+
+    /// The invokers that have interest in `target`.
+    pub fn interest_sources_of(&self, target: NodeId) -> Vec<NodeId> {
+        self.top_layer.interest.iter().filter(|&(_, &t)| t == target).map(|(&s, _)| s).collect()
+    }
+
+    pub(crate) fn is_interest_source_idx(&self, idx: u32) -> bool {
+        !self.top_layer.interest.is_empty() && self.top_layer.interest.contains_key(&self.id_of(idx))
+    }
+
+    pub(crate) fn is_interest_target_idx(&self, idx: u32) -> bool {
+        // A handful of invokers have interest at a time.
+        !self.top_layer.interest.is_empty() && {
+            let id = self.id_of(idx);
+            self.top_layer.interest.values().any(|&t| t == id)
+        }
     }
 
     /// Whether a select's picker is open.
@@ -529,6 +637,8 @@ impl Dom {
             && self.top_layer.pending.is_empty()
             && self.top_layer.pickers.is_empty()
             && self.top_layer.fullscreen.is_empty()
+            && self.top_layer.interest.is_empty()
+            && self.top_layer.granted.is_empty()
         {
             return;
         }
@@ -536,6 +646,19 @@ impl Dom {
         let mut hidden: Vec<NodeId> = Vec::new();
         for i in self.shadow_including_subtree(node) {
             let id = self.id_of(i);
+            // A removed element is no longer `:granted` (the bindings set it again on connecting).
+            if !self.top_layer.granted.is_empty() && self.top_layer.granted.remove(&id) {
+                self.bump();
+            }
+            // A removed invoker or target no longer has interest (no event; a handful of
+            // invokers have interest at a time, so this is a scan of those only).
+            if !self.top_layer.interest.is_empty() {
+                let before = self.top_layer.interest.len();
+                self.top_layer.interest.retain(|&s, &mut t| s != id && t != id);
+                if self.top_layer.interest.len() != before {
+                    self.bump();
+                }
+            }
             // Fullscreen "removing steps": a removed element is no longer fullscreen (its
             // document's fullscreen stack drops it when next read).
             if self.top_layer.fullscreen.contains(&id) {
@@ -620,6 +743,46 @@ mod tests {
     use crate::node::DocumentKind;
 
     #[test]
+    fn interest_state_is_set_replaced_and_dropped_with_its_nodes() {
+        let mut dom = Dom::new();
+        let doc = dom.create_document(DocumentKind::Html, "about:blank");
+        let first = dom.create_element(doc, "button").unwrap();
+        let second = dom.create_element(doc, "button").unwrap();
+        let target = dom.create_element(doc, "div").unwrap();
+        let other = dom.create_element(doc, "div").unwrap();
+        dom.set_interest(first, Some(target)).unwrap();
+        dom.set_interest(second, Some(target)).unwrap();
+        assert_eq!(dom.interest_target_of(first), Some(target));
+        assert_eq!(dom.interest_sources_of(target).len(), 2);
+        // An invoker has one target at a time.
+        dom.set_interest(first, Some(other)).unwrap();
+        assert_eq!(dom.interest_sources_of(target), vec![second]);
+        assert_eq!(dom.interest_sources_of(other), vec![first]);
+        dom.set_interest(second, None).unwrap();
+        assert_eq!(dom.interest_target_of(second), None);
+        // The removing steps drop the interest of a removed invoker.
+        let first_idx = dom.check(first).unwrap();
+        dom.top_layer_before_remove(first_idx);
+        assert_eq!(dom.interest_target_of(first), None);
+    }
+
+    #[test]
+    fn granted_state_follows_set_granted_and_ends_with_the_node() {
+        let mut dom = Dom::new();
+        let doc = dom.create_document(DocumentKind::Html, "about:blank");
+        let el = dom.create_element(doc, "geolocation").unwrap();
+        let idx = dom.check(el).unwrap();
+        assert!(!dom.is_granted_idx(idx));
+        dom.set_granted(el, true).unwrap();
+        assert!(dom.is_granted_idx(idx));
+        dom.set_granted(el, false).unwrap();
+        assert!(!dom.is_granted_idx(idx));
+        dom.set_granted(el, true).unwrap();
+        dom.top_layer_before_remove(idx);
+        assert!(!dom.is_granted_idx(idx));
+    }
+
+    #[test]
     fn dropping_stale_popover_exposes_next_stack_entry() {
         let mut dom = Dom::new();
         let doc = dom.create_document(DocumentKind::Html, "about:blank");
@@ -640,5 +803,30 @@ mod tests {
         assert_eq!(dom.top_layer(), [next]);
         assert_eq!(dom.popover_invoker(stale), None);
         assert!(dom.is_popover_showing(next));
+    }
+
+    #[test]
+    fn each_document_has_its_own_picture_in_picture_element() {
+        let mut dom = Dom::new();
+        let doc = dom.create_document(DocumentKind::Html, "about:blank");
+        let other = dom.create_document(DocumentKind::Html, "about:blank");
+        let first = dom.create_element(doc, "video").unwrap();
+        let second = dom.create_element(doc, "video").unwrap();
+        let framed = dom.create_element(other, "video").unwrap();
+        assert_eq!(dom.picture_in_picture_element(doc), None);
+        dom.set_picture_in_picture(first, true).unwrap();
+        dom.set_picture_in_picture(framed, true).unwrap();
+        assert_eq!(dom.picture_in_picture_element(doc), Some(first));
+        assert_eq!(dom.picture_in_picture_element(other), Some(framed));
+        // An element that is not in it leaving changes nothing.
+        dom.set_picture_in_picture(second, false).unwrap();
+        assert_eq!(dom.picture_in_picture_element(doc), Some(first));
+        // A second element takes the document's place, not the other document's.
+        dom.set_picture_in_picture(second, true).unwrap();
+        assert_eq!(dom.picture_in_picture_element(doc), Some(second));
+        assert_eq!(dom.picture_in_picture_element(other), Some(framed));
+        dom.set_picture_in_picture(second, false).unwrap();
+        assert_eq!(dom.picture_in_picture_element(doc), None);
+        assert_eq!(dom.picture_in_picture_element(other), Some(framed));
     }
 }

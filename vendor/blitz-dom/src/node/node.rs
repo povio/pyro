@@ -1047,6 +1047,11 @@ impl Node {
             && s.get_effects().mix_blend_mode == style::computed_values::mix_blend_mode::T::Normal
             && !b.used_containment().contains(Contain::PAINT)
             && !self.applies_atomic_paint_effect()
+            // `backdrop-filter` and the CSS `clip` of a positioned box group too (css-transforms-2
+            // "grouping property values"; WPT css-transforms `preserve-3d-flat-grouping-properties`)
+            && s.get_effects().backdrop_filter.0.is_empty()
+            && !(matches!(s.get_box().position, Position::Absolute | Position::Fixed)
+                && matches!(s.get_effects().clip, style::values::generics::ClipRectOrAuto::Rect(_)))
     }
 
     /// pyro: what this element gives the 3D transforms of its children: its perspective, and
@@ -2334,13 +2339,15 @@ impl Node {
                 } else if el.name.local == local_name!("audio") && el.attr(local_name!("controls")).is_some() {
                     flags |= stylo_taffy::StyleFlags::IS_AUDIO_CONTROL;
                 }
-                // pyro
+                // pyro: not under size containment in the inline axis (alone, or with the block
+                // axis): the natural aspect ratio is dropped with the natural size (css-contain-2
+                // § 3.1), so `aspect-ratio: auto` alone gives no ratio and `auto <ratio>` the ratio
+                // its `<ratio>` names (the one `width` and `height` attributes map to: WPT
+                // css-contain `contain-size-replaced-007`, css-sizing `contain-intrinsic-size-033`,
+                // `-logical-003`: a size in one axis does not give the other).
                 if styles.get_position().aspect_ratio.auto && crate::layout::replaced::has_natural_ratio(el)
-                    && {
-                        use style::values::computed::Contain;
-                        let containment = crate::layout::node_size_containment(self, &styles);
-                        !containment.contains(Contain::INLINE_SIZE) || containment.contains(Contain::BLOCK_SIZE)
-                    }
+                    && !crate::layout::node_size_containment(self, &styles)
+                        .contains(style::values::computed::Contain::INLINE_SIZE)
                 {
                     flags |= stylo_taffy::StyleFlags::HAS_NATURAL_RATIO;
                     natural_ratio = crate::layout::replaced::natural_ratio(el);

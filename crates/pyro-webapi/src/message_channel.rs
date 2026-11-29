@@ -877,6 +877,64 @@ fn local_channel(id: u64) -> Option<Rc<ChannelInner>> {
 
 pub struct BroadcastData(Rc<ChannelInner>);
 
+/// Opens a channel of `page`'s storage key: `new BroadcastChannel(name)` (`new_target`), or a
+/// `StorageAccessHandle`'s `BroadcastChannel(name)` (`unpartitioned`: the channels of the document's
+/// origin in its first-party storage key, which the same origin's top-level documents use).
+pub(crate) fn open_channel<'s>(
+    s: &Scope<'s>,
+    page: &Rc<PageDom>,
+    name: String,
+    new_target: Option<Object<'s>>,
+    unpartitioned: bool,
+) -> JsResult<Object<'s>> {
+    if page.is_disposed() {
+        return Err(JsError::ContextDestroyed);
+    }
+    // An opaque origin by identity (`PageDom::origin_key`): an about:blank document that inherited
+    // it from its creator shares it, and talks with it.
+    let tuple = crate::storage::tuple_origin(s, page);
+    let event_origin = tuple.clone().unwrap_or_else(|| "null".to_owned());
+    let origin = tuple.unwrap_or_else(|| page.origin_key());
+    let target = EventTargetData::new(page);
+    let TargetKey::Other(k) = target.key else { unreachable!() };
+    let key = page.other_identity(k);
+    let endpoint = std::sync::Arc::new(Endpoint {
+        id: NEXT_ENDPOINT.fetch_add(1, Ordering::Relaxed),
+        thread: std::thread::current().id(),
+        name: name.clone(),
+        origin,
+        context: page.context_services().web_locks.identity(),
+        partition: if unpartitioned { crate::storage_access::first_party_partition(page) } else { page.storage_top_site() },
+        cross_site_ancestor: !unpartitioned && page.cookie_site_context() == pyro_net::cookies::SiteContext::CrossSite,
+        closed: std::sync::atomic::AtomicBool::new(false),
+        poster: page.remote_poster(),
+    });
+    let inner = Rc::new(ChannelInner {
+        target,
+        realm: s.realm().downgrade(),
+        name,
+        endpoint: endpoint.clone(),
+        event_origin,
+        closed: Cell::new(false),
+    });
+    let object = match new_target {
+        Some(nt) => s.wrap_new::<BroadcastChannel>(BroadcastData(inner.clone()), nt, Some(key))?,
+        None => s.wrap::<BroadcastChannel>(BroadcastData(inner.clone()), Some(key))?,
+    };
+    pin_target(s, page, inner.target.key, object);
+    CHANNELS.with(|c| {
+        let mut c = c.borrow_mut();
+        c.retain(|w| w.upgrade().is_some_and(|c| !c.closed.get()));
+        c.push(Rc::downgrade(&inner));
+    });
+    {
+        let mut bus = bus();
+        bus.retain(|e| !e.is_closed());
+        bus.push(endpoint);
+    }
+    Ok(object)
+}
+
 pub struct BroadcastChannel;
 impl JsClass for BroadcastChannel {
     const NAME: &'static str = "BroadcastChannel";
@@ -888,49 +946,7 @@ impl JsClass for BroadcastChannel {
             a.require(1, "BroadcastChannel")?;
             let name = crate::util::dom_string(a.get(0))?;
             let page = page_of(s)?;
-            if page.is_disposed() {
-                return Err(JsError::ContextDestroyed);
-            }
-            // An opaque origin by identity (`PageDom::origin_key`): an about:blank document that inherited
-            // it from its creator shares it, and talks with it.
-            let tuple = crate::storage::tuple_origin(s, &page);
-            let event_origin = tuple.clone().unwrap_or_else(|| "null".to_owned());
-            let origin = tuple.unwrap_or_else(|| page.origin_key());
-            let target = EventTargetData::new(&page);
-            let TargetKey::Other(k) = target.key else { unreachable!() };
-            let key = page.other_identity(k);
-            let endpoint = std::sync::Arc::new(Endpoint {
-                id: NEXT_ENDPOINT.fetch_add(1, Ordering::Relaxed),
-                thread: std::thread::current().id(),
-                name: name.clone(),
-                origin,
-                context: page.context_services().web_locks.identity(),
-                partition: page.storage_partition_key(),
-                cross_site_ancestor: page.cookie_site_context() == pyro_net::cookies::SiteContext::CrossSite,
-                closed: std::sync::atomic::AtomicBool::new(false),
-                poster: page.remote_poster(),
-            });
-            let inner = Rc::new(ChannelInner {
-                target,
-                realm: s.realm().downgrade(),
-                name,
-                endpoint: endpoint.clone(),
-                event_origin,
-                closed: Cell::new(false),
-            });
-            let object = s.wrap_new::<BroadcastChannel>(BroadcastData(inner.clone()), nt, Some(key))?;
-            pin_target(s, &page, inner.target.key, object);
-            CHANNELS.with(|c| {
-                let mut c = c.borrow_mut();
-                c.retain(|w| w.upgrade().is_some_and(|c| !c.closed.get()));
-                c.push(Rc::downgrade(&inner));
-            });
-            {
-                let mut bus = bus();
-                bus.retain(|e| !e.is_closed());
-                bus.push(endpoint);
-            }
-            Ok(object)
+            open_channel(s, &page, name, Some(nt), false)
         });
         def.getter("name", |s, d| Ok(s.string(&d.0.name)));
         def.method("postMessage", 1, |s, d, a| {
@@ -958,6 +974,9 @@ impl JsClass for BroadcastChannel {
                 .filter(|e| !e.is_closed() && e.id != d.0.endpoint.id && e.matches(&d.0.endpoint))
                 .cloned()
                 .collect();
+            // HTML "delay while prerendering": a prerendering document's message reaches the other
+            // channels once it is activated (nothing may observe the hidden page before then).
+            let deliver: Box<dyn FnOnce()> = Box::new(move || {
             for peer in peers {
                 let (message, origin) = (message.clone(), origin.clone());
                 if peer.thread == here {
@@ -981,6 +1000,10 @@ impl JsClass for BroadcastChannel {
                         }
                     }));
                 }
+            }
+            });
+            if let Some(now) = d.0.page().when_activated(deliver) {
+                now();
             }
             Ok(s.undefined())
         });

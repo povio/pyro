@@ -148,7 +148,8 @@ pub trait Host {
     fn navigate(&mut self, page: PageKey, url: &str) -> CdpResult<()>;
     /// Set the initiator of a popup navigation. A paused popup may have
     /// several competing navigation requests before its first load starts.
-    fn set_popup_navigation_referrer(&mut self, _page: PageKey, _referrer: Option<(Option<String>, pyro_net::ReferrerPolicy)>) {}
+    /// The tuple is the referrer source, its policy and the serialized origin of the initiating document.
+    fn set_popup_navigation_referrer(&mut self, _page: PageKey, _referrer: Option<(Option<String>, pyro_net::ReferrerPolicy, String)>) {}
     /// Reports again the commit of `page`'s initial about:blank document
     /// (a popup that keeps the one `window.open` made). False when the page
     /// shows another document: the caller navigates instead.
@@ -516,7 +517,7 @@ pub struct PopupRequest {
 #[derive(Debug, Clone)]
 pub enum PopupAction {
     Close(PageKey),
-    Navigate(PageKey, String, Option<(Option<String>, pyro_net::ReferrerPolicy)>),
+    Navigate(PageKey, String, Option<(Option<String>, pyro_net::ReferrerPolicy, String)>),
 }
 
 struct TargetEntry {
@@ -2262,8 +2263,13 @@ impl<H: Host> Browser<H> {
         let keep_initial = target.keep_initial;
         self.host.set_initial_popup(page, false);
         // A kept initial document: clients (Playwright's `popup` event) wait
-        // for a commit, which the host announces for it.
-        if keep_initial && self.host.announce_initial_document(page, &url) {
+        // for a commit, which the host announces for it. When the opener's script already
+        // navigated the popup (`w.location.href = url` right after `window.open()`, which runs
+        // while the popup waits to be released), the document has left its initial about:blank
+        // and there is nothing to announce: navigating to the kept URL now would replace
+        // the document the script asked for, and the navigation would be lost.
+        if keep_initial {
+            self.host.announce_initial_document(page, &url);
             return;
         }
         // about:blank too: clients wait for the commit that replaces the ":" initial document.

@@ -736,6 +736,10 @@ pub trait GeometrySource {
     fn set_transition_samples(&self, _root: u64, _values: &[(usize,usize,f64)]) -> bool { true }
     fn transition_animation_styles(&self, _root: u64) -> Option<Vec<(usize,String, style::servo_arc::Arc<style::properties::ComputedValues>)>> { Some(Vec::new()) }
     fn set_transition_boxes(&self, _root: u64, _old: &[TransitionBox], _new: &[TransitionBox]) -> bool { true }
+    /// The document's resolved `@view-transition` rule (css-view-transitions-2 "resolve the
+    /// view transition rule": the last one of the cascade, layers and media applied) as
+    /// `(navigation is auto, types)`; `None`: no rule.
+    fn view_transition_rule(&self) -> Option<(bool, Vec<String>)> { None }
     fn clear_transition_boxes(&self, _root: u64) {}
     /// Whether the painted subtree can participate in a named view transition.
     fn view_transition_names_valid(&self, _root: u64) -> bool { true }
@@ -1089,6 +1093,11 @@ pub trait GeometrySource {
     fn force_hidden_contents(&self, _key: u64) -> bool {
         false
     }
+    /// pyro: [`Self::force_hidden_contents`] with the element's own `hidden` contents too, for a
+    /// query of its scrolling area (`scrollWidth`, `scrollLeft`).
+    fn force_own_hidden_contents(&self, _key: u64) -> bool {
+        false
+    }
     /// pyro: a rendering frame starts: `content-visibility: auto` relevance is determined anew
     /// (what queries forced to render since the last frame no longer is).
     fn content_visibility_frame(&self) {}
@@ -1102,6 +1111,12 @@ pub trait GeometrySource {
     /// last sync, by key, and whether they skip their contents (`contentvisibilityautostatechange`).
     fn content_visibility_auto_states(&self) -> Vec<(u64, bool)> {
         Vec::new()
+    }
+    /// pyro: whether the element keyed `key` skips its contents as of the last sync, because it
+    /// is a `content-visibility: auto` element not relevant to the user (`ancestors`: or an
+    /// ancestor skips them, `auto` or `hidden`). One lookup, not a scan of the document.
+    fn content_visibility_skipped(&self, _key: u64, _ancestors: bool) -> bool {
+        false
     }
     /// pyro: whether, as of the last sync, some element may remember a size
     /// (`contain-intrinsic-size: auto`, CSS Sizing 4 § 5.1).
@@ -1130,11 +1145,36 @@ pub trait GeometrySource {
     ) -> Option<style::servo_arc::Arc<style::properties::ComputedValues>> {
         None
     }
+    /// The alternative text (after the `/` of `content`) of `key`'s `::before`
+    /// (`before`) or `::after` when it reads a counter, which the style's
+    /// strings cannot hold: `None` when there is none.
+    fn generated_alt_text(&self, _key: u64, _before: bool) -> Option<String> {
+        None
+    }
     /// `false` when [`Self::element_pseudo_style`] with `generated_only`
     /// answers `None` for `::before` / `::after` of every element as of the
     /// last sync (no element is styled with a generated one).
     fn may_have_generated_before_after(&self) -> bool {
         true
+    }
+    /// The element a hit at document point (`x`, `y`) lands on through the pseudo-elements of a
+    /// running view transition (their originating element), `None` when it is over none of them.
+    fn transition_pseudo_owner_at(&self, _x: f64, _y: f64) -> Option<u64> {
+        None
+    }
+    /// The elements running view transitions paint as pseudo-elements instead of themselves.
+    fn transition_hidden_elements(&self) -> Vec<u64> {
+        Vec::new()
+    }
+    /// The used `width` / `height` of the box of a view-transition pseudo-element of the transition
+    /// rooted at element `key` (`None`: not one, or no such box; the computed value answers).
+    fn transition_pseudo_used_size(
+        &self,
+        _key: u64,
+        _pseudo: &style::selector_parser::PseudoElement,
+        _property: &str,
+    ) -> Option<String> {
+        None
     }
 }
 

@@ -16,7 +16,7 @@ use thin_vec::ThinVec;
 
 pub use crate::values::specified::animation::{
     AnimationComposition, AnimationDirection, AnimationFillMode, AnimationName, AnimationPlayState,
-    ScrollAxis, TimelineName, TransitionBehavior, TransitionProperty, ViewTransitionClass,
+    AnimationTrigger, ScrollAxis, TimelineName, TransitionBehavior, TransitionProperty, ViewTransitionClass,
     ViewTransitionName,
 };
 
@@ -25,6 +25,26 @@ pub type AnimationDuration = generics::GenericAnimationDuration<Time>;
 
 /// A computed value for `interest-delay-start` and `interest-delay-end`.
 pub type InterestDelay = generics::GenericInterestDelay<Time>;
+
+/// The delays animate as times (`normal` against a time is discrete) and an animated time stays
+/// in the property's `<time [0s,∞]>` range: an interpolation past the ends (a negative progress,
+/// an overshooting easing) clamps at 0s (WPT html/semantics/interestfor/interestfor-css-properties).
+impl crate::values::animated::ToAnimatedValue for InterestDelay {
+    type AnimatedValue = Self;
+
+    #[inline]
+    fn to_animated_value(self, _: &crate::values::animated::Context) -> Self {
+        self
+    }
+
+    #[inline]
+    fn from_animated_value(animated: Self) -> Self {
+        match animated {
+            Self::Time(ref t) if t.seconds() < 0. => Self::Time(Time::from_seconds(0.)),
+            other => other,
+        }
+    }
+}
 
 impl AnimationDuration {
     /// Returns the amount of seconds this time represents.
@@ -121,6 +141,28 @@ impl AnimationRangeEnd {
     /// The `normal` value.
     pub fn normal() -> Self {
         Self(generics::GenericAnimationRangeValue::normal(
+            LengthPercentage::hundred_percent(),
+        ))
+    }
+}
+
+/// A computed value for the `timeline-trigger-active-range-start` property.
+pub type TriggerActiveRangeStart = generics::GenericTriggerActiveRangeStart<LengthPercentage>;
+impl TriggerActiveRangeStart {
+    /// The `auto` value.
+    pub fn auto() -> Self {
+        Self(generics::GenericAnimationRangeValue::auto(
+            LengthPercentage::zero_percent(),
+        ))
+    }
+}
+
+/// A computed value for the `timeline-trigger-active-range-end` property.
+pub type TriggerActiveRangeEnd = generics::GenericTriggerActiveRangeEnd<LengthPercentage>;
+impl TriggerActiveRangeEnd {
+    /// The `auto` value.
+    pub fn auto() -> Self {
+        Self(generics::GenericAnimationRangeValue::auto(
             LengthPercentage::hundred_percent(),
         ))
     }

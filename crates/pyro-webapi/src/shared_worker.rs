@@ -260,201 +260,7 @@ impl JsClass for SharedWorker {
     type Parent = EventTarget;
     fn define(def: &mut ClassDef<Self>) {
         def.upcast(|d: &SharedWorkerData| &d.0);
-        def.constructor(1, |s, nt, a| {
-            a.require(1, "SharedWorker")?;
-            let page = page_of(s)?;
-            if page.is_disposed() {
-                return Err(JsError::ContextDestroyed);
-            }
-            // Trusted Types: the script URL is a TrustedScriptURL sink ("SharedWorker constructor").
-            let input = crate::trusted_types::compliant_string(s, &page, crate::trusted_types::Kind::ScriptUrl, a.get(0), "SharedWorker constructor", false)?;
-            let mut name = String::new();
-            let mut module = false;
-            let mut credentials = Credentials::SameOrigin;
-            let options = a.get(1);
-            if let Some(options) = options.as_object().filter(|_| !options.is_null()) {
-                // `WorkerOptions` members in dictionary order: credentials, name, type.
-                let value = options.get_atom("credentials")?;
-                if !value.is_undefined() {
-                    credentials = match dom_string(value)?.as_str() {
-                        "omit" => Credentials::Omit,
-                        "same-origin" => Credentials::SameOrigin,
-                        "include" => Credentials::Include,
-                        other => {
-                            return Err(JsError::Type(
-                                format!(
-                                    "Failed to construct 'SharedWorker': '{other}' is not a valid RequestCredentials."
-                                )
-                                .into(),
-                            ))
-                        }
-                    };
-                }
-                let value = options.get_atom("name")?;
-                if !value.is_undefined() {
-                    name = dom_string(value)?;
-                }
-                let kind = options.get_atom("type")?;
-                if !kind.is_undefined() {
-                    match dom_string(kind)?.as_str() {
-                        "classic" => {}
-                        // Needs the engine's module loader in two steps, so
-                        // a graph that fails to load is told from a throw.
-                        "module" if pyro_js::Capabilities::detect().modules && pyro_js::Scope::has_module_phases() => {
-                            module = true
-                        }
-                        "module" => {
-                            return Err(JsError::dom(
-                                "NotSupportedError",
-                                "Failed to construct 'SharedWorker': Module shared workers are not supported.",
-                            ))
-                        }
-                        other => {
-                            return Err(JsError::Type(
-                                format!("Failed to construct 'SharedWorker': '{other}' is not a valid WorkerType.")
-                                    .into(),
-                            ))
-                        }
-                    }
-                }
-            } else if !options.is_undefined() {
-                // `(USVString scriptURL, optional (DOMString or WorkerOptions) options)`.
-                name = dom_string(options)?;
-            }
-            let resolved = crate::html::resolve_url(&page.dom.borrow(), page.document(), &input);
-            let Ok(url) = pyro_net::Url::parse(&resolved) else {
-                return Err(JsError::dom(
-                    "SyntaxError",
-                    format!("Failed to construct 'SharedWorker': The URL '{input}' is invalid."),
-                ));
-            };
-            crate::worker::check_script_url(&page, s, &input, &url)?;
-            // CSP `worker-src`: a blocked script fails to load, as a network error (below).
-            let csp = crate::worker::csp_check(&page, &url, pyro_net::csp::RequestDest::SharedWorker);
-            crate::structured_clone::prepare_wire(s)?;
-            // The two ends: `port` here, the other moves to the worker.
-            let channel = s
-                .eval("new MessageChannel()", Some("pyro://internal/shared-worker.js"), 1)?
-                .as_object()
-                .ok_or(JsError::ContextDestroyed)?;
-            let port1 = channel.get_atom("port1")?;
-            let port2 = channel.get_atom("port2")?;
-            let transfer = s.array(&[port2])?;
-            let message = encode_message(s, s.undefined(), transfer.value())?;
-            let target = EventTargetData::new(&page);
-            let client_key = target.key;
-            let TargetKey::Other(k) = target.key else { unreachable!() };
-            let identity = page.other_identity(k);
-            let object = s.wrap_new::<SharedWorker>(SharedWorkerData(target), nt, Some(identity))?;
-            s.set_hidden(object, PORT, port1)?;
-            pin_target(s, &page, client_key, object);
-            let Ok(csp) = csp else {
-                // Blocked: `error` at this object in a later task; no worker is started or
-                // connected to.
-                reject_client_later(Client { page: Rc::downgrade(&page), key: client_key, realm: s.realm().downgrade() });
-                return Ok(object);
-            };
-            let origin = s.realm().origin().unwrap_or_else(|| url.origin().ascii_serialization());
-            // A live worker retains its context's network client. A different
-            // profile or top-level site must not reuse that worker's cookie jar.
-            let network_context = page.net.borrow().as_ref().map_or(0, |net| Arc::as_ptr(net.cookies()) as usize);
-            let resolved_url = resolved.clone();
-            let key = WorkerKey {
-                network_context,
-                cross_site_ancestor: page.cookie_site_context() == pyro_net::cookies::SiteContext::CrossSite,
-                top_level_site: page.storage_partition_key().unwrap_or_else(|| format!("opaque-page:{}", page.id())),
-                origin,
-                url: resolved,
-                name: name.clone(),
-            };
-            let existing = WORKERS.with(|w| w.borrow().get(&key).cloned());
-            let client = Client { page: Rc::downgrade(&page), key: client_key, realm: s.realm().downgrade() };
-            let worker = match existing {
-                Some(worker) if worker.module != module || worker.credentials != credentials => {
-                    reject_client_later(client);
-                    return Ok(object);
-                }
-                Some(worker) => worker,
-                None => {
-                    let id = crate::worker::NEXT_WORKER.fetch_add(1, Ordering::Relaxed);
-                    let shared = Arc::new(Shared {
-                        closing: AtomicBool::new(false),
-                        report_end: AtomicBool::new(false),
-                        terminate: Mutex::new(None),
-                        down_bytes: AtomicUsize::new(0),
-                        up_bytes: AtomicUsize::new(0),
-                    });
-                    // A service worker client, controlled by the registration its script URL matches.
-                    let alive = shared.clone();
-                    let sw_client = crate::service_worker::worker_client(
-                        &page,
-                        &url,
-                        "sharedworker",
-                        Box::new(move || !alive.closing.load(Ordering::Acquire)),
-                    );
-                    let control = sw_client.as_ref().map(|c| c.link());
-                    let start = WorkerStart::new(id, &page, s, url, name, shared.clone()).map(|mut start| {
-                        start.control = control;
-                        start.shared_worker = true;
-                        // A Document-Isolation-Policy does not apply to a shared worker: it does not start with
-                        // its creator's (a `blob:` one inherits the creator's COEP, which a DIP is not).
-                        let reporting = &mut start.embedder_reporting;
-                        if reporting.dip {
-                            start.embedder_policy = pyro_net::EmbedderPolicy::UnsafeNone;
-                            reporting.report_to = None;
-                            reporting.dip = false;
-                        }
-                        if reporting.report_only_dip {
-                            reporting.report_only = pyro_net::EmbedderPolicy::UnsafeNone;
-                            reporting.report_only_report_to = None;
-                            reporting.report_only_dip = false;
-                        }
-                        start.owner_embedder = worker_scope::OwnerEmbedder::of(&page, true);
-                        start.module = module;
-                        start.credentials = credentials;
-                        start.csp = csp;
-                        // The script request's referrer: the creating document, under its policy
-                        // (HTML "fetch a classic/module worker script graph" uses the outside settings).
-                        start.referrer = page.client_referrer().map(|r| (r, page.referrer_policy()));
-                        start
-                    });
-                    // A template process (`serve --fork`) starts no thread.
-                    let state = match start {
-                        Some(start) if !crate::worker::is_held() => State::Held(Box::new(start)),
-                        _ => State::Failed,
-                    };
-                    let worker = Rc::new(SharedInner {
-                        id,
-                        key: key.clone(),
-                        module,
-                        credentials,
-                        shared,
-                        state: RefCell::new(state),
-                        clients: RefCell::new(Vec::new()),
-                        sw_client,
-                    });
-                    WORKERS.with(|w| w.borrow_mut().insert(key, worker.clone()));
-                    BY_ID.with(|b| b.borrow_mut().insert(id, Rc::downgrade(&worker)));
-                    worker
-                }
-            };
-            worker.clients.borrow_mut().push(client);
-            if matches!(*worker.state.borrow(), State::Failed) {
-                worker.fail_later();
-                return Ok(object);
-            }
-            let check = worker_scope::ConnectCheck {
-                owner: worker_scope::OwnerEmbedder::of(&page, true),
-                client: match client_key {
-                    TargetKey::Other(k) => k,
-                    _ => unreachable!(),
-                },
-                url: resolved_url,
-            };
-            worker.connect(message, check);
-            worker.start();
-            Ok(object)
-        });
+        def.constructor(1, |s, nt, a| construct(s, Some(nt), &a, false));
         def.getter("port", |s, d| {
             let TargetKey::Other(k) = d.0.key else { return Ok(s.undefined()) };
             let wrapper = s.lookup_identity(d.0.page.other_identity(k)).ok_or(JsError::ContextDestroyed)?;
@@ -466,6 +272,271 @@ impl JsClass for SharedWorker {
             |s, d, value| crate::target::set_event_handler(s, &d.0, "error", value),
         );
     }
+}
+
+/// `new SharedWorker(url, options)`, or a `StorageAccessHandle`'s `SharedWorker(url, options)`
+/// (`unpartitioned`: the worker is of the document's origin in its first-party storage key, which the
+/// same origin's top-level documents connect to too, and its script, when a blob URL, must be a
+/// first-party one).
+pub(crate) fn construct<'s>(
+    s: &pyro_js::Scope<'s>,
+    nt: Option<pyro_js::Object<'s>>,
+    a: &pyro_js::Args<'s>,
+    unpartitioned: bool,
+) -> pyro_js::JsResult<pyro_js::Object<'s>> {
+    a.require(1, "SharedWorker")?;
+    let page = page_of(s)?;
+    if page.is_disposed() {
+        return Err(JsError::ContextDestroyed);
+    }
+    // Trusted Types: the script URL is a TrustedScriptURL sink ("SharedWorker constructor").
+    let input = crate::trusted_types::compliant_string(s, &page, crate::trusted_types::Kind::ScriptUrl, a.get(0), "SharedWorker constructor", false)?;
+    let mut name = String::new();
+    let mut module = false;
+    let mut credentials = Credentials::SameOrigin;
+    let options = a.get(1);
+    if let Some(options) = options.as_object().filter(|_| !options.is_null()) {
+        // `SharedWorkerOptions.sameSiteCookies` (Storage Access API, a handle's `SharedWorker`): a worker of
+        // a third-party document gets no SameSite cookies, so "all" is refused and "none" is what it has.
+        if unpartitioned {
+            let value = options.get_atom("sameSiteCookies")?;
+            if !value.is_undefined() {
+                match dom_string(value)?.as_str() {
+                    "none" => {}
+                    "all" => {
+                        return Err(JsError::dom(
+                            "SecurityError",
+                            "Failed to construct 'SharedWorker': a third-party context cannot get SameSite cookies.",
+                        ))
+                    }
+                    other => {
+                        return Err(JsError::Type(
+                            format!("Failed to construct 'SharedWorker': '{other}' is not a valid SameSiteCookiesType.")
+                                .into(),
+                        ))
+                    }
+                }
+            }
+        }
+        // `WorkerOptions` members in dictionary order: credentials, name, type.
+        let value = options.get_atom("credentials")?;
+        if !value.is_undefined() {
+            credentials = match dom_string(value)?.as_str() {
+                "omit" => Credentials::Omit,
+                "same-origin" => Credentials::SameOrigin,
+                "include" => Credentials::Include,
+                other => {
+                    return Err(JsError::Type(
+                        format!(
+                            "Failed to construct 'SharedWorker': '{other}' is not a valid RequestCredentials."
+                        )
+                        .into(),
+                    ))
+                }
+            };
+        }
+        let value = options.get_atom("name")?;
+        if !value.is_undefined() {
+            name = dom_string(value)?;
+        }
+        let kind = options.get_atom("type")?;
+        if !kind.is_undefined() {
+            match dom_string(kind)?.as_str() {
+                "classic" => {}
+                // Needs the engine's module loader in two steps, so
+                // a graph that fails to load is told from a throw.
+                "module" if pyro_js::Capabilities::detect().modules && pyro_js::Scope::has_module_phases() => {
+                    module = true
+                }
+                "module" => {
+                    return Err(JsError::dom(
+                        "NotSupportedError",
+                        "Failed to construct 'SharedWorker': Module shared workers are not supported.",
+                    ))
+                }
+                other => {
+                    return Err(JsError::Type(
+                        format!("Failed to construct 'SharedWorker': '{other}' is not a valid WorkerType.")
+                            .into(),
+                    ))
+                }
+            }
+        }
+    } else if !options.is_undefined() {
+        // `(USVString scriptURL, optional (DOMString or WorkerOptions) options)`.
+        name = dom_string(options)?;
+    }
+    let resolved = crate::html::resolve_url(&page.dom.borrow(), page.document(), &input);
+    let Ok(url) = pyro_net::Url::parse(&resolved) else {
+        return Err(JsError::dom(
+            "SyntaxError",
+            format!("Failed to construct 'SharedWorker': The URL '{input}' is invalid."),
+        ));
+    };
+    crate::worker::check_script_url(&page, s, &input, &url)?;
+    // CSP `worker-src`: a blocked script fails to load, as a network error (below).
+    let mut csp = crate::worker::csp_check(&page, &url, pyro_net::csp::RequestDest::SharedWorker);
+    // A handle's worker takes only a first-party blob URL (its script is of the first-party key): the
+    // document's own (partitioned) blob URL fails to load as a blocked script does.
+    if unpartitioned
+        && url.scheme() == "blob"
+        && !page
+            .context_services()
+            .blob_urls
+            .get(url.as_str())
+            .is_some_and(|entry| entry.partition == crate::storage_access::first_party_partition(&page))
+    {
+        csp = Err(crate::csp::Blocked);
+    }
+    crate::structured_clone::prepare_wire(s)?;
+    // The two ends: `port` here, the other moves to the worker.
+    let channel = s
+        .eval("new MessageChannel()", Some("pyro://internal/shared-worker.js"), 1)?
+        .as_object()
+        .ok_or(JsError::ContextDestroyed)?;
+    let port1 = channel.get_atom("port1")?;
+    let port2 = channel.get_atom("port2")?;
+    let transfer = s.array(&[port2])?;
+    let message = encode_message(s, s.undefined(), transfer.value())?;
+    let target = EventTargetData::new(&page);
+    let client_key = target.key;
+    let TargetKey::Other(k) = target.key else { unreachable!() };
+    let identity = page.other_identity(k);
+    let object = match nt {
+        Some(nt) => s.wrap_new::<SharedWorker>(SharedWorkerData(target), nt, Some(identity))?,
+        None => s.wrap::<SharedWorker>(SharedWorkerData(target), Some(identity))?,
+    };
+    s.set_hidden(object, PORT, port1)?;
+    pin_target(s, &page, client_key, object);
+    let Ok(csp) = csp else {
+        // Blocked: `error` at this object in a later task; no worker is started or
+        // connected to.
+        reject_client_later(Client { page: Rc::downgrade(&page), key: client_key, realm: s.realm().downgrade() });
+        return Ok(object);
+    };
+    let origin = s.realm().origin().unwrap_or_else(|| url.origin().ascii_serialization());
+    // An opaque origin serializes as "null" for every sandboxed document: the key takes the document's own
+    // identity (`opaque:<token>`), so two unrelated opaque documents never share a worker.
+    let origin = if origin == "null" { page.origin_key() } else { origin };
+    // A live worker retains its context's network client. A different
+    // profile or top-level site must not reuse that worker's cookie jar.
+    let network_context = page.net.borrow().as_ref().map_or(0, |net| Arc::as_ptr(net.cookies()) as usize);
+    let resolved_url = resolved.clone();
+    let key = WorkerKey {
+        network_context,
+        cross_site_ancestor: !unpartitioned && page.cookie_site_context() == pyro_net::cookies::SiteContext::CrossSite,
+        top_level_site: (if unpartitioned {
+            crate::storage_access::first_party_partition(&page)
+        } else {
+            page.storage_top_site()
+        })
+        .unwrap_or_else(|| format!("opaque-page:{}", page.id())),
+        origin,
+        url: resolved,
+        name: name.clone(),
+    };
+    let existing = WORKERS.with(|w| w.borrow().get(&key).cloned());
+    let client = Client { page: Rc::downgrade(&page), key: client_key, realm: s.realm().downgrade() };
+    let worker = match existing {
+        Some(worker) if worker.module != module || worker.credentials != credentials => {
+            reject_client_later(client);
+            return Ok(object);
+        }
+        Some(worker) => worker,
+        None => {
+            let id = crate::worker::NEXT_WORKER.fetch_add(1, Ordering::Relaxed);
+            let shared = Arc::new(Shared {
+                closing: AtomicBool::new(false),
+                report_end: AtomicBool::new(false),
+                terminate: Mutex::new(None),
+                down_bytes: AtomicUsize::new(0),
+                up_bytes: AtomicUsize::new(0),
+            });
+            // A service worker client, controlled by the registration its script URL matches.
+            let alive = shared.clone();
+            let sw_client = crate::service_worker::worker_client(
+                &page,
+                &url,
+                "sharedworker",
+                Box::new(move || !alive.closing.load(Ordering::Acquire)),
+            );
+            let control = sw_client.as_ref().map(|c| c.link());
+            let start = WorkerStart::new(id, &page, s, url, name, shared.clone()).map(|mut start| {
+                start.control = control;
+                start.shared_worker = true;
+                // A shared worker is every connected document's: none's storage access is its own, but a
+                // handle's worker (of the first-party key) has its creator's.
+                start.storage_access = false;
+                start.blob_access = false;
+                // A handle's worker is of the first-party key, so its cookie jar and storage are the first-party
+                // ones, not the embedded creator's partition, which first-party clients joining the worker would
+                // otherwise share. It stays a cross-site context (`sameSiteCookies: "none"`: only SameSite=None
+                // cookies, which is what Chrome gives it and the WPT shared-worker page expects). Its CSP and
+                // cross-origin embedder policy stay the creator's: a blob script inherits them.
+                if unpartitioned {
+                    start.cookie_partition_key = crate::storage_access::first_party_partition(&page);
+                    start.cookie_site_context = pyro_net::cookies::SiteContext::CrossSite;
+                    start.storage_top = None;
+                    start.storage_top_id = 0;
+                }
+                // A Document-Isolation-Policy does not apply to a shared worker: it does not start with
+                // its creator's (a `blob:` one inherits the creator's COEP, which a DIP is not).
+                let reporting = &mut start.embedder_reporting;
+                if reporting.dip {
+                    start.embedder_policy = pyro_net::EmbedderPolicy::UnsafeNone;
+                    reporting.report_to = None;
+                    reporting.dip = false;
+                }
+                if reporting.report_only_dip {
+                    reporting.report_only = pyro_net::EmbedderPolicy::UnsafeNone;
+                    reporting.report_only_report_to = None;
+                    reporting.report_only_dip = false;
+                }
+                start.owner_embedder = worker_scope::OwnerEmbedder::of(&page, true);
+                start.module = module;
+                start.credentials = credentials;
+                start.csp = csp;
+                // The script request's referrer: the creating document, under its policy
+                // (HTML "fetch a classic/module worker script graph" uses the outside settings).
+                start.referrer = page.client_referrer().map(|r| (r, page.referrer_policy()));
+                start
+            });
+            // A template process (`serve --fork`) starts no thread.
+            let state = match start {
+                Some(start) if !crate::worker::is_held() => State::Held(Box::new(start)),
+                _ => State::Failed,
+            };
+            let worker = Rc::new(SharedInner {
+                id,
+                key: key.clone(),
+                module,
+                credentials,
+                shared,
+                state: RefCell::new(state),
+                clients: RefCell::new(Vec::new()),
+                sw_client,
+            });
+            WORKERS.with(|w| w.borrow_mut().insert(key, worker.clone()));
+            BY_ID.with(|b| b.borrow_mut().insert(id, Rc::downgrade(&worker)));
+            worker
+        }
+    };
+    worker.clients.borrow_mut().push(client);
+    if matches!(*worker.state.borrow(), State::Failed) {
+        worker.fail_later();
+        return Ok(object);
+    }
+    let check = worker_scope::ConnectCheck {
+        owner: worker_scope::OwnerEmbedder::of(&page, true),
+        client: match client_key {
+            TargetKey::Other(k) => k,
+            _ => unreachable!(),
+        },
+        url: resolved_url,
+    };
+    worker.connect(message, check);
+    worker.start();
+    Ok(object)
 }
 
 /// This module's part of [`crate::thread_state::reset_thread`]: every page

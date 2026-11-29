@@ -1,0 +1,270 @@
+//! Long Animation Frames' `PerformanceScriptTiming` (`scripts`): the entry points of script a
+//! frame ran, recorded where the embedder calls into JavaScript.
+//!
+//! An entry point is a call from native code with no script already running (`pyro_js::in_script`):
+//! an event listener or handler, a timer or animation frame callback, a classic or module script,
+//! or a promise settled natively (`pyro_js::SettleSpan`: the reactions it queued ran when the
+//! settling call returned). Script a callback calls is part of its entry. A span shorter than
+//! [`MIN_SCRIPT_MS`] is dropped (Long Animation Frames: "script entries under 5 ms are not
+//! reported"), so a short callback costs two clock reads, two counter reads and a push of nothing.
+//!
+//! `invoker` is what Chrome names: `<TAG>#id.on<type>` / `<TAG>[src="…"].on<type>` / `<TAG>.on<type>`
+//! (or the interface name for a target that is no element), `TimerHandler:setTimeout|setInterval`,
+//! `FrameRequestCallback`, the script's URL for a script, `Promise.then` / `Promise.catch` for a
+//! settled promise (Chrome names the API that made the promise; the tests accept this).
+//!
+//! Not known (the engine has no source for them): the URL and character position of a callback's
+//! function (`sourceURL` is `""`, `sourceCharPosition` -1; a script's are its URL and 0), the
+//! origin-based sanitization of `sourceFunctionName` (a bound function's name, which hides its
+//! target, is reported as `""`; any other name is the function's own `name`), `windowAttribution`
+//! other than `self`, and the compile time of a script (`executionStart` is its start).
+
+use std::cell::Cell;
+use std::time::Duration;
+
+use pyro_dom::events::TargetKey;
+use pyro_js::{ClassDef, JsClass, JsResult, Object, Scope, Value};
+
+use crate::event::EventCore;
+use crate::page::PageDom;
+use crate::performance::{PerformanceEntry, PerformanceEntryData};
+
+/// Scripts shorter than this (ms) are not reported.
+pub const MIN_SCRIPT_MS: f64 = 5.0;
+/// The most scripts a frame keeps.
+pub(super) const MAX_SCRIPTS: usize = 128;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ScriptKind {
+    UserCallback,
+    EventListener,
+    ResolvePromise,
+    RejectPromise,
+    ClassicScript,
+    ModuleScript,
+}
+
+impl ScriptKind {
+    fn name(self) -> &'static str {
+        match self {
+            ScriptKind::UserCallback => "user-callback",
+            ScriptKind::EventListener => "event-listener",
+            ScriptKind::ResolvePromise => "resolve-promise",
+            ScriptKind::RejectPromise => "reject-promise",
+            ScriptKind::ClassicScript => "classic-script",
+            ScriptKind::ModuleScript => "module-script",
+        }
+    }
+}
+
+/// One `PerformanceScriptTiming`, in the document's clock.
+#[derive(Clone, Debug)]
+pub struct ScriptRecord {
+    pub kind: ScriptKind,
+    pub invoker: String,
+    pub source_url: String,
+    pub function_name: String,
+    pub char_position: i32,
+    pub start: f64,
+    pub duration: f64,
+    pub pause: f64,
+    pub forced_style_and_layout: f64,
+}
+
+thread_local! {
+    /// Microseconds this thread spent paused in a synchronous XHR so far.
+    static PAUSED_MICROS: Cell<u64> = const { Cell::new(0) };
+    /// Entry points timed so far, and scripts of [`MIN_SCRIPT_MS`] or more kept (whose strings
+    /// were made): what the per-callback bookkeeping did, for tests that assert it is bounded.
+    static TIMED: Cell<u64> = const { Cell::new(0) };
+    static RECORDED: Cell<u64> = const { Cell::new(0) };
+}
+
+/// For a browser thread about to serve another client ([`crate::thread_state::reset_thread`]): the running totals
+/// start again. Nothing reads them but as a difference within one script entry, or a test.
+pub(crate) fn reset_thread() {
+    PAUSED_MICROS.with(|p| p.set(0));
+    TIMED.with(|n| n.set(0));
+    RECORDED.with(|n| n.set(0));
+}
+
+/// What the script bookkeeping of this thread has done so far: `(entry points timed, scripts
+/// recorded)`. A callback shorter than [`MIN_SCRIPT_MS`] only adds to the first.
+pub fn counters() -> (u64, u64) {
+    (TIMED.with(Cell::get), RECORDED.with(Cell::get))
+}
+
+/// A script waited `paused` for something synchronous (a synchronous XHR): `pauseDuration`.
+pub(crate) fn note_pause(paused: Duration) {
+    PAUSED_MICROS.with(|p| p.set(p.get().saturating_add(paused.as_micros() as u64)));
+}
+
+/// What invoked a recorded script (the string is made only for a script that is recorded).
+pub enum Invoker<'a, 's> {
+    Fixed(&'static str),
+    /// An event listener or handler of `event` on `target` (`this` is its wrapper).
+    Listener { event: &'a EventCore, target: TargetKey, this: Option<Object<'s>> },
+    /// A script: its URL is the invoker.
+    Url(&'a str),
+}
+
+/// Times one entry point of script; dropping it records the script when it took long enough.
+pub struct ScriptSpan<'a, 's> {
+    page: &'a PageDom,
+    scope: &'a Scope<'s>,
+    kind: ScriptKind,
+    invoker: Invoker<'a, 's>,
+    func: Option<Object<'s>>,
+    /// The document's clock at the start; `None`: not an entry point, or no clock (not recorded).
+    start: Option<f64>,
+    paused: u64,
+    synced: u64,
+}
+
+impl<'a, 's> ScriptSpan<'a, 's> {
+    /// Starts timing a call of `func` (when it is a function) into script, from native code.
+    pub fn begin(
+        page: &'a PageDom,
+        scope: &'a Scope<'s>,
+        kind: ScriptKind,
+        invoker: Invoker<'a, 's>,
+        func: Option<Object<'s>>,
+    ) -> Self {
+        let start = if super::loaf::ENABLED && !pyro_js::in_script() { page.event_time() } else { None };
+        if start.is_some() {
+            TIMED.with(|n| n.set(n.get() + 1));
+        }
+        ScriptSpan {
+            page,
+            scope,
+            kind,
+            invoker,
+            func,
+            start,
+            paused: PAUSED_MICROS.with(|p| p.get()),
+            synced: pyro_dom::layout::sync_micros(),
+        }
+    }
+}
+
+impl Drop for ScriptSpan<'_, '_> {
+    fn drop(&mut self) {
+        let Some(start) = self.start else { return };
+        let Some(end) = self.page.event_time() else { return };
+        let duration = end - start;
+        if duration < MIN_SCRIPT_MS {
+            return;
+        }
+        RECORDED.with(|n| n.set(n.get() + 1));
+        let micros = |now: u64, before: u64| now.saturating_sub(before) as f64 / 1000.0;
+        let pause = micros(PAUSED_MICROS.with(|p| p.get()), self.paused).min(duration);
+        let forced = micros(pyro_dom::layout::sync_micros(), self.synced).min(duration - pause);
+        let (invoker, source_url, char_position) = match &self.invoker {
+            Invoker::Fixed(name) => ((*name).to_owned(), String::new(), -1),
+            Invoker::Url(url) => ((*url).to_owned(), (*url).to_owned(), 0),
+            Invoker::Listener { event, target, this } => {
+                (listener_invoker(self.page, self.scope, *target, &event.state.borrow().ty, *this), String::new(), -1)
+            }
+        };
+        // A bound function's name ("bound f") names its target, whose script may be another
+        // origin's: hidden, as an opaque script's function name is.
+        let function_name = self
+            .func
+            .map(|f| self.scope.function_name(f))
+            .filter(|name| !name.starts_with("bound "))
+            .unwrap_or_default();
+        super::loaf::push_script(
+            self.page,
+            ScriptRecord {
+                kind: self.kind,
+                invoker,
+                source_url,
+                function_name,
+                char_position,
+                start,
+                duration,
+                pause,
+                forced_style_and_layout: forced,
+            },
+        );
+    }
+}
+
+/// `<TAG>#id.on<type>` for an element with an id, `<TAG>[src="…"].on<type>` with a `src`, else
+/// `<TAG>.on<type>`; a target that is no element is named by its interface (`XMLHttpRequest`).
+fn listener_invoker(page: &PageDom, scope: &Scope<'_>, target: TargetKey, ty: &str, this: Option<Object<'_>>) -> String {
+    let element = {
+        let dom = page.dom.borrow();
+        dom.key_node(target).and_then(|id| {
+            let tag = dom.tag_name(id).ok()?;
+            let attr = |name: &str| dom.get_attribute(id, name).ok().flatten().filter(|v| !v.is_empty());
+            Some(match (attr("id"), attr("src")) {
+                (Some(id), _) => format!("{tag}#{id}"),
+                (None, Some(src)) => format!("{tag}[src=\"{src}\"]"),
+                (None, None) => tag,
+            })
+        })
+    };
+    let name = element.unwrap_or_else(|| {
+        this.map(|o| scope.interface_name(o)).filter(|n| !n.is_empty()).unwrap_or_else(|| "EventTarget".to_owned())
+    });
+    format!("{name}.on{ty}")
+}
+
+/// The payload of a `PerformanceScriptTiming` wrapper.
+pub struct ScriptData {
+    base: PerformanceEntryData,
+    record: ScriptRecord,
+}
+
+pub struct PerformanceScriptTiming;
+
+impl JsClass for PerformanceScriptTiming {
+    const NAME: &'static str = "PerformanceScriptTiming";
+    type Data = ScriptData;
+    type Parent = PerformanceEntry;
+
+    fn define(def: &mut ClassDef<Self>) {
+        def.upcast(|d: &ScriptData| &d.base);
+        def.getter("invoker", |s, d| Ok(s.string(&d.record.invoker)));
+        def.getter("invokerType", |s, d| Ok(s.string(d.record.kind.name())));
+        def.getter("windowAttribution", |s, _d| Ok(s.string("self")));
+        def.getter("executionStart", |s, d| Ok(s.number(d.record.start)));
+        def.getter("sourceURL", |s, d| Ok(s.string(&d.record.source_url)));
+        def.getter("sourceFunctionName", |s, d| Ok(s.string(&d.record.function_name)));
+        def.getter("sourceCharPosition", |s, d| Ok(s.number(f64::from(d.record.char_position))));
+        def.getter("pauseDuration", |s, d| Ok(s.number(d.record.pause)));
+        def.getter("forcedStyleAndLayoutDuration", |s, d| Ok(s.number(d.record.forced_style_and_layout)));
+        // Every script entry here ran in the realm that observes it: its own window.
+        def.getter("window", |s, _d| Ok(s.global().value()));
+        def.method("toJSON", 0, |s, d, _a| {
+            let r = &d.record;
+            let o = s.object();
+            o.set("name", s.string("script"))?;
+            o.set("entryType", s.string("script"))?;
+            o.set("startTime", s.number(r.start))?;
+            o.set("duration", s.number(r.duration))?;
+            o.set("invoker", s.string(&r.invoker))?;
+            o.set("invokerType", s.string(r.kind.name()))?;
+            o.set("windowAttribution", s.string("self"))?;
+            o.set("executionStart", s.number(r.start))?;
+            o.set("sourceURL", s.string(&r.source_url))?;
+            o.set("sourceFunctionName", s.string(&r.function_name))?;
+            o.set("sourceCharPosition", s.number(f64::from(r.char_position)))?;
+            o.set("pauseDuration", s.number(r.pause))?;
+            o.set("forcedStyleAndLayoutDuration", s.number(r.forced_style_and_layout))?;
+            Ok(o.value())
+        });
+    }
+}
+
+/// The frozen `scripts` array of a frame's records, in `s`'s realm.
+pub(super) fn wrap_scripts<'s>(s: &Scope<'s>, records: &[ScriptRecord]) -> JsResult<Value<'s>> {
+    // Rooted one by one: building a wrapper may collect the ones made before.
+    let mut rooted = pyro_js::RootedVec::new();
+    for record in records {
+        let base = PerformanceEntryData::new("script", "script", record.start, record.duration);
+        rooted.push(s, s.wrap::<PerformanceScriptTiming>(ScriptData { base, record: record.clone() }, None)?.value());
+    }
+    s.frozen_array(&rooted.iter(s).collect::<Vec<_>>())
+}

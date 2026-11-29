@@ -18,6 +18,8 @@ pub(super) struct Options {
     /// least 100 ms then) is the least time between two notifications.
     pub track_visibility: bool,
     pub delay: f64,
+    /// The options of the lazy-load check (`lazy_load`): its 1250 px margin is the only expansion.
+    pub lazy: bool,
 }
 impl Margin {
     fn pixels(self, width: f64) -> f64 {
@@ -129,7 +131,7 @@ pub(super) fn parse(s: &Scope<'_>, page: &Rc<PageDom>, value: Value<'_>) -> JsRe
     if track_visibility && delay < 100.0 {
         return Err(JsError::dom("NotSupportedError", "To enable trackVisibility option, you must also use a delay of at least 100"));
     }
-    Ok(Options { root, margin, margin_text, thresholds, scroll_margin, scroll_margin_text, track_visibility, delay })
+    Ok(Options { root, margin, margin_text, thresholds, scroll_margin, scroll_margin_text, track_visibility, delay, lazy: false })
 }
 
 /// HTML's lazy load root margin, as Chromium's (1250 px around the viewport and each
@@ -145,5 +147,6 @@ pub(super) fn lazy_load() -> Options {
         scroll_margin_text: String::new(),
         track_visibility: false,
         delay: 0.0,
+        lazy: true,
     }
 }

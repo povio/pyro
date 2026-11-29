@@ -205,6 +205,14 @@ pub struct FetchRequest {
     /// `Sec-Required-CSP` (on every hop of its redirects). The commit checks the response against
     /// the same snapshot.
     pub required_csp: Option<String>,
+    /// Connection-Allowlist embedded enforcement: the allowlist a child frame's navigation requires
+    /// (`ca_embedded::requirement`, its container's `connectionallowlist` attribute), which the
+    /// network loader sends as `Sec-Required-Connection-Allowlist` (on every hop of its redirects).
+    pub required_connection_allowlist: Option<String>,
+    /// A navigation's initiator: the serialized origin ("null" when opaque) of the document that started
+    /// it (`NavigateOpts::initiator_origin`). `None`: nobody's (the address bar, CDP) and every request that
+    /// is not a navigation.
+    pub initiator_origin: Option<String>,
     /// `Some`: the request says what it is for in `Sec-Purpose` (see [`Purpose`]).
     pub purpose: Option<Purpose>,
 }
@@ -261,6 +269,9 @@ pub struct Resource {
     /// A navigation's `Allow-CSP-From` response header (its values joined by `, `; empty when one
     /// was not ASCII), which lets an embedder's required policy apply (CSP Embedded Enforcement).
     pub allow_csp_from: Option<String>,
+    /// A navigation's `Allow-Connection-Allowlist-From` response header (its values joined by `, `;
+    /// empty when one was not ASCII): the opt-in to an embedder's required Connection-Allowlist.
+    pub allow_connection_allowlist_from: Option<String>,
     /// The `Refresh` response header (HTML declarative refresh), if any.
     pub refresh: Option<String>,
     /// A document's `Content-Language` response header, if any (its
@@ -283,6 +294,10 @@ pub struct Resource {
     /// for the element's integrity check (`pyro_webapi::signature_sri`); `None` for a response with
     /// neither header.
     pub integrity_headers: Option<Box<pyro_webapi::signature_sri::Facts>>,
+    /// A document navigation's `X-Frame-Options` response header lines joined by `, ` (HTML "get,
+    /// decode, and split" reads them as one list; empty lines kept); `None`: no such header. Only the
+    /// final response's (a redirect hop's is ignored). `Browser::x_frame_options_block` reads it.
+    pub x_frame_options: Option<String>,
     /// A document's `Permissions-Policy` response header, with its `Permissions-Policy-Report-Only`
     /// header after a newline (`pyro_webapi::permissions_policy::pack_headers`; its declared
     /// policy, `PageDom::set_permissions_policy_headers`). The legacy `Feature-Policy` is not read.
@@ -306,6 +321,9 @@ pub struct Resource {
     /// A document's response carries `Document-Policy: force-load-at-top`: no scroll to the fragment
     /// or text directive on load.
     pub force_load_at_top: bool,
+    /// A document's response carries `Document-Policy: js-profiling` (JS Self-Profiling): its scripts may
+    /// construct a `Profiler` (`PageDom::set_js_profiling`).
+    pub js_profiling: bool,
     /// A document's `Document-Isolation-Policy` (`pyro_webapi::coep_report::obtain_isolation_policy`): 0 none, 1 `isolate-and-require-corp`,
     /// 2 `isolate-and-credentialless`. Two same-origin documents of different policies are in different
     /// agent clusters: each sees the other as cross-origin (`frames::isolation_of`).
@@ -415,8 +433,9 @@ impl Browser {
     ) {
         let (Some(page), Some(loader)) = (self.page(page), loader) else { return };
         let observer = self.observer.borrow().clone();
-        if let Some(observer) = observer {
-            observer.on_network_delivery(page.id, page.context, loader, request, frontier);
+        let reported = crate::reported_page(&self.observer, page.id);
+        if let Some(observer) = observer.filter(|_| reported != crate::prerender::SILENT_PAGE) {
+            observer.on_network_delivery(reported, page.context, loader, request, frontier);
         }
     }
 
@@ -577,6 +596,9 @@ impl ResourceLoader for NetLoader {
                     } else {
                         d.apply_embedder_defaults(&mut req.defaults);
                     }
+                    // Its `<meta http-equiv="Accept-CH">` / `"Delegate-CH"` hints, for this request.
+                    req.defaults.ch_meta = d.client_hints_meta();
+                    req.defaults.ch_delegation = pyro_webapi::permissions_policy::client_hint_delegation(d);
                 }
                 // A credentialless document's requests (and its frames' navigations) use the
                 // cookie jar of its anonymous partition, never the normal one. Taken from the frame
@@ -623,19 +645,11 @@ impl ResourceLoader for NetLoader {
         }
         req.credentials = request.effective_credentials();
         if req.url.scheme() == "blob" {
-            // HTML "resolve a blob URL": outside a navigation, only a document
-            // of the blob URL's own origin resolves it (a cross-origin frame's
-            // blob URL fails as a revoked one).
-            let navigation = matches!(request.kind, ResourceKind::Document | ResourceKind::Iframe);
-            let resolvable = navigation
-                || request
-                    .frame_id
-                    .as_deref()
-                    .and_then(|id| frame_origin(browser, request.page, id))
-                    .is_some_and(|origin| origin == origin_of(req.url.as_str()));
-            if resolvable {
-                req.blob = blob_body(browser, request.page, req.url.as_str());
-            }
+            // File API "blob URL store" lookup in the context's store (documents and workers
+            // share it): a navigation resolves it (a frame's only within its embedding
+            // document's top-level site), any other fetch only for a document of the URL's
+            // origin and top-level site; else it fails as a revoked URL.
+            req.blob = blob_body(browser, &request, req.url.as_str());
         }
         if !matches!(request.kind, ResourceKind::Document | ResourceKind::Iframe) {
             req.origin = Some(
@@ -646,12 +660,47 @@ impl ResourceLoader for NetLoader {
                     .unwrap_or_else(|| "null".into()),
             );
         }
+        // Who started a navigation (it has no `origin` of its own, and a form POST's `origin` below is the
+        // navigated frame's document): `NavigateOpts::initiator_origin`, set from the incumbent document by
+        // every navigation a document starts, never derived from the referrer (an opaque or referrer-less
+        // document has none). A frame's load nobody's document started (a CDP navigation of it, a traversal)
+        // is its embedder's; `None` stays only for a top-level navigation nobody started, the browser's own.
+        // Device Bound Session Credentials decide on it who may make a session refresh.
+        match request.kind {
+            ResourceKind::Iframe => {
+                req.initiator_origin = Some(
+                    request
+                        .initiator_origin
+                        .clone()
+                        .or_else(|| parent_origin(browser, request.page, request.frame_id.as_deref()))
+                        .unwrap_or_else(|| "null".into()),
+                );
+            }
+            ResourceKind::Document => req.initiator_origin = request.initiator_origin.clone(),
+            _ => {}
+        }
         if request.kind == ResourceKind::Stylesheet {
             req.max_body = Some(crate::stylesheets::MAX_SHEET_BYTES.min(self.client.config().max_body));
         }
         let referrer = request_referrer(browser, &request);
         req.referrer = referrer.referrer;
         req.referrer_policy = referrer.policy;
+        // The navigation requests of a speculation-rules prerender's documents (its own and its
+        // frames', on every hop: the client keeps a request's headers across redirects) say so; the
+        // first document request also names its tags. (Not the subresources: a `Sec-Purpose`
+        // header would make their cross-origin CORS requests preflight.)
+        if let Some(tag) = browser
+            .page(request.page)
+            .filter(|_| matches!(request.kind, ResourceKind::Document | ResourceKind::Iframe))
+            .and_then(|p| p.prerender.as_ref())
+        {
+            req.headers.insert(pyro_net::http::HeaderName::from_static("sec-purpose"), pyro_net::http::HeaderValue::from_static("prefetch;prerender"));
+            if request.kind == ResourceKind::Document {
+                if let Some(value) = tag.take_tags().and_then(|t| pyro_net::http::HeaderValue::from_str(&t).ok()) {
+                    req.headers.insert(pyro_net::http::HeaderName::from_static("sec-speculation-tags"), value);
+                }
+            }
+        }
         // A speculation-rules prefetch says so on every hop (the client keeps a request's headers
         // across redirects); it is not a user's navigation, and cross-site it is credential-less.
         if let Some(Purpose::Prefetch { cross_site, tags, cookies, .. }) = &request.purpose {
@@ -681,7 +730,13 @@ impl ResourceLoader for NetLoader {
                 .as_deref()
                 .and_then(|id| browser.page(request.page)?.frames.key_of(id))
                 .and_then(|key| browser.doc(key))
-                .is_some_and(|d| d.main_frame.sandbox.downloads_blocked);
+                .is_some_and(|d| {
+                    // A popup's top-level frame takes its creator's flags at each commit, so before
+                    // its first one they are the page's `popup_sandbox`.
+                    d.main_frame.sandbox.downloads_blocked
+                        || (d.main_frame.owner.is_none()
+                            && browser.page(request.page).and_then(|p| p.popup_sandbox).is_some_and(|f| f.downloads_blocked))
+                });
         if let Some(start) = part.map(|p| p.start).filter(|&s| s > 0) {
             if let Ok(value) = pyro_net::http::HeaderValue::from_str(&format!("bytes={start}-")) {
                 req.headers.insert(pyro_net::http::header::RANGE, value);
@@ -703,10 +758,41 @@ impl ResourceLoader for NetLoader {
                 req.headers.insert(pyro_net::http::HeaderName::from_static("sec-required-csp"), value);
             }
         }
+        // Connection-Allowlist embedded enforcement: the same, `Sec-Required-Connection-Allowlist`.
+        if let Some(required) = request.required_connection_allowlist.as_deref().filter(|_| request.kind == ResourceKind::Iframe) {
+            if let Ok(value) = pyro_net::http::HeaderValue::from_str(required) {
+                req.headers.insert(pyro_net::http::HeaderName::from_static("sec-required-connection-allowlist"), value);
+            }
+        }
         if request.kind == ResourceKind::Iframe {
             // The embedder whose policy the navigation's response is checked for (a nested
             // navigation has no `origin`).
             req.defaults.embedder_origin = parent_origin(browser, request.page, request.frame_id.as_deref());
+            // Client Hints: a frame's navigation draws on the main frame's persisted hints only (never the
+            // target's own: it is keyed by origin and may hold what the target stored as a top-level site).
+            req.defaults.ch_top_origin = browser
+                .doc(crate::frames::FrameKey { page: request.page, child: None })
+                .map(|d| d.main_frame.origin.clone())
+                .filter(|o| o != "null");
+        }
+        // Client Hints: the `Accept-CH` hints go to a frame whose document will have an origin to speak for,
+        // not to a sandboxed one (a `sandbox` without `allow-same-origin`: its documents are opaque) nor to
+        // one an opaque-origin document (a CSP-sandboxed page) embeds; the default-on UA hints stay. This
+        // fails closed: a navigation whose frame cannot be found is treated as sandboxed, and a nested frame's
+        // other requests are held to the same rule.
+        if let Some(frame_id) = request.frame_id.as_deref() {
+            let key = browser.page(request.page).and_then(|p| p.frames.key_of(frame_id));
+            let nested = key.map_or(request.kind == ResourceKind::Iframe, |k| k.child.is_some());
+            if nested {
+                let sandboxed_frame = key
+                    .and_then(|k| browser.doc(k).map(|d| d.main_frame.fullscreen_container.sandboxed))
+                    .unwrap_or(true);
+                if sandboxed_frame || req.defaults.embedder_origin.as_deref() == Some("null") {
+                    req.defaults.no_accept_ch = true;
+                }
+            }
+        } else if request.kind == ResourceKind::Iframe {
+            req.defaults.no_accept_ch = true;
         }
         // Resource Timing: an iframe navigation's entry goes to the parent,
         // so its TAO check runs against the parent's origin, not `origin`
@@ -801,11 +887,13 @@ impl ResourceLoader for NetLoader {
                 connection_allowlist: None,
                 link_fetches: Vec::new(),
                 integrity_headers: None,
+                x_frame_options: None,
+                allow_connection_allowlist_from: None,
                 dictionary_links: Vec::new(),
                 speculation_rules: Vec::new(),
                 no_vary_search: None,
                 referrer_policy: None,
-                origin_agent_cluster: false, force_load_at_top: false, isolation_policy: 0, ephemeral_jar: false,
+                origin_agent_cluster: false, force_load_at_top: false, js_profiling: false, isolation_policy: 0, ephemeral_jar: false,
                 embedder_policy: pyro_net::EmbedderPolicy::UnsafeNone,
                 embedder_reporting: Default::default(),
                 coop: Vec::new(),
@@ -839,6 +927,10 @@ impl ResourceLoader for NetLoader {
         let mut body: Vec<u8> = Vec::new();
         // A navigation's Cross-Origin-Opener-Policy per redirect response (the final one joins at the end).
         let mut coop_responses: Vec<CoopResponse> = Vec::new();
+        // Navigation Timing: each redirect response's origin and Timing-Allow-Origin list, checked
+        // against the destination origin once the final response is known.
+        let mut redirect_tao: Vec<(String, Vec<String>)> = Vec::new();
+        let no_referrer_navigation = req.referrer_policy == pyro_net::referrer::ReferrerPolicy::NoReferrer;
         // A navigation's referrer, followed across its redirects as the
         // client sends it: the last hop's is `document.referrer`.
         let mut chain =
@@ -863,6 +955,14 @@ impl ResourceLoader for NetLoader {
             pyro_net::ResponseEvent::Redirect { from, headers, .. } => {
                 if document {
                     coop_responses.push(coop_response(&headers, &from, true));
+                    let tao = headers
+                        .get_all("timing-allow-origin")
+                        .iter()
+                        .filter_map(|v| v.to_str().ok())
+                        .flat_map(|v| v.split(','))
+                        .map(|v| v.trim().to_owned())
+                        .collect();
+                    redirect_tao.push((from.origin().ascii_serialization(), tao));
                 }
                 if let Some(chain) = chain.as_mut() {
                     chain.redirect(&from, &headers);
@@ -893,11 +993,13 @@ impl ResourceLoader for NetLoader {
                         connection_allowlist: None,
                         link_fetches: Vec::new(),
                         integrity_headers: None,
+                        x_frame_options: None,
+                        allow_connection_allowlist_from: None,
                         dictionary_links: Vec::new(),
                         speculation_rules: Vec::new(),
                         no_vary_search: None,
                         referrer_policy: None,
-                        origin_agent_cluster: false, force_load_at_top: false,
+                        origin_agent_cluster: false, force_load_at_top: false, js_profiling: false,
                         embedder_policy: pyro_net::EmbedderPolicy::UnsafeNone,
                         coop: Vec::new(),
                         sent_referrer: None,
@@ -942,11 +1044,13 @@ impl ResourceLoader for NetLoader {
                     connection_allowlist: None,
                     link_fetches: Vec::new(),
                     integrity_headers: None,
+                    x_frame_options: None,
+                    allow_connection_allowlist_from: None,
                     dictionary_links: Vec::new(),
                     speculation_rules: Vec::new(),
                     no_vary_search: None,
                     referrer_policy: None,
-                    origin_agent_cluster: false, force_load_at_top: false, isolation_policy: 0, ephemeral_jar: false,
+                    origin_agent_cluster: false, force_load_at_top: false, js_profiling: false, isolation_policy: 0, ephemeral_jar: false,
                     embedder_policy: pyro_net::EmbedderPolicy::UnsafeNone,
                     embedder_reporting: Default::default(),
                     coop: Vec::new(),
@@ -970,6 +1074,14 @@ impl ResourceLoader for NetLoader {
                     // The document's own timing is not cross-origin to
                     // it (an iframe's TAO check was for its parent).
                     response.timing.timing_allow_failed = false;
+                    // Redirects through other origins stay hidden unless every hop of the chain (a
+                    // same-origin one too) opted in to the destination origin by name or `*` (WPT
+                    // nav2-test-redirect-chain-xserver-final-original-origin: a first hop without
+                    // the header hides the chain); a no-referrer navigation never exposes them.
+                    let destination = h.url.origin().ascii_serialization();
+                    response.redirects_exposed = !no_referrer_navigation
+                        && !redirect_tao.is_empty()
+                        && redirect_tao.iter().all(|(_, tao)| tao.iter().any(|v| v == "*" || *v == destination));
                     Some(Box::new(pyro_webapi::resource_timing::FetchReport {
                         url,
                         initiator: pyro_webapi::resource_timing::Initiator::Other,
@@ -986,6 +1098,7 @@ impl ResourceLoader for NetLoader {
                 let result = match finished {
                     Some(h) => Ok(Resource {
                         allow_csp_from: document.then(|| allow_csp_from_header(&h.headers)).flatten(),
+                        allow_connection_allowlist_from: document.then(|| allow_from_header(&h.headers, "allow-connection-allowlist-from")).flatten(),
                         timing: timing(&h),
                         partial: None,
                         opaque: h.kind == pyro_net::ResponseKind::Opaque,
@@ -1001,8 +1114,16 @@ impl ResourceLoader for NetLoader {
                             .map(str::to_owned),
                         header_csp: {
                             let joined = |name: http::header::HeaderName| -> String {
-                                let values: Vec<&str> =
-                                    h.headers.get_all(name).iter().filter_map(|v| v.to_str().ok()).collect();
+                                // Decoded from the bytes, not `to_str`: a response header value may now
+                                // hold a C0 control byte (vendor/httparse), and `to_str` would drop the
+                                // whole policy for it, which fails open. The CSP parser ignores a bad
+                                // token and keeps the rest, like Chrome.
+                                let values: Vec<String> = h
+                                    .headers
+                                    .get_all(name)
+                                    .iter()
+                                    .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
+                                    .collect();
                                 values.join(",")
                             };
                             let enforce = joined(http::header::CONTENT_SECURITY_POLICY);
@@ -1048,6 +1169,7 @@ impl ResourceLoader for NetLoader {
                             })
                             .flatten(),
                         integrity_headers: pyro_webapi::signature_sri::capture(&h.url, h.status.as_u16(), &h.headers),
+                        x_frame_options: if document { x_frame_options_header(&h.headers) } else { None },
                         link_fetches: if document {
                             crate::preload::link_header_fetches(
                                 h.headers.get_all(http::header::LINK).iter().filter_map(|v| v.to_str().ok()),
@@ -1087,6 +1209,7 @@ impl ResourceLoader for NetLoader {
                         ),
                         origin_agent_cluster: document && origin_agent_cluster_requested(&h.headers),
                         force_load_at_top: document && force_load_at_top_policy(&h.headers),
+                        js_profiling: document && js_profiling_policy(&h.headers),
                         isolation_policy: if document { pyro_webapi::coep_report::obtain_isolation_policy(&h.headers, &h.url) } else { 0 },
                         ephemeral_jar,
                         embedder_policy: if document { obtain_embedder(&h.headers, &h.url).0 } else { pyro_net::EmbedderPolicy::UnsafeNone },
@@ -1125,6 +1248,21 @@ impl ResourceLoader for NetLoader {
         // follows the redirect it answers with, asking the registration of each next URL): the
         // loader follows the hops itself. Without a worker for the first URL, the client follows
         // them until one enters a scope.
+        // A prerender's document and frame requests may not follow a redirect to another origin
+        // than its initiator's: the hop would carry credentials nobody asked for. The bound is on
+        // the request before the hop machinery copies it, so the loader-managed hops (a service
+        // worker scope, `advance_hop`) keep it as the client's own redirect following does.
+        if matches!(request.kind, ResourceKind::Document | ResourceKind::Iframe) {
+            let origin = browser.page(request.page).and_then(|p| p.prerender.as_ref()).map(|tag| tag.origin_text());
+            if let Some(origin) = origin {
+                req.prefetch_redirect_stop = Some(std::sync::Arc::new(pyro_net::PrefetchRedirectStop {
+                    site_bound: true,
+                    initiator_site: url::Url::parse(&origin).ok().and_then(|u| pyro_net::cookies::partition_key(&u)),
+                    initiator_origin: Some(origin),
+                    ..Default::default()
+                }));
+            }
+        }
         let hop_eligible = document && request.purpose.is_none() && part.is_none();
         let stop = if hop_eligible && service_worker.is_none() { navigation_redirect_stop(browser, request.page) } else { None };
         let mut hops: Option<std::sync::Arc<NavigationHops>> = None;
@@ -1150,7 +1288,21 @@ impl ResourceLoader for NetLoader {
         } else {
             sink
         };
-        req.prefetch_redirect_stop = stop.or(req.prefetch_redirect_stop.take());
+        let mut stop = stop.or(req.prefetch_redirect_stop.take());
+        // A prerender's document and frame requests may not follow a redirect to another origin
+        // than its initiator's: the hop would carry credentials nobody asked for (the document is
+        // discarded anyway when it ends in another origin, `Browser::prerender_response`).
+        if matches!(request.kind, ResourceKind::Document | ResourceKind::Iframe) {
+            let origin = browser.page(request.page).and_then(|p| p.prerender.as_ref()).map(|tag| tag.origin_text());
+            if let Some(origin) = origin {
+                let mut bound = stop.as_deref().cloned().unwrap_or_default();
+                bound.site_bound = true;
+                bound.initiator_site = url::Url::parse(&origin).ok().and_then(|u| pyro_net::cookies::partition_key(&u));
+                bound.initiator_origin = Some(origin);
+                stop = Some(std::sync::Arc::new(bound));
+            }
+        }
+        req.prefetch_redirect_stop = stop;
         match service_worker {
             Some(route) => {
                 if hops.is_some() {
@@ -1335,6 +1487,10 @@ fn advance_hop(inner: &mut HopInner, head: pyro_net::ResponseHead) -> Hop {
     if inner.req.csp.as_ref().is_some_and(|csp| !csp.allows_redirect(&target)) {
         return fail(pyro_net::NetError::Blocked(pyro_net::csp::BLOCKED_BY_CSP.into()));
     }
+    // A prerender's bound (initiator origin and site) holds on the loader's hops too.
+    if inner.req.prefetch_redirect_stop.as_ref().is_some_and(|stop| stop.crosses_site(&from, &target)) {
+        return fail(pyro_net::NetError::Blocked("net::ERR_UNSAFE_REDIRECT".into()));
+    }
     inner.redirect_end = Some(std::time::Instant::now());
     let cross_origin = from.origin() != target.origin();
     inner.cross_origin |= cross_origin;
@@ -1386,7 +1542,17 @@ fn run_hop(browser: &mut Browser, hops: std::sync::Arc<NavigationHops>, head: py
                 }
                 None => {
                     req.redirect = pyro_net::RedirectMode::Follow;
-                    req.prefetch_redirect_stop = navigation_redirect_stop(browser, page);
+                    // (A prerender's bound stays with the scopes the client hands back at.)
+                    let bound = req.prefetch_redirect_stop.take().filter(|s| s.site_bound || s.initiator_origin.is_some());
+                    let mut stop = navigation_redirect_stop(browser, page);
+                    if let Some(bound) = bound {
+                        let mut merged = stop.as_deref().cloned().unwrap_or_default();
+                        merged.site_bound = bound.site_bound;
+                        merged.initiator_site = bound.initiator_site.clone();
+                        merged.initiator_origin = bound.initiator_origin.clone();
+                        stop = Some(std::sync::Arc::new(merged));
+                    }
+                    req.prefetch_redirect_stop = stop;
                     client.fetch_with_id(id, req, sink)
                 }
             }
@@ -1428,6 +1594,96 @@ fn force_load_at_top_policy(headers: &http::HeaderMap) -> bool {
         }
     }
     forced
+}
+
+/// The members of a structured-field dictionary (RFC 8941 § 3.2): `key[=value][;parameters]`, split at the commas that
+/// are not inside a quoted string; the values are not checked here. `None` when it does not parse: an empty member, a
+/// key that is not a lowercase key, an unterminated string.
+fn dictionary_members(text: &str) -> Option<Vec<(String, Option<String>)>> {
+    let mut members = Vec::new();
+    let mut parts = Vec::new();
+    let (mut start, mut quoted, mut escaped) = (0, false, false);
+    for (i, c) in text.char_indices() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' if quoted => escaped = true,
+            '"' => quoted = !quoted,
+            ',' if !quoted => {
+                parts.push(&text[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if quoted {
+        return None;
+    }
+    parts.push(&text[start..]);
+    if text.trim().is_empty() {
+        return Some(members);
+    }
+    for part in parts {
+        let part = part.trim_matches(|c| c == ' ' || c == '\t');
+        // The parameters (`;name=value`) are not read; a `;` inside a quoted value is not theirs.
+        let mut end = part.len();
+        let mut in_string = false;
+        let mut skip = false;
+        for (i, c) in part.char_indices() {
+            match c {
+                _ if skip => skip = false,
+                '\\' if in_string => skip = true,
+                '"' => in_string = !in_string,
+                ';' if !in_string => {
+                    end = i;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let member = part[..end].trim_end_matches(|c| c == ' ' || c == '\t');
+        let (key, value) = match member.split_once('=') {
+            Some((k, v)) => (k, Some(v.to_owned())),
+            None => (member, None),
+        };
+        let mut chars = key.chars();
+        let first_ok = chars.next().is_some_and(|c| c.is_ascii_lowercase() || c == '*');
+        if !first_ok || !chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '-' | '.' | '*')) {
+            return None;
+        }
+        members.push((key.to_owned(), value));
+    }
+    Some(members)
+}
+
+/// The `Document-Policy` response header's `js-profiling` feature (JS Self-Profiling): a boolean, given as the bare
+/// key or `?1` (allowed) or `?0` (not), `no-js-profiling` being the bare negation. Its `js-profiling-mode`
+/// configuration point is the token `eager` or `lazy` and allows profiling too. The header is a structured
+/// dictionary, several header lines being one (the later member of a key wins); if it does not parse, or a member of
+/// the feature has a value of another type (`js-profiling=garbage`, `js-profiling-mode=unknown`), the whole policy is
+/// invalid and nothing is allowed. A document without the policy may not construct a `Profiler` (`NotAllowedError`:
+/// the default is off).
+fn js_profiling_policy(headers: &http::HeaderMap) -> bool {
+    let mut text = String::new();
+    for value in headers.get_all("document-policy").iter() {
+        let Ok(value) = value.to_str() else { return false };
+        if !text.is_empty() {
+            text.push_str(", ");
+        }
+        text.push_str(value);
+    }
+    let Some(members) = dictionary_members(&text) else { return false };
+    let mut allowed = false;
+    for (key, value) in members {
+        match (key.as_str(), value.as_deref()) {
+            ("js-profiling", None | Some("?1")) => allowed = true,
+            ("js-profiling", Some("?0")) | ("no-js-profiling", None) => allowed = false,
+            ("js-profiling", Some(_)) | ("no-js-profiling", Some(_)) => return false,
+            ("js-profiling-mode", Some("eager" | "lazy")) => allowed = true,
+            ("js-profiling-mode", _) => return false,
+            _ => {}
+        }
+    }
+    allowed
 }
 
 /// The `Origin-Agent-Cluster` response header is the structured-field boolean `?1` (HTML
@@ -1566,10 +1822,17 @@ pub(crate) fn coop_response(headers: &http::HeaderMap, from: &pyro_net::Url, red
     } else {
         Vec::new()
     };
+    // A response whose CSP `sandbox` lacks `allow-same-origin` becomes a document of an opaque
+    // origin, which matches no other (HTML "match COOP" compares origins; WPT
+    // coop-navigate-same-origin-csp-sandbox): the sandboxed document leaves its opener's group.
+    let opaque = !redirect && {
+        let values: Vec<&str> = headers.get_all(http::header::CONTENT_SECURITY_POLICY).iter().filter_map(|v| v.to_str().ok()).collect();
+        !values.is_empty() && crate::frames::Sandbox::from_csp(&values.join(",")).is_some_and(|s| s.opaque)
+    };
     CoopResponse {
         enforced: obtain_coop(headers, from),
         report_only: obtain_coop_report_only(headers, from),
-        origin: origin_of(from.as_str()),
+        origin: if opaque { "null".to_owned() } else { origin_of(from.as_str()) },
         url: from.to_string(),
         endpoints,
     }
@@ -1906,6 +2169,8 @@ pub struct StaticLoader {
     csp: RefCell<std::collections::HashMap<String, String>>,
     /// The `Allow-CSP-From` header value served with a URL.
     allow_csp_from: RefCell<std::collections::HashMap<String, String>>,
+    /// The `Cross-Origin-Opener-Policy` header value served with a URL.
+    coop: RefCell<std::collections::HashMap<String, String>>,
     /// Each request's URL and the `Sec-Required-CSP` the network loader would send with it.
     pub required_csp: RefCell<Vec<(String, Option<String>)>>,
     pub log: RefCell<Vec<String>>,
@@ -1914,6 +2179,9 @@ pub struct StaticLoader {
     /// Each request's URL and the `Referer` the network loader would send
     /// with it (its referrer under its policy), in request order.
     pub referers: RefCell<Vec<(String, Option<String>)>>,
+    /// Each navigation request's URL and the initiator origin it carried (`FetchRequest::initiator_origin`),
+    /// in request order; only documents and frames are logged.
+    pub initiators: RefCell<Vec<(String, Option<String>)>>,
 }
 
 impl StaticLoader {
@@ -1928,6 +2196,9 @@ impl StaticLoader {
         self.csp.borrow_mut().insert(url.to_string(), policy.to_string());
     }
     /// Serves `url` with an `Allow-CSP-From: {value}` header.
+    pub fn set_coop(&self, url: &str, value: &str) {
+        self.coop.borrow_mut().insert(url.to_owned(), value.to_owned());
+    }
     pub fn set_allow_csp_from(&self, url: &str, value: &str) {
         self.allow_csp_from.borrow_mut().insert(url.to_string(), value.to_string());
     }
@@ -1945,6 +2216,11 @@ impl StaticLoader {
     pub fn referer_of(&self, url: &str) -> Option<Option<String>> {
         self.referers.borrow().iter().rev().find(|(u, _)| u == url).map(|(_, r)| r.clone())
     }
+    /// The initiator origin of the last navigation to `url`: `None` if it was not requested,
+    /// `Some(None)` if nobody's document started it.
+    pub fn initiator_of(&self, url: &str) -> Option<Option<String>> {
+        self.initiators.borrow().iter().rev().find(|(u, _)| u == url).map(|(_, o)| o.clone())
+    }
 }
 
 impl ResourceLoader for StaticLoader {
@@ -1961,6 +2237,9 @@ impl ResourceLoader for StaticLoader {
         let sent_required = request.required_csp.clone().filter(|_| request.kind == ResourceKind::Iframe);
         self.required_csp.borrow_mut().push((request.url.clone(), sent_required));
         let document = matches!(request.kind, ResourceKind::Document | ResourceKind::Iframe);
+        if document {
+            self.initiators.borrow_mut().push((request.url.clone(), request.initiator_origin.clone()));
+        }
         let sent_referrer = document.then(|| sent_referrer.unwrap_or_default());
         let referrer_policy = self
             .referrer_policy
@@ -1970,6 +2249,15 @@ impl ResourceLoader for StaticLoader {
         let entry = self.entries.borrow().get(&request.url).cloned();
         let csp = self.csp.borrow().get(&request.url).cloned();
         let allow_csp_from = self.allow_csp_from.borrow().get(&request.url).cloned().filter(|_| document);
+        // The document's COOP response (with the CSP `sandbox` that makes its origin opaque).
+        let coop_response = self.coop.borrow().get(&request.url).cloned().filter(|_| document).and_then(|value| {
+            let mut headers = http::HeaderMap::new();
+            headers.insert("cross-origin-opener-policy", value.parse().ok()?);
+            if let Some(csp) = &csp {
+                headers.insert(http::header::CONTENT_SECURITY_POLICY, csp.parse().ok()?);
+            }
+            Some(coop_response(&headers, &pyro_net::Url::parse(&request.url).ok()?, false))
+        });
         let url = request.url;
         let part = request.part;
         let delay = entry.as_ref().map_or(Duration::ZERO, |e| e.2);
@@ -2016,14 +2304,16 @@ impl ResourceLoader for StaticLoader {
                         connection_allowlist: None,
                         link_fetches: Vec::new(),
                         integrity_headers: None,
+                        x_frame_options: None,
+                        allow_connection_allowlist_from: None,
                         dictionary_links: Vec::new(),
                         speculation_rules: Vec::new(),
                         no_vary_search: None,
                         referrer_policy,
-                        origin_agent_cluster: false, force_load_at_top: false, isolation_policy: 0, ephemeral_jar: false,
+                        origin_agent_cluster: false, force_load_at_top: false, js_profiling: false, isolation_policy: 0, ephemeral_jar: false,
                         embedder_policy: pyro_net::EmbedderPolicy::UnsafeNone,
                         embedder_reporting: Default::default(),
-                        coop: Vec::new(),
+                        coop: coop_response.clone().into_iter().collect(),
                         sent_referrer: sent_referrer.clone(),
                         timing: None,
                         partial,
@@ -2401,11 +2691,118 @@ impl ModuleFetcher for PageModuleFetcher {
     }
 }
 
+/// A response's `X-Frame-Options` lines joined by `, ` (`None`: absent). A value is decoded as
+/// isomorphic bytes (Fetch "decode"), so a non-ASCII byte makes its item invalid, never an error.
+fn x_frame_options_header(headers: &http::HeaderMap) -> Option<String> {
+    let values: Vec<String> = headers
+        .get_all("x-frame-options")
+        .iter()
+        .map(|v| v.as_bytes().iter().map(|&b| b as char).collect())
+        .collect();
+    (!values.is_empty()).then(|| values.join(", "))
+}
+
+/// What a framed response's `X-Frame-Options` allows (HTML "check a navigation response's
+/// adherence to X-Frame-Options").
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum FrameOptions {
+    Allow,
+    Deny,
+    SameOrigin,
+}
+
+/// Reads an `X-Frame-Options` value list: split on `,`, items trimmed of HTTP whitespace only (so a
+/// `\x0B` prefix makes a value invalid) and ASCII-lowercased. Items of different kinds conflict and
+/// refuse the frame (Chrome: `SAMEORIGIN, DENY`, `SAMEORIGIN, ` and `ALLOWALL, INVALID` all block); a
+/// list of one kind (`INVALID, ` is two invalid items) means that kind. `ALLOWALL` and unknown values
+/// (`ALLOW-FROM`, a quoted `"DENY"`) allow.
+fn frame_options(value: &str) -> FrameOptions {
+    #[derive(PartialEq, Clone, Copy)]
+    enum Item {
+        Deny,
+        SameOrigin,
+        AllowAll,
+        Invalid,
+    }
+    let mut kind = None;
+    for item in value.split(',') {
+        let item = item.trim_matches(|c: char| matches!(c, '\t' | ' '));
+        let item = if item.eq_ignore_ascii_case("deny") {
+            Item::Deny
+        } else if item.eq_ignore_ascii_case("sameorigin") {
+            Item::SameOrigin
+        } else if item.eq_ignore_ascii_case("allowall") {
+            Item::AllowAll
+        } else {
+            Item::Invalid
+        };
+        match kind {
+            None => kind = Some(item),
+            Some(k) if k == item => {}
+            Some(_) => return FrameOptions::Deny,
+        }
+    }
+    match kind {
+        Some(Item::Deny) => FrameOptions::Deny,
+        Some(Item::SameOrigin) => FrameOptions::SameOrigin,
+        _ => FrameOptions::Allow,
+    }
+}
+
+/// Whether an ENFORCED policy of `header_csp` (`Resource::header_csp`: enforced policies joined by
+/// `,`, a newline, report-only ones) has a `frame-ancestors` directive: a directive name, not text
+/// that merely mentions it (a `report-uri` or a source host).
+fn enforces_frame_ancestors(header_csp: Option<&str>) -> bool {
+    let enforced = header_csp.map_or("", |csp| csp.split_once('\n').map_or(csp, |(e, _)| e));
+    enforced.split(',').any(|policy| {
+        pyro_net::csp::Policy::parse(policy, pyro_net::csp::PolicySource::Header, pyro_net::csp::Disposition::Enforce)
+            .directive("frame-ancestors")
+            .is_some()
+    })
+}
+
+/// The decision of HTML "check a navigation response's adherence to X-Frame-Options" for a child
+/// frame's response at `response_url` with header lines `value`, and `header_csp`; `ancestors`: the
+/// origins above the frame, parent first (`None`: the chain could not be read). Every unknown
+/// fails closed: an unparsable response URL or chain blocks. An enforced `frame-ancestors`
+/// directive supersedes the header; `about:`, `blob:` and `data:` responses are not governed.
+/// `DENY` blocks; `SAMEORIGIN` blocks unless the response's origin is the origin of EVERY ancestor
+/// up to the top (an opaque origin is never the same); conflicting values block ([`frame_options`]).
+fn x_frame_options_blocks(value: &str, response_url: &str, header_csp: Option<&str>, ancestors: Option<&[Option<url::Url>]>) -> bool {
+    let options = frame_options(value);
+    if options == FrameOptions::Allow {
+        return false;
+    }
+    let Ok(url) = url::Url::parse(response_url) else { return true };
+    if matches!(url.scheme(), "about" | "blob" | "data") || enforces_frame_ancestors(header_csp) {
+        return false;
+    }
+    match options {
+        FrameOptions::Allow => false,
+        FrameOptions::Deny => true,
+        FrameOptions::SameOrigin => {
+            let origin = url.origin();
+            match ancestors {
+                None => true,
+                Some(all) => {
+                    !origin.is_tuple() || all.iter().any(|a| a.as_ref().map(url::Url::origin).as_ref() != Some(&origin))
+                }
+            }
+        }
+    }
+}
+
 /// A response's `Allow-CSP-From` values joined by `, ` (`None`: absent); a value that is not
 /// ASCII makes it empty, which allows nothing.
 fn allow_csp_from_header(headers: &http::HeaderMap) -> Option<String> {
+    allow_from_header(headers, "allow-csp-from")
+}
+
+/// The values of an embedded-enforcement opt-in header (`Allow-CSP-From`,
+/// `Allow-Connection-Allowlist-From`) joined by `, `, as [`allow_csp_from_header`] reads them.
+fn allow_from_header(headers: &http::HeaderMap, name: &str) -> Option<String> {
     let mut values = Vec::new();
-    for value in headers.get_all("allow-csp-from") {
+    for value in headers.get_all(name) {
         let Ok(value) = value.to_str() else { return Some(String::new()) };
         values.push(value);
     }
@@ -2463,6 +2860,13 @@ fn sniff_unknown_document_mime(mime: &str, body: &[u8]) -> Option<&'static str> 
 }
 
 /// `scheme://host[:port]` of an absolute URL, or `"null"`.
+/// Whether a navigation whose response chain is `coop` (a hop per response, each with its origin)
+/// may lend its document the old state of an outbound view transition: the chain is proven to stay
+/// at `origin` (an empty list proves nothing) and the commit does not switch the browsing context group.
+pub(crate) fn view_transition_chain_allowed(coop: &[CoopResponse], origin: &str, group_switch: bool) -> bool {
+    !group_switch && !coop.is_empty() && coop.iter().all(|hop| hop.origin == origin)
+}
+
 pub(crate) fn origin_of(url: &str) -> String {
     match url::Url::parse(url) {
         Ok(u) => match u.origin() {
@@ -2478,33 +2882,54 @@ pub(crate) fn resolve_url(base: &str, href: &str) -> Option<String> {
     url::Url::parse(base).ok()?.join(href).ok().map(String::from)
 }
 
-/// The object a `blob:` URL names, from the blob URL store of a document of
-/// `page` with the URL's origin: the requesting document's own, or a parent's
-/// or child's for a same-origin frame (a parent's blob as an iframe `src`), or, for a
-/// popup, its opener's (`window.open(blobURL)`: the popup is a page of its own, and the
-/// store the URL is in belongs to the document that made it).
-fn blob_body(browser: &Browser, page: PageId, url: &str) -> Option<pyro_net::BlobBody> {
+/// The object a `blob:` URL names (File API "obtain a blob object") for `request`, from the
+/// context's blob URL store (documents and workers share it). A fetch is resolved by the
+/// requesting document ([`pyro_webapi::PageDom::blob_url`]: its origin and top-level site must be
+/// the creator's). A navigation is resolved by the store alone, by the URL's origin
+/// ([`pyro_webapi::PageDom::blob_url_for_navigation`]; a frame's also within the embedding document's
+/// top-level site): a popup with no opener (`noopener`) has no document of that origin to ask.
+fn blob_body(browser: &Browser, request: &FetchRequest, url: &str) -> Option<pyro_net::BlobBody> {
+    let page = request.page;
     let host = browser.page(page)?.frames.clone();
-    let origin = origin_of(url);
-    let find = |host: &crate::frames::FrameHost| {
-        host.keys().into_iter().find_map(|key| {
-            let page_dom = browser.doc(key).filter(|d| d.main_frame.origin == origin)?.main_frame.page_dom.clone()?;
-            let (bytes, mime) = page_dom.blob_url(url)?;
-            Some(pyro_net::BlobBody { bytes, mime })
-        })
-    };
-    if let Some(found) = find(&host) {
-        return Some(found);
-    }
-    let mut creator = host.opener.borrow().as_ref().and_then(std::rc::Weak::upgrade);
-    for _ in 0..8 {
-        let opener = creator?;
-        if let Some(found) = find(&opener) {
-            return Some(found);
+    // The requesting document, else the page's own top-level one (the store is the context's).
+    let doc = requesting_document(browser, request)
+        .or_else(|| host.page_dom(crate::frames::FrameKey { page, child: None }))
+        .or_else(|| browser.page(page)?.main_frame.page_dom.clone())?;
+    let (bytes, mime) = match request.kind {
+        ResourceKind::Document | ResourceKind::Iframe => {
+            doc.blob_url_for_navigation(url, &origin_of(url), request.kind == ResourceKind::Document)?
         }
-        creator = opener.opener.borrow().as_ref().and_then(std::rc::Weak::upgrade);
-    }
-    None
+        _ => doc.blob_url(url)?,
+    };
+    Some(pyro_net::BlobBody { bytes, mime })
+}
+
+/// The document that made the object `url` names, from the context's blob URL store (which records the
+/// creating document's id), whichever page of the context it is in (a `noopener` popup has no opener to
+/// ask): its frame host and frame. `None` for a worker's, a revoked or unknown URL.
+fn blob_creator(browser: &Browser, page: PageId, url: &str) -> Option<(Rc<crate::frames::FrameHost>, FrameKey)> {
+    let host = browser.page(page)?.frames.clone();
+    let asking = host.page_dom(FrameKey { page, child: None }).or_else(|| browser.page(page)?.main_frame.page_dom.clone())?;
+    let owner = asking.blob_url_owner(url)?;
+    let context = browser.page(page)?.context;
+    browser.pages.iter().filter(|p| p.context == context).find_map(|p| {
+        p.frames.keys().into_iter().find_map(|key| {
+            (p.frames.page_dom(key)?.id() == owner).then(|| (p.frames.clone(), key))
+        })
+    })
+}
+
+/// The policies a `blob:` document has (HTML: its creator's policy container): those of the document
+/// that made the blob when that is a top-level document (`creator_top`, its COOP state), the default
+/// when it is a frame or unknown (a frame has no COOP; unknown is the stricter, cutting choice). Its
+/// origin is the blob's: matched against the document it replaces, a blob of another origin leaves
+/// the group whatever policy its creator had.
+pub(crate) fn blob_creator_coop(origin: &str, creator_top: Option<&CoopState>, url: &str) -> CoopResponse {
+    let (enforced, report_only) = match creator_top {
+        Some(s) => (CoopPolicy { value: s.value, report_to: s.report_to.clone() }, s.report_only.clone()),
+        None => Default::default(),
+    };
+    CoopResponse { enforced, report_only, origin: origin.to_owned(), url: url.to_owned(), endpoints: Vec::new() }
 }
 
 /// The base URL `node`'s document resolves its URLs against: its first
@@ -2711,6 +3136,26 @@ impl Browser {
         );
     }
 
+    /// The guard `run_navigation` kept for the first navigation of popup `page` to `url`, with its
+    /// opener's document (where its violations are reported): only for a window still on its
+    /// initial about:blank document and made by that opener.
+    fn take_popup_guard(
+        &mut self,
+        page: FrameKey,
+        url: &str,
+    ) -> Option<(std::rc::Rc<pyro_webapi::PageDom>, std::sync::Arc<pyro_net::csp::RequestCsp>)> {
+        if page.child.is_some() || self.popup_allowlist_guards.is_empty() || !self.doc(page)?.nav.is_first_blank() {
+            return None;
+        }
+        let creator = self.page(page.page).and_then(|p| p.popup_creator);
+        let at = self
+            .popup_allowlist_guards
+            .iter()
+            .position(|(opener, guarded, ..)| guarded == url && creator.is_none_or(|c| c == *opener))?;
+        let (_, _, dom, guard) = self.popup_allowlist_guards.remove(at);
+        Some((dom, guard))
+    }
+
     /// Starts fetching a document for a non-blank navigation.
     pub(crate) fn start_document_fetch(
         &mut self,
@@ -2755,6 +3200,8 @@ impl Browser {
         // sends it; the response is judged against it at commit (whatever loader answered), and
         // the committed document keeps it to bound its own frames' requirements.
         let requirement = crate::csp_embedded::requirement(self, page, &opts.url);
+        // Connection-Allowlist embedded enforcement: a child frame's required allowlist, likewise.
+        let required_allowlist = crate::ca_embedded::requirement(self, page);
         // Connection-Allowlist: a top-level navigation a script, a link or a form started is a
         // connection of the document that started it (the frame's current one). It carries the
         // guard, which fails it unsent when the allowlist refuses it and checks its redirects;
@@ -2767,9 +3214,16 @@ impl Browser {
                 let guard = pyro_webapi::csp::allowlist_guard(&dom, &url)?;
                 Some((dom, guard))
             });
+        // A popup's first navigation: the guard its opener's allowlist made for it (`run_navigation`),
+        // so the redirects of an allowed URL are checked against the opener's list too.
+        // A prerender's first request: the initiator's CSP and allowlist guard from its start.
+        let nav_guard = self.take_prerender_guard(page).or(nav_guard);
+        let nav_guard = nav_guard.or_else(|| self.take_popup_guard(page, &opts.url));
         let req = FetchRequest {
             csp: nav_guard.as_ref().map(|(_, guard)| guard.clone()),
             required_csp: requirement.as_ref().map(|r| r.policy.clone()),
+            required_connection_allowlist: required_allowlist.clone(),
+            initiator_origin: opts.initiator_origin.clone(),
             purpose: None,
             parser_priority: false,
             credentials: None,
@@ -2822,9 +3276,21 @@ impl Browser {
                         cancel.disarm();
                     }
                 }
+                // A prerender whose response cannot be activated (not a success, a download, a
+                // redirect out of the origin) is discarded before anything commits.
+                let res = if page.child.is_none() && b.page(page.page).is_some_and(|p| p.prerender.is_some()) {
+                    match b.prerender_response(page.page, res) {
+                        Some(res) => res,
+                        None => return,
+                    }
+                } else {
+                    res
+                };
                 // A response that neither accepts nor subsumes the required policy fails with
                 // net::ERR_BLOCKED_BY_CSP; one that accepts it enforces it (`enforce`).
-                let judged = res.and_then(|r| crate::csp_embedded::judge(b, page, requirement.as_ref(), r));
+                let judged = res
+                    .and_then(|r| crate::csp_embedded::judge(b, page, requirement.as_ref(), r))
+                    .and_then(|(r, enforce)| Ok((crate::ca_embedded::judge(b, page, required_allowlist.as_deref(), r)?, enforce)));
                 let (res, enforce) = match judged {
                     Ok((resource, enforce)) => (Ok(resource), enforce),
                     Err(e) => (Err(e), None),
@@ -2846,7 +3312,11 @@ impl Browser {
                         // reports net::ERR_ABORTED to Page.navigate).
                         b.navigation_failed(page, &opts, loader_id, "net::ERR_ABORTED".into());
                         // HTML: a document sandboxed without `allow-downloads` starts none.
-                        let sandboxed = b.doc(page).is_some_and(|p| p.main_frame.sandbox.downloads_blocked);
+                        let sandboxed = b.doc(page).is_some_and(|p| {
+                            p.main_frame.sandbox.downloads_blocked
+                                || (p.main_frame.owner.is_none()
+                                    && b.page(page.page).and_then(|pg| pg.popup_sandbox).is_some_and(|f| f.downloads_blocked))
+                        });
                         if let Some(frame_id) = b.doc(page).filter(|_| !sandboxed).map(|p| p.main_frame.id.clone()) {
                             let suggested = suggested_filename(
                                 resource
@@ -2873,6 +3343,7 @@ impl Browser {
                         // HTML "enforce a response's cross-origin opener policy": a sandboxed
                         // top-level navigation whose response has a COOP is a network error.
                         b.navigation_failed(page, &opts, loader_id, BLOCKED_BY_RESPONSE.into());
+                        b.close_blocked_popup(page);
                     }
                     Ok(resource) if b.embedder_policy_blocks(page, &resource) => {
                         // HTML "check a navigation response's adherence to its embedder policy": a
@@ -2888,16 +3359,26 @@ impl Browser {
                         b.prepare_required_csp(page, required_csp, None);
                         b.commit_error_document(page, opts, loader_id, BLOCKED_BY_RESPONSE.into(), history);
                     }
+                    Ok(resource) if b.x_frame_options_block(page, &resource) => {
+                        // `X-Frame-Options` refuses the frame (HTML "check a navigation
+                        // response's adherence to X-Frame-Options"): the same opaque error
+                        // document as `frame-ancestors`.
+                        b.prepare_required_csp(page, required_csp, None);
+                        b.commit_error_document(page, opts, loader_id, BLOCKED_BY_RESPONSE.into(), history);
+                    }
                     Ok(resource) if (200..300).contains(&resource.status) || resource.status == 0 => {
+                        b.note_requested_popup_url(page, &opts);
                         let mut opts = opts;
                         opts.url = resource.url.clone();
                         b.prepare_required_csp(page, required_csp, enforce);
-                        if let Err(e) = b.begin_document(page, &opts, loader_id.clone(), resource, history) {
-                            b.navigation_failed(page, &opts, loader_id, e.to_string());
+                        match b.begin_document(page, &opts, loader_id.clone(), resource, history) {
+                            Ok(()) => b.prefetch_committed(page, &loader_id.0),
+                            Err(e) => b.navigation_failed(page, &opts, loader_id, e.to_string()),
                         }
                     }
                     Ok(resource) => {
                         // Error pages still commit in browsers; keep their body.
+                        b.note_requested_popup_url(page, &opts);
                         let mut opts = opts;
                         opts.url = resource.url.clone();
                         b.prepare_required_csp(page, required_csp, enforce);
@@ -2971,7 +3452,9 @@ impl Browser {
         prefetched: crate::prefetch::Prefetched,
         done: FetchDone,
     ) {
-        let crate::prefetch::Prefetched { resource, head } = prefetched;
+        let crate::prefetch::Prefetched { resource, head, activation } = prefetched;
+        // Its cookies and beacon wait for the commit of this navigation (`prefetch_committed`).
+        self.prefetch_claimed(&loader_id.0, activation);
         let network = self.report_prefetched_navigation(page, nav, &loader_id, &resource, head);
         let data_bytes = resource.body.len() as u64;
         self.scheduler().post(TaskSource::Networking, move |b| {
@@ -3018,18 +3501,87 @@ impl Browser {
 
     /// Whether `resource`, the response of top-level frame `page`'s navigation, is refused for
     /// having a Cross-Origin-Opener-Policy other than `unsafe-none` (on it or on a redirect before
-    /// it) while the navigation is sandboxed: the popup sandboxing flags of its creator or the
-    /// response's own CSP `sandbox` (HTML "enforce a response's cross-origin opener policy").
+    /// it) while the browsing context has popup sandboxing flags: those its creator's sandbox
+    /// (an iframe `sandbox` or a CSP `sandbox` of the creating document) passed on (HTML "enforce a
+    /// response's cross-origin opener policy"). The response's OWN CSP `sandbox` does not block
+    /// (Chrome loads it, in a new browsing context group, WPT coop-navigate-same-origin-csp-sandbox):
+    /// what blocks is a COOP popup made by a sandboxed document (coop-csp-sandbox opens one from
+    /// the CSP-sandboxed page).
     fn coop_sandbox_blocks(&self, page: FrameKey, resource: &Resource) -> bool {
         if page.child.is_some() || resource.coop.iter().all(|r| r.enforced.value == CoopValue::UnsafeNone) {
             return false;
         }
-        let Some(p) = self.page(page.page) else { return false };
-        let csp_sandbox = !p.bypass_csp
-            && resource.header_csp.as_deref().is_some_and(|csp| {
-                crate::frames::Sandbox::from_csp(csp.split_once('\n').map_or(csp, |(enforce, _)| enforce)).is_some()
-            });
-        p.popup_sandbox.is_some() || csp_sandbox
+        self.page(page.page).is_some_and(|p| p.popup_sandbox.is_some())
+    }
+
+    /// HTML "navigate" to about:blank: the new document's cross-origin opener policy is the one of
+    /// the top-level document of the frame that started the navigation when that frame is
+    /// same-origin with it, else the default (`unsafe-none`); its origin is the initiator's.
+    pub(crate) fn coop_of_blank_navigation(&self, initiator: FrameKey) -> CoopResponse {
+        let Some(host) = self.page(initiator.page).map(|p| p.frames.clone()) else { return CoopResponse::default() };
+        let origin = host.with_frame(initiator, |f| f.origin.clone()).unwrap_or_else(|| "null".into());
+        let mut response = if host.same_origin(initiator, FrameKey::from(initiator.page)) {
+            host.coop_inherited("about:blank").pop().unwrap_or_default()
+        } else {
+            CoopResponse::default()
+        };
+        response.origin = origin;
+        response.url = "about:blank".into();
+        response
+    }
+
+    /// The top-level document of `page` just committed about:blank with the policy `response`
+    /// (`coop_of_blank_navigation`): the window leaves its browsing context group when that policy
+    /// does not match the one of the document it replaced, as for any other response.
+    pub(crate) fn commit_blank_coop(&mut self, page: FrameKey, response: CoopResponse, initial_blank: bool) {
+        let Some(host) = self.page(page.page).map(|p| p.frames.clone()) else { return };
+        let Some(page_dom) = self.doc(page).and_then(|p| p.main_frame.page_dom.clone()) else { return };
+        let chain = [response];
+        let switched = host.coop_requires_switch(&chain, initial_blank);
+        let left = host.coop_committed(chain[0].enforced.value, chain[0].origin.clone(), switched);
+        if switched {
+            self.sever_openees(&host);
+        }
+        host.coop_note_commit(&chain[0], &page_dom, switched);
+        if left {
+            if let Some(p) = self.page_mut(page.page) {
+                p.main_frame.name.clear();
+            }
+            self.sync_root(page.page);
+        }
+    }
+
+    /// A popup's first navigation asked for `url` (what a redirect or its final response replaces in
+    /// the options): the `initialPopupURL` of COOP access reports (HTML "coop access reporting").
+    fn note_requested_popup_url(&self, page: FrameKey, opts: &NavigateOpts) {
+        // Only a navigation the opener started (a client's `Page.navigate` carries a request id), as
+        // the URL it asked for, without fragment or credentials (what a report may carry).
+        if page.child.is_some() || opts.cdp_request_id.is_some() {
+            return;
+        }
+        let url = pyro_webapi::csp_report::strip_url_for_report(&opts.url);
+        if let Some(host) = self.page(page.page).map(|p| p.frames.clone()) {
+            let mut state = host.coop.borrow_mut();
+            if state.initial_blank && state.initial_popup_url.is_none() {
+                state.initial_popup_url = Some(url);
+            }
+        }
+    }
+
+    /// A popup whose first navigation a sandboxed creator's COOP refused (`coop_sandbox_blocks`)
+    /// is closed, as Chrome does: its opener reads `closed` and loses it, and the page closes.
+    /// A popup that already has a document of its own stays, on the document it had.
+    fn close_blocked_popup(&mut self, page: FrameKey) {
+        if page.child.is_some() || !self.doc(page).is_some_and(|d| d.nav.is_initial_blank()) {
+            return;
+        }
+        let Some(host) = self.page(page.page).map(|p| p.frames.clone()) else { return };
+        if let Some(ticket) = host.popup.borrow().clone() {
+            ticket.sever();
+        }
+        if let Some(frame_id) = self.doc(page).map(|d| d.main_frame.id.clone()) {
+            self.emit(page.page, PageEvent::CloseRequested { frame_id });
+        }
     }
 
     /// HTML "check if COOP values require a browsing context group switch": the top-level page
@@ -3090,7 +3642,7 @@ impl Browser {
     /// violations are not fired at any document: the response never becomes one, and Chrome
     /// fires no `securitypolicyviolation` at the embedder (they only go to the response
     /// policy's `report-uri` / `report-to`, sent from here, report-only ones too).
-    /// `X-Frame-Options` is not checked.
+    /// (`X-Frame-Options` is [`Browser::x_frame_options_block`].)
     fn frame_ancestors_block(&self, page: FrameKey, resource: &Resource) -> bool {
         if page.child.is_none() || self.page(page.page).is_some_and(|p| p.bypass_csp) {
             return false;
@@ -3104,14 +3656,8 @@ impl Browser {
         let (enforce, report_only) = csp.split_once('\n').unwrap_or((csp, ""));
         list.add_header(enforce, pyro_net::csp::Disposition::Enforce);
         list.add_header(report_only, pyro_net::csp::Disposition::Report);
-        // The ancestors' origins, parent first (an opaque one, a sandboxed frame's, as `None`).
-        let mut ancestors = Vec::new();
-        let mut next = self.doc(page).and_then(|p| p.main_frame.parent.clone());
-        while let Some(id) = next.take() {
-            let Some(frame) = self.frame(page.page, &id) else { break };
-            ancestors.push(if frame.origin == "null" { None } else { url::Url::parse(&frame.origin).ok() });
-            next = frame.parent;
-        }
+        // A chain that cannot be read is refused by every source list (an opaque ancestor).
+        let ancestors = self.ancestor_origins(page).unwrap_or_else(|| vec![None]);
         let outcome = list.frame_ancestors_check(&ancestors);
         if !outcome.violations.is_empty() {
             // The frame's current document supplies the network the reports go out on.
@@ -3120,6 +3666,34 @@ impl Browser {
             }
         }
         outcome.blocked
+    }
+
+    /// The origins of every frame above child frame `page`, parent first (an opaque one, a
+    /// sandboxed frame's, as `None`). `None` for the whole list when a frame of the chain cannot
+    /// be looked up: a truncated list would let a check over "every ancestor" pass over fewer, so
+    /// callers fail closed.
+    fn ancestor_origins(&self, page: FrameKey) -> Option<Vec<Option<url::Url>>> {
+        let mut ancestors = Vec::new();
+        let mut next = self.doc(page)?.main_frame.parent.clone();
+        while let Some(id) = next.take() {
+            let frame = self.frame(page.page, &id)?;
+            ancestors.push(if frame.origin == "null" { None } else { url::Url::parse(&frame.origin).ok() });
+            next = frame.parent;
+        }
+        Some(ancestors)
+    }
+
+    /// Whether `X-Frame-Options` blocks `resource`, the response of child frame `page`'s
+    /// navigation (HTML "check a navigation response's adherence to X-Frame-Options"): the
+    /// decision is [`x_frame_options_blocks`]. It is not CSP, so `Page.setBypassCSP` does not skip
+    /// it. A blocked response commits the opaque error document, as `frame-ancestors` does.
+    fn x_frame_options_block(&self, page: FrameKey, resource: &Resource) -> bool {
+        let Some(value) = resource.x_frame_options.as_deref() else { return false };
+        if page.child.is_none() {
+            return false;
+        }
+        let ancestors = self.ancestor_origins(page);
+        x_frame_options_blocks(value, &resource.url, resource.header_csp.as_deref(), ancestors.as_deref())
     }
 
     /// The document request of a navigation failed on the network. A new
@@ -3205,11 +3779,13 @@ impl Browser {
             connection_allowlist: None,
             link_fetches: Vec::new(),
             integrity_headers: None,
+            x_frame_options: None,
+            allow_connection_allowlist_from: None,
             dictionary_links: Vec::new(),
             speculation_rules: Vec::new(),
             no_vary_search: None,
             referrer_policy: None,
-            origin_agent_cluster: false, force_load_at_top: false, isolation_policy: 0, ephemeral_jar: false,
+            origin_agent_cluster: false, force_load_at_top: false, js_profiling: false, isolation_policy: 0, ephemeral_jar: false,
             embedder_policy: pyro_net::EmbedderPolicy::UnsafeNone,
             embedder_reporting: Default::default(),
             coop: Vec::new(),
@@ -3385,6 +3961,15 @@ impl Browser {
         }
         let activation = self.doc(page).and_then(|d| d.nav.directive_gesture.take());
         let origin = origin_of(&resource.url);
+        // A `blob:` document has no response headers of its own: it inherits the
+        // Cross-Origin-Opener-Policy of the document that navigates to it, which for a popup's
+        // first navigation is its creator's (Chrome; WPT blob-popup, coep-blob-popup). Matching that
+        // policy against the blob's origin (its creator's) keeps the opener of a same-origin blob.
+        if page.child.is_none() && unreachable.is_none() && resource.url.starts_with("blob:") {
+            let creator = blob_creator(self, page.page, &resource.url);
+            let creator_state = creator.as_ref().and_then(|(host, key)| key.child.is_none().then(|| host.coop.borrow().clone()));
+            resource.coop = vec![blob_creator_coop(&origin, creator_state.as_ref(), &resource.url)];
+        }
         // The policy the navigation request was sent with (its initiator's).
         let policy = match (&opts.referrer, opts.referrer_policy) {
             (Some(_), None) if resource.sent_referrer.is_none() => {
@@ -3396,7 +3981,17 @@ impl Browser {
         // failed commit must not leave them for the next one).
         let nav = self.doc(page).map(|p| p.nav.clone());
         if let Some(nav) = &nav {
-            nav.set_incoming_fetch(resource.timing.take());
+            let mut incoming = resource.timing.take();
+            // A top-level navigation that joins a new browsing context group (COOP) does not
+            // expose its cross-origin redirects, whatever they opted in to: the timing would cross
+            // the group (WPT navigation-timing/response-start-after-coop-bcg-switch).
+            if page.child.is_none() && !resource.coop.is_empty() {
+                let switched = self.page(page.page).is_some_and(|p| p.frames.coop_requires_switch(&resource.coop, p.frames.coop_initial_blank_now()));
+                if let Some(response) = incoming.as_mut().filter(|_| switched).and_then(|f| f.response.as_mut()) {
+                    response.redirects_exposed = false;
+                }
+            }
+            nav.set_incoming_fetch(incoming);
         }
         // CSP `sandbox` of the response (enforced, unless the page bypasses CSP): part of the
         // sandboxing flags that decide the document's origin at commit.
@@ -3426,6 +4021,15 @@ impl Browser {
                 inherited_sandbox = Some(flags);
                 kept_csp = Some(pyro_webapi::csp::InheritedCsp::of(&dom));
             }
+        }
+        // A popup's top-level local-scheme document (its first about:blank navigation, `blob:`,
+        // `data:`) has its creator's policy container, CSP `sandbox` included (WPT
+        // sandbox-inherit-to-blank-document-unsandboxed).
+        if !bypass && page.child.is_none() && inherited_sandbox.is_none() && is_local_scheme(&resource.url) {
+            inherited_sandbox = self.page(page.page).and_then(|p| {
+                let creator = p.frames.creator_csp.borrow();
+                creator.as_ref().and_then(crate::frames::csp_sandbox_of)
+            });
         }
         // The same container's embedder policy (HTML § 7.1.4) goes with it: a top-level local-scheme
         // document a script navigated to (`location = blobURL`) has the one of the document that did.
@@ -3464,17 +4068,42 @@ impl Browser {
         } else {
             None
         };
+        // Whether the document being replaced is still a popup's initial about:blank one, which has its
+        // creator's policy: asked now, before the commit makes it a past document.
+        let coop_initial_blank = page.child.is_none()
+            && self.page(page.page).map(|p| p.frames.clone()).is_some_and(|host| host.coop_initial_blank_now());
         // The Document-Isolation-Policy of the document that is about to commit: its response's, or for a
         // local-scheme document its creator's (`commit_document` compares it with the previous document's
         // for Window reuse).
         let isolation = if is_local_scheme(&resource.url) { self.creator_isolation(page).unwrap_or(0) } else { resource.isolation_policy };
         self.isolation_next = Some((page, isolation));
+        // A redirect chain that left the origin it ended at never lends its document an old view
+        // transition state (Chrome: a "cross-origin redirect" navigation has none). The loader names
+        // each hop's origin in `coop` (none for a local-scheme document, which has no redirects).
+        // Positive evidence is required: a hop list that says nothing (a local or embedder-supplied
+        // resource) proves nothing, so it counts as crossing (it also leaves `pageswap`'s activation null).
+        let chain_proven = view_transition_chain_allowed(&resource.coop, &origin, false);
+        if !chain_proven {
+            self.cross_origin_redirect_next = Some(page);
+        }
+        // A COOP browsing context group switch (computed here: the commit below cannot see it) never
+        // carries pixels across.
+        let group_switch = page.child.is_none()
+            && self.page(page.page).map(|p| p.frames.clone()).is_some_and(|host| host.coop_requires_switch(&resource.coop, coop_initial_blank));
+        if group_switch {
+            self.view_transition_blocked_next = Some(page);
+        }
         let committed = self.commit_document(page, opts, loader_id.clone(), &origin, history, unreachable);
         if let Some(nav) = &nav {
             nav.set_incoming_fetch(None);
         }
         committed?;
         let page_dom = self.doc(page).and_then(|p| p.main_frame.page_dom.clone()).ok_or(JsError::ContextDestroyed)?;
+        if page_dom.has_inbound_transition() {
+            if let Some(realm) = self.doc(page).and_then(|p| p.main_frame.main_realm().cloned()) {
+                crate::window::expire_inbound_transition(&realm, &page_dom);
+            }
+        }
         // HTML "obtain a similar-origin window agent": the first document of a (tuple) origin in the
         // browsing context group decides whether its agent cluster is origin-keyed
         // (`window.originAgentCluster`); a sandboxed document's origin is opaque, so it decides nothing.
@@ -3493,10 +4122,20 @@ impl Browser {
             if let Some(host) = self.page(page.page).map(|p| p.frames.clone()) {
                 let left_group = match resource.coop.last().cloned() {
                     Some(last) => {
-                        let switched = host.coop_requires_switch(&resource.coop);
+                        let switched = host.coop_requires_switch(&resource.coop, coop_initial_blank);
                         let left = host.coop_committed(last.enforced.value, last.origin.clone(), switched);
                         if switched {
                             self.sever_openees(&host);
+                            // The new document is in a new browsing context group, so in a new agent cluster:
+                            // `bindings.rs` keyed it before the COOP decision, with the old group.
+                            host.enter_new_browsing_context_group();
+                            if origin != "null" && !page_dom.has_opaque_origin() {
+                                let requested = resource.origin_agent_cluster && crate::window::frame_chain_secure(&host, page, &resource.url);
+                                host.record_origin_keying(&origin, requested);
+                            }
+                            if let Some(key) = host.with_frame(page, |f| crate::frames::agent_cluster_key(f, isolation)) {
+                                page_dom.set_window_agent_cluster(host.cluster_group.get(), key);
+                            }
                         }
                         let virtual_switch = switched || coop_reports.as_ref().is_some_and(|r| r.virtual_switch);
                         host.coop_note_commit(&last, &page_dom, virtual_switch);
@@ -3504,6 +4143,14 @@ impl Browser {
                     }
                     // A document the loader says nothing of (a local scheme, a cached or embedder
                     // supplied one) has no policy; a popup's initial about:blank keeps its creator's.
+                    // A `javascript:` result (no response, no policy of its own) keeps the document
+                    // it replaces' state, an opaque-origin document's included: it neither leaves
+                    // the group nor loses its policy, only its reporter is the new document.
+                    None if self.csp_inherit_next.as_ref().is_some_and(|(k, _)| *k == page) => {
+                        let current = host.coop_state_response(&resource.url);
+                        host.coop_note_commit(&current, &page_dom, false);
+                        false
+                    }
                     None if resource.url != "about:blank" => {
                         let left = host.coop_committed(CoopValue::UnsafeNone, origin.clone(), false);
                         host.coop_note_commit(&CoopResponse::default(), &page_dom, false);
@@ -3529,6 +4176,8 @@ impl Browser {
             let directives = text_directive.take().filter(|(_, allowed)| *allowed).map(|(d, _)| d);
             pyro_webapi::highlights::begin_fragment_scroll(&page_dom, fragment.as_deref(), directives, resource.force_load_at_top);
         }
+        // JS Self-Profiling: whether the document may construct a `Profiler` (nothing is started for it before one is).
+        page_dom.set_js_profiling(resource.js_profiling && !error_document);
         // An activation the document did not use stays for a client redirect while it loads.
         if activation == Some(true) && !has_directive {
             if let Some(nav) = &nav {
@@ -3578,7 +4227,7 @@ impl Browser {
         page_dom.set_document_isolation(isolation);
         if isolation != 0 {
             if let Some(host) = self.page(page.page).map(|p| p.frames.clone()) {
-                if let Some(key) = host.with_frame(page, |f| format!("{}#isolation{isolation}", crate::frames::frame_origin_key(f))) {
+                if let Some(key) = host.with_frame(page, |f| crate::frames::agent_cluster_key(f, isolation)) {
                     page_dom.set_window_agent_cluster(host.cluster_group.get(), key);
                 }
             }
@@ -3615,6 +4264,7 @@ impl Browser {
                 sandbox.propagates_to_popups |= flags.propagates_to_popups;
                 sandbox.downloads_blocked |= flags.downloads_blocked;
                 sandbox.storage_access_blocked |= flags.storage_access_blocked;
+                sandbox.presentation_blocked |= flags.presentation_blocked;
             }
             if flags.forms_blocked {
                 page_dom.set_forms_sandboxed(true);
@@ -3622,11 +4272,17 @@ impl Browser {
             if flags.storage_access_blocked {
                 page_dom.set_storage_access_sandboxed(true);
             }
+            if flags.presentation_blocked {
+                page_dom.set_presentation_sandboxed(true);
+            }
             if flags.scripts_disabled {
                 page_dom.set_scripting_disabled(true);
             }
             if flags.popups_blocked {
                 page_dom.set_popups_sandboxed(true);
+            }
+            if flags.navigation_blocked {
+                page_dom.set_navigation_sandboxed(true);
             }
             page_dom.set_document_domain_sandboxed(true);
         }
@@ -4292,6 +4948,8 @@ impl Browser {
         let req = FetchRequest {
             csp: csp_guard.clone(),
             required_csp: None,
+            required_connection_allowlist: None,
+            initiator_origin: None,
             purpose: None,
             parser_priority,
             post: None,
@@ -4847,7 +5505,12 @@ impl Browser {
     pub(crate) fn start_download(&mut self, page: FrameKey, request: pyro_webapi::DownloadRequest) {
         // HTML "sandboxed downloads browsing context flag": no download from a document sandboxed
         // without `allow-downloads`.
-        if self.doc(page).is_some_and(|p| p.main_frame.sandbox.downloads_blocked) {
+        // (A popup's top-level frame also has its creator's flags, `popup_sandbox`.)
+        if self.doc(page).is_some_and(|p| {
+            p.main_frame.sandbox.downloads_blocked
+                || (p.main_frame.owner.is_none()
+                    && self.page(page.page).and_then(|pg| pg.popup_sandbox).is_some_and(|f| f.downloads_blocked))
+        }) {
             return;
         }
         let Some(frame_id) = self.doc(page).map(|p| p.main_frame.id.clone()) else { return };
@@ -4869,6 +5532,8 @@ impl Browser {
                 let req = FetchRequest {
                     csp: None,
                     required_csp: None,
+                    required_connection_allowlist: None,
+                    initiator_origin: None,
                     purpose: None,
                     parser_priority: false,
                     credentials: None,
@@ -5054,6 +5719,10 @@ impl Browser {
         {
             return;
         }
+        // A `javascript:` URL navigation the document asked for runs before its `load`.
+        if self.doc(page).is_some_and(|d| d.nav.javascript_urls_queued()) {
+            return;
+        }
         let Some(host) = self.page(page.page).map(|p| p.frames.clone()) else { return };
         if host
             .child_keys(page)
@@ -5101,8 +5770,16 @@ impl Browser {
         let frame = state.main_frame.clone();
         drop(state);
         self.sync_root(page.page);
+        // A frame's `pageshow` follows its container's `load` event (below), as in Chrome.
+        let container_load = frame.parent.is_some() && frame.owner.is_some();
         if let Some(dom) = &frame.page_dom {
-            pyro_webapi::lifecycle::load(dom, dom.document());
+            if container_load {
+                pyro_webapi::lifecycle::load_event(dom, dom.document());
+                // (Counted as completely loaded for the container's `load` handler, as before.)
+                dom.set_completely_loaded();
+            } else {
+                pyro_webapi::lifecycle::load(dom, dom.document());
+            }
             // The attempt after `load` is the last one: a text not found falls back to the element.
             pyro_webapi::highlights::try_fragment_scroll(dom, false);
             // HTML "update the rendering" reveals a document at its first rendering opportunity;
@@ -5119,6 +5796,9 @@ impl Browser {
         // Compression dictionaries wait for `load` (as Chromium's idle-priority fetches).
         self.start_dictionary_fetches(page);
         if !host.matches(page, &frame.loader_id) {
+            if let (true, Some(dom)) = (container_load, &frame.page_dom) {
+                pyro_webapi::lifecycle::finish_load(dom, dom.document());
+            }
             return;
         }
         self.emit(
@@ -5131,7 +5811,8 @@ impl Browser {
         );
         self.start_pending_refresh(page, frame.loader_id.clone());
         self.watch_network_idle(page, frame.loader_id);
-        if let Some(parent) = frame.parent.and_then(|id| host.key(&id)) {
+        let parent_key = frame.parent.as_ref().and_then(|id| host.key(id));
+        if let Some(parent) = parent_key {
             if let Some(owner) = frame.owner {
                 if let Some(dom) = host.frame(parent).and_then(|f| f.page_dom) {
                     let fire = || pyro_webapi::lifecycle::resource_loaded(&dom, owner, true);
@@ -5141,6 +5822,11 @@ impl Browser {
                     }
                 }
             }
+        }
+        if let (true, Some(dom)) = (container_load, &frame.page_dom) {
+            pyro_webapi::lifecycle::finish_load(dom, dom.document());
+        }
+        if let Some(parent) = parent_key {
             self.maybe_fire_load(parent);
         }
     }
@@ -5189,7 +5875,18 @@ impl Browser {
             dom.set_executing_classic_script(element.node);
             pyro_webapi::trusted_types::sync_compile_strings(&scope, dom);
         }
+        // Long Animation Frames: the script is an entry point named by its URL.
+        let span = bindings.as_deref().map(|dom| {
+            pyro_webapi::perf::script::ScriptSpan::begin(
+                dom,
+                &scope,
+                pyro_webapi::perf::script::ScriptKind::ClassicScript,
+                pyro_webapi::perf::script::Invoker::Url(url),
+                None,
+            )
+        });
         eval_and_report(&scope, text, url, i32::try_from(line).unwrap_or(i32::MAX));
+        drop(span);
         if let Some(dom) = &bindings {
             dom.set_current_script(outer);
         }
@@ -5675,6 +6372,16 @@ impl Browser {
 /// promise's rejection, so after the microtasks the evaluation queued (it
 /// runs inside a microtask, where they do not drain on return).
 fn run_module_graph(scope: &pyro_js::Scope<'_>, bindings: Option<&Rc<pyro_webapi::PageDom>>, url: &str, reported_error: Rc<dyn Fn()>) {
+    // Long Animation Frames: the module's evaluation (and the microtasks after it) is one entry.
+    let _span = bindings.map(|dom| {
+        pyro_webapi::perf::script::ScriptSpan::begin(
+            dom,
+            scope,
+            pyro_webapi::perf::script::ScriptKind::ModuleScript,
+            pyro_webapi::perf::script::Invoker::Url(url),
+            None,
+        )
+    });
     let evaluated = match bindings {
         Some(dom) => dom.with_destructive_writes_ignored(|| scope.link_and_evaluate_module(url)),
         None => scope.link_and_evaluate_module(url),
@@ -5889,11 +6596,19 @@ pub(crate) fn prepare_inserted_script(frame: &crate::Frame, node: NodeId) {
     let outer = bindings.current_script();
     bindings.set_executing_classic_script(node);
     pyro_webapi::trusted_types::sync_compile_strings(&scope, &bindings);
+    let span = pyro_webapi::perf::script::ScriptSpan::begin(
+        &bindings,
+        &scope,
+        pyro_webapi::perf::script::ScriptKind::ClassicScript,
+        pyro_webapi::perf::script::Invoker::Url(&frame.base_url),
+        None,
+    );
     realm.reenter_native_callback_hook(|| {
         if let Err(e) = scope.eval(&text, Some(&frame.base_url), line) {
             scope.report_exception(&e);
         }
     });
+    drop(span);
     bindings.set_current_script(outer);
 }
 
@@ -5981,12 +6696,13 @@ fn eval_and_report(scope: &pyro_js::Scope<'_>, text: &str, url: &str, line: i32)
 /// An inline module script's source text placed at its document line: the engine numbers a module's
 /// lines from 1, so the lines before the script's own are blank ones (columns are kept; WPT
 /// html/semantics/scripting-1/the-script-element/module/evaluation-error-5 reports the document line).
+/// The engine puts its `import.meta.url = ...;` line ahead of the text
+/// (`pyro_js::realm::module_prefix`, one line of its own), which is line 1 of what it numbers:
+/// that line stands for one of the blank ones. A script on the document's first line has none to
+/// give up and is numbered one line late.
 fn at_start_line(text: &str, start_line: u32) -> String {
-    let before = start_line.saturating_sub(1).min(1_000_000) as usize;
-    let mut out = String::with_capacity(before + text.len());
-    out.extend(std::iter::repeat('\n').take(before));
-    out.push_str(text);
-    out
+    // (The padding is marked, so that the CDP Debugger shows the script's own text.)
+    pyro_js::pad_inline_module(text, start_line.saturating_sub(2).min(1_000_000) as usize)
 }
 
 fn is_attachment(value: &str) -> bool {
@@ -6051,7 +6767,77 @@ fn disposition_filename(value: &str) -> Option<String> {
 }
 
 #[cfg(test)]
+mod inline_module_line_tests {
+    use super::at_start_line;
+
+    /// The engine's `import.meta.url = ...;` line is line 1 of an inline module, so the text of a
+    /// script on document line N follows N - 2 blank lines (the first script line is then line N).
+    #[test]
+    fn an_inline_module_is_numbered_at_its_document_line() {
+        let padded = at_start_line("a", 16);
+        assert_eq!(padded.matches('\n').count(), 14);
+        assert!(padded.ends_with("\na"));
+        assert_eq!(&padded[pyro_js::inline_module_padding(&padded)..], "a");
+        assert_eq!(at_start_line("a", 2), "a");
+        assert_eq!(at_start_line("a", 1), "a");
+        assert_eq!(at_start_line("a", 0), "a");
+    }
+}
+
+#[cfg(test)]
 mod disposition_tests {
+    /// `X-Frame-Options` value lists (WPT x-frame-options/{multiple,get-decode-split,invalid}.html).
+    #[test]
+    fn x_frame_options_values() {
+        use super::{frame_options, FrameOptions::*};
+        assert_eq!(frame_options("DENY"), Deny);
+        assert_eq!(frame_options("  denY "), Deny);
+        assert_eq!(frame_options("sameOriGin"), SameOrigin);
+        assert_eq!(frame_options("SAMEORIGIN, sameorigin"), SameOrigin);
+        assert_eq!(frame_options("SAMEORIGIN, DENY"), Deny);
+        assert_eq!(frame_options("SAMEORIGIN, "), Deny);
+        assert_eq!(frame_options(",SAMEORIGIN,,DENY,"), Deny);
+        assert_eq!(frame_options("ALLOWALL, INVALID"), Deny);
+        assert_eq!(frame_options("INVALID, INVALID"), Allow);
+        assert_eq!(frame_options("INVALID, "), Allow);
+        assert_eq!(frame_options("ALLOWALL"), Allow);
+        assert_eq!(frame_options("\"DENY\""), Allow);
+        assert_eq!(frame_options("ALLOW-FROM https://example.com/"), Allow);
+        assert_eq!(frame_options("\u{b}DENY"), Allow);
+    }
+
+    /// The decision of `X-Frame-Options` over the frame chain (reviewer findings: substring match of
+    /// `frame-ancestors`, a truncated chain, an unparsable URL).
+    #[test]
+    fn x_frame_options_decision() {
+        fn blocks(value: &str, url: &str, csp: Option<&str>, chain: Option<Vec<Option<url::Url>>>) -> bool {
+            super::x_frame_options_blocks(value, url, csp, chain.as_deref())
+        }
+        let u = |s: &str| Some(url::Url::parse(s).unwrap());
+        let a = "http://a.test:8000/p";
+        // DENY with a CSP that only MENTIONS frame-ancestors (report-uri path, a host) still blocks;
+        // a real enforced directive supersedes it; a report-only one does not.
+        assert!(blocks("DENY", a, Some("report-uri /frame-ancestors-report\n"), Some(vec![u("http://a.test:8000/")])));
+        assert!(blocks("DENY", a, Some("connect-src https://frame-ancestors.example\n"), Some(vec![])));
+        assert!(!blocks("DENY", a, Some("frame-ancestors 'self'\n"), Some(vec![])));
+        assert!(!blocks("DENY", a, Some("default-src 'none', Frame-Ancestors *\n"), Some(vec![])));
+        assert!(blocks("DENY", a, Some("\nframe-ancestors *"), Some(vec![])));
+        // SAMEORIGIN: every ancestor up to the top must be the response's origin.
+        let same = || Some(vec![u("http://a.test:8000/"), u("http://a.test:8000/")]);
+        assert!(!blocks("SAMEORIGIN", a, None, same()));
+        // A -> B -> A: the middle ancestor differs from the response's origin.
+        assert!(blocks("SAMEORIGIN", a, None, Some(vec![u("http://b.test:8000/"), u("http://a.test:8000/")])));
+        // An opaque (sandboxed) parent, an unreadable chain and an unparsable response URL block.
+        assert!(blocks("SAMEORIGIN", a, None, Some(vec![None])));
+        assert!(blocks("SAMEORIGIN", a, None, None));
+        assert!(blocks("SAMEORIGIN", "not a url", None, same()));
+        assert!(blocks("DENY", "not a url", None, same()));
+        // No header value that restricts: nothing blocks, whatever the chain.
+        assert!(!blocks("ALLOWALL", "not a url", None, None));
+        // Local-scheme responses are not governed.
+        assert!(!blocks("DENY", "data:text/html,x", None, Some(vec![])));
+    }
+
     /// Subresource Integrity refuses an opaque response (a no-cors request whose redirect chain
     /// went through another origin) though it ends at the document's own origin and its digest
     /// matches: opacity was read off the final URL.
@@ -6077,11 +6863,13 @@ mod disposition_tests {
             connection_allowlist: None,
             link_fetches: Vec::new(),
             integrity_headers: None,
+            x_frame_options: None,
+            allow_connection_allowlist_from: None,
             dictionary_links: Vec::new(),
             speculation_rules: Vec::new(),
             no_vary_search: None,
             referrer_policy: None,
-            origin_agent_cluster: false, force_load_at_top: false, isolation_policy: 0, ephemeral_jar: false,
+            origin_agent_cluster: false, force_load_at_top: false, js_profiling: false, isolation_policy: 0, ephemeral_jar: false,
             embedder_policy: pyro_net::EmbedderPolicy::UnsafeNone,
             embedder_reporting: Default::default(),
             coop: Vec::new(),
@@ -6093,6 +6881,25 @@ mod disposition_tests {
         };
         assert!(integrity_error(&resource(false), Some(&integrity), false, "http://site.test").is_none());
         assert!(integrity_error(&resource(true), Some(&integrity), false, "http://site.test").is_some());
+    }
+
+    /// A response whose CSP `sandbox` has no `allow-same-origin` is a document of an opaque origin:
+    /// it matches no origin for COOP, so it leaves the group of a same-origin opener.
+    #[test]
+    fn coop_response_of_a_csp_sandboxed_document_is_opaque() {
+        use super::{coop_requires_switch, coop_response, CoopValue};
+        let url = pyro_net::Url::parse("https://a.test/x").unwrap();
+        let mut headers = pyro_net::http::HeaderMap::new();
+        headers.insert("cross-origin-opener-policy", "same-origin".parse().unwrap());
+        let plain = coop_response(&headers, &url, false);
+        assert_eq!(plain.origin, "https://a.test");
+        headers.insert("content-security-policy", "sandbox allow-scripts".parse().unwrap());
+        let sandboxed = coop_response(&headers, &url, false);
+        assert_eq!(sandboxed.origin, "null");
+        assert!(!coop_requires_switch(false, CoopValue::SameOrigin, "https://a.test", plain.enforced.value, &plain.origin));
+        assert!(coop_requires_switch(false, CoopValue::SameOrigin, "https://a.test", sandboxed.enforced.value, &sandboxed.origin));
+        headers.insert("content-security-policy", "sandbox allow-scripts allow-same-origin".parse().unwrap());
+        assert_eq!(coop_response(&headers, &url, false).origin, "https://a.test");
     }
 
     use super::{disposition_filename, is_attachment, suggested_filename};
@@ -6127,4 +6934,97 @@ fn is_local_scheme(url: &str) -> bool {
     let bare = url.split(['?', '#']).next().unwrap_or(url);
     let scheme = bare.split(':').next().unwrap_or("").to_ascii_lowercase();
     matches!(scheme.as_str(), "blob" | "data") || bare.eq_ignore_ascii_case("about:blank") || bare.eq_ignore_ascii_case("about:srcdoc")
+}
+
+#[cfg(test)]
+mod js_profiling_policy_tests {
+    use super::js_profiling_policy;
+
+    fn allowed_in(lines: &[&str]) -> bool {
+        let mut headers = http::HeaderMap::new();
+        for line in lines {
+            headers.append("document-policy", line.parse().unwrap());
+        }
+        js_profiling_policy(&headers)
+    }
+
+    fn allowed(value: &str) -> bool {
+        allowed_in(&[value])
+    }
+
+    #[test]
+    fn document_policy_js_profiling() {
+        assert!(!js_profiling_policy(&http::HeaderMap::new()));
+        assert!(allowed("js-profiling"));
+        assert!(allowed("js-profiling=?1"));
+        assert!(allowed("force-load-at-top, js-profiling"));
+        assert!(allowed("js-profiling;report-to=x"));
+        assert!(!allowed("js-profiling=?0"));
+        assert!(!allowed("no-js-profiling"));
+        assert!(!allowed("force-load-at-top"));
+        assert!(!allowed(""));
+    }
+
+    #[test]
+    fn a_value_of_another_type_invalidates_the_header() {
+        assert!(!allowed("js-profiling=garbage"));
+        assert!(!allowed("js-profiling=1"));
+        assert!(!allowed("js-profiling=\"?1\""));
+        assert!(!allowed("js-profiling, js-profiling=garbage"));
+        assert!(!allowed("no-js-profiling=?1"));
+        // The configuration point: eager and lazy are valid and allow profiling, anything else is not.
+        assert!(allowed("js-profiling-mode=eager"));
+        assert!(allowed("js-profiling-mode=lazy"));
+        assert!(!allowed("js-profiling-mode=unknown"));
+        assert!(!allowed("js-profiling-mode=\"eager\""));
+        assert!(!allowed("js-profiling, js-profiling-mode=unknown"));
+    }
+
+    #[test]
+    fn splits_members_outside_quoted_strings() {
+        // The comma and the key-like text belong to another feature's string, not to the dictionary.
+        assert!(allowed("other=\"a, js-profiling=?0\", js-profiling"));
+        assert!(!allowed("other=\"a, js-profiling\""));
+        assert!(allowed("other=\"say \\\"hi, there\\\"\", js-profiling"));
+        // An unterminated string, an empty member and a key in capitals do not parse: nothing is allowed.
+        assert!(!allowed("other=\"x, js-profiling"));
+        assert!(!allowed("js-profiling,, other"));
+        assert!(!allowed("JS-Profiling"));
+    }
+
+    #[test]
+    fn header_lines_are_one_dictionary_and_the_later_member_wins() {
+        assert!(allowed_in(&["force-load-at-top", "js-profiling"]));
+        assert!(!allowed_in(&["js-profiling", "js-profiling=?0"]));
+        assert!(allowed_in(&["js-profiling=?0", "js-profiling"]));
+        // One bad line spoils the lot.
+        assert!(!allowed_in(&["js-profiling", "js-profiling-mode=unknown"]));
+        assert!(!allowed_in(&["js-profiling", "x=\"unterminated"]));
+    }
+}
+
+#[cfg(test)]
+mod view_transition_chain_tests {
+    use super::{view_transition_chain_allowed, CoopResponse};
+
+    fn hop(origin: &str) -> CoopResponse {
+        CoopResponse { origin: origin.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn empty_hop_list_is_no_evidence_of_a_same_origin_chain() {
+        assert!(!view_transition_chain_allowed(&[], "http://a.test", false));
+    }
+
+    #[test]
+    fn a_chain_that_left_the_origin_hands_nothing_over() {
+        let chain = [hop("http://a.test"), hop("http://b.test"), hop("http://a.test")];
+        assert!(!view_transition_chain_allowed(&chain, "http://a.test", false));
+        assert!(view_transition_chain_allowed(&[hop("http://a.test"), hop("http://a.test")], "http://a.test", false));
+    }
+
+    #[test]
+    fn a_browsing_context_group_switch_hands_nothing_over() {
+        assert!(!view_transition_chain_allowed(&[hop("http://a.test")], "http://a.test", true));
+    }
 }

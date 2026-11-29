@@ -43,6 +43,11 @@ pub(crate) struct ServiceStart {
     pub scope: String,
     pub script_url: String,
     pub update_via_cache: String,
+    /// The `Content-Security-Policy` and `-Report-Only` header values of the script's response,
+    /// each joined with `,`: the worker global's own CSP list (CSP3 §4.2.2 "initialize a global
+    /// object's CSP list": a service worker does not inherit its registrant's).
+    pub(crate) csp_enforce: String,
+    pub(crate) csp_report_only: String,
 }
 
 /// A request a controlled client made, on its way through the worker.
@@ -566,6 +571,13 @@ pub(crate) fn install(s: &Scope<'_>, start: &ServiceStart, poster: RemotePoster,
     let factory = factory.as_object().ok_or_else(|| JsError::Type("service worker glue".into()))?;
     let glue = factory.call(None, &[roots.0.get(s), roots.1.get(s)])?;
     GLUE.with(|g| *g.borrow_mut() = Some(Persistent::new(s, glue)));
+    // `URL.createObjectURL()` / `revokeObjectURL()` are `[Exposed=(Window,DedicatedWorker,SharedWorker)]`: a service
+    // worker has no blob URL store of its own to put them in or take them from (File API).
+    s.eval(
+        "delete URL.createObjectURL; delete URL.revokeObjectURL;",
+        Some("pyro://internal/service-worker-url.js"),
+        1,
+    )?;
     Ok(())
 }
 

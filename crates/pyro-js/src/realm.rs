@@ -210,6 +210,36 @@ pub(crate) fn module_prefix(url: &str) -> String {
     format!("import.meta.url = {url};\n")
 }
 
+/// An inline module's text placed `lines` lines down, as the engine numbers a module's lines from
+/// 1 and the embedder wants them at the script's document line: `lines` newlines come first, the
+/// first of them behind a marker that says how many, so that a tool showing the script's text
+/// ([`inline_module_padding`]) leaves them out: the page's source is the script's own text.
+pub fn pad_inline_module(text: &str, lines: usize) -> String {
+    if lines == 0 {
+        return text.to_owned();
+    }
+    let marker = format!("{INLINE_MODULE_PADDING}{lines}*/");
+    let mut out = String::with_capacity(marker.len() + lines + text.len());
+    out.push_str(&marker);
+    out.extend(std::iter::repeat('\n').take(lines));
+    out.push_str(text);
+    out
+}
+
+const INLINE_MODULE_PADDING: &str = "/*pyro-pad:";
+
+/// The length in bytes (= UTF-16 units: all ASCII) of what [`pad_inline_module`] put before the
+/// script's own text; 0 when `text` has no such padding.
+pub fn inline_module_padding(text: &str) -> usize {
+    let Some(rest) = text.strip_prefix(INLINE_MODULE_PADDING) else { return 0 };
+    let Some((count, after)) = rest.split_once("*/") else { return 0 };
+    let Ok(lines) = count.parse::<usize>() else { return 0 };
+    if lines == 0 || !after.as_bytes().iter().take(lines).all(|b| *b == b'\n') || after.len() < lines {
+        return 0;
+    }
+    INLINE_MODULE_PADDING.len() + count.len() + 2 + lines
+}
+
 impl ModuleRequest {
     pub fn url(&self) -> &str {
         &self.url
@@ -890,6 +920,17 @@ impl Realm {
     pub fn entered_since_reset(&self) -> bool {
         let ctx = self.inner.ctx.get();
         !ctx.is_null() && crate::engine::entered_since_reset(ctx as sys::JSContextRef)
+    }
+
+    /// The long (5 ms or more) native promise settlements into this realm since the embedder last
+    /// called [`crate::reset_entered`], taken: the continuations promise reactions ran
+    /// ([`crate::SettleSpan`]).
+    pub fn take_settle_spans(&self) -> Vec<crate::SettleSpan> {
+        let ctx = self.inner.ctx.get();
+        if ctx.is_null() {
+            return Vec::new();
+        }
+        crate::engine::take_settle_spans(ctx as sys::JSContextRef)
     }
 
     pub fn name(&self) -> &str {
@@ -1937,6 +1978,26 @@ impl<'s> Scope<'s> {
         call.call(None, &[callback.value(), self.undefined()])
     }
 
+    /// A function's own `name` as a data property (`""` for an accessor, a Proxy or no function):
+    /// no page script runs to read it.
+    pub fn function_name(&self, f: Object<'_>) -> String {
+        if !f.is_function() || f.value().has_proxy_target().unwrap_or(false) {
+            return String::new();
+        }
+        let Ok(helper) = self.realm.cached_helper(self, "functionName") else { return String::new() };
+        helper.call(None, &[f.value()]).ok().and_then(|v| v.as_string()).unwrap_or_default()
+    }
+
+    /// The interface name of a host object (`XMLHttpRequest`, `MessagePort`, `Window`), `""` for
+    /// a Proxy or when none is found; no page script runs to read it.
+    pub fn interface_name(&self, o: Object<'_>) -> String {
+        if o.value().has_proxy_target().unwrap_or(false) {
+            return String::new();
+        }
+        let Ok(helper) = self.realm.cached_helper(self, "interfaceName") else { return String::new() };
+        helper.call(None, &[o.value()]).ok().and_then(|v| v.as_string()).unwrap_or_default()
+    }
+
     /// Runs `f` inside a JavaScript frame (a helper calls it), so the
     /// microtasks the callbacks it invokes queue run when the frame returns,
     /// not after each callback (JavaScriptCore performs a checkpoint when the
@@ -2605,6 +2666,35 @@ impl<'s> Scope<'s> {
         obj == self.global_object_raw() || (!obj.is_null() && obj == self.realm.global_target.get())
     }
 
+    /// Payload header of the global object `obj` of ANOTHER live realm of this VM (a same-origin
+    /// frame's `contentWindow`, an accessible popup's window): the Window methods and attributes
+    /// are not limited to the realm they were made in (WebIDL: `this` may be any object that
+    /// implements Window, so `window.reportError.call(frame.contentWindow, e)` works on that
+    /// frame). Only global objects resolve: a cross-origin window is a stand-in, never a global.
+    /// Walks the VM's realms, so it is for the failure path of a receiver check only.
+    ///
+    /// # Safety
+    /// `obj` must be a live object on the stack of the running callback.
+    pub(crate) unsafe fn header_of_foreign_global(&self, obj: sys::JSObjectRef) -> Option<*mut Header> {
+        if obj.is_null() {
+            return None;
+        }
+        // Walks the registry in place (no allocation, no sort: a page with thousands of frames can
+        // reach this through `X.prototype.m.call({})`), skipping realms that are gone for their
+        // embedder: a frame's former global after it navigated does not reach the new document.
+        for other in self.realm.engine.realms.borrow().values().filter_map(Weak::upgrade) {
+            if Rc::ptr_eq(&other, self.realm) || other.ctx.get().is_null() || other.is_lingering() {
+                continue;
+            }
+            let (global, target) = (other.global_object.get(), other.global_target.get());
+            if obj == global || (!target.is_null() && obj == target) {
+                let h = other.global_payload.get();
+                return (!h.is_null()).then_some(h);
+            }
+        }
+        None
+    }
+
     /// The realm's global object (`JSContextGetGlobalObject`, cached).
     pub(crate) fn global_object_raw(&self) -> sys::JSObjectRef {
         let g = self.realm.global_object.get();
@@ -2863,10 +2953,12 @@ impl Deferred {
     }
 
     pub fn resolve(&self, scope: &Scope<'_>, value: Value<'_>) -> JsResult<()> {
-        self.resolve.get(scope).as_object().expect("resolve").call(None, &[value]).map(|_| ())
+        let f = self.resolve.get(scope).as_object().expect("resolve");
+        crate::engine::timed_settle(scope.ctx, false, || f.call(None, &[value]).map(|_| ()))
     }
     pub fn reject(&self, scope: &Scope<'_>, value: Value<'_>) -> JsResult<()> {
-        self.reject.get(scope).as_object().expect("reject").call(None, &[value]).map(|_| ())
+        let f = self.reject.get(scope).as_object().expect("reject");
+        crate::engine::timed_settle(scope.ctx, true, || f.call(None, &[value]).map(|_| ()))
     }
 }
 
@@ -3192,6 +3284,14 @@ fn install_classes(scope: &Scope<'_>) -> JsResult<()> {
         .flat_map(|c| reg.classes[*c as usize].def.accessors.iter().map(move |a| (*c, a)))
         .filter_map(|(c, a)| Some((c, a.name, a.slot.filter(|_| a.pure)?, a.set.is_some())))
         .collect();
+    // The lazily made interface objects (`global_value_accessor`) of the global's classes, with their
+    // slots (see the installation after `installGlobal`).
+    let global_values: Vec<(ClassId, &'static str, u16)> = global_chain
+        .iter()
+        .flatten()
+        .flat_map(|c| reg.classes[*c as usize].def.accessors.iter().map(move |a| (*c, a)))
+        .filter_map(|(c, a)| Some((c, a.name, a.slot.filter(|_| a.value)?)))
+        .collect();
     drop(reg);
     *realm.protos.borrow_mut() = protos;
     *realm.interfaces.borrow_mut() = Some(interfaces);
@@ -3291,6 +3391,25 @@ fn install_classes(scope: &Scope<'_>) -> JsResult<()> {
                     let mut exc = ptr::null();
                     sys::JSObjectDeleteProperty(scope.ctx, target, n.as_raw(), &mut exc);
                     install(scope.ctx, target, n.as_raw(), getter, setter, sys::kJSPropertyAttributeNone);
+                }
+            }
+        }
+        // WebIDL: an interface object is a data property of the global. `install_members_raw` makes
+        // the global's own class's lazy interface objects that way (a custom value, patch 0034), but
+        // `installGlobal` copied those of its parent classes as accessors of functions: a worker
+        // global's class (DedicatedWorkerGlobalScope) holds almost none, its parent
+        // WorkerGlobalScope all of them, so `Object.getOwnPropertyDescriptor(self,
+        // "ReadableStreamDefaultReader").get` existed in workers. They are installed on the global's
+        // object as custom values over the copies; the leaf class's own are done below, after.
+        if let (Some(install), false) = (sys::spi::get().set_custom_value, target.is_null()) {
+            for (_, name, slot) in global_values.iter().filter(|e| e.0 != gid) {
+                let n = JsString::new(name);
+                let getter = Some(crate::accessors::GETTERS[usize::from(*slot)]);
+                // SAFETY: the live global behind this realm's proxy; the copy is configurable.
+                unsafe {
+                    let mut exc = ptr::null();
+                    sys::JSObjectDeleteProperty(scope.ctx, target, n.as_raw(), &mut exc);
+                    install(scope.ctx, target, n.as_raw(), getter, None, sys::kJSPropertyAttributeDontEnum);
                 }
             }
         }
@@ -3880,6 +3999,19 @@ macro_rules! console_methods {
                     console.set($name, make_native_fn(scope, $name, tramp).value())?;
                 }
             )*
+            // WebIDL "namespace object" (https://webidl.spec.whatwg.org/#namespace-object): its
+            // [[Prototype]] is a fresh ordinary object with no properties of its own (so not
+            // `Object.prototype` itself), and `@@toStringTag` is "console" (not writable, not
+            // enumerable, configurable).
+            let proto = scope.object();
+            proto.set_prototype(scope.global().get_atom("Object")?.as_object().ok_or(JsError::Type("no Object".into()))?.get_atom("prototype")?);
+            console.set_prototype(proto.value());
+            let define = scope.global().get_atom("Object")?.as_object().ok_or(JsError::Type("no Object".into()))?.get_atom("defineProperty")?;
+            let tag = scope.global().get_atom("Symbol")?.as_object().ok_or(JsError::Type("no Symbol".into()))?.get_atom("toStringTag")?;
+            let descriptor = scope.object();
+            descriptor.set_atom("value", scope.string("console"))?;
+            descriptor.set_atom("configurable", scope.boolean(true))?;
+            define.as_object().ok_or(JsError::Type("no defineProperty".into()))?.call(None, &[console.value(), tag, descriptor.value()])?;
             let attrs = sys::kJSPropertyAttributeDontEnum;
             scope.global().set_with(&JsString::new("console"), console.value(), attrs)
         }

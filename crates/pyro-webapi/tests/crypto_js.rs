@@ -116,6 +116,63 @@ fn hmac_aes_and_key_derivation_match_reference_vectors() {
 }
 
 #[test]
+fn keccak_digests_and_kmac_match_reference_vectors() {
+    let server = Server::new();
+    let env = Env::new(&server.url);
+    let out = run(
+        &env,
+        r#"const s=crypto.subtle, te=new TextEncoder(), out=[];
+        out.push(hex(await s.digest('SHA3-256',te.encode('abc'))));
+        // RFC 9861: KT128 and TurboSHAKE128 of the empty message.
+        out.push(hex(await s.digest({name:'KT128',outputLength:256},new Uint8Array(0))));
+        out.push(hex(await s.digest({name:'TurboSHAKE128',outputLength:256},new Uint8Array(0))));
+        // SP 800-185 cSHAKE sample 1 and KMAC sample 1.
+        out.push(hex(await s.digest({name:'cSHAKE128',outputLength:256,customization:te.encode('Email Signature')},new Uint8Array([0,1,2,3]))));
+        const key=await s.importKey('raw-secret',unhex('404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f'),'KMAC128',true,['sign','verify']);
+        const mac=await s.sign({name:'KMAC128',outputLength:256},key,new Uint8Array([0,1,2,3]));
+        out.push(hex(mac), await s.verify({name:'KMAC128',outputLength:256},key,mac,new Uint8Array([0,1,2,3])),
+          await s.verify({name:'KMAC128',outputLength:512},key,mac,new Uint8Array([0,1,2,3])),
+          key.algorithm.length, (await s.exportKey('jwk',key)).alg);
+        out.push(await fails(s.digest({name:'cSHAKE128'},new Uint8Array(0))), await fails(s.digest({name:'SHA3-224'},new Uint8Array(0))),
+          await fails(s.importKey('raw',new Uint8Array(16),{name:'HMAC',hash:'SHA3-256'},false,['sign'])));
+        return out.join('|');"#,
+    );
+    assert_eq!(
+        out,
+        "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532|\
+         1ac2d450fc3b4205d19da7bfca1b37513c0803577ac7167f06fe2ce1f0ef39e5|\
+         1e415f1c5983aff2169217277d17bb538cd945a397ddec541f1ce41af2c1b74c|\
+         c1c36925b6409a04f1b504fcbca9d82b4017277cb5ed2b2065fc1d3814d5aaf5|\
+         e5780b0d3ea6f7d3a429c5706aa43a00fadbd7d49628839e3187243f456ee14e|true|false|256|K128|\
+         TypeError|NotSupportedError|NotSupportedError"
+    );
+}
+
+#[test]
+fn aes_ocb_matches_rfc_7253_and_rejects_bad_parameters() {
+    let server = Server::new();
+    let env = Env::new(&server.url);
+    let out = run(
+        &env,
+        r#"const s=crypto.subtle, out=[];
+        const key=await s.importKey('raw-secret',unhex('000102030405060708090a0b0c0d0e0f'),'AES-OCB',true,['encrypt','decrypt']);
+        const iv=unhex('bbaa99887766554433221101'), ad=unhex('0001020304050607'), alg={name:'AES-OCB',iv,additionalData:ad,tagLength:128};
+        const sealed=await s.encrypt(alg,key,ad);
+        out.push(hex(sealed), hex(await s.decrypt(alg,key,sealed)), key.algorithm.length, (await s.exportKey('jwk',key)).alg);
+        const forged=new Uint8Array(sealed); forged[0]^=1;
+        out.push(await fails(s.decrypt(alg,key,forged)), await fails(s.decrypt(alg,key,sealed.slice(0,8))),
+          await fails(s.encrypt({...alg,iv:new Uint8Array(16)},key,ad)), await fails(s.encrypt({...alg,tagLength:95},key,ad)),
+          await fails(s.importKey('raw',new Uint8Array(16),'AES-OCB',true,['encrypt'])));
+        return out.join('|');"#,
+    );
+    assert_eq!(
+        out,
+        "6820b3657b6f615a5725bda0d3b4eb3a257c9af1f8f03009|0001020304050607|128|A128OCB|\
+         OperationError|OperationError|OperationError|OperationError|NotSupportedError"
+    );
+}
+
+#[test]
 fn subtle_reports_spec_error_names_in_spec_order() {
     let server = Server::new();
     let env = Env::new(&server.url);
@@ -349,6 +406,59 @@ fn rsa_matches_known_answers_through_subtle() {
 }
 
 #[test]
+fn the_kems_round_trip_and_reject_what_the_spec_rejects() {
+    let server = Server::new();
+    let env = Env::new(&server.url);
+    let out = run(
+        &env,
+        r#"const s=crypto.subtle, out=[];
+        const all=['decapsulateBits','encapsulateKey','decapsulateKey','encapsulateBits'];
+        for (const name of ['ML-KEM-512','ML-KEM-768','ML-KEM-1024','MLKEM768-P256','MLKEM768-X25519','MLKEM1024-P384']) {
+          const pair=await s.generateKey(name,true,all);
+          const {ciphertext,sharedKey}=await s.encapsulateBits(name,pair.publicKey);
+          const again=await s.importKey('raw-seed',await s.exportKey('raw-seed',pair.privateKey),name,false,['decapsulateBits']);
+          const back=await s.decapsulateBits(name,again,ciphertext);
+          const wrapped=await s.encapsulateKey(name,pair.publicKey,{name:'AES-GCM',length:256},true,['encrypt']);
+          const opened=await s.decapsulateKey(name,pair.privateKey,wrapped.ciphertext,'AES-GCM',true,['decrypt']);
+          out.push(name, ciphertext.byteLength, sharedKey.byteLength, hex(back)===hex(sharedKey),
+            hex(await s.exportKey('raw',wrapped.sharedKey))===hex(await s.exportKey('raw',opened)), pair.privateKey.usages.join());
+          // A wrong ciphertext of the right length is not an error: it decapsulates to the implicit-rejection key.
+          const wrong=new Uint8Array(ciphertext); wrong[0]^=1;
+          const r1=await s.decapsulateBits(name,pair.privateKey,wrong), r2=await s.decapsulateBits(name,pair.privateKey,wrong);
+          out.push(r1.byteLength===32 && hex(r1)!==hex(sharedKey) && hex(r1)===hex(r2));
+          out.push(await fails(s.decapsulateBits(name,pair.privateKey,ciphertext.slice(1))));
+          // A non-extractable private key exports in no format.
+          const locked=await s.importKey('raw-seed',await s.exportKey('raw-seed',pair.privateKey),name,false,['decapsulateBits']);
+          for (const f of ['raw-seed','pkcs8','jwk','raw','spki','raw-public']) out.push(await fails(s.exportKey(f,locked)));
+          // A private JWK whose pub is another key's is a DataError.
+          const other=await s.generateKey(name,true,all);
+          const jwk=await s.exportKey('jwk',pair.privateKey), jwkOther=await s.exportKey('jwk',other.privateKey);
+          out.push(await fails(s.importKey('jwk',{...jwk,pub:jwkOther.pub},name,true,['decapsulateBits'])));
+        }
+        // Key material of a deserialized CryptoKey must have its algorithm's length (structuredClone of a forged key fails).
+        const pk=(await s.generateKey('ML-KEM-768',true,all)).publicKey;
+        out.push((await s.exportKey('raw-public',structuredClone(pk))).byteLength);
+        return out.join('|');"#,
+    );
+    let locked = "InvalidAccessError|".repeat(6);
+    let mut expected = String::new();
+    for (name, ct) in [
+        ("ML-KEM-512", 768),
+        ("ML-KEM-768", 1088),
+        ("ML-KEM-1024", 1568),
+        ("MLKEM768-P256", 1153),
+        ("MLKEM768-X25519", 1120),
+        ("MLKEM1024-P384", 1665),
+    ] {
+        expected += &format!(
+            "{name}|{ct}|32|true|true|decapsulateKey,decapsulateBits|true|OperationError|{locked}DataError|"
+        );
+    }
+    expected += "1184";
+    assert_eq!(out, expected);
+}
+
+#[test]
 fn crypto_keys_are_structured_cloneable() {
     let server = Server::new();
     let env = Env::new(&server.url);
@@ -362,11 +472,16 @@ fn crypto_keys_are_structured_cloneable() {
         out.push(hex(await s.exportKey('raw',key))===hex(await s.exportKey('raw',hk)));
         const sig=await s.sign({name:'ECDSA',hash:'SHA-256'},priv,new Uint8Array([1]));
         out.push(await s.verify({name:'ECDSA',hash:'SHA-256'},pair.publicKey,sig,new Uint8Array([1])));
-        // A forged tag is not a key.
-        try { structuredClone({[Symbol.toStringTag]:'CryptoKey'}); out.push('cloned'); } catch (e) { out.push(e.name); }
+        // A forged tag is not a key: Chrome 158 clones `{[Symbol.toStringTag]:'CryptoKey'}` as the plain record it is
+        // (symbol keys are skipped, the tag is not read), which is no CryptoKey and no key anything accepts. A real
+        // platform object that cannot be cloned (a Window, a function) still throws.
+        const forged = structuredClone({[Symbol.toStringTag]:'CryptoKey', usages:['sign']});
+        out.push(!(forged instanceof CryptoKey) && Object.getPrototypeOf(forged) === Object.prototype && Object.getOwnPropertySymbols(forged).length === 0);
+        out.push(await s.sign({name:'HMAC'}, forged, new Uint8Array([1])).then(() => 'signed', (e) => e.name));
+        try { structuredClone(window); out.push('cloned'); } catch (e) { out.push(e.name); }
         return out.join('|');"#,
     );
-    assert_eq!(out, "true|true|true|false|sign|{\"name\":\"HMAC\",\"length\":1024,\"hash\":{\"name\":\"SHA-512\"}}|true|true|NotSupportedError");
+    assert_eq!(out, "true|true|true|false|sign|{\"name\":\"HMAC\",\"length\":1024,\"hash\":{\"name\":\"SHA-512\"}}|true|true|true|TypeError|DataCloneError");
 }
 
 #[test]
@@ -396,19 +511,23 @@ fn compression_streams_round_trip_every_format() {
         const viaBlob=await new Response(new Blob([await pipe(new CompressionStream('gzip'),[te.encode('blob')])]).stream()
           .pipeThrough(new DecompressionStream('gzip'))).text();
         out.push(viaBlob);
-        try { new CompressionStream('brotli'); } catch (e) { out.push(e.name); }
+        try { new CompressionStream('bogus'); } catch (e) { out.push(e.name); }
         try { new DecompressionStream(); } catch (e) { out.push(e.name); }
         out.push(await fails(pipe(new DecompressionStream('deflate'),[new Uint8Array([1,2,3,4])])));
         out.push(await fails(pipe(new CompressionStream('deflate'),['text'])));
         const good=await pipe(new CompressionStream('deflate'),[te.encode('abc')]);
         out.push(await fails(pipe(new DecompressionStream('deflate'),[good.slice(0,-1)])));
         out.push(await fails(pipe(new DecompressionStream('deflate'),[good,new Uint8Array([0])])));
+        // Brotli compresses too: a stream of the encoder's own, read back by the decoder.
+        const br=await pipe(new CompressionStream('brotli'),[te.encode(text.slice(0,100)),te.encode(text.slice(100))]);
+        const unbr=await pipe(new DecompressionStream('brotli'),[br]);
+        out.push('brotli:'+(br.length<text.length)+':'+(new TextDecoder().decode(unbr)===text));
         out.push(Object.prototype.toString.call(new CompressionStream('gzip')));
         return out.join('|');"#,
     );
     assert_eq!(
         out,
-        "gzip:true:true:1f8b|deflate:true:true:789c|deflate-raw:true:true:|blob|TypeError|TypeError|TypeError|TypeError|TypeError|TypeError|[object CompressionStream]"
+        "gzip:true:true:1f8b|deflate:true:true:789c|deflate-raw:true:true:|blob|TypeError|TypeError|TypeError|TypeError|TypeError|TypeError|brotli:true:true|[object CompressionStream]"
     );
 }
 

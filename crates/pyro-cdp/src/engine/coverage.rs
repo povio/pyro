@@ -112,7 +112,7 @@ struct Script {
     /// The text as the page has it: the engine's module loader puts a line
     /// setting `import.meta.url` before a module's, which offsets leave out.
     source: String,
-    /// UTF-16 length of that line (0 for a classic script).
+    /// UTF-16 length of that line and of the loader's padding of an inline module (0 for a classic script).
     prefix: u32,
 }
 
@@ -430,7 +430,10 @@ impl EngineHost {
             let Some(page) = owner.or_else(|| self.coverage.realms.get(&realm).map(|(p, _)| *p)) else { continue };
             let (prefix, source) = match script.source.split_once('\n') {
                 Some((first, rest)) if script.is_module && first.starts_with("import.meta.url = ") => {
-                    (first.encode_utf16().count() as u32 + 1, rest.to_owned())
+                    // An inline module's text is placed at its document line behind blank lines
+                    // (the loader's `at_start_line`): they are no part of the page's text either.
+                    let padding = pyro_js::inline_module_padding(rest);
+                    (first.encode_utf16().count() as u32 + 1 + padding as u32, rest[padding..].to_owned())
                 }
                 _ => (0, script.source),
             };

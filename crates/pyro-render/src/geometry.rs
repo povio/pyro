@@ -512,6 +512,13 @@ impl Geometry {
     }
 
     pub(crate) fn column_rects(&self, doc: &BaseDocument, id: NodeId, for_hit: bool) -> Option<Vec<Rect>> {
+        self.column_rects_in(doc, id, for_hit, None)
+    }
+
+    /// [`Geometry::column_rects`] of `local` (in `id`'s own coordinates) instead of `id`'s border
+    /// box: a table column or column group has no box of its own, its tracks are a rectangle of the
+    /// table's (`column_track_local`).
+    fn column_rects_in(&self, doc: &BaseDocument, id: NodeId, for_hit: bool, local: Option<Rect>) -> Option<Vec<Rect>> {
         if !doc.has_multicol() {
             return None;
         }
@@ -589,7 +596,7 @@ impl Geometry {
         } else {
             to_strip(&chain)
         };
-        let strip = into_strip.transform_rect_bbox(Rect::new(0.0, 0.0, l.size.width as f64, l.size.height as f64));
+        let strip = into_strip.transform_rect_bbox(local.unwrap_or_else(|| Rect::new(0.0, 0.0, l.size.width as f64, l.size.height as f64)));
         let mut out = Vec::new();
         cut(container.columns_with_axes()?, &chain, strip, &mut out);
         // pyro: a sliver under a pixel where a box meets a column break (its unrounded strip
@@ -866,10 +873,20 @@ impl Geometry {
                     .into_iter()
                     .any(|overflow| overflow != Overflow::Visible)
             });
+            // pyro: a containing block under a transform bounds the box where layout put it, not where
+            // the transform draws it (the transform moves block and box together afterwards: WPT
+            // `position-sticky-transforms-translate`).
+            let (bx, by, bwidth, bheight) = match b.layout_origin {
+                Some([x, y]) => {
+                    let size = doc.physical_unrounded_layout(c).size;
+                    (x, y, size.width as f64, size.height as f64)
+                }
+                None => (b.x, b.y, b.width, b.height),
+            };
             let (width, height) = if scroll_container {
                 (b.scroll_width + b.border[3] + b.border[1], b.scroll_height + b.border[0] + b.border[2])
             } else {
-                (b.width, b.height)
+                (bwidth, bheight)
             };
             // One whose scroll origin is at an axis' end (right-to-left, a reversed flex
             // container) has that content on the axis' start side: it reaches back from the
@@ -881,7 +898,26 @@ impl Geometry {
                 ),
                 false => (0.0, 0.0),
             };
-            Some((b.x + l + dx, b.y + t + dy, (width - l - r).max(0.0), (height - t - bo).max(0.0)))
+            // The box's margins count in staying inside it: its margin box, not its border box, may
+            // not leave the containing block's content box (css-position-3 § 3.4 "sticky view
+            // rectangle"; WPT `position-sticky-margins`: stuck, the margin is irrelevant).
+            // An `auto` margin is no margin to keep: it takes the free space the box is aligned by
+            // (WPT `position-sticky-margins-002`/`-003`: the box still sticks), so it counts as 0.
+            let m = doc.physical_unrounded_layout(id).margin;
+            let margins = style.get_margin();
+            let fixed = |auto: bool, used: f32| if auto { 0.0 } else { used as f64 };
+            let (mt, mr, mb, ml) = (
+                fixed(margins.margin_top.is_auto(), m.top),
+                fixed(margins.margin_right.is_auto(), m.right),
+                fixed(margins.margin_bottom.is_auto(), m.bottom),
+                fixed(margins.margin_left.is_auto(), m.left),
+            );
+            Some((
+                bx + l + dx + ml,
+                by + t + dy + mt,
+                (width - l - r - ml - mr).max(0.0),
+                (height - t - bo - mt - mb).max(0.0),
+            ))
         });
         (StickyBox { insets, limit, cb: None }, cb)
     }
@@ -981,7 +1017,11 @@ impl Geometry {
             return None;
         }
         let row = info.rows.positions.get(index)?;
-        let columns = (info.columns.positions.first()?.start as f64, info.columns.positions.last()?.end as f64);
+        let columns = row_columns_extent(
+            doc,
+            table,
+            info.columns.positions.first().map(|c| c.start).zip(info.columns.positions.last().map(|c| c.end)),
+        )?;
         let (transform, fixed) = self.transform(doc, table)?;
         let base = table_gutter_base(doc, table);
         // (Moved by its own relative offset and its group's, as its cells are.)
@@ -990,6 +1030,13 @@ impl Geometry {
     }
 
     fn column_track_box(&self, doc: &BaseDocument, id: NodeId) -> Option<LayoutBox> {
+        let (table, local) = self.column_track_local(doc, id)?;
+        let (transform, fixed) = self.transform(doc, table)?;
+        Some(LayoutBox::from_rect(transform.transform_rect_bbox(local), fixed))
+    }
+
+    /// The table of column or column group `id` and its tracks' rectangle in the table's coordinates.
+    fn column_track_local(&self, doc: &BaseDocument, id: NodeId) -> Option<(NodeId, Rect)> {
         let table = table_of(doc, id)?;
         self.row_tracks_apply(doc, table)?;
         let element = doc.get_node(table)?.element_data()?;
@@ -1010,8 +1057,14 @@ impl Geometry {
             first.end.max(last.end).into(),
             (top + grid.rows.positions.last()?.end).into(),
         );
-        let (transform, fixed) = self.transform(doc, table)?;
-        Some(LayoutBox::from_rect(transform.transform_rect_bbox(local), fixed))
+        Some((table, local))
+    }
+
+    /// pyro: the pieces of table column or column group `id` cut at the column breaks the table's
+    /// tracks span, one box per fragment of the table (WPT css-multicol `getclientrects-005`..`-007`).
+    pub(crate) fn column_track_pieces(&self, doc: &BaseDocument, id: NodeId) -> Option<Vec<Rect>> {
+        let (table, local) = self.column_track_local(doc, id)?;
+        self.column_rects_in(doc, table, false, Some(local))
     }
 
     /// The checks of [`Geometry::row_track_box`] that depend on the table
@@ -1048,7 +1101,11 @@ impl Geometry {
         if info.rows.positions.len() > context.rows.len() {
             return None;
         }
-        let columns = (info.columns.positions.first()?.start as f64, info.columns.positions.last()?.end as f64);
+        let columns = row_columns_extent(
+            doc,
+            table,
+            info.columns.positions.first().map(|c| c.start).zip(info.columns.positions.last().map(|c| c.end)),
+        )?;
         let (transform, fixed) = self.transform(doc, table)?;
         let base = table_gutter_base(doc, table);
         let unit = |v: f64| v.signum() * ((v.abs() * 64.0 + 0.01).trunc() / 64.0);
@@ -1364,10 +1421,15 @@ impl Geometry {
         let (t, fixed) = self.transform(doc, id)?;
         let [a, b, c, d, _, _] = t.as_coeffs();
         let translation_only = a == 1.0 && b == 0.0 && c == 0.0 && d == 1.0;
-        if translation_only || is_cell(doc, id) || is_table_part(doc, id) {
+        if translation_only || is_cell(doc, id) || is_table_part(doc, id) || matches!(display_inside(doc, id), Some(DisplayInside::TableColumn | DisplayInside::TableColumnGroup)) {
             let e = self.element_box(doc, id)?;
             // pyro: a box split by column breaks has a quad per piece.
-            let pieces = self.columns_pieces(doc, id).filter(|p| p.len() > 1);
+            let pieces = if matches!(display_inside(doc, id), Some(DisplayInside::TableColumn | DisplayInside::TableColumnGroup)) {
+                self.column_track_pieces(doc, id)
+            } else {
+                self.columns_pieces(doc, id)
+            }
+            .filter(|p| p.len() > 1);
             return Some(BoxQuads {
                 border: quad(Affine::IDENTITY, e.rect()),
                 transformed: false,
@@ -1381,8 +1443,24 @@ impl Geometry {
             });
         }
         let (w, h) = (l.size.width as f64, l.size.height as f64);
+        // A box in a plane drawn through a perspective is where paint draws it (its corners
+        // through the homography, as `laid_out` bounds them), not where the 2D chain stands in.
+        let projected = self.projective(doc, id).and_then(|hm| {
+            let m = hm.0;
+            let mut q = [0.0; 8];
+            for (i, (x, y)) in [(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)].into_iter().enumerate() {
+                let z = m[6] * x + m[7] * y + m[8];
+                // (A corner behind the viewer has no place on screen.)
+                if z < 1e-6 {
+                    return None;
+                }
+                q[2 * i] = (m[0] * x + m[1] * y + m[2]) / z;
+                q[2 * i + 1] = (m[3] * x + m[4] * y + m[5]) / z;
+            }
+            Some(q)
+        });
         Some(BoxQuads {
-            border: quad(t, Rect::new(0.0, 0.0, w, h)),
+            border: projected.unwrap_or_else(|| quad(t, Rect::new(0.0, 0.0, w, h))),
             transformed: true,
             border_widths: [l.border.top, l.border.right, l.border.bottom, l.border.left].map(f64::from),
             padding: [l.padding.top, l.padding.right, l.padding.bottom, l.padding.left].map(f64::from),
@@ -2031,6 +2109,34 @@ fn row_track_rect(
     let (gx, top, bottom) = base.map(|b| row_gutters(doc, Some(id), b)).unwrap_or((0.0, 0.0, 0.0));
     let local = Rect::new(columns.0 - gx, track.0 - top, columns.1 + gx, track.1 + bottom) + offset;
     LayoutBox::from_rect(transform.transform_rect_bbox(local), fixed)
+}
+
+/// The inline extent `(left, right)`, in the table's coordinates, that a row's box spans: the
+/// first column's start to the last column's end. A table with no columns (rows but no cells)
+/// has none: its rows are as wide as the table's inner width (css-tables-3 § 3.8, WPT css-tables
+/// `tentative/table-rows-with-zero-columns`, as Chrome), from the table's border and padding
+/// edge, without border spacing, which sits between columns only.
+fn row_columns_extent(
+    doc: &BaseDocument,
+    table: NodeId,
+    columns: Option<(f32, f32)>,
+) -> Option<(f64, f64)> {
+    if let Some((start, end)) = columns {
+        return Some((start as f64, end as f64));
+    }
+    // (From the computed style: the table box's own layout border and padding are those of its
+    // wrapper, which are zero here. A percentage padding counts as zero.)
+    let l = doc.physical_unrounded_layout(table);
+    let style = doc.get_node(table)?.primary_styles()?;
+    let (border, padding) = (style.get_border(), style.get_padding());
+    let zero = style::values::computed::Length::new(0.0);
+    let left = side(border.border_left_width.0, border.border_left_style)
+        + padding.padding_left.0.resolve(zero).px() as f64;
+    let right = l.size.width as f64
+        - side(border.border_right_width.0, border.border_right_style)
+        - padding.padding_right.0.resolve(zero).px() as f64
+        - l.scrollbar_size.width as f64;
+    Some((left, right.max(left)))
 }
 
 fn side(w: app_units::Au, s: style::values::computed::BorderStyle) -> f64 {

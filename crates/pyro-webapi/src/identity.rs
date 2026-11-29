@@ -32,6 +32,9 @@ impl UserAgentOverride {
             ephemeral_cookies: None,
             no_accept_ch: false,
             ch_denied: None,
+            ch_meta: None,
+            ch_delegation: None,
+            ch_top_origin: None,
         })
     }
 }
@@ -85,6 +88,8 @@ pub(crate) struct IdentityState {
     embedder_reporting: pyro_net::EmbedderReporting,
     /// A service worker's page: its requests carry no `Accept-CH` hints of their own.
     no_accept_ch: bool,
+    /// [`PageDom::client_hints_meta`]'s parsed result and the stamp of the metas it was made from.
+    ch_meta_cache: Option<((usize, usize), Option<std::sync::Arc<pyro_net::ClientHintsMeta>>)>,
 }
 impl PageDom {
     /// Applies atomically to existing navigator wrappers/worlds and future
@@ -179,12 +184,46 @@ impl PageDom {
             .ok()
             .and_then(|d| pyro_net::Url::parse(&d.url.to_string()).ok())
             .map(|u| u.scheme().to_owned());
-        self.hooks_secure_context() == Some(true) && scheme.is_some_and(|s| matches!(s.as_str(), "https" | "data" | "blob"))
+        // Mixed Content § 4.3 / Chrome: an opaque-origin document is restricted when its frame
+        // chain is a secure context, or when any ancestor document is trustworthy (a `data:`
+        // frame under an `https:` frame under an `http:` top page).
+        let secure = self.hooks_secure_context() == Some(true) || self.hooks_embedder_trustworthy() == Some(true);
+        secure && scheme.is_some_and(|s| matches!(s.as_str(), "https" | "data" | "blob"))
+    }
+    /// The `<meta http-equiv="Accept-CH">` / `"Delegate-CH"` elements this top-level document's parser
+    /// inserted, for its requests (`None`: none, the common case: one borrow and a stamp compare). Only
+    /// a secure context takes them, and only the outermost one (Chrome ignores them in frames). The parsed
+    /// form is kept until the document's metas change.
+    pub fn client_hints_meta(&self) -> Option<std::sync::Arc<pyro_net::ClientHintsMeta>> {
+        let dom = self.dom.try_borrow().ok()?;
+        let doc = self.document();
+        let stamp = dom.client_hint_metas_stamp(doc);
+        if stamp == (0, 0) {
+            return None;
+        }
+        if let Ok(identity) = self.identity.try_borrow() {
+            if let Some((seen, parsed)) = &identity.ch_meta_cache {
+                if *seen == stamp {
+                    return parsed.clone();
+                }
+            }
+        }
+        let parsed = if self.is_nested_frame() || self.hooks_secure_context() != Some(true) {
+            None
+        } else {
+            let metas = dom.client_hint_metas(doc);
+            Some(std::sync::Arc::new(pyro_net::ClientHintsMeta::from_metas(metas.iter().map(|(delegate, content)| (*delegate, &**content)))))
+        };
+        if let Ok(mut identity) = self.identity.try_borrow_mut() {
+            identity.ch_meta_cache = Some((stamp, parsed.clone()));
+        }
+        parsed
     }
     pub(crate) fn apply_request_defaults(&self, request: &mut Request) {
         request.top_level_site = self.cookie_partition_key();
         request.cross_site_ancestor = self.cookie_site_context() == pyro_net::cookies::SiteContext::CrossSite;
         let cookie_blocking = self.cookie_blocking();
+        let ch_meta = self.client_hints_meta();
         let identity = self.identity.borrow();
         request.defaults = RequestDefaults {
             cookie_blocking,
@@ -195,6 +234,9 @@ impl PageDom {
             embedder_policy: identity.embedder_policy,
             no_accept_ch: identity.no_accept_ch,
             ch_denied: crate::permissions_policy::denied_client_hints(self),
+            ch_meta,
+            ch_delegation: crate::permissions_policy::client_hint_delegation(self),
+            ch_top_origin: None,
             ..identity.defaults.clone()
         };
         drop(identity);

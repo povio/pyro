@@ -707,20 +707,20 @@ impl LayoutPassState<'_> {
             if vertical { taffy::Size { width: height, height: width } } else { taffy::Size { width, height } }
         };
         let style = self.child_layout_style(node);
-        // A replaced element keeps its natural aspect ratio (its natural sizes are gone): a size
-        // in one axis gives the other (WPT css-flexbox `canvas-contain-size`).
-        let natural_ratio = node.data.downcast_element().and_then(replaced::natural_ratio).map(|ratio| {
-            #[cfg(feature = "writing-mode")]
-            let vertical = self.layout_wm.is_vertical();
-            #[cfg(not(feature = "writing-mode"))]
-            let vertical = false;
-            if vertical { 1.0 / ratio } else { ratio }
-        });
+        // pyro: a replaced element has no natural aspect ratio here either (css-contain-2 § 3.1;
+        // `BaseDocument::layout_style` leaves it out under size containment): only a preferred one,
+        // `aspect-ratio: <ratio>` or the `auto <ratio>` its `width` and `height` attributes map
+        // to, which the leaf layout applies to the axis `auto` (WPT css-flexbox
+        // `canvas-contain-size`, css-contain `contain-size-replaced-007`; none: css-sizing
+        // `contain-intrinsic-size-033`, `-logical-003`, where a size in one axis leaves the other 0).
+        let preferred_ratio = taffy::CoreStyle::aspect_ratio(&style);
         let output = taffy::compute_leaf_layout(
             taffy::tree::LayoutInput { run_mode: RunMode::ComputeSize, ..inputs },
             &style,
             resolve_calc_value,
-            |known_dimensions, _available_space| match (known_dimensions.width, known_dimensions.height, natural_ratio) {
+            |known_dimensions, _available_space| match (known_dimensions.width, known_dimensions.height, preferred_ratio) {
+                // (a content-size measure drops the style's ratio, so a size in one axis gives the
+                // other here: WPT css-flexbox `canvas-contain-size`, a flex item)
                 (Some(width), None, Some(ratio)) => taffy::Size { width, height: width / ratio },
                 (None, Some(height), Some(ratio)) => taffy::Size { width: height * ratio, height },
                 (width, height, _) => taffy::Size {
@@ -729,27 +729,6 @@ impl LayoutPassState<'_> {
                 },
             },
         );
-        // pyro: the measure saw no width (a `width` the leaf resolves after measuring): with a
-        // ratio, measured again at the width it resolved, the other axis follows from it (WPT
-        // css-contain `contain-size-replaced-007`: `width: 100px; height: auto` and `width`/`height`
-        // attributes).
-        if let Some(ratio) = natural_ratio
-            && inputs.known_dimensions.height.is_none()
-            && output.size.width > 0.0
-            && output.size.height == 0.0
-        {
-            let known = taffy::Size { width: Some(output.size.width), height: None };
-            let again = taffy::compute_leaf_layout(
-                taffy::tree::LayoutInput { run_mode: RunMode::ComputeSize, known_dimensions: known, ..inputs },
-                &style,
-                resolve_calc_value,
-                |known_dimensions, _available_space| match known_dimensions.width {
-                    Some(width) => taffy::Size { width, height: width / ratio },
-                    None => taffy::Size { width: content.width, height: content.height },
-                },
-            );
-            return Some(again.size);
-        }
         Some(output.size)
     }
 
@@ -940,6 +919,21 @@ impl LayoutPassState<'_> {
         let mut first = None;
         let contained = effective_size_containment(&style)
             .contains(style::values::computed::Contain::INLINE_SIZE | style::values::computed::Contain::BLOCK_SIZE);
+        // pyro: a size-contained list box whose `contain-intrinsic-height` is a length (or the last
+        // remembered size it takes) is as tall as that, not its rows (css-sizing-4 § 4.1: the
+        // override replaces the intrinsic size; `size_contained_size` gives it); `none` leaves the
+        // rows of the empty select (WPT css-sizing `contain-intrinsic-size-009`, `auto-007`).
+        if contained {
+            use style::values::generics::box_::ContainIntrinsicSize;
+            if remembered_intrinsic_size(node, &style, false).is_some()
+                || matches!(
+                    style.get_position().contain_intrinsic_height,
+                    ContainIntrinsicSize::Length(_) | ContainIntrinsicSize::AutoLength(_)
+                )
+            {
+                return None;
+            }
+        }
         let mut stack: Vec<blitz_traits::NodeId> =
             if contained { Vec::new() } else { node.children.iter().rev().copied().collect() };
         while let Some(c) = stack.pop() {
@@ -1504,10 +1498,36 @@ impl LayoutPassState<'_> {
                     } else {
                         2.0
                     };
-                    let content = taffy::Size {
+                    let mut content = taffy::Size {
                         width: compressible_min_content.unwrap_or_else(|| (chars as f32 * 0.5 * font_size + 21.0).ceil()),
                         height: line_height.map_or((font_size * 1.25).ceil(), |h| h + extra),
                     };
+                    // pyro: a size-contained drop-down is as large as its `contain-intrinsic-size` in an
+                    // axis where that is a length (or the last remembered size it takes), the size of
+                    // the empty select in one where it is `none` (css-sizing-4 § 4.1; WPT css-sizing
+                    // `contain-intrinsic-size-032`, `auto-007`). A vertical one is left as it was.
+                    if let Some(styles) = node.primary_styles().filter(|styles| !styles.writing_mode.is_vertical()) {
+                        use style::values::computed::Contain;
+                        use style::values::generics::box_::ContainIntrinsicSize;
+                        if node_size_containment(node, &styles).contains(Contain::INLINE_SIZE | Contain::BLOCK_SIZE) {
+                            let position = styles.get_position();
+                            let axis = |size: &style::values::computed::ContainIntrinsicSize, width: bool| {
+                                match (remembered_intrinsic_size(node, &styles, width), size) {
+                                    (Some(remembered), _) => Some(remembered),
+                                    (None, ContainIntrinsicSize::Length(length) | ContainIntrinsicSize::AutoLength(length)) => {
+                                        Some(length.0.px())
+                                    }
+                                    (None, _) => None,
+                                }
+                            };
+                            if let Some(width) = axis(&position.contain_intrinsic_width, true) {
+                                content.width = width;
+                            }
+                            if let Some(height) = axis(&position.contain_intrinsic_height, false) {
+                                content.height = height;
+                            }
+                        }
+                    }
                     let mut output =
                         compute_leaf_layout(inputs, &style, resolve_calc_value, |_known_size, _available_space| content);
                     // pyro: a width the preferred aspect ratio gives is no narrower than the
@@ -2476,6 +2496,29 @@ impl LayoutPassState<'_> {
         ))
     }
 
+    /// pyro: a table caption's margins in the table's axes (the table box lays its captions out
+    /// along its own axes, `lay_out_table_captions`), as physical margins resolved against `basis`.
+    /// A caption in an orthogonal writing mode has its `margin-*` physical sides on the same
+    /// physical edges all the same: its block-start margin sits at the table's block-start edge
+    /// whatever the caption's own flow (WPT css-tables `caption-orthogonal-block-start-margin`,
+    /// `caption-orthogonal-margin-in-table-block-axis`; as Chrome).
+    #[inline(never)]
+    fn caption_margin(&self, caption: crate::NodeId, basis: Option<f32>) -> taffy::Rect<f32> {
+        let node = &self.nodes[caption];
+        #[cfg(feature = "writing-mode")]
+        let style = {
+            let table_wm = node
+                .layout_parent
+                .get()
+                .or(node.parent)
+                .map_or_else(|| node.writing_mode(), |table| self.nodes[table].writing_mode());
+            node.layout_style_in(table_wm)
+        };
+        #[cfg(not(feature = "writing-mode"))]
+        let style = node.layout_style();
+        style.margin().resolve_or_zero(basis, resolve_calc_value)
+    }
+
     /// pyro: the widest min-content width of a table's captions, with their margins.
     #[inline(never)]
     fn table_captions_min_width(
@@ -2488,7 +2531,7 @@ impl LayoutPassState<'_> {
             if self.nodes[caption].primary_styles().is_none() {
                 continue;
             }
-            let margin = self.nodes[caption].layout_style().margin().resolve_or_zero(None, resolve_calc_value);
+            let margin = self.caption_margin(caption, None);
             let measure = taffy::tree::LayoutInput {
                 run_mode: RunMode::ComputeSize,
                 sizing_mode: taffy::SizingMode::InherentSize,
@@ -2529,10 +2572,7 @@ impl LayoutPassState<'_> {
             let Some(style) = self.nodes[caption].primary_styles() else { continue };
             let above = !matches!(style.slow_clone_caption_side(), CaptionSide::Bottom);
             drop(style);
-            let margin = self.nodes[caption]
-                .layout_style()
-                .margin()
-                .resolve_or_zero(Some(width), resolve_calc_value);
+            let margin = self.caption_margin(caption, Some(width));
             let inner = (width - margin.left - margin.right).max(0.0);
             // pyro: a caption with a `width` of its own is that wide, not stretched across the
             // table (as Chromium; WPT CSS2 `floats/floats-wrap-bfc-006`).
@@ -2576,6 +2616,39 @@ impl LayoutPassState<'_> {
                 vertical_margins_are_collapsible: taffy::Line::FALSE,
             };
             let caption_output = self.compute_child_layout(taffy_node_id(caption), caption_inputs);
+            // pyro: the `auto` margins of a caption narrower than the table share the room (CSS 2.1
+            // § 10.3.3 for the table wrapper's block-level caption; an orthogonal caption's inline size
+            // is not known here); WPT css-tables `tentative/caption`.
+            let mut margin = margin;
+            if own_width.is_some() {
+                let free = width - margin.left - margin.right - caption_output.size.width;
+                #[cfg(feature = "writing-mode")]
+                let auto = {
+                    let table_wm = self.nodes[caption]
+                        .layout_parent
+                        .get()
+                        .or(self.nodes[caption].parent)
+                        .map_or_else(|| self.nodes[caption].writing_mode(), |table| self.nodes[table].writing_mode());
+                    let style = self.nodes[caption].layout_style_in(table_wm);
+                    (style.margin().left.is_auto(), style.margin().right.is_auto())
+                };
+                #[cfg(not(feature = "writing-mode"))]
+                let auto = {
+                    let style = self.nodes[caption].layout_style();
+                    (style.margin().left.is_auto(), style.margin().right.is_auto())
+                };
+                if free > 0.0 {
+                    match auto {
+                        (true, true) => {
+                            margin.left += free / 2.0;
+                            margin.right += free / 2.0;
+                        }
+                        (true, false) => margin.left += free,
+                        (false, true) => margin.right += free,
+                        (false, false) => {}
+                    }
+                }
+            }
             laid_out.push((caption, above, margin, caption_output));
         }
         let extent = |above: bool| -> f32 {
@@ -2880,6 +2953,16 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
         } else { self.doc.anchor_last_option.remove(&id); }
     }
     fn checks_position_overflow(&self,id: NodeId) -> bool { self.node_from_id(id).flags.contains(NodeFlags::POSITION_VISIBILITY_CHECK) }
+
+    /// pyro: the fit test of `position-try-fallbacks` runs in the out-of-flow pass's axes, which a
+    /// vertical container's writing mode transposes (`oof_anchor_insets`, `oof_position_area`): its
+    /// physical scroll offset is mapped the same way, or a horizontal scroll moves the box along the
+    /// block axis (WPT `anchor-scroll-position-try-007` to `-010`).
+    fn position_try_scroll_offset_in_layout_axes(&self, candidate: NodeId, container: NodeId) -> taffy::Point<f32> {
+        use stylo_taffy::WritingModeExt;
+        let offset = self.position_try_scroll_offset(candidate, container);
+        self.node_from_id(container).primary_styles().map_or(offset, |style| style.writing_mode.logical_point(offset))
+    }
 
     fn position_try_scroll_offset(&self, candidate: NodeId, container: NodeId) -> taffy::Point<f32> {
         let node = self.node_from_id(container);
@@ -3579,6 +3662,14 @@ impl taffy::LayoutBlockContainer for LayoutPassState<'_> {
             }
             let box_ = style.get_box();
             if box_.overflow_x.is_scrollable() || box_.overflow_y.is_scrollable() {
+                return false;
+            }
+            // pyro: a box that is, or sits in, an unbreakable chain (`break-inside: avoid`) breaks
+            // nowhere while it fits a column, so it aligns its content as in any block (css-align-3
+            // § 5.1 applies per fragment; WPT css-align `blocks/align-content-block-002..011`).
+            // One taller than the column would still be cut: the cut is at the column end, the
+            // alignment stays that of the whole box.
+            if super::layout::multicol::avoids_column_break_inside(&style) {
                 return false;
             }
             use style::values::specified::box_::DisplayInside;

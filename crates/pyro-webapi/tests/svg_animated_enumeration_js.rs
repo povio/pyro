@@ -763,6 +763,8 @@ fn range_slider_drags_along_its_inline_axis() {
 /// none; constraints are still checked.
 #[test]
 fn media_devices_list_no_device() {
+    // (The switch is process-wide, and the camera element's tests turn it on.)
+    let _off = crate::support::FakeMediaDevices::set(false);
     let env = Env::new("https://media.test/");
     assert_eq!(
         env.eval(
@@ -780,6 +782,60 @@ fn media_devices_list_no_device() {
     );
     env.until("globalThis.mediaDone !== undefined");
     assert_eq!(env.eval("mediaDone"), "true|true|[object MediaDevices]|[]|NotFoundError|TypeError|function|true");
+}
+
+/// With the embedder's fake devices: one entry per kind without identifying data before any capture, and a
+/// getUserMedia() that does not read the page's `performance` (this window has none, as a page may have deleted
+/// or replaced its own: the module's clock is the document's, read natively) and then lists the camera by id.
+#[test]
+fn media_devices_with_the_fake_devices_list_per_kind_and_capture() {
+    let _on = crate::support::FakeMediaDevices::set(true);
+    let env = Env::new("https://media.test/");
+    assert_eq!(
+        env.eval(
+            r#"(async () => {
+              const md = navigator.mediaDevices;
+              const out = [typeof performance];
+              const before = await md.enumerateDevices();
+              out.push(before.map((d) => d.kind + ':' + JSON.stringify(d.deviceId)).join(','));
+              const stream = await md.getUserMedia({ video: true });
+              out.push(stream.getVideoTracks().length, stream.getVideoTracks()[0].readyState);
+              out.push((await md.enumerateDevices()).filter((d) => d.kind === 'videoinput').length);
+              globalThis.fakeDone = out.join("|");
+            })(), "started""#
+        ),
+        "started"
+    );
+    env.until("globalThis.fakeDone !== undefined");
+    assert_eq!(
+        env.eval("fakeDone"),
+        "undefined|videoinput:\"\",audioinput:\"\",audiooutput:\"\"|1|live|2"
+    );
+}
+
+/// getDisplayMedia(): no user activation is an InvalidStateError; with one but without the embedder's
+/// fake-device switch (the stand-in for a user accepting the picker; off here, as in a normal run) the
+/// request is declined with NotAllowedError, and the activation is spent either way it got that far.
+#[test]
+fn get_display_media_needs_activation_and_the_embedder_switch() {
+    let _off = crate::support::FakeMediaDevices::set(false);
+    let env = Env::new("https://display.test/");
+    let call = r#"(async () => {
+        const out = [];
+        out.push(await navigator.mediaDevices.getDisplayMedia({ video: true }).then(() => "ok", (e) => e.name));
+        globalThis.displayDone = out.join("|");
+    })(), "started""#;
+    assert_eq!(env.eval(call), "started");
+    env.until("globalThis.displayDone !== undefined");
+    assert_eq!(env.eval("displayDone"), "InvalidStateError");
+    env.eval("globalThis.displayDone = undefined; 1");
+    // (Transient activation is the user's input, not `notify_user_activation`'s, which is the sticky one an
+    // automation's `userGesture` gives: Screen Capture asks for the transient one, so this is a trusted press.)
+    let press = pyro_webapi::input::MouseInput { x: 5.0, y: 5.0, button: pyro_webapi::input::MouseButton::Left, buttons: 1, click_count: 1, ..Default::default() };
+    pyro_webapi::input::dispatch_mouse(&env.page, pyro_webapi::input::MouseKind::Pressed, &press).unwrap();
+    assert_eq!(env.eval(call), "started");
+    env.until("globalThis.displayDone !== undefined");
+    assert_eq!(env.eval("displayDone"), "NotAllowedError");
 }
 
 /// A class change on an element above a `:has()` anchor restyles the anchor when a complex selector

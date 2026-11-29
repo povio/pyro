@@ -160,11 +160,27 @@ impl fmt::Display for ServoRestyleDamage {
     }
 }
 
+/// The `k` of each corner's `corner-shape` (`superellipse(k)`), top-left first.
+fn corner_shapes(style: &ComputedValues) -> [f32; 4] {
+    let border = style.get_border();
+    [
+        border.corner_top_left_shape.k,
+        border.corner_top_right_shape.k,
+        border.corner_bottom_right_shape.k,
+        border.corner_bottom_left_shape.k,
+    ]
+}
+
 fn augmented_restyle_damage_rebuild_box(old: &ComputedValues, new: &ComputedValues) -> bool {
     let old_box = old.get_box();
     let new_box = new.get_box();
     restyle_damage_rebuild_box(old, new)
         || old_box.original_display != new_box.original_display
+        // pyro: `shape-outside: <box>` is the box's contour, corner shapes included: a float
+        // whose corners change shape wraps its neighbours' lines anew (`corner-shape` is `paint`
+        // damage otherwise).
+        || (!matches!(new_box.shape_outside, crate::values::computed::basic_shape::ShapeOutside::None)
+            && corner_shapes(old) != corner_shapes(new))
         || old_box.has_transform_or_perspective() != new_box.has_transform_or_perspective()
         || old.get_effects().filter.0.is_empty() != new.get_effects().filter.0.is_empty()
         // pyro: a `backdrop-filter` makes a containing block for fixed boxes, as a

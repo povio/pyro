@@ -13,7 +13,7 @@ impl JsClass for UserActivation {
     type Data = Rc<PageDom>;
     type Parent = NoParent;
     fn define(def: &mut ClassDef<Self>) {
-        def.getter("hasBeenActive", |s, p| Ok(s.boolean(p.has_sticky_activation())));
+        def.getter("hasBeenActive", |s, p| Ok(s.boolean(p.has_dom_sticky_activation())));
         def.getter("isActive", |s, p| Ok(s.boolean(p.has_transient_activation())));
     }
 }

@@ -42,6 +42,37 @@ fn transform_to_srgb(icc: &[u8]) -> Option<Transform> {
     (!identity).then_some(transform)
 }
 
+/// The ICC profile standing for a PNG's `cICP` chunk (PNG 3rd ed. § 11.3.2.5), `None` when the file has none or
+/// its colour space is sRGB already or one this does not convert. cICP takes precedence over `iCCP`. Only the
+/// RGB, full-range forms are read (matrix coefficients 0, full range 1): Display P3 (primaries 12) and
+/// BT.2020 (primaries 9) with an sRGB / BT.709-family transfer.
+pub fn png_cicp_profile(png: &[u8]) -> Option<Vec<u8>> {
+    let mut rest = png.strip_prefix(b"\x89PNG\r\n\x1a\n")?;
+    // The chunk must come before the first IDAT.
+    while rest.len() >= 12 {
+        let length = u32::from_be_bytes(rest[..4].try_into().ok()?) as usize;
+        let kind = &rest[4..8];
+        if kind == b"IDAT" {
+            return None;
+        }
+        let data = rest.get(8..8usize.checked_add(length)?)?;
+        if kind == b"cICP" {
+            let &[primaries, transfer, matrix, range] = data else { return None };
+            if matrix != 0 || range != 1 {
+                return None;
+            }
+            let profile = match (primaries, transfer) {
+                (12, 13 | 1 | 6) => ColorProfile::new_display_p3(),
+                (9, 1 | 6 | 14 | 15) => ColorProfile::new_bt2020(),
+                _ => return None,
+            };
+            return profile.encode().ok();
+        }
+        rest = rest.get(12usize.checked_add(length)?..)?;
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -62,6 +93,21 @@ mod tests {
         to_srgb(&swapped, &mut pixels);
         assert!(pixels[0] <= 1 && pixels[1].abs_diff(0x99) <= 1 && pixels[2] <= 1, "{pixels:?}");
         assert_eq!(pixels[3], 255, "alpha stays");
+
+        // A PNG with a cICP chunk (Display P3, full range) converts like the P3 profile; another colour space,
+        // a missing chunk or a chunk after the image data does not.
+        let chunk = |kind: &[u8; 4], data: &[u8]| {
+            let mut out = (data.len() as u32).to_be_bytes().to_vec();
+            out.extend_from_slice(kind);
+            out.extend_from_slice(data);
+            out.extend_from_slice(&[0; 4]);
+            out
+        };
+        let png = |chunks: Vec<Vec<u8>>| [b"\x89PNG\r\n\x1a\n".to_vec(), chunks.concat()].concat();
+        assert!(png_cicp_profile(&png(vec![chunk(b"IHDR", &[0; 13]), chunk(b"cICP", &[12, 13, 0, 1])])).is_some());
+        assert!(png_cicp_profile(&png(vec![chunk(b"cICP", &[1, 13, 0, 1])])).is_none());
+        assert!(png_cicp_profile(&png(vec![chunk(b"IDAT", &[0]), chunk(b"cICP", &[12, 13, 0, 1])])).is_none());
+        assert!(png_cicp_profile(b"not a png").is_none());
 
         // Not a profile: the pixels stay.
         let mut pixels = original.clone();

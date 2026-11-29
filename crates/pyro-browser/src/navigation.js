@@ -1,22 +1,27 @@
 // The Navigation API (`window.navigation`) for one realm, made on its first
 // use. `native` reaches the frame's session history (nav.rs):
 //   watch(hook): hook('navigate', type, url, hashChange, cancelable,
-//     canIntercept, destinationKey, formData, sourceElement, userInitiated, sameDocument) fires
+//     canIntercept, destinationKey, formData, sourceElement, userInitiated, sameDocument,
+//     downloadRequest) fires
 //     `navigate` for a navigation the
 //     page started some other way (link, location, history, traversal) and
 //     returns 'proceed', 'cancel' or 'intercept'; hook('commit', type) follows
 //     once it committed in this document.
 //   entries() -> [currentIndex, [key, id, url, sameDocument, stateJSON]...]
 //   resolve(url) -> absolute URL (SyntaxError otherwise)
-//   navigate(url, replace, stateJSON) -> whether it stayed in the document
+//   navigate(url, replace, stateJSON, explicitPush) -> whether it stayed in the document (explicitPush: history
+//     "push" was asked for, so a cross-document load of the document's own URL is still a push)
 //   commit(url, type, stateJSON): an intercepted navigation's commit
 //     (JS drives the commit of a navigation with a `precommitHandler`: its `navigate` hook
 //     answers 'cancel' so that nothing happens natively, and this commits when the handlers
 //     fulfilled; a traversal is queued again with traverse(key) and its hook answers 'intercept')
-//   hook('stop') follows window.stop().
+//   hook('stop') follows window.stop(); hook('detach') the removal of the document's frame (the
+//     document is still fully active).
 //   disabled() -> HTML "has entries and events disabled" (initial about:blank, opaque origin);
 //   opaque(); initialBlank(); inUnload() -> the document is being unloaded.
 //   dispatchTrusted(target, event): delivers an event of this script's making as a trusted one.
+//   cancelEvent(event): sets the event's canceled flag, cancelable or not.
+//   resetFocusStart(): the sequential focus navigation starting point goes back to the document's start.
 //   reload(); traverse(key) -> 'missing' | 'current' | 'queued';
 //   updateState(stateJSON, entryId?); reportException(error);
 //   activation() -> null | [type, entryKey, entryId, entryUrl, null | [key, id, url, stateJSON]].
@@ -31,6 +36,7 @@
   const EventC = Event;
   const ErrorEventC = ErrorEvent;
   const HTMLElementC = HTMLElement;
+  const querySelectorAllF = document.querySelectorAll;
   const AbortControllerC = AbortController;
   const DOMExceptionC = DOMException;
   const PromiseC = Promise;
@@ -369,6 +375,11 @@
     get from() {
       return transitionData.get(this).from;
     }
+    // HTML NavigationTransition `committed`: fulfills once the navigation committed, rejects when it
+    // was aborted before.
+    get committed() {
+      return transitionData.get(this).committed;
+    }
     get finished() {
       return transitionData.get(this).finished;
     }
@@ -422,12 +433,27 @@
   const resetFocus = (o) => {
     if (o.handlers.length === 0 || o.event.focusReset === 'manual' || !native.active()) return;
     const active = document.activeElement;
-    if (focusEpoch !== o.focusEpoch || active !== o.focused || active === null || active === document.body || active === document.documentElement) return;
+    if (focusEpoch !== o.focusEpoch || active !== o.focused) return;
+    // HTML "potentially reset the focus": the document's first autofocus element that can take focus
+    // (the autofocus candidates, whatever the document's autofocus processed flag says) gets it;
+    // else the focus goes back to the document and the sequential focus navigation starting point
+    // is reset, so that a Tab starts from the top of the document.
+    for (const el of querySelectorAllF.call(document, '[autofocus]')) {
+      if (el.closest('dialog') !== null) continue;
+      try {
+        el.focus();
+      } catch (e) {
+        continue;
+      }
+      if (document.activeElement === el) return;
+    }
+    if (active === null || active === document.body || active === document.documentElement) return;
     try {
       HTMLElementC.prototype.blur.call(active);
     } catch (e) {
       // Not an HTMLElement (an SVG element): left focused.
     }
+    native.resetFocusStart();
   };
   // The ErrorEvent's message, as the console shows an uncaught throw ("TypeError: a message").
   const errorMessage = (error) => {
@@ -442,6 +468,9 @@
   };
   const fail = (o, error, resetsFocus, quiet) => {
     if (ongoing === o) ongoing = null;
+    // HTML "abort the ongoing navigation": a navigate event still being dispatched is canceled (its
+    // canceled flag is set whether or not it is cancelable), so the navigation it announced never starts.
+    if (o.event.dispatching) native.cancelEvent(o.eventObject);
     o.pending = false;
     o.event.interception = 'finished';
     if (resetsFocus === true) resetFocus(o);
@@ -458,6 +487,7 @@
       o.result.finished.reject(error);
     }
     if (o.transition !== null) {
+      o.transitionCommitted.reject(error);
       o.transitionFinished.reject(error);
       if (transition === o.transition) transition = null;
     }
@@ -582,7 +612,7 @@
     }
   };
 
-  const fireNavigate = (type, url, hashChange, cancelable, canIntercept, key, result, info, state, formData, sourceElement, userInitiated, sameDocument) => {
+  const fireNavigate = (type, url, hashChange, cancelable, canIntercept, key, result, info, state, formData, sourceElement, userInitiated, sameDocument, downloadRequest = null) => {
     // A `navigateerror` listener may start a navigation of its own, which this one aborts in turn.
     while (ongoing !== null) fail(ongoing, abortError('The navigation was aborted by a new navigation.'));
     const from = current();
@@ -604,17 +634,20 @@
     } else {
       // A reload's destination state is the current entry's unless the page gave one.
       if (type === 'reload' && state === undefined && from !== null) state = entryData.get(from).row.state;
+      // HTML "navigate to a fragment" (a link or `location`, not a navigation.navigate() call or the
+      // history API): the destination carries the current entry's Navigation API state over.
+      if (hashChange && result === null && state === undefined && from !== null) state = entryData.get(from).row.state;
       destination = new NavigationDestination(token, { url, key: '', id: '', index: -1, sameDocument, state });
     }
     const controller = new AbortControllerC();
     const event = new NavigateEvent('navigate', {
       navigationType: type, destination, canIntercept, userInitiated, hashChange, signal: controller.signal,
-      info, cancelable, formData, sourceElement,
+      info, cancelable, formData, sourceElement, downloadRequest,
     });
     const d = eventData.get(event);
     d.trusted = true;
     const o = {
-      type, from, result, controller, handlers: [], transition: null, transitionFinished: null, state, event: d, href: location.href, focused: document.activeElement, focusEpoch,
+      type, from, result, controller, handlers: [], transition: null, transitionFinished: null, transitionCommitted: null, state, event: d, eventObject: event, href: location.href, focused: document.activeElement, focusEpoch,
       // A navigation with precommit handlers: not committed while `pending`; `url`, `type` and `commitState` can be redirected.
       precommit: [], pending: false, url, key, commitState: state, transitionData: null,
     };
@@ -631,15 +664,18 @@
       if (ongoing === o) fail(o, abortError('The navigation was aborted because the document is no longer active.'), false, true);
       return 'cancel';
     }
-    if (ongoing !== o) return 'proceed';
-    if (event.defaultPrevented && cancelable) {
-      fail(o, abortError('Navigation was aborted'));
+    // HTML "inner navigate event firing": a canceled event (a listener's preventDefault(), or an abort
+    // during dispatch: a nested navigation, window.stop()) cancels the navigation.
+    if (event.defaultPrevented) {
+      if (ongoing === o) fail(o, abortError('Navigation was aborted'));
       return 'cancel';
     }
+    if (ongoing !== o) return 'proceed';
     if (d.handlers.length > 0) {
       o.handlers = d.handlers;
       o.transitionFinished = deferred();
-      o.transitionData = { navigationType: type, from, finished: o.transitionFinished.promise };
+      o.transitionCommitted = deferred();
+      o.transitionData = { navigationType: type, from, committed: o.transitionCommitted.promise, finished: o.transitionFinished.promise };
       o.transition = new NavigationTransition(token, o.transitionData);
       transition = o.transition;
       if (d.precommit.length > 0) {
@@ -649,6 +685,9 @@
       }
       return 'intercept';
     }
+    // A download (`<a download>`) is not a navigation that commits or fails: once its event was not
+    // canceled or intercepted, nothing is ongoing, and neither `navigatesuccess` nor `navigateerror` follows.
+    if (downloadRequest !== null && ongoing === o) ongoing = null;
     return 'proceed';
   };
 
@@ -657,12 +696,20 @@
     const entry = current();
     const from = o !== null && o.from !== null ? o.from : lastEntry;
     lastEntry = entry;
+    // The navigation committed: `committed` (and `transition.committed`) fulfill before any listener
+    // runs, so a navigation a `currententrychange` or `dispose` listener starts aborts this one's
+    // `finished` only (WPT intercept-and-navigate, dispose-same-document-navigate-during).
+    if (o !== null) {
+      if (o.result !== null) o.result.committed.resolve(entry);
+      if (o.transitionCommitted !== null) o.transitionCommitted.resolve();
+    }
     if (from !== null) {
       dispatch(navigation, new NavigationCurrentEntryChangeEvent('currententrychange', { navigationType: type, from }));
     }
     flushDisposals();
     if (o === null) return;
-    if (o.result !== null) o.result.committed.resolve(entry);
+    // A listener started another navigation: this one is aborted, its handlers never run.
+    if (ongoing !== o) return;
     if (o.handlers.length > 0) {
       o.event.interception = 'committed';
       o.event.scrollAtCommit = native.viewportScroll();
@@ -720,7 +767,7 @@
     }
   };
 
-  native.watch((kind, a, b, c, d, e, f, formData, sourceElement, userInitiated, sameDocument) => {
+  native.watch((kind, a, b, c, d, e, f, formData, sourceElement, userInitiated, sameDocument, downloadRequest) => {
     if (kind === 'navigate') {
       // The queued-again traversal of a navigation whose precommit handlers fulfilled: it commits.
       if (resume !== null && a === 'traverse' && f === resume.key) {
@@ -728,7 +775,7 @@
         resume = null;
         if (ongoing === r.o) return 'intercept';
       }
-      const decision = fireNavigate(a, b, c, d, e, f, null, undefined, undefined, formData, sourceElement, userInitiated, sameDocument);
+      const decision = fireNavigate(a, b, c, d, e, f, null, undefined, undefined, formData, sourceElement, userInitiated, sameDocument, downloadRequest ?? null);
       // Nothing happens natively until the precommit handlers fulfilled: the navigation is
       // canceled there and committed from `commitDeferred`.
       if (decision === 'defer') {
@@ -738,13 +785,20 @@
       return decision;
     }
     if (kind === 'commit') onCommit(a);
-    // HTML "stop loading": a navigation still before its commit is aborted.
-    if (kind === 'stop' && ongoing !== null && ongoing.pending) fail(ongoing, abortError('The navigation was aborted by window.stop().'));
+    // HTML "stop loading" -> "inform the navigation API about aborting navigation": the ongoing
+    // navigate event is aborted (its signal, `navigateerror`, the method promises still pending), be it
+    // a cross-document navigation that has not left yet, a navigation with precommit handlers, or an
+    // intercepted one whose handlers are still running. A committed one's `committed` stays fulfilled.
+    if (kind === 'stop' && ongoing !== null) fail(ongoing, abortError('The navigation was aborted by window.stop().'));
+    // HTML "destroy a child navigable" (its container was removed): the same abort, run while the
+    // document is still fully active so that the signal's `abort` listeners and handlers run (as in
+    // Chrome); nothing else fires in a document that is going away.
+    if (kind === 'detach' && ongoing !== null) fail(ongoing, abortError('The navigation was aborted because the document is no longer active.'), false, true);
     return undefined;
   });
 
   // Navigations this script starts: the event first, then the commit.
-  const start = (type, url, info, state) => {
+  const start = (type, url, info, state, explicitPush = false) => {
     const result = newResult();
     const target = new URLC(url);
     const here = new URLC(location.href);
@@ -763,7 +817,7 @@
       onCommit(type);
     } else if (type === 'reload') {
       native.reload();
-    } else if (native.navigate(url, type === 'replace', state)) {
+    } else if (native.navigate(url, type === 'replace', state, explicitPush)) {
       onCommit(type);
     }
     return apiResult(result);
@@ -893,7 +947,7 @@
         native.navigate(target, replace, state);
         return never();
       }
-      return start(replace ? 'replace' : 'push', target, options.info, state);
+      return start(replace ? 'replace' : 'push', target, options.info, state, history === 'push');
     }
     reload(options) {
       options = options ?? {};

@@ -353,6 +353,7 @@ impl Browser {
                     eagerness: Eagerness::Immediate,
                     referrer_policy: rule.referrer_policy.or(link.referrer_policy),
                     tag: document_rule.tag.clone(),
+                    set_tag: document_rule.set_tag.clone(),
                     requires: rule.requires.clone(),
                     expects_no_vary_search: rule.expects_no_vary_search.clone(),
                     target_hint: rule.target_hint,
@@ -367,6 +368,7 @@ impl Browser {
     pub(crate) fn document_rules_after_task(&mut self) {
         // The prefetches of a document that went away (or expired) stop being usable and are freed.
         self.sweep_prefetches();
+        self.sweep_prerenders();
         let pages: Vec<PageId> = self.pages.iter().filter(|p| has_document_rule(&p.document.speculation)).map(|p| p.id).collect();
         if pages.is_empty() && self.document_rules.docs.is_empty() {
             return;

@@ -117,7 +117,7 @@ process.on('uncaughtException', (e) => { console.error(e); process.exit(1); });
 process.on('unhandledRejection', (e) => { console.error(e); process.exit(1); });
 if (!BASE && WPTSERVE) {
   wptserve = await startWptserve(WPT);
-  proxy = await startProxy();
+  proxy = await startProxy({ defaultHttps: wptserve.ports.https });
   BASE = wptserve.base;
   wptserve.onExit((code) => serverLost(`(wptserve) exited (${code}); log: ${wptserve.logFile}`));
   // Liveness: this run's token over http every 10 s; three misses in a row (about 30 s and more) end the run.
@@ -207,7 +207,7 @@ async function startBrowser() {
   child = spawn(BIN, ['serve', '--host', '127.0.0.1', '--port', String(port), '--log-level', 'error', '--load-resources', 'stylesheet', '--load-resources', 'iframe', '--cdp-max-connections', '64'],
     // PYRO_PARENT_PID: the browser exits with this runner however it ends. It runs in a process group of its own, so a
     // runner killed with its CI job (a cancelled or superseded run) left it serving on the self-hosted machine.
-    { stdio: KIND === 'crashtest' ? ['ignore', 'ignore', 'pipe'] : 'ignore', detached: true, env: { ...process.env, LIGHTPANDA_DISABLE_TELEMETRY: 'true', PYRO_PARENT_PID: String(process.pid), PYRO_FAKE_MEDIA_DEVICES: '1' /* Chrome's WPT runs use --use-fake-device-for-media-stream */, ...(RENDERS ? reftestEnv(WPT) : testharnessEnv(WPT)), ...(KIND === 'crashtest' ? { RUST_BACKTRACE: process.env.RUST_BACKTRACE ?? '0' } : {}) } });
+    { stdio: KIND === 'crashtest' ? ['ignore', 'ignore', 'pipe'] : 'ignore', detached: true, env: { ...process.env, LIGHTPANDA_DISABLE_TELEMETRY: 'true', PYRO_PARENT_PID: String(process.pid), PYRO_FAKE_MEDIA_DEVICES: '1' /* Chrome's WPT runs use --use-fake-device-for-media-stream */, PYRO_TEST_APIS: '1' /* the spec test APIs (navigator.usb.test): the stand-in for Chrome's --enable-blink-features=MojoJS,MojoJSTest */, ...(RENDERS ? reftestEnv(WPT) : testharnessEnv(WPT)), ...(KIND === 'crashtest' ? { RUST_BACKTRACE: process.env.RUST_BACKTRACE ?? '0' } : {}) } });
   if (child.stderr) watchStderr(child.stderr);
   for (let i = 0; i < 1000; i++) {
     try { const r = await fetch(`http://127.0.0.1:${port}/json/version`); if (r.ok) { endpoint = `http://127.0.0.1:${port}`; return; } } catch {}

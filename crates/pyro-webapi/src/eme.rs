@@ -149,6 +149,16 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         })?
         .value(),
     )?;
+    // The document's permissions policy lets it use the "encrypted-media" feature (default allowlist 'self':
+    // a cross-origin frame needs `allow`); a refusal is also reported as a policy violation.
+    native.set_atom(
+        "policy",
+        s.function("policy", |s, _, _| {
+            let page = crate::target::page_of(s)?;
+            Ok(s.boolean(crate::permissions_policy::check_feature(s, &page, "encrypted-media")))
+        })?
+        .value(),
+    )?;
     native.set_atom(
         "makeStore",
         s.function("makeStore", |s, _, _| {

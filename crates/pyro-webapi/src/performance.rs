@@ -38,6 +38,33 @@ pub struct PerformanceEntryData {
     pub paint_time: Option<f64>,
     /// A `paint` entry's `presentationTime`; `None` reads as null.
     pub presentation_time: Option<f64>,
+    /// `PerformanceEntry.navigationId`: the navigation (hard or soft) the entry was made in; 0 is
+    /// "absent" (a worker's entries).
+    pub navigation_id: u64,
+}
+
+thread_local! {
+    /// The `navigationId` [`PerformanceEntryData::new`] gives the entries it makes: set by
+    /// [`with_navigation_id`] around the wrapping of an entry the timeline queued, so a module's
+    /// `TimelineEntry::wrap` needs no knowledge of it. 0 everywhere else.
+    static WRAP_NAVIGATION_ID: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Runs `f` with `id` as the `navigationId` of the entries it makes through `PerformanceEntryData::new`.
+pub(crate) fn with_navigation_id<R>(id: u64, f: impl FnOnce() -> R) -> R {
+    let previous = WRAP_NAVIGATION_ID.with(|c| c.replace(id));
+    let result = f();
+    WRAP_NAVIGATION_ID.with(|c| c.set(previous));
+    result
+}
+
+/// The `navigationId` an entry made now in `s`'s realm has: the document's current one; 0 in a
+/// worker ("0 indicates the absence of a navigation id").
+pub(crate) fn current_navigation_id(s: &Scope<'_>) -> u64 {
+    if crate::worker_scope::is_worker(s) {
+        return 0;
+    }
+    crate::target::page_of(s).map_or(0, |page| page.timeline().navigation_id())
 }
 
 impl PerformanceEntryData {
@@ -52,6 +79,7 @@ impl PerformanceEntryData {
             resource: None,
             paint_time: None,
             presentation_time: None,
+            navigation_id: WRAP_NAVIGATION_ID.with(|c| c.get()),
         }
     }
     /// The fetch phases: a resource entry's, or the navigation entry's
@@ -70,6 +98,7 @@ pub fn resource_object<'s>(s: &Scope<'s>, entry: Rc<ResourceEntry>) -> JsResult<
     }
     let mut data = PerformanceEntryData::new("", "resource", entry.start, entry.duration());
     data.name = entry.name.clone();
+    data.navigation_id = current_navigation_id(s);
     data.resource = Some(entry);
     Ok(s.wrap::<PerformanceResourceTiming>(data, Some(key))?.value())
 }
@@ -92,6 +121,8 @@ pub struct NavigationValues {
     pub nav_type: &'static str,
     pub unload_start: f64,
     pub unload_end: f64,
+    /// `activationStart`: when a prerendered document was activated (0 for any other).
+    pub activation_start: f64,
     /// The document's fetch (`None`: none, as for a document without one).
     pub fetch: Option<Rc<ResourceEntry>>,
 }
@@ -107,6 +138,7 @@ impl NavigationValues {
         nav_type: "navigate",
         unload_start: 0.0,
         unload_end: 0.0,
+        activation_start: 0.0,
         fetch: None,
     };
 }
@@ -117,6 +149,7 @@ fn entry_json<'s>(s: &Scope<'s>, e: &PerformanceEntryData, detail: bool) -> JsRe
     o.set("entryType", s.string(e.entry_type))?;
     o.set("startTime", s.number(e.start))?;
     o.set("duration", s.number(e.duration))?;
+    o.set("navigationId", s.number(e.navigation_id as f64))?;
     if detail {
         o.set("detail", e.detail.as_ref().map_or(s.null(), |d| d.get(s)))?;
     }
@@ -145,7 +178,9 @@ fn entry_json<'s>(s: &Scope<'s>, e: &PerformanceEntryData, detail: bool) -> JsRe
         o.set("redirectCount", s.number(redirect_count(n)))?;
         // Pyro has no back/forward cache: a document is never "not restored".
         o.set("notRestoredReasons", s.null())?;
-        o.set("confidence", confidence_json(s)?)?;
+        // The default toJSON operation reads the attribute: the [SameObject] PerformanceTimingConfidence itself
+        // (idlharness: "instanceof PerformanceTimingConfidence"); JSON.stringify then calls its own toJSON.
+        o.set("confidence", confidence(s)?)?;
     }
     Ok(o.value())
 }
@@ -219,8 +254,8 @@ pub fn navigation_fields(n: &NavigationValues) -> [(&'static str, f64); 10] {
         ("domComplete", n.dom_complete),
         ("loadEventStart", n.load_start),
         ("loadEventEnd", n.load_end),
-        ("activationStart", 0.0),
-        ("criticalCHRestart", 0.0),
+        ("activationStart", n.activation_start),
+        ("criticalCHRestart", n.fetch.as_ref().map_or(0.0, |f| f.critical_ch_restart)),
     ]
 }
 
@@ -236,6 +271,7 @@ impl JsClass for PerformanceEntry {
         def.getter("entryType", |s, e| Ok(s.string(e.entry_type)));
         def.getter("startTime", |s, e| Ok(s.number(e.start)));
         def.getter("duration", |s, e| Ok(s.number(e.duration)));
+        def.getter("navigationId", |s, e| Ok(s.number(e.navigation_id as f64)));
         def.method("toJSON", 0, |s, e, _a| entry_json(s, e, false));
     }
 }
@@ -254,6 +290,7 @@ impl JsClass for PerformancePaintTiming {
         // `startTime` is the paint time).
         def.getter("paintTime", |s, e| Ok(s.number(e.paint_time.unwrap_or(e.start))));
         def.getter("presentationTime", |s, e| Ok(e.presentation_time.map_or(s.null(), |t| s.number(t))));
+        def.method("toJSON", 0, |s, e, _a| entry_json(s, e, false));
     }
 }
 
@@ -425,6 +462,7 @@ pub fn mark_data<'s>(s: &Scope<'s>, name: &str, options: Value<'s>, now: f64) ->
         resource: None,
         paint_time: None,
         presentation_time: None,
+        navigation_id: current_navigation_id(s),
     })
 }
 
@@ -569,6 +607,7 @@ impl UserTiming {
             resource: None,
             paint_time: None,
             presentation_time: None,
+            navigation_id: current_navigation_id(s),
         };
         let object = s.wrap::<PerformanceMeasure>(data, None)?.value();
         self.entries.borrow_mut().push(UserEntry {
@@ -693,6 +732,15 @@ pub fn observer_module<'s>(
         Ok(s.undefined())
     })?;
     natives.set_atom("reportException", report.value())?;
+    // Soft Navigations' task attribution (`pyro_runtime::ambient`): an observer remembers the attribution it
+    // began observing under and its callback runs under it.
+    let ambient = s.function("ambient", |s, _this, _a| Ok(s.number(pyro_runtime::ambient() as f64)))?;
+    natives.set_atom("ambient", ambient.value())?;
+    let set_ambient = s.function("setAmbient", |s, _this, a| {
+        pyro_runtime::set_ambient(a.get(0).to_number()? as u64);
+        Ok(s.undefined())
+    })?;
+    natives.set_atom("setAmbient", set_ambient.value())?;
     let page_rc = page.clone();
     let page = Rc::downgrade(page);
     let dropped = s.function("droppedResources", move |s, _this, _a| {

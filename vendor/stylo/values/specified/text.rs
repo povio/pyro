@@ -33,7 +33,7 @@ impl Parse for TextFit {
         use crate::values::generics::text::{TextFitKind, TextFitTarget};
         let kind = TextFitKind::parse(input)?;
         let target = input
-            .try_parse(TextFitTarget::parse)
+            .try_parse(TextFitTarget::parse_keyword)
             .unwrap_or(TextFitTarget::Consistent);
         let limit = input
             .try_parse(|i| crate::values::specified::Percentage::parse_non_negative(context, i))

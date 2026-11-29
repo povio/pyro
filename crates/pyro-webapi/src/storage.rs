@@ -263,9 +263,38 @@ impl StorageNamespace {
     /// domain): Web Storage, IndexedDB databases no connection holds, Cache Storage, the origin private
     /// file system and named storage buckets. Returns whether anything was there.
     pub fn clear_site(&self, site: &str) -> bool {
+        self.clear_matching(
+            |origin| crate::bounce_tracking::site_of_url(origin).as_deref() == Some(site),
+            |namespace| {
+                namespace.indexed_db.clear_site(site)
+                    | namespace.caches.clear_site(site)
+                    | namespace.opfs.clear_site(site)
+                    | namespace.buckets.delete_site(site)
+            },
+        )
+    }
+
+    /// `Clear-Site-Data: "storage"` (https://w3c.github.io/webappsec-clear-site-data/#clear-storage): removes
+    /// everything the one origin `origin` (serialized) stored here: Web Storage, IndexedDB databases no
+    /// connection holds, Cache Storage, the origin private file system and storage buckets (of every top-level
+    /// site it is embedded in). Never another origin's, not even a sibling subdomain's. Returns whether anything
+    /// was there.
+    pub fn clear_origin(&self, origin: &str) -> bool {
+        self.clear_matching(
+            |o| o == origin,
+            |namespace| {
+                namespace.indexed_db.clear_origin(origin)
+                    | namespace.caches.clear_origin(origin)
+                    | namespace.opfs.clear_origin(origin)
+                    | namespace.buckets.delete_origin(origin)
+            },
+        )
+    }
+
+    fn clear_matching(&self, matches: impl Fn(&str) -> bool, backends: impl Fn(&Namespace) -> bool) -> bool {
         let mut cleared = false;
         for (origin, area) in self.0.origins.borrow().iter() {
-            if crate::bounce_tracking::site_of_url(origin).as_deref() != Some(site) {
+            if !matches(&origin[..]) {
                 continue;
             }
             // (An area script is reading right now is left: the run is a task of its own, so none is.)
@@ -275,10 +304,7 @@ impl StorageNamespace {
                 area.bytes = 0;
             }
         }
-        cleared |= self.0.indexed_db.clear_site(site);
-        cleared |= self.0.caches.clear_site(site);
-        cleared |= self.0.opfs.clear_site(site);
-        cleared |= self.0.buckets.delete_site(site);
+        cleared |= backends(&*self.0);
         cleared
     }
 
@@ -374,9 +400,26 @@ fn broadcast(source: &Source, key: Option<String>, old: Option<String>, new: Opt
         } else {
             target.local_storage.borrow().clone()
         };
-        if !ns.same(&namespace) || document_origin(&target).as_deref() != Some(source.origin.as_str()) {
+        if !ns.same(&namespace) {
             continue;
         }
+        // `source.origin` is the storage key: a partitioned frame hears only its own partition's
+        // changes (as `window.localStorage` ones), and a document that took an unpartitioned area
+        // through a `StorageAccessHandle` hears that area's (with the handle's Storage as `storageArea`).
+        let own_key = document_origin(&target).map(|origin| partitioned_key(&target, &origin));
+        let handle_area = target
+            .storage_handles
+            .borrow()
+            .iter()
+            .find(|(session, origin, _)| *session == source.session && *origin == source.origin)
+            .map(|(_, _, area)| *area);
+        let area = if own_key.as_deref() == Some(source.origin.as_str()) {
+            None
+        } else if let Some(area) = handle_area {
+            Some(area)
+        } else {
+            continue;
+        };
         let (key, old, new, url, session) = (key.clone(), old.clone(), new.clone(), url.clone(), source.session);
         let weak = Rc::downgrade(&target);
         target.post_task(Box::new(move || {
@@ -398,7 +441,10 @@ fn broadcast(source: &Source, key: Option<String>, old: Option<String>, new: Opt
                 f.storage_old = old;
                 f.storage_new = new;
                 f.storage_url = url;
-                f.storage_area = Some(crate::event::StorageAreaRef::Window { session });
+                f.storage_area = Some(match area {
+                    Some(area) => crate::event::StorageAreaRef::Handle { session, area },
+                    None => crate::event::StorageAreaRef::Window { session },
+                });
             }
             crate::target::fire(&target, window, &event);
         }));
@@ -517,7 +563,25 @@ pub(crate) fn tuple_origin(s: &Scope<'_>, page: &PageDom) -> Option<String> {
 /// Origin key for origin-partitioned storage; opaque realms must not share a
 /// common "null" bucket, so they get SecurityError.
 pub(crate) fn storage_origin(s: &Scope<'_>, page: &PageDom) -> JsResult<String> {
-    tuple_origin(s, page).ok_or_else(|| JsError::dom("SecurityError", "Storage is unavailable for an opaque origin."))
+    tuple_origin(s, page)
+        .map(|origin| partitioned_key(page, &origin))
+        .ok_or_else(|| JsError::dom("SecurityError", "Storage is unavailable for an opaque origin."))
+}
+
+/// Storage Key (https://storage.spec.whatwg.org/#storage-key; storage partitioning, shipped since
+/// Chrome 115) of a document as the string the storage namespaces key their areas by: the origin
+/// alone for a document with a same-site ancestor chain (it shares the origin's first-party
+/// storage), else `origin^top-level-site`: a cross-site embedded frame (or a frame under one, an
+/// A-B-A embed's inner A) has a storage of its own for each top-level site, never the first-party
+/// one of its origin. (The Storage Access API's handle holds the unpartitioned key.)
+pub(crate) fn partitioned_key(page: &PageDom, origin: &str) -> String {
+    if page.cookie_site_context() == pyro_net::cookies::SiteContext::CrossSite {
+        // (A frame under a top-level document without a site is partitioned under that document.)
+        if let Some(top) = page.embedded_top_site() {
+            return format!("{origin}^{top}");
+        }
+    }
+    origin.to_owned()
 }
 
 /// Per-document ephemeral areas for an opaque-origin document (see module
@@ -559,9 +623,34 @@ impl OpaqueStorage {
     }
 }
 
+/// `StorageAccessHandle.sessionStorage` / `.localStorage` (Storage Access API): the area of the
+/// document's origin in its *unpartitioned* storage key, the one a first-party document of the
+/// origin uses, not the partitioned one `window.localStorage` of a cross-site frame has. Changes
+/// other documents make to it reach this document as `storage` events whose `storageArea` is the
+/// returned object (`broadcast`).
+pub(crate) fn handle_storage<'s>(s: &Scope<'s>, page: &Rc<PageDom>, session: bool) -> JsResult<Value<'s>> {
+    let origin = tuple_origin(s, page)
+        .ok_or_else(|| JsError::dom("SecurityError", "Storage is unavailable for an opaque origin."))?;
+    let namespace = if session { &page.session_storage } else { &page.local_storage };
+    let area = namespace.borrow().area(origin.clone());
+    let id = area.borrow().id;
+    {
+        let mut handles = page.storage_handles.borrow_mut();
+        if !handles.iter().any(|(sess, o, i)| *sess == session && *o == origin && *i == id) {
+            handles.push((session, origin.clone(), id));
+        }
+    }
+    let key = IdentityKey(page.id() | (1 << 56), id);
+    if let Some(object) = s.lookup_identity(key) {
+        return Ok(object.value());
+    }
+    Ok(s.wrap::<Storage>(StorageData(area, Some(Source { page: Rc::downgrade(page), session, origin })), Some(key))?.value())
+}
+
 pub(crate) fn window_storage<'s>(s: &Scope<'s>, page: &Rc<PageDom>, session: bool) -> JsResult<Value<'s>> {
     let (area, source) = match tuple_origin(s, page) {
         Some(origin) => {
+            let origin = partitioned_key(page, &origin);
             let namespace = if session { &page.session_storage } else { &page.local_storage };
             let area = namespace.borrow().area(origin.clone());
             (area, Some(Source { page: Rc::downgrade(page), session, origin }))

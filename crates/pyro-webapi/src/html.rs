@@ -429,6 +429,8 @@ const INPUT_MODE: EnumAttr = EnumAttr {
     missing: "",
     invalid: "",
 };
+/// `virtualkeyboardpolicy` (Virtual Keyboard API, ElementContentEditable): limited to known values, no default.
+const VIRTUAL_KEYBOARD_POLICY: EnumAttr = EnumAttr { keywords: &["auto", "manual"], missing: "", invalid: "" };
 const ENTER_KEY_HINT: EnumAttr =
     EnumAttr { keywords: &["enter", "done", "go", "next", "previous", "search", "send"], missing: "", invalid: "" };
 const ENCTYPE_KEYWORDS: &[&str] = &["application/x-www-form-urlencoded", "multipart/form-data", "text/plain"];
@@ -1460,6 +1462,7 @@ pub(crate) fn wrap_new_html_element<'s>(
 pub(crate) fn define_element_extras(def: &mut ClassDef<Element>) {
     def.method("getBoundingClientRect", 0, |s, n, _a| crate::layout_api::bounding_rect(s, n));
     def.method("getClientRects", 0, |s, n, _a| crate::layout_api::client_rects(s, n));
+    crate::geometry_utils::define(def);
     // The scroll methods return promises (Chrome's `Promise<ScrollResult>`): a bad argument
     // rejects.
     def.promise_method("scrollIntoView", 0, |s, n, a| crate::layout_api::scroll_into_view(s, n, a));
@@ -1740,6 +1743,7 @@ impl JsClass for HtmlElement {
         reflect_str!(def, "accessKey", "accesskey");
         reflect_enum!(def, "inputMode", "inputmode", INPUT_MODE);
         reflect_enum!(def, "enterKeyHint", "enterkeyhint", ENTER_KEY_HINT);
+        reflect_enum!(def, "virtualKeyboardPolicy", "virtualkeyboardpolicy", VIRTUAL_KEYBOARD_POLICY);
         define_nonce(def);
         // `hidden` is (boolean or unrestricted double or DOMString)?: the
         // "until-found" state reads back as that string.
@@ -1934,6 +1938,23 @@ impl JsClass for HtmlElement {
         def.accessor("innerText", crate::layout_api::inner_text, crate::layout_api::set_inner_text);
         def.accessor("outerText", crate::layout_api::inner_text, crate::layout_api::set_outer_text);
         def.getter("offsetParent", crate::layout_api::offset_parent);
+        // CSSOM View (the WPT tests call it as a method).
+        def.method("scrollParent", 0, |s, n, _a| {
+            let page = n.page();
+            crate::animation_events::layout_flush(page, n.id);
+            let parent = {
+                let layout = page.layout();
+                let dom = page.dom.borrow();
+                let doc = dom.node_document(n.id).js()?;
+                let scrolling = if dom.document_data(doc).js()?.quirks == pyro_dom::QuirksMode::Quirks {
+                    dom.body(doc).js()?
+                } else {
+                    dom.document_element(doc).js()?
+                };
+                layout.scroll_parent(&dom, n.id, scrolling)
+            };
+            crate::node::node_value(s, page, parent)
+        });
         def.getter("offsetTop", |s, n| crate::layout_api::metric(s, n, "offsetTop"));
         def.getter("offsetLeft", |s, n| crate::layout_api::metric(s, n, "offsetLeft"));
         def.getter("offsetWidth", |s, n| crate::layout_api::metric(s, n, "offsetWidth"));
@@ -2029,6 +2050,8 @@ simple_class!(HtmlLinkElement, "HTMLLinkElement", HtmlElement, |def| {
     reflect_cors!(def, "crossOrigin", "crossorigin");
     reflect_enum!(def, "referrerPolicy", "referrerpolicy", REFERRER_POLICY);
     reflect_str!(def, "integrity", "integrity");
+    reflect_str!(def, "imageSrcset", "imagesrcset");
+    reflect_str!(def, "imageSizes", "imagesizes");
     reflect_str!(def, "hreflang", "hreflang");
     reflect_str!(def, "charset", "charset");
     reflect_str!(def, "rev", "rev");
@@ -2133,12 +2156,11 @@ simple_class!(HtmlHeadingElement, "HTMLHeadingElement", HtmlElement, |def| {
 });
 
 /// Whether `HTMLScriptElement.supports("speculationrules")` is true: the single support switch of
-/// speculation rules (see `pyro-browser/src/speculation_rules.rs`). `prefetch` rules are implemented
-/// (`pyro-browser/src/prefetch.rs`), prerender is not, and `supports()` cannot say "prefetch only":
-/// pages take a true answer to mean prerender works and wait for a prerendered page that never
-/// comes. So the answer is false and the whole feature is inert (no rule set is processed, nothing
-/// is prefetched) until prerender exists; flipping this constant turns prefetch back on.
-pub const SPECULATION_RULES_SUPPORTED: bool = false;
+/// speculation rules (see `pyro-browser/src/speculation_rules.rs`). `prefetch` rules start real
+/// prefetches (`pyro-browser/src/prefetch.rs`) and `prerender` rules real prerenders with
+/// activation (`pyro-browser/src/prerender.rs`; `document.prerendering` exists), so the answer is
+/// true: `supports()` takes one token and cannot say "prefetch only".
+pub const SPECULATION_RULES_SUPPORTED: bool = true;
 
 /// URL decomposition shared by `<a>` and `<area>` (HTMLHyperlinkElementUtils).
 pub(crate) fn hyperlink_url(dom: &Dom, n: &NodeData, svg: bool) -> JsResult<Option<pyro_net::Url>> {
@@ -3605,6 +3627,8 @@ simple_class!(HtmlIFrameElement, "HTMLIFrameElement", HtmlElement, |def| {
     reflect_str!(def, "allow", "allow");
     // CSP Embedded Enforcement: the policy the frame's documents must accept.
     reflect_str!(def, "csp", "csp");
+    // Connection-Allowlist embedded enforcement: the allowlist the frame's documents must deliver (`pyro-browser` ca_embedded).
+    reflect_str!(def, "connectionAllowlist", "connectionallowlist");
     reflect_str!(def, "width", "width");
     reflect_str!(def, "height", "height");
     reflect_enum!(def, "loading", "loading", LOADING);
@@ -3810,6 +3834,7 @@ simple_class!(HtmlMediaElement, "HTMLMediaElement", HtmlElement, |def| {
     reflect_bool!(def, "loop", "loop");
     reflect_bool!(def, "controls", "controls");
     reflect_bool!(def, "defaultMuted", "muted");
+    reflect_bool!(def, "disableRemotePlayback", "disableremoteplayback");
     reflect_cors!(def, "crossOrigin", "crossorigin");
     reflect_enum!(def, "loading", "loading", LOADING);
     reflect_tokens!(def, "controlsList", "controlslist");
@@ -3833,6 +3858,8 @@ simple_class!(HtmlVideoElement, "HTMLVideoElement", HtmlMediaElement, |def| {
     reflect_ulong!(def, "height", "height", 0);
     reflect_url!(def, "poster", "poster");
     reflect_bool!(def, "playsInline", "playsinline");
+    reflect_bool!(def, "disablePictureInPicture", "disablepictureinpicture");
+    crate::pip::define_video(def);
     def.getter("videoWidth", |s, n| Ok(s.number(f64::from(crate::media::video_size(n).0))));
     def.getter("videoHeight", |s, n| Ok(s.number(f64::from(crate::media::video_size(n).1))));
     crate::media::define_video(def);
@@ -4125,10 +4152,10 @@ simple_class!(HtmlTrackElement, "HTMLTrackElement", HtmlElement, |def| {
 });
 
 // Permission elements (WICG "Page Embedded Permission Control", tentative): `<geolocation>`,
-// `<install>`, `<usermedia>`, `<camera>` and `<microphone>`. Pyro shows no permission prompt, so
-// an element is never valid, has no position, stream or track, and its permission reads
-// "prompt"; the interfaces, their reflected attributes and their event handlers are as Chrome
-// exposes them (WPT html/semantics/permission-element).
+// `<install>`, `<usermedia>`, `<camera>` and `<microphone>`. Pyro shows no permission prompt: a
+// user's click reads the context's permission setting (`permission_element.rs`); the interfaces,
+// their reflected attributes and their event handlers are as Chrome exposes them (WPT
+// html/semantics/permission-element).
 
 /// The element's own event handler IDL attributes (`ontype`), in the element's handler slots
 /// (the content attributes are `handlers::is_handler_attribute`'s permission-element types).
@@ -4145,52 +4172,50 @@ macro_rules! own_handlers {
 }
 
 /// `setConstraints(optional dictionary constraints = {})`: the dictionary converts (undefined,
-/// null or an object); no stream is requested before the element is activated.
-fn set_constraints<'s>(s: &Scope<'s>, a: &Args<'s>, interface: &str) -> JsResult<Value<'s>> {
+/// null or an object); the stream is requested when the user clicks the element.
+fn set_constraints<'s>(s: &Scope<'s>, n: &NodeData, a: &Args<'s>, interface: &str) -> JsResult<Value<'s>> {
     let arg = a.get(0);
     if !arg.is_nullish() && !arg.is_object() {
         return Err(JsError::Type(
             format!("Failed to execute 'setConstraints' on '{interface}': The provided value is not of type 'MediaTrackConstraintSet'.").into(),
         ));
     }
+    crate::permission_element::set_constraints(n.page(), n.id, s, arg);
     Ok(s.undefined())
 }
 
-/// Why a permission element is invalid, as far as Pyro tells: "style_invalid" when a connected
-/// one has an ancestor with a mask (`mask-image`: its look could be disguised, Chromium's
-/// "locking the PEPC style"), else "" (it is never valid either way: no registration).
-fn permission_invalid_reason(page: &PageDom, el: NodeId) -> &'static str {
-    let layout = page.layout();
-    let dom = page.dom.borrow();
-    if !dom.is_connected(el).unwrap_or(false) {
-        return "";
-    }
-    let mut ancestor = dom.parent_element(el).ok().flatten();
-    while let Some(a) = ancestor {
-        let mask = layout.computed_style_value(&dom, a, "mask-image");
-        if !mask.is_empty() && mask != "none" {
-            return "style_invalid";
-        }
-        ancestor = dom.parent_element(a).ok().flatten();
-    }
-    ""
+/// Why a permission element is invalid (`invalidReason`): `permission_element::invalid_reason`.
+pub(crate) fn permission_invalid_reason(page: &PageDom, el: NodeId) -> &'static str {
+    crate::permission_element::invalid_reason(page, el)
 }
 
 /// A permission element became connected (`IframeChange::PermissionElement`): in a task, once
 /// its style is known, an element invalid for its style says so with `validationstatuschange`
 /// (WPT html/semantics/permission-element parent-mask, parent-image-mask).
 pub(crate) fn permission_element_connected(page: &Rc<PageDom>, el: NodeId) {
+    crate::permission_element::connected(page, el);
     let p = page.clone();
     page.post_task(Box::new(move || {
-        if permission_invalid_reason(&p, el) == "style_invalid" {
+        // (What the element looks like and where it is, once laid out, is the first look the
+        // cooldown is measured from; only an invalid style or frame is told at once.)
+        crate::permission_element::observe(&p);
+        let reason = permission_invalid_reason(&p, el);
+        if !reason.is_empty() && !reason.starts_with("intersection") {
             crate::input::fire_simple(&p, el, "validationstatuschange", false, false);
         }
     }));
 }
 
-/// InPagePermissionMixin: never valid (no registration), the permission "prompt".
+/// Whether a permission element is valid now: connected, in a secure context, with no
+/// `invalidReason`.
+fn permission_is_valid(page: &PageDom, el: NodeId) -> bool {
+    crate::permission_element::is_valid(page, el)
+}
+
+/// InPagePermissionMixin: valid while connected and nothing invalidates it (`invalidReason`),
+/// the permission "prompt" (Pyro shows none; a click reads the context's setting).
 fn define_in_page_permission<C: JsClass<Data = NodeData>>(def: &mut ClassDef<C>) {
-    def.getter("isValid", |s, _n| Ok(s.boolean(false)));
+    def.getter("isValid", |s, n| Ok(s.boolean(permission_is_valid(n.page(), n.id))));
     def.getter("invalidReason", |s, n| Ok(s.string(permission_invalid_reason(n.page(), n.id))));
     def.getter("initialPermissionStatus", |s, _n| Ok(s.string("prompt")));
     def.getter("permissionStatus", |s, _n| Ok(s.string("prompt")));
@@ -4208,26 +4233,26 @@ simple_class!(HtmlGeolocationElement, "HTMLGeolocationElement", HtmlElement, |de
 simple_class!(HtmlInstallElement, "HTMLInstallElement", HtmlElement, |def| {
     reflect_url!(def, "manifest", "manifest");
     reflect_url!(def, "manifestId", "manifestid");
-    def.getter("isValid", |s, _n| Ok(s.boolean(false)));
+    def.getter("isValid", |s, n| Ok(s.boolean(permission_is_valid(n.page(), n.id))));
     def.getter("invalidReason", |s, n| Ok(s.string(permission_invalid_reason(n.page(), n.id))));
     own_handlers!(def, ["validationstatuschange"]);
 });
 simple_class!(HtmlUserMediaElement, "HTMLUserMediaElement", HtmlElement, |def| {
     own_handlers!(def, ["stream", "cancel", "error"]);
-    def.getter("stream", |s, _n| Ok(s.null()));
-    def.getter("error", |s, _n| Ok(s.null()));
-    def.method("setConstraints", 0, |s, _n, a| set_constraints(s, &a, "HTMLUserMediaElement"));
+    def.getter("stream", |s, n| Ok(crate::permission_element::read(n.page(), n.id, s, 0)));
+    def.getter("error", |s, n| Ok(crate::permission_element::read(n.page(), n.id, s, 1)));
+    def.method("setConstraints", 0, |s, n, a| set_constraints(s, n, &a, "HTMLUserMediaElement"));
 });
 simple_class!(HtmlCameraElement, "HTMLCameraElement", HtmlElement, |def| {
-    def.getter("track", |s, _n| Ok(s.null()));
-    def.getter("error", |s, _n| Ok(s.null()));
-    def.method("setConstraints", 0, |s, _n, a| set_constraints(s, &a, "HTMLCameraElement"));
+    def.getter("track", |s, n| Ok(crate::permission_element::read(n.page(), n.id, s, 0)));
+    def.getter("error", |s, n| Ok(crate::permission_element::read(n.page(), n.id, s, 1)));
+    def.method("setConstraints", 0, |s, n, a| set_constraints(s, n, &a, "HTMLCameraElement"));
     own_handlers!(def, ["track", "error", "cancel"]);
 });
 simple_class!(HtmlMicrophoneElement, "HTMLMicrophoneElement", HtmlElement, |def| {
-    def.getter("track", |s, _n| Ok(s.null()));
-    def.getter("error", |s, _n| Ok(s.null()));
-    def.method("setConstraints", 0, |s, _n, a| set_constraints(s, &a, "HTMLMicrophoneElement"));
+    def.getter("track", |s, n| Ok(crate::permission_element::read(n.page(), n.id, s, 0)));
+    def.getter("error", |s, n| Ok(crate::permission_element::read(n.page(), n.id, s, 1)));
+    def.method("setConstraints", 0, |s, n, a| set_constraints(s, n, &a, "HTMLMicrophoneElement"));
     own_handlers!(def, ["track", "error", "cancel"]);
 });
 
@@ -4674,7 +4699,120 @@ fn svg_rect_argument(value: Value<'_>) -> JsResult<pyro_dom::layout::Rect> {
     let n = |name: &'static str| -> JsResult<f64> { rect.get_atom(name)?.to_number() };
     Ok(pyro_dom::layout::Rect { x: n("x")?, y: n("y")?, width: n("width")?, height: n("height")? })
 }
-simple_class!(SvgPathElement, "SVGPathElement", SvgGeometryElement);
+/// An `SVGPathSegment` dictionary as a fresh plain object (`getPathData`, `getPathSegmentAtLength`);
+/// the values are `float`s.
+fn svg_path_segment_object<'s>(s: &Scope<'s>, segment: &pyro_dom::svg_geometry::PathSeg) -> JsResult<Value<'s>> {
+    let object = s.object();
+    object.set_atom("type", s.string(&segment.cmd.to_string()))?;
+    let values: Vec<Value<'s>> = segment.values.iter().map(|&v| s.number(f64::from(v as f32))).collect();
+    object.set_atom("values", s.array(&values)?.value())?;
+    Ok(object.value())
+}
+/// The `d` content attribute of a path (not the CSS `d` property, nor an animated value).
+fn svg_path_attribute_data(n: &NodeData) -> Vec<pyro_dom::svg_geometry::PathSeg> {
+    let page = n.page();
+    let dom = page.dom.borrow();
+    let d = dom.get_attribute(n.id, "d").ok().flatten().unwrap_or_default();
+    pyro_dom::svg_geometry::parse_path_data(&d)
+}
+/// One `SVGPathSegment` of `setPathData`'s sequence (WebIDL dictionary conversion: a required
+/// `DOMString type`, then a required `sequence<unrestricted float> values`).
+fn svg_path_segment_from_js(s: &Scope<'_>, value: Value<'_>) -> JsResult<pyro_dom::svg_geometry::PathSeg> {
+    let Some(object) = value.as_object() else {
+        return Err(JsError::Type("Failed to execute 'setPathData' on 'SVGPathElement': The provided value is not of type 'SVGPathSegment'.".into()));
+    };
+    let missing = |member: &str| JsError::Type(format!("Failed to execute 'setPathData' on 'SVGPathElement': Failed to read the '{member}' property from 'SVGPathSegment': Required member is undefined.").into());
+    let kind = object.get_atom("type")?;
+    if kind.is_undefined() {
+        return Err(missing("type"));
+    }
+    let kind = dom_string(kind)?;
+    let values = object.get_atom("values")?;
+    if values.is_undefined() {
+        return Err(missing("values"));
+    }
+    let list = s.sequence(values, "SVGPathSegment.values")?;
+    let len = list.get_atom("length")?.to_number()? as u32;
+    let mut numbers = Vec::with_capacity(len as usize);
+    for i in 0..len {
+        // `unrestricted float`: ToNumber, then the nearest float (NaN and infinities allowed).
+        numbers.push(f64::from(list.get_index(i)?.to_number()? as f32));
+    }
+    // A type that is not exactly one command letter can never be valid; keep it as a marker the
+    // validation drops (a NUL is no command).
+    let mut chars = kind.chars();
+    let cmd = match (chars.next(), chars.next()) {
+        (Some(c), None) => c,
+        _ => '\0',
+    };
+    Ok(pyro_dom::svg_geometry::PathSeg { cmd, values: numbers })
+}
+simple_class!(SvgPathElement, "SVGPathElement", SvgGeometryElement, |def| {
+    // SVG Paths (https://svgwg.org/specs/paths/#InterfaceSVGPathData). They read the `d` content
+    // attribute, as `getAttribute("d")` does: not the CSS `d` property and not an animated value.
+    def.method("getPathData", 0, |s, n, args| {
+        let options = args.get(0);
+        // SVGPathDataSettings { boolean normalize = false }.
+        let normalize = if options.is_nullish() {
+            false
+        } else if let Some(options) = options.as_object() {
+            options.get_atom("normalize")?.to_bool()
+        } else {
+            return Err(JsError::Type("Failed to execute 'getPathData' on 'SVGPathElement': The provided value is not of type 'SVGPathDataSettings'.".into()));
+        };
+        let mut segments = svg_path_attribute_data(n);
+        if normalize {
+            segments = pyro_dom::svg_geometry::normalize_path_data(&segments);
+        }
+        let items = segments.iter().map(|segment| svg_path_segment_object(s, segment)).collect::<JsResult<Vec<_>>>()?;
+        Ok(s.array(&items)?.value())
+    });
+    def.method("setPathData", 1, |s, n, args| {
+        args.require(1, "SVGPathElement.setPathData")?;
+        // The whole sequence is converted (observably, in order) before any segment is judged.
+        let converted = s.convert_sequence(args.get(0), "SVGPathElement.setPathData", svg_path_segment_from_js)?;
+        // Valid-prefix semantics: the first invalid segment (not a command, the wrong number of
+        // values, a value that is not finite, or a first segment that is no moveto) and all that
+        // follow are dropped. An arc's flags are booleans.
+        let mut valid = Vec::with_capacity(converted.len());
+        for mut segment in converted {
+            let fits = pyro_dom::svg_geometry::path_command_arity(segment.cmd) == Some(segment.values.len())
+                && segment.values.iter().all(|v| v.is_finite())
+                && (!valid.is_empty() || segment.cmd.eq_ignore_ascii_case(&'m'));
+            if !fits {
+                break;
+            }
+            if segment.cmd.eq_ignore_ascii_case(&'a') {
+                for flag in &mut segment.values[3..5] {
+                    *flag = if *flag != 0.0 { 1.0 } else { 0.0 };
+                }
+            }
+            valid.push(segment);
+        }
+        let page = n.page();
+        // The same mutation as setAttribute("d", ...) / removeAttribute("d"): an empty path has no attribute.
+        if valid.is_empty() {
+            page.dom.borrow_mut().remove_attribute(n.id, "d").js()?;
+        } else {
+            let data = pyro_dom::svg_geometry::serialize_path_data(&valid);
+            page.dom.borrow_mut().set_attribute(n.id, "d", &data).js()?;
+        }
+        Ok(s.undefined())
+    });
+    def.method("getPathSegmentAtLength", 1, |s, n, args| {
+        args.require(1, "SVGPathElement.getPathSegmentAtLength")?;
+        // `float distance`: a non-finite value is a TypeError.
+        let distance = args.get(0).to_number()? as f32;
+        if !distance.is_finite() {
+            return Err(JsError::Type("Failed to execute 'getPathSegmentAtLength' on 'SVGPathElement': The provided float value is non-finite.".into()));
+        }
+        let segments = svg_path_attribute_data(n);
+        match pyro_dom::svg_geometry::path_segment_index_at_length(&segments, f64::from(distance)) {
+            Some(index) => svg_path_segment_object(s, &segments[index]),
+            None => Ok(s.null()),
+        }
+    });
+});
 fn svg_animated_points<C: JsClass<Data = NodeData>>(def: &mut ClassDef<C>) {
     def.getter("points", |s, n| collections::point_list(s, n, false));
     def.getter("animatedPoints", |s, n| collections::point_list(s, n, true));
@@ -5660,6 +5798,8 @@ pub(crate) fn document_write<'s>(s: &Scope<'s>, n: &NodeData, a: Args<'s>, ln: b
         open_document(page, n.id)?;
     }
     let blocked = writes_blocked(page, n.id);
+    // What the write makes the parser insert is script-made markup (a Delegate-CH `<meta>` among it is not trusted).
+    let was_writing = page.dom.borrow_mut().set_parsing_written(true);
     let Some(step) = with_parser(page, n.id, |p| {
         if blocked {
             p.push_input(&text);
@@ -5668,9 +5808,11 @@ pub(crate) fn document_write<'s>(s: &Scope<'s>, n: &NodeData, a: Args<'s>, ln: b
             p.feed(&text)
         }
     }) else {
+        page.dom.borrow_mut().set_parsing_written(was_writing);
         return Ok(s.undefined());
     };
     let result = drive_parser(page, n.id, step);
+    page.dom.borrow_mut().set_parsing_written(was_writing);
     // From a script the parser is running, its deferred close waits until the
     // outer write returns.
     if page.script_nesting.get() == 0 && !writes_blocked(page, n.id) && page.script_parser_close.take() {

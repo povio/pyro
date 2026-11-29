@@ -8,9 +8,11 @@
 
 use kurbo::{Insets, Vec2};
 
-pub mod contoured;
+// pyro: the corner contours live in blitz-dom (`contour`), where `shape-outside: <box>` builds the
+// same shapes; these paths keep this crate's uses as they were.
+pub use blitz_dom::contour::contoured;
+pub use blitz_dom::contour::non_uniform_radii;
 mod css_box;
-mod non_uniform_radii;
 
 pub use contoured::CornerCurvature;
 pub use css_box::CssBox;

@@ -1,5 +1,6 @@
 //! Web Crypto: `crypto.getRandomValues`, `crypto.randomUUID`,
-//! `crypto.subtle.digest` (SHA-1/256/384/512, native) and the other
+//! `crypto.subtle.digest` (SHA-1/256/384/512, native; the Keccak digests go
+//! through subtle.js like the other SubtleCrypto operations) and the other
 //! SubtleCrypto operations with `CryptoKey`, which run in subtle.js over the
 //! primitives of crypto_subtle.rs. That script is made on a realm's first
 //! SubtleCrypto call other than `digest` or its first read of `CryptoKey`, so
@@ -195,25 +196,30 @@ impl JsClass for SubtleCrypto {
         // Promise-returning operations: a foreign receiver rejects ("Illegal invocation") rather than throws.
         def.promise_method("digest", 2, |s, _d, a| {
             // Argument errors reject the promise (Web Crypto §14.3.5).
-            let result = (|| -> JsResult<Vec<u8>> {
+            let result = (|| -> JsResult<Option<Vec<u8>>> {
                 a.require(2, "SubtleCrypto.digest")?;
                 let name = digest_name(s, a.get(0))?;
+                // Every other name (SHA-3, cSHAKE, TurboSHAKE, KangarooTwelve, or none at all) is
+                // normalized with its parameters, and rejected if unknown, by subtle.js.
+                if !matches!(name.as_str(), "SHA-1" | "SHA-256" | "SHA-384" | "SHA-512") {
+                    return Ok(None);
+                }
                 if a.get(1).as_object().is_some() && is_shared_buffer(s, a.get(1))? {
                     return Err(JsError::Type("Failed to execute 'digest' on 'SubtleCrypto': parameter 2 must not be a shared buffer.".into()));
                 }
                 let data = crate::encoding::buffer_source_bytes(s, a.get(1))?.ok_or_else(|| {
                     JsError::Type("Failed to execute 'digest' on 'SubtleCrypto': parameter 2 is not of type '(ArrayBuffer or ArrayBufferView)'.".into())
                 })?;
-                Ok(match name.as_str() {
+                Ok(Some(match name.as_str() {
                     "SHA-1" => Sha1::digest(&data).to_vec(),
                     "SHA-256" => Sha256::digest(&data).to_vec(),
                     "SHA-384" => Sha384::digest(&data).to_vec(),
-                    "SHA-512" => Sha512::digest(&data).to_vec(),
-                    _ => return Err(JsError::dom("NotSupportedError", format!("Algorithm '{name}' is not supported for digest"))),
-                })
+                    _ => Sha512::digest(&data).to_vec(),
+                }))
             })();
             match result {
-                Ok(bytes) => {
+                Ok(None) => subtle_call(s, "digest", a),
+                Ok(Some(bytes)) => {
                     let d = s.deferred()?;
                     let ab = crate::encoding::array_buffer(s, &bytes)?;
                     d.resolve(s, ab)?;

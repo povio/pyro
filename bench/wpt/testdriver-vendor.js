@@ -73,7 +73,7 @@
   // after the call) and the runner maps the point through the frames around it (td/core.mjs `frameMap`), CSS transforms
   // of the frame elements included.
   let frameMarks = 0, originCount = 0;
-  const originRefs = new Map();
+  const originRefs = new Map(), frameMarkers = new Map();
   function point(el) {
     if (!(el instanceof Element) && !(el && el.nodeType === 1)) throw new Error('testdriver: not an element');
     if (!el.isConnected) throw new Error('testdriver: element is not attached');
@@ -98,10 +98,25 @@
         }
         if (w === w.top) at.frame = 'main';
         else {
-          const id = 'f' + ++frameMarks + Math.random().toString(36).slice(2, 8);
-          w.frameElement.setAttribute('data-pyro-td-frame', id);
-          undo.push(() => { try { w.frameElement.removeAttribute('data-pyro-td-frame'); } catch {} });
-          at.frame = id;
+          // A frame element is marked once however many users there are, and loses the marker with its last one. Users
+          // overlap: one sequence names several elements of the same frame (`pointerMove(.., {origin: target})` twice) and
+          // the runner resolves every marker only after the whole sequence is sent; and a call can still be in flight
+          // when the next starts (`trusted_click` races `test_driver.click` against the button's own click event). A
+          // marker overwritten, or removed by the first call's `undo`, is "the frame of the element is gone" for the other.
+          const fe = w.frameElement;
+          let mark = frameMarkers.get(fe);
+          if (!mark) {
+            mark = { id: 'f' + ++frameMarks + Math.random().toString(36).slice(2, 8), users: 0 };
+            frameMarkers.set(fe, mark);
+            fe.setAttribute('data-pyro-td-frame', mark.id);
+          }
+          mark.users++;
+          undo.push(() => {
+            if (--mark.users > 0) return;
+            frameMarkers.delete(fe);
+            try { fe.removeAttribute('data-pyro-td-frame'); } catch {}
+          });
+          at.frame = mark.id;
         }
       } catch { /* a window this one cannot reach: the point stays in this frame's viewport, as it always did */ }
     }
@@ -149,6 +164,7 @@
   def('get_named_cookie');
   def('generate_test_report');
   def('create_virtual_pressure_source');
+  for (const name of ['get_fedcm_dialog_type', 'get_fedcm_dialog_title', 'get_fedcm_account_list', 'select_fedcm_account', 'click_fedcm_dialog_button', 'cancel_fedcm_dialog', 'set_fedcm_delay_enabled', 'reset_fedcm_cooldown']) def(name);
   def('update_virtual_pressure_source');
   def('remove_virtual_pressure_source');
   // WebDriver's Set Storage Access (td/storage_access.mjs).
@@ -157,7 +173,13 @@
   def('run_bounce_tracking_mitigations');
   // WebDriver's Virtual Authenticators (td/webauthn.mjs).
   for (const name of ['add_virtual_authenticator', 'remove_virtual_authenticator', 'add_credential', 'get_credentials', 'remove_credential', 'remove_all_credentials', 'set_user_verified', 'set_credential_properties']) def(name);
+  // WebDriver's Set SPC Transaction Mode (td/spc.mjs).
+  def('set_spc_transaction_mode');
   def('create_virtual_sensor'); def('update_virtual_sensor'); def('remove_virtual_sensor'); def('get_virtual_sensor_information');
+  // WebDriver's Device Posture commands (td/posture.mjs).
+  def('set_device_posture'); def('clear_device_posture');
+  // WebDriver's Set Virtual Wallet Behavior, for Digital Credentials (td/wallet.mjs).
+  def('set_virtual_wallet_behavior');
 
   // WebDriver BiDi (td/bidi.mjs). `subscribe` returns the function that removes the subscription.
   const bidiError = (m) => new Error(`invalid argument: ${m}`);
@@ -186,16 +208,29 @@
     if (c && (!Number.isFinite(c.latitude) || Math.abs(c.latitude) > 90 || !Number.isFinite(c.longitude) || Math.abs(c.longitude) > 180 || !(c.accuracy === undefined || c.accuracy >= 0))) throw bidiError('invalid coordinates');
   } });
   def('bidi.emulation.set_locale_override', { check: (p = {}) => { if (p.locale != null && typeof p.locale !== 'string') throw bidiError('locale must be a string'); } });
+  def('bidi.emulation.set_screen_orientation_override', { check: (p = {}) => { if (p.screenOrientation != null && (typeof p.screenOrientation !== 'object' || !['portrait', 'landscape'].includes(p.screenOrientation.natural) || typeof p.screenOrientation.type !== 'string')) throw bidiError('screenOrientation must have a natural orientation and a type'); } });
   def('bidi.emulation.set_touch_override', { check: (p = {}) => { if (p.maxTouchPoints != null && !(Number.isInteger(p.maxTouchPoints) && p.maxTouchPoints >= 1)) throw bidiError('maxTouchPoints must be an integer of at least 1'); } });
   def('bidi.emulation.set_media_features_override', { check: (p = {}) => { if (p.features != null && (typeof p.features !== 'object' || Array.isArray(p.features))) throw bidiError('features must be an object'); } });
 
-  internal.action_sequence = async (sources) => {
+  internal.action_sequence = async (sources, context = null) => {
     // Element origins become the viewport coordinates of the element's center (in its own frame: `at.frame`).
     // WebDriver computes an element origin's center when the action is performed, not when the sequence is
     // sent: a drag source removed at `dragstart` moves what follows it, and the runner asks again for the
     // point (`window.__pyroTdMeasure`, td/core.mjs `actions`) with each action. `at` stays the point at send
     // time, for an element that is gone by then.
     const undo = [], mine = [];
+    // `context` (`Actions.setContext(popup)`): the window the sequence is performed in, named to the runner by a mark on it
+    // (as the other commands' window arguments are); the page itself when it is absent, this window, or a frame of this
+    // tab (`setContext(frames[0])`, WPT infrastructure/testdriver/actions/iframe.html): a frame shares its tab's input
+    // state, so the sequence is performed in this page as before (`top` is readable across origins).
+    let target = null;
+    const sameTab = (w) => { try { return w.top === window.top; } catch { return false; } };
+    if (context && context !== window && !sameTab(context)) {
+      if (!isWindow(context)) throw new Error('testdriver: invalid argument: a context must be a window');
+      const id = String(++marks);
+      try { context.__pyroTdWindow = id; undo.push(() => { try { delete context.__pyroTdWindow; } catch {} }); } catch { throw new Error('testdriver: cannot address a cross-origin window'); }
+      target = { window: id };
+    }
     window.__pyroTdMeasure ??= (ref) => { try { return point(originRefs.get(ref)).at; } catch { return null; } };
     try {
       const out = sources.map((s) => ({
@@ -208,7 +243,7 @@
           return { ...a, origin: 'element', at: center(a.origin, undo), ref };
         }),
       }));
-      return await call({ cmd: 'actions', sources: out });
+      return await call({ cmd: 'actions', sources: out, context: target });
     } finally { undo.forEach((f) => f()); mine.forEach((ref) => originRefs.delete(ref)); }
   };
 })();

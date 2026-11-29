@@ -308,7 +308,7 @@ pub fn supported_image_type(t: &str) -> bool {
 }
 
 /// Whether a candidate of `srcset` has a width descriptor.
-fn srcset_has_width_descriptor(srcset: &str) -> bool {
+pub fn srcset_has_width_descriptor(srcset: &str) -> bool {
     srcset.split(',').any(|candidate| {
         candidate
             .split_ascii_whitespace()
@@ -476,6 +476,7 @@ pub(crate) fn sizes_device(viewport: &Viewport) -> style::device::Device {
                 _ => style::queries::values::PrefersColorScheme::Light,
             },
             prefers_reduced_motion: viewport.reduced_motion,
+            device_posture_folded: viewport.device_posture_folded,
             primary_pointer_capabilities: pointer,
             all_pointer_capabilities: pointer,
         },

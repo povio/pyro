@@ -7,6 +7,7 @@
 use crate::Zero;
 use crate::derives::*;
 use crate::typed_om::{KeywordValue, ToTyped, TypedValue};
+use crate::values::animated::ToAnimatedZero;
 use crate::values::generics::length::GenericLengthPercentageOrAuto;
 use crate::values::specified::animation::{
     ScrollAxis, ScrollFunction, TimelineName, TimelineRangeName,
@@ -36,7 +37,9 @@ pub use self::GenericAnimationDuration as AnimationDuration;
 ///
 /// https://open-ui.org/components/interest-invokers.explainer/
 #[derive(
+    Animate,
     Clone,
+    ComputeSquaredDistance,
     Copy,
     Debug,
     MallocSizeOf,
@@ -61,6 +64,18 @@ impl<T> InterestDelay<T> {
     /// Returns the `normal` value.
     pub fn normal() -> Self {
         Self::Normal
+    }
+}
+
+/// `normal` has no zero to add to, a time has its own (the interpolation of two times is
+/// `Animate`d by the time; `normal` against a time is discrete).
+impl<T: ToAnimatedZero> ToAnimatedZero for InterestDelay<T> {
+    #[inline]
+    fn to_animated_zero(&self) -> Result<Self, ()> {
+        match *self {
+            Self::Normal => Err(()),
+            Self::Time(ref t) => Ok(Self::Time(t.to_animated_zero()?)),
+        }
     }
 }
 
@@ -305,6 +320,12 @@ impl<LengthPercent> AnimationRangeValue<LengthPercent> {
         Self::new(TimelineRangeName::Normal, lp)
     }
 
+    /// Returns the "auto" value (`timeline-trigger-active-range-*`).
+    #[inline]
+    pub fn auto(lp: LengthPercent) -> Self {
+        Self::new(TimelineRangeName::Auto, lp)
+    }
+
     /// Returns Self as a LengthPercentage.
     #[inline]
     pub fn length_percentage(lp: LengthPercent) -> Self {
@@ -356,6 +377,9 @@ where
     if matches!(value.name, TimelineRangeName::Normal) {
         return dest.write_str("normal");
     }
+    if matches!(value.name, TimelineRangeName::Auto) {
+        return dest.write_str("auto");
+    }
     if matches!(value.name, TimelineRangeName::None) {
         return value.lp.to_css(dest);
     }
@@ -398,6 +422,65 @@ pub struct GenericAnimationRangeEnd<LengthPercent>(pub GenericAnimationRangeValu
 pub use self::GenericAnimationRangeEnd as AnimationRangeEnd;
 
 impl<LengthPercent: ToCss + EqualsPercentage> ToCss for AnimationRangeEnd<LengthPercent> {
+    fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
+    where
+        W: Write,
+    {
+        to_css_with_default(&self.0, dest, 1.0)
+    }
+}
+
+/// A value for timeline-trigger-active-range-start: `auto | normal | <length-percentage> |
+/// <timeline-range-name> <length-percentage>?`.
+///
+/// https://drafts.csswg.org/css-animations-2/#propdef-timeline-trigger-active-range-start
+#[derive(
+    Clone,
+    Debug,
+    MallocSizeOf,
+    PartialEq,
+    SpecifiedValueInfo,
+    ToComputedValue,
+    ToResolvedValue,
+    ToShmem,
+    ToTyped,
+)]
+#[repr(transparent)]
+#[typed(todo_derive_fields)]
+pub struct GenericTriggerActiveRangeStart<LengthPercent>(pub GenericAnimationRangeValue<LengthPercent>);
+
+pub use self::GenericTriggerActiveRangeStart as TriggerActiveRangeStart;
+
+impl<LengthPercent: ToCss + EqualsPercentage> ToCss for TriggerActiveRangeStart<LengthPercent> {
+    fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
+    where
+        W: Write,
+    {
+        to_css_with_default(&self.0, dest, 0.0)
+    }
+}
+
+/// A value for timeline-trigger-active-range-end (see [`GenericTriggerActiveRangeStart`]).
+///
+/// https://drafts.csswg.org/css-animations-2/#propdef-timeline-trigger-active-range-end
+#[derive(
+    Clone,
+    Debug,
+    MallocSizeOf,
+    PartialEq,
+    SpecifiedValueInfo,
+    ToComputedValue,
+    ToResolvedValue,
+    ToShmem,
+    ToTyped,
+)]
+#[repr(transparent)]
+#[typed(todo_derive_fields)]
+pub struct GenericTriggerActiveRangeEnd<LengthPercent>(pub GenericAnimationRangeValue<LengthPercent>);
+
+pub use self::GenericTriggerActiveRangeEnd as TriggerActiveRangeEnd;
+
+impl<LengthPercent: ToCss + EqualsPercentage> ToCss for TriggerActiveRangeEnd<LengthPercent> {
     fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
     where
         W: Write,

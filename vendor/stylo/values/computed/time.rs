@@ -17,6 +17,7 @@ use thin_vec::ThinVec;
 #[derive(
     Animate,
     Clone,
+    ComputeSquaredDistance,
     Copy,
     Debug,
     Deserialize,

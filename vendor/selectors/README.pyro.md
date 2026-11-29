@@ -32,3 +32,8 @@ do not invalidate it (their invalidation looks at the rules of their own trees);
 - `parser.rs` (`parse_selector`): inside `:is()`/`:where()`/`:not()` the default namespace is skipped only for the
   subject compound; a compound followed by a combinator keeps `<default ns>|*` (Selectors 4 §4.2; WPT selectors
   `is-default-ns-003`, `not-default-ns-003`).
+- `parser.rs`: three hooks for pseudo-elements the embedder's parser knows. `PseudoElement::allows_pseudo_element_after`
+  lets another pseudo-element follow one that is not "element-backed" for styling (`::picker(select)::before`).
+  `PseudoElement::accepts_highlight_state` and `NonTSPseudoClass::is_highlight_state` (`SelectorParsingState::
+  AFTER_HIGHLIGHT_STATE_PSEUDO`) make `:current`, and no other state, valid after `::search-text` (CSS Pseudo 4 §3.6; WPT
+  css-pseudo `parsing/highlight-pseudos-search-text`). Defaults are the old behaviour.

@@ -26,7 +26,8 @@
 //! reported on the owner's page and do not count toward its network idle.
 //!
 //! An uncaught exception fires `error` at the global and, if not canceled,
-//! `error` at the `Worker`; it does not continue to the owner's window.
+//! `error` at the `Worker`; one the `Worker`'s listeners do not cancel is reported at the
+//! owner's global too (`worker.rs`, `Up::Error`).
 use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
@@ -139,8 +140,8 @@ pub(crate) struct WorkerStart {
     pub(crate) owner_embedder: Option<OwnerEmbedder>,
     /// The creator's reporting parts of it: a `blob:` or `data:` worker inherits them with the policy.
     pub(crate) embedder_reporting: pyro_net::EmbedderReporting,
-    cookie_partition_key: Option<String>,
-    cookie_site_context: pyro_net::cookies::SiteContext,
+    pub(crate) cookie_partition_key: Option<String>,
+    pub(crate) cookie_site_context: pyro_net::cookies::SiteContext,
     /// The creator's credentialless partition (`crate::credentialless`): the worker's cookies and
     /// storage keys are the partition's.
     anonymous: Option<crate::credentialless::Anonymous>,
@@ -156,6 +157,23 @@ pub(crate) struct WorkerStart {
     permissions: crate::navigator_extras::PermissionTable,
     web_locks: crate::web_locks::LockService,
     pressure: crate::pressure::PressureHub,
+    /// The owner's blob URL store (File API): the worker creates, resolves and revokes object URLs in it.
+    blob_urls: crate::url::BlobUrlStore,
+    /// A `blob:` worker's origin is its owner's, an opaque one included: the owner's `PageDom::origin_key`.
+    blob_origin: Option<String>,
+    /// The owner had storage access when a dedicated worker was made (Storage Access API): the worker has it
+    /// too (its cookies, and the first-party blob URLs of its origin). A shared or service worker has none.
+    pub(crate) storage_access: bool,
+    /// Likewise its handle for blob URLs.
+    pub(crate) blob_access: bool,
+    /// The creator's top-level document (`PageDom::storage_top_id`) and, for a frame's, its `storage_top`: a
+    /// worker's storage keys stand in for a top-level site the creator's top-level document has none of.
+    pub(crate) storage_top: Option<u64>,
+    pub(crate) storage_top_id: u64,
+    /// The owner document's permissions policy: a worker is subject to it (Permissions Policy "create a
+    /// permissions policy for a worker"; the script is same-origin with the owner for the features gated here).
+    policy: crate::permissions_policy::PermissionsPolicy,
+    usb: crate::usb::UsbHub,
     /// `new Worker(url, {type: 'module'})`: the script is a module.
     pub(crate) module: bool,
     /// `WorkerOptions.credentials`: a module worker's main script and every
@@ -197,6 +215,7 @@ impl WorkerStart {
         let net = page.net.borrow().clone()?;
         let poster = page.remote_poster()?;
         let script = (url.scheme() == "blob").then(|| page.blob_url(url.as_str()).map(|(bytes, _)| bytes)).flatten();
+        let blob_script = url.scheme() == "blob";
         // (A Document-Isolation-Policy's workers inherit it: nothing to check.)
         let owner_embedder = OwnerEmbedder::of(page, false);
         Some(WorkerStart {
@@ -229,6 +248,14 @@ impl WorkerStart {
             permissions: page.context_services().permissions.clone(),
             web_locks: page.context_services().web_locks.clone(),
             pressure: page.context_services().pressure().clone(),
+            blob_urls: page.context_services().blob_urls.clone(),
+            blob_origin: blob_script.then(|| page.origin_key()),
+            storage_access: page.storage_access_granted(),
+            blob_access: page.blob_storage_access.get(),
+            storage_top: page.storage_top.get(),
+            storage_top_id: page.storage_top_id(),
+            policy: page.permissions_policy.borrow().clone(),
+            usb: page.context_services().usb.for_worker_of(page),
             module: false,
             credentials: Credentials::SameOrigin,
             referrer: None,
@@ -287,6 +314,14 @@ impl WorkerStart {
             permissions: page.context_services().permissions.clone(),
             web_locks: page.context_services().web_locks.clone(),
             pressure: page.context_services().pressure().clone(),
+            blob_urls: page.context_services().blob_urls.clone(),
+            blob_origin: None,
+            storage_access: false,
+            blob_access: false,
+            storage_top: None,
+            storage_top_id: page.storage_top_id(),
+            policy: Default::default(),
+            usb: page.context_services().usb.for_worker_of(page),
             module,
             credentials: Credentials::SameOrigin,
             referrer: None,
@@ -334,6 +369,10 @@ pub struct WorkerEvents {
     inspector: RefCell<Option<Rc<dyn EngineHooks>>>,
     state: RefCell<Option<Rc<dyn Any>>>,
     sched: Scheduler<WorkerLoop>,
+    shared: Arc<Shared>,
+    /// Uncaught exceptions of the task that called `close()`: the loop stops before the task that
+    /// would report them to the owner can run, `run` reports them after it.
+    late: RefCell<Vec<JsException>>,
 }
 
 impl WorkerEvents {
@@ -385,7 +424,16 @@ impl EngineHooks for WorkerEvents {
             None => self.push(BufferedEvent::Exception { exception: exception.clone(), timestamp: epoch_ms() }),
         }
         let exception = exception.clone();
-        self.sched.post(TaskSource::DomManipulation, move |state| state.dispatch_error(exception));
+        // HTML "close a worker" discards the queued tasks, but the script that closed the worker
+        // runs to its end and its error still reaches the owner's `Worker` object.
+        if self.shared.closing.load(Ordering::Acquire) {
+            self.late.borrow_mut().push(exception);
+            return;
+        }
+        // An exception thrown by an `error` listener of the global (the page is "in error reporting
+        // mode") fires no second event at the global; the Worker object still hears of it once.
+        let nested = realm.scope().ok().and_then(|s| crate::target::page_of(&s).ok()).is_some_and(|p| p.error_reporting.get());
+        self.sched.post(TaskSource::DomManipulation, move |state| state.dispatch_error(exception, nested));
     }
 
     fn unhandled_rejection(&self, realm: &Realm, exception: &JsException) {
@@ -550,17 +598,16 @@ impl WorkerLoop {
         task(&WorkerContext { engine: &self.engine, realm: &self.realm, events: &self.events });
     }
 
-    fn dispatch_error(&mut self, exception: JsException) {
-        if self.shared.closing.load(Ordering::Acquire) {
-            return;
-        }
+    fn dispatch_error(&mut self, exception: JsException, nested: bool) {
         let message = format!("Uncaught {}", exception.text());
         let filename = exception.url.clone().unwrap_or_default();
         let (line, column) = (exception.line.unwrap_or(0), exception.column.unwrap_or(0));
         let mut report = true;
         // The exception reporter fired the global's event already (uncanceled).
         let fired = self.page.reported_errors.get();
-        if fired > 0 {
+        if nested {
+            // Its count belongs to the outer exception's task.
+        } else if fired > 0 {
             self.page.reported_errors.set(fired - 1);
         } else if !self.in_error {
             if let Some(target) = self.page.window_target() {
@@ -671,6 +718,7 @@ fn run(mut start: WorkerStart, ready: mpsc::SyncSender<LoopHandle<WorkerLoop>>) 
     // A module shared worker's graph is fetched and linked before it runs:
     // a failure there is a failure to load, not an exception of the worker.
     let phased = module && start.shared_worker;
+    let classic_script = !module && start.service.is_none();
     let service = start.service.as_ref().map(|s| s.version);
     // A service worker's version learns whether its script ran.
     let evaluated = |ok: bool| {
@@ -680,13 +728,69 @@ fn run(mut start: WorkerStart, ready: mpsc::SyncSender<LoopHandle<WorkerLoop>>) 
             }));
         }
     };
+    // A module service worker's script has run once its evaluation promise settles (Service
+    // Workers "Run Service Worker": a graph that fails to fetch or link, or a script that throws,
+    // fails the registration): its version hears then, not when the evaluation starts. The
+    // promise may never settle if the worker ends first: then it failed.
+    let module_pending = Rc::new(Cell::new(false));
+    let on_settled: Option<Rc<dyn Fn(bool)>> = (service.is_some() && module && !phased).then(|| {
+        let (poster, version, pending) = (poster.clone(), service.unwrap_or_default(), module_pending.clone());
+        Rc::new(move |ok: bool| {
+            if pending.replace(false) {
+                poster(Box::new(move || {
+                    crate::service_worker::deliver(version, crate::service_worker::SwUp::Evaluated(ok))
+                }));
+            }
+        }) as Rc<dyn Fn(bool)>
+    });
     match set_up(&event_loop, start) {
         Ok((mut state, script)) => {
             if let Some(script) = script {
-                let ok = !shared.closing.load(Ordering::Acquire)
-                    && if phased { start_module_graph(&state, &script) } else { run_script(&state, &script, module) };
-                evaluated(ok);
+                // A classic worker script that does not parse (a syntax error, a static `import`,
+                // a UTF-16 BOM read as UTF-8) is a failure to load, as in Chrome: a plain `error`
+                // Event at its Worker/SharedWorker objects, which does not continue to the owner's
+                // window, and the worker ends; not an exception the worker reports.
+                let unparsable = classic_script
+                    && state.realm.scope().is_ok_and(|s| s.check_syntax(&script.0, Some(&script.1)).is_err());
+                if unparsable {
+                    load_failed(&poster, id);
+                }
+                module_pending.set(on_settled.is_some());
+                let ok = !unparsable
+                    && !shared.closing.load(Ordering::Acquire)
+                    && if phased {
+                        start_module_graph(&state, &script)
+                    } else {
+                        run_script(&state, &script, module, on_settled.clone())
+                    };
+                // The module case's promise may have settled already (then it told the version).
+                match (&on_settled, ok) {
+                    (Some(_), true) => {}
+                    (Some(_), false) => {
+                        if module_pending.replace(false) {
+                            evaluated(false);
+                        }
+                    }
+                    (None, _) => evaluated(ok),
+                }
                 run_collecting_when_quiet(&mut event_loop, &mut state, &shared);
+                if module_pending.replace(false) {
+                    evaluated(false);
+                }
+                // HTML "close a worker": `close()` only sets the closing flag; the task that
+                // called it runs on, and what it posted to the owner is still delivered. The
+                // owner learns the worker is gone after that, through the same queue (so after
+                // every message the script posted). When `terminate()` or the page's end set
+                // the flag instead the owner has already finished with this worker, and the
+                // late `Closed` finds nothing to end.
+                if service.is_none() && shared.closing.load(Ordering::Acquire) {
+                    // Errors of the closing task first, then `Closed`: the same queue keeps the order.
+                    let late = std::mem::take(&mut *state.events.late.borrow_mut());
+                    for exception in late {
+                        state.dispatch_error(exception, false);
+                    }
+                    poster(Box::new(move || deliver_up(id, Up::Closed)));
+                }
             } else {
                 evaluated(false);
             }
@@ -772,6 +876,8 @@ fn set_up(event_loop: &EventLoop<WorkerLoop>, start: WorkerStart) -> JsResult<(W
         inspector: RefCell::new(None),
         state: RefCell::new(None),
         sched: event_loop.scheduler(),
+        shared: start.shared.clone(),
+        late: RefCell::new(Vec::new()),
     });
     engine.set_hooks(Some(events.clone()));
     let dom: DomRef = Rc::new(RefCell::new(Dom::new()));
@@ -784,6 +890,13 @@ fn set_up(event_loop: &EventLoop<WorkerLoop>, start: WorkerStart) -> JsResult<(W
         let _ = dom.borrow_mut().inherit_csp_policies(document, &start.csp.inherited);
     }
     let page = PageDom::new(dom, document);
+    // A service worker's script was fetched by its registration: its response's CSP list is the
+    // global's (`fetch_script` records a dedicated or shared worker's).
+    if let Some(service) = &start.service {
+        if !service.csp_enforce.is_empty() || !service.csp_report_only.is_empty() {
+            let _ = page.dom.borrow_mut().set_trusted_types_policies(page.document(), &service.csp_enforce, &service.csp_report_only);
+        }
+    }
     // The same for the owner's `Connection-Allowlist`; a fetched script's own is its response's
     // (`fetch_script`; a service worker's, which its registration fetched, comes in `inherited_allowlist`).
     if matches!(start.url.scheme(), "data" | "blob") || start.service.is_some() {
@@ -800,8 +913,12 @@ fn set_up(event_loop: &EventLoop<WorkerLoop>, start: WorkerStart) -> JsResult<(W
     page.set_cookie_context(start.cookie_partition_key.clone(), cookie_site);
     page.set_anonymous(start.anonymous.clone());
     page.set_context_services(Rc::new(crate::navigator_extras::ContextServices::for_worker(
-        start.permissions.clone(), start.web_locks.clone(), start.pressure.clone(),
+        start.permissions.clone(), start.web_locks.clone(), start.pressure.clone(), start.blob_urls.clone(), start.usb.clone(),
     )));
+    page.set_origin_key_override(start.blob_origin.clone());
+    page.set_storage_access_granted(start.storage_access);
+    page.blob_storage_access.set(start.blob_access);
+    page.inherit_storage_top(start.storage_top, start.storage_top_id);
     // A controlled worker's requests go through its controller (`service_worker::route`).
     crate::service_worker::set_worker_control(&page, start.control.clone());
     // The worker's time origin: `performance.now()`, `Event.timeStamp` and
@@ -814,6 +931,10 @@ fn set_up(event_loop: &EventLoop<WorkerLoop>, start: WorkerStart) -> JsResult<(W
     page.set_no_accept_ch(start.service.is_some());
     page.set_cache_disabled(start.cache_disabled);
     page.set_creator_insecure(start.insecure);
+    // Dedicated workers only: a shared worker is not tied to the document that happened to create it.
+    if !start.shared_worker {
+        page.set_permissions_policy(start.policy.clone());
+    }
     page.set_embedder_policy(start.embedder_policy);
     page.set_embedder_reporting(start.embedder_reporting.clone());
     page.set_storage_namespaces(
@@ -987,7 +1108,7 @@ fn load_main_bytes(page: &Rc<PageDom>, start: &WorkerStart, main: &MainRequest) 
             // A redirect (or a final response URL) the owner's CSP blocked or reported is
             // reported at the owner.
             if let Some(guard) = &start.csp.guard {
-                post_violations(start.id, &start.poster, guard.take_violations());
+                post_violations(&start.csp, start.id, &start.poster, guard.take_violations());
             }
             let (bytes, mime, response_url) = fetched.ok()?;
             // HTML "run a worker": a dedicated worker whose script's embedder policy is not
@@ -1062,7 +1183,12 @@ fn sync_compile_gate(s: &Scope<'_>, state: &WorkerLoop) {
 
 /// Whether a classic script ran to its end (a module's evaluation is
 /// asynchronous: its failure is reported, and this says true).
-fn run_script(state: &WorkerLoop, script: &(String, String), module: bool) -> bool {
+fn run_script(
+    state: &WorkerLoop,
+    script: &(String, String),
+    module: bool,
+    on_settled: Option<Rc<dyn Fn(bool)>>,
+) -> bool {
     let Ok(s) = state.realm.scope() else { return false };
     sync_compile_gate(&s, state);
     if !module {
@@ -1098,17 +1224,24 @@ fn run_script(state: &WorkerLoop, script: &(String, String), module: bool) -> bo
     state.graph.mixed.set(true);
     let (started, failed) = (state.starting.clone(), state.starting.clone());
     let (graph_done, graph_failed) = (state.graph.clone(), state.graph.clone());
+    let (done_settled, failed_settled) = (on_settled.clone(), on_settled);
     let evaluated = s.eval_module(&script.0, &script.1).and_then(|promise| {
         s.then(
             promise,
             move |_, _| {
                 started.set(false);
                 graph_done.mixed.set(false);
+                if let Some(settled) = &done_settled {
+                    settled(true);
+                }
             },
             move |s, error| {
                 failed.set(false);
                 graph_failed.mixed.set(false);
-                s.report_exception(&JsError::thrown(pyro_js::Persistent::new(s, error)))
+                s.report_exception(&JsError::thrown(pyro_js::Persistent::new(s, error)));
+                if let Some(settled) = &failed_settled {
+                    settled(false);
+                }
             },
         )
     });
@@ -1238,8 +1371,15 @@ struct WorkerModuleFetcher {
 }
 
 /// Violations of the owner's CSP found on the worker's thread go to the owner's document.
-fn post_violations(id: u64, poster: &RemotePoster, violations: Vec<pyro_net::csp::Violation>) {
-    if !violations.is_empty() {
+/// A service worker version's id comes from its own counter, so it is not a key of
+/// `worker::deliver_up`: its violations go to the document that registered it.
+fn post_violations(csp: &crate::worker::WorkerCsp, id: u64, poster: &RemotePoster, violations: Vec<pyro_net::csp::Violation>) {
+    if violations.is_empty() {
+        return;
+    }
+    if csp.dest == pyro_net::csp::RequestDest::ServiceWorker {
+        poster(Box::new(move || crate::service_worker::deliver_violations(id, violations)));
+    } else {
         poster(Box::new(move || deliver_up(id, Up::Violations(violations))));
     }
 }
@@ -1272,7 +1412,7 @@ fn module_csp(
             let worker_dest = if dest == RequestDest::Script { csp.dest } else { dest };
             let check = CspRequest::new(url.clone(), worker_dest);
             let outcome = list.pre_request(&check);
-            post_violations(id, poster, outcome.violations);
+            post_violations(csp, id, poster, outcome.violations);
             if outcome.blocked {
                 return Err(crate::csp::Blocked);
             }
@@ -1403,7 +1543,7 @@ impl pyro_js::ModuleFetcher for WorkerModuleFetcher {
                                         if graph_request == GraphRequest::Dynamic || csp.owner.is_none() {
                                             crate::csp::report_guard(&page, Some(guard), None);
                                         } else {
-                                            post_violations(id, &poster, guard.take_violations());
+                                            post_violations(&csp, id, &poster, guard.take_violations());
                                         }
                                     }
                                     fetched
@@ -1538,11 +1678,7 @@ fn fetch_script(
                         head.headers.get_all("referrer-policy").iter().filter_map(|v| v.to_str().ok()),
                     ));
                     // The worker's own CSP list is its script's response's (CSP3 §4.2.2).
-                    let joined = |name: &str| {
-                        head.headers.get_all(name).iter().filter_map(|v| v.to_str().ok()).collect::<Vec<_>>().join(",")
-                    };
-                    let (enforce, report_only) =
-                        (joined("content-security-policy"), joined("content-security-policy-report-only"));
+                    let (enforce, report_only) = crate::csp::response_policies(&head.headers);
                     if !enforce.is_empty() || !report_only.is_empty() {
                         let _ = page.dom.borrow_mut().set_trusted_types_policies(page.document(), &enforce, &report_only);
                     }
@@ -1686,22 +1822,6 @@ impl JsClass for WorkerGlobalScope {
             },
             |s, g, v| crate::lazy_module::replace(s, &g.target.page, "Notification", v),
         );
-        // `Permissions` and `PermissionStatus` are exposed to workers too.
-        macro_rules! permission_interface {
-            ($name:literal) => {
-                def.global_value_accessor(
-                    $name,
-                    |s, g| {
-                        let value = crate::navigator_extras::member(s, &g.target.page, $name)?;
-                        crate::lazy_module::replace(s, &g.target.page, $name, value)?;
-                        Ok(value)
-                    },
-                    |s, g, v| crate::lazy_module::replace(s, &g.target.page, $name, v),
-                );
-            };
-        }
-        permission_interface!("Permissions");
-        permission_interface!("PermissionStatus");
         // [Replaceable] (WindowOrWorkerGlobalScope): assignment shadows it
         // with an own data property; the realm's origin is left as it is.
         def.accessor(
@@ -1714,11 +1834,21 @@ impl JsClass for WorkerGlobalScope {
         def.getter("isSecureContext", |s, g| Ok(s.boolean(g.secure)));
         // No COOP/COEP isolation here.
         def.getter("crossOriginIsolated", |s, _g| Ok(s.boolean(false)));
+        // `crossOriginEmbedderPolicy`: the worker global's policy, its script response's (set before the script
+        // runs) or its owner's for a `blob:`/`data:` script.
+        def.getter("crossOriginEmbedderPolicy", |s, g| {
+            Ok(s.string(crate::coep_report::embedder_policy_value(g.target.page.embedder_policy())))
+        });
         def.method_this("reportError", 1, |s, _g, this, a| {
             crate::report_error::report_error(s, this, &a, "WorkerGlobalScope", false)
         });
         def.getter("crypto", |s, _g| crate::crypto::crypto_value(s));
-        def.getter("performance", |s, g| Ok(performance_of(s, g)?.value()));
+        // [Replaceable] (WindowOrWorkerGlobalScope): assignment shadows it with an own data property.
+        def.accessor(
+            "performance",
+            |s, g| Ok(performance_of(s, g)?.value()),
+            |s, g, value| crate::window::replace_window_attribute(s, &g.target.page, "performance", value),
+        );
         // Performance Timeline observers, made on the realm's first use.
         // The accessors sit on the global's prototype here; a read settles the
         // name (and once the other, see `observer_interface`) as own data.
@@ -1738,6 +1868,7 @@ impl JsClass for WorkerGlobalScope {
         crate::scheduler::define_global(def);
         crate::canvas::define_worker_globals(def);
         crate::media_capabilities::define_globals(def);
+        crate::network_information::define_globals(def);
         // CSS Font Loading: `FontFace` and the worker's `FontFaceSet`.
         crate::font_loading::define_globals(def);
         crate::typed_om::define_globals(def);
@@ -1909,11 +2040,13 @@ impl JsClass for DedicatedWorkerGlobalScope {
             let size = message.size();
             // The page is behind: wait for it. One message may exceed the budget alone.
             loop {
-                if g.shared.closing.load(Ordering::Acquire) {
-                    return Ok(s.undefined());
-                }
+                // A closing worker still posts to its owner (the message port to the owner
+                // is not a task of the worker's loop); it just no longer waits for the page.
                 let queued = g.shared.up_bytes.load(Ordering::Acquire);
-                if queued == 0 || queued.saturating_add(size) <= MAX_QUEUED_BYTES {
+                if g.shared.closing.load(Ordering::Acquire)
+                    || queued == 0
+                    || queued.saturating_add(size) <= MAX_QUEUED_BYTES
+                {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(1));
@@ -1924,9 +2057,8 @@ impl JsClass for DedicatedWorkerGlobalScope {
             Ok(s.undefined())
         });
         def.method("close", 0, |s, g, _a| {
+            // Only the flag: `run` tells the owner after the current task, behind its messages.
             g.shared.closing.store(true, Ordering::Release);
-            let id = g.id;
-            (g.poster)(Box::new(move || deliver_up(id, Up::Closed)));
             Ok(s.undefined())
         });
         def.accessor(
@@ -1957,9 +2089,8 @@ impl JsClass for SharedWorkerGlobalScope {
             |s, g, value| crate::window::replace_window_attribute(s, &g.target.page, "name", value),
         );
         def.method("close", 0, |s, g, _a| {
+            // Only the flag: `run` tells the owner after the current task, behind its messages.
             g.shared.closing.store(true, Ordering::Release);
-            let id = g.id;
-            (g.poster)(Box::new(move || deliver_up(id, Up::Closed)));
             Ok(s.undefined())
         });
         def.accessor(
@@ -2048,10 +2179,14 @@ impl JsClass for WorkerNavigator {
         def.getter("onLine", |s, _ua| Ok(s.boolean(true)));
         def.getter("language", |s, _ua| Ok(s.string("en-US")));
         def.getter("locks", |s, _ua| crate::web_locks::locks(s, &crate::target::page_of(s)?));
+        def.getter("usb", |s, _ua| crate::usb::usb(s, &crate::target::page_of(s)?));
         def.getter("storage", |s, _ua| crate::storage_manager::storage(s, &crate::target::page_of(s)?));
         def.getter("permissions", |s, _ua| crate::navigator_extras::member(s, &crate::target::page_of(s)?, "permissions"));
         def.getter("storageBuckets", |s, _ua| crate::storage_buckets::manager(s, &crate::target::page_of(s)?));
         def.getter("mediaCapabilities", |s, _ua| crate::media_capabilities::media_capabilities(s, &crate::target::page_of(s)?));
+        def.getter("connection", |s, _ua| crate::network_information::connection(s, &crate::target::page_of(s)?));
+        // [SecureContext]: removed from the prototype of a non-secure worker (`install_worker_realm`).
+        def.getter("deviceMemory", |s, _ua| Ok(s.number(crate::network_information::device_memory())));
     }
 }
 
@@ -2160,6 +2295,27 @@ fn register(engine: &Engine, service: bool, shared_worker: bool) -> pyro_js::Cla
     engine.register::<DedicatedWorkerGlobalScope>()
 }
 
+/// `Permissions` and `PermissionStatus` are exposed to workers too, as own data properties of the global (an
+/// interface object has no getter; a member of WorkerGlobalScope would sit on its prototype).
+fn install_permission_interfaces(s: &Scope<'_>) -> JsResult<()> {
+    macro_rules! interface {
+        ($name:ident) => {{
+            struct $name;
+            impl pyro_js::LazyGlobalInterface for $name {
+                const NAME: &'static str = stringify!($name);
+                fn value<'s>(s: &Scope<'s>) -> JsResult<Value<'s>> {
+                    let page = crate::target::page_of(s)?;
+                    crate::navigator_extras::member(s, &page, Self::NAME)
+                }
+            }
+            s.define_lazy_global_interface::<$name>()?;
+        }};
+    }
+    interface!(Permissions);
+    interface!(PermissionStatus);
+    Ok(())
+}
+
 /// These secure-context interface objects belong on the worker global itself.
 fn install_lock_interfaces(s: &Scope<'_>) -> JsResult<()> {
     macro_rules! interface {
@@ -2207,14 +2363,23 @@ fn install(s: &Scope<'_>, page: &Rc<PageDom>, global: &str) -> JsResult<()> {
         page.define_properties.borrow_mut().insert(s.realm_id(), Persistent::new(s, define));
     }
     crate::reporting::install_worker(s)?;
+    install_permission_interfaces(s)?;
     if secure_worker(s) == Some(true) {
         crate::storage_manager::install_worker_file_system_globals(s)?;
         install_lock_interfaces(s)?;
+        // WebUSB is `[Exposed=(Window,DedicatedWorker,SharedWorker)]`: a service worker has no `navigator.usb`.
+        if s.global_data::<DedicatedWorkerGlobalScope>().is_some() || s.global_data::<SharedWorkerGlobalScope>().is_some() {
+            crate::usb::install_worker(s)?;
+        } else if let Some(proto) = s.global().get_atom("WorkerNavigator")?.as_object().map(|c| c.get_atom("prototype")).transpose()?.and_then(|p| p.as_object()) {
+            proto.delete("usb")?;
+        }
         if s.global_data::<DedicatedWorkerGlobalScope>().is_some() {
             crate::audio_decoder::install_worker(s)?;
             crate::audio_encoder::install_worker(s)?;
             crate::video_encoder::install_worker(s)?;
             crate::image_decoder::install_worker(s)?;
+            // `[Exposed=(Window,DedicatedWorker)]`.
+            crate::idle_detection::install_worker(s)?;
         }
         crate::storage_buckets::install_worker(s)?;
         // `[Exposed=(DedicatedWorker,SharedWorker,Window)]`.
@@ -2224,7 +2389,9 @@ fn install(s: &Scope<'_>, page: &Rc<PageDom>, global: &str) -> JsResult<()> {
     } else if let Some(class) = s.global().get_atom("WorkerNavigator")?.as_object() {
         if let Some(proto) = class.get_atom("prototype")?.as_object() {
             proto.delete("locks")?;
+            proto.delete("usb")?;
             proto.delete("storageBuckets")?;
+            proto.delete("deviceMemory")?;
         }
     }
     if secure_worker(s) != Some(true) {
@@ -2244,6 +2411,48 @@ fn install(s: &Scope<'_>, page: &Rc<PageDom>, global: &str) -> JsResult<()> {
         Some("pyro://internal/worker-scope.js"),
         1,
     )?;
+    // AnimationFrameProvider (`[Exposed=(Window,DedicatedWorker)]`): a dedicated worker owns no
+    // rendering opportunity of its own, so its callbacks run in a task of its loop one frame
+    // interval after the request, with the worker's own `performance.now()` as the time (HTML
+    // "run the animation frame callbacks"). Nothing is scheduled while no callback is pending
+    // (an idle worker sleeps); a callback requested during the run waits for the next frame, and
+    // one canceled during it does not run.
+    if s.global_data::<DedicatedWorkerGlobalScope>().is_some() {
+        s.eval(
+            "(() => {
+               const g = self, callbacks = new Map(), timeout = g.setTimeout, call = Function.prototype.call;
+               let last = 0, timer = 0;
+               const frame = () => {
+                 timer = 0;
+                 const time = g.performance.now();
+                 for (const [id, callback] of [...callbacks]) {
+                   if (!callbacks.delete(id)) continue;
+                   try { call.call(callback, g, time); } catch (e) { g.reportError(e); }
+                 }
+                 if (callbacks.size && !timer) timer = timeout.call(g, frame, 16);
+               };
+               const methods = {
+                 requestAnimationFrame(callback) {
+                   if (arguments.length < 1) throw new TypeError(\"Failed to execute 'requestAnimationFrame' on 'DedicatedWorkerGlobalScope': 1 argument required, but only 0 present.\");
+                   if (typeof callback !== 'function') throw new TypeError(\"Failed to execute 'requestAnimationFrame' on 'DedicatedWorkerGlobalScope': The callback provided as parameter 1 is not a function.\");
+                   const id = ++last;
+                   callbacks.set(id, callback);
+                   if (!timer) timer = timeout.call(g, frame, 16);
+                   return id;
+                 },
+                 cancelAnimationFrame(handle) {
+                   if (arguments.length < 1) throw new TypeError(\"Failed to execute 'cancelAnimationFrame' on 'DedicatedWorkerGlobalScope': 1 argument required, but only 0 present.\");
+                   callbacks.delete(Number(handle) >>> 0);
+                 },
+               };
+               for (const name of Object.keys(methods)) {
+                 Object.defineProperty(g, name, { value: methods[name], writable: true, enumerable: true, configurable: true });
+               }
+             })()",
+            Some("pyro://internal/worker-scope.js"),
+            1,
+        )?;
+    }
     // `origin` is WorkerGlobalScope's (not [Global]), so it is inherited, not
     // the global's own: assignment shadows it ([Replaceable]) and deleting
     // the shadow shows it again. The global's chain lacks the interface

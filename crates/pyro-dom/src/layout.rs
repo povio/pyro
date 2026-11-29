@@ -169,6 +169,24 @@ pub enum Metric {
     OffsetHeight,
 }
 
+/// A box as GeometryUtils reads it ([`Layout::geometry_boxes`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct GeometryBoxes {
+    /// The border box as four points (x, y), clockwise from the top-left corner, in client
+    /// coordinates, after the element's transforms: one quad per line of an inline box or
+    /// column of a fragmented one.
+    pub quads: Vec<[f64; 8]>,
+    /// Border, padding and margin widths ([`TOP`], [`RIGHT`], [`BOTTOM`], [`LEFT`]) in the
+    /// element's own (untransformed) space.
+    pub border: [f64; 4],
+    pub padding: [f64; 4],
+    pub margin: [f64; 4],
+    /// The untransformed border box size.
+    pub size: (f64, f64),
+    /// An inline box: its start edges belong to its first quad and its end edges to its last.
+    pub inline: bool,
+}
+
 /// Chromium's `LayoutUnit::Round` (half up) of a length in layout units.
 fn round_layout_unit(v: f64) -> f64 {
     (layout_unit(v) + 0.5).floor()
@@ -177,6 +195,12 @@ fn round_layout_unit(v: f64) -> f64 {
 /// pyro: a box a scroller snapped to: an element, or the column of a multi-column scroll
 /// container at an index (`::column` snap areas).
 type SnapBox = (NodeId, Option<usize>);
+
+/// pyro: the second field of a [`SnapBox`] for an element's `::before` and `::after` boxes (no
+/// column has an index this high): a scroller that moves between the two snapped to a different
+/// target, which its snap events report (WPT css-scroll-snap `snap-events-with-pseudo-target`).
+const SNAP_BEFORE: usize = usize::MAX - 1;
+const SNAP_AFTER: usize = usize::MAX;
 
 /// pyro: a snap event's snap target for the box `target` of `scroller`: retargeted against it
 /// (CSS Scroll Snap 2 § 5.1), so an area in a shadow tree reports its host.
@@ -223,18 +247,23 @@ fn snap_alignment(align: &str, mode: style::logical_geometry::WritingMode) -> [&
     if mode.is_vertical() { [block, inline] } else { [inline, block] }
 }
 
-/// Chromium's `SnapSizeToPixel`: the pixel-snapped size of a box `size`
-/// long starting at `location`, so adjacent snapped boxes tile.
-fn snap_size_to_pixel(size: f64, location: f64) -> f64 {
-    round_layout_unit(location + size) - round_layout_unit(location)
-}
-
 /// An axis' value, and whether it's explicit or the default
 /// (Element.zig:1591-1600).
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct AxisState {
     pub value: f64,
     pub explicit: bool,
+}
+
+/// What an element's scroll offsets are ([`Layout::scroll_role`]).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ScrollRole {
+    /// The viewport's.
+    Viewport,
+    /// None: the element has no scrolling box (its offsets read zero and writes end).
+    Nothing,
+    /// Its own, as any element's.
+    Element,
 }
 
 /// What a scroll along one axis lands on (Element.zig:1781-1784).
@@ -365,6 +394,10 @@ pub struct Layout {
     /// pyro: the box each scroller (`None`: the viewport) last snapped to on each axis (x, y), to
     /// snap to again after layout changes (CSS Scroll Snap 1 § 6.2.3).
     snapped: FxHashMap<Option<NodeId>, [Option<SnapBox>; 2]>,
+    /// pyro: the boxes aligned with each snapped box on each axis when the scroller last snapped
+    /// ([`Self::snap_positions`] leaves them in `last_peers`), for [`Self::resnap`] to prefer one.
+    snap_peers: FxHashMap<Option<NodeId>, [Vec<SnapBox>; 2]>,
+    last_peers: RefCell<[Vec<SnapBox>; 2]>,
     /// pyro: the scrollers (`None`: the viewport) a smooth scroll is moving
     /// ([`Self::set_smooth_scrolling`]): they neither re-snap nor snap while it runs, which would
     /// pull each step back to the snap position it leaves.
@@ -372,7 +405,7 @@ pub struct Layout {
     /// pyro: the elements each scroller's snap events last reported it snapped to on each axis
     /// (x, y), to fire `scrollsnapchanging` / `scrollsnapchange` when they change
     /// ([`Self::take_snap_changes`]).
-    reported_snaps: FxHashMap<Option<NodeId>, [Option<NodeId>; 2]>,
+    reported_snaps: FxHashMap<Option<NodeId>, [Option<SnapBox>; 2]>,
     /// pyro: the DOM version the unsnapped mandatory snap containers were last snapped at
     /// ([`Self::snap_unsnapped`]).
     unsnapped_checked: Option<u64>,
@@ -388,6 +421,12 @@ pub struct Layout {
     /// pyro: the scroll containers (`None`: the viewport) that took their initial scroll position
     /// from a `scroll-initial-target` ([`Self::scroll_to_initial_targets`]): once each.
     initially_targeted: rustc_hash::FxHashSet<Option<NodeId>>,
+    /// pyro: the scrollers a `scroll-initial-target` scrolled and no `scroll` event was queued for
+    /// yet ([`Self::take_initial_target_moves`]).
+    initial_target_moves: Vec<ScrollTarget>,
+    /// pyro: each `scroll-initial-target` element as the last pass saw it: `None` without a box, else
+    /// its `scroll-snap-align`. A target that gets a box again, or another alignment, scrolls again.
+    initial_target_state: FxHashMap<NodeId, Option<String>>,
     /// pyro: the scroll offset script last gave an element on each axis in its CSS px (x, y), with
     /// the whole layout px it was kept as: read back while the offset is still that one, as a
     /// zoomed element's fractional offset ([`Self::css_scroll`]).
@@ -395,6 +434,8 @@ pub struct Layout {
     initial_snap_checked: std::cell::Cell<Option<u64>>,
     /// The engine laying the document out.
     external: Option<Rc<dyn GeometrySource>>,
+    /// Where the characters of an SVG `<text>` are, for hit testing it ([`crate::svg_geometry::TextCells`]).
+    text_cells: Option<Rc<dyn crate::svg_geometry::TextCells>>,
     /// The observation stamp and viewport the engine was last synced at.
     external_synced: std::cell::Cell<Option<SyncedAt>>,
     /// Syncs so far (the whole document's geometry is read again after one).
@@ -641,6 +682,15 @@ pub type GeometrySourceFactory = Rc<dyn Fn() -> Rc<dyn GeometrySource>>;
 
 thread_local! {
     static GEOMETRY_SOURCE: RefCell<Option<GeometrySourceFactory>> = const { RefCell::new(None) };
+    /// Microseconds this thread spent bringing a geometry source up to its document (style and
+    /// layout): Long Animation Frames' `forcedStyleAndLayoutDuration` is the share a script made.
+    static SYNC_MICROS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Microseconds all geometry-source syncs of this thread took so far; the difference around a
+/// script is the style and layout work it forced.
+pub fn sync_micros() -> u64 {
+    SYNC_MICROS.with(|t| t.get())
 }
 
 /// Installs the factory of geometry sources for this thread's new documents.
@@ -679,6 +729,8 @@ impl Layout {
             scroll_anchors: FxHashMap::default(),
             scroll_anchor_carry: FxHashMap::default(),
             snapped: FxHashMap::default(),
+            snap_peers: FxHashMap::default(),
+            last_peers: RefCell::default(),
             snapped_generation: 0,
             snap_suspended: false,
             snapped_pushed_at: std::cell::Cell::new(None),
@@ -694,9 +746,12 @@ impl Layout {
             pseudo_scroll: FxHashMap::default(),
             viewport_initially_snapped: false,
             initially_targeted: Default::default(),
+            initial_target_moves: Vec::new(),
+            initial_target_state: FxHashMap::default(),
             css_scroll: FxHashMap::default(),
             initial_snap_checked: Default::default(),
             external,
+            text_cells: None,
             external_synced: std::cell::Cell::new(None),
             syncs: std::cell::Cell::new(0),
             result: RefCell::new(None),
@@ -715,6 +770,11 @@ impl Layout {
         if let Some(source) = self.external.as_ref().filter(|s| s.active()) {
             source.content_visibility_frame();
         }
+    }
+
+    /// pyro: the owner of the text layout (`svg_text`), which knows where an SVG text's glyphs are.
+    pub fn set_text_cells(&mut self, source: Option<Rc<dyn crate::svg_geometry::TextCells>>) {
+        self.text_cells = source;
     }
 
     pub fn set_geometry_source(&mut self, source: Option<Rc<dyn GeometrySource>>) {
@@ -754,12 +814,14 @@ impl Layout {
             }
         }
         if self.external_synced.get() != Some(key) || source.layout_stale() || self.style.animations_changed_for_layout() {
+            let started = std::time::Instant::now();
             self.style.before_recalc(dom);
             source.sync(dom, self);
             self.external_synced.set(Some(key));
             self.syncs.set(self.syncs.get() + 1);
             self.style.engine_synced(dom);
             self.style.animations_laid_out();
+            SYNC_MICROS.with(|t| t.set(t.get().saturating_add(started.elapsed().as_micros() as u64)));
             if self.mobile.is_some() {
                 // Blink's contents size is whole px (`LayoutView::DocumentRect`).
                 self.contents_width.set(source.document_size().map(|(w, _)| w.round() as f32));
@@ -775,11 +837,33 @@ impl Layout {
         if self.style.sheet_owners().into_iter().any(|owner| self.style.sheet_text(dom, owner).is_some_and(|t| t.contains(FONT_FACE))) {
             return true;
         }
-        let Ok(mut nodes) = dom.descendants(self.style.document()) else { return false };
-        nodes.any(|id| {
+        let in_style = |id: NodeId| {
             dom.element(id).is_ok_and(|e| e.is_html() && &*e.name.local == "style")
                 && dom.child_text_content(id).contains(FONT_FACE)
-        })
+        };
+        // pyro: a shadow tree's `<style>` inserted in this task has no registered sheet yet and
+        // is not among the document's descendants; its `@font-face` is declared all the same
+        // (`document.fonts.ready` waits for the face its styles ask for, WPT css-shadow font-face-*).
+        if dom.shadow_root_count() > 0 {
+            // One pass, entering each shadow root where its host is met (no list of every node).
+            fn declared(dom: &Dom, root: NodeId, in_style: &dyn Fn(NodeId) -> bool) -> bool {
+                let Ok(nodes) = dom.descendants(root) else { return false };
+                for id in nodes {
+                    if in_style(id) {
+                        return true;
+                    }
+                    if let Ok(Some(shadow)) = dom.shadow_root(id) {
+                        if declared(dom, shadow, in_style) {
+                            return true;
+                        }
+                    }
+                }
+                false
+            }
+            return declared(dom, self.style.document(), &in_style);
+        }
+        let Ok(mut nodes) = dom.descendants(self.style.document()) else { return false };
+        nodes.any(in_style)
     }
 
     /// pyro: starts the geometry engine's web font fetches when the document's sheets declare
@@ -982,6 +1066,13 @@ impl Layout {
         b.map(|b| LayoutBox::from_external(&b, 0))
     }
 
+    /// Asks the layout engine for `el`'s box as a geometry query does, laying out the contents a
+    /// `content-visibility` ancestor skips that hold it (a query renders them, unpainted): what
+    /// the text of such contents needs before its rect is read.
+    pub fn laid_out_box_for_query(&self, dom: &Dom, el: NodeId) -> bool {
+        self.layout_box(dom, el).is_some()
+    }
+
     /// Changes when DOM/style/viewport/focus/hover or a scroll offset changes.
     pub fn observation_stamp(&self, dom: &Dom) -> ((u64, u64, u32, u32), u64) {
         (self.style.observation_stamp(dom), self.scroll_generation)
@@ -1137,6 +1228,40 @@ impl Layout {
         !self.style.is_hidden(dom, el, opts)
     }
 
+    /// `Element.checkVisibility()` as script asks it (CSSOM View, CSS Contain 2 § 4.1):
+    /// [`Self::check_visibility`] and: an element with no box (`display: contents`) is not
+    /// visible; nor is one in the skipped contents of a `content-visibility: hidden` ancestor (the
+    /// element itself is: its contents are what is skipped); and with `content_visibility_auto`
+    /// (the `contentVisibilityAuto` option) nor one in contents a `content-visibility: auto`
+    /// ancestor skips.
+    pub fn check_visibility_script(
+        &self,
+        dom: &Dom,
+        el: NodeId,
+        opts: CheckVisibilityOptions,
+        content_visibility_auto: bool,
+    ) -> bool {
+        if !self.check_visibility(dom, el, opts) || self.computed(dom, el).display_contents {
+            return false;
+        }
+        if self.in_hidden_contents(dom, el) {
+            return false;
+        }
+        if content_visibility_auto {
+            let skipped: rustc_hash::FxHashSet<NodeId> =
+                self.content_visibility_auto_states(dom).into_iter().filter(|&(_, skipped)| skipped).map(|(id, _)| id).collect();
+            let mut cur = flat_parent_element(dom, el);
+            while !skipped.is_empty() {
+                let Some(node) = cur else { break };
+                if skipped.contains(&node) {
+                    return false;
+                }
+                cur = flat_parent_element(dom, node);
+            }
+        }
+        true
+    }
+
     /// pyro: whether `el` is in contents a `content-visibility: hidden` ancestor skips (display
     /// locked: the engine displays them, but no one sees them). Speculation rules' document
     /// rules take no link of such contents.
@@ -1199,12 +1324,29 @@ impl Layout {
         self.client_axis(dom, el, Axis::Height)
     }
 
+    /// `el`'s padding widths in layout px, as laid out ([`crate::geometry::TOP`], `RIGHT`, `BOTTOM`,
+    /// `LEFT`): percentages are already resolved against the containing block and `zoom` applied.
+    /// ResizeObserver takes its content box from the padding box with them; zeros without a box.
+    pub fn padding_widths(&self, dom: &Dom, el: NodeId) -> [f64; 4] {
+        self.layout_box(dom, el).map_or([0.0; 4], |b| b.padding)
+    }
+
     fn client_axis(&self, dom: &Dom, el: NodeId, axis: Axis) -> f64 {
         if !self.is_visible(dom, el) {
             return 0.0;
         }
         if let Some(v) = self.viewport_axis(dom, el, axis) {
             return v;
+        }
+        // CSSOM View "clientWidth": the associated box of a table is its wrapper box, which has no
+        // border: the client area is the whole border box (`clientLeft`/`clientTop` stay the table's
+        // border), as Chrome answers (WPT table-with-border-client-width-height).
+        if self.style.stylo_style(dom, el).is_some_and(|style| {
+            style.slow_clone_display().inside() == style::values::specified::box_::DisplayInside::Table
+        }) && self.layout_box(dom, el).is_some()
+        {
+            let (width, height) = self.untransformed_size(dom, el);
+            return if axis == Axis::Width { width } else { height };
         }
         self.layout_box(dom, el).map_or(0.0, |b| match axis {
             Axis::Width => b.client_width,
@@ -1241,6 +1383,11 @@ impl Layout {
         if (self.html_local(dom, idx) == Some("body")) != self.is_quirks(dom) {
             return None;
         }
+        // CSSOM View clientWidth/scrollWidth...: a quirks-mode `<body>` that is potentially
+        // scrollable is an ordinary scroll container, with its own client and scrolling areas.
+        if self.html_local(dom, idx) == Some("body") && self.body_potentially_scrollable(dom, el) {
+            return None;
+        }
         let viewport = self.viewport();
         let (width, height) = self.without_scrollbars(dom, (viewport.width, viewport.height));
         Some(match axis {
@@ -1252,6 +1399,42 @@ impl Layout {
     fn without_scrollbars(&self, dom: &Dom, (width, height): (u32, u32)) -> (f64, f64) {
         let (bar_width, bar_height) = self.synced_geometry_source(dom).map_or((0.0, 0.0), |s| s.viewport_scrollbar_sizes());
         ((width as f64 - bar_width).max(0.0), (height as f64 - bar_height).max(0.0))
+    }
+
+    /// CSSOM View "potentially scrollable" for the `<body>` that is `el` (quirks mode's scrolling
+    /// element when it is not): it has a box, and both it and its parent element have an
+    /// `overflow-x` or `overflow-y` that is neither `visible` nor `clip` (so that its overflow is not the
+    /// viewport's).
+    pub fn body_potentially_scrollable(&self, dom: &Dom, el: NodeId) -> bool {
+        let Ok(idx) = dom.check(el) else { return false };
+        let parent = dom.n(idx).parent;
+        if parent == NIL || self.html_local(dom, idx) != Some("body") {
+            return false;
+        }
+        let scrolls = |idx: u32| self.style.computed(dom, dom.id_of(idx)).is_some_and(|c| c.scroll_container);
+        scrolls(idx) && scrolls(parent) && self.layout_box(dom, el).is_some()
+    }
+
+    /// What `el`'s scroll offsets and `scroll*()` methods are (CSSOM View "Element.scrollTop",
+    /// "scroll()"): the viewport's for the root element in standards mode and for the `<body>` in
+    /// quirks mode unless it is potentially scrollable; nothing for the root element in quirks mode
+    /// (it reads zero and a scroll of it ends) and for a `<body>` whose overflow went to the
+    /// viewport (standards mode, the root's overflow `visible`: no scrolling box). `quirks` is the
+    /// document's quirks mode.
+    pub fn scroll_role(&self, dom: &Dom, el: NodeId, quirks: bool) -> ScrollRole {
+        let Ok(idx) = dom.check(el) else { return ScrollRole::Element };
+        if !self.is_root_idx(dom, idx) {
+            return ScrollRole::Element;
+        }
+        if self.html_local(dom, idx) == Some("html") {
+            return if quirks { ScrollRole::Nothing } else { ScrollRole::Viewport };
+        }
+        if quirks {
+            return if self.body_potentially_scrollable(dom, el) { ScrollRole::Element } else { ScrollRole::Viewport };
+        }
+        let root = dom.id_of(dom.n(idx).parent);
+        let propagated = !self.style.overflow_clip_axes(dom, root).x && !self.style.overflow_clip_axes(dom, root).y;
+        if propagated { ScrollRole::Nothing } else { ScrollRole::Element }
     }
 
     /// Element.zig:1671-1675.
@@ -1277,6 +1460,14 @@ impl Layout {
         }
         if let Some(size) = self.root_scroll_size(dom, el, axis) {
             return size;
+        }
+        // pyro: the scrolling area of an element that skips its contents (`content-visibility:
+        // hidden`) is that of its contents, laid out for the query (as Chrome's forced layout of a
+        // locked subtree; WPT css-contain `content-visibility-090`).
+        if self.style.computed(dom, el).is_some_and(|c| c.skips_contents) {
+            if let Some(source) = self.synced_geometry_source(dom) {
+                source.force_own_hidden_contents(crate::snapshot::render_key(el));
+            }
         }
         let text = if axis == Axis::Width { self.text_control_scroll_width(dom, el) } else { None };
         self.layout_box(dom, el).map_or(0.0, |b| match axis {
@@ -1375,7 +1566,7 @@ impl Layout {
     /// `scrollExtent` (Element.zig:1845-1858): how far `el` scrolls on
     /// `axis`; `None` for the root containers (the window scrolls).
     fn scroll_extent(&self, dom: &Dom, el: NodeId, axis: Axis) -> Option<f64> {
-        if self.is_root_container(dom, el) {
+        if self.is_root_container(dom, el) && !self.body_potentially_scrollable(dom, el) {
             return None;
         }
         // Only scroll containers scroll; others stay at 0 (as in Chrome).
@@ -1473,8 +1664,8 @@ impl Layout {
 
     /// An element metric as script reads it, pixel-snapped to whole pixels
     /// like Chromium (Gap 36: `scrollWidth > clientWidth` must not come from
-    /// a fractional width). Offsets and offset dimensions round independently;
-    /// client and scroll sizes snap at the padding edge.
+    /// a fractional width). Offsets, offset dimensions, client and scroll
+    /// sizes each round on their own.
     pub fn metric(&self, dom: &Dom, el: NodeId, metric: Metric) -> f64 {
         self.metric_zoomed(dom, el, metric, 1.0)
     }
@@ -1515,15 +1706,18 @@ impl Layout {
             return raw;
         }
         let raw = raw / zoom;
-        let border = |side: usize| self.layout_box(dom, el).map_or(0.0, |b| b.border[side] / zoom);
         match metric {
             Metric::OffsetTop | Metric::OffsetLeft | Metric::OffsetWidth | Metric::OffsetHeight => round_layout_unit(raw),
-            Metric::ScrollWidth | Metric::ClientWidth => {
-                snap_size_to_pixel(raw, self.offset_left(dom, el) / zoom + border(LEFT))
-            }
-            Metric::ScrollHeight | Metric::ClientHeight => {
-                snap_size_to_pixel(raw, self.offset_top(dom, el) / zoom + border(TOP))
-            }
+            // pyro: `clientWidth`/`clientHeight` are the padding box size rounded (half up) on its
+            // own, wherever the box is: Chrome 157 gives 36 for a 35.6px box at every fractional
+            // offset (and 35 for 35.4px), not the snapped size between the rounded edges
+            // `SnapSizeToPixel` gives (35 where the offset rounds the other way; WPT css-sizing
+            // `contain-intrinsic-size-033`, a fieldset 35.59px tall at y 255.59).
+            Metric::ClientWidth | Metric::ClientHeight => round_layout_unit(raw),
+            // pyro: so are `scrollWidth`/`scrollHeight` (Chrome 158, measured for 40.6, 40.4, 60.5 and 30.3px of
+            // overflowing content at several fractional offsets, and for boxes with none, where they equal
+            // `clientWidth`/`clientHeight`: 20.6px wide at x 10.6 gives 21, not the 20 of the snapped size).
+            Metric::ScrollWidth | Metric::ScrollHeight => round_layout_unit(raw),
         }
     }
 
@@ -1560,7 +1754,14 @@ impl Layout {
             return None;
         }
         let idx = dom.check(el).ok()?;
-        if matches!(self.html_local(dom, idx), Some("html" | "body")) {
+        // CSSOM View offsetParent: null for the root element and any `<body>`; an `<html>` element
+        // that is not the root (one inserted under it) is computed as any other
+        // (csswg-drafts#12834).
+        if matches!(self.html_local(dom, idx), Some("body"))
+            || (self.html_local(dom, idx) == Some("html")
+                && dom.n(idx).parent != NIL
+                && matches!(dom.n(dom.n(idx).parent).kind, NodeKind::Document(_)))
+        {
             return None;
         }
         let self_position = self.position_of(dom, el);
@@ -1602,7 +1803,20 @@ impl Layout {
             if self.position_of(dom, dom.id_of(node)).is_positioned() {
                 return Some(dom.id_of(node));
             }
-            if fixed && self.computed(dom, dom.id_of(node)).contains_absolute {
+            // An ancestor that is the containing block of absolute descendants (a transform, filter,
+            // containment, `perspective`, `transform-style: preserve-3d` ...) is a candidate for any
+            // element, as Chromium's `CanContainAbsolutePositionObjects` (WPT offsetParent_element_test).
+            let holds_absolute = self.computed(dom, dom.id_of(node)).contains_absolute
+                || self.style.stylo_style(dom, dom.id_of(node)).is_some_and(|style| {
+                    style.get_box().transform_style == style::computed_values::transform_style::T::Preserve3d
+                });
+            if holds_absolute {
+                return Some(dom.id_of(node));
+            }
+            // An absolutely positioned box too: its containing block is the ancestor a transform,
+            // `preserve-3d`, filter or containment makes one, as Chromium reports it (WPT css-transforms
+            // `preserve-3d-flat-grouping-properties-containing-block`).
+            if self_position == Position::Absolute && self.computed(dom, dom.id_of(node)).contains_absolute {
                 return Some(dom.id_of(node));
             }
             if self_static && matches!(tag, Some("td" | "th" | "table")) {
@@ -1671,6 +1885,46 @@ impl Layout {
         }
     }
 
+    /// pyro: `el`'s border box as laid out with no CSS transform on it or on a box it sits in
+    /// (document coordinates, its untransformed size), and whether the transforms in effect only
+    /// translate. `None` when no transform applies, or `el` has no CSS box. Layout Instability
+    /// compares boxes in this space, so a transform change is no shift while a box that moved
+    /// inside a transformed one is.
+    pub fn untransformed_border_rect(&self, dom: &Dom, el: NodeId) -> Option<(Rect, bool)> {
+        let [x, y] = self.layout_box(dom, el)?.layout_origin?;
+        let quads = self.box_quads(dom, el)?;
+        Some((Rect { x, y, width: quads.width, height: quads.height }, !quads.transformed))
+    }
+
+    /// pyro: whether `el`'s own style names an image: a `background-image`, `mask-image`,
+    /// `border-image-source` or `content` that is not `none`/`normal`. A field test on the
+    /// computed values, no serialization: the paint scans ask it of every element of a document
+    /// whose sheets mention `url(`, which used to cost two serialized properties per element. An
+    /// element without a computed style answers `true` (the caller reads the strings then).
+    pub fn style_names_image(&self, dom: &Dom, el: NodeId) -> bool {
+        use style::values::computed::{counters::Content, Image};
+        let Some(style) = self.style.stylo_style(dom, el) else { return true };
+        style.get_background().background_image.0.iter().any(|image| !matches!(image, Image::None))
+            || style.get_svg().mask_image.0.iter().any(|image| !matches!(image, Image::None))
+            || !matches!(style.get_border().border_image_source, Image::None)
+            || !matches!(style.get_counters().content, Content::Normal | Content::None)
+    }
+
+    /// pyro: the border box of `el`'s `::before` (`which` 1) or `::after` (2) in client
+    /// coordinates, as the layout engine laid it out. `None` when it has no box or the box has no
+    /// area (an inline pseudo-element whose box the engine does not give: its content is laid out
+    /// inside its element's).
+    pub fn pseudo_client_rect(&self, dom: &Dom, el: NodeId, which: u8) -> Option<Rect> {
+        self.sync_before_rect_query(dom);
+        let b = self.synced_geometry_source(dom)?.element_box(crate::snapshot::pseudo_render_key(el, which))?;
+        if !(b.width > 0.0 && b.height > 0.0) {
+            return None;
+        }
+        let (dx, dy) = self.ancestor_scroll_offset(dom, el);
+        let (sx, sy) = if b.fixed { (0.0, 0.0) } else { (self.window_scroll.0 as f64, self.window_scroll.1 as f64) };
+        Some(Rect { x: b.x - sx - dx, y: b.y - sy - dy, width: b.width, height: b.height })
+    }
+
     /// A text node's line-box rect (the union of its words) in client
     /// coordinates; `None` when it is not laid out. Range geometry over text
     /// uses it (Chromium reports text boxes, even inside a `display:
@@ -1715,6 +1969,59 @@ impl Layout {
             }
         }
         bounds.map(|rect| self.text_client_rect(dom, text, rect, result.texts[&text].1))
+    }
+
+    /// The client rects of the part `[start, end)` (UTF-16) of text node `text`, one per line it
+    /// covers there (Range.getClientRects: "for each Text node selected or partially selected by
+    /// the range ... scaled DOMRect objects", as Chromium's per-line text quads). The words of a
+    /// line are united; a collapsed range gives its caret rect alone (see [`Self::text_range_rect`]).
+    /// Empty when the text has no boxes.
+    pub fn text_range_rects(&self, dom: &Dom, text: NodeId, start: u32, end: u32) -> Vec<Rect> {
+        if start == end {
+            return self.text_range_rect(dom, text, start, end).into_iter().collect();
+        }
+        let result = self.text_result(dom);
+        // (The rect of the covered part of each line, in order; a line's words share their box's
+        // block-axis extent.)
+        let mut lines: Vec<(Rect, bool)> = Vec::new();
+        for run in result.text_runs.iter().filter(|run| run.node == text && run.start <= end && start <= run.end) {
+            let mut covered: Option<Rect> = None;
+            for pair in run.edges().windows(2) {
+                let [(first, left), (last, right)] = [pair[0], pair[1]];
+                let (lo, hi) = (first.min(last), first.max(last));
+                if !(lo < end && start < hi) {
+                    continue;
+                }
+                let (left, right) = (left.min(right), left.max(right));
+                let rect = if run.vertical_edges {
+                    Rect { y: left, height: right - left, ..run.rect }
+                } else {
+                    Rect { x: left, width: right - left, ..run.rect }
+                };
+                covered = Some(match covered {
+                    None => rect,
+                    Some(prev) => {
+                        let x = prev.left().min(rect.left());
+                        let y = prev.top().min(rect.top());
+                        Rect { x, y, width: prev.right().max(rect.right()) - x, height: prev.bottom().max(rect.bottom()) - y }
+                    }
+                });
+            }
+            let Some(rect) = covered else { continue };
+            let same_line = lines.last().is_some_and(|&(prev, vertical)| {
+                vertical == run.vertical_edges
+                    && if vertical { prev.x == rect.x && prev.width == rect.width } else { prev.y == rect.y && prev.height == rect.height }
+            });
+            if let (true, Some((prev, _))) = (same_line, lines.last_mut()) {
+                let x = prev.left().min(rect.left());
+                let y = prev.top().min(rect.top());
+                *prev = Rect { x, y, width: prev.right().max(rect.right()) - x, height: prev.bottom().max(rect.bottom()) - y };
+            } else {
+                lines.push((rect, run.vertical_edges));
+            }
+        }
+        let fixed = result.texts.get(&text).is_some_and(|&(_, fixed)| fixed);
+        lines.into_iter().map(|(rect, _)| self.text_client_rect(dom, text, rect, fixed)).collect()
     }
 
     fn text_client_rect(&self, dom: &Dom, text: NodeId, r: Rect, fixed: bool) -> Rect {
@@ -1965,6 +2272,138 @@ impl Layout {
         }
     }
 
+    /// The boxes of `el` for the GeometryUtils interface (CSSOM View `getBoxQuads`): its border
+    /// box as quads in client coordinates (one per line of an inline box, one per column
+    /// piece), with the edge widths that give the margin, padding and content boxes. `None`
+    /// when `el` generates no box. An element without a CSS box (SVG content) has the quad of
+    /// its bounding rect and no edges.
+    pub fn geometry_boxes(&self, dom: &Dom, el: NodeId) -> Option<GeometryBoxes> {
+        if let Some(q) = self.box_quads(dom, el) {
+            let display = self.computed_style_value(dom, el, "display");
+            let inline = display == "inline";
+            let mut margin = q.margin;
+            if inline {
+                // An inline box takes no vertical margin in layout; its margin box is still
+                // built from the computed values (WPT cssom-geometryutils-getBoxQuads-options).
+                let computed = |name: &str| self.computed_style_value(dom, el, name).trim_end_matches("px").parse::<f64>().unwrap_or(0.0);
+                margin[TOP] = computed("margin-top");
+                margin[BOTTOM] = computed("margin-bottom");
+            }
+            let quads = if q.fragments.is_empty() { vec![q.border] } else { q.fragments };
+            return Some(GeometryBoxes { quads, border: q.border_widths, padding: q.padding, margin, size: (q.width, q.height), inline });
+        }
+        // (`box_quads` synced the layout.) SVG content has the box of its bounding rect, in the
+        // layout units getBoundingClientRect reports (so a quad's bounds equal it exactly).
+        let svg = self.svg_client_rect(dom, el).filter(|_| self.is_visible(dom, el));
+        // So has an element the engine gives no quads (the contents of a `content-visibility:
+        // hidden` box, which getBoundingClientRect still reports): the box it reports, with
+        // the edges of the box it has.
+        let (r, b) = match svg {
+            Some(r) => (r, None),
+            None => {
+                if matches!(self.computed_style_value(dom, el, "display").as_str(), "none" | "contents" | "") {
+                    return None;
+                }
+                let b = self.layout_box(dom, el)?;
+                (self.client_rect(dom, el)?, Some(b))
+            }
+        };
+        let r = r.layout_units();
+        let (x1, y1, x2, y2) = (r.x, r.y, r.x + r.width, r.y + r.height);
+        Some(GeometryBoxes {
+            quads: vec![[x1, y1, x2, y1, x2, y2, x1, y2]],
+            border: b.as_ref().map_or([0.0; 4], |b| b.border),
+            padding: b.as_ref().map_or([0.0; 4], |b| b.padding),
+            margin: [0.0; 4],
+            size: (r.width, r.height),
+            inline: false,
+        })
+    }
+
+    /// [`Layout::geometry_boxes`] of `el`'s `::before` (`pseudo` 1) or `::after` (2) box: `None`
+    /// when it generates none (no `content`, `display: none`).
+    pub fn pseudo_geometry_boxes(&self, dom: &Dom, el: NodeId, pseudo: u8) -> Option<GeometryBoxes> {
+        self.sync_before_rect_query(dom);
+        if !self.is_visible(dom, el) || !matches!(pseudo, 1 | 2) {
+            return None;
+        }
+        let source = self.synced_geometry_source(dom)?;
+        let mut q = source.element_quads(crate::snapshot::pseudo_render_key(el, pseudo))?;
+        // The pseudo-element's box moves as `el`'s content does: by the scroll offsets of `el`
+        // and its ancestors, and the sticky shift of `el`.
+        let (mut dx, mut dy) = self.ancestor_scroll_offset(dom, el);
+        if let Some(&(x, y)) = self.element_scroll.get(&el) {
+            let (kx, ky) = self.scroller_scale(dom, el, (x, y));
+            dx += x as f64 * kx;
+            dy += y as f64 * ky;
+        }
+        let (kx, ky) = self.sticky_shift_lazy(dom, el);
+        let (sx, sy) = if q.fixed { (0.0, 0.0) } else { (self.window_scroll.0 as f64, self.window_scroll.1 as f64) };
+        let (ox, oy) = (kx - sx - dx, ky - sy - dy);
+        for quad in std::iter::once(&mut q.border).chain(q.fragments.iter_mut()) {
+            for i in 0..4 {
+                quad[2 * i] += ox;
+                quad[2 * i + 1] += oy;
+            }
+        }
+        let which = if pseudo == 1 { style::selector_parser::PseudoElement::Before } else { style::selector_parser::PseudoElement::After };
+        let inline = self.computed_pseudo_style_value(dom, el, &which, "display") == "inline";
+        let quads = if q.fragments.is_empty() { vec![q.border] } else { q.fragments };
+        Some(GeometryBoxes { quads, border: q.border_widths, padding: q.padding, margin: q.margin, size: (q.width, q.height), inline })
+    }
+
+    /// `Element.scrollParent()` (CSSOM View): the nearest scroll container of `el`'s containing
+    /// block chain that `el` is a shadow-including descendant of (a scroll container in a shadow
+    /// tree `el` is only slotted into is not one it can see), else the viewport, which
+    /// `scrolling_element` stands for. `None` for an element without a box, the root and the
+    /// scrolling element, and for a fixed box the viewport contains (it never scrolls with it).
+    pub fn scroll_parent(&self, dom: &Dom, el: NodeId, scrolling_element: Option<NodeId>) -> Option<NodeId> {
+        self.sync_before_rect_query(dom);
+        let no_box = |node: NodeId| matches!(self.computed_style_value(dom, node, "display").as_str(), "none" | "contents" | "");
+        if !self.is_visible(dom, el) || no_box(el) {
+            return None;
+        }
+        let root = dom.node_document(el).ok().and_then(|doc| dom.document_element(doc).ok().flatten());
+        if Some(el) == root || Some(el) == scrolling_element {
+            return None;
+        }
+        let mut current = el;
+        // (Bounded by the depth of the flat tree: each step goes to an ancestor.)
+        loop {
+            let position = self.computed_style_value(dom, current, "position");
+            let position = position.trim();
+            // The containing block: the nearest ancestor with a box, or for a fixed or absolute
+            // box the nearest one that contains such boxes.
+            let mut block = flat_parent_element(dom, current);
+            while let Some(candidate) = block {
+                let claims = |f: fn(&ComputedStyle) -> bool| self.style.computed(dom, candidate).is_some_and(|c| f(&c));
+                let contains = match position {
+                    "fixed" => claims(|c| c.contains_fixed),
+                    "absolute" => claims(|c| c.contains_absolute),
+                    _ => true,
+                };
+                if contains && !no_box(candidate) {
+                    break;
+                }
+                block = flat_parent_element(dom, candidate);
+            }
+            let Some(block) = block else {
+                // The viewport is the containing block (the initial one, for an absolute box).
+                return if position == "fixed" { None } else { scrolling_element };
+            };
+            if Some(block) == root {
+                return scrolling_element;
+            }
+            if Some(block) == scrolling_element {
+                return Some(block);
+            }
+            if self.is_scroll_container(dom, block) && dom.shadow_including_contains(block, el) {
+                return Some(block);
+            }
+            current = block;
+        }
+    }
+
     /// Sum of the scroll offsets of `el`'s ancestor elements (x, y).
     ///
     /// Deviation from upstream (which only subtracts the window scroll,
@@ -2033,7 +2472,7 @@ impl Layout {
         }
         // SVG shapes retain their bbox mapping, rather than using the empty
         // CSS box returned for inline SVG content by the external engine.
-        let rect = if let Some(rect) = self.svg_client_rect_with(dom, el, |svg| {
+        let rect = if let Some(rect) = self.svg_client_rect_with(dom, el, false, |svg| {
             let bounds = *result.get(svg)?;
             Some((bounds, self.hit_test_client_rect(dom, result, svg, cache)))
         }) {
@@ -2091,25 +2530,102 @@ impl Layout {
     /// Chromium reports the painted geometry; visibility checks rely on
     /// it). None for other elements or without geometry.
     fn svg_client_rect(&self, dom: &Dom, el: NodeId) -> Option<Rect> {
-        self.svg_client_rect_with(dom, el, |svg| {
+        self.svg_client_rect_with(dom, el, false, |svg| {
             Some((self.layout_box(dom, svg)?, self.bounding_client_rect_for_visible(dom, svg)))
         })
     }
 
+    /// The rects `el` paints outside its own box that cover what is under them, in client
+    /// coordinates: where IntersectionObserver v2 finds an occluder no hit test can see. Its outset
+    /// `box-shadow`s (the border box moved by the offset, grown by spread and blur), a
+    /// `filter: drop-shadow()` (the border box moved, grown by blur), and its `text-shadow`s when it
+    /// holds text of its own (its border box moved: the glyph cells are not measured). A fully
+    /// transparent shadow paints nothing. Empty, and one typed style read, for an element without them.
+    pub fn shadow_rects(&self, dom: &Dom, el: NodeId) -> Vec<Rect> {
+        use style::values::generics::effects::GenericFilter;
+        let Some(style) = self.style.stylo_style(dom, el) else { return Vec::new() };
+        let effects = style.get_effects();
+        let text = style.get_inherited_text();
+        if effects.box_shadow.0.is_empty() && effects.filter.0.is_empty() && text.text_shadow.0.is_empty() {
+            return Vec::new();
+        }
+        let border = self.bounding_client_rect(dom, el);
+        let moved = |dx: f32, dy: f32, grow: f32| Rect {
+            x: border.x + f64::from(dx) - f64::from(grow),
+            y: border.y + f64::from(dy) - f64::from(grow),
+            width: border.width + 2.0 * f64::from(grow),
+            height: border.height + 2.0 * f64::from(grow),
+        };
+        let mut rects = Vec::new();
+        for shadow in effects.box_shadow.0.iter().filter(|shadow| !shadow.inset) {
+            if shadow.base.color.resolve_to_absolute(&text.color).alpha > 0.0 {
+                let grow = shadow.spread.px() + shadow.base.blur.px();
+                rects.push(moved(shadow.base.horizontal.px(), shadow.base.vertical.px(), grow));
+            }
+        }
+        for filter in effects.filter.0.iter() {
+            if let GenericFilter::DropShadow(shadow) = filter {
+                if shadow.color.resolve_to_absolute(&text.color).alpha > 0.0 {
+                    rects.push(moved(shadow.horizontal.px(), shadow.vertical.px(), shadow.blur.px()));
+                }
+            }
+        }
+        let own_text = || {
+            dom.children(el).into_iter().flatten().any(|child| {
+                dom.node_type(child).ok() == Some(crate::NodeType::Text)
+                    && dom.text_content(child).ok().flatten().is_some_and(|data| !data.trim().is_empty())
+            })
+        };
+        if !text.text_shadow.0.is_empty() && own_text() {
+            for shadow in text.text_shadow.0.iter() {
+                if shadow.color.resolve_to_absolute(&text.color).alpha > 0.0 {
+                    rects.push(moved(shadow.horizontal.px(), shadow.vertical.px(), shadow.blur.px()));
+                }
+            }
+        }
+        rects
+    }
+
+    /// Whether `el` has a `clip-path` other than `none` (the property, or an SVG `clip-path`
+    /// attribute): a cheap test, no serialization, for a walk up many ancestors.
+    pub fn has_clip_path(&self, dom: &Dom, el: NodeId) -> bool {
+        self.style
+            .stylo_style(dom, el)
+            .is_some_and(|c| !matches!(c.slow_clone_clip_path(), style::values::computed::basic_shape::ClipPath::None))
+            || dom.get_attribute(el, "clip-path").ok().flatten().is_some()
+    }
+
+    /// The bounding box, in client coordinates, of the `clipPath` that an SVG element's `clip-path`
+    /// names (IntersectionObserver clips by it); None for other elements and without one.
+    pub fn svg_clip_path_rect(&self, dom: &Dom, el: NodeId) -> Option<Rect> {
+        self.sync_before_rect_query(dom);
+        self.svg_client_rect_with(dom, el, true, |svg| {
+            Some((self.layout_box(dom, svg)?, self.bounding_client_rect_for_visible(dom, svg)))
+        })
+    }
+
+    /// `clip`: the box of the element's `clip-path` rather than its own.
     fn svg_client_rect_with(
         &self,
         dom: &Dom,
         el: NodeId,
+        clip: bool,
         mut geometry: impl FnMut(NodeId) -> Option<(LayoutBox, Rect)>,
     ) -> Option<Rect> {
         if dom.element(el).ok()?.name.ns != markup5ever::ns!(svg) {
             return None;
         }
-        if dom.element(el).ok()?.name.local == local_name!("svg") {
-            return None;
-        }
         // The nearest `<svg>` laid out as a box.
         let mut svg = dom.parent_element(el).ok().flatten()?;
+        // An outermost `<svg>` is a CSS box; a nested one has none and is its viewport in the parent's
+        // user space.
+        if dom.element(el).ok()?.name.local == local_name!("svg") {
+            let parent = dom.element(svg).ok()?;
+            // (An `svg` in a `foreignObject` is a CSS box again.)
+            if parent.name.ns != markup5ever::ns!(svg) || parent.name.local == local_name!("foreignObject") {
+                return None;
+            }
+        }
         let (b, origin) = loop {
             let e = dom.element(svg).ok()?;
             if e.name.ns != markup5ever::ns!(svg) {
@@ -2129,7 +2645,11 @@ impl Layout {
             (b.client_width - b.padding[LEFT] - b.padding[RIGHT]).max(0.0),
             (b.client_height - b.padding[TOP] - b.padding[BOTTOM]).max(0.0),
         );
-        let inner = crate::svg_geometry::client_bounds(dom, &self.style, el, svg, viewport)?;
+        let inner = if clip {
+            crate::svg_geometry::clip_client_bounds(dom, &self.style, el, svg, viewport)?
+        } else {
+            crate::svg_geometry::client_bounds(dom, &self.style, el, svg, viewport)?
+        };
         Some(Rect {
             x: origin.x + left + inner.x,
             y: origin.y + top + inner.y,
@@ -2368,7 +2888,19 @@ impl Layout {
         let limit =
             sticky.limit.map(|(x, y, width, height)| Rect { x: x + cb_shift.0, y: y + cb_shift.1, width, height });
         let inset = |side: usize, basis: f64| sticky.insets[side].map(|(px, fraction)| px + fraction * basis);
-        let r = Rect { x: b.rect.x + box_shift.0, y: b.rect.y + box_shift.1, ..b.rect };
+        // pyro: sticky positioning constrains the box where layout put it, which the transforms on it
+        // and above it do not move: they apply to the stuck box afterwards (css-position-3 § 3.4,
+        // css-transforms-1: a transform is no layout input; WPT css-position
+        // `sticky/position-sticky-transforms`, `-transforms-translate`). `b.rect` is the bounds of
+        // the transformed box; `layout_origin` and the untransformed size are what layout placed.
+        // (The engine's quads directly: `untransformed_size` goes through `box_quads`, which asks
+        // for the sticky shift of this very box.)
+        let quads = || self.external.as_ref().and_then(|source| source.element_quads(crate::snapshot::render_key(el)));
+        let (origin, size) = match b.layout_origin {
+            Some([x, y]) => ((x, y), quads().filter(|q| q.transformed).map_or((b.rect.width, b.rect.height), |q| (q.width, q.height))),
+            None => ((b.rect.x, b.rect.y), (b.rect.width, b.rect.height)),
+        };
+        let r = Rect { x: origin.0 + box_shift.0, y: origin.1 + box_shift.1, width: size.0, height: size.1 };
         // One axis: start inset pulls forward, end inset pulls back, both bounded by the containing
         // block (`lo`..`hi` along the axis). When the box is taller than the port between the two insets
         // the inset applied last wins and keeps its edge where it asks: the start one, or `end_wins` for
@@ -2663,17 +3195,27 @@ impl Layout {
                 }
                 let border = style.get_border();
                 let border_shape = !matches!(border.border_shape, GenericBorderShape::None);
-                let own_shape = node == el
-                    && (border_shape
-                        || [
-                            &border.border_top_left_radius,
-                            &border.border_top_right_radius,
-                            &border.border_bottom_right_radius,
-                            &border.border_bottom_left_radius,
-                        ]
-                        .into_iter()
-                        .any(rounded));
-                let overflow_shape = node != el && border_shape;
+                let rounded_corners = [
+                    &border.border_top_left_radius,
+                    &border.border_top_right_radius,
+                    &border.border_bottom_right_radius,
+                    &border.border_bottom_left_radius,
+                ]
+                .into_iter()
+                .any(rounded);
+                let own_shape = node == el && (border_shape || rounded_corners);
+                // An ancestor that clips its overflow at rounded corners (or a `border-shape`) holds
+                // its descendants to that shape (css-backgrounds-3 § 5.3): those it clips, not an
+                // absolutely positioned one whose containing block lies outside it (`for_each_clip`).
+                let overflow_shape = node != el
+                    && (border_shape || (rounded_corners && {
+                        let mut clips_el = false;
+                        self.for_each_clip(dom, el, &mut |clip, _| {
+                            clips_el = clip == node;
+                            clips_el
+                        });
+                        clips_el
+                    }));
                 if (clip_shape || own_shape || overflow_shape) && !ignore_x {
                     if let Some(source) = self.external.as_ref() {
                         use crate::geometry::HitShapeKind;
@@ -2717,6 +3259,10 @@ impl Layout {
         if let Some(owner) = self.scroll_button_owner_at(dom, x, y) {
             return Some(owner);
         }
+        // pyro: so does a running view transition's pseudo-element, which paints over the page.
+        if let Some(owner) = self.transition_pseudo_owner_at(dom, x, y) {
+            return Some(owner);
+        }
         if let Some(index) = self.hit_index_for(dom, false) {
             return self.hit_test_indexed(dom, &index, x, y, None);
         }
@@ -2757,7 +3303,23 @@ impl Layout {
             out.retain(|&el| el != owner);
             out.insert(0, owner);
         }
+        if let Some(owner) = self.transition_pseudo_owner_at(dom, x, y) {
+            out.retain(|&el| el != owner);
+            out.insert(0, owner);
+        }
         out
+    }
+
+    /// pyro: the originating element of the view-transition pseudo-element a running transition
+    /// paints over viewport point (`x`, `y`) ([`GeometrySource::transition_pseudo_owner_at`]): a
+    /// pseudo-element's box is no element's, so the element boxes this hit test reads cannot see it
+    /// (WPT css-view-transitions `hit-test-pseudo-element-element-from-point`, `scoped/hit-test-vt-overlay`).
+    /// `None` at once when no transition is running.
+    fn transition_pseudo_owner_at(&self, dom: &Dom, x: f64, y: f64) -> Option<NodeId> {
+        let source = self.synced_geometry_source(dom)?;
+        let (sx, sy) = (self.window_scroll.0 as f64, self.window_scroll.1 as f64);
+        let key = source.transition_pseudo_owner_at(x + sx, y + sy)?;
+        crate::geometry::node_of(dom, key).filter(|&owner| !self.style.is_inert(dom, owner))
     }
 
     /// pyro: the originating element of the `::scroll-button()` the engine paints on top at
@@ -3078,8 +3640,21 @@ impl Layout {
         let inside = |r: &Rect| (ignore_x || (x >= r.x && x < r.x + r.width)) && y >= r.y && y < r.y + r.height;
         let mut best: Option<(Rc<[PaintEntry]>, NodeId)> = None;
         let mut best_depth: Option<(u64, f64)> = None;
+        // pyro: the elements a running view transition paints as pseudo-elements instead of
+        // themselves are not painted, so not hit, nor is what they contain (none: no transition).
+        let unpainted: Vec<NodeId> = self
+            .external
+            .as_ref()
+            .map(|source| source.transition_hidden_elements())
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|key| node_of(dom, key))
+            .collect();
         for el in candidates {
             let Some(b) = result.get(el) else { continue };
+            if !unpainted.is_empty() && unpainted.iter().any(|&hidden| dom.shadow_including_contains(hidden, el)) {
+                continue;
+            }
             if b.rect.width <= 0.0 && b.rect.height <= 0.0 {
                 continue;
             }
@@ -3188,7 +3763,8 @@ impl Layout {
                         b.client_width - b.padding[LEFT] - b.padding[RIGHT],
                         b.client_height - b.padding[TOP] - b.padding[BOTTOM],
                     );
-                    crate::svg_geometry::hit_test(dom, &self.style, el, viewport, x - r.x - left, y - r.y - top)
+                    let text = self.text_cells.as_deref().map(|source| crate::svg_geometry::TextHit { source, layout: self });
+                    crate::svg_geometry::hit_test(dom, &self.style, el, viewport, x - r.x - left, y - r.y - top, text.as_ref())
                 } else {
                     None
                 };
@@ -3499,7 +4075,12 @@ impl Layout {
         }
         let from = self.window_scroll;
         self.window_scroll = (new_x, new_y);
-        self.note_scroll_direction(None, from, (new_x, new_y));
+        // (Only a relative scroll has a direction: `scroll-state(scrolled)` keeps that of the last
+        // one over absolute writes, CSS Conditional 5 § 7.3.2; WPT scroll-state
+        // `scroll-state-scrolled-programmatic-absolute-scrolls`.)
+        if dir.is_some() {
+            self.note_scroll_direction(None, from, (new_x, new_y));
+        }
         self.scroll_anchor_carry.remove(&None);
         self.scroll_generation = self.scroll_generation.wrapping_add(1);
         self.capture_scroll_anchor(dom, None);
@@ -3639,7 +4220,10 @@ impl Layout {
     fn store_snap(&mut self, scroller: Option<NodeId>, chosen: Option<[Option<SnapBox>; 2]>) {
         let changed = match chosen {
             Some(chosen) => self.snapped.insert(scroller, chosen) != Some(chosen),
-            None => self.snapped.remove(&scroller).is_some(),
+            None => {
+                self.snap_peers.remove(&scroller);
+                self.snapped.remove(&scroller).is_some()
+            }
         };
         if changed {
             self.snapped_generation += 1;
@@ -3648,7 +4232,7 @@ impl Layout {
 
     /// Records that `target` (`None`: the viewport) scrolled from `from` to `to`: the direction
     /// of each axis that moved (`scroll-state(scrolled)`).
-    fn note_scroll_direction(&mut self, target: Option<NodeId>, from: (i32, i32), to: (i32, i32)) {
+    pub fn note_scroll_direction(&mut self, target: Option<NodeId>, from: (i32, i32), to: (i32, i32)) {
         if from == to {
             return;
         }
@@ -3858,7 +4442,10 @@ impl Layout {
             return false;
         }
         self.element_scroll.insert(el, (x, y));
-        self.note_scroll_direction(Some(el), current, (x, y));
+        // (As the viewport's: a relative scroll's direction only.)
+        if matches!(write, ScrollWrite::By { .. }) {
+            self.note_scroll_direction(Some(el), current, (x, y));
+        }
         self.scroll_anchor_carry.remove(&Some(el));
         self.scroll_generation = self.scroll_generation.wrapping_add(1);
         self.capture_scroll_anchor(dom, Some(el));
@@ -3895,6 +4482,13 @@ impl Layout {
             }
         }
         self.store_snap(scroller, chosen.iter().any(Option::is_some).then_some(chosen));
+        if chosen.iter().any(Option::is_some) {
+            let fresh = self.last_peers.take();
+            let kept = self.snap_peers.remove(&scroller).unwrap_or_default();
+            // (An axis a directional scroll did not move keeps its target, and its peers.)
+            let peers = [0, 1].map(|axis| if dir.is_some_and(|d| d[axis] == 0) { kept[axis].clone() } else { fresh[axis].clone() });
+            self.snap_peers.insert(scroller, peers);
+        }
         (x, y)
     }
 
@@ -3974,7 +4568,8 @@ impl Layout {
         let (pt, pr, pb, pl) = (pad("top", height), pad("right", width), pad("bottom", height), pad("left", width));
         let mut best: [Option<(f64, SnapBox)>; 2] = [None, None];
         // Every box's snap position on each axis, to break ties (below).
-        let mut all: Vec<(NodeId, [Option<f64>; 2])> = Vec::new();
+        let mut all: Vec<(SnapBox, [Option<f64>; 2])> = Vec::new();
+        let mut peer_positions: Vec<(SnapBox, [Option<f64>; 2])> = Vec::new();
         let ranges = if let Some(container) = scroller {
             [Axis::Width, Axis::Height].map(|axis| {
                 let extent = self.scroll_extent(dom, container, axis).unwrap_or(i32::MAX as f64).floor();
@@ -3999,10 +4594,12 @@ impl Layout {
         // `scroll-snap-stop: always` positions on each axis.
         let mut stops: [Vec<(f64, SnapBox)>; 2] = [Vec::new(), Vec::new()];
         let mut areas = Vec::new();
-        let Ok(nodes) = dom.descendants(scroller.unwrap_or(doc)) else { return unchanged };
+        // (The flat tree: an area in a shadow tree is retargeted to its host by a snap event, CSS
+        // Scroll Snap 2 § 5.1, and the first in flat tree order wins a tie, § 6.2.3.)
+        let nodes = flat_tree_nodes(dom, scroller.unwrap_or(doc));
         // One snap area: its box `r` (client coordinates) grown by its `scroll-margin`s `margins`
         // (top, right, bottom, left) and aligned as `align` says.
-        let mut push_area = |id: NodeId, r: Rect, margins: [f64; 4], align: &str, always: bool| {
+        let mut push_area = |id: SnapBox, r: Rect, margins: [f64; 4], align: &str, always: bool, own: [bool; 2]| {
             let [margin_top, margin_right, margin_bottom, margin_left] = margins;
             let (top, bottom) = (r.y - origin_y - margin_top, r.y + r.height - origin_y + margin_bottom);
             let (left, right) = (r.x - origin_x - margin_left, r.x + r.width - origin_x + margin_right);
@@ -4014,14 +4611,14 @@ impl Layout {
                 _ => None,
             };
             let candidates = [
-                snap_x.then(|| position(align_x, left, right, pl, pr, width)).flatten(),
-                snap_y.then(|| position(align_y, top, bottom, pt, pb, height)).flatten(),
+                (snap_x && own[0]).then(|| position(align_x, left, right, pl, pr, width)).flatten(),
+                (snap_y && own[1]).then(|| position(align_y, top, bottom, pt, pb, height)).flatten(),
             ];
             // A snap area larger than the snapport on an axis can be scrolled within: any target
             // that keeps the snapport inside it is a snap position (CSS Scroll Snap 1 § 6.2.1).
             let covering = [
-                snap_x && right - left > width - pl - pr,
-                snap_y && bottom - top > height - pt - pb,
+                snap_x && own[0] && right - left > width - pl - pr,
+                snap_y && own[1] && bottom - top > height - pt - pb,
             ];
             let spans = [(left - pl, right - (width - pr)), (top - pt, bottom - (height - pb))];
             areas.push((id, candidates, covering, spans, [(left, right), (top, bottom)], [align_x, align_y], always));
@@ -4053,43 +4650,55 @@ impl Layout {
             if !element_area && pseudo_boxes.is_empty() {
                 continue;
             }
-            // Its nearest scroll container: as user scrolls find it (which handles the root and
-            // body), or, `overflow: hidden` being one too, its nearest ancestor that clips.
-            let by_user = match dom.parent_element(id).ok().flatten() {
-                Some(p) => self.scroll_container(dom, p, crate::style::ScrollAxes { x: true, y: true }),
-                None => ScrollTarget::Viewport,
-            };
-            let by_user = match (by_user, scroller) {
-                (ScrollTarget::Container(c), Some(s)) => c == s,
-                (ScrollTarget::Viewport, None) => true,
-                _ => false,
-            };
+            // Which axes of this scroller own the area. Each axis has its own scroll container: the
+            // nearest ancestor whose overflow on THAT axis scrolls (`hidden` is one too; `clip` is
+            // not), so a single-axis scroller (`overflow: auto clip`) does not trap the area on the
+            // axis it cannot scroll: the area goes on to the next scroller there (CSS Scroll Snap 2
+            // "single-axis scroll containers"; WPT css-scroll-snap `single-axis-*`). The root element
+            // and a body whose overflow went to the viewport end the walk at the viewport.
             // (The scroller's own pseudo-elements are its snap areas.)
-            let owned = is_scroller || by_user || {
-                let mut cur = dom.parent_element(id).ok().flatten();
+            // An absolutely (fixed) positioned box is scrolled only by the scroll containers from its
+            // containing block up: one between them does not move it (CSS Scroll Snap 1 § 6.1; WPT
+            // css-scroll-snap `snap-after-relayout/multiple-aligned-targets/prefer-first-in-tree-order`).
+            let out_of_flow = self.position_of(dom, id);
+            let owns_axis = |overflow: &str| {
+                let mut cur = flat_parent_element(dom, id);
+                let mut skipping = matches!(out_of_flow, Position::Absolute | Position::Fixed);
                 loop {
+                    if let (true, Some(p)) = (skipping, cur) {
+                        let c = self.computed(dom, p);
+                        if if out_of_flow == Position::Fixed { c.contains_fixed } else { c.contains_absolute } {
+                            skipping = false;
+                        } else {
+                            cur = flat_parent_element(dom, p);
+                            continue;
+                        }
+                    }
                     match cur {
                         None => break scroller.is_none(),
-                        Some(p) if Some(p) == scroller => break true,
-                        Some(p) if dom.parent_element(p).ok().flatten().is_none() => break scroller.is_none(),
+                        // (The scroller owns the axes it scrolls on; a clipped one is the next scroller's.)
+                        Some(p) if Some(p) == scroller => break value(p, overflow) != "clip",
+                        Some(p) if self.is_root_container(dom, p) || flat_parent_element(dom, p).is_none() => {
+                            break scroller.is_none()
+                        }
                         Some(p) => {
-                            let scrolls = |v: String| !matches!(v.as_str(), "" | "visible" | "clip");
-                            if scrolls(value(p, "overflow-x")) || scrolls(value(p, "overflow-y")) {
+                            if !matches!(value(p, overflow).as_str(), "" | "visible" | "clip") {
                                 break false;
                             }
-                            cur = dom.parent_element(p).ok().flatten();
+                            cur = flat_parent_element(dom, p);
                         }
                     }
                 }
             };
-            if !owned {
+            let own = if is_scroller { [true, true] } else { [owns_axis("overflow-x"), owns_axis("overflow-y")] };
+            if !own[0] && !own[1] {
                 continue;
             }
             if element_area {
                 let r = self.bounding_client_rect(dom, id);
                 let margin = |side: &str| px(&value(id, &format!("scroll-margin-{side}")), 0.0);
                 let always = dir.is_some() && value(id, "scroll-snap-stop") == "always";
-                push_area(id, r, [margin("top"), margin("right"), margin("bottom"), margin("left")], &align, always);
+                push_area((id, None), r, [margin("top"), margin("right"), margin("bottom"), margin("left")], &align, always, own);
             }
             for (b, pseudo, align) in pseudo_boxes {
                 let (dx, dy) = self.ancestor_scroll_offset(dom, id);
@@ -4099,15 +4708,18 @@ impl Layout {
                 let r = Rect { x: b.x - sx - dx, y: b.y - sy - dy, width: b.width, height: b.height };
                 let margin = |side: &str| px(&self.computed_pseudo_style_value(dom, id, &pseudo, &format!("scroll-margin-{side}")), 0.0);
                 let always = dir.is_some() && self.computed_pseudo_style_value(dom, id, &pseudo, "scroll-snap-stop") == "always";
-                push_area(id, r, [margin("top"), margin("right"), margin("bottom"), margin("left")], &align, always);
+                push_area((id, Some(if matches!(pseudo, style::selector_parser::PseudoElement::Before) { SNAP_BEFORE } else { SNAP_AFTER })), r, [margin("top"), margin("right"), margin("bottom"), margin("left")], &align, always, own);
             }
         }
-        for &(id, candidates, covering, spans, bounds, align, always) in &areas {
+        for &(sb, candidates, covering, spans, bounds, align, always) in &areas {
             let mut mine = [None, None];
+            let mut position_of_area = [None, None];
             for axis in 0..2 {
-                if only.is_some_and(|o| o[axis].is_some_and(|b| b != (id, None))) || still(axis) {
+                if still(axis) {
                     continue;
                 }
+                // (A re-snap to one box still notes where the others are, for the peers below.)
+                let not_only = only.is_some_and(|o| o[axis].is_some_and(|b| b != sb));
                 let (Some(mut c), Some(t)) = (candidates[axis], target[axis]) else { continue };
                 // A scroller that snaps one axis snaps to the areas visible on the other at the scroll
                 // offset it ends at, not to a nearer one out of sight (CSS Scroll Snap 1 § 6.1; WPT
@@ -4153,21 +4765,26 @@ impl Layout {
                     c = t.clamp(spans[axis].0, spans[axis].1);
                 }
                 let c = reachable(axis, c);
+                position_of_area[axis] = Some(c);
+                if not_only {
+                    continue;
+                }
                 mine[axis] = Some(c);
                 if let (true, Some(p)) = (always, candidates[axis]) {
-                    stops[axis].push((reachable(axis, p), (id, None)));
+                    stops[axis].push((reachable(axis, p), sb));
                 }
                 if !ahead(axis, c) {
                     if fallback[axis].is_none_or(|(f, _)| (c - from[axis]).abs() < (f - from[axis]).abs()) {
-                        fallback[axis] = Some((c, (id, None)));
+                        fallback[axis] = Some((c, sb));
                     }
                     continue;
                 }
                 if best[axis].is_none_or(|(b, _)| (c - t).abs() < (b - t).abs()) {
-                    best[axis] = Some((c, (id, None)));
+                    best[axis] = Some((c, sb));
                 }
             }
-            all.push((id, mine));
+            all.push((sb, mine));
+            peer_positions.push((sb, position_of_area));
         }
         // pyro: the columns of a multi-column scroll container are snap areas when its `::column`
         // has a `scroll-snap-align` (CSS Multicol 2 § 4; WPT css-overflow
@@ -4223,15 +4840,15 @@ impl Layout {
             let goal = [target[0].unwrap_or(from[0]), target[1].unwrap_or(from[1])];
             let mut by_direction: Option<(f64, [f64; 2], SnapBox)> = None;
             let mut nearest: Option<(f64, [f64; 2], SnapBox)> = None;
-            for &(id, candidates, _, _, _, _, _) in &areas {
+            for &(sb, candidates, _, _, _, _, _) in &areas {
                 let (Some(c0), Some(c1)) = (candidates[0], candidates[1]) else { continue };
-                if only_box.is_some_and(|b| b != (id, None)) {
+                if only_box.is_some_and(|b| b != sb) {
                     continue;
                 }
                 let point = [reachable(0, c0), reachable(1, c1)];
                 let distance = (point[0] - goal[0]).hypot(point[1] - goal[1]);
                 if nearest.is_none_or(|(d, _, _)| distance < d) {
-                    nearest = Some((distance, point, (id, None)));
+                    nearest = Some((distance, point, sb));
                 }
                 if let Some(d) = dir {
                     let (vx, vy) = (point[0] - from[0], point[1] - from[1]);
@@ -4240,7 +4857,7 @@ impl Layout {
                     if length > 0.0 && scroll_length > 0.0 {
                         let cosine = (vx * dx + vy * dy) / (length * scroll_length);
                         if cosine > 0.0 && by_direction.is_none_or(|(c, _, _)| cosine > c) {
-                            by_direction = Some((cosine, point, (id, None)));
+                            by_direction = Some((cosine, point, sb));
                         }
                     }
                 }
@@ -4283,14 +4900,14 @@ impl Layout {
                     let (fixed, aim) = if first == 0 { (bx, target_y) } else { (by, target_x) };
                     let (pad_start, pad_end, size) = if first == 0 { (pl, pr, width) } else { (pt, pb, height) };
                     let mut pick: Option<(f64, SnapBox)> = None;
-                    for &(id, points, _, _, bounds, _, _) in &areas {
+                    for &(sb, points, _, _, bounds, _, _) in &areas {
                         let Some(point) = points[second] else { continue };
                         if bounds[first].1 < fixed + pad_start || bounds[first].0 > fixed + size - pad_end {
                             continue;
                         }
                         let point = reachable(second, point);
                         if pick.is_none_or(|(p, _)| (point - aim).abs() < (p - aim).abs()) {
-                            pick = Some((point, (id, None)));
+                            pick = Some((point, sb));
                         }
                     }
                     if pick.is_some() {
@@ -4314,25 +4931,25 @@ impl Layout {
             for axis in 0..2 {
                 let other = 1 - axis;
                 let Some(p) = picked[axis] else { continue };
-                if best[axis].is_some_and(|(_, (_, column))| column.is_some()) {
+                if best[axis].is_some_and(|(_, (_, column))| column.is_some_and(|c| c < SNAP_BEFORE)) {
                     continue;
                 }
                 let close = |a: Option<f64>, b: f64| a.is_some_and(|a| (a - b).abs() < 0.5);
-                let aligned: Vec<NodeId> = all.iter().filter(|(_, c)| close(c[axis], p)).map(|(id, _)| *id).collect();
+                let aligned: Vec<SnapBox> = all.iter().filter(|(_, c)| close(c[axis], p)).map(|(id, _)| *id).collect();
                 if aligned.len() < 2 {
                     continue;
                 }
                 let cross = picked[other].or(target[other]).unwrap_or(from[other]);
                 let (pad_start, pad_end, size) = if other == 0 { (pl, pr, width) } else { (pt, pb, height) };
-                let in_view = |id: NodeId| {
+                let in_view = |id: SnapBox| {
                     areas.iter().find(|area| area.0 == id).is_some_and(|area| area.4[other].1 >= cross + pad_start && area.4[other].0 <= cross + size - pad_end)
                 };
-                let mut chosen: Option<((bool, bool, bool, bool), NodeId)> = None;
+                let mut chosen: Option<((bool, bool, bool, bool), SnapBox)> = None;
                 for &id in &aligned {
                     let key = (
-                        focused.is_some_and(|f| contains(id, f)) && in_view(id),
-                        url_target.is_some_and(|t| contains(id, t)) && in_view(id),
-                        !aligned.iter().any(|&inner| inner != id && contains(id, inner)),
+                        focused.is_some_and(|f| contains(id.0, f)) && in_view(id),
+                        url_target.is_some_and(|t| contains(id.0, t)) && in_view(id),
+                        !aligned.iter().any(|&inner| inner.0 != id.0 && contains(id.0, inner.0)),
                         picked[other].is_some_and(|q| all.iter().any(|(a, c)| *a == id && close(c[other], q))),
                     );
                     if chosen.is_none_or(|(best_key, _)| key > best_key) {
@@ -4340,7 +4957,7 @@ impl Layout {
                     }
                 }
                 if let Some((_, id)) = chosen {
-                    best[axis] = Some((p, (id, None)));
+                    best[axis] = Some((p, id));
                 }
             }
         }
@@ -4352,7 +4969,7 @@ impl Layout {
             }
             let close = |a: Option<f64>, b: f64| a.is_some_and(|a| (a - b).abs() < 0.5);
             if let Some((id, _)) = all.iter().find(|(_, c)| close(c[axis], p) && close(c[other], q)) {
-                best[axis] = Some((p, (*id, None)));
+                best[axis] = Some((p, *id));
             }
         }
         let mut chosen = none;
@@ -4365,6 +4982,15 @@ impl Layout {
         };
         let x = snap(0, tx, width);
         let y = snap(1, ty, height);
+        // The boxes aligned at the position each axis snapped to (CSS Scroll Snap 1 § 6.2.3: any of
+        // them may be preferred when the layout changes, one holding the focused element first).
+        let mut peers: [Vec<SnapBox>; 2] = [Vec::new(), Vec::new()];
+        for axis in 0..2 {
+            if let (Some(_), Some((p, _))) = (chosen[axis], best[axis]) {
+                peers[axis] = peer_positions.iter().filter(|(_, c)| c[axis].is_some_and(|c| (c - p).abs() < 0.5)).map(|(sb, _)| *sb).collect();
+            }
+        }
+        *self.last_peers.borrow_mut() = peers;
         (x, y, chosen)
     }
 
@@ -4401,6 +5027,7 @@ impl Layout {
                 continue;
             }
             self.store_snap(scroller, Some(chosen));
+            self.snap_peers.insert(scroller, self.last_peers.take());
             let (x, y) = (x.unwrap_or(current.0 as i64), y.unwrap_or(current.1 as i64));
             match scroller {
                 Some(el) => {
@@ -4453,8 +5080,13 @@ impl Layout {
             return;
         }
         let Some(source) = self.synced_geometry_source(dom).cloned() else { return };
-        let mut containers: Vec<NodeId> =
-            source.mandatory_snap_containers().into_iter().filter_map(|key| node_of(dom, key)).collect();
+        // (The source lists every snapping container, for the initial snap; this one is for mandatory ones.)
+        let mut containers: Vec<NodeId> = source
+            .mandatory_snap_containers()
+            .into_iter()
+            .filter_map(|key| node_of(dom, key))
+            .filter(|&el| self.style.computed_value(dom, el, "scroll-snap-type").unwrap_or_default().ends_with("mandatory"))
+            .collect();
         containers.sort_by_key(|k| (k.idx, k.gen));
         containers.dedup();
         let doc = self.style.document();
@@ -4523,7 +5155,9 @@ impl Layout {
             if self.smooth_targets.contains(&scroller) {
                 continue;
             }
-            let now = self.snapped.get(&scroller).map_or([None, None], |t| t.map(|b| b.map(|(id, _)| id)));
+            // (By box, not element: ::before and ::after of one element are two targets, which a snap
+            // event reports though both name the element.)
+            let now = self.snapped.get(&scroller).copied().unwrap_or([None, None]);
             let before = self.reported_snaps.get(&scroller).copied().unwrap_or([None, None]);
             if now == before {
                 continue;
@@ -4540,7 +5174,7 @@ impl Layout {
             let mode = styled
                 .and_then(|el| self.style.stylo_style(dom, el).map(|style| style.writing_mode))
                 .unwrap_or_else(style::logical_geometry::WritingMode::horizontal_tb);
-            let [x, y] = now.map(|t| t.map(|id| snap_event_target(dom, scroller.unwrap_or(doc), id)));
+            let [x, y] = now.map(|t| t.map(|(id, _)| snap_event_target(dom, scroller.unwrap_or(doc), id)));
             changes.push((scroller, if mode.is_vertical() { [x, y] } else { [y, x] }));
         }
         changes
@@ -4579,13 +5213,9 @@ impl Layout {
         while let Some(el) = current.filter(|&el| Some(el) != scroller) {
             for property in PROPERTIES {
                 let value = self.style.computed_value(dom, el, property).unwrap_or_default();
-                if *property == "position" {
-                    // Only a change between in-flow (static, relative, sticky) and out-of-flow
-                    // (absolute, fixed) positioning is a trigger (WPT `position-change-heuristic`).
-                    out.push_str(if matches!(value.trim(), "absolute" | "fixed") { "out-of-flow" } else { "in-flow" });
-                } else {
-                    out.push_str(&value);
-                }
+                // Any change of `position` of the anchor or an ancestor is a trigger, `relative` to
+                // `static` too (WPT css-scroll-anchoring `ancestor-change-heuristic`: layout5).
+                out.push_str(&value);
                 out.push('|');
             }
             current = dom.parent_element(el).ok().flatten();
@@ -4761,7 +5391,13 @@ impl Layout {
             if y0 >= top && y1 <= bottom && x0 >= left && x1 <= right {
                 return Some(child);
             }
-            if !clipped {
+            // A box that clips without scrolling (`overflow: hidden`) is searched too: its partly
+            // visible children can be the anchor (Chromium constrains the search to the clip, it
+            // does not stop there; WPT `position-change-heuristic-in-nested-scroll-box`). A scroll
+            // container or a paint-contained one is the anchor itself.
+            let scrolls = self.style.overflow_axes(dom, child);
+            let opaque = !propagated && (scrolls.x || scrolls.y || self.contains_paint(dom, child));
+            if !opaque {
                 let inside = positioned || self.forms_containing_block(dom, child, b);
                 if let Some(a) = self.anchor_in(dom, flow, child, port, inside, keep) {
                     return Some(a);
@@ -5014,9 +5650,18 @@ impl Layout {
     /// (a script or user scroll before it keeps its own offset). Whether a scroll offset changed.
     fn scroll_to_initial_targets(&mut self, dom: &Dom, source: &Rc<dyn GeometrySource>) -> bool {
         let mut moved = false;
+        let mut targeted_now: Vec<Option<NodeId>> = Vec::new();
+        let mut seen: Vec<NodeId> = Vec::new();
         for key in source.initial_scroll_targets() {
             let Some(el) = crate::geometry::node_of(dom, key) else { continue };
-            if !dom.is_connected(el).unwrap_or(false) || !self.is_visible(dom, el) || self.layout_box(dom, el).is_none() {
+            seen.push(el);
+            let boxed = dom.is_connected(el).unwrap_or(false) && self.is_visible(dom, el) && self.layout_box(dom, el).is_some();
+            // A target that had no box (`display: none`) and has one again, or that got another
+            // `scroll-snap-align`, is scrolled to once more (CSS Scroll Snap 2 § 3; WPT css-scroll-snap
+            // `scroll-initial-target-display-toggled`, `-aligns-with-snap-align`).
+            let state = boxed.then(|| self.style.computed_value(dom, el, "scroll-snap-align").unwrap_or_default());
+            let again = self.initial_target_state.insert(el, state.clone()).is_some_and(|before| before != state);
+            if !boxed {
                 continue;
             }
             let mut container = None;
@@ -5031,21 +5676,23 @@ impl Layout {
                 }
                 cur = flat_parent_element(dom, node);
             }
-            if self.initially_targeted.contains(&container) {
+            if targeted_now.contains(&container) || (!again && self.initially_targeted.contains(&container)) {
                 continue;
             }
+            targeted_now.push(container);
             let alignment = RevealAlignment::Logical { block: ScrollAlign::Start, inline: ScrollAlign::Start };
             let target = self.scroll_margin_rect(dom, el);
             match container {
                 Some(node) => {
                     // (An offset of zero is no scroll: a script read or a reveal that found nothing to do.)
-                    if self.element_scroll.get(&node).is_some_and(|&o| o != (0, 0)) {
+                    if !again && self.element_scroll.get(&node).is_some_and(|&o| o != (0, 0)) {
                         self.initially_targeted.insert(container);
                         continue;
                     }
                     let (offset_x, offset_y) =
                         alignment.offsets(|| self.style.stylo_style(dom, node).map(|style| style.writing_mode));
-                    let (offset_x, offset_y) = self.snap_aligned_offsets(dom, node, el, offset_x, offset_y);
+                    // (The target's own `scroll-snap-align` aligns it, though the container does not snap.)
+                    let (offset_x, offset_y) = self.snap_aligned_offsets(dom, node, el, offset_x, offset_y, true);
                     let (x, width, y, height) = self.rect_in_scrollport(dom, node, target);
                     let (port_width, port_height) = (self.client_width(dom, node), self.client_height(dom, node));
                     let [pl, pt, pr, pb] = self.reveal_scroll_padding(dom, alignment, Some(node), port_width, port_height);
@@ -5055,11 +5702,12 @@ impl Layout {
                     // (It snaps from there: `element_scroll_to` lands on a snap position.)
                     if self.element_scroll_to(dom, node, left, top) {
                         self.initially_snapped.insert(node);
+                        self.initial_target_moves.push(ScrollTarget::Container(node));
                         moved = true;
                     }
                 }
                 None => {
-                    if self.window_scroll != (0, 0) {
+                    if !again && self.window_scroll != (0, 0) {
                         self.initially_targeted.insert(None);
                         continue;
                     }
@@ -5080,12 +5728,29 @@ impl Layout {
                     // (It snaps from there: `window_scroll_to` lands on a snap position.)
                     if self.window_scroll_to(dom, left, top) {
                         self.viewport_initially_snapped = true;
+                        self.initial_target_moves.push(ScrollTarget::Viewport);
                         moved = true;
                     }
                 }
             }
         }
+        // (One the style no longer lists, or without a box now, is absent: it scrolls again when it returns.)
+        self.initial_target_state.retain(|el, state| {
+            if !seen.contains(el) {
+                *state = None;
+            }
+            dom.is_connected(*el).unwrap_or(false)
+        });
         moved
+    }
+
+    /// pyro: the scrollers a `scroll-initial-target` scrolled since this was last asked, each once:
+    /// the scroll is a scroll like any, which fires `scroll` (CSS Scroll Snap 2 § 3; WPT
+    /// css-scroll-snap `scroll-initial-target-shadow-dom`).
+    pub fn take_initial_target_moves(&mut self) -> Vec<ScrollTarget> {
+        let mut moves = std::mem::take(&mut self.initial_target_moves);
+        moves.dedup();
+        moves
     }
 
     pub fn has_scroll_offsets(&self) -> bool {
@@ -5423,17 +6088,21 @@ impl Layout {
                 axes.y = axes.y || target.height.abs() <= self.client_height(dom, node);
             }
             if axes.x || axes.y {
-                let target = self.bounding_client_rect(dom, el);
+                // pyro: the target's `scroll-margin` grows it and the scroller's `scroll-padding`
+                // shrinks the part of the scrollport that counts as visible (CSS Scroll Snap 1 § 3, § 4;
+                // WPT css-scroll-snap `scroll-margin-focus`, `scroll-padding-focus`).
+                let target = self.scroll_margin_rect(dom, el);
                 let (x, width, y, height) = self.rect_in_scrollport(dom, node, target);
-                let x = x + self.client_left(dom, node);
-                let y = y + self.client_top(dom, node);
+                let (port_width, port_height) = (self.client_width(dom, node), self.client_height(dom, node));
+                let alignment = RevealAlignment::Logical { block: ScrollAlign::Nearest, inline: ScrollAlign::Nearest };
+                let [pad_left, pad_top, pad_right, pad_bottom] = self.reveal_scroll_padding(dom, alignment, Some(node), port_width, port_height);
                 let left = axes
                     .x
-                    .then(|| focus_scroll_offset(x, width, self.client_width(dom, node), self.scroll_left(node) as i64))
+                    .then(|| focus_scroll_offset(x, width, port_width, self.scroll_left(node) as i64, pad_left, pad_right))
                     .flatten();
                 let top = axes
                     .y
-                    .then(|| focus_scroll_offset(y, height, self.client_height(dom, node), self.scroll_top(node) as i64))
+                    .then(|| focus_scroll_offset(y, height, port_height, self.scroll_top(node) as i64, pad_top, pad_bottom))
                     .flatten();
                 if self.element_scroll_to(dom, node, left, top) {
                     moved.push(ScrollTarget::Container(node));
@@ -5441,11 +6110,13 @@ impl Layout {
             }
             parent = dom.parent_element(node).ok().flatten();
         }
-        let target = self.bounding_client_rect(dom, el);
-        let left =
-            focus_scroll_offset(target.left(), target.width, self.inner_width() as f64, self.window_scroll.0 as i64);
-        let top =
-            focus_scroll_offset(target.top(), target.height, self.inner_height() as f64, self.window_scroll.1 as i64);
+        let target = self.scroll_margin_rect(dom, el);
+        let root = dom.document_element(self.document()).ok().flatten();
+        let alignment = RevealAlignment::Logical { block: ScrollAlign::Nearest, inline: ScrollAlign::Nearest };
+        let [pad_left, pad_top, pad_right, pad_bottom] =
+            self.reveal_scroll_padding(dom, alignment, root, self.inner_width() as f64, self.inner_height() as f64);
+        let left = focus_scroll_offset(target.left(), target.width, self.inner_width() as f64, self.window_scroll.0 as i64, pad_left, pad_right);
+        let top = focus_scroll_offset(target.top(), target.height, self.inner_height() as f64, self.window_scroll.1 as i64, pad_top, pad_bottom);
         if self.window_scroll_to(dom, left, top) {
             moved.push(ScrollTarget::Viewport);
         }
@@ -5522,6 +6193,12 @@ impl Layout {
         let doc_point = (point.0 + self.window_scroll.0 as f64, point.1 + self.window_scroll.1 as f64);
         let owner = crate::geometry::node_of(dom, source.scroll_marker_group_at(doc_point.0, doc_point.1)?)?;
         Some((owner, self.scroll_marker_group_is_tabs(dom, owner)))
+    }
+
+    /// Whether `el` has a `::scroll-marker-group` (`scroll-marker-group: before | after [tabs]`): one
+    /// lookup of its style, no string.
+    pub fn has_scroll_marker_group(&self, dom: &Dom, el: NodeId) -> bool {
+        self.style.stylo_style(dom, el).is_some_and(|style| style.get_box().slow_clone_scroll_marker_group().generates_group())
     }
 
     /// Whether the `scroll-marker-group` of `owner` is in `tabs` mode.
@@ -5688,7 +6365,7 @@ impl Layout {
     fn scroll_into_view_aligned_targets(&mut self, dom: &Dom, el: NodeId, center: bool) -> Vec<ScrollTarget> {
         let offset: fn(f64, f64, f64, i64) -> Option<i32> =
             if center { centered_scroll_offset } else { center_if_needed_offset };
-        self.scroll_into_view_offset_targets(dom, el, RevealAlignment::Physical(offset), false)
+        self.scroll_into_view_offset_targets(dom, el, RevealAlignment::Physical(offset), false, false)
     }
 
     /// Script-facing `Element.scrollIntoView(options)` with an explicit
@@ -5703,9 +6380,22 @@ impl Layout {
         block: ScrollAlign,
         inline: ScrollAlign,
     ) -> Vec<ScrollTarget> {
-        let moved = self.scroll_into_view_offset_targets(dom, el, RevealAlignment::Logical { block, inline }, true);
+        let moved = self.scroll_into_view_offset_targets(dom, el, RevealAlignment::Logical { block, inline }, true, false);
         self.set_scroll_target(dom, el);
         moved
+    }
+
+    /// [`Self::scroll_into_view_aligned_script_targets`] with `container: "nearest"` (CSSOM View
+    /// ScrollIntoViewOptions): only the nearest scroll container scrolls the element into view, or
+    /// the viewport when it has none.
+    pub fn scroll_into_view_nearest_script_targets(
+        &mut self,
+        dom: &Dom,
+        el: NodeId,
+        block: ScrollAlign,
+        inline: ScrollAlign,
+    ) -> Vec<ScrollTarget> {
+        self.scroll_into_view_offset_targets(dom, el, RevealAlignment::Logical { block, inline }, true, true)
     }
 
     /// CSS Overflow 5 § 2.1: `el` is the current scroll target of each scroll container it was
@@ -5783,7 +6473,7 @@ impl Layout {
     ) -> Vec<ScrollTarget> {
         let offset: fn(f64, f64, f64, i64) -> Option<i32> =
             if center_if_needed { center_if_needed_offset } else { nearest_scroll_offset };
-        let moved = self.scroll_into_view_offset_targets(dom, el, RevealAlignment::Physical(offset), true);
+        let moved = self.scroll_into_view_offset_targets(dom, el, RevealAlignment::Physical(offset), true, false);
         self.set_scroll_target(dom, el);
         moved
     }
@@ -5815,9 +6505,14 @@ impl Layout {
         el: NodeId,
         offset_x: fn(f64, f64, f64, i64) -> Option<i32>,
         offset_y: fn(f64, f64, f64, i64) -> Option<i32>,
+        any_container: bool,
     ) -> (fn(f64, f64, f64, i64) -> Option<i32>, fn(f64, f64, f64, i64) -> Option<i32>) {
         let snap_type = self.style.computed_value(dom, container, "scroll-snap-type").unwrap_or_default();
-        let Some(axis) = snap_type.split_whitespace().next().filter(|axis| *axis != "none") else { return (offset_x, offset_y) };
+        let axis = match snap_type.split_whitespace().next().filter(|axis| *axis != "none") {
+            Some(axis) => axis,
+            None if any_container => "both",
+            None => return (offset_x, offset_y),
+        };
         let mode = self.style.stylo_style(dom, container).map_or_else(style::logical_geometry::WritingMode::horizontal_tb, |style| style.writing_mode);
         let (snap_x, snap_y) = snap_axes(axis, mode);
         let align = self.style.computed_value(dom, el, "scroll-snap-align").unwrap_or_default();
@@ -5887,6 +6582,7 @@ impl Layout {
         el: NodeId,
         alignment: RevealAlignment,
         script: bool,
+        nearest: bool,
     ) -> Vec<ScrollTarget> {
         if self.in_hidden_contents(dom, el) {
             return Vec::new();
@@ -5902,9 +6598,24 @@ impl Layout {
         let flat_parent = |node: NodeId| flat_parent_element(dom, node);
         let mut cur = flat_parent(el);
         let mut target_owns_snap_area = script;
+        // CSSOM View "scroll an element into view": only the scroll containers in the element's
+        // containing block chain scroll it (an absolutely positioned box is not moved by a scroller
+        // between it and its containing block: the chain `for_each_clip` follows for clips).
+        let mut escape = self.clip_escape(dom, el);
         while let Some(node) = cur {
             if self.is_root_container(dom, node) {
                 break;
+            }
+            let held = self.computed(dom, node);
+            let in_chain = !held.display_contents
+                && match escape {
+                    ClipEscape::None => true,
+                    ClipEscape::Viewport => held.contains_fixed,
+                    ClipEscape::Positioned => held.contains_absolute,
+                };
+            if !in_chain {
+                cur = flat_parent(node);
+                continue;
             }
             // A scroll container scrolls on both axes: the other axis's
             // `visible` computes to `auto` and `clip` to `hidden`. `hidden`
@@ -5933,7 +6644,7 @@ impl Layout {
                 // pyro: a snap area of a snapping container is scrolled to its snap position (its
                 // `scroll-snap-align` in place of the alignment asked for), as Chromium does (CSS
                 // Scroll Snap 1 § 4; WPT css-overflow `targeted-column-scroll-marker-selection-001`).
-                let (offset_x, offset_y) = if target_owns_snap_area { self.snap_aligned_offsets(dom, node, el, offset_x, offset_y) } else { (offset_x, offset_y) };
+                let (offset_x, offset_y) = if target_owns_snap_area { self.snap_aligned_offsets(dom, node, el, offset_x, offset_y, false) } else { (offset_x, offset_y) };
                 target_owns_snap_area = false;
                 let (port_width, port_height) = (self.client_width(dom, node), self.client_height(dom, node));
                 let [pl, pt, pr, pb] = self.reveal_scroll_padding(dom, alignment, Some(node), port_width, port_height);
@@ -5946,7 +6657,13 @@ impl Layout {
                 if self.element_scroll_to(dom, node, left, top) {
                     moved.push(ScrollTarget::Container(node));
                 }
+                // ScrollIntoViewOptions `container: "nearest"`: only the nearest scroll container scrolls
+                // (not its ancestors, nor the viewport).
+                if nearest {
+                    return moved;
+                }
             }
+            escape = self.clip_escape(dom, node);
             cur = flat_parent(node);
         }
         // Fixed boxes do not move with the window.
@@ -5976,14 +6693,14 @@ impl Layout {
     /// The text a generated `::before` / `::after` of `el` adds to its
     /// accessible name (Playwright's `getPseudoContent`): see
     /// [`crate::style::StyleEngine::css_content`]; "" when there is none.
-    pub fn pseudo_name_content(&self, dom: &Dom, el: NodeId, pseudo: &style::selector_parser::PseudoElement) -> String {
+    pub fn pseudo_name_content(&self, dom: &Dom, el: NodeId, pseudo: &style::selector_parser::PseudoElement, chrome: bool) -> String {
         // Playwright's `getCSSContent`: alternative text after `/` wins.
         let pseudo = match pseudo {
             style::selector_parser::PseudoElement::Before => crate::style::PseudoElement::Before,
             style::selector_parser::PseudoElement::After => crate::style::PseudoElement::After,
             _ => return String::new(),
         };
-        self.style.css_content(dom, el, Some(pseudo)).unwrap_or_default()
+        self.style.css_content_in(dom, el, Some(pseudo), chrome).unwrap_or_default()
     }
 
     /// `getComputedStyle(el, pseudo).getPropertyValue(name)`: the computed
@@ -6036,7 +6753,13 @@ impl Layout {
         let value = crate::stylo::serialize(&style, &name).unwrap_or_default();
         // An `anchor()` / `anchor-size()` of a `::before` / `::after` resolves like the element's does
         // (`resolved_value`): the used value from its box in the layout engine (render key: pseudo 1 / 2).
-        if value.contains("anchor(") || value.contains("anchor-size(") {
+        // The same holds for an inset that is `auto` on a positioned pseudo-element, or that a
+        // `position-try-fallbacks` option may replace: the used value is the rendered option's
+        // (CSSOM: resolved value of an inset is its used value for a positioned box).
+        let positioned_inset = matches!(&*name, "top" | "left" | "right" | "bottom")
+            && style.get_box().position.is_absolutely_positioned()
+            && (value == "auto" || !style.get_position().position_try_fallbacks.value.0.is_empty());
+        if positioned_inset || value.contains("anchor(") || value.contains("anchor-size(") {
             let key = match pseudo {
                 style::selector_parser::PseudoElement::Before => Some(crate::snapshot::pseudo_render_key(el, 1)),
                 style::selector_parser::PseudoElement::After => Some(crate::snapshot::pseudo_render_key(el, 2)),
@@ -6050,6 +6773,17 @@ impl Layout {
         if name == "content" && pseudo.is_before_or_after() && value == "normal" {
             return "none".into();
         }
+        // A view-transition pseudo-element whose size is `auto` (`::view-transition` fills the
+        // viewport by its insets) resolves to the used size of its box, like an element's
+        // (cssom § resolved value; WPT css-view-transitions `finished-promise-defers-cleanup`).
+        // A declared size keeps its computed value (the sampled animation's).
+        if value == "auto" && (name == "width" || name == "height")
+            && (pseudo.transition_argument().is_some() || *pseudo == style::selector_parser::PseudoElement::ViewTransition)
+        {
+            if let Some(used) = self.synced_geometry_source(dom).and_then(|source| source.transition_pseudo_used_size(crate::snapshot::render_key(el), pseudo, &name)) {
+                return used;
+            }
+        }
         value
     }
 
@@ -6062,13 +6796,18 @@ impl Layout {
             let mut css = self.style.computed_value(dom, el, name)?;
             // `anchor()` / `anchor-size()` compute to pixels (css-anchor-position-1 § anchor-pos): the
             // used value of the layout engine, as getComputedStyle reports it.
-            if css.contains("anchor(") || css.contains("anchor-size(") || (matches!(name, "top" | "left" | "right" | "bottom") && self.has_position_try_fallbacks(dom, el)) {
+            let mut used_value = false;
+            if css.contains("anchor(") || css.contains("anchor-size(") || (matches!(name, "top" | "left" | "right" | "bottom") && self.has_position_try_fallbacks(dom, el))
+                // (a size a fallback option sets: the declared `auto` is not what is in use)
+                || (matches!(name, "width" | "height") && css == "auto" && self.has_position_try_fallbacks(dom, el)) {
                 let used = self.computed_style_value(dom, el, name);
                 if used.ends_with("px") && !used.contains("anchor") {
                     css = used;
+                    used_value = true;
                 }
             }
-            if css.starts_with(|c: char| c.is_ascii_digit() || c == '-' || c == '.') {
+            // (The style's own typed value is the declared one, not the fallback option's used one.)
+            if !used_value && css.starts_with(|c: char| c.is_ascii_digit() || c == '-' || c == '.') {
                 if let Some(value) = self.style.stylo_style(dom, el)
                     .and_then(|style| crate::stylo::precise_typed_numeric(&style, name, &css)) {
                     return Some(value);
@@ -6176,6 +6915,14 @@ impl Layout {
                 return value;
             }
         }
+        // pyro: an SVG element below the outermost `<svg>` has no CSS box, so its percentage
+        // `transform-origin` and `transform` resolve against the `transform-box` reference box
+        // (css-transforms-1 "transform-box"; WPT css-transforms `transform-origin-014`, `transform-percent-009`)
+        if matches!(name, "transform-origin" | "transform") {
+            if let Some(value) = self.svg_transform_value(dom, el, name) {
+                return value;
+            }
+        }
         // Resolve percentages against the renderer's actual reference box, also
         // for a sampled transition. Keep the sampled style read-only: the live
         // document must not be restyled to an intermediate animation value.
@@ -6236,6 +6983,11 @@ impl Layout {
                 }) {
                     return format!("{}px", crate::computed::fmt_num(f64::from(size)));
                 }
+            }
+            // SVG 2 geometry: a `rect`, `image` or `foreignObject` reports its used size (a percentage
+            // resolved against the viewport, `auto` as 0).
+            if let Some(value) = crate::svg_geometry::resolved_geometry_value(dom, self, el, name, declared.as_deref()) {
+                return value;
             }
             // A non-replaced inline box has no used width or height: the computed value stands (CSSOM
             // resolved value: the property does not apply; WPT cssom `getComputedStyle-resolved-min-max-clamping`).
@@ -6305,6 +7057,58 @@ impl Layout {
             return v;
         }
         default_property_value(dom, el, name).to_owned()
+    }
+}
+
+impl Layout {
+    /// The resolved `transform-origin` or `transform` of an SVG element that is not the outermost
+    /// `<svg>` (a CSS box, which the engine resolves): percentages against the size of its
+    /// `transform-box` reference box, `view-box` the nearest viewport's `viewBox` (or its width and
+    /// height) and `fill-box`/`content-box` its bounding box. `None`: not such an element, a
+    /// `stroke-box`/`border-box` (the engine's answer stands), or nothing to resolve.
+    fn svg_transform_value(&self, dom: &Dom, el: NodeId, name: &str) -> Option<String> {
+        use style::values::computed::{CSSPixelLength, TransformBox};
+        let svg_name = |id: NodeId| dom.element(id).ok().is_some_and(|e| e.name.ns == markup5ever::ns!(svg));
+        if !svg_name(el) || !dom.parent_element(el).ok().flatten().is_some_and(svg_name) || self.style.has_display_none(dom, el) {
+            return None;
+        }
+        let style = self.style.stylo_style(dom, el)?;
+        let box_style = style.get_box();
+        if name == "transform" && box_style.transform.0.is_empty() {
+            return None;
+        }
+        let (width, height) = match box_style.transform_box {
+            TransformBox::ViewBox => crate::svg_geometry::user_viewport(dom, self, el)?,
+            TransformBox::FillBox | TransformBox::ContentBox => {
+                let b = crate::svg_geometry::bbox(dom, &self.style, el);
+                (b.width, b.height)
+            }
+            _ => return None,
+        };
+        let num = crate::computed::fmt_num;
+        if name == "transform-origin" {
+            let origin = &box_style.transform_origin;
+            let x = origin.horizontal.resolve(CSSPixelLength::new(width as f32)).px();
+            let y = origin.vertical.resolve(CSSPixelLength::new(height as f32)).px();
+            return Some(if origin.depth.px() == 0.0 {
+                format!("{}px {}px", num(f64::from(x)), num(f64::from(y)))
+            } else {
+                format!("{}px {}px {}px", num(f64::from(x)), num(f64::from(y)), num(f64::from(origin.depth.px())))
+            });
+        }
+        let reference = euclid::default::Rect::new(
+            euclid::default::Point2D::new(CSSPixelLength::new(0.0), CSSPixelLength::new(0.0)),
+            euclid::default::Size2D::new(CSSPixelLength::new(width as f32), CSSPixelLength::new(height as f32)),
+        );
+        let (m, _) = box_style.transform.to_transform_3d_matrix_f64(Some(&reference)).ok()?;
+        Some(if m.is_2d() {
+            format!("matrix({}, {}, {}, {}, {}, {})", num(m.m11), num(m.m12), num(m.m21), num(m.m22), num(m.m41), num(m.m42))
+        } else {
+            let c = [
+                m.m11, m.m12, m.m13, m.m14, m.m21, m.m22, m.m23, m.m24, m.m31, m.m32, m.m33, m.m34, m.m41, m.m42, m.m43, m.m44,
+            ];
+            format!("matrix3d({})", c.iter().map(|v| num(*v)).collect::<Vec<_>>().join(", "))
+        })
     }
 }
 
@@ -6716,6 +7520,30 @@ fn flat_parent_element(dom: &Dom, node: NodeId) -> Option<NodeId> {
     }
 }
 
+/// pyro: `root` and its descendants in flat tree order: a shadow host's children are its shadow
+/// root's, a slot's its assigned nodes (its own children when it has none).
+fn flat_tree_nodes(dom: &Dom, root: NodeId) -> Vec<NodeId> {
+    let mut out = Vec::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        out.push(node);
+        let mut kids: Vec<NodeId> = match dom.shadow_root(node).ok().flatten() {
+            Some(shadow) => dom.children(shadow).map(|c| c.collect::<Vec<_>>()).unwrap_or_default(),
+            None => {
+                let assigned = if dom.element(node).is_ok_and(|e| &*e.name.local == "slot") {
+                    dom.assigned_nodes(node, false).unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                if assigned.is_empty() { dom.children(node).map(|c| c.collect::<Vec<_>>()).unwrap_or_default() } else { assigned }
+            }
+        };
+        kids.reverse();
+        stack.extend(kids);
+    }
+    out
+}
+
 fn start_scroll_offset(start: f64, _size: f64, _viewport: f64, current: i64) -> Option<i32> {
     Some((current as f64 + start).round().clamp(i32::MIN as f64, i32::MAX as f64) as i32)
 }
@@ -6743,14 +7571,16 @@ fn center_if_needed_offset(start: f64, size: f64, viewport: f64, current: i64) -
 }
 
 // Focusing a box already visible on an axis must not perturb that scroll.
-fn focus_scroll_offset(start: f64, size: f64, viewport: f64, current: i64) -> Option<i32> {
-    if start >= 0.0 && start + size <= viewport {
+fn focus_scroll_offset(start: f64, size: f64, viewport: f64, current: i64, pad_start: f64, pad_end: f64) -> Option<i32> {
+    // (What counts as visible, and what is centered in, is the scrollport less its `scroll-padding`.)
+    let end = viewport - pad_end;
+    if start >= pad_start && start + size <= end {
         return None;
     }
-    if start <= 0.0 && start + size >= viewport {
+    if start <= pad_start && start + size >= end {
         return None;
     }
-    Some((current as f64 + start + size / 2.0 - viewport / 2.0).round().clamp(i32::MIN as f64, i32::MAX as f64) as i32)
+    Some((current as f64 + start + size / 2.0 - (pad_start + end) / 2.0).round().clamp(i32::MIN as f64, i32::MAX as f64) as i32)
 }
 
 /// frame/user_input.zig:612-615.

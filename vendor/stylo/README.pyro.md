@@ -16,6 +16,11 @@ crate (`diff -ruN`).
 
 - Gap decoration inset offsets are signed length-percentages or `overlap-join`. Row and column cap and junction offsets participate in the cascade and animation. The inset shorthands expand into those same eight longhands. This is style-system support, not gap-decoration painting.
 
+- `values/specified/counters.rs`: `counter()` and `counters()` parse after the `/` of `content` (the
+  alternative text, CSS Content 3 § 2.1), as in Chrome. Upstream dropped the whole declaration
+  (`content: "" / counter(x)` computed to `none`, so no box and no alternative text). blitz-dom
+  evaluates them next to the content (`layout::counters::Walk::alt_content`) for the accessible name.
+
 - `rule_cache.rs`, `properties/helpers.mako.rs`: a style that inherits a reset property explicitly
   (`inherit` on a non-inherited property) stays in the rule cache when the property is one of
   `box-sizing`, `baseline-shift`, `baseline-source` and `alignment-baseline`: the parent's value is
@@ -33,8 +38,12 @@ crate (`diff -ruN`).
 
 - `properties/longhands.toml`, `properties/shorthands.toml`, `properties/shorthands.rs`, `values/*/animation.rs`:
   the interest invokers' `interest-delay-start` and `interest-delay-end` longhands (`normal | <time [0s,∞]>`,
-  initial `normal`, discretely animated) and the `interest-delay` shorthand (one or two values, the end copying
-  the start), as Chrome ships them (WPT html/semantics/interestfor). Upstream stylo has none.
+  initial `normal`, interpolated as times and clamped at 0s, `normal` against a time discrete) and the
+  `interest-delay` shorthand (one or two values, the end copying the start), as Chrome ships them
+  (WPT html/semantics/interestfor). Upstream stylo has none.
+- `servo/selector_parser.rs`: the `:interest-source` and `:interest-target` pseudo-classes (own block next to
+  `TARGET_CURRENT`: the Servo-unused media bits `BUFFERING` and `STALLED` stand for them), and `:granted` (a
+  permission element whose permission is granted: `SEEKING`).
 
 - `properties/longhands.toml`: `margin-trim` is parsed and computed for servo too (upstream: gecko
   only), with `rebuild_box` restyle damage. Taffy's block layout reads it through stylo_taffy
@@ -563,3 +572,5 @@ without a style context (custom properties left as they are): pyro serializes a 
   the fold skipped the end color. WPT css/filter-effects `animation/filter-interpolation-002` (drop-shadow color at
   2147483648).
 - Round 8 lane csslayoutA, small property fixes, as Chrome: `text-orientation` takes `sideways-right` for servo too (an alias of `sideways`, `values/specified/box.rs`); the `columns` shorthand also resets `column-wrap` (to `auto`; not serialized when `column-wrap` is not `auto`); `ruby-overhang` (`auto | spaces`, `none` as an alias of `spaces`; `RubyOverhang`, parsed and computed, nothing lays it out); the computed `resize` keeps `inline` and `block` (`values/computed/box.rs`, no layout reads `resize`); `allowed_in_rule` takes every property in an `@page` rule (`properties.mako.rs`), so `column-count` and `display` stay in its declarations as Chrome's CSSOM keeps them (WPT css-page `cssom/margin-001`).
+- Lane animC (animation triggers), `properties/longhands.toml` + `shorthands.toml` + `shorthands.rs`, `values/{specified,generics,computed}/animation.rs`: `animation-trigger` (`none | <dashed-ident> <animation-action>{1,2}`, `AnimationTrigger`), `timeline-trigger-name`/`-source`/`-activation-range-start`/`-end`/`-active-range-start`/`-end` (reusing `TimelineName`, `AnimationTimeline`, `AnimationRangeStart`/`End`; the active range adds `auto` through `TimelineRangeName::Auto`: `TriggerActiveRangeStart`/`End`), `trigger-scope` (a `ScopedName`) and the `timeline-trigger`, `timeline-trigger-activation-range`, `timeline-trigger-active-range` shorthands, behind `layout.css.scroll-driven-animations.enabled`. They parse, cascade and compute; the trigger engine reads them from the computed style.
+- Round 9 lane pip, `servo/selector_parser.rs`: `:picture-in-picture` (`NonTSPseudoClass::PictureInPicture`, state `ElementState::PICTURE_IN_PICTURE`, as Chrome's `:picture-in-picture` for the video in Picture-in-Picture; upstream: gecko only). WPT picture-in-picture `css-selector`, `shadow-dom`.

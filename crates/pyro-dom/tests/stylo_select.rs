@@ -28,6 +28,8 @@ impl Page {
 fn named_feature_reports_transformed_anchor_support() {
     assert!(stylo::supports_condition("named-feature( anchor-position-follows-transforms )"));
     assert!(!stylo::supports_condition("named-feature(anchor-position-follows-transforms other)"));
+    assert!(stylo::supports_condition("named-feature(single-axis-scroll-container)"));
+    assert!(!stylo::supports_condition("named-feature(no-such-feature)"));
 }
 
 #[test]

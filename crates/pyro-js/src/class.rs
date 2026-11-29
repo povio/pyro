@@ -1938,6 +1938,14 @@ unsafe fn this_data<'a, C: JsClass>(
             return Ok((d, (!crate::realm::is_scope_realm(realm, scope)).then_some(realm)));
         }
     }
+    // The global object of another realm of this VM (a same-origin frame's `contentWindow`): the
+    // Window's members run on it, in its realm (`window.reportError.call(frame.contentWindow, e)`).
+    if let Some(h) = unsafe { scope.header_of_foreign_global(this) } {
+        if let Some(d) = unsafe { data_of_header::<C>(h) } {
+            let realm = unsafe { &(*h).realm_ref };
+            return Ok((d, (!crate::realm::is_scope_realm(realm, scope)).then_some(realm)));
+        }
+    }
     // Not a `C`: only the global receiver fallback is left, which needs the
     // class's registry entry (a cold path, one copy for every class).
     let p = this_data_global(scope, this, TypeId::of::<C>())?;
@@ -1957,8 +1965,9 @@ unsafe fn popup_proxy_header(scope: &Scope<'_>, this: sys::JSObjectRef) -> Optio
     // SAFETY: `this` is the receiver of the running callback.
     let object = unsafe { Object::from_raw(scope.ctx, this) };
     let global = scope.accessible_popup_window(object).ok()??;
-    // SAFETY: the global of a live realm, on the stack through this call.
-    unsafe { scope.header_of_receiver(global.as_raw()) }
+    // SAFETY: the global of a live realm, on the stack through this call: this realm's own, or
+    // another's (a popup's is always another's).
+    unsafe { scope.header_of_receiver(global.as_raw()).or_else(|| scope.header_of_foreign_global(global.as_raw())) }
 }
 
 /// The global receiver fallback of [`this_data`]: the data of `class` the

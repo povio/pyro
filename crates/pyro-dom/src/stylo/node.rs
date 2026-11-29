@@ -483,6 +483,7 @@ impl<'a, C: CxSource<'a>> selectors::Element for SNode<'a, C> {
             N::Active => self.matches(PseudoClass::Active),
             N::Visited | N::Autofill => false,
             N::Fullscreen => self.cx().dom.is_fullscreen_idx(self.i()),
+            N::PictureInPicture => self.cx().dom.is_picture_in_picture_idx(self.i()),
             N::Target => self.matches(PseudoClass::Target),
             N::AnyLink | N::Link => self.matches(PseudoClass::Link),
             N::Checked => self.matches(PseudoClass::Checked),
@@ -508,6 +509,9 @@ impl<'a, C: CxSource<'a>> selectors::Element for SNode<'a, C> {
             N::MozTopmostModal => self.cx().dom.is_dialog_in_top_layer_idx(self.i()),
             N::PyroActiveViewTransitionScope => self.cx().dom.view_transition_scope_idx(self.i()).is_some(),
             N::PopoverOpen => self.cx().popovers.contains(&self.i()) || self.matches(PseudoClass::PopoverOpen),
+            N::InterestSource => self.matches(PseudoClass::InterestSource),
+            N::InterestTarget => self.matches(PseudoClass::InterestTarget),
+            N::Granted => self.matches(PseudoClass::Granted),
             N::InRange => self.matches(PseudoClass::InRange),
             N::OutOfRange => self.matches(PseudoClass::OutOfRange),
             N::UserValid => self.matches(PseudoClass::UserValid),
@@ -688,6 +692,9 @@ impl<'a, C: CxSource<'a>> TElement for SNode<'a, C> {
         set(PseudoClass::OutOfRange, ElementState::OUTOFRANGE);
         set(PseudoClass::UserValid, ElementState::USER_VALID);
         set(PseudoClass::UserInvalid, ElementState::USER_INVALID);
+        set(PseudoClass::InterestSource, style::selector_parser::INTEREST_SOURCE);
+        set(PseudoClass::InterestTarget, style::selector_parser::INTEREST_TARGET);
+        set(PseudoClass::Granted, style::selector_parser::GRANTED);
         if self.cx().popovers.contains(&self.i()) || self.matches(PseudoClass::PopoverOpen) {
             s |= ElementState::POPOVER_OPEN;
         }
@@ -700,6 +707,9 @@ impl<'a, C: CxSource<'a>> TElement for SNode<'a, C> {
         // Fullscreen: `:fullscreen`, and `:modal` too.
         if self.cx().dom.is_fullscreen_idx(self.i()) {
             s |= ElementState::FULLSCREEN | ElementState::MODAL;
+        }
+        if self.cx().dom.is_picture_in_picture_idx(self.i()) {
+            s |= ElementState::PICTURE_IN_PICTURE;
         }
         s
     }

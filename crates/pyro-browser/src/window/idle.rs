@@ -84,6 +84,12 @@ pub(super) fn request<'s>(s: &Scope<'s>, w: &WindowData, a: Args<'s>) -> JsResul
 }
 
 pub(super) fn cancel<'s>(s: &Scope<'s>, w: &WindowData, a: Args<'s>) -> JsResult<Value<'s>> {
+    // WebIDL: the `handle` argument is required.
+    if a.len() < 1 {
+        return Err(JsError::Type(
+            "Failed to execute 'cancelIdleCallback' on 'Window': 1 argument required, but only 0 present.".into(),
+        ));
+    }
     let handle = unsigned_long(a.get(0).to_number()?);
     if let Some(entry) = w.idle_callbacks.borrow_mut().remove(&handle) {
         clear(w, &entry);
@@ -177,7 +183,8 @@ fn module<'s>(s: &Scope<'s>, w: &WindowData) -> JsResult<Object<'s>> {
     }
     let make = s.eval(include_str!("idle.js"), Some("pyro://internal/idle.js"), 1)?;
     let now = s.function("now", |s, _this, _a| Ok(s.number(s.global_data::<Window>().map_or(0.0, |w| w.now_ms()))))?;
-    let module = make.as_object().ok_or(JsError::ContextDestroyed)?.call(None, &[now.value()])?;
+    let brands = s.agent_value("IdleDeadline.brands", "new WeakMap()")?;
+    let module = make.as_object().ok_or(JsError::ContextDestroyed)?.call(None, &[now.value(), brands])?;
     let module = module.as_object().ok_or(JsError::ContextDestroyed)?;
     *w.idle_module.borrow_mut() = Some(Persistent::new(s, module.value()));
     Ok(module)

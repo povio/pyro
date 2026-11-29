@@ -57,8 +57,14 @@ const DEFAULT_MIN_FREQUENCY: f64 = 1.0;
 const DEFAULT_MAX_FREQUENCY: f64 = 60.0;
 /// The rate the event pumps ask their sensors for.
 const PUMP_FREQUENCY: f64 = 60.0;
+/// One sampling period of the platform sensors (60 Hz).
+const SAMPLING_TICK: std::time::Duration = std::time::Duration::from_millis(16);
 /// `DeviceMotionEvent.interval`: the pump period in milliseconds (Chrome's 16 ms).
 const MOTION_INTERVAL: f64 = 16.0;
+/// How often a `devicemotion` pump fires while a listener hears it and the document may receive readings: Chrome's
+/// `DeviceMotionEventPump` fires every sampling period whether or not the data changed (`deviceorientation` fires
+/// on a change only), and `interval` tells the page this period.
+const MOTION_PERIOD: std::time::Duration = std::time::Duration::from_millis(16);
 
 /// Ambient Light Sensor: readings are rounded to a multiple of 50 lux, and a reading is dropped unless it is at
 /// least 25 lux from the last one accepted.
@@ -133,9 +139,26 @@ pub(crate) struct SensorHub {
     sensors: FxHashMap<&'static str, VirtualSensor>,
     next_client: u64,
     pages: Vec<Weak<PageDom>>,
+    /// The timestamp each document gave a reading (document, sensor, counter): a reading has one, however many
+    /// sensor objects (and times) read it. Derived from two clocks, one coarsened to 0.1 ms, it would differ by a
+    /// step between two reads of the same reading (the specification: "readings delivered by a shared platform
+    /// sensor are immediately accessible to all sensors" compares their timestamps for equality).
+    stamps: Vec<(Weak<PageDom>, &'static str, u64, f64)>,
 }
 
 impl SensorHub {
+    /// The timestamp of reading `seq` of `ty` in `page`'s clock, made by `make` the first time it is asked for.
+    fn stamp(&mut self, page: &Rc<PageDom>, ty: &'static str, seq: u64, make: impl FnOnce() -> f64) -> f64 {
+        if let Some(entry) = self.stamps.iter().find(|e| same_page(&e.0, page) && e.1 == ty && e.2 == seq) {
+            return entry.3;
+        }
+        // Older readings of this sensor in this document, and documents that are gone, are not asked for again.
+        self.stamps.retain(|e| e.0.strong_count() > 0 && !(same_page(&e.0, page) && e.1 == ty));
+        let value = make();
+        self.stamps.push((Rc::downgrade(page), ty, seq, value));
+        value
+    }
+
     fn create(&mut self, ty: &str, available: bool, min: Option<f64>, max: Option<f64>) -> Result<(), String> {
         let ty = canonical(ty).ok_or_else(|| format!("Invalid sensor type: {ty}"))?;
         if self.sensors.contains_key(ty) {
@@ -144,6 +167,8 @@ impl SensorHub {
         if min.is_some_and(|m| !m.is_finite() || m < 0.0) || max.is_some_and(|m| !m.is_finite() || m < 0.0) {
             return Err("Sampling frequencies must be finite and not negative".into());
         }
+        // Its counter starts again: no timestamp of an earlier sensor of this type may be read for it.
+        self.stamps.retain(|e| e.1 != ty);
         let max_frequency = max.unwrap_or(DEFAULT_MAX_FREQUENCY);
         let min_frequency = min.unwrap_or(DEFAULT_MIN_FREQUENCY).min(max_frequency);
         if min.is_some_and(|m| m > max_frequency) {
@@ -168,6 +193,7 @@ impl SensorHub {
     fn remove(&mut self, ty: &str) {
         if let Some(ty) = canonical(ty) {
             self.sensors.remove(ty);
+            self.stamps.retain(|e| e.1 != ty);
         }
     }
 
@@ -285,6 +311,9 @@ thread_local! {
     static PUMPS: RefCell<Vec<Pump>> = RefCell::new(Vec::new());
 }
 
+/// Numbers the pumps: a repeat timer of a pump that was stopped (or restarted) does nothing.
+static PUMP_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// This module's part of [`crate::thread_state::reset_thread`]: the watchers and pumps of dropped
 /// pages go; one still held names the static.
 pub(crate) fn thread_leftover() -> Option<&'static str> {
@@ -319,6 +348,10 @@ struct Pump {
     sent: Vec<(&'static str, u64)>,
     /// The event with null values, fired once when no sensor can provide data.
     null_sent: bool,
+    /// Which start of the pump this is, and whether its repeat timer ([`MOTION_PERIOD`], `devicemotion` only) is
+    /// waiting: at most one is, and only while the pump has a listener and may deliver.
+    epoch: u64,
+    repeating: bool,
 }
 
 const EVENTS: [&str; 3] = ["devicemotion", "deviceorientation", "deviceorientationabsolute"];
@@ -347,6 +380,14 @@ fn permissions(sensor: &str) -> &'static [&'static str] {
 
 fn permitted(page: &PageDom, sensor: &str) -> bool {
     permissions(sensor).iter().all(|name| crate::navigator_extras::permission_state(page, name) != PermissionSetting::Denied)
+}
+
+/// When a reading made at `at` happened on `page`'s clock, in the steps of 100 microseconds that clock has: cut
+/// down to a step as the clock itself is (rounding could put a reading a step after the `performance.now()` of
+/// a script that ran after it was made).
+fn reading_time(page: &PageDom, at: Instant) -> f64 {
+    let age = at.elapsed().as_secs_f64() * 1000.0;
+    ((crate::event::page_now_ms(page) - age).max(0.0) * 10.0).floor() / 10.0
 }
 
 fn same_page(weak: &Weak<PageDom>, page: &Rc<PageDom>) -> bool {
@@ -381,11 +422,19 @@ fn notify(services: &ContextServices, ty: &'static str) {
     };
     for page in pages {
         let weak = Rc::downgrade(&page);
-        page.post_task(Box::new(move || {
+        let task: Box<dyn FnOnce()> = Box::new(move || {
             if let Some(page) = weak.upgrade() {
                 run(&page, ty);
             }
-        }));
+        });
+        if ty.is_empty() {
+            // Focus or visibility changed: a platform sensor hands its latest reading to a document that may get it
+            // again on its next sampling tick, not in the task of the change, so the `reading` event is an event
+            // of its own after `visibilitychange` (the specification and Chrome order them, a tick apart).
+            page.post_delayed_task(SAMPLING_TICK, task);
+        } else {
+            page.post_task(task);
+        }
     }
 }
 
@@ -435,9 +484,15 @@ pub(crate) fn listener_added(s: &Scope<'_>, page: &Rc<PageDom>, key: TargetKey, 
     }
     // A pump that is running already serves the listeners the window has: the new one hears the next reading
     // with them, and the listeners that saw the current one are not given it again (a listener added from an
-    // event handler of the pump included).
+    // event handler of the pump included). A pump nobody listens to any more (its listeners were removed, a
+    // `once` one included, and nothing was delivered since to notice) is stopped by that, as Chrome stops its
+    // pump with the last listener: the new listener starts it again, connecting to the sensors anew and getting
+    // the current reading in a task of its own.
     if PUMPS.with(|p| p.borrow().iter().any(|x| x.ty == ty && same_page(&x.page, page))) {
-        return;
+        let others = page.dom.try_borrow().map_or(true, |dom| dom.listener_count_for(key, ty) > 1);
+        if others {
+            return;
+        }
     }
     start_pump(page, ty);
 }
@@ -465,11 +520,18 @@ fn start_pump(page: &Rc<PageDom>, ty: &'static str) {
             }
         }
     }
-    PUMPS.with(|p| p.borrow_mut().push(Pump { page: Rc::downgrade(page), ty, clients, sent: Vec::new(), null_sent: false }));
+    let epoch = PUMP_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    PUMPS.with(|p| {
+        p.borrow_mut().push(Pump { page: Rc::downgrade(page), ty, clients, sent: Vec::new(), null_sent: false, epoch, repeating: false })
+    });
     let weak = Rc::downgrade(page);
     page.post_task(Box::new(move || {
         if let Some(page) = weak.upgrade() {
-            pump_deliver(&page, ty, true, "");
+            // A pump restarted meanwhile (the listener went and another came) has its own first delivery.
+            let current = PUMPS.with(|p| p.borrow().iter().any(|x| x.ty == ty && x.epoch == epoch && same_page(&x.page, &page)));
+            if current {
+                pump_deliver(&page, ty, true, "");
+            }
         }
     }));
 }
@@ -535,6 +597,9 @@ fn pump_deliver(page: &Rc<PageDom>, ty: &'static str, force: bool, changed: &str
         }
     }
     let seqs: Vec<(&'static str, u64)> = readings.iter().map(|(sensor, seq, _)| (*sensor, *seq)).collect();
+    if ty == "devicemotion" {
+        arm_repeat(page, ty);
+    }
     let fresh = PUMPS.with(|p| {
         let mut p = p.borrow_mut();
         let Some(pump) = p.iter_mut().find(|x| x.ty == ty && same_page(&x.page, page)) else { return false };
@@ -548,6 +613,46 @@ fn pump_deliver(page: &Rc<PageDom>, ty: &'static str, force: bool, changed: &str
         let data: Vec<(&'static str, Vec<f64>)> = readings.into_iter().map(|(sensor, _, values)| (sensor, values)).collect();
         fire(page, window, ty, &data);
     }
+}
+
+/// Plans the next repeat of a `devicemotion` pump after [`MOTION_PERIOD`] unless one is planned: every period the
+/// listeners hear the current reading again, changed or not. Called only with data to repeat, a listener, and a
+/// document that may receive it; a repeat that finds that no longer so ends the series (stopping the pump if
+/// nobody listens), and [`pump_deliver`] starts it again when delivery resumes, so an idle page has no timer.
+fn arm_repeat(page: &Rc<PageDom>, ty: &'static str) {
+    // (A page without an embedder runs delayed tasks at once: nothing to wait for.)
+    if page.hooks().is_none() {
+        return;
+    }
+    let epoch = PUMPS.with(|p| {
+        let mut p = p.borrow_mut();
+        let pump = p.iter_mut().find(|x| x.ty == ty && same_page(&x.page, page))?;
+        if std::mem::replace(&mut pump.repeating, true) {
+            return None;
+        }
+        Some(pump.epoch)
+    });
+    let Some(epoch) = epoch else { return };
+    let weak = Rc::downgrade(page);
+    page.post_delayed_task(
+        MOTION_PERIOD,
+        Box::new(move || {
+            let Some(page) = weak.upgrade() else { return };
+            let current = PUMPS.with(|p| {
+                let mut p = p.borrow_mut();
+                match p.iter_mut().find(|x| x.ty == ty && same_page(&x.page, &page)) {
+                    Some(pump) if pump.epoch == epoch => {
+                        pump.repeating = false;
+                        true
+                    }
+                    _ => false,
+                }
+            });
+            if current {
+                pump_deliver(&page, ty, true, "");
+            }
+        }),
+    );
 }
 
 /// Makes and fires the event of `ty` from the readings of the sensors that provided data (none: the event with
@@ -751,10 +856,14 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         if !may_deliver(&page) {
             return Ok(s.undefined());
         }
-        let Some((seq, at, values)) = page.context_services().sensors.borrow().read(&ty) else { return Ok(s.undefined()) };
+        let services = page.context_services();
+        let mut hub = services.sensors.borrow_mut();
+        let Some((seq, at, values)) = hub.read(&ty) else { return Ok(s.undefined()) };
         // The reading's own time on this document's clock, in the steps of 100 microseconds that clock has.
-        let age = at.elapsed().as_secs_f64() * 1000.0;
-        let timestamp = (((crate::event::page_now_ms(&page) - age).max(0.0)) * 10.0).round() / 10.0;
+        let timestamp = match canonical(&ty) {
+            Some(name) => hub.stamp(&page, name, seq, || reading_time(&page, at)),
+            None => reading_time(&page, at),
+        };
         let mut items = vec![s.number(seq as f64), s.number(timestamp)];
         items.extend(values.into_iter().map(|v| s.number(v)));
         Ok(s.array(&items)?.value())

@@ -1411,6 +1411,44 @@ fn global_receiver_fallback_only_for_unbound_receivers() {
     assert_eq!(eval_str(&r, "try { const p = other.ping; p() } catch (e) { e.message }"), "Illegal invocation");
 }
 
+/// A global class's members run on another live realm's global object as the receiver (a same-origin
+/// frame's `contentWindow`), but not on the former global of a realm that is gone (a frame that
+/// navigated), and never on an ordinary object.
+#[test]
+fn members_run_on_another_live_realms_global_only() {
+    struct GlobalData(u64);
+    struct Holder2;
+    impl JsClass for Holder2 {
+        const NAME: &'static str = "Holder2";
+        type Data = GlobalData;
+        type Parent = NoParent;
+        fn define(def: &mut ClassDef<Self>) {
+            def.method("who", 0, |s, d, _a| Ok(s.number(d.0 as f64)));
+        }
+    }
+    let e = engine();
+    let gid = e.register::<Holder2>();
+    let make = |id: u64| {
+        let r = e.create_realm(RealmOptions { global_class: Some(gid), ..Default::default() }).unwrap();
+        r.set_global_data::<Holder2>(GlobalData(id)).unwrap();
+        r
+    };
+    let a = make(1);
+    let b = make(2);
+    {
+        let sb = b.scope().unwrap();
+        let g = sb.global().value();
+        let sa = a.scope().unwrap();
+        let g = sa.rehome(g);
+        sa.global().set("other", g).unwrap();
+    }
+    assert_eq!(eval_str(&a, "globalThis.who.call(other)"), "2");
+    assert_eq!(eval_str(&a, "globalThis.who.call(globalThis)"), "1");
+    assert_eq!(eval_str(&a, "try { globalThis.who.call({}) } catch (e) { e.message }"), "Illegal invocation");
+    b.dispose();
+    assert_eq!(eval_str(&a, "try { globalThis.who.call(other) } catch (e) { e.message }"), "Illegal invocation");
+}
+
 /// A global's value (a data property, or a constant attribute) as the only
 /// reference to a wrapper; with `holder`, that realm keeps the global itself
 /// (a stale `contentWindow`). Returns whether the constant was installed.

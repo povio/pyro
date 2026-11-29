@@ -16,7 +16,7 @@
 // clock skips ahead. The destination result is dropped.
 (natives => {
   'use strict';
-  const { decode, activated, timer, clearTimer: clearClock, audioWorklet: makeAudioWorklet, secureContext, mediaBlocked, fullyActive, foreignOutputTimestamp } = natives;
+  const { decode, activated, timer, clearTimer: clearClock, audioWorklet: makeAudioWorklet, secureContext, mediaBlocked, fullyActive, foreignOutputTimestamp, makeAudioTrack, streamTrackSource, outputDeviceIds } = natives;
   const apply = Reflect.apply;
   const ET = EventTarget;
   const dispatch = ET.prototype.dispatchEvent;
@@ -2060,6 +2060,101 @@
   }
   webidl(ConstantSourceNode, 'ConstantSourceNode');
 
+
+  // ---- MediaStreamAudioDestinationNode / MediaStreamAudioSourceNode -------------------------------
+  // The destination keeps what reaches it, one block per render quantum, in a bounded queue that its
+  // stream's audio track reads through the track source protocol (media_stream.js `pullAudio`). It is
+  // pulled by the render only while the context runs and its track is live (`stop()` below, called
+  // when the last track using the source has ended, drops it).
+  const MediaStreamC = typeof MediaStream === 'function' ? MediaStream : undefined;
+  class MediaStreamAudioDestinationNode extends AudioNode {
+    constructor(context, options) {
+      if (arguments.length < 1) throw new TypeErrorC("Failed to construct 'MediaStreamAudioDestinationNode': 1 argument required, but only 0 present.");
+      contextArg(context, 'MediaStreamAudioDestinationNode');
+      if (ctxOf(context).offline) throw new TypeErrorC("Failed to construct 'MediaStreamAudioDestinationNode': parameter 1 is not of type 'AudioContext'.");
+      super(secret, context, { numberOfOutputs: 0, channelCount: 2, mode: 'explicit', disallowMaxMode: true });
+      const n = nodeOf(this);
+      applyNodeOptions(this, readNodeOptions(options, 'MediaStreamAudioDestinationNode'));
+      const c = ctxOf(context);
+      const queue = [];
+      const maxBlocks = max(8, ceil(c.rate / n.blockSize));
+      n.process = (f0, q) => {
+        const bus = input(n, q, f0);
+        const out = [];
+        for (let ch = 0; ch < n.channelCount; ch++) out.push(new F32(n.blockSize));
+        if (bus) mix(bus, out, n.interp);
+        queue.push(out.map(ch => ch.slice()));
+        if (queue.length > maxBlocks) queue.shift();
+        return silentBus(n.blockSize);
+      };
+      const source = {
+        kind: 'audio', label: 'MediaStreamAudioDestinationNode', tracks: new Set(),
+        capabilities: () => ({}),
+        settings: () => ({ sampleRate: c.rate, channelCount: n.channelCount }),
+        // The next `count` samples of every channel (the destination's quanta are consumed whole; a
+        // short queue pads with silence), or null when nothing was produced since the last read.
+        pullAudio(count) {
+          if (!queue.length) return null;
+          const channels = n.channelCount;
+          const out = [];
+          for (let ch = 0; ch < channels; ch++) out.push(new F32(count));
+          let at = 0;
+          while (at < count && queue.length) {
+            const block = queue[0];
+            const take = min(count - at, block[0].length - (queue.offset || 0));
+            for (let ch = 0; ch < channels; ch++) out[ch].set((block[ch] || block[0]).subarray(queue.offset || 0, (queue.offset || 0) + take), at);
+            at += take;
+            queue.offset = (queue.offset || 0) + take;
+            if (queue.offset >= block[0].length) { queue.shift(); queue.offset = 0; }
+          }
+          return out;
+        },
+        stop() {
+          if (c.pulled) c.pulled.delete(n);
+          queue.length = 0;
+          if (c.syncPump) c.syncPump();
+        },
+      };
+      n.stream = new MediaStreamC([makeAudioTrack(source)]);
+      if (c.state !== 'closed') addPuller(c, n);
+    }
+    get stream() { return nodeOf(this).stream; }
+  }
+  webidl(MediaStreamAudioDestinationNode, 'MediaStreamAudioDestinationNode');
+
+  class MediaStreamAudioSourceNode extends AudioNode {
+    constructor(context, options) {
+      if (arguments.length < 2) throw new TypeErrorC(`Failed to construct 'MediaStreamAudioSourceNode': 2 arguments required, but only ${arguments.length} present.`);
+      contextArg(context, 'MediaStreamAudioSourceNode');
+      if (ctxOf(context).offline) throw new TypeErrorC("Failed to construct 'MediaStreamAudioSourceNode': parameter 1 is not of type 'AudioContext'.");
+      if (options === null || (typeof options !== 'object' && typeof options !== 'function')) {
+        throw new TypeErrorC("Failed to construct 'MediaStreamAudioSourceNode': The provided value is not of type 'MediaStreamAudioSourceOptions'.");
+      }
+      const stream = options.mediaStream;
+      if (MediaStreamC === undefined || !(stream instanceof MediaStreamC)) {
+        throw new TypeErrorC("Failed to construct 'MediaStreamAudioSourceNode': Failed to read the 'mediaStream' property from 'MediaStreamAudioSourceOptions': Required member is undefined.");
+      }
+      const audio = stream.getAudioTracks();
+      if (!audio.length) throw new DE('The MediaStream has no audio tracks.', 'InvalidStateError');
+      // The track with the lowest id (Web Audio, "MediaStreamAudioSourceNode": sorted by id).
+      let track = audio[0];
+      for (const t of audio) if (t.id < track.id) track = t;
+      super(secret, context, { numberOfInputs: 0, channelCount: 2, mode: 'max' });
+      const n = nodeOf(this);
+      n.stream = stream;
+      applyNodeOptions(this, readNodeOptions(options, 'MediaStreamAudioSourceNode'));
+      const source = streamTrackSource(track);
+      n.process = () => {
+        // A track that ended or is disabled outputs silence.
+        if (track.readyState !== 'live' || !track.enabled || typeof source.pullAudio !== 'function') return silentBus(n.blockSize);
+        const data = source.pullAudio(n.blockSize);
+        return data && data.length ? data : silentBus(n.blockSize);
+      };
+    }
+    get mediaStream() { return nodeOf(this).stream; }
+  }
+  webidl(MediaStreamAudioSourceNode, 'MediaStreamAudioSourceNode');
+
   // ---- AudioWorkletNode -----------------------------------------------------------------------------
   // The node's processor lives in the context's AudioWorkletGlobalScope realm (audio_worklet.rs,
   // audio_worklet_global.js); `process()` runs there once per render quantum, with copies of the
@@ -2606,6 +2701,32 @@
   }
   webidl(AudioPlaybackStats, 'AudioPlaybackStats');
 
+  // AudioSinkInfo: what `sinkId` is for the silent sink.
+  const sinkTypes = new WeakMap();
+  class AudioSinkInfo {
+    constructor(token, type) {
+      if (token !== secret) throw illegal();
+      sinkTypes.set(this, type);
+    }
+    get type() {
+      if (!sinkTypes.has(this)) throw invocation();
+      return sinkTypes.get(this);
+    }
+  }
+  webidl(AudioSinkInfo, 'AudioSinkInfo');
+  // A `sinkId` argument: a DOMString, or AudioSinkOptions ({type: 'none'}); anything else is converted
+  // to a string (Web IDL union), a bad `type` is a TypeError.
+  function readSink(value) {
+    if (value !== null && typeof value === 'object') {
+      const type = `${value.type}`;
+      if (type !== 'none') throw new TypeErrorC("The provided value is not a valid enum value of type AudioSinkType.");
+      return { type };
+    }
+    return `${value}`;
+  }
+  const sameSink = (current, wanted) =>
+    typeof wanted === 'string' ? current === wanted : typeof current === 'object' && current.type === wanted.type;
+
   // A real-time context: no output device, a clock while running.
   class AudioContext extends BaseAudioContext {
     constructor(options) {
@@ -2622,8 +2743,17 @@
         throw new DE(`Failed to construct 'AudioContext': The hardware sample rate provided (${rate}) is outside the range [${MIN_RATE}, ${MAX_RATE}].`, 'NotSupportedError');
       }
       checkQuantum(quantum, rate);
+      // `sinkId` (a device id or AudioSinkOptions): a bad shape is a TypeError, an unknown id an `error` event.
+      const wanted = o.sinkId === undefined ? '' : readSink(o.sinkId);
       super(secret, rate, 2, false, quantum);
       const c = ctxOf(this);
+      c.sink = '';
+      if (typeof wanted === 'string') {
+        if (wanted !== '' && !outputDeviceIds().includes(wanted)) setTimer(() => { fire(c.self, 'error'); }, 0);
+        else c.sink = wanted;
+      } else {
+        c.sink = new AudioSinkInfo(secret, wanted.type);
+      }
       c.started = 0; // document time the clock (re)started at
       c.timer = undefined;
       c.pendingResumes = [];
@@ -2718,6 +2848,43 @@
       return max(DEFAULT_QUANTUM, ceil(256 * c.rate / 48000), c.quantum) / c.rate;
     }
     get outputLatency() { ctxOf(this); return 0; }
+    createMediaStreamDestination() { return new MediaStreamAudioDestinationNode(this); }
+    createMediaStreamSource(mediaStream) {
+      if (arguments.length < 1) throw new TypeErrorC("Failed to execute 'createMediaStreamSource' on 'AudioContext': 1 argument required, but only 0 present.");
+      return new MediaStreamAudioSourceNode(this, { mediaStream });
+    }
+    // The output device: '' is the default one, a device id, or an AudioSinkInfo for `{type: 'none'}`.
+    get sinkId() { return ctxOf(this).sink; }
+    setSinkId(sinkId) {
+      const c = ctxOf(this);
+      const detached = rejectInactive('setSinkId', 'AudioContext');
+      if (detached !== null) return detached;
+      let value;
+      try { value = readSink(sinkId); } catch (error) { return PromiseC.reject(error); }
+      if (c.state === 'closed') return PromiseC.reject(new DE("Failed to execute 'setSinkId' on 'AudioContext': Cannot set the sink of a closed context.", 'InvalidStateError'));
+      if (typeof value === 'string' && value !== '' && !outputDeviceIds().includes(value)) {
+        return PromiseC.reject(new DE("Failed to execute 'setSinkId' on 'AudioContext': the device was not found.", 'NotFoundError'));
+      }
+      if (sameSink(c.sink, value)) return PromiseC.resolve();
+      return new PromiseC((resolve, reject) => {
+        const pending = { reject };
+        (c.pendingSinks ??= new Set()).add(pending);
+        // Two tasks: a close() requested meanwhile settles first and rejects this call.
+        setTimer(() => setTimer(() => {
+          if (!c.pendingSinks.delete(pending) || c.state === 'closed') return;
+          // A running context is suspended while the device changes, then resumed (HTML task order:
+          // statechange, then sinkchange, then statechange again).
+          const wasRunning = c.state === 'running';
+          if (wasRunning) c.halt('suspended');
+          c.sink = typeof value === 'string' ? value : new AudioSinkInfo(secret, value.type);
+          resolve();
+          setTimer(() => {
+            fire(c.self, 'sinkchange');
+            if (wasRunning && c.state === 'suspended') c.run();
+          }, 0);
+        }, 0), 0);
+      });
+    }
     get playbackStats() {
       const c = ctxOf(this);
       if (c.offline) throw invocation();
@@ -2771,10 +2938,21 @@
       const detached = rejectInactive('close', 'AudioContext');
       if (detached !== null) return detached;
       if (c.state === 'closed') return PromiseC.reject(new DE("Failed to execute 'close' on 'AudioContext': Cannot close a context that is being closed or has already been closed.", 'InvalidStateError'));
-      return new PromiseC((resolve) => setTimer(() => { c.halt('closed'); resolve(); }, 0));
+      return new PromiseC((resolve) => setTimer(() => {
+        c.halt('closed');
+        if (c.pendingSinks) {
+          for (const pending of c.pendingSinks) pending.reject(new DE('The AudioContext was closed.', 'InvalidStateError'));
+          c.pendingSinks.clear();
+        }
+        resolve();
+      }, 0));
     }
   }
+  handler(AudioContext, 'sinkchange');
+  handler(AudioContext, 'error');
   webidl(AudioContext, 'AudioContext');
+  // [SecureContext] (Web Audio § AudioContext): not exposed to an insecure document.
+  if (!secureContext) { delete AudioContext.prototype.sinkId; delete AudioContext.prototype.setSinkId; }
   function localOutputTimestamp(self) {
     const c = contexts.get(self);
     if (c === undefined || c.offline) return undefined;
@@ -3019,5 +3197,6 @@
     AudioDestinationNode, AudioScheduledSourceNode, AudioBufferSourceNode, OscillatorNode, PeriodicWave,
     ConstantSourceNode, GainNode, WaveShaperNode, AnalyserNode, DelayNode, ConvolverNode, DynamicsCompressorNode, AudioListener, PannerNode, StereoPannerNode, BiquadFilterNode, IIRFilterNode, ChannelMergerNode, ChannelSplitterNode, OfflineAudioCompletionEvent,
     AudioParamMap, AudioWorkletNode, AudioProcessingEvent, ScriptProcessorNode,
+    MediaStreamAudioDestinationNode, MediaStreamAudioSourceNode, AudioSinkInfo,
   };
 })

@@ -83,30 +83,52 @@ pub(crate) fn define_attribute<C: JsClass<Data = NodeData>>(def: &mut ClassDef<C
 }
 
 thread_local! {
-    /// The document and DOM version [`has_marked_element`] looked at last, and its answer.
-    static LAST: std::cell::Cell<Option<(u64, u64, bool)>> = const { std::cell::Cell::new(None) };
+    /// The document and DOM version [`marks`] looked at last, and its answer.
+    static LAST: std::cell::Cell<Option<(u64, u64, bool, bool)>> = const { std::cell::Cell::new(None) };
 }
 
-/// Forgets the document [`has_marked_element`] looked at last.
+/// Forgets the document [`marks`] looked at last.
 pub(super) fn forget_last() {
     LAST.with(|last| last.set(None));
 }
 
-/// Whether the document has an element with an `elementtiming` attribute, looked up once per
-/// DOM version (a page nobody marks pays one walk per change, no layout).
-fn has_marked_element(page: &PageDom) -> bool {
-    let Ok(dom) = page.dom.try_borrow() else { return true };
+/// `(an element has an `elementtiming` attribute, an element has a `containertiming` one)`, looked
+/// up once per DOM version by one walk that Element Timing and Container Timing share (a page
+/// nobody marks pays one walk per change, no layout).
+fn marks(page: &PageDom) -> (bool, bool) {
+    let Ok(dom) = page.dom.try_borrow() else { return (true, true) };
     let version = dom.version();
-    if let Some((id, v, marked)) = LAST.get() {
+    if let Some((id, v, timed, container)) = LAST.get() {
         if id == page.id() && v == version {
-            return marked;
+            return (timed, container);
         }
     }
-    let marked = dom
-        .descendants(page.document())
-        .is_ok_and(|mut nodes| nodes.any(|n| dom.element(n).is_ok() && dom.has_attribute(n, "elementtiming").unwrap_or(false)));
-    LAST.set(Some((page.id(), version, marked)));
-    marked
+    let (mut timed, mut container) = (false, false);
+    if let Ok(nodes) = dom.descendants(page.document()) {
+        for n in nodes {
+            if dom.element(n).is_err() {
+                continue;
+            }
+            timed |= dom.has_attribute(n, "elementtiming").unwrap_or(false);
+            container |= dom.has_attribute(n, "containertiming").unwrap_or(false);
+            if timed && container {
+                break;
+            }
+        }
+    }
+    LAST.set(Some((page.id(), version, timed, container)));
+    (timed, container)
+}
+
+/// Whether the document has an element with an `elementtiming` attribute.
+fn has_marked_element(page: &PageDom) -> bool {
+    marks(page).0
+}
+
+/// Whether the document has an element with a `containertiming` attribute (a Container Timing
+/// root): `container` does nothing without one.
+pub(super) fn has_container_root(page: &PageDom) -> bool {
+    marks(page).1
 }
 
 /// Whether the module has anything to watch: an observer of `element`, or an element that

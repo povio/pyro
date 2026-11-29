@@ -172,8 +172,12 @@ impl TableTreeWrapper<'_, '_> {
             *widths = CellWidths { inner, cells: vec![None; ctx.cells.len()], ..CellWidths::default() };
         }
         widths.update(&ctx, n, |idx| {
-            let lo = measure(self, idx, taffy::AvailableSpace::MinContent);
-            (lo, measure(self, idx, taffy::AvailableSpace::MaxContent).max(lo))
+            // pyro: a length `max-width` caps a cell's intrinsic widths (Chrome; WPT css-tables
+            // `td-max-width-auto-layout`), its own `min-width` floors them (`TableCell::max_width`).
+            let cap = |width: f32| ctx.cells[idx].max_width.map_or(width, |max| width.min(max));
+            let floor = cell_own_min_width(&ctx.cells[idx].style, None).unwrap_or(0.0);
+            let lo = cap(measure(self, idx, taffy::AvailableSpace::MinContent)).max(floor);
+            (lo, cap(measure(self, idx, taffy::AvailableSpace::MaxContent)).max(lo))
         });
         let columns = widths.columns.as_ref().unwrap();
         for c in 0..n {
@@ -353,8 +357,12 @@ impl TableTreeWrapper<'_, '_> {
         for (idx, cell) in ctx.cells.iter().enumerate() {
             let column = cell.column as usize;
             // (Its own `min-width` floors both, as `compute_child_layout` does for the grid path.)
-            let lo = measure(self, idx, taffy::AvailableSpace::MinContent).max(cell_own_min_width(&cell.style, None).unwrap_or(0.0));
-            let hi = measure(self, idx, taffy::AvailableSpace::MaxContent).max(lo);
+            // pyro: its length `max-width` caps its intrinsic widths (CSS 2.1 leaves it undefined; Chrome
+            // applies it to the column's contribution: WPT css-tables `td-max-width-auto-layout`).
+            let cap = |width: f32| cell.max_width.map_or(width, |max| width.min(max));
+            let lo = cap(measure(self, idx, taffy::AvailableSpace::MinContent))
+                .max(cell_own_min_width(&cell.style, None).unwrap_or(0.0));
+            let hi = cap(measure(self, idx, taffy::AvailableSpace::MaxContent)).max(lo);
             if cell.colspan > 1 || column >= n {
                 // pyro: a spanning cell's length `width` is its max-content contribution (its
                 // border box), as a single cell's is its column's.
@@ -1552,6 +1560,10 @@ pub struct TableCell {
     /// min-content width of its cells, but not to their max-content width. Both of the
     /// cell's intrinsic widths are therefore its min-content width, and no less than this.
     min_width: Option<f32>,
+    /// pyro: the cell's length `max-width` as the width of its border box (auto tables): it also
+    /// caps the cell's min-content width, so that a `width` above it gives the narrower column
+    /// (Chrome; WPT css-tables `width-distribution/td-max-width-auto-layout`).
+    max_width: Option<f32>,
     /// A numeric author cell height is a minimum of its border box, not a
     /// definite content height. Collapsed border gutters are excluded here.
     min_height: Option<f32>,
@@ -1828,8 +1840,15 @@ pub(crate) fn build_table_context(doc: &mut BaseDocument, table_root_node_id: No
     style.grid_auto_rows = Vec::new();
 
     // The fixed table layout algorithm only applies when the table has a non-auto width
+    // pyro: css-tables-3 § 3.5 "in fixed mode": the table's inline-size is not `auto` or `max-content`;
+    // `calc-size(auto, ...)` counts as neither (taffy's `Dimension` has it as `auto`; WPT css-tables
+    // `fixed-layout-2`).
     let is_fixed = match stylo_styles.clone_table_layout() {
-        TableLayout::Fixed => !style.size.width.is_auto(),
+        TableLayout::Fixed => {
+            !matches!(stylo_styles.get_width(), style::values::computed::Size::MaxContent)
+                && (!style.size.width.is_auto() || stylo_taffy::convert::calc_size_auto(stylo_styles.get_width()).is_some()
+                    || style.size.width.into_raw().tag() == taffy::CompactLength::MAX_CONTENT_TAG)
+        }
         TableLayout::Auto => false,
     };
 
@@ -1924,9 +1943,23 @@ pub(crate) fn build_table_context(doc: &mut BaseDocument, table_root_node_id: No
     };
     // Trailing `<col>` columns which contain no cells and have no definite width
     // (i.e. would be zero-width) are dropped, so they don't add border-spacing.
-    // pyro: those with a width too, past the last cell (Chromium; WPT css-tables
-    // `table_grid_size_col_colspan`: the grid is no wider than its cells).
-    while column_sizes.len() > cursor.num_columns as usize && cursor.num_columns > 0 {
+    // pyro: not those with a length width: they are columns of the grid whether or not a
+    // cell is in them (css-tables-3 § 3.1 "table grid"; Chrome 157: `<col style="width:50px">` x2 and
+    // one cell is 175px wide with `border-spacing: 25px`; WPT css-tables `html5-table-formatting-2`).
+    while column_sizes.len() > cursor.num_columns as usize
+        && cursor.num_columns > 0
+        // (A collapsed-borders table keeps the old rule: the grid is no wider than its cells, which
+        // the chrome.json-verified reftest `table_grid_size_col_colspan` shows for Chrome 157; Chrome
+        // 158 differs there, so the change is limited to separated-borders tables.)
+        && (border_collapse == BorderCollapse::Collapse
+            // (Only a length width keeps a column: a percentage or `calc()` width does not, nor does
+            // `0`: WPT css-tables `col-definite-size-001`, as Chrome.)
+            || column_sizes.last().is_some_and(|column| {
+                let positive = |side: taffy::CompactLength| side.tag() == taffy::CompactLength::LENGTH_TAG && side.value() > 0.0;
+                // (A `min-width` is a length minimum: `col-definite-min-size-001`.)
+                !(positive(column.max.into_raw()) || positive(column.min.into_raw()))
+            }))
+    {
         column_sizes.pop();
         columns.pop();
     }
@@ -3339,8 +3372,14 @@ fn release_cell(doc: &mut BaseDocument, node_id: NodeId) {
 /// none of `top`, `middle` and `bottom` (CSS 2.1 §17.5.3: the other values act as `baseline`) and its
 /// `align-content` is `normal`.
 fn is_baseline_aligned(style: &style::properties::ComputedValues) -> bool {
-    style.get_position().align_content.primary() == style::values::specified::align::AlignFlags::NORMAL
-        && stylo_taffy::convert::table_cell_vertical_align(style).is_none()
+    use style::values::specified::align::AlignFlags;
+    let align_content = style.get_position().align_content.primary();
+    // css-align-3 § 5.1 (block containers): `align-content: baseline` is `vertical-align: baseline`
+    // for a table cell, which `align-content` wins over (WPT css-align `blocks/align-content-table-cell`).
+    if align_content == AlignFlags::BASELINE {
+        return true;
+    }
+    align_content == AlignFlags::NORMAL && stylo_taffy::convert::table_cell_vertical_align(style).is_none()
 }
 
 /// pyro: sets how far down a table cell's content is laid out in its box (`shift_cell_content`). A
@@ -3721,6 +3760,7 @@ fn collect_table_cells(
                 .then(|| style.max_size.width.into_raw().value());
             let clamp_width = |width: f32| max_width.map_or(width, |max| width.min(max));
             let length_width = style.size.width.into_option().map(|len| clamp_width(len) + extra);
+            let border_box_max_width = max_width.map(|max| max + extra);
 
             // Column widths from `<col>` elements take precedence over cell widths
             let col_needs_width =
@@ -3850,6 +3890,7 @@ fn collect_table_cells(
                 percent_width,
                 percent_lengths,
                 min_width: length_width,
+                max_width: if is_fixed { None } else { border_box_max_width },
                 min_height,
                 height_base,
                 length_width,
@@ -4084,7 +4125,10 @@ impl TableTreeWrapper<'_, '_> {
             let style = &cell.style;
             let parent = inputs.parent_size.width;
             let own_min = cell_own_min_width(style, parent);
-            output.size.width = output.size.width.max(min_width).max(own_min.unwrap_or(0.0));
+            // (Its content's min-content width is no more than its `max-width`, which a column's width
+            // of its own `width` then sits within.)
+            let content = cell.max_width.map_or(output.size.width, |max| output.size.width.min(max));
+            output.size.width = content.max(min_width).max(own_min.unwrap_or(0.0));
             output.size.height = output.size.height.max(cell.min_height.unwrap_or(0.0));
             return output;
         }

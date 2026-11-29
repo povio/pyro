@@ -109,7 +109,12 @@ fn client() -> NetClient {
 }
 
 fn get(c: &NetClient, url: &str) -> (Option<ResponseHead>, Vec<u8>, Option<NetError>) {
-    let (_, head, body, error) = collect(c, Request::get(Url::parse(url).unwrap(), Destination::Fetch));
+    let url = Url::parse(url).unwrap();
+    let mut req = Request::get(url.clone(), Destination::Fetch);
+    // A page of that origin (the cache takes no request without a top-level site and a frame origin).
+    req.top_level_site = Some("https://127.0.0.1".into());
+    req.origin = Some(url.origin().ascii_serialization());
+    let (_, head, body, error) = collect(c, req);
     (head, body, error)
 }
 

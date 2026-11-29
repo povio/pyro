@@ -18,6 +18,7 @@ mod interned;
 mod persistent;
 mod realm;
 mod rejections;
+mod sampling;
 mod string;
 mod value;
 
@@ -29,15 +30,18 @@ pub use engine::{
     BytecodeCacheStats, ConsoleLevel, Engine, EngineHooks, FunctionCoverage, HeapCounts, ImpureNames, ModulePrecompileStats,
     ScriptCoverage, TerminateHandle, WrapperPropertyHook, RECYCLE_HEAP_SLACK,
 };
-pub use engine::{entered_any, process_footprint, release_thread_memory, reset_entered, script_entry_turn, set_allocator_release, set_allocator_trim, set_coop_reporting};
+pub use engine::{record_entries, recording_entries, take_entry_log};
+pub use engine::{entered_any, in_script, process_footprint, release_thread_memory, reset_entered, script_entry_turn, set_allocator_release, set_allocator_trim, set_coop_reporting, terminations, SettleSpan};
 pub use error::{DomError, JsError, JsException, JsResult, Message};
 pub use interned::InternedId;
 pub use persistent::{HeldValue, Persistent, RootedVec};
 pub use realm::{
+    inline_module_padding, pad_inline_module,
     Deferred, DeferredSetup, IdentityKey, LazyGlobalConstant, LazyGlobalInterface, ModuleFetcher, ModuleRequest, ModuleType, WorkletModule, WorkletModuleMap, NameUnits, NamedProperties,
     NativeCallbackHook, Realm, RealmId, RealmOptions, Scope, UnhandledRejectionHandler, ValueDescription, WeakRealm,
     WrapperRef,
 };
+pub use sampling::{monotonic_seconds, sampling_profiler_disable_on_thread, sampling_profiler_enabled};
 pub use string::{atom, JsString};
 pub use value::{Args, JsType, Object, StringUnits, Value};
 

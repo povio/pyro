@@ -7,7 +7,8 @@
 use crate::Zero;
 use crate::derives::*;
 use std::fmt::{self, Write};
-use style_traits::{CssWriter, ToCss};
+use crate::values::computed::ToComputedValue;
+use style_traits::{CssWriter, ParseError, ToCss};
 
 /// Text inflation control: a keyword or a non-negative percentage.
 #[allow(missing_docs)]
@@ -132,11 +133,9 @@ pub enum TextFitKind {
     Eq,
     Hash,
     MallocSizeOf,
-    Parse,
     PartialEq,
     SpecifiedValueInfo,
     ToComputedValue,
-    ToCss,
     ToResolvedValue,
     ToShmem,
     ToTyped,
@@ -145,10 +144,44 @@ pub enum TextFitKind {
 pub enum TextFitTarget {
     /// `consistent`
     Consistent,
+    /// `consistent` as written: the specified value serializes it (`grow consistent` stays), as
+    /// Chromium does; the computed value is `Consistent`. (A variant, not a field, to keep the
+    /// size of `PropertyDeclaration`.)
+    ConsistentWritten,
     /// `per-line`
     PerLine,
     /// `per-line-all`
     PerLineAll,
+}
+
+impl crate::parser::Parse for TextFitTarget {
+    fn parse(_: &crate::parser::ParserContext, input: &mut cssparser::Parser) -> Result<Self, ParseError> {
+        TextFitTarget::parse_keyword(input)
+    }
+}
+
+impl TextFitTarget {
+    /// `consistent | per-line | per-line-all`; `consistent` is `ConsistentWritten`.
+    pub fn parse_keyword(input: &mut cssparser::Parser) -> Result<Self, ParseError> {
+        try_match_ident_ignore_ascii_case! { input,
+            "consistent" => Ok(TextFitTarget::ConsistentWritten),
+            "per-line" => Ok(TextFitTarget::PerLine),
+            "per-line-all" => Ok(TextFitTarget::PerLineAll),
+        }
+    }
+}
+
+impl ToCss for TextFitTarget {
+    fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
+    where
+        W: Write,
+    {
+        dest.write_str(match self {
+            TextFitTarget::Consistent | TextFitTarget::ConsistentWritten => "consistent",
+            TextFitTarget::PerLine => "per-line",
+            TextFitTarget::PerLineAll => "per-line-all",
+        })
+    }
 }
 
 /// pyro: a generic value for the `text-fit` property:
@@ -159,7 +192,6 @@ pub enum TextFitTarget {
     MallocSizeOf,
     PartialEq,
     SpecifiedValueInfo,
-    ToComputedValue,
     ToResolvedValue,
     ToShmem,
     ToTyped,
@@ -173,6 +205,31 @@ pub struct GenericTextFit<Percentage> {
     pub target: TextFitTarget,
     /// The limit on the scale factor (`100%` is 1).
     pub limit: Option<Percentage>,
+}
+
+// Written by hand: the computed value forgets whether `consistent` was written
+// (`getComputedStyle` gives `grow`, `element.style` keeps `grow consistent`).
+impl<Percentage: ToComputedValue> ToComputedValue for GenericTextFit<Percentage> {
+    type ComputedValue = GenericTextFit<Percentage::ComputedValue>;
+
+    fn to_computed_value(&self, context: &crate::values::computed::Context) -> Self::ComputedValue {
+        GenericTextFit {
+            kind: self.kind,
+            target: match self.target {
+                TextFitTarget::ConsistentWritten => TextFitTarget::Consistent,
+                other => other,
+            },
+            limit: self.limit.as_ref().map(|limit| limit.to_computed_value(context)),
+        }
+    }
+
+    fn from_computed_value(computed: &Self::ComputedValue) -> Self {
+        GenericTextFit {
+            kind: computed.kind,
+            target: computed.target,
+            limit: computed.limit.as_ref().map(Percentage::from_computed_value),
+        }
+    }
 }
 
 impl<Percentage: ToCss> ToCss for GenericTextFit<Percentage> {

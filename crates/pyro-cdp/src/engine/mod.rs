@@ -35,7 +35,9 @@ mod screencast;
 #[cfg(feature = "render")]
 mod screenshot;
 mod virtual_time;
+mod wallet;
 mod webauthn;
+mod fedcm;
 mod worker;
 #[cfg(not(feature = "render"))]
 mod screenshot {
@@ -359,6 +361,8 @@ pub(crate) struct Session {
     /// `WebAuthn.enable` of this session: its commands reach the virtual authenticators and it
     /// receives their `credential*` events.
     pub(crate) webauthn_enabled: bool,
+    /// `FedCm.enable` of this session: it receives the FedCM dialog's events and its commands answer the dialog.
+    pub(crate) fedcm_enabled: bool,
     /// Runtime.addBinding names: their calls are reported to this session.
     pub(crate) bindings: Vec<String>,
     fetch: fetch::FetchSession,
@@ -371,8 +375,12 @@ struct PopupOpen {
     features: pyro_webapi::window_features::WindowFeatures,
     referrer: Option<String>,
     referrer_policy: Option<pyro_net::ReferrerPolicy>,
+    /// The serialized origin ("null" when opaque) of the document that called `window.open`.
+    initiator_origin: String,
     /// The `window.open` ran with a user activation (URL text directives of its first load).
     user_gesture: bool,
+    /// The popup sandboxing flag set the creator hands the window (`Sandbox::to_bits`).
+    sandbox_bits: u32,
 }
 
 pub(crate) struct PageState {
@@ -405,7 +413,8 @@ pub(crate) struct PageState {
     /// This page is a `window.open` popup; dropped with the page, which tells
     /// the opener's object it closed.
     pub(crate) popup_ticket: Option<std::rc::Rc<pyro_webapi::PopupTicket>>,
-    popup_referrer: Option<(Option<String>, Option<pyro_net::ReferrerPolicy>)>,
+    /// The referrer source, its policy and the initiating document's origin of a popup's first navigation.
+    popup_referrer: Option<(Option<String>, Option<pyro_net::ReferrerPolicy>, String)>,
     /// The opener of a popup (a link or `window.open`) that has committed no
     /// document of its own yet, its initial about:blank one aside. A
     /// download its navigation turns into is the opener's, and the popup
@@ -421,6 +430,14 @@ pub(crate) struct PageState {
     /// in Chrome): the source's document and the data. Moves feed it dragenter/dragover and the
     /// release drops it; no mouse or pointer events reach the page meanwhile.
     pub(crate) native_drag: Option<(Rc<pyro_webapi::PageDom>, pyro_webapi::input::DragData)>,
+    /// The document of the page that the engine-driven drag was last over (it can be a frame's, not
+    /// the source's): told when the pointer goes on to another one.
+    pub(crate) native_drag_over: Option<Rc<pyro_webapi::PageDom>>,
+    /// The documents the left button went down through, outermost (the page's) first, each with
+    /// the element of it that owns the next one: Chrome sends the moves and the release of a press
+    /// to the frame it landed in, so a drag that starts there is seen even when the pointer is
+    /// already over another frame at its first move. Empty while no left button is down.
+    pub(crate) press_chain: Vec<(Rc<pyro_webapi::PageDom>, Option<pyro_dom::NodeId>)>,
     /// Input.dispatchTouchEvent: the touches down, and the frame document
     /// the sequence's first touch landed in with its transforms to the page's
     /// viewport (all touches of a sequence go to that document).
@@ -712,6 +729,8 @@ impl EngineHost {
                 suppress_next_char: false,
                 intercept_drags: false,
                 native_drag: None,
+                native_drag_over: None,
+                press_chain: Vec::new(),
                 touches: Default::default(),
                 touch_document: None,
                 hover_documents: Vec::new(),
@@ -978,6 +997,7 @@ impl EngineHost {
         self.flush_network();
         self.flush_fetch();
         self.flush_webauthn();
+        self.flush_fedcm();
         self.poll_coverage();
         // `Pyro.run` request steps wait on the log these observations fill.
         if self.waiters.log_changed {
@@ -1055,6 +1075,7 @@ impl EngineHost {
             "Input" => self.input_domain(action, cmd),
             "Security" => self.security_domain(action, cmd),
             "WebAuthn" => self.webauthn_domain(action, cmd),
+            "FedCm" => self.fedcm_domain(action, cmd),
             "Accessibility" => self.accessibility_domain(action, cmd),
             "Profiler" => self.profiler_domain(action, cmd),
             "Debugger" => self.debugger_domain(action, cmd),
@@ -1127,6 +1148,7 @@ impl EngineHost {
                     "heap": stats,
                 })))
             }
+            "Pyro" if action == "setVirtualWalletBehavior" => self.virtual_wallet(cmd),
             "Pyro" => {
                 // Dialogs opened by driver steps do not block (dialog.rs).
                 self.collector.dialogs.driver_busy.set(true);
@@ -1245,6 +1267,7 @@ impl EngineHost {
             "setGeolocationOverride" | "clearGeolocationOverride" => self.geolocation_override(action, cmd),
             "setPressureSourceOverrideEnabled" | "setPressureStateOverride" | "setPressureDataOverride" => self.pressure_override(action, cmd),
             "setSensorOverrideEnabled" | "setSensorOverrideReadings" | "getOverriddenSensorInformation" => self.sensor_override(action, cmd),
+            "setDevicePostureOverride" | "clearDevicePostureOverride" => self.device_posture_override(action, cmd),
             "setVirtualTimePolicy" => self.set_virtual_time_policy(cmd),
             // Touch input (Input.dispatchTouchEvent) is always accepted, as in
             // Chrome; this sets `navigator.maxTouchPoints` (default 1) and,
@@ -1556,8 +1579,8 @@ impl Host for EngineHost {
                 Some(match command {
                     pyro_webapi::PopupCommand::Close => PopupAction::Close(page),
                     pyro_webapi::PopupCommand::Navigate(url) => PopupAction::Navigate(page, url, None),
-                    pyro_webapi::PopupCommand::OpenNamed { url, referrer, policy } => {
-                        PopupAction::Navigate(page, url, Some((referrer, policy)))
+                    pyro_webapi::PopupCommand::OpenNamed { url, referrer, policy, initiator } => {
+                        PopupAction::Navigate(page, url, Some((referrer, policy, initiator)))
                     }
                 })
             })
@@ -1595,6 +1618,14 @@ impl Host for EngineHost {
     ) {
         let creation = handle.and_then(|h| h.downcast::<PopupOpen>().ok());
         let ticket = creation.as_ref().and_then(|c| c.ticket.clone());
+        // The popup's sandboxing flag set comes with this request: if it cannot be applied (the
+        // opener or the page is not known here) the page would run unsandboxed, so it is not kept.
+        if creation.as_ref().is_some_and(|c| c.sandbox_bits != 0)
+            && (self.pages.get(&opener).is_none() || self.pages.get(&page).is_none())
+        {
+            self.close_page(page);
+            return;
+        }
         if let (Some(opener_id), Some(id)) =
             (self.pages.get(&opener).map(|s| s.id), self.pages.get(&page).map(|s| s.id))
         {
@@ -1603,10 +1634,13 @@ impl Host for EngineHost {
                 self.thread.browser.set_popup_user_gesture(id, creation.user_gesture);
             }
             self.thread.browser.adopt_popup(id, opener_id, ticket.clone());
+            if let Some(creation) = &creation {
+                self.thread.browser.set_popup_sandbox_bits(id, creation.sandbox_bits);
+            }
         }
         if let Some(state) = self.pages.get_mut(&page) {
             state.popup_ticket = ticket;
-            state.popup_referrer = creation.map(|c| (c.referrer.clone(), c.referrer_policy));
+            state.popup_referrer = creation.map(|c| (c.referrer.clone(), c.referrer_policy, c.initiator_origin.clone()));
             state.uncommitted_popup_of = Some(opener);
         }
         if self.pages.get(&opener).is_some_and(|state| state.network.log.is_some()) {
@@ -1656,9 +1690,9 @@ impl Host for EngineHost {
         self.create_page(context).map(|(page, id)| (page, id, false))
     }
 
-    fn set_popup_navigation_referrer(&mut self, page: PageKey, referrer: Option<(Option<String>, pyro_net::ReferrerPolicy)>) {
+    fn set_popup_navigation_referrer(&mut self, page: PageKey, referrer: Option<(Option<String>, pyro_net::ReferrerPolicy, String)>) {
         if let Some(state) = self.pages.get_mut(&page) {
-            state.popup_referrer = referrer.map(|(source, policy)| (source, Some(policy)));
+            state.popup_referrer = referrer.map(|(source, policy, initiator)| (source, Some(policy), initiator));
         }
     }
 
@@ -1677,9 +1711,10 @@ impl Host for EngineHost {
     fn navigate(&mut self, page: PageKey, url: &str) -> CdpResult<()> {
         let id = self.pages.get(&page).ok_or_else(|| CdpError::server("page is gone"))?.id;
         let mut opts = pyro_browser::NavigateOpts::address_bar(url);
-        if let Some((referrer, policy)) = self.pages.get_mut(&page).and_then(|s| s.popup_referrer.take()) {
+        if let Some((referrer, policy, initiator)) = self.pages.get_mut(&page).and_then(|s| s.popup_referrer.take()) {
             opts.referrer = referrer;
             opts.referrer_policy = policy;
+            opts.initiator_origin = Some(initiator);
         }
         let result = self.thread.browser.navigate(id, opts);
         self.thread.browser.checkpoint();
@@ -1695,17 +1730,24 @@ impl Host for EngineHost {
             let _ = self.apply_timezone(None);
         }
         let mut webauthn = false;
+        let mut fedcm = false;
         for session in &state.sessions {
             self.pending.cancel_session(session);
             if let Some(session) = self.sessions.remove(session) {
                 webauthn |= session.webauthn_enabled;
+                fedcm |= session.fedcm_enabled;
                 session.handles.borrow_mut().clear();
             }
         }
-        if webauthn {
+        if webauthn || fedcm {
             let services = self.thread.browser.page(state.id).and_then(|p| self.thread.browser.context_services(p.context));
             if let Some(services) = services {
-                self.webauthn_release(state.context, &services);
+                if webauthn {
+                    self.webauthn_release(state.context, &services);
+                }
+                if fedcm {
+                    self.fedcm_release(state.context, &services);
+                }
             }
         }
         self.renders.forget(state.id);
@@ -1747,6 +1789,7 @@ impl Host for EngineHost {
                 bypass_service_worker: false,
                 intercept_file_chooser: false,
                 webauthn_enabled: false,
+                fedcm_enabled: false,
                 bindings: Vec::new(),
                 fetch: fetch::FetchSession::default(),
                 handles: Rc::new(RefCell::new(HandleTable::new(self.handle_budget.clone()))),
@@ -1820,12 +1863,16 @@ impl Host for EngineHost {
         self.screencasts.forget_session(session_id);
         self.coverage_session_detached(page, session_id);
         let webauthn = self.sessions.get(session_id).is_some_and(|s| s.webauthn_enabled);
+        let fedcm = self.sessions.get(session_id).is_some_and(|s| s.fedcm_enabled);
         if let Some(session) = self.sessions.remove(session_id) {
             session.handles.borrow_mut().clear();
         }
         // A session that goes disables the environment it enabled, as Chrome's handler does.
         if webauthn {
             self.webauthn_session_gone(page);
+        }
+        if fedcm {
+            self.fedcm_session_gone(page);
         }
         self.update_runtime_wanted();
         self.update_network_subscriptions();

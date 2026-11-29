@@ -74,6 +74,7 @@ url = "2"
 urlpattern = "0.6.0"
 regress = "0.12"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
+ml-kem = { version = "=0.3.4", features = ["zeroize"] }
 
 [[test]]
 name = "integration"

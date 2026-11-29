@@ -2525,8 +2525,13 @@ impl SvgLengthData {
                         let abs = |n: &str| {
                             attr(n).and_then(|v| parse_svg_length(&v)).filter(|(_, k)| *k != 2 && *k != 3 && *k != 4)
                         };
-                        match (abs("width"), abs("height")) {
-                            (Some((w, kw)), Some((h, kh))) => (w * Self::unit_factor(page, Some((id, dir)), kw), h * Self::unit_factor(page, Some((id, dir)), kh)),
+                        // (A viewport with only a `width` still has percentages of that width: the
+                        // other side is only needed by the direction that is of it.)
+                        let side = |n: &str| abs(n).map(|(v, k)| v * Self::unit_factor(page, Some((id, dir)), k));
+                        match (side("width"), side("height"), dir) {
+                            (Some(w), Some(h), _) => (w, h),
+                            (Some(w), None, SvgLengthDir::Width) => (w, 0.0),
+                            (None, Some(h), SvgLengthDir::Height) => (0.0, h),
                             _ => return 0.0,
                         }
                     }
@@ -3332,6 +3337,14 @@ impl LengthSpace<'_> {
 impl Space for LengthSpace<'_> {
     type V = Vec<(f64, u16)>;
     fn parse(&self, text: &str, _kind: Option<&str>) -> Option<Vec<(f64, u16)>> {
+        // A `calc()` of lengths and percentages (SVG 2 lets any `<length-percentage>` be one): it
+        // is one value however many spaces it has, in user units, its percentages resolved against
+        // the viewport (`by="calc(4% + 8px)"`, WPT `svglength-additive-by-8`).
+        if text.trim().get(..5).is_some_and(|head| head.eq_ignore_ascii_case("calc(")) {
+            let (px, percent) = pyro_dom::computed::resolve_len(text, &pyro_dom::computed::LengthContext::fonts(16.0, 16.0))?;
+            let user = if percent == 0.0 { px } else { px + percent * (self.factor)(2) };
+            return (percent == 0.0 || (self.factor)(2) != 0.0).then(|| vec![(user, 1)]);
+        }
         let lengths: Vec<(f64, u16)> = split_values(text.trim()).into_iter().map(parse_svg_length).collect::<Option<_>>()?;
         (!lengths.is_empty()).then_some(lengths)
     }

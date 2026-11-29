@@ -23,7 +23,8 @@
 //! nor the DOM's hook epoch moved.
 //!
 //! Deviations: there is no time limit on render-blocking; a document without
-//! a body is not render-blocked by that alone (only by the elements in the
+//! a body is render-blocked by that alone only until its first rendering update
+//! (`PageDom::awaiting_body`; later it is blocked only by the elements in the
 //! set); a `<style>` element blocks only while its `@import`s load (HTML
 //! blocks on every one until its `load` task, which Chromium does not).
 
@@ -174,7 +175,18 @@ impl PageDom {
         self.render_blocking.dirty.set(true);
         self.mutations.touch();
         self.update_render_blocking();
-        !self.render_blocking.set.borrow().is_empty() || self.render_blocking.suppressed.get()
+        !self.render_blocking.set.borrow().is_empty() || self.render_blocking.suppressed.get() || self.awaiting_body()
+    }
+
+    /// Whether the document has no rendering opportunity yet because it is still loading and its
+    /// parser has not inserted the body (HTML "render-blocked": a document that still allows adding
+    /// render-blocking elements). Only until the document is revealed: its first rendering update
+    /// must not run before the parser reached its body, or before a commit's first scripts could
+    /// listen for `pagereveal` (a frame timer due before the parse task would reveal an empty
+    /// document, and `pagereveal` would never reach the listener the page sets next). It lifts once
+    /// the body exists or loading ended (`update_render_blocking`, which wakes the waiting frame).
+    fn awaiting_body(&self) -> bool {
+        !self.render_blocking.closed.get() && !self.revealed.get()
     }
 
     /// Whether a view transition suppresses this document's rendering now.
@@ -224,7 +236,7 @@ impl PageDom {
                 self.evaluate_render_blocking(&mut dom);
             }
         }
-        if rb.set.borrow().is_empty() && !rb.suppressed.get() {
+        if rb.set.borrow().is_empty() && !rb.suppressed.get() && !self.awaiting_body() {
             let waiters = std::mem::take(&mut *rb.waiters.borrow_mut());
             for waiter in waiters {
                 waiter();

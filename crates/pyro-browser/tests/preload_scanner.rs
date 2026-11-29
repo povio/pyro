@@ -60,6 +60,8 @@ struct ManualLoader {
     /// Requests whose transport was cancelled (`fetch_cancellable` handle
     /// dropped), in order.
     cancelled: Rc<RefCell<Vec<String>>>,
+    /// The `Content-Security-Policy` header every document answers with.
+    document_csp: RefCell<Option<String>>,
 }
 
 impl ManualLoader {
@@ -81,11 +83,13 @@ impl ManualLoader {
             connection_allowlist: None,
             link_fetches: Vec::new(),
             integrity_headers: None,
+            x_frame_options: None,
+            allow_connection_allowlist_from: None,
             dictionary_links: Vec::new(),
             speculation_rules: Vec::new(),
             no_vary_search: None,
             referrer_policy: None,
-            origin_agent_cluster: false, force_load_at_top: false, isolation_policy: 0, ephemeral_jar: false,
+            origin_agent_cluster: false, force_load_at_top: false, js_profiling: false, isolation_policy: 0, ephemeral_jar: false,
             embedder_policy: pyro_net::EmbedderPolicy::UnsafeNone,
             embedder_reporting: Default::default(),
             coop: Vec::new(),
@@ -127,9 +131,15 @@ impl ResourceLoader for ManualLoader {
             // The document itself arrives on its own.
             let body = self.files.borrow().get(&request.url).cloned();
             let url = request.url;
+            let csp = self.document_csp.borrow().as_ref().map(|c| format!("{c}\n"));
             browser.scheduler().post(pyro_runtime::TaskSource::Networking, move |b| {
-                let result =
-                    body.map(|b| Self::resource(&url, &b)).ok_or_else(|| format!("net::ERR_FILE_NOT_FOUND {url}"));
+                let result = body
+                    .map(|b| {
+                        let mut resource = Self::resource(&url, &b);
+                        resource.header_csp = csp;
+                        resource
+                    })
+                    .ok_or_else(|| format!("net::ERR_FILE_NOT_FOUND {url}"));
                 b.complete_fetch(id, result);
             });
         } else {
@@ -196,6 +206,21 @@ impl Manual {
 
     fn complete(&mut self, path: &str) {
         self.loader.complete(&mut self.thread.browser, path);
+    }
+
+    /// Answers every outstanding request, over and over, until none is left and the loop is idle.
+    fn settle(&mut self) {
+        for _ in 0..40 {
+            self.thread.run_until_idle(Some(Instant::now() + Duration::from_millis(50)));
+            let pending = self.loader.pending_urls();
+            if pending.is_empty() {
+                return;
+            }
+            for url in pending {
+                self.complete(&url[ORIGIN.len()..]);
+            }
+        }
+        panic!("requests keep coming: {:?}", self.loader.requests.borrow());
     }
 
     fn wait_load(&mut self) {
@@ -1057,4 +1082,141 @@ fn review_cookie_set_by_earlier_script() {
     let s2 = heads.iter().find(|(p, _)| p == "/s2.js").expect("s2 requested");
     let has_cookie = s2.1.to_ascii_lowercase().contains("cookie: k=v");
     eprintln!("REVIEW cookie on speculated /s2.js: {has_cookie}");
+}
+
+/// Serves a page with speculation rules asking to prefetch `/p`, under `csp`, and records every
+/// request. (Speculation rules: the initiating document's CSP governs the prefetch like a
+/// `<link rel=prefetch>`, and an inline rule set needs script-src to allow it.)
+struct SpeculationLoader {
+    csp: Option<&'static str>,
+    requests: RefCell<Vec<String>>,
+}
+
+impl ResourceLoader for SpeculationLoader {
+    fn fetch(&self, browser: &mut Browser, request: FetchRequest, done: FetchDone) {
+        self.requests.borrow_mut().push(request.url.clone());
+        let id = browser.register_completion(done);
+        let url = request.url;
+        let csp = self.csp;
+        browser.scheduler().post(pyro_runtime::TaskSource::Networking, move |b| {
+            let body = if url.ends_with("/p") {
+                "<p>prefetched"
+            } else {
+                r#"<script type="speculationrules">{"prefetch":[{"source":"list","urls":["/p"]}]}</script>"#
+            };
+            let mut resource = ManualLoader::resource(&url, body);
+            if !url.ends_with("/p") {
+                resource.header_csp = csp.map(|c| format!("{c}\n"));
+            }
+            b.complete_fetch(id, Ok(resource));
+        });
+    }
+}
+
+fn prefetch_requests_under(csp: Option<&'static str>) -> Vec<String> {
+    let mut thread = crate::browser_thread().unwrap();
+    let loader = Rc::new(SpeculationLoader { csp, requests: RefCell::new(Vec::new()) });
+    thread.browser.set_loader(Some(loader.clone()));
+    let page = thread.browser.create_page().unwrap();
+    thread.browser.navigate(page, NavigateOpts::address_bar("http://localhost/".to_owned())).unwrap();
+    thread.run_until_idle(Some(Instant::now() + Duration::from_millis(500)));
+    thread.run_until_idle(Some(Instant::now() + Duration::from_millis(500)));
+    let requests = loader.requests.borrow().clone();
+    requests
+}
+
+#[test]
+fn a_speculation_prefetch_is_made_without_a_policy() {
+    assert_eq!(prefetch_requests_under(None), ["http://localhost/", "http://localhost/p"]);
+}
+
+#[test]
+fn a_policy_without_prefetch_access_blocks_the_speculation_prefetch() {
+    // The rule set itself is allowed (script-src), the URL is not (default-src 'none').
+    let requests = prefetch_requests_under(Some("script-src 'unsafe-inline'; default-src 'none'"));
+    assert_eq!(requests, ["http://localhost/"]);
+}
+
+#[test]
+fn a_policy_that_blocks_inline_script_ignores_an_inline_rule_set() {
+    assert_eq!(prefetch_requests_under(Some("default-src 'none'")), ["http://localhost/"]);
+    // 'inline-speculation-rules' allows it (and the URL via default-src).
+    let requests = prefetch_requests_under(Some("script-src 'inline-speculation-rules'; default-src 'self'"));
+    assert_eq!(requests, ["http://localhost/", "http://localhost/p"]);
+}
+
+
+/// A document with `html`, answering with `csp` (if any), settled: how often `/a.js` was requested.
+fn a_js_requests(html: &str, csp: Option<&str>) -> usize {
+    let mut thread = crate::browser_thread().unwrap();
+    let rec = Rc::new(Recorder::default());
+    thread.browser.set_observer(Some(rec.clone()));
+    thread.browser.set_engine_hooks(Some(rec.clone()));
+    let loader = Rc::new(ManualLoader::default());
+    loader.files.borrow_mut().insert(format!("{ORIGIN}/"), html.to_owned());
+    loader.files.borrow_mut().insert(format!("{ORIGIN}/a.js"), "console.log('a')".to_owned());
+    *loader.document_csp.borrow_mut() = csp.map(str::to_owned);
+    thread.browser.set_loader(Some(loader.clone()));
+    let page = thread.browser.create_page().unwrap();
+    thread.browser.navigate(page, NavigateOpts::address_bar(format!("{ORIGIN}/"))).unwrap();
+    let mut m = Manual { thread, page, rec, loader };
+    m.settle();
+    m.loader.count("/a.js")
+}
+
+/// A preload and the script it was for: one request, the script takes the preload's response.
+#[test]
+fn a_script_takes_the_response_of_its_preload() {
+    let html = r#"<!doctype html><head><link rel=preload as=script href="/a.js"></head>
+        <body><script src="/a.js"></script></body>"#;
+    assert_eq!(a_js_requests(html, None), 1);
+}
+
+/// A policy with a directive for the destination checks every request itself: no reuse.
+#[test]
+fn a_document_with_a_script_src_policy_makes_both_requests() {
+    let html = r#"<!doctype html><head><link rel=preload as=script href="/a.js"></head>
+        <body><script src="/a.js"></script></body>"#;
+    assert_eq!(a_js_requests(html, Some("script-src 'self' 'unsafe-inline'")), 2);
+}
+
+/// Another CORS mode (the preload is `crossorigin`, the script is not) is another request.
+#[test]
+fn a_crossorigin_mismatch_makes_both_requests() {
+    let html = r#"<!doctype html><head><link rel=preload as=script href="/a.js" crossorigin></head>
+        <body><script src="/a.js"></script></body>"#;
+    assert_eq!(a_js_requests(html, None), 2);
+}
+
+/// A preload answers one request: a second script of the URL fetches on its own.
+#[test]
+fn a_preload_is_taken_once() {
+    let html = r#"<!doctype html><head><link rel=preload as=script href="/a.js"></head>
+        <body><script src="/a.js"></script><script src="/a.js"></script></body>"#;
+    assert_eq!(a_js_requests(html, None), 2);
+}
+
+/// Two links for one preload (a `Link` header's and a `<link>`'s, here two elements) fetch once.
+#[test]
+fn a_duplicate_preload_waits_for_the_first() {
+    let html = r#"<!doctype html><head><link rel=preload as=script href="/a.js">
+        <link rel=preload as=script href="/a.js"></head><body></body>"#;
+    assert_eq!(a_js_requests(html, None), 1);
+}
+
+/// A preload of one document answers nothing of the next.
+#[test]
+fn nothing_is_reused_after_a_navigation() {
+    let mut m = Manual::start(
+        r#"<!doctype html><head><link rel=preload as=script href="/a.js"></head><body></body>"#,
+        &[
+            ("/a.js", "console.log('a')"),
+            ("/next.html", r#"<!doctype html><body><script src="/a.js"></script></body>"#),
+        ],
+    );
+    m.settle();
+    assert_eq!(m.loader.count("/a.js"), 1);
+    m.thread.browser.navigate(m.page, NavigateOpts::address_bar(format!("{ORIGIN}/next.html"))).unwrap();
+    m.settle();
+    assert_eq!(m.loader.count("/a.js"), 2);
 }

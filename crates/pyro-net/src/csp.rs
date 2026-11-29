@@ -398,6 +398,9 @@ impl CheckOutcome {
 pub enum InlineKind {
     /// An inline `<script>`.
     Script,
+    /// An inline `<script type=speculationrules>` (Speculation Rules, CSP integration): checked as
+    /// a script, and also allowed by the `'inline-speculation-rules'` source expression.
+    SpeculationRules,
     /// An event handler content attribute.
     ScriptAttribute,
     /// A `javascript:` URL navigation.
@@ -412,7 +415,7 @@ impl InlineKind {
     /// CSP3 §6.8.2 "Get the effective directive for inline checks".
     pub fn effective_directive(self) -> &'static str {
         match self {
-            InlineKind::Script | InlineKind::Navigation => "script-src-elem",
+            InlineKind::Script | InlineKind::Navigation | InlineKind::SpeculationRules => "script-src-elem",
             InlineKind::ScriptAttribute => "script-src-attr",
             InlineKind::Style => "style-src-elem",
             InlineKind::StyleAttribute => "style-src-attr",
@@ -420,7 +423,7 @@ impl InlineKind {
     }
 
     fn is_script(self) -> bool {
-        matches!(self, InlineKind::Script | InlineKind::ScriptAttribute | InlineKind::Navigation)
+        matches!(self, InlineKind::Script | InlineKind::SpeculationRules | InlineKind::ScriptAttribute | InlineKind::Navigation)
     }
 }
 
@@ -443,6 +446,14 @@ impl PolicyList {
     /// Whether the list carries a `Connection-Allowlist`.
     pub fn has_allowlist(&self) -> bool {
         self.allowlist.is_some()
+    }
+
+    /// Whether the `Connection-Allowlist` (not the CSP policies) refuses `request`. No violation is
+    /// produced: for a request whose initiator checked and reported it already.
+    pub fn allowlist_refuses(&self, request: &CspRequest) -> bool {
+        self.allowlist.as_ref().is_some_and(|allowlist| {
+            allowlist.check(&request.url, &request.original_url, request.redirected).blocked
+        })
     }
 
     /// Adds the policies of a header value: a comma-separated list of serialized policies
@@ -538,6 +549,17 @@ impl PolicyList {
             }
             // Chrome reports a redirected request by the URL it started with.
             let blocked = if request.redirected { &request.original_url } else { url };
+            // Chrome reports a blocked WebSocket by its HTTP URL (`ws:` as `http:`, `wss:` as
+            // `https:`), as Fetch's "request URL" of the handshake is (WPT securitypolicyviolation/
+            // blockeduri-ws-wss-scheme, inside-worker/*-connect-src).
+            let mut http_blocked;
+            let blocked = if request.dest == RequestDest::WebSocket && matches!(blocked.scheme(), "ws" | "wss") {
+                http_blocked = blocked.clone();
+                let _ = http_blocked.set_scheme(if blocked.scheme() == "wss" { "https" } else { "http" });
+                &http_blocked
+            } else {
+                blocked
+            };
             outcome.violations.push(self.violation(policy, directive, effective, blocked.as_str(), url.as_str(), ""));
             if policy.disposition == Disposition::Enforce {
                 outcome.blocked = true;
@@ -1053,7 +1075,10 @@ fn element_matches_source_list(list: &[String], kind: InlineKind, nonce: &str, s
     if allows_all_inline(list, kind) {
         return true;
     }
-    let element = matches!(kind, InlineKind::Script | InlineKind::Style);
+    if kind == InlineKind::SpeculationRules && has_keyword(list, "'inline-speculation-rules'") {
+        return true;
+    }
+    let element = matches!(kind, InlineKind::Script | InlineKind::SpeculationRules | InlineKind::Style);
     if element && !nonce.is_empty() && nonce_matches(list, nonce) {
         return true;
     }
@@ -1247,6 +1272,22 @@ mod tests {
         assert!(allowed("default-src 'none'; img-src *; connect-src 'none', default-src 'none'; img-src 'none'; connect-src *", "https://a.test/d.xml", p));
     }
 
+    /// `register()` checks the registering document's policies for a service worker script as for
+    /// a dedicated worker's: `worker-src`, then `child-src`, `script-src`, `default-src`.
+    #[test]
+    fn service_worker_script_follows_worker_src_and_its_fallbacks() {
+        let url = "https://a.test/sw.js";
+        let sw = RequestDest::ServiceWorker;
+        assert!(!allowed("worker-src 'none'", url, sw));
+        assert!(allowed("worker-src 'self'", url, sw));
+        assert!(!allowed("worker-src 'self'", "https://b.test/sw.js", sw));
+        assert!(!allowed("child-src 'none'; script-src 'self'; default-src 'none'", url, sw));
+        assert!(!allowed("script-src 'none'", url, sw));
+        assert!(!allowed("default-src 'none'", url, sw));
+        assert!(allowed("default-src 'none'; worker-src 'self'", url, sw));
+        assert!(allowed("img-src 'none'", url, sw));
+    }
+
     #[test]
     fn worker_fallback_and_redirects() {
         assert!(!allowed("script-src 'self'", "https://b.test/w.js", RequestDest::Worker));
@@ -1417,6 +1458,18 @@ mod tests {
         assert_eq!(violations.len(), 1);
         assert_eq!(violations[0].blocked_url, "https://a.test/m.js");
         assert_eq!(violations[0].checked_url, "https://evil.test/m.js");
+    }
+
+    #[test]
+    fn a_blocked_websocket_is_reported_by_its_http_url() {
+        let mut list = PolicyList::new(Some(&Url::parse("https://a.test/page.html").unwrap()));
+        list.add_header("connect-src 'none'", Disposition::Enforce);
+        let report = |url: &str| {
+            let request = CspRequest::new(Url::parse(url).unwrap(), RequestDest::WebSocket);
+            list.pre_request(&request).violations[0].blocked_url.clone()
+        };
+        assert_eq!(report("wss://b.test/echo"), "https://b.test/echo");
+        assert_eq!(report("ws://b.test:8080/echo"), "http://b.test:8080/echo");
     }
 
     #[test]

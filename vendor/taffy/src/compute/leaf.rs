@@ -38,6 +38,9 @@ where
 
     // Resolve node's preferred/min/max sizes (width/heights) against the available space (percentages resolve to pixel values)
     // For ContentSize mode, we pretend that the node has no size styles as these should be ignored.
+    // pyro: whether the height is the width's through the preferred aspect ratio (an `auto` height
+    // beside a given width): it then follows the width after `min-`/`max-width` clamp it.
+    let mut height_from_width_ratio = false;
     let (node_size, node_min_size, node_max_size, aspect_ratio) = match sizing_mode {
         SizingMode::ContentSize => {
             let node_size = known_dimensions;
@@ -47,9 +50,11 @@ where
         }
         SizingMode::InherentSize => {
             let aspect_ratio = style.aspect_ratio();
-            let style_size = style
-                .size()
-                .maybe_resolve(parent_size, &resolve_calc_value)
+            let style_size_unratioed = style.size().maybe_resolve(parent_size, &resolve_calc_value);
+            height_from_width_ratio = aspect_ratio.is_some()
+                && style_size_unratioed.width.is_some()
+                && style_size_unratioed.height.is_none();
+            let style_size = style_size_unratioed
                 .maybe_apply_aspect_ratio(aspect_ratio)
                 .maybe_add(box_sizing_adjustment);
             let style_min_size = style
@@ -93,9 +98,15 @@ where
     // Return early if both width and height are known
     if run_mode == RunMode::ComputeSize && has_styles_preventing_being_collapsed_through {
         if let Size { width: Some(width), height: Some(height) } = node_size {
-            let size = Size { width, height }
-                .maybe_clamp(node_min_size, node_max_size)
-                .maybe_max(padding_border.sum_axes().map(Some));
+            let mut size = Size { width, height }.maybe_clamp(node_min_size, node_max_size);
+            // pyro: (see below) the ratio's height follows the clamped width
+            if height_from_width_ratio && known_dimensions.height.is_none() {
+                if let Some(ratio) = aspect_ratio {
+                    let ratio_height = (size.width - box_sizing_adjustment.width).max(0.0) / ratio + box_sizing_adjustment.height;
+                    size.height = ratio_height.maybe_clamp(node_min_size.height, node_max_size.height);
+                }
+            }
+            let size = size.maybe_max(padding_border.sum_axes().map(Some));
             return LayoutOutput {
                 size,
                 #[cfg(feature = "content_size")]
@@ -141,10 +152,19 @@ where
         },
         available_space,
     );
-    let clamped_size = known_dimensions
+    let mut clamped_size = known_dimensions
         .or(node_size)
         .unwrap_or(measured_size + content_box_inset.sum_axes())
         .maybe_clamp(node_min_size, node_max_size);
+    // pyro: `width: 100%; max-width: 100px; height: auto` with a preferred ratio: the height is the
+    // clamped width's through the ratio, not the unclamped one's (WPT html/rendering
+    // `canvas-aspect-ratio`, a canvas with `contain: size`: 100 by 40, not 100 by 313).
+    if height_from_width_ratio && known_dimensions.height.is_none() {
+        if let Some(ratio) = aspect_ratio {
+            let height = (clamped_size.width - box_sizing_adjustment.width).max(0.0) / ratio + box_sizing_adjustment.height;
+            clamped_size.height = height.maybe_clamp(node_min_size.height, node_max_size.height);
+        }
+    }
     // pyro: a height that is known (or the box's own) is not the ratio's (css-sizing-4 § 5.1: with
     // both sizes definite the preferred aspect ratio has no effect; WPT css-sizing
     // `aspect-ratio/select-element-001`, a select made as wide as its label).

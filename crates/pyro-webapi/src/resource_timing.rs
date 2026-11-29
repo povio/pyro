@@ -133,12 +133,17 @@ pub struct ReportedResponse {
     pub server_timing: Vec<crate::server_timing::Metric>,
     /// `contentEncoding` as Resource Timing exposes it (TAO-checked, see [`content_encoding`]).
     pub content_encoding: &'static str,
+    /// A navigation went through redirects of another origin and every one of them passed the
+    /// Timing-Allow-Origin check for the destination origin (Fetch "timing allow passed" with the
+    /// navigation's destination, HTML "create the navigation timing entry"): Navigation Timing then
+    /// exposes the redirect fields it hides otherwise.
+    pub redirects_exposed: bool,
 }
 
 /// Resource Timing's `contentEncoding` of a response's `Content-Encoding` header lines: the
 /// lowercase token when it is one Chromium knows ("gzip", "deflate", "br", "zstd", "dcb",
-/// "dcz"), "multiple" for a list of several, "@unknown" for any other single value, and ""
-/// when there is none (an empty value counts as none).
+/// "dcz"), "multiple" for a list of several (an empty item, as in `gzip, `, counts), "@unknown" for
+/// any other single value, and "" when there is none (an empty value counts as none).
 pub fn content_encoding(headers: &pyro_net::http::HeaderMap) -> &'static str {
     let tokens: Vec<String> = headers
         .get_all(pyro_net::http::header::CONTENT_ENCODING)
@@ -146,10 +151,10 @@ pub fn content_encoding(headers: &pyro_net::http::HeaderMap) -> &'static str {
         .filter_map(|v| v.to_str().ok())
         .flat_map(|line| line.split(','))
         .map(|t| t.trim().to_ascii_lowercase())
-        .filter(|t| !t.is_empty())
         .collect();
     match tokens.as_slice() {
         [] => "",
+        [one] if one.is_empty() => "",
         [one] => match one.as_str() {
             "gzip" | "x-gzip" => "gzip",
             "deflate" => "deflate",
@@ -187,7 +192,14 @@ impl ReportedResponse {
             encoded: 0,
             decoded: 0,
             server_timing: if allow_metrics { crate::server_timing::parse(&head.headers) } else { Vec::new() },
-            content_encoding: if allow_metrics && !opaque { content_encoding(&head.headers) } else { "" },
+            // Chrome exposes it for a response that passed the CORS check too, without
+            // Timing-Allow-Origin (WPT resource-timing/content-encoding run_cross_origin_allowed_test).
+            content_encoding: if (allow_metrics || head.kind == pyro_net::ResponseKind::Cors) && !opaque {
+                content_encoding(&head.headers)
+            } else {
+                ""
+            },
+            redirects_exposed: false,
         }
     }
 }
@@ -205,6 +217,8 @@ pub struct ResourceEntry {
     pub redirect_end: f64,
     /// A service worker's `fetch` handling began (0: none saw the fetch).
     pub worker_start: f64,
+    /// A `Critical-CH` response made the agent send the navigation again (0: none did).
+    pub critical_ch_restart: f64,
     pub fetch_start: f64,
     pub domain_lookup_start: f64,
     pub domain_lookup_end: f64,
@@ -287,16 +301,23 @@ fn entry_with_clock(report: &FetchReport, ms: impl Fn(Instant) -> f64) -> Resour
         e.fetch_start = after(e.redirect_end, t.fetch_start);
         e.redirect_count = t.redirect_count;
     }
+    // Client Hints Infrastructure: the restart happens after the navigation began and before the fetch it
+    // starts over (a clock tick apart at least, as the times are floored).
+    if let Some(restart) = t.critical_ch_restart {
+        e.critical_ch_restart = ms(restart).max(start + 0.1);
+        e.fetch_start = after(e.fetch_start.max(e.critical_ch_restart + 0.1), t.fetch_start);
+    }
     e.response_status = if r.opaque { 0 } else { r.status };
     e.content_type = r.mime.clone();
+    e.content_encoding = r.content_encoding;
     if t.timing_allow_failed {
         e.redirect_start = 0.0;
         e.redirect_end = 0.0;
         e.redirect_count = 0;
+        e.critical_ch_restart = 0.0;
         return e;
     }
     e.server_timing.clone_from(&r.server_timing);
-    e.content_encoding = r.content_encoding;
     let fetch_start = e.fetch_start;
     match t.connection {
         Some(c) => {
@@ -322,7 +343,9 @@ fn entry_with_clock(report: &FetchReport, ms: impl Fn(Instant) -> f64) -> Resour
     e.request_start = after(e.connect_end, t.request_start);
     e.response_start = after(e.request_start, t.response_start);
     e.response_end = e.response_end.max(e.response_start);
-    e.encoded_body_size = r.encoded;
+    // A stored response (a hit, or a 304's) reports the size it had when it came over the network;
+    // `transferSize` counts only what this fetch moved (nothing for a hit, headers for a 304).
+    e.encoded_body_size = t.stored_encoded_len.unwrap_or(r.encoded);
     e.decoded_body_size = r.decoded;
     e.transfer_size = if r.from_cache { 0 } else { r.encoded + HEADER_SIZE };
     e.next_hop_protocol = match (t.start, r.protocol) {
@@ -331,7 +354,7 @@ fn entry_with_clock(report: &FetchReport, ms: impl Fn(Instant) -> f64) -> Resour
     };
     e.delivery_type = if r.prefetched {
         "navigational-prefetch"
-    } else if r.from_cache {
+    } else if r.from_cache || t.revalidated {
         "cache"
     } else {
         ""
@@ -645,7 +668,13 @@ fn timed_sink_with(
                 if let Some(mut report) = report.take() {
                     if *error != pyro_net::NetError::Aborted {
                         report.end = Instant::now();
-                        report.response = None;
+                        // A body that cannot be decoded (a `Content-Encoding` its bytes do not match,
+                        // or a dictionary that was never offered) failed after a head arrived: the
+                        // entry keeps that response's fields, `contentEncoding` among them, as Chrome's
+                        // does (WPT resource-timing/content-encoding). Any other failure left no response.
+                        if !matches!(error, pyro_net::NetError::Decode(_)) {
+                            report.response = None;
+                        }
                         post_report(post.then_some(&poster), &inbox, page_id, report);
                     }
                 }
@@ -778,6 +807,64 @@ mod tests {
         assert_eq!((e.request_start, e.response_start, e.connect_start, e.domain_lookup_start), (0.0, 0.0, 0.0, 0.0));
         assert_eq!((e.transfer_size, e.encoded_body_size, e.decoded_body_size), (0, 0, 0));
         assert_eq!(e.next_hop_protocol, "");
+    }
+
+    /// A hit or a 304 reports the size its body had when stored, with the transfer it really cost
+    /// (WPT resource-timing/sizes-cache, delivery-type).
+    #[test]
+    fn stored_responses_report_their_encoded_size() {
+        let timing = |revalidated| pyro_net::NetTiming {
+            start: Some(Instant::now()),
+            stored_encoded_len: Some(19),
+            revalidated,
+            ..Default::default()
+        };
+        let response = |from_cache, revalidated| ReportedResponse {
+            timing: timing(revalidated),
+            status: 200,
+            from_cache,
+            encoded: 0,
+            decoded: 19,
+            ..Default::default()
+        };
+        let sizes = |from_cache, revalidated| {
+            let (r, base) = report("https://a.test/x", Some(response(from_cache, revalidated)));
+            let e = entry_of(&r, base, 0.0);
+            (e.encoded_body_size, e.decoded_body_size, e.transfer_size, e.delivery_type)
+        };
+        assert_eq!(sizes(true, false), (19, 19, 0, "cache"), "a hit moved nothing");
+        assert_eq!(sizes(false, true), (19, 19, HEADER_SIZE, "cache"), "a 304 moved the headers");
+        assert_eq!(sizes(false, false).3, "");
+    }
+
+    /// A cross-origin response without Timing-Allow-Origin shows no sizes and no delivery type
+    /// whether it came from the network, the cache or a 304 (the stored size must not leak).
+    #[test]
+    fn cross_origin_responses_without_tao_expose_no_sizes_or_delivery_type() {
+        let response = |from_cache, revalidated| ReportedResponse {
+            timing: pyro_net::NetTiming {
+                start: Some(Instant::now()),
+                stored_encoded_len: Some(19),
+                revalidated,
+                timing_allow_failed: true,
+                ..Default::default()
+            },
+            status: 200,
+            from_cache,
+            encoded: 0,
+            decoded: 19,
+            content_encoding: "gzip",
+            ..Default::default()
+        };
+        for (from_cache, revalidated) in [(false, false), (true, false), (false, true)] {
+            let (r, base) = report("https://b.test/x", Some(response(from_cache, revalidated)));
+            let e = entry_of(&r, base, 0.0);
+            assert_eq!(
+                (e.encoded_body_size, e.decoded_body_size, e.transfer_size, e.delivery_type),
+                (0, 0, 0, ""),
+                "from_cache {from_cache}, revalidated {revalidated}"
+            );
+        }
     }
 
     #[test]

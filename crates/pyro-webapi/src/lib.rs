@@ -34,6 +34,11 @@ mod compression;
 mod computed_properties;
 pub mod crypto;
 mod crypto_subtle;
+
+/// The key maker for Device Bound Session Credentials (`pyro_net::NetClient::set_dbsc_keys`).
+pub fn dbsc_keys() -> std::sync::Arc<dyn pyro_net::KeyFactory> {
+    std::sync::Arc::new(crypto_subtle::dbsc::SessionKeys)
+}
 pub mod css;
 pub mod csp;
 pub mod custom;
@@ -57,6 +62,7 @@ pub mod fetch_later;
 pub mod file;
 pub mod file_reader;
 pub mod font_loading;
+mod geometry_utils;
 mod pseudo_element;
 pub mod typed_om;
 pub mod trusted_types;
@@ -68,17 +74,32 @@ pub mod formdata;
 pub mod fullscreen;
 pub(crate) mod pointer_lock;
 pub mod permissions_policy;
+mod battery;
+mod wake_lock;
 mod web_locks;
 mod media_devices;
 mod media_stream;
+mod media_recorder;
+mod rtc;
 mod media_session;
+mod remote_playback;
+mod font_access;
+mod presentation;
+mod wallet;
 mod media_capabilities;
+mod network_information;
 mod eme;
+mod payment;
+mod pip;
 pub mod pressure;
+mod profiler;
 mod credentials;
+mod fedcm;
+mod fedcm_flow;
 pub mod credentialless;
 mod webauthn;
 mod sensors;
+mod idle_detection;
 mod paint_worklet;
 mod audio_worklet;
 /// Hooks only tests use (feature `test-hooks`, enabled by test builds through dev-dependencies).
@@ -126,6 +147,8 @@ pub mod server_timing;
 mod pointer_capture;
 mod scrollbar_drag;
 mod popover;
+mod interest;
+mod permission_element;
 mod popup;
 mod port_link;
 pub mod range;
@@ -160,6 +183,7 @@ pub mod url;
 mod url_pattern;
 pub use url_pattern::{href_matches, PatternInput};
 pub mod url_search_params;
+mod usb;
 mod user_activation;
 pub mod util;
 pub mod validity;
@@ -188,6 +212,13 @@ pub use event::{EventCore, EventData, EventInterface};
 pub fn dispatch_trusted_event(s: &Scope<'_>, receiver: Value<'_>, event: Value<'_>) -> JsResult<()> {
     cookie_store::events::dispatch_trusted(s, receiver, event)
 }
+/// Sets the canceled flag of `event` (an Event object), whether or not it is cancelable: the
+/// Navigation API cancels a `navigate` event whose frame its listener removed.
+pub fn cancel_event(s: &Scope<'_>, event: Value<'_>) {
+    if let Some(data) = s.unwrap::<event::Event>(event) {
+        data.state.borrow_mut().canceled = true;
+    }
+}
 pub use media_devices::set_fake_devices as set_fake_media_devices;
 pub use fetch::{FetchLimits, RequestContext};
 pub use file_reader::FileReaderLimits;
@@ -204,7 +235,8 @@ pub use page::{AgentClusterGroup, AvailableImage, FrameContainer,
     RemotePoster,
 };
 pub use popup::{
-    coop_reporting_active, coop_reporting_documents, navigate_named_popup, note_window_access, popup_window_proxy, PopupCommand,
+    coop_reporting_active, coop_reporting_documents, document_pip_pages, navigate_named_popup, note_window_access, note_window_call,
+    popup_window_proxy, PopupCommand,
     PopupState, PopupTicket, ACCESS_NOTE,
 };
 pub use render_blocking::RenderBlocker;
@@ -458,6 +490,8 @@ fn install_page<'s>(scope: &Scope<'s>, page: Rc<PageDom>) -> JsResult<Object<'s>
     let helpers = install_helpers(scope)?;
     // highlights.js's pristine primitives: it is made on first use, after page script ran.
     scope.keep_value("highlight primitives", helpers.get_atom("highlightPrimitives")?);
+    // rtc_peer_connection.js's pristine FinalizationRegistry, for the same reason.
+    scope.keep_value("rtc primitives", helpers.get_atom("rtcPrimitives")?);
     file::install(scope, helpers.get_atom("blobParts")?)?;
     mutation_observer::install(scope, &page, helpers.get_atom("mutationOptions")?)?;
     intersection_observer::install(scope, &page, helpers.get_atom("intersection")?)?;

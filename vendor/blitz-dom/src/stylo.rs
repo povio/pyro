@@ -272,6 +272,12 @@ impl crate::document::BaseDocument {
         // pyro: an element styled for the first time (parsed, inserted, shown by being attached again)
         // transitions from its starting style (`@starting-style`, css-transitions-2 §3.2) to its style.
         for id in first_styled {
+            if !self.track_style_changes {
+                if self.first_styled_untracked.len() < crate::document::FIRST_STYLED_UNTRACKED_MAX {
+                    self.first_styled_untracked.push(id);
+                }
+                continue;
+            }
             let Some(after) = self.nodes.get(id).and_then(|node| node.primary_styles().map(|s| (*s).clone())) else { continue };
             if let Some(before) = self.starting_style(id) {
                 crate::document::note_style_changes(
@@ -568,6 +574,14 @@ impl crate::document::BaseDocument {
                 (styles.primary().clone(), eager)
             }
         };
+        // pyro: `::selection` is cascaded eagerly, from its originating element alone: its style is
+        // the highlight-inherited one (css-pseudo-4 § 3 highlight inheritance) like any other
+        // highlight's, the eager one standing only where nothing along the chain has a rule.
+        if !only_child && pseudo.is_eager() && Self::inherits_highlight(pseudo) {
+            if let Some(style) = self.inherited_highlight_style(node_id, pseudo) {
+                return Some(style);
+            }
+        }
         if eager.is_some() {
             return eager;
         }
@@ -719,7 +733,12 @@ impl crate::document::BaseDocument {
         // No rule for the pseudo-element in any sheet that applies here and no shadow sheet in the
         // document (whose `::slotted()`/`::part()` rules a light-tree ancestor chain can miss):
         // neither this element nor an ancestor has a highlight style, and the walk is skipped.
-        if self.shadow_sheet_hosts.is_empty() && !self.stylist.may_have_rules_for_pseudo(node, pseudo) {
+        // (An element of a shadow tree sees none of the document's rules, but its ancestors, the
+        // host and the nodes between, may have some: it walks up all the same.)
+        if self.shadow_sheet_hosts.is_empty()
+            && !self.stylist.may_have_rules_for_pseudo(node, pseudo)
+            && node.containing_shadow_host_id().is_none()
+        {
             return (None, false);
         }
         let generation = self.stylesheet_generation;
@@ -790,7 +809,10 @@ impl crate::document::BaseDocument {
             (Some(style), None) => Some(style),
             (None, Some(parent)) => {
                 let composite = inheriting_parent(&parent);
-                Some(style::properties::StyleBuilder::for_inheritance(self.stylist.device(), Some(&self.stylist), Some(&composite), Some(pseudo)).build())
+                let mut inherited = style::properties::StyleBuilder::for_inheritance(self.stylist.device(), Some(&self.stylist), Some(&composite), Some(pseudo)).build();
+                // (A style built by inheritance resets the properties that are not inherited.)
+                Self::inherit_highlight_resets(Arc::make_mut(&mut inherited), &parent, |_| false);
+                Some(inherited)
             }
             (Some(style), Some(parent)) => {
                 // Only the rules carry over: the visited style is never exposed.
@@ -803,22 +825,61 @@ impl crate::document::BaseDocument {
                 // `color: currentcolor` of a highlight is the originating element's colour, not the inherited one.
                 let originating_color = *primary.get_inherited_text().get_color();
                 let previous = style::values::specified::color::HIGHLIGHT_ORIGINATING_COLOR.replace(Some(originating_color));
-                let cascaded = self.stylist.compute_pseudo_element_style_with_inputs(inputs, pseudo, &guards, Some(&composite), Some(node));
+                let mut cascaded = self.stylist.compute_pseudo_element_style_with_inputs(inputs, pseudo, &guards, Some(&composite), Some(node));
                 style::values::specified::color::HIGHLIGHT_ORIGINATING_COLOR.set(previous);
+                // A property no rule declares is the parent's (the cascade resets those not inherited).
+                let declared: Vec<_> = Self::HIGHLIGHT_RESETS.iter().map(|&id| Self::rules_set_longhand(&cascaded, &guards, id)).collect();
+                Self::inherit_highlight_resets(Arc::make_mut(&mut cascaded), &parent, |id| {
+                    Self::HIGHLIGHT_RESETS.iter().position(|&reset| reset == id).is_some_and(|i| declared[i])
+                });
                 Some(cascaded)
             }
         };
         (result, explicit)
     }
 
+    /// The properties that apply to highlight pseudo-elements and are not inherited: a highlight
+    /// takes them from its parent element's highlight style all the same (css-pseudo-4 § 3.1,
+    /// highlight inheritance: `inherit` for every property that applies), the inherited ones
+    /// (`color`, `text-shadow`, ...) following from the parent style the cascade starts from.
+    const HIGHLIGHT_RESETS: [style::properties::LonghandId; 5] = {
+        use style::properties::LonghandId as L;
+        [L::BackgroundColor, L::TextDecorationLine, L::TextDecorationStyle, L::TextDecorationColor, L::TextDecorationThickness]
+    };
+
+    /// Sets the [`Self::HIGHLIGHT_RESETS`] of `style` to `parent`'s, except those `declared`.
+    fn inherit_highlight_resets(style: &mut ComputedValues, parent: &ComputedValues, declared: impl Fn(style::properties::LonghandId) -> bool) {
+        use style::properties::LonghandId as L;
+        if !declared(L::BackgroundColor) {
+            style.mutate_background().copy_background_color_from(parent.get_background());
+        }
+        if !declared(L::TextDecorationLine) {
+            style.mutate_text().copy_text_decoration_line_from(parent.get_text());
+        }
+        if !declared(L::TextDecorationStyle) {
+            style.mutate_text().copy_text_decoration_style_from(parent.get_text());
+        }
+        if !declared(L::TextDecorationColor) {
+            style.mutate_text().copy_text_decoration_color_from(parent.get_text());
+        }
+        if !declared(L::TextDecorationThickness) {
+            style.mutate_text().copy_text_decoration_thickness_from(parent.get_text());
+        }
+    }
+
     /// Whether a rule that `style` was cascaded from declares `color`.
     fn rules_set_color(style: &ComputedValues, guards: &StylesheetGuards) -> bool {
-        use style::properties::{LonghandId, PropertyDeclarationId};
+        Self::rules_set_longhand(style, guards, style::properties::LonghandId::Color)
+    }
+
+    /// Whether a rule that `style` was cascaded from declares `longhand`.
+    fn rules_set_longhand(style: &ComputedValues, guards: &StylesheetGuards, longhand: style::properties::LonghandId) -> bool {
+        use style::properties::PropertyDeclarationId;
         let Some(rules) = style.rules.as_ref() else { return false };
         rules.self_and_ancestors().any(|node| {
             node.style_source().is_some_and(|source| {
                 source.read(node.cascade_level().guard(guards)).declarations().iter().any(|declaration| {
-                    matches!(declaration.id(), PropertyDeclarationId::Longhand(LonghandId::Color))
+                    matches!(declaration.id(), PropertyDeclarationId::Longhand(id) if id == longhand)
                 })
             })
         })
@@ -1187,6 +1248,7 @@ impl selectors::Element for BlitzNode<'_> {
             NonTSPseudoClass::FocusWithin => self.element_state().contains(ElementState::FOCUS_WITHIN),
             NonTSPseudoClass::FocusVisible => self.element_state().contains(ElementState::FOCUSRING),
             NonTSPseudoClass::Fullscreen => self.element_state().contains(ElementState::FULLSCREEN),
+            NonTSPseudoClass::PictureInPicture => self.element_state().contains(ElementState::PICTURE_IN_PICTURE),
             NonTSPseudoClass::Hover => self.element_state().contains(ElementState::HOVER),
             NonTSPseudoClass::Indeterminate => {
                 self.element_state().contains(ElementState::INDETERMINATE)
@@ -1264,6 +1326,9 @@ impl selectors::Element for BlitzNode<'_> {
                     && context.relative_selector_anchor().is_none()
             }
             NonTSPseudoClass::Autofill => false,
+            // pyro: `:current` (of `::search-text`, or alone): there is no find-in-page and no
+            // timeline whose current element there could be, so nothing is.
+            NonTSPseudoClass::Current => false,
             NonTSPseudoClass::Default => self.element_state().contains(ElementState::DEFAULT),
 
             NonTSPseudoClass::InRange => self.element_state().contains(ElementState::INRANGE),
@@ -1275,6 +1340,15 @@ impl selectors::Element for BlitzNode<'_> {
             NonTSPseudoClass::PopoverOpen => {
                 self.element_state().contains(ElementState::POPOVER_OPEN)
             }
+            // pyro: interest invokers (the state pyro-dom gives the invoker and its target).
+            NonTSPseudoClass::InterestSource => {
+                self.element_state().contains(style::selector_parser::INTEREST_SOURCE)
+            }
+            NonTSPseudoClass::InterestTarget => {
+                self.element_state().contains(style::selector_parser::INTEREST_TARGET)
+            }
+            // pyro: a permission element whose permission is granted.
+            NonTSPseudoClass::Granted => self.element_state().contains(style::selector_parser::GRANTED),
             NonTSPseudoClass::Required => self.element_state().contains(ElementState::REQUIRED),
             NonTSPseudoClass::UserInvalid => {
                 self.element_state().contains(ElementState::USER_INVALID)
@@ -1939,6 +2013,7 @@ impl<'a> TElement for BlitzNode<'a> {
         if self.element_data().is_some_and(|element| element.layout_data.is_some()) {
             if let Some(values) = self.primary_styles() {
                 use style::values::specified::ContainerType;
+                entry.vertical = !values.writing_mode.is_horizontal();
                 let kind = values.get_box().slow_clone_container_type();
                 let both = kind.intersects(ContainerType::SIZE);
                 let inline = kind.intersects(ContainerType::INLINE_SIZE);
@@ -2349,8 +2424,30 @@ impl Node {
             )));
         }
 
+        // pyro: HTML § 15.3.2 "tables inherit font and text properties" quirk (quirks mode):
+        // `table { font-weight/-style/-variant/-size, line-height, white-space, text-align:
+        // initial }`, so a table does not take these from its ancestors (WPT css-tables
+        // `tentative/table-quirks`: `font-style: italic` on a `div` is `normal` in its table). A hint
+        // like the `form` one above (author-overridable; the table's own presentational
+        // attributes below win over it).
+        if *tag == local_name!("table") && elem.name.ns == ns!(html) && self.tree().quirks_mode {
+            for property in [
+                "font-weight",
+                "font-style",
+                "font-variant",
+                "font-size",
+                "line-height",
+                "white-space",
+                "text-align",
+            ] {
+                for declaration in parse_css_declaration(property, "initial") {
+                    push_style(declaration);
+                }
+            }
+        }
+
         // https://html.spec.whatwg.org/multipage/#the-lang-and-xml:lang-attributes
-        let accepts_lang = elem.name.ns == ns!(html) || elem.name.ns == ns!(svg);
+        let accepts_lang =elem.name.ns == ns!(html) || elem.name.ns == ns!(svg);
         let mut lang = None;
 
         for attr in elem.attrs() {
@@ -2388,6 +2485,26 @@ impl Node {
             {
                 for declaration in parse_svg_presentation_attr(&**name, value) {
                     push_style(declaration);
+                }
+            }
+
+            // SVG 2 geometry properties (https://svgwg.org/svg2-draft/geometry.html): `cx`, `cy`, `r`,
+            // `rx`, `ry`, `x`, `y`, `width` and `height` are CSS properties with presentation
+            // attributes on the elements they apply to, a bare number a length in user units.
+            // (An `<svg>`'s and a `<foreignObject>`'s `width` and `height` are mapped above.)
+            if elem.name.ns == ns!(svg) && attr.name.ns == ns!() {
+                let geometry = matches!(
+                    (&**tag, &**name),
+                    ("circle", "cx" | "cy" | "r")
+                        | ("ellipse", "cx" | "cy" | "rx" | "ry")
+                        | ("rect", "x" | "y" | "width" | "height" | "rx" | "ry")
+                        | ("image", "x" | "y" | "width" | "height")
+                        | ("foreignObject", "x" | "y")
+                );
+                if geometry {
+                    for declaration in parse_svg_presentation_attr(&**name, value) {
+                        push_style(declaration);
+                    }
                 }
             }
 
@@ -2689,6 +2806,20 @@ impl Node {
                     push_style(PropertyDeclaration::BorderBottomStyle(BorderStyle::Solid));
                     push_style(PropertyDeclaration::BorderLeftStyle(BorderStyle::Solid));
                 }
+            }
+
+            // HTML § 15.3.9: a table's `border` attribute is the width of its four borders, in px:
+            // the rules for parsing a non-negative integer; an empty or invalid value is 1 (Chrome's
+            // `ParseBorderWidthAttribute`). Their style comes from the UA sheet
+            // (`table[border]:not([border^="0"])`: `outset`, and `inset` on the cells).
+            if *name == local_name!("border") && *tag == local_name!("table") && elem.name.ns == ns!(html) {
+                use style::values::specified::BorderSideWidth;
+                let px = style::servo::attr::parse_unsigned_integer(value.chars()).unwrap_or(1);
+                let width = BorderSideWidth::from_px(px as f32);
+                push_style(PropertyDeclaration::BorderTopWidth(width.clone()));
+                push_style(PropertyDeclaration::BorderRightWidth(width.clone()));
+                push_style(PropertyDeclaration::BorderBottomWidth(width.clone()));
+                push_style(PropertyDeclaration::BorderLeftWidth(width));
             }
 
             // pyro: HTML § 15.4.1: an iframe whose `frameborder` parses (rules for parsing
@@ -3228,6 +3359,12 @@ impl<'dom> DomTraversal<BlitzNode<'dom>> for RecalcStyle<'_> {
                 {
                     self.first_styled.lock().unwrap().push(el.id);
                 }
+            } else if replaced
+                && old_primary.is_none()
+                && new_primary.is_some_and(|new| style::rule_tree::RuleTree::has_starting_style(new.rules()))
+            {
+                // Not tracked yet: kept for the first style change event (`first_styled_untracked`).
+                self.first_styled.lock().unwrap().push(el.id);
             }
             // Stylo diffs the old and new style into `data.damage` (nothing when there was no old
             // style, so a first style is always derived). A replacement without layout damage

@@ -192,6 +192,11 @@ impl PageHooks for Hooks {
         Some(crate::window::frame_chain_secure(&host, self.page, &url))
     }
 
+    fn embedder_trustworthy(&self) -> Option<bool> {
+        let host = self.frames.upgrade()?;
+        Some(crate::window::ancestor_trustworthy(&host, self.page))
+    }
+
     fn frame_tree(&self) -> Vec<Rc<pyro_webapi::PageDom>> {
         let Some(host) = self.frames.upgrade() else { return Vec::new() };
         if !host.matches(self.page, &self.loader) {
@@ -446,14 +451,16 @@ impl PageHooks for Hooks {
     ) -> Option<pyro_webapi::DialogAnswer> {
         // A live document's dialog may block in the embedder (its observer).
         let observer = self.observer.borrow().clone();
+        let reported = crate::reported_page(&self.observer, self.page.page);
         let frame = self
             .frames
             .upgrade()
             .filter(|host| host.matches(self.page, &self.loader))
             .and_then(|host| host.with_frame(self.page, |f| f.id.clone()));
-        if let (Some(observer), Some(frame)) = (observer, frame) {
+        // (A prerender nobody activated shows no dialog: HTML "restricted while prerendering".)
+        if let (Some(observer), Some(frame)) = (observer.filter(|_| reported != crate::prerender::SILENT_PAGE), frame) {
             let answer =
-                observer.javascript_dialog(self.page.page, &frame, &url, kind, &message, default_prompt.as_deref());
+                observer.javascript_dialog(reported, &frame, &url, kind, &message, default_prompt.as_deref());
             if answer.is_some() {
                 return answer;
             }
@@ -481,6 +488,27 @@ impl PageHooks for Hooks {
     }
 
     fn download(&self, request: pyro_webapi::DownloadRequest) {
+        // HTML "download the hyperlink" fires a cancelable `navigate` event (push, `downloadRequest` the
+        // attribute value) at the Navigation API: a `preventDefault()` cancels the download, an
+        // `intercept()` turns it into a same-document navigation that downloads nothing; otherwise the
+        // download goes on without `navigatesuccess` or `navigateerror`.
+        let host = self.frames.upgrade().filter(|host| host.matches(self.page, &self.loader));
+        if let Some((host, nav)) = host.as_ref().and_then(|host| Some((host, host.nav(self.page)?))) {
+            let source = crate::nav::NavigateSource {
+                element: request.source.and_then(|el| Some((host.frame(self.page)?.page_dom.clone()?, el))),
+                user_initiated: request.user_initiated,
+                download: Some(request.filename.clone()),
+                ..Default::default()
+            };
+            match nav.navigate_event_from("push", &request.url, &source) {
+                crate::nav::NavigateDecision::Cancel => return,
+                crate::nav::NavigateDecision::Intercept => {
+                    nav.commit_intercepted(&request.url, "push");
+                    return;
+                }
+                crate::nav::NavigateDecision::Proceed => {}
+            }
+        }
         let page = self.page;
         let loader = self.loader.clone();
         self.sched.post(TaskSource::Navigation, move |b| {
@@ -582,15 +610,17 @@ impl PageHooks for Hooks {
         // Clone the observer out of the cell first, as `emit_to` does: the
         // callback must not run under the cell borrow.
         let observer = self.observer.borrow().clone();
-        if let Some(observer) = observer {
-            observer.on_network_delivery(self.page.page, self.context, &self.loader, id, frontier);
+        let page = crate::reported_page(&self.observer, self.page.page);
+        if let Some(observer) = observer.filter(|_| page != crate::prerender::SILENT_PAGE) {
+            observer.on_network_delivery(page, self.context, &self.loader, id, frontier);
         }
     }
 
     fn worker_event(&self, event: pyro_webapi::WorkerEvent) {
         let observer = self.observer.borrow().clone();
-        if let Some(observer) = observer {
-            observer.on_worker_event(self.page.page, event);
+        let page = crate::reported_page(&self.observer, self.page.page);
+        if let Some(observer) = observer.filter(|_| page != crate::prerender::SILENT_PAGE) {
+            observer.on_worker_event(page, event);
         }
     }
 
@@ -602,6 +632,15 @@ impl PageHooks for Hooks {
                 }
             }
         }
+    }
+
+    fn animation_frame_pending(&self) -> bool {
+        let Some(host) = self.frames.upgrade() else { return false };
+        if !host.matches(self.page, &self.loader) {
+            return false;
+        }
+        let Some(realm) = host.frame(self.page).and_then(|f| f.main_realm().cloned()) else { return false };
+        crate::window::animation_frame_pending(&realm)
     }
 
     fn request_rendering_frame(&self) {
@@ -662,7 +701,12 @@ impl PageHooks for Hooks {
             return;
         }
         if let Some(key) = host.owner(node).filter(|k| *k == key) {
-            host.detach(key);
+            // The Navigation API's ongoing navigation of each removed document aborts while it is
+            // still fully active (its `event.signal` listeners run), before the frame goes.
+            host.abort_navigations_of_subtree(key);
+            if host.owner(node).filter(|k| *k == key).is_some() {
+                host.detach(key);
+            }
         }
     }
     fn iframe_attribute_changed(&self, node: pyro_dom::NodeId, attr: pyro_webapi::IframeAttribute) {
@@ -726,10 +770,11 @@ impl PageHooks for Hooks {
         target: &Rc<pyro_webapi::PageDom>,
         target_side: &dyn std::any::Any,
         property: &str,
+        called: bool,
     ) {
         let Some(host) = self.frames.upgrade().filter(|h| h.matches(self.page, &self.loader)) else { return };
         let Some(side) = target_side.downcast_ref::<crate::coop_report::CoopSide>() else { return };
-        crate::coop_report::access(&host, self.page, scope, target, side, property);
+        crate::coop_report::access(&host, self.page, scope, target, side, property, called);
     }
 
     fn coop_forces_noopener(&self) -> bool {
@@ -829,6 +874,10 @@ impl Browser {
             *state.frames.root.borrow_mut() = state.main_frame.clone();
         }
         let dom = create(&state.frames, page, url, loader)?;
+        // HTML "prerendering": every document of a prerender's tree, until it is activated.
+        if state.prerender.is_some() {
+            dom.set_prerendering(true);
+        }
         if page.child.is_none() {
             if let Some(ticket) = &state.popup {
                 ticket.attach_page(&dom);
@@ -919,7 +968,10 @@ impl Browser {
             // A popup's initial about:blank document exists before the embedder registers its page
             // (`Browser::create_page_with`): an `<img>` the opener inserted into it meanwhile has no
             // document state to load for yet. The event waits in the queue for the drain after that.
-            if event.kind == pyro_dom::script::ResourceKind::Img && self.doc(target).is_none() {
+            // So does a `<meta http-equiv=refresh>` it was given (WPT
+            // coop-same-origin-allow-popups-document-write): its refresh starts with the page.
+            let waits = matches!(event.kind, pyro_dom::script::ResourceKind::Img | pyro_dom::script::ResourceKind::Meta);
+            if waits && self.doc(target).is_none() {
                 deferred.push(event);
                 continue;
             }
@@ -1061,10 +1113,22 @@ impl Hooks {
         // or form aimed at another frame of the page (by name) supersedes what that frame was asked
         // to do before its task runs (a `javascript:` URL set on it by the link's onclick, WPT
         // navigating-across-documents/007), so that frame's document takes a new number now.
+        // The number it took is kept for the task: a navigation of that frame asked for after this
+        // one (its `location`, a link, a form aimed at it) is the later one, and wins (WPT
+        // form-submit-iframe-then-location-navigate).
+        let mut target_started = None;
         if let (Some(name), Some(host)) = (request.target.as_deref(), self.frames.upgrade()) {
             if !request.url.get(..11).is_some_and(|scheme| scheme.eq_ignore_ascii_case("javascript:")) {
-                if let Some(dom) = host.named_frame(page, name).filter(|key| *key != page).and_then(|key| host.page_dom(key)) {
-                    dom.note_navigation_started();
+                if let Some(key) = host.named_frame(page, name).filter(|key| *key != page) {
+                    // A fragment navigation of that frame's document sets no ongoing navigation
+                    // (HTML "navigate"): a link to `#` whose click submitted a form to the frame
+                    // leaves the planned submission alone (WPT anchor-fragment-form-submit-withpath).
+                    let fragment = request.method == "GET"
+                        && request.body.is_none()
+                        && host.nav(key).is_some_and(|nav| nav.is_fragment_navigation(&request.url));
+                    if let Some(dom) = host.page_dom(key).filter(|_| !fragment) {
+                        target_started = Some((key, dom.note_navigation_started()));
+                    }
                 }
             }
         }
@@ -1087,16 +1151,45 @@ impl Hooks {
         let leaves = request.target.as_deref().is_none_or(|t| t.is_empty() || t.eq_ignore_ascii_case("_self"))
             && !request.url.get(..11).is_some_and(|scheme| scheme.eq_ignore_ascii_case("javascript:"));
         let own_nav = if leaves { frames.upgrade().and_then(|host| host.nav(page)) } else { None };
-        let task = NavigationTask { page, loader: loader.clone(), started, user_gesture, initiator };
+        let target_started = target_started.and_then(|(key, number)| {
+            Some((std::rc::Rc::downgrade(&self.frames.upgrade()?.page_dom(key)?), key, number))
+        });
+        // A `javascript:` URL is run by a task of its own: the document's `load` waits for it.
+        let js_nav = if request.url.get(..11).is_some_and(|scheme| scheme.eq_ignore_ascii_case("javascript:")) {
+            frames.upgrade().and_then(|host| host.nav(page))
+        } else {
+            None
+        };
+        // A `javascript:` URL aimed at another frame of the page takes no number there (it is no
+        // navigation of that document), but its task is superseded by a navigation asked for after it
+        // (a link's own, behind the `onclick` that submitted the form; WPT navigating-across-documents/008):
+        // the frame's number as it is now is what the task compares.
+        let target_started = target_started.or_else(|| {
+            if js_nav.is_none() || leaves {
+                return None;
+            }
+            let host = self.frames.upgrade()?;
+            let key = host.named_frame(page, request.target.as_deref()?).filter(|key| *key != page)?;
+            let dom = host.page_dom(key)?;
+            let number = dom.navigation_started();
+            Some((std::rc::Rc::downgrade(&dom), key, number))
+        });
+        let task = NavigationTask { page, loader: loader.clone(), started, target_started, user_gesture, initiator };
         match proceed {
             None => {
                 let Some(stops) = before_navigation(&frames, page, &loader, user_gesture, &mut request) else { return };
                 if let Some(nav) = &own_nav {
                     nav.queue_leaving_navigation();
                 }
+                if let Some(nav) = &js_nav {
+                    nav.queue_javascript_url();
+                }
                 self.sched.post(TaskSource::Navigation, move |b| {
                     if let Some(nav) = &own_nav {
                         nav.leaving_navigation_ran();
+                    }
+                    if let Some(nav) = &js_nav {
+                        nav.javascript_url_ran();
                     }
                     run_navigation(b, task, stops, request, false)
                 });
@@ -1105,9 +1198,15 @@ impl Hooks {
                 if let Some(nav) = &own_nav {
                     nav.queue_leaving_navigation();
                 }
+                if let Some(nav) = &js_nav {
+                    nav.queue_javascript_url();
+                }
                 self.sched.post(TaskSource::Navigation, move |b| {
                     if let Some(nav) = &own_nav {
                         nav.leaving_navigation_ran();
+                    }
+                    if let Some(nav) = &js_nav {
+                        nav.javascript_url_ran();
                     }
                     if !b.doc(page).is_some_and(|p| p.main_frame.loader_id == loader) || !proceed() {
                         return;
@@ -1126,6 +1225,10 @@ struct NavigationTask {
     loader: LoaderId,
     /// The document's navigation number then (`PageDom::navigation_started`), for its own frame.
     started: Option<u64>,
+    /// The same for the frame a `target` names (another of the page's): its document then, the
+    /// frame and the number the request took. The task does not run once another navigation of
+    /// that document has taken a later one.
+    target_started: Option<(std::rc::Weak<PageDom>, FrameKey, u64)>,
     user_gesture: bool,
     /// The requesting document's CSP, for a `javascript:` URL.
     initiator: Option<pyro_webapi::csp::NavigationInitiator>,
@@ -1184,6 +1287,7 @@ fn before_navigation(
         cross_origin: cross_origin_target,
         user_initiated: request.user_initiated,
         history_api: false,
+        download: None,
     };
     if get && nav.as_ref().is_some_and(|nav| nav.navigate_to_fragment_from(&request.url, &source)) {
         return None;
@@ -1197,7 +1301,9 @@ fn before_navigation(
         {
             // HTML "navigate" with history handling "auto": a navigation
             // to the document's own URL replaces its entry.
-            let kind = if request.replace || request.url == nav.url() { "replace" } else { "push" };
+            // (Chrome keeps a POST of the document's own URL a push: only a request without a body
+            // is converted, WPT navigate-form-userInitiated.)
+            let kind = if request.replace || (get && request.url == nav.url()) { "replace" } else { "push" };
             match nav.navigate_event_from(kind, &request.url, &source) {
                 crate::nav::NavigateDecision::Cancel => return None,
                 crate::nav::NavigateDecision::Intercept => {
@@ -1215,13 +1321,24 @@ fn before_navigation(
 /// The task of a navigation the document asked for: nothing if the document
 /// was replaced, opened or has started another navigation since.
 fn run_navigation(b: &mut Browser, task: NavigationTask, stops: Option<u64>, mut request: NavigationRequest, planned: bool) {
-    let NavigationTask { page, loader, started, user_gesture, initiator } = task;
+    let NavigationTask { page, loader, started, target_started, user_gesture, initiator } = task;
     if !b.doc(page).is_some_and(|p| {
         p.main_frame.loader_id == loader
             && stops.is_none_or(|stops| p.nav.stop_count() == stops)
             && started.is_none_or(|n| p.main_frame.page_dom.as_ref().is_none_or(|d| d.navigation_started() == n))
     }) {
         return;
+    }
+    // HTML "navigate": the target navigable's ongoing navigation is the latest asked for. A
+    // newer one of the same document (a later form submission to the frame, `location`)
+    // replaced this one; a frame that has a new document since is another matter.
+    if let Some((dom, key, number)) = &target_started {
+        let superseded = b.doc(*key).and_then(|p| p.main_frame.page_dom.clone()).is_some_and(|current| {
+            dom.upgrade().is_some_and(|asked| Rc::ptr_eq(&asked, &current)) && current.navigation_started() != *number
+        });
+        if superseded {
+            return;
+        }
     }
     // `_parent` and `_top` choose an ancestor (noopener or not), unless sandboxing forbids it.
     let ancestor = request.target.as_deref().and_then(|t| b.page(page.page)?.frames.ancestor_target(page, t, user_gesture));
@@ -1307,18 +1424,40 @@ fn run_navigation(b: &mut Browser, task: NavigationTask, stops: Option<u64>, mut
         if let (Some(ticket), Some(sandbox)) = (request.popup.as_ref(), sandbox) {
             ticket.set_sandbox_bits(sandbox.to_bits());
         }
+        // A popup with no opener (`noopener`, so no ticket) takes the flags as well: a sandboxed
+        // document must not shed its sandbox by opening a window without an opener.
+        let sandbox_bits = sandbox.map_or(0, |s| s.to_bits());
         // The popup's `opener` is this frame's window, a child frame's too.
         if let Some(ticket) = request.popup.as_ref() {
             ticket.set_opener_child(page.child);
         }
         // Cross-Origin-Opener-Policy: a window made opener-less because of it has no name either.
         let coop_unnamed = b.page(page.page).is_some_and(|p| p.frames.coop_forces_noopener(page));
+        // Connection-Allowlist: a new window's navigation is a connection of the document that
+        // asked for it (`window.open`, a link with a target), not of the new window, whose empty
+        // document has no allowlist the popup's own load would be checked against
+        // (`Browser::navigate_frame_with_handling` guards a navigation by its frame's document).
+        // A refused one still opens the window, but on about:blank: the violation is reported to
+        // the initiator and the URL is never requested. An allowed one keeps the guard for the popup's
+        // first navigation (`Browser::popup_allowlist_guards`), which checks each redirect hop.
+        let initiator = b.doc(page).and_then(|p| p.main_frame.page_dom.clone());
+        let guard = initiator.as_ref().and_then(|dom| pyro_webapi::csp::allowlist_navigation_guard(dom, &request.url));
+        let refused = guard.as_ref().is_some_and(|guard| guard.blocks_request());
+        let url = if refused { "about:blank".to_owned() } else { request.url };
+        // An allowed one: the popup's first navigation takes the guard, so its redirects are checked.
+        if let (Some(dom), Some(guard), false) = (initiator, guard, refused) {
+            if b.popup_allowlist_guards.len() >= 64 {
+                b.popup_allowlist_guards.remove(0);
+            }
+            b.popup_allowlist_guards.push((page.page, url.clone(), dom, guard));
+        }
         if let Some((frame_id, false)) = frame {
+            let from_link_or_form = request.source.is_some();
             b.emit(
                 page.page,
                 crate::PageEvent::PopupRequested {
                     frame_id,
-                    url: request.url,
+                    url,
                     opener: request.opener,
                     ticket: request.popup,
                     window_features: request.window_features,
@@ -1326,12 +1465,19 @@ fn run_navigation(b: &mut Browser, task: NavigationTask, stops: Option<u64>, mut
                     user_gesture,
                     referrer: b.doc(page).and_then(|p| p.main_frame.navigation_referrer()),
                     referrer_policy: request.referrer_policy.or_else(|| b.doc(page)?.main_frame.page_dom.as_ref().map(|d| d.referrer_policy())),
+                    // The opener's document started it, opaque or not (a referrer says nothing for an opaque one).
+                    initiator_origin: b.doc(page).map_or_else(|| "null".into(), |p| p.main_frame.origin.clone()),
+                    sandbox_bits,
                 },
             );
             // HTML "rules for choosing a navigable" (`_blank`): creating the new navigable
             // consumes the opener's transient user activation.
             if let Some(dom) = b.doc(page).and_then(|p| p.main_frame.page_dom.clone()) {
-                dom.consume_transient_activation();
+                // (`window.open` consumed it in the call itself, `window::window_open`: a request with no
+                // source element is one, and a user activation given since stays.)
+                if from_link_or_form {
+                    dom.consume_transient_activation();
+                }
             }
             if let Some((realm, source)) = popup_script {
                 if let Ok(scope) = realm.scope() {
@@ -1344,8 +1490,13 @@ fn run_navigation(b: &mut Browser, task: NavigationTask, stops: Option<u64>, mut
     let result = if new_context {
         Err(JsError::Unsupported(&"form POST to a new window"))
     } else {
-        b.navigate_frame_with_handling(
-            named.unwrap_or(page),
+        // A top-level frame another frame navigates to about:blank takes that frame's COOP.
+        let target = named.unwrap_or(page);
+        if target.child.is_none() && target != page && crate::matches_about_blank(&request.url) {
+            b.blank_initiator = Some((target, page));
+        }
+        let navigated = b.navigate_frame_with_handling(
+            target,
             NavigateOpts {
                 post: request.body.map(|body| (body, request.content_type.unwrap_or_default())),
                 url: request.url,
@@ -1361,6 +1512,9 @@ fn run_navigation(b: &mut Browser, task: NavigationTask, stops: Option<u64>, mut
                 referrer_policy: request.referrer_policy.or_else(|| {
                     b.doc(page).and_then(|p| p.main_frame.page_dom.as_ref().map(|d| d.referrer_policy()))
                 }),
+                // The submitting or linking document (`page`), not the frame a `target` names: a form
+                // retargeted at a frame showing another site is still that form's document's navigation.
+                initiator_origin: Some(b.doc(page).map_or_else(|| "null".into(), |p| p.main_frame.origin.clone())),
             },
             if request.replace { crate::HistoryHandling::Replace } else { crate::HistoryHandling::Push },
         )
@@ -1371,7 +1525,10 @@ fn run_navigation(b: &mut Browser, task: NavigationTask, stops: Option<u64>, mut
                     state.pending_planned = Some(loader);
                 }
             }
-        })
+        });
+        // (Taken by the about:blank commit, unless the navigation went elsewhere.)
+        b.blank_initiator = None;
+        navigated
     };
     if let Err(e) = result {
         if let Some(realm) = b.doc(page).and_then(|p| p.main_frame.main_realm().cloned()) {
@@ -1542,6 +1699,11 @@ pub(crate) fn create(
     // pyro: its iframes showing responsively embedded documents take their content's size.
     bindings.set_responsive_frames_source(Some(crate::responsive_frames::source(host, page)));
     bindings.set_nested_frame(page.child.is_some());
+    // HTML "prerendering": the documents of a prerendering page's frames, the initial about:blank
+    // ones included, are prerendering too.
+    if page.child.is_some() && host.page_dom(host.parent_key(page)).is_some_and(|parent| parent.is_prerendering()) {
+        bindings.set_prerendering(true);
+    }
     bindings.set_opaque_origin(frame.sandbox.opaque);
     // CSP `'self'` in a sandboxed document: its precursor origin, the one it would have without
     // the sandbox (Chrome): its URL's for a fetched document, else (about:blank, about:srcdoc)
@@ -1563,6 +1725,8 @@ pub(crate) fn create(
     let (top_level_site, same_site) = if page.child.is_some() {
         let parent = host.page_dom(host.parent_key(page)).ok_or(JsError::ContextDestroyed)?;
         let top = parent.cookie_partition_key();
+        // A frame under a top-level document without a site is partitioned under that document.
+        bindings.set_storage_top_id(Some(parent.storage_top_id()));
         let same = own_site.is_some() && own_site == top && parent.cookie_site_context() == pyro_net::cookies::SiteContext::SameSite;
         (top, same)
     } else {
@@ -1630,9 +1794,11 @@ pub(crate) fn create(
     bindings.set_bypass_service_worker(settings.bypass_service_worker);
     bindings.set_scripting_disabled(frame.sandbox.scripts_disabled);
     bindings.set_popups_sandboxed(frame.sandbox.popups_blocked);
+    bindings.set_navigation_sandboxed(frame.sandbox.navigation_blocked);
     bindings.set_document_domain_sandboxed(frame.sandbox.document_domain_blocked);
     bindings.set_forms_sandboxed(frame.sandbox.forms_blocked);
     bindings.set_storage_access_sandboxed(frame.sandbox.storage_access_blocked);
+    bindings.set_presentation_sandboxed(frame.sandbox.presentation_blocked);
     bindings.set_request_context(pyro_webapi::RequestContext {
         frame_id: Some(frame.id.0),
         loader_id: Some(loader.0.clone()),

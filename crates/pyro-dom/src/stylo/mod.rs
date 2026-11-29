@@ -172,6 +172,14 @@ pub fn serialize(style: &ComputedValues, name: &str) -> Option<String> {
                     return Some(out);
                 }
             }
+            // `pan-x pan-y pinch-zoom` is `manipulation` (Pointer Events 3: "manipulation" is
+            // defined as that value, and Chrome serializes it that way).
+            if name.eq_ignore_ascii_case("touch-action") {
+                use style::values::specified::box_::TouchAction;
+                if style.get_box().touch_action == TouchAction::PAN_X | TouchAction::PAN_Y | TouchAction::PINCH_ZOOM {
+                    return Some("manipulation".into());
+                }
+            }
             // Serialize resolved line-height in CSS pixels at the element's effective zoom.
             if name.eq_ignore_ascii_case("line-height") {
                 use style::values::generics::font::GenericLineHeight;
@@ -192,6 +200,23 @@ pub fn serialize(style: &ComputedValues, name: &str) -> Option<String> {
             if name.eq_ignore_ascii_case("shape-outside") {
                 if let Some(value) = shape_outside_with_absolute_path(style) {
                     return Some(value);
+                }
+            }
+            // A legacy `-webkit-box` is laid out as a flex or block container (the engine has no
+            // legacy box layout), but computes to its own keyword, except where the line clamp
+            // applies (it is then `flow-root` / `inline-block`): CSS Overflow 4 § 5 "continue",
+            // WPT css-overflow `parsing/webkit-box-computed`.
+            if name.eq_ignore_ascii_case("display") {
+                use style::computed_value_flags::ComputedValueFlags;
+                use style::values::specified::box_::{DisplayInside, DisplayOutside};
+                let box_style = style.get_box();
+                if box_style.original_display.inside() == DisplayInside::WebkitBox
+                    && !style.flags.contains(ComputedValueFlags::WEBKIT_LINE_CLAMP_APPLIES)
+                    && !box_style.display.is_none()
+                {
+                    // (The adjusted display's outside: a float or an out-of-flow box is blockified.)
+                    let keyword = if box_style.display.outside() == DisplayOutside::Block { "-webkit-box" } else { "-webkit-inline-box" };
+                    return Some(keyword.to_owned());
                 }
             }
             let value = resolved_alignment(name, style.computed_value_to_string(declaration));
@@ -388,7 +413,8 @@ fn cue_selector_supported(text: &str) -> Option<bool> {
     if !arg.to_ascii_lowercase().contains("::cue") {
         return None;
     }
-    Some(crate::select::parse_selectors(arg).is_ok())
+    // (Either parser: `::part(x)::cue` is Stylo's, `::cue(b)` the DOM's.)
+    Some(crate::select::parse_selectors(arg).is_ok() || select::parse(arg).is_some())
 }
 
 pub use style::selector_parser::PseudoElement;
@@ -501,6 +527,7 @@ pub fn parse_pseudo_arg(text: &str) -> PseudoArg {
         "column" if double => PseudoElement::Column,
         "details-content" if double => PseudoElement::DetailsContent,
         "picker-icon" if double => PseudoElement::PickerIcon,
+        "permission-icon" if double => PseudoElement::PermissionIcon,
         "color-swatch" if double => PseudoElement::ColorSwatch,
         "placeholder" if double => PseudoElement::Placeholder,
         "backdrop" if double => PseudoElement::Backdrop,

@@ -19,12 +19,12 @@
 //! first task is more than [`GAP_MS`] before the update began is an earlier frame that never got
 //! to render (it was short): the update starts a new one.
 //!
-//! `scripts` is always empty: the engine has no hook that tells which function a task, a
-//! callback or a listener ran (`PerformanceScriptTiming` needs the invoker, source URL and
-//! function), and an invoker or duration made up from the event target alone would be a guess.
-//! `forcedStyleAndLayoutDuration` and `pauseDuration` hang off those entries, so they are absent
-//! too. Frames of invisible documents are not told apart (the engine has no visibility notion
-//! here), and an event loop spun by a nested task counts as a part of its outer task.
+//! `scripts`: the entry points of script of the frame that took 5 ms or more (`perf/script.rs`:
+//! listeners, timers, animation frame callbacks, scripts, promise reactions of natively settled
+//! promises), recorded by the code that calls into JavaScript with `ScriptSpan` and kept here
+//! until the frame closes. Frames of invisible documents are not told apart (the engine has no
+//! visibility notion here), and an event loop spun by a nested task counts as a part of its outer
+//! task.
 //!
 //! Cost with the module enabled and no observer: a task that ran no script costs one thread-local
 //! length read (`pyro_js::entered_any`) in `Browser::task_finished`, no document is visited and
@@ -40,6 +40,7 @@ use pyro_js::{ClassDef, IdentityKey, JsClass, JsResult, Scope, Value};
 use crate::page::PageDom;
 use crate::performance::{PerformanceEntry, PerformanceEntryData};
 
+use super::script::{self, ScriptRecord, MAX_SCRIPTS};
 use super::timeline::{self, TimelineEntry};
 use super::{FrameInfo, LONG_TASK_MS};
 
@@ -69,9 +70,13 @@ struct Inner {
     /// Sum over the open frame's tasks of what they ran over 50 ms, and the longest task.
     excess: f64,
     longest: f64,
-    first_ui: Option<f64>,
+    /// UI events (`timeStamp`, processing start, processing end) noted while no frame was open:
+    /// the one whose processing ran the frame's first script is its `firstUIEventTimestamp`.
+    ui_pending: Vec<(f64, f64, f64)>,
     /// A rendering update was asked for the open frame.
     requested: bool,
+    /// The scripts (5 ms or more) that ran since the last frame closed, in the order they ended.
+    scripts: Vec<ScriptRecord>,
 }
 
 impl Inner {
@@ -86,10 +91,58 @@ pub struct LoafState {
     inner: RefCell<Inner>,
 }
 
+/// A script of `page`'s document ended (`perf/script.rs`): kept for the frame it is part of.
+pub(super) fn push_script(page: &PageDom, record: ScriptRecord) {
+    let mut st = page.timeline().loaf.inner.borrow_mut();
+    if st.scripts.len() < MAX_SCRIPTS {
+        st.scripts.push(record);
+    }
+}
+
+/// Whether a script of 5 ms or more of `page`'s document started at or after `start` (its clock)
+/// and is still waiting for its frame: Long Tasks tell the frame whose script made a long task
+/// from the ones that only touched it (an iframe's `load` handler ran at the end of the child's
+/// parsing task).
+pub fn ran_long_script_since(page: &PageDom, start: f64) -> bool {
+    page.timeline().loaf.inner.borrow().scripts.iter().any(|r| r.start >= start - SCRIPT_EPSILON_MS)
+}
+
 /// A trusted UI event (pointer, mouse, key, input) was processed at `time_stamp` (its `timeStamp`):
 /// the open frame's `firstUIEventTimestamp` if it has none. Called from `perf/event.rs`.
 pub(super) fn note_ui_event(page: &PageDom, time_stamp: f64) {
-    page.timeline().loaf.inner.borrow_mut().first_ui.get_or_insert(time_stamp);
+    note_ui_event_processed(page, time_stamp, time_stamp, time_stamp);
+}
+
+/// [`note_ui_event`] for an event whose listeners ran from `processing_start` to `processing_end`.
+pub(super) fn note_ui_event_processed(page: &PageDom, time_stamp: f64, processing_start: f64, processing_end: f64) {
+    let mut st = page.timeline().loaf.inner.borrow_mut();
+    if st.ui_pending.len() >= 16 {
+        st.ui_pending.remove(0);
+    }
+    st.ui_pending.push((time_stamp, processing_start, processing_end));
+}
+
+/// The `firstUIEventTimestamp` of a frame whose first task started at `task_start` and whose
+/// first script (5 ms or more) at `first_script` (infinite: none): the earliest UI event of the
+/// task whose processing ran that script (a click's listener, not the `pointerup` before it), else
+/// the earliest one at or after the script's start, else the earliest of the task.
+fn pick_first_ui(pending: &[(f64, f64, f64)], task_start: f64, first_script: f64) -> Option<f64> {
+    let eps = SCRIPT_EPSILON_MS;
+    // The events processed in this task (an event's `timeStamp` may precede it: it was queued).
+    let ours = || pending.iter().filter(|(_, from, _)| *from >= task_start - eps);
+    let earliest = |it: &mut dyn Iterator<Item = &(f64, f64, f64)>| it.map(|(ts, ..)| *ts).reduce(f64::min);
+    if first_script.is_finite() {
+        // The event being processed when the script started: of several whose windows contain
+        // it (one clock tick apart), the one that began last (a click, not the pointerup before).
+        let tick = 0.1;
+        let running = ours()
+            .filter(|(_, from, to)| *from - tick <= first_script && first_script <= *to + tick)
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(ts, ..)| *ts);
+        running.or_else(|| earliest(&mut ours().filter(|(_, from, _)| *from >= first_script - eps)))
+    } else {
+        earliest(&mut ours())
+    }
 }
 
 /// Whether `ty` is a UI event that Event Timing does not time but a frame notes.
@@ -97,7 +150,7 @@ pub(super) fn is_untimed_ui_event(ty: &str) -> bool {
     matches!(ty, "pointermove" | "mousemove")
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Frame {
     start: f64,
     duration: f64,
@@ -106,6 +159,7 @@ struct Frame {
     blocking: f64,
     first_ui: f64,
     presentation: f64,
+    scripts: Rc<Vec<ScriptRecord>>,
 }
 
 impl TimelineEntry for Frame {
@@ -120,7 +174,7 @@ impl TimelineEntry for Frame {
     }
     fn wrap<'s>(&self, s: &Scope<'s>, key: IdentityKey) -> JsResult<Value<'s>> {
         let base = PerformanceEntryData::new("long-animation-frame", "long-animation-frame", self.start, self.duration);
-        Ok(s.wrap::<PerformanceLongAnimationFrameTiming>(FrameData { base, frame: *self }, Some(key))?.value())
+        Ok(s.wrap::<PerformanceLongAnimationFrameTiming>(FrameData { base, frame: self.clone() }, Some(key))?.value())
     }
 }
 
@@ -145,7 +199,7 @@ impl JsClass for PerformanceLongAnimationFrameTiming {
         def.getter("firstUIEventTimestamp", |s, d| Ok(s.number(d.frame.first_ui)));
         def.getter("paintTime", |s, d| Ok(s.number(d.frame.start + d.frame.duration)));
         def.getter("presentationTime", |s, d| Ok(s.number(d.frame.presentation)));
-        def.getter_this("scripts", |s, _d, this| scripts(s, this));
+        def.getter_this("scripts", |s, d, this| scripts(s, &d.frame, this));
         def.method_this("toJSON", 0, |s, d, this, _a| {
             let f = &d.frame;
             let o = s.object();
@@ -159,18 +213,18 @@ impl JsClass for PerformanceLongAnimationFrameTiming {
             o.set("firstUIEventTimestamp", s.number(f.first_ui))?;
             o.set("paintTime", s.number(f.start + f.duration))?;
             o.set("presentationTime", s.number(f.presentation))?;
-            o.set("scripts", scripts(s, this)?)?;
+            o.set("scripts", scripts(s, f, this)?)?;
             Ok(o.value())
         });
     }
 }
 
-/// `scripts`: the frozen empty array (one per wrapper, [SameObject]); see the module docs.
-fn scripts<'s>(s: &Scope<'s>, this: pyro_js::Object<'s>) -> JsResult<Value<'s>> {
+/// `scripts`: the frozen array of the frame's scripts (one per wrapper, [SameObject]).
+fn scripts<'s>(s: &Scope<'s>, frame: &Frame, this: pyro_js::Object<'s>) -> JsResult<Value<'s>> {
     if let Some(list) = s.get_hidden(this, SCRIPTS_KEY)?.filter(|v| !v.is_undefined()) {
         return Ok(list);
     }
-    let list = s.frozen_array(&[])?;
+    let list = script::wrap_scripts(s, &frame.scripts)?;
     s.set_hidden(this, SCRIPTS_KEY, list)?;
     Ok(list)
 }
@@ -178,6 +232,7 @@ fn scripts<'s>(s: &Scope<'s>, this: pyro_js::Object<'s>) -> JsResult<Value<'s>> 
 /// Registers the module's classes (`JsClass`es); called once per engine when ENABLED.
 pub fn register(engine: &pyro_js::Engine) {
     engine.register::<PerformanceLongAnimationFrameTiming>();
+    engine.register::<script::PerformanceScriptTiming>();
 }
 
 /// A task of the event loop ended; called when ENABLED, for every document.
@@ -186,6 +241,8 @@ pub fn on_task(page: &Rc<PageDom>, task: &super::TaskInfo) {
     if task.is_nested() || page.is_disposed() || !super::longtask::ran_script(page) {
         return;
     }
+    // The long promise reactions this task ran (natively settled promises: `scripts`).
+    settled_scripts(page);
     let ask = {
         let mut st = page.timeline().loaf.inner.borrow_mut();
         // The task that ran a frame's update started before that frame closed.
@@ -193,13 +250,18 @@ pub fn on_task(page: &Rc<PageDom>, task: &super::TaskInfo) {
             return;
         }
         if st.frame_start.is_some() && task.start - st.last_end > GAP_MS {
+            // The abandoned frame's scripts go with it; this task's stay.
+            let mut kept = std::mem::take(&mut st.scripts);
+            kept.retain(|r| r.start >= task.start - SCRIPT_EPSILON_MS);
+            let pending = std::mem::take(&mut st.ui_pending);
             st.discard();
+            st.scripts = kept;
+            st.ui_pending = pending;
         }
         let start = match st.frame_start {
             Some(start) => start,
             None => {
-                // A UI event of this very task (noted while it ran) belongs to the new frame.
-                st.first_ui = st.first_ui.filter(|t| *t >= task.start);
+                st.scripts.retain(|r| r.start >= task.start - SCRIPT_EPSILON_MS);
                 st.frame_start = Some(task.start);
                 task.start
             }
@@ -218,6 +280,37 @@ pub fn on_task(page: &Rc<PageDom>, task: &super::TaskInfo) {
     }
 }
 
+/// Clock quantization (0.1 ms) and the time between a task's start and its first script.
+const SCRIPT_EPSILON_MS: f64 = 1.0;
+
+/// The 5 ms or longer promise settlements of the task that ended (`pyro_js::SettleSpan`) as
+/// `resolve-promise` / `reject-promise` scripts: the reactions ran when the settling call returned.
+fn settled_scripts(page: &PageDom) {
+    let realms: Vec<_> = page.realms.borrow().values().filter_map(|r| r.upgrade()).collect();
+    let mut spans = Vec::new();
+    for realm in realms {
+        spans.extend(realm.take_settle_spans());
+    }
+    let Some(clock) = (!spans.is_empty()).then(|| page.clock_for_entries()).flatten() else { return };
+    for span in spans {
+        let (start, end) = (clock(span.start), clock(span.end));
+        push_script(
+            page,
+            ScriptRecord {
+                kind: if span.reject { script::ScriptKind::RejectPromise } else { script::ScriptKind::ResolvePromise },
+                invoker: if span.reject { "Promise.catch" } else { "Promise.then" }.to_owned(),
+                source_url: String::new(),
+                function_name: String::new(),
+                char_position: -1,
+                start,
+                duration: end - start,
+                pause: 0.0,
+                forced_style_and_layout: 0.0,
+            },
+        );
+    }
+}
+
 /// The end of a rendering update of `page`'s document: closes the open frame.
 pub fn on_frame(page: &Rc<PageDom>, frame: &FrameInfo) {
     let long = {
@@ -228,11 +321,39 @@ pub fn on_frame(page: &Rc<PageDom>, frame: &FrameInfo) {
             Some(start) => {
                 let longest_over = (st.longest - LONG_TASK_MS).max(0.0);
                 let blocking = st.excess - longest_over + (st.longest + render - LONG_TASK_MS).max(0.0);
-                (start, blocking, st.first_ui)
+                // The UI event whose processing ran the frame's first script (events are kept
+                // until a frame closes; those before this frame's first task do not count).
+                let first_script = st
+                    .scripts
+                    .iter()
+                    .map(|r| r.start)
+                    .filter(|t| *t >= start - SCRIPT_EPSILON_MS)
+                    .fold(f64::INFINITY, f64::min);
+                (start, blocking, pick_first_ui(&st.ui_pending, start, first_script))
             }
-            // No task before the update that ran script: the update alone is the frame.
-            None => (frame.render_start, (render - LONG_TASK_MS).max(0.0), None),
+            // No task before the update that ran script: the update alone is the frame, unless
+            // script ran outside any loop task since (input the embedder dispatches directly, as
+            // an automation client's click does: no task hook runs for it). Such script is the
+            // frame's first task, as the event is processed before the update that follows it.
+            None => {
+                let pre = |r: &&ScriptRecord| {
+                    r.start < frame.render_start - SCRIPT_EPSILON_MS && frame.render_start - (r.start + r.duration) <= GAP_MS
+                };
+                let first = st.scripts.iter().filter(pre).map(|r| r.start).reduce(f64::min);
+                match first {
+                    Some(first) => {
+                        let over = |d: f64| (d - LONG_TASK_MS).max(0.0);
+                        let excess: f64 = st.scripts.iter().filter(pre).map(|r| over(r.duration)).sum();
+                        let longest = st.scripts.iter().filter(pre).map(|r| r.duration).fold(0.0, f64::max);
+                        let blocking = excess - over(longest) + (longest + render - LONG_TASK_MS).max(0.0);
+                        (first, blocking, pick_first_ui(&st.ui_pending, first - SCRIPT_EPSILON_MS, first))
+                    }
+                    None => (frame.render_start, (render - LONG_TASK_MS).max(0.0), None),
+                }
+            }
         };
+        let mut scripts = std::mem::take(&mut st.scripts);
+        scripts.retain(|r| r.start >= start - SCRIPT_EPSILON_MS);
         st.discard();
         st.closed_until = frame.presented;
         let duration = (frame.paint_time - start).max(0.0);
@@ -244,6 +365,7 @@ pub fn on_frame(page: &Rc<PageDom>, frame: &FrameInfo) {
             blocking,
             first_ui: first_ui.unwrap_or(0.0),
             presentation: frame.presented,
+            scripts: Rc::new(scripts),
         })
     };
     if let Some(long) = long {

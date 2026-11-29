@@ -16,7 +16,7 @@
 // mode 9 detaches the original. Mode 3 also copies an ImageBitmap.
 // Mode 12 prepares transfer of AudioData, mode 13 revalidates that it is
 // still open, and mode 14 closes the sender after successful serialization.
-((guard, fail, DOMExceptionC) => {
+((guard, fail, DOMExceptionC, wasmModules) => {
     const host = (value, mode, extra, attachment) => guard(value, mode, extra, attachment);
     const O = Object, A = Array, M = Map, S = Set, D = Date, R = RegExp, TE = TypeError;
     const AB = ArrayBuffer, U8 = Uint8Array, DV = DataView;
@@ -37,6 +37,10 @@
     const abLength = getter(AB.prototype, 'byteLength'), abResizable = getter(AB.prototype, 'resizable');
     const abMax = getter(AB.prototype, 'maxByteLength'), abTransfer = AB.prototype.transfer;
     const domName = getter(DOMExceptionC.prototype, 'name'), domMessage = getter(DOMExceptionC.prototype, 'message');
+    // QuotaExceededError's accessors, captured now like the DOMException ones: a page that replaces the global
+    // (or the accessors) later does not change what a clone reads.
+    const QEEC = globalThis.QuotaExceededError;
+    const qeeQuota = QEEC && getter(QEEC.prototype, 'quota'), qeeRequested = QEEC && getter(QEEC.prototype, 'requested');
     const dvBuffer = getter(DV.prototype, 'buffer'), dvOffset = getter(DV.prototype, 'byteOffset');
     const dvLength = getter(DV.prototype, 'byteLength');
     const typedProto = prototype(U8.prototype), typedName = getter(typedProto, tag);
@@ -83,10 +87,22 @@
     // canvas objects' and AudioData frames' copies.
     // A VideoFrame's copy (`new VideoFrame(frame)` shares the frame's resource); DataCloneError
     // for a closed frame.
-    function videoFrameCopy(frame) {
-        const VF = globalThis.VideoFrame;
+    let videoFrameClass;
+    function videoFrameCopy(frame, clusterBound) {
+        // The module's own VideoFrame (not the page-replaceable global); undefined where it is not exposed.
+        const VF = videoFrameClass ??= host(undefined, 22);
         if (typeof VF !== 'function') fail('Object type is not supported');
-        try { return new VF(frame); } catch (_) { fail('A VideoFrame is closed and could not be cloned'); }
+        let copy;
+        try { copy = new VF(frame); } catch (_) {
+            // Another realm's frame (a window method runs in its window's realm): its pixels are copied across,
+            // within the agent cluster; undefined when it is no frame, DataCloneError when it is closed.
+            copy = host(frame, 20);
+            if (copy === undefined) fail('A VideoFrame is closed and could not be cloned');
+            return copy;
+        }
+        // Only an agent of this cluster may read the pixels: the message stays serialized until delivery.
+        if (clusterBound) host(copy, 19, clusterBound);
+        return copy;
     }
     function clone(value, options, ports, keep, streams, resources, forStorage = false, clusterBound) {
         const memory = new M(), buffers = [], moved = [];
@@ -150,7 +166,7 @@
                         // A VideoFrame (video_frame.js): a frame sharing its resource, the
                         // original closed once the whole value cloned.
                         if (call(objectTag, entry) === '[object VideoFrame]') {
-                            const frame = later(() => videoFrameCopy(entry));
+                            const frame = later(() => videoFrameCopy(entry, clusterBound));
                             if (frame === null) continue;
                             call(mapSet, memory, [entry, frame]);
                             if (!closing) closing = [];
@@ -224,19 +240,44 @@
             } else {
                 // Do not run Symbol.toStringTag getters or proxy prototype traps.
                 // Ordinary records with custom tags are outside this bounded subset.
-                let prototypeDepth = 0;
+                let prototypeDepth = 0, plainTagged = false;
                 for (let p = source; p !== null; p = prototype(p)) {
                     if (++prototypeDepth > 512) fail('Clone prototype depth limit exceeded', true);
                     if (!guard(p)) fail('Proxy or host prototype is not supported', true);
                     const ownTag = descriptor(p, tag);
-                    if (ownTag && (p === source || descriptor(ownTag, 'get') || descriptor(ownTag, 'set')))
+                    if (ownTag && (p === source || descriptor(ownTag, 'get') || descriptor(ownTag, 'set'))) {
+                        // HTML StructuredSerializeInternal clones an ordinary object's own enumerable string-keyed
+                        // properties and never looks at Symbol.toStringTag (a symbol key is skipped like any other):
+                        // `{x: 1, [Symbol.toStringTag]: 'Accelerometer'}` is a plain record (the Generic Sensor
+                        // tests post such an object). Only a data tag on an object whose prototype is the root
+                        // Object.prototype (of any realm) or null qualifies: the tag cannot then hide an
+                        // exotic or platform object, whose brand `Object.prototype.toString` would have given.
+                        const proto = prototype(source);
+                        if (p === source && !descriptor(ownTag, 'get') && !descriptor(ownTag, 'set') &&
+                            (proto === null || (guard(proto) && prototype(proto) === null))) { plainTagged = true; continue; }
                         fail('Custom object tags are not supported', true);
+                    }
                 }
-                const kind = call(objectTag, source);
+                const kind = plainTagged ? '[object Object]' : call(objectTag, source);
                 // Modules and shared buffers cannot be serialized for storage.
                 // Apply this at the point of traversal, before any general clone support.
                 if (forStorage && (kind === '[object WebAssembly.Module]' || kind === '[object SharedArrayBuffer]'))
                     fail('Object cannot be serialized for storage');
+                // A WebAssembly.Module is serializable within its agent cluster (HTML "serializable
+                // objects"): the copy is a new module of the same bytes. The message then stays
+                // serialized until it is delivered (`clusterBound`), where deserializing it checks
+                // that the receiver is in the sender's cluster (else `messageerror`).
+                if (kind === '[object WebAssembly.Module]') {
+                    let moduleBytes = wasmModules === undefined ? undefined : wasmModules.bytesOf(source);
+                    // (A module of the poster's realm, when this runs in the receiver's.)
+                    if (moduleBytes === undefined) moduleBytes = host(source, 24);
+                    if (moduleBytes === undefined) fail('Object type is not supported');
+                    // (Counted with the buffers: the copy holds the bytes again.)
+                    bytes += moduleBytes.length;
+                    if (bytes > 64 * 1024 * 1024) fail('Clone buffer limit exceeded', true);
+                    if (clusterBound) put(clusterBound, 0, true);
+                    return remember(source, wasmModules.make(new U8(moduleBytes)));
+                }
                 if (kind === '[object Date]') return remember(source, new D(call(dateTime, source)));
                 if (kind === '[object RegExp]') {
                     let text = '';
@@ -255,25 +296,27 @@
                     return errorParts(source, result);
                 }
                 if (kind === '[object DOMException]') {
-                    let name, message;
-                    try { name = call(domName, source); message = call(domMessage, source); }
-                    catch (_) { fail('Object type is not supported'); }
+                    // Only a real DOMException: its slots are read by this realm's own accessors, or (the second pass of
+                    // a cross-realm postMessage, which clones the poster's copy into the receiver) by the poster
+                    // realm's own accessors, through the host. A `Symbol.toStringTag` does not make one.
+                    const parts = domParts(source) || host(source, 23);
+                    if (!parts) fail('Object type is not supported');
+                    const name = parts[0], message = parts[1];
                     return errorParts(source, remember(source, new DOMExceptionC(message, name)));
                 }
                 // A QuotaExceededError (a DOMException subclass) is serializable with its message,
                 // quota and requested (HTML; WPT structuredclone_0).
                 if (kind === '[object QuotaExceededError]') {
-                    const QEE = globalThis.QuotaExceededError;
                     let message, quota, requested;
                     try {
                         message = call(domMessage, source);
-                        quota = call(descriptor(QEE.prototype, 'quota').get, source);
-                        requested = call(descriptor(QEE.prototype, 'requested').get, source);
+                        quota = call(qeeQuota, source);
+                        requested = call(qeeRequested, source);
                     } catch (_) { fail('Object type is not supported'); }
                     const options = {};
                     if (quota !== null) options.quota = quota;
                     if (requested !== null) options.requested = requested;
-                    return errorParts(source, remember(source, new QEE(message, options)));
+                    return errorParts(source, remember(source, new QEEC(message, options)));
                 }
                 if (kind === '[object ArrayBuffer]') {
                     let length, view;
@@ -316,7 +359,7 @@
                 // A VideoFrame is serializable (not for storage): a frame sharing its resource.
                 if (kind === '[object VideoFrame]') {
                     if (forStorage) fail('Object cannot be serialized for storage');
-                    return remember(source, videoFrameCopy(source));
+                    return remember(source, videoFrameCopy(source, clusterBound));
                 }
                 if (kind === '[object ImageData]') {
                     // Serializable: width, height, color space and a copy of the pixels, read
@@ -370,10 +413,7 @@
             if (!host(detached[i], 17)) fail('The object is detached and could not be transferred');
         }
         // Transferred VideoFrames are closed: their copies hold the resource.
-        if (closing) for (let i = 0; i < closing.length; ++i) {
-            const close = globalThis.VideoFrame && globalThis.VideoFrame.prototype.close;
-            if (close) call(close, closing[i]);
-        }
+        if (closing) for (let i = 0; i < closing.length; ++i) host(closing[i], 21);
         // A getter can close a listed frame during serialization.
         if (audio) for (let i = 0; i < audio.length; i += 2) host(audio[i], 13);
         for (let i = 0; i < buffers.length; ++i) call(abTransfer, buffers[i]);
@@ -395,9 +435,16 @@
         }
         return result;
     }
+    // [name, message] of a DOMException of this realm, else undefined: the accessors throw for anything else.
+    function domParts(source) {
+        try { return [call(domName, source), call(domMessage, source)]; } catch (_) { return undefined; }
+    }
+    clone.domParts = domParts;
     function structuredClone(value, options = undefined) {
         if (!arguments.length) throw new TE('structuredClone requires a value');
         return clone(value, options, undefined);
     }
+    // The recorded WebAssembly modules, for the wire format of the realm (structured_clone.rs `wire_functions`).
+    if (wasmModules !== undefined) define(clone, 'wasmModules', {value: wasmModules});
     return [structuredClone, clone];
 })

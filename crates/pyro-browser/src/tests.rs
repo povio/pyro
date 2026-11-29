@@ -197,6 +197,26 @@ fn local_storage_seed_applies_to_existing_and_new_contexts() {
     assert_eq!(other.get("http://app.test:3000", "x"), None);
 }
 
+#[test]
+fn clear_site_data_storage_clears_one_origin_of_one_context() {
+    let (mut t, _rec, _page) = setup();
+    let seed = pyro_webapi::StorageSeed::new(vec![
+        ("https://a.example.test".into(), vec![("k".into(), "v".into())]),
+        ("https://b.example.test".into(), vec![("k".into(), "v".into())]),
+    ])
+    .unwrap();
+    t.set_local_storage_seed(seed);
+    let fresh = t.browser.create_context().unwrap();
+    t.browser.clear_origin_storage(fresh, "https://a.example.test");
+    let get = |context: ContextId, origin: &str| {
+        t.browser.contexts.iter().find(|c| c.id == context).unwrap().local_storage.get(origin, "k")
+    };
+    assert_eq!(get(fresh, "https://a.example.test"), None);
+    // A sibling subdomain and another context keep theirs.
+    assert_eq!(get(fresh, "https://b.example.test").as_deref(), Some("v"));
+    assert_eq!(get(DEFAULT_CONTEXT, "https://a.example.test").as_deref(), Some("v"));
+}
+
 /// What layouts load is kept per network identity: the contexts that go out
 /// as the browser does share it with the default context; one with a proxy or
 /// user agent of its own has its own (also apart from another alike), and no
@@ -720,7 +740,10 @@ fn nested_workers_message_fail_end_and_give_their_places_back() {
     assert_eq!(pyro_webapi::live_nested_workers(), 0);
     let echo = data_url("onmessage = (e) => postMessage(`echo:${e.data}:${self.constructor.name}`);");
     let thrower = data_url("setInterval(() => {}, 1000); throw new Error('nested');");
-    let closer = data_url("postMessage('closing'); close(); postMessage('after-close');");
+    // HTML "close a worker" only discards the tasks queued on the worker's loop: the task that
+    // called close() runs to its end and what it posts to the owner is still delivered
+    // (real headless Chrome delivers `closing` and `after-close`, and never a timer's `late`).
+    let closer = data_url("postMessage('closing'); close(); postMessage('after-close'); setTimeout(() => postMessage('late'), 0);");
     let ticker = data_url("setInterval(() => postMessage('tick'), 1);");
     let parent = data_url(&format!(
         r#"const echo = new Worker({echo:?});
@@ -760,6 +783,7 @@ fn nested_workers_message_fail_end_and_give_their_places_back() {
     until_console(&mut t, &rec, "echo:hi:DedicatedWorkerGlobalScope");
     until_console(&mut t, &rec, "nested-error:ErrorEvent:Uncaught Error: nested");
     until_console(&mut t, &rec, "closer:closing");
+    until_console(&mut t, &rec, "closer:after-close");
     until_console(&mut t, &rec, "nested-load-failed:Event");
     until_console(&mut t, &rec, "terminated");
     // The threads of the closed, failed and terminated ones exited; echo's
@@ -769,7 +793,7 @@ fn nested_workers_message_fail_end_and_give_their_places_back() {
     eval(&t, page, "w.terminate();");
     until_nested_workers(&mut t, &rec, 0);
     let console = rec.console.borrow().join("\n");
-    assert!(!console.contains("after-close"), "{console}");
+    assert!(!console.contains("closer:late"), "{console}");
     assert!(!console.contains("after-terminate"), "{console}");
     drop(console);
     t.browser.close_all();
@@ -1163,6 +1187,15 @@ fn a_closed_page_is_released_whether_or_not_close_collected_it() {
     }
     t.browser.engine.settle();
     assert!(!t.browser.engine.release_pending());
+}
+
+/// [`eval`] as the script at `url`.
+fn eval_as(t: &BrowserThread, page: PageId, url: &str, src: &str) {
+    let realm = t.browser.page(page).unwrap().main_frame.main_realm().unwrap().clone();
+    let s = realm.scope().unwrap();
+    if let Err(e) = s.eval(src, Some(url), 1) {
+        s.report_exception(&e);
+    }
 }
 
 fn eval_string(t: &BrowserThread, page: PageId, src: &str) -> String {
@@ -1722,4 +1755,217 @@ fn idle_callbacks_requested_in_an_idle_period_wait_for_the_next() {
     let log = rec.console.borrow().clone();
     let runs: u32 = log[0].strip_prefix("log:runs ").unwrap().parse().unwrap();
     assert!((2..=8).contains(&runs), "{runs}");
+}
+
+/// A COOP `same-origin` document (origin `origin`) as the top-level document of `page`.
+fn coop_same_origin_state(t: &BrowserThread, page: PageId, origin: &str) -> Rc<frames::FrameHost> {
+    let host = t.browser.page(page).unwrap().frames.clone();
+    host.set_coop(loader::CoopState {
+        value: loader::CoopValue::SameOrigin,
+        origin: origin.to_owned(),
+        ..Default::default()
+    });
+    host
+}
+
+#[test]
+fn a_blob_of_another_origin_leaves_the_group_of_a_coop_document() {
+    // HTML "match COOP": a blob: document carries its creator's policy but is matched as a response
+    // from the blob's origin; a cross-origin blob does not match a same-origin COOP document.
+    let (t, _rec, page) = setup();
+    let host = coop_same_origin_state(&t, page, "https://a.test");
+    let creator = host.coop.borrow().clone();
+    let same = loader::blob_creator_coop("https://a.test", Some(&creator), "blob:https://a.test/1");
+    let other = loader::blob_creator_coop("https://b.test", Some(&creator), "blob:https://b.test/2");
+    assert!(!host.coop_requires_switch(&[same], false), "a same-origin blob of a COOP document keeps the group");
+    assert!(host.coop_requires_switch(&[other], false), "a cross-origin blob leaves the group");
+    // A blob whose creator is unknown or a frame has no policy: it leaves a COOP document's group.
+    let none = loader::blob_creator_coop("https://a.test", None, "blob:https://a.test/3");
+    assert!(host.coop_requires_switch(&[none], false));
+}
+
+#[test]
+fn a_javascript_result_keeps_the_coop_state_of_an_opaque_origin_document() {
+    // A CSP-sandboxed (opaque origin) COOP document replaced by a `javascript:` result keeps its
+    // policy and stays where it is: no commit of `unsafe-none`, no group switch.
+    let (mut t, _rec, page) = setup();
+    let host = coop_same_origin_state(&t, page, "null");
+    t.browser.begin_javascript_result(frames::FrameKey::from(page), "<p>result</p>".into()).unwrap();
+    t.run_until_idle(Some(Instant::now() + Duration::from_secs(2)));
+    assert_eq!(host.coop_value(), loader::CoopValue::SameOrigin);
+    assert_eq!(host.coop.borrow().origin, "null");
+    // The same for an ordinary origin.
+    let host = coop_same_origin_state(&t, page, "http://app.test");
+    t.browser.begin_javascript_result(frames::FrameKey::from(page), "<p>again</p>".into()).unwrap();
+    t.run_until_idle(Some(Instant::now() + Duration::from_secs(2)));
+    assert_eq!(host.coop_value(), loader::CoopValue::SameOrigin);
+    assert_eq!(host.coop.borrow().origin, "http://app.test");
+}
+
+#[test]
+fn profiler_is_exposed_but_needs_the_document_policy() {
+    let (t, _rec, page) = setup();
+    // JS Self-Profiling: the interface exists everywhere; constructing needs `Document-Policy: js-profiling`,
+    // which a document without the header (the initial about:blank) lacks.
+    let out = eval_string(
+        &t,
+        page,
+        "let name = 'none';
+         try { new Profiler({ sampleInterval: 10, maxBufferSize: 10 }); } catch (e) { name = e.name; }
+         let missing = 'none';
+         try { new Profiler({ sampleInterval: 10 }); } catch (e) { missing = e.name; }
+         [typeof Profiler, Profiler.length, Profiler.prototype instanceof EventTarget, name, missing].join(',')",
+    );
+    assert_eq!(out, "function,1,true,NotAllowedError,TypeError");
+}
+
+/// JS Self-Profiling shares one sampler with every frame of the thread. A cross-origin frame that runs a uniquely
+/// named busy function (from a message listener; from `unload`, `pagehide` and `visibilitychange` listeners that the
+/// parent's own `iframe.remove()` runs, whose promise job JavaScriptCore drains inside the parent's entry) leaves
+/// nothing in the parent's profile: no frame name or resource of it, not even to a `JSON.parse`, `Map`, `URL` or array
+/// iterator the page replaced before it touched `Profiler`, and no sample at all while it ran.
+#[test]
+fn a_cross_origin_frames_execution_is_invisible_to_a_profiler() {
+    let (mut t, _rec, page) = setup();
+    let loader = Rc::new(StaticLoader::default());
+    let child = "<script>
+        function foreignSecretFunction() { const end = Date.now() + 300; while (Date.now() < end); }
+        addEventListener('message', e => { foreignSecretFunction(); e.source.postMessage('done', '*'); });
+        const job = () => { Promise.resolve().then(foreignSecretFunction); };
+        addEventListener('unload', job);
+        addEventListener('pagehide', job);
+        document.addEventListener('visibilitychange', job);
+        </script>";
+    loader.insert("http://b.test/child.html", "text/html", child, Duration::ZERO);
+    loader.insert("http://a.test/", "text/html", "<iframe src='http://b.test/child.html'></iframe>", Duration::ZERO);
+    t.browser.set_loader(Some(loader));
+    goto(&mut t, page, "http://a.test/");
+    // What the loader does for a response with `Document-Policy: js-profiling`.
+    t.browser.page(page).unwrap().main_frame.page_dom.clone().unwrap().set_js_profiling(true);
+    // Everything the profiler's page-side code could call is replaced first, and told what it is given.
+    eval(
+        &t,
+        page,
+        r#"
+        window.seen = [];
+        const push = Array.prototype.push, join = Array.prototype.join, slice = Array.prototype.slice, map = Array.prototype.map;
+        const note = (what, v) => {
+            try {
+                const text = typeof v === 'string' ? v : Array.isArray(v) ? join.call(map.call(slice.call(v, 0, 8), x => String(x)), '|') : String(v);
+                push.call(seen, what + ':' + text);
+            } catch (e) {}
+        };
+        const wrap = (o, k) => { const f = o[k]; o[k] = function (...a) { note(k, a[0]); return f.apply(this, a); }; };
+        wrap(JSON, 'parse'); wrap(Map.prototype, 'set'); wrap(Map.prototype, 'get'); wrap(Set.prototype, 'add'); wrap(Array, 'from');
+        const OrigURL = URL;
+        self.URL = function (...a) { note('URL', a[0]); return new OrigURL(...a); };
+        self.URL.prototype = OrigURL.prototype;
+        const iter = Array.prototype[Symbol.iterator];
+        Array.prototype[Symbol.iterator] = function () { note('iter', this); return iter.call(this); };
+        window.profiler = new Profiler({ sampleInterval: 10, maxBufferSize: 100000 });
+        "#,
+    );
+    // A later task than the one that made the Profiler (the first one of a thread cannot sample its own task: the
+    // sampler knows the thread's script thread from the first entry after it was made), from a script with the
+    // document's origin (the helper's `test.js` belongs to no document, so its frames are not shown).
+    eval_as(
+        &t,
+        page,
+        "http://a.test/own.js",
+        r#"
+        window.result = 'running';
+        const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+        const spin = (ms) => { const end = performance.now() + ms; while (performance.now() < end); };
+        (async () => {
+            const frame = document.querySelector('iframe');
+            await sleep(30);
+            const ownFrom = performance.now(); spin(150); const ownTo = performance.now();
+            await sleep(30);
+            // The frame's message listener busy-loops in a task of its own.
+            const reply = new Promise(r => addEventListener('message', r, { once: true }));
+            const tPost = performance.now();
+            frame.contentWindow.postMessage('go', '*');
+            await reply;
+            const tReply = performance.now();
+            await sleep(30);
+            // Its unload, pagehide and visibilitychange listeners run inside this task; the promise jobs they queue run
+            // when this task's script returns, inside this realm's entry.
+            const tRemove = performance.now();
+            frame.remove();
+            const tEnd = performance.now();
+            await sleep(0);
+            const tAfter = performance.now();
+            await sleep(30);
+            const trace = await profiler.stop();
+            const all = JSON.stringify(trace) + '\n' + join.call(seen, '\n');
+            const leaked = all.match(/foreign\w*|Secret|b\.test/g);
+            const inside = (a, b) => trace.samples.filter(s => s.timestamp > a && s.timestamp < b).length;
+            window.result = JSON.stringify({
+                leaked: leaked && join.call(leaked, ','),
+                during_message: inside(tPost + 25, tReply - 25),
+                during_removal_jobs: inside(tEnd + 25, tAfter - 25),
+                own: inside(ownFrom - 1, ownTo + 1),
+                removal_window: tAfter - tEnd,
+                message_window: tReply - tPost,
+            });
+        })();
+        "#,
+    );
+    t.run_until_idle(Some(Instant::now() + Duration::from_secs(20)));
+    let result = eval_string(&t, page, "window.result");
+    let v: serde_json::Value = serde_json::from_str(&result).unwrap_or_else(|_| panic!("no result: {result}"));
+    assert_eq!(v["leaked"], serde_json::Value::Null, "{result}");
+    assert_eq!(v["during_message"], 0, "{result}");
+    assert_eq!(v["during_removal_jobs"], 0, "{result}");
+    assert!(v["own"].as_u64().unwrap() >= 1, "the parent's own spin is sampled: {result}");
+    assert!(v["message_window"].as_f64().unwrap() > 200.0, "the frame's busy loop ran inside the window: {result}");
+}
+
+/// A document that starts a `Profiler` and is navigated away from can never stop it: the sampler and the entry log
+/// (which every tab of the thread would pay for) go with the document, not with the next `Profiler`.
+#[test]
+fn a_profiler_left_running_by_a_navigation_stops_the_sampler() {
+    let (mut t, _rec, page) = setup();
+    let loader = Rc::new(StaticLoader::default());
+    loader.insert("http://a.test/", "text/html", "<p>a</p>", Duration::ZERO);
+    loader.insert("http://b.test/", "text/html", "<p>b</p>", Duration::ZERO);
+    t.browser.set_loader(Some(loader));
+    goto(&mut t, page, "http://a.test/");
+    assert!(!pyro_js::sampling_profiler_enabled() && !pyro_js::recording_entries(), "nothing starts before a Profiler");
+    // What the loader does for a response with `Document-Policy: js-profiling`: it only lets the document ask.
+    t.browser.page(page).unwrap().main_frame.page_dom.clone().unwrap().set_js_profiling(true);
+    assert!(!pyro_js::sampling_profiler_enabled(), "the policy alone starts nothing");
+    eval(&t, page, "window.profiler = new Profiler({ sampleInterval: 10, maxBufferSize: 100 });");
+    assert!(pyro_js::sampling_profiler_enabled() && pyro_js::recording_entries(), "a Profiler starts the sampler and the log");
+    goto(&mut t, page, "http://b.test/");
+    assert!(!pyro_js::sampling_profiler_enabled(), "the sampler stays on after its document went");
+    assert!(!pyro_js::recording_entries(), "entries are still logged after the document went");
+}
+
+/// `IdleDeadline.prototype.timeRemaining.call(deadline)` of another window's interface works on a deadline (the
+/// deadline is branded by the agent, not by one window's class), and on nothing else.
+#[test]
+fn another_windows_idle_deadline_method_works_on_a_deadline() {
+    let (mut t, rec, page) = setup();
+    let loader = Rc::new(StaticLoader::default());
+    loader.insert("http://a.test/", "text/html", "<iframe src='http://a.test/child'></iframe>", Duration::ZERO);
+    loader.insert("http://a.test/child", "text/html", "<p>child</p>", Duration::ZERO);
+    t.browser.set_loader(Some(loader));
+    goto(&mut t, page, "http://a.test/");
+    t.run_until_idle(Some(Instant::now() + Duration::from_secs(2)));
+    eval(
+        &t,
+        page,
+        "const other = document.querySelector('iframe').contentWindow;
+         requestIdleCallback(d => {
+             const here = d.timeRemaining();
+             const there = other.IdleDeadline.prototype.timeRemaining.call(d);
+             let bad = 'none';
+             try { other.IdleDeadline.prototype.timeRemaining.call({}); } catch (e) { bad = e.constructor.name; }
+             console.log(other.IdleDeadline !== IdleDeadline, Math.abs(here - there) < 5, there <= 50, bad,
+                 Object.getOwnPropertyDescriptor(window, 'IdleDeadline').get === undefined);
+         });",
+    );
+    t.run_until_idle(Some(Instant::now() + Duration::from_secs(5)));
+    assert_eq!(*rec.console.borrow(), ["log:true true true TypeError true"], "{:?}", rec.errors.borrow());
 }

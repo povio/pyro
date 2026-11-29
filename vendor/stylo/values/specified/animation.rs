@@ -895,6 +895,10 @@ pub enum TimelineRangeName {
     /// Represents the full range of the scroll container on which the view progress timeline is
     /// defined.
     Scroll,
+    /// pyro: the `auto` value of `timeline-trigger-active-range-start`/`-end` (no range of its
+    /// own: it follows the activation range).
+    #[css(skip)]
+    Auto,
 }
 
 impl TimelineRangeName {
@@ -918,7 +922,12 @@ fn parse_animation_range(
     context: &ParserContext,
     input: &mut Parser,
     default: LengthPercentage,
+    allow_auto: bool,
 ) -> Result<AnimationRangeValue, ParseError> {
+    if allow_auto && input.try_parse(|i| i.expect_ident_matching("auto")).is_ok() {
+        return Ok(AnimationRangeValue::auto(default));
+    }
+
     if input
         .try_parse(|i| i.expect_ident_matching("normal"))
         .is_ok()
@@ -942,7 +951,7 @@ pub type AnimationRangeStart = generics::GenericAnimationRangeStart<LengthPercen
 
 impl Parse for AnimationRangeStart {
     fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
-        parse_animation_range(context, input, LengthPercentage::zero_percent()).map(Self)
+        parse_animation_range(context, input, LengthPercentage::zero_percent(), false).map(Self)
     }
 }
 
@@ -951,6 +960,135 @@ pub type AnimationRangeEnd = generics::GenericAnimationRangeEnd<LengthPercentage
 
 impl Parse for AnimationRangeEnd {
     fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
-        parse_animation_range(context, input, LengthPercentage::hundred_percent()).map(Self)
+        parse_animation_range(context, input, LengthPercentage::hundred_percent(), false).map(Self)
     }
 }
+
+/// A specified value for `timeline-trigger-active-range-start`.
+pub type TriggerActiveRangeStart = generics::GenericTriggerActiveRangeStart<LengthPercentage>;
+
+impl Parse for TriggerActiveRangeStart {
+    fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
+        parse_animation_range(context, input, LengthPercentage::zero_percent(), true).map(Self)
+    }
+}
+
+/// A specified value for `timeline-trigger-active-range-end`.
+pub type TriggerActiveRangeEnd = generics::GenericTriggerActiveRangeEnd<LengthPercentage>;
+
+impl Parse for TriggerActiveRangeEnd {
+    fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
+        parse_animation_range(context, input, LengthPercentage::hundred_percent(), true).map(Self)
+    }
+}
+
+/// An `<animation-action>` of `animation-trigger`.
+///
+/// https://drafts.csswg.org/css-animations-2/#typedef-animation-action
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    MallocSizeOf,
+    Parse,
+    PartialEq,
+    SpecifiedValueInfo,
+    ToComputedValue,
+    ToCss,
+    ToResolvedValue,
+    ToShmem,
+    ToTyped,
+)]
+#[repr(u8)]
+pub enum AnimationTriggerAction {
+    /// Plays the animation (forwards), resuming a paused one.
+    Play,
+    /// Plays the animation once, never again after it finished.
+    PlayOnce,
+    /// Plays the animation forwards (reverses a backwards one).
+    PlayForwards,
+    /// Plays the animation backwards.
+    PlayBackwards,
+    /// Pauses the animation.
+    Pause,
+    /// Pauses the animation and resets it to its start.
+    Reset,
+    /// Plays the animation again from its start.
+    Replay,
+}
+
+/// A value for `<single-animation-trigger>`: `none | <dashed-ident> <animation-action>{1,2}`
+/// (the trigger's name, the action of entering its range and the action of leaving it).
+///
+/// https://drafts.csswg.org/css-animations-2/#animation-trigger
+#[derive(
+    Clone,
+    Debug,
+    MallocSizeOf,
+    PartialEq,
+    SpecifiedValueInfo,
+    ToComputedValue,
+    ToResolvedValue,
+    ToShmem,
+)]
+#[repr(u8)]
+pub enum AnimationTrigger {
+    /// The animation is not attached to a trigger.
+    None,
+    /// A trigger and the action of its range being entered (leaving it does nothing).
+    Trigger(DashedIdent, AnimationTriggerAction),
+    /// A trigger, the action of entering its range and the action of leaving it.
+    TriggerPair(DashedIdent, AnimationTriggerAction, AnimationTriggerAction),
+}
+
+impl AnimationTrigger {
+    /// Returns the `none` value.
+    pub fn none() -> Self {
+        Self::None
+    }
+
+    /// Returns true if it is `none`.
+    pub fn is_none(&self) -> bool {
+        matches!(*self, Self::None)
+    }
+}
+
+impl Parse for AnimationTrigger {
+    fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
+        if input.try_parse(|i| i.expect_ident_matching("none")).is_ok() {
+            return Ok(Self::None);
+        }
+        let name = DashedIdent::parse(context, input)?;
+        let enter = AnimationTriggerAction::parse(input)?;
+        match input.try_parse(|i| AnimationTriggerAction::parse(i)) {
+            Ok(exit) => Ok(Self::TriggerPair(name, enter, exit)),
+            Err(_) => Ok(Self::Trigger(name, enter)),
+        }
+    }
+}
+
+impl ToCss for AnimationTrigger {
+    fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
+    where
+        W: Write,
+    {
+        match *self {
+            Self::None => dest.write_str("none"),
+            Self::Trigger(ref name, ref enter) => {
+                name.to_css(dest)?;
+                dest.write_char(' ')?;
+                enter.to_css(dest)
+            },
+            Self::TriggerPair(ref name, ref enter, ref exit) => {
+                name.to_css(dest)?;
+                dest.write_char(' ')?;
+                enter.to_css(dest)?;
+                dest.write_char(' ')?;
+                exit.to_css(dest)
+            },
+        }
+    }
+}
+
+impl ToTyped for AnimationTrigger {}

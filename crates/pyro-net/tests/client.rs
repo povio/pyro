@@ -175,6 +175,24 @@ fn start_server() -> Server {
                             b"ok",
                         ),
                         (_, "/cookie") => respond(&mut stream, "200 OK", &[], hv("cookie").as_bytes()),
+                        // Clear-Site-Data: a response that also sets a cookie, a redirect that carries the header
+                        // (only the final response counts) and a redirect to the clearing response.
+                        (_, "/csd") => respond(
+                            &mut stream,
+                            "200 OK",
+                            &[("Set-Cookie", "sid=1; Path=/".into()), ("Clear-Site-Data", "\"cookies\", \"storage\"".into())],
+                            b"ok",
+                        ),
+                        (_, "/csd-bare") => {
+                            respond(&mut stream, "200 OK", &[("Clear-Site-Data", "\"cookies\", \"storage\"".into())], b"ok")
+                        }
+                        (_, "/csd-redirect") => respond(
+                            &mut stream,
+                            "302 Found",
+                            &[("Location", "/plain".into()), ("Clear-Site-Data", "\"cookies\", \"storage\"".into())],
+                            b"",
+                        ),
+                        (_, "/to-csd") => respond(&mut stream, "302 Found", &[("Location", "/csd".into())], b""),
                         (_, "/no-referrer-redirect") => respond(
                             &mut stream,
                             "302 Found",
@@ -1094,6 +1112,79 @@ fn a_version_1_certificate_loads_when_errors_are_ignored() {
     assert_eq!((k, b, e), (vec!["response 200".to_owned(), "finished".to_owned()], b"secure".to_vec(), None));
 }
 
+/// A plain-HTTP server that answers the first request of every connection with `response` as it stands.
+fn start_raw_server(response: &'static [u8]) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                let _ = stream.write_all(response);
+            });
+        }
+    });
+    port
+}
+
+/// Fetch "header value" forbids only NUL, LF and CR in a response's header value, and Chromium takes every other
+/// byte (WPT fetch/api/headers/header-values, xhr/getallresponseheaders): the vendored httparse accepts C0 controls
+/// and DEL in a response value. NUL, CR and LF must still fail the response, as must a control byte in a header name.
+#[test]
+fn response_header_values_keep_control_bytes_but_not_nul_cr_lf() {
+    let c = NetClient::new(NetConfig::default()).unwrap();
+    let get = |response: &'static [u8]| {
+        let port = start_raw_server(response);
+        let url = Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
+        collect(&c, Request::get(url, Destination::Fetch))
+    };
+
+    let (k, head, body, e) = get(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nX-A: \x0b\x0c\r\nX-B: a\x01b\x1fc\x7fd\r\nX-C: \x01\r\n\r\nok");
+    assert_eq!((k, e, body), (vec!["response 200".to_owned(), "finished".to_owned()], None, b"ok".to_vec()));
+    let head = head.unwrap();
+    // Only HTTP whitespace is trimmed, so a leading or trailing control byte survives.
+    assert_eq!(head.headers.get("x-a").unwrap().as_bytes(), b"\x0b\x0c");
+    assert_eq!(head.headers.get("x-b").unwrap().as_bytes(), b"a\x01b\x1fc\x7fd");
+    assert_eq!(head.headers.get("x-c").unwrap().as_bytes(), b"\x01");
+
+    // NUL, a bare CR and a CR or LF in the name are still network errors.
+    for response in [
+        &b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nX-A: a\0b\r\n\r\n"[..],
+        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nX-A: \0\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nX-A: a\rb\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nX\x01A: a\r\n\r\n",
+    ] {
+        let (_, _, _, e) = get(Box::leak(response.to_vec().into_boxed_slice()));
+        assert!(e.is_some(), "{:?} must fail", String::from_utf8_lossy(response));
+    }
+}
+
+/// hyper's default stops a response head at 100 headers; Chromium has no such limit and WPT
+/// fetch/api/headers/header-values reads 254 echoed headers.
+#[test]
+fn a_response_may_carry_more_than_a_hundred_headers() {
+    let mut head = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n".to_vec();
+    for i in 0..300 {
+        head.extend_from_slice(format!("X-H{i}: v{i}\r\n").as_bytes());
+    }
+    head.extend_from_slice(b"\r\n");
+    let port = start_raw_server(Box::leak(head.into_boxed_slice()));
+    let c = NetClient::new(NetConfig::default()).unwrap();
+    let url = Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
+    let (k, head, _, e) = collect(&c, Request::get(url, Destination::Fetch));
+    assert_eq!((k, e), (vec!["response 200".to_owned(), "finished".to_owned()], None));
+    let head = head.unwrap();
+    assert_eq!(head.headers.get("x-h299").unwrap().as_bytes(), b"v299");
+    assert_eq!(head.headers.len(), 301);
+}
+
 fn header_lines(c: &NetClient, req: Request) -> Vec<String> {
     let (_, _, b, e) = collect(c, req);
     assert_eq!(e, None);
@@ -1494,4 +1585,107 @@ fn a_decision_made_inside_paused_never_calls_the_sink_inside_fetch() {
     let (k, _, b, _) = collect(&c, skipped);
     assert_eq!((k, b), (vec!["response 200".to_owned(), "finished".to_owned()], b"hello".to_vec()));
     assert_eq!(interceptor.paused_on.lock().unwrap().len(), 1);
+}
+
+/// Clear-Site-Data (`"cookies"`, `"storage"`) takes effect on a real navigation's response (also for the cookie
+/// that very response sets) and on nothing else: a speculation prefetch, a cross-site subresource and a redirect
+/// hop leave the cookies and call no storage sink.
+mod clear_site_data {
+    use super::*;
+
+    fn client_with_sink(s: &Server) -> (NetClient, Arc<Mutex<Vec<String>>>) {
+        let c = NetClient::new(NetConfig::default()).unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let seen = calls.clone();
+        c.set_clear_storage_sink(Some(Arc::new(move |origin: &str| seen.lock().unwrap().push(origin.to_owned()))));
+        c.cookies().lock().unwrap().set_from_header(&url(s, "/"), "a=1; Path=/", pyro_net::cookies::Access::Http, pyro_net::cookies::now_secs());
+        (c, calls)
+    }
+
+    fn jar(c: &NetClient, s: &Server) -> String {
+        c.cookies().lock().unwrap().header_for(&url(s, "/"), pyro_net::cookies::SiteContext::SameSite, pyro_net::cookies::now_secs()).unwrap_or_default()
+    }
+
+    #[test]
+    fn a_navigation_clears_cookies_including_its_own_and_calls_the_storage_sink() {
+        let s = start_server();
+        let (c, calls) = client_with_sink(&s);
+        let (_, _, _, e) = collect(&c, Request::get(url(&s, "/csd"), Destination::Document));
+        assert_eq!(e, None);
+        assert_eq!(jar(&c, &s), "", "the cookie of the same response goes too");
+        assert_eq!(*calls.lock().unwrap(), [format!("http://127.0.0.1:{}", s.port)]);
+    }
+
+    #[test]
+    fn only_the_final_hop_of_a_redirect_counts() {
+        let s = start_server();
+        let (c, calls) = client_with_sink(&s);
+        collect(&c, Request::get(url(&s, "/csd-redirect"), Destination::Document));
+        assert_eq!(jar(&c, &s), "a=1");
+        assert!(calls.lock().unwrap().is_empty());
+        collect(&c, Request::get(url(&s, "/to-csd"), Destination::Document));
+        assert_eq!(jar(&c, &s), "");
+        assert_eq!(calls.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_speculation_prefetch_clears_nothing() {
+        let s = start_server();
+        for cross_site in [true, false] {
+            let (c, calls) = client_with_sink(&s);
+            let mut r = Request::get(url(&s, "/csd-bare"), Destination::Document);
+            r.headers.insert("sec-purpose", "prefetch".parse().unwrap());
+            r.cross_site_prefetch = cross_site;
+            let (_, _, _, e) = collect(&c, r);
+            assert_eq!(e, None);
+            assert_eq!(jar(&c, &s), "a=1", "cross_site_prefetch={cross_site}");
+            assert!(calls.lock().unwrap().is_empty(), "cross_site_prefetch={cross_site}");
+        }
+    }
+
+    #[test]
+    fn a_cross_site_subresource_clears_no_unpartitioned_data() {
+        let s = start_server();
+        let (c, calls) = client_with_sink(&s);
+        let mut r = Request::get(url(&s, "/csd-bare"), Destination::Fetch);
+        r.mode = RequestMode::NoCors;
+        r.credentials = Credentials::Include;
+        r.origin = Some("http://other.test".into());
+        r.top_level_site = Some("http://other.test".into());
+        let (_, _, _, e) = collect(&c, r);
+        assert_eq!(e, None);
+        assert_eq!(jar(&c, &s), "a=1");
+        assert!(calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_same_site_initiator_and_a_cross_site_ancestor_under_the_same_top_level_site_are_first_party() {
+        // Chrome clears (response origin, top-level site): the initiator's origin and the ancestor bit do not matter.
+        let s = start_server();
+        for (origin, ancestor) in [("http://localhost:1", false), ("http://other.test", true)] {
+            let (c, calls) = client_with_sink(&s);
+            let mut r = Request::get(url(&s, "/csd-bare"), Destination::Fetch);
+            r.mode = RequestMode::NoCors;
+            r.credentials = Credentials::Include;
+            r.origin = Some(origin.into());
+            r.top_level_site = pyro_net::cookies::partition_key(&url(&s, "/"));
+            r.cross_site_ancestor = ancestor;
+            let (_, _, _, e) = collect(&c, r);
+            assert_eq!(e, None);
+            assert_eq!(jar(&c, &s), "", "{origin} {ancestor}");
+            assert_eq!(calls.lock().unwrap().len(), 1, "{origin} {ancestor}");
+        }
+    }
+
+    #[test]
+    fn a_credentialless_request_does_not_reach_the_contexts_storage() {
+        let s = start_server();
+        let (c, calls) = client_with_sink(&s);
+        let mut r = Request::get(url(&s, "/csd-bare"), Destination::Document);
+        r.defaults.ephemeral_cookies = Some(pyro_net::cookies::EphemeralCookies::default());
+        let (_, _, _, e) = collect(&c, r);
+        assert_eq!(e, None);
+        assert_eq!(jar(&c, &s), "a=1", "the persistent jar is not the request's");
+        assert!(calls.lock().unwrap().is_empty());
+    }
 }

@@ -50,6 +50,7 @@ where
         "CSSTransition",
         "ScrollTimeline",
         "ViewTimeline",
+        "TimelineTrigger",
     );
 }
 
@@ -217,6 +218,22 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
             .map_or_else(|| s.null(), |v| s.string(&v)))
     })?;
     natives.set_atom("keyframeValue", keyframe_value.value())?;
+    // `computedList(el, property)`: the engine's computed value of `property` as the style system
+    // writes it (a transform list as its functions: `translate(25%)`, `translateZ(0px)`, which
+    // `getComputedStyle` turns into a matrix), what `commitStyles()` of an animated `transform`
+    // writes (css-transforms-1 "Interpolation of transform functions"); `null` when it has none.
+    let computed_list = s.function("computedList", |s, _, args| {
+        let page = page_of(s)?;
+        let Some(el) = crate::node::opt_node_arg(s, args.get(0), "computedList")? else { return Ok(s.null()) };
+        let name = crate::util::dom_string(args.get(1))?;
+        crate::animation_events::observe(&page, el);
+        let (Ok(layout), Ok(dom)) = (page.layout.try_borrow(), page.dom.try_borrow()) else { return Ok(s.null()) };
+        Ok(match layout.typed_computed_value(&dom, el, &name) {
+            Some(v) if !v.is_empty() => s.string(&v),
+            _ => s.null(),
+        })
+    })?;
+    natives.set_atom("computedList", computed_list.value())?;
     let valid_pseudo = s.function("validViewPseudo", |s, _, args| {
         let text = args.get(0).to_string()?;
         Ok(s.boolean(text.len() <= 4096 && matches!(pyro_dom::stylo::parse_pseudo_arg(&text), pyro_dom::stylo::PseudoArg::Pseudo(_))))
@@ -304,7 +321,7 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
 /// holdTime, playbackRate, timeline origin, delay, endDelay, fill,
 /// iterationStart, iterations, duration, direction, easing, composite, gone
 /// (1: shows nothing), pseudo-element, scroll timeline, keyframes replaced (1: script replaced a
-/// CSS run's own keyframes)]`, keyframes as `[offset, easing, composite, declarations]` each.
+/// CSS run's own keyframes), iteration composite (1: `accumulate`)]`, keyframes as `[offset, easing, composite, declarations]` each.
 fn reported(s: &Scope<'_>, o: Object<'_>) -> JsResult<crate::animation_frame::ReportedState> {
     let at = |i: u32| o.get_index(i);
     let num = |i: u32| -> JsResult<f64> { at(i)?.to_number() };
@@ -375,6 +392,7 @@ fn reported(s: &Scope<'_>, o: Object<'_>) -> JsResult<crate::animation_frame::Re
             }
         },
         replaced_keyframes: !at(19)?.is_nullish() && num(19)? != 0.0,
+        iteration_accumulate: !at(20)?.is_nullish() && num(20)? != 0.0,
     })
 }
 
@@ -438,9 +456,16 @@ fn with_css_runs<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Option<Objec
                     None => s.null(),
                 },
                 match &run.trigger {
-                    Some((actions, source, decl)) => s
-                        .array(&[s.string(actions), crate::node::wrap_node(s, page, *source)?.value(), s.string(decl)])?
-                        .value(),
+                    Some((actions, resolved, paused)) => {
+                        let (source, decl) = match resolved {
+                            Some((source, decl)) => {
+                                let items: Vec<_> = decl.iter().map(|item| s.string(item)).collect();
+                                (crate::node::wrap_node(s, page, *source)?.value(), s.array(&items)?.value())
+                            }
+                            None => (s.null(), s.null()),
+                        };
+                        s.array(&[s.string(actions), source, decl, s.boolean(*paused)])?.value()
+                    }
                     None => s.null(),
                 },
                 s.string(&run.keyframe_easing),

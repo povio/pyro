@@ -4,6 +4,8 @@
   'use strict';
   const frames = new WeakMap(),
     colors = new WeakMap();
+  const jsonStringify = JSON.stringify,
+    jsonParse = JSON.parse;
   const U8 = Uint8Array,
     DE = DOMException,
     Rect = DOMRectReadOnly;
@@ -121,6 +123,10 @@
     if (!formats.has(f)) throw new TypeError('Unknown video pixel format.');
     return f;
   }
+  // "I420AP10": layout, optional alpha plane, optional bit depth. Deeper formats store each sample as a
+  // little-endian 16-bit word with the value in the low bits.
+  const depthOf = (f) => (f.endsWith('P10') ? 10 : f.endsWith('P12') ? 12 : 8);
+  const hasAlpha = (f) => f.replace(/P1[02]$/, '').endsWith('A');
   function planes(f) {
     if (rgb.has(f)) return [[1, 1, 4]];
     if (f === 'NV12')
@@ -128,15 +134,15 @@
         [1, 1, 1],
         [2, 2, 2]
       ];
-    if (f.includes('P')) unsupported(); // High-bit-depth planes.
+    const b = depthOf(f) > 8 ? 2 : 1;
     const x = f.startsWith('I444') ? 1 : 2,
       y = f.startsWith('I420') ? 2 : 1;
     const p = [
-      [1, 1, 1],
-      [x, y, 1],
-      [x, y, 1]
+      [1, 1, b],
+      [x, y, b],
+      [x, y, b]
     ];
-    if (f.endsWith('A')) p.push([1, 1, 1]);
+    if (hasAlpha(f)) p.push([1, 1, b]);
     return p;
   }
   function layoutOf(format, w, h, provided) {
@@ -175,9 +181,11 @@
   }
   function colorInfo(format, supplied) {
     const packed = rgb.has(format);
+    // A high-bit-depth buffer with no colour space is drawn with the BT.709 matrix only (WPT
+    // videoFrame-drawImage-hbd: its YUV is the RGB's BT.709 matrix conversion, expected back unchanged).
     const defaults = {
       primaries: 'bt709',
-      transfer: packed ? 'iec61966-2-1' : 'bt709',
+      transfer: packed || depthOf(format) > 8 ? 'iec61966-2-1' : 'bt709',
       matrix: packed ? 'rgb' : 'bt709',
       fullRange: packed
     };
@@ -289,23 +297,26 @@
     const [kr, kb] = coeffs;
     const [sx, sy] = planes(format)[1],
       nv = format === 'NV12',
-      alpha = format.endsWith('A');
+      alpha = hasAlpha(format);
+    // Deeper samples are scaled to the 8-bit range the conversion below works in.
+    const bits = depthOf(format), wide = bits > 8, down = 1 << (bits - 8), top = (1 << bits) - 1;
     const yOffset = color.fullRange ? 0 : 16;
     const yScale = color.fullRange ? 255 : 219,
       uvScale = color.fullRange ? 255 : 224;
-    const at = (p, x, y) => layout[p].offset + y * layout[p].stride + x;
+    const at = (p, x, y) => layout[p].offset + y * layout[p].stride + x * (wide ? 2 : 1);
+    const sample = (pos) => (wide ? (data[pos] | (data[pos + 1] << 8)) / down : data[pos]);
     return (x, y) => {
       const xx = Math.floor(x / sx),
         yy = Math.floor(y / sy);
       const uPos = at(1, xx * (nv ? 2 : 1), yy),
         vPos = nv ? uPos + 1 : at(2, xx, yy);
-      const Y = (data[at(0, x, y)] - yOffset) / yScale;
-      const r = Y + (2 * (1 - kr) * (data[vPos] - 128)) / uvScale;
-      const b = Y + (2 * (1 - kb) * (data[uPos] - 128)) / uvScale;
+      const Y = (sample(at(0, x, y)) - yOffset) / yScale;
+      const r = Y + (2 * (1 - kr) * (sample(vPos) - 128)) / uvScale;
+      const b = Y + (2 * (1 - kb) * (sample(uPos) - 128)) / uvScale;
       pixel[0] = 255 * r;
       pixel[1] = (255 * (Y - kr * r - kb * b)) / (1 - kr - kb);
       pixel[2] = 255 * b;
-      pixel[3] = alpha ? data[at(3, x, y)] : 255;
+      pixel[3] = alpha ? (wide ? ((data[at(3, x, y)] | (data[at(3, x, y) + 1] << 8)) * 255) / top : data[at(3, x, y)]) : 255;
     };
   }
   const sdrCurves = new Map();
@@ -361,7 +372,7 @@
         to[k] = byte(pixel[bgr ? 2 : 0]);
         to[k + 1] = byte(pixel[1]);
         to[k + 2] = byte(pixel[bgr ? 0 : 2]);
-        to[k + 3] = opaque ? 255 : pixel[3];
+        to[k + 3] = opaque ? 255 : byte(pixel[3]);
       }
     }
   }
@@ -470,6 +481,10 @@
   class VideoFrame {
     constructor(source, init = {}, privateToken) {
       init = dictionary(init);
+      // A CSSImageValue is a valid image source whose origin-clean flag is always false (its url() is
+      // fetched without CORS), so a VideoFrame can never be made from it.
+      if (privateToken !== decoderOwned && typeof globalThis.CSSImageValue === 'function' && source instanceof globalThis.CSSImageValue)
+        throw new DE('CSSImageValues are always cross-origin tainted.', 'SecurityError');
       if (privateToken !== decoderOwned && !frames.has(source) && limits.isCanvasSource(source)) {
         fromCanvas(this, source, canvasInit(init));
         return;
@@ -480,7 +495,7 @@
         s = { ...requireLive(source) };
         if (init.alpha !== undefined && enumValue(init.alpha, ['keep', 'discard']) === 'discard') {
           if (rgb.has(s.format)) s.format = s.format.slice(0, 3) + 'X';
-          else if (s.format.endsWith('A')) s.format = s.format.slice(0, -1);
+          else if (hasAlpha(s.format)) s.format = s.format.replace(/A(P1[02])?$/, '$1');
         }
       } else {
         const bytes = view(source),
@@ -722,5 +737,35 @@
     return {__proto__: null, data, kind, stride, offset, width: rect.width, height: rect.height,
             rotation: s.rotation, flip: s.flip, timestamp: s.timestamp, duration: s.duration};
   }
-  return { VideoFrame, VideoColorSpace, canvasSource, decodedImage, encoderFrame };
+  // Structured serialization across realms and VMs (structured_clone.rs `FrameResource`): a live frame's state
+  // as [JSON metadata, bytes], or null when `o` is not a frame of this realm. `probe` only answers whether it is
+  // one (still DataCloneError when closed); 'close' closes it.
+  function exportFrame(o, probe) {
+    const s = frames.get(o);
+    if (!s) return null;
+    if (probe === 'close') {
+      if (s.data) VideoFrame.prototype.close.call(o);
+      return true;
+    }
+    if (!s.data) throw new DE('A VideoFrame is closed and could not be cloned', 'DataCloneError');
+    if (probe) return true;
+    const meta = {
+      format: s.format, width: s.width, height: s.height, layout: s.layout, rect: s.rect,
+      displayW: s.displayW, displayH: s.displayH, rotation: s.rotation, flip: s.flip,
+      timestamp: s.timestamp, duration: s.duration, color: s.color.toJSON()
+    };
+    return [jsonStringify(meta), s.data];
+  }
+  // The frame of an exported state, in this realm; the bytes are its own.
+  function importFrame(json, data) {
+    const m = jsonParse(json);
+    const frame = Object.create(VideoFrame.prototype);
+    frames.set(frame, {
+      data, imageLease: null, format: m.format, width: m.width, height: m.height, layout: m.layout, rect: m.rect,
+      displayW: m.displayW, displayH: m.displayH, rotation: m.rotation, flip: m.flip, timestamp: m.timestamp,
+      duration: m.duration, ...colorInfo(m.format, m.color)
+    });
+    return frame;
+  }
+  return { VideoFrame, VideoColorSpace, canvasSource, decodedImage, encoderFrame, exportFrame, importFrame };
 });

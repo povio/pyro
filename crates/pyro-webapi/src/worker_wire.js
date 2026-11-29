@@ -24,15 +24,18 @@
 // if detached), `host(value, 9)` detaches it and `host(index, 10)` makes the
 // one of a decoded 'C' tree. For WebCodecs resources, host(value, 11) stores
 // the immutable slots and returns their index, and host(index, 12) restores
-// a 'Q' record in the receiving realm. `host(value, 0)` also describes a
+// a 'Q' record in the receiving realm; host(frame, 19) stores a VideoFrame's
+// state the same way, and host(value, 8) is 'V' for a live one. `host(value, 0)` also describes a
 // FileSystemHandle as ['O', index] (the locator travels beside the text);
 // `host(index, 18)` makes the handle of a decoded 'O' tree (DataCloneError
-// unless the receiver is a secure context of the handle's origin).
+// unless the receiver is a secure context of the handle's origin). host(bytes, 23) stores the bytes of a
+// WebAssembly.Module (an 'M' record), host(index, 12) then answering an ArrayBuffer of them
+// that `wasmModules.make` (install.js) compiles in the receiving realm.
 // Blob bytes travel beside the text, shared, not copied. Transferred
 // MessagePorts travel beside it too: `encode` returns them in transfer-list
 // order, then the ports of the transferred streams, with the count of the
 // former; the caller detaches them, and `decode` receives their new ports.
-((fail, host, DOMExceptionC) => {
+((fail, host, DOMExceptionC, wasmModules) => {
     const O = Object, A = Array, M = Map, S = Set, D = Date, R = RegExp;
     const AB = ArrayBuffer, DV = DataView, U8 = Uint8Array, TE = TypeError;
     const errors = {Error, EvalError, RangeError, ReferenceError, SyntaxError, TypeError, URIError};
@@ -198,6 +201,15 @@
             if (resource !== undefined) return '["Q",' + resource + ']';
             const kind = call(objectTag, source);
             switch (kind) {
+                // A WebAssembly.Module: the bytes it was made from travel with the sender's agent
+                // cluster (host(bytes, 23)); a receiver of another cluster cannot deserialize it.
+                case '[object WebAssembly.Module]': {
+                    let moduleBytes = wasmModules === undefined ? undefined : wasmModules.bytesOf(source);
+                    // (A module of the poster's realm, when this runs in the receiver's.)
+                    if (moduleBytes === undefined) moduleBytes = host(source, 24);
+                    if (moduleBytes === undefined) fail('Object type is not supported');
+                    return '["M",' + host(moduleBytes, 23) + ']';
+                }
                 case '[object DOMPoint]': case '[object DOMPointReadOnly]':
                 case '[object DOMRect]': case '[object DOMRectReadOnly]':
                 case '[object DOMMatrix]': case '[object DOMMatrixReadOnly]': case '[object DOMQuad]': {
@@ -211,6 +223,12 @@
                     // Encode the pixel view through the graph so a separately
                     // listed reference to image.data retains its identity.
                     return '["I",' + parts[0] + ',' + parts[1] + ',' + stringify(parts[3]) + ',' + node(parts[2]) + ']';
+                }
+                case '[object VideoFrame]': {
+                    // Plain script state: its pixels travel beside the text like other WebCodecs resources.
+                    const index = host(source, 19);
+                    if (index === undefined) fail('Object type is not supported');
+                    return '["Q",' + index + ']';
                 }
                 case '[object Date]': return '["d",' + node(call(dateTime, source)) + ']';
                 case '[object RegExp]':
@@ -283,6 +301,7 @@
         for (let i = 0; i < ports.length; ++i) host(ports[i], 4);
         for (let i = 0; i < streams.length; ++i) host(streams[i], 5);
         for (let i = 0; i < resources.length; ++i) {
+            // A frame is probed for being open by host(.., 8) itself.
             if (host(resources[i], 8) === 'A' && !call(mapHas, memory, [resources[i]])) {
                 // Even a frame only in the transfer list must be readable in
                 // the destination agent cluster when deserializing the message.
@@ -381,6 +400,10 @@
                 case 'C': return remember(id, host(tree[1], 10));
                 case 'O': return remember(id, host(tree[1], 18));
                 case 'Q': return remember(id, host(tree[1], 12));
+                case 'M': {
+                    if (wasmModules === undefined) fail('Object type is not supported');
+                    return remember(id, wasmModules.make(host(tree[1], 12)));
+                }
                 case 'I': return remember(id, host(tree, 14, node(tree[4])));
                 case 'S': {
                     const streamPorts = [ports[tree[2]]];

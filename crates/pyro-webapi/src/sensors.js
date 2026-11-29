@@ -202,10 +202,13 @@
     }
   }
   for (const name of ['reading', 'activate', 'error']) {
-    defineProperty(Sensor.prototype, `on${name}`, {
-      get() { return need(this, `on${name}`).handlers[name] ?? null; },
-      set(f) {
-        const st = need(this, `on${name}`);
+    // Accessors written as object-literal members with a computed key, so the getter and setter are named
+    // `get onreading` / `set onreading` as WebIDL requires (`get() {}` would be named "get").
+    const key = `on${name}`;
+    const accessors = {
+      get [key]() { return need(this, key).handlers[name] ?? null; },
+      set [key](f) {
+        const st = need(this, key);
         const old = st.handlers[name];
         if (old) apply(removeListener, this, [name, old]);
         if (typeof f === 'function' || (f !== null && typeof f === 'object')) {
@@ -215,8 +218,9 @@
           st.handlers[name] = null;
         }
       },
-      configurable: true,
-    });
+    };
+    const { get, set } = O.getOwnPropertyDescriptor(accessors, key);
+    defineProperty(Sensor.prototype, key, { get, set, configurable: true });
   }
 
   // Makes the state of a sensor object. `constructing` is armed by the subclass constructor just before

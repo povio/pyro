@@ -49,14 +49,21 @@ enum Longhand {
     TransitionDelay,
     TransitionTimingFunction,
     TransitionBehavior,
-    /// pyro: `animation-trigger` and `timeline-trigger` (CSS Animations 2, Web Animations 2
-    /// triggers): items kept as written (Stylo does not parse them).
+    /// pyro: the trigger properties (CSS Animations 2 triggers): `animation-trigger`, the
+    /// longhands of `timeline-trigger` and `trigger-scope`. Their lists are the computed values
+    /// of the element's style (Stylo parses and cascades them: `needs_element` below).
     AnimationTrigger,
-    TimelineTrigger,
+    TimelineTriggerName,
+    TimelineTriggerSource,
+    TimelineTriggerActivationRangeStart,
+    TimelineTriggerActivationRangeEnd,
+    TimelineTriggerActiveRangeStart,
+    TimelineTriggerActiveRangeEnd,
+    TriggerScope,
 }
 
 impl Longhand {
-    const ALL: [Longhand; 16] = [
+    const ALL: [Longhand; 22] = [
         Longhand::AnimationName,
         Longhand::AnimationDuration,
         Longhand::AnimationDelay,
@@ -72,7 +79,13 @@ impl Longhand {
         Longhand::TransitionTimingFunction,
         Longhand::TransitionBehavior,
         Longhand::AnimationTrigger,
-        Longhand::TimelineTrigger,
+        Longhand::TimelineTriggerName,
+        Longhand::TimelineTriggerSource,
+        Longhand::TimelineTriggerActivationRangeStart,
+        Longhand::TimelineTriggerActivationRangeEnd,
+        Longhand::TimelineTriggerActiveRangeStart,
+        Longhand::TimelineTriggerActiveRangeEnd,
+        Longhand::TriggerScope,
     ];
 
     fn name(self) -> &'static str {
@@ -92,8 +105,19 @@ impl Longhand {
             Longhand::TransitionTimingFunction => "transition-timing-function",
             Longhand::TransitionBehavior => "transition-behavior",
             Longhand::AnimationTrigger => "animation-trigger",
-            Longhand::TimelineTrigger => "timeline-trigger",
+            Longhand::TimelineTriggerName => "timeline-trigger-name",
+            Longhand::TimelineTriggerSource => "timeline-trigger-source",
+            Longhand::TimelineTriggerActivationRangeStart => "timeline-trigger-activation-range-start",
+            Longhand::TimelineTriggerActivationRangeEnd => "timeline-trigger-activation-range-end",
+            Longhand::TimelineTriggerActiveRangeStart => "timeline-trigger-active-range-start",
+            Longhand::TimelineTriggerActiveRangeEnd => "timeline-trigger-active-range-end",
+            Longhand::TriggerScope => "trigger-scope",
         }
+    }
+
+    /// Whether it is one of the trigger properties.
+    fn is_trigger(self) -> bool {
+        (self as usize) >= (Longhand::AnimationTrigger as usize)
     }
 
     fn by_name(name: &str) -> Option<Longhand> {
@@ -115,7 +139,10 @@ impl Longhand {
             Longhand::AnimationPlayState => "running",
             Longhand::AnimationComposition => "replace",
             Longhand::TransitionProperty => "all",
-            Longhand::AnimationTrigger | Longhand::TimelineTrigger => "none",
+            Longhand::AnimationTrigger | Longhand::TimelineTriggerName | Longhand::TriggerScope => "none",
+            Longhand::TimelineTriggerSource => "auto",
+            Longhand::TimelineTriggerActivationRangeStart | Longhand::TimelineTriggerActivationRangeEnd => "normal",
+            Longhand::TimelineTriggerActiveRangeStart | Longhand::TimelineTriggerActiveRangeEnd => "auto",
         }
     }
 }
@@ -137,9 +164,22 @@ fn longhands_of(property: &str) -> Option<&'static [Longhand]> {
     ];
     const TRANSITION: [Longhand; 5] =
         [TransitionProperty, TransitionDuration, TransitionTimingFunction, TransitionDelay, TransitionBehavior];
+    const TIMELINE_TRIGGER: [Longhand; 6] = [
+        TimelineTriggerName,
+        TimelineTriggerSource,
+        TimelineTriggerActivationRangeStart,
+        TimelineTriggerActivationRangeEnd,
+        TimelineTriggerActiveRangeStart,
+        TimelineTriggerActiveRangeEnd,
+    ];
+    const ACTIVATION_RANGE: [Longhand; 2] = [TimelineTriggerActivationRangeStart, TimelineTriggerActivationRangeEnd];
+    const ACTIVE_RANGE: [Longhand; 2] = [TimelineTriggerActiveRangeStart, TimelineTriggerActiveRangeEnd];
     Some(match property {
         "animation" => &ANIMATION,
         "transition" => &TRANSITION,
+        "timeline-trigger" => &TIMELINE_TRIGGER,
+        "timeline-trigger-activation-range" => &ACTIVATION_RANGE,
+        "timeline-trigger-active-range" => &ACTIVE_RANGE,
         name => {
             let i = Longhand::ALL.iter().position(|l| l.name() == name)?;
             std::slice::from_ref(&Longhand::ALL[i])
@@ -333,6 +373,12 @@ pub struct TimingRules {
     keyframes: FxHashSet<String>,
     /// The longhands each `@keyframes` rule declares, by name.
     keyframe_longhands: rustc_hash::FxHashMap<String, FxHashSet<&'static str>>,
+    /// The trees (the document, or a shadow root) whose sheets define each `@keyframes` name
+    /// (`parse_scoped`): a name is tree-scoped (css-scoping-1 § 3.3), seen by the rules of its
+    /// own tree and of the trees inside it. A name of an unscoped parse has no entry.
+    keyframe_scopes: rustc_hash::FxHashMap<String, Vec<NodeId>>,
+    /// The `@keyframes` names the sheet being parsed defines (moved into `keyframe_scopes`).
+    sheet_keyframes: Vec<String>,
     /// `var()` declarations as substituted, parsed: by property and text
     /// (`None`: invalid at computed-value time).
     substituted: std::cell::RefCell<rustc_hash::FxHashMap<(&'static str, String), Option<Rc<Vec<(Longhand, Value)>>>>>,
@@ -358,7 +404,7 @@ struct CandidateCache {
 /// The cascaded value of each longhand for one element ([`TimingRules::lists`]):
 /// `None` is the initial value.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct TimingLists([Option<Vec<String>>; 16]);
+pub struct TimingLists([Option<Vec<String>>; 22]);
 
 impl TimingLists {
     fn get(&self, longhand: Longhand) -> Option<&Vec<String>> {
@@ -402,9 +448,16 @@ impl TimingRules {
         for (scope, text) in sheets {
             if mentions(text) || contains_ignore_case(text, "keyframes") {
                 let first = out.rules.len();
+                out.sheet_keyframes.clear();
                 rule_list(&mut Parser::new(text), text, viewport, &mut out);
                 for rule in &mut out.rules[first..] {
                     rule.scope = Some(scope);
+                }
+                for name in std::mem::take(&mut out.sheet_keyframes) {
+                    let scopes = out.keyframe_scopes.entry(name).or_default();
+                    if !scopes.contains(&scope) {
+                        scopes.push(scope);
+                    }
                 }
             }
         }
@@ -418,6 +471,26 @@ impl TimingRules {
 
     pub fn has_keyframes(&self, name: &str) -> bool {
         self.keyframes.contains(name)
+    }
+
+    /// Whether `@keyframes` `name` is visible to `el`: defined in the tree `el` is in or in a tree
+    /// that tree is inside (a shadow tree's own names do not reach the document, the document's
+    /// reach its shadow trees).
+    fn keyframes_visible(&self, dom: &Dom, el: NodeId, name: &str) -> bool {
+        if !self.keyframes.contains(name) {
+            return false;
+        }
+        let Some(scopes) = self.keyframe_scopes.get(name) else { return true };
+        let Ok(idx) = dom.check(el) else { return true };
+        let mut tree = dom.id_of(dom.root_idx(idx));
+        loop {
+            if scopes.contains(&tree) {
+                return true;
+            }
+            let Some(host) = dom.fragment_host(tree).ok().flatten() else { return false };
+            let Ok(host) = dom.check(host) else { return false };
+            tree = dom.id_of(dom.root_idx(host));
+        }
     }
 
     /// Whether any rule declares an animation or transition property: the
@@ -527,26 +600,69 @@ impl TimingRules {
         })
     }
 
-    /// pyro: the element declaring timeline trigger `name` (`timeline-trigger: <name> <timeline>
-    /// <range>...`) and that item: `el` itself or its nearest ancestor declaring it, else the last
-    /// element in tree order that does (trigger names are document-global without
-    /// `trigger-scope`, which is not supported).
-    pub fn timeline_trigger(&self, dom: &Dom, doc: NodeId, el: NodeId, name: &str, style_of: StyleOf<'_>) -> Option<(NodeId, String)> {
-        let declares = |id: NodeId| -> Option<String> {
-            let lists = self.lists(dom, id, style_of);
-            lists.get(Longhand::TimelineTrigger)?.iter().find(|item| item.split_whitespace().next() == Some(name)).cloned()
+    /// pyro: the timeline trigger `name` as `el`'s `animation-trigger` sees it (css-animations-2
+    /// § Trigger Scope): the element declaring it and its item (the name, `timeline-trigger-source`,
+    /// the activation range's start and end, the active range's start and end: computed values).
+    /// Only the triggers in `el`'s scope are visible: those declared under the same nearest
+    /// ancestor-or-self whose `trigger-scope` is `all` or names `name` (none: the unscoped ones).
+    /// `el` itself or its nearest ancestor in scope declaring it wins, else the last element in
+    /// tree order that does.
+    pub fn timeline_trigger(&self, dom: &Dom, doc: NodeId, el: NodeId, name: &str, style_of: StyleOf<'_>) -> Option<(NodeId, Vec<String>)> {
+        use Longhand::*;
+        let scoping: FxHashSet<NodeId> = self.candidates(dom, doc, TriggerScope, "trigger-scope").into_iter().collect();
+        let scope_of = |id: NodeId| -> Option<NodeId> {
+            let mut at = Some(id);
+            while let Some(a) = at {
+                if scoping.contains(&a) {
+                    let lists = self.lists(dom, a, style_of);
+                    if lists.get(TriggerScope).is_some_and(|names| names.iter().any(|n| n == "all" || n == name)) {
+                        return Some(a);
+                    }
+                }
+                at = dom.parent_element(a).ok().flatten();
+            }
+            None
         };
+        let declares = |id: NodeId| -> Option<Vec<String>> {
+            let lists = self.lists(dom, id, style_of);
+            let names = lists.get(TimelineTriggerName)?;
+            let i = names.iter().rposition(|n| n == name)?;
+            let mut item = vec![name.to_owned()];
+            for longhand in [
+                TimelineTriggerSource,
+                TimelineTriggerActivationRangeStart,
+                TimelineTriggerActivationRangeEnd,
+                TimelineTriggerActiveRangeStart,
+                TimelineTriggerActiveRangeEnd,
+            ] {
+                item.push(lists.item(longhand, i).to_owned());
+            }
+            Some(item)
+        };
+        let scope = scope_of(el);
         let mut at = Some(el);
         while let Some(id) = at {
             if let Some(item) = declares(id) {
                 return Some((id, item));
             }
+            if Some(id) == scope {
+                break;
+            }
             at = dom.parent_element(id).ok().flatten();
         }
-        self.candidates(dom, doc, Longhand::TimelineTrigger, "timeline-trigger")
+        let declaring: Vec<(NodeId, Vec<String>)> = self
+            .candidates(dom, doc, TimelineTriggerName, "timeline-trigger")
             .into_iter()
+            .filter(|id| scope_of(*id) == scope)
             .filter_map(|id| declares(id).map(|item| (id, item)))
-            .last()
+            .collect();
+        if declaring.len() < 2 {
+            return declaring.into_iter().next();
+        }
+        // (The candidates come rule by rule: tree order is the document's.)
+        let order: rustc_hash::FxHashMap<NodeId, usize> =
+            dom.descendants(doc).map(|all| all.into_iter().enumerate().map(|(i, id)| (id, i)).collect()).unwrap_or_default();
+        declaring.into_iter().max_by_key(|(id, _)| order.get(id).copied())
     }
 
     fn candidates(&self, dom: &Dom, doc: NodeId, longhand: Longhand, inline_word: &str) -> Vec<NodeId> {
@@ -651,9 +767,9 @@ impl TimingRules {
         // for this longhand even if the manual ordering would choose a literal.
         let mut needs_element = [false; Longhand::ALL.len()];
         for (longhand, value, _) in inline.iter().chain(matching.iter().flat_map(|(_, _, rule)| &rule.declarations)) {
-            if !matches!(longhand, Longhand::AnimationTrigger | Longhand::TimelineTrigger)
-                && matches!(value, Value::ElementStyle | Value::Pending { .. })
-            {
+            // (A trigger property's list is always the computed one: scope, `none`/`auto`
+            // sources and the script-set inline values all need the element's cascade.)
+            if longhand.is_trigger() || matches!(value, Value::ElementStyle | Value::Pending { .. }) {
                 needs_element[*longhand as usize] = true;
             }
         }
@@ -802,7 +918,7 @@ impl TimingRules {
                 }
                 let mut parser = Parser::new(name);
                 let Ok(name) = parser.expect_ident_or_string() else { continue };
-                if !self.has_keyframes(name) {
+                if !self.keyframes_visible(dom, el, name) {
                     continue;
                 }
                 let easing = lists.item(Longhand::AnimationTimingFunction, i);
@@ -874,6 +990,10 @@ impl TimingRules {
     ) -> Option<String> {
         let name = name.strip_prefix("-webkit-").unwrap_or(name);
         if name != "transition" && name != "animation" && Longhand::by_name(name).is_none() {
+            return None;
+        }
+        // (The trigger properties' computed values are Stylo's.)
+        if Longhand::by_name(name).is_some_and(Longhand::is_trigger) {
             return None;
         }
         let lists = self.lists_for(dom, el, pseudo, style_of);
@@ -1000,9 +1120,16 @@ fn animation_shorthand(lists: &TimingLists) -> String {
             if duration != "0s" || delay != "0s" {
                 parts.push(duration);
             }
+            let name = lists.item(AnimationName, i);
+            // A name that is also a keyword of another longhand reads back as that longhand's
+            // value, so the longhand's own value is written before it (`ease ease`, `none
+            // forwards`, `normal normal`, `1 infinite`, `running running`): the first keyword
+            // fills the first longhand it fits (WPT css-animations `computed-style-animation-parsing`).
+            let same = |keywords: &[&str]| name != "none" && keywords.iter().any(|k| k.eq_ignore_ascii_case(name));
+            const TIMING_KEYWORDS: [&str; 7] = ["ease", "ease-in", "ease-out", "ease-in-out", "linear", "step-start", "step-end"];
             for (longhand, value) in [(AnimationTimingFunction, "ease")] {
                 let v = lists.item(longhand, i);
-                if v != value {
+                if v != value || same(&TIMING_KEYWORDS) {
                     parts.push(shown_easing(v));
                 }
             }
@@ -1011,11 +1138,16 @@ fn animation_shorthand(lists: &TimingLists) -> String {
             }
             for longhand in [AnimationIterationCount, AnimationDirection, AnimationFillMode, AnimationPlayState] {
                 let v = lists.item(longhand, i);
-                if v != longhand.initial() {
+                let keywords: &[&str] = match longhand {
+                    AnimationIterationCount => &["infinite"],
+                    AnimationDirection => &DIRECTIONS,
+                    AnimationFillMode => &FILLS,
+                    _ => &["running", "paused"],
+                };
+                if v != longhand.initial() || same(keywords) {
                     parts.push(v.to_owned());
                 }
             }
-            let name = lists.item(AnimationName, i);
             if name != "none" {
                 parts.push(shown(AnimationName, name));
             }
@@ -1234,7 +1366,7 @@ fn mentions(text: &str) -> bool {
     // (`timeline-trigger` too: a rule may declare only that, for another element's
     // `animation-trigger`.)
     // Property names and at-keywords are ASCII case-insensitive (`TIMELINE-TRIGGER: --t`).
-    ["animation", "transition", "timeline-trigger"].iter().any(|word| contains_ignore_case(text, word))
+    ["animation", "transition", "timeline-trigger", "trigger-scope"].iter().any(|word| contains_ignore_case(text, word))
 }
 
 /// Whether `text` contains `word` (lowercase ASCII), ignoring ASCII case.
@@ -1303,10 +1435,23 @@ fn rule_list(p: &mut Parser<'_>, src: &str, viewport: &Viewport, out: &mut Timin
             match at.as_deref() {
                 Some("media") if crate::media::matches(prelude, viewport) => rule_list(n, src, viewport, out),
                 Some("supports" | "layer" | "container" | "scope") => rule_list(n, src, viewport, out),
+                // pyro: only the names `@starting-style` defines count here (`@keyframes` inside it are
+                // the document's, css-transitions-2 § 3.2); its style rules are the starting style's
+                // alone, not the element's own rules.
+                Some("starting-style") => {
+                    let mut inner = TimingRules::default();
+                    rule_list(n, src, viewport, &mut inner);
+                    out.keyframes.extend(inner.keyframes);
+                    out.sheet_keyframes.extend(inner.sheet_keyframes);
+                    for (name, longhands) in inner.keyframe_longhands {
+                        out.keyframe_longhands.entry(name).or_default().extend(longhands);
+                    }
+                }
                 Some("keyframes" | "-webkit-keyframes") => {
                     let name = prelude.trim_matches(|c| c == '"' || c == '\'');
                     if !name.is_empty() {
                         out.keyframes.insert(name.to_owned());
+                        out.sheet_keyframes.push(name.to_owned());
                         let longhands = keyframe_longhands(n, src);
                         out.keyframe_longhands.entry(name.to_owned()).or_default().extend(longhands);
                     }
@@ -1453,10 +1598,12 @@ fn declarations(body: &str) -> Vec<Declared> {
 }
 
 fn shorthand_name(longhands: &[Longhand]) -> &'static str {
-    if longhands[0] == Longhand::AnimationName {
-        "animation"
-    } else {
-        "transition"
+    match longhands[0] {
+        Longhand::AnimationName => "animation",
+        Longhand::TimelineTriggerName => "timeline-trigger",
+        Longhand::TimelineTriggerActivationRangeStart => "timeline-trigger-activation-range",
+        Longhand::TimelineTriggerActiveRangeStart => "timeline-trigger-active-range",
+        _ => "transition",
     }
 }
 
@@ -1470,18 +1617,6 @@ fn has_var(value: &str) -> bool {
 fn parse_property(property: &str, value: &str) -> Option<Vec<(Longhand, Value)>> {
     use style::properties::{CSSWideKeyword, PropertyDeclaration};
     let longhands = longhands_of(property)?;
-    // pyro: the trigger properties, which Stylo does not parse: their items as written.
-    if let [l @ (Longhand::AnimationTrigger | Longhand::TimelineTrigger)] = longhands {
-        let value = value.trim();
-        let lower = value.to_ascii_lowercase();
-        let v = match lower.as_str() {
-            "inherit" => Value::Inherit,
-            "initial" | "unset" | "revert" | "revert-layer" => Value::Initial,
-            "" => return None,
-            _ => Value::List(split_commas(value).into_iter().map(|i| i.split_whitespace().collect::<Vec<_>>().join(" ")).collect()),
-        };
-        return Some(vec![(*l, v)]);
-    }
     let block = crate::stylo::declarations::parse_block(&format!("{property}: {value}"));
     let mut out = Vec::with_capacity(longhands.len());
     for longhand in longhands {
@@ -1583,6 +1718,8 @@ fn computed_item(longhand: Longhand, item: &str) -> String {
         Longhand::AnimationIterationCount => inner.to_owned(),
         // Custom property names and unknown properties keep their case.
         Longhand::TransitionProperty => item.to_owned(),
+        // (Trigger names are case-sensitive identifiers.)
+        l if l.is_trigger() => item.to_owned(),
         _ => lower,
     }
 }

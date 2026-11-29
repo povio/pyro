@@ -44,13 +44,10 @@
 //! `HTMLScriptElement.supports('speculationrules')` answers [`SUPPORTED`]
 //! (`pyro_webapi::html::SPECULATION_RULES_SUPPORTED`, the single constant), which is `true` since
 //! `prefetch.rs` starts real prefetches from `prefetch` rules (it must not be true for a feature
-//! without behaviour). Scripts are processed (parsed, registered, events fired) whatever the
-//! switch says, as the registry is what the lanes consume. `document.prerendering` is not defined
-//! by this module: the prerender lane adds it with its behaviour, and until then `prerender`
-//! rules start nothing and `'prerendering' in document` stays false.
+//! without behaviour). Scripts and header rule sets are only processed when the switch is true (loader.rs gates both), as the registry is what the lanes consume. `prerender` rules are acted on by
+//! `prerender.rs` (`Browser::prerender_rules_changed`, called from `speculation_changed`).
 //!
-//! Left out here (named so a lane can pick it up): CSP `script-src` / `inline-speculation-rules`
-//! for inline sets, and rule sets in `document.write` markup (the written-markup script path in
+//! Inline sets are gated by CSP (`add_speculation_rules`); a header set is exempt. Left out here:  rule sets in `document.write` markup (the written-markup script path in
 //! pyro-webapi marks them started and drops them).
 
 // The accessors and types below are the interface of the fan-out lanes; until they land only
@@ -186,7 +183,7 @@ pub struct ParseContext<'a> {
     pub document_base: &'a Url,
 }
 
-const RULE_KEYS: [&str; 10] = [
+const RULE_KEYS: [&str; 11] = [
     "source",
     "urls",
     "where",
@@ -197,6 +194,9 @@ const RULE_KEYS: [&str; 10] = [
     "requires",
     "expects_no_vary_search",
     "target_hint",
+    // Prerender only: the initial navigation is a form submission for CSP `form-action` (the key is
+    // read and validated; the CSP check is not made).
+    "form_submission",
 ];
 
 /// HTML "parse a speculation rule set string": the JSON text of a rule set. Unknown top-level
@@ -339,6 +339,9 @@ fn parse_rule(value: &Value, ctx: &ParseContext<'_>) -> Result<Rule, String> {
         None => None,
         Some(v) => Some(valid_tag(v).ok_or("\"tag\" must be a string of printable ASCII")?),
     };
+    if !matches!(map.get("form_submission"), None | Some(Value::Bool(_))) {
+        return Err("\"form_submission\" must be a boolean".into());
+    }
     let target_hint = match map.get("target_hint") {
         None => None,
         Some(Value::String(s)) if s == "_blank" => Some(TargetHint::Blank),
@@ -606,9 +609,25 @@ pub struct Candidate {
     pub referrer_policy: Option<ReferrerPolicy>,
     /// The rule's `tag`, else the set's.
     pub tag: Option<String>,
+    /// The set's own `tag`: it names the request too when the rule has a tag of its own
+    /// (`Sec-Speculation-Tags` lists the rule's and the rule set's tags; see [`Candidate::tags`]).
+    pub set_tag: Option<String>,
     pub requires: Vec<Requirement>,
     pub expects_no_vary_search: Option<String>,
     pub target_hint: Option<TargetHint>,
+}
+
+impl Candidate {
+    /// The tags this candidate puts on its request: the rule's and the rule set's, `None` (the
+    /// header's `null`) only when it has neither. Chrome sends the set's tag next to a rule's
+    /// (WPT `speculation-tags/deduped-and-sorted-tags` "removed ruleset").
+    pub fn tags(&self) -> Vec<Option<String>> {
+        let mut tags = vec![self.tag.clone()];
+        if self.set_tag.is_some() && self.set_tag != self.tag {
+            tags.push(self.set_tag.clone());
+        }
+        tags
+    }
 }
 
 /// A `source: "document"` rule with its action and set. `tag` is the effective one.
@@ -618,6 +637,8 @@ pub struct DocumentRule {
     pub action: Action,
     pub rule: Rule,
     pub tag: Option<String>,
+    /// The set's own `tag` (see [`Candidate::set_tag`]).
+    pub set_tag: Option<String>,
 }
 
 /// The per-document registry (`DocumentState::speculation`).
@@ -665,6 +686,7 @@ fn candidates_of(entries: &[RuleSetEntry]) -> Vec<Candidate> {
                         eagerness: rule.eagerness,
                         referrer_policy: rule.referrer_policy,
                         tag: tag.clone(),
+                        set_tag: entry.set.tag.clone(),
                         requires: rule.requires.clone(),
                         expects_no_vary_search: rule.expects_no_vary_search.clone(),
                         target_hint: rule.target_hint,
@@ -695,6 +717,7 @@ impl Browser {
                             action,
                             rule: rule.clone(),
                             tag: rule.tag.clone().or_else(|| entry.set.tag.clone()),
+                            set_tag: entry.set.tag.clone(),
                         });
                     }
                 }
@@ -711,8 +734,15 @@ impl Browser {
     /// A rule set was added to or removed from `page`'s document (see the module header). THE
     /// hook point of the lanes that act on rules: they call their driver from here. The registry
     /// already reflects the change; `Browser::speculation_candidates` is the current state.
+    ///
+    /// The drivers run in a task of their own, not inside the script that inserted the rule set:
+    /// several `<script type=speculationrules>` inserted by one script all register before the
+    /// first driver reads the candidates, so one request carries the tags of every rule that
+    /// asked for the URL (Speculation Rules "process speculation rules" is queued after the
+    /// update). One idle task per change; nothing is kept when no rule set changes.
     pub(crate) fn speculation_changed(&mut self, page: FrameKey, change: SpeculationChange) {
-        self.prefetch_rules_changed(page, change);
+        self.scheduler().post(pyro_runtime::TaskSource::DomManipulation, move |b| b.prefetch_rules_changed(page, change));
+        self.prerender_rules_changed(page, change);
     }
 
     /// Registers `set` for `page`'s document, warns about what it skipped, and notifies.
@@ -743,6 +773,17 @@ impl Browser {
         if info.src.is_some() {
             self.speculation_error_task(page, element, None);
             return;
+        }
+        // CSP: an inline rule set is inline script behaviour (Speculation Rules, "CSP integration"):
+        // allowed by the document's `script-src-elem` (or its fallbacks) through a nonce, a hash,
+        // 'unsafe-inline' or 'inline-speculation-rules'; else it is ignored and the violation is
+        // reported at the element. (The strict side of 'strict-dynamic': an inserted rule set gets
+        // no trust from the script that inserted it.)
+        if let Some(bindings) = self.doc(page).and_then(|d| d.main_frame.page_dom.clone()) {
+            let nonce = pyro_webapi::csp::element_nonce(&bindings, info.node);
+            if !pyro_webapi::csp::inline_allowed(&bindings, pyro_webapi::csp::InlineKind::SpeculationRules, &nonce, &info.inline_text, Some(info.node)) {
+                return;
+            }
         }
         // A base that is no URL (it always is one for a loaded document) resolves nothing.
         let base = url::Url::parse(base).unwrap_or_else(|_| url::Url::parse("about:blank").expect("about:blank is a URL"));
@@ -822,6 +863,8 @@ impl Browser {
             let request = FetchRequest {
                 csp: None,
                 required_csp: None,
+                required_connection_allowlist: None,
+                initiator_origin: None,
                 purpose: None,
                 parser_priority: false,
                 credentials: None,
@@ -967,5 +1010,15 @@ mod tests {
         assert_eq!(candidates.len(), 2);
         assert_eq!(candidates[0].tag.as_deref(), Some("r"));
         assert_eq!(candidates[1].tag.as_deref(), Some("s"));
+    }
+
+    #[test]
+    fn a_candidate_names_its_rules_and_its_sets_tag() {
+        let set = parse_str(r#"{"tag":"s","prefetch":[{"urls":["a"],"tag":"r"},{"urls":["b"]}]}"#).unwrap();
+        let mut registry = SpeculationRules::default();
+        registry.add(RuleSetSource::Header("https://example.com/r".into()), set);
+        let candidates = candidates_of(registry.entries());
+        assert_eq!(candidates[0].tags(), vec![Some("r".to_owned()), Some("s".to_owned())]);
+        assert_eq!(candidates[1].tags(), vec![Some("s".to_owned())]);
     }
 }

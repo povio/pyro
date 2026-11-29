@@ -679,6 +679,9 @@ pages, reftests 27,802 -> 28,219, crashtests 2,031 -> 2,076 (with `--dirs all`).
   reaches the names through a forward proxy (`startProxy()`) that every context gets as its `proxyServer`: it
   connects any host a request names to 127.0.0.1 on the same port, what wptrunner's `--host-resolver-rules` does for
   Chrome. Contexts ignore certificate errors (WPT's test CA).
+- A tunnel to the default https port (443) reaches wptserve's https port: what wptrunner's
+  `<meta name=pac content=/fedcm/support/proxy.sub.pac>` does for Chrome, since FedCM fetches the identity provider's
+  well-known file from `https://<site>/.well-known/web-identity` (no port).
 - Every port is picked free per run; subtest names that hold one are recorded with wptserve's default port (8000,
   8001, 8443, 8444, 8888, 8889), as `serve.mjs`'s origin already is.
 - `testharnessreport.js` is ours (a file alias in the generated config), as wptrunner serves its own.
@@ -824,8 +827,12 @@ session; subscriptions by window or global, events delivered to the subscribing 
 explains how to add a group). WebDriver's virtual authenticators (`td/webauthn.mjs`: `add_virtual_authenticator`,
 `add_credential`, `get_credentials`, `remove_credential`, `remove_all_credentials`, `set_user_verified`,
 `set_credential_properties`, `remove_virtual_authenticator`) go to CDP's `WebAuthn` domain, whose authenticators are
-real software CTAP authenticators of the browser context (`pyro-webapi` `webauthn`). Everything else (screen orientation, scrollbar and viewport-meta overrides, client hints,
-speculation, payment and wallet modes, ...) rejects as "not implemented", as testdriver.js does
+real software CTAP authenticators of the browser context (`pyro-webapi` `webauthn`). `set_spc_transaction_mode`
+(`td/spc.mjs`, CDP `Page.setSPCTransactionMode`) sets what the person at Secure Payment Confirmation's dialog does
+(`autoAccept`, `autoReject`, `autoOptOut`, `autoChooseToAuthAnotherWay`, `none`): `PaymentRequest.show()` runs the real
+transaction (icon check, assertion of a virtual authenticator's payment credential) and the mode picks the outcome.
+Everything else (screen orientation, scrollbar and viewport-meta overrides, client hints,
+speculation, wallet modes, ...) rejects as "not implemented", as testdriver.js does
 with no vendor. At a421f2fe 3,206 of the 3,462 files that load testdriver call
 only `click`, `send_keys`, `Actions` or `bless`; the next by use are all implemented too: `set_permission` (165
 calls), `get_computed_role` (114), `get_computed_label` (77), `delete_all_cookies` (41). A sample of 50 testdriver
@@ -835,6 +842,11 @@ in uievents, css/selectors and html/user-activation passed every subtest. Of the
 gaps (no `navigator.userActivation`; `mouseenter.composed` is true; no mouseover when layout moves an element
 under a still pointer) and `uievents/mouse/cancel-mousedown-in-subframe.html` times out; `auxclick_event.html` passes
 since click counting. Six wai-aria/accname/html-aam pages: 46 of 52 subtests pass.
+
+Spec test APIs (`navigator.usb.test`, the WebUSB Testing API) are what Chrome's WPT runs get from
+`--enable-blink-features=MojoJS,MojoJSTest`: pyro exposes them only when its environment has `PYRO_TEST_APIS=1`, which
+`run.mjs` sets for the browser it starts. A browser launched without it (every production page) has no
+`navigator.usb.test`. The helpers (`webusb/resources/usb-helpers.js`) find the object and skip the Chromium polyfill.
 
 ## Crashtests
 

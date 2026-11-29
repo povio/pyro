@@ -24,7 +24,7 @@
 //! WebAssembly compilation ([`wasm_allowed`]) is gated at the JS level (install.js
 //! `wasmStreaming`, armed by [`sync_wasm_gate`] in realms whose policies need it).
 //!
-//! Not covered (explicitly): `report-uri` / `report-to` reports from workers; a local-scheme document
+//! Not covered (explicitly): a local-scheme document
 //! (`about:blank`, `about:srcdoc`, `blob:`, `data:`, a `javascript:` result) inherits its
 //! policies ([`InheritedCsp`]) from its parent, else its popup's creator (a `javascript:` result
 //! from the document it replaces), not from the document that started its navigation;
@@ -131,6 +131,25 @@ pub(crate) fn upgrades_insecure_requests(page: &PageDom) -> bool {
     })
 }
 
+/// Whether an enforced policy of `page`'s document rewrites or blocks requests by scheme
+/// (`upgrade-insecure-requests`, `block-all-mixed-content`): a response fetched before such a
+/// policy arrived (a later `<meta>`) must not stand in for a request it would change.
+pub fn rewrites_requests(page: &PageDom) -> bool {
+    let dom = page.dom.borrow();
+    dom.csp_policies(page.document()).iter().any(|policy| {
+        !policy.report_only
+            && policy.text.split([',', ';']).any(|d| {
+                d.trim_matches(|c: char| c.is_ascii_whitespace())
+                    .split(|c: char| c.is_ascii_whitespace())
+                    .next()
+                    .is_some_and(|name| {
+                        name.eq_ignore_ascii_case("upgrade-insecure-requests")
+                            || name.eq_ignore_ascii_case("block-all-mixed-content")
+                    })
+            })
+    })
+}
+
 /// The policies of `page`'s document as delivered (each with its delivery, header or `<meta>`,
 /// and disposition), for a worker that inherits them (a `data:` or `blob:` script).
 pub fn inherited_policies(page: &PageDom) -> Vec<pyro_dom::CspPolicy> {
@@ -191,6 +210,22 @@ pub(crate) fn has_policies(page: &PageDom) -> bool {
     !page.dom.borrow().csp_policies(page.document()).is_empty()
 }
 
+/// The `Content-Security-Policy` and `-Report-Only` values of a worker script's response, each
+/// header's values joined with `,` (CSP3 §4.2.2: they are the worker global's own list). A value
+/// is read as Latin-1 bytes like any header value: one with a non-ASCII byte must still apply
+/// (dropping it would leave the worker with no policy at all).
+pub(crate) fn response_policies(headers: &pyro_net::http::HeaderMap) -> (String, String) {
+    let joined = |name: &str| {
+        headers
+            .get_all(name)
+            .iter()
+            .map(|v| v.as_bytes().iter().map(|&b| char::from(b)).collect::<String>())
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    (joined("content-security-policy"), joined("content-security-policy-report-only"))
+}
+
 /// The pre-request check of `request` against `page`'s CSP list (CSP3 "Should request be
 /// blocked by Content Security Policy?"). Its violations are reported at `target` (an element of
 /// the document), else the document. `Ok` carries the guard the request should carry for its
@@ -238,6 +273,23 @@ pub fn allowlist_guard(page: &Rc<PageDom>, url: &url::Url) -> Option<Arc<Request
     let outcome = list.pre_request(&request);
     report(page, outcome.violations, None);
     Some(if outcome.blocked { RequestCsp::blocked(list, request) } else { RequestCsp::new(list, request) })
+}
+
+/// Whether the Connection-Allowlist of document `page` refuses a navigation of ANOTHER browsing
+/// context it asks for (`window.open`, a link or form with a target): that is a connection of
+/// `page`, though the window it opens, or reuses by name, has no allowlist of its own to check
+/// the load against. The violation is reported to `page`. False without an allowlist, or for a URL
+/// that does not parse (the navigation fails on its own).
+pub fn allowlist_refuses_navigation(page: &Rc<PageDom>, url: &str) -> bool {
+    allowlist_navigation_guard(page, url).is_some_and(|guard| guard.blocks_request())
+}
+
+/// [`allowlist_guard`] for a navigation of another browsing context `page` asks for at `url`
+/// (see [`allowlist_refuses_navigation`]): when it does not block, the guard checks each redirect
+/// hop of the navigation. `None` without an allowlist or for a URL that does not parse.
+pub fn allowlist_navigation_guard(page: &Rc<PageDom>, url: &str) -> Option<Arc<RequestCsp>> {
+    let url = url::Url::parse(url).ok()?;
+    allowlist_guard(page, &url)
 }
 
 /// CSP3 "Should element's inline type behavior be blocked?" for `page`: an inline `<script>`
@@ -630,13 +682,11 @@ pub fn report(page: &Rc<PageDom>, violations: Vec<Violation>, target: Option<Nod
             if let Err(e) = dispatch(&s, &page, &violation, target) {
                 s.report_exception(&e);
             }
-            // CSP3 "report a violation": the reports follow the event in the same task. A
-            // worker sends none to endpoints yet (that belongs with the worker hooks), but its
-            // observers get theirs.
+            // CSP3 "report a violation": the reports follow the event in the same task, from a
+            // worker global as from a document (the global's own network and policies; WPT
+            // inside-worker/*-script-src check the `report-uri` reports of workers).
             let (report, targets) = report_parts(&violation);
-            if !crate::worker_scope::is_worker(&s) {
-                crate::csp_report::report_violation(&page, &report, &targets);
-            }
+            crate::csp_report::report_violation(&page, &report, &targets);
             crate::reporting::queue_csp_violation(&s, &page, &report);
         }));
     }
@@ -703,7 +753,13 @@ pub fn dispatch(s: &Scope<'_>, page: &Rc<PageDom>, violation: &Violation, target
         .get_atom("dispatchViolation")?
         .as_object()
         .ok_or_else(|| JsError::Type("SecurityPolicyViolationEvent is unavailable".into()))?;
-    let connected = target.filter(|node| page.dom.borrow().is_connected(*node).unwrap_or(false));
+    // The element is the target while it is connected in this document: one moved to another
+    // document since (a frame's, whose `Dom` this may be) is no longer this document's to name
+    // (WPT securitypolicyviolation/targeting-for-inline-handler-on-main-frame-element-moved-to-subframe).
+    let connected = target.filter(|node| {
+        let dom = page.dom.borrow();
+        dom.is_connected(*node).unwrap_or(false) && dom.node_document(*node).ok() == Some(page.document())
+    });
     let at: Value<'_> = match connected {
         Some(node) => crate::node::wrap_node(s, page, node)?.value(),
         None => s.null(),
@@ -822,6 +878,21 @@ mod tests {
         let (_, targets) = report_parts(&violation(PolicySource::Meta, &[], Some("g")));
         assert!(targets.uris.is_empty());
         assert_eq!(targets.group.as_deref(), Some("g"));
+    }
+
+    /// A worker script response's CSP header with a non-ASCII byte still applies (Latin-1, as any
+    /// header value): dropping it would give the worker no policy.
+    #[test]
+    fn response_policies_keep_values_with_non_ascii_bytes() {
+        use pyro_net::http::{HeaderMap, HeaderValue};
+        let mut headers = HeaderMap::new();
+        headers.append("content-security-policy", HeaderValue::from_bytes(b"script-src 'self'; report-uri /r\xE9").unwrap());
+        headers.append("content-security-policy", HeaderValue::from_static("default-src 'none'"));
+        headers.append("content-security-policy-report-only", HeaderValue::from_static("img-src 'none'"));
+        let (enforce, report_only) = response_policies(&headers);
+        assert_eq!(enforce, "script-src 'self'; report-uri /r\u{e9},default-src 'none'");
+        assert_eq!(report_only, "img-src 'none'");
+        assert_eq!(response_policies(&HeaderMap::new()), (String::new(), String::new()));
     }
 
     #[test]

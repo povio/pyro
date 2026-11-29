@@ -10,6 +10,7 @@ mod bindings;
 mod bounce;
 pub mod clock;
 mod coop_report;
+mod ca_embedded;
 mod csp_embedded;
 mod focus;
 mod frames;
@@ -20,6 +21,7 @@ mod nav;
 mod network_idle;
 mod preload;
 mod prefetch;
+mod prerender;
 mod quiet;
 mod refresh;
 mod responsive_frames;
@@ -45,6 +47,7 @@ pub use loader::{
 };
 pub use nav::{set_navigation_rate_limit, History, HistoryEntry, Location, PageNav, Performance};
 pub use network_idle::NetworkIdle;
+pub use prerender::PrerenderStats;
 pub use quiet::{PageWork, WorkStamp, TIMER_HORIZON};
 pub use window::{note_client_activity, request_native_frame, Window, WindowData};
 
@@ -161,6 +164,8 @@ fn subresource_request_with(
     FetchRequest {
         csp: None,
         required_csp: None,
+        required_connection_allowlist: None,
+        initiator_origin: None,
         purpose: None,
         parser_priority: false,
         credentials: None,
@@ -243,6 +248,13 @@ pub struct NavigateOpts {
     /// navigates another frame); `None`: the navigated frame's current
     /// document's.
     pub referrer_policy: Option<pyro_net::ReferrerPolicy>,
+    /// The serialized origin ("null" when opaque) of the document that started the navigation: the
+    /// incumbent document of a link, a form, `window.open`, a `location` setter or a meta refresh; the
+    /// embedding document for a frame's `src`. `None` only for a navigation nobody's document started: the
+    /// address bar, CDP, a history traversal (the user agent's own: a frame's is attributed to its parent
+    /// by the loader), a document's initial `about:blank`, an `about:srcdoc` or `javascript:` result (no
+    /// request). Device Bound Session Credentials decide on it who may make a session refresh.
+    pub initiator_origin: Option<String>,
 }
 
 impl NavigateOpts {
@@ -254,6 +266,7 @@ impl NavigateOpts {
             cdp_request_id: None,
             referrer: None,
             referrer_policy: None,
+            initiator_origin: None,
         }
     }
 }
@@ -374,6 +387,11 @@ pub enum PageEvent {
         user_gesture: bool,
         referrer: Option<String>,
         referrer_policy: Option<pyro_net::ReferrerPolicy>,
+        /// The serialized origin ("null" when opaque) of the document that called `window.open`.
+        initiator_origin: String,
+        /// The popup sandboxing flag set the new window takes (`Sandbox::to_bits`, 0: none), a
+        /// window with no opener (`noopener`, no ticket) included.
+        sandbox_bits: u32,
     },
     /// The object `window.open` returned asked something of its popup. Comes
     /// after that popup's `PopupRequested`.
@@ -457,8 +475,61 @@ pub(crate) type ObserverCell = Rc<RefCell<Option<Rc<dyn PageObserver>>>>;
 pub(crate) fn emit_to(cell: &ObserverCell, page: PageId, event: &PageEvent) {
     let observer = cell.borrow().clone();
     if let Some(o) = observer {
-        o.on_page_event(page, event);
+        // A prerender nobody activated yet is silent.
+        let page = reported_page(cell, page);
+        if page != prerender::SILENT_PAGE {
+            o.on_page_event(page, event);
+        }
     }
+}
+
+thread_local! {
+    /// The page ids a prerender's documents keep after its activation (`prerender.rs`): the
+    /// documents of the prerendered page were made as page `P` and every task and closure of theirs
+    /// names `P`, while the embedder knows the tab they were activated in as `E`. Entries are
+    /// `(observer cell, P, E)`: keyed by the browser's observer cell (its identity) so that two
+    /// browsers of a thread never share one. Empty unless a prerender was activated.
+    static REPORTED: RefCell<Vec<(usize, PageId, PageId)>> = const { RefCell::new(Vec::new()) };
+}
+
+fn cell_key(cell: &ObserverCell) -> usize {
+    Rc::as_ptr(cell) as *const () as usize
+}
+
+/// The page id the embedder knows `page` by: the tab a prerendered page was activated in, else
+/// `page` itself (one thread-local read of an empty list for a browser that never activated one).
+pub(crate) fn reported_page(cell: &ObserverCell, page: PageId) -> PageId {
+    // (`try_with`: a browser dropped while its thread's locals are being destroyed has no routes.)
+    REPORTED
+        .try_with(|r| {
+            let r = r.borrow();
+            if r.is_empty() {
+                return page;
+            }
+            let key = cell_key(cell);
+            r.iter().find(|(c, from, _)| *c == key && *from == page).map_or(page, |(_, _, to)| *to)
+        })
+        .unwrap_or(page)
+}
+
+/// From now on `page`'s events reach the embedder as `tab`'s (`prerender::SILENT_PAGE`: not at all).
+pub(crate) fn report_as(cell: &ObserverCell, page: PageId, tab: PageId) {
+    let key = cell_key(cell);
+    let _ = REPORTED.try_with(|r| {
+        let mut r = r.borrow_mut();
+        r.retain(|(c, from, _)| !(*c == key && *from == page));
+        r.push((key, page, tab));
+    });
+}
+
+pub(crate) fn forget_reported_page(cell: &ObserverCell, page: PageId) {
+    let key = cell_key(cell);
+    let _ = REPORTED.try_with(|r| r.borrow_mut().retain(|(c, from, _)| !(*c == key && *from == page)));
+}
+
+fn forget_reported(cell: &ObserverCell) {
+    let key = cell_key(cell);
+    let _ = REPORTED.try_with(|r| r.borrow_mut().retain(|(c, ..)| *c != key));
 }
 
 /// Script evaluated in every new document before page scripts
@@ -690,6 +761,10 @@ pub struct Page {
     /// Unemulated viewport selected when this desktop window was created.
     native_viewport: pyro_dom::media::Viewport,
     pending_resize: Option<LoaderId>,
+    /// Set for a speculation-rules prerender that has not been activated: the page is hidden
+    /// from the embedder (never registered with it), its documents are prerendering
+    /// (`document.prerendering`), and the entry says whose it is (`prerender.rs`).
+    pub(crate) prerender: Option<prerender::PrerenderTag>,
 }
 
 impl std::ops::Deref for Page {
@@ -931,15 +1006,42 @@ pub struct Browser {
     /// The CSP the next document committed in this frame inherits instead of what its URL would
     /// give (a `javascript:` result: the document it replaces), taken by that commit.
     csp_inherit_next: Option<(FrameKey, pyro_webapi::csp::InheritedCsp)>,
+    /// Connection-Allowlist: the guard of a popup navigation its opener's allowlist let through
+    /// (opener page, URL, the opener's document for its reports), which the popup's first
+    /// navigation to that URL takes so each redirect hop is checked against the OPENER's list.
+    /// Bounded; `start_document_fetch` takes its entry.
+    pub(crate) popup_allowlist_guards: Vec<(PageId, String, std::rc::Rc<pyro_webapi::PageDom>, std::sync::Arc<pyro_net::csp::RequestCsp>)>,
     /// The Document-Isolation-Policy of the document a frame's navigation is about to commit
     /// (`Browser::commit_document` takes it).
     isolation_next: Option<(FrameKey, u8)>,
+    /// The frame whose next commit follows a redirect chain that left its final origin (set by the
+    /// loader right before the commit, taken by `commit_document`): the navigation starts no
+    /// cross-document view transition and its `pageswap` has no activation.
+    cross_origin_redirect_next: Option<FrameKey>,
+    /// The frame whose next commit may NOT lend its document an old view transition state: its chain
+    /// is not proven to stay at the final origin (no hop list: a local or embedder-supplied
+    /// resource), or it switches the browsing context group (COOP). Set and taken like
+    /// `cross_origin_redirect_next`.
+    view_transition_blocked_next: Option<FrameKey>,
     /// The CSP `sandbox` flags the next document committed in this frame takes besides its
     /// response's (a `javascript:` result: those of the document it replaces, whose policies it
     /// has), taken by that commit.
     csp_sandbox_next: Option<(FrameKey, frames::Sandbox)>,
+    /// The frame that started the navigation of a top-level frame to about:blank (HTML "navigate":
+    /// the new document's cross-origin opener policy is its initiator's top-level document's), as
+    /// (navigated frame, initiator), taken by that commit.
+    blank_initiator: Option<(FrameKey, FrameKey)>,
     /// Speculation rules' document rules and eagerness triggers, per top-level document.
     pub(crate) document_rules: speculation_document_rules::DocumentRulesState,
+    /// The speculation-rules prerenders of this browser's documents (`prerender`).
+    prerenders: prerender::PrerenderCache,
+    /// `(P, E)`: the page `P` a prerender was made as is the tab `E` now (`prerender.rs`): every
+    /// lookup of `P` (the closures and tasks of its documents) finds `E`'s page.
+    aliases: Vec<(PageId, PageId)>,
+    /// The frame whose `pageswap` fired already for the navigation under way (a prerender's
+    /// activation fired it, then its rule set was removed and the navigation went on as an
+    /// ordinary one): the commit does not fire it again (`fire_page_swap`).
+    pageswap_fired: Option<FrameKey>,
 }
 
 impl LoopState for Browser {
@@ -969,17 +1071,59 @@ impl LoopState for Browser {
             return;
         }
         let pages: Vec<_> = self.pages.iter().map(|p| p.id).collect();
+        let long = duration >= pyro_webapi::perf::LONG_TASK_MS;
         for id in pages {
             let Some(host) = self.page(id).map(|p| p.frames.clone()) else { continue };
+            // Long Tasks: the frames of this page whose script ran, when others may observe it.
+            let mut culprits: Vec<(FrameKey, bool)> = Vec::new();
+            let mut observers: Vec<FrameKey> = Vec::new();
+            let mut ran: Vec<(FrameKey, Rc<pyro_webapi::PageDom>, pyro_webapi::perf::TaskInfo)> = Vec::new();
             for key in host.keys() {
                 let Some(dom) = host.page_dom(key) else { continue };
                 // State only for the documents that ran script in this task.
                 if !pyro_webapi::perf::ran_script(&dom) {
+                    if long && host.has_children() {
+                        observers.push(key);
+                    }
                     continue;
                 }
                 let Some(nav) = self.doc(key).map(|state| state.nav.clone()) else { continue };
                 let task = pyro_webapi::perf::TaskInfo { start: nav.time_at(start), end: nav.time_at(end), depth, nested_ms };
-                pyro_webapi::perf::task_finished(&dom, &task);
+                if long && host.has_children() {
+                    culprits.push((key, pyro_webapi::perf::loaf::ran_long_script_since(&dom, task.start)));
+                }
+                ran.push((key, dom, task));
+            }
+            // The one frame whose script made a long task (when several ran script: the only one
+            // that ran a script of 5 ms or more); the others only touched it.
+            let culprit = match culprits.as_slice() {
+                [(only, _)] => Some(*only),
+                many => {
+                    let long_ones: Vec<FrameKey> = many.iter().filter(|(_, long_script)| *long_script).map(|(k, _)| *k).collect();
+                    (long_ones.len() == 1).then(|| long_ones[0])
+                }
+            };
+            for (key, dom, task) in &ran {
+                let own = culprit.is_none_or(|c| c == *key);
+                pyro_webapi::perf::task_finished_with(dom, task, own);
+                // A frame that ran script, but not the culprit's, hears of the culprit like the
+                // frames that ran none.
+                if !own && depth <= 1 {
+                    let (name, container) = host.longtask_view(*key, culprit);
+                    pyro_webapi::perf::longtask::on_foreign_task(dom, task, name, container);
+                }
+            }
+            // A frame that ran no script of a long task hears of the frames that did (Long Tasks
+            // "report long tasks": the culprit frame's relation to the observer is its name).
+            if culprits.is_empty() || depth > 1 {
+                continue;
+            }
+            for key in observers {
+                let Some(dom) = host.page_dom(key) else { continue };
+                let Some(nav) = self.doc(key).map(|state| state.nav.clone()) else { continue };
+                let (name, container) = host.longtask_view(key, culprit);
+                let task = pyro_webapi::perf::TaskInfo { start: nav.time_at(start), end: nav.time_at(end), depth, nested_ms };
+                pyro_webapi::perf::longtask::on_foreign_task(&dom, &task, name, container);
             }
         }
         if depth <= 1 {
@@ -1002,6 +1146,15 @@ impl pyro_net::ReportingSink for ContextReporting {
         let _ = self.handle.post(move |browser: &mut Browser| {
             if let Some(services) = browser.context_services(context) {
                 pyro_webapi::reporting_store::apply_report_to(&services, &url, &value);
+            }
+        });
+    }
+
+    fn set_login(&self, url: &pyro_net::Url, value: &str) {
+        let (url, value, context) = (url.clone(), value.to_owned(), self.context);
+        let _ = self.handle.post(move |browser: &mut Browser| {
+            if let Some(services) = browser.context_services(context) {
+                services.fedcm_set_login(&url, &value);
             }
         });
     }
@@ -1053,8 +1206,10 @@ impl Browser {
             // the document changed since its last scan.
             let wanted = pyro_webapi::perf::paint::wants_frame(&bindings)
                 || pyro_webapi::perf::element::wants_frame(&bindings)
+                || pyro_webapi::perf::container::wants_frame(&bindings)
                 || pyro_webapi::perf::lcp::wants_frame(&bindings)
-                || pyro_webapi::perf::shift::wants_frame(&bindings);
+                || pyro_webapi::perf::shift::wants_frame(&bindings)
+                || pyro_webapi::perf::softnav::wants_frame(&bindings);
             if wanted && !bindings.is_disposed() {
                 let has_body =
                     bindings.dom.try_borrow().is_ok_and(|dom| dom.body(bindings.document()).ok().flatten().is_some());
@@ -1078,6 +1233,16 @@ impl Browser {
 
     /// Owner-thread safe point after synchronous host/inspector JavaScript.
     /// Call only after releasing DOM borrows. Event-loop tasks invoke it automatically.
+    /// Input an embedder dispatched itself (an automation client's click or key press) ran script
+    /// between `start` and `end` outside any event-loop task: the document sees it as the task it
+    /// is (Long Tasks and Long Animation Frames, whose hooks the loop calls for its own tasks).
+    /// Nothing happens inside a loop task, which is accounted when it ends.
+    pub fn direct_task_finished(&mut self, start: Instant, end: Instant) {
+        if pyro_runtime::task_depth() == 0 {
+            <Self as LoopState>::task_finished(self, start, end);
+        }
+    }
+
     pub fn checkpoint(&mut self) {
         let n = self.engine.drain_finalized();
         *self.released_payloads.borrow_mut() += n as u64;
@@ -1097,6 +1262,11 @@ impl Browser {
             for key in host.keys() {
                 if let Some(bindings) = host.page_dom(key) {
                     bindings.after_task();
+                    // A task that ran under a followed user interaction (Soft Navigations) asks for the
+                    // rendering update that judges what it changed.
+                    if pyro_webapi::perf::softnav::ENABLED {
+                        pyro_webapi::perf::softnav::after_task(&bindings);
+                    }
                 }
                 if key.child.is_some() {
                     self.apply_same_document_url(key);
@@ -1247,9 +1417,16 @@ impl BrowserThread {
             ready_responses: Default::default(),
             prefetches: Default::default(),
             csp_inherit_next: None,
+            popup_allowlist_guards: Vec::new(),
             isolation_next: None,
+            cross_origin_redirect_next: None,
+            view_transition_blocked_next: None,
             csp_sandbox_next: None,
+            blank_initiator: None,
             document_rules: Default::default(),
+            prerenders: Default::default(),
+            aliases: Vec::new(),
+            pageswap_fired: None,
         };
         // The VM's deferred work (WebAssembly.compile/instantiate settling, finished on a
         // compilation thread) runs in a task of this loop: JavaScriptCore would run it from a WTF
@@ -1482,6 +1659,13 @@ impl Browser {
         let client = pyro_net::NetClient::new(config)?;
         client.set_ignore_certificate_errors(self.ignore_certificate_errors);
         client.set_reporting_sink(Some(std::sync::Arc::new(ContextReporting { handle: self.loop_handle(), context: id })));
+        // `Clear-Site-Data: "storage"` is seen on the network thread; the storage lives on this one.
+        let handle = self.loop_handle();
+        client.set_clear_storage_sink(Some(std::sync::Arc::new(move |origin: &str| {
+            let origin = origin.to_owned();
+            let _ = handle.post(move |browser: &mut Browser| browser.clear_origin_storage(id, &origin));
+        })));
+        client.set_dbsc_keys(Some(pyro_webapi::dbsc_keys()));
         if let Some(c) = self.contexts.iter_mut().find(|c| c.id == id) {
             c.loader = Some(Rc::new(NetLoader::new(client.clone())));
             c.net = Some(client);
@@ -1716,6 +1900,14 @@ impl Browser {
             });
         if kind == ResourceKind::Image {
             if let Some(cancel) = self.dispatch_image(frame, &resource_loader, request, completion, true) { cancel.disarm(); }
+        } else if kind == ResourceKind::Font {
+            // A `<link rel=preload as=font>` of the same shape (URL, CORS mode, credentials) answers it.
+            match self.claim_preload(frame, &request, completion) {
+                Ok(cancel) => {
+                    if let Some(cancel) = cancel { cancel.disarm(); }
+                }
+                Err(completion) => resource_loader.fetch(self, request, completion),
+            }
         } else {
             resource_loader.fetch(self, request, completion);
         }
@@ -1834,6 +2026,7 @@ impl Browser {
                 cdp_request_id: None,
                 referrer: None,
                 referrer_policy: None,
+                initiator_origin: None,
             },
         )?;
         Ok(id)
@@ -1893,6 +2086,7 @@ impl Browser {
             native_viewport: viewport.clone(),
             viewport,
             pending_resize: None,
+            prerender: None,
         });
     }
 
@@ -1923,7 +2117,15 @@ impl Browser {
     /// (HTML "URL and history update steps"), without a new document.
     pub fn announce_initial_document(&mut self, id: PageId, url: &str) -> bool {
         let Some(p) = self.page(id) else { return false };
-        if !p.nav.is_initial_blank() || p.main_frame.url != "about:blank" || !matches_about_blank(url) {
+        // Still the popup's initial document when its opener wrote into it (`document.open()` clears
+        // `is_initial_blank`, not `is_first_blank`): navigating it to about:blank would replace the
+        // document the opener made (WPT coop-same-origin-allow-popups-document-write).
+        if !p.nav.is_first_blank() || !matches_about_blank(url) {
+            return false;
+        }
+        // (A document the opener opened took the opener's URL: only an untouched one is renamed.)
+        let untouched = p.nav.is_initial_blank() && p.main_frame.url == "about:blank";
+        if url != "about:blank" && !untouched {
             return false;
         }
         if url != "about:blank" {
@@ -1985,7 +2187,18 @@ impl Browser {
             p.script_closable = true;
             p.popup_creator = Some(opener);
         }
-        let Some(ticket) = ticket else { return };
+        let Some(ticket) = ticket else {
+            // A `noopener` popup has no opener, but its local-scheme documents (a `blob:` URL it
+            // navigates to, WPT coep-blob-popup `<a rel=noopener>`) still take the policy container of
+            // the document that created it (HTML "create a new top-level traversable": the creator's
+            // policy container; here the opener page's top-level document, as the creating frame is
+            // not recorded without a ticket).
+            let creator = self.page(opener).and_then(|p| p.main_frame.page_dom.clone());
+            if let (Some(creator), Some(p)) = (creator, self.page(page)) {
+                *p.frames.creator_csp.borrow_mut() = Some(pyro_webapi::csp::InheritedCsp::of(&creator));
+            }
+            return;
+        };
         let opener_isolation = self.page(opener).and_then(|p| p.main_frame.page_dom.as_ref().map(|d| d.document_isolation())).unwrap_or(0);
         let opener_state = self.page(opener).map(|p| {
             let frame = &p.main_frame;
@@ -2040,7 +2253,7 @@ impl Browser {
                 }
                 if let Some(dom) = &p.main_frame.page_dom {
                     dom.set_document_isolation(opener_isolation);
-                    dom.set_window_agent_cluster(p.frames.cluster_group.get(), frames::frame_origin_key(&p.main_frame));
+                    dom.set_window_agent_cluster(p.frames.cluster_group.get(), frames::agent_cluster_key(&p.main_frame, opener_isolation));
                     dom.set_base_url(&origin.2);
                     let site = pyro_net::Url::parse(&origin.0).ok().and_then(|url| pyro_net::cookies::partition_key(&url));
                     let context = if site.is_some() { pyro_net::cookies::SiteContext::SameSite } else { pyro_net::cookies::SiteContext::CrossSite };
@@ -2057,8 +2270,71 @@ impl Browser {
             }
             ticket.attach_page(dom);
         }
-        p.popup = Some(ticket);
+        p.popup = Some(ticket.clone());
+        // The popup's sandboxing flag set applies to the document it shows now as well: its
+        // initial about:blank never commits, so `popup_sandbox` alone (read at a commit) would
+        // leave it, and whatever its creator scripts into it, unsandboxed.
+        if ticket.sandbox_bits() != 0 {
+            self.apply_popup_sandbox_now(page, frames::Sandbox::from_bits(ticket.sandbox_bits()));
+        }
         self.sync_root(page);
+    }
+
+    /// The popup sandboxing flag set of a popup page (HTML "rules for choosing a navigable": it
+    /// does not depend on the popup having an opener).
+    pub fn set_popup_sandbox_bits(&mut self, page: PageId, bits: u32) {
+        if bits != 0 {
+            self.apply_popup_sandbox_now(page, frames::Sandbox::from_bits(bits));
+            self.sync_root(page);
+        }
+    }
+
+    /// Records `flags` as popup `page`'s sandboxing flag set (taken by each document it commits)
+    /// and applies them to the document it shows now: the frame's flags, the document's switches
+    /// (scripts, popups, navigation, forms, storage access, `document.domain`) and, for the
+    /// sandboxed origin flag, an opaque origin of its own.
+    fn apply_popup_sandbox_now(&mut self, page: PageId, flags: frames::Sandbox) {
+        let token = self.next();
+        let Some(p) = self.page_mut(page) else { return };
+        p.popup_sandbox = Some(flags);
+        let cluster = p.frames.cluster_group.get();
+        let frame = &mut p.main_frame;
+        frame.sandbox = frames::Sandbox::from_bits(frame.sandbox.to_bits() | flags.to_bits());
+        let was_opaque = frame.origin == "null";
+        if flags.opaque && !was_opaque {
+            frame.origin = "null".to_owned();
+            frame.opaque_origin = token;
+            for realm in &frame.realms {
+                realm.realm.set_origin(Some("null".to_owned()));
+            }
+        }
+        let sandbox = frame.sandbox;
+        let (opaque, key) = (flags.opaque && !was_opaque, frames::frame_origin_key(frame));
+        if let Some(dom) = &frame.page_dom {
+            if sandbox.scripts_disabled {
+                dom.set_scripting_disabled(true);
+            }
+            if sandbox.popups_blocked {
+                dom.set_popups_sandboxed(true);
+            }
+            if sandbox.navigation_blocked {
+                dom.set_navigation_sandboxed(true);
+            }
+            if sandbox.forms_blocked {
+                dom.set_forms_sandboxed(true);
+            }
+            if sandbox.storage_access_blocked {
+                dom.set_storage_access_sandboxed(true);
+            }
+            if sandbox.presentation_blocked {
+                dom.set_presentation_sandboxed(true);
+            }
+            dom.set_document_domain_sandboxed(true);
+            if opaque {
+                dom.set_opaque_origin_token(token);
+                dom.set_window_agent_cluster(cluster, key);
+            }
+        }
     }
 
     /// Whether the `window.open` that made popup `page` ran with a user activation (the popup's
@@ -2071,14 +2347,22 @@ impl Browser {
 
     /// The page `page` opened as a popup with its opener kept, if any.
     pub fn popup_opener(&self, page: PageId) -> Option<PageId> {
-        self.page(page)?.frames.opener.borrow().as_ref().and_then(std::rc::Weak::upgrade).map(|h| h.page)
+        self.page(page)?.frames.opener.borrow().as_ref().and_then(std::rc::Weak::upgrade).map(|h| reported_page(&self.observer, h.page))
     }
 
     /// `pages` stays sorted by id: ids come from one increasing counter,
     /// pages are only appended at creation and removal keeps the order.
     fn page_index(&self, id: PageId) -> Option<usize> {
         debug_assert!(self.pages.windows(2).all(|w| w[0].id < w[1].id), "pages sorted by id");
-        self.pages.binary_search_by_key(&id, |p| p.id).ok()
+        match self.pages.binary_search_by_key(&id, |p| p.id) {
+            Ok(at) => Some(at),
+            // Only a miss looks at the aliases, and none exist unless a prerender was activated.
+            Err(_) if self.aliases.is_empty() => None,
+            Err(_) => {
+                let tab = self.aliases.iter().find(|(from, _)| *from == id)?.1;
+                self.pages.binary_search_by_key(&tab, |p| p.id).ok()
+            }
+        }
     }
 
     pub fn page(&self, id: PageId) -> Option<&Page> {
@@ -2341,6 +2625,13 @@ impl Browser {
         opts: NavigateOpts,
         history: HistoryHandling,
     ) -> Result<LoaderId, JsError> {
+        // A tab a prerender was activated in is named by its old id from outside: the documents
+        // it shows are the prerender's (`prerender.rs`).
+        let page = self.canonical_key(page);
+        // A prerender's own navigations stay within its initiator's origin until activation.
+        if let Some(result) = self.prerender_gate(page, &opts, history) {
+            return result;
+        }
         // HTML "navigate" ("checking if unloading is canceled"): the document being left and the
         // documents of its descendant frames are asked first, in tree order (`beforeunload` at
         // their Windows). The navigation goes on whatever their listeners answer
@@ -2358,6 +2649,12 @@ impl Browser {
             }
         }
         self.cancel_lazy_frame(page);
+        // A speculation-rules prerender of this URL, made by this tab's document (or by the tab's
+        // opener), is activated instead of fetching (`prerender.rs`). One `is_empty` test when
+        // the browser has none.
+        if let Some(loader) = self.try_activate_prerender(page, &opts, history) {
+            return Ok(loader);
+        }
         // The container policy (`fullscreen`) is taken as the navigation begins: an `allowfullscreen`
         // set while the response is on its way applies to the next navigation, not this one.
         // (The document now shown keeps the policy it was made with.)
@@ -2445,7 +2742,16 @@ impl Browser {
             }
             None => None,
         };
+        // The cross-origin opener policy the new document has, asked before the commit replaces the
+        // document that has the current one.
+        let coop_blank = self.blank_initiator.take_if(|(target, _)| *target == page && page.child.is_none()).map(|(_, initiator)| {
+            let initial_blank = self.page(page.page).map(|p| p.frames.clone()).is_some_and(|h| h.coop_initial_blank_now());
+            (self.coop_of_blank_navigation(initiator), initial_blank)
+        });
         self.commit_document(page, &opts, loader_id.clone(), "null", history, None)?;
+        if let Some((response, initial_blank)) = coop_blank {
+            self.commit_blank_coop(page, response, initial_blank);
+        }
         if let Some((policy, reporting)) = embedder {
             if let Some(dom) = self.doc(page).and_then(|d| d.main_frame.page_dom.clone()) {
                 dom.set_embedder_policy(policy);
@@ -2454,6 +2760,10 @@ impl Browser {
         }
         if let Some(policy) = &required_csp {
             csp_embedded::enforce_on_document(self, page, policy);
+        }
+        // Connection-Allowlist embedded enforcement: the same for the frame's `connectionallowlist`.
+        if let Some(required) = ca_embedded::requirement(self, page) {
+            ca_embedded::enforce_on_blank(self, page, &required);
         }
         self.finish_blank_document(page);
         Ok(loader_id)
@@ -2466,29 +2776,65 @@ impl Browser {
 
     /// HTML `pageswap` at the active document of `frame`, which a cross-document navigation to
     /// `url` (of origin `origin`) is about to replace. Its activation is null for a navigation to
-    /// another origin; an about:blank or srcdoc document takes its creator's origin, as the one it
-    /// replaces did. (Pyro does not track the origins of a navigation's redirects: a cross-origin
-    /// redirect back to the same origin still gets an activation.)
-    fn fire_page_swap(&mut self, frame: FrameKey, url: &str, history: HistoryHandling, origin: &str) {
-        let Some((dom, old_origin, realm)) = self.doc(frame).and_then(|d| {
+    /// another origin or one that went through a cross-origin redirect (`cross_redirect`); an
+    /// about:blank or srcdoc document takes its creator's origin, as the one it replaces did.
+    ///
+    /// A same-origin push, replace or traversal (no reload) away from a revealed document that opts
+    /// in with `@view-transition` also starts the outbound view transition (css-view-transitions-2):
+    /// the event carries it, and the old state it captured is returned for the new document.
+    /// (The prerender activation path calls this too: it passes `false, true` (no transition) and
+    /// drops the returned state.)
+    fn fire_page_swap(
+        &mut self, frame: FrameKey, url: &str, history: HistoryHandling, origin: &str, cross_redirect: bool,
+        vt_blocked: bool,
+    ) -> Option<pyro_webapi::lifecycle::Outbound> {
+        if self.pageswap_fired.take() == Some(frame) {
+            return None;
+        }
+        let (dom, old_origin, realm) = self.doc(frame).and_then(|d| {
             Some((d.main_frame.page_dom.clone()?, d.main_frame.origin.clone(), d.main_frame.main_realm().cloned()?))
-        }) else {
-            return;
-        };
-        let same_origin = matches!(url, "about:blank" | "about:srcdoc") || (old_origin != "null" && old_origin == origin);
+        })?;
+        let local = matches!(url, "about:blank" | "about:srcdoc");
+        let same_origin = navigation_same_origin(url, &old_origin, origin, cross_redirect);
         let ty = match history {
             HistoryHandling::Push => "push",
             HistoryHandling::Replace => "replace",
             HistoryHandling::Traverse => "traverse",
             HistoryHandling::Reload => "reload",
         };
-        pyro_webapi::lifecycle::page_swap(&dom, || {
-            if !same_origin {
-                return None;
+        // (A document that replaces its own about:blank or a reload keeps no old state to show.)
+        // Only a top-level document, or a frame whose ancestors all share its origin (a cross-origin
+        // parent must not make a child capture its pixels), and only along a chain that is proven
+        // same-origin and stays in the browsing context group (`vt_blocked`).
+        let family = frame.child.is_none() || self.page(frame.page).map(|p| p.frames.clone()).is_some_and(|host| {
+            let mut key = frame;
+            for _ in 0..64 {
+                if key.child.is_none() { return true; }
+                key = host.parent_key(key);
+                if self.doc(key).is_none_or(|d| d.main_frame.origin != old_origin) { return false; }
             }
-            let scope = realm.scope().ok()?;
-            window::navigation_activation(&scope, ty, url)
+            false
         });
+        let transitions = same_origin && !local && history != HistoryHandling::Reload && !vt_blocked && family;
+        let scope = realm.scope().ok();
+        let outbound = pyro_webapi::lifecycle::page_swap(
+            &dom,
+            scope.as_ref().filter(|_| transitions),
+            transitions.then_some(old_origin.as_str()),
+            || {
+                if !same_origin {
+                    return None;
+                }
+                let scope = realm.scope().ok()?;
+                window::navigation_activation(&scope, ty, url)
+            },
+            || {
+                if let Ok(scope) = realm.scope() {
+                    window::flush_frame_callbacks(&scope, self);
+                }
+            },
+        );
+        outbound
     }
 
     /// HTML "unload a document and its descendants" for the active document
@@ -2531,7 +2877,10 @@ impl Browser {
         let required_csp = self.doc_mut(page).and_then(|mut p| p.committing_required_csp.take());
         let csp_sandbox = self.doc_mut(page).and_then(|mut p| p.committing_csp_sandbox.take());
         // `pageswap` at the document being replaced, then it (and its frames) unloads.
-        self.fire_page_swap(page, &opts.url, history, origin);
+        let cross_redirect = self.cross_origin_redirect_next.take() == Some(page);
+        let vt_blocked = self.view_transition_blocked_next.take() == Some(page) || cross_redirect;
+        let old_isolation = self.doc(page).and_then(|d| d.main_frame.page_dom.as_ref().map(|d| d.document_isolation()));
+        let outbound = self.fire_page_swap(page, &opts.url, history, origin, cross_redirect, vt_blocked);
         let unload_start = clock::now();
         self.unload_documents(page);
         let unload_span = (unload_start, clock::now());
@@ -2572,6 +2921,7 @@ impl Browser {
                 flags.propagates_to_popups |= parent.sandbox.propagates_to_popups;
                 flags.downloads_blocked |= parent.sandbox.downloads_blocked;
                 flags.storage_access_blocked |= parent.sandbox.storage_access_blocked;
+                flags.presentation_blocked |= parent.sandbox.presentation_blocked;
             }
             flags
         } else {
@@ -2628,6 +2978,15 @@ impl Browser {
             Some((key, policy)) if key == page => policy,
             _ => self.creator_isolation(page).unwrap_or(0),
         };
+        // The old state of an outbound view transition goes to a document of the same origin only
+        // (never an opaque one: a CSP-sandboxed response, a sandboxed frame's): its images are
+        // script-readable there, and never across a Document-Isolation-Policy change (another agent cluster), through the transition pseudo-elements' computed style and
+        // `getAnimations`.
+        if let Some(outbound) = outbound {
+            if lends_old_state(&actual_origin, sandbox.opaque, outbound.origin(), old_isolation, new_isolation) {
+                page_dom.set_inbound_transition(outbound);
+            }
+        }
         let (frame_id, mut old, scripts, nav, old_dom, initial_same_origin) = {
             let mut p = self.doc_mut(page).ok_or(JsError::Type("no such page".into()))?;
             p.main_frame.network_idle = NetworkIdle::default();
@@ -2826,18 +3185,29 @@ impl Browser {
     /// documents unload first (`pagehide`, `visibilitychange`, `unload`), as
     /// a tab Chrome closes.
     pub fn close_page(&mut self, page: PageId) -> bool {
-        if self.page_index(page).is_none() {
-            return false;
-        }
+        let Some(at) = self.page_index(page) else { return false };
+        // (A tab a prerender was activated in is closed under its old id too.)
+        let page = self.pages[at].id;
         self.unload_documents(page.into());
         self.dispose_page(page)
     }
 
     fn dispose_page(&mut self, page: PageId) -> bool {
+        self.dispose_page_for(page, None)
+    }
+
+    /// `dispose_page`; with `activation` (the prerendered page that takes the tab, the navigation's
+    /// history handling and URL) the tab's state moves to that page before this one is dropped, and
+    /// the tab's extended navigation (Bounce Tracking) goes on.
+    fn dispose_page_for(&mut self, page: PageId, activation: Option<(PageId, HistoryHandling, &str)>) -> bool {
         let Some(pos) = self.page_index(page) else { return false };
+        // (An id the embedder knows an activated prerender by: the page itself.)
+        let page = self.pages[pos].id;
         self.cancel_pending_document(page.into());
         // Bounce Tracking Mitigations: a closing tab ends its extended navigation.
-        self.bounce_page_closed(page);
+        if activation.is_none() {
+            self.bounce_page_closed(page);
+        }
         let host = self.pages[pos].frames.clone();
         host.invalidate_focus(page.into(), false);
         host.retire_children(page.into());
@@ -2846,7 +3216,10 @@ impl Browser {
         self.forget_network_activity(page.into(), &loader);
         self.pages[pos].main_frame.realms = host.root.borrow().realms.clone();
         self.pages[pos].root_dirty.set(true);
-        let p = self.pages.remove(pos);
+        let mut p = self.pages.remove(pos);
+        if let Some((into, history, url)) = activation {
+            self.adopt_tab(into, &mut p, history, url);
+        }
         if let Some(dom) = &p.main_frame.page_dom {
             dom.dispose();
             // The document leaves its DOM store, as a navigated-away or removed frame's does: a
@@ -2865,6 +3238,10 @@ impl Browser {
         }
         self.emit(page, PageEvent::FrameDestroyed { frame_id: p.main_frame.id.clone() });
         drop(p);
+        // A page a prerender was activated in is gone: so is the name it was known by.
+        if activation.is_none() {
+            self.forget_aliases_of(page);
+        }
         // The page's speculation-rules prefetches go with it.
         self.sweep_prefetches();
         self.engine.release_closed();
@@ -2896,6 +3273,7 @@ impl Drop for Browser {
     fn drop(&mut self) {
         frames::drop_spare_realm();
         self.close_all();
+        forget_reported(&self.observer);
         // SAFETY: taken once, here; nothing reads the field afterwards (the
         // remaining fields drop without it).
         let engine = unsafe { std::mem::ManuallyDrop::take(&mut self.engine) };
@@ -2915,4 +3293,65 @@ pub(crate) fn matches_about_blank(url: &str) -> bool {
             && u.password().is_none()
             && u.host().is_none()
     })
+}
+
+/// Whether a navigation to `url` of origin `origin` is same-origin with the document `old_origin`
+/// it replaces, for `pageswap`'s activation and the outbound view transition: an about:blank or
+/// srcdoc document takes its creator's origin; otherwise the origins match, are not opaque, and no
+/// hop of the redirect chain left the origin (`cross_redirect`; also set when the loader gave no
+/// hops to prove it).
+fn navigation_same_origin(url: &str, old_origin: &str, origin: &str, cross_redirect: bool) -> bool {
+    matches!(url, "about:blank" | "about:srcdoc") || (old_origin != "null" && old_origin == origin && !cross_redirect)
+}
+
+/// Whether the old state of an outbound view transition (of a document of `outbound_origin` and
+/// Document-Isolation-Policy `old_isolation`) may go to the document that committed with origin
+/// `actual_origin` (`opaque`: sandboxed) and policy `new_isolation`: the same non-opaque origin in the
+/// same agent cluster, never across a Document-Isolation-Policy change.
+fn lends_old_state(actual_origin: &str, opaque: bool, outbound_origin: &str, old_isolation: Option<u8>, new_isolation: u8) -> bool {
+    actual_origin != "null" && !opaque && actual_origin == outbound_origin && old_isolation == Some(new_isolation)
+}
+
+#[cfg(test)]
+mod view_transition_handoff_tests {
+    use super::{lends_old_state, navigation_same_origin};
+    use crate::loader::{view_transition_chain_allowed, CoopResponse};
+
+    fn hop(origin: &str) -> CoopResponse {
+        CoopResponse { origin: origin.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn same_origin_same_policy_lends_the_state() {
+        assert!(lends_old_state("http://a.test", false, "http://a.test", Some(0), 0));
+    }
+
+    #[test]
+    fn a_document_isolation_policy_change_lends_nothing() {
+        assert!(!lends_old_state("http://a.test", false, "http://a.test", Some(0), 1));
+        assert!(!lends_old_state("http://a.test", false, "http://a.test", None, 0));
+    }
+
+    #[test]
+    fn an_opaque_or_other_origin_lends_nothing() {
+        assert!(!lends_old_state("null", false, "null", Some(0), 0));
+        assert!(!lends_old_state("http://a.test", true, "http://a.test", Some(0), 0));
+        assert!(!lends_old_state("http://b.test", false, "http://a.test", Some(0), 0));
+    }
+
+    #[test]
+    fn a_group_switch_blocks_the_chain_whatever_the_hops() {
+        assert!(!view_transition_chain_allowed(&[hop("http://a.test")], "http://a.test", true));
+    }
+
+    #[test]
+    fn an_empty_hop_list_gives_a_null_activation() {
+        // The loader sets `cross_redirect` when the chain is not proven; the activation exists
+        // only for a same-origin navigation.
+        let cross_redirect = !view_transition_chain_allowed(&[], "http://a.test", false);
+        assert!(cross_redirect);
+        assert!(!navigation_same_origin("http://a.test/next", "http://a.test", "http://a.test", cross_redirect));
+        let proven = !view_transition_chain_allowed(&[hop("http://a.test")], "http://a.test", false);
+        assert!(navigation_same_origin("http://a.test/next", "http://a.test", "http://a.test", proven));
+    }
 }

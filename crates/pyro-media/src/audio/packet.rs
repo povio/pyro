@@ -83,6 +83,9 @@ pub struct PacketDecoder {
     pcm_frame_bytes: Option<usize>,
     first_mp3: bool,
     priming_frames: usize,
+    /// Timestamp of the first packet that produced no output (codec priming: Vorbis needs two packets,
+    /// Opus drops its pre-skip). Cleared by the next output and by `flush`.
+    primed_at: Option<i64>,
 }
 
 impl PacketDecoder {
@@ -168,7 +171,7 @@ impl PacketDecoder {
                 Backend::Opus { decoder, channels, gain, scratch: vec![0.0; 5760 * channels] }
             }
         };
-        Ok(Self { backend, pcm_frame_bytes, first_mp3: matches!(codec, Codec::Mp3), priming_frames })
+        Ok(Self { backend, pcm_frame_bytes, first_mp3: matches!(codec, Codec::Mp3), priming_frames, primed_at: None })
     }
 
     /// A packet may only prime the decoder's overlap window and emit no
@@ -217,6 +220,7 @@ impl PacketDecoder {
         let discard = audio.len().min(self.priming_frames);
         self.priming_frames -= discard;
         if discard == audio.len() {
+            self.primed_at.get_or_insert(timestamp);
             return Ok(None);
         }
         for plane in &mut audio.channels {
@@ -224,13 +228,19 @@ impl PacketDecoder {
         }
         let rate = i64::from(audio.sample_rate);
         let micros = (discard as i64 * 1_000_000 + rate / 2) / rate;
-        Ok(Some(PacketOutput { timestamp: timestamp.saturating_add(micros), audio: PacketAudio::Planar(audio) }))
+        // The first output keeps the stream's first timestamp when that is not negative (a packet that
+        // only primed the decoder, as in Vorbis, owns it), and a negative start moves forward by the
+        // primed duration: WPT audioDecoder-codec-specific "positive/negative timestamp".
+        let start = self.primed_at.take().unwrap_or(timestamp);
+        let timestamp = if start >= 0 { start } else { timestamp.saturating_add(micros) };
+        Ok(Some(PacketOutput { timestamp, audio: PacketAudio::Planar(audio) }))
     }
 
     /// These decoders have no delayed PCM to drain. Flush resets overlap
     /// and prediction history before the next key chunk; codec configuration
     /// priming is not reapplied.
     pub fn flush(&mut self) -> Result<(), String> {
+        self.primed_at = None;
         match &mut self.backend {
             Backend::Linear { .. } => (),
             Backend::Audio(decoder) => decoder.reset(),

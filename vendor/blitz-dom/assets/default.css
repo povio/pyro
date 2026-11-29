@@ -281,15 +281,7 @@ select[size]:not([size="0"], [size="1"], [size=""]) {
         display: contents;
     }
 
-    option {
-        display: flex;
-        align-items: center;
-        gap: 0.5em;
-        padding-block: 0;
-        padding-inline: 0.5em;
-        min-inline-size: 24px;
-        min-block-size: max(24px, 1lh);
-    }
+    /* (The base appearance of `option` is below the generic `option` rule it must follow.) */
 }
 
 textarea {
@@ -491,6 +483,31 @@ option {
     min-block-size: 1.2em;
     /* Chromium: not the bolder weight of an enclosing optgroup. */
     font-weight: normal;
+}
+
+/* pyro: the base appearance of an option (html.css, `appearance: base-select`). It follows the
+   generic `option` rule above on purpose: both have the same specificity, so the later one wins
+   (that rule's `display: block` and `min-block-size: 1.2em` used to override these). The hover
+   and disabled colors are Chromium's (WPT html/semantics/forms/the-select-element
+   customizable-select/select-option-hover-styles). */
+@appearance-base {
+    option {
+        display: flex;
+        align-items: center;
+        gap: 0.5em;
+        padding-block: 0;
+        padding-inline: 0.5em;
+        min-inline-size: 24px;
+        min-block-size: max(24px, 1lh);
+    }
+
+    option:hover:not(:disabled) {
+        background-color: color-mix(in oklab, currentcolor 10%, transparent);
+    }
+
+    option:disabled {
+        color: color-mix(in oklab, currentcolor 50%, transparent);
+    }
 }
 
 optgroup {
@@ -781,10 +798,10 @@ table[rules] {
       A border with a given value should, of course, pass that value
       as the border-width in pixels -> attr mapping */
 
-/* :-moz-table-border-nonzero is like [border]:not([border="0"]) except it
-     also checks for other zero-like values according to HTML attribute
-     parsing rules */
-table:-moz-table-border-nonzero {
+/* pyro: `:-moz-table-border-nonzero` does not exist in Stylo's servo build (a rule with it is
+   dropped); this has its specificity and matches a `border` that does not start with 0 (the
+   attribute's value is then its non-negative integer, or 1: `stylo.rs`) */
+table:is([border]):where(:not([border^="0"])) {
     border-width: thin;
     border-style: outset;
 }
@@ -793,7 +810,7 @@ table[frame] {
     border: thin hidden;
 }
 
-/* specificity must beat table:-moz-table-border-nonzero rule above */
+/* specificity must beat table:is([border]):where(:not([border^="0"])) rule above */
 table[frame="void"] {
     border-style: hidden;
 }
@@ -832,12 +849,12 @@ table[frame="border"] {
 
 /* 'border' cell borders first */
 
-table:-moz-table-border-nonzero>*>tr>td,
-table:-moz-table-border-nonzero>*>tr>th,
-table:-moz-table-border-nonzero>*>td,
-table:-moz-table-border-nonzero>*>th,
-table:-moz-table-border-nonzero>td,
-table:-moz-table-border-nonzero>th {
+table:is([border]):where(:not([border^="0"]))>*>tr>td,
+table:is([border]):where(:not([border^="0"]))>*>tr>th,
+table:is([border]):where(:not([border^="0"]))>*>td,
+table:is([border]):where(:not([border^="0"]))>*>th,
+table:is([border]):where(:not([border^="0"]))>td,
+table:is([border]):where(:not([border^="0"]))>th {
     border-width: thin;
     border-style: inset;
 }
@@ -1675,6 +1692,44 @@ geolocation, install, usermedia, camera, microphone {
     container-name: none !important;
     contain-intrinsic-size: none !important;
     corner-shape: round !important;
+}
+
+/* pyro: permission elements (WICG PEPC, tentative) are inline-block controls with a label of their
+   own, as Chromium's: their children are not rendered (the render tree leaves them out). The look
+   an author may not change is `!important` above, the bounds on the rest are the style adjuster's
+   (`adjust_for_permission_element`). WPT html/semantics/permission-element. */
+geolocation, install, usermedia, camera, microphone {
+    display: inline-block;
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0.5em 1em;
+    border: 1px solid rgb(118, 118, 118);
+    border-radius: 4px;
+    background-color: rgb(239, 239, 239);
+    color: black;
+    font: 400 13.3333px Arial;
+    line-height: normal;
+    text-align: center;
+    white-space: nowrap;
+    user-select: none;
+    min-height: 1em;
+}
+/* The icon's fill follows the text color unless the page sets it (`getComputedStyle(el, "::permission-icon")`). */
+geolocation::permission-icon, install::permission-icon, usermedia::permission-icon,
+camera::permission-icon, microphone::permission-icon { fill: currentcolor; }
+geolocation::before { content: "Use location"; }
+install::before { content: "Install"; }
+usermedia::before { content: "Use microphone and camera"; }
+camera::before { content: "Use camera"; }
+microphone::before { content: "Use microphone"; }
+/* The one translation a test needs (WPT usermedia/lang-attribute-update changes the language and
+   expects the width to change); Chrome 158 draws exactly this string for `lang=de`. */
+usermedia:lang(de)::before { content: "Mikrofon und Kamera verwenden"; }
+
+/* Interest invokers: hovering one should not select its text (WPT html/semantics/interestfor
+   interestfor-user-select). */
+button[interestfor] {
+    user-select: none;
 }
 
 /* pyro: MathML Core's user agent rules for fractions (MathML Core Appendix A; Chromium's

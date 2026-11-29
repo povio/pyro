@@ -294,6 +294,11 @@ pub struct PageNav {
     /// each fires the Navigation API's events with. Empty unless a page
     /// reads `navigation`, which is all navigations cost otherwise.
     navigation_hooks: RefCell<Vec<(pyro_js::RealmId, pyro_js::WeakRealm, Rc<Persistent>)>>,
+    /// Each realm's navigation.js module, kept alive for the document: it hangs off the realm's `History`
+    /// wrapper otherwise, which the garbage collector may drop while no script holds `history`, and
+    /// `window.navigation` would then be another object than the one the page saw (WPT
+    /// navigate-replace-cross-document failed on that at random).
+    navigation_modules: RefCell<Vec<(pyro_js::RealmId, Rc<Persistent>)>>,
     /// A navigation that navigation.js started (and fired `navigate` for)
     /// is running: the native paths fire no event of their own.
     navigation_api_call: Cell<bool>,
@@ -311,6 +316,13 @@ pub struct PageNav {
     /// Script navigations queued ([`PageNav::navigate`]) whose task has not
     /// run yet.
     queued_navigations: Rc<Cell<u32>>,
+    /// `javascript:` URL navigations this document asked for (a link, a form) whose task has not run
+    /// yet: its `load` waits for them ([`PageNav::javascript_urls_queued`]).
+    queued_javascript_urls: Cell<u32>,
+    /// The next push to the current entry's own URL stays a push: its initiator is of another
+    /// origin than the document, which cannot see that URL (HTML "navigate" only converts a same-origin
+    /// initiator's). Taken by the commit.
+    push_same_url: Cell<bool>,
     /// Iframe attribute processings queued for this frame, and run
     /// (`FrameHost::queue_attributes`).
     pub(crate) attributes_queued: Cell<u64>,
@@ -366,6 +378,8 @@ pub(crate) struct NavigateSource {
     /// `history.pushState` / `replaceState`: HTML's "URL and history update steps" fire a
     /// `navigate` event that is never a `hashChange`.
     pub history_api: bool,
+    /// `NavigateEvent.downloadRequest`: a followed `download` link's attribute value.
+    pub download: Option<String>,
 }
 
 impl PageNav {
@@ -433,11 +447,14 @@ impl PageNav {
             fetch_timing: RefCell::new(None),
             timeline_watchers: RefCell::new(Vec::new()),
             navigation_hooks: RefCell::new(Vec::new()),
+            navigation_modules: RefCell::new(Vec::new()),
             navigation_api_call: Cell::new(false),
             directive_gesture: Cell::new(None),
             rate_limit: Cell::new((Instant::now(), 0)),
             joint,
             queued_navigations: Rc::new(Cell::new(0)),
+            queued_javascript_urls: Cell::new(0),
+            push_same_url: Cell::new(false),
             attributes_queued: Cell::new(0),
             attributes_run: Cell::new(0),
             lazy_cancel_limit: Cell::new(None),
@@ -570,9 +587,20 @@ impl PageNav {
         self.navigation_stopped();
     }
 
-    /// `window.stop()` ran: the Navigation API aborts a navigation still waiting for its
-    /// `precommitHandler`s (navigation.js `hook('stop')`).
+    /// `window.stop()` ran: the Navigation API aborts its ongoing navigation, whether or not it
+    /// committed its handlers yet (navigation.js `hook('stop')`).
     fn navigation_stopped(&self) {
+        self.notify_navigation_hooks("stop");
+    }
+
+    /// The frame of this document is being removed (HTML "destroy a child navigable"): the Navigation API
+    /// aborts its ongoing navigation while the document is still fully active, so the abort
+    /// listeners of `event.signal` run (navigation.js `hook('detach')`).
+    pub(crate) fn navigation_detaching(&self) {
+        self.notify_navigation_hooks("detach");
+    }
+
+    fn notify_navigation_hooks(&self, kind: &str) {
         if self.navigation_hooks.borrow().is_empty() {
             return;
         }
@@ -580,7 +608,7 @@ impl PageNav {
             let Some(realm) = realm.upgrade() else { continue };
             let Ok(s) = realm.scope() else { continue };
             if let Some(f) = hook.get(&s).as_object() {
-                if let Err(e) = f.call(None, &[s.string("stop")]) {
+                if let Err(e) = f.call(None, &[s.string(kind)]) {
                     s.report_exception(&e);
                 }
             }
@@ -645,7 +673,8 @@ impl PageNav {
         let id = st.next_entry_id();
         // A push to the current entry's URL replaces it (HTML navigate step:
         // "url equals the active document's URL" -> replace).
-        let same_url = st.entries.get(st.index).is_some_and(|e| e.url == entry_url);
+        let keeps_push = self.push_same_url.take();
+        let same_url = !keeps_push && st.entries.get(st.index).is_some_and(|e| e.url == entry_url);
         let replaces = matches!(history, HistoryHandling::Replace) || same_url;
         let key = match st.entries.get(st.index) {
             Some(current) if replaces => current.key,
@@ -756,11 +785,13 @@ impl PageNav {
         // does not keep their globals protected.
         self.timeline_watchers.borrow_mut().clear();
         self.navigation_hooks.borrow_mut().clear();
+        self.navigation_modules.borrow_mut().clear();
         // The time origin is the start of the document's fetch (Chrome:
         // the navigation's start), so its phases have their own times.
         let now = crate::clock::now();
         let fetch = self.incoming_fetch.take();
         let cross_origin_redirect = fetch.as_ref().and_then(|f| f.response.as_ref()).is_some_and(|r| r.timing.cross_origin_redirect);
+        let redirects_exposed = fetch.as_ref().and_then(|f| f.response.as_ref()).is_some_and(|r| r.redirects_exposed);
         let origin = fetch
             .as_ref()
             .and_then(|f| now.checked_sub(Instant::now().saturating_duration_since(f.start)))
@@ -768,11 +799,20 @@ impl PageNav {
         self.time_origin.set(origin);
         *self.fetch_timing.borrow_mut() = fetch.map(|f| {
             let mut entry = pyro_webapi::resource_timing::entry_of(&f, f.start, 0.0);
-            // Navigation Timing hides redirects through other origins.
-            if f.response.as_ref().is_some_and(|r| r.timing.cross_origin_redirect) {
+            // Navigation Timing hides redirects through other origins, unless each of them opted in
+            // to the destination origin.
+            if cross_origin_redirect && !redirects_exposed {
                 entry.redirect_start = 0.0;
                 entry.redirect_end = 0.0;
                 entry.redirect_count = 0;
+                entry.critical_ch_restart = 0.0;
+            } else if entry.redirect_count > 0 {
+                // The first request cannot start with the navigation (`startTime` 0): at the
+                // clock's 0.1 ms resolution it is at least one tick after, and the redirect ends
+                // after it starts.
+                entry.redirect_start = entry.redirect_start.max(0.1);
+                entry.redirect_end = entry.redirect_end.max(((entry.redirect_start + 0.1) * 10.0).round() / 10.0);
+                entry.fetch_start = entry.fetch_start.max(entry.redirect_end);
             }
             Rc::new(entry)
         });
@@ -792,6 +832,99 @@ impl PageNav {
             HistoryHandling::Traverse => "back_forward",
             _ => "navigate",
         });
+    }
+
+    /// HTML "activate" (a prerendered page becomes the tab's): this page's session history takes
+    /// `old`'s entries (up to the current one: the forward ones go, as with any push), then the
+    /// entry of the activated document at `url` (a replace takes the current entry's place), and
+    /// the document's URL is `url` (the navigation's, not the prerender request's), with
+    /// `navigation.activation` a push or a replace.
+    pub(crate) fn adopt_prerender_history(&self, old: &PageNav, url: &str, history: HistoryHandling) {
+        let (old_origin, old_no_referrer) = old
+            .page_dom
+            .borrow()
+            .upgrade()
+            .filter(|p| p.dom.try_borrow().is_ok())
+            .map(|p| (Some(p.origin_key()).filter(|k| !k.starts_with("opaque")), matches!(p.referrer_policy(), pyro_net::ReferrerPolicy::NoReferrer)))
+            .unwrap_or((None, false));
+        {
+            let old_st = old.state.borrow();
+            let mut st = self.state.borrow_mut();
+            // The entry the activation leaves: the tab's current one (none for a tab still on its
+            // initial about:blank document, whose entry the activation replaces).
+            let initial = old_st.initial;
+            let mut entries = old_st.entries.clone();
+            let index = old_st.index.min(entries.len().saturating_sub(1));
+            if !entries.is_empty() {
+                let doc = old_st.doc_seq;
+                for e in entries.iter_mut().filter(|e| e.doc == doc) {
+                    e.facts = DocFacts { origin: old_origin.clone().or_else(|| e.facts.origin.take()), no_referrer: old_no_referrer };
+                }
+            }
+            let left = entries.get(index).cloned().filter(|_| !initial);
+            // The entry ids, keys and document numbers of the two pages are unrelated counters.
+            let doc_seq = old_st.doc_seq.max(st.doc_seq) + 1;
+            let mut seq = old_st.entry_seq.max(st.entry_seq) + 1;
+            let Some(mut entry) = st.entries.get(st.index).cloned() else { return };
+            entry.url = url.to_string();
+            entry.state = None;
+            entry.nav_state = None;
+            entry.doc = doc_seq;
+            entry.id = seq;
+            let same_url = left.as_ref().is_some_and(|e| e.url == url);
+            // (A navigation that leaves the initial about:blank document replaces its entry.)
+            let replaces = matches!(history, HistoryHandling::Replace) || same_url || initial || entries.is_empty();
+            let mut pushed_from = None;
+            // The joint history continues the tab's.
+            self.joint.last_step.set(old.joint.last_step.get());
+            self.joint.current.set(old.joint.current.get());
+            if replaces {
+                entry.key = entries.get(index).map_or_else(
+                    || {
+                        seq += 1;
+                        seq
+                    },
+                    |e| e.key,
+                );
+                entry.step = entries.get(index).map_or_else(|| self.joint.current.get(), |e| e.step);
+                if entries.is_empty() {
+                    entries.push(entry.clone());
+                } else {
+                    entries[index] = entry.clone();
+                }
+                st.index = index;
+            } else {
+                seq += 1;
+                entry.key = seq;
+                let (from, step) = self.joint.begin_push();
+                entry.step = step;
+                pushed_from = Some(from);
+                entries.truncate(index + 1);
+                entries.push(entry.clone());
+                st.index = index + 1;
+            }
+            st.entries = entries;
+            st.doc_seq = doc_seq;
+            st.entry_seq = seq;
+            st.initial = false;
+            st.first_blank = false;
+            st.url = url.to_string();
+            let origin = |url: &str| Url::parse(url).ok().map(|u| u.origin());
+            let here = origin(&entry.url);
+            let from = left.as_ref().filter(|left| here.as_ref().is_some_and(|o| o.is_tuple()) && origin(&left.url) == here);
+            st.activation = Some(Activation {
+                ty: if replaces { "replace" } else { "push" },
+                entry: (entry.key, entry.id, entry.url.clone()),
+                from: from.map(|left| (left.key, left.id, Some(left.url.clone()).filter(|_| !left.facts.no_referrer), left.nav_state.clone())),
+            });
+            drop(st);
+            if let Some(from) = pushed_from {
+                self.joint.prune_forward(self, from);
+            }
+        }
+        self.set_url_sync(url);
+        // The navigation entry of the performance timeline is named by the URL activated.
+        *self.creation_url.borrow_mut() = url.to_owned();
     }
 
     /// Records when the previous document's unload ran, for the commit that follows
@@ -877,6 +1010,9 @@ impl PageNav {
 
     /// Same-document navigation (pushState/replaceState/fragment).
     fn same_document(&self, url: &str, state: Option<HistoryState>, kind: SameDocumentKind) {
+        // Soft Navigations see the URL change (the old URL is read only while a context is followed).
+        let softnav = pyro_webapi::perf::softnav::ENABLED && pyro_runtime::ambient() != 0;
+        let old_url = if softnav { self.state.borrow().url.clone() } else { String::new() };
         // HTML "navigate": a navigation of the initial about:blank document replaces, a fragment
         // navigation included; that leaves the document initial (the next navigation replaces it
         // too).
@@ -936,6 +1072,18 @@ impl PageNav {
         let event =
             PageEvent::FrameNavigatedWithinDocument { frame_id: self.frame_id.clone(), url: url.to_string(), kind };
         crate::emit_to(&self.observer, self.page, &event);
+        if softnav && old_url != url {
+            self.softnav_url_changed(url, if kind == SameDocumentKind::Replace { "replace" } else { "push" });
+        }
+    }
+
+    /// Tells the Soft Navigations module the document's URL changed without a navigation
+    /// (`pyro_webapi::perf::softnav::url_changed`: it does nothing unless the code running descends
+    /// from a followed user interaction).
+    fn softnav_url_changed(&self, url: &str, navigation_type: &'static str) {
+        if let Some(page) = self.page_dom.borrow().upgrade() {
+            pyro_webapi::perf::softnav::url_changed(&page, url, navigation_type);
+        }
     }
 
     pub(crate) fn has_pending_frame_url(&self) -> bool {
@@ -998,13 +1146,13 @@ impl PageNav {
     }
 
     fn navigate(&self, url: String, history: HistoryHandling) {
-        self.navigate_from(url, history, None);
+        self.navigate_from(url, history, NavSource::default());
     }
 
     /// `navigate` with the referrer of the source document (HTML "navigate": the document of
     /// the script that navigates, e.g. a parent calling a child frame's `location.assign`);
     /// `None`: the navigated frame's own document.
-    fn navigate_from(&self, url: String, history: HistoryHandling, source_referrer: Option<String>) {
+    fn navigate_from(&self, url: String, history: HistoryHandling, source: NavSource) {
         let current = self.page_dom.borrow().upgrade();
         let mut started = None;
         if let Some(page) = &current {
@@ -1077,8 +1225,16 @@ impl PageNav {
                 reason: NavigationReason::Script,
                 cdp_request_id: None,
                 // The document that navigates (`location`, `window.open`).
-                referrer: source_referrer.or_else(|| b.doc(page).map(|p| p.main_frame.url.clone())),
+                referrer: source.referrer.or_else(|| b.doc(page).map(|p| p.main_frame.url.clone())),
                 referrer_policy: None,
+                // Who started it: the source document the caller named (the incumbent's), else the
+                // navigated document itself (its own script: a reload, `navigation.navigate()`).
+                initiator_origin: Some(
+                    source
+                        .initiator
+                        .or_else(|| b.doc(page).map(|p| p.main_frame.origin.clone()))
+                        .unwrap_or_else(|| "null".into()),
+                ),
             };
             let nav = b.doc(page).map(|p| p.nav.clone());
             if let Some(nav) = &nav {
@@ -1105,6 +1261,29 @@ impl PageNav {
 
     pub(crate) fn leaving_navigation_ran(&self) {
         self.queued_navigations.set(self.queued_navigations.get().saturating_sub(1));
+    }
+
+    /// A `javascript:` URL navigation this document asked for was queued (`javascript_url_ran` when
+    /// its task starts).
+    pub(crate) fn queue_javascript_url(&self) {
+        self.queued_javascript_urls.set(self.queued_javascript_urls.get().saturating_add(1));
+    }
+
+    pub(crate) fn javascript_url_ran(&self) {
+        self.queued_javascript_urls.set(self.queued_javascript_urls.get().saturating_sub(1));
+    }
+
+    /// HTML "navigate" to a `javascript:` URL queues a task that runs the script and "navigates" to its
+    /// result: the document that asked for it (a link click or form submission while it parses) has not
+    /// finished loading before that task ran, as in Chrome (WPT navigating-across-documents/013, 015).
+    pub(crate) fn javascript_urls_queued(&self) -> bool {
+        self.queued_javascript_urls.get() > 0
+    }
+
+    /// Marks the navigation about to begin as one whose initiator cannot see the document's URL: it
+    /// does not become a replace for being to that URL.
+    pub(crate) fn keep_push_to_same_url(&self) {
+        self.push_same_url.set(true);
     }
 
     pub(crate) fn leaving_document(&self) -> bool {
@@ -1246,7 +1425,7 @@ impl PageNav {
                 (t >= 0 && t < steps.len() as i128).then(|| steps[t as usize])
             })
         };
-        let Some(target) = target else { return };
+        // (None: no such step now; a traversal queued before this one may make one by then, see below.)
         let traversals = joint.traversals.get();
         let source = (self.page, self.frame_id.clone());
         self.sched.post(TaskSource::Navigation, move |b| {
@@ -1255,13 +1434,28 @@ impl PageNav {
             // target step is still in the history (a push may have pruned it). A traversal
             // applied since, or one still loading another document, wins: of `go(-3); go(-2)`
             // (or `back(); forward()`) in one task the first wins, as in Chrome.
-            if joint.traversals.get() != traversals {
-                return;
-            }
             let members = joint.members();
             if members.iter().any(|m| m.traversal_pending(m.state.borrow().doc_seq)) {
                 return;
             }
+            // A traversal applied since that has no document to load (a same-document one) is over:
+            // HTML's session history traversal queue runs this one after it, and its target step
+            // is counted from where the history stands then ("target step calculation for the
+            // second traversal takes place after the first is finished": WPT
+            // the-history-interface/004, same-document-traversal-same-document-traversal-*).
+            let target = if joint.traversals.get() != traversals || target.is_none() {
+                let steps = JointHistory::steps(&members);
+                let now = joint.current.get();
+                match steps.iter().rposition(|s| *s <= now).and_then(|p| {
+                    let t = p as i128 + i128::from(delta);
+                    (t >= 0 && t < steps.len() as i128).then(|| steps[t as usize])
+                }) {
+                    Some(step) => step,
+                    None => return,
+                }
+            } else {
+                target.expect("a target was computed when the traversal was asked for")
+            };
             if !JointHistory::steps(&members).contains(&target) {
                 return;
             }
@@ -1301,7 +1495,7 @@ impl PageNav {
                 return;
             }
             let prev = joint.current.replace(target);
-            joint.traversals.set(traversals + 1);
+            joint.traversals.set(joint.traversals.get() + 1);
             for (nav, (index, entry, current_doc)) in changes {
                 apply_traversal(b, nav.page, &nav.frame_id, index, entry, current_doc, prev);
             }
@@ -1313,6 +1507,13 @@ impl PageNav {
     /// document's URL but for a fragment it has, the URL changes at once, in
     /// place when it is the same URL, and `hashchange` is queued. Returns
     /// false for any other URL, which is a navigation to load.
+    /// Whether a GET navigation to `url` is a fragment navigation of this document
+    /// ([`PageNav::navigate_to_fragment_from`] would take it), without taking it.
+    pub(crate) fn is_fragment_navigation(&self, url: &str) -> bool {
+        let (Ok(current), Ok(target)) = (Url::parse(&self.url()), Url::parse(url)) else { return false };
+        target.fragment().is_some() && same_document_except_fragment(&current, &target)
+    }
+
     pub(crate) fn navigate_to_fragment_from(&self, url: &str, source: &NavigateSource) -> bool {
         let (Ok(current), Ok(mut target)) = (Url::parse(&self.url()), Url::parse(url)) else { return false };
         if target.fragment().is_none() || !same_document_except_fragment(&current, &target) {
@@ -1646,6 +1847,7 @@ impl PageNav {
                 element,
                 s.boolean(source.user_initiated),
                 s.boolean(same_document),
+                source.download.as_deref().map_or(s.null(), |name| s.string(name)),
             ];
             match f.call(None, &args).and_then(|v| v.to_string()) {
                 Ok(answer) if answer == "cancel" => decision = NavigateDecision::Cancel,
@@ -1686,6 +1888,17 @@ impl PageNav {
         if navigation_type != "reload" {
             self.same_document(url, None, kind);
         }
+        // HTML "inner navigate event firing": an intercepted navigation is the navigable's ongoing one
+        // now, so a cross-document navigation still fetching for this frame is stopped (it must not
+        // replace the document later; WPT intercept-stops-ongoing-cross-document-navigation).
+        let (page, document) = (self.page, self.state.borrow().doc_seq);
+        let frame_id = self.frame_id.clone();
+        self.sched.post(TaskSource::Navigation, move |b| {
+            let Some(key) = b.page(page).and_then(|p| p.frames.key(&frame_id)) else { return };
+            if b.doc(key).is_some_and(|d| d.nav.state.borrow().doc_seq == document) {
+                b.stop_loading(key);
+            }
+        });
         self.navigation_committed(navigation_type);
     }
 
@@ -1843,6 +2056,23 @@ fn apply_traversal(
         return false;
     }
     let mut intercepted = false;
+    // A traversal to another document asks the documents it leaves (`beforeunload`) before its
+    // `navigate` event fires, as Chrome does (WPT navigate-navigation-back-cross-document): a
+    // listener of the event sees `beforeunload` already ran. Only worth doing early when a
+    // Navigation API listener exists to tell; the load then does not ask again
+    // (`take_before_unload_fired` in `navigate_frame_with_handling`), and an obsolete traversal
+    // below clears the marks.
+    let mut asked: Vec<Rc<pyro_webapi::PageDom>> = Vec::new();
+    if entry.doc != current_doc && !nav.navigation_hooks.borrow().is_empty() {
+        if let Some(own) = b.doc(page).and_then(|doc| doc.main_frame.page_dom.clone()) {
+            let below = b.page(page.page).map(|p| p.frames.subtree_documents(page)).unwrap_or_default();
+            asked.extend(std::iter::once(own.clone()).chain(below.into_iter().filter(|d| !Rc::ptr_eq(&own, d))));
+        }
+        for document in &asked {
+            pyro_webapi::lifecycle::before_unload(document);
+            document.mark_before_unload_fired(!document.is_disposed());
+        }
+    }
     if nav.state.borrow().doc_seq == current_doc && nav.state.borrow().entries.get(index) == Some(&entry) {
         // Only a same-document traversal can be canceled or intercepted.
         let same = entry.doc == current_doc;
@@ -1861,10 +2091,14 @@ fn apply_traversal(
         // Navigation can replace the document, or pushState can replace a
         // forward entry, while this task waits. Never apply an obsolete entry
         // or write an index that is no longer in the history list.
-        if state.doc_seq != current_doc || state.entries.get(index) != Some(&entry) {
-            return false;
-        }
-        if state.entries.get(state.index).is_some_and(|e| e.doc != current_doc) {
+        if state.doc_seq != current_doc
+            || state.entries.get(index) != Some(&entry)
+            || state.entries.get(state.index).is_some_and(|e| e.doc != current_doc)
+        {
+            drop(state);
+            for document in &asked {
+                document.take_before_unload_fired();
+            }
             return false;
         }
         if entry.doc != current_doc {
@@ -1877,6 +2111,9 @@ fn apply_traversal(
         let old_url = nav.url();
         nav.set_url_sync(&entry.url);
         b.same_document_committed(page, entry.url.clone(), SameDocumentKind::Push);
+        if pyro_webapi::perf::softnav::ENABLED && pyro_runtime::ambient() != 0 && old_url != entry.url {
+            nav.softnav_url_changed(&entry.url, "traverse");
+        }
         nav.navigation_committed("traverse");
         // HTML "update document for history step application": popstate fires, then the
         // persisted scroll position is restored, then hashchange (queued) fires. A traversal
@@ -1895,6 +2132,9 @@ fn apply_traversal(
             cdp_request_id: None,
             referrer: None,
             referrer_policy: None,
+            // A traversal is the user agent's, not a document's: nobody initiates it (a frame's reload of
+            // an earlier entry is attributed to its parent by the loader).
+            initiator_origin: None,
         };
         if let Err(e) = b.navigate_frame_with_handling(page, opts, HistoryHandling::Traverse) {
             nav.abandon_traversal();
@@ -2046,12 +2286,16 @@ fn assign(s: &Scope<'_>, nav: &PageNav, input: Value<'_>, replace: bool) -> JsRe
     // HTML "Location-object navigate": the source document is the incumbent's (the calling
     // script's document), whose URL is the request's referrer: a parent navigating its child
     // frame sends the parent's URL, not the child's (initial about:blank) one.
-    let source_referrer = incumbent_page(s).and_then(|page| {
-        let dom = page.dom.borrow();
-        dom.document_data(page.document()).ok().map(|d| d.url.to_string())
-    });
+    let incumbent = incumbent_page(s);
+    let source = NavSource {
+        referrer: incumbent.as_ref().and_then(|page| {
+            let dom = page.dom.borrow();
+            dom.document_data(page.document()).ok().map(|d| d.url.to_string())
+        }),
+        initiator: Some(incumbent.map_or_else(|| "null".into(), |page| page.navigation_initiator_origin())),
+    };
     if nav.rate_limit_allows() {
-        navigate_to_from(nav, target, replace || loading, source_referrer, true);
+        navigate_to_from(nav, target, replace || loading, source, true);
     }
     Ok(())
 }
@@ -2068,8 +2312,13 @@ pub(crate) fn navigate_cross_origin(nav: &PageNav, base: &str, input: Value<'_>,
         .parse(&href)
         .map_err(|_| JsError::dom("SyntaxError", format!("Failed to resolve URL '{href}'")))?;
     if target.scheme() != "javascript" && nav.rate_limit_allows() {
-        // A text directive of a cross-origin navigation needs a user activation.
-        navigate_to_from(nav, target, replace, None, false);
+        // A text directive of a cross-origin navigation needs a user activation. The navigation is the
+        // calling script's: its document, not the navigated window's, is the initiator (a page holding a
+        // handle to a window that shows another site must not look like that site).
+        let initiator = pyro_js::entry_realm()
+            .and_then(|realm| realm.scope().ok().and_then(|scope| pyro_webapi::target::page_of(&scope).ok()))
+            .map_or_else(|| "null".into(), |page| page.navigation_initiator_origin());
+        navigate_to_from(nav, target, replace, NavSource { referrer: None, initiator: Some(initiator) }, false);
     }
     Ok(())
 }
@@ -2078,7 +2327,15 @@ pub(crate) fn navigate_cross_origin(nav: &PageNav, base: &str, input: Value<'_>,
 /// fragment change is same-document, anything else loads. Returns whether
 /// it stayed in the document.
 fn navigate_to(nav: &PageNav, target: Url, replace: bool) -> bool {
-    navigate_to_from(nav, target, replace, None, true)
+    navigate_to_from(nav, target, replace, NavSource::default(), true)
+}
+
+/// The document a script navigation is started by: its URL (the request's referrer) and serialized
+/// origin (its initiator). A field left `None` is the navigated document's own.
+#[derive(Default)]
+pub(crate) struct NavSource {
+    referrer: Option<String>,
+    initiator: Option<String>,
 }
 
 /// Whether the script now running, the initiator of the navigation it asks for, has a user
@@ -2092,7 +2349,7 @@ fn initiator_activated() -> bool {
 /// `navigate_to` with the source document's URL as the referrer of a loading navigation.
 /// `same_origin`: the initiator is same-origin with the document, which lets a same-document
 /// navigation invoke a text directive without a user activation.
-fn navigate_to_from(nav: &PageNav, mut target: Url, replace: bool, source_referrer: Option<String>, same_origin: bool) -> bool {
+fn navigate_to_from(nav: &PageNav, mut target: Url, replace: bool, source: NavSource, same_origin: bool) -> bool {
     let current = Url::parse(&nav.url()).ok();
     let activated = initiator_activated();
     let mut directives = None;
@@ -2128,7 +2385,7 @@ fn navigate_to_from(nav: &PageNav, mut target: Url, replace: bool, source_referr
             nav.navigate_from(
                 target.to_string(),
                 if replace { HistoryHandling::Replace } else { HistoryHandling::Push },
-                source_referrer,
+                source,
             );
             false
         }
@@ -2583,6 +2840,10 @@ fn timeline_entries<'s>(
     if pyro_webapi::perf::event::ENABLED && entry_type.is_none_or(|t| t == "first-input") {
         entries.extend(pyro_webapi::perf::event::first_input_entries(s, &p.target.page, name)?);
     }
+    // Soft navigations are on the timeline too.
+    if pyro_webapi::perf::softnav::ENABLED && entry_type.is_none_or(|t| t == "soft-navigation") {
+        entries.extend(pyro_webapi::perf::softnav::timeline_entries(s, &p.target.page, name)?);
+    }
     // Long Animation Frames: the frames are on the timeline too.
     if pyro_webapi::perf::loaf::ENABLED && entry_type.is_none_or(|t| t == "long-animation-frame") {
         entries.extend(pyro_webapi::perf::loaf::timeline_entries(s, &p.target.page, name)?);
@@ -2605,6 +2866,7 @@ fn navigation_values(page: &pyro_webapi::PageDom, nav: &PageNav) -> NavigationVa
         nav_type: nav.nav_type.get(),
         unload_start: nav.unload_times.get().0,
         unload_end: nav.unload_times.get().1,
+        activation_start: page.activation_start(),
         fetch: nav.fetch_timing.borrow().clone(),
     }
 }
@@ -2626,6 +2888,8 @@ fn navigation_entry(p: &PerformanceData) -> Option<PerformanceEntryData> {
     }
     let mut entry = PerformanceEntryData::new(&url, "navigation", 0.0, values.load_end);
     entry.navigation = Some(Box::new(values));
+    // The document's own navigation: a soft navigation does not change what its load reported.
+    entry.navigation_id = p.target.page.timeline().initial_navigation_id();
     Some(entry)
 }
 
@@ -2876,6 +3140,12 @@ pub(crate) fn navigation_module<'s>(s: &Scope<'s>, nav: &Rc<PageNav>) -> JsResul
     if let Some(module) = s.get_hidden(history, KEY)?.and_then(|v| v.as_object()) {
         return Ok(module);
     }
+    // The History wrapper was collected since the module was made: the same module goes onto the new one.
+    let kept = nav.navigation_modules.borrow().iter().find(|(id, _)| *id == s.realm_id()).map(|(_, m)| m.clone());
+    if let Some(module) = kept.and_then(|m| m.get(s).as_object()) {
+        s.set_hidden(history, KEY, module.value())?;
+        return Ok(module);
+    }
     let unavailable = || JsError::Type("navigation is unavailable".into());
     let natives = s.object();
     let weak = Rc::downgrade(nav);
@@ -3008,9 +3278,18 @@ pub(crate) fn navigation_module<'s>(s: &Scope<'s>, nav: &Rc<PageNav>) -> JsResul
         let target = Url::parse(&a.get(0).to_string()?).map_err(|_| JsError::dom("SyntaxError", "Invalid URL"))?;
         let replace = a.get(1).to_bool();
         let state = a.opt(2).filter(|v| !v.is_undefined()).map(|v| v.to_string()).transpose()?;
+        // HTML "navigate": history handling "push" is never converted to "replace" for loading the
+        // document's own URL (only "auto" is): WPT navigate-history-push-same-url-cross-document.
+        let explicit_push = a.opt(3).is_some_and(|v| v.to_bool()) && !replace;
+        if explicit_push {
+            nav.keep_push_to_same_url();
+        }
         let outer = nav.navigation_api_call.replace(true);
         let same = navigate_to(&nav, target, replace);
         nav.navigation_api_call.set(outer);
+        if same && explicit_push {
+            nav.push_same_url.set(false);
+        }
         if same {
             nav.set_navigation_state(state);
         }
@@ -3087,6 +3366,20 @@ pub(crate) fn navigation_module<'s>(s: &Scope<'s>, nav: &Rc<PageNav>) -> JsResul
         pyro_webapi::dispatch_trusted_event(s, a.get(0), a.get(1))?;
         Ok(s.undefined())
     });
+    // resetFocusStart(): HTML "potentially reset the focus" leaves no sequential focus navigation
+    // starting point, so the next Tab begins at the top of the document.
+    native!("resetFocusStart", |s, nav, _a| {
+        if let Some(page) = nav.page_dom.borrow().upgrade() {
+            page.clear_sequential_focus_start();
+        }
+        Ok(s.undefined())
+    });
+    // cancelEvent(event): the canceled flag of an event the Navigation API fired (a frame removed
+    // by a `navigate` listener cancels the event, cancelable or not).
+    native!("cancelEvent", |s, _nav, a| {
+        pyro_webapi::cancel_event(s, a.get(0));
+        Ok(s.undefined())
+    });
     // updateState(stateJSON, entryId?): the state of the current entry, or of the entry with that
     // id (the one `updateCurrentEntry()` began with, which its state's getters may have left).
     native!("updateState", |s, nav, a| {
@@ -3111,5 +3404,11 @@ pub(crate) fn navigation_module<'s>(s: &Scope<'s>, nav: &Rc<PageNav>) -> JsResul
     let make = s.eval(include_str!("navigation.js"), Some("pyro://internal/navigation.js"), 1)?;
     let module = make.as_object().ok_or_else(unavailable)?.call(None, &[root.get(s)])?;
     s.set_hidden(history, KEY, module)?;
+    {
+        let id = s.realm_id();
+        let mut kept = nav.navigation_modules.borrow_mut();
+        kept.retain(|(realm, _)| *realm != id);
+        kept.push((id, Rc::new(Persistent::new(s, module))));
+    }
     module.as_object().ok_or_else(unavailable)
 }

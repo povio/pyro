@@ -1333,8 +1333,9 @@ impl BaseDocument {
     /// pyro: after scroll offsets changed outside a layout (the page told new ones), on documents
     /// that use scroll markers: the next resolve picks the active markers again
     /// ([`Self::update_target_current`], which restyles what depends on them).
-    /// pyro: the scroll containers whose `scroll-snap-type` snaps an axis mandatorily (their
-    /// initial scroll position snaps: CSS Scroll Snap 1 § 6.3).
+    /// pyro: the scroll containers whose `scroll-snap-type` snaps an axis (their initial scroll
+    /// position snaps: CSS Scroll Snap 1 § 6.3; a `proximity` one snaps there too, when it is
+    /// within range of a snap position, as Chromium does).
     pub fn mandatory_snap_containers(&self) -> Vec<NodeId> {
         use style_traits::ToCss as _;
         if !self.scroll_snap_styles {
@@ -1345,7 +1346,7 @@ impl BaseDocument {
             .filter(|(_, node)| node.is_element() && node.flags.is_in_document())
             .filter(|(_, node)| {
                 node.primary_styles().is_some_and(|style| {
-                    is_scroll_container(&style) && style.get_box().scroll_snap_type.to_css_string().ends_with("mandatory")
+                    is_scroll_container(&style) && style.get_box().scroll_snap_type.to_css_string() != "none"
                 })
             })
             .map(|(id, _)| id)

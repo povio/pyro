@@ -38,6 +38,9 @@ thread_local! {
     static NEXT_GROUP: Cell<u64> = const { Cell::new(1) };
 }
 
+/// How many (window, property) access reports a document remembers not to repeat.
+const MAX_REPORTED_ACCESSES: usize = 256;
+
 /// A virtual browsing context group number nobody has.
 fn new_group() -> u64 {
     NEXT_GROUP.with(|n| n.replace(n.get() + 1))
@@ -52,6 +55,14 @@ fn policy_name(value: CoopValue) -> &'static str {
         CoopValue::SameOriginPlusCoep => "same-origin-plus-coep",
         CoopValue::NoopenerAllowPopups => "noopener-allow-popups",
     }
+}
+
+/// The policy value a report-only comparison uses for a document or response: its report-only
+/// policy when it has one, else its enforced one (Chrome; WPT reporting-popup-same-origin: a
+/// popup whose report-only `same-origin` matches its opener's ENFORCED `same-origin` is no
+/// breakage to report, and an opener with neither policy reports the one the popup would add).
+fn report_only_basis(enforced: &CoopPolicy, report_only: &CoopPolicy) -> CoopValue {
+    if report_only.value != CoopValue::UnsafeNone { report_only.value } else { enforced.value }
 }
 
 /// What [`queue_navigation_reports`] decided.
@@ -70,23 +81,30 @@ pub(crate) struct NavigationReports {
 /// document entered. Reports about the document being replaced, and about redirect responses,
 /// are queued now (on the document that left, which is still the page's active one); the
 /// returned `to_document` is for the new document. `referrer` is the one the request was sent
-/// with; `requested_url` is what the navigation asked for (a popup's `initialPopupURL`).
+/// with; `_requested_url` is unused (a popup's `initialPopupURL` is recorded by
+/// `Browser::note_requested_popup_url`, as the opener's request, before redirects).
 pub(crate) fn queue_navigation_reports(
     host: &Rc<FrameHost>,
     carrier: Option<&Rc<PageDom>>,
     chain: &[CoopResponse],
     referrer: &str,
-    requested_url: &str,
+    _requested_url: &str,
 ) -> NavigationReports {
     let mut out = NavigationReports { virtual_switch: false, to_document: Vec::new() };
-    let (old_doc, mut initial_blank, mut active_enforced, mut active_report_only, mut active_origin) = {
-        let mut state = host.coop.borrow_mut();
-        if state.initial_blank && state.initial_popup_url.is_none() {
-            state.initial_popup_url = Some(requested_url.to_owned());
+    // The first document a page ever loads (not a popup's initial about:blank, which has its
+    // creator's policies) is in a group of its own with nothing to break: no switch, no report
+    // (Chrome sends none for a tab's first navigation; WPT reporting-coop-navigated-popup).
+    {
+        let state = host.coop.borrow();
+        if !state.initial_blank && state.reporter.is_none() {
+            return out;
         }
+    }
+    let (old_doc, mut initial_blank, mut active_enforced, mut active_report_only, mut active_origin) = {
+        let state = host.coop.borrow();
         (
             state.reporter.as_ref().and_then(Weak::upgrade),
-            state.initial_blank,
+            host.coop_initial_blank(&state),
             CoopPolicy { value: state.value, report_to: state.report_to.clone() },
             state.report_only.clone(),
             state.origin.clone(),
@@ -101,7 +119,13 @@ pub(crate) fn queue_navigation_reports(
         // (The group switch the chain asks for still counts.)
         for response in chain {
             out.virtual_switch |= coop_requires_switch(initial_blank, active_enforced.value, &active_origin, response.enforced.value, &response.origin)
-                || coop_requires_switch(initial_blank, active_report_only.value, &active_origin, response.report_only.value, &response.origin);
+                || coop_requires_switch(
+                    initial_blank,
+                    report_only_basis(&active_enforced, &active_report_only),
+                    &active_origin,
+                    report_only_basis(&response.enforced, &response.report_only),
+                    &response.origin,
+                );
             initial_blank = false;
             active_enforced = response.enforced.clone();
             active_report_only = response.report_only.clone();
@@ -119,9 +143,9 @@ pub(crate) fn queue_navigation_reports(
             coop_requires_switch(initial_blank, active_enforced.value, &active_origin, response.enforced.value, &response.origin);
         let report_only_switch = coop_requires_switch(
             initial_blank,
-            active_report_only.value,
+            report_only_basis(&active_enforced, &active_report_only),
             &active_origin,
-            response.report_only.value,
+            report_only_basis(&response.enforced, &response.report_only),
             &response.origin,
         );
         out.virtual_switch |= enforced_switch || report_only_switch;
@@ -274,6 +298,7 @@ pub(crate) fn access(
     target_page: &Rc<PageDom>,
     target: &CoopSide,
     property: &str,
+    called: bool,
 ) {
     let Some(target_host) = target.host.upgrade() else { return };
     if Rc::ptr_eq(accessor_host, &target_host) {
@@ -297,7 +322,7 @@ pub(crate) fn access(
     let accessor_side = Side { host: accessor_host, key: accessor_key, page: &accessor_page };
     let target_side = Side { host: &target_host, key: target.key, page: target_page };
     // The accessing window's own policy (and the observers of its document), then the accessed's.
-    report_access(&accessor_side, &target_side, relation(accessor_host, &target_host), property, Some(scope));
+    report_access(&accessor_side, &target_side, relation(accessor_host, &target_host), property, Some((scope, called)));
     report_access(&target_side, &accessor_side, relation(&target_host, accessor_host), property, None);
 }
 
@@ -309,8 +334,9 @@ struct Side<'a> {
 
 /// The access report of the window `coop` (whose top-level document's report-only policy is
 /// reported to) about the window `other`. `scope`: `coop` is the window that accessed, and this
-/// is its running script (the report's source location, and its `ReportingObserver`s).
-fn report_access(coop: &Side<'_>, other: &Side<'_>, relation: Relation, property: &str, scope: Option<&pyro_js::Scope<'_>>) {
+/// is its running script (the report's source location, and its `ReportingObserver`s) and whether
+/// the property was a method it called.
+fn report_access(coop: &Side<'_>, other: &Side<'_>, relation: Relation, property: &str, scope: Option<(&pyro_js::Scope<'_>, bool)>) {
     let from_coop_page = scope.is_some();
     let (policy, reporter) = {
         let state = coop.host.coop.borrow();
@@ -327,6 +353,11 @@ fn report_access(coop: &Side<'_>, other: &Side<'_>, relation: Relation, property
         let mut state = coop.host.coop.borrow_mut();
         if state.reported.contains(&key) {
             return;
+        }
+        // Bounded: a window that keeps being reached by new windows does not grow this without end
+        // (the oldest pairs may then report once more).
+        if state.reported.len() >= MAX_REPORTED_ACCESSES {
+            state.reported.remove(0);
         }
         state.reported.push(key);
     }
@@ -348,13 +379,15 @@ fn report_access(coop: &Side<'_>, other: &Side<'_>, relation: Relation, property
     body.insert("property".into(), property.into());
     body.insert("disposition".into(), "reporting".into());
     body.insert("effectivePolicy".into(), policy_name(policy.value).into());
-    if let Some(scope) = scope {
+    if let Some((scope, called)) = scope {
         if let Some((file, line, column)) = pyro_webapi::csp::running_script_location(scope) {
             body.insert("sourceFile".into(), file.split('#').next().unwrap_or_default().into());
             body.insert("lineNumber".into(), line.into());
-            // JavaScriptCore places a property read at the `.` of `w.blur`, V8 (what a report's
-            // `columnNumber` is specified by, and what pages expect) at the property's name.
-            body.insert("columnNumber".into(), (column + 1).into());
+            // JavaScriptCore places a property read at the `.` of `w.blur`, and a call of it at the
+            // `(`; V8 (what a report's `columnNumber` is specified by, and what pages expect) puts
+            // both at the property's name: one past the `.`, or the name's length before the `(`.
+            let column = if called { column.saturating_sub(property.chars().count() as u32) } else { column + 1 };
+            body.insert("columnNumber".into(), column.into());
         }
     }
     let other_url = visible_url(other.page.document_url());
@@ -376,7 +409,7 @@ fn report_access(coop: &Side<'_>, other: &Side<'_>, relation: Relation, property
     let url = strip_url_for_report(&reporter.document_url());
     let group = policy.report_to.clone();
     // The observers hear the report of the window that accessed, under the type they know.
-    if let Some(scope) = scope {
+    if let Some((scope, _)) = scope {
         let observed = ReportInput { report_type: "coop-access-violation", url: url.clone(), body: body.clone(), destination: None };
         let own_realm = Rc::ptr_eq(&reporter, coop.page);
         queue_report(&reporter, own_realm.then_some(scope), observed);

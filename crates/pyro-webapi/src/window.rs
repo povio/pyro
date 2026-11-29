@@ -201,12 +201,13 @@ where
     );
     def.global_getter("indexedDB", |s, w| crate::indexeddb::window_factory(s, w.page()));
     def.global_getter("cookieStore", |s, w| crate::cookie_store::member(s, w.page(), "cookieStore"));
-    def.getter("caches", |s, w| crate::cache_storage::caches(s, w.page()));
+    // `caches` and `crypto` (WindowOrWorkerGlobalScope) are on the window itself, not on Window.prototype.
+    def.global_getter("caches", |s, w| crate::cache_storage::caches(s, w.page()));
     def.getter("localStorage", |s, w| crate::storage::window_storage(s, w.page(), false));
     def.getter("sessionStorage", |s, w| crate::storage::window_storage(s, w.page(), true));
     def.getter("customElements", |s, w| crate::custom::registry(s, w.page()));
     def.getter("navigator", |s, w| navigator(s, w.page()));
-    def.getter("crypto", |s, _w| crate::crypto::crypto_value(s));
+    def.global_getter("crypto", |s, _w| crate::crypto::crypto_value(s));
     // [Replaceable]: assignment shadows it with an own data property.
     def.accessor(
         "clientInformation",
@@ -216,8 +217,44 @@ where
     def.getter("ClipboardItem", |s, w| crate::navigator_extras::member(s, w.page(), "ClipboardItem"));
     def.getter("Notification", |s, w| crate::navigator_extras::member(s, w.page(), "Notification"));
     def.getter("Clipboard", |s, w| crate::navigator_extras::member(s, w.page(), "Clipboard"));
-    def.getter("Permissions", |s, w| crate::navigator_extras::member(s, w.page(), "Permissions"));
-    def.getter("PermissionStatus", |s, w| crate::navigator_extras::member(s, w.page(), "PermissionStatus"));
+    // Interfaces made by navigator_extras.js (Keyboard Lock/Map, the Virtual Keyboard API, Permissions): data
+    // properties of the global, made on first read (WebIDL: an interface object has no getter). `Keyboard` and
+    // `VirtualKeyboard` are [SecureContext] (secure_context.rs removes them from an insecure window).
+    macro_rules! extras_interface {
+        ($($name:literal),+) => {$(
+            def.global_value_accessor(
+                $name,
+                |s, w| {
+                    let value = crate::navigator_extras::member(s, w.page(), $name)?;
+                    crate::lazy_module::replace(s, w.page(), $name, value)?;
+                    Ok(value)
+                },
+                |s, w, v| crate::lazy_module::replace(s, w.page(), $name, v),
+            );
+        )+};
+    }
+    extras_interface!("Keyboard", "KeyboardLayoutMap", "VirtualKeyboard", "Permissions", "PermissionStatus");
+    // Geolocation interfaces: data properties once read. GeolocationPosition and GeolocationCoordinates are
+    // [SecureContext]; the other two are exposed everywhere.
+    macro_rules! geolocation_global {
+        ($name:literal, $secure:expr) => {
+            def.global_value_accessor(
+                $name,
+                |s, w| {
+                    let page = crate::window::WindowHost::page(w);
+                    if $secure && !crate::secure_context::secure(s, page) {
+                        return Ok(s.undefined());
+                    }
+                    crate::navigator_extras::global(s, page, $name)
+                },
+                |s, w, value| crate::lazy_module::replace(s, crate::window::WindowHost::page(w), $name, value),
+            );
+        };
+    }
+    geolocation_global!("Geolocation", false);
+    geolocation_global!("GeolocationPositionError", false);
+    geolocation_global!("GeolocationPosition", true);
+    geolocation_global!("GeolocationCoordinates", true);
     crate::streams::define_globals(def);
     crate::scheduler::define_global(def);
     crate::observable::define_globals(def);
@@ -235,10 +272,20 @@ where
     crate::web_locks::define_globals(def);
     crate::media_devices::define_globals(def);
     crate::credentials::define_globals(def);
+    crate::wake_lock::define_globals(def);
+    crate::battery::define_globals(def);
+    crate::fedcm::define_globals(def);
     crate::sensors::define_globals(def);
     crate::media_stream::define_globals(def);
+    crate::media_recorder::define_globals(def);
+    crate::rtc::define_globals(def);
     crate::media_session::define_globals(def);
+    crate::remote_playback::define_globals(def);
+    crate::font_access::define_globals(def);
+    crate::presentation::define_globals(def);
+    crate::usb::define_globals(def);
     crate::media_capabilities::define_globals(def);
+    crate::network_information::define_globals(def);
     crate::paint_worklet::define_globals(def);
     crate::audio_worklet::define_globals(def);
     crate::lazy_module::lazy_globals!(def, crate::pseudo_element::MODULE, "CSSPseudoElement");
@@ -273,6 +320,8 @@ where
     crate::audio_decoder::define(def);
     crate::sanitizer::define(def);
     crate::pressure::define(def);
+    crate::idle_detection::define(def);
+    crate::profiler::define(def);
     crate::audio_encoder::define(def);
     crate::video_encoder::define(def);
     crate::image_decoder::define(def);
@@ -280,6 +329,8 @@ where
     crate::media::define_globals(def);
     crate::media_source::define_globals(def);
     crate::eme::define_globals(def);
+    crate::payment::define_globals(def);
+    crate::pip::define_globals(def);
     crate::webaudio::define_globals(def);
     crate::webnn::define_globals(def);
     def.getter("screen", |s, w| {
@@ -366,12 +417,12 @@ where
     // The CrossOriginProperties methods tell COOP access reporting when another window calls them
     // (`note_window_access`: one thread-local read unless a COOP reporting endpoint exists).
     def.method("focus", 0, |s, w, _a| {
-        crate::popup::note_window_access(w.page(), "focus");
+        crate::popup::note_window_call(w.page(), "focus");
         crate::input::focus_window(w.page());
         Ok(s.undefined())
     });
     def.method("blur", 0, |s, w, _a| {
-        crate::popup::note_window_access(w.page(), "blur");
+        crate::popup::note_window_call(w.page(), "blur");
         Ok(s.undefined())
     });
     // CSSOM View: a popup's size and position follow the script; any other window ignores them.
@@ -425,6 +476,7 @@ where
         let page = w.page().clone();
         if let Some(hooks) = page.hooks() {
             hooks.stop_loading();
+            crate::event_source::stop_document(&page);
             let doc = page.document();
             if page.ready_state(doc) != "complete" {
                 crate::lifecycle::set_ready_state(&page, doc, "complete");
@@ -435,7 +487,7 @@ where
     // Closes a script-closable top-level browsing context (a popup); the
     // embedder decides and closes the page later. No-op elsewhere.
     def.method("close", 0, |s, w, _a| {
-        crate::popup::note_window_access(w.page(), "close");
+        crate::popup::note_window_call(w.page(), "close");
         w.page().close_window();
         Ok(s.undefined())
     });
@@ -459,6 +511,10 @@ fn window_resize<'s>(s: &Scope<'s>, page: &Rc<PageDom>, a: &pyro_js::Args<'s>, n
     if !page.is_script_sizable_window() {
         return Ok(s.undefined());
     }
+    // Document Picture-in-Picture: the page may resize its window only while it has a user activation.
+    if page.is_document_pip() && !page.has_transient_activation() {
+        return Err(JsError::dom("NotAllowedError", format!("Failed to execute '{name}' on 'Window': Resizing a Picture-in-Picture window requires a user gesture.")));
+    }
     let device = page.device_viewport();
     let screen = (device.screen_width.unwrap_or(device.width), device.screen_height.unwrap_or(device.height));
     let (width, height) = if by { (i64::from(device.width) + i64::from(x), i64::from(device.height) + i64::from(y)) } else { (i64::from(x), i64::from(y)) };
@@ -470,7 +526,8 @@ fn window_resize<'s>(s: &Scope<'s>, page: &Rc<PageDom>, a: &pyro_js::Args<'s>, n
 
 fn window_move<'s>(s: &Scope<'s>, page: &Rc<PageDom>, a: &pyro_js::Args<'s>, name: &str, by: bool) -> JsResult<Value<'s>> {
     let (x, y) = window_long_pair(a, name)?;
-    if !page.is_script_sizable_window() {
+    // A Picture-in-Picture window stays where the browser put it.
+    if !page.is_script_sizable_window() || page.is_document_pip() {
         return Ok(s.undefined());
     }
     let device = page.device_viewport();
@@ -582,14 +639,28 @@ impl JsClass for Navigator {
         def.getter("geolocation", |s, p| crate::navigator_extras::member(s, p, "geolocation"));
         def.getter("permissions", |s, p| crate::navigator_extras::member(s, p, "permissions"));
         def.getter("clipboard", |s, p| crate::navigator_extras::member(s, p, "clipboard"));
+        // [SecureContext, SameObject]: removed from an insecure window's Navigator (secure_context.rs).
+        def.getter("keyboard", |s, p| crate::navigator_extras::member(s, p, "keyboard"));
+        def.getter("virtualKeyboard", |s, p| crate::navigator_extras::member(s, p, "virtualKeyboard"));
+        def.getter("devicePosture", |s, p| {
+            let key = viewport_identity(p, ViewportTarget::DevicePosture);
+            same_object(s, p, key, || s.wrap::<DevicePosture>(ViewportTargetData::new(p, ViewportTarget::DevicePosture), Some(key)))
+        });
         def.getter("storage", |s, p| crate::storage_manager::storage(s, p));
         def.getter("storageBuckets", |s, p| crate::storage_buckets::manager(s, p));
         def.getter("serviceWorker", |s, p| crate::service_worker::container(s, p));
         def.getter("locks", |s, p| crate::web_locks::locks(s, p));
         def.getter("mediaDevices", |s, p| crate::media_devices::media_devices(s, p));
         def.getter("credentials", |s, p| crate::credentials::credentials(s, p));
+        def.getter("wakeLock", |s, p| crate::wake_lock::wake_lock(s, p));
+        def.getter("login", |s, p| crate::fedcm::login(s, p));
         def.getter("mediaSession", |s, p| crate::media_session::media_session(s, p));
+        def.getter("presentation", |s, p| crate::presentation::presentation(s, p));
+        def.getter("usb", |s, p| crate::usb::usb(s, p));
         def.getter("mediaCapabilities", |s, p| crate::media_capabilities::media_capabilities(s, p));
+        def.getter("connection", |s, p| crate::network_information::connection(s, p));
+        // [SecureContext] (Device Memory API); removed from a non-secure window by `secure_context`.
+        def.getter("deviceMemory", |s, _p| Ok(s.number(crate::network_information::device_memory())));
         def.getter("ml", |s, p| crate::webnn::ml(s, p));
         def.getter("userActivation", |s, p| crate::user_activation::user_activation(s, p));
         def.getter("webdriver", |s, _p| Ok(s.boolean(true)));
@@ -605,6 +676,8 @@ impl JsClass for Navigator {
             same_object(s, p, key, || s.wrap::<MimeTypeArray>((), Some(key)))
         });
         def.method("javaEnabled", 0, |s, _p, _a| Ok(s.boolean(false)));
+        // A promise-returning operation: a foreign receiver rejects with the TypeError instead of throwing it.
+        def.promise_method("getBattery", 0, |s, p, _a| crate::battery::get_battery(s, p));
         def.method("sendBeacon", 1, |s, p, a| {
             a.require(1, "Navigator.sendBeacon")?;
             let url = crate::util::dom_string(a.get(0))?;
@@ -617,8 +690,27 @@ impl JsClass for Navigator {
         for name in ["registerProtocolHandler", "unregisterProtocolHandler"] {
             def.method(name, 2, protocol_handler);
         }
-        def.method("vibrate", 0, |s, _p, _a| Ok(s.boolean(false)));
-        def.method("requestMediaKeySystemAccess", 2, |s, p, a| crate::eme::request_access(s, p, a.len(), a.get(0), a.get(1)));
+        // Vibration API: `boolean vibrate(VibratePattern pattern)`, (unsigned long or sequence<unsigned long>), required.
+        // A desktop has no vibration motor, so the pattern is validated and then silently ignored ("perform
+        // vibration" with no hardware). Chrome answers true only once the frame has had a user activation (sticky;
+        // false before any gesture, measured on Chrome 158), which is what vibration/silent-ignore.html expects
+        // after its click.
+        def.method("vibrate", 1, |s, p, a| {
+            if a.len() == 0 {
+                return Err(JsError::Type("Failed to execute 'vibrate' on 'Navigator': 1 argument required, but only 0 present.".into()));
+            }
+            let pattern = a.get(0);
+            if pattern.is_array() {
+                let items = s.sequence(pattern, "vibrate")?;
+                for i in 0..items.get_atom("length")?.to_number()? as u32 {
+                    items.get_index(i)?.to_number()?;
+                }
+            } else {
+                pattern.to_number()?;
+            }
+            Ok(s.boolean(p.has_sticky_activation()))
+        });
+        def.promise_method("requestMediaKeySystemAccess", 2, |s, p, a| crate::eme::request_access(s, p, a.len(), a.get(0), a.get(1)));
     }
 }
 
@@ -757,6 +849,7 @@ pub fn screen_orientation(p: &PageDom) -> (String, f64) {
 pub enum ViewportTarget {
     VisualViewport,
     Orientation,
+    DevicePosture,
 }
 
 /// A realm's `visualViewport` or `screen.orientation` target, registered with
@@ -790,6 +883,7 @@ fn viewport_identity(page: &PageDom, kind: ViewportTarget) -> pyro_js::IdentityK
     let slot = match kind {
         ViewportTarget::VisualViewport => 3,
         ViewportTarget::Orientation => 4,
+        ViewportTarget::DevicePosture => 5,
     };
     pyro_js::IdentityKey(page.id() | (1 << 57), slot)
 }
@@ -805,6 +899,7 @@ pub(crate) fn viewport_target_object<'s>(
     let owns = match kind {
         ViewportTarget::VisualViewport => s.unwrap::<VisualViewport>(object.value()).map(|d| d.target.key),
         ViewportTarget::Orientation => s.unwrap::<ScreenOrientation>(object.value()).map(|d| d.target.key),
+        ViewportTarget::DevicePosture => s.unwrap::<DevicePosture>(object.value()).map(|d| d.target.key),
     };
     (owns == Some(key)).then_some(object)
 }
@@ -824,13 +919,54 @@ impl JsClass for ScreenOrientation {
         def.upcast(|d: &ViewportTargetData| &d.target);
         def.getter("type", |s, d| Ok(s.string(&screen_orientation(d.page()).0)));
         def.getter("angle", |s, d| Ok(s.number(screen_orientation(d.page()).1)));
-        // Headless Chromium resolves lock() without rotating.
-        def.method("lock", 1, |s, _d, _a| {
+        // Headless Chromium resolves lock() without rotating. `lock(OrientationLockType orientation)` is a
+        // promise operation (a bad receiver or argument rejects with a TypeError instead of throwing): the
+        // argument is required and must be one of the enum's values.
+        def.promise_method("lock", 1, |s, _d, a| {
+            if a.len() == 0 {
+                return Err(JsError::Type("Failed to execute 'lock' on 'ScreenOrientation': 1 argument required, but only 0 present.".into()));
+            }
+            let orientation = dom_string(a.get(0))?;
+            if !matches!(
+                orientation.as_str(),
+                "any" | "natural" | "landscape" | "portrait" | "portrait-primary" | "portrait-secondary" | "landscape-primary" | "landscape-secondary"
+            ) {
+                return Err(JsError::Type(format!("Failed to execute 'lock' on 'ScreenOrientation': The provided value '{orientation}' is not a valid enum value of type OrientationLockType.").into()));
+            }
             let deferred = s.deferred()?;
             deferred.resolve(s, s.undefined())?;
             Ok(deferred.promise.get(s))
         });
         def.method("unlock", 0, |s, _d, _a| Ok(s.undefined()));
+        def.accessor(
+            "onchange",
+            |s, d| crate::target::event_handler(s, &d.target, "change"),
+            |s, d, v| crate::target::set_event_handler(s, &d.target, "change", v),
+        );
+    }
+}
+
+/// The device's posture, as the Device Posture automation sets it (`Emulation.setDevicePostureOverride`; a
+/// desktop device is `continuous` until then).
+pub fn device_posture(p: &PageDom) -> &'static str {
+    if p.device_viewport().device_posture_folded {
+        "folded"
+    } else {
+        "continuous"
+    }
+}
+
+/// `navigator.devicePosture` (https://w3c.github.io/device-posture/): an EventTarget whose `type` is the device's
+/// posture, live, and whose `change` fires when the embedder changes it (`Browser::set_viewport`). A
+/// `[SecureContext]` interface: removed from insecure windows (`crate::secure_context`).
+pub struct DevicePosture;
+impl JsClass for DevicePosture {
+    const NAME: &'static str = "DevicePosture";
+    type Data = ViewportTargetData;
+    type Parent = crate::target::EventTarget;
+    fn define(def: &mut ClassDef<Self>) {
+        def.upcast(|d: &ViewportTargetData| &d.target);
+        def.getter("type", |s, d| Ok(s.string(device_posture(d.page()))));
         def.accessor(
             "onchange",
             |s, d| crate::target::event_handler(s, &d.target, "change"),
@@ -882,6 +1018,11 @@ impl JsClass for VisualViewport {
 }
 
 fn screen(p: &PageDom) -> (u32, u32) {
+    // CSSOM View "Screen" (`width`/`height`/`availWidth`/`availHeight`): 0 for a Window with no
+    // browsing context (its frame was removed), as Chrome answers (WPT screen-detached-frame).
+    if !p.is_fully_active() {
+        return (0, 0);
+    }
     let v = p.device_viewport();
     (v.screen_width.unwrap_or(v.width), v.screen_height.unwrap_or(v.height))
 }
@@ -1098,6 +1239,7 @@ pub(crate) fn register(engine: &pyro_js::Engine) {
     engine.register::<Screen>();
     engine.register::<VisualViewport>();
     engine.register::<ScreenOrientation>();
+    engine.register::<DevicePosture>();
 }
 
 /// `window.open(url, target, features)`. A new browsing context opens as a
@@ -1136,7 +1278,12 @@ pub(crate) fn window_open<'s>(s: &Scope<'s>, page: &Rc<PageDom>, a: &pyro_js::Ar
     // Cross-Origin-Opener-Policy: a window a frame of another origin than its top-level `same-origin`
     // document creates has no opener and no name (`PageHooks::coop_forces_noopener`).
     // A credentialless frame's popups have no opener either (HTML "credentialless": `noopener`).
-    let coop_noopener = !same_context && (page.is_credentialless() || page.hooks().is_some_and(|h| h.coop_forces_noopener()));
+    // A blob URL of another top-level site's storage partition opens its window `noopener` too (storage
+    // partitioning of blob URLs).
+    let coop_noopener = !same_context
+        && (page.is_credentialless()
+            || page.hooks().is_some_and(|h| h.coop_forces_noopener())
+            || page.blob_navigation_forces_noopener(&url));
     // An existing frame of this page the name chooses (`_parent`, `_top`, a frame's target
     // name): it navigates when there is a URL, and window.open returns its WindowProxy.
     if lower == "_parent" || lower == "_top" || (named && !no_opener) {
@@ -1165,11 +1312,13 @@ pub(crate) fn window_open<'s>(s: &Scope<'s>, page: &Rc<PageDom>, a: &pyro_js::Ar
         let existing =
             page.popups.borrow().iter().find(|(n, p)| *n == target && !p.is_closed()).map(|(_, p)| p.clone());
         if let Some(popup) = existing {
-            if url_given {
+            // Connection-Allowlist: a refused URL leaves the popup where it is.
+            if url_given && !crate::csp::allowlist_refuses_navigation(page, &url) {
                 page.popup_command(popup.clone(), crate::popup::PopupCommand::OpenNamed {
                     url,
                     referrer: page.client_referrer().map(Into::into),
                     policy: page.referrer_policy(),
+                    initiator: page.navigation_initiator_origin(),
                 });
             }
             return crate::popup::wrap_popup(s, page, &popup);
@@ -1209,6 +1358,13 @@ pub(crate) fn window_open<'s>(s: &Scope<'s>, page: &Rc<PageDom>, a: &pyro_js::Ar
     if sandboxed {
         return Ok(s.null());
     }
+    // HTML "rules for choosing a navigable" (a new top-level traversable): creating it consumes the
+    // opener's transient activation, in this call (the embedder's own consumption comes later, in a task):
+    // a Picture-in-Picture window and its opener share their activation, which `window.open().close()` then
+    // spends in both (WPT document-picture-in-picture/propagate-user-activation-*).
+    if !same_context {
+        page.consume_transient_activation();
+    }
     match popup {
         Some(popup) => {
             if named {
@@ -1244,10 +1400,15 @@ pub(crate) fn element_popup_ticket(
     page: &Rc<PageDom>,
     target: Option<&str>,
     noopener: bool,
+    url: &str,
 ) -> Option<Rc<crate::popup::PopupTicket>> {
     let target = target.filter(|t| !t.is_empty())?;
     let lower = target.to_ascii_lowercase();
-    let noopener = noopener || page.is_credentialless() || page.hooks().is_some_and(|h| h.coop_forces_noopener());
+    // (A navigation to a blob URL of another top-level site's partition has no opener, whatever starts it.)
+    let noopener = noopener
+        || page.is_credentialless()
+        || page.hooks().is_some_and(|h| h.coop_forces_noopener())
+        || page.blob_navigation_forces_noopener(url);
     if noopener || matches!(lower.as_str(), "_self" | "_top" | "_parent") {
         return None;
     }
@@ -1269,7 +1430,7 @@ pub(crate) fn element_popup_ticket(
 /// into a new top-level traversable). Only the document's own origin is
 /// copied: the namespace does not expose other origins' areas, and a popup
 /// starts there anyway. An opaque-origin document has no area to copy.
-fn copy_session_storage(s: &Scope<'_>, page: &Rc<PageDom>) -> crate::storage::StorageNamespace {
+pub(crate) fn copy_session_storage(s: &Scope<'_>, page: &Rc<PageDom>) -> crate::storage::StorageNamespace {
     let copy = (|| -> JsResult<Option<crate::storage::StorageNamespace>> {
         let Some(origin) = crate::storage::tuple_origin(s, page) else { return Ok(None) };
         let storage = crate::storage::window_storage(s, page, true)?;

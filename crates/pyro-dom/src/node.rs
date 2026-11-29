@@ -179,6 +179,13 @@ pub struct DocumentData {
     /// HTML's pragma-set default language: the last `<meta http-equiv="content-language">`
     /// processed (inserted into the document); removing that element keeps it.
     pub(crate) pragma_language: Option<Box<str>>,
+    /// The `<meta http-equiv="Accept-CH">` (`false`) and `<meta http-equiv="Delegate-CH">` (`true`)
+    /// elements the document's parser inserted (or its preload scan found) and their `content`, in
+    /// order, at most 16 (`Dom::client_hint_metas`). Script-inserted ones are not trusted and not here.
+    pub(crate) client_hint_metas: Vec<(bool, Box<str>)>,
+    /// What the preload scanner found in markup the parser had not reached: provisional, they count
+    /// only until the parser reaches `<body>` (then only the ones it inserted itself stand).
+    pub(crate) scanned_client_hint_metas: Vec<(bool, Box<str>)>,
 }
 
 #[derive(Debug, Clone)]

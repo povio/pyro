@@ -10,6 +10,7 @@ mod callback_hook;
 mod callback_lock;
 mod class_lengths;
 mod deferred_realm;
+mod entry_log;
 mod host_strings;
 mod interned_strings;
 mod lazy_interfaces;

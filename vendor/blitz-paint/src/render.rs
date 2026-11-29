@@ -2579,6 +2579,13 @@ pub(crate) fn hit_shape_contains(dom: &BaseDocument, id: NodeId, shape: HitShape
             return inside;
         }
     }
+    // pyro: the same for what plain rounded corners leave of clipped overflow: the padding box with
+    // its inner corners (asked of every rounded scroller or clip above each candidate under the pointer).
+    if shape == HitShape::Overflow {
+        if let Some(inside) = plain_rounded_overflow_contains(node, x, y) {
+            return inside;
+        }
+    }
     #[cfg(feature = "svg")]
     let _raster_scope = anyrender_svg::PageRasterScope::enter(&dom.raster_budget);
     let scale = dom.viewport().scale_f64();
@@ -2591,6 +2598,33 @@ pub(crate) fn hit_shape_contains(dom: &BaseDocument, id: NodeId, shape: HitShape
         HitShape::Own => cx.own_shape_contains(Point::new(x * scale, y * scale)),
         HitShape::Overflow => cx.overflow_shape_contains(Point::new(x * scale, y * scale)),
     }
+}
+
+/// pyro: [`HitShape::Overflow`] for a box without a `border-shape`, answered without a painter:
+/// whether the point (`x`, `y`) (CSS px from the border box's origin) is inside its padding box with
+/// the inner rounded corners that clip its overflow. `None` when the box needs the painter (a
+/// `border-shape`, a table's grid box, a fieldset's legend-shifted border).
+fn plain_rounded_overflow_contains(node: &Node, x: f64, y: f64) -> Option<bool> {
+    use style::values::computed::Overflow;
+    let style = node.primary_styles()?;
+    if !matches!(style.get_border().border_shape, style::values::generics::basic_shape::GenericBorderShape::None) {
+        return None;
+    }
+    // (Nothing is clipped where both axes are `visible`: nothing is cut away.)
+    if matches!(style.clone_overflow_x(), Overflow::Visible) && matches!(style.clone_overflow_y(), Overflow::Visible) {
+        return Some(true);
+    }
+    let element = node.element_data()?;
+    if matches!(element.special_data, blitz_dom::node::SpecialElementData::TableRoot(_))
+        || node.data.is_element_with_tag_name(&local_name!("fieldset"))
+    {
+        return None;
+    }
+    let frame = create_css_rect(&style, &node.final_layout(), 1.0);
+    if !frame.has_border_radius() {
+        return Some(true);
+    }
+    Some(clip_path::path_contains(&frame.padding_box_path(), Fill::NonZero, Point::new(x, y)))
 }
 
 /// pyro: [`HitShape::Own`] for a box whose corners are plain `border-radius` ones (no `border-shape`,
@@ -2628,19 +2662,21 @@ fn plain_rounded_corners_contain(node: &Node, x: f64, y: f64) -> Option<bool> {
     }
     let r = frame.border_radii;
     // (Each corner: its radii, and the centre of its ellipse.)
-    for (radius, cx, cy) in [
-        (r.top_left, b.x0 + r.top_left.x, b.y0 + r.top_left.y),
-        (r.top_right, b.x1 - r.top_right.x, b.y0 + r.top_right.y),
-        (r.bottom_right, b.x1 - r.bottom_right.x, b.y1 - r.bottom_right.y),
-        (r.bottom_left, b.x0 + r.bottom_left.x, b.y1 - r.bottom_left.y),
+    // (Which side of its centre the corner lies on is the corner's own: a radius of exactly 50% puts
+    // the centre on the box's midline, where comparing it with the midline tells nothing.)
+    for (radius, cx, cy, left, top) in [
+        (r.top_left, b.x0 + r.top_left.x, b.y0 + r.top_left.y, true, true),
+        (r.top_right, b.x1 - r.top_right.x, b.y0 + r.top_right.y, false, true),
+        (r.bottom_right, b.x1 - r.bottom_right.x, b.y1 - r.bottom_right.y, false, false),
+        (r.bottom_left, b.x0 + r.bottom_left.x, b.y1 - r.bottom_left.y, true, false),
     ] {
         if radius.x <= 0.0 || radius.y <= 0.0 {
             continue;
         }
         // In the corner's square (the quarter of the ellipse's box that holds the corner).
         let (dx, dy) = ((x - cx) / radius.x, (y - cy) / radius.y);
-        let in_corner_x = if cx < (b.x0 + b.x1) / 2.0 { x < cx } else { x > cx };
-        let in_corner_y = if cy < (b.y0 + b.y1) / 2.0 { y < cy } else { y > cy };
+        let in_corner_x = if left { x < cx } else { x > cx };
+        let in_corner_y = if top { y < cy } else { y > cy };
         if in_corner_x && in_corner_y && dx * dx + dy * dy > 1.0 {
             return Some(false);
         }

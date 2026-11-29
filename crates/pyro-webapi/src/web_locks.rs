@@ -23,8 +23,29 @@ pub(crate) static MODULE: LazyModule = LazyModule {
     key: "lpWebLocks",
     source: include_str!("web_locks.js"),
     url: "pyro://internal/web_locks.js",
-    natives: Some(natives),
+    natives: Some(natives::<false>),
 };
+
+/// The module of `StorageAccessHandle.locks`: the same script over natives that use the document's
+/// unpartitioned storage key (the first-party one), whose lock manager is not the partitioned one
+/// `navigator.locks` is in a cross-site frame.
+static HANDLE_MODULE: LazyModule = LazyModule {
+    key: "lpWebLocksHandle",
+    source: include_str!("web_locks.js"),
+    url: "pyro://internal/web_locks_handle.js",
+    natives: Some(natives::<true>),
+};
+
+/// `StorageAccessHandle.locks`: the realm's lock manager of the document's unpartitioned storage key.
+pub(crate) fn handle_locks<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Value<'s>> {
+    if page.is_disposed() {
+        return Err(JsError::ContextDestroyed);
+    }
+    if !crate::secure_context::secure(s, page) {
+        return Ok(s.undefined());
+    }
+    HANDLE_MODULE.module(s, page)?.get("locks")
+}
 
 /// `LockManager` and `Lock` on a window global (`[SecureContext]`: absent elsewhere).
 pub(crate) fn define_globals<W>(def: &mut pyro_js::ClassDef<W>)
@@ -81,11 +102,18 @@ thread_local! {
 }
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
-fn manager_key(s: &Scope<'_>, page: &PageDom) -> Option<StorageKey> {
+/// The storage key of the document's lock manager; `unpartitioned`: the first-party one of its origin
+/// (`StorageAccessHandle.locks`).
+fn manager_key_in(s: &Scope<'_>, page: &PageDom, unpartitioned: bool) -> Option<StorageKey> {
     Some(StorageKey {
         origin: crate::storage::tuple_origin(s, page)?,
-        top_level_site: page.storage_partition_key(),
-        cross_site_ancestor: page.cookie_site_context() == pyro_net::cookies::SiteContext::CrossSite,
+        top_level_site: if unpartitioned {
+            crate::storage_access::first_party_partition(page)
+        } else {
+            page.storage_top_site()
+        },
+        cross_site_ancestor: !unpartitioned
+            && page.cookie_site_context() == pyro_net::cookies::SiteContext::CrossSite,
         local_thread: CLIENTS.with(|clients| {
             let remote = clients.borrow().get(&page.id()).map(|c| c.route.poster.is_some())
                 .unwrap_or_else(|| page.remote_poster().is_some());
@@ -157,14 +185,14 @@ fn remove_request(page: &PageDom, id: u64, abort: bool) -> bool {
     removed
 }
 
-fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
+fn natives<'s, const UNPARTITIONED: bool>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     let native = s.object();
     // state() -> "ok" | "inactive" (the document is not fully active) | "opaque" (opaque origin).
     let state = s.function("state", |s, _, _| {
         let page = crate::target::page_of(s)?;
         Ok(s.string(if !page.is_fully_active() {
             "inactive"
-        } else if manager_key(s, &page).is_none() {
+        } else if manager_key_in(s, &page, UNPARTITIONED).is_none() {
             "opaque"
         } else {
             "ok"
@@ -175,7 +203,7 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     // and the lock cannot be granted now (nothing is queued; the module calls back with null).
     let request = s.function("request", |s, _, a| {
         let page = crate::target::page_of(s)?;
-        let key = manager_key(s, &page).ok_or_else(|| JsError::dom("SecurityError", "Access to the Locks API is denied in this context."))?;
+        let key = manager_key_in(s, &page, UNPARTITIONED).ok_or_else(|| JsError::dom("SecurityError", "Access to the Locks API is denied in this context."))?;
         let name = a.get(0).to_string()?;
         let mode = if a.get(1).to_bool() { Mode::Exclusive } else { Mode::Shared };
         let (if_available, steal) = (a.get(2).to_bool(), a.get(3).to_bool());
@@ -235,7 +263,7 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
             let Ok(s) = realm.scope() else { return };
             let Ok(page) = crate::target::page_of(&s) else { return };
             let run = || -> JsResult<()> {
-                let module = MODULE.module(&s, &page)?;
+                let module = (if UNPARTITIONED { &HANDLE_MODULE } else { &MODULE }).module(&s, &page)?;
                 if let Some(f) = module.get("abortRequest")?.as_object() {
                     f.call(None, &[s.number(id as f64)])?;
                 }
@@ -257,7 +285,7 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     // manager, in each queue's order.
     let query = s.function("query", |s, _, _| {
         let page = crate::target::page_of(s)?;
-        let rows = manager_key(s, &page)
+        let rows = manager_key_in(s, &page, UNPARTITIONED)
             .map(|key| page.context_services().web_locks.query(&key))
             .unwrap_or_default();
         let list = |rows: &[(String, &'static str, String)]| -> JsResult<Value<'_>> {

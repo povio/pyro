@@ -30,6 +30,9 @@ fn to_id(key: NodeKey) -> NodeId {
 pub(crate) struct ContainerQuerySize {
     pub axes: euclid::default::Size2D<bool>,
     pub size: euclid::default::Size2D<Option<app_units::Au>>,
+    /// pyro: the container's writing mode was vertical when last refreshed: a change moves its
+    /// logical axes (`inline-size` is the height) under an unchanged physical size.
+    pub vertical: bool,
 }
 
 /// pyro: what the scroll-state features of one query container read at its last layout
@@ -42,6 +45,11 @@ pub(crate) struct ScrollStateEntry {
     pub(crate) snapped: style::stylesheets::container_rule::SnappedAxes,
     /// The edges it is stuck to when it is a sticky box (`stuck`).
     pub(crate) stuck: style::stylesheets::container_rule::ScrollableEdges,
+    /// The physical sides its block start and inline start are at (its writing mode and
+    /// direction): they resolve the logical `<scroll-state>` values, and a change of them changes
+    /// what the queries match while every physical edge stays (WPT scroll-state
+    /// `stuck-writing-direction`).
+    pub(crate) logical_sides: (u8, u8),
 }
 
 /// The versioned map in which the nodes of the DOM tree are stored, backed by

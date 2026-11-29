@@ -78,6 +78,11 @@ struct Css {
     discrete: bool,
     /// The values add to the value below (`by` alone).
     additive: bool,
+    /// A color property's values as sRGB channels `[r, g, b, a]` (r, g, b in 0..=255): SMIL mixes
+    /// colors by channel, not premultiplied as CSS does, and `by` adds the channels (Chrome:
+    /// `from="transparent" by="red"` is `rgba(128, 0, 0, 0.5)` half way). `None` for a value that
+    /// is not a plain sRGB color (`currentcolor`, `oklch()`): those take the CSS path.
+    colors: Option<Vec<[f64; 4]>>,
 }
 
 /// One animation element as its attributes describe it.
@@ -776,20 +781,34 @@ fn read_animate(dom: &Dom, doc: NodeId, id: NodeId, kind: Kind) -> Option<Animat
         return None;
     }
     let mode = attr("calcMode").map(str::trim).unwrap_or("linear");
-    let discrete = mode == "discrete";
+    // SVG Animations 4.4 `attributeType="CSS"`: only a CSS property can be animated, so an XML
+    // attribute that is none (`points`) is not (WPT `animate-css-xml-attributeType`).
+    if attr("attributeType").map(str::trim) == Some("CSS") && !pyro_dom::stylo::is_property(property) {
+        return None;
+    }
+    // A keyword property does not interpolate: a `values` list of one is `calcMode="discrete"` (`n`
+    // values take `n` equal parts, WPT `svgstring-animation-fallback-to-discrete`), where CSS would
+    // flip `visibility` at the middle of each pair.
+    let discrete = mode == "discrete" || (is_keyword_property(property) && attr("values").is_some());
+    let color_property = is_smil_color_property(property);
     // The CSS-property reading: the values as declarations (None where it is invalid).
     let css = if kind == Kind::Transform || property.contains(':') {
         None
     } else {
         (|| -> Option<Css> {
             if kind == Kind::Set {
-                return Some(Css { values: vec![attr("to")?.trim().to_owned()], key_times: vec![0.0], key_splines: None, discrete: true, additive: false });
+                return Some(Css { values: vec![attr("to")?.trim().to_owned()], key_times: vec![0.0], key_splines: None, discrete: true, additive: false, colors: None });
             }
             let mut additive = false;
             let values: Vec<String> = match attr("values") {
                 Some(list) => list.split(';').map(str::trim).filter(|v| !v.is_empty()).map(str::to_owned).collect(),
                 None => match (attr("from"), attr("to"), attr("by")) {
                     (Some(from), Some(to), _) => vec![from.trim().to_owned(), to.trim().to_owned()],
+                    // A color: `from` and `from` plus `by`, the channels added.
+                    (Some(from), None, Some(by)) if color_property => {
+                        let (f, b) = (parse_rgba(from)?, parse_rgba(by)?);
+                        vec![from.trim().to_owned(), rgba_text(&add_rgba(f, b))]
+                    }
                     // `from` and `by` of a number with a unit (`10px`): from, and from plus by.
                     (Some(from), None, Some(by)) => {
                         let ((f, unit), (b, by_unit)) = (number_unit(from)?, number_unit(by)?);
@@ -797,6 +816,12 @@ fn read_animate(dom: &Dom, doc: NodeId, id: NodeId, kind: Kind) -> Option<Animat
                             return None;
                         }
                         vec![from.trim().to_owned(), format!("{}{unit}", f + b)]
+                    }
+                    // A color `by` alone adds its channels to the underlying color, from none.
+                    (None, None, Some(by)) if color_property => {
+                        parse_rgba(by)?;
+                        additive = true;
+                        vec!["rgba(0, 0, 0, 0)".to_owned(), by.trim().to_owned()]
                     }
                     // `by` alone adds to the underlying value, from zero.
                     (None, None, Some(by)) => {
@@ -810,6 +835,22 @@ fn read_animate(dom: &Dom, doc: NodeId, id: NodeId, kind: Kind) -> Option<Animat
             if values.is_empty() {
                 return None;
             }
+            let colors = if color_property {
+                let parsed: Vec<Option<[f64; 4]>> = values.iter().map(|v| parse_rgba(v)).collect();
+                if parsed.iter().all(Option::is_some) {
+                    Some(parsed.into_iter().flatten().collect::<Vec<[f64; 4]>>())
+                } else {
+                    // A value that is no color at all (`gr   een`) makes the animation invalid: the
+                    // property keeps its value (WPT `svgcolor-animation-invalid-value-1`). A color this
+                    // reading does not take (`currentcolor`, `oklch()`) goes to the CSS path.
+                    if values.iter().zip(&parsed).any(|(v, p)| p.is_none() && pyro_dom::stylo::declarations::normalized_value(property, v).is_none()) {
+                        return None;
+                    }
+                    None
+                }
+            } else {
+                None
+            };
             let n = values.len();
             // Evenly spaced without `keyTimes`: `n` intervals of one value each when
             // discrete, `n - 1` between the values otherwise.
@@ -840,13 +881,14 @@ fn read_animate(dom: &Dom, doc: NodeId, id: NodeId, kind: Kind) -> Option<Animat
                 ("spline", None) => return None,
                 _ => None,
             };
-            Some(Css { values, key_times, key_splines, discrete, additive })
+            Some(Css { values, key_times, key_splines, discrete, additive, colors })
         })()
     };
+    // SMIL 3.6.5: no `dur` is an indefinite simple duration, the function stays at its first value
+    // (Chrome: `values="100"` without `dur` is 100, `from="50" to="100"` is 50).
     let dur_ms = match attr("dur").map(str::trim) {
-        None | Some("indefinite") if kind == Kind::Set => f64::INFINITY,
+        None | Some("indefinite") => f64::INFINITY,
         Some(text) => clock_ms(text).filter(|d| *d > 0.0)?,
-        None => return None,
     };
     // (An invalid `repeatCount` disables the animation's values; its timing is the element's.)
     active_duration(dom, id, dur_ms)?;
@@ -1251,6 +1293,85 @@ pub(crate) fn geometry(page: &PageDom) -> Geometry {
     geometry
 }
 
+/// Properties whose values are keywords: they do not interpolate, so SMIL animates them as
+/// `calcMode="discrete"` however `calcMode` says (SVG Animations 3.2: a type that cannot interpolate).
+fn is_keyword_property(name: &str) -> bool {
+    matches!(
+        name,
+        "visibility"
+            | "display"
+            | "fill-rule"
+            | "clip-rule"
+            | "text-anchor"
+            | "pointer-events"
+            | "shape-rendering"
+            | "text-rendering"
+            | "image-rendering"
+            | "stroke-linecap"
+            | "stroke-linejoin"
+            | "paint-order"
+            | "color-interpolation"
+            | "color-interpolation-filters"
+            | "overflow"
+            | "direction"
+            | "writing-mode"
+    )
+}
+
+/// The CSS properties whose value is a `<color>` (or a paint) that SMIL mixes by channel.
+fn is_smil_color_property(name: &str) -> bool {
+    matches!(name, "fill" | "stroke" | "color" | "stop-color" | "flood-color" | "lighting-color")
+}
+
+/// `text` as sRGB channels `[r, g, b, a]` (r, g, b 0..=255, a 0..=1); `None` for what is not a plain
+/// sRGB color (`currentcolor`, `oklch()`, a paint server).
+fn parse_rgba(text: &str) -> Option<[f64; 4]> {
+    let css = pyro_dom::computed::serialize_color(text.trim(), &mut || None)?;
+    let inner = css.strip_prefix("rgba(").or_else(|| css.strip_prefix("rgb("))?.strip_suffix(')')?;
+    let mut parts = inner.split(',').map(|p| p.trim().parse::<f64>().ok().filter(|v| v.is_finite()));
+    let (r, g, b) = (parts.next()??, parts.next()??, parts.next()??);
+    let a = match parts.next() {
+        Some(a) => a?,
+        None => 1.0,
+    };
+    parts.next().is_none().then_some([r, g, b, a])
+}
+
+fn rgba_text(c: &[f64; 4]) -> String {
+    format!("rgba({}, {}, {}, {})", c[0], c[1], c[2], c[3])
+}
+
+/// The sum of two colors by channel, clamped (SMIL `by` and `additive="sum"` on a color).
+fn add_rgba(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
+    [(a[0] + b[0]).min(255.0), (a[1] + b[1]).min(255.0), (a[2] + b[2]).min(255.0), (a[3] + b[3]).min(1.0)]
+}
+
+/// The color the animation of `a` adds to: the target's attribute, else the property's initial color.
+fn underlying_color(dom: &Dom, a: &Animate) -> [f64; 4] {
+    dom.get_attribute(a.target, &a.property).ok().flatten().and_then(parse_rgba).unwrap_or(match a.property.as_str() {
+        "stroke" => [0.0, 0.0, 0.0, 0.0],
+        _ => [0.0, 0.0, 0.0, 1.0],
+    })
+}
+
+/// The color of the animation function at `progress`: the value whose time came last when discrete,
+/// else the channels between the two values around it (`splines`: each interval's easing).
+fn sample_colors(colors: &[[f64; 4]], times: &[f64], splines: Option<&[[f64; 4]]>, discrete: bool, progress: f64) -> [f64; 4] {
+    let n = colors.len();
+    let at = times.iter().rposition(|t| *t <= progress).unwrap_or(0);
+    if discrete || n == 1 {
+        return colors[at.min(n - 1)];
+    }
+    let i = at.min(n - 2);
+    let span = times[i + 1] - times[i];
+    let mut local = if span > 0.0 { ((progress - times[i]) / span).clamp(0.0, 1.0) } else { 1.0 };
+    if let Some(p) = splines.and_then(|s| s.get(i)) {
+        local = spline(p, local);
+    }
+    let mix = |k: usize| colors[i][k] + (colors[i + 1][k] - colors[i][k]) * local;
+    [mix(0), mix(1), mix(2), mix(3)]
+}
+
 /// `10px` as `(10, "px")`: a number and its unit (`None` for any other text).
 fn number_unit(text: &str) -> Option<(f64, &str)> {
     let text = text.trim();
@@ -1324,6 +1445,8 @@ pub(crate) fn walk(page: &PageDom, now: Option<f64>, visit: &mut dyn FnMut(NodeI
     let intervals = cache.intervals(&animations);
     let paused = cache.seek.get().paused_ms.is_some();
     let mut moving = false;
+    // The color each target's property has reached so far, for additive color animations to sum onto.
+    let mut stacked: HashMap<(NodeId, String), [f64; 4]> = HashMap::new();
     for a in animations.animates.iter() {
         let Some(css) = a.css.as_ref() else { continue };
         let ivs = &intervals[a.timed];
@@ -1357,14 +1480,29 @@ pub(crate) fn walk(page: &PageDom, now: Option<f64>, visit: &mut dyn FnMut(NodeI
             before: false,
             easing: None,
             // `additive="sum"`: the values add to the value below (Web Animations' `add`).
-            composite: if css.additive || (a.additive_sum && a.kind != Kind::Set) { Composite::Add } else { Composite::Replace },
+            // (A color is summed here, by channel, over its attribute: see `colors`.)
+            composite: if css.colors.is_none() && (css.additive || (a.additive_sum && a.kind != Kind::Set)) { Composite::Add } else { Composite::Replace },
+            iteration_accumulate: 0,
             timeline: None,
         };
         let constant = |v: &str| {
             let frame = |offset| TextKeyframe { offset, easing: None, composite: None, declarations: declaration(v) };
             effect(vec![frame(0.0), frame(1.0)], 0.0)
         };
-        let e = if css.discrete || css.values.len() == 1 {
+        let e = if let Some(colors) = css.colors.as_ref() {
+            let splines = a.key_splines.as_deref().filter(|_| css.key_splines.is_some());
+            let mut rgba = sample_colors(colors, &css.key_times, splines, css.discrete, progress);
+            // An additive animation sums with what is below it: the animations before it of the
+            // same target and property (in full precision, WPT `additive-color-precision-animation`),
+            // else the attribute.
+            let key = (a.target, a.property.clone());
+            if css.additive || (a.additive_sum && a.kind != Kind::Set) {
+                let under = stacked.get(&key).copied().unwrap_or_else(|| underlying_color(&dom, a));
+                rgba = add_rgba(under, rgba);
+            }
+            stacked.insert(key, rgba);
+            constant(&rgba_text(&rgba))
+        } else if css.discrete || css.values.len() == 1 {
             // The value whose time came last.
             let i = css.key_times.iter().rposition(|t| *t <= progress).unwrap_or(0);
             constant(&css.values[i])
@@ -1417,6 +1555,8 @@ pub(crate) struct Contribution {
     accumulate: bool,
     /// `<animateTransform type>`.
     transform_type: Option<String>,
+    /// The values are a `values` list (not `from`/`to`/`by`).
+    listed: bool,
 }
 
 /// The animations in effect on `attribute` of `target` at the document's current SMIL time, in
@@ -1459,6 +1599,7 @@ fn contribution(a: &Animate, progress: f64, iteration: f64) -> Option<Contributi
             additive: false,
             accumulate: false,
             transform_type: None,
+            listed: false,
         });
     }
     let (values, by_only, to_only): (Vec<Src>, bool, bool) = if let Some(list) = &a.values {
@@ -1504,6 +1645,7 @@ fn contribution(a: &Animate, progress: f64, iteration: f64) -> Option<Contributi
         additive: (a.additive_sum && !to_only) || by_only,
         accumulate: a.accumulate_sum && !to_only,
         transform_type: (a.kind == Kind::Transform).then(|| a.transform_type.clone()),
+        listed: a.values.is_some(),
     })
 }
 
@@ -1607,6 +1749,9 @@ pub(crate) fn evaluate<S: Space>(space: &S, c: &Contribution, under: &S::V) -> O
         // The value whose time came last (`n` intervals of one value each without `keyTimes`).
         let i = match &c.key_times {
             Some(times) => times.iter().rposition(|t| *t <= p).unwrap_or(0),
+            // A `from`/`to` of a type that does not interpolate (a boolean) flips after the middle:
+            // Chrome has the first value at the middle itself (WPT `svgboolean-animation-1`).
+            None if !c.listed && c.calc != CalcMode::Discrete && n == 2 => usize::from(p > 0.5),
             None => ((p * n as f64).floor() as usize).min(n - 1),
         };
         values[i].clone()
@@ -2021,6 +2166,7 @@ pub(crate) fn version(page: &PageDom) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use super::{add_rgba, parse_rgba, sample_colors};
     use super::{
         clock_ms, events_for, number_unit, parse_key_splines, parse_number_list, parse_point, parse_spec, resolve_all, Dynamic,
         Fired, Interval, Read, Restart, Spec, Timed,
@@ -2135,6 +2281,19 @@ mod tests {
         assert_eq!(parse_key_splines("0.5 -1 0.5 2;"), None);
         assert_eq!(parse_key_splines("0 0 1 -1"), None);
         assert_eq!(parse_key_splines("1.5 0 0.5 1"), None);
+    }
+
+    #[test]
+    fn colors_mix_by_channel() {
+        assert_eq!(parse_rgba("red"), Some([255.0, 0.0, 0.0, 1.0]));
+        assert_eq!(parse_rgba("transparent"), Some([0.0, 0.0, 0.0, 0.0]));
+        assert_eq!(parse_rgba("gr   een"), None);
+        assert_eq!(parse_rgba("currentcolor"), None);
+        // `from="transparent" by="red"`: half way is `rgba(127.5, 0, 0, 0.5)`, not premultiplied.
+        let to = add_rgba([0.0, 0.0, 0.0, 0.0], [255.0, 0.0, 0.0, 1.0]);
+        assert_eq!(sample_colors(&[[0.0, 0.0, 0.0, 0.0], to], &[0.0, 1.0], None, false, 0.5), [127.5, 0.0, 0.0, 0.5]);
+        // The sum is clamped.
+        assert_eq!(add_rgba([200.0, 0.0, 0.0, 1.0], [100.0, 0.0, 0.0, 0.5]), [255.0, 0.0, 0.0, 1.0]);
     }
 
     #[test]

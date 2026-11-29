@@ -202,12 +202,20 @@ fn fetch(client: &NetClient, req: Request) -> Got {
     }
 }
 
+/// `r` as a page of `http://127.0.0.1:<port>` makes it: the cache partitions by the top-level site and
+/// the requesting frame's origin, and takes no request that has neither.
+fn from_page(s: &Server, mut r: Request) -> Request {
+    r.top_level_site = Some("http://127.0.0.1".into());
+    r.origin = Some(format!("http://127.0.0.1:{}", s.port));
+    r
+}
+
 fn get(s: &Server, client: &NetClient, path: &str) -> Got {
-    fetch(client, Request::get(s.url(path), Destination::Script))
+    fetch(client, from_page(s, Request::get(s.url(path), Destination::Script)))
 }
 
 fn with(s: &Server, path: &str, f: impl FnOnce(&mut Request)) -> Request {
-    let mut r = Request::get(s.url(path), Destination::Script);
+    let mut r = from_page(s, Request::get(s.url(path), Destination::Script));
     f(&mut r);
     r
 }
@@ -351,7 +359,7 @@ fn unsafe_methods_invalidate_the_target() {
     let c = client();
     get(&s, &c, "/fresh");
     assert!(get(&s, &c, "/fresh").head.unwrap().from_cache);
-    let mut post = Request::get(s.url("/fresh"), Destination::Fetch);
+    let mut post = from_page(&s, Request::get(s.url("/fresh"), Destination::Fetch));
     post.method = Method::POST;
     post.body = Some(Bytes::from_static(b"x"));
     fetch(&c, post);
@@ -514,7 +522,7 @@ fn opt_in_shared_assets_cross_fresh_contexts_and_nothing_else_does() {
     let off = fetch(&d, with(&s, "/asset?v=1", |r| r.defaults.cache_disabled = true));
     assert!(!off.head.unwrap().from_cache);
     // An unsafe method invalidates the shared entry too.
-    let mut post = Request::get(s.url("/asset?v=1"), Destination::Fetch);
+    let mut post = from_page(&s, Request::get(s.url("/asset?v=1"), Destination::Fetch));
     post.method = Method::POST;
     post.body = Some(Bytes::from_static(b"x"));
     fetch(&a, post);
@@ -574,4 +582,21 @@ fn default_config_follows_the_environment_opt_in() {
         let out = cmd.output().unwrap();
         assert!(out.status.success(), "{expect} {value:?}: {}", String::from_utf8_lossy(&out.stdout));
     }
+}
+
+/// A script navigation keeps its initiator for `Sec-Fetch-Site` even when the initiator's
+/// `Referrer-Policy` is `no-referrer` (which only removes the `Referer` header), as the opener's
+/// `popup.location = url` now sends it.
+#[test]
+fn no_referrer_policy_hides_referer_not_the_fetch_site() {
+    let s = start();
+    let c = client();
+    let mut req = Request::get(s.url("/fresh"), Destination::Document);
+    req.mode = RequestMode::Navigate;
+    req.referrer = Some(s.url("/opener"));
+    req.referrer_policy = ReferrerPolicy::NoReferrer;
+    fetch(&c, req);
+    assert_eq!(s.header("/fresh", 0, "sec-fetch-site").as_deref(), Some("same-origin"));
+    assert_eq!(s.header("/fresh", 0, "sec-fetch-user"), None, "not a browser-started navigation");
+    assert_eq!(s.header("/fresh", 0, "referer"), None);
 }

@@ -273,6 +273,8 @@ fn decode_reserved(format: image::ImageFormat, bytes: &[u8], charge: Reservation
         }
         Limits::default().reserve(decoder.total_bytes())?;
         let profile = decoder.icc_profile().ok().flatten();
+        // A PNG's cICP chunk names its colour space directly and wins over an embedded profile.
+        let profile = icc::png_cicp_profile(bytes).or(profile);
         let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
         #[cfg(any(test, feature = "test-budgets"))]
         PIXEL_DECODES.update(|count| count + 1);

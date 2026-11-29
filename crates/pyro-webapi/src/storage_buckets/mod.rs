@@ -19,7 +19,7 @@ pub(crate) fn storage_key(s: &Scope<'_>, page: &PageDom) -> Option<StorageKey> {
     }
     Some(StorageKey {
         origin: crate::storage::tuple_origin(s, page)?,
-        top_level_site: page.cookie_partition_key(),
+        top_level_site: page.cookie_partition_key().or_else(|| page.embedded_top_site()),
         cross_site_ancestor: page.cookie_site_context() == pyro_net::cookies::SiteContext::CrossSite,
     })
 }

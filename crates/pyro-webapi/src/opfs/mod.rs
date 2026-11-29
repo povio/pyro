@@ -128,7 +128,7 @@ pub(crate) fn handle_of(s: &Scope<'_>, value: Value<'_>) -> Option<Handle> {
 /// DataCloneError, which message delivery turns into `messageerror`).
 pub(crate) fn clone_handle<'s>(s: &Scope<'s>, handle: &Handle) -> JsResult<Value<'s>> {
     let page = crate::target::page_of(s)?;
-    let receiver = crate::storage::tuple_origin(s, &page);
+    let receiver = crate::storage::tuple_origin(s, &page).map(|origin| crate::storage::partitioned_key(&page, &origin));
     if !crate::secure_context::secure(s, &page) || receiver.as_deref() != Some(handle.origin()) {
         return Err(JsError::dom("DataCloneError", "The file system handle cannot be cloned into this context."));
     }
@@ -158,6 +158,17 @@ pub(crate) fn bucket_directory<'s>(
     let dedicated = s.global_data::<crate::worker_scope::DedicatedWorkerGlobalScope>().is_some();
     let wrap = module(s, page, dedicated)?.get_atom("wrapEntry")?.as_object().ok_or_else(invalid_handle)?;
     let root = wrap_entry(s, bucket.opfs.root(&bucket.origin))?;
+    wrap.call(None, &[root])
+}
+
+/// `StorageAccessHandle.getDirectory()`: the root of the document's origin in its unpartitioned
+/// storage key (the first-party one), wrapped like `navigator.storage.getDirectory()`'s.
+pub(crate) fn handle_directory<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Value<'s>> {
+    let origin = crate::storage::tuple_origin(s, page)
+        .ok_or_else(|| JsError::dom("SecurityError", "Storage is unavailable for an opaque origin."))?;
+    let dedicated = s.global_data::<crate::worker_scope::DedicatedWorkerGlobalScope>().is_some();
+    let wrap = module(s, page, dedicated)?.get_atom("wrapEntry")?.as_object().ok_or_else(invalid_handle)?;
+    let root = wrap_entry(s, page.local_storage.borrow().opfs().root(&origin))?;
     wrap.call(None, &[root])
 }
 

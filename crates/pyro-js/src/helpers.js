@@ -543,6 +543,31 @@
     setName(fn, name) {
       try { defineProperty(fn, 'name', { __proto__: null, value: name }); } catch (_) {}
     },
+    // The own `name` data property of a function ('' for an accessor or a non-string): Long Animation
+    // Frames' sourceFunctionName, read without running page script (the caller excludes Proxies).
+    functionName(fn) {
+      try {
+        const d = reflectGOPD(fn, 'name');
+        return d && typeof d.value === 'string' ? d.value : '';
+      } catch (_) { return ''; }
+    },
+    // The interface name of a host object ('XMLHttpRequest'): the `constructor.name` or
+    // @@toStringTag of the first prototype that has an own data property of either, read without
+    // running page script (the caller excludes Proxies).
+    interfaceName(o) {
+      try {
+        for (let p = getPrototypeOf(o), i = 0; p !== null && i < 8; p = getPrototypeOf(p), i++) {
+          const c = reflectGOPD(p, 'constructor');
+          if (c && typeof c.value === 'function') {
+            const n = reflectGOPD(c.value, 'name');
+            if (n && typeof n.value === 'string' && n.value !== '') return n.value;
+          }
+          const t = reflectGOPD(p, toStringTag);
+          if (t && typeof t.value === 'string' && t.value !== '') return t.value;
+        }
+      } catch (_) {}
+      return '';
+    },
     then(value, onFulfilled, onRejected) {
       apply(promiseThen, value === undefined ? microtaskSeed : promiseResolve(value), [onFulfilled, onRejected]);
     },
@@ -715,13 +740,23 @@
       // proxy as `this` (kept per function).
       // stand-in, each as one function that calls it with `self()` for the
       // proxy as `this` (kept per function).
+      // Two maps: a wrapper made for the stand-in's own members (unbound calls default to the stand-in) is never
+      // handed out for a Window's function, and the other way round.
       const wrapped = new WeakMapC();
+      const wrappedStandIn = new WeakMapC();
       const wrap = (fn, self) => {
         if (typeof fn !== 'function') return fn;
-        let w = apply(wmGet, wrapped, [fn]);
+        const unbound = self === standInSelf;
+        const cache = unbound ? wrappedStandIn : wrapped;
+        let w = apply(wmGet, cache, [fn]);
         if (w === undefined) {
-          w = new ProxyC(fn, { __proto__: null, apply: (f, thisArg, args) => apply(f, thisArg === proxy ? self() : thisArg, args) });
-          apply(wmSet, wrapped, [fn, w]);
+          // An unbound call of a stand-in member (`const close = popup.close; close()`, `t.add_cleanup(popup.close)`)
+          // has no receiver: WebIDL gives an operation of a [Global] interface the global of the function's own
+          // realm, here the popup's stand-in (its Window's methods and a script's own functions keep their `this`).
+          w = new ProxyC(fn, { __proto__: null, apply: (f, thisArg, args) => {
+            return apply(f, thisArg === proxy || (unbound && thisArg === undefined) ? self() : thisArg, args);
+          } });
+          apply(wmSet, cache, [fn, w]);
         }
         return w;
       };
@@ -834,7 +869,11 @@
           if (SELF[k]) return proxy;
           if (w === null) return k in expandos ? expandos[k] : fromStandIn(k);
           if (k === 'opener') return fromStandIn(k);
-          return wrap(reflectGet(w, k, w), window);
+          const value = reflectGet(w, k, w);
+          // COOP access reporting: `w[0]` of a window of the same origin reaches its child window
+          // (an index with no child reports nothing, as for a cross-origin one).
+          if (coop[0] === true && value !== undefined && isIndex(k)) note('indexed');
+          return wrap(value, window);
         },
         set(t, k, v) {
           const w = target();

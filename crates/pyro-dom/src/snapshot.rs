@@ -694,7 +694,9 @@ impl Dom {
                     // script is: they have a computed style (`getComputedStyle`, WPT
                     // html/rendering/bidi-rendering/unicode-bidi-ua-rules) and count for sibling and
                     // structural selectors; the UA sheet gives them `display: none`.
-                    let childless = html && matches!(local, "noscript" | "template");
+                    // pyro: a permission element draws its own label, not its children
+                    // (WPT html/semantics/permission-element).
+                    let childless = html && matches!(local, "noscript" | "template" | "geolocation" | "install" | "usermedia" | "camera" | "microphone");
                     // pyro: a script element is in the tree, without its text: it counts for
                     // sibling and structural selectors, and `script { display: block }` boxes
                     // render (WPT CSS2 `content-072`, `-090`, `-138`).
@@ -1134,7 +1136,7 @@ impl Dom {
                 }
                 if let NodeKind::Element(e) = &self.n(i).kind {
                     let local: &str = &e.name.local;
-                    if e.is_html() && matches!(local, "script" | "noscript" | "template" | "iframe" | "frame") {
+                    if e.is_html() && matches!(local, "script" | "noscript" | "template" | "iframe" | "frame" | "geolocation" | "install" | "usermedia" | "camera" | "microphone") {
                         return Ok(false);
                     }
                     if e.is_html() && matches!(local, "style" | "textarea" | "link" | "slot") {
@@ -1260,7 +1262,7 @@ impl Dom {
             // A script's, noscript's or template's own attributes (`dir`, `class`): the element,
             // which is rendered though its content is not.
             let is_childless = matches!(&self.n(i).kind, NodeKind::Element(e)
-                if (e.is_html() && matches!(&*e.name.local, "script" | "noscript" | "template"))
+                if (e.is_html() && matches!(&*e.name.local, "script" | "noscript" | "template" | "geolocation" | "install" | "usermedia" | "camera" | "microphone"))
                     || (e.name.ns == ns!(svg) && &*e.name.local == "script"));
             let own_attributes = is_style || is_frame || is_childless || textarea_attributes.get(&i) == Some(&true);
             let place =
@@ -1346,6 +1348,10 @@ impl Dom {
             && (control
                 || matches!(local, "form" | "fieldset" | "option" | "optgroup" | "details" | "dialog" | "progress")
                 || e.attr("popover").is_some()
+                // An interest invoker and its target (any element) carry their state.
+                || self.is_interest_source_idx(n)
+                || self.is_interest_target_idx(n)
+                || self.is_granted_idx(n)
                 || e.flags & crate::node::element_flags::FORM_ASSOCIATED != 0);
         let editable = e.attr("contenteditable").is_some();
         // An image button (`<input type=image>`) is laid out like `<img>`:
@@ -1362,7 +1368,8 @@ impl Dom {
         // pyro: the scope of an active element-scoped view transition (`Dom::set_view_transition_scope`).
         let scope = self.view_transition_scope_idx(n);
         let fullscreen = self.is_fullscreen_idx(n);
-        if !kind && !editable && natural.is_none() && auto_dir.is_none() && !undefined && scope.is_none() && !fullscreen {
+        let picture_in_picture = self.is_picture_in_picture_idx(n);
+        if !kind && !editable && natural.is_none() && auto_dir.is_none() && !undefined && scope.is_none() && !fullscreen && !picture_in_picture {
             return None;
         }
         let mut out = String::new();
@@ -1396,6 +1403,9 @@ impl Dom {
             (Open, "open"),
             (Modal, "modal"),
             (PopoverOpen, "popover-open"),
+            (InterestSource, "interest-source"),
+            (InterestTarget, "interest-target"),
+            (Granted, "granted"),
             (InRange, "in-range"),
             (OutOfRange, "out-of-range"),
             (UserValid, "user-valid"),
@@ -1426,6 +1436,12 @@ impl Dom {
             }
             // `:modal` matches an element in fullscreen too.
             out.push_str("fullscreen modal");
+        }
+        if picture_in_picture {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str("picture-in-picture");
         }
         if let Some(contained) = scope {
             if !out.is_empty() {

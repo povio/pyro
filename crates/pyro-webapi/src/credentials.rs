@@ -10,6 +10,7 @@
 use std::rc::Rc;
 
 use pyro_js::{JsError, JsResult, Object, Scope, Value};
+use serde_json::{json, Value as Json};
 
 use crate::lazy_module::LazyModule;
 use crate::page::{FrameContainer, PageDom};
@@ -47,6 +48,8 @@ where
         "CredentialsContainer",
         "PasswordCredential",
         "FederatedCredential",
+        "IdentityCredential",
+        "DigitalCredential",
         "PublicKeyCredential",
         "AuthenticatorResponse",
         "AuthenticatorAttestationResponse",
@@ -65,8 +68,35 @@ pub(crate) fn credentials<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Val
     MODULE.module(s, page)?.get("credentials")
 }
 
+/// The protocols the client supports: the presentation protocols (get) and issuance (create); matching is exact.
+const GET_PROTOCOLS: &[&str] = &["openid4vp-v1-unsigned", "openid4vp-v1-signed", "openid4vp-v1-multisigned", "org-iso-mdoc"];
+const CREATE_PROTOCOLS: &[&str] = &["openid4vci", "openid4vci-v1"];
+
+fn digital_protocol_allowed(kind: &str, protocol: &str) -> bool {
+    match kind {
+        "get" => GET_PROTOCOLS.contains(&protocol),
+        "create" => CREATE_PROTOCOLS.contains(&protocol),
+        "any" => GET_PROTOCOLS.contains(&protocol) || CREATE_PROTOCOLS.contains(&protocol),
+        _ => false,
+    }
+}
+
+/// The id the next Digital Credentials request gets (`dcAcquire`); never 0.
+static NEXT_DIGITAL_REQUEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// The top-level document of `page`'s frame tree.
+fn top_page(page: &Rc<PageDom>) -> Rc<PageDom> {
+    let mut current = page.clone();
+    // (Bounded: a frame tree is never this deep.)
+    for _ in 0..64 {
+        let FrameContainer::Frame(parent, _) = current.container() else { break };
+        current = parent;
+    }
+    current
+}
+
 /// A document's origin for a policy decision: the URL's, `None` when opaque.
-fn document_origin(page: &PageDom) -> Option<String> {
+pub(crate) fn document_origin(page: &PageDom) -> Option<String> {
     if page.has_opaque_origin() {
         return None;
     }
@@ -119,7 +149,7 @@ fn policy_allows(page: &Rc<PageDom>, own_origin: Option<&str>, feature: &str, de
 
 /// Whether the document and every ancestor are same-origin with it (the WebAuthn `crossOrigin`
 /// flag of the client data is the opposite).
-fn same_origin_with_ancestors(page: &Rc<PageDom>, own_origin: Option<&str>) -> bool {
+pub(crate) fn same_origin_with_ancestors(page: &Rc<PageDom>, own_origin: Option<&str>) -> bool {
     let Some(own) = own_origin else { return false };
     let mut current = page.clone();
     for _ in 0..64 {
@@ -175,6 +205,97 @@ fn valid_rp_id(host: &str, candidate: &str) -> Option<String> {
     (suffix && !public_suffix).then_some(candidate)
 }
 
+/// An authenticator-request refusal, in the shape `native.authenticate` answers with.
+fn refusal(name: &str, message: &str) -> Json {
+    json!({ "status": "error", "name": name, "message": message })
+}
+
+/// The client data JSON of a WebAuthn ceremony, built here and nowhere else: its `origin` and
+/// `crossOrigin` are the browser's facts about the calling document, never a script's claim.
+/// `payment`: Secure Payment Confirmation's `payment` member (`crate::payment`).
+pub(crate) fn client_data(kind: &str, challenge: &str, origin: &str, cross_origin: bool, payment: Option<&Json>) -> String {
+    let quote = |text: &str| Json::String(text.to_owned()).to_string();
+    let mut out = format!(
+        "{{\"type\":{},\"challenge\":{},\"origin\":{},\"crossOrigin\":{}",
+        quote(kind),
+        quote(challenge),
+        quote(origin),
+        cross_origin
+    );
+    if let Some(payment) = payment {
+        out.push_str(",\"payment\":");
+        out.push_str(&payment.to_string());
+    }
+    out.push('}');
+    out
+}
+
+/// The checks a ceremony request must pass on this side of the script boundary. The request is
+/// text a page's patched `JSON.stringify` may have rewritten, so the facts that make a credential
+/// trustworthy are decided here from the document, not read from it: the RP ID must be one the
+/// document's origin may use, the document's permissions policy must allow the ceremony, the client
+/// data is rebuilt from the challenge and the document's own origin, and only the payment
+/// confirmation (`crate::payment`, never this request path) may ask for a payment credential's
+/// assertion. A `payment` extension on a creation needs the `payment` policy and the settings of a
+/// payment credential.
+fn harden(s: &Scope<'_>, page: &Rc<PageDom>, request: &mut Json) -> Result<(), Json> {
+    let op = match request["op"].as_str() {
+        Some(op @ ("create" | "get")) => op.to_owned(),
+        _ => return Err(refusal("NotAllowedError", "The operation either timed out or was not allowed.")),
+    };
+    let Some(origin) = crate::storage::tuple_origin(s, page) else {
+        return Err(refusal("SecurityError", "The origin of the document is opaque."));
+    };
+    let host = url::Url::parse(&origin).ok().and_then(|u| match u.host() {
+        Some(url::Host::Domain(d)) => Some(d.to_owned()),
+        _ => None,
+    });
+    let Some(host) = host else {
+        return Err(refusal("SecurityError", "The origin of the document is not a valid domain."));
+    };
+    let rp_id = request["rpId"].as_str().unwrap_or_default().to_owned();
+    if valid_rp_id(&host, &rp_id).as_deref() != Some(rp_id.as_str()) {
+        return Err(refusal("SecurityError", "The relying party ID is not a registrable domain suffix of, nor equal to the current domain."));
+    }
+    let payment = op == "create" && request["extensions"]["payment"].as_bool() == Some(true);
+    if let Some(object) = request.as_object_mut() {
+        object.remove("payment");
+    }
+    if op == "get" {
+        if let Some(extensions) = request["extensions"].as_object_mut() {
+            extensions.remove("payment");
+        }
+    }
+    if payment {
+        let platform_credential = request["userVerification"].as_str() == Some("required")
+            && request["residentKey"].as_str().is_some_and(|k| k != "discouraged")
+            && request["attachment"].as_str() == Some("platform");
+        if !crate::permissions_policy::check_feature(s, page, "payment") || !platform_credential {
+            return Err(refusal("NotSupportedError", "A payment credential needs the payment feature, user verification, a discoverable credential and a platform authenticator."));
+        }
+    } else {
+        let (feature, what) = if op == "create" { ("publickey-credentials-create", "create") } else { ("publickey-credentials-get", "get") };
+        if !policy_allows(page, Some(origin.as_str()), feature, true) {
+            return Err(refusal("NotAllowedError", &format!("The '{feature}' feature is not enabled in this document, so {what}() is not allowed.")));
+        }
+    }
+    let challenge = request["challenge"].as_str().unwrap_or_default().to_owned();
+    if crate::webauthn::unb64(&challenge).is_none() {
+        return Err(refusal("TypeError", "The challenge is not valid."));
+    }
+    let kind = if op == "create" { "webauthn.create" } else { "webauthn.get" };
+    let same = same_origin_with_ancestors(page, Some(origin.as_str()));
+    // A cross-origin frame creates a credential only with (and spending) a user activation of its own.
+    if op == "create" && !same {
+        if !page.has_transient_activation() {
+            return Err(refusal("NotAllowedError", "A user activation is required to create a credential in a cross-origin iframe."));
+        }
+        page.consume_transient_activation();
+    }
+    request["clientData"] = Json::String(client_data(kind, &challenge, &origin, !same, None));
+    Ok(())
+}
+
 fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     let native = s.object();
     // active() -> whether the realm's document is fully active.
@@ -208,10 +329,120 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         Ok(s.undefined())
     })?;
     native.set_atom("consumeActivation", consume.value())?;
+    // dcAcquire() -> the id of the request now in flight, or 0 when another one is: Digital Credentials allows one
+    // pending request per top-level traversable. A request whose document is gone or no longer fully active was
+    // abandoned (nothing tells this side when a document is destroyed), so it does not hold the slot.
+    let acquire = s.function("dcAcquire", |s, _, _| {
+        let page = crate::target::page_of(s)?;
+        let top = top_page(&page);
+        let mut slot = top.digital_request.borrow_mut();
+        if slot.as_ref().is_some_and(|(owner, _)| owner.upgrade().is_some_and(|p| !p.is_disposed() && p.is_fully_active())) {
+            return Ok(s.number(0.0));
+        }
+        let id = NEXT_DIGITAL_REQUEST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        *slot = Some((Rc::downgrade(&page), id));
+        Ok(s.number(id as f64))
+    })?;
+    native.set_atom("dcAcquire", acquire.value())?;
+    // dcRelease(id): the request `id` settled; the slot is free again (a newer request keeps it).
+    let release = s.function("dcRelease", |s, _, a| {
+        let page = crate::target::page_of(s)?;
+        let id = a.get(0).to_number()? as u64;
+        let top = top_page(&page);
+        let mut slot = top.digital_request.borrow_mut();
+        if slot.as_ref().is_some_and(|(_, current)| *current == id) {
+            *slot = None;
+        }
+        Ok(s.undefined())
+    })?;
+    native.set_atom("dcRelease", release.value())?;
+    // activation() -> transient user activation; hasTuple() -> the document's origin is not opaque. Decided here, as
+    // all the trust decisions are: this module's script runs after the page's and reads whatever JSON.parse it left.
+    let activation = s.function("activation", |s, _, _| Ok(s.boolean(crate::target::page_of(s)?.has_transient_activation())))?;
+    native.set_atom("activation", activation.value())?;
+    let has_tuple = s.function("hasTuple", |s, _, _| {
+        let page = crate::target::page_of(s)?;
+        Ok(s.boolean(crate::storage::tuple_origin(s, &page).is_some()))
+    })?;
+    native.set_atom("hasTuple", has_tuple.value())?;
+    // dcAllowed(kind, protocol) -> whether the client supports the protocol for `kind` ("get", "create" or "any"),
+    // by exact match.
+    let allowed = s.function("dcAllowed", |s, _, a| {
+        let kind = a.get(0).to_string()?;
+        let protocol = a.get(1).to_string()?;
+        Ok(s.boolean(digital_protocol_allowed(&kind, &protocol)))
+    })?;
+    native.set_atom("dcAllowed", allowed.value())?;
+    // digitalGate(kind, count) -> what stops a Digital Credentials request before the wallet: 0 nothing, 1 the
+    // permissions policy, 2 an opaque origin, 3 no transient activation, 4 an empty request list (`count` 0).
+    // The order is Chrome's: an empty list needs no activation, the policy comes before it.
+    let gate = s.function("digitalGate", |s, _, a| {
+        let page = crate::target::page_of(s)?;
+        let kind = a.get(0).to_string()?;
+        let feature = match kind.as_str() {
+            "get" => "digital-credentials-get",
+            "create" => "digital-credentials-create",
+            _ => return Err(JsError::Type("not a Digital Credentials request kind".into())),
+        };
+        let code = if crate::storage::tuple_origin(s, &page).is_none() {
+            2.0
+        } else if !crate::permissions_policy::check_feature(s, &page, feature) {
+            1.0
+        } else if a.get(1).to_number()? < 1.0 {
+            4.0
+        } else if !page.has_transient_activation() {
+            3.0
+        } else {
+            0.0
+        };
+        Ok(s.number(code))
+    })?;
+    native.set_atom("digitalGate", gate.value())?;
+    // walletAction() -> "decline", "respond" or "wait" (no virtual wallet set waits): whether the request settles.
+    let wallet_action = s.function("walletAction", |s, _, _| {
+        let action = crate::target::page_of(s)?.context_services().virtual_wallet().0;
+        Ok(s.string(action.unwrap_or("wait")))
+    })?;
+    native.set_atom("walletAction", wallet_action.value())?;
+    // walletAnswer(kind, ...protocols) -> {action: "decline" | "wait" | "nomatch"} or, when the virtual wallet answers
+    // a protocol among those requested (each one the client supports for `kind`), {action: "respond", protocol,
+    // response}: the response parsed by the engine's own JSON parser and handed over only now, at the answer.
+    let answer = s.function("walletAnswer", |s, _, a| {
+        let (action, protocol, response) = crate::target::page_of(s)?.context_services().virtual_wallet();
+        let kind = a.get(0).to_string()?;
+        let out = s.object();
+        let tag = match action {
+            Some("decline") => "decline",
+            Some("respond") => {
+                let wanted = protocol.unwrap_or_default();
+                let mut asked = false;
+                for i in 1..a.len() {
+                    let p = a.get(i).to_string()?;
+                    asked |= p == wanted && digital_protocol_allowed(&kind, &p);
+                }
+                let parsed = response.and_then(|r| s.parse_json(&r.to_string())).filter(|_| asked);
+                match parsed {
+                    Some(value) => {
+                        out.set_atom("protocol", s.string(&wanted))?;
+                        out.set_atom("response", value)?;
+                        "respond"
+                    }
+                    None => "nomatch",
+                }
+            }
+            _ => "wait",
+        };
+        out.set_atom("action", s.string(tag))?;
+        Ok(out.value())
+    })?;
+    native.set_atom("walletAnswer", answer.value())?;
     // authenticate(requestJson) -> responseJSON: one authenticator operation (create or get).
     let authenticate = s.function("authenticate", |s, _, a| {
         let page = crate::target::page_of(s)?;
-        let request: serde_json::Value = serde_json::from_str(&a.get(0).to_string()?).map_err(|e| JsError::Type(e.to_string().into()))?;
+        let mut request: serde_json::Value = serde_json::from_str(&a.get(0).to_string()?).map_err(|e| JsError::Type(e.to_string().into()))?;
+        if let Err(refused) = harden(s, &page, &mut request) {
+            return Ok(s.string(&refused.to_string()));
+        }
         Ok(s.string(&crate::webauthn::authenticate(&page, &request).to_string()))
     })?;
     native.set_atom("authenticate", authenticate.value())?;
@@ -221,6 +452,13 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         Ok(s.string(&crate::webauthn::platform(&page).to_string()))
     })?;
     native.set_atom("platform", platform.value())?;
+    // paymentAllowed() -> whether the document's permissions policy lets it use `payment`: what the
+    // Secure Payment Confirmation `payment` extension of create() needs (a refusal is reported).
+    let payment_allowed = s.function("paymentAllowed", |s, _, _| {
+        let page = crate::target::page_of(s)?;
+        Ok(s.boolean(crate::permissions_policy::check_feature(s, &page, "payment")))
+    })?;
+    native.set_atom("paymentAllowed", payment_allowed.value())?;
     // signal(requestJson) -> responseJSON: the Signal API calls on the context's authenticators.
     let signal = s.function("signal", |s, _, a| {
         let page = crate::target::page_of(s)?;
@@ -228,12 +466,44 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         Ok(s.string(&crate::webauthn::signal(&page, &request).to_string()))
     })?;
     native.set_atom("signal", signal.value())?;
+    // fedcm() -> the realm's FedCM module (fedcm.js): the identity credential flow, made on first use.
+    let fedcm = s.function("fedcm", |s, _, _| {
+        let page = crate::target::page_of(s)?;
+        Ok(crate::fedcm::MODULE.module(s, &page)?.value())
+    })?;
+    native.set_atom("fedcm", fedcm.value())?;
+    // preventSilentAccess(): the document's site asks not to be signed in silently (FedCM auto re-authentication).
+    let prevent = s.function("preventSilentAccess", |s, _, _| {
+        let page = crate::target::page_of(s)?;
+        if let Some(origin) = crate::storage::tuple_origin(s, &page) {
+            page.context_services().fedcm_prevent_silent_access(&origin);
+        }
+        Ok(s.undefined())
+    })?;
+    native.set_atom("preventSilentAccess", prevent.value())?;
     Ok(native)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::valid_rp_id;
+    use super::{client_data, valid_rp_id};
+
+    #[test]
+    fn client_data_names_the_documents_origin_and_escapes_what_it_is_given() {
+        assert_eq!(
+            client_data("webauthn.get", "AAAA", "https://a.example", false, None),
+            r#"{"type":"webauthn.get","challenge":"AAAA","origin":"https://a.example","crossOrigin":false}"#
+        );
+        let payment = serde_json::json!({ "rpId": "rp.example" });
+        let text = client_data("payment.get", "AA", "https://b.example", true, Some(&payment));
+        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!((parsed["type"].as_str(), parsed["origin"].as_str(), parsed["crossOrigin"].as_bool()), (Some("payment.get"), Some("https://b.example"), Some(true)));
+        assert_eq!(parsed["payment"]["rpId"], "rp.example");
+        // A quote in a value cannot end its string and add members.
+        let hostile = client_data("webauthn.get", "A\",\"origin\":\"https://evil.example", "https://a.example", false, None);
+        let parsed: serde_json::Value = serde_json::from_str(&hostile).unwrap();
+        assert_eq!(parsed["origin"], "https://a.example");
+    }
 
     #[test]
     fn rp_id_is_the_host_or_a_registrable_suffix_of_it() {

@@ -316,13 +316,15 @@ fn preload_links_fire_load_and_error() {
     assert_eq!(eval(&thread, page, "seen.sort().join()"), "m:load,p:load,x:error");
     assert!(loader.log.borrow().iter().any(|u| u == "http://site.test/chunk.js"), "{:?}", loader.log.borrow());
     // A modulepreload link inserted later for the same module gets `load`
-    // from the document's preloaded module; a preload link refetches.
+    // from the document's preloaded module; a preload link of a shape the document holds (or has in
+    // flight) waits for that first fetch and gets `load` without a request of its own (the document's
+    // preload table, 870dab3ee; Chrome likewise serves a repeated preload from the memory cache).
     eval(&thread, page, "const l = document.createElement('link'); l.rel = 'modulepreload'; l.href = '/chunk.js'; l.addEventListener('load', () => seen.push('late:load')); document.head.appendChild(l);");
     eval(&thread, page, "const p = document.createElement('link'); p.rel = 'preload'; p.as = 'script'; p.href = '/lib.js'; p.addEventListener('load', () => seen.push('latep:load')); document.head.appendChild(p);");
     settle(&mut thread);
     assert!(eval(&thread, page, "seen.includes('late:load') && seen.includes('latep:load')") == "true");
     assert_eq!(loader.log.borrow().iter().filter(|u| *u == "http://site.test/chunk.js").count(), 1);
-    assert_eq!(loader.log.borrow().iter().filter(|u| *u == "http://site.test/lib.js").count(), 2);
+    assert_eq!(loader.log.borrow().iter().filter(|u| *u == "http://site.test/lib.js").count(), 1);
     // Once an import took the preloaded source, a link still loads from the
     // module map without a request.
     eval(&thread, page, "import('/chunk.js').then(m => seen.push('import:' + m.a));");

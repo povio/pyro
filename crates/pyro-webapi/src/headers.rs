@@ -82,7 +82,7 @@ impl HeadersData {
             return true;
         }
         match value {
-            Some(value) => cors_safelisted(name, value),
+            Some(value) => no_cors_safelisted(name, value),
             None => matches!(name, "accept" | "accept-language" | "content-language" | "content-type"),
         }
     }
@@ -314,6 +314,13 @@ pub(crate) fn request_header_value(bytes: Vec<u8>) -> Option<pyro_net::http::Hea
 /// Whether (`name`, `value`) is a CORS-safelisted request header.
 pub(crate) fn cors_safelisted(name: &str, value: &str) -> bool {
     pyro_net::http::HeaderValue::from_str(value).is_ok_and(|v| pyro_net::cors::is_safelisted_header(name, &v))
+}
+
+/// Whether (`name`, `value`) is a no-CORS-safelisted request header: one of Fetch's four names with a CORS-safelisted
+/// value. The client-hint names are CORS-safelisted but stay out of a `no-cors` request's headers, as in Chrome
+/// (fetch/api/headers/headers-no-cors).
+pub(crate) fn no_cors_safelisted(name: &str, value: &str) -> bool {
+    matches!(name, "accept" | "accept-language" | "content-language" | "content-type") && cors_safelisted(name, value)
 }
 
 /// `pair` is install.js `headers`: [helpers, the step that completes

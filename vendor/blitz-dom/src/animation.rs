@@ -116,6 +116,10 @@ pub struct Effect {
     pub easing: Option<Arc<str>>,
     /// The effect's composite operation (keyframes without one of their own).
     pub composite: Composite,
+    /// pyro: the current iteration when the effect's iteration composite operation is `accumulate`
+    /// (Web Animations 2), else 0: the value at offset 1 is accumulated this many times onto the
+    /// interpolated value.
+    pub iteration_accumulate: u64,
     /// pyro: a CSS animation driven by a scroll or view progress timeline (`animation-timeline`):
     /// its progress comes from the scroll position at each sample (`scroll_timeline`), not from
     /// `progress`.
@@ -517,7 +521,7 @@ impl BaseDocument {
                 Keyframes::Text(Arc::new(TextKeyframes { frames:vec![TextKeyframe { offset:0.0,easing:Some(easing),composite:None,declarations:css.clone() },TextKeyframe {offset:1.0,easing:None,composite:None,declarations:String::new()}] }))
             } else { continue; };
             state.resolved.push((keyframes.clone(),resolve(self,node,&base,&keyframes,&mut context,&mut easings)));
-            state.effects.animations.push(Effect {keyframes,progress,before:false,easing:None,composite:Composite::Replace,timeline:None});
+            state.effects.animations.push(Effect {keyframes,progress,before:false,easing:None,composite:Composite::Replace,iteration_accumulate:0,timeline:None});
         }
         if let Some(values) = sample(&state,&mut easings).animations {
             let block = ServoArc::new(self.guard.wrap(PropertyDeclarationBlock::from_animation_value_map(&values)));
@@ -692,7 +696,17 @@ impl BaseDocument {
             flags: style.flags.for_cascade_inputs(),
             included_cascade_flags: RuleCascadeFlags::STARTING_STYLE,
         };
-        let starting = resolver.cascade_style_and_visited_with_default_parents(inputs).0;
+        let mut starting = resolver.cascade_style_and_visited_with_default_parents(inputs).0;
+        // pyro: a `<legend>`'s `display` is blockified (as Chrome does): so is its starting style, or
+        // `display: inline` in `@starting-style` would start a transition (WPT css-transitions
+        // starting-style-adjustment).
+        if node.data.downcast_element().is_some_and(|el| el.name.local == markup5ever::local_name!("legend")) {
+            let display = *starting.get_box().get_display();
+            let block = display.equivalent_block_display(false);
+            if display != block {
+                ServoArc::make_mut(&mut starting).mutate_box().set_adjusted_display(block, false);
+            }
+        }
         (!starting.get_box().display.is_none()).then_some(starting)
     }
 
@@ -1349,7 +1363,7 @@ fn sample(
             for (i, (property, base)) in resolved.properties.iter().enumerate() {
                 let underlying = map.get(property).cloned().or_else(|| base.clone());
                 if let Some(value) =
-                    sample_property(resolved, i, progress, underlying.as_ref(), effect.composite, effect.before)
+                    sample_property(resolved, i, progress, underlying.as_ref(), effect.composite, effect.iteration_accumulate, effect.before)
                 {
                     map.insert(property.clone(), value);
                 }
@@ -1417,6 +1431,7 @@ fn sample_property(
     progress: f64,
     underlying: Option<&AnimationValue>,
     effect_composite: Composite,
+    accumulate: u64,
     before: bool,
 ) -> Option<AnimationValue> {
     struct Frame<'a> {
@@ -1480,6 +1495,25 @@ fn sample_property(
             },
         );
     }
+    // pyro: the iteration composite operation (Web Animations 2, "the effect value of a keyframe
+    // effect"): with `accumulate`, in iteration N > 0, every keyframe's value becomes the value at
+    // offset 1 accumulated N times onto it (the neutral keyframes included); the keyframes then
+    // interpolate as usual. (Done per keyframe, not on the result: for lists whose functions do not
+    // match, or `clip` rects that do not, the accumulation and the interpolation do not commute.)
+    // Stylo's `Accumulate { count }` weights its receiver `count` times and the argument once.
+    if accumulate > 0 {
+        if let Some(last) = frames.iter().rev().find(|f| f.offset == 1.0).map(|f| f.value.clone()) {
+            for f in frames.iter_mut() {
+                if let Ok(value) = last.animate_with_size_policy(
+                    &f.value,
+                    Procedure::Accumulate { count: accumulate },
+                    resolved.allow_size_keywords,
+                ) {
+                    f.value = value;
+                }
+            }
+        }
+    }
     let at = |offset: f64| frames.iter().filter(|f| f.offset == offset).count();
     if progress < 0.0 && at(0.0) > 1 {
         return Some(frames.iter().find(|f| f.offset == 0.0)?.value.clone());
@@ -1518,10 +1552,28 @@ fn sample_property(
                 },
                 resolved.allow_size_keywords,
             )
+            // pyro: a transform between lists whose matrices cannot be decomposed (a singular
+            // `matrix3d()`) does not interpolate (css-transforms-1 "Interpolation of matrices"), as
+            // `transition_value` has it; Stylo's deferred `interpolatematrix()` of it would paint as identity.
+            .ok()
+            .filter(|value| !undecomposable_transform(value))
             // (`display` to or from `none` interpolates in Stylo's `Animate for Display`, on with
             // `layout.css.display-animations.enabled`, `document.rs` `init_stylo_prefs`.)
-            .unwrap_or_else(|_| if transformed < 0.5 { start.value.clone() } else { end.value.clone() }),
+            .unwrap_or_else(|| if transformed < 0.5 { start.value.clone() } else { end.value.clone() }),
     )
+}
+
+/// Whether `value` is a transform with a deferred `interpolatematrix()` / `accumulatematrix()` whose two
+/// lists need no reference box: Stylo deferred it because a matrix would not decompose.
+fn undecomposable_transform(value: &AnimationValue) -> bool {
+    use style::values::generics::transform::TransformOperation as Op;
+    let AnimationValue::Transform(transform) = value else { return false };
+    transform.0.iter().any(|op| match op {
+        Op::InterpolateMatrix { from_list, to_list, .. } | Op::AccumulateMatrix { from_list, to_list, .. } => {
+            from_list.to_transform_3d_matrix_f64(None).is_ok() && to_list.to_transform_3d_matrix_f64(None).is_ok()
+        }
+        _ => false,
+    })
 }
 
 /// The element's sampled blocks, for `TElement::animation_rule` and

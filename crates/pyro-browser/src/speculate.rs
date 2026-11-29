@@ -104,9 +104,16 @@ pub(crate) struct Shape {
     pub(crate) referer: Option<String>,
     pub(crate) policy: pyro_net::ReferrerPolicy,
     module: Option<ModuleType>,
+    /// The `Accept-Signature` the request sends (SRI signatures): another one is another request.
+    accept_signature: Option<String>,
 }
 
 impl Shape {
+    /// The request's URL.
+    pub(crate) fn url(&self) -> &str {
+        &self.url
+    }
+
     pub(crate) fn of(browser: &Browser, request: &FetchRequest) -> Option<Shape> {
         if request.post.is_some() || request.part.is_some() {
             return None;
@@ -124,6 +131,7 @@ impl Shape {
             referrer_source: chain.referrer,
             policy: chain.policy,
             module: request.module,
+            accept_signature: request.accept_signature.clone(),
         })
     }
 }
@@ -205,6 +213,8 @@ impl Requester {
         FetchRequest {
             csp: None,
             required_csp: None,
+            required_connection_allowlist: None,
+            initiator_origin: None,
             purpose: None,
             parser_priority: false,
             credentials: None,
@@ -305,6 +315,11 @@ impl Browser {
                             spec.meta_csp.push(content);
                         }
                     }
+                    // Chrome's preload scanner honours the Accept-CH / Delegate-CH metas too: the document
+                    // has them now, for the requests started below (the parser inserts the element later).
+                    Prescanned::ClientHints { delegate, content } => {
+                        load.dom.borrow_mut().add_client_hint_meta(parser.document(), delegate, &content);
+                    }
                     Prescanned::ReferrerPolicy(content) => {
                         // An invalid value leaves the policy as it was.
                         if let Some(policy) = pyro_net::ReferrerPolicy::from_meta(&content) {
@@ -353,16 +368,11 @@ impl Browser {
                     Prescanned::Stylesheet { crossorigin, referrer_policy, .. } => {
                         with_policy(requester.request(url, ResourceKind::Stylesheet, crossorigin, None), referrer_policy)
                     }
-                    Prescanned::Preload { as_, crossorigin, referrer_policy, .. } => {
-                        // As `preload_event` maps `as`.
-                        let kind = match as_.as_deref().map(str::to_ascii_lowercase).as_deref() {
-                            Some("script") => ResourceKind::Script,
-                            Some("style") => ResourceKind::Stylesheet,
-                            Some("font") => ResourceKind::Font,
-                            Some("track") => ResourceKind::Track,
-                            Some("fetch") => ResourceKind::Fetch,
-                            _ => ResourceKind::Image,
-                        };
+                    Prescanned::Preload { as_, type_, crossorigin, referrer_policy, .. } => {
+                        // As `preload_event` maps `as` and `type`: no destination (or a type it
+                        // does not handle) is no fetch.
+                        let kind = crate::preload::preload_destination(as_.as_deref())
+                            .filter(|&kind| crate::preload::preload_type_supported(kind, type_.as_deref()))?;
                         with_policy(requester.request(url, kind, crossorigin, None), referrer_policy)
                     }
                     Prescanned::Image { .. } if url.starts_with("blob:") => None,
@@ -380,7 +390,10 @@ impl Browser {
                         request.initiator = Some(pyro_webapi::resource_timing::Initiator::Other);
                         with_policy(request, None)
                     }
-                    Prescanned::Base { .. } | Prescanned::ReferrerPolicy(_) | Prescanned::ContentSecurityPolicy(_) => None,
+                    Prescanned::Base { .. }
+                    | Prescanned::ReferrerPolicy(_)
+                    | Prescanned::ContentSecurityPolicy(_)
+                    | Prescanned::ClientHints { .. } => None,
                 }?;
                 // The <meta> policies scanned before the element: a request they block is the
                 // element's (its own check reports the violation once the parser gets there).
@@ -439,6 +452,15 @@ impl Browser {
     }
 
     fn speculate(&mut self, page: FrameKey, requests: Vec<FetchRequest>) {
+        if requests.is_empty() {
+            return;
+        }
+        // A URL a preload fetched (or fetches) is the element's to take ([`Browser::claim_preload`]):
+        // a speculative request of it would be a second one.
+        let requests: Vec<FetchRequest> = {
+            let Some(doc) = self.doc(page) else { return };
+            requests.into_iter().filter(|request| !doc.preloads.holds(&request.url)).collect()
+        };
         if requests.is_empty() {
             return;
         }
@@ -609,10 +631,32 @@ impl Browser {
         request: FetchRequest,
         done: FetchDone,
     ) -> Option<ResourceCancellation> {
+        self.fetch_document_resource_with(page, loader, request, done, true)
+    }
+
+    /// [`Self::fetch_document_resource`]; `consume`: the request may take a preload's response
+    /// ([`Browser::claim_preload`]; a preload's own fetch must not).
+    pub(crate) fn fetch_document_resource_with(
+        &mut self,
+        page: FrameKey,
+        loader: &Rc<dyn ResourceLoader>,
+        request: FetchRequest,
+        done: FetchDone,
+        consume: bool,
+    ) -> Option<ResourceCancellation> {
         // A prefetch never takes a speculative fetch (the prescanner never starts one).
         if matches!(request.kind, ResourceKind::Prefetch | ResourceKind::Dictionary | ResourceKind::SpeculationRules) {
             return loader.fetch_cancellable(self, request, done);
         }
+        // A preload of the same shape answers it first (HTML "consume a preloaded resource").
+        let done = if consume {
+            match self.claim_preload(page, &request, done) {
+                Ok(cancel) => return cancel,
+                Err(done) => done,
+            }
+        } else {
+            done
+        };
         match self.claim_speculated(page, &request) {
             Claim::Fetch => loader.fetch_cancellable(self, request, done),
             Claim::Done(result) => {

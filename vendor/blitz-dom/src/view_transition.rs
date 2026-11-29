@@ -64,6 +64,17 @@ pub(crate) struct Tree {
 }
 
 impl BaseDocument {
+    /// pyro: the document's resolved `@view-transition` rule as `(navigation is auto, types)`
+    /// (css-view-transitions-2 "resolve the view transition rule": the last effective rule, after
+    /// layers and media; the rule's own descriptors only, so its types do not cascade from an
+    /// earlier rule).
+    pub fn view_transition_rule(&self) -> Option<(bool, Vec<String>)> {
+        let rule = self.stylist.last_view_transition_rule()?;
+        let auto = rule.descriptors.navigation == Some(style::stylesheets::NavigationType::Auto);
+        let types = rule.descriptors.types.iter().flat_map(|types| types.iter()).map(|ident| ident.0.to_string()).collect();
+        Some((auto, types))
+    }
+
     /// pyro: whether element `id` can take layout containment (css-contain-2 § 3.2), as the scope
     /// of an element-scoped view transition must (css-view-transitions-2; else its transition is
     /// skipped with an InvalidStateError, as in Chrome): it has a box (not `display: none` or
@@ -377,6 +388,75 @@ impl BaseDocument {
         let tree = self.transition_trees.as_ref()?.get(&origin)?;
         let node = tree.nodes.iter().find(|node| node.pseudo.matches_transition_selector(pseudo))?;
         self.nodes.get(node.id)?.primary_styles().map(|style| style.clone())
+    }
+
+    /// pyro: the originating element of the view-transition pseudo-element box that a hit test finds at
+    /// document point (`x`, `y`): the pseudo-elements paint over the page, and a hit on one is a hit on the
+    /// element they belong to (css-view-transitions-1 § 3.1 "hit testing": the originating element is
+    /// the target; a `pointer-events: none` pseudo-element, as `::view-transition` often is, lets the
+    /// point through to the ones below it and then the page). `None`: no transition tree is up, or the
+    /// point is over none of its boxes.
+    pub fn transition_pseudo_hit(&mut self, x: f32, y: f32) -> Option<NodeId> {
+        let roots: Vec<(NodeId, NodeId)> = self.transition_trees.as_ref()?.iter().filter_map(|(origin, tree)| Some((*origin, tree.nodes.first()?.id))).collect();
+        let scale = self.viewport().scale_f64();
+        let document_root = self.try_root_element().map(|node| node.id);
+        for (origin, root) in roots {
+            // (Transforms and the paint order of the boxes, as painting has them.)
+            self.resolve_transition_transforms(root);
+            self.build_transition_paint_tree(root);
+            // The box is placed in its originating element: against the viewport for the document's
+            // (`position: fixed`), else against the element's own box.
+            let (x, y) = if Some(origin) == document_root {
+                let scroll = self.viewport_scroll();
+                (x - scroll.x as f32, y - scroll.y as f32)
+            } else {
+                let at = self.nodes[origin].absolute_position(0.0, 0.0);
+                (x - at.x, y - at.y)
+            };
+            if self.nodes[root].hit(x, y, scale).is_some() {
+                return Some(origin);
+            }
+        }
+        None
+    }
+
+    /// pyro: the elements whose boxes a running transition paints as its pseudo-elements instead of
+    /// themselves (the captured elements that are still there): they, and what they contain, are not
+    /// painted and so not hit (css-view-transitions-1 "rendering": a captured element is not rendered
+    /// itself while its transition runs; WPT `hit-test-unpainted-element-from-point`).
+    pub fn transition_hidden_elements(&self) -> Vec<NodeId> {
+        let Some(trees) = self.transition_trees.as_ref() else { return Vec::new() };
+        // (Not the root element, nor a scope's own: the pseudo-elements cover them, and a point they
+        // do not cover still has the element itself to hit.)
+        let document_root = self.try_root_element().map(|node| node.id);
+        trees
+            .iter()
+            .flat_map(|(origin, tree)| tree.live_participants.iter().copied().filter(move |id| id != origin))
+            .filter(|id| Some(*id) != document_root)
+            .collect()
+    }
+
+    /// pyro: the used `width` / `height` of a transition pseudo-element's box (as `getComputedStyle`
+    /// resolves them: the content size, or the border-box size under `box-sizing: border-box`), `None`
+    /// for another property, a box that is not generated or `display: none`. Its own nodes are not in
+    /// the document (`resolved_style_value` reads none): `::view-transition` is `width: auto` in the
+    /// UA sheet, and CSSOM reads the size layout gave it (WPT css-view-transitions
+    /// `finished-promise-defers-cleanup`).
+    pub fn transition_box_used_size(&self, origin: NodeId, pseudo: &PseudoElement, property: &str) -> Option<String> {
+        use style::computed_values::box_sizing::T as BoxSizing;
+        let horizontal = match property { "width" => true, "height" => false, _ => return None };
+        let tree = self.transition_trees.as_ref()?.get(&origin)?;
+        let item = tree.nodes.iter().find(|node| node.pseudo.matches_transition_selector(pseudo))?;
+        let styles = self.nodes.get(item.id)?.primary_styles()?;
+        if stylo_taffy::CopyStyleGetters::clone_display(&**styles).is_none() { return None; }
+        let layout = self.physical_unrounded_layout(item.id);
+        let (size, inset) = if horizontal {
+            (layout.size.width, layout.border.left + layout.border.right + layout.padding.left + layout.padding.right)
+        } else {
+            (layout.size.height, layout.border.top + layout.border.bottom + layout.padding.top + layout.padding.bottom)
+        };
+        let used = if styles.get_position().box_sizing == BoxSizing::BorderBox { size } else { size - inset };
+        Some(crate::resolved_style::format_px(used.max(0.0) / styles.effective_zoom.value()))
     }
 
     pub(crate) fn refresh_transition_trees(&mut self) {

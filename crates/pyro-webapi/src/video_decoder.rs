@@ -31,11 +31,18 @@ fn config(s: &Scope<'_>, value: Value<'_>) -> JsResult<Option<PacketConfig>> {
         let transfer = space.get_atom("transfer")?;
         let matrix = space.get_atom("matrix")?;
         let range = space.get_atom("fullRange")?;
-        if [primaries, transfer, matrix, range].iter().any(|v| !v.is_nullish()) {
-            limited_bt709 = primaries.to_string()? == "bt709" && transfer.to_string()? == "bt709" &&
-                matrix.to_string()? == "bt709" && !range.is_nullish() && !range.to_bool();
-            if !limited_bt709 { return Ok(None); }
+        // The decoder can honour a colour space only when it is limited-range BT.709 (the sole native
+        // planes it hands out); a member that says otherwise is unsupported, a member that agrees is not an
+        // override and the stream's own colour description decides.
+        for value in [primaries, transfer, matrix] {
+            if !value.is_nullish() && value.to_string()? != "bt709" {
+                return Ok(None);
+            }
         }
+        if !range.is_nullish() && range.to_bool() {
+            return Ok(None);
+        }
+        limited_bt709 = ![primaries, transfer, matrix, range].iter().any(|v| v.is_nullish());
     }
     let width = object.get_atom("codedWidth")?;
     let height = object.get_atom("codedHeight")?;
@@ -56,7 +63,9 @@ fn config(s: &Scope<'_>, value: Value<'_>) -> JsResult<Option<PacketConfig>> {
         None => true,
     };
     let config = if known_level { PacketConfig::parse(&codec, bytes.as_deref()) } else { None };
-    Ok(if limited_bt709 { config.and_then(PacketConfig::with_limited_bt709) } else { config })
+    let config = if limited_bt709 { config.and_then(PacketConfig::with_limited_bt709) } else { config };
+    let low_latency = object.get_atom("optimizeForLatency")?.to_bool();
+    Ok(config.map(|config| config.for_webcodecs(low_latency)))
 }
 
 struct Handle {

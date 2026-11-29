@@ -2867,14 +2867,28 @@ impl LayoutPassState<'_> {
         let (dominant_first, dominant_last) = {
             let wm = self.nodes[node_id].writing_mode();
             if wm.is_vertical() && !wm.is_sideways() && exports_baseline && !alphabetic_atomics {
+                // (An inline-block in a line of its parent keeps the half pixel: the parent line places it by
+                // that baseline, and WPT css-writing-modes `available-size-001` matches its text to the
+                // parent's with no rounding in between; the round-up is of a block's own export.)
+                let inline_level = self.nodes[node_id]
+                    .primary_styles()
+                    .is_some_and(|style| style.clone_display().outside() == DisplayOutside::Inline);
                 let dominant = |line: parley::Line<'_, _>| {
                     let m = line.metrics();
                     // pyro: Blink's `FontMetrics` rounds the font's ascent and descent to whole pixels
                     // each, and the central baseline is half of their sum from the top of the content
                     // area: a whole or a half pixel (WPT css-flexbox `flex-align-baseline-001`).
+                    // For a line of text only Blink then rounds that half pixel up (WPT css-flexbox
+                    // `flex-align-baseline-001..003`, text lines of 16, 20 and 30px). A line holding
+                    // an inline-block is positioned by the box's own half height and keeps the half
+                    // pixel (`flex-align-baseline-flex-002`, `-flex-004`, `-overflow-002`).
                     let ascent = ((m.baseline - m.content_block_min_coord) / scale).round();
                     let descent = ((m.content_block_max_coord - m.baseline) / scale).round();
-                    let central = m.content_block_min_coord / scale + (ascent + descent) / 2.0;
+                    let half = (ascent + descent) / 2.0;
+                    let atomic = line
+                        .items()
+                        .any(|item| matches!(item, parley::layout::PositionedLayoutItem::InlineBox(_)));
+                    let central = m.content_block_min_coord / scale + if atomic || inline_level { half } else { half.ceil() };
                     let central = if wm.intersects(stylo_taffy::WritingMode::LINE_INVERTED) {
                         (m.block_min_coord + m.block_max_coord) / scale - central
                     } else {

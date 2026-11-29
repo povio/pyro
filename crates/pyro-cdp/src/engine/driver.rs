@@ -2295,6 +2295,9 @@ pub(super) fn implicit_role(dom: &Dom, id: NodeId) -> Option<String> {
         "aside" => "complementary",
         "blockquote" => "blockquote",
         "button" => "button",
+        // Permission elements (WICG PEPC, tentative) are buttons to assistive technology (WPT
+        // html/semantics/permission-element/roles).
+        "geolocation" | "install" | "usermedia" | "camera" | "microphone" => "button",
         "caption" => "caption",
         "code" => "code",
         "datalist" => "listbox",
@@ -2649,7 +2652,7 @@ impl Names<'_> {
         if !any {
             return String::new();
         }
-        self.layout.pseudo_name_content(self.dom, id, pseudo)
+        self.layout.pseudo_name_content(self.dom, id, pseudo, self.chrome)
     }
 
     fn alternative(&self, id: NodeId, opts: NameOpts) -> String {

@@ -65,8 +65,13 @@ fn head(client: &NetClient, req: Request) -> ResponseHead {
     }
 }
 
+/// A request of a page of `http://127.0.0.1:<port>` (the cache partitions by the top-level site and the
+/// requesting frame's origin, and takes no request that has neither).
 fn get(port: u16, path: &str) -> Request {
-    Request::get(Url::parse(&format!("http://127.0.0.1:{port}{path}")).unwrap(), Destination::Script)
+    let mut req = Request::get(Url::parse(&format!("http://127.0.0.1:{port}{path}")).unwrap(), Destination::Script);
+    req.top_level_site = Some("http://127.0.0.1".into());
+    req.origin = Some(format!("http://127.0.0.1:{port}"));
+    req
 }
 
 #[test]
@@ -123,27 +128,22 @@ fn a_cache_hit_has_no_network_phases() {
 fn a_cache_hit_passes_the_timing_allow_origin_check_too() {
     let port = start();
     let client = NetClient::new(NetConfig { shared_asset_cache: None, ..NetConfig::default() }).unwrap();
-    let same = format!("http://127.0.0.1:{port}");
-    for path in ["/cached-other", "/cached-tao"] {
-        let mut req = get(port, path);
-        req.origin = Some(same.clone());
-        req.credentials = pyro_net::Credentials::Include;
-        let first = head(&client, req);
-        assert!(!first.from_cache && !first.timing.timing_allow_failed);
-    }
+    // A page of another site (its entries are its own: the cache is partitioned by the requesting
+    // frame's site). Stored without that origin in Timing-Allow-Origin, a hit hides its details from
+    // that origin's document, as the network did.
     // (All credentialed: the cache serves a response only to a request of the same kind.)
-    // Stored without the other origin in Timing-Allow-Origin: a hit hides
-    // its details from that origin's document, as the network would.
-    let mut req = get(port, "/cached-other");
-    req.origin = Some("https://other.test".into());
-    req.credentials = pyro_net::Credentials::Include;
-    let hit = head(&client, req);
-    assert!(hit.from_cache && hit.timing.timing_allow_failed);
-    let mut req = get(port, "/cached-tao");
-    req.origin = Some("https://other.test".into());
-    req.credentials = pyro_net::Credentials::Include;
-    let hit = head(&client, req);
-    assert!(hit.from_cache && !hit.timing.timing_allow_failed);
+    for (path, hidden) in [("/cached-other", true), ("/cached-tao", false)] {
+        let other = || {
+            let mut req = get(port, path);
+            req.origin = Some("https://other.test".into());
+            req.credentials = pyro_net::Credentials::Include;
+            req
+        };
+        let first = head(&client, other());
+        assert!(!first.from_cache && first.timing.timing_allow_failed == hidden, "{path}");
+        let hit = head(&client, other());
+        assert!(hit.from_cache && hit.timing.timing_allow_failed == hidden, "{path}");
+    }
 }
 
 #[test]

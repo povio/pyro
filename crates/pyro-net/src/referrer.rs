@@ -266,6 +266,7 @@ pub fn fetch_dest(destination: Destination) -> &'static str {
         Destination::Report => "report",
         Destination::AudioWorklet => "audioworklet",
         Destination::PaintWorklet => "paintworklet",
+        Destination::WebIdentity => "webidentity",
         Destination::Xhr
         | Destination::Fetch
         | Destination::EventSource

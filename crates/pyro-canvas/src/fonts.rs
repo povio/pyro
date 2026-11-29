@@ -130,3 +130,109 @@ fn fork_safe_collection() -> Collection {
     }
     c
 }
+
+/// A face of the process's fonts as the Local Font Access API lists it (`queryLocalFonts()`): its
+/// names, and the font it can give as a standalone sfnt file.
+pub struct LocalFont {
+    pub postscript_name: String,
+    pub full_name: String,
+    pub family: String,
+    pub style: String,
+    info: parley::fontique::FontInfo,
+}
+
+impl LocalFont {
+    /// The face as one sfnt (OpenType) font file. A file with a single font is the file itself; a
+    /// face of a collection (`.ttc`) becomes a font of its own, made of the face's tables: the Blob
+    /// of `FontData.blob()` is a font whatever the file it is installed in.
+    pub fn sfnt(&self) -> Option<Vec<u8>> {
+        use skrifa::FontRef;
+        let blob = self.info.load(None)?;
+        let data = blob.data();
+        let font = FontRef::from_index(data, self.info.index()).ok()?;
+        if font.ttc_index().is_none() {
+            return Some(data.to_vec());
+        }
+        let directory = font.table_directory();
+        let mut tables: Vec<([u8; 4], &[u8])> = directory
+            .table_records()
+            .iter()
+            .filter_map(|record| Some((record.tag().to_be_bytes(), font.table_data(record.tag())?.as_bytes())))
+            .collect();
+        tables.sort_by_key(|(tag, _)| *tag);
+        let count = tables.len();
+        // OpenType "table directory": searchRange is 16 * 2^floor(log2(numTables)).
+        let entry_selector = count.max(1).ilog2() as u16;
+        let search_range = 16u16 << entry_selector;
+        let mut out = Vec::with_capacity(12 + 16 * count + tables.iter().map(|(_, t)| (t.len() + 3) & !3).sum::<usize>());
+        out.extend_from_slice(&directory.sfnt_version().to_be_bytes());
+        out.extend_from_slice(&(count as u16).to_be_bytes());
+        out.extend_from_slice(&search_range.to_be_bytes());
+        out.extend_from_slice(&entry_selector.to_be_bytes());
+        out.extend_from_slice(&((count as u16 * 16).saturating_sub(search_range)).to_be_bytes());
+        let mut offset = 12 + 16 * count;
+        for (tag, table) in &tables {
+            let sum = table
+                .chunks(4)
+                .map(|word| {
+                    let mut bytes = [0u8; 4];
+                    bytes[..word.len()].copy_from_slice(word);
+                    u32::from_be_bytes(bytes)
+                })
+                .fold(0u32, u32::wrapping_add);
+            out.extend_from_slice(tag);
+            out.extend_from_slice(&sum.to_be_bytes());
+            out.extend_from_slice(&(offset as u32).to_be_bytes());
+            out.extend_from_slice(&(table.len() as u32).to_be_bytes());
+            offset += (table.len() + 3) & !3;
+        }
+        for (_, table) in &tables {
+            out.extend_from_slice(table);
+            out.resize(out.len().next_multiple_of(4), 0);
+        }
+        Some(out)
+    }
+}
+
+/// The names of the face `index` of the font file `data`, if it has the ones the API needs: a
+/// PostScript name of printable ASCII (the specification lists no face without one), the full name,
+/// and the family and style a platform font list shows (the typographic names, else name IDs 1 and 2).
+fn local_names(data: &[u8], index: u32) -> Option<(String, String, String, String)> {
+    use skrifa::string::StringId;
+    use skrifa::{FontRef, MetadataProvider};
+    let font = FontRef::from_index(data, index).ok()?;
+    let get = |id: StringId| font.localized_strings(id).english_or_first().map(|s| s.to_string()).filter(|s| !s.is_empty());
+    let postscript = get(StringId::POSTSCRIPT_NAME)?;
+    if !postscript.bytes().all(|b| (b' '..0x7f).contains(&b)) {
+        return None;
+    }
+    let full = get(StringId::FULL_NAME).unwrap_or_else(|| postscript.clone());
+    let family = get(StringId::TYPOGRAPHIC_FAMILY_NAME).or_else(|| get(StringId::FAMILY_NAME))?;
+    let style = get(StringId::TYPOGRAPHIC_SUBFAMILY_NAME).or_else(|| get(StringId::SUBFAMILY_NAME)).unwrap_or_else(|| "Regular".into());
+    Some((postscript, full, family, style))
+}
+
+/// The faces of the process's fonts (the system's, those `serve --font` added as if installed), sorted by
+/// PostScript name. Made on first use, once: it reads the name table of every installed face.
+pub fn local_fonts() -> &'static [LocalFont] {
+    static LIST: std::sync::OnceLock<Vec<LocalFont>> = std::sync::OnceLock::new();
+    LIST.get_or_init(|| {
+        let mut fonts = font_context();
+        let ids: Vec<parley::fontique::FamilyId> = fonts.collection.family_ids().collect();
+        let mut list = Vec::new();
+        for id in ids {
+            let Some(family) = fonts.collection.family(id) else { continue };
+            // The bullet face the engine itself registers for list markers is no installed font.
+            if family.name() == "Bullet" {
+                continue;
+            }
+            for info in family.fonts() {
+                let Some(blob) = info.load(Some(&mut fonts.source_cache)) else { continue };
+                let Some((postscript_name, full_name, family_name, style)) = local_names(blob.data(), info.index()) else { continue };
+                list.push(LocalFont { postscript_name, full_name, family: family_name, style, info: info.clone() });
+            }
+        }
+        list.sort_by(|a, b| a.postscript_name.cmp(&b.postscript_name).then_with(|| a.full_name.cmp(&b.full_name)));
+        list
+    })
+}

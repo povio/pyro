@@ -66,6 +66,8 @@ fn create<'s>(s: &Scope<'s>, value: Value<'s>) -> JsResult<Value<'s>> {
     };
     let decoder = PacketDecoder::new(&config.codec, config.rate, config.channels, bytes.as_deref())
         .map_err(|e| JsError::dom("NotSupportedError", e))?;
+    // Chrome decodes Opus to interleaved f32 (WPT audio-encoder "Encoding and decoding").
+    let opus = config.codec.trim().eq_ignore_ascii_case("opus");
     let active = RefCell::new(Some(decoder));
     let handle = s.function("audioPacketDecoder", move |s, _, args| {
         let operation = args.get(0).to_string()?;
@@ -91,7 +93,7 @@ fn create<'s>(s: &Scope<'s>, value: Value<'s>) -> JsResult<Value<'s>> {
         let frames = s.array(&[])?;
         if let Some(output) = output {
             let data = match output.audio {
-                PacketAudio::Planar(audio) => crate::audio_data::decoded(s, output.timestamp, audio)?,
+                PacketAudio::Planar(audio) => crate::audio_data::decoded(s, output.timestamp, audio, opus)?,
                 PacketAudio::Pcm { format, sample_rate, channels, frames, data } => {
                     crate::audio_data::decoded_pcm(s, output.timestamp, format, sample_rate, channels, frames, data)?
                 }

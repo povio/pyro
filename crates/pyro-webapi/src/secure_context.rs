@@ -13,8 +13,12 @@ const GLOBALS: &[&str] = &[
     "CryptoKey",
     "Lock",
     "MediaDevices", "MediaDeviceInfo", "InputDeviceInfo",
+    "FontData", "queryLocalFonts",
+    "DocumentPictureInPicture", "DocumentPictureInPictureEvent", "documentPictureInPicture",
     "MediaKeySystemAccess", "MediaKeys", "MediaKeySession", "MediaKeyStatusMap", "MediaKeyMessageEvent",
+    "PaymentRequest", "PaymentResponse", "PaymentRequestUpdateEvent", "PaymentMethodChangeEvent",
     "Credential",
+    "DigitalCredential",
     "CredentialsContainer",
     "PasswordCredential",
     "FederatedCredential",
@@ -44,6 +48,12 @@ const GLOBALS: &[&str] = &[
     "MLTensor",
     "PressureObserver",
     "PressureRecord",
+    "Keyboard",
+    "VirtualKeyboard",
+    "Presentation", "PresentationRequest", "PresentationAvailability", "PresentationConnection", "PresentationConnectionAvailableEvent", "PresentationConnectionCloseEvent", "PresentationReceiver", "PresentationConnectionList",
+    "DevicePosture", "WakeLock", "WakeLockSentinel", "BatteryManager", "GeolocationPosition", "GeolocationCoordinates",
+    "IdleDetector",
+    "USB", "USBConnectionEvent", "USBDevice", "USBConfiguration", "USBInterface", "USBAlternateInterface", "USBEndpoint", "USBInTransferResult", "USBOutTransferResult", "USBIsochronousInTransferPacket", "USBIsochronousInTransferResult", "USBIsochronousOutTransferPacket", "USBIsochronousOutTransferResult",
     "Sensor", "SensorErrorEvent", "Accelerometer", "LinearAccelerationSensor", "GravitySensor", "Gyroscope", "AmbientLightSensor", "OrientationSensor", "AbsoluteOrientationSensor", "RelativeOrientationSensor", "DeviceMotionEvent", "DeviceOrientationEvent", "DeviceMotionEventAcceleration", "DeviceMotionEventRotationRate",
     // `[SecureContext] readonly attribute CacheStorage caches`: absent rather than an accessor
     // reading undefined, so a page's own `var caches = ...` (fetch/api/request/request-init-001)
@@ -51,7 +61,7 @@ const GLOBALS: &[&str] = &[
     "caches",
 ];
 /// `Navigator` members that exist only in a secure context.
-const NAVIGATOR: &[&str] = &["serviceWorker", "locks", "storageBuckets", "mediaDevices", "credentials", "ml", "registerProtocolHandler", "unregisterProtocolHandler", "requestMediaKeySystemAccess"];
+const NAVIGATOR: &[&str] = &["serviceWorker", "locks", "storageBuckets", "mediaDevices", "credentials", "wakeLock", "devicePosture", "getBattery", "ml", "registerProtocolHandler", "unregisterProtocolHandler", "requestMediaKeySystemAccess", "keyboard", "virtualKeyboard", "deviceMemory", "presentation", "usb"];
 
 /// A secure context (HTML): the document and every ancestor document are potentially trustworthy,
 /// as the embedder reports it (`PageHooks::is_secure_context`); without one, the realm's origin or the
@@ -88,8 +98,9 @@ pub(crate) fn hide_if_insecure(s: &Scope<'_>, page: &PageDom) -> JsResult<()> {
         global.delete(name)?;
     }
     // `caches` is a Window attribute: also off the interface prototype, wherever it is installed. So are the
-    // `[SecureContext]` device event handlers (`ondevicemotion`, ...).
-    for name in ["ondevicemotion", "ondeviceorientation", "ondeviceorientationabsolute"] {
+    // `[SecureContext]` device event handlers (`ondevicemotion`, ...) and `onpointerrawupdate`: the Window's
+    // handlers are on the global object itself (WPT pointerevents/pointerevent_pointerrawupdate.html).
+    for name in ["ondevicemotion", "ondeviceorientation", "ondeviceorientationabsolute", "onpointerrawupdate"] {
         global.delete(name)?;
     }
     if let Some(window) = global.get_atom("Window")?.as_object() {
@@ -103,7 +114,7 @@ pub(crate) fn hide_if_insecure(s: &Scope<'_>, page: &PageDom) -> JsResult<()> {
     // `PointerEvent.getCoalescedEvents()` and `onpointerrawupdate` are `[SecureContext]` too.
     for (interface, members) in [
         ("PointerEvent", &["getCoalescedEvents"][..]),
-        ("HTMLMediaElement", &["mediaKeys", "setMediaKeys"][..]),
+        ("HTMLMediaElement", &["mediaKeys", "setMediaKeys", "sinkId", "setSinkId"][..]),
         ("Window", &["onpointerrawupdate"][..]),
         ("Document", &["onpointerrawupdate"][..]),
         ("HTMLElement", &["onpointerrawupdate"][..]),

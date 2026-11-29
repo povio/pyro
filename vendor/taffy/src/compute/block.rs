@@ -565,12 +565,21 @@ fn resolve_sizes_with_aspect_ratio(
     aspect_ratio: Option<f32>,
     ratio_inset: Size<f32>,
     box_sizing_adjustment: Size<f32>,
+    padding_border_size: Size<f32>,
 ) -> RatioSizes {
     let mut width_from_ratio = false;
     let mut height_from_ratio = false;
     if let Some(ratio) = aspect_ratio {
-        let to_height = |width: f32| (width - ratio_inset.width).max(0.0) / ratio + ratio_inset.height;
-        let to_width = |height: f32| (height - ratio_inset.height).max(0.0) * ratio + ratio_inset.width;
+        // A `border-box` size smaller than the padding and border is as small as they are, and the
+        // other axis follows from that (WPT css-sizing `aspect-ratio/box-sizing-squashed`:
+        // `height: 20px` with 20px borders and a ratio of 2 is 80 wide, not 40). A `content-box`
+        // size is a content size: nothing to floor (its adjustment is the padding and border).
+        let floor = Size {
+            width: (padding_border_size.width - box_sizing_adjustment.width).max(0.0),
+            height: (padding_border_size.height - box_sizing_adjustment.height).max(0.0),
+        };
+        let to_height = |width: f32| (width.max(floor.width) - ratio_inset.width).max(0.0) / ratio + ratio_inset.height;
+        let to_width = |height: f32| (height.max(floor.height) - ratio_inset.height).max(0.0) * ratio + ratio_inset.width;
         match (size.width, size.height) {
             (Some(width), None) => {
                 size.height = Some(to_height(width.maybe_clamp(min_size.width, max_size.width)));
@@ -654,6 +663,7 @@ pub fn compute_block_layout(
         aspect_ratio,
         aspect_ratio_inset(&style, padding_border_size),
         box_sizing_adjustment,
+        padding_border_size,
     );
     let (min_size, max_size) = (sizes.min_size, sizes.max_size);
     let mut clamped_style_size = if inputs.sizing_mode == SizingMode::InherentSize {
@@ -799,6 +809,7 @@ fn compute_inner(
         aspect_ratio,
         ratio_inset,
         box_sizing_adjustment,
+        padding_border_size,
     );
     let (size, mut min_size, max_size) = (sizes.size, sizes.min_size, sizes.max_size);
     // pyro: the quirky html and body fill the viewport (`block_container_fill_height`)
@@ -1526,6 +1537,7 @@ fn generate_item_list(
                 aspect_ratio,
                 aspect_ratio_inset(&child_style, pb_sum),
                 box_sizing_adjustment,
+                pb_sum,
             );
             // pyro: (a `min-width` keyword reads as `auto` in `min_size`)
             let min_width_is_content = sizes.width_from_ratio

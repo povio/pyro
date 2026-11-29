@@ -76,6 +76,17 @@ pub const ACCESS_NOTE: &str = "\0coop:";
 /// read, while no document names a COOP reporting endpoint, and when `target` is the running window's
 /// own document.
 pub fn note_window_access(target: &Rc<PageDom>, property: &str) {
+    note_access(target, property, false);
+}
+
+/// The same for a method of the window's own class that the script CALLED (`w.blur()` on a
+/// same-origin window): the engine's stack position of such a call is the `(`, not the property
+/// read before it, which the report's source location must be told apart by.
+pub fn note_window_call(target: &Rc<PageDom>, property: &str) {
+    note_access(target, property, true);
+}
+
+fn note_access(target: &Rc<PageDom>, property: &str, called: bool) {
     if !coop_reporting_active() {
         return;
     }
@@ -88,7 +99,7 @@ pub fn note_window_access(target: &Rc<PageDom>, property: &str) {
     let (Some(accessor_hooks), Some(target_side)) = (accessor.hooks(), target.hooks().and_then(|h| h.coop_side())) else {
         return;
     };
-    accessor_hooks.coop_access(&entry, target, &*target_side, property);
+    accessor_hooks.coop_access(&entry, target, &*target_side, property, called);
 }
 
 /// The opener's view of a popup.
@@ -124,6 +135,9 @@ pub struct PopupState {
     /// The embedder's id of the child frame whose document opened the popup by following a link
     /// or submitting a form (None: the top-level frame, or `window.open`, which records it itself).
     opener_child: Cell<Option<u64>>,
+    /// The popup is a Document Picture-in-Picture window (`open_document_pip`): it closes when it is
+    /// navigated to another document.
+    document_pip: Cell<bool>,
 }
 
 impl std::fmt::Debug for PopupState {
@@ -150,7 +164,7 @@ impl PopupState {
     }
 
     /// The popup's live document, if the page exists (and the opener may still reach it).
-    fn page(&self) -> Option<Rc<PageDom>> {
+    pub(crate) fn page(&self) -> Option<Rc<PageDom>> {
         if self.severed.get() {
             return None;
         }
@@ -176,6 +190,7 @@ impl PopupTicket {
             prebuilt: RefCell::new(None),
             sandbox: Cell::new(0),
             opener_child: Cell::new(None),
+            document_pip: Cell::new(false),
         });
         (Rc::new(Self(state.clone())), state)
     }
@@ -280,7 +295,9 @@ pub enum PopupCommand {
     Navigate(String),
     /// A named-window navigation initiated by window.open, with its caller's
     /// referrer source and policy captured before the navigation task runs.
-    OpenNamed { url: String, referrer: Option<String>, policy: pyro_net::ReferrerPolicy },
+    /// `initiator` is the serialized origin of the caller's document ("null" when opaque): who started the
+    /// navigation, whatever the referrer says.
+    OpenNamed { url: String, referrer: Option<String>, policy: pyro_net::ReferrerPolicy, initiator: String },
 }
 
 #[derive(Clone)]
@@ -296,6 +313,22 @@ impl PopupData {
     }
 
     fn navigate(&self, url: &str) -> JsResult<()> {
+        // HTML "allowed by sandboxing to navigate": a sandboxed document (the sandboxed navigation
+        // browsing context flag, set by any `sandbox`) may navigate an auxiliary browsing context
+        // only when it is that context's one permitted sandboxed navigator, its creator. Script of
+        // another document that got hold of this object (a sandboxed frame of the opener) is not.
+        let entry = pyro_js::entry_realm();
+        let incumbent = entry
+            .as_ref()
+            .and_then(|realm| realm.scope().ok())
+            .and_then(|scope| crate::target::page_of(&scope).ok());
+        // (No incumbent window to judge: refused, not allowed.)
+        if incumbent.as_ref().is_none_or(|source| !Rc::ptr_eq(source, &self.page) && source.navigation_sandboxed()) {
+            return Err(JsError::dom(
+                "SecurityError",
+                "The frame attempting navigation is sandboxed and is not allowed to navigate this popup.",
+            ));
+        }
         let resolved = {
             let dom = self.page.dom.borrow();
             crate::html::resolve_url(&dom, self.page.document(), url)
@@ -305,7 +338,35 @@ impl PopupData {
         // A javascript: URL would run the opener's script in the popup's
         // document, which the popup's origin may not allow.
         if parsed.scheme() != "javascript" && !self.popup.is_closed() {
-            self.page.popup_command(self.popup.clone(), PopupCommand::Navigate(resolved));
+            // Connection-Allowlist: the navigation is a connection of the opener's document, as
+            // `window.open`'s is; a refused URL leaves the popup where it is.
+            if crate::csp::allowlist_refuses_navigation(&self.page, &resolved) {
+                return Ok(());
+            }
+            // HTML "Location-object navigate": the opener's document, the script's, is the source of
+            // this navigation, so its URL and policy are the request's referrer (and what
+            // `Sec-Fetch-Site` compares the target with): without them the load looked like one the
+            // browser started (`Sec-Fetch-Site: none`, no `Referer`).
+            // FIXME(net-19): an opener of an opaque origin has no `client_referrer`, so this still
+            // reaches the browser as a navigation with no source (`Sec-Fetch-Site: none`, and
+            // `Sec-Fetch-User: ?1` as the client derives it from `none`). It should be `cross-site`
+            // with no `Sec-Fetch-User`: needs an "initiator is opaque" bit carried through
+            // `PopupCommand::OpenNamed`, `PopupAction::Navigate`, `NavigateOpts` and the loader to
+            // `Request` (four crates). A placeholder referrer URL would leak into COOP reports.
+            // A Picture-in-Picture window closes rather than show another document.
+            let command = document_pip_command(
+                &self.popup,
+                PopupCommand::OpenNamed {
+                    url: resolved,
+                    referrer: self.page.client_referrer().map(Into::into),
+                    policy: self.page.referrer_policy(),
+                    initiator: self.page.navigation_initiator_origin(),
+                },
+            );
+            if command == PopupCommand::Close {
+                self.popup.closed.set(true);
+            }
+            self.page.popup_command(self.popup.clone(), command);
         }
         Ok(())
     }
@@ -320,7 +381,10 @@ impl PopupData {
     /// document shares with its creator), as postMessage's "/" compares them.
     fn same_origin(&self) -> bool {
         if let Some(page) = self.popup.page() {
-            return page.origin_key() == self.page.origin_key();
+            // Same origin AND the same Document-Isolation-Policy: documents of one origin with different
+            // isolation are different agent clusters and never reach into each other (as the popup's own
+            // `window.opener` side decides it, `frames_same_origin`).
+            return page.origin_key() == self.page.origin_key() && page.document_isolation() == self.page.document_isolation();
         }
         // No document of its own (yet): only a tuple origin can be compared.
         let url = self.popup.url.borrow();
@@ -665,6 +729,133 @@ pub(crate) fn register(engine: &pyro_js::Engine) {
     engine.register::<PopupLocation>();
 }
 
+/// Document Picture-in-Picture (https://wicg.github.io/document-picture-in-picture/) "open a window": a new
+/// top-level popup that keeps `page` as its opener, with its initial about:blank document in the opener's
+/// compatibility mode (quirks or not, as the spec copies it) and marked as a Picture-in-Picture window
+/// ([`PageDom::link_document_pip`]: no fullscreen, activation shared with its opener, closed by a navigation
+/// of itself or of its opener). A headless browser has no window system: like any popup it is a page of the
+/// browser context whose size is the requested one. Returns the opener's WindowProxy for it.
+pub(crate) fn open_document_pip<'s>(s: &Scope<'s>, page: &Rc<PageDom>, width: u32, height: u32) -> JsResult<Value<'s>> {
+    // A sandbox without `allow-popups` has no auxiliary browsing contexts to give, and a window with no
+    // opener (a credentialless document's, or one Cross-Origin-Opener-Policy forces `noopener` on) is not
+    // a Picture-in-Picture window of this one: `window.open`'s checks, stricter (it fails).
+    if page.popups_sandboxed() || page.is_credentialless() || page.hooks().is_some_and(|h| h.coop_forces_noopener()) {
+        return Err(JsError::dom("NotAllowedError", "Failed to open the Picture-in-Picture window."));
+    }
+    let features = crate::window_features::WindowFeatures::parse(&if width > 0 && height > 0 {
+        format!("popup,width={width},height={height}")
+    } else {
+        "popup".to_owned()
+    });
+    let (ticket, popup) = PopupTicket::new(String::new(), crate::window::copy_session_storage(s, page));
+    popup.document_pip.set(true);
+    page.navigate(crate::page::NavigationRequest {
+        url: "about:blank".to_owned(),
+        target: Some("_blank".to_owned()),
+        method: "GET".into(),
+        body: None,
+        content_type: None,
+        opener: true,
+        popup: Some(ticket),
+        window_features: features,
+        referrer_policy: None,
+        source: None,
+        form_entries: None,
+        replace: false,
+        user_initiated: false,
+    });
+    // The embedder made the popup's initial document while handling the request (HTML creates it
+    // synchronously): without it nothing opened.
+    let Some(pip) = popup.page() else {
+        return Err(JsError::dom("NotAllowedError", "Failed to open the Picture-in-Picture window."));
+    };
+    PageDom::link_document_pip(page, &pip);
+    // "Copy the opener's document mode".
+    let mode = page.dom.borrow().document_data(page.document()).ok().map(|d| d.quirks);
+    if let Some(mode) = mode {
+        let doc = pip.document();
+        let _ = pip.dom.borrow_mut().set_quirks_mode(doc, mode);
+    }
+    {
+        let mut popups = page.popups.borrow_mut();
+        // (The windows this document had open before are closed: forget them.)
+        popups.retain(|(_, p)| !(p.document_pip.get() && p.is_closed()));
+        popups.push((String::new(), popup.clone()));
+    }
+    wrap_popup(s, page, &popup)
+}
+
+/// The Document Picture-in-Picture windows `top` opened that are still open (their current documents).
+pub fn document_pip_pages(top: &PageDom) -> Vec<Rc<PageDom>> {
+    if top.popups.borrow().is_empty() {
+        return Vec::new();
+    }
+    top.popups.borrow().iter().filter(|(_, p)| p.document_pip.get() && !p.is_closed()).filter_map(|(_, p)| p.page()).collect()
+}
+
+/// A document going away (its frame navigated, or was closed) takes the Picture-in-Picture windows it
+/// opened with it ("close on destroy" and "close on navigate" of the opener).
+pub(crate) fn close_document_pips(page: &PageDom) {
+    if page.popups.borrow().is_empty() {
+        return;
+    }
+    let open: Vec<Rc<PopupState>> =
+        page.popups.borrow().iter().filter(|(_, p)| p.document_pip.get() && !p.is_closed()).map(|(_, p)| p.clone()).collect();
+    for popup in open {
+        if !popup.closed.replace(true) {
+            // Its own page closes it (the opener's page may be going away: a command through it could be
+            // dropped); without a page yet, the opener's command does.
+            match popup.page() {
+                Some(pip) => pip.close_window(),
+                None => page.popup_command(popup, PopupCommand::Close),
+            }
+        }
+    }
+}
+
+/// The document of a Picture-in-Picture window went away (the window navigated to another document, by any
+/// route: the opener's `location`, its own script, a link): the window closes ("close on navigate").
+/// A close the opener asked for has marked the popup closed already.
+pub(crate) fn document_pip_left(page: &PageDom) {
+    let Some(opener) = page.document_pip_opener() else { return };
+    // Only the opener's current window: an older one that a new request replaced goes away on its own.
+    if !opener.pip_peer.borrow().upgrade().is_some_and(|current| std::ptr::eq(&*current, page)) {
+        return;
+    }
+    let open: Vec<Rc<PopupState>> =
+        opener.popups.borrow().iter().filter(|(_, p)| p.document_pip.get() && !p.is_closed()).map(|(_, p)| p.clone()).collect();
+    for popup in open {
+        if !popup.closed.replace(true) {
+            opener.popup_command(popup, PopupCommand::Close);
+        }
+    }
+}
+
+/// What the opener's command to a Document Picture-in-Picture window comes to: the window closes when asked
+/// to navigate to another document ("close on navigate"); a same-document (fragment) navigation stays.
+pub(crate) fn document_pip_command(popup: &PopupState, command: PopupCommand) -> PopupCommand {
+    if !popup.document_pip.get() {
+        return command;
+    }
+    let target = match &command {
+        PopupCommand::Navigate(url) | PopupCommand::OpenNamed { url, .. } => url.clone(),
+        PopupCommand::Close => return command,
+    };
+    let current = match popup.page() {
+        Some(page) => {
+            let url = page.dom.borrow().document_data(page.document()).map(|d| d.url.to_string()).unwrap_or_default();
+            url
+        }
+        None => popup.url.borrow().clone(),
+    };
+    let without_fragment = |url: &str| url.split('#').next().unwrap_or(url).to_owned();
+    if without_fragment(&target) == without_fragment(&current) {
+        command
+    } else {
+        PopupCommand::Close
+    }
+}
+
 /// A link or form of `page` targeting window name `name` (HTML "rules for choosing a navigable":
 /// an existing navigable of that name), when `page` opened a popup of that name that is still open
 /// (`window.open(url, name)`): that popup navigates to `url`, as `window.open` with the same name
@@ -672,13 +863,38 @@ pub(crate) fn register(engine: &pyro_js::Engine) {
 pub fn navigate_named_popup(page: &Rc<PageDom>, name: &str, url: &str) -> bool {
     let popup = page.popups.borrow().iter().find(|(n, p)| n.as_str() == name && !p.is_closed()).map(|(_, p)| p.clone());
     let Some(popup) = popup else { return false };
+    // Connection-Allowlist: the link's navigation is a connection of this document; a refused one
+    // leaves the popup where it is (and opens no other window).
+    if crate::csp::allowlist_refuses_navigation(page, url) {
+        return true;
+    }
     page.popup_command(
         popup,
         PopupCommand::OpenNamed {
             url: url.to_owned(),
             referrer: page.client_referrer().map(Into::into),
             policy: page.referrer_policy(),
+            initiator: page.navigation_initiator_origin(),
         },
     );
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_picture_in_picture_window_closes_instead_of_navigating() {
+        let (_ticket, popup) = PopupTicket::new(String::new(), Default::default());
+        let to = |url: &str| PopupCommand::Navigate(url.to_owned());
+        // An ordinary popup navigates.
+        assert_eq!(document_pip_command(&popup, to("http://a.test/x")), to("http://a.test/x"));
+        popup.document_pip.set(true);
+        // A Picture-in-Picture window (still on its initial about:blank) closes for another document...
+        assert_eq!(document_pip_command(&popup, to("http://a.test/x")), PopupCommand::Close);
+        // ...but not for a fragment of its own, and a close stays a close.
+        assert_eq!(document_pip_command(&popup, to("about:blank#frag")), to("about:blank#frag"));
+        assert_eq!(document_pip_command(&popup, PopupCommand::Close), PopupCommand::Close);
+    }
 }

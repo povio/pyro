@@ -205,8 +205,9 @@
   };
 
   class MediaCapabilities {
-    constructor(t) {
-      if (t !== token) throw illegal();
+    // No declared parameter: a constructor-less interface object has length 0 (WebIDL).
+    constructor(...args) {
+      if (args[0] !== token) throw illegal();
       instances.add(this);
     }
     decodingInfo(configuration) {
@@ -216,6 +217,11 @@
         if (arguments.length < 1) throw new TypeErrorC(`${what}: 1 argument required, but only 0 present.`);
         const checked = validate(configuration, DECODING, what);
         keySystem(configuration, checked, what);
+        // Media Capabilities, decodingInfo() step "If configuration.keySystemConfiguration exists": EME is for
+        // secure contexts only, so a key system asked for from another one is a SecurityError.
+        if (checked.keys !== null && !native.secureContext) {
+          throw new DOMException(`${what}: The key system configuration is only available in a secure context.`, 'SecurityError');
+        }
         const supported = decoding(checked);
         // Pyro decodes in software and presents every decoded frame (it has no real-time deadline to drop frames
         // against), so a supported configuration is smooth by design: no invented pixel-rate threshold. Software

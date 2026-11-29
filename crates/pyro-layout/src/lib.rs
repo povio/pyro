@@ -335,6 +335,7 @@ pub fn animation_frame(frame: &pyro_dom::animation::AnimationFrame) -> pyro_rend
         before: e.before,
         easing: e.easing.clone(),
         composite: composite(e.composite),
+        iteration_accumulate: e.iteration_accumulate,
         timeline: e.timeline.map(|t| b::TimelineDriven {
             index: t.index,
             iterations: t.iterations,
@@ -554,10 +555,17 @@ impl BlitzGeometry {
         let active = dom.activated(doc).map(pyro_dom::snapshot::render_key);
         let focus_visible = dom.focus_visible(doc);
         let marker_group = dom.marker_focus(doc).map(|(owner, ring)| (pyro_dom::snapshot::render_key(owner), ring));
+        // pyro: what the selection holds relevant to the user (`content-visibility: auto`).
+        let selection = dom
+            .selection_nodes()
+            .map(|(first, last)| (pyro_dom::snapshot::render_key(first), pyro_dom::snapshot::render_key(last)));
         RENDERER.with(|r| {
             if let Ok(mut r) = r.try_borrow_mut() {
                 if let Some(r) = r.as_mut() {
                     r.set_focused_scroll_group(self.page, marker_group);
+                    // (A selection change is journaled for the engine only while an element follows it.)
+                    dom.set_selection_tracked(r.has_content_visibility_auto(self.page));
+                    r.set_content_visibility_selection(self.page, selection);
                     r.set_interaction_states(self.page, hovered, focused, active, focus_visible, style_only);
                 }
             }
@@ -1096,6 +1104,12 @@ impl GeometrySource for BlitzGeometry {
             .unwrap_or_default()
     }
 
+    fn content_visibility_skipped(&self, key: u64, ancestors: bool) -> bool {
+        RENDERER.with(|r| {
+            r.try_borrow().ok().is_some_and(|r| r.as_ref().is_some_and(|r| r.content_visibility_skipped(self.page, key, ancestors)))
+        })
+    }
+
     fn content_visibility_frame(&self) {
         let changed = RENDERER.with(|r| {
             r.try_borrow_mut().ok().and_then(|mut r| Some(r.as_mut()?.content_visibility_frame(self.page))).unwrap_or(false)
@@ -1128,6 +1142,12 @@ impl GeometrySource for BlitzGeometry {
     fn force_hidden_contents(&self, key: u64) -> bool {
         RENDERER.with(|r| {
             r.try_borrow_mut().ok().and_then(|mut r| Some(r.as_mut()?.force_hidden_contents(self.page, key))).unwrap_or(false)
+        })
+    }
+
+    fn force_own_hidden_contents(&self, key: u64) -> bool {
+        RENDERER.with(|r| {
+            r.try_borrow_mut().ok().and_then(|mut r| Some(r.as_mut()?.force_hidden_contents_at(self.page, key, true))).unwrap_or(false)
         })
     }
 
@@ -1345,6 +1365,10 @@ impl GeometrySource for BlitzGeometry {
         RENDERER.with(|renderer| renderer.try_borrow().ok().and_then(|renderer| renderer.as_ref().map(|renderer| renderer.view_transition_names(self.page, root).0)).unwrap_or(false))
     }
 
+    fn view_transition_rule(&self) -> Option<(bool, Vec<String>)> {
+        RENDERER.with(|renderer| renderer.try_borrow().ok()?.as_ref()?.view_transition_rule(self.page))
+    }
+
     fn layout_containment_eligible(&self, key: u64) -> bool {
         RENDERER.with(|renderer| renderer.try_borrow().ok().and_then(|renderer| renderer.as_ref()?.layout_containment_eligible(self.page, key))).unwrap_or(false)
     }
@@ -1475,6 +1499,27 @@ impl GeometrySource for BlitzGeometry {
         generated_only: bool,
     ) -> Option<style::servo_arc::Arc<style::properties::ComputedValues>> {
         RENDERER.with(|r| r.try_borrow().ok()?.as_ref()?.element_pseudo_style(self.page, key, pseudo, generated_only))
+    }
+
+    fn generated_alt_text(&self, key: u64, before: bool) -> Option<String> {
+        RENDERER.with(|r| r.try_borrow().ok()?.as_ref()?.generated_alt_text(self.page, key, before))
+    }
+
+    fn transition_pseudo_owner_at(&self, x: f64, y: f64) -> Option<u64> {
+        RENDERER.with(|r| r.try_borrow_mut().ok()?.as_mut()?.transition_pseudo_owner_at(self.page, x, y))
+    }
+
+    fn transition_hidden_elements(&self) -> Vec<u64> {
+        RENDERER.with(|r| r.try_borrow().ok().and_then(|r| Some(r.as_ref()?.transition_hidden_elements(self.page))).unwrap_or_default())
+    }
+
+    fn transition_pseudo_used_size(
+        &self,
+        key: u64,
+        pseudo: &style::selector_parser::PseudoElement,
+        property: &str,
+    ) -> Option<String> {
+        RENDERER.with(|r| r.try_borrow().ok()?.as_ref()?.transition_pseudo_used_size(self.page, key, pseudo, property))
     }
 
     fn may_have_generated_before_after(&self) -> bool {

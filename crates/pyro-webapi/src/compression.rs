@@ -4,7 +4,10 @@
 //! and checked here, so every backend works the same. Errors are TypeErrors,
 //! as the Compression Standard asks: corrupt data, data after the end of the
 //! compressed stream, or input that ends before it. Brotli decompression uses
-//! the same RFC 7932 implementation as the HTTP content decoder.
+//! the same RFC 7932 implementation as the HTTP content decoder; brotli
+//! compression is the small encoder in `brotli_enc`.
+
+mod brotli_enc;
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -275,10 +278,13 @@ struct BrotliDecoder {
 
 impl BrotliDecoder {
     fn new() -> Self {
-        // RFC 7932 permits window bits up to 24. The library's ordinary
-        // constructor also accepts an experimental large-window extension.
+        // The ordinary constructor, not `new_strict`: it also accepts the
+        // large-window extension (WBITS 0b0001 0001, window up to 30 bits),
+        // which the Compression Standard's brotli decoder is meant to take
+        // (whatwg/compression#84, WPT decompression-brotli-large-window).
+        // Every stream that is valid RFC 7932 decodes the same either way.
         Self {
-            state: Some(Box::new(BrotliState::new_strict(
+            state: Some(Box::new(BrotliState::new(
                 StandardAlloc::default(),
                 StandardAlloc::default(),
                 StandardAlloc::default(),
@@ -332,6 +338,7 @@ impl BrotliDecoder {
 
 enum Codec {
     Brotli(BrotliDecoder),
+    BrotliEncode(brotli_enc::BrotliEncoder),
     Compress(Compressor),
     Decompress(Decompressor),
 }
@@ -343,6 +350,10 @@ impl Codec {
                 *out = c.push(input)?;
                 Ok(ChunkStatus::Accepted)
             }
+            Codec::BrotliEncode(e) => {
+                *out = e.push(input);
+                Ok(ChunkStatus::Accepted)
+            }
             Codec::Decompress(d) => d.push_into(input, out),
             Codec::Brotli(d) => d.push_into(input, out),
         }
@@ -350,6 +361,7 @@ impl Codec {
     fn finish(&mut self) -> JsResult<Vec<u8>> {
         match self {
             Codec::Compress(c) => c.finish(),
+            Codec::BrotliEncode(e) => Ok(e.finish()),
             Codec::Decompress(d) => d.finish(),
             Codec::Brotli(d) if d.state.is_none() => Ok(Vec::new()),
             Codec::Brotli(_) => Err(corrupt("unexpected end of the compressed data")),
@@ -364,8 +376,8 @@ pub(crate) fn zlib_function<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     s.function("zlib", |s, _this, a| {
         let name = a.get(0).to_string()?;
         let compress = a.get(1).to_bool();
-        let codec = if name == "brotli" && !compress {
-            Codec::Brotli(BrotliDecoder::new())
+        let codec = if name == "brotli" {
+            if compress { Codec::BrotliEncode(brotli_enc::BrotliEncoder::new()) } else { Codec::Brotli(BrotliDecoder::new()) }
         } else {
             let format = Format::parse(&name).ok_or_else(|| JsError::Type("Unsupported compression format".into()))?;
             if compress {
@@ -455,6 +467,47 @@ mod tests {
         output.clear();
         assert!(decoder.push_into(&padded, &mut output).unwrap().check().is_err());
         assert_eq!(output, b"foo");
+    }
+
+    #[test]
+    fn brotli_encoder_output_decodes_in_any_chunking() {
+        let text: Vec<u8> = (0..60_000u32).flat_map(|i| format!("[{i},{}]", i % 7).into_bytes()).collect();
+        let noise: Vec<u8> = (0..300_000u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
+        let mixed = [text.clone(), noise.clone(), text.clone()].concat();
+        for data in [Vec::new(), b"a".to_vec(), text.clone(), noise, mixed] {
+            for split in [usize::MAX, 4096, 1] {
+                if split == 1 && data.len() > 1000 {
+                    continue;
+                }
+                let mut encoder = brotli_enc::BrotliEncoder::new();
+                let mut encoded = Vec::new();
+                for chunk in data.chunks(split) {
+                    encoded.extend(encoder.push(chunk));
+                }
+                encoded.extend(encoder.finish());
+                let mut codec = Codec::Brotli(BrotliDecoder::new());
+                let mut decoded = Vec::new();
+                for part in encoded.chunks(1000) {
+                    codec.push_into(part, &mut decoded).unwrap().check().unwrap();
+                }
+                assert!(codec.finish().unwrap().is_empty());
+                assert_eq!(decoded, data);
+                if data == text {
+                    assert!(encoded.len() < data.len() / 2, "repetitive text is coded, not stored");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn brotli_decoder_accepts_a_large_window_stream() {
+        // "Hello World" with large_window = true and lgwin = 25 (whatwg/compression#84).
+        let encoded = [17, 25, 20, 0, 2, 72, 101, 108, 108, 111, 32, 87, 111, 114, 108, 100, 3];
+        let mut codec = Codec::Brotli(BrotliDecoder::new());
+        let mut decoded = Vec::new();
+        codec.push_into(&encoded, &mut decoded).unwrap().check().unwrap();
+        assert_eq!(decoded, b"Hello World");
+        assert!(codec.finish().unwrap().is_empty());
     }
 
     #[test]

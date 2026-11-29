@@ -600,6 +600,10 @@ impl BaseDocument {
             }
         }
         self.cv_work.set(self.cv_work.get() + anchor_steps);
+        if let Some((first, last)) = self.cv_selection {
+            let steps = self.cv_selection_holders(first, last, &mut holders);
+            self.cv_work.set(self.cv_work.get() + steps);
+        }
         // (Chain steps walked, for `cv_work`.)
         let steps = std::cell::Cell::new(0u64);
         // Whether a node is in skipped contents (a skipped ancestor), memoized up the parents.
@@ -829,6 +833,70 @@ impl BaseDocument {
             .collect()
     }
 
+    /// pyro: whether the document has a `content-visibility: auto` element (its relevance follows
+    /// the selection, the focus, the viewport): O(1).
+    pub fn has_content_visibility_auto(&self) -> bool {
+        !self.cv_auto.is_empty()
+    }
+
+    /// pyro: the selection's first and last node (tree order), `None` for no selection (or a
+    /// collapsed one): the `content-visibility: auto` elements holding any node from one to the
+    /// other are relevant to the user. Whether that changed what is relevant (there is such an
+    /// element and the selection differs): the caller lays out again.
+    pub fn set_cv_selection(&mut self, selection: Option<(NodeId, NodeId)>) -> bool {
+        if self.cv_selection == selection {
+            return false;
+        }
+        self.cv_selection = selection;
+        !self.cv_auto.is_empty()
+    }
+
+    /// pyro: the nodes the selection from `first` to `last` holds relevant to the user: each of
+    /// their ancestors (inclusive), and the elements in tree order between them. One walk of the
+    /// tree up to `last`, made only while a selection and a `content-visibility: auto` element
+    /// exist (a layout, not a frame, determines relevance); returns its steps.
+    fn cv_selection_holders(&self, first: NodeId, last: NodeId, holders: &mut std::collections::HashSet<NodeId>) -> u64 {
+        let mut steps = 0u64;
+        for boundary in [first, last] {
+            let mut at = self.nodes.get(boundary).map(|_| boundary);
+            while let Some(n) = at {
+                steps += 1;
+                if !holders.insert(n) {
+                    break;
+                }
+                at = self.nodes[n].parent;
+            }
+        }
+        if first != last {
+            let mut inside = false;
+            let mut stack = vec![self.root_node().id];
+            while let Some(id) = stack.pop() {
+                steps += 1;
+                let Some(node) = self.nodes.get(id) else { continue };
+                inside = inside || id == first;
+                if inside {
+                    if node.is_element() && self.cv_auto.contains(&id) {
+                        holders.insert(id);
+                    }
+                    if id == last {
+                        break;
+                    }
+                }
+                stack.extend(node.children.iter().rev().copied());
+            }
+        }
+        steps
+    }
+
+    /// pyro: whether `id` skips its contents (`content-visibility: auto` not relevant to the user,
+    /// as `update_content_visibility` determined), or with `ancestors` an ancestor skips theirs
+    /// (`auto`, or `hidden`): a lookup of the node's flag, up the parents for `ancestors`.
+    pub fn content_visibility_skipped(&self, id: NodeId, ancestors: bool) -> bool {
+        use crate::node::NodeFlags;
+        self.nodes.get(id).is_some_and(|n| n.flags.contains(NodeFlags::CV_SKIPPED))
+            || (ancestors && self.skipped_by_content_visibility(id))
+    }
+
     /// pyro: takes the `content-visibility: auto` state another document of the page determined
     /// (`content_visibility_state`): its elements skip or show their contents as there, with its
     /// remembered sizes, until relevance is determined here again.
@@ -885,9 +953,11 @@ impl BaseDocument {
         let nodes = &mut self.nodes;
         self.cis_auto.retain(|&id| {
             let Some(node) = nodes.get_mut(id) else { return false };
+            // pyro: a disconnected element keeps its sizes until the next rendering update, which
+            // forgets them (`record_remembered_size`): one put back before it still has them (WPT
+            // css-sizing `auto-006`, "Disconnected element can briefly keep last remembered size").
             if !node.flags.is_in_document() {
-                node.layout_data_mut().remembered_size = [None; 2];
-                return false;
+                return true;
             }
             let Some(styles) = node.primary_styles() else { return true };
             let (width, height) = contain_intrinsic_auto(&styles);
@@ -966,6 +1036,20 @@ impl BaseDocument {
                 if display.is_none() || (n == id && display.is_contents()) || skips_contents(node, &styles) {
                     return work;
                 }
+                // pyro: a non-atomic inline box has no box of its own to take a size from (its
+                // `final_layout` is the stale one of its last block box, or its line's): it keeps
+                // the size it remembered (WPT css-sizing `auto-006`, "Last remembered size
+                // survives becoming inline").
+                if n == id {
+                    use style::values::specified::box_::{DisplayInside, DisplayOutside};
+                    let atomic = node
+                        .data
+                        .downcast_element()
+                        .is_some_and(|el| crate::layout::replaced::is_replaced(el) || crate::layout::replaced::is_inline_box(el));
+                    if display.outside() == DisplayOutside::Inline && display.inside() == DisplayInside::Flow && !atomic {
+                        return work;
+                    }
+                }
             }
             at = node.parent;
         }
@@ -975,8 +1059,13 @@ impl BaseDocument {
         let vertical = styles.writing_mode.is_vertical();
         drop(styles);
         let l = *node.final_layout();
-        let width = (l.size.width - l.border.left - l.border.right - l.padding.left - l.padding.right).max(0.0);
-        let height = (l.size.height - l.border.top - l.border.bottom - l.padding.top - l.padding.bottom).max(0.0);
+        // (Less its scrollbars: the content box is what `contain-intrinsic-size` stands for, and
+        // the scrollbar is added to it again; WPT css-sizing `contain-intrinsic-size/auto-007`,
+        // an `overflow: scroll` box 15px too large.)
+        let width = (l.size.width - l.border.left - l.border.right - l.padding.left - l.padding.right - l.scrollbar_size.width)
+            .max(0.0);
+        let height = (l.size.height - l.border.top - l.border.bottom - l.padding.top - l.padding.bottom - l.scrollbar_size.height)
+            .max(0.0);
         let (inline, block, auto_inline, auto_block) =
             if vertical { (height, width, auto_height, auto_width) } else { (width, height, auto_width, auto_height) };
         self.nodes[id].layout_data_mut().remembered_size = [auto_inline.then_some(inline), auto_block.then_some(block)];
@@ -1024,10 +1113,18 @@ impl BaseDocument {
     /// an element relevant): only `CV_HIDDEN_FORCED`. Returns whether one was skipping them (the
     /// caller resolves again).
     pub fn force_hidden_contents(&mut self, node: NodeId) -> bool {
+        self.force_hidden_contents_at(node, false)
+    }
+
+    /// [`Self::force_hidden_contents`], with `include_self` also the contents of `node` itself
+    /// when it is `hidden`: a query of its scrolling area (`scrollWidth`, `scrollLeft = ...`)
+    /// needs them laid out (WPT css-contain `content-visibility-090`), where its border box does
+    /// not (it keeps its size containment).
+    pub fn force_hidden_contents_at(&mut self, node: NodeId, include_self: bool) -> bool {
         use crate::node::NodeFlags;
         use style::values::specified::box_::{ContentVisibility, DisplayInside, DisplayOutside};
         let mut forced = false;
-        let mut at = self.nodes.get(node).and_then(|n| n.parent);
+        let mut at = if include_self { Some(node).filter(|&n| self.nodes.get(n).is_some()) } else { self.nodes.get(node).and_then(|n| n.parent) };
         while let Some(id) = at {
             let n = &self.nodes[id];
             let parent = n.parent;
@@ -1226,6 +1323,13 @@ impl BaseDocument {
             edges.set(ScrollableEdges::RIGHT, offset.x < max.x - EPSILON);
             edges.set(ScrollableEdges::TOP, offset.y > min.y + EPSILON);
             edges.set(ScrollableEdges::BOTTOM, offset.y < max.y - EPSILON);
+            // A `body` whose `overflow` went to the viewport is no scroll container itself: its
+            // own overflow is `visible` (CSS Overflow 3 § 3.3; WPT scroll-state
+            // `scroll-state-scrollable-body-002`). The viewport's scroll is the root's.
+            let propagated = self.nodes.get(id).is_some_and(|node| node.flags.contains(crate::node::NodeFlags::OVERFLOW_TO_VIEWPORT));
+            if propagated {
+                edges = ScrollableEdges::empty();
+            }
             // `scrolled`: the direction of the last scroll that moved on each axis (CSS Conditional
             // 5 § 7.3.2), kept until the next one on that axis.
             let mut scrolled = ScrollableEdges::empty();
@@ -1250,7 +1354,10 @@ impl BaseDocument {
                 stuck.set(ScrollableEdges::BOTTOM, bits & 4 != 0);
                 stuck.set(ScrollableEdges::LEFT, bits & 8 != 0);
             }
-            let entry = crate::tree::ScrollStateEntry { scrollable: edges, scrolled, snapped, stuck };
+            let logical_sides = self.nodes.get(id).and_then(|node| node.primary_styles()).map_or((0, 0), |style| {
+                (style.writing_mode.block_start_physical_side() as u8, style.writing_mode.inline_start_physical_side() as u8)
+            });
+            let entry = crate::tree::ScrollStateEntry { scrollable: edges, scrolled, snapped, stuck, logical_sides };
             let mut queries = self.nodes.scroll_state_queries.lock().unwrap();
             if let Some(previous) = queries.get_mut(&id)
                 && *previous != entry
@@ -1294,6 +1401,12 @@ impl BaseDocument {
                 both || (inline && values.writing_mode.is_horizontal()),
                 both || (inline && !values.writing_mode.is_horizontal()),
             );
+            // pyro: a writing-mode change swaps what the logical features measure while the
+            // physical size stays: its descendants' queries are evaluated again (WPT
+            // container-queries `size-container-writing-mode-change`).
+            let vertical = !values.writing_mode.is_horizontal();
+            let mode_changed = entry.vertical != vertical;
+            entry.vertical = vertical;
             let display = values.clone_display();
             let mut rendered = node.flags.is_in_document()
                 && node.element_data().is_some_and(|element| element.layout_data.is_some())
@@ -1322,7 +1435,13 @@ impl BaseDocument {
                 ancestor = parent.parent;
             }
             let size = if rendered {
-                let layout = node.final_layout();
+                // pyro: the unrounded box, physical: a container of 100.5px matches
+                // `(width = 100.5px)` (CSS Conditional 5 § 4; Chrome compares the LayoutUnit size,
+                // WPT container-queries `size-feature-fractional`). `final_layout` is pixel-rounded.
+                #[cfg(feature = "writing-mode")]
+                let layout = self.physical_unrounded_layout(*id);
+                #[cfg(not(feature = "writing-mode"))]
+                let layout = *node.unrounded_layout();
                 // pyro: less its scrollbar gutters (`Node::container_query_gutters`)
                 let g = node.container_query_gutters();
                 euclid::default::Size2D::new(
@@ -1332,7 +1451,7 @@ impl BaseDocument {
             } else {
                 Default::default()
             };
-            if entry.size != size {
+            if entry.size != size || mode_changed {
                 entry.size = size;
                 changed_ids.push(*id);
             }

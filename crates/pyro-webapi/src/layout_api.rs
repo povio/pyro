@@ -12,24 +12,99 @@ use crate::node::{wrap_node, NodeData};
 use crate::page::PageDom;
 use crate::util::*;
 
+/// The page whose document `n` belongs to now: an element created by one document and adopted by
+/// another (a frame's, or the page's) keeps the wrapper of the page it was created in, whose layout
+/// does not hold it, so its geometry reads (`getBoundingClientRect`, `offsetWidth`, ...) are the
+/// current owner's (WPT pointerevents/pointerevent_pointerrawupdate_after_adoption_from_child).
+fn owner_page(n: &NodeData) -> Rc<PageDom> {
+    crate::input::sibling_page_of(n.page(), n.id).unwrap_or_else(|| n.page().clone())
+}
+
 pub(crate) fn bounding_rect<'s>(s: &Scope<'s>, n: &NodeData) -> JsResult<Value<'s>> {
-    let page = n.page();
-    crate::animation_events::layout_flush(page, n.id);
-    let r = page.layout().bounding_client_rect(&page.dom.borrow(), n.id);
+    let (page, owner) = (n.page(), &owner_page(n));
+    crate::animation_events::layout_flush(owner, n.id);
+    let r = owner.layout().bounding_client_rect(&owner.dom.borrow(), n.id);
     // HTML-in-Canvas: a drawable element's canvas transform places it (none: as laid out).
-    let r = crate::html_in_canvas::transformed_rect(page, n.id, r);
+    let r = crate::html_in_canvas::transformed_rect(owner, n.id, r);
     crate::canvas::rect_value(s, page, false, r.layout_units())
 }
 
 pub(crate) fn client_rects<'s>(s: &Scope<'s>, n: &NodeData) -> JsResult<Value<'s>> {
-    let page = n.page();
-    crate::animation_events::layout_flush(page, n.id);
-    let rects = page.layout().client_rects(&page.dom.borrow(), n.id);
+    let (page, owner) = (n.page(), &owner_page(n));
+    crate::animation_events::layout_flush(owner, n.id);
+    let rects = owner.layout().client_rects(&owner.dom.borrow(), n.id);
     let mut vals = pyro_js::RootedVec::new();
     for r in rects {
         vals.push(s, crate::canvas::rect_value(s, page, false, r.layout_units())?);
     }
     crate::canvas::rect_list(s, page, &vals.iter(s).collect::<Vec<_>>())
+}
+
+/// `Range.getClientRects()` (CSSOM View): for each element the range contains whose parent it
+/// does not contain, its own `getClientRects()`; for each Text node the range contains or
+/// partially contains (also when its boundary points are identical), the rects of its selected
+/// part, a boundary inside a surrogate pair moved out of it. In tree order; none for what has
+/// no boxes (a range in a detached tree, or crossing a shadow boundary, collapses to nothing).
+pub(crate) fn range_client_rects(
+    page: &Rc<PageDom>,
+    (start, start_offset, end, end_offset): (NodeId, u32, NodeId, u32),
+) -> JsResult<Vec<pyro_dom::layout::Rect>> {
+    use crate::range::compare_boundary_points_dom as compare;
+    use pyro_dom::NodeType;
+    crate::animation_events::layout_flush(page, start);
+    let layout = page.layout();
+    let dom = page.dom.borrow();
+    let Ok(common) = crate::range::common_ancestor(&dom, start, end) else { return Ok(Vec::new()) };
+    let length = |node: NodeId| -> JsResult<u32> {
+        Ok(match dom.node_type(node).js()? {
+            NodeType::Text => dom.char_length(node).js()?,
+            _ => dom.child_count(node).js()?,
+        })
+    };
+    // DOM "contained": after the start and before the end, strictly.
+    let contained = |node: NodeId| -> JsResult<bool> {
+        Ok(compare(&dom, (node, 0), (start, start_offset)) > 0 && compare(&dom, (node, length(node)?), (end, end_offset)) < 0)
+    };
+    let mut rects = Vec::new();
+    for node in dom.descendants(common).js()? {
+        match dom.node_type(node).js()? {
+            NodeType::Element => {
+                let parent_contained = match dom.parent(node).js()? {
+                    Some(parent) => contained(parent)?,
+                    None => false,
+                };
+                if !parent_contained && contained(node)? {
+                    rects.extend(layout.client_rects(&dom, node));
+                }
+            }
+            NodeType::Text => {
+                if !(node == start || node == end || contained(node)?) {
+                    continue;
+                }
+                let len = dom.char_length(node).js()?;
+                let (mut from, mut to) = (if node == start { start_offset } else { 0 }, if node == end { end_offset } else { len });
+                // A boundary between the two halves of a surrogate pair is moved out of it.
+                let data = dom.char_data(node).js()?;
+                let units: Vec<u16> = data.encode_utf16().collect();
+                let low = |i: u32| units.get(i as usize).is_some_and(|u| (0xDC00..0xE000).contains(u));
+                let high = |i: u32| i > 0 && units.get(i as usize - 1).is_some_and(|u| (0xD800..0xDC00).contains(u));
+                if from > 0 && low(from) && high(from) {
+                    from -= 1;
+                }
+                if to < len && low(to) && high(to) {
+                    to += 1;
+                }
+                let part = layout.text_range_rects(&dom, node, from.min(to), to.max(from));
+                if part.is_empty() && from == 0 && to == len && len > 0 {
+                    rects.extend(layout.text_rect(&dom, node));
+                } else {
+                    rects.extend(part);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(rects)
 }
 
 /// Range geometry for (start container, start offset, end container, end
@@ -41,6 +116,15 @@ pub(crate) fn range_rect<'s>(
     page: &Rc<PageDom>,
     (start, start_offset, end, end_offset): (NodeId, u32, NodeId, u32),
 ) -> JsResult<Value<'s>> {
+    // CSSOM View getBoundingClientRect: no rects (so a zero rect) for a range with no layout: in a
+    // tree that is not in the document, or whose boundary points are in different trees (one
+    // crossing a shadow boundary).
+    {
+        let dom = page.dom.borrow();
+        if crate::range::common_ancestor(&dom, start, end).is_err() || !dom.is_connected(start).unwrap_or(false) {
+            return crate::canvas::rect_value(s, page, false, pyro_dom::layout::Rect::default());
+        }
+    }
     let text = {
         let dom = page.dom.borrow();
         if dom.node_type(start).js()? == pyro_dom::NodeType::Text {
@@ -55,6 +139,14 @@ pub(crate) fn range_rect<'s>(
         }
     };
     if let Some(t) = text {
+        // A text node in the skipped contents of a `content-visibility: hidden` ancestor has no
+        // line box until a query lays them out, as an element's box query does (its parent's here).
+        {
+            let dom = page.dom.borrow();
+            if let Some(parent) = dom.parent_element(t).js()? {
+                let _ = page.layout().laid_out_box_for_query(&dom, parent);
+            }
+        }
         if t == start && start == end {
             if let Some(rect) = page.layout().text_range_rect(&page.dom.borrow(), t, start_offset, end_offset) {
                 return crate::canvas::rect_value(s, page, false, rect.layout_units());
@@ -70,7 +162,10 @@ pub(crate) fn range_rect<'s>(
     // children; empty rects add nothing, none at all is an empty rect).
     if start == end && start_offset < end_offset {
         let dom = page.dom.borrow();
-        if matches!(dom.node_type(start).js()?, pyro_dom::NodeType::Element | pyro_dom::NodeType::DocumentFragment) {
+        if matches!(
+            dom.node_type(start).js()?,
+            pyro_dom::NodeType::Element | pyro_dom::NodeType::DocumentFragment | pyro_dom::NodeType::Document
+        ) {
             let layout = page.layout();
             let children: Vec<NodeId> = dom
                 .children(start)
@@ -366,6 +461,21 @@ fn queue_layout_scroll(page: &Rc<PageDom>, target: Option<NodeId>, scrollend: bo
     );
 }
 
+/// pyro: queues `scroll` (and `scrollend`) for the scrollers a `scroll-initial-target` scrolled.
+fn deliver_initial_target_scrolls(page: &Rc<PageDom>) {
+    let moves = match page.layout.try_borrow_mut() {
+        Ok(mut layout) => layout.take_initial_target_moves(),
+        Err(_) => return,
+    };
+    for target in moves {
+        let node = match target {
+            pyro_dom::layout::ScrollTarget::Container(node) => Some(node),
+            pyro_dom::layout::ScrollTarget::Viewport => None,
+        };
+        queue_layout_scroll(page, node, true);
+    }
+}
+
 /// The scroll steps of a rendering update that runs ahead of the frame
 /// interval ([`PageDom::request_rendering_update`]): the re-clamp a DOM
 /// change owes, then the queued scroll events.
@@ -378,6 +488,7 @@ pub(crate) fn run_scroll_steps(page: &Rc<PageDom>) {
     if let (Ok(dom), Ok(mut layout)) = (page.dom.try_borrow(), page.layout.try_borrow_mut()) {
         layout.snap_initial_positions(&dom);
     }
+    deliver_initial_target_scrolls(page);
     let (checked, queued) = page.scroll_clamp.get();
     if queued {
         // The delayed task that was to do it finds nothing owed.
@@ -547,6 +658,7 @@ pub fn run_frame_scroll_steps(page: &Rc<PageDom>, deliver_scrolls: bool) {
     if let (Ok(dom), Ok(mut layout)) = (page.dom.try_borrow(), page.layout.try_borrow_mut()) {
         layout.snap_initial_positions(&dom);
     }
+    deliver_initial_target_scrolls(page);
     // pyro: what script changed since the offsets were last settled (a revert in a `scroll`
     // handler) is laid out and adjusted for (anchoring, clamping) before this frame's callbacks,
     // as Chromium's layout does; the delayed re-clamp would come after callbacks that wait two
@@ -725,6 +837,7 @@ pub(crate) fn clamp_scrolls(page: &Rc<PageDom>, now: bool) {
     if let (Ok(dom), Ok(mut layout)) = (page.dom.try_borrow(), page.layout.try_borrow_mut()) {
         layout.snap_initial_positions(&dom);
     }
+    deliver_initial_target_scrolls(page);
     // (A document with snap containers re-snaps unsnapped ones though nothing is scrolled.)
     if !page.layout.borrow().has_scroll_offsets() && !page.layout.borrow().snap_owed() {
         return;
@@ -828,8 +941,9 @@ pub(crate) fn scroll_into_view<'s>(s: &Scope<'s>, n: &NodeData, a: Args<'s>) -> 
     let arg = a.get(0);
     let (mut block, mut inline) = (ScrollAlign::Start, ScrollAlign::Nearest);
     let mut behavior = ScrollBehavior::Auto;
+    let mut nearest = false;
     if let Some(o) = arg.as_object() {
-        // Dictionary members in lexicographic order: behavior, block, inline.
+        // Dictionary members in lexicographic order: behavior, block, container, inline.
         behavior = scroll_behavior(&o, "scrollIntoView", "Element")?;
         let position = |k: &str, out: &mut ScrollAlign| -> JsResult<()> {
             let v = o.get(k)?;
@@ -845,13 +959,31 @@ pub(crate) fn scroll_into_view<'s>(s: &Scope<'s>, n: &NodeData, a: Args<'s>) -> 
             Ok(())
         };
         position("block", &mut block)?;
+        // ScrollIntoViewContainer: "all" (the default) or "nearest".
+        let container = o.get("container")?;
+        if !container.is_undefined() {
+            let text = dom_string(container)?;
+            nearest = match text.as_str() {
+                "all" => false,
+                "nearest" => true,
+                _ => {
+                    return Err(pyro_js::JsError::type_error(format!(
+                        "Failed to execute 'scrollIntoView' on 'Element': The provided value '{text}' is not a valid enum value of type ScrollIntoViewContainer."
+                    )))
+                }
+            };
+        }
         position("inline", &mut inline)?;
     } else if !arg.is_undefined() && !arg.is_null() && !arg.to_bool() {
         block = ScrollAlign::End;
     }
     let page = n.page();
     let waiter = perform_scroll(page, behavior, &[], |dom, layout| {
-        let moved = layout.scroll_into_view_aligned_script_targets(dom, n.id, block, inline);
+        let moved = if nearest {
+            layout.scroll_into_view_nearest_script_targets(dom, n.id, block, inline)
+        } else {
+            layout.scroll_into_view_aligned_script_targets(dom, n.id, block, inline)
+        };
         moved.iter().map(scroll_target_node).collect()
     });
     scroll_promise(s, page, waiter)
@@ -1093,9 +1225,11 @@ fn fire_scroll_targets(page: &Rc<PageDom>, moved: Vec<pyro_dom::layout::ScrollTa
 
 /// `checkVisibility(options)`: `checkOpacity` / `opacityProperty` add the
 /// opacity:0 test, `checkVisibilityCSS` / `visibilityProperty` the
-/// visibility test (CSSOM View, CheckVisibilityOptions).
+/// visibility test, `contentVisibilityAuto` the `content-visibility: auto` skipped contents test
+/// (CSSOM View, CheckVisibilityOptions).
 pub(crate) fn check_visibility<'s>(s: &Scope<'s>, n: &NodeData, a: Args<'s>) -> JsResult<Value<'s>> {
     let mut opts = CheckVisibilityOptions::default();
+    let mut content_visibility_auto = false;
     let arg = a.get(0);
     if !arg.is_undefined() && !arg.is_null() {
         let o = arg.as_object().ok_or_else(|| {
@@ -1105,13 +1239,14 @@ pub(crate) fn check_visibility<'s>(s: &Scope<'s>, n: &NodeData, a: Args<'s>) -> 
         let flag = |k: &str| o.get(k).map(|v| v.to_bool());
         let check_opacity = flag("checkOpacity")?;
         let check_visibility_css = flag("checkVisibilityCSS")?;
+        content_visibility_auto = flag("contentVisibilityAuto")?;
         let opacity_property = flag("opacityProperty")?;
         let visibility_property = flag("visibilityProperty")?;
         opts.check_opacity = check_opacity || opacity_property;
         opts.check_visibility = check_visibility_css || visibility_property;
     }
-    let page = n.page();
-    let v = page.layout().check_visibility(&page.dom.borrow(), n.id, opts);
+    let page = &owner_page(n);
+    let v = page.layout().check_visibility_script(&page.dom.borrow(), n.id, opts, content_visibility_auto);
     Ok(s.boolean(v))
 }
 
@@ -1132,15 +1267,17 @@ fn element_zoom(page: &PageDom, el: NodeId) -> f64 {
 /// `scrollTop`, `scrollLeft` and `scroll*()` read and move the window: the
 /// page document's `scrollingElement` (the document element, or the body
 /// element in quirks mode).
-fn scrolls_viewport(page: &PageDom, el: NodeId) -> bool {
+fn scroll_role(page: &PageDom, el: NodeId) -> pyro_dom::layout::ScrollRole {
+    use pyro_dom::layout::ScrollRole;
+    let layout = page.layout();
     let dom = page.dom.borrow();
     let doc = page.document();
     if dom.node_document(el).ok() != Some(doc) {
-        return false;
+        return ScrollRole::Element;
     }
     let quirks = dom.document_data(doc).is_ok_and(|d| d.quirks == pyro_dom::QuirksMode::Quirks);
-    let scrolling = if quirks { dom.body(doc) } else { dom.document_element(doc) };
-    scrolling.ok().flatten() == Some(el)
+    // The document's `scrollingElement` candidates only: an element elsewhere scrolls as itself.
+    layout.scroll_role(&dom, el, quirks)
 }
 
 /// `Element.scroll()`, `scrollTo()` (`operation`) and `scrollBy()` (`by`): returns a scroll
@@ -1154,7 +1291,13 @@ pub(crate) fn scroll_to<'s>(
 ) -> JsResult<Value<'s>> {
     let (l, t, behavior) = scroll_options(&a, operation, "Element", to_scroll_number)?;
     let page = n.page();
-    let viewport = scrolls_viewport(page, n.id);
+    let role = scroll_role(page, n.id);
+    // CSSOM View scroll(): the root element in quirks mode, a body whose overflow went to the viewport:
+    // "terminate these steps".
+    if role == pyro_dom::layout::ScrollRole::Nothing {
+        return scroll_promise(s, page, None);
+    }
+    let viewport = role == pyro_dom::layout::ScrollRole::Viewport;
     let zoom = if viewport { 1.0 } else { element_zoom(page, n.id) };
     let (css_l, css_t) = (l, t);
     let (l, t) = (l.map(|v| round_scroll_offset(v * zoom)), t.map(|v| round_scroll_offset(v * zoom)));
@@ -1179,7 +1322,12 @@ pub(crate) fn scroll_get<'s>(s: &Scope<'s>, n: &NodeData, top: bool) -> JsResult
     // Reading a scroll offset sees the current layout (clamped to it).
     crate::animation_events::layout_flush(n.page(), n.id);
     clamp_scrolls(n.page(), false);
-    let viewport = scrolls_viewport(n.page(), n.id);
+    let role = scroll_role(n.page(), n.id);
+    // CSSOM View scrollTop/scrollLeft: zero for the root element in quirks mode and a body with no scrolling box.
+    if role == pyro_dom::layout::ScrollRole::Nothing {
+        return Ok(s.number(0.0));
+    }
+    let viewport = role == pyro_dom::layout::ScrollRole::Viewport;
     let layout = n.page().layout();
     Ok(s.number(match (viewport, top) {
         (true, true) => layout.scroll_y() as f64,
@@ -1193,7 +1341,11 @@ pub(crate) fn scroll_get<'s>(s: &Scope<'s>, n: &NodeData, top: bool) -> JsResult
 pub(crate) fn scroll_set(_s: &Scope<'_>, n: &NodeData, v: Value<'_>, top: bool) -> JsResult<()> {
     let value = to_scroll_number(v)?;
     let page = n.page();
-    let viewport = scrolls_viewport(page, n.id);
+    let role = scroll_role(page, n.id);
+    if role == pyro_dom::layout::ScrollRole::Nothing {
+        return Ok(());
+    }
+    let viewport = role == pyro_dom::layout::ScrollRole::Viewport;
     let zoom = if viewport { 1.0 } else { element_zoom(page, n.id) };
     let css = value;
     let value = round_scroll_offset(value * zoom);
@@ -1216,7 +1368,7 @@ pub(crate) fn scroll_set(_s: &Scope<'_>, n: &NodeData, v: Value<'_>, top: bool) 
 }
 
 pub(crate) fn metric<'s>(s: &Scope<'s>, n: &NodeData, which: &str) -> JsResult<Value<'s>> {
-    let page = n.page();
+    let page = &owner_page(n);
     crate::animation_events::layout_flush(page, n.id);
     let dom = page.dom.borrow();
     let l = page.layout();
@@ -1237,16 +1389,16 @@ pub(crate) fn metric<'s>(s: &Scope<'s>, n: &NodeData, which: &str) -> JsResult<V
 
 /// `Element.currentCSSZoom` (CSSOM View): the element's effective `zoom`, 1 where it is not rendered.
 pub(crate) fn current_css_zoom<'s>(s: &Scope<'s>, n: &NodeData) -> JsResult<Value<'s>> {
-    let page = n.page();
+    let page = &owner_page(n);
     crate::animation_events::layout_flush(page, n.id);
     let zoom = page.layout().effective_zoom(&page.dom.borrow(), n.id);
     Ok(s.number(zoom))
 }
 
 pub(crate) fn offset_parent<'s>(s: &Scope<'s>, n: &NodeData) -> JsResult<Value<'s>> {
-    let page = n.page();
-    let p = page.layout().offset_parent(&page.dom.borrow(), n.id);
-    opt_node(s, page, p)
+    let owner = &owner_page(n);
+    let p = owner.layout().offset_parent(&owner.dom.borrow(), n.id);
+    opt_node(s, n.page(), p)
 }
 
 pub(crate) fn inner_text<'s>(s: &Scope<'s>, n: &NodeData) -> JsResult<Value<'s>> {
@@ -1287,9 +1439,22 @@ pub fn hit_test_box(page: &PageDom, x: f64, y: f64) -> Option<NodeId> {
     page.layout().box_from_point(&page.dom.borrow(), x, y)
 }
 
-pub(crate) fn element_from_point<'s>(s: &Scope<'s>, n: &NodeData, a: Args<'s>) -> JsResult<Value<'s>> {
-    a.require(2, "Document.elementFromPoint")?;
+/// The `double x, double y` of `elementFromPoint`/`elementsFromPoint` (CSSOM View: plain `double`,
+/// not `unrestricted`): both are required and a non-finite one (NaN included, which is what an
+/// absent argument passed on as `undefined` converts to) is a TypeError (WPT `elementFromPoint-parameters`).
+fn point_args(a: &Args<'_>, what: &str) -> JsResult<(f64, f64)> {
+    a.require(2, what)?;
     let (x, y) = (a.get(0).to_number()?, a.get(1).to_number()?);
+    if !x.is_finite() || !y.is_finite() {
+        return Err(pyro_js::JsError::type_error(format!(
+            "Failed to execute '{what}': The provided double value is non-finite."
+        )));
+    }
+    Ok((x, y))
+}
+
+pub(crate) fn element_from_point<'s>(s: &Scope<'s>, n: &NodeData, a: Args<'s>) -> JsResult<Value<'s>> {
+    let (x, y) = point_args(&a, "Document.elementFromPoint")?;
     let page = n.page();
     if n.id != page.document() {
         return Ok(s.null());
@@ -1303,6 +1468,20 @@ pub(crate) fn element_from_point<'s>(s: &Scope<'s>, n: &NodeData, a: Args<'s>) -
     } else {
         hit_test(page, x, y)
     };
+    // CSSOM View "elementFromPoint": a point in the viewport that no box takes (the root and every
+    // box `pointer-events: none`) is the root element's; only a point outside the viewport is null
+    // (WPT pointerevents/pointerevent_root_hit_test).
+    let hit = hit.or_else(|| {
+        let (vw, vh) = {
+            let layout = page.layout();
+            (layout.viewport().width as f64, layout.viewport().height as f64)
+        };
+        if x >= 0.0 && y >= 0.0 && x < vw && y < vh {
+            page.dom.borrow().document_element(page.document()).ok().flatten()
+        } else {
+            None
+        }
+    });
     let hit = hit.and_then(|h| page.dom.borrow().retarget_node(h, n.id));
     opt_node(s, page, hit)
 }
@@ -1310,8 +1489,7 @@ pub(crate) fn element_from_point<'s>(s: &Scope<'s>, n: &NodeData, a: Args<'s>) -
 /// `ShadowRoot.elementFromPoint`: the document's hit, retargeted against
 /// the shadow root (a host's for anything deeper, null outside its tree).
 pub(crate) fn shadow_element_from_point<'s>(s: &Scope<'s>, n: &NodeData, a: Args<'s>) -> JsResult<Value<'s>> {
-    a.require(2, "ShadowRoot.elementFromPoint")?;
-    let (x, y) = (a.get(0).to_number()?, a.get(1).to_number()?);
+    let (x, y) = point_args(&a, "ShadowRoot.elementFromPoint")?;
     let page = n.page();
     let hit = hit_test(page, x, y);
     let retargeted = hit.and_then(|h| page.dom.borrow().retarget_node(h, n.id));
@@ -1319,8 +1497,7 @@ pub(crate) fn shadow_element_from_point<'s>(s: &Scope<'s>, n: &NodeData, a: Args
 }
 
 pub(crate) fn shadow_elements_from_point<'s>(s: &Scope<'s>, n: &NodeData, a: Args<'s>) -> JsResult<Value<'s>> {
-    a.require(2, "ShadowRoot.elementsFromPoint")?;
-    let (x, y) = (a.get(0).to_number()?, a.get(1).to_number()?);
+    let (x, y) = point_args(&a, "ShadowRoot.elementsFromPoint")?;
     let page = n.page();
     let ids = page.layout().elements_from_point(&page.dom.borrow(), x, y);
     let mut out: Vec<NodeId> = Vec::new();
@@ -1342,8 +1519,7 @@ pub(crate) fn shadow_elements_from_point<'s>(s: &Scope<'s>, n: &NodeData, a: Arg
 }
 
 pub(crate) fn elements_from_point<'s>(s: &Scope<'s>, n: &NodeData, a: Args<'s>) -> JsResult<Value<'s>> {
-    a.require(2, "Document.elementsFromPoint")?;
-    let (x, y) = (a.get(0).to_number()?, a.get(1).to_number()?);
+    let (x, y) = point_args(&a, "Document.elementsFromPoint")?;
     let page = n.page();
     let mut ids =
         if n.id == page.document() { page.layout().elements_from_point(&page.dom.borrow(), x, y) } else { Vec::new() };

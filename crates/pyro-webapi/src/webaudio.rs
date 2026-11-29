@@ -71,6 +71,9 @@ where
         "AudioWorkletNode",
         "AudioProcessingEvent",
         "ScriptProcessorNode",
+        "MediaStreamAudioDestinationNode",
+        "MediaStreamAudioSourceNode",
+        "AudioSinkInfo",
     );
 }
 
@@ -138,6 +141,32 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         s.function("fullyActive", |s, _, _| Ok(s.boolean(crate::target::page_of(s)?.is_fully_active())))?.value(),
     )?;
     natives.set_atom("makeConvolver", s.function("makeConvolver", make_convolver)?.value())?;
+    // The Media Capture module's side of MediaStreamAudioDestinationNode / SourceNode: an audio track over
+    // a source object (media_stream.js protocol), the source behind a track, and the audio output ids.
+    natives.set_atom(
+        "makeAudioTrack",
+        s.function("makeAudioTrack", |s, _, a| {
+            let page = crate::target::page_of(s)?;
+            crate::media_stream::stream_helper(s, &page, "makeTrack", &[s.string("audio"), a.get(0)])
+        })?
+        .value(),
+    )?;
+    natives.set_atom(
+        "streamTrackSource",
+        s.function("streamTrackSource", |s, _, a| {
+            let page = crate::target::page_of(s)?;
+            crate::media_stream::stream_helper(s, &page, "trackSource", &[a.get(0)])
+        })?
+        .value(),
+    )?;
+    natives.set_atom(
+        "outputDeviceIds",
+        s.function("outputDeviceIds", |s, _, _| {
+            let page = crate::target::page_of(s)?;
+            crate::media_stream::stream_helper(s, &page, "outputDeviceIds", &[])
+        })?
+        .value(),
+    )?;
     let decode = s.function("decode", |s, _this, a| {
         let page = crate::target::page_of(s)?;
         let bytes = crate::encoding::buffer_source_bytes(s, a.get(0))?.unwrap_or_default();

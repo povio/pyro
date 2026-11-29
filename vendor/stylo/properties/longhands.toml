@@ -316,6 +316,18 @@ extra_prefixes = ["moz:layout.css.prefixes.animations", "webkit"]
 spec = "https://drafts.csswg.org/css-transitions/#propdef-animation-timing-function"
 affects = ""
 
+[animation-trigger]
+type = "AnimationTrigger"
+initial = "computed::AnimationTrigger::none()"
+struct = "ui"
+vector = { need_index = true }
+animation_type = "none"
+gecko_pref = "layout.css.scroll-driven-animations.enabled"
+servo_pref = "layout.css.scroll-driven-animations.enabled"
+spec = "https://drafts.csswg.org/css-animations-2/#animation-trigger"
+rule_types_allowed = ["style"]
+affects = ""
+
 [appearance]
 type = "Appearance"
 initial = "computed::Appearance::None"
@@ -855,7 +867,6 @@ type = "ContentVisibility"
 initial = "computed::ContentVisibility::Visible"
 struct = "box"
 servo_restyle_damage = "rebuild_box"
-animation_type = "discrete"
 spec = "https://drafts.csswg.org/css-contain/#content-visibility"
 affects = "layout"
 
@@ -2352,7 +2363,7 @@ affects = ""
 type = "InterestDelay"
 initial = "computed::InterestDelay::normal()"
 struct = "ui"
-animation_type = "discrete"
+animation_type = "normal"
 spec = "https://open-ui.org/components/interest-invokers.explainer/"
 affects = ""
 
@@ -2360,7 +2371,7 @@ affects = ""
 type = "InterestDelay"
 initial = "computed::InterestDelay::normal()"
 struct = "ui"
-animation_type = "discrete"
+animation_type = "normal"
 spec = "https://open-ui.org/components/interest-invokers.explainer/"
 affects = ""
 
@@ -4826,4 +4837,88 @@ animation_type = "none"
 gecko_pref = "layout.css.scroll-driven-animations.enabled"
 servo_pref = "layout.css.scroll-driven-animations.enabled"
 spec = "https://drafts.csswg.org/scroll-animations-1/#timeline-scope"
+affects = ""
+
+# pyro: css-animations-2 / scroll-animations-1 timeline triggers (`timeline-trigger*`, `trigger-scope`): parsed and computed; the trigger engine reads them in pyro-dom/pyro-webapi.
+
+[timeline-trigger-name]
+type = "TimelineName"
+initial = "computed::TimelineName::none()"
+struct = "ui"
+vector = { need_index = true }
+animation_type = "none"
+gecko_pref = "layout.css.scroll-driven-animations.enabled"
+servo_pref = "layout.css.scroll-driven-animations.enabled"
+spec = "https://drafts.csswg.org/css-animations-2/#timeline-trigger-name"
+rule_types_allowed = ["style"]
+affects = ""
+
+[timeline-trigger-source]
+type = "AnimationTimeline"
+initial = "computed::AnimationTimeline::auto()"
+struct = "ui"
+vector = { need_index = true }
+animation_type = "none"
+gecko_pref = "layout.css.scroll-driven-animations.enabled"
+servo_pref = "layout.css.scroll-driven-animations.enabled"
+spec = "https://drafts.csswg.org/css-animations-2/#timeline-trigger-source"
+rule_types_allowed = ["style"]
+affects = ""
+
+[timeline-trigger-activation-range-start]
+type = "AnimationRangeStart"
+initial = "computed::AnimationRangeStart::normal()"
+struct = "ui"
+vector = { need_index = true }
+animation_type = "none"
+gecko_pref = "layout.css.scroll-driven-animations.enabled"
+servo_pref = "layout.css.scroll-driven-animations.enabled"
+spec = "https://drafts.csswg.org/css-animations-2/#timeline-trigger-activation-range-start"
+rule_types_allowed = ["style"]
+affects = ""
+
+[timeline-trigger-activation-range-end]
+type = "AnimationRangeEnd"
+initial = "computed::AnimationRangeEnd::normal()"
+struct = "ui"
+vector = { need_index = true }
+animation_type = "none"
+gecko_pref = "layout.css.scroll-driven-animations.enabled"
+servo_pref = "layout.css.scroll-driven-animations.enabled"
+spec = "https://drafts.csswg.org/css-animations-2/#timeline-trigger-activation-range-end"
+rule_types_allowed = ["style"]
+affects = ""
+
+[timeline-trigger-active-range-start]
+type = "TriggerActiveRangeStart"
+initial = "computed::TriggerActiveRangeStart::auto()"
+struct = "ui"
+vector = { need_index = true }
+animation_type = "none"
+gecko_pref = "layout.css.scroll-driven-animations.enabled"
+servo_pref = "layout.css.scroll-driven-animations.enabled"
+spec = "https://drafts.csswg.org/css-animations-2/#timeline-trigger-active-range-start"
+rule_types_allowed = ["style"]
+affects = ""
+
+[timeline-trigger-active-range-end]
+type = "TriggerActiveRangeEnd"
+initial = "computed::TriggerActiveRangeEnd::auto()"
+struct = "ui"
+vector = { need_index = true }
+animation_type = "none"
+gecko_pref = "layout.css.scroll-driven-animations.enabled"
+servo_pref = "layout.css.scroll-driven-animations.enabled"
+spec = "https://drafts.csswg.org/css-animations-2/#timeline-trigger-active-range-end"
+rule_types_allowed = ["style"]
+affects = ""
+
+[trigger-scope]
+type = "ScopedName"
+initial = "computed::ScopedName::none()"
+struct = "ui"
+animation_type = "none"
+gecko_pref = "layout.css.scroll-driven-animations.enabled"
+servo_pref = "layout.css.scroll-driven-animations.enabled"
+spec = "https://drafts.csswg.org/css-animations-2/#trigger-scope"
 affects = ""

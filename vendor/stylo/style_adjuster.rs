@@ -242,7 +242,10 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
             }));
             self.style.add_flags(ComputedValueFlags::IS_WEBKIT_BOX);
         }
-        self.style.mutate_box().set_adjusted_display(new_display, true);
+        // (`original_display` stays `-webkit-box`: CSSOM's computed `display` is that keyword unless
+        // the line clamp applies, as in Blink and Gecko; its outside is what the flex or block
+        // display has, so the hypothetical-box users of it see no difference.)
+        self.style.mutate_box().set_adjusted_display(new_display, false);
         if clamps {
             self.style.add_flags(ComputedValueFlags::WEBKIT_LINE_CLAMP_APPLIES);
         }
@@ -642,6 +645,31 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
             return;
         }
 
+        let pos = self.style.mutate_position();
+        if let Some(width) = new_width {
+            pos.set_contain_intrinsic_width(width);
+        }
+        if let Some(height) = new_height {
+            pos.set_contain_intrinsic_height(height);
+        }
+    }
+
+    /// pyro: the servo build's twin of the gecko adjustment above: `content-visibility: auto`
+    /// gives `contain-intrinsic-width` and `-height` an `auto` (computed `auto 1000vmax`, not
+    /// `1000vmax`), whose last remembered size a skipped box then takes (WPT css-sizing
+    /// `contain-intrinsic-size/auto-013`).
+    #[cfg(feature = "servo")]
+    fn adjust_for_contain_intrinsic_size(&mut self) {
+        use crate::values::specified::box_::ContentVisibility;
+        if self.style.get_box().slow_clone_content_visibility() != ContentVisibility::Auto {
+            return;
+        }
+        let pos = self.style.get_position();
+        let new_width = pos.contain_intrinsic_width.add_auto_if_needed();
+        let new_height = pos.contain_intrinsic_height.add_auto_if_needed();
+        if new_width.is_none() && new_height.is_none() {
+            return;
+        }
         let pos = self.style.mutate_position();
         if let Some(width) = new_width {
             pos.set_contain_intrinsic_width(width);
@@ -1101,6 +1129,50 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
             padding.reset_padding_top(initial.get_padding());
             padding.reset_padding_bottom(initial.get_padding());
         }
+        // What padding is left (width or height `auto`): the left and top at most 5em and 1em,
+        // the right and bottom copies of them, and the height between one and three lines
+        // (`min-height` at least 1em, `max-height` at most 3em, the first not above the second).
+        // The widths are bounded by the label (`min-width` fits it): a bound that needs the
+        // laid-out text, which the style cannot see.
+        use crate::values::computed::NonNegativeLengthPercentage;
+        use crate::values::generics::length::GenericMaxSize;
+        use crate::values::generics::NonNegative;
+        let one_em = Length::new(em);
+        let (max_left, max_top) = (Length::new(5. * em), one_em);
+        let clamp = |value: &NonNegativeLengthPercentage, max: Length| -> NonNegativeLengthPercentage {
+            // (A percentage or `calc()` that is not a length: the bound itself, the safe side.)
+            let px = value.0.to_length().map_or(max.px(), |l| l.px());
+            NonNegative(LengthPercentage::new_length(Length::new(px.max(0.).min(max.px()))))
+        };
+        if width_auto {
+            let padding = self.style.mutate_padding();
+            let left = clamp(&padding.padding_left, max_left);
+            padding.set_padding_left(left.clone());
+            padding.set_padding_right(left);
+        }
+        if height_auto {
+            let padding = self.style.mutate_padding();
+            let top = clamp(&padding.padding_top, max_top);
+            padding.set_padding_top(top.clone());
+            padding.set_padding_bottom(top);
+        }
+        let position = self.style.get_position();
+        let line = |size: &Size, default: f32| match size {
+            Size::LengthPercentage(lp) => lp.0.to_length().map_or(default, |l| l.px()),
+            _ => default,
+        };
+        let min_px = line(&position.min_height, 0.).max(em).min(3. * em);
+        let max_px = match &position.max_height {
+            GenericMaxSize::LengthPercentage(lp) => lp.0.to_length().map_or(3. * em, |l| l.px()),
+            _ => 3. * em,
+        }
+        .min(3. * em)
+        .max(min_px);
+        let pos = self.style.mutate_position();
+        pos.set_min_height(Size::LengthPercentage(NonNegative(LengthPercentage::new_length(Length::new(min_px)))));
+        pos.set_max_height(GenericMaxSize::LengthPercentage(NonNegative(LengthPercentage::new_length(Length::new(
+            max_px,
+        )))));
     }
 
     /// pyro: a `::scroll-marker-group` contains its layout always, and its size unless it is
@@ -1423,6 +1495,8 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
             self.adjust_for_contain();
             self.adjust_for_contain_intrinsic_size();
         }
+        #[cfg(feature = "servo")]
+        self.adjust_for_contain_intrinsic_size();
         self.adjust_for_justify_items();
         self.adjust_for_table_text_align();
         #[cfg(feature = "servo")]

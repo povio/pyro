@@ -694,8 +694,13 @@ impl JsClass for Range {
         });
         def.method("getBoundingClientRect", 0, |s, r, _a| crate::layout_api::range_rect(s, &r.page(), points(r)));
         def.method("getClientRects", 0, |s, r, _a| {
-            let rect = crate::layout_api::range_rect(s, &r.page(), points(r))?;
-            crate::canvas::rect_list(s, &r.page(), &[rect])
+            let page = r.page();
+            let rects = crate::layout_api::range_client_rects(&page, points(r))?;
+            let mut values = Vec::with_capacity(rects.len());
+            for rect in rects {
+                values.push(crate::canvas::rect_value(s, &page, false, rect.layout_units())?);
+            }
+            crate::canvas::rect_list(s, &page, &values)
         });
         def.method("deleteContents", 0, |s, r, _a| {
             let mut dom = r.page.dom.borrow_mut();
@@ -898,11 +903,55 @@ pub(crate) fn range_value<'s>(s: &Scope<'s>, page: &Rc<PageDom>, start: Point, e
     Ok(s.wrap::<Range>(RangeData::from_owner(RangeOwner::new(page, start, end)?), None)?.value())
 }
 
-/// The markup of a copy of [start, end)'s contents (copying a selection).
+/// The markup of a copy of [start, end)'s contents (copying a selection). The copy leaves
+/// `opacity` out of the inline styles, as Chrome's does (w3c/clipboard-apis#246; WPT clipboard-apis
+/// clipboard-copy-selection-style-opacity): pasted elsewhere, content that faded in its source
+/// would stay faded.
 pub(crate) fn html_between(page: &PageDom, start: Point, end: Point) -> Option<String> {
     let mut dom = page.dom.borrow_mut();
     let frag = contents(&mut dom, start, end, false).ok()?;
+    let restyled: Vec<(NodeId, String)> = dom
+        .descendants(frag)
+        .ok()?
+        .filter(|&n| dom.node_type(n).ok() == Some(NodeType::Element))
+        .filter_map(|n| Some((n, without_opacity(dom.get_attribute(n, "style").ok()??)?)))
+        .collect();
+    for (n, style) in restyled {
+        let _ = if style.is_empty() { dom.remove_attribute(n, "style").map(|_| ()) } else { dom.set_attribute(n, "style", &style) };
+    }
     dom.inner_html(frag).ok()
+}
+
+/// The declarations of a `style` attribute without the `opacity` ones; `None` when it has none.
+/// Declarations split at the `;`s outside strings and parentheses.
+fn without_opacity(style: &str) -> Option<String> {
+    let (mut parts, mut start, mut depth) = (Vec::new(), 0, 0usize);
+    let (mut quote, mut escaped) = (None::<char>, false);
+    for (i, c) in style.char_indices() {
+        if let Some(q) = quote {
+            quote = (escaped || c != q).then_some(q);
+            escaped = c == '\\' && !escaped;
+            continue;
+        }
+        match c {
+            '"' | '\'' => quote = Some(c),
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ';' if depth == 0 => {
+                parts.push(&style[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&style[start..]);
+    let is_opacity = |part: &str| part.split(':').next().is_some_and(|name| name.trim().eq_ignore_ascii_case("opacity"));
+    if !parts.iter().any(|part| is_opacity(part)) {
+        return None;
+    }
+    let kept: Vec<&str> =
+        parts.iter().copied().filter(|part| !is_opacity(part)).map(str::trim).filter(|part| !part.is_empty()).collect();
+    Some(if kept.is_empty() { String::new() } else { format!("{};", kept.join("; ")) })
 }
 
 // ----- Selection ------------------------------------------------------------------
@@ -1322,4 +1371,23 @@ pub(crate) fn register(engine: &pyro_js::Engine) {
     engine.register::<Range>();
     engine.register::<StaticRange>();
     engine.register::<Selection>();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::without_opacity;
+
+    #[test]
+    fn copied_inline_styles_drop_opacity_only() {
+        assert_eq!(without_opacity("opacity: 0.5; color: red").as_deref(), Some("color: red;"));
+        assert_eq!(without_opacity("color: red; opacity: 0.5 !important").as_deref(), Some("color: red;"));
+        assert_eq!(without_opacity("opacity: 0.5").as_deref(), Some(""));
+        assert_eq!(without_opacity("color: red").as_deref(), None);
+        // A `;` inside a string or a url() does not end a declaration; `opacity` inside a value is no property.
+        assert_eq!(
+            without_opacity("background: url(\"a;opacity:1\"); opacity: 0").as_deref(),
+            Some("background: url(\"a;opacity:1\");")
+        );
+        assert_eq!(without_opacity("--opacity: 1; font-family: \"opacity\"").as_deref(), None);
+    }
 }

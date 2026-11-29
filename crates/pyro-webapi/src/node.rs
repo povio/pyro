@@ -943,6 +943,7 @@ impl JsClass for Text {
         def.getter("assignedSlot", assigned_slot);
         def.method("getHTML", 0, get_html);
         def.method("setHTMLUnsafe", 1, set_html_unsafe);
+        crate::geometry_utils::define(def);
     }
 }
 
@@ -1270,6 +1271,8 @@ impl JsClass for ShadowRoot {
         def.method("getSelection", 0, |s, n, _a| crate::range::get_selection(s, n.page()));
         // Fullscreen API: the document's fullscreen element, retargeted against this shadow root.
         def.accessor("fullscreenElement", |s, n| crate::fullscreen::element_for(s, n.page(), n.id), |_s, _n, _v| Ok(()));
+        // Picture-in-Picture: the document's element, retargeted against this shadow root.
+        def.getter("pictureInPictureElement", |s, n| crate::pip::element_for(s, n.page(), n.id));
         // Pointer Lock API: the lock target, retargeted against this shadow root.
         def.getter("pointerLockElement", |s, n| crate::pointer_lock::element_for(s, n.page(), n.id));
         def.getter("host", |s, n| {
@@ -1974,6 +1977,10 @@ impl JsClass for Document {
         def.accessor("fullscreenEnabled", |s, n| Ok(s.boolean(n.id == n.page().document() && n.page().dom.borrow().is_in_active_document(n.id) && crate::fullscreen::enabled(n.page()))), |_s, _n, _v| Ok(()));
         def.accessor("fullscreen", |s, n| Ok(s.boolean(n.id == n.page().document() && crate::fullscreen::element(n.page()).is_some())), |_s, _n, _v| Ok(()));
         def.accessor("fullscreenElement", |s, n| if n.id == n.page().document() { crate::fullscreen::element_for(s, n.page(), n.id) } else { Ok(s.null()) }, |_s, _n, _v| Ok(()));
+        // Picture-in-Picture (`crate::pip`): no browsing context, no Picture-in-Picture.
+        def.getter("pictureInPictureEnabled", |s, n| Ok(s.boolean(crate::pip::enabled(n))));
+        def.getter("pictureInPictureElement", |s, n| if n.id == n.page().document() { crate::pip::element_for(s, n.page(), n.id) } else { Ok(s.null()) });
+        def.promise_method("exitPictureInPicture", 0, |s, n, _a| crate::pip::exit(s, n));
         // Pointer Lock API (`crate::pointer_lock`); `pointerLockElement` is null in a document without a browsing context.
         def.getter("pointerLockElement", |s, n| if n.id == n.page().document() { crate::pointer_lock::element_for(s, n.page(), n.id) } else { Ok(s.null()) });
         def.method("exitPointerLock", 0, |s, n, _a| {
@@ -2010,12 +2017,16 @@ impl JsClass for Document {
             node_value(s, n.page(), e)
         });
         // CSSOM View: the element whose scroll offsets are the viewport's:
-        // the document element, or the body element in quirks mode.
+        // the document element, or the body element in quirks mode (when it is not potentially scrollable).
         def.getter("scrollingElement", |s, n| {
             let e = {
+                // (The layout first: it may borrow the DOM itself to sync.)
+                let layout = n.page().layout();
                 let dom = n.page().dom.borrow();
                 if dom.document_data(n.id).js()?.quirks == pyro_dom::QuirksMode::Quirks {
-                    dom.body(n.id).js()?
+                    // CSSOM View: the body unless it is potentially scrollable (then no element
+                    // is: the viewport has none in quirks mode).
+                    dom.body(n.id).js()?.filter(|&body| !layout.body_potentially_scrollable(&dom, body))
                 } else {
                     dom.document_element(n.id).js()?
                 }
@@ -2139,15 +2150,33 @@ impl JsClass for Document {
         def.getter("readyState", |s, n| Ok(s.string(crate::html::ready_state(n.page(), n.id))));
         def.getter("visibilityState", |s, n| Ok(s.string(if n.page().is_hidden() { "hidden" } else { "visible" })));
         def.getter("hidden", |s, n| Ok(s.boolean(n.page().is_hidden())));
-        // A document its frame navigated away from has no browsing context.
+        // HTML "prerendering": true until a prerendered document is activated.
+        def.getter("prerendering", |s, n| Ok(s.boolean(n.page().is_prerendering())));
+        // A document its frame navigated away from, or whose frame was removed (its iframe left the
+        // document: the browsing context is discarded), has no browsing context.
         def.getter("defaultView", |s, n| {
-            Ok(if n.page().document() == n.id && !n.page().is_detached() { s.global().value() } else { s.null() })
+            Ok(if n.page().document() == n.id && n.page().is_fully_active() { s.global().value() } else { s.null() })
         });
         def.getter("activeElement", |s, n| {
             let f = n.page().dom.borrow().active_element(n.id).js()?;
             node_value(s, n.page(), f)
         });
-        def.pure_method("hasFocus", 0, |s, n, _a| Ok(s.boolean(n.page().document() == n.id && !n.page().is_detached())));
+        def.pure_method("hasFocus", 0, |s, n, _a| Ok(s.boolean(n.page().document() == n.id && !n.page().is_detached() && !n.page().is_prerendering())));
+        // HTML `setSequentialFocusStartingPoint(node)`: Tab and Shift+Tab continue from `node`
+        // while nothing is focused, without moving focus. The starting point is an element: a
+        // non-element node stands for its parent element (as the text directive's holder does).
+        def.method("setSequentialFocusStartingPoint", 1, |s, n, a| {
+            a.require(1, "Document.setSequentialFocusStartingPoint")?;
+            let node = node_arg(s, a.get(0), "setSequentialFocusStartingPoint")?;
+            if n.page().document() == n.id {
+                let start = {
+                    let dom = n.page().dom.borrow();
+                    if dom.element(node).is_ok() { Some(node) } else { dom.parent_element(node).ok().flatten() }
+                };
+                n.page().sequential_start.set(start);
+            }
+            Ok(s.undefined())
+        });
         def.getter("currentScript", |s, n| node_value(s, n.page(), n.page().current_script_of(n.id)));
         def.getter("implementation", |s, n| Ok(crate::html::dom_implementation(s, n)?.value()));
         def.getter("forms", |s, n| {
@@ -2292,9 +2321,20 @@ impl JsClass for Document {
                 Ok(())
             },
         );
-        def.getter("location", |s, n| {
-            Ok(if n.page().document() == n.id { s.global().get_atom("location")? } else { s.null() })
-        });
+        // HTML `Document.location` is `[PutForwards=href]`: `document.location = url` is
+        // `document.location.href = url`, a navigation. A document without a browsing context has
+        // a null `location`, which has no `href` to forward to.
+        def.accessor(
+            "location",
+            |s, n| Ok(if n.page().document() == n.id { s.global().get_atom("location")? } else { s.null() }),
+            |s, n, v| {
+                let location = if n.page().document() == n.id { s.global().get_atom("location")?.as_object() } else { None };
+                match location {
+                    Some(location) => location.set("href", v),
+                    None => Err(JsError::Type("Cannot set properties of null (setting 'href')".into())),
+                }
+            },
+        );
         def.pure_method("getElementById", 1, |s, n, a| {
             let r = with_arg_str(&a, 0, "getElementById", |id| n.page().dom.borrow().get_element_by_id(n.id, id).js())?;
             node_value(s, n.page(), r)
@@ -2455,6 +2495,7 @@ impl JsClass for Document {
                 Ok(())
             },
         );
+        crate::geometry_utils::define(def);
         def.getter("activeViewTransition", crate::view_transition::active);
         def.method("startViewTransition", 0, |s, n, a| {
             let doc = wrap_node(s, n.page(), n.id)?.value();

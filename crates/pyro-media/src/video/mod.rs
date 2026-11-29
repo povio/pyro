@@ -18,6 +18,8 @@ mod yuv;
 mod av1;
 #[cfg(feature = "h264")]
 mod h264;
+#[cfg(feature = "h264")]
+mod sps;
 
 pub use demux::{Codec, Sample, Track};
 
@@ -54,6 +56,11 @@ pub(crate) trait Decoder {
     ) -> Result<(), String>;
     /// The end of the stream: the pictures still held.
     fn finish(&mut self, want: &mut dyn FnMut(u64, u32, u32) -> bool, out: &mut Vec<Decoded>) -> Result<(), String>;
+    /// WebCodecs packet decoding: the pictures this decoder returned are native planes tagged with the
+    /// stream's own limited-range BT.709 colour description (so the caller must not expect RGBA).
+    fn native_i420(&self) -> bool {
+        false
+    }
 }
 
 /// A decoded frame: its index in presentation order, its time, and straight
