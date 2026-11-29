@@ -255,6 +255,11 @@ pub struct NavigateOpts {
     /// by the loader), a document's initial `about:blank`, an `about:srcdoc` or `javascript:` result (no
     /// request). Device Bound Session Credentials decide on it who may make a session refresh.
     pub initiator_origin: Option<String>,
+    /// `PageDom::id` of the DOCUMENT that started the navigation, where a document did and the
+    /// caller knows which (a link, a form, a `location` setter or a meta refresh); `None` otherwise.
+    /// A prerender's activation is claimed by the document that asked for it only, not by any
+    /// document of its origin (`prerender::claim_prerender`).
+    pub initiator_document: Option<u64>,
 }
 
 impl NavigateOpts {
@@ -267,6 +272,7 @@ impl NavigateOpts {
             referrer: None,
             referrer_policy: None,
             initiator_origin: None,
+            initiator_document: None,
         }
     }
 }
@@ -2027,6 +2033,7 @@ impl Browser {
                 referrer: None,
                 referrer_policy: None,
                 initiator_origin: None,
+                initiator_document: None,
             },
         )?;
         Ok(id)

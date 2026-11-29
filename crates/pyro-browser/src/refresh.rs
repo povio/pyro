@@ -157,6 +157,7 @@ impl Browser {
             let Some(doc) = b.doc(page).filter(|d| d.main_frame.loader_id == loader) else { return };
             let referrer = doc.main_frame.url.clone();
             let initiator = doc.main_frame.origin.clone();
+            let initiator_document = doc.main_frame.page_dom.as_ref().map(|dom| dom.id());
             drop(doc);
             let opts = NavigateOpts {
                 post: None,
@@ -166,6 +167,7 @@ impl Browser {
                 referrer: Some(referrer),
                 referrer_policy: None,
                 initiator_origin: Some(initiator),
+                initiator_document,
             };
             let history = if time <= 1 { HistoryHandling::Replace } else { HistoryHandling::Push };
             let _ = b.navigate_frame_with_handling(page, opts, history);

@@ -1515,6 +1515,7 @@ fn run_navigation(b: &mut Browser, task: NavigationTask, stops: Option<u64>, mut
                 // The submitting or linking document (`page`), not the frame a `target` names: a form
                 // retargeted at a frame showing another site is still that form's document's navigation.
                 initiator_origin: Some(b.doc(page).map_or_else(|| "null".into(), |p| p.main_frame.origin.clone())),
+                initiator_document: b.doc(page).and_then(|p| p.main_frame.page_dom.as_ref().map(|dom| dom.id())),
             },
             if request.replace { crate::HistoryHandling::Replace } else { crate::HistoryHandling::Push },
         )

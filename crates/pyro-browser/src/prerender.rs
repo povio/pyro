@@ -146,6 +146,16 @@ fn view_transition_capture_allowed(chain_proven: bool, opts: &NavigateOpts) -> b
         && !matches!(opts.reason, NavigationReason::AddressBar | NavigationReason::History)
 }
 
+/// Whether navigation `opts` was started by the document `initiator_document` (`PageDom::id`),
+/// whose origin is now `initiator_origin`: it names both, and they are that document's. A navigation
+/// that names no document or no origin (a frame's `src`, the embedder's, a traversal) was not
+/// started by it.
+fn names_initiator_document(opts: &NavigateOpts, initiator_document: u64, initiator_origin: Option<&str>) -> bool {
+    opts.initiator_origin.is_some()
+        && opts.initiator_document == Some(initiator_document)
+        && opts.initiator_origin.as_deref() == initiator_origin
+}
+
 impl PrerenderTag {
     /// The initiator's origin, serialized.
     pub(crate) fn origin_text(&self) -> String {
@@ -172,6 +182,9 @@ struct Entry {
     initiator: PageId,
     initiator_loader: String,
     initiator_url: Url,
+    /// `PageDom::id` of the initiator's document: the only document whose navigation may claim this
+    /// entry (its origin alone is shared by every document of the site's origin at the same URL).
+    initiator_document: u64,
     /// The prerender's page.
     page: PageId,
     /// The requested URL without fragment.
@@ -299,6 +312,7 @@ impl Browser {
     fn start_prerender_of(&mut self, page: FrameKey, candidate: &Candidate, tags: Option<String>) {
         let Some(frame) = self.doc(page).map(|d| d.main_frame.clone()) else { return };
         let Some(context) = self.page(page.page).map(|p| p.context) else { return };
+        let Some(initiator_document) = frame.page_dom.as_ref().map(|dom| dom.id()) else { return };
         if self.prefetch_bypassed(page.page) {
             return;
         }
@@ -410,6 +424,7 @@ impl Browser {
             initiator: page.page,
             initiator_loader: loader,
             initiator_url: initiator_url.clone(),
+            initiator_document,
             page: p,
             url: url.clone(),
             nvs: candidate.expects_no_vary_search.as_deref().map(NoVarySearch::parse).unwrap_or_default(),
@@ -430,6 +445,7 @@ impl Browser {
             referrer: Some(initiator_url.to_string()),
             referrer_policy: Some(policy),
             initiator_origin: Some(frame.origin.clone()),
+            initiator_document: Some(initiator_document),
         };
         if self.navigate_frame_with_handling(FrameKey::from(p), opts, HistoryHandling::Push).is_err() {
             self.prerender_discard(id);
@@ -603,11 +619,13 @@ impl Browser {
                 p.prerender.is_some() && p.pending_loader().is_none() && !p.nav.is_initial_blank() && p.main_frame.page_dom.is_some() && p.main_frame.url.starts_with("http")
             })
         };
-        // The navigation must come from the initiator's own document (its origin as the navigation
-        // names it): another same-origin document at the same URL, aiming at the tab by name, is not.
+        // The navigation must come from the initiator's own document: its origin as the navigation
+        // names it AND the document itself (`NavigateOpts::initiator_document`). Another same-origin
+        // document at the same URL (a second window of the page, a same-origin opener) aiming at the
+        // tab by name is not the document the prerender was made for; a navigation that does not name
+        // its document (frame loads, the embedder's) claims nothing.
         let from_initiator = |b: &Browser, e: &Entry| {
-            opts.initiator_origin.is_some()
-                && opts.initiator_origin == b.doc(FrameKey::from(e.initiator)).map(|d| d.main_frame.origin.clone())
+            names_initiator_document(opts, e.initiator_document, b.doc(FrameKey::from(e.initiator)).map(|d| d.main_frame.origin.clone()).as_deref())
         };
         let matching = |b: &Browser, e: &Entry| {
             let initiator = b.page(e.initiator).map(|p| p.id);
@@ -1016,6 +1034,7 @@ mod tests {
             referrer: Some("http://a.test/init".into()),
             referrer_policy: None,
             initiator_origin: Some("http://a.test".into()),
+            initiator_document: Some(1),
         }
     }
 
@@ -1064,6 +1083,24 @@ mod tests {
             opts.reason = reason;
             assert!(view_transition_capture_allowed(true, &opts));
         }
+    }
+
+    #[test]
+    fn only_the_initiator_document_itself_claims_its_prerender() {
+        let opts = script_navigation();
+        assert!(names_initiator_document(&opts, 1, Some("http://a.test")));
+        // Another document of the same origin (a second window, a same-origin frame).
+        assert!(!names_initiator_document(&opts, 2, Some("http://a.test")));
+        // Another origin.
+        assert!(!names_initiator_document(&opts, 1, Some("http://b.test")));
+        assert!(!names_initiator_document(&opts, 1, None));
+        // A navigation that names no document, or no origin.
+        let mut anonymous = script_navigation();
+        anonymous.initiator_document = None;
+        assert!(!names_initiator_document(&anonymous, 1, Some("http://a.test")));
+        let mut nobody = script_navigation();
+        nobody.initiator_origin = None;
+        assert!(!names_initiator_document(&nobody, 1, None));
     }
 
     #[test]

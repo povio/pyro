@@ -2830,6 +2830,7 @@ impl Browser {
                         referrer_policy,
                         // The embedding document starts a frame's `src` navigation.
                         initiator_origin: Some(parent.origin.clone()),
+                        initiator_document: None,
                     },
                     handling,
                 )
@@ -3039,6 +3040,7 @@ impl Browser {
             referrer_policy: None,
             // `about:srcdoc` is no request.
             initiator_origin: None,
+            initiator_document: None,
         };
         self.emit(
             key.page,
@@ -3125,6 +3127,7 @@ impl Browser {
             referrer,
             // The result of a `javascript:` URL replaces the document in place: no request.
             initiator_origin: None,
+            initiator_document: None,
         };
         self.emit(
             key.page,

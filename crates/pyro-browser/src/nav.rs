@@ -1306,6 +1306,10 @@ impl PageNav {
                         .or_else(|| b.doc(page).map(|p| p.main_frame.origin.clone()))
                         .unwrap_or_else(|| "null".into()),
                 ),
+                // The same document: the caller's, else the navigated one's own.
+                initiator_document: source
+                    .document
+                    .or_else(|| b.doc(page).and_then(|p| p.main_frame.page_dom.as_ref().map(|dom| dom.id()))),
             };
             let nav = b.doc(page).map(|p| p.nav.clone());
             if let Some(nav) = &nav {
@@ -2218,6 +2222,7 @@ fn apply_traversal(
             // A traversal is the user agent's, not a document's: nobody initiates it (a frame's reload of
             // an earlier entry is attributed to its parent by the loader).
             initiator_origin: None,
+            initiator_document: None,
         };
         if let Err(e) = b.navigate_frame_with_handling(page, opts, HistoryHandling::Traverse) {
             nav.abandon_traversal();
@@ -2392,6 +2397,7 @@ fn assign(s: &Scope<'_>, nav: &PageNav, input: Value<'_>, replace: bool) -> JsRe
             let dom = page.dom.borrow();
             dom.document_data(page.document()).ok().map(|d| d.url.to_string())
         }),
+        document: incumbent.as_ref().map(|page| page.id()),
         initiator: Some(incumbent.map_or_else(|| "null".into(), |page| page.navigation_initiator_origin())),
     };
     if nav.rate_limit_allows() {
@@ -2415,10 +2421,11 @@ pub(crate) fn navigate_cross_origin(nav: &PageNav, base: &str, input: Value<'_>,
         // A text directive of a cross-origin navigation needs a user activation. The navigation is the
         // calling script's: its document, not the navigated window's, is the initiator (a page holding a
         // handle to a window that shows another site must not look like that site).
-        let initiator = pyro_js::entry_realm()
-            .and_then(|realm| realm.scope().ok().and_then(|scope| pyro_webapi::target::page_of(&scope).ok()))
-            .map_or_else(|| "null".into(), |page| page.navigation_initiator_origin());
-        navigate_to_from(nav, target, replace, NavSource { referrer: None, initiator: Some(initiator) }, false);
+        let entry = pyro_js::entry_realm()
+            .and_then(|realm| realm.scope().ok().and_then(|scope| pyro_webapi::target::page_of(&scope).ok()));
+        let document = entry.as_ref().map(|page| page.id());
+        let initiator = entry.map_or_else(|| "null".into(), |page| page.navigation_initiator_origin());
+        navigate_to_from(nav, target, replace, NavSource { referrer: None, initiator: Some(initiator), document }, false);
     }
     Ok(())
 }
@@ -2436,6 +2443,8 @@ fn navigate_to(nav: &PageNav, target: Url, replace: bool) -> bool {
 pub(crate) struct NavSource {
     referrer: Option<String>,
     initiator: Option<String>,
+    /// `PageDom::id` of the source document (`NavigateOpts::initiator_document`).
+    document: Option<u64>,
 }
 
 /// Whether the script now running, the initiator of the navigation it asks for, has a user
