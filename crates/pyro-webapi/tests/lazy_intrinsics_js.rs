@@ -105,12 +105,10 @@ const NOT_CONVERTED: &[(&str, u8, &str)] = &[
     ("webnn/elementwise.js", 4, "compute only: no origin, policy or secret handling"),
     ("webnn/linear.js", 4, "compute only: no origin, policy or secret handling"),
     ("webnn/norm.js", 4, "compute only: no origin, policy or secret handling"),
-    ("webnn/recurrent.js", 4, "compute only: no origin, policy or secret handling"),
-    ("webnn/reduce.js", 4, "compute only: no origin, policy or secret handling"),
     ("webnn/tensor_ops.js", 4, "compute only: no origin, policy or secret handling"),
     ("webvtt_cue.js", 4, "compute only: no origin, policy or secret handling"),
     ("webvtt_file.js", 4, "compute only: no origin, policy or secret handling"),
-    ("worker_wire.js", 3, "loaded on the first worker use; it walks a copy made by the realm's original structuredClone (reviewed clean), but reads live intrinsics"),
+    ("worker_wire.js", 2, "compiled on the first Worker, channel or IndexedDB use, it walks values with live Object.keys / Array.isArray / JSON; the bytes and flags of a CryptoKey no longer pass through it (native WIRE_KEYS) but everything else a message holds still does"),
 ];
 
 fn collect(dir: &Path, base: &Path, out: &mut Vec<String>) {
@@ -394,10 +392,19 @@ fn every_name_a_converted_module_takes_from_the_bundle_is_in_the_bundle() {
 
 // ----- behaviour: hostile page script first, then the module's first use ---------------------------------------
 
+thread_local! {
+    static ENGINE: std::rc::Rc<pyro_js::Engine> = std::rc::Rc::new(pyro_js::Engine::new().unwrap());
+}
+
+/// The one engine of this test's thread (a thread owns at most one): each scenario's realms are made in it.
+fn engine() -> std::rc::Rc<pyro_js::Engine> {
+    ENGINE.with(|e| e.clone())
+}
+
 /// A realm nobody touched; scenarios take the typed array constructor from `__U8` (a page that replaced the global
 /// `Uint8Array` must not be able to break the scenario's own data).
 fn clean(url: &str) -> Env {
-    let env = Env::new(url);
+    let env = Env::with_engine(url, engine());
     env.eval("globalThis.__U8 = Uint8Array; 'ok'");
     env
 }
@@ -654,6 +661,39 @@ fn web_crypto_key_bytes_are_never_handed_to_a_replaced_function() {
         return 'leaks=[' + leaks.join(',') + ']';"#
     );
     assert_eq!(run(&env, &body), "leaks=[]");
+}
+
+/// A CryptoKey posted through a MessageChannel (the wire of worker_wire.js: compiled on the first message, after the
+/// page replaced `Object.keys`, `Array.isArray`, `JSON`...): its bytes travel in the message's native list, so none of
+/// the replaced functions is handed them, and the receiver's key is the same non-extractable key.
+#[test]
+fn a_crypto_key_posted_in_a_message_never_has_its_bytes_seen_by_a_replaced_function() {
+    let env = hostile("https://crypto.test/", "");
+    let body = format!(
+        r#"{NOTE_HELPERS}
+        const subtle = crypto.subtle;
+        const iv = new RealU8(12), data = new RealU8([1, 2, 3, 4, 5]);
+        const pbkdf2 = {{ name: 'PBKDF2', hash: 'SHA-256', salt: new RealU8(8), iterations: 1000 }};
+        const password = await subtle.importKey('raw', new RealU8([112, 119]), 'PBKDF2', false, ['deriveBits', 'deriveKey']);
+        const secret = hex(new RealU8(await subtle.deriveBits(pbkdf2, password, 256)));
+        const derived = await subtle.deriveKey(pbkdf2, password, {{ name: 'AES-GCM', length: 256 }}, false, ['encrypt', 'decrypt']);
+        const sealed = await subtle.encrypt({{ name: 'AES-GCM', iv }}, derived, data);
+        clearNotes();
+        const {{ port1, port2 }} = new MessageChannel();
+        const received = await new Promise((resolve) => {{ port2.onmessage = (e) => resolve(e.data); port1.postMessage({{ key: derived, list: [derived] }}); }});
+        const key = received.key;
+        const opened = new RealU8(await subtle.decrypt({{ name: 'AES-GCM', iv }}, key, sealed)).join();
+        let exported = 'none';
+        try {{ await subtle.exportKey('raw', key); exported = 'EXPORTED'; }} catch (e) {{ exported = e.name; }}
+        const texts = noted();
+        let leaks = 0;
+        for (let i = 0; i < texts.length; i++) if (texts[i].indexOf(secret) !== -1) leaks++;
+        return [opened, key.type, key.extractable, key.usages.join(), JSON.stringify(key.algorithm), exported, received.list[0] === received.key ? 'same' : 'distinct', 'leaks=' + leaks].join('|');"#
+    );
+    assert_eq!(
+        run(&env, &body),
+        "1,2,3,4,5|secret|false|encrypt,decrypt|{\"name\":\"AES-GCM\",\"length\":256}|InvalidAccessError|same|leaks=0"
+    );
 }
 
 // Trusted Types: the same scenario in a realm nobody touched and in one a page rewrote first.

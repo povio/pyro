@@ -15,11 +15,18 @@ JSON.parse = function (text) { rawPush.call(seen, String(text)); return rawParse
 (async () => {
   const out = {};
   try {
+  try {
     out.high = JSON.stringify(await navigator.userAgentData.getHighEntropyValues(['architecture', 'bitness', 'model', 'platformVersion', 'uaFullVersion']));
   } catch (e) { out.high = e.name; }
   out.leak = seen.some((t) => /architecture|bitness|platformVersion|uaFullVersion/.test(t));
   try { await navigator.clipboard.writeText('r10'); out.write = 'resolved'; } catch (e) { out.write = e.name; }
   try { await navigator.clipboard.readText(); out.read = 'resolved'; } catch (e) { out.read = e.name; }
+  const text = document.createElement('p');
+  text.textContent = 'r10';
+  document.documentElement.appendChild(text);
+  getSelection().selectAllChildren(text);
+  out.copy = document.execCommand('copy');
+  } catch (e) { out.error = String(e && e.stack || e); }
   parent.postMessage(JSON.stringify([location.pathname, out]), '*');
 })();
 </script>"#;
@@ -44,8 +51,15 @@ fn a_cross_origin_frame_gets_only_what_its_permissions_policy_allows() {
     t.browser.set_loader(Some(loader));
     t.browser.navigate(page, NavigateOpts::address_bar("http://a.test/")).unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
-    while eval(&t, page, "String(msgs.length)") != "2" {
-        assert!(Instant::now() < deadline, "the frames did not answer: {}", eval(&t, page, "msgs.join(' ')"));
+    // (`msgs` exists once the embedding document's script ran: ask without assuming it did.)
+    let count = "typeof msgs === 'undefined' ? '-1' : String(msgs.length)";
+    while eval(&t, page, count) != "2" {
+        assert!(
+            Instant::now() < deadline,
+            "the frames did not answer: {} {:?}",
+            eval(&t, page, count),
+            t.browser.frames(page).iter().map(|f| (f.url.clone(), f.loaded)).collect::<Vec<_>>()
+        );
         let _ = t.run_until_idle(Some(Instant::now() + Duration::from_millis(500)));
     }
     let all = eval(&t, page, "msgs.join('\\n')");
@@ -61,5 +75,8 @@ fn a_cross_origin_frame_gets_only_what_its_permissions_policy_allows() {
     // The clipboard: a cross-origin frame without `allow` neither writes nor reads; with it, it writes (reading needs
     // the permission as well, which nothing granted).
     assert!(denied.contains("\"write\":\"NotAllowedError\"") && denied.contains("\"read\":\"NotAllowedError\""), "{denied}");
+    // `execCommand("copy")` reaches the same clipboard: the same policy applies.
+    assert!(denied.contains("\"copy\":false"), "{denied}");
+    assert!(allowed.contains("\"copy\":true"), "{allowed}");
     assert!(allowed.contains("\"write\":\"resolved\"") && allowed.contains("\"read\":\"NotAllowedError\""), "{allowed}");
 }

@@ -75,6 +75,7 @@
     'concat', 'padStart', 'padEnd', 'match', 'matchAll', 'search', 'localeCompare', 'normalize', 'repeat', 'at', 'toString',
     'valueOf', Symbol.iterator]);
   spyAll(String, ['fromCharCode', 'fromCodePoint', 'raw']);
+  spyAll(Array, ['isArray', 'from', 'of']);
   spyAll(JSON, ['parse', 'stringify']);
   spyAll(Promise, ['resolve', 'reject', 'all', 'allSettled', 'race', 'any', 'withResolvers']);
   spyAll(Promise.prototype, ['then', 'catch', 'finally']);
