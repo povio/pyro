@@ -312,11 +312,10 @@ fn entry_with_clock(report: &FetchReport, ms: impl Fn(Instant) -> f64) -> Resour
     e.content_encoding = r.content_encoding;
     if t.timing_allow_failed {
         // Opaque timing (Resource Timing "mark resource timing" / Fetch "create an opaque timing info"): the page
-        // learns neither how long a redirect took nor when a cross-origin service worker started, so the fetch
-        // starts at `startTime` (hiding the redirect hops' duration) and `workerStart` reads 0. SECURITY: these
-        // were the two values that still leaked cross-origin timing past the TAO check. Chrome does the same.
-        e.fetch_start = e.start;
-        e.worker_start = 0.0;
+        // learns not how long a redirect took, so the fetch starts at `startTime` (a visible `workerStart` of the
+        // page's own worker still comes first). SECURITY: `fetchStart` was the final hop's start, which leaked
+        // the redirect hops' duration past the TAO check. Chrome does the same.
+        e.fetch_start = e.start.max(e.worker_start);
         e.redirect_start = 0.0;
         e.redirect_end = 0.0;
         e.redirect_count = 0;
@@ -815,15 +814,14 @@ mod tests {
         assert_eq!(e.next_hop_protocol, "");
     }
 
-    /// A TAO failure behind redirect hops and a service worker hides how long the redirects took and when the
-    /// worker started: `fetchStart` is `startTime` and `workerStart` is 0 (Resource Timing, opaque timing info).
+    /// A TAO failure behind redirect hops hides how long the redirects took: `fetchStart` is `startTime`
+    /// (Resource Timing, opaque timing info).
     #[test]
-    fn timing_allow_failure_hides_redirect_duration_and_worker_start() {
+    fn timing_allow_failure_hides_redirect_duration() {
         let base = Instant::now();
         let at = |ms: u64| base + Duration::from_millis(ms);
         let timing = pyro_net::NetTiming {
             start: Some(at(10)),
-            worker_start: Some(at(12)),
             redirect_count: 1,
             redirect_end: Some(at(40)),
             fetch_start: Some(at(40)),
