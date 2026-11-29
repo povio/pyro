@@ -12,6 +12,11 @@ use pyro_net::*;
 
 /// Answers every request with an empty 200 and sends the request head it read (up to the blank line) to `heads`.
 fn start() -> (u16, mpsc::Receiver<Vec<u8>>) {
+    start_with(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+}
+
+/// As [`start`], answering with the bytes `response`.
+fn start_with(response: &'static [u8]) -> (u16, mpsc::Receiver<Vec<u8>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let (tx, rx) = mpsc::channel();
@@ -27,7 +32,7 @@ fn start() -> (u16, mpsc::Receiver<Vec<u8>>) {
                 head.push(byte[0]);
             }
             let _ = tx.send(head);
-            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            let _ = stream.write_all(response);
         }
     });
     (port, rx)
@@ -97,4 +102,52 @@ fn a_spelling_that_is_not_the_name_adds_nothing_to_the_head() {
     assert!(!String::from_utf8_lossy(&head).contains("Injected"), "{lines:?}");
     assert!(!String::from_utf8_lossy(&head).contains("X-ABSENT"), "{lines:?}");
     assert_eq!(lines.iter().filter(|l| l.starts_with("GET ")).count(), 1, "{lines:?}");
+}
+
+#[test]
+fn a_value_with_nul_cr_or_lf_is_never_written() {
+    for bad in [&b"a\r\nInjected: 1"[..], b"a\nInjected: 1", b"a\rb", b"a\0b", b"\n"] {
+        let (port, heads) = start();
+        let mut req = request(port);
+        // `HeaderValue::from_bytes` refuses these; the web API builds its values without it (Fetch allows the
+        // other control bytes), so the client must not rely on the type alone.
+        let value = unsafe { HeaderValue::from_maybe_shared_unchecked(Bytes::copy_from_slice(bad)) };
+        req.headers.insert(HeaderName::from_static("x-test"), value);
+        let err = run(req).expect_err("the request must fail");
+        assert!(err.contains("ERR_FAILED"), "{err}");
+        assert!(heads.recv_timeout(Duration::from_millis(300)).is_err(), "a request head was sent for {bad:?}");
+    }
+}
+
+#[test]
+fn other_control_bytes_in_a_value_still_go_out_as_they_are() {
+    // Fetch's "header value" allows every byte but NUL, CR and LF (fetch/api/headers/header-values).
+    let (port, heads) = start();
+    let mut req = request(port);
+    let value = unsafe { HeaderValue::from_maybe_shared_unchecked(Bytes::from_static(b"x\x01\x08\x7fx")) };
+    req.headers.insert(HeaderName::from_static("x-test"), value);
+    run(req).unwrap();
+    let head = heads.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(head.windows(b"X-Test: x\x01\x08\x7fx\r\n".len()).any(|w| w == b"X-Test: x\x01\x08\x7fx\r\n"), "{head:?}");
+}
+
+/// The response side of the same rule: Fetch's "header value" allows every byte but NUL, CR and LF, so one control
+/// byte is a header like any other, and a NUL is a network error (fetch/api/basic/header-value-null-byte,
+/// fetch/h1-parsing/resources-with-0x00-in-header). A bare CR or LF cannot make a second header either.
+#[test]
+fn a_response_header_value_with_nul_fails_the_request_and_other_control_bytes_do_not() {
+    let (port, _heads) = start_with(b"HTTP/1.1 200 OK\r\nX-Bad: a\0b\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    assert!(run(request(port)).is_err(), "a NUL in a response header is a network error");
+    let (port, _heads) = start_with(b"HTTP/1.1 200 OK\r\nX-Ctl: a\x01\x08\x7fb\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    let client = NetClient::new(NetConfig { shared_asset_cache: None, ..NetConfig::default() }).unwrap();
+    let (tx, rx) = mpsc::channel();
+    client.fetch(request(port), Box::new(move |ev| tx.send(ev).unwrap()));
+    let head = loop {
+        match rx.recv_timeout(Duration::from_secs(10)).expect("event") {
+            ResponseEvent::Response(h) => break h,
+            ResponseEvent::Failed(e) => panic!("{e}"),
+            _ => {}
+        }
+    };
+    assert_eq!(head.headers.get("x-ctl").map(|v| v.as_bytes()), Some(&b"a\x01\x08\x7fb"[..]));
 }

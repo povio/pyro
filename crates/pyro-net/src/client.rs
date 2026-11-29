@@ -1588,6 +1588,13 @@ fn http_client(
         .build(connector)
 }
 
+/// Whether a header value holds NUL, CR or LF, the bytes that end or corrupt a header line. A caller that
+/// builds a `HeaderValue` without `from_bytes`' check (Fetch's "header value" lets every other control byte
+/// through) must not reach the wire with one: see `Io::send` and the WebSocket handshake.
+pub(crate) fn has_line_break(headers: &HeaderMap) -> bool {
+    headers.values().any(|v| v.as_bytes().iter().any(|&b| matches!(b, 0 | b'\r' | b'\n')))
+}
+
 /// The map hyper's HTTP/1 writer reads (`vendor/hyper`, `hyper::ext::HeaderCaseMap`) to write a header
 /// name as the author spelled it. A spelling is taken only for a name that is in `headers` and only when
 /// it is that name in other ASCII letter case: a request head can then never gain a byte (no CR, LF, NUL,
@@ -2590,6 +2597,13 @@ impl Io {
             stripped = plain;
             &stripped
         };
+        // The one place every request's header map becomes bytes (fetch, XHR, navigation, a service worker's,
+        // a CDP override): hyper writes a `HeaderValue` as it is, and the web API builds some without
+        // `from_bytes`' check (Fetch lets every byte but NUL, CR and LF through). A line terminator or NUL
+        // here would split the request or inject a header, so the request fails whatever the caller did.
+        if has_line_break(&headers) {
+            return Err(SendError::Net(NetError::Other("request header value with NUL, CR or LF".into())));
+        }
         let case = header_case_map(&headers, spelled);
         let mut b = http::Request::builder().method(method).uri(url.as_str());
         if let Some(h) = b.headers_mut() {

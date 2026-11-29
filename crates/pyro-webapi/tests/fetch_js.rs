@@ -1200,5 +1200,14 @@ fn request_header_names_keep_the_authors_spelling() {
     let lines = wire("?c");
     assert!(lines.contains(&"x-test: t1, t2".to_owned()), "{lines:?}");
     assert!(lines.contains(&"content-TYPE: x/x".to_owned()), "{lines:?}");
+    // Values with NUL, CR and LF still throw at the API, before anything is sent.
+    assert_eq!(
+        env.eval("const bad=[]; for (const v of ['a\\0b','a\\nb','a\\rb']) { try { const q=new XMLHttpRequest(); q.open('GET','/x'); q.setRequestHeader('x-v',v); bad.push('sent') } catch(e) { bad.push(e.name) } } bad.join()"),
+        "SyntaxError,SyntaxError,SyntaxError"
+    );
+    env.eval("result='pending'; Promise.all(['a\\0b','a\\nb','a\\rb'].map(v => fetch('/json?bad',{headers:{'x-v':v}}).then(()=>'sent',e=>e.name))).then(r=>result=r.join())");
+    env.until("result!=='pending'");
+    assert_eq!(env.eval("result"), "TypeError,TypeError,TypeError");
+    assert!(!server.requests.lock().unwrap().iter().any(|(first, _, _)| first.contains("?bad")));
     let _ = server.release.send(());
 }
