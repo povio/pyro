@@ -558,7 +558,13 @@ impl StyleData {
     fn relevant(text: &str, name: &str) -> Option<String> {
         let relevant: Vec<Declaration> =
             parse_declarations(text).into_iter().filter(|d| declarations::overlaps(&d.name, name)).collect();
-        (!relevant.is_empty()).then(|| serialize_declarations(&relevant))
+        (!relevant.is_empty()).then(|| {
+            let mut block = serialize_declarations(&relevant);
+            // No `;` after the last declaration: a url, string or block left open at the end of the source
+            // (`background-image: url(foo`, valid at EOF) would swallow it and read as `url("foo;")`.
+            block.pop();
+            block
+        })
     }
     /// `getPropertyValue(name)`. Only the declarations that can change the
     /// answer are parsed.
