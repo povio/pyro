@@ -8,7 +8,8 @@ use std::sync::{Arc, Mutex};
 use pyro_js::{Deferred, JsResult, Persistent, RealmId, Scope, Value, WeakRealm};
 use rustc_hash::FxHashMap;
 
-use super::{buffer, operation_error, public_material};
+use super::{key_handle, operation_error, public_material};
+use crypto_bigint::zeroize::Zeroizing;
 
 type Work = Box<dyn FnOnce() + Send>;
 static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -77,7 +78,7 @@ fn finish(id: u64, public: Option<Vec<u8>>) {
         let bytes = public.ok_or_else(|| operation_error("Could not derive the public key"))?;
         let wrap =
             pending.wrap.get(&s).as_object().ok_or_else(|| operation_error("Public key packaging unavailable"))?;
-        wrap.call(None, &[buffer(&s, &bytes)?])
+        wrap.call(None, &[key_handle(&s, bytes)?])
     })();
     match result {
         Ok(value) => {
@@ -93,7 +94,7 @@ pub(super) fn request<'s>(
     s: &Scope<'s>,
     kind: String,
     curve: String,
-    material: Vec<u8>,
+    material: Zeroizing<Vec<u8>>,
     wrap: Value<'s>,
 ) -> JsResult<Value<'s>> {
     let page = crate::target::page_of(s)?;

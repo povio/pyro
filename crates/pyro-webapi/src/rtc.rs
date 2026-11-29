@@ -73,18 +73,21 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     // after page script ran, and the registry's callback frees a connection slot.
     let primitives = s.kept_value("rtc primitives").ok_or_else(|| JsError::type_error("WebRTC is not available in this realm"))?;
     native.set_atom("primitives", primitives)?;
-    // p256Generate(): "<private scalar hex>:<uncompressed public point hex>".
+    // The certificates' private keys are native key material (crypto_subtle.rs KeyHandle), never text: this script
+    // is made after page script ran, and a hex string of the scalar went through `split` and `parseInt` it could
+    // have replaced.
+    // p256Generate(): [private key material, "<uncompressed public point hex>"].
     let generate = s.function("p256Generate", |s, _, _| {
         let key = SecretKey::random(&mut rand_core::OsRng);
         let public = key.public_key().to_encoded_point(false);
         let secret = key.to_bytes();
-        Ok(s.string(&format!("{}:{}", to_hex(secret.as_slice()), to_hex(public.as_bytes()))))
+        Ok(s.array(&[crate::crypto_subtle::key_handle(s, secret.to_vec())?, s.string(&to_hex(public.as_bytes()))])?.value())
     })?;
     native.set_atom("p256Generate", generate.value())?;
-    // p256Sign(privateHex, messageHex): ECDSA over SHA-256, as r || s (64 bytes) in hex.
+    // p256Sign(private key material, messageHex): ECDSA over SHA-256, as r || s (64 bytes) in hex.
     let sign = s.function("p256Sign", |s, _, a| {
         let operation = |m: &str| JsError::dom("OperationError", m.to_string());
-        let secret = SecretKey::from_slice(&from_hex(&a.get(0).to_string()?)).map_err(|_| operation("Invalid EC private key"))?;
+        let secret = SecretKey::from_slice(&crate::crypto_subtle::clone_bytes(s, a.get(0))?).map_err(|_| operation("Invalid EC private key"))?;
         let signing = SigningKey::from_bytes(&secret.to_bytes()).map_err(|_| operation("Invalid EC private key"))?;
         let digest = Sha256::digest(from_hex(&a.get(1).to_string()?));
         let signature: Signature = signing
@@ -99,16 +102,16 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         Ok(s.string(&to_hex(digest.as_slice())))
     })?;
     native.set_atom("sha256", sha.value())?;
-    // rsaGenerate(bits): "<pkcs8 hex>:<spki hex>" of a new RSA key (the exponent is 65537).
+    // rsaGenerate(bits): [PKCS #8 key material, "<spki hex>"] of a new RSA key (the exponent is 65537).
     let rsa_generate = s.function("rsaGenerate", |s, _, a| {
         let bits = a.get(0).to_number()? as u32;
         let (private, public) = crate::crypto_subtle::rsa_certificate_key(bits)?;
-        Ok(s.string(&format!("{}:{}", to_hex(&private), to_hex(&public))))
+        Ok(s.array(&[crate::crypto_subtle::key_handle(s, private)?, s.string(&to_hex(&public))])?.value())
     })?;
     native.set_atom("rsaGenerate", rsa_generate.value())?;
-    // rsaSign(pkcs8Hex, messageHex): RSASSA-PKCS1-v1_5 / SHA-256 signature in hex.
+    // rsaSign(PKCS #8 key material, messageHex): RSASSA-PKCS1-v1_5 / SHA-256 signature in hex.
     let rsa_sign = s.function("rsaSign", |s, _, a| {
-        let signature = crate::crypto_subtle::rsa_certificate_sign(&from_hex(&a.get(0).to_string()?), &from_hex(&a.get(1).to_string()?))?;
+        let signature = crate::crypto_subtle::rsa_certificate_sign(&crate::crypto_subtle::clone_bytes(s, a.get(0))?, &from_hex(&a.get(1).to_string()?))?;
         Ok(s.string(&to_hex(&signature)))
     })?;
     native.set_atom("rsaSign", rsa_sign.value())?;

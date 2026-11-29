@@ -120,6 +120,15 @@ fn write(page: &PageDom, items: Vec<(String, String)>) {
 /// Copy, cut or paste as the user does it. Returns false when there was
 /// nothing it could act on (execCommand's result).
 pub(crate) fn run(page: &Rc<PageDom>, action: Action, origin: EditSource) -> bool {
+    // `execCommand("copy" | "cut" | "paste")` reaches the context's shared clipboard as `navigator.clipboard` does, so
+    // the same permissions policy applies (`clipboard-write` / `clipboard-read`, `self` by default: a cross-origin frame
+    // needs `allow`). The user's own keystrokes are not a script's.
+    if origin == EditSource::Script {
+        let feature = if matches!(action, Action::Paste | Action::PastePlain) { "clipboard-read" } else { "clipboard-write" };
+        if !crate::permissions_policy::feature_allowed(page, feature) {
+            return false;
+        }
+    }
     let doc = page.document();
     let src = source(page);
     let Some(target) = event_target(page, &src) else { return false };

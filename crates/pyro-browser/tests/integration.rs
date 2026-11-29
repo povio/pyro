@@ -6,6 +6,7 @@ mod bindings;
 mod cache_disabled;
 mod child_frame_network;
 mod child_frames;
+mod client_hints_clipboard_policy;
 mod constructable_stylesheets;
 mod context_close;
 mod csp_embedded;

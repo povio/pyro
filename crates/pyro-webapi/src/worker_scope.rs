@@ -2347,6 +2347,8 @@ fn install(s: &Scope<'_>, page: &Rc<PageDom>, global: &str) -> JsResult<()> {
     // that threw, its listeners before their microtasks.
     realm.set_exception_reporter(Some(crate::lifecycle::report_exception));
     let helpers = crate::install_helpers(s)?;
+    // The pristine intrinsics every lazily made module gets as its second argument (lazy_module.rs).
+    s.keep_value(crate::lazy_module::INTRINSICS, helpers.get_atom("intrinsics")?);
     crate::file::install(s, helpers.get_atom("blobParts")?)?;
     crate::encoding::install(s, helpers.get_atom("encoding")?)?;
     crate::headers::install(s, helpers.get_atom("headers")?)?;

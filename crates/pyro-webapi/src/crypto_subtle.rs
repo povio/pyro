@@ -1,10 +1,15 @@
 //! The native half of `crypto.subtle` beyond `digest`: byte-in, byte-out
 //! primitives that subtle.js (the WebIDL and Web Crypto algorithm steps, made
 //! on a realm's first SubtleCrypto call or `CryptoKey` read) calls through a
-//! `natives` object. Nothing here keeps state: key material lives in the
-//! script's CryptoKey objects as bytes (raw secret bytes; PKCS #8 / SPKI DER
-//! for EC and RSA keys; the 32 raw bytes for Ed25519 and X25519; the seed or encapsulation key for the KEMs), so a key is
-//! structured-cloned by copying those bytes.
+//! `natives` object. Key material is held here, in [`KeyHandle`] wrappers that
+//! subtle.js keeps in a CryptoKey's private slots and hands back to these
+//! primitives (raw secret bytes; PKCS #8 / SPKI DER for EC and RSA keys; the 32
+//! raw bytes for Ed25519 and X25519; the seed or encapsulation key for the
+//! KEMs): the bytes of a key never become a value script can observe, so a
+//! page that replaced `Uint8Array`, `Array.prototype` or `JSON.parse` before
+//! the first Web Crypto call learns nothing of a non-extractable key. A key is
+//! structured-cloned by sharing (same realm) or by moving its bytes across the
+//! realm boundary natively (crypto.rs `serialize_key`).
 //!
 //! Errors carry the Web Crypto exception names: DataError for key data that
 //! does not parse, OperationError for a failed operation.
@@ -18,6 +23,7 @@ use rsa::{PrivateKey as RsaPrivateKey, PublicKey as RsaPublicKey};
 use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha384, Sha512};
 use crypto_bigint::zeroize::Zeroizing;
+use std::rc::Rc;
 
 pub(crate) mod dbsc;
 mod hybrid;
@@ -45,6 +51,190 @@ fn bytes_arg(s: &Scope<'_>, v: Value<'_>) -> JsResult<Vec<u8>> {
 
 fn buffer<'s>(s: &Scope<'s>, bytes: &[u8]) -> JsResult<Value<'s>> {
     crate::encoding::array_buffer(s, bytes)
+}
+
+/// Key material held natively. A CryptoKey's bytes (secret bytes; PKCS #8 or SPKI DER for EC and RSA keys; the raw
+/// 32 bytes of Ed25519 and X25519; the seed or encapsulation key of the KEMs) live in one of these, behind a wrapper
+/// that no script can name: subtle.js keeps the wrapper in the key's private slots and hands it back to the natives
+/// below, so the bytes of a key, extractable or not, are never a value of the page's language (a typed array built by
+/// a constructor the page replaced, an array iterated through a replaced iterator, a JSON text parsed by a replaced
+/// `JSON.parse`). Only `reveal*` turn them into page-visible values, and subtle.js calls those for extractable keys
+/// and for the derived bits a caller asked for. The bytes are zeroed when the last reference goes.
+pub(crate) struct KeyHandle;
+
+impl pyro_js::JsClass for KeyHandle {
+    const NAME: &'static str = "KeyMaterial";
+    type Data = Rc<Zeroizing<Vec<u8>>>;
+    type Parent = pyro_js::NoParent;
+    fn define(def: &mut pyro_js::ClassDef<Self>) {
+        def.not_exposed();
+    }
+}
+
+pub(crate) fn register(engine: &pyro_js::Engine) {
+    engine.register::<KeyHandle>();
+}
+
+/// A new key material wrapper over `bytes`.
+pub(crate) fn key_handle<'s>(s: &Scope<'s>, bytes: Vec<u8>) -> JsResult<Value<'s>> {
+    Ok(s.wrap::<KeyHandle>(Rc::new(Zeroizing::new(bytes)), None)?.value())
+}
+
+/// The bytes of a key material wrapper; anything else (an object the page made, a buffer) is a TypeError.
+fn key_bytes(s: &Scope<'_>, v: Value<'_>) -> JsResult<Rc<Zeroizing<Vec<u8>>>> {
+    let key = s.unwrap::<KeyHandle>(v).ok_or_else(|| JsError::Type("expected key material".into()))?;
+    Ok(Rc::clone(&*key))
+}
+
+/// A copy of the bytes a key material wrapper holds, for the structured clone of a CryptoKey.
+pub(crate) fn clone_bytes(s: &Scope<'_>, v: Value<'_>) -> JsResult<Vec<u8>> {
+    Ok(key_bytes(s, v)?.to_vec())
+}
+
+/// The key material a wrapper of this realm holds, to hand to another realm of the same thread (immutable: shared).
+pub(crate) fn shared_material(s: &Scope<'_>, v: Value<'_>) -> JsResult<Rc<Zeroizing<Vec<u8>>>> {
+    key_bytes(s, v)
+}
+
+/// A wrapper in this realm over key material `shared_material` took from another.
+pub(crate) fn material_handle<'s>(s: &Scope<'s>, material: Rc<Zeroizing<Vec<u8>>>) -> JsResult<Value<'s>> {
+    Ok(s.wrap::<KeyHandle>(material, None)?.value())
+}
+
+/// Key material over the bytes of the Uint8Array `v` (a DataCloneError for anything else).
+pub(crate) fn key_from_uint8_array<'s>(s: &Scope<'s>, v: Value<'s>) -> JsResult<Value<'s>> {
+    let bad = || JsError::dom("DataCloneError", "Malformed CryptoKey");
+    let object = v.as_object().ok_or_else(bad)?;
+    let mut exception = std::ptr::null();
+    // SAFETY: `object` is a live object of this realm, rooted by the caller's frame.
+    let kind = unsafe {
+        pyro_js::sys::JSValueGetTypedArrayType(s.ctx(), object.as_raw() as pyro_js::sys::JSValueRef, &mut exception)
+    };
+    if !exception.is_null() || kind != pyro_js::sys::kJSTypedArrayTypeUint8Array {
+        return Err(bad());
+    }
+    key_handle(s, bytes_arg(s, v)?)
+}
+
+/// The bytes of argument `v` of a native: a key material wrapper's, else a BufferSource's (what the page passed).
+fn bytes_or_key(s: &Scope<'_>, v: Value<'_>) -> JsResult<Vec<u8>> {
+    match s.unwrap::<KeyHandle>(v) {
+        Some(key) => Ok(key.to_vec()),
+        None => bytes_arg(s, v),
+    }
+}
+
+/// A native result as the caller asked for it: the output of a derivation as a key material wrapper when `keep`
+/// (the bytes become a key and never reach script), else an ArrayBuffer (a result the caller receives).
+fn emit<'s>(s: &Scope<'s>, bytes: Vec<u8>, keep: Value<'_>) -> JsResult<Value<'s>> {
+    if keep.to_bool() {
+        key_handle(s, bytes)
+    } else {
+        buffer(s, &bytes)
+    }
+}
+
+/// The first `bits` bits of `bytes` (all of them for no length), the unused low bits of the last byte zeroed.
+fn truncated(bytes: &[u8], bits: Value<'_>) -> JsResult<Vec<u8>> {
+    if bits.is_null() || bits.is_undefined() {
+        return truncate_bits(bytes, None);
+    }
+    truncate_bits(bytes, Some(u32_arg(bits)? as usize))
+}
+
+fn truncate_bits(bytes: &[u8], bits: Option<usize>) -> JsResult<Vec<u8>> {
+    let Some(bits) = bits else { return Ok(bytes.to_vec()) };
+    if bits > bytes.len() * 8 {
+        return Err(operation_error("The length is larger than the derived secret"));
+    }
+    let mut out = bytes[..bits.div_ceil(8)].to_vec();
+    if bits % 8 != 0 {
+        let last = out.len() - 1;
+        out[last] &= 0xffu8 << (8 - bits % 8);
+    }
+    Ok(out)
+}
+
+/// A JWK `k` member as `atob` reads it once the URL alphabet is mapped back: no padding, unused trailing bits dropped.
+fn unb64_forgiving(text: &str) -> JsResult<Vec<u8>> {
+    use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig};
+    use base64::engine::DecodePaddingMode;
+    const ENGINE: GeneralPurpose = GeneralPurpose::new(
+        &base64::alphabet::URL_SAFE,
+        GeneralPurposeConfig::new()
+            .with_decode_allow_trailing_bits(true)
+            .with_decode_padding_mode(DecodePaddingMode::RequireNone),
+    );
+    ENGINE.decode(text).map_err(|_| data_error("The JWK member is not valid base64url"))
+}
+
+/// A JSON value as `ToString` makes it (the JWK members of an unwrapped key are converted as `jsonWebKey` converts them).
+fn json_to_string(v: &serde_json::Value) -> String {
+    use serde_json::Value as J;
+    match v {
+        J::String(s) => s.clone(),
+        J::Null => "null".into(),
+        J::Bool(b) => b.to_string(),
+        J::Number(n) => match n.as_f64() {
+            Some(f) if f.fract() == 0.0 && f.abs() < 1e21 => format!("{}", f as i128),
+            Some(f) => f.to_string(),
+            None => n.to_string(),
+        },
+        J::Array(items) => items.iter().map(|i| if i.is_null() { String::new() } else { json_to_string(i) }).collect::<Vec<_>>().join(","),
+        J::Object(_) => "[object Object]".into(),
+    }
+}
+
+/// The JWK members whose text is key material: an unwrapped key's stay native (a wrapper over the member's text,
+/// decoded when a key is made from it, as a string would be).
+const SECRET_JWK_MEMBERS: [&str; 8] = ["d", "dp", "dq", "k", "p", "priv", "q", "qi"];
+const JWK_MEMBERS: [&str; 20] = [
+    "alg", "crv", "d", "dp", "dq", "e", "ext", "k", "key_ops", "kty", "n", "oth", "p", "priv", "pub", "q", "qi", "use", "x", "y",
+];
+
+/// `parseJwk(bytes or key material)`: the JsonWebKey a wrapped key's plaintext holds, as the object subtle.js's
+/// `jsonWebKey` makes of a page's: strings for the members, a boolean `ext`, an array of strings `key_ops`, `oth`
+/// only as present. The members that are key material are wrappers, never strings.
+fn parse_jwk<'s>(s: &Scope<'s>, source: Value<'s>) -> JsResult<Value<'s>> {
+    let bytes = Zeroizing::new(bytes_or_key(s, source)?);
+    // TextDecoder('utf-8', {fatal: true}) drops one leading byte order mark.
+    let text: &[u8] = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF][..]).unwrap_or(&bytes[..]);
+    let not_jwk = || data_error("The unwrapped key is not a JSON Web Key");
+    let parsed: serde_json::Value = serde_json::from_slice(text).map_err(|_| not_jwk())?;
+    let members = parsed.as_object().ok_or_else(not_jwk)?;
+    if !members.contains_key("kty") {
+        return Err(not_jwk());
+    }
+    let out = s.object();
+    // No prototype: nothing the page put on Object.prototype is reached when subtle.js looks a member up.
+    out.set_prototype(s.null());
+    for name in JWK_MEMBERS {
+        let Some(value) = members.get(name) else { continue };
+        let converted = match name {
+            "ext" => s.boolean(match value {
+                serde_json::Value::Null => false,
+                serde_json::Value::Bool(b) => *b,
+                serde_json::Value::Number(n) => n.as_f64().is_some_and(|f| f != 0.0 && !f.is_nan()),
+                serde_json::Value::String(t) => !t.is_empty(),
+                _ => true,
+            }),
+            "oth" => s.boolean(true),
+            "key_ops" => {
+                let items: Vec<String> = match value {
+                    serde_json::Value::Array(list) => list.iter().map(|i| if i.is_null() { "null".into() } else { json_to_string(i) }).collect(),
+                    _ => return Err(JsError::Type("The provided value cannot be converted to a sequence.".into())),
+                };
+                let values: Vec<Value<'s>> = items.iter().map(|i| s.string(i)).collect();
+                s.array(&values)?.value()
+            }
+            name if SECRET_JWK_MEMBERS.contains(&name) => {
+                key_handle(s, json_to_string(value).into_bytes())?
+            }
+            _ => s.string(&json_to_string(value)),
+        };
+        out.set(name, converted)?;
+    }
+    Ok(out.value())
 }
 
 fn str_arg(v: Value<'_>) -> JsResult<String> {
@@ -579,13 +769,14 @@ fn rsa_public(der: &[u8]) -> JsResult<RsaPublicKey> {
 
 // ----- The natives object --------------------------------------------------
 
-/// An `importKey` result for subtle.js: `[type, material, modulusLength,
-/// publicExponent]`, the last two for RSA only.
+/// An `importKey` result for subtle.js: `[type, key material, modulusLength,
+/// publicExponent]`, the last two for RSA only. The material is a wrapper; the public exponent is public data, a
+/// Uint8Array the realm made.
 fn imported<'s>(s: &Scope<'s>, private: bool, material: &[u8], rsa: Option<&RsaPublicKey>) -> JsResult<Value<'s>> {
-    let mut items = vec![s.string(if private { "private" } else { "public" }), buffer(s, material)?];
+    let mut items = vec![s.string(if private { "private" } else { "public" }), key_handle(s, material.to_vec())?];
     if let Some(key) = rsa {
         items.push(s.number(key.bits() as f64));
-        items.push(buffer(s, &key.e_bytes())?);
+        items.push(crate::encoding::uint8_array(s, &key.e_bytes())?);
     }
     Ok(s.array(&items)?.value())
 }
@@ -595,14 +786,17 @@ fn strings<'s>(s: &Scope<'s>, parts: &[&[u8]]) -> JsResult<Value<'s>> {
     Ok(s.array(&items)?.value())
 }
 
-/// JWK members as subtle.js passes them: an array of strings or undefined.
-fn jwk_parts(v: Value<'_>, count: u32) -> JsResult<Vec<Option<Vec<u8>>>> {
+/// JWK members as subtle.js passes them: an array of strings (the page's) or key material wrappers (an unwrapped
+/// key's members) or undefined.
+fn jwk_parts(s: &Scope<'_>, v: Value<'_>, count: u32) -> JsResult<Vec<Option<Vec<u8>>>> {
     let array = v.as_object().ok_or_else(|| JsError::Type("expected JWK members".into()))?;
     (0..count)
         .map(|i| {
             let item = array.get_index(i)?;
             if item.is_undefined() {
                 Ok(None)
+            } else if let Some(key) = s.unwrap::<KeyHandle>(item) {
+                unb64(&String::from_utf8_lossy(&key)).map(Some)
             } else {
                 unb64(&str_arg(item)?).map(Some)
             }
@@ -620,11 +814,11 @@ fn required(part: &Option<Vec<u8>>, name: &str) -> JsResult<Vec<u8>> {
 /// [pub, priv] for the KEMs, [n, e, d, p, q, dp, dq, qi] for RSA).
 fn import_asym<'s>(s: &Scope<'s>, kind: &str, curve: &str, format: &str, data: Value<'s>) -> JsResult<Value<'s>> {
     match (kind, format) {
-        ("EC", "pkcs8") => imported(s, true, &on_curve!(curve, import_pkcs8(&bytes_arg(s, data)?))?, None),
-        ("EC", "spki") => imported(s, false, &on_curve!(curve, import_spki(&bytes_arg(s, data)?))?, None),
-        ("EC", "raw") => imported(s, false, &on_curve!(curve, import_raw(&bytes_arg(s, data)?))?, None),
+        ("EC", "pkcs8") => imported(s, true, &on_curve!(curve, import_pkcs8(&bytes_or_key(s, data)?))?, None),
+        ("EC", "spki") => imported(s, false, &on_curve!(curve, import_spki(&bytes_or_key(s, data)?))?, None),
+        ("EC", "raw") => imported(s, false, &on_curve!(curve, import_raw(&bytes_or_key(s, data)?))?, None),
         ("EC", "jwk") => {
-            let parts = jwk_parts(data, 3)?;
+            let parts = jwk_parts(s, data, 3)?;
             let x = required(&parts[1], "x")?;
             let y = required(&parts[2], "y")?;
             match &parts[0] {
@@ -632,15 +826,15 @@ fn import_asym<'s>(s: &Scope<'s>, kind: &str, curve: &str, format: &str, data: V
                 None => imported(s, false, &on_curve!(curve, import_jwk_public(&x, &y))?, None),
             }
         }
-        ("Ed25519" | "X25519", "pkcs8") => imported(s, true, &okp_import_pkcs8(kind, &bytes_arg(s, data)?)?, None),
-        ("Ed25519" | "X25519", "spki") => imported(s, false, &okp_import_spki(kind, &bytes_arg(s, data)?)?, None),
+        ("Ed25519" | "X25519", "pkcs8") => imported(s, true, &okp_import_pkcs8(kind, &bytes_or_key(s, data)?)?, None),
+        ("Ed25519" | "X25519", "spki") => imported(s, false, &okp_import_spki(kind, &bytes_or_key(s, data)?)?, None),
         ("Ed25519" | "X25519", "raw") => {
-            let key = bytes_arg(s, data)?;
+            let key = bytes_or_key(s, data)?;
             okp_check_public(kind, &key)?;
             imported(s, false, &key, None)
         }
         ("Ed25519" | "X25519", "jwk") => {
-            let parts = jwk_parts(data, 2)?;
+            let parts = jwk_parts(s, data, 2)?;
             let x = required(&parts[1], "x")?;
             okp_check_public(kind, &x)?;
             match &parts[0] {
@@ -655,7 +849,7 @@ fn import_asym<'s>(s: &Scope<'s>, kind: &str, curve: &str, format: &str, data: V
         }
         // The AKP JWK: `data` is `[pub, priv]`. A private key's `pub` must be the one its seed generates.
         ("KEM", "jwk") => {
-            let parts = jwk_parts(data, 2)?;
+            let parts = jwk_parts(s, data, 2)?;
             let public = required(&parts[0], "pub")?;
             match &parts[1] {
                 Some(seed) => {
@@ -672,19 +866,19 @@ fn import_asym<'s>(s: &Scope<'s>, kind: &str, curve: &str, format: &str, data: V
             }
         }
         ("KEM", _) => {
-            let (private, material) = kem_import(curve, format, &bytes_arg(s, data)?)?;
+            let (private, material) = kem_import(curve, format, &bytes_or_key(s, data)?)?;
             imported(s, private, &material, None)
         }
         ("RSA", "pkcs8") => {
-            let key = rsa_private(&bytes_arg(s, data)?)?;
+            let key = rsa_private(&bytes_or_key(s, data)?)?;
             imported(s, true, &key.to_pkcs8()?, Some(key.public()))
         }
         ("RSA", "spki") => {
-            let key = rsa_public(&bytes_arg(s, data)?)?;
+            let key = rsa_public(&bytes_or_key(s, data)?)?;
             imported(s, false, &key.to_spki()?, Some(&key))
         }
         ("RSA", "jwk") => {
-            let p = jwk_parts(data, 8)?;
+            let p = jwk_parts(s, data, 8)?;
             let n = required(&p[0], "n")?;
             let e = required(&p[1], "e")?;
             match &p[2] {
@@ -751,7 +945,7 @@ fn export_asym<'s>(
 }
 
 /// `generateAsym(kind, curve, modulusLength, publicExponent)`:
-/// `[private material, public material, modulusLength?, publicExponent?]`.
+/// `[private key material, public key material]`, wrappers.
 fn generate_asym<'s>(s: &Scope<'s>, kind: &str, curve: &str, bits: u32, exponent: &[u8]) -> JsResult<Value<'s>> {
     let (private, public) = match kind {
         "EC" => on_curve!(curve, generate())?,
@@ -772,7 +966,7 @@ fn generate_asym<'s>(s: &Scope<'s>, kind: &str, curve: &str, bits: u32, exponent
         }
         _ => return Err(JsError::dom("NotSupportedError", "Unsupported algorithm")),
     };
-    Ok(s.array(&[buffer(s, &private)?, buffer(s, &public)?])?.value())
+    Ok(s.array(&[key_handle(s, private)?, key_handle(s, public)?])?.value())
 }
 
 /// RSA-OAEP: encrypt with an SPKI key or decrypt with a PKCS #8 key.
@@ -905,14 +1099,40 @@ pub(crate) fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
             n.set($name, s.function($name, |$s, _this, $a| $body)?.value())?;
         };
     }
-    native!("random", |s, a| {
+    // ----- key material: made and read natively; see KeyHandle ------------------------------------
+    // randomKey(bytes) -> key material of that many random bytes.
+    native!("randomKey", |s, a| {
         let mut bytes = vec![0u8; u32_arg(a.get(0))? as usize];
         getrandom::fill(&mut bytes).map_err(|e| operation_error(e.to_string()))?;
-        buffer(s, &bytes)
+        key_handle(s, bytes)
     });
+    // keyFromBase64(text) -> key material of a JWK member's bytes (DataError when it is not base64url).
+    // (An unwrapped key's member is key material holding the member's text.)
+    native!("keyFromBase64", |s, a| {
+        let text = match s.unwrap::<KeyHandle>(a.get(0)) {
+            Some(held) => String::from_utf8_lossy(&held).into_owned(),
+            None => str_arg(a.get(0))?,
+        };
+        key_handle(s, unb64_forgiving(&text)?)
+    });
+    native!("isKey", |s, a| Ok(s.boolean(s.unwrap::<KeyHandle>(a.get(0)).is_some())));
+    // keyFromUint8Array(view) -> key material over a Uint8Array's bytes (a key restored from a clone, or the page's
+    // key data copied by subtle.js), else a DataCloneError.
+    native!("keyFromUint8Array", |s, a| key_from_uint8_array(s, a.get(0)));
+    native!("keyLength", |s, a| Ok(s.number(key_bytes(s, a.get(0))?.len() as f64)));
+    // reveal(key, bits?) -> an ArrayBuffer of the key's bytes (the first `bits` bits when given). Called for an
+    // extractable key and for the bits of a derivation the caller asked for.
+    native!("reveal", |s, a| buffer(s, &truncated(&key_bytes(s, a.get(0))?, a.get(1))?));
+    native!("revealBase64", |s, a| Ok(s.string(&b64(&key_bytes(s, a.get(0))?))));
+    // truncate(key, bits) -> key material of the first `bits` bits.
+    native!("truncate", |s, a| key_handle(s, truncated(&key_bytes(s, a.get(0))?, a.get(1))?));
+    native!("utf8Encode", |s, a| buffer(s, crate::util::dom_string(a.get(0))?.as_bytes()));
+    // parseJwk(key material or bytes) -> the JsonWebKey a wrapped key's plaintext holds (see parse_jwk).
+    native!("parseJwk", |s, a| parse_jwk(s, a.get(0)));
     native!("digest", |s, a| buffer(s, &Hash::parse(a.get(0))?.digest(&bytes_arg(s, a.get(1))?)));
     // keccak(name, data, outputBytes, first, second, domain[, signature]): SHA-3, cSHAKE, TurboSHAKE,
-    // KangarooTwelve and KMAC (keccak.rs). With a signature it is KMAC verification: a boolean.
+    // KangarooTwelve and KMAC (keccak.rs). With a signature it is KMAC verification: a boolean. KMAC's `first` is
+    // its key (key material), the other algorithms' a byte string.
     native!("keccak", |s, a| {
         let name = str_arg(a.get(0))?;
         let data = bytes_arg(s, a.get(1))?;
@@ -921,7 +1141,8 @@ pub(crate) fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         if length > 1 << 24 {
             return Err(operation_error("The output length is too large"));
         }
-        let (first, second) = (bytes_arg(s, a.get(3))?, bytes_arg(s, a.get(4))?);
+        let first = if name.starts_with("KMAC") { key_bytes(s, a.get(3))?.to_vec() } else { bytes_arg(s, a.get(3))? };
+        let second = bytes_arg(s, a.get(4))?;
         let domain = u32_arg(a.get(5))? as u8;
         let out = keccak::compute(&name, &data, length, &first, &second, domain)
             .ok_or_else(|| JsError::dom("NotSupportedError", format!("Unrecognized algorithm '{name}'")))?;
@@ -933,16 +1154,19 @@ pub(crate) fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     });
     native!("hmac", |s, a| {
         let hash = Hash::parse(a.get(0))?;
-        let (key, data) = (bytes_arg(s, a.get(1))?, bytes_arg(s, a.get(2))?);
+        let key = key_bytes(s, a.get(1))?;
+        let data = bytes_arg(s, a.get(2))?;
         if a.get(3).is_undefined() {
             buffer(s, &hmac(hash, &key, &data))
         } else {
             Ok(s.boolean(hmac_verify(hash, &key, &data, &bytes_arg(s, a.get(3))?)))
         }
     });
+    // The ciphers: (encrypt, key material, iv, data, [additional data, tag bytes,] keep). `keep`: the plaintext
+    // becomes a key (unwrapKey) and stays native.
     native!("chacha20Poly1305", |s, a| {
         use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
-        let key = UnboundKey::new(&CHACHA20_POLY1305, &bytes_arg(s, a.get(1))?)
+        let key = UnboundKey::new(&CHACHA20_POLY1305, &key_bytes(s, a.get(1))?)
             .map_err(|_| operation_error("ChaCha20-Poly1305 requires a 256-bit key"))?;
         // Web Crypto supplies the caller's IV for each operation.
         let nonce = Nonce::try_assume_unique_for_key(&bytes_arg(s, a.get(2))?)
@@ -953,75 +1177,77 @@ pub(crate) fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         if a.get(0).to_bool() {
             key.seal_in_place_append_tag(nonce, aad, &mut bytes)
                 .map_err(|_| operation_error("ChaCha20-Poly1305 encryption failed"))?;
-            buffer(s, &bytes)
+            emit(s, bytes, a.get(5))
         } else {
             let plaintext = key.open_in_place(nonce, aad, &mut bytes)
-                .map_err(|_| operation_error("ChaCha20-Poly1305 decryption failed"))?;
-            buffer(s, plaintext)
+                .map_err(|_| operation_error("ChaCha20-Poly1305 decryption failed"))?
+                .to_vec();
+            emit(s, plaintext, a.get(5))
         }
     });
     native!("aesCbc", |s, a| {
         let out =
-            aes_cbc(a.get(0).to_bool(), &bytes_arg(s, a.get(1))?, &bytes_arg(s, a.get(2))?, &bytes_arg(s, a.get(3))?)?;
-        buffer(s, &out)
+            aes_cbc(a.get(0).to_bool(), &key_bytes(s, a.get(1))?, &bytes_arg(s, a.get(2))?, &bytes_arg(s, a.get(3))?)?;
+        emit(s, out, a.get(4))
     });
     native!("aesCtr", |s, a| {
         let out =
-            aes_ctr(&bytes_arg(s, a.get(0))?, &bytes_arg(s, a.get(1))?, u32_arg(a.get(2))?, &bytes_arg(s, a.get(3))?)?;
-        buffer(s, &out)
+            aes_ctr(&key_bytes(s, a.get(0))?, &bytes_arg(s, a.get(1))?, u32_arg(a.get(2))?, &bytes_arg(s, a.get(3))?)?;
+        emit(s, out, a.get(4))
     });
     native!("aesGcm", |s, a| {
         let out = aes_gcm(
             a.get(0).to_bool(),
-            &bytes_arg(s, a.get(1))?,
+            &key_bytes(s, a.get(1))?,
             &bytes_arg(s, a.get(2))?,
             &bytes_arg(s, a.get(3))?,
             &bytes_arg(s, a.get(4))?,
             u32_arg(a.get(5))? as usize,
         )?;
-        buffer(s, &out)
+        emit(s, out, a.get(6))
     });
     native!("aesOcb", |s, a| {
         let out = ocb::ocb(
-            &Aes::new(&bytes_arg(s, a.get(1))?)?,
+            &Aes::new(&key_bytes(s, a.get(1))?)?,
             a.get(0).to_bool(),
             &bytes_arg(s, a.get(2))?,
             &bytes_arg(s, a.get(4))?,
             &bytes_arg(s, a.get(3))?,
             u32_arg(a.get(5))? as usize,
         )?;
-        buffer(s, &out)
+        emit(s, out, a.get(6))
     });
-    native!("aesKw", |s, a| buffer(
-        s,
-        &aes_kw(a.get(0).to_bool(), &bytes_arg(s, a.get(1))?, &bytes_arg(s, a.get(2))?)?
-    ));
+    native!("aesKw", |s, a| {
+        let out = aes_kw(a.get(0).to_bool(), &key_bytes(s, a.get(1))?, &bytes_arg(s, a.get(2))?)?;
+        emit(s, out, a.get(3))
+    });
+    // pbkdf2(hash, password key, salt, iterations, bytes, keep) and hkdf(hash, key, salt, info, bytes, keep).
     native!("pbkdf2", |s, a| {
         let out = pbkdf2(
             Hash::parse(a.get(0))?,
-            &bytes_arg(s, a.get(1))?,
+            &key_bytes(s, a.get(1))?,
             &bytes_arg(s, a.get(2))?,
             u32_arg(a.get(3))?,
             u32_arg(a.get(4))? as usize,
         );
-        buffer(s, &out)
+        emit(s, out, a.get(5))
     });
     native!("hkdf", |s, a| {
         let out = hkdf(
             Hash::parse(a.get(0))?,
-            &bytes_arg(s, a.get(1))?,
+            &key_bytes(s, a.get(1))?,
             &bytes_arg(s, a.get(2))?,
             &bytes_arg(s, a.get(3))?,
             u32_arg(a.get(4))? as usize,
         )?;
-        buffer(s, &out)
+        emit(s, out, a.get(5))
     });
     native!("importAsym", |s, a| {
         import_asym(s, &str_arg(a.get(0))?, &str_arg(a.get(1))?, &str_arg(a.get(2))?, a.get(3))
     });
     native!("exportAsym", |s, a| {
         let private = str_arg(a.get(2))? == "private";
-        export_asym(s, &str_arg(a.get(0))?, &str_arg(a.get(1))?, private, &str_arg(a.get(3))?, &bytes_arg(s, a.get(4))?)
+        export_asym(s, &str_arg(a.get(0))?, &str_arg(a.get(1))?, private, &str_arg(a.get(3))?, &key_bytes(s, a.get(4))?)
     });
     native!("supportsRsaGeneration", |s, a| {
         let bits = u32_arg(a.get(0))?;
@@ -1044,7 +1270,7 @@ pub(crate) fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         Ok(promise)
     });
     native!("publicOf", |s, a| public_key::request(
-        s, str_arg(a.get(0))?, str_arg(a.get(1))?, bytes_arg(s, a.get(2))?, a.get(3)
+        s, str_arg(a.get(0))?, str_arg(a.get(1))?, Zeroizing::new(key_bytes(s, a.get(2))?.to_vec()), a.get(3)
     ));
     native!("generateAsym", |s, a| {
         let exponent = if a.get(3).is_undefined() { Vec::new() } else { bytes_arg(s, a.get(3))? };
@@ -1057,7 +1283,7 @@ pub(crate) fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
             &str_arg(a.get(1))?,
             hash,
             u32_arg(a.get(3))? as usize,
-            &bytes_arg(s, a.get(4))?,
+            &key_bytes(s, a.get(4))?,
             &bytes_arg(s, a.get(5))?,
         )?;
         buffer(s, &out)
@@ -1069,7 +1295,7 @@ pub(crate) fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
             &str_arg(a.get(1))?,
             hash,
             u32_arg(a.get(3))? as usize,
-            &bytes_arg(s, a.get(4))?,
+            &key_bytes(s, a.get(4))?,
             &bytes_arg(s, a.get(5))?,
             &bytes_arg(s, a.get(6))?,
         )?;
@@ -1080,21 +1306,22 @@ pub(crate) fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
             a.get(0).to_bool(),
             Hash::parse(a.get(1))?,
             &bytes_arg(s, a.get(2))?,
-            &bytes_arg(s, a.get(3))?,
+            &key_bytes(s, a.get(3))?,
             &bytes_arg(s, a.get(4))?,
         )?;
-        buffer(s, &out)
+        emit(s, out, a.get(5))
     });
-    // kemEncapsulate(name, public) -> [ciphertext, shared key]; kemDecapsulate(name, private, ciphertext) -> shared key.
+    // kemEncapsulate(name, public key) -> [ciphertext, shared key material]; kemDecapsulate(name, private key,
+    // ciphertext, keep) -> the shared key (material when `keep`, else an ArrayBuffer).
     native!("kemEncapsulate", |s, a| {
         let name = str_arg(a.get(0))?;
-        let public = bytes_arg(s, a.get(1))?;
+        let public = key_bytes(s, a.get(1))?;
         let (shared, ciphertext) =
             if hybrid::is_hybrid(&name) { hybrid::encapsulate(&name, &public)? } else { mlkem::encapsulate(&name, &public)? };
-        Ok(s.array(&[buffer(s, &ciphertext)?, buffer(s, &shared)?])?.value())
+        Ok(s.array(&[buffer(s, &ciphertext)?, key_handle(s, shared.to_vec())?])?.value())
     });
     native!("kemDecapsulate", |s, a| {
-        let private = Zeroizing::new(bytes_arg(s, a.get(1))?);
+        let private = key_bytes(s, a.get(1))?;
         let name = str_arg(a.get(0))?;
         let ciphertext = bytes_arg(s, a.get(2))?;
         let shared = if hybrid::is_hybrid(&name) {
@@ -1102,12 +1329,13 @@ pub(crate) fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         } else {
             mlkem::decapsulate(&name, &private, &ciphertext)?
         };
-        buffer(s, &shared)
+        emit(s, shared.to_vec(), a.get(3))
     });
+    // deriveAsym(kind, curve, private key, peer public key) -> the shared secret as key material.
     native!("deriveAsym", |s, a| {
         let out =
-            derive_asym(&str_arg(a.get(0))?, &str_arg(a.get(1))?, &bytes_arg(s, a.get(2))?, &bytes_arg(s, a.get(3))?)?;
-        buffer(s, &out)
+            derive_asym(&str_arg(a.get(0))?, &str_arg(a.get(1))?, &key_bytes(s, a.get(2))?, &key_bytes(s, a.get(3))?)?;
+        key_handle(s, out)
     });
     Ok(n)
 }
@@ -1118,6 +1346,41 @@ mod tests {
 
     fn hex(text: &str) -> Vec<u8> {
         (0..text.len()).step_by(2).map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap()).collect()
+    }
+
+    #[test]
+    fn truncation_keeps_whole_bytes_and_clears_the_unused_low_bits() {
+        assert_eq!(truncate_bits(&[0xff, 0xff], None).unwrap(), vec![0xff, 0xff]);
+        assert_eq!(truncate_bits(&[0xff, 0xff], Some(9)).unwrap(), vec![0xff, 0x80]);
+        assert_eq!(truncate_bits(&[0xff, 0xff], Some(8)).unwrap(), vec![0xff]);
+        assert_eq!(truncate_bits(&[0xff, 0xff], Some(0)).unwrap(), Vec::<u8>::new());
+        assert_eq!(truncate_bits(&[0xff, 0xff], Some(16)).unwrap(), vec![0xff, 0xff]);
+        assert!(truncate_bits(&[0xff], Some(9)).is_err());
+    }
+
+    #[test]
+    fn a_jwk_member_decodes_as_atob_reads_base64url() {
+        assert_eq!(unb64_forgiving("AQID").unwrap(), vec![1, 2, 3]);
+        assert_eq!(unb64_forgiving("AQI").unwrap(), vec![1, 2]);
+        assert_eq!(unb64_forgiving("").unwrap(), Vec::<u8>::new());
+        // Unused trailing bits are dropped, not an error; the URL alphabet only; no padding; no odd length.
+        assert_eq!(unb64_forgiving("AR").unwrap(), vec![1]);
+        assert_eq!(unb64_forgiving("-_8").unwrap(), vec![0xfb, 0xff]);
+        for bad in ["AQ==", "AQ=", "A", "AQ+/", "AQ/_", " AQID", "AQI D", "AQ\nID"] {
+            assert!(unb64_forgiving(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn json_members_convert_as_to_string_does() {
+        let text = |v: serde_json::Value| json_to_string(&v);
+        assert_eq!(text(serde_json::json!("abc")), "abc");
+        assert_eq!(text(serde_json::json!(null)), "null");
+        assert_eq!(text(serde_json::json!(true)), "true");
+        assert_eq!(text(serde_json::json!(1)), "1");
+        assert_eq!(text(serde_json::json!(1.5)), "1.5");
+        assert_eq!(text(serde_json::json!([1, null, "a"])), "1,,a");
+        assert_eq!(text(serde_json::json!({"k": "v"})), "[object Object]");
     }
 
     #[test]

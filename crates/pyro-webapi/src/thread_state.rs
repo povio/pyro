@@ -107,6 +107,7 @@ pub const STATICS: &[&str] = &[
     "structured_clone::WIRE_CANVASES",
     "structured_clone::WIRE_CODECS",
     "structured_clone::WIRE_HANDLES",
+    "structured_clone::WIRE_KEYS",
     "target::WATCHED",
     "usb::ROUTES",
     "view_transition::LIVE_OUTBOUND",

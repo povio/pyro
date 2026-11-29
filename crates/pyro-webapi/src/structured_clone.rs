@@ -557,6 +557,8 @@ pub struct WireMessage {
     codecs: Vec<CodecResource>,
     /// The FileSystemHandles it holds (shared locators of the same entries).
     handles: Vec<crate::opfs::Handle>,
+    /// The key bytes of the CryptoKeys it holds. They never are a value of script: the wire's tree holds an index.
+    keys: Vec<crate::crypto::WireKey>,
 }
 
 impl WireMessage {
@@ -571,6 +573,7 @@ impl WireMessage {
             canvases: Vec::new(),
             codecs: Vec::new(),
             handles: Vec::new(),
+            keys: Vec::new(),
         }
     }
     #[cfg(test)]
@@ -583,6 +586,7 @@ impl WireMessage {
             + self.buffers.iter().map(Vec::len).sum::<usize>()
             + self.blobs.iter().map(bytes::Bytes::len).sum::<usize>()
             + self.codecs.iter().map(CodecResource::byte_length).sum::<usize>()
+            + self.keys.iter().map(crate::crypto::WireKey::len).sum::<usize>()
             + 64 * (1 + self.ports.len() + self.canvases.len() + self.codecs.len() + self.handles.len())
     }
     /// The pipe sides it carries.
@@ -612,6 +616,23 @@ thread_local! {
     /// As `WIRE_BLOBS`, for FileSystemHandles.
     static WIRE_HANDLES: std::cell::RefCell<Vec<crate::opfs::Handle>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// As `WIRE_BLOBS`, for the bytes of CryptoKeys: moved natively, so no script (the wire's own, which runs after
+    /// page script may have replaced `Object.keys`, `Array.isArray`...) ever holds them.
+    static WIRE_KEYS: std::cell::RefCell<Vec<crate::crypto::WireKey>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Takes the CryptoKey `key` into the message being encoded; the index to put in the wire's tree.
+pub(crate) fn wire_push_key(key: crate::crypto::WireKey) -> usize {
+    WIRE_KEYS.with_borrow_mut(|keys| {
+        keys.push(key);
+        keys.len() - 1
+    })
+}
+
+/// Key `index` of the message being decoded.
+pub(crate) fn wire_key(index: usize) -> Option<crate::crypto::WireKey> {
+    WIRE_KEYS.with_borrow(|keys| keys.get(index).cloned())
 }
 
 /// `host` of worker_wire.js.
@@ -833,8 +854,10 @@ fn encode<'s>(
     let saved_canvases = WIRE_CANVASES.with(|c| c.take());
     let saved_codecs = WIRE_CODECS.with(|c| c.take());
     let saved_handles = WIRE_HANDLES.with(|h| h.take());
+    let saved_keys = WIRE_KEYS.with(|k| k.take());
     let pair = encode.call(None, &[clone, value, options, s.boolean(for_storage)]);
     let handles = WIRE_HANDLES.with(|h| h.replace(saved_handles));
+    let keys = WIRE_KEYS.with(|k| k.replace(saved_keys));
     let codecs = WIRE_CODECS.with(|c| c.replace(saved_codecs));
     let blobs = WIRE_BLOBS.with(|b| b.replace(saved));
     let canvases = WIRE_CANVASES.with(|c| c.replace(saved_canvases));
@@ -868,7 +891,7 @@ fn encode<'s>(
         ports.push(crate::message_channel::export_port(s, port)?);
     }
     let listed_ports = (pair.get_index(3)?.to_number()? as usize).min(ports.len());
-    Ok(WireMessage { text, buffers, blobs, ports, listed_ports, canvases, codecs, handles })
+    Ok(WireMessage { text, buffers, blobs, ports, listed_ports, canvases, codecs, handles, keys })
 }
 
 /// StructuredDeserialize into `s`'s realm.
@@ -902,7 +925,9 @@ pub(crate) fn decode_with_ports<'s>(
         let saved_canvases = WIRE_CANVASES.with(|c| c.replace(message.canvases.clone()));
         let saved_codecs = WIRE_CODECS.with(|c| c.replace(message.codecs.clone()));
         let saved_handles = WIRE_HANDLES.with(|h| h.replace(message.handles.clone()));
+        let saved_keys = WIRE_KEYS.with(|k| k.replace(message.keys.clone()));
         let result = decode.call(None, &[s.string(&message.text), list.value(), ports]);
+        WIRE_KEYS.with(|k| *k.borrow_mut() = saved_keys);
         WIRE_HANDLES.with(|h| *h.borrow_mut() = saved_handles);
         WIRE_CODECS.with(|c| *c.borrow_mut() = saved_codecs);
         WIRE_BLOBS.with(|b| *b.borrow_mut() = saved);
@@ -964,6 +989,9 @@ pub(crate) fn thread_leftover() -> Option<&'static str> {
     }
     if WIRE_CANVASES.with(|c| !c.borrow().is_empty()) {
         return Some("structured_clone::WIRE_CANVASES");
+    }
+    if WIRE_KEYS.with_borrow(|keys| !keys.is_empty()) {
+        return Some("structured_clone::WIRE_KEYS");
     }
     if WIRE_HANDLES.with_borrow(|handles| !handles.is_empty()) {
         return Some("structured_clone::WIRE_HANDLES");
