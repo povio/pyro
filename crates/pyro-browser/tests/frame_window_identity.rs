@@ -383,8 +383,8 @@ fn a_hot_loop_on_the_kept_window_does_not_cache_the_old_target() {
     frame_with_window(&mut rig, Some(&format!("{a}/s")));
     // Enough iterations to compile the loop and cache what it reads, with the frame on the embedder's origin.
     rig.eval(
-        "globalThis.hot = () => { let n = 0; for (let i = 0; i < 200000; i++) { if (w0.document !== undefined && w0.sExpando === 1) n++; } return n; }; \
-         globalThis.hotName = () => { let n = 0; for (let i = 0; i < 200000; i++) { try { if (w0.secretExpando === 42) n++; } catch (e) { } } return n; }; 0",
+        "globalThis.hot = function hotRead() { let n = 0; for (let i = 0; i < 200000; i++) { if (w0.document !== undefined && w0.sExpando === 1) n++; } return n; }; \
+         globalThis.hotName = function hotNamed() { let n = 0; for (let i = 0; i < 200000; i++) { try { if (w0.secretExpando === 42) n++; } catch (e) { } } return n; }; 0",
     );
     assert_eq!(rig.eval("hot()"), "200000");
     rig.frame_goes(&format!("f.src = '{b}/x'; 0"), &format!("{b}/x"));
