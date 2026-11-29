@@ -4695,8 +4695,12 @@ impl Browser {
         };
         let src_url = match info.src.as_deref() {
             Some(s) => {
-                // `<base href>` aware; the inline-script URL stays `base`.
-                let resolved = {
+                // `<base href>` aware; the inline-script URL stays `base`. HTML prepare step 31.3: a `src` that is
+                // the empty string is no URL at all (it would resolve to the document's own): `error` in a
+                // task, nothing fetched and no inline text run (as `prepare_inserted_script`'s path).
+                let resolved = if s.is_empty() {
+                    None
+                } else {
                     let dom = element.dom.borrow();
                     resolve_url(node_base_str(&dom, node).unwrap_or(&base), s)
                 };
