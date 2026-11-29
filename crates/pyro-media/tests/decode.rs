@@ -300,3 +300,127 @@ fn packet_h264_starts_at_a_recovery_point_but_not_at_a_plain_non_idr_picture() {
     assert!(!packets.is_key(&plain));
     assert!(packets.decoder().unwrap().decode(&plain, 8).is_err(), "no recovery point: nothing to start from");
 }
+
+/// The `frames-h264.mp4` access units as Annex B (parameter sets in front of each key one), in decode order, with
+/// their key flag: the second stream the recovery point tests mix in (64x48, one IDR, then P and B pictures).
+#[cfg(feature = "h264")]
+fn frames_annex_b() -> (Vec<(Vec<u8>, bool)>, String) {
+    let data = fixture("frames-h264.mp4");
+    let track = video::demux::video_track(&data).unwrap();
+    let video::Codec::H264 { length_size, parameter_sets } = track.codec else { panic!("H.264 fixture") };
+    let pos = data.windows(4).position(|p| p == b"avcC").unwrap();
+    let config = &data[pos + 4..];
+    let codec = format!("avc1.{:02X}{:02X}{:02X}", config[1], config[2], config[3]);
+    let units = track
+        .samples
+        .iter()
+        .map(|s| {
+            let mut sample = &data[s.offset..s.offset + s.size];
+            let mut unit = if s.key { parameter_sets.clone() } else { Vec::new() };
+            while !sample.is_empty() {
+                let (prefix, body) = sample.split_at(length_size);
+                let len = prefix.iter().fold(0usize, |v, &b| (v << 8) | b as usize);
+                unit.extend_from_slice(&[0, 0, 0, 1]);
+                unit.extend_from_slice(&body[..len]);
+                sample = &body[len..];
+            }
+            (unit, s.key)
+        })
+        .collect();
+    (units, codec)
+}
+
+/// The decoded bytes of every picture `units` produce through a fresh decoder (errors as `Err`).
+#[cfg(feature = "h264")]
+fn decode_all(config: &video::PacketConfig, units: &[&[u8]]) -> Result<Vec<Vec<u8>>, String> {
+    let mut decoder = config.decoder().unwrap();
+    let mut pictures = Vec::new();
+    for (i, unit) in units.iter().enumerate() {
+        pictures.extend(decoder.decode(unit, i as u64)?);
+    }
+    pictures.extend(decoder.flush()?);
+    Ok(pictures
+        .into_iter()
+        .map(|p| match p.pixels {
+            pyro_media::video::PacketPixels::Rgba(b) | pyro_media::video::PacketPixels::I420LimitedBt709(b) => b,
+        })
+        .collect())
+}
+
+/// Concealment, which lets a stream be entered at a recovery point, is off again at the next IDR picture: a picture
+/// that lost its references (here the pictures between the IDR and it were skipped: a frame_num gap) is an error as
+/// it is for any decoder, instead of a concealed frame.
+#[cfg(feature = "h264")]
+#[test]
+fn packet_h264_reports_reference_loss_again_after_the_idr_that_ends_recovery() {
+    let recovery = fixture("h264-recovery-point.annexb");
+    let (units, codec) = frames_annex_b();
+    let packets = video::PacketConfig::parse(&codec, None).unwrap();
+    // The last reference picture, far from the IDR in decode order.
+    let last = units.iter().rposition(|(_, key)| !key).unwrap();
+    assert!(last >= 3, "the fixture has pictures between its IDR and its last one");
+    let mut decoder = packets.decoder().unwrap();
+    decoder.decode(&recovery, 1).expect("recovery point start");
+    decoder.decode(&units[0].0, 2).expect("the IDR picture");
+    let after = decoder.decode(&units[last].0, 3);
+    // A decoder that never concealed says the same.
+    let mut plain = packets.decoder().unwrap();
+    plain.decode(&units[0].0, 2).expect("the IDR picture");
+    let expected = plain.decode(&units[last].0, 3);
+    assert_eq!(after.is_err(), expected.is_err(), "after the IDR the decoder behaves like a fresh one");
+    assert!(after.is_err(), "a frame_num gap is reference loss: {:?}", after.map(|f| f.len()));
+}
+
+/// A first access unit that is a P/B picture with a (forged) recovery point SEI decodes to the same bytes every time,
+/// whatever another decoder decoded before: concealment uses the decoder's own grey/own data, never a stale buffer,
+/// and what a victim stream showed does not come out.
+#[cfg(feature = "h264")]
+#[test]
+fn packet_h264_forged_recovery_point_on_a_delta_picture_is_deterministic_and_leaks_nothing() {
+    let (units, codec) = frames_annex_b();
+    let packets = video::PacketConfig::parse(&codec, None).unwrap();
+    let first_delta = units.iter().position(|(_, key)| !key).unwrap();
+    let mut forged = units[0].0.clone(); // the parameter sets (and the IDR picture, cut below)
+    // Keep SPS and PPS only (the first two NAL units), cut the IDR picture.
+    let parameter_sets_end = forged.windows(4).enumerate().filter(|(_, w)| *w == [0, 0, 0, 1]).nth(2).map(|(i, _)| i).unwrap();
+    forged.truncate(parameter_sets_end);
+    forged.extend_from_slice(&[0, 0, 0, 1, 0x06, 0x06, 0x01, 0xC4, 0x80]);
+    forged.extend_from_slice(&units[first_delta].0);
+    assert!(packets.is_key(&forged), "the forged recovery point makes it a random access point");
+    let first = decode_all(&packets, &[&forged]).expect("decodes (concealed)");
+    // Another decoder decodes the victim stream first, and is still alive while the forged one runs.
+    let mut victim = packets.decoder().unwrap();
+    let mut victim_frames = victim.decode(&units[0].0, 9).unwrap();
+    victim_frames.extend(victim.flush().unwrap());
+    let again = decode_all(&packets, &[&forged]).expect("decodes again");
+    assert_eq!(first, again, "two fresh decoders give the same bytes");
+    assert_eq!(first.len(), 1);
+    let pyro_media::video::PacketPixels::Rgba(victim_rgba) = &victim_frames[0].pixels else { panic!("RGBA") };
+    assert_ne!(&first[0], victim_rgba, "nothing of the other decoder's picture");
+    // Its reference is the decoder's own (grey, 128) buffer plus what the picture itself codes, so every pixel is a
+    // function of the stream alone: the same bytes in two decoders, shown above, and nothing else to read.
+}
+
+/// The SEI scanner works on RBSP bytes: emulation prevention bytes are removed first. A recovery point message that
+/// follows an `00 00 03 00` (two empty messages) is found; a message of another type whose payload only looks like
+/// payload type 6 through the unstripped prevention byte is not.
+#[cfg(feature = "h264")]
+#[test]
+fn packet_h264_sei_scan_removes_emulation_prevention_bytes() {
+    let unit = fixture("h264-recovery-point.annexb");
+    let packets = video::PacketConfig::parse("avc1.64000b", None).unwrap();
+    // The fixture: SPS, PPS, the recovery point SEI (00 00 01 06 06 01 c4 80 at 39), then the slices.
+    let sei_at = unit.windows(8).position(|w| w == [0, 0, 1, 0x06, 0x06, 0x01, 0xc4, 0x80]).unwrap();
+    let (head, slices) = (&unit[..sei_at], &unit[sei_at + 8..]);
+    let with = |sei: &[u8]| {
+        let mut out = head.to_vec();
+        out.extend_from_slice(&[0, 0, 1]);
+        out.extend_from_slice(sei);
+        out.extend_from_slice(slices);
+        out
+    };
+    // RBSP 00 00 00 00 | 06 01 c4 | 80: empty type-0 messages, then a recovery point. Coded with a prevention byte.
+    assert!(packets.is_key(&with(&[0x06, 0x00, 0x00, 0x03, 0x00, 0x00, 0x06, 0x01, 0xC4, 0x80])), "a real recovery point behind a prevention byte");
+    // RBSP 00 00 00 06 aa bb cc dd ee ff | 80: one type-0 message of 6 bytes; unstripped it reads as 00 00, 03 00, 06 .. = type 6.
+    assert!(!packets.is_key(&with(&[0x06, 0x00, 0x00, 0x03, 0x00, 0x06, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x80])), "no recovery point");
+}

@@ -233,7 +233,10 @@ impl PacketConfig {
 /// True when an SEI NAL unit (header byte included) carries a recovery point message
 /// (payloadType 6, ISO/IEC 14496-10 7.3.2.3.1). Malformed lengths read as "no".
 pub(super) fn sei_recovery_point(nal: &[u8]) -> bool {
-    let mut rest = nal.get(1..).unwrap_or_default();
+    // The payload type and size bytes are RBSP bytes: the emulation prevention bytes (00 00 03) of the NAL unit
+    // are not part of them (7.4.1), or one in the first bytes shifts every later read.
+    let rbsp = remove_emulation_prevention(nal.get(1..).unwrap_or_default());
+    let mut rest = &rbsp[..];
     // The last byte of the RBSP is the trailing-bits 0x80.
     while rest.len() > 1 {
         let mut kind = 0usize;
@@ -255,6 +258,24 @@ pub(super) fn sei_recovery_point(nal: &[u8]) -> bool {
         rest = tail;
     }
     false
+}
+
+/// A NAL unit's payload without its emulation prevention bytes: the 03 of every 00 00 03.
+fn remove_emulation_prevention(data: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    if !data.windows(3).any(|w| w == [0, 0, 3]) {
+        return std::borrow::Cow::Borrowed(data);
+    }
+    let mut out = Vec::with_capacity(data.len());
+    let mut zeros = 0;
+    for &b in data {
+        if zeros >= 2 && b == 3 {
+            zeros = 0;
+            continue;
+        }
+        zeros = if b == 0 { zeros + 1 } else { 0 };
+        out.push(b);
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 // ISO/IEC 14496-10 Annex B: the three-byte start-code prefix may be
