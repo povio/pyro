@@ -139,6 +139,15 @@ pub(crate) enum SwUp {
         /// Counted against the worker's budget until delivered or dropped.
         queued: crate::service_worker_scope::Queued,
     },
+    /// `postMessage` of a `ServiceWorker` object in the worker's own `registration`: to another
+    /// version of that registration.
+    PostToVersion {
+        target: u64,
+        message: WireMessage,
+        /// The sender's origin key (the event's origin).
+        origin_key: String,
+        queued: crate::service_worker_scope::Queued,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -538,10 +547,10 @@ impl Version {
         }
     }
 
+    /// The worker's realm learns the state with the registration's next snapshot
+    /// ([`Registration::notify_versions`]), which every caller sends right after.
     fn set_state(&self, state: State) {
         self.state.set(state);
-        let name = state.name();
-        self.run(move |s, _| crate::service_worker_scope::set_state(s, name));
     }
 
     fn json(&self) -> String {
@@ -643,7 +652,19 @@ impl Registration {
         self.notify_clients(false);
     }
 
+    /// Each running version's own `self.registration` (installing/waiting/active, and `updatefound`
+    /// when a new worker starts installing): the same snapshot the client pages get.
+    fn notify_versions(&self, update_found: bool) {
+        let json = self.json(false);
+        for slot in [&self.installing, &self.waiting, &self.active] {
+            let Some(version) = slot.borrow().clone() else { continue };
+            let json = json.clone();
+            version.run(move |s, _| crate::service_worker_scope::registration_state(s, &json, update_found));
+        }
+    }
+
     fn notify_clients(self: &Rc<Self>, update_found: bool) {
+        self.notify_versions(update_found);
         let Some(context) = self.context.upgrade() else { return };
         for client in context.service_workers.live_clients() {
             let Some(page) = client.page.upgrade() else { continue };
@@ -1101,6 +1122,9 @@ pub(crate) fn deliver(version: u64, up: SwUp) {
             version.run(move |s, _| crate::service_worker_scope::reply(s, id, result));
         }
         SwUp::PostToClient { client, message, queued } => post_to_client(&version, &client, message, queued),
+        SwUp::PostToVersion { target, message, origin_key, queued } => {
+            post_to_version(&version, target, message, &origin_key, queued)
+        }
         SwUp::CancelFetch(key) => version.run(move |s, _| crate::service_worker_scope::fetch_cancelled(s, key)),
         SwUp::PreloadDone(key) => version.run(move |s, _| crate::service_worker_scope::preload_ready(s, key)),
     }
@@ -1250,8 +1274,24 @@ fn query(version: &Rc<Version>, kind: QueryKind) -> Result<String, (String, Stri
             })
             .unwrap_or_else(|| "null".to_owned())),
         QueryKind::Unregister => Ok(unregister(&registration).to_string()),
-        // A worker's own update() changes nothing: its script is what it runs.
-        QueryKind::Update => Ok(String::new()),
+        // The Update algorithm for the registration, started by one of its workers. Ignored while a
+        // job is under way (the registering job's own script evaluation, an earlier update). The job
+        // fetches on the network of the document that registered the worker, which a worker has no
+        // other way to reach; with that document gone nothing is fetched.
+        QueryKind::Update => {
+            // Update step 5: the installing worker itself may not.
+            if version.state.get() == State::Installing {
+                return reply_error("InvalidStateError", "Failed to update a ServiceWorker: The installing worker cannot update.");
+            }
+            if !registration.updating.get() {
+                let page = version.owner.upgrade().filter(|p| !p.is_disposed());
+                let newest = registration.newest().and_then(|v| pyro_net::Url::parse(&v.script_url).ok());
+                if let (Some(page), Some(url)) = (page, newest) {
+                    update(&page, &registration, url, Settle { page: Weak::new(), id: 0, realm: None });
+                }
+            }
+            Ok(String::new())
+        }
         QueryKind::Preload { op, value } => preload_op(&registration, &op, &value),
     }
 }
@@ -1314,6 +1354,32 @@ fn post_to_client(
             Ok(object) => call(s, glue, "message", &[s.string(&json), object.value()]),
             Err(error) => s.report_exception(&error),
         }
+    });
+}
+
+/// A worker's `registration.waiting.postMessage(...)`: delivered to that version's realm as an
+/// `ExtendableMessageEvent` whose `source` is the sender's `ServiceWorker`. Only a version of the
+/// sender's own registration is reachable (its `registration` object lists no other), and a
+/// redundant one is gone.
+fn post_to_version(
+    from: &Rc<Version>,
+    target: u64,
+    message: WireMessage,
+    origin_key: &str,
+    queued: crate::service_worker_scope::Queued,
+) {
+    let Some(target) = VERSIONS.with(|v| v.borrow().get(&target).and_then(Weak::upgrade)) else { return };
+    let same = match (from.registration.upgrade(), target.registration.upgrade()) {
+        (Some(a), Some(b)) => Rc::ptr_eq(&a, &b),
+        _ => false,
+    };
+    if !same || target.state.get() == State::Redundant {
+        return;
+    }
+    let (source, origin_key) = (format!("{{\"worker\":{}}}", from.json()), origin_key.to_owned());
+    target.run(move |s, _page| {
+        drop(queued);
+        crate::service_worker_scope::message(s, &message, Some(&source), &origin_key);
     });
 }
 
@@ -1479,8 +1545,9 @@ struct Settle {
     page: Weak<PageDom>,
     id: u64,
     /// The realm whose module made the promise: an isolated world's calls
-    /// settle there, not in the main world.
-    realm: WeakRealm,
+    /// settle there, not in the main world. None: nobody waits for the answer (a worker's own
+    /// `update()`, which its realm answers at once).
+    realm: Option<WeakRealm>,
 }
 
 impl Settle {
@@ -1491,7 +1558,7 @@ impl Settle {
         let weak = Rc::downgrade(&page);
         page.post_task(Box::new(move || {
             let Some(page) = weak.upgrade().filter(|p| !p.is_disposed()) else { return };
-            let Some(realm) = realm.upgrade() else { return };
+            let Some(realm) = realm.and_then(|realm| realm.upgrade()) else { return };
             let Ok(s) = realm.scope() else { return };
             let Some(glue) = existing(&s, &page).ok().flatten() else { return };
             settle(&s, glue, id, result);
@@ -1638,7 +1705,7 @@ fn register(
             format!("{prefix}: Service workers cannot start in a prepared template."),
         ));
     }
-    let settle = Settle { page: Rc::downgrade(page), id, realm: s.realm().downgrade() };
+    let settle = Settle { page: Rc::downgrade(page), id, realm: Some(s.realm().downgrade()) };
     let context = page.context_services();
     let registry = &context.service_workers;
     let scope = scope_url.to_string();
@@ -1994,6 +2061,7 @@ fn start_version(
         update_via_cache: registration.update_via_cache.clone(),
         csp_enforce: csp.0,
         csp_report_only: csp.1,
+        registration_state: registration.json(false),
     };
     let start = WorkerStart::for_service(
         id,
@@ -2196,7 +2264,7 @@ fn module<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Object<'s>> {
             }
             url.to_string()
         };
-        let settle = Settle { page: Rc::downgrade(&page), id, realm: s.realm().downgrade() };
+        let settle = Settle { page: Rc::downgrade(&page), id, realm: Some(s.realm().downgrade()) };
         match page.context_services().service_workers.matching(&url, client.partition.as_deref(), client.site) {
             Some(registration) => settle.registration(&registration),
             None => settle.done(Ok("{\"reg\":null}".into())),
@@ -2222,7 +2290,7 @@ fn module<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Object<'s>> {
             out.push_str(&registration.json(mine.as_ref().is_some_and(|m| Rc::ptr_eq(m, registration))));
         }
         out.push_str("]}");
-        Settle { page: Rc::downgrade(&page), id, realm: s.realm().downgrade() }.done(Ok(out));
+        Settle { page: Rc::downgrade(&page), id, realm: Some(s.realm().downgrade()) }.done(Ok(out));
         Ok(s.undefined())
     })?;
     native.set_atom("getRegistrations", f.value())?;
@@ -2232,7 +2300,7 @@ fn module<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Object<'s>> {
         let id = a.get(0).to_number()? as u64;
         let registration = same_origin_registration(&page, a.get(1).to_number()? as u64);
         let done = registration.is_some_and(|r| unregister(&r));
-        Settle { page: Rc::downgrade(&page), id, realm: s.realm().downgrade() }.done(Ok(format!("{{\"value\":{done}}}")));
+        Settle { page: Rc::downgrade(&page), id, realm: Some(s.realm().downgrade()) }.done(Ok(format!("{{\"value\":{done}}}")));
         Ok(s.undefined())
     })?;
     native.set_atom("unregister", f.value())?;
@@ -2240,7 +2308,7 @@ fn module<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Object<'s>> {
         let page = crate::target::page_of(s)?;
         not_fully_active(&page, "update a ServiceWorkerRegistration")?;
         let id = a.get(0).to_number()? as u64;
-        let settle = Settle { page: Rc::downgrade(&page), id, realm: s.realm().downgrade() };
+        let settle = Settle { page: Rc::downgrade(&page), id, realm: Some(s.realm().downgrade()) };
         let registration = same_origin_registration(&page, a.get(1).to_number()? as u64);
         let Some(registration) = registration.filter(|r| !r.uninstalling.get()) else {
             settle.done(reply_error(
@@ -2262,7 +2330,7 @@ fn module<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Object<'s>> {
     let f = s.function("preload", |s, _, a| {
         let page = crate::target::page_of(s)?;
         let id = a.get(0).to_number()? as u64;
-        let settle = Settle { page: Rc::downgrade(&page), id, realm: s.realm().downgrade() };
+        let settle = Settle { page: Rc::downgrade(&page), id, realm: Some(s.realm().downgrade()) };
         let op = a.get(2).to_string()?;
         let value = if a.get(3).is_undefined() { String::new() } else { a.get(3).to_string()? };
         let registration = same_origin_registration(&page, a.get(1).to_number()? as u64).filter(|r| !r.uninstalling.get());

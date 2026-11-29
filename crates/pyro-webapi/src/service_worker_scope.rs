@@ -48,6 +48,9 @@ pub(crate) struct ServiceStart {
     /// object's CSP list": a service worker does not inherit its registrant's).
     pub(crate) csp_enforce: String,
     pub(crate) csp_report_only: String,
+    /// The registration's snapshot (`Registration::json`) when the version started: what
+    /// `self.registration` shows while the script evaluates.
+    pub(crate) registration_state: String,
 }
 
 /// A request a controlled client made, on its way through the worker.
@@ -345,6 +348,30 @@ pub(crate) fn install(s: &Scope<'_>, start: &ServiceStart, poster: RemotePoster,
         Ok(s.number(id as f64))
     })?;
     native.set_atom("query", query.value())?;
+    // `postToVersion(versionId, message, options)`: another version of the registration, through the
+    // browser thread, with the same upward budget as `postToClient`.
+    let (p, budget) = (poster.clone(), shared.clone());
+    let post_version = s.function("postToVersion", move |s, _, a| {
+        let target = a.get(0).to_number()? as u64;
+        let options = crate::structured_clone::transfer_options(s, a.opt(2))?;
+        let message = crate::structured_clone::encode_message(s, a.get(1), options)?;
+        let origin_key = crate::target::page_of(s)?.origin_key();
+        let size = message.size();
+        loop {
+            if budget.closing.load(Ordering::Acquire) {
+                return Ok(s.undefined());
+            }
+            let queued = budget.up_bytes.load(Ordering::Acquire);
+            if queued == 0 || queued.saturating_add(size) <= MAX_QUEUED_BYTES {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let queued = Queued::new(budget.clone(), size);
+        up(&p, SwUp::PostToVersion { target, message, origin_key, queued });
+        Ok(s.undefined())
+    })?;
+    native.set_atom("postToVersion", post_version.value())?;
     let p = poster.clone();
     let post = s.function("postToClient", move |s, _, a| {
         let client = a.get(0).to_string()?;
@@ -551,6 +578,7 @@ pub(crate) fn install(s: &Scope<'_>, start: &ServiceStart, poster: RemotePoster,
     info.set_atom("updateViaCache", s.string(&start.update_via_cache))?;
     info.set_atom("registrationId", s.number(start.registration as f64))?;
     info.set_atom("versionId", s.number(start.version as f64))?;
+    info.set_atom("registration", s.string(&start.registration_state))?;
     let roots = (Persistent::new(s, native.value()), Persistent::new(s, info.value()));
     let factory =
         s.eval(include_str!("service_worker_scope.js"), Some("pyro://internal/service-worker-scope.js"), 1)?;
@@ -824,8 +852,10 @@ pub(crate) fn cookie_change(s: &Scope<'_>, page: &Rc<PageDom>, changes: &[pyro_n
     }
 }
 
-pub(crate) fn set_state(s: &Scope<'_>, state: &str) {
-    call(s, "state", &[s.string(state)]);
+/// The registration's new snapshot (see `Registration::notify_versions`): this realm's
+/// `self.registration` slots, the `statechange` of the workers that moved, and `updatefound`.
+pub(crate) fn registration_state(s: &Scope<'_>, json: &str, update_found: bool) {
+    call(s, "registrationState", &[s.string(json), s.boolean(update_found)]);
 }
 
 pub(crate) fn lifecycle(s: &Scope<'_>, kind: Lifecycle) {
