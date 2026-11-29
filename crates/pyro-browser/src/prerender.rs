@@ -193,6 +193,9 @@ struct Entry {
     tab: TabFingerprint,
     /// The COOP of each response of the prerender's redirect chain.
     coop: Vec<crate::loader::CoopResponse>,
+    /// The prerender's page asked to navigate away (or to another origin) and its discard is queued
+    /// (`prerender_discard_later`): the entry may not be claimed in the meantime.
+    doomed: bool,
 }
 
 /// Counters a test can assert (never wall-clock).
@@ -417,6 +420,7 @@ impl Browser {
             cookies,
             tab: tab_state.2.clone(),
             coop: Vec::new(),
+            doomed: false,
         });
         let opts = NavigateOpts {
             post: None,
@@ -613,6 +617,7 @@ impl Browser {
                 && initiator == Some(page.page)
                 && e.initiator_url == source
                 && e.nvs.equivalent(&e.url, &target)
+                && !e.doomed
                 && committed(b, e)
         };
         let at = self
@@ -705,7 +710,14 @@ impl Browser {
     /// Discards the prerender whose page is `page` in a task of its own: the navigation that
     /// asks for it may have been made by script of that very page, whose realms must not be
     /// disposed under it.
+    ///
+    /// The entry is marked at once: until that task runs a claim could still take the page (a
+    /// committed document with a navigation of its own on the way, or one that asked for another
+    /// origin), and activate a tab onto something that is leaving.
     fn prerender_discard_later(&mut self, page: PageId) {
+        if let Some(entry) = self.prerenders.entries.iter_mut().find(|e| e.page == page) {
+            entry.doomed = true;
+        }
         self.sched.post(pyro_runtime::TaskSource::Navigation, move |b| {
             if let Some(id) = b.prerenders.entries.iter().find(|e| e.page == page).map(|e| e.id) {
                 b.prerender_discard(id);

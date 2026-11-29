@@ -183,3 +183,21 @@ fn a_prerender_with_an_isolating_opener_policy_is_not_activated() {
     assert_eq!(t.browser.pages.len(), 1);
     assert_eq!(eval(&t, tab, "location.href"), "https://app.test/next");
 }
+
+#[test]
+fn a_prerender_that_asked_to_leave_cannot_be_claimed_before_its_discard_runs() {
+    let (mut t, _events, tab) = setup();
+    eval(&t, tab, RULE);
+    settle(&mut t);
+    let hidden = t.browser.pages.iter().map(|p| p.id).find(|id| *id != tab).unwrap();
+    // Both navigations are queued before either runs: the prerendered page's own (its gate marks the
+    // entry and queues the discard) and the initiator's to the prerendered URL, which runs before that
+    // discard did.
+    eval(&t, hidden, "location.href = 'https://app.test/other'; 'ok'");
+    eval(&t, tab, "location.href = 'https://app.test/next'; 'ok'");
+    settle(&mut t);
+    let stats = t.browser.prerender_stats();
+    assert_eq!((stats.started, stats.activated, stats.discarded), (1, 0, 1));
+    assert_eq!(t.browser.pages.len(), 1);
+    assert_eq!(eval(&t, tab, "[document.prerendering, location.href].join()"), "false,https://app.test/next");
+}
