@@ -977,6 +977,13 @@ impl FrameHost {
             },
             None => kept.entries.push(KeptProxy { key: key.clone(), proxy: own()?, shielded: false, handed: Default::default() }),
         }
+        // Without the chain call (patch 0041) nothing can stand behind a proxy: the proxies of other origins are let
+        // go still reaching the document they last reached (a holder of one reads the old document it was
+        // entitled to, never this one), and the frame has the proxy of this origin only.
+        if !Realm::can_set_global_chain() {
+            kept.entries.retain(|e| e.key == key);
+            return Ok(());
+        }
         // Every other proxy that still reaches a document of this frame is retargeted before the new
         // document runs anything: a proxy of the origin the frame left now reaches the shield.
         let mut at = 0;

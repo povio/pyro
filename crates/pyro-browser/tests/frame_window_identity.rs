@@ -460,3 +460,30 @@ fn a_form_submission_and_history_traversal_follow_the_same_window() {
     assert!(probed.contains("text=S-OLD-TEX"), "{probed}");
     assert_eq!(rig.eval("String(w0 === f.contentWindow)"), "true");
 }
+
+#[test]
+fn a_shielded_window_has_the_cross_origin_properties_and_does_nothing_of_its_realm() {
+    if !Realm::can_adopt_global_proxy() {
+        return;
+    }
+    let mut rig = Rig::new();
+    let b = rig.b.clone();
+    frame_with_window(&mut rig, None);
+    rig.eval("globalThis.warm = typeof w0.document; 0");
+    rig.frame_goes(&format!("f.src = '{b}/x'; 0"), &format!("{b}/x"));
+    // HTML's CrossOriginProperties are its own properties, as a cross-origin Window reports them.
+    assert_eq!(
+        rig.eval("['blur','close','closed','focus','frames','length','location','opener','parent','postMessage','self','top','window'].filter(k => !Object.getOwnPropertyNames(w0).includes(k)).join()"),
+        ""
+    );
+    assert_eq!(rig.eval("[typeof Object.getOwnPropertyDescriptor(w0, 'location').set, typeof Object.getOwnPropertyDescriptor(w0, 'close').value, String(w0.closed)].join()"), "function,function,false");
+    // Nothing of any document, and no way to run code or to make a request, through what remains of the realm.
+    assert_eq!(rig.eval("['eval', 'document', 'localStorage', 'fetch', 'indexedDB', 'name', 'history', 'navigator'].map(k => T(() => typeof w0[k])).join()"), "!SecurityError,!SecurityError,!SecurityError,!SecurityError,!SecurityError,!SecurityError,!SecurityError,!SecurityError");
+    assert_eq!(
+        rig.eval("[T(() => { const x = new w0.XMLHttpRequest(); x.open('GET', location.href, false); x.send(); return x.status }), T(() => String(new w0.Worker('data:text/javascript,1'))), T(() => String(new w0.MessageChannel().port1))].map(r => r.startsWith('!') ? 'refused' : r).join()"),
+        "refused,refused,refused"
+    );
+    // Whatever it takes from the holder, a write does not reach the frame or any other window.
+    assert_eq!(rig.eval("T(() => { w0.leftover = 1; return 'written' }) + ' ' + String(f.contentWindow === w0)"), "written true");
+    assert_eq!(rig.eval("T(() => window.leftover)"), "undefined");
+}

@@ -969,6 +969,11 @@ impl Realm {
         Ok(true)
     }
 
+    /// Whether this JavaScriptCore can chain a global's prototype ([`Realm::set_global_chain`], patch 0041).
+    pub fn can_set_global_chain() -> bool {
+        sys::spi::get().set_named_properties_chain.is_some()
+    }
+
     /// Makes `interface` the prototype of this realm's global, above its named properties object, which
     /// inherits from `parent` (patch 0041's chain: global -> `interface` -> named properties object ->
     /// `parent`), keeping the global proxy. Only a realm made with a host `global_class` has a named
