@@ -8198,6 +8198,88 @@ mod screenshot {
         assert!(twice.is_empty(), "documents whose import was not requested exactly once: {twice:?}");
     }
 
+    /// Every request of an image button's image and of a video's poster goes out under the element's
+    /// `referrerpolicy` (no `Referer` for `no-referrer`, the origin for `origin`), and under the
+    /// document's policy without it. Recorded at the server, with each request's `Referer`: the first
+    /// request of an image button (the page's own, `images.rs`) went out without the attribute, with the
+    /// document's full URL, a second one (the renderer's) honoured it.
+    #[test]
+    fn an_image_buttons_and_a_posters_requests_all_carry_their_policy() {
+        use std::collections::HashMap;
+        use std::io::{Read, Write};
+        use std::sync::{Arc, Mutex};
+        let seen: Arc<Mutex<HashMap<String, Vec<Option<String>>>>> = Arc::default();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let log = log.clone();
+                std::thread::spawn(move || {
+                    let mut request = Vec::new();
+                    let mut chunk = [0; 1024];
+                    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match stream.read(&mut chunk) {
+                            Ok(n) if n > 0 => request.extend_from_slice(&chunk[..n]),
+                            _ => return,
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&request).into_owned();
+                    let path = text.split_whitespace().nth(1).unwrap_or("/").to_owned();
+                    let referer = text
+                        .lines()
+                        .find_map(|l| l.strip_prefix("Referer: ").or_else(|| l.strip_prefix("referer: ")))
+                        .map(|v| v.trim().to_owned());
+                    let (kind, body): (&str, Vec<u8>) = if path == "/page.html" {
+                        (
+                            "text/html",
+                            b"<!doctype html><meta name=referrer content=unsafe-url>\
+                              <input type=image referrerpolicy=no-referrer src=/button.png>\
+                              <input type=image src=/plain-button.png referrerpolicy=origin>\
+                              <video poster=/poster.png referrerpolicy=no-referrer></video>\
+                              <video poster=/plain-poster.png></video>"
+                                .to_vec(),
+                        )
+                    } else {
+                        log.lock().unwrap().entry(path).or_default().push(referer);
+                        // (A 1x1 PNG: a body no decoder takes is asked for again.)
+                        ("image/png", vec![137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82,0,0,0,1,0,0,0,1,8,6,0,0,0,31,21,196,137,0,0,0,13,73,68,65,84,120,156,99,248,207,192,240,31,0,5,0,1,255,137,153,61,29,0,0,0,0,73,69,78,68,174,66,96,130])
+                    };
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.write_all(&body);
+                });
+            }
+        });
+        let mut h = Harness::new();
+        h.page("Page.enable", json!({}));
+        h.page("Page.navigate", json!({"url": format!("http://{address}/page.html")}));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while seen.lock().unwrap().len() < 4 {
+            assert!(Instant::now() < deadline, "the images were not all requested: {:?}", seen.lock().unwrap());
+            h.run_for(10);
+        }
+        let session = h.session.clone();
+        h.call(Some(&session), "Runtime.evaluate", json!({"expression": "document.body.offsetWidth"}));
+        // (Time for a second request to come, were there one.)
+        h.run_for(600);
+        let seen = seen.lock().unwrap();
+        let page = format!("http://{address}/page.html");
+        let origin = format!("http://{address}/");
+        // Every request of each carries the element's policy's Referer (the first request of an image
+        // button went out without the attribute, with the document's full URL); a poster is requested
+        // once. (An image the layout asks for again after the page's own request ended is a second
+        // request, as an `<img>`'s is: not asserted.)
+        assert!(seen["/button.png"].iter().all(|r| r.is_none()), "{seen:?}");
+        assert!(seen["/plain-button.png"].iter().all(|r| r.as_deref() == Some(origin.as_str())), "{seen:?}");
+        assert_eq!(seen["/poster.png"], [None], "{seen:?}");
+        assert_eq!(seen["/plain-poster.png"], [Some(page)], "{seen:?}");
+    }
+
     /// The load event waits for the CSS images the document still references: once the only
     /// element using a stalled image is removed, load fires without it (it waited out the image or
     /// the 10 s cap: security review cycle 3, D).

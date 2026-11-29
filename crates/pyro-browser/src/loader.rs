@@ -2150,7 +2150,11 @@ pub(crate) fn request_referrer(browser: &Browser, request: &FetchRequest) -> pyr
 pub(crate) fn element_referrer_policy(dom: &pyro_dom::Dom, node: NodeId) -> Option<pyro_net::ReferrerPolicy> {
     let value = dom.get_attribute(node, "referrerpolicy").ok().flatten()?;
     let name = dom.tag_name(node).ok()?;
-    matches!(name.to_ascii_lowercase().as_str(), "a" | "area" | "img" | "iframe" | "link" | "script")
+    let name = name.to_ascii_lowercase();
+    // (An image button is requested as an `<img>` is: `images.rs` makes its page-side request.)
+    let image_button = name == "input"
+        && dom.get_attribute(node, "type").ok().flatten().is_some_and(|t| t.eq_ignore_ascii_case("image"));
+    (image_button || matches!(name.as_str(), "a" | "area" | "img" | "iframe" | "link" | "script"))
         .then(|| pyro_net::ReferrerPolicy::from_attribute(Some(value)))
         .flatten()
 }
