@@ -21,6 +21,9 @@ impl pyro_render::Fetcher for Provided {
     fn fetch_with(&self, url: String, options: &pyro_render::FetchOptions, done: Box<dyn FnOnce(Result<Vec<u8>, String>) + Send>) {
         let layout = pyro_dom::layout::SubresourceOptions {
             referrer: options.referrer.as_ref().map(|u| u.to_string()),
+            // (An imported sheet's request carries its parent's policy, the default for an external
+            // sheet without a `Referrer-Policy`; the renderer asks for it by the whole request.)
+            referrer_policy: options.referrer_policy.clone(),
             ..Default::default()
         };
         let body = self.0.as_ref().and_then(|(b, document)| {
