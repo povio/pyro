@@ -16,6 +16,8 @@
 // mode 9 detaches the original. Mode 3 also copies an ImageBitmap.
 // Mode 12 prepares transfer of AudioData, mode 13 revalidates that it is
 // still open, and mode 14 closes the sender after successful serialization.
+// Mode 25 is `structuredClone` called with another realm's global as `this`: `[copy]`
+// made by that realm's clone, or undefined when `this` is not another realm's global.
 ((guard, fail, DOMExceptionC, wasmModules) => {
     const host = (value, mode, extra, attachment) => guard(value, mode, extra, attachment);
     const O = Object, A = Array, M = Map, S = Set, D = Date, R = RegExp, TE = TypeError;
@@ -442,6 +444,12 @@
     clone.domParts = domParts;
     function structuredClone(value, options = undefined) {
         if (!arguments.length) throw new TE('structuredClone requires a value');
+        // Called on another realm's window (`otherWindow.structuredClone.call(window, v)`), the value is
+        // deserialized into the receiver's relevant realm: that realm's own clone makes it (mode 25).
+        if (this !== null && typeof this === 'object') {
+            const other = host(this, 25, value, options);
+            if (other !== undefined) return other[0];
+        }
         return clone(value, options, undefined);
     }
     // The recorded WebAssembly modules, for the wire format of the realm (structured_clone.rs `wire_functions`).
