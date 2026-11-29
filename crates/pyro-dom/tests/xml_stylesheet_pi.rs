@@ -42,12 +42,18 @@ fn other_instructions_and_places_are_not_stylesheet_owners() {
     dom.append_child(root, inside).unwrap();
     assert!(dom.take_resource_events().is_empty());
     assert!(dom.pi_stylesheet(inside).is_none());
-    // An HTML document's parser makes it a comment; a script-made one is no owner either.
+}
+
+/// An HTML document's parser makes a comment of the instruction, but one a script inserts loads
+/// its sheet, as Chrome loads it (WPT referrer-policy/css-integration/*/processing-instruction).
+#[test]
+fn a_script_inserted_instruction_in_an_html_document_is_a_stylesheet_owner() {
     let (mut html, doc, root) = document(DocumentKind::Html);
     let pi = html.create_processing_instruction(doc, "xml-stylesheet", "href=\"a.css\"").unwrap();
     html.insert_before(doc, pi, Some(root)).unwrap();
-    assert!(html.take_resource_events().is_empty());
-    assert!(html.pi_stylesheet(pi).is_none());
+    let events: Vec<_> = html.take_resource_events().iter().map(|e| (e.node, e.kind, e.reason)).collect();
+    assert_eq!(events, [(pi, ResourceKind::Stylesheet, ResourceReason::Connected)]);
+    assert_eq!(html.pi_stylesheet(pi).unwrap().href, "a.css");
 }
 
 #[test]

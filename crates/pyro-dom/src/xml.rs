@@ -1314,7 +1314,7 @@ impl Dom {
     /// links a CSS sheet (Associating Style Sheets with XML documents 1.0 and Chromium's
     /// `ProcessingInstruction::CheckStyleSheet`): a child of the document, with an `href` that is
     /// not a fragment-only reference (which would name an embedded sheet) and a `type` that is
-    /// absent, empty or `text/css`. HTML documents do not process them (their parser makes a comment).
+    /// absent, empty or `text/css`. (An HTML document's parser makes a comment of one; a script-inserted one counts.)
     pub fn pi_stylesheet(&self, node: NodeId) -> Option<PiStylesheet> {
         let i = self.check(node).ok()?;
         if !self.is_xml_stylesheet_pi(i) {
@@ -1341,15 +1341,17 @@ impl Dom {
         })
     }
 
-    /// Whether node `i` is an `xml-stylesheet` processing instruction child of an XML document: the
+    /// Whether node `i` is an `xml-stylesheet` processing instruction child of a document: the
     /// owner of a style sheet if its data says so ([`Dom::pi_stylesheet`]; the loader decides, so a
     /// change of the data that invalidates it drops the sheet). O(1): `resource_kind` asks it of
-    /// every node a subtree scan visits.
+    /// every node a subtree scan visits. An HTML document's parser makes a comment of one, but a
+    /// script can insert one, and Chrome then loads its sheet as an XML document's (WPT
+    /// referrer-policy/css-integration/*/processing-instruction).
     pub(crate) fn is_xml_stylesheet_pi(&self, i: u32) -> bool {
         let n = self.n(i);
         matches!(&n.kind, NodeKind::ProcessingInstruction(pi) if &*pi.target == "xml-stylesheet")
             && n.parent != NIL
-            && matches!(&self.n(n.parent).kind, NodeKind::Document(d) if d.kind == DocumentKind::Xml)
+            && matches!(&self.n(n.parent).kind, NodeKind::Document(_))
     }
 
     /// DOM "locate a namespace" (`lookupNamespaceURI`).
