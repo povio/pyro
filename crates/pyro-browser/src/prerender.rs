@@ -146,6 +146,16 @@ fn view_transition_capture_allowed(chain_proven: bool, opts: &NavigateOpts) -> b
         && !matches!(opts.reason, NavigationReason::AddressBar | NavigationReason::History)
 }
 
+/// Whether every cookie of the `Cookie` header `before` (the one a navigation to the URL would send
+/// when the prerender's request went out) is still in `after` (when its response arrived): a cookie
+/// that went away or changed in between (a logout, `Clear-Site-Data: "cookies"`) means the page was
+/// made for a session that is no more. Cookies only added are the response's own `Set-Cookie`s
+/// (or another tab's login, which the response header alone cannot tell apart).
+fn cookies_survive(before: &Option<String>, after: &Option<String>) -> bool {
+    let after: HashSet<&str> = after.as_deref().unwrap_or("").split("; ").collect();
+    before.as_deref().unwrap_or("").split("; ").filter(|c| !c.is_empty()).all(|c| after.contains(c))
+}
+
 /// Whether navigation `opts` was started by the document `initiator_document` (`PageDom::id`),
 /// whose origin is now `initiator_origin`: it names both, and they are that document's. A navigation
 /// that names no document or no origin (a frame's `src`, the embedder's, a traversal) was not
@@ -483,11 +493,7 @@ impl Browser {
             entry.coop = r.coop.clone();
             // Only what the response's own `Set-Cookie` added is accepted into the baseline: a
             // cookie that went away between the request and the response (a logout) discards.
-            let kept = |before: &Option<String>, after: &Option<String>| {
-                let after: HashSet<&str> = after.as_deref().unwrap_or("").split("; ").collect();
-                before.as_deref().unwrap_or("").split("; ").filter(|c| !c.is_empty()).all(|c| after.contains(c))
-            };
-            if !kept(&entry.cookies, &now) {
+            if !cookies_survive(&entry.cookies, &now) {
                 self.prerender_discard(id);
                 return None;
             }
@@ -1083,6 +1089,20 @@ mod tests {
             opts.reason = reason;
             assert!(view_transition_capture_allowed(true, &opts));
         }
+    }
+
+    #[test]
+    fn a_cookie_that_went_away_or_changed_before_the_response_discards() {
+        let h = |s: &str| Some(s.to_string());
+        assert!(cookies_survive(&None, &None));
+        assert!(cookies_survive(&h("a=1; b=2"), &h("a=1; b=2")));
+        // The response's own Set-Cookie adds one.
+        assert!(cookies_survive(&h("a=1"), &h("a=1; b=2")));
+        assert!(cookies_survive(&None, &h("a=1")));
+        // A logout, a cleared jar, a changed value.
+        assert!(!cookies_survive(&h("a=1"), &None));
+        assert!(!cookies_survive(&h("a=1; b=2"), &h("b=2")));
+        assert!(!cookies_survive(&h("a=1"), &h("a=2")));
     }
 
     #[test]
