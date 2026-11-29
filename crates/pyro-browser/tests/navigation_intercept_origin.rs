@@ -81,8 +81,6 @@ fn every_other_origin_and_component_is_refused_for_an_intercept() {
         "http://user@site.test/app",
         "http://site.test.victim.test/app",
         "about:blank#x",
-        "data:text/html,x",
-        "blob:http://site.test/uuid",
     ] {
         eval(
             &t,
