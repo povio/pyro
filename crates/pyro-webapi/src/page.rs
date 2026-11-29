@@ -2097,9 +2097,19 @@ impl PageDom {
         }
     }
 
-    /// Whether exceptions from the script at `url` are reported with muted errors.
+    /// Whether exceptions from the script at `url` are reported with muted errors. The engine names an
+    /// exception's script by its URL without the query and fragment, so a muted script is found by
+    /// that name too: a script with a query string is muted whatever the exception calls it, and a
+    /// script that shares its name with a muted one (another query) is muted as well, never the other
+    /// way round.
     pub fn script_errors_muted(&self, url: &str) -> bool {
-        self.muted_scripts.borrow().contains(url)
+        let muted = self.muted_scripts.borrow();
+        if muted.contains(url) {
+            return true;
+        }
+        let bare = |u: &str| u.split(['?', '#']).next().unwrap_or(u).to_owned();
+        let name = bare(url);
+        muted.iter().any(|m| bare(m) == name)
     }
 
     /// The document's `Document-Policy: js-profiling` is in effect (JS Self-Profiling: a `Profiler` may be

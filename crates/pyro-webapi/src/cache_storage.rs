@@ -25,6 +25,9 @@ use rustc_hash::FxHashMap;
 use crate::page::PageDom;
 use crate::storage_buckets::catalog::{Bucket, Endpoint, Error as BucketError, Lease};
 
+/// The most operations one batch takes (`addAll` of that many requests).
+const MAX_BATCH: u32 = 100_000;
+
 /// Hidden key of the realm's module on its navigator.
 const KEY: &str = "lpCacheStorage";
 
@@ -265,16 +268,103 @@ impl JsClass for CacheHandle {
     }
 }
 
-/// A response body as `cache.put` reads it (`ReadKind::Chunks`): the pieces
-/// themselves, not a copy in a script buffer.
-pub struct StoredBody;
-impl JsClass for StoredBody {
-    const NAME: &'static str = "StoredBody";
-    type Data = Vec<Bytes>;
+/// A `put` of one request/response pair as a batch takes it: made natively from the Request and
+/// Response objects (their own state, never a property script can replace), so no script value can
+/// name the type, URL, status or bytes it stores. It is bound to the cache it was made for and
+/// used once: all script can do with one (a promise reaction sees it) is hand it to the batch it
+/// was made for, which stores exactly what the engine read.
+pub struct PutOp;
+pub struct PutData {
+    entry: std::cell::RefCell<Option<Entry>>,
+    cache: CacheRef,
+}
+impl JsClass for PutOp {
+    const NAME: &'static str = "PutOp";
+    type Data = PutData;
     type Parent = NoParent;
     fn define(def: &mut ClassDef<Self>) {
         def.not_exposed();
     }
+}
+
+/// Which operation a put is for: `cache.put()`, or `add()` / `addAll()` (which refuse a response
+/// that is not ok).
+#[derive(Clone, Copy, PartialEq)]
+enum Via {
+    Put,
+    Add,
+}
+
+/// "Batch Cache Operations" step "put", up to the body: checks `request` and `response` the way
+/// the operation requires, from their native state (a Response that is not a genuine one is a
+/// TypeError), reads the body into native code (an opaque response's bytes stay there) and hands
+/// `finish` the entry once it has arrived.
+fn begin_put<'s>(
+    s: &Scope<'s>,
+    request: Value<'s>,
+    response: Value<'s>,
+    via: Via,
+    finish: Box<dyn for<'a> FnOnce(&Scope<'a>, JsResult<Entry>)>,
+) -> JsResult<()> {
+    let what = if via == Via::Put { "put" } else { "addAll" };
+    let fail = |message: String| JsError::Type(format!("Failed to execute '{what}' on 'Cache': {message}").into());
+    let Some(snap) = crate::response::snapshot(s, response) else {
+        return Err(JsError::Type(format!("Failed to execute '{what}' on 'Cache': parameter 2 is not of type 'Response'.").into()));
+    };
+    if via == Via::Put {
+        if let Some((_, method, _)) = crate::request::cache_key(s, request) {
+            if method != "GET" {
+                return Err(fail(format!("Request method '{method}' is unsupported")));
+            }
+        }
+    }
+    let request = crate::request::request_info(s, request, s.undefined())?;
+    let (url, method, headers) =
+        crate::request::cache_key(s, request).ok_or_else(|| JsError::Type("Illegal invocation".into()))?;
+    if via == Via::Put {
+        let scheme = pyro_net::Url::parse(&url).map(|u| u.scheme().to_owned()).unwrap_or_default();
+        if scheme != "http" && scheme != "https" {
+            return Err(fail(format!("Request scheme '{scheme}' is unsupported")));
+        }
+        if snap.inner_status == 206 {
+            return Err(fail("Partial response (status code 206) is unsupported".into()));
+        }
+        if snap.inner_vary_all {
+            return Err(fail("Vary header contains *".into()));
+        }
+        if snap.body_used {
+            return Err(fail("Response body is already used".into()));
+        }
+    } else {
+        if snap.kind == "error" || !snap.ok() || snap.inner_status == 206 {
+            return Err(fail("Request failed".into()));
+        }
+        if snap.inner_vary_all {
+            return Err(fail("Vary header contains *".into()));
+        }
+    }
+    let request_url = url.clone();
+    let url = strip_fragment(&url).to_owned();
+    crate::response::read_for_cache(
+        s,
+        response,
+        Box::new(move |s, body| match body {
+            Err(error) => finish(s, Err(error)),
+            Ok(body) => {
+                let stored = Stored {
+                    corp: snap.corp,
+                    kind: snap.kind.to_owned(),
+                    url: snap.url,
+                    status: snap.status,
+                    status_text: snap.status_text,
+                    headers: snap.headers,
+                    redirected: snap.redirected,
+                    body,
+                };
+                finish(s, Ok(Entry { url, request_url, method, headers, response: Arc::new(stored) }));
+            }
+        }),
+    )
 }
 
 /// The parts of a request "Query Cache" compares.
@@ -566,67 +656,103 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         Ok(s.array(&items)?.value())
     })?;
     native.set_atom("keys", f.value())?;
-    // read(response): a promise of the response's body for a 'put' (a
-    // StoredBody, or an ArrayBuffer for a script's stream), or null for a
-    // null body; the body is used afterwards.
-    let f = s.function("read", |s, _, a| crate::response::read_for_cache(s, a.get(0)))?;
-    native.set_atom("read", f.value())?;
-    // corp(response): the response's `Cross-Origin-Resource-Policy` as it arrived, or null.
-    let f = s.function("corp", |s, _, a| match crate::response::corp_header(a.get(0), s) {
-        Some(corp) => Ok(s.string(&corp)),
-        None => Ok(s.null()),
+    // request(input, init): a Request as it is, anything else through `new Request(input, init)`
+    // (a Proxy or a plain object is not a Request: WebIDL `RequestInfo`).
+    let f = s.function("request", |s, _, a| crate::request::request_info(s, a.get(0), a.get(1)))?;
+    native.set_atom("request", f.value())?;
+    // requestInfo(request): [url, method, [name, value, ...], scheme] from the Request's own state.
+    let f = s.function("requestInfo", |s, _, a| {
+        let (url, method, headers) = crate::request::cache_key(s, a.get(0)).ok_or_else(|| JsError::Type("Illegal invocation".into()))?;
+        let scheme = pyro_net::Url::parse(&url).map(|u| u.scheme().to_owned()).unwrap_or_default();
+        let mut flat = Vec::with_capacity(headers.len() * 2);
+        for (name, value) in &headers {
+            flat.push(s.string(name));
+            flat.push(s.string(value));
+        }
+        Ok(s.array(&[s.string(&url), s.string(&method), s.array(&flat)?.value(), s.string(&scheme)])?.value())
     })?;
-    native.set_atom("corp", f.value())?;
+    native.set_atom("requestInfo", f.value())?;
+    // fetch(request): the engine's own fetch, which page script cannot replace.
+    native.set_atom("fetch", crate::fetch::pristine_fetch(s)?.value())?;
+    // stage(request, response, 'put' | 'add', handle): the validation `put` or `add` makes of the pair, from
+    // their native state, and a promise of the `PutOp` (for cache `handle`, used once by `batch`)
+    // made once the body has arrived. A response
+    // that is not a genuine Response is a TypeError. The body goes from the response to the op
+    // natively, whatever script does to promises, prototypes or properties in between.
+    let f = s.function("stage", |s, _, a| {
+        let via = if a.get(2).to_string()? == "put" { Via::Put } else { Via::Add };
+        let cache = cache_of(s, a.get(3))?;
+        let deferred = Rc::new(s.deferred()?);
+        let promise = deferred.promise.get(s);
+        let settle = deferred.clone();
+        begin_put(
+            s,
+            a.get(0),
+            a.get(1),
+            via,
+            Box::new(move |s, entry| {
+                // No prototype: resolving the promise with it cannot find a `then` that script put
+                // on `Object.prototype`, which would be handed the settling functions.
+                let made = entry.and_then(|entry| {
+                    let data = PutData { entry: std::cell::RefCell::new(Some(entry)), cache };
+                    let op = s.wrap::<PutOp>(data, None)?;
+                    op.set_prototype(s.null());
+                    Ok(op.value())
+                });
+                let _ = match made {
+                    Ok(op) => settle.resolve(s, op),
+                    Err(error) => settle.reject(s, error.to_value(s)),
+                };
+            }),
+        )?;
+        Ok(promise)
+    })?;
+    native.set_atom("stage", f.value())?;
     // batch(handle, operations): "Batch Cache Operations", all or nothing.
-    // An operation is ['put', url, method, headers, type, responseURL,
-    // status, statusText, responseHeaders, redirected, body | null, corp | null] (body:
-    // what `read` resolved with) or
-    // ['delete', url, method, headers, ignoreSearch, ignoreMethod,
-    // ignoreVary]. Returns whether each delete removed something.
+    // An operation is a `PutOp` (from `stage`: nothing a script holds names what it stores) or
+    // ['delete', url, method, headers, ignoreSearch, ignoreMethod, ignoreVary].
+    // Returns whether each delete removed something.
     let f = s.function("batch", |s, _, a| {
         let cache = cache_of(s, a.get(0))?;
+        // A batch is a real Array (the engine's own `[op, ...]` or what `addAll` collected), of a
+        // length that is its own: never an object with a length script made up.
+        if !a.get(1).is_array() {
+            return Err(JsError::Type("operations".into()));
+        }
         let list = a.get(1).as_object().ok_or_else(|| JsError::Type("operations".into()))?;
         let count = list.get_atom("length")?.to_number()? as u32;
-        let mut ops = Vec::with_capacity(count as usize);
+        // A batch is what the engine made of a script's own list of requests: a length a script
+        // made up is not one to allocate for.
+        if count > MAX_BATCH {
+            return Err(JsError::Type("operations".into()));
+        }
+        let mut ops = Vec::with_capacity(count.min(1024) as usize);
         for i in 0..count {
-            let op = list.get_index(i)?.as_object().ok_or_else(|| JsError::Type("operation".into()))?;
-            let at = |n: u32| op.get_index(n);
-            let url = at(1)?.to_string()?;
-            let method = at(2)?.to_string()?;
-            let headers = pairs(at(3)?)?;
-            if at(0)?.to_string()? == "put" {
-                let body = at(10)?;
-                let body = if body.is_nullish() {
-                    None
-                } else if let Some(chunks) = s.unwrap::<StoredBody>(body) {
-                    Some(chunks.clone())
-                } else {
-                    Some(vec![Bytes::from(crate::encoding::buffer_source_bytes(s, body)?.unwrap_or_default())])
-                };
-                let corp = at(11)?;
-                let response = Stored {
-                    corp: if corp.is_nullish() { None } else { Some(corp.to_string()?) },
-                    kind: at(4)?.to_string()?,
-                    url: at(5)?.to_string()?,
-                    status: at(6)?.to_number()? as u16,
-                    status_text: at(7)?.to_string()?,
-                    headers: pairs(at(8)?)?,
-                    redirected: at(9)?.to_bool(),
-                    body,
-                };
-                let request_url = url.clone();
-                let url = strip_fragment(&url).to_owned();
-                ops.push(Op::Put(Entry { url, request_url, method, headers, response: Arc::new(response) }));
-            } else {
-                ops.push(Op::Delete(Query {
-                    url,
-                    method,
-                    headers,
-                    ignore_search: at(4)?.to_bool(),
-                    ignore_method: at(5)?.to_bool(),
-                    ignore_vary: at(6)?.to_bool(),
-                }));
+            let item = list.get_index(i)?;
+            if let Some(op) = s.unwrap::<PutOp>(item) {
+                if !Arc::ptr_eq(&op.cache, &cache) {
+                    return Err(JsError::Type("The cache operation was made for another cache".into()));
+                }
+                let entry = op.entry.borrow_mut().take();
+                ops.push(Op::Put(entry.ok_or_else(|| JsError::Type("The cache operation was already used".into()))?));
+                continue;
             }
+            if !item.is_array() {
+                return Err(JsError::Type("operation".into()));
+            }
+            let op = item.as_object().ok_or_else(|| JsError::Type("operation".into()))?;
+            let at = |n: u32| op.get_index(n);
+            if at(0)?.to_string()? != "delete" {
+                return Err(JsError::Type("operation".into()));
+            }
+            ops.push(Op::Delete(Query {
+                url: at(1)?.to_string()?,
+                method: at(2)?.to_string()?,
+                headers: pairs(at(3)?)?,
+                ignore_search: at(4)?.to_bool(),
+                ignore_method: at(5)?.to_bool(),
+                ignore_vary: at(6)?.to_bool(),
+            }));
         }
         let results = cache.batch(ops)?;
         let items: Vec<Value<'_>> = results.iter().map(|r| s.boolean(*r)).collect();

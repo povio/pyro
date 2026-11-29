@@ -24,6 +24,7 @@ mod identity_js;
 mod inline_handler_csp_js;
 mod image_input_js;
 mod indexeddb_js;
+mod lazy_intrinsics_js;
 mod layout_text_js;
 mod media_source_js;
 mod messaging_js;

@@ -482,11 +482,46 @@ fn make<'s>(s: &Scope<'s>) -> JsResult<pyro_js::Object<'s>> {
         crate::structured_clone::clone_for_storage(s, a.get(0))
     })?;
     native.set_atom("cloneNotificationData", clone.value())?;
-    let ua = s.function("uaData", |s, _, _| {
+    // The client hints, as values made here: the low-entropy ones (`brands`, `mobile`, `platform`) any document has, and
+    // `uaHigh(names)`, which answers only the requested hints and only when the document's permissions policy lets it
+    // see them (`ch-ua-high-entropy-values`): the script never holds the others, as text or as a value.
+    let ua_low = s.function("uaLow", |s, _, _| {
         let page = crate::target::page_of(s)?;
-        Ok(s.string(&user_agent_json(&page)))
+        let data = user_agent_values(&page);
+        let out = s.object();
+        for name in ["brands", "mobile", "platform"] {
+            out.set(name, json_to_js(s, &data[name])?)?;
+        }
+        Ok(out.value())
     })?;
-    native.set_atom("uaData", ua.value())?;
+    native.set_atom("uaLow", ua_low.value())?;
+    let ua_high = s.function("uaHigh", |s, _, args| {
+        let page = crate::target::page_of(s)?;
+        let out = s.object();
+        // The policy is asked once per call, whatever the hints (a violation is reported then).
+        if !crate::permissions_policy::check_feature(s, &page, "ch-ua-high-entropy-values") {
+            return Ok(out.value());
+        }
+        let data = user_agent_values(&page);
+        let names = args.get(0).as_object().ok_or_else(|| JsError::Type("expected a list of hints".into()))?;
+        for i in 0..names.get_atom("length")?.to_number()? as u32 {
+            let name = names.get_index(i)?.to_string()?;
+            let key = match name.as_str() {
+                "architecture" => "architecture",
+                "bitness" => "bitness",
+                "formFactors" => "formFactors",
+                "fullVersionList" => "fullVersionList",
+                "model" => "model",
+                "platformVersion" => "platformVersion",
+                "uaFullVersion" => "uaFullVersion",
+                "wow64" => "wow64",
+                _ => continue,
+            };
+            out.set(key, json_to_js(s, &data[key])?)?;
+        }
+        Ok(out.value())
+    })?;
+    native.set_atom("uaHigh", ua_high.value())?;
     let state = s.function("permissionState", |s, _, args| {
         let page = crate::target::page_of(s)?;
         let name = args.get(0).to_string()?;
@@ -527,9 +562,14 @@ fn make<'s>(s: &Scope<'s>) -> JsResult<pyro_js::Object<'s>> {
         Ok(s.undefined())
     })?;
     native.set_atom("watchPermissions", watch.value())?;
+    // The clipboard is one per browser context, shared by every origin of it: a document reads or writes it only when
+    // its permissions policy lets it (`clipboard-read` and `clipboard-write` default to `self`, so a cross-origin frame
+    // needs `allow`) and, for reading, the permission is granted. Decided here, not by the script that asks.
     let read = s.function("clipboardRead", |s, _, _| {
         let page = crate::target::page_of(s)?;
-        if permission_state(&page, "clipboard-read") != PermissionSetting::Granted {
+        if !crate::permissions_policy::feature_allowed(&page, "clipboard-read")
+            || permission_state(&page, "clipboard-read") != PermissionSetting::Granted
+        {
             return Ok(s.null());
         }
         let services = page.context_services();
@@ -545,11 +585,14 @@ fn make<'s>(s: &Scope<'s>) -> JsResult<pyro_js::Object<'s>> {
     native.set_atom("clipboardRead", read.value())?;
     let writable = s.function("clipboardWritable", |s, _, _| {
         let page = crate::target::page_of(s)?;
-        Ok(s.boolean(permission_state(&page, "clipboard-write") != PermissionSetting::Denied))
+        Ok(s.boolean(clipboard_writable(&page)))
     })?;
     native.set_atom("clipboardWritable", writable.value())?;
     let write = s.function("clipboardWrite", |s, _, args| {
         let page = crate::target::page_of(s)?;
+        if !clipboard_writable(&page) {
+            return Err(JsError::dom("NotAllowedError", "Write permission denied."));
+        }
         let parsed = s.parse_json(&args.get(0).to_string()?).and_then(|v| v.as_object());
         let parsed = parsed.ok_or_else(|| JsError::Type("invalid clipboard data".into()))?;
         let mut entries = Vec::new();
@@ -605,6 +648,13 @@ fn make<'s>(s: &Scope<'s>) -> JsResult<pyro_js::Object<'s>> {
     extras.as_object().ok_or_else(|| JsError::Type("navigator extras".into()))
 }
 
+/// Whether the document may write the context's clipboard: its permissions policy allows `clipboard-write` and the
+/// permission is not denied.
+fn clipboard_writable(page: &PageDom) -> bool {
+    crate::permissions_policy::feature_allowed(page, "clipboard-write")
+        && permission_state(page, "clipboard-write") != PermissionSetting::Denied
+}
+
 pub(crate) fn permission_state(page: &PageDom, name: &str) -> PermissionSetting {
     if name == "storage-access" {
         // What `query()` reports: a denial is hidden behind "prompt" (Storage Access API, privacy).
@@ -635,6 +685,33 @@ pub fn user_agent_metadata(page: &PageDom) -> UserAgentMetadata {
 
 /// [`user_agent_metadata`] as JSON, with left-out fields taken from the
 /// browser's own hints (its default agent, not the override's).
+/// The client hints of the page as a JSON value (the one [`user_agent_json`] writes).
+fn user_agent_values(page: &PageDom) -> serde_json::Value {
+    serde_json::from_str(&user_agent_json(page)).unwrap_or(serde_json::Value::Null)
+}
+
+/// A JSON value as a script value: strings, booleans, numbers, arrays and objects (null for `null`).
+fn json_to_js<'s>(s: &Scope<'s>, v: &serde_json::Value) -> JsResult<Value<'s>> {
+    use serde_json::Value as J;
+    Ok(match v {
+        J::Null => s.null(),
+        J::Bool(b) => s.boolean(*b),
+        J::Number(n) => s.number(n.as_f64().unwrap_or(0.0)),
+        J::String(t) => s.string(t),
+        J::Array(items) => {
+            let values = items.iter().map(|i| json_to_js(s, i)).collect::<JsResult<Vec<_>>>()?;
+            s.array(&values)?.value()
+        }
+        J::Object(members) => {
+            let out = s.object();
+            for (key, value) in members {
+                out.set(key, json_to_js(s, value)?)?;
+            }
+            out.value()
+        }
+    })
+}
+
 fn user_agent_json(page: &PageDom) -> String {
     user_agent_metadata(page).json(|| {
         let agent = page

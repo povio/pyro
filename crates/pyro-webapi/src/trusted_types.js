@@ -3,49 +3,58 @@
 // TrustedTypePolicyFactory and the realm's `trustedTypes` factory. `native` reports what the
 // realm's CSP allows for policy names (`trusted-types` directive); with no such directive every
 // name is allowed, more than once.
-(native => {
+((native, I) => {
   'use strict';
-  const global = globalThis;
-  const freeze = Object.freeze;
-  const defineProperty = Object.defineProperty;
-  const apply = Reflect.apply;
-  const String_ = String;
-  const illegal = () => new TypeError('Illegal constructor');
-  const ILLEGAL = Symbol('illegal');
+  // Everything the language gives this module comes from `I`, the realm's intrinsics captured before page script ran
+  // (install.js): the module is made on the page's first use, after the page replaced what it liked. What Trusted Types
+  // decides is decided natively (trusted_types.rs): a value's type is a hidden slot of the host object `native.makeValue`
+  // made, a policy's name and callbacks are another, and the verdicts of the sinks, of eval and of policy creation are
+  // computed from the document's CSP text in Rust. This script is the WebIDL surface and the policies' callbacks (page
+  // code by design), the violation event and its report.
+  const {
+    apply, construct, TypeError: TypeError_, String: String_, defineProperty, freeze, isFrozen, isArray, keys, append,
+    strToLowerCase, symbolToStringTag, newWeakMap, weakMapGet, weakMapSet, global, setTimeout: pristineSetTimeout,
+  } = I;
+  const EventBase = I.Event ?? global.Event;
+  // Fires `event` at `target` with EventTarget's own dispatchEvent (the live method when the realm had none at install).
+  const fire = (target, event) => (I.dispatchEvent === undefined ? target.dispatchEvent(event) : apply(I.dispatchEvent, target, [event]));
+  const illegal = () => new TypeError_('Illegal constructor');
+  const ILLEGAL = freeze({ __proto__: null });
 
-  // [[Data]] of each Trusted* object, by kind.
-  const data = new WeakMap();
+  // A Trusted* object: a host object whose hidden slot holds its text, made only by `native.makeValue`.
   function makeTrusted(Ctor, value) {
-    const object = Ctor === TrustedHTML ? native.makeValue('html', Ctor.prototype, value) : new Ctor(ILLEGAL);
-    data.set(object, { kind: Ctor, value });
-    return object;
+    return native.makeValue(kindOf(Ctor), Ctor.prototype, value);
   }
+  const kindOf = (Ctor) => (Ctor === TrustedHTML ? 'html' : Ctor === TrustedScript ? 'script' : 'scriptURL');
   function dataOf(Ctor, self, what) {
-    const d = data.get(self);
-    if (d === undefined || d.kind !== Ctor) throw new TypeError(`Failed to execute '${what}' on '${Ctor.name}': Illegal invocation`);
-    return d.value;
+    const text = native.trustedText(kindOf(Ctor), self);
+    if (text === null) throw new TypeError_(`Failed to execute '${what}' on '${Ctor.name}': Illegal invocation`);
+    return text;
   }
   function trustedClass(name) {
     const Ctor = {
       [name]: class {
-        constructor(token = undefined) { if (token !== ILLEGAL) throw illegal(); }
+        constructor() { throw illegal(); }
         toString() { return dataOf(Ctor, this, 'toString'); }
         toJSON() { return dataOf(Ctor, this, 'toJSON'); }
       },
     }[name];
-    defineProperty(Ctor.prototype, Symbol.toStringTag, { value: name, configurable: true });
+    defineProperty(Ctor.prototype, symbolToStringTag, { __proto__: null, value: name, configurable: true });
     return Ctor;
   }
   const TrustedHTML = trustedClass('TrustedHTML');
   const TrustedScript = trustedClass('TrustedScript');
   const TrustedScriptURL = trustedClass('TrustedScriptURL');
-  for (const [Ctor, method] of [[TrustedHTML, 'fromLiteral'], [TrustedScript, 'fromLiteral'], [TrustedScriptURL, 'fromLiteral']]) {
+  const literalClasses = [TrustedHTML, TrustedScript, TrustedScriptURL];
+  for (let i = 0; i < literalClasses.length; i++) {
+    const Ctor = literalClasses[i];
     // Trusted Types: `fromLiteral(templateStringsArray)` (a template literal without substitutions).
-    defineProperty(Ctor, method, {
+    defineProperty(Ctor, 'fromLiteral', {
+      __proto__: null,
       value: function fromLiteral(templateStringsArray) {
-        if (typeof templateStringsArray !== 'object' || templateStringsArray === null || !Object.isFrozen(templateStringsArray)
-            || !Array.isArray(templateStringsArray.raw) || templateStringsArray.length !== 1) {
-          throw new TypeError(`Failed to execute 'fromLiteral' on '${Ctor.name}': the argument is not a template literal without substitutions.`);
+        if (typeof templateStringsArray !== 'object' || templateStringsArray === null || !isFrozen(templateStringsArray)
+            || !isArray(templateStringsArray.raw) || templateStringsArray.length !== 1) {
+          throw new TypeError_(`Failed to execute 'fromLiteral' on '${Ctor.name}': the argument is not a template literal without substitutions.`);
         }
         return makeTrusted(Ctor, String_(templateStringsArray[0]));
       },
@@ -58,10 +67,8 @@
   class TrustedHTMLParserOptions {
     constructor() { throw illegal(); }
   }
-  defineProperty(TrustedHTMLParserOptions.prototype, Symbol.toStringTag, { value: 'TrustedHTMLParserOptions', configurable: true });
+  defineProperty(TrustedHTMLParserOptions.prototype, symbolToStringTag, { __proto__: null, value: 'TrustedHTMLParserOptions', configurable: true });
 
-  // Each policy: its name and options.
-  const policies = new WeakMap();
   const TrustedTypePolicy = class TrustedTypePolicy {
     constructor() { throw illegal(); }
     get name() { return policyOf(this, 'name').name; }
@@ -71,26 +78,30 @@
   };
   if (native.windowRealm) {
     defineProperty(TrustedTypePolicy.prototype, 'createParserOptions', {
+      __proto__: null,
       value: function createParserOptions(options = {}, ...args) {
         return native.createParserOptions(this, options, args);
       },
       writable: true, configurable: true, enumerable: true,
     });
   }
-  defineProperty(TrustedTypePolicy.prototype, Symbol.toStringTag, { value: 'TrustedTypePolicy', configurable: true });
+  defineProperty(TrustedTypePolicy.prototype, symbolToStringTag, { __proto__: null, value: 'TrustedTypePolicy', configurable: true });
+  // A policy's `{name, options}`, held in the hidden slot of the host object `createPolicy` made.
   function policyOf(self, what) {
-    const p = policies.get(self);
-    if (p === undefined) throw new TypeError(`Failed to execute '${what}' on 'TrustedTypePolicy': Illegal invocation`);
+    const p = native.policyData(self);
+    if (p === undefined) throw new TypeError_(`Failed to execute '${what}' on 'TrustedTypePolicy': Illegal invocation`);
     return p;
   }
   // "Get Trusted Type policy value" and "create a Trusted Type".
   function policyValue(policy, method, input, args, throwIfMissing) {
     const fn = policy.options[method];
     if (fn === undefined || fn === null) {
-      if (throwIfMissing) throw new TypeError(`Failed to execute '${method}' on 'TrustedTypePolicy': Policy ${policy.name}'s TrustedTypePolicyOptions did not specify a '${method}' member.`);
+      if (throwIfMissing) throw new TypeError_(`Failed to execute '${method}' on 'TrustedTypePolicy': Policy ${policy.name}'s TrustedTypePolicyOptions did not specify a '${method}' member.`);
       return null;
     }
-    return apply(fn, undefined, [String_(input), ...args]);
+    const callArgs = [String_(input)];
+    for (let i = 0; i < args.length; i++) append(callArgs, args[i]);
+    return apply(fn, undefined, callArgs);
   }
   function create(policy, Ctor, method, input, args) {
     const value = policyValue(policy, method, input, args, true);
@@ -101,20 +112,23 @@
   function options(value) {
     if (value === undefined || value === null) return { __proto__: null };
     if (typeof value !== 'object' && typeof value !== 'function') {
-      throw new TypeError("Failed to execute 'createPolicy' on 'TrustedTypePolicyFactory': The provided value is not of type 'TrustedTypePolicyOptions'.");
+      throw new TypeError_("Failed to execute 'createPolicy' on 'TrustedTypePolicyFactory': The provided value is not of type 'TrustedTypePolicyOptions'.");
     }
     const out = { __proto__: null };
-    for (const key of ['createHTML', 'createParserOptions', 'createScript', 'createScriptURL']) {
+    const callbackNames = ['createHTML', 'createParserOptions', 'createScript', 'createScriptURL'];
+    for (let i = 0; i < callbackNames.length; i++) {
+      const key = callbackNames[i];
       const fn = value[key];
       if (fn !== undefined && fn !== null && typeof fn !== 'function') {
-        throw new TypeError(`Failed to execute 'createPolicy' on 'TrustedTypePolicyFactory': The '${key}' property is not a function.`);
+        throw new TypeError_(`Failed to execute 'createPolicy' on 'TrustedTypePolicyFactory': The '${key}' property is not a function.`);
       }
       out[key] = fn ?? undefined;
     }
     return out;
   }
 
-  const created = [];
+  // The names created so far, as own properties of a prototype-less object (no lookup reaches anything the page can edit).
+  const createdNames = { __proto__: null };
   let defaultPolicy = null;
   let defaultParserCallback;
   let emptyHTML = null;
@@ -123,55 +137,59 @@
     constructor(token = undefined) { if (token !== ILLEGAL) throw illegal(); }
     createPolicy(policyName, policyOptions) {
       self_(this, 'createPolicy');
-      if (arguments.length < 1) throw new TypeError("Failed to execute 'createPolicy' on 'TrustedTypePolicyFactory': 1 argument required, but only 0 present.");
+      if (arguments.length < 1) throw new TypeError_("Failed to execute 'createPolicy' on 'TrustedTypePolicyFactory': 1 argument required, but only 0 present.");
       const name = String_(policyName);
       const callbacks = options(policyOptions);
-      // CSP "Should Trusted Type policy creation be blocked by Content Security Policy?"
-      const blocked = policyCreationBlocked(name, created.includes(name));
+      // CSP "Should Trusted Type policy creation be blocked by Content Security Policy?", decided natively (it also
+      // reports the violations).
+      const blocked = native.policyCreationBlocked(name, createdNames[name] === true);
       if (blocked) {
-        throw new TypeError(`Failed to execute 'createPolicy' on 'TrustedTypePolicyFactory': Policy "${name}" disallowed.`);
+        throw new TypeError_(`Failed to execute 'createPolicy' on 'TrustedTypePolicyFactory': Policy "${name}" disallowed.`);
       }
       // The default policy exists once, whether or not a `trusted-types` directive restricts names.
       if (name === 'default' && defaultPolicy !== null) {
-        throw new TypeError('Failed to execute \'createPolicy\' on \'TrustedTypePolicyFactory\': Policy "default" already exists.');
+        throw new TypeError_('Failed to execute \'createPolicy\' on \'TrustedTypePolicyFactory\': Policy "default" already exists.');
       }
       const callback = callbacks.createParserOptions;
       // `input` is the converted options dictionary (native.createParserOptions): `runScripts` and
       // a `sanitizer` Sanitizer when the caller gave one.
       const createOptions = (input, args) => {
-        if (callback === undefined) throw new TypeError('This policy does not define createParserOptions');
-        const result = callback(input, ...args);
-        if (result === null || result === undefined) throw new TypeError('Expected parser options from policy');
+        if (callback === undefined) throw new TypeError_('This policy does not define createParserOptions');
+        const callArgs = [input];
+        for (let i = 0; i < args.length; i++) append(callArgs, args[i]);
+        const result = apply(callback, undefined, callArgs);
+        if (result === null || result === undefined) throw new TypeError_('Expected parser options from policy');
         return result;
       };
-      const policy = native.makeValue('policy', TrustedTypePolicy.prototype, createOptions, TrustedHTMLParserOptions.prototype);
-      policies.set(policy, { name, options: callbacks });
-      created.push(name);
+      const policy = native.makeValue('policy', TrustedTypePolicy.prototype, createOptions, TrustedHTMLParserOptions.prototype,
+        { __proto__: null, name, options: callbacks });
+      createdNames[name] = true;
       if (name === 'default') {
         defaultPolicy = policy;
         defaultParserCallback = callback;
       }
       return policy;
     }
-    isHTML(value) { self_(this, 'isHTML'); return data.get(value)?.kind === TrustedHTML; }
-    isScript(value) { self_(this, 'isScript'); return data.get(value)?.kind === TrustedScript; }
-    isScriptURL(value) { self_(this, 'isScriptURL'); return data.get(value)?.kind === TrustedScriptURL; }
+    isHTML(value) { self_(this, 'isHTML'); return native.trustedText('html', value) !== null; }
+    isScript(value) { self_(this, 'isScript'); return native.trustedText('script', value) !== null; }
+    isScriptURL(value) { self_(this, 'isScriptURL'); return native.trustedText('scriptURL', value) !== null; }
     get emptyHTML() { self_(this, 'emptyHTML'); return emptyHTML ??= freeze(makeTrusted(TrustedHTML, '')); }
     get emptyScript() { self_(this, 'emptyScript'); return emptyScript ??= freeze(makeTrusted(TrustedScript, '')); }
     get defaultPolicy() { self_(this, 'defaultPolicy'); return defaultPolicy; }
     getAttributeType(tagName, attribute, elementNs = '', attrNs = '') {
       self_(this, 'getAttributeType');
-      return attributeType(String_(tagName).toLowerCase(), String_(attribute).toLowerCase(), nsOf(elementNs), nsOf(attrNs));
+      return attributeType(lower(tagName), lower(attribute), nsOf(elementNs), nsOf(attrNs));
     }
     getPropertyType(tagName, property, elementNs = '') {
       self_(this, 'getPropertyType');
-      return propertyType(String_(tagName).toLowerCase(), String_(property), nsOf(elementNs));
+      return propertyType(lower(tagName), String_(property), nsOf(elementNs));
     }
   };
-  defineProperty(TrustedTypePolicyFactory.prototype, Symbol.toStringTag, { value: 'TrustedTypePolicyFactory', configurable: true });
-  const factory = Reflect.construct(TrustedTypePolicyFactory, [ILLEGAL], TrustedTypePolicyFactory);
+  defineProperty(TrustedTypePolicyFactory.prototype, symbolToStringTag, { __proto__: null, value: 'TrustedTypePolicyFactory', configurable: true });
+  const factory = construct(TrustedTypePolicyFactory, [ILLEGAL], TrustedTypePolicyFactory);
+  const lower = (value) => apply(strToLowerCase, String_(value), []);
   function self_(value, what) {
-    if (value !== factory) throw new TypeError(`Failed to execute '${what}' on 'TrustedTypePolicyFactory': Illegal invocation`);
+    if (value !== factory) throw new TypeError_(`Failed to execute '${what}' on 'TrustedTypePolicyFactory': Illegal invocation`);
   }
 
   const HTML_NS = 'http://www.w3.org/1999/xhtml';
@@ -206,46 +224,52 @@
   // CSP violation reports (CSP 3 "report a violation", for the Trusted Types directives only):
   // a SecurityPolicyViolationEvent fired at the document (the worker global in a worker), in a
   // task, bubbling and composed.
-  const EventBase = Event;
   const violationFields = ['documentURI', 'referrer', 'blockedURI', 'effectiveDirective', 'violatedDirective',
     'originalPolicy', 'sourceFile', 'sample', 'disposition', 'statusCode', 'lineNumber', 'columnNumber'];
-  const violationData = new WeakMap();
+  const violationData = newWeakMap();
   class SecurityPolicyViolationEvent extends EventBase {
     constructor(type, init) {
-      if (arguments.length < 1) throw new TypeError("Failed to construct 'SecurityPolicyViolationEvent': 1 argument required, but only 0 present.");
+      if (arguments.length < 1) throw new TypeError_("Failed to construct 'SecurityPolicyViolationEvent': 1 argument required, but only 0 present.");
       super(type, init);
       const i = init ?? {};
       const d = {};
-      for (const f of violationFields) {
-        if (f === 'statusCode' || f === 'lineNumber' || f === 'columnNumber') d[f] = Number(i[f] ?? 0) >>> 0;
+      for (let n = 0; n < violationFields.length; n++) {
+        const f = violationFields[n];
+        if (f === 'statusCode' || f === 'lineNumber' || f === 'columnNumber') d[f] = +(i[f] ?? 0) >>> 0;
         else if (f === 'disposition') d[f] = i[f] === 'report' ? 'report' : 'enforce';
         else d[f] = i[f] === undefined ? '' : String_(i[f]);
       }
       if (i.violatedDirective === undefined && i.effectiveDirective !== undefined) d.violatedDirective = d.effectiveDirective;
-      violationData.set(this, d);
+      weakMapSet(violationData, this, d);
     }
   }
-  for (const f of violationFields) {
+  for (let n = 0; n < violationFields.length; n++) {
+    const f = violationFields[n];
     defineProperty(SecurityPolicyViolationEvent.prototype, f, {
+      __proto__: null,
       get() {
-        const d = violationData.get(this);
-        if (d === undefined) throw new TypeError(`Illegal invocation: SecurityPolicyViolationEvent.${f}`);
+        const d = weakMapGet(violationData, this);
+        if (d === undefined) throw new TypeError_(`Illegal invocation: SecurityPolicyViolationEvent.${f}`);
         return d[f];
       },
       enumerable: true, configurable: true,
     });
   }
-  defineProperty(SecurityPolicyViolationEvent.prototype, Symbol.toStringTag, { value: 'SecurityPolicyViolationEvent', configurable: true });
-  const setTimeoutFn = global.setTimeout;
-  function report(policy, directive, blockedURI, sample) {
+  defineProperty(SecurityPolicyViolationEvent.prototype, symbolToStringTag, { __proto__: null, value: 'SecurityPolicyViolationEvent', configurable: true });
+  const setTimeoutFn = pristineSetTimeout ?? global.setTimeout;
+  // The event and the delivery of one violation of a Trusted Types directive. Called by the natives that decide it
+  // (trusted_types.rs): the verdict is theirs and never waits on this.
+  function report(text, reportOnly, meta, directive, blockedURI, sample) {
     const target = typeof global.document === 'object' && global.document !== null ? global.document : global;
+    // What script can edit (a getter the page replaced) may fail the event's fields; it does not stop the report.
+    const read = (f) => { try { return String_(f() ?? ''); } catch (_) { return ''; } };
     const init = {
       bubbles: true, composed: true,
-      documentURI: target === global ? String_(global.location?.href ?? '') : String_(target.URL ?? ''),
-      referrer: target === global ? '' : String_(target.referrer ?? ''),
+      documentURI: target === global ? read(() => global.location?.href) : read(() => target.URL),
+      referrer: target === global ? '' : read(() => target.referrer),
       blockedURI, effectiveDirective: directive, violatedDirective: directive,
-      originalPolicy: policy.text, sample: String_(sample),
-      disposition: policy.reportOnly ? 'report' : 'enforce', statusCode: 0,
+      originalPolicy: text, sample: String_(sample),
+      disposition: reportOnly ? 'report' : 'enforce', statusCode: 0,
     };
     // Where the violating operation ran (the page script on the stack now), none without one.
     const location = native.sourceLocation();
@@ -254,42 +278,15 @@
       init.lineNumber = location[1];
       init.columnNumber = location[2];
     }
-    // The event, then (same task) the policy's report-uri / report-to delivery.
+    // The event, then (same task) the policy's report-uri / report-to delivery: a listener or a patched
+    // dispatchEvent that throws does not stop the delivery.
     apply(setTimeoutFn, global, [() => {
-      target.dispatchEvent(new SecurityPolicyViolationEvent('securitypolicyviolation', init));
-      native.deliverReport(policy.text, policy.reportOnly, policy.meta, directive, blockedURI, init.sample,
-        init.documentURI, init.referrer);
-    }, 0]);
-  }
-  function cspPolicies() {
-    return native.policies().map(([text, reportOnly, meta]) =>
-      ({ text, reportOnly, meta, directives: directivesOf(text) }));
-  }
-  function directivesOf(text) {
-    const out = new Map();
-    for (const part of text.split(';')) {
-      const tokens = part.trim().split(/[\t\n\f\r ]+/).filter(Boolean);
-      if (tokens.length === 0) continue;
-      const name = tokens[0].toLowerCase();
-      if (!out.has(name)) out.set(name, tokens.slice(1));
-    }
-    return out;
-  }
-  // "Should Trusted Type policy creation be blocked": each policy's `trusted-types` directive must
-  // list the name (or `*`) and, for a name already created, `'allow-duplicates'`.
-  function policyCreationBlocked(name, duplicate) {
-    let blocked = false;
-    for (const policy of cspPolicies()) {
-      const values = policy.directives.get('trusted-types');
-      if (values === undefined) continue;
-      const lower = values.map(v => v.toLowerCase());
-      const violates = (duplicate && !lower.includes("'allow-duplicates'")) || !values.some(v => v === '*' || v === name);
-      if (violates) {
-        report(policy, 'trusted-types', 'trusted-types-policy', name.slice(0, 40));
-        if (!policy.reportOnly) blocked = true;
+      try {
+        fire(target, new SecurityPolicyViolationEvent('securitypolicyviolation', init));
+      } finally {
+        native.deliverReport(text, reportOnly, meta, directive, blockedURI, init.sample);
       }
-    }
-    return blocked;
+    }, 0]);
   }
 
   const exports = {
@@ -304,8 +301,9 @@
         documentURI: doc === null ? String_(global.location?.href ?? '') : String_(doc.URL ?? ''),
         referrer: doc === null ? '' : String_(doc.referrer ?? ''),
       };
-      for (const key of Object.keys(init)) full[key] = init[key];
-      at.dispatchEvent(new SecurityPolicyViolationEvent('securitypolicyviolation', full));
+      const names = keys(init);
+      for (let n = 0; n < names.length; n++) full[names[n]] = init[names[n]];
+      fire(at, new SecurityPolicyViolationEvent('securitypolicyviolation', full));
     },
     defaultParserOptions(runScripts, sink, sanitizer) {
       const callback = defaultParserCallback;
@@ -316,69 +314,17 @@
       if (result === null || result === undefined) return null;
       return result;
     },
-    // A sink violation ("Should sink type mismatch violation be blocked"): reported to each
-    // policy with `require-trusted-types-for 'script'`; whether one of them is enforced.
-    sinkViolation(sink, input) {
-      let enforced = false;
-      for (const policy of cspPolicies()) {
-        const values = policy.directives.get('require-trusted-types-for');
-        if (values === undefined || !values.includes("'script'")) continue;
-        report(policy, 'require-trusted-types-for', 'trusted-types-sink', `${sink}|${String_(input).slice(0, 40)}`);
-        if (!policy.reportOnly) enforced = true;
-      }
-      return enforced;
-    },
+    reportViolation: report,
     trustedTypes: factory,
-    // For native sinks (slice 2): the trusted value's text, or null.
-    trustedData(kind, value) {
-      const d = data.get(value);
-      const Ctor = kind === 'html' ? TrustedHTML : kind === 'script' ? TrustedScript : TrustedScriptURL;
-      return d !== undefined && d.kind === Ctor ? d.value : null;
-    },
-    // JSC patch 0035, eval and Function: a TrustedScript passed to eval is its text.
-    codeForEval(value) {
-      const d = data.get(value);
-      return d !== undefined && d.kind === TrustedScript ? d.value : null;
-    },
-    // HostEnsureCanCompileStrings, as the hooks call it: Trusted Types first (when its policies
-    // ask for it), then CSP's 'unsafe-eval' (csp.rs, which reports its violation).
-    canCompile(kind, code, ...args) {
-      if (native.ttLevel() > 0 && !exports.ttCanCompile(kind, code, ...args)) return false;
-      return native.cspEval(String_(code));
-    },
-    // Trusted Types' HostEnsureCanCompileStrings: whether `code` may compile, for `kind`
-    // "Function" (with the constructor's arguments), "eval" or "indirect-eval". A Function
-    // made of TrustedScripts only passes; else the default policy's createScript must give the
-    // code back unchanged, or the violation is reported (and blocks under an enforced policy).
-    ttCanCompile(kind, code, ...args) {
-      const sink = kind === 'Function' ? 'Function' : 'eval';
-      if (kind === 'Function' && args.length > 0 && args.every((a) => {
-        const d = data.get(a);
-        return d !== undefined && d.kind === TrustedScript;
-      })) return true;
-      let value;
-      if (defaultPolicy !== null) value = policyValue(policies.get(defaultPolicy), 'createScript', code, ['TrustedScript', sink], false);
-      if (value === undefined || value === null) {
-        let enforced = false;
-        for (const policy of cspPolicies()) {
-          const values = policy.directives.get('require-trusted-types-for');
-          if (values === undefined || !values.includes("'script'")) continue;
-          report(policy, 'require-trusted-types-for', 'trusted-types-sink', `${sink}|${String_(code).slice(0, 40)}`);
-          if (!policy.reportOnly) enforced = true;
-        }
-        return !enforced;
-      }
-      return String_(value) === code;
-    },
     // The default policy's value for a sink, called with the trusted type's name and the sink
     // ("get Trusted Type compliant string"); undefined without a default policy, null when it
-    // has no such member.
-    defaultPolicyValue(method, input, typeName, sink) {
+    // has no such member. The caller (trusted_types.rs) turns the value into the verdict.
+    callDefaultPolicy(method, input, typeName, sink) {
       if (defaultPolicy === null) return undefined;
-      return policyValue(policies.get(defaultPolicy), method, input, [typeName, sink], false);
+      return policyValue(native.policyData(defaultPolicy), method, input, [typeName, sink], false);
     },
   };
-  // eval and Function go through these (JSC patch 0035; a no-op without it).
-  native.installCompileHooks(exports.codeForEval, exports.canCompile);
+  // eval and Function go through hooks the natives make (JSC patch 0035; a no-op without it).
+  native.installCompileHooks();
   return exports;
 })

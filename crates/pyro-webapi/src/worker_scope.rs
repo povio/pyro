@@ -2275,7 +2275,7 @@ fn register(engine: &Engine, service: bool, shared_worker: bool) -> pyro_js::Cla
     crate::storage_buckets::register(engine);
     crate::opfs::register(engine);
     engine.register::<crate::cache_storage::CacheHandle>();
-    engine.register::<crate::cache_storage::StoredBody>();
+    engine.register::<crate::cache_storage::PutOp>();
     engine.register::<crate::request::Request>();
     engine.register::<WorkerLocation>();
     engine.register::<WorkerNavigator>();
@@ -2349,6 +2349,8 @@ fn install(s: &Scope<'_>, page: &Rc<PageDom>, global: &str) -> JsResult<()> {
     // that threw, its listeners before their microtasks.
     realm.set_exception_reporter(Some(crate::lifecycle::report_exception));
     let helpers = crate::install_helpers(s)?;
+    // The pristine intrinsics every lazily made module gets as its second argument (lazy_module.rs).
+    s.keep_value(crate::lazy_module::INTRINSICS, helpers.get_atom("intrinsics")?);
     crate::file::install(s, helpers.get_atom("blobParts")?)?;
     crate::encoding::install(s, helpers.get_atom("encoding")?)?;
     crate::headers::install(s, helpers.get_atom("headers")?)?;

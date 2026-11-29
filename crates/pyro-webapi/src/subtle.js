@@ -5,48 +5,31 @@
 // settle the promise they return, so error order follows the spec's steps.
 //
 // A CryptoKey keeps its internal slots in a private field: type, extractable,
-// the key algorithm (`alg`, plain data), usages and the key material as bytes
-// (secret bytes; PKCS #8 or SPKI DER for EC and RSA keys; the 32 raw bytes
-// for Ed25519 and X25519; the 64-byte seed of an ML-KEM private key, the encapsulation key of a
-// public one). `cloneKey` copies them for structured clone.
-((N) => {
+// the key algorithm (`alg`, plain data), usages and the key material, which is
+// native (crypto_subtle.rs KeyHandle: secret bytes; PKCS #8 or SPKI DER for EC
+// and RSA keys; the 32 raw bytes for Ed25519 and X25519; the 64-byte seed of an
+// ML-KEM private key, the encapsulation key of a public one). This script only
+// passes the wrappers back to the natives. `cloneKey` shares them for
+// structured clone (they are immutable).
+((N, I) => {
   'use strict';
-  const token = Symbol('pyro');
-  const PromiseC = Promise;
-  const TypeErrorC = TypeError;
-  const DOMExceptionC = DOMException;
-  const Uint8ArrayC = Uint8Array;
-  const ArrayBufferC = ArrayBuffer;
-  const apply = Reflect.apply;
-  const defineProperty = Object.defineProperty;
-  const ownDescriptor = Object.getOwnPropertyDescriptor;
-  const getOwnPropertyNames = Object.getOwnPropertyNames;
-  const objectKeys = Object.keys;
-  const isView = ArrayBuffer.isView;
-  const abLength = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength').get;
-  const abSlice = ArrayBuffer.prototype.slice;
-  const typedProto = Object.getPrototypeOf(Uint8Array.prototype);
-  const viewBuffer = Object.getOwnPropertyDescriptor(typedProto, 'buffer').get;
-  const viewOffset = Object.getOwnPropertyDescriptor(typedProto, 'byteOffset').get;
-  const viewLength = Object.getOwnPropertyDescriptor(typedProto, 'byteLength').get;
-  const typedTag = Object.getOwnPropertyDescriptor(typedProto, Symbol.toStringTag).get;
-  const dvBuffer = Object.getOwnPropertyDescriptor(DataView.prototype, 'buffer').get;
-  const dvOffset = Object.getOwnPropertyDescriptor(DataView.prototype, 'byteOffset').get;
-  const dvLength = Object.getOwnPropertyDescriptor(DataView.prototype, 'byteLength').get;
-  const u8Slice = Uint8Array.prototype.slice;
-  const stringify = JSON.stringify;
-  const parseJSON = JSON.parse;
-  const encoder = new TextEncoder();
-  const decoder = new TextDecoder('utf-8', { fatal: true });
-  const encode = TextEncoder.prototype.encode;
-  const decode = TextDecoder.prototype.decode;
-  const iteratorKey = Symbol.iterator;
-  const strReplace = String.prototype.replace;
-  const fromCharCode = String.fromCharCode;
-  const mathTrunc = Math.trunc;
+  // Everything this module takes from the language comes from `I`, the realm's intrinsics captured before page script
+  // ran (install.js `intrinsics`): the module is made on the page's first use of Web Crypto, after the page replaced
+  // whatever it liked. The bytes of a key are never values of this script either: they stay in native key material
+  // (`N`, crypto_subtle.rs KeyHandle), which this script can only hand back to the natives. No page-replaceable
+  // function is called on a method lookup (`.slice(`, `.push(`), and no list is iterated, spread or destructured
+  // when it could hold key material (those read `Array.prototype[Symbol.iterator]`): native results are read by index.
+  const {
+    apply, TypeError: TypeErrorC, domException: dom, Uint8Array: Uint8ArrayC, ArrayBuffer: ArrayBufferC, defineProperty,
+    getOwnPropertyDescriptor: ownDescriptor, getOwnPropertyNames, keys: objectKeys, freeze, isView, append,
+    promiseResolve, promiseReject, abLength, abSlice, viewBuffer, viewOffset, viewLength, typedTag, dvBuffer, dvOffset,
+    dvLength, u8Slice, jsonStringify: stringify, strCharCodeAt, strSlice, fromCharCode, mathTrunc,
+    symbolIterator: iteratorKey, symbolToStringTag,
+  } = I;
+  // The constructor's token: only this script holds it.
+  const token = freeze({ __proto__: null });
 
   const isObject = (v) => (typeof v === 'object' && v !== null) || typeof v === 'function';
-  const dom = (name, message) => new DOMExceptionC(message, name);
   const notSupported = (message) => dom('NotSupportedError', message);
   const syntax = (message) => dom('SyntaxError', message);
   const data = (message) => dom('DataError', message);
@@ -54,16 +37,41 @@
   const operation = (message) => dom('OperationError', message);
   const run = (f) => {
     try {
-      return PromiseC.resolve(f());
+      return promiseResolve(f());
     } catch (e) {
-      return PromiseC.reject(e);
+      return promiseReject(e);
     }
   };
+  const len = (typed) => apply(viewLength, typed, []);
+  const copyList = (list) => {
+    const out = [];
+    for (let i = 0; i < list.length; i++) append(out, list[i]);
+    return out;
+  };
+  const cat = (...lists) => {
+    const out = [];
+    for (let i = 0; i < lists.length; i++) for (let j = 0; j < lists[i].length; j++) append(out, lists[i][j]);
+    return out;
+  };
+  const pick = (list, allowed) => {
+    const out = [];
+    for (let i = 0; i < list.length; i++) if (has(allowed, list[i])) append(out, list[i]);
+    return out;
+  };
+  const isUint8Array = (v) => isObject(v) && isView(v) && apply(typedTag, v, []) === 'Uint8Array';
+  const tail = (name) => apply(strSlice, name, [4]);
   const has = (list, value) => {
     for (let i = 0; i < list.length; i++) if (list[i] === value) return true;
     return false;
   };
-  const asciiUpper = (s) => apply(strReplace, s, [/[a-z]/g, (c) => fromCharCode(c.charCodeAt(0) - 32)]);
+  const asciiUpper = (s) => {
+    let out = '';
+    for (let i = 0; i < s.length; i++) {
+      const c = apply(strCharCodeAt, s, [i]);
+      out += fromCharCode(c >= 97 && c <= 122 ? c - 32 : c);
+    }
+    return out;
+  };
   const view = (buffer) => new Uint8ArrayC(buffer);
 
   // ----- WebIDL conversions ------------------------------------------------
@@ -113,6 +121,13 @@
     return view(apply(abSlice, b[0], [b[1], b[1] + b[2]]));
   };
   const bytesOf = (v, what) => copy(requireBuffer(v, what));
+  // Key data is `{ buffer }` (a BufferSource the page gave, converted), `{ jwk }`, or `{ key }`: key material a native
+  // made (the output of a derivation or an unwrapping), which has never been a value of this script.
+  // As a native takes it:
+  const keyInput = (keyData) => (keyData.key !== undefined ? keyData.key : copy(keyData.buffer));
+  // As key material:
+  const secretInput = (keyData) =>
+    keyData.key !== undefined ? keyData.key : N.keyFromUint8Array(copy(keyData.buffer));
   const toBoolean = (v) => !!v;
   const toString = (v) => `${v}`;
   const enforceRange = (v, max, what) => {
@@ -127,7 +142,7 @@
   // These are valid KeyUsage enum values even when the selected algorithm
   // cannot use them. Its own usage checks run after WebIDL conversion.
   const KEM_USAGES = ['encapsulateKey', 'encapsulateBits', 'decapsulateKey', 'decapsulateBits'];
-  const ALL_USAGES = [...USAGES, ...KEM_USAGES];
+  const ALL_USAGES = cat(USAGES, KEM_USAGES);
   const keyFormat = (v) => {
     const format = toString(v);
     if (!has(FORMATS, format)) throw new TypeErrorC(`The provided value '${format}' is not a valid enum value of type KeyFormat.`);
@@ -141,7 +156,7 @@
       if (!has(USAGES, usage) && !has(KEM_USAGES, usage)) {
         throw new TypeErrorC(`The provided value '${usage}' is not a valid enum value of type KeyUsage.`);
       }
-      out.push(usage);
+      append(out, usage);
     }
     return out;
   };
@@ -151,7 +166,8 @@
     const jwk = { __proto__: null };
     if (v === undefined || v === null) return jwk;
     if (!isObject(v)) throw new TypeErrorC('The provided value is not of type JsonWebKey');
-    for (const member of JWK_MEMBERS) {
+    for (let i = 0; i < JWK_MEMBERS.length; i++) {
+      const member = JWK_MEMBERS[i];
       const value = v[member];
       if (value === undefined) continue;
       if (member === 'ext') jwk.ext = toBoolean(value);
@@ -164,7 +180,7 @@
   const sequenceOfStrings = (v) => {
     if (!isObject(v) || typeof v[iteratorKey] !== 'function') throw new TypeErrorC('The provided value cannot be converted to a sequence.');
     const out = [];
-    for (const item of v) out.push(toString(item));
+    for (const item of v) append(out, toString(item));
     return out;
   };
   // (BufferSource or JsonWebKey)
@@ -183,9 +199,9 @@
   // Key encapsulation mechanisms: ML-KEM (FIPS 203) and the concrete hybrid KEMs. Their keys are "AKP" JWKs and
   // import/export raw-public and raw-seed; only ML-KEM also has spki and pkcs8.
   const MLKEM = ['ML-KEM-512', 'ML-KEM-768', 'ML-KEM-1024'];
-  const KEMS = [...MLKEM, 'MLKEM768-P256', 'MLKEM768-X25519', 'MLKEM1024-P384'];
+  const KEMS = cat(MLKEM, ['MLKEM768-P256', 'MLKEM768-X25519', 'MLKEM1024-P384']);
   const isKem = (name) => has(KEMS, name);
-  const ASYMMETRIC = [...RSA, 'ECDSA', 'ECDH', 'Ed25519', 'X25519', ...KEMS];
+  const ASYMMETRIC = cat(RSA, ['ECDSA', 'ECDH', 'Ed25519', 'X25519'], KEMS);
   const SHA = ['SHA-1', 'SHA-256', 'SHA-384', 'SHA-512'];
   const KMAC = ['KMAC128', 'KMAC256'];
   const isKmac = (name) => name === 'KMAC128' || name === 'KMAC256';
@@ -196,7 +212,7 @@
     TurboSHAKE128: 'TurboShakeParams', TurboSHAKE256: 'TurboShakeParams', KT128: 'KangarooTwelveParams', KT256: 'KangarooTwelveParams' };
   const map = (names, type) => {
     const out = {};
-    for (const name of names) out[name] = type;
+    for (let i = 0; i < names.length; i++) out[names[i]] = type;
     return out;
   };
   const cipher = { [CHACHA]: 'AeadParams', 'RSA-OAEP': 'RsaOaepParams', 'AES-CTR': 'AesCtrParams', 'AES-CBC': 'AesCbcParams', 'AES-GCM': 'AesGcmParams', 'AES-OCB': 'AeadParams' };
@@ -216,7 +232,7 @@
       ...map(RSA, 'RsaHashedImportParams'), ECDSA: 'EcKeyImportParams', ECDH: 'EcKeyImportParams', Ed25519: '', X25519: '', ...map(KEMS, ''),
       [CHACHA]: '', ...map(AES, ''), HMAC: 'HmacImportParams', HKDF: '', PBKDF2: '', ...map(KMAC, 'KmacImportParams'),
     },
-    exportKey: map([...ASYMMETRIC, ...AES, CHACHA, 'HMAC', ...KMAC], ''),
+    exportKey: map(cat(ASYMMETRIC, AES, [CHACHA, 'HMAC'], KMAC), ''),
     wrapKey: { 'AES-KW': '' },
     unwrapKey: { 'AES-KW': '' },
     encapsulate: map(KEMS, ''),
@@ -277,7 +293,9 @@
     // normalized after it (WebCrypto "normalize an algorithm"), so a missing
     // required member is a TypeError before an unknown hash is NotSupported.
     let hashes;
-    for (const [member, kind] of DICTIONARIES[type]) {
+    const dictionary = DICTIONARIES[type];
+    for (let d = 0; d < dictionary.length; d++) {
+      const member = dictionary[d][0], kind = dictionary[d][1];
       const value = alg[member];
       if (value === undefined) {
         if (kind === BS_OPT || kind === ULONG_OPT || kind === OCTET_OPT) continue;
@@ -288,7 +306,7 @@
         case BS: case BS_OPT: out[member] = bytesOf(value, what); break;
         case HASH:
           out[member] = isObject(value) ? value : toString(value);
-          (hashes || (hashes = [])).push(member);
+          append(hashes || (hashes = []), member);
           break;
         case ULONG: case ULONG_OPT: out[member] = enforceRange(value, 0xffffffff, what); break;
         case USHORT: out[member] = enforceRange(value, 0xffff, what); break;
@@ -345,13 +363,15 @@
       slotsOf = (v) => (isObject(v) && #k in v ? v.#k : undefined);
     }
   }
-  for (const key of getOwnPropertyNames(CryptoKey.prototype)) {
+  const keyProperties = getOwnPropertyNames(CryptoKey.prototype);
+  for (let n = 0; n < keyProperties.length; n++) {
+    const key = keyProperties[n];
     if (key === 'constructor') continue;
-    const desc = Object.getOwnPropertyDescriptor(CryptoKey.prototype, key);
+    const desc = ownDescriptor(CryptoKey.prototype, key);
     desc.enumerable = true;
     defineProperty(CryptoKey.prototype, key, desc);
   }
-  defineProperty(CryptoKey.prototype, Symbol.toStringTag, { value: 'CryptoKey', configurable: true });
+  defineProperty(CryptoKey.prototype, symbolToStringTag, { value: 'CryptoKey', configurable: true });
 
   // The `algorithm` attribute's object, made once per key.
   const algorithmObject = (alg) => {
@@ -367,14 +387,14 @@
   };
   const canonicalUsages = (usages) => {
     const out = [];
-    for (const usage of ALL_USAGES) if (has(usages, usage)) out.push(usage);
+    for (let i = 0; i < ALL_USAGES.length; i++) if (has(usages, ALL_USAGES[i])) append(out, ALL_USAGES[i]);
     return out;
   };
   const makeKey = (type, extractable, alg, usages, material) => {
     const ordered = canonicalUsages(usages);
     return new CryptoKey(token, {
       type, extractable, alg, usages: ordered, material,
-      algorithm: algorithmObject(alg), usagesObject: [...ordered],
+      algorithm: algorithmObject(alg), usagesObject: copyList(ordered),
     });
   };
   const localKey = value => {
@@ -391,7 +411,7 @@
     if (!has(k.usages, usage)) throw access(`The key does not allow '${usage}'`);
   };
   const checkUsages = (usages, allowed) => {
-    for (const usage of usages) if (!has(allowed, usage)) throw syntax(`Cannot create a key with usage '${usage}'`);
+    for (let i = 0; i < usages.length; i++) if (!has(allowed, usages[i])) throw syntax(`Cannot create a key with usage '${usages[i]}'`);
   };
 
   // ----- Per-algorithm steps ---------------------------------------------
@@ -444,70 +464,48 @@
       for (let i = 0; i < ops.length; i++) {
         for (let j = 0; j < i; j++) if (ops[j] === ops[i]) throw data("The JWK 'key_ops' member has duplicates");
       }
-      for (const usage of usages) if (!has(ops, usage)) throw data(`The JWK 'key_ops' member does not allow '${usage}'`);
+      for (let i = 0; i < usages.length; i++) if (!has(ops, usages[i])) throw data(`The JWK 'key_ops' member does not allow '${usages[i]}'`);
     }
     if (jwk.ext === false && extractable) throw data("The JWK 'ext' member is false but the key is extractable");
   };
-  const b64urlDecode = (text) => {
-    if (!/^[A-Za-z0-9_-]*$/.test(text)) throw data('The JWK member is not valid base64url');
-    let s = apply(strReplace, apply(strReplace, text, [/-/g, '+']), [/_/g, '/']);
-    while (s.length % 4) s += '=';
-    let bin;
-    try {
-      bin = atobFn(s);
-    } catch (_) {
-      throw data('The JWK member is not valid base64url');
-    }
-    const out = new Uint8ArrayC(bin.length);
-    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-    return out;
-  };
-  const b64urlEncode = (bytes) => {
-    let bin = '';
-    for (let i = 0; i < bytes.length; i++) bin += fromCharCode(bytes[i]);
-    return apply(strReplace, apply(strReplace, apply(strReplace, btoaFn(bin), [/\+/g, '-']), [/\//g, '_']), [/=+$/, '']);
-  };
-  const atobFn = atob;
-  const btoaFn = btoa;
-
   function importSecret(format, keyData, normalized, extractable, usages) {
     const name = normalized.name;
     if ((name === 'HKDF' || name === 'PBKDF2') && format !== 'raw') throw notSupported(`${name} keys can only be imported as 'raw'`);
     checkUsages(usages, SECRET_USAGES[name]);
     if (name === 'HKDF' || name === 'PBKDF2') {
       if (extractable) throw syntax(`${name} keys cannot be extractable`);
-      return makeKey('secret', false, { name }, usages, copy(keyData.buffer));
+      return makeKey('secret', false, { name }, usages, secretInput(keyData));
     }
     let bytes;
     if (format === (rawSecretOnly(name) ? 'raw-secret' : 'raw')) {
-      bytes = copy(keyData.buffer);
+      bytes = secretInput(keyData);
     } else if (format === 'jwk') {
       const jwk = keyData.jwk;
       if (jwk.kty !== 'oct') throw data("The JWK 'kty' member must be 'oct'");
       if (jwk.k === undefined) throw data("The JWK 'k' member is missing");
-      bytes = b64urlDecode(jwk.k);
+      bytes = N.keyFromBase64(jwk.k);
       if (name === CHACHA) {
-        if (bytes.length !== 32) throw data('ChaCha20-Poly1305 keys must be 256 bits');
+        if (N.keyLength(bytes) !== 32) throw data('ChaCha20-Poly1305 keys must be 256 bits');
         if (jwk.alg !== undefined && jwk.alg !== 'C20P') throw data("The JWK 'alg' member must be 'C20P'");
       } else if (name === 'HMAC') {
         if (jwk.alg !== undefined && jwk.alg !== `HS${JWK_HASH[normalized.hash.name]}`) throw data("The JWK 'alg' member does not match the hash");
       } else if (isKmac(name)) {
-        if (jwk.alg !== undefined && jwk.alg !== `K${name.slice(4)}`) throw data("The JWK 'alg' member does not match the algorithm");
+        if (jwk.alg !== undefined && jwk.alg !== `K${tail(name)}`) throw data("The JWK 'alg' member does not match the algorithm");
       } else {
-        const bits = bytes.length * 8;
+        const bits = N.keyLength(bytes) * 8;
         if (bits !== 128 && bits !== 192 && bits !== 256) throw data('AES key data must be 128, 192 or 256 bits');
-        if (jwk.alg !== undefined && jwk.alg !== `A${bits}${name.slice(4)}`) throw data("The JWK 'alg' member does not match the key");
+        if (jwk.alg !== undefined && jwk.alg !== `A${bits}${tail(name)}`) throw data("The JWK 'alg' member does not match the key");
       }
       jwkCommon(jwk, usages, extractable, name === 'HMAC' || isKmac(name) ? 'sig' : 'enc');
     } else {
       throw notSupported(`${name} keys cannot be imported as '${format}'`);
     }
+    const bits = N.keyLength(bytes) * 8;
     if (name === CHACHA) {
-      if (bytes.length !== 32) throw data('ChaCha20-Poly1305 keys must be 256 bits');
+      if (bits !== 256) throw data('ChaCha20-Poly1305 keys must be 256 bits');
       return makeKey('secret', extractable, {name}, usages, bytes);
     }
     if (name === 'HMAC') {
-      const bits = bytes.length * 8;
       if (bits === 0) throw data('HMAC key data must not be empty');
       let length = bits;
       if (normalized.length !== undefined) {
@@ -518,7 +516,6 @@
     }
     if (isKmac(name)) {
       // As for HMAC: the key is the data, and a length member may only trim the last byte's unused bits.
-      const bits = bytes.length * 8;
       if (bits === 0) throw data('KMAC key data must not be empty');
       let length = bits;
       if (normalized.length !== undefined) {
@@ -527,7 +524,6 @@
       }
       return makeKey('secret', extractable, { name, length }, usages, bytes);
     }
-    const bits = bytes.length * 8;
     if (bits !== 128 && bits !== 192 && bits !== 256) throw data('AES key data must be 128, 192 or 256 bits');
     return makeKey('secret', extractable, { name, length: bits }, usages, bytes);
   }
@@ -578,7 +574,7 @@
       if (format !== 'raw' && format !== 'pkcs8' && format !== 'spki') throw notSupported(`${name} keys cannot be imported as '${format}'`);
       if (format === 'raw' && kind === 'RSA') throw notSupported('RSA keys cannot be imported as raw');
       checkUsages(usages, format === 'pkcs8' ? allowed.private : allowed.public);
-      input = copy(keyData.buffer);
+      input = keyInput(keyData);
     }
     const result = N.importAsym(kind, normalized.namedCurve || '', format, input);
     const type = result[0];
@@ -586,21 +582,21 @@
     if (kind === 'EC') alg.namedCurve = normalized.namedCurve;
     if (kind === 'RSA') {
       alg.modulusLength = result[2];
-      alg.publicExponent = view(result[3]);
+      alg.publicExponent = result[3];
       alg.hash = normalized.hash.name;
     }
-    return makeKey(type, extractable, alg, usages, view(result[1]));
+    return makeKey(type, extractable, alg, usages, result[1]);
   }
 
   // A CryptoKey's algorithm name, and the byte length of a KEM key's material (seed or encapsulation key).
-  const KNOWN_KEYS = [...ASYMMETRIC, ...AES, CHACHA, 'HMAC', 'HKDF', 'PBKDF2', ...KMAC];
+  const KNOWN_KEYS = cat(ASYMMETRIC, AES, [CHACHA, 'HMAC', 'HKDF', 'PBKDF2'], KMAC);
   const KEM_MATERIAL = {
     'ML-KEM-512': { private: [64], public: [800] }, 'ML-KEM-768': { private: [64], public: [1184] },
     'ML-KEM-1024': { private: [64], public: [1568] }, 'MLKEM768-P256': { private: [32], public: [1249] },
     'MLKEM768-X25519': { private: [32], public: [1216] }, 'MLKEM1024-P384': { private: [32], public: [1665] },
   };
   const KEM_FORMATS = ['raw-public', 'raw-seed', 'jwk'];
-  const kemFormats = (name) => (has(MLKEM, name) ? ['spki', 'pkcs8', ...KEM_FORMATS] : KEM_FORMATS);
+  const kemFormats = (name) => (has(MLKEM, name) ? cat(['spki', 'pkcs8'], KEM_FORMATS) : KEM_FORMATS);
   function importKem(format, keyData, normalized, extractable, usages) {
     const name = normalized.name;
     const kind = asymKind(name);
@@ -611,10 +607,10 @@
       if (!has(kemFormats(name), format)) throw notSupported(`${name} keys cannot be imported as '${format}'`);
       const priv = format === 'pkcs8' || format === 'raw-seed';
       checkUsages(usages, priv ? KEM_KEY.private : KEM_KEY.public);
-      input = copy(keyData.buffer);
+      input = keyInput(keyData);
     }
     const result = N.importAsym(kind, name, format, input);
-    return makeKey(result[0], extractable, { name }, usages, view(result[1]));
+    return makeKey(result[0], extractable, { name }, usages, result[1]);
   }
   function exportKem(format, k) {
     const name = k.alg.name;
@@ -624,7 +620,7 @@
     if ((format === 'pkcs8' || format === 'raw-seed') && k.type !== 'private') throw access(`Only private keys can be exported as '${format}'`);
     const out = N.exportAsym(kind, name, k.type, format, k.material);
     if (format !== 'jwk') return out;
-    const jwk = { alg: name, ext: k.extractable, key_ops: [...k.usages], kty: 'AKP' };
+    const jwk = { alg: name, ext: k.extractable, key_ops: copyList(k.usages), kty: 'AKP' };
     if (k.type === 'private') jwk.priv = out[1];
     jwk.pub = out[0];
     return jwk;
@@ -640,7 +636,7 @@
   }
   function importKeyStep(format, keyData, normalized, extractable, usages) {
     const name = normalized.name;
-    if (format === 'jwk' ? keyData.jwk === undefined : keyData.buffer === undefined) {
+    if (format === 'jwk' ? keyData.jwk === undefined : keyData.buffer === undefined && keyData.key === undefined) {
       throw new TypeErrorC(format === 'jwk' ? 'Key data must be a JsonWebKey for the jwk format' : 'Key data must be a BufferSource for this format');
     }
     format = resolveKeyFormat(format, name);
@@ -657,14 +653,14 @@
     if (!k.extractable) throw access('The key is not extractable');
     format = resolveKeyFormat(format, name);
     if (k.type === 'secret') {
-      if (format === (rawSecretOnly(name) ? 'raw-secret' : 'raw')) return copyOut(k.material);
+      if (format === (rawSecretOnly(name) ? 'raw-secret' : 'raw')) return N.reveal(k.material);
       if (format !== 'jwk') throw notSupported(`${name} keys cannot be exported as '${format}'`);
       let alg;
       if (name === CHACHA) alg = 'C20P';
       else if (name === 'HMAC') alg = `HS${JWK_HASH[k.alg.hash]}`;
-      else if (isKmac(name)) alg = `K${name.slice(4)}`;
-      else alg = `A${k.material.length * 8}${name.slice(4)}`;
-      return { alg, ext: k.extractable, k: b64urlEncode(k.material), key_ops: [...k.usages], kty: 'oct' };
+      else if (isKmac(name)) alg = `K${tail(name)}`;
+      else alg = `A${N.keyLength(k.material) * 8}${tail(name)}`;
+      return { alg, ext: k.extractable, k: N.revealBase64(k.material), key_ops: copyList(k.usages), kty: 'oct' };
     }
     if (isKem(name)) return exportKem(format, k);
     const kind = asymKind(name);
@@ -674,7 +670,7 @@
     if (format === 'pkcs8' && k.type !== 'private') throw access("Only private keys can be exported as 'pkcs8'");
     const out = N.exportAsym(kind, k.alg.namedCurve || '', k.type, format, k.material);
     if (format !== 'jwk') return out;
-    const ops = [...k.usages];
+    const ops = copyList(k.usages);
     if (kind === 'EC') {
       const jwk = { crv: k.alg.namedCurve };
       if (k.type === 'private') jwk.d = out[0];
@@ -692,10 +688,10 @@
     return assign(jwk, { ext: k.extractable, key_ops: ops, kty: 'OKP', x: out[k.type === 'private' ? 1 : 0] });
   }
   const assign = (target, source) => {
-    for (const key in source) target[key] = source[key];
+    const names = objectKeys(source);
+    for (let i = 0; i < names.length; i++) target[names[i]] = source[names[i]];
     return target;
   };
-  const copyOut = (bytes) => apply(u8Slice, bytes, []).buffer;
 
   function generateKeyStep(normalized, extractable, usages) {
     const name = normalized.name;
@@ -704,31 +700,31 @@
       let alg, bytes;
       if (name === CHACHA) {
         alg = {name};
-        bytes = view(N.random(32));
+        bytes = N.randomKey(32);
       } else if (name === 'HMAC') {
         let length = normalized.length;
         if (length === undefined) length = hmacBlockBits(normalized.hash.name);
         else if (length === 0) throw operation('The HMAC key length must not be zero');
         alg = { name, length, hash: normalized.hash.name };
-        bytes = view(N.random(mathTrunc((length + 7) / 8)));
+        bytes = N.randomKey(mathTrunc((length + 7) / 8));
       } else if (isKmac(name)) {
         let length = normalized.length;
         if (length === undefined) length = name === 'KMAC128' ? 128 : 256;
         else if (length === 0) throw operation('The KMAC key length must not be zero');
         alg = { name, length };
-        bytes = view(N.random(mathTrunc((length + 7) / 8)));
+        bytes = N.randomKey(mathTrunc((length + 7) / 8));
       } else {
         const length = normalized.length;
         if (length !== 128 && length !== 192 && length !== 256) throw operation('AES key length must be 128, 192 or 256 bits');
         alg = { name, length };
-        bytes = view(N.random(length >> 3));
+        bytes = N.randomKey(length >> 3);
       }
       if (usages.length === 0) throw syntax('Usages cannot be empty when creating a key.');
       return makeKey('secret', extractable, alg, usages, bytes);
     }
     const kind = asymKind(name);
     const allowed = pairUsages(name);
-    checkUsages(usages, [...allowed.public, ...allowed.private]);
+    checkUsages(usages, cat(allowed.public, allowed.private));
     const alg = { name };
     if (kind === 'EC') {
       if (!has(CURVES, normalized.namedCurve)) throw notSupported(`Unsupported namedCurve '${normalized.namedCurve}'`);
@@ -740,14 +736,15 @@
       alg.hash = normalized.hash.name;
     }
     const pair = N.generateAsym(kind, asymParam(name, alg.namedCurve), normalized.modulusLength || 0, normalized.publicExponent);
-    const privateUsages = usages.filter((u) => has(allowed.private, u));
+    const privateUsages = pick(usages, allowed.private);
     if (privateUsages.length === 0) throw syntax('Usages cannot be empty when creating a key.');
     return {
-      privateKey: makeKey('private', extractable, alg, privateUsages, view(pair[0])),
-      publicKey: makeKey('public', true, alg, usages.filter((u) => has(allowed.public, u)), view(pair[1])),
+      privateKey: makeKey('private', extractable, alg, privateUsages, pair[0]),
+      publicKey: makeKey('public', true, alg, pick(usages, allowed.public), pair[1]),
     };
   }
 
+  const NONE = new Uint8ArrayC(0);
   const TAG_LENGTHS = [32, 64, 96, 104, 112, 120, 128];
   const OCB_TAG_LENGTHS = [64, 96, 128];
   function validateCipher(n) {
@@ -773,25 +770,26 @@
         break;
     }
   }
-  function cryptStep(encrypt, normalized, k, bytes) {
+  // `keep`: the result becomes a key (unwrapKey): it is native key material, never an ArrayBuffer.
+  function cryptStep(encrypt, normalized, k, bytes, keep) {
     const name = normalized.name;
     validateCipher(normalized);
     switch (name) {
       case CHACHA:
-        return N.chacha20Poly1305(encrypt, k.material, normalized.iv, bytes, normalized.additionalData || new Uint8ArrayC(0));
+        return N.chacha20Poly1305(encrypt, k.material, normalized.iv, bytes, normalized.additionalData || NONE, keep);
       case 'AES-CBC':
-        return N.aesCbc(encrypt, k.material, normalized.iv, bytes);
+        return N.aesCbc(encrypt, k.material, normalized.iv, bytes, keep);
       case 'AES-CTR':
-        return N.aesCtr(k.material, normalized.counter, normalized.length, bytes);
+        return N.aesCtr(k.material, normalized.counter, normalized.length, bytes, keep);
       case 'AES-GCM': {
         const tagLength = normalized.tagLength === undefined ? 128 : normalized.tagLength;
-        return N.aesGcm(encrypt, k.material, normalized.iv, bytes, normalized.additionalData || new Uint8ArrayC(0), tagLength >> 3);
+        return N.aesGcm(encrypt, k.material, normalized.iv, bytes, normalized.additionalData || NONE, tagLength >> 3, keep);
       }
       case 'AES-OCB':
-        return N.aesOcb(encrypt, k.material, normalized.iv, bytes, normalized.additionalData || new Uint8ArrayC(0), (normalized.tagLength === undefined ? 128 : normalized.tagLength) >> 3);
+        return N.aesOcb(encrypt, k.material, normalized.iv, bytes, normalized.additionalData || NONE, (normalized.tagLength === undefined ? 128 : normalized.tagLength) >> 3, keep);
       case 'RSA-OAEP':
         if (k.type !== (encrypt ? 'public' : 'private')) throw access(`RSA-OAEP ${encrypt ? 'encryption' : 'decryption'} needs a ${encrypt ? 'public' : 'private'} key`);
-        return N.rsaOaep(encrypt, k.alg.hash, normalized.label || new Uint8ArrayC(0), k.material, bytes);
+        return N.rsaOaep(encrypt, k.alg.hash, normalized.label || NONE, k.material, bytes, keep);
     }
     throw notSupported(`${name} cannot ${encrypt ? 'encrypt' : 'decrypt'}`);
   }
@@ -799,7 +797,6 @@
   // SHA-3, cSHAKE, TurboSHAKE, KangarooTwelve and KMAC over keccak.rs. `first` and `second` are the
   // algorithm's two byte-string parameters (KMAC: the key and the customization string, KT: the
   // customization); lengths are in bits and must be whole bytes. With `signature`: KMAC verification.
-  const NONE = new Uint8ArrayC(0);
   function keccak(name, bytes, outputLength, first, second, domain, signature) {
     if (outputLength !== undefined && outputLength % 8 !== 0) throw operation('The outputLength must be a whole number of bytes');
     return N.keccak(name, bytes, outputLength === undefined ? 0 : outputLength / 8, first || NONE, second || NONE, domain || 0, signature);
@@ -838,33 +835,27 @@
     return N.verifyAsym(signKind(name), k.alg.namedCurve || '', hash, normalized.saltLength || 0, k.material, signature, bytes);
   }
 
-  const truncateBits = (buffer, length) => {
-    const bytes = view(buffer);
-    if (length === null) return buffer;
-    if (length > bytes.length * 8) throw operation('The length is larger than the derived secret');
-    const out = apply(u8Slice, bytes, [0, mathTrunc((length + 7) / 8)]);
-    if (length % 8) out[out.length - 1] &= 0xff << (8 - (length % 8));
-    return out.buffer;
-  };
   const digestBytes = {'SHA-1': 20, 'SHA-256': 32, 'SHA-384': 48, 'SHA-512': 64};
   function validateKdf(n, length) {
     if (length === null || length % 8 !== 0) throw operation('The length must be a multiple of 8');
     if (n.name === 'HKDF' && length / 8 > 255 * digestBytes[n.hash.name]) throw operation('The HKDF length is too large for the hash');
     if (n.name === 'PBKDF2' && n.iterations === 0) throw operation('The PBKDF2 iterations must not be zero');
   }
-  function deriveBitsStep(normalized, k, length) {
+  // The bits of a derivation: an ArrayBuffer, or with `keep` (deriveKey) native key material.
+  function deriveBitsStep(normalized, k, length, keep) {
     const name = normalized.name;
     if (name === 'HKDF' || name === 'PBKDF2') {
       validateKdf(normalized, length);
-      if (name === 'HKDF') return N.hkdf(normalized.hash.name, k.material, normalized.salt, normalized.info, length / 8);
-      return N.pbkdf2(normalized.hash.name, k.material, normalized.salt, normalized.iterations, length / 8);
+      if (name === 'HKDF') return N.hkdf(normalized.hash.name, k.material, normalized.salt, normalized.info, length / 8, keep);
+      return N.pbkdf2(normalized.hash.name, k.material, normalized.salt, normalized.iterations, length / 8, keep);
     }
     const peer = slotsOf(normalized.public);
     if (peer.type !== 'public') throw access('The public member must be a public key');
     if (peer.alg.name !== k.alg.name) throw access('The public key is not of the same algorithm');
     if (peer.alg.namedCurve !== k.alg.namedCurve) throw access('The public key is not on the same curve');
     if (k.type !== 'private') throw access('The base key must be a private key');
-    return truncateBits(N.deriveAsym(asymKind(name), k.alg.namedCurve || '', k.material, peer.material), length);
+    const shared = N.deriveAsym(asymKind(name), k.alg.namedCurve || '', k.material, peer.material);
+    return keep ? N.truncate(shared, length) : N.reveal(shared, length);
   }
   function keyLength(normalized) {
     const name = normalized.name;
@@ -974,7 +965,7 @@
       catch (error) { return N.rejectOnTask(error); }
       const algorithm = k.alg;
       return N.publicOf(asymKind(name), asymParam(name, algorithm.namedCurve), k.material, material =>
-        makeKey('public', true, algorithm, usages, view(material)));
+        makeKey('public', true, algorithm, usages, material));
     },
     // Key encapsulation (Modern Algorithms 3.2.1-3.2.4). The shared key is imported as "raw-secret" with the caller's
     // algorithm, so its usages, extractability and any HMAC length are checked as by importKey.
@@ -987,9 +978,9 @@
       const sharedAlgorithm = normalize(args[2], 'importKey');
       checkKey(k, normalized, 'encapsulateKey');
       if (k.type !== 'public') throw access('Encapsulation needs a public key');
-      const [ciphertext, shared] = N.kemEncapsulate(k.alg.name, k.material);
-      const sharedKey = importKeyStep('raw-secret', { buffer: [shared, 0, apply(abLength, shared, [])] }, sharedAlgorithm, extractable, usages);
-      return { ciphertext, sharedKey };
+      const encapsulated = N.kemEncapsulate(k.alg.name, k.material);
+      const sharedKey = importKeyStep('raw-secret', { key: encapsulated[1] }, sharedAlgorithm, extractable, usages);
+      return { ciphertext: encapsulated[0], sharedKey };
     },
     encapsulateBits(args) {
       required(args, 2, 'encapsulateBits');
@@ -997,8 +988,8 @@
       const normalized = normalize(args[0], 'encapsulate');
       checkKey(k, normalized, 'encapsulateBits');
       if (k.type !== 'public') throw access('Encapsulation needs a public key');
-      const [ciphertext, sharedKey] = N.kemEncapsulate(k.alg.name, k.material);
-      return { ciphertext, sharedKey };
+      const encapsulated = N.kemEncapsulate(k.alg.name, k.material);
+      return { ciphertext: encapsulated[0], sharedKey: N.reveal(encapsulated[1]) };
     },
     decapsulateKey(args) {
       required(args, 6, 'decapsulateKey');
@@ -1011,8 +1002,8 @@
       const ciphertext = copy(source);
       checkKey(k, normalized, 'decapsulateKey');
       if (k.type !== 'private') throw access('Decapsulation needs a private key');
-      const shared = N.kemDecapsulate(k.alg.name, k.material, ciphertext);
-      return importKeyStep('raw-secret', { buffer: [shared, 0, apply(abLength, shared, [])] }, sharedAlgorithm, extractable, usages);
+      const shared = N.kemDecapsulate(k.alg.name, k.material, ciphertext, true);
+      return importKeyStep('raw-secret', { key: shared }, sharedAlgorithm, extractable, usages);
     },
     decapsulateBits(args) {
       required(args, 3, 'decapsulateBits');
@@ -1034,7 +1025,7 @@
     },
     encrypt(args) {
       required(args, 3, 'encrypt');
-      const [algorithm, keyValue, dataValue] = args;
+      const algorithm = args[0], keyValue = args[1], dataValue = args[2];
       const k = keyArg(keyValue, 'parameter 2');
       const source = requireBuffer(dataValue, 'parameter 3');
       const normalized = normalize(algorithm, 'encrypt');
@@ -1044,7 +1035,7 @@
     },
     decrypt(args) {
       required(args, 3, 'decrypt');
-      const [algorithm, keyValue, dataValue] = args;
+      const algorithm = args[0], keyValue = args[1], dataValue = args[2];
       const k = keyArg(keyValue, 'parameter 2');
       const source = requireBuffer(dataValue, 'parameter 3');
       const normalized = normalize(algorithm, 'decrypt');
@@ -1054,7 +1045,7 @@
     },
     sign(args) {
       required(args, 3, 'sign');
-      const [algorithm, keyValue, dataValue] = args;
+      const algorithm = args[0], keyValue = args[1], dataValue = args[2];
       const k = keyArg(keyValue, 'parameter 2');
       const source = requireBuffer(dataValue, 'parameter 3');
       const normalized = normalize(algorithm, 'sign');
@@ -1064,7 +1055,7 @@
     },
     verify(args) {
       required(args, 4, 'verify');
-      const [algorithm, keyValue, signatureValue, dataValue] = args;
+      const algorithm = args[0], keyValue = args[1], signatureValue = args[2], dataValue = args[3];
       const k = keyArg(keyValue, 'parameter 2');
       const signatureSource = requireBuffer(signatureValue, 'parameter 3');
       const source = requireBuffer(dataValue, 'parameter 4');
@@ -1076,14 +1067,14 @@
     },
     generateKey(args) {
       required(args, 3, 'generateKey');
-      const [algorithm, extractableValue, usagesValue] = args;
+      const algorithm = args[0], extractableValue = args[1], usagesValue = args[2];
       const extractable = toBoolean(extractableValue);
       const usages = keyUsages(usagesValue);
       return generateKeyStep(normalize(algorithm, 'generateKey'), extractable, usages);
     },
     deriveKey(args) {
       required(args, 5, 'deriveKey');
-      const [algorithm, baseKey, derivedKeyType, extractableValue, usagesValue] = args;
+      const algorithm = args[0], baseKey = args[1], derivedKeyType = args[2], extractableValue = args[3], usagesValue = args[4];
       const k = keyArg(baseKey, 'parameter 2');
       const extractable = toBoolean(extractableValue);
       const usages = keyUsages(usagesValue);
@@ -1092,12 +1083,12 @@
       const lengthAlgorithm = normalize(derivedKeyType, 'get key length');
       checkKey(k, normalized, 'deriveKey');
       const length = keyLength(lengthAlgorithm);
-      const secret = deriveBitsStep(normalized, k, length);
-      return importKeyStep('raw-secret', { buffer: [secret, 0, apply(abLength, secret, [])] }, importAlgorithm, extractable, usages);
+      const secret = deriveBitsStep(normalized, k, length, true);
+      return importKeyStep('raw-secret', { key: secret }, importAlgorithm, extractable, usages);
     },
     deriveBits(args) {
       required(args, 2, 'deriveBits');
-      const [algorithm, baseKey, lengthValue] = args;
+      const algorithm = args[0], baseKey = args[1], lengthValue = args[2];
       const k = keyArg(baseKey, 'parameter 2');
       const length = optionalLength(lengthValue);
       const normalized = normalize(algorithm, 'deriveBits');
@@ -1106,7 +1097,7 @@
     },
     importKey(args) {
       required(args, 5, 'importKey');
-      const [formatValue, keyDataValue, algorithm, extractableValue, usagesValue] = args;
+      const formatValue = args[0], keyDataValue = args[1], algorithm = args[2], extractableValue = args[3], usagesValue = args[4];
       const format = keyFormat(formatValue);
       const keyData = keyDataUnion(keyDataValue);
       const extractable = toBoolean(extractableValue);
@@ -1121,20 +1112,21 @@
     },
     wrapKey(args) {
       required(args, 4, 'wrapKey');
-      const [formatValue, keyValue, wrappingKeyValue, algorithm] = args;
+      const formatValue = args[0], keyValue = args[1], wrappingKeyValue = args[2], algorithm = args[3];
       const format = keyFormat(formatValue);
       const k = keyArg(keyValue, 'parameter 2');
       const wrapping = keyArg(wrappingKeyValue, 'parameter 3');
       const normalized = normalizeWrap(algorithm, 'wrapKey', 'encrypt');
       checkKey(wrapping, normalized, 'wrapKey');
       const exported = exportKeyStep(format, k);
-      const bytes = format === 'jwk' ? apply(encode, encoder, [stringify(exported)]) : view(exported);
+      const bytes = format === 'jwk' ? N.utf8Encode(stringify(exported)) : exported;
       if (normalized.name === 'AES-KW') return N.aesKw(true, wrapping.material, bytes);
       return cryptStep(true, normalized, wrapping, bytes);
     },
     unwrapKey(args) {
       required(args, 7, 'unwrapKey');
-      const [formatValue, wrappedValue, unwrappingKeyValue, algorithm, keyAlgorithm, extractableValue, usagesValue] = args;
+      const formatValue = args[0], wrappedValue = args[1], unwrappingKeyValue = args[2], algorithm = args[3];
+      const keyAlgorithm = args[4], extractableValue = args[5], usagesValue = args[6];
       const format = keyFormat(formatValue);
       const wrappedSource = requireBuffer(wrappedValue, 'parameter 2');
       const unwrapping = keyArg(unwrappingKeyValue, 'parameter 3');
@@ -1144,20 +1136,11 @@
       const importAlgorithm = normalize(keyAlgorithm, 'importKey');
       const wrapped = copy(wrappedSource);
       checkKey(unwrapping, normalized, 'unwrapKey');
-      const bytes = normalized.name === 'AES-KW' ? N.aesKw(false, unwrapping.material, wrapped) : cryptStep(false, normalized, unwrapping, wrapped);
-      let keyData;
-      if (format === 'jwk') {
-        let parsed;
-        try {
-          parsed = parseJSON(apply(decode, decoder, [bytes]));
-        } catch (_) {
-          throw data('The unwrapped key is not a JSON Web Key');
-        }
-        if (!isObject(parsed) || parsed.kty === undefined) throw data('The unwrapped key is not a JSON Web Key');
-        keyData = { jwk: jsonWebKey(parsed) };
-      } else {
-        keyData = { buffer: [bytes, 0, apply(abLength, bytes, [])] };
-      }
+      // The plaintext is key material (or a JSON Web Key holding it): it stays native, whether or not the new key is extractable.
+      const bytes = normalized.name === 'AES-KW'
+        ? N.aesKw(false, unwrapping.material, wrapped, true)
+        : cryptStep(false, normalized, unwrapping, wrapped, true);
+      const keyData = format === 'jwk' ? { jwk: N.parseJwk(bytes) } : { key: bytes };
       return importKeyStep(format, keyData, importAlgorithm, extractable, usages);
     },
   };
@@ -1167,43 +1150,47 @@
     supports,
     // SubtleCrypto.<name>(...args) as a promise; argument errors reject it.
     call: (name, args) => run(() => methods[name](args)),
-    // Structured clone: a copy of a CryptoKey of this realm, else undefined.
+    // Structured clone: a copy of a CryptoKey of this realm, else undefined. Key material is immutable: the copy shares it.
     cloneKey(value) {
       const k = slotsOf(value);
       if (k === undefined) return undefined;
       const alg = { ...k.alg };
       if (alg.publicExponent !== undefined) alg.publicExponent = apply(u8Slice, alg.publicExponent, []);
-      return makeKey(k.type, k.extractable, alg, k.usages, apply(u8Slice, k.material, []));
+      return makeKey(k.type, k.extractable, alg, k.usages, k.material);
     },
-    // The cross-VM form of a CryptoKey of this realm (plain data), else undefined.
+    // The cross-VM form of a CryptoKey of this realm: `[type, extractable, algorithm, usages, key material]`, the
+    // material still native (the embedder moves its bytes with the message, never as a value of script).
     serializeKey(value) {
       const k = slotsOf(value);
       if (k === undefined) return undefined;
-      const alg = { name: k.alg.name };
-      for (const field of ['length', 'namedCurve', 'modulusLength', 'hash']) {
-        if (k.alg[field] !== undefined) alg[field] = k.alg[field];
+      // No prototype: the native reading it finds only what is set here.
+      const alg = { __proto__: null, name: k.alg.name };
+      const fields = ['length', 'namedCurve', 'modulusLength', 'hash'];
+      for (let i = 0; i < fields.length; i++) {
+        if (k.alg[fields[i]] !== undefined) alg[fields[i]] = k.alg[fields[i]];
       }
       if (k.alg.publicExponent !== undefined) alg.publicExponent = apply(u8Slice, k.alg.publicExponent, []);
-      return [k.type, k.extractable, alg, [...k.usages], apply(u8Slice, k.material, [])];
+      return [k.type, k.extractable, alg, copyList(k.usages), k.material];
     },
-    // A CryptoKey of this realm from `serializeKey`'s parts (made by
-    // another VM's copy of this script, so only their shape is checked).
+    // A CryptoKey of this realm from `serializeKey`'s parts (made by another realm's or VM's copy of this script, so
+    // only their shape is checked); `given` is key material (crypto.rs `deserialize_key` made it from the bytes that arrived).
     deserializeKey(parts) {
-      const bad = () => new DOMExceptionC('Malformed CryptoKey', 'DataCloneError');
+      const bad = () => dom('DataCloneError', 'Malformed CryptoKey');
       if (!isObject(parts) || parts.length !== 5) throw bad();
-      const type = parts[0], extractable = parts[1], source = parts[2], usages = parts[3], material = parts[4];
+      const type = parts[0], extractable = parts[1], source = parts[2], usages = parts[3], given = parts[4];
       if (type !== 'secret' && type !== 'public' && type !== 'private') throw bad();
       if (typeof extractable !== 'boolean' || !isObject(source)) throw bad();
       const named = ownDescriptor(source, 'name');
       if (!named || typeof named.value !== 'string') throw bad();
-      if (!isObject(usages) || !(material instanceof Uint8ArrayC)) throw bad();
+      if (!isObject(usages) || !N.isKey(given)) throw bad();
+      const material = given;
       // The name must be an algorithm of this registry, and KEM key material must have its parameter set's length.
       if (!has(KNOWN_KEYS, named.value)) throw bad();
-      if (isKem(named.value) && !has(KEM_MATERIAL[named.value][type] || [], material.length)) throw bad();
+      if (isKem(named.value) && !has(KEM_MATERIAL[named.value][type] || [], N.keyLength(material))) throw bad();
       const list = [];
       for (let i = 0; i < usages.length; i++) {
         if (!has(ALL_USAGES, usages[i])) throw bad();
-        list.push(usages[i]);
+        append(list, usages[i]);
       }
       // Own data properties only: nothing the receiving realm's prototypes add.
       const field = (key) => {
@@ -1215,7 +1202,7 @@
       if (typeof field('namedCurve') === 'string') alg.namedCurve = field('namedCurve');
       if (typeof field('modulusLength') === 'number') alg.modulusLength = field('modulusLength');
       if (typeof field('hash') === 'string') alg.hash = field('hash');
-      if (field('publicExponent') instanceof Uint8ArrayC) alg.publicExponent = field('publicExponent');
+      if (isUint8Array(field('publicExponent'))) alg.publicExponent = apply(u8Slice, field('publicExponent'), []);
       return makeKey(type, extractable, alg, list, material);
     },
   };
