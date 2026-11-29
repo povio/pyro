@@ -4531,7 +4531,12 @@ simple_class!(SvgSvgElement, "SVGSVGElement", SvgGraphicsElement, |def| {
     def.method("getEnclosureList", 2, |s, n, a| svg_rect_list(s, n, a, true));
     def.method("checkIntersection", 2, |s, n, a| svg_rect_check(s, n, a, false));
     def.method("checkEnclosure", 2, |s, n, a| svg_rect_check(s, n, a, true));
-    def.method("deselectAll", 0, |s, _n, _a| Ok(s.undefined()));
+    // SVG: "unselects any selected objects, including any selections of text strings": the
+    // document's selection (Chrome clears the frame's selection, wherever its ranges are).
+    def.method("deselectAll", 0, |s, n, _a| {
+        crate::editing::clear_selection(n.page());
+        Ok(s.undefined())
+    });
     def.method("forceRedraw", 0, |s, _n, _a| Ok(s.undefined()));
     def.method("suspendRedraw", 1, |s, _n, a| {
         a.require(1, "SVGSVGElement.suspendRedraw")?;

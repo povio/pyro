@@ -479,6 +479,9 @@ fn option_base_listbox(layout: &pyro_dom::layout::Layout, dom: &Dom, option: Nod
 /// focusable areas (an enabled one in an enabled select) and the select itself is not (Chromium's
 /// customizable listbox: focus lives on the options).
 fn node_focusable(layout: &pyro_dom::layout::Layout, dom: &Dom, el: NodeId) -> bool {
+    if in_unrendered_svg_container(dom, el) {
+        return false;
+    }
     if dom.is_focusable(el).unwrap_or(false) {
         let select = dom.element(el).is_ok_and(|e| e.is_html() && &*e.name.local == "select");
         return !(select && !dom.has_attribute(el, "tabindex").unwrap_or(false) && is_base_listbox(layout, dom, el));
@@ -486,6 +489,32 @@ fn node_focusable(layout: &pyro_dom::layout::Layout, dom: &Dom, el: NodeId) -> b
     dom.is_connected(el).unwrap_or(false)
         && !dom.is_disabled(el).unwrap_or(true)
         && option_base_listbox(layout, dom, el).is_some_and(|s| !dom.is_disabled(s).unwrap_or(true))
+}
+
+/// Whether `el` is an SVG element that is never rendered where it stands: a `<defs>`, `<symbol>`,
+/// `<clipPath>`, `<mask>`, `<marker>`, `<pattern>`, gradient or `<filter>`, or inside one (their
+/// content only paints through a reference, as a `<use>`'s instance or a paint server). Such an
+/// element has no box, so it is no focusable area whatever its `tabindex` (SVG 2 "Focus"; Chrome).
+/// One namespace test for every element but an SVG one.
+fn in_unrendered_svg_container(dom: &Dom, el: NodeId) -> bool {
+    let svg = |n: NodeId| dom.element(n).is_ok_and(|e| e.name.ns == markup5ever::ns!(svg));
+    if !svg(el) {
+        return false;
+    }
+    let mut cur = Some(el);
+    while let Some(n) = cur {
+        if dom.element(n).is_ok_and(|e| {
+            e.name.ns == markup5ever::ns!(svg)
+                && matches!(
+                    &*e.name.local,
+                    "defs" | "symbol" | "clipPath" | "mask" | "marker" | "pattern" | "linearGradient" | "radialGradient" | "filter"
+                )
+        }) {
+            return true;
+        }
+        cur = dom.parent_element(n).ok().flatten();
+    }
+    false
 }
 
 /// HTML "focusable area": focusable, not inert, and being rendered (not in
