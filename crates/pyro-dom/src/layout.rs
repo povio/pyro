@@ -6862,7 +6862,24 @@ impl Layout {
         // `auto`-sized `display: inline-block` pseudo-element; WPT css-conditional
         // `container-queries/counters-flex-circular` reads it). One that generates no box, or an
         // inline one, keeps its computed value, where the engine reports no used size.
-        if matches!(&*name, "width" | "height") && !value.ends_with("px") && !self.style.style_overridden() {
+        if matches!(&*name, "width" | "height") && !value.ends_with("px") && !self.style.style_overridden() && {
+            use style::values::specified::box_::{DisplayInside, DisplayOutside};
+            let display = style.get_box().display;
+            // (A box of its own: not `display: none` or `contents`, nor a plain inline; and on an element
+            // whose pseudo-elements the engine makes no box for, a replaced element or form control:
+            // WPT css-pseudo `pseudo-replaced-elements`, cssom `getComputedStyle-pseudo`.)
+            !display.is_none()
+                && !display.is_contents()
+                && !(display.outside() == DisplayOutside::Inline && display.inside() == DisplayInside::Flow)
+                && dom.element(el).is_ok_and(|e| {
+                    e.is_html()
+                        && !matches!(
+                            &*e.name.local,
+                            "input" | "textarea" | "select" | "button" | "video" | "audio" | "canvas" | "img" | "object" | "embed"
+                                | "iframe" | "progress" | "meter" | "br" | "hr" | "wbr"
+                        )
+                })
+        } {
             let key = match pseudo {
                 style::selector_parser::PseudoElement::Before => Some(crate::snapshot::pseudo_render_key(el, 1)),
                 style::selector_parser::PseudoElement::After => Some(crate::snapshot::pseudo_render_key(el, 2)),
