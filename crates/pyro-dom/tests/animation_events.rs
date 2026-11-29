@@ -155,3 +155,34 @@ fn transition_listeners_are_noted_apart_from_animation_ones() {
     dm.add_listener(a, "webkitTransitionEnd", ListenerHandle(2), options);
     assert!(dm.has_transition_listeners());
 }
+
+/// A shadow tree's sheet animates the host (`:host`) and the light children a slot of the tree takes
+/// (`::slotted()`) with the `@keyframes` of that tree; a document rule naming a shadow tree's
+/// `@keyframes` finds nothing (css-scoping-1 § 3.3).
+#[test]
+fn host_and_slotted_rules_of_a_shadow_sheet_animate_elements_outside_the_tree() {
+    let (dom, d) = doc("<div id=host><div id=slotted></div><div id=unslotted slot=nope></div></div><div id=other></div>");
+    let mut dm = dom.borrow_mut();
+    let id = |dm: &Dom, name: &str| dm.get_element_by_id(d, name).unwrap().unwrap();
+    let (host, slotted, unslotted, other) =
+        (id(&*dm, "host"), id(&*dm, "slotted"), id(&*dm, "unslotted"), id(&*dm, "other"));
+    let sr = dm.attach_shadow(host, pyro_dom::ShadowRootMode::Open).unwrap();
+    let slot = dm.create_element(d, "slot").unwrap();
+    dm.append_child(sr, slot).unwrap();
+    let dm = &*dm;
+    let shadow_sheet = "@keyframes k { to { opacity: 0 } } :host { animation: k 1s } ::slotted(div) { animation: k 2s }";
+    let rules = TimingRules::parse_scoped([(sr, shadow_sheet)].into_iter(), &Viewport::default());
+    let durations = |el: NodeId| -> Vec<f64> { rules.element(dm, el, &|_| None).animations.iter().map(|a| a.duration_ms).collect() };
+    assert_eq!(durations(host), [1000.0]);
+    assert_eq!(durations(slotted), [2000.0]);
+    assert!(durations(unslotted).is_empty() && durations(other).is_empty());
+    let mut candidates = rules.animation_candidates(dm, d);
+    candidates.sort();
+    let mut expected = vec![host, slotted];
+    expected.sort();
+    assert_eq!(candidates, expected);
+
+    // The keyframes stay in their tree: the document's rule for the host does not see them.
+    let leaking = TimingRules::parse_scoped([(d, "#host { animation: k 1s }"), (sr, "@keyframes k {}")].into_iter(), &Viewport::default());
+    assert!(leaking.element(dm, host, &|_| None).animations.is_empty());
+}
