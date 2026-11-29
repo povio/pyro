@@ -147,12 +147,13 @@ fn view_transition_capture_allowed(chain_proven: bool, opts: &NavigateOpts) -> b
 }
 
 /// Whether the tab `old` shares its browsing context group with another window: it was opened by
-/// one (`window.open`, a link with a target) or has opened one, or a window holds a DOM handle to it.
+/// one that kept its opener (`window.open`, a link with a target) or has opened one, or a window
+/// holds a DOM handle to it. A `noopener` popup (it only has a creator on record, no ticket) has
+/// no such relation: nothing holds a WindowProxy into it.
 fn has_related_windows(old: &crate::Page) -> bool {
     old.frames.popup.borrow().is_some()
         || old.frames.opener.borrow().is_some()
         || old.popup.is_some()
-        || old.popup_creator.is_some()
         || old.frames.dom_peers.borrow().iter().any(|w| w.strong_count() > 0)
 }
 
