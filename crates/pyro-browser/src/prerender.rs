@@ -626,10 +626,24 @@ impl Browser {
             .iter()
             .position(|e| matching(self, e) && e.url == target)
             .or_else(|| self.prerenders.entries.iter().position(|e| matching(self, e)))?;
-        let entry = &self.prerenders.entries[at];
-        let id = entry.id;
+        let id = self.prerenders.entries[at].id;
+        if self.prerender_refused(&self.prerenders.entries[at], page.page, &opts.url, &target) {
+            self.prerender_discard(id);
+            return None;
+        }
+        Some(at)
+    }
+
+    /// Whether prerender `entry` can no longer be activated into tab `tab` by a navigation to
+    /// `opts_url` (`target`: without its fragment): the checks `claim_prerender` makes, and
+    /// `try_activate_prerender` makes again once `pageswap`'s listeners have run (they are page
+    /// script of the document being left: they may set a cookie, open a popup or change what the
+    /// embedder set on the tab, none of which the prerendered document saw).
+    fn prerender_refused(&self, entry: &Entry, tab: PageId, opts_url: &str, target: &Url) -> bool {
+        // Something that acts on the tab's requests turned on.
+        let mut refuse = self.prefetch_bypassed(tab);
         // Clear-Site-Data named the cache for the origin since it started.
-        let mut refuse = self.prefetch_cleared(entry.context, entry.started, &[&entry.url]);
+        refuse = refuse || self.prefetch_cleared(entry.context, entry.started, &[&entry.url]);
         // Cookies changed since the response (a logout or login elsewhere, `Clear-Site-Data:
         // "cookies"`): the prerendered page is not what a navigation would get now.
         refuse = refuse || self.context_net(entry.context).and_then(|net| net.cookie_fingerprint(&entry.url)) != entry.cookies;
@@ -641,18 +655,14 @@ impl Browser {
         // policy on a tab with an opener or popup relation, would leave the other side holding a
         // WindowProxy into a page that asked to be isolated from it: no activation (Chrome
         // refuses across a group switch), the navigation goes on normally.
-        refuse = refuse || self.prerender_coop_conflicts(page.page, entry.page, &entry.coop);
+        refuse = refuse || self.prerender_coop_conflicts(tab, entry.page, &entry.coop);
         // A navigation the activating URL's Connection-Allowlist refuses is not activated.
-        if !refuse && entry.url != target {
-            if let (Some(dom), Ok(url)) = (self.doc(FrameKey::from(entry.initiator)).and_then(|d| d.main_frame.page_dom.clone()), Url::parse(&opts.url)) {
+        if !refuse && entry.url != *target {
+            if let (Some(dom), Ok(url)) = (self.doc(FrameKey::from(entry.initiator)).and_then(|d| d.main_frame.page_dom.clone()), Url::parse(opts_url)) {
                 refuse = pyro_webapi::csp::allowlist_guard(&dom, &url).is_some_and(|g| g.blocks_request());
             }
         }
-        if refuse {
-            self.prerender_discard(id);
-            return None;
-        }
-        Some(at)
+        refuse
     }
 
     /// Whether activating page `prerendered` in tab `tab` would be a browsing context group switch
@@ -776,6 +786,18 @@ impl Browser {
                 return None;
             }
         };
+        // The claim's checks held before `pageswap`'s listeners ran; those are script of the document
+        // being left (it may set a cookie or open a popup), so the entry is judged again: an opener
+        // relation made now must still meet a COOP-isolated prerender with a refusal, and a cookie
+        // changed now still discards.
+        let stale = Url::parse(&opts.url).map(without_fragment).map_or(true, |target| {
+            self.prerender_refused(&self.prerenders.entries[at], page.page, &opts.url, &target)
+        });
+        if stale {
+            self.prerender_discard(id);
+            self.pageswap_fired = Some(page);
+            return None;
+        }
         let entry = self.prerenders.entries.remove(at);
         let page_id = entry.page;
         match self.activate_prerender(page, entry, opts, history, outbound, tab_isolation) {
