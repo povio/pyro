@@ -2982,7 +2982,11 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
     fn oof_anchor_center(&self, id: NodeId, container: NodeId) -> taffy::Point<Option<f32>> {
         use style::values::specified::{align::AlignFlags,position::PositionAreaTrack};
         let none = taffy::Point { x:None,y:None };
-        if !self.has_anchor_sources() { return none; }
+        // pyro: a `::before` / `::after` has its originating element as implicit anchor (css-anchor-position-1
+        // § 2.3), which needs no `anchor-name` or popover invoker: `position-area` spanning an axis centres on it
+        // (WPT `position-anchor-auto-pseudo-element-implicit-001`, `pseudo-element-implicit-anchor-center`).
+        let implicit = { let node = self.node_from_id(id); node.parent.is_some_and(|host| self.nodes[host].before() == Some(node.id) || self.nodes[host].after() == Some(node.id)) };
+        if !self.has_anchor_sources() && !implicit { return none; }
         let item = self.get_oof_item_style(id);
         let pos = item.style.get_position();
         let container = self.node_from_id(container);
