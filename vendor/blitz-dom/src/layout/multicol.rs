@@ -1998,7 +1998,7 @@ impl LayoutPassState<'_> {
                     .iter()
                     .filter(|&&(top, bottom, _, _)| fragment.start > top + EPSILON && fragment.start < bottom - EPSILON)
                     .map(|&(_, _, inset, _)| inset)
-                    .sum();
+                    .sum::<f32>();
                 fragment.offset.y += lead;
             }
         }
@@ -3111,7 +3111,7 @@ impl BaseDocument {
     /// pyro: the cells of table `id` (its border box at strip position `top`), through its internal
     /// boxes, as `(cell, border box top, whole)`: `whole` for a cell the columns do not look into
     /// (see `collect_breaks`).
-    fn table_cell_parts(&self, id: crate::NodeId, top: f32) -> Vec<(crate::NodeId, f32, bool)> {
+    fn table_cell_cuts(&self, id: crate::NodeId, top: f32) -> Vec<(crate::NodeId, f32, bool)> {
         fn walk(doc: &BaseDocument, id: crate::NodeId, top: f32, depth: usize, avoid: bool, out: &mut Vec<(crate::NodeId, f32, bool)>) {
             let children = doc.nodes[id].layout_children.borrow();
             let Some(children) = children.as_deref() else { return };
@@ -3661,7 +3661,7 @@ impl BaseDocument {
                 // A cell that must stay whole (`break-inside: avoid` on it or an internal box
                 // above it, a scroll container, a multi-column cell, a vertical writing mode) holds
                 // its row's range for it, as every cell did.
-                let parts = if style.writing_mode.is_vertical() { Vec::new() } else { self.table_cell_parts(child_id, child_top) };
+                let parts = if style.writing_mode.is_vertical() { Vec::new() } else { self.table_cell_cuts(child_id, child_top) };
                 if parts.is_empty() {
                     for &band in &bands {
                         found.strict.push(band);
