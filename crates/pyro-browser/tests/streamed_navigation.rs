@@ -229,6 +229,24 @@ fn respond(mut stream: TcpStream, path: String, gate: Arc<Gate>, log: Log) {
                 body.len()
             );
         }
+        "/sw.js" => {
+            let body = "self.addEventListener('install', e => self.skipWaiting());\
+                self.addEventListener('activate', e => e.waitUntil(clients.claim()));\
+                self.addEventListener('fetch', e => { if (e.request.mode === 'navigate') e.respondWith(fetch(e.request)); });";
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+        "/sw-page" => {
+            let body = "<!doctype html><title>sw</title>";
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
         "/blocker.js" => {
             gate.wait(2);
             let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\nContent-Length: 18\r\nConnection: close\r\n\r\nwindow.blocked = 1");
@@ -346,6 +364,15 @@ impl Drop for Server {
     }
 }
 
+fn probe_err(b: &pyro_browser::Browser, page: PageId, script: &str) -> String {
+    let Some(realm) = b.page(page).and_then(|p| p.main_frame.main_realm().cloned()) else { return "no realm".into() };
+    let scope = realm.scope().unwrap();
+    match scope.eval(script, None, 1) {
+        Ok(v) => v.to_string().unwrap_or_default(),
+        Err(e) => e.details(&scope).text(),
+    }
+}
+
 fn probe(b: &pyro_browser::Browser, page: PageId, script: &str) -> Option<String> {
     let realm = b.page(page)?.main_frame.main_realm()?;
     let scope = realm.scope().ok()?;
@@ -353,7 +380,7 @@ fn probe(b: &pyro_browser::Browser, page: PageId, script: &str) -> Option<String
 }
 
 fn eval(t: &BrowserThread, page: PageId, script: &str) -> String {
-    probe(&t.browser, page, script).unwrap_or_else(|| panic!("{script} does not evaluate"))
+    probe(&t.browser, page, script).unwrap_or_else(|| panic!("{script} does not evaluate: {}", probe_err(&t.browser, page, script)))
 }
 
 /// `script` in the realm of the page's first child frame.
@@ -677,4 +704,26 @@ fn the_policies_of_the_response_head_apply_from_the_first_streamed_byte() {
 #[test]
 fn a_response_that_does_not_accept_the_required_connection_allowlist_feeds_its_parser_nothing() {
     refused_at_its_head("/frame-ok", "ca&");
+}
+
+/// A navigation a service worker handles takes the whole-body path: nothing of its body is parsed until
+/// the body is complete (the stream gate is `stream_target`), where the same body streams without a worker.
+#[test]
+fn a_navigation_a_service_worker_handles_is_not_streamed() {
+    let server = Server::new();
+    let (mut t, page) = start(&server, "/sw-page");
+    let outcome = t.run_until(within(10), |b| probe(b, page, "location.pathname + document.readyState") == Some("/sw-pagecomplete".into()));
+    assert_eq!(outcome, pyro_runtime::RunOutcome::Done);
+    eval(&t, page, "navigator.serviceWorker.register('/sw.js').then(() => navigator.serviceWorker.ready).then(() => { window.swready = 1; }); 'ok'");
+    let outcome = t.run_until(within(20), |b| probe(b, page, "String(window.swready) + String(!!navigator.serviceWorker.controller)") == Some("1true".into()));
+    assert_eq!(outcome, pyro_runtime::RunOutcome::Done, "the worker controls the page");
+    // The controlled page navigates to a slow document: its first piece is not parsed while the body is held.
+    t.browser.navigate(page, NavigateOpts::address_bar(format!("{}/slow", server.origin))).unwrap();
+    let outcome = t.run_until(within(10), |_| server.requests().contains(&"GET /slow".to_string()));
+    assert_eq!(outcome, pyro_runtime::RunOutcome::Done);
+    t.run_until(within(2), |b| probe(b, page, "String(window.early)").is_some_and(|v| v != "undefined"));
+    assert_eq!(eval(&t, page, "String(window.early)"), "undefined", "a body a worker answered is parsed when it is whole");
+    server.gate.release();
+    let outcome = t.run_until(within(10), |b| probe(b, page, "String(window.late)") == Some("true".into()));
+    assert_eq!(outcome, pyro_runtime::RunOutcome::Done);
 }
