@@ -239,12 +239,22 @@ impl ElementCx<'_, '_> {
                 continue;
             }
             let at_box = origin + Vec2::new(layout.location.x as f64, layout.location.y as f64);
-            let mut taller = layout;
-            taller.size.height += free;
-            let box_transform = transform.pre_translate(at_box * self.scale);
-            let cx = self.context.element_cx(node, taller, box_transform, None);
-            cx.draw_background(scene);
-            cx.draw_border(scene);
+            // pyro: a box of `box-decoration-break: clone` that holds its content ends its fragment
+            // with its own block-end border and padding, drawn by `draw_clone_fragment` (for the
+            // container's own children) over that room: a background drawn here would cover them.
+            let cloned = depth == 0
+                && style.get_border().box_decoration_break == style::values::computed::BoxDecorationBreak::Clone
+                && style.get_position().box_sizing != style::computed_values::box_sizing::T::BorderBox
+                && layout.scrollable_overflow_rect.bottom() <= layout.size.height + 0.01
+                && layout.border.bottom + layout.padding.bottom > 0.0;
+            if !cloned {
+                let mut taller = layout;
+                taller.size.height += free;
+                let box_transform = transform.pre_translate(at_box * self.scale);
+                let cx = self.context.element_cx(node, taller, box_transform, None);
+                cx.draw_background(scene);
+                cx.draw_border(scene);
+            }
             self.draw_broken_boxes(scene, transform, id, at_box, at, free, depth + 1);
         }
     }

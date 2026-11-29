@@ -398,9 +398,12 @@ struct Breaks {
     /// the line is in (a baseline on a column's bottom edge, as of a line of `line-height: 0`, is that column's).
     baselines: Vec<(f32, f32)>,
     /// pyro: the boxes of `box-decoration-break: clone` (their border boxes' block ranges and
-    /// block-start border and padding): a column that starts inside one shows its block-start
-    /// border and padding again first, so its content is that much lower.
-    clones: Vec<(f32, f32, f32)>,
+    /// block-start and block-end border and padding): a column that starts inside one shows its
+    /// block-start border and padding again first, so its content is that much lower, and a column
+    /// that ends inside one ends with its block-end border and padding, so it holds that much less
+    /// (css-break-3 § 5.3.1: each fragment of the box has its own borders and padding;
+    /// [`Breaks::clone_room`]).
+    clones: Vec<(f32, f32, f32, f32)>,
 }
 
 /// pyro: the rows of a multi-column container with an explicit `column-height` and wrapping
@@ -604,6 +607,22 @@ impl Breaks {
         self.fill_range(self.start, self.end, height, max_columns)
     }
 
+    /// pyro: what a column of `box-decoration-break: clone` boxes gives up of its height: the
+    /// block-start border and padding of the boxes it starts inside (repeated first), and the
+    /// block-end ones of the boxes it ends inside, those whose end lies past `start + height`
+    /// less the first (a box that ends in the column keeps its own end; Chromium; WPT css-break
+    /// `box-decoration-break-clone-001`). Nothing, and no scan, when the strip has no such box.
+    fn clone_room(&self, start: f32, height: f32) -> f32 {
+        if self.clones.is_empty() {
+            return 0.0;
+        }
+        let top: f32 = self.clones.iter().filter(|c| start > c.0 + EPSILON && start < c.1 - EPSILON).map(|c| c.2).sum();
+        let limit = start + height - top;
+        let bottom: f32 = self.clones.iter().filter(|c| c.0 < limit - EPSILON && c.1 > limit + EPSILON).map(|c| c.3).sum();
+        // (Never so much that the column has no room left: it makes progress.)
+        (top + bottom).min((height - 1.0).max(0.0))
+    }
+
     /// pyro: [`Self::fill`] for the part `from..to` of the strip (no copy of the breaks per
     /// part or row).
     fn fill_range(&self, from: f32, to: f32, height: f32, max_columns: usize) -> FillRun {
@@ -625,12 +644,14 @@ impl Breaks {
             if !run.columns.is_empty() {
                 start += self.start_trim(start);
             }
-            let limit = self.trimmed_limit(start + height);
+            // (What the boxes of `box-decoration-break: clone` keep of the column's height.)
+            let cap = start + height - self.clone_room(start, height);
+            let limit = self.trimmed_limit(cap);
             // pyro: a forced break before the column's end ends it there.
             let forced = (run.columns.len() + 1 < max_columns)
                 .then(|| self.forced.get(self.forced.partition_point(|&f| f <= start + EPSILON)).copied().filter(|&f| f < to - EPSILON))
                 .flatten();
-            if let Some(f) = forced.filter(|&f| f <= limit.max(start + height) + EPSILON) {
+            if let Some(f) = forced.filter(|&f| f <= limit.max(cap) + EPSILON) {
                 run.columns.push((start, f));
                 start = f;
                 continue;
@@ -1914,8 +1935,8 @@ impl LayoutPassState<'_> {
                 let repeated: f32 = breaks
                     .clones
                     .iter()
-                    .filter(|&&(top, bottom, _)| fragment.start > top + EPSILON && fragment.start < bottom - EPSILON)
-                    .map(|&(_, _, inset)| inset)
+                    .filter(|&&(top, bottom, _, _)| fragment.start > top + EPSILON && fragment.start < bottom - EPSILON)
+                    .map(|&(_, _, inset, _)| inset)
                     .sum();
                 fragment.offset.y += repeated;
             }
@@ -3445,8 +3466,8 @@ impl BaseDocument {
                     // the repeated borders and padding take its content's room, not more: WPT
                     // css-break `box-decoration-break-clone-007`.)
                     let border_box = style.get_position().box_sizing == style::computed_values::box_sizing::T::BorderBox;
-                    if top_inset > EPSILON && !border_box {
-                        found.clones.push((child_top, child_bottom, top_inset));
+                    if (top_inset > EPSILON || bottom_inset > EPSILON) && !border_box {
+                        found.clones.push((child_top, child_bottom, top_inset, bottom_inset));
                     }
                 }
                 // pyro: not into a column spanner: it is a row of its own, and what overflows it
@@ -3538,7 +3559,7 @@ struct Found {
     /// pyro: see [`Breaks::baselines`].
     baselines: Vec<(f32, f32)>,
     /// pyro: see [`Breaks::clones`].
-    clones: Vec<(f32, f32, f32)>,
+    clones: Vec<(f32, f32, f32, f32)>,
     /// The furthest bottom of a box or line.
     bottom: f32,
     /// The furthest bottom margin edge of the container's children.
@@ -4008,6 +4029,21 @@ mod tests {
         assert_eq!(column_boxes(None, Some(500.0), 300.0, 16.0), (1, 300.0));
         // Both: the count is a maximum.
         assert_eq!(column_boxes(Some(5), Some(100.0), 300.0, 0.0), (3, 100.0));
+    }
+
+    #[test]
+    fn clone_box_columns_keep_room_for_repeated_edges() {
+        // A box of `box-decoration-break: clone` over 0..170 with 15px of border and padding at
+        // each end, in 100px columns: the first column ends 15px early (the box's repeated block-end
+        // edge takes them), the second starts inside the box (15px of repeated block-start edge)
+        // and holds the rest, which ends the box (WPT css-break `box-decoration-break-clone-001`).
+        let mut b = breaks(vec![], vec![], 170.0);
+        b.clones.push((0.0, 170.0, 15.0, 15.0));
+        let run = b.fill(100.0, MAX_COLUMNS);
+        assert_eq!(run.columns, vec![(0.0, 85.0), (85.0, 170.0)]);
+        // No clone box in the strip: columns of the full height, as before.
+        let plain = breaks(vec![], vec![], 170.0).fill(100.0, MAX_COLUMNS);
+        assert_eq!(plain.columns, vec![(0.0, 100.0), (100.0, 170.0)]);
     }
 
     #[test]
