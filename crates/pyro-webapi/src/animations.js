@@ -2849,6 +2849,15 @@
       if (a.scripted && !a.scrollDriven && !changed) return;
     }
     if (!a.scripted && !a.scrollDriven) return cssFollowPlayState(a, run);
+    // A scroll-driven animation script controls follows `animation-play-state` when that changes,
+    // not at every style change (one whose timeline script cleared holds its time, and a style change
+    // that leaves `running` alone does not play it again).
+    if (a.scrollDriven && a.scripted) {
+      const pausedNow = held !== null;
+      const changedNow = a.cssPaused !== pausedNow;
+      a.cssPaused = pausedNow;
+      if (!changedNow) return;
+    }
     const state = playStateOf(a);
     if (held !== null) {
       if (state !== 'paused' && state !== 'idle' && a.pending !== 'pause') {
