@@ -948,6 +948,18 @@ struct ParserHooks {
     page: Weak<PageDom>,
 }
 
+/// The parser's element after a failed synchronous construction (see
+/// `Dom::reset_failed_parser_element`): an `HTMLUnknownElement`. `super()` may already have given
+/// the node a wrapper with the constructor's prototype; that wrapper becomes the unknown element's.
+fn fail_parser_element(s: &Scope<'_>, page: &Rc<PageDom>, el: NodeId) {
+    let _ = page.dom.borrow_mut().reset_failed_parser_element(el);
+    if let Some(wrapper) = page.node_wrapper(s, el) {
+        if let Ok(proto) = s.class_prototype::<crate::html::HtmlUnknownElement>() {
+            wrapper.set_prototype(proto);
+        }
+    }
+}
+
 impl ParserHooks {
     /// Runs `f` with the document's throw-on-dynamic-markup-insertion
     /// counter raised.
@@ -978,6 +990,7 @@ impl ParserCustomElements for ParserHooks {
             let Ok(e) = dom.element(el) else { return ParserConstruct::NotDefined };
             (e.local_name().clone(), e.is_value.clone())
         };
+        let name_is = name.1.clone();
         let Some(main) = page.main_world_realm() else { return ParserConstruct::NotDefined };
         let Some((owner, key)) = registry_for_node_realm(&page, el, main.id()) else { return ParserConstruct::NotDefined };
         let realm = owner.realms.borrow().get(&key.realm).and_then(|w| w.upgrade());
@@ -987,18 +1000,45 @@ impl ParserCustomElements for ParserHooks {
             return ParserConstruct::NotDefined;
         };
         let Some(definition) = UpgradeDefinition::lookup(owner, key, name) else { return ParserConstruct::NotDefined };
-        // "Perform a microtask checkpoint" (no script runs here).
+        // "Perform a microtask checkpoint" (no script is on the stack here, so the delivery the
+        // checkpoint queues runs at once).
         crate::mutation_observer::checkpoint(&page);
+        // An autonomous element is made by the constructor (HTML "create an element for a token",
+        // synchronous custom elements flag); a customized built-in one is upgraded instead.
+        let autonomous = name_is.is_none();
         Self::counted(&page, || {
             let outcome = match construct_for_parser(&s, &page, el, definition) {
                 Ok(()) => {
-                    if let Err(e) = page.dom.borrow_mut().append_parser_attributes(el, attrs) {
-                        s.report_exception(&dom_err(e));
+                    // DOM "create an element", synchronous custom elements flag: the result must be
+                    // a fresh element. The constructor has returned and the microtasks it queued
+                    // have run (the parser is the outermost script entry), so what either added
+                    // is checked here.
+                    let fresh = {
+                        let dom = page.dom.borrow();
+                        let no_attrs = dom.element(el).is_ok_and(|e| e.attrs.is_empty());
+                        let no_children = dom.first_child(el).ok().flatten().is_none();
+                        let no_parent = dom.parent(el).ok().flatten().is_none();
+                        no_attrs && no_children && no_parent
+                    };
+                    if autonomous && !fresh {
+                        s.report_exception(&JsError::dom(
+                            "NotSupportedError",
+                            "The result of constructing a custom element must not have attributes, children or a parent.",
+                        ));
+                        fail_parser_element(&s, &page, el);
+                        ParserConstruct::Failed
+                    } else {
+                        if let Err(e) = page.dom.borrow_mut().append_parser_attributes(el, attrs) {
+                            s.report_exception(&dom_err(e));
+                        }
+                        ParserConstruct::Constructed
                     }
-                    ParserConstruct::Constructed
                 }
                 Err(e) => {
                     s.report_exception(&e);
+                    if autonomous {
+                        fail_parser_element(&s, &page, el);
+                    }
                     ParserConstruct::Failed
                 }
             };

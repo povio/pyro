@@ -5684,6 +5684,10 @@ impl Browser {
         self.doc_mut(page).expect("frame").main_frame.dom_content_loaded = true;
         self.sync_root(page.page);
         if let Some(dom) = self.doc(page).and_then(|p| p.main_frame.page_dom.clone()) {
+            // HTML "the end": the parser's task is over, so its microtask checkpoint delivers the
+            // mutation records of the parser's insertions before the DOMContentLoaded task
+            // (nothing is on the script stack here: the delivery the checkpoint queues runs at once).
+            pyro_webapi::mutation_observer::checkpoint(&dom);
             pyro_webapi::lifecycle::dom_content_loaded(&dom, dom.document());
             // The document's content is parsed and its DOMContentLoaded handlers have run: the
             // load's fragment (text directive or element) can be scrolled to now.

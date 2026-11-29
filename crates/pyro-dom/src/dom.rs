@@ -1887,6 +1887,14 @@ impl Dom {
         Ok(())
     }
 
+    /// Forgets which definition constructed `el` (an element whose parser construction failed
+    /// keeps none: it is an `HTMLUnknownElement`).
+    pub(crate) fn clear_custom_definition_owner(&mut self, el: u32) {
+        if !self.custom_definition_owners.is_empty() {
+            self.custom_definition_owners.remove(&el);
+        }
+    }
+
     pub fn shadow_including_nodes(&self, root: NodeId) -> DomResult<Vec<NodeId>> {
         Ok(self.shadow_including_subtree(self.check(root)?).into_iter().map(|i| self.id_of(i)).collect())
     }

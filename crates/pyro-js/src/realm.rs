@@ -2222,6 +2222,14 @@ impl<'s> Scope<'s> {
         self.make_wrapper::<C>(id, data, key, WrapperProto::Value(proto))
     }
 
+    /// The intrinsic prototype object of class `C` in this realm (what `C.prototype` was when the
+    /// realm was made; page script cannot change it).
+    pub fn class_prototype<C: JsClass>(&self) -> JsResult<Value<'s>> {
+        let id = self.class_id::<C>()?;
+        populate_class(self, id)?;
+        self.proto(id)
+    }
+
     /// Whether [`IdentityKey::OWNED`] wrappers can be made (patched
     /// JavaScriptCore with `JSObjectMakeTrackedWrapper`).
     pub fn owned_wrappers(&self) -> bool {
