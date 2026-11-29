@@ -958,25 +958,16 @@ impl GeometrySource for BlitzGeometry {
     fn font_load(&self, url: &str) -> Option<pyro_dom::geometry::FontLoad> {
         let loader = self.loader.borrow();
         let loader = loader.as_ref()?;
-        let key = pyro_dom::layout::LayoutBodyKey::new(
-            &loader.document(),
-            url,
-            &Default::default(),
-            pyro_dom::layout::SubresourceKind::Font,
-        );
-        Some(loader.bodies().font_load(&key, loader.asked_fonts().as_deref()))
+        let asked = loader.asked_fonts();
+        let key = font_request_key(&loader.document(), url, asked.as_deref());
+        Some(loader.bodies().font_load(&key, asked.as_deref()))
     }
 
     /// pyro: by the same request key as [`Self::font_load`].
     fn font_bytes(&self, url: &str) -> Option<Arc<Vec<u8>>> {
         let loader = self.loader.borrow();
         let loader = loader.as_ref()?;
-        let key = pyro_dom::layout::LayoutBodyKey::new(
-            &loader.document(),
-            url,
-            &Default::default(),
-            pyro_dom::layout::SubresourceKind::Font,
-        );
+        let key = font_request_key(&loader.document(), url, loader.asked_fonts().as_deref());
         let body = loader.bodies().get(&key)?;
         (!body.opaque).then(|| body.bytes.clone())
     }
@@ -1585,6 +1576,27 @@ pub fn paint_pdf(
                 .map_err(|e| e.to_string()),
         )
     })
+}
+
+/// pyro: the request key of `document`'s font at `url`: the request its layout asked with (a
+/// `@font-face` `url()` may carry `cross-origin()` or `integrity()`, which are part of the request
+/// and of its key), else the plain one. Of several asked for one URL, the same one every time.
+fn font_request_key(
+    document: &str,
+    url: &str,
+    asked: Option<&[pyro_dom::layout::LayoutBodyKey]>,
+) -> pyro_dom::layout::LayoutBodyKey {
+    asked
+        .and_then(|asked| {
+            asked
+                .iter()
+                .filter(|key| key.url() == url && key.document() == document)
+                .min_by_key(|key| (key.options().crossorigin.clone(), key.options().integrity.clone()))
+                .cloned()
+        })
+        .unwrap_or_else(|| {
+            pyro_dom::layout::LayoutBodyKey::new(document, url, &Default::default(), pyro_dom::layout::SubresourceKind::Font)
+        })
 }
 
 #[cfg(test)]
