@@ -1524,20 +1524,28 @@ impl Writer<'_> {
         let mut matrix = linear(node, style)?;
         let tree = node.tree();
         let mut parent = node.parent;
+        // The place in `viewports` of the next `<svg>` up: each pushes one.
+        let mut depth = self.viewports.len();
         while let Some(id) = parent {
             let ancestor = &tree[id];
             let data = ancestor.element_data()?;
             if data.name.ns != ns!(svg) {
                 return None;
             }
-            if &*data.name.local == "svg" && data.attr(local_name!("viewBox")).is_some() {
-                return None;
+            let ancestor_style = ancestor.primary_styles()?;
+            let is_root = id == self.root.id;
+            // The ancestor's own transform (the root's is its CSS box's, which blitz-paint applies
+            // to the image, so the stroke, which keeps its width on the screen, must make up for
+            // it: WPT painting `non-scaling-stroke-004`) after its `viewBox`'s scale.
+            if &*data.name.local == "svg" {
+                depth = depth.checked_sub(1)?;
+                let (sx, sy) = self.view_box_scale(data, &ancestor_style, depth)?;
+                matrix = Affine::scale_non_uniform(sx, sy) * matrix;
             }
-            if id == self.root.id {
+            matrix = linear(ancestor, &ancestor_style)? * matrix;
+            if is_root {
                 break;
             }
-            let ancestor_style = ancestor.primary_styles()?;
-            matrix = linear(ancestor, &ancestor_style)? * matrix;
             parent = ancestor.parent;
         }
         let [a, b, c, d, _, _] = matrix.as_coeffs();
@@ -1550,6 +1558,48 @@ impl Writer<'_> {
             return None;
         }
         Some(width / sx)
+    }
+
+    /// The scale the `viewBox` of an `<svg>` applies to its content (SVG 2 coords.html
+    /// #ComputingAViewportsTransform): its viewport's size over the `viewBox`'s, the one scale
+    /// of `meet` and `slice` or both of `none`. (1, 1) without a valid `viewBox`; `None` when
+    /// the viewport's size is not known.
+    fn view_box_scale(&self, data: &ElementData, style: &ComputedValues, depth: usize) -> Option<(f64, f64)> {
+        let Some(view_box) = data.attr(local_name!("viewBox")) else {
+            return Some((1.0, 1.0));
+        };
+        let numbers: Vec<f64> = view_box
+            .split(|c: char| c == ',' || c.is_ascii_whitespace())
+            .filter(|s| !s.is_empty())
+            .filter_map(|s| s.parse().ok())
+            .collect();
+        let [_, _, w, h] = numbers[..] else {
+            return Some((1.0, 1.0));
+        };
+        if !(w > 0.0 && h > 0.0) {
+            return Some((1.0, 1.0));
+        }
+        // `depth` is the `<svg>`'s place in the stack of viewports (0 the root); its parent's is
+        // the one below.
+        let parent = depth.checked_sub(1).and_then(|below| self.viewports.get(below).copied()).unwrap_or((300.0, 150.0));
+        let parent_guessed = depth.checked_sub(1).and_then(|below| self.viewport_guessed.get(below).copied()).unwrap_or(false);
+        let ((ew, eh), guessed) = self.viewport_extent(data, Some(style), depth == 0, parent, parent_guessed);
+        if guessed {
+            VIEWPORT_DEPENDENT.with(|d| d.set(true));
+        }
+        let (sx, sy) = (ew / w, eh / h);
+        if !(sx.is_finite() && sy.is_finite() && sx > 0.0 && sy > 0.0) {
+            return None;
+        }
+        let aspect = data
+            .attr(markup5ever::LocalName::from("preserveAspectRatio"))
+            .and_then(|v| v.trim().parse::<svgtypes::AspectRatio>().ok())
+            .unwrap_or_default();
+        Some(match (aspect.align, aspect.slice) {
+            (svgtypes::Align::None, _) => (sx, sy),
+            (_, true) => (sx.max(sy), sx.max(sy)),
+            (_, false) => (sx.min(sy), sx.min(sy)),
+        })
     }
 
     /// The size, and whether it is the root's CSS box guessed before layout (see `viewport_guessed`).
@@ -1568,6 +1618,19 @@ impl Writer<'_> {
         }
         let parent = self.viewports.last().copied().unwrap_or((300.0, 150.0));
         let parent_guessed = self.viewport_guessed.last().copied().unwrap_or(false);
+        self.viewport_extent(data, style, is_root, parent, parent_guessed)
+    }
+
+    /// The size of the `<svg>`'s viewport in its parent's user units (its `viewBox`, which maps to
+    /// it, aside), and whether it is the root's CSS box guessed before layout.
+    fn viewport_extent(
+        &self,
+        data: &ElementData,
+        style: Option<&ComputedValues>,
+        is_root: bool,
+        parent: (f64, f64),
+        parent_guessed: bool,
+    ) -> ((f64, f64), bool) {
         let length = |name: markup5ever::LocalName, basis: f64, css: Option<f64>, fallback: f64| {
             if let Some(px) = css {
                 return px;
