@@ -690,6 +690,7 @@ pub fn realm_detached(page: &PageDom, realm: RealmId) {
     drop(page.structured_clones.borrow_mut().remove(&realm));
     drop(page.define_properties.borrow_mut().remove(&realm));
     drop(page.event_unforgeables.borrow_mut().remove(&realm));
+    drop(page.document_unforgeables.borrow_mut().remove(&realm));
     page.pinned.borrow_mut().retain(|(r, _), _| *r != realm);
 }
 

@@ -293,6 +293,10 @@ pub struct PageDom {
     /// Each realm's installer of `isTrusted`, a [LegacyUnforgeable] accessor:
     /// an own property of every event (`event::define_unforgeables`).
     pub(crate) event_unforgeables: RefCell<FxHashMap<RealmId, Persistent>>,
+    /// Each realm's property descriptor of `Document.location`, a
+    /// [LegacyUnforgeable] accessor: one getter and setter per realm, an own
+    /// property of every document (`node::define_document_unforgeables`).
+    pub(crate) document_unforgeables: RefCell<FxHashMap<RealmId, Persistent>>,
     /// CSS animation and transition event timelines.
     pub(crate) animation_events: crate::animation_events::State,
     pub net: RefCell<Option<pyro_net::NetClient>>,
@@ -1333,6 +1337,7 @@ impl PageDom {
             reported_errors: Cell::new(0),
             event_clock: RefCell::new(None),
             event_unforgeables: RefCell::new(FxHashMap::default()),
+            document_unforgeables: RefCell::new(FxHashMap::default()),
             animation_events: Default::default(),
             net: RefCell::new(None),
             cookie_observers: Default::default(),
@@ -1928,6 +1933,7 @@ impl PageDom {
         drop(self.worker_wire.take());
         drop(self.define_properties.take());
         drop(self.event_unforgeables.take());
+        drop(self.document_unforgeables.take());
         drop(self.event_clock.take());
         self.animation_events.clear();
         drop(self.pending_port_reconcile.take());

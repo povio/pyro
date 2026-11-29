@@ -255,3 +255,71 @@ fn window_prototype_chains_through_the_named_properties_object() {
     );
 }
 
+
+#[test]
+fn document_location_is_an_own_unforgeable_accessor_shared_by_every_document() {
+    let env = env();
+    // [LegacyUnforgeable]: an own, enumerable, non-configurable accessor of each document whose getter and setter
+    // are one pair of functions per realm, and no member of Document.prototype.
+    assert_eq!(
+        env.eval(
+            r#"(() => {
+              // The embedder (pyro-browser) owns window.location; a stand-in is enough for the forwarding.
+              globalThis.location = { href: "start" };
+              const a = Object.getOwnPropertyDescriptor(new Document(), "location");
+              const b = Object.getOwnPropertyDescriptor(document, "location");
+              const c = Object.getOwnPropertyDescriptor(document.implementation.createHTMLDocument(""), "location");
+              return [
+                typeof a.get, typeof a.set, a.get === b.get && b.get === c.get, a.set === b.set && b.set === c.set,
+                a.enumerable, a.configurable, "location" in Document.prototype && Object.hasOwn(Document.prototype, "location"),
+                document.location === location, (document.location = "next", location.href), new Document().location, document.implementation.createHTMLDocument("").location,
+                (() => { try { a.get.call({}); return "no"; } catch (e) { return e.constructor.name; } })(),
+                (() => { try { a.get.call(document.createElement("div")); return "no"; } catch (e) { return e.constructor.name; } })(),
+                (() => { try { a.set.call(new Document(), "x"); return "no"; } catch (e) { return e.constructor.name; } })(),
+              ].join("|");
+            })()"#,
+        ),
+        "function|function|true|true|true|false|false|true|next|||TypeError|TypeError|TypeError"
+    );
+}
+
+#[test]
+fn document_location_survives_a_patched_object_prototype() {
+    let env = env();
+    // The descriptor is defined natively with the Object.defineProperty captured before page script ran: a page
+    // that makes Object.prototype look like a data descriptor cannot break the definition of a later document.
+    assert_eq!(
+        env.eval(
+            r#"(() => {
+              Object.defineProperty(Object.prototype, "value", { value: 1, configurable: true });
+              Object.defineProperty(Object, "defineProperty", { value() { throw new Error("patched"); } });
+              try {
+                const d = new Document();
+                return [typeof Object.getOwnPropertyDescriptor(d, "location").get, d.location].join("|");
+              } finally { delete Object.prototype.value; }
+            })()"#,
+        ),
+        "function|" // (join writes null as nothing)
+    );
+}
+
+#[test]
+fn a_named_element_does_not_hide_document_location() {
+    let env = env();
+    // The own [LegacyUnforgeable] `location` hides the named property of a form called "location"
+    // (WPT named-access-on-the-window-object/strict-mode-redefine-readonly-property.html).
+    assert_eq!(
+        env.eval(
+            r#"(() => {
+              globalThis.location = { pathname: "/p" };
+              const form = document.createElement("form");
+              form.name = "location";
+              document.body.append(form);
+              const same = document.location === location;
+              form.remove();
+              return same;
+            })()"#,
+        ),
+        "true"
+    );
+}
