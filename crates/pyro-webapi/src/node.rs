@@ -1169,7 +1169,18 @@ fn document_location<'s>(s: &Scope<'s>, this: Value<'s>) -> JsResult<Option<Obje
     if !matches!(page.dom.borrow().node(id).js()?.kind, NodeKind::Document(_)) {
         return Err(JsError::Type("Illegal invocation".into()));
     }
-    Ok(if page.document() == id { s.global().get_atom("location")?.as_object() } else { None })
+    if page.document() != id {
+        return Ok(None);
+    }
+    // The receiver document's own window, not the realm the accessor's functions were made in
+    // (`descA.get.call(docB)` is B's location, as in Chrome).
+    match page.main_world_realm().filter(|realm| realm.id() != s.realm_id()) {
+        Some(realm) => {
+            let window = realm.scope()?;
+            Ok(window.global().get_atom("location")?.as_object().map(|location| s.rehome_object(location)))
+        }
+        None => Ok(s.global().get_atom("location")?.as_object()),
+    }
 }
 
 /// HTML `Document.location` is `[LegacyUnforgeable]` and `[PutForwards=href]`: every document
