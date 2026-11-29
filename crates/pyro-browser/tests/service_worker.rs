@@ -1247,17 +1247,17 @@ fn srcdoc_frame_is_its_creators_client_and_controlled() {
     eval(
         &thread,
         page,
-        "addEventListener('message', (e) => { (globalThis.reports ||= []).push(e.data); });
+        r#"addEventListener('message', (e) => { (globalThis.reports ||= []).push(e.data); });
          const f = document.createElement('iframe');
-         f.srcdoc = '<script>(async () => { const s = navigator.serviceWorker;
-           const r = await fetch(\"/api/srcdoc\").then((r) => r.status, (e) => e.name);
-           parent.postMessage([typeof s, !!s.controller, r].join(), \"*\"); })()</script>';
+         f.srcdoc = '<script>(async () => { const s = navigator.serviceWorker; ' +
+           'const r = await fetch("/api/srcdoc").then((r) => r.status, (e) => e.name); ' +
+           'parent.postMessage([typeof s, !!s.controller, r].join(), "*"); })()</' + 'script>';
          document.body.append(f);
          const g = document.createElement('iframe');
          g.setAttribute('sandbox', 'allow-scripts');
-         g.srcdoc = '<script>let a; try { a = typeof navigator.serviceWorker; } catch (e) { a = e.name; }
-           parent.postMessage(\"sandboxed:\" + a, \"*\")</script>';
-         document.body.append(g); 'ok'",
+         g.srcdoc = '<script>let a; try { a = typeof navigator.serviceWorker; } catch (e) { a = e.name; } ' +
+           'parent.postMessage("sandboxed:" + a, "*")</' + 'script>';
+         document.body.append(g); 'ok'"#,
     );
     until(&mut thread, page, "globalThis.reports && reports.length === 2");
     let reports = eval(&thread, page, "reports.slice().sort().join('|')");
