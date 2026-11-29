@@ -298,6 +298,10 @@ impl BaseDocument {
             // against an ancestor. They restyle and lay out again; the rest of the document keeps
             // its styles and layout caches (a whole-document pass per change made each layout
             // read after a React commit on a page of container-query cards cost a full restyle).
+            // pyro: sampled animations hold their keyframes resolved against the container sizes
+            // (`cqw` and the like): a changed size resolves them again (WPT css-conditional
+            // `container-queries/container-units-animation`).
+            self.sampled_animations.invalidate_bases();
             self.restyle_container_subtrees(&changed_containers);
         }
         self.nodes.bump_geometry_generation();

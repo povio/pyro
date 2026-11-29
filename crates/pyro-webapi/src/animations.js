@@ -1032,7 +1032,9 @@
       else if (p.duration) duration = duration * span / 100;
       return { ...t, delay, endDelay, duration };
     }
-    if (t.duration === 'auto') {
+    // (An infinite duration fills the range as `auto` does: Chrome, WPT scroll-animations
+    // `scroll-timelines/effect-updateTiming`.)
+    if (t.duration === 'auto' || t.duration === Infinity) {
       return { ...t, delay: 0, endDelay: 0, duration: t.iterations > 0 && t.iterations !== Infinity ? span / t.iterations : 0 };
     }
     const total = t.delay + t.duration * t.iterations + t.endDelay;
