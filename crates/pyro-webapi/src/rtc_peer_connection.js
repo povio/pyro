@@ -291,11 +291,8 @@
     for (let i = 0; i + 1 < hex.length; i += 2) out.push(parseInt(hex.slice(i, i + 2), 16));
     return out;
   };
-  const randomHex = (n) => {
-    const a = new Uint8Array(n);
-    crypto.getRandomValues(a);
-    return toHex(a);
-  };
+  // Identifiers and credentials come from the engine's CSPRNG, not from page-replaceable globals.
+  const randomHex = (n) => native.random(n);
   const derLen = (n) => (n < 128 ? [n] : n < 256 ? [0x81, n] : [0x82, n >> 8, n & 255]);
   const der = (tag, ...parts) => {
     const body = [].concat(...parts);
@@ -397,11 +394,27 @@
         if (!isFinite(e) || e < 0) throw new TypeErrorC("Failed to execute 'generateCertificate' on 'RTCPeerConnection': Invalid 'expires' value.");
         lifetime = MathC.min(e, MAX_CERT_LIFETIME);
       }
-      return PromiseC.resolve(new RTCCertificate(token, makeCertificate(Date.now() + lifetime, rsaBits)));
+      // Key generation runs on the page thread: RSA is limited to a few keys per realm, and the key is made in
+      // a task of its own, never inside the call.
+      if (rsaBits) {
+        if (rsaKeysMade >= MAX_RSA_KEYS) throw dom('This page has generated its share of RSA certificates.', 'OperationError');
+        rsaKeysMade++;
+      }
+      return new PromiseC((resolve, reject) => {
+        task(() => {
+          try {
+            resolve(new RTCCertificate(token, makeCertificate(Date.now() + lifetime, rsaBits)));
+          } catch (e) {
+            reject(e);
+          }
+        });
+      });
     } catch (e) {
       return PromiseC.reject(e);
     }
   };
+  const MAX_RSA_KEYS = 4;
+  let rsaKeysMade = 0;
   const isCertificate = (c) => isObj(c) && certInfo.has(c);
 
   // ---- RTCSessionDescription ------------------------------------------------------------------
@@ -586,9 +599,22 @@
   const invalidAccess = (message) => dom(message, 'InvalidAccessError');
   const ICE_CHARS = /^[A-Za-z0-9+/]+$/;
   const TOKEN = /^[!#$%&'*+\-.0-9A-Z^_`a-z{|}~]+$/;
+  // Bounds on what one description may make this realm do (every list below is walked more than once).
+  const MAX_SDP_CHARS = 256 * 1024;
+  const MAX_SDP_LINES = 2000;
+  const MAX_SECTIONS = 1024;
+  const MAX_PER_SECTION = 128;
   const parseSdp = (text, type) => {
-    const lines = String(text).split(/\r\n|\n/);
+    text = String(text);
+    if (text.length > MAX_SDP_CHARS) throw sdpError('Failed to parse SessionDescription: the SDP is longer than 256 KiB', 1);
+    const lines = text.split(/\r\n|\n/);
     if (lines.length && lines[lines.length - 1] === '') lines.pop();
+    if (lines.length > MAX_SDP_LINES) throw sdpError('Failed to parse SessionDescription: the SDP has more than 2000 lines', MAX_SDP_LINES + 1);
+    // `list.push(item)` for a per-section list, refusing the 129th entry.
+    const add = (list, item, n) => {
+      if (list.length >= MAX_PER_SECTION) throw sdpError(`Failed to parse SessionDescription: more than ${MAX_PER_SECTION} entries of one kind in a media section (line ${n})`, n);
+      list.push(item);
+    };
     if (!lines.length) throw sdpError('Failed to parse SessionDescription: empty SDP', 1);
     const session = { attrs: [], v: null, o: null, ufrag: null, pwd: null, fingerprints: [], setup: null, iceOptions: null, iceLite: false, groups: [], extmapAllowMixed: false, msidSemantic: null, lines: [] };
     const sections = [];
@@ -609,8 +635,9 @@
         cur = {
           media: t[0], port, proto: t[2], fmts: t.slice(3), mid: null, direction: null, ufrag: null, pwd: null, fingerprints: [], setup: null,
           iceOptions: null, msids: [], ssrcMsids: [], codecs: [], extmaps: [], candidates: [], rtcpMux: false, rtcpRsize: false, endOfCandidates: false, sctpPort: null,
-          maxMessageSize: null, rids: [], simulcast: null, ssrcs: [], attrs: [], rtcpFb: [], line: n, iceLite: false, rtcpFbAll: [],
+          maxMessageSize: null, rids: [], simulcast: null, ssrcs: [], attrs: [], fbBy: null, fmtps: null, fmtpCount: [], line: n, iceLite: false,
         };
+        if (sections.length >= MAX_SECTIONS) throw sdpError('Failed to parse SessionDescription: too many media sections', n);
         sections.push(cur);
         return;
       }
@@ -653,51 +680,61 @@
         case 'msid': {
           if (cur === session) break;
           const t = val.split(' ').filter(Boolean);
-          cur.msids.push({ stream: t[0] || '', track: t[1] || null });
+          add(cur.msids, { stream: t[0] || '', track: t[1] || null }, n);
           break;
         }
         case 'rtpmap': {
           if (cur === session) break;
           const m = /^(\d+) ([^/\s]+)\/(\d+)(?:\/(\d+))?$/.exec(val);
           if (!m) throw sdpError(`Failed to parse SessionDescription: invalid rtpmap line ${n}`, n);
-          cur.codecs.push({ pt: +m[1], name: m[2], clock: +m[3], channels: m[4] ? +m[4] : 0, fmtp: null, fb: [] });
+          add(cur.codecs, { pt: +m[1], name: m[2], clock: +m[3], channels: m[4] ? +m[4] : 0, fmtp: null, fb: [] }, n);
           break;
         }
         case 'fmtp': {
           if (cur === session) break;
           const m = /^(\d+) (.*)$/.exec(val);
-          if (m) cur.fmtps = (cur.fmtps || {}), cur.fmtps[m[1]] = m[2];
+          if (m) {
+            if (!cur.fmtps) cur.fmtps = new Map();
+            if (!cur.fmtps.has(m[1])) add(cur.fmtpCount, 0, n);
+            cur.fmtps.set(m[1], m[2]);
+          }
           break;
         }
         case 'rtcp-fb': {
           if (cur === session) break;
           const m = /^(\*|\d+) (.*)$/.exec(val);
-          if (m) cur.rtcpFb.push({ pt: m[1], fb: m[2] });
+          if (m) {
+            // Indexed by payload type ('*' for all) so that attaching them to codecs is one pass.
+            if (!cur.fbBy) cur.fbBy = new Map();
+            const l = cur.fbBy.get(m[1]);
+            if (l) l.push(m[2]);
+            else cur.fbBy.set(m[1], [m[2]]);
+          }
           break;
         }
         case 'extmap': {
           if (cur === session) break;
           const m = /^(\d+)(?:\/(\S+))? (\S+)(?: (.*))?$/.exec(val);
           if (!m) throw sdpError(`Failed to parse SessionDescription: invalid extmap line ${n}`, n);
-          cur.extmaps.push({ id: +m[1], direction: m[2] || null, uri: m[3] });
+          add(cur.extmaps, { id: +m[1], direction: m[2] || null, uri: m[3] }, n);
           break;
         }
-        case 'candidate': cur.candidates.push(val); break;
+        case 'candidate': if (cur !== session) add(cur.candidates, val, n); break;
         case 'sctp-port': cur.sctpPort = +val; break;
         case 'sctpmap': cur.sctpPort = parseInt(val, 10); break;
         case 'max-message-size': cur.maxMessageSize = +val; break;
         case 'rid': {
           const m = /^(\S+) (send|recv)(?: (.*))?$/.exec(val);
-          if (m) cur.rids.push({ id: m[1], direction: m[2], params: m[3] || '' });
+          if (m) add(cur.rids, { id: m[1], direction: m[2], params: m[3] || '' }, n);
           break;
         }
         case 'simulcast': cur.simulcast = val; break;
         case 'ssrc': {
           const m = /^(\d+) (.*)$/.exec(val);
           if (m && cur !== session) {
-            cur.ssrcs.push({ id: +m[1], attr: m[2] });
+            add(cur.ssrcs, { id: +m[1], attr: m[2] }, n);
             const ms2 = /^msid:(\S+)(?: (\S+))?$/.exec(m[2]);
-            if (ms2) cur.ssrcMsids.push({ stream: ms2[1], track: ms2[2] || null });
+            if (ms2) add(cur.ssrcMsids, { stream: ms2[1], track: ms2[2] || null }, n);
           }
           break;
         }
@@ -706,9 +743,12 @@
     });
     if (session.v === null) throw sdpError('Failed to parse SessionDescription: missing v=', 1);
     for (const m of sections) {
+      const all = m.fbBy && m.fbBy.get('*');
       for (const c of m.codecs) {
-        if (m.fmtps && m.fmtps[c.pt] !== undefined) c.fmtp = m.fmtps[c.pt];
-        for (const f of m.rtcpFb) if (f.pt === '*' || +f.pt === c.pt) c.fb.push(f.fb);
+        if (m.fmtps && m.fmtps.has(String(c.pt))) c.fmtp = m.fmtps.get(String(c.pt));
+        if (all) c.fb.push(...all);
+        const own = m.fbBy && m.fbBy.get(String(c.pt));
+        if (own) c.fb.push(...own);
       }
     }
     return { session, sections, type };
@@ -846,7 +886,9 @@
       const d = dtmfOf(this, 'insertDTMF');
       if (arguments.length < 1) throw new TypeErrorC("Failed to execute 'insertDTMF' on 'RTCDTMFSender': 1 argument required, but only 0 present.");
       if (!this.canInsertDTMF) throw dom('The DTMF sender cannot insert tones: the transceiver is not sending.', 'InvalidStateError');
-      tones = String(tones).toUpperCase();
+      tones = String(tones);
+      if (tones.length > MAX_TONES) throw new TypeErrorC("Failed to execute 'insertDTMF' on 'RTCDTMFSender': the tone buffer is too long.");
+      tones = tones.toUpperCase();
       if (/[^0-9A-D#*,]/.test(tones)) throw dom('Invalid DTMF tone characters.', 'InvalidCharacterError');
       duration = MathC.min(6000, MathC.max(40, toUnsigned(duration, 32, 'insertDTMF', false)));
       interToneGap = MathC.max(30, toUnsigned(interToneGap, 32, 'insertDTMF', false));
@@ -920,22 +962,14 @@
   };
   const DIRECTIONS = ['sendrecv', 'sendonly', 'recvonly', 'inactive'];
   const uuid = () => {
-    const hex = '0123456789abcdef';
-    let s = '';
-    for (let i = 0; i < 36; i++) {
-      if (i === 8 || i === 13 || i === 18 || i === 23) s += '-';
-      else if (i === 14) s += '4';
-      else if (i === 19) s += hex[8 + ((MathC.random() * 4) | 0)];
-      else s += hex[(MathC.random() * 16) | 0];
-    }
-    return s;
+    const h = randomHex(16);
+    return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-${'89ab'[parseInt(h[16], 16) & 3]}${h.slice(17, 20)}-${h.slice(20, 32)}`;
   };
   const randomToken = (n) => {
     const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-    const a = new Uint8Array(n);
-    crypto.getRandomValues(a);
+    const h = randomHex(n);
     let s = '';
-    for (let i = 0; i < n; i++) s += chars[a[i] & 63];
+    for (let i = 0; i < n; i++) s += chars[parseInt(h.slice(2 * i, 2 * i + 2), 16) & 63];
     return s;
   };
 
@@ -1101,8 +1135,9 @@
       updateNegotiationNeeded(S.P);
     }
   }
-  const isTrackObj = (v) => isObj(v) && v instanceof ms().MediaStreamTrack;
-  const isStreamObj = (v) => isObj(v) && v instanceof ms().MediaStream;
+  // The media module's own brand checks (instanceof can be fooled through Symbol.hasInstance).
+  const isTrackObj = (v) => ms().isTrack(v);
+  const isStreamObj = (v) => ms().isStream(v);
   const uniqueStreams = (list) => {
     const out = [];
     for (const s of list) if (!out.some((o) => o.id === s.id)) out.push(s);
@@ -1180,6 +1215,7 @@
   idl(RTCRtpReceiver, 'RTCRtpReceiver');
 
   const makeTransceiver = (P, kind, track, streams, direction, encodings) => {
+    if (P.transceivers.length >= MAX_TRANSCEIVERS) throw dom('Too many transceivers on this peer connection.', 'NotSupportedError');
     const obj = new RTCRtpTransceiver(token);
     const T = {
       obj, P, kind, mid: null, direction, currentDirection: null, firedDirection: null, stopping: false, stopped: false,
@@ -1595,8 +1631,8 @@
       const c = chan(this, 'close');
       if (c.state === 'closing' || c.state === 'closed') return;
       c.state = 'closing';
-      const idx = c.P.channels.indexOf(this);
-      if (idx >= 0) c.P.channels.splice(idx, 1);
+      c.P.channels.delete(this);
+      if (c.id !== null) c.P.channelIds.delete(c.id);
       // Without a transport there is nothing to tear down: the channel closes in a following task.
       task(() => {
         if (c.state === 'closed') return;
@@ -1748,7 +1784,7 @@
 
   // Whether a new offer/answer exchange is needed (WebRTC 4.7.3 "check if negotiation is needed").
   const negotiationNeeded = (P) => {
-    if (P.channels.length && !(P.currentLocal && P.currentLocal.plan.some((e) => e.data && !e.rejected))) return true;
+    if (P.channels.size && !(P.currentLocal && P.currentLocal.plan.some((e) => e.data && !e.rejected))) return true;
     for (const T of P.transceivers) {
       if (T.stopped && T.mid === null) continue;
       if (T.stopping && !T.stopped) return true;
@@ -2253,6 +2289,7 @@
     if (next === null) throw dom(`Failed to set remote ${type} sdp: Called in wrong state: ${P.signalingState}`, 'InvalidStateError');
     const parsed = parseSdp(init.sdp, type);
     validateRemote(parsed, type);
+    if (type === 'offer' && P.transceivers.length + parsed.sections.length > MAX_TRANSCEIVERS) throw dom('Too many transceivers on this peer connection.', 'NotSupportedError');
     if (type === 'answer' || type === 'pranswer') {
       const local = P.pendingLocal;
       if (parsed.sections.length !== local.plan.length) throw dom('Failed to set remote answer sdp: The answer has a different number of m-sections than the offer.', 'InvalidAccessError');
@@ -2397,6 +2434,14 @@
   };
 
   const OFFER_STATES = ['stable', 'have-local-offer', 'have-remote-pranswer'];
+  // Bounds per realm and per connection (everything below is walked per operation).
+  const MAX_PEER_CONNECTIONS = 500;
+  const MAX_TRANSCEIVERS = 1024;
+  const MAX_CHANNELS = 65534;
+  const MAX_TONES = 4096;
+  let livePcs = 0;
+  // A connection that is closed or collected no longer counts.
+  const pcGone = typeof FinalizationRegistry === 'function' ? new FinalizationRegistry(() => { if (livePcs > 0) livePcs--; }) : null;
   const descObj = (d) => (d ? d.obj || (d.obj = makeDesc(d.type, d.sdp)) : null);
   const pendingOrCurrent = (a, b) => descObj(a || b);
   // ---- Statistics: what exists without a transport (WebRTC Statistics 8) ---------------------------
@@ -2466,12 +2511,16 @@
     constructor(configuration = {}) {
       super();
       const config = readConfiguration(configuration, "Failed to construct 'RTCPeerConnection'", null);
+      if (livePcs >= MAX_PEER_CONNECTIONS) throw dom("Failed to construct 'RTCPeerConnection': too many peer connections in this page.", 'OperationError');
+      livePcs++;
+      const gcToken = {};
+      if (pcGone) pcGone.register(this, 1, gcToken);
       const P = {
         obj: this, config, closed: false, signalingState: 'stable', iceConnectionState: 'new', connectionState: 'new', gathering: 'new',
-        transceivers: [], channels: [], remoteStreams: new Map(), pendingLocal: null, pendingRemote: null, currentLocal: null, currentRemote: null,
+        gcToken, transceivers: [], channels: new Set(), channelIds: new Set(), remoteStreams: new Map(), pendingLocal: null, pendingRemote: null, currentLocal: null, currentRemote: null,
         lastOffer: null, lastAnswer: null, chain: [], nnFlag: false, nnAfterChain: false, ufrag: null, pwd: null, cert: null, certs: null, ptMap: new Map(),
         ptUsed: new Map(), mlines: [], seq: 1, dataSeq: config.alwaysNegotiateDataChannels ? 0 : null, midCounter: 0, sctp: null, snap: null, canTrickle: null,
-        cname: randomToken(16), sessId: String(MathC.floor(MathC.random() * 2 ** 52) + 2 ** 40), sessVer: 2, gatherGen: 0, restartPending: false,
+        cname: randomToken(16), sessId: String(parseInt(randomHex(6), 16) + 2 ** 40), sessVer: 2, gatherGen: 0, restartPending: false,
         restartedCreds: false, remoteMids: null, recyclable: null, remoteCandidates: [], announcedStreams: new WeakSet(), transports: new Map(), iceFailed: false, remoteEnd: false, dataDtls: null, answerRestart: false, dcClosed: 0, iceRole: 'unknown', dtlsRole: 'unknown',
       };
       P.remoteMids = () => remoteMidsOf(P);
@@ -2636,6 +2685,7 @@
           const p = parseCandidate(init.candidate);
           if (!p) throw dom("Failed to execute 'addIceCandidate' on 'RTCPeerConnection': Error processing ICE candidate", 'OperationError');
           if (p.ufrag !== null && p.ufrag !== credUfrag) throw dom("Failed to execute 'addIceCandidate' on 'RTCPeerConnection': Unknown ufrag", 'OperationError');
+          if (P.remoteCandidates.length >= 4096) throw dom("Failed to execute 'addIceCandidate' on 'RTCPeerConnection': too many remote candidates", 'OperationError');
           P.remoteCandidates.push({ mid: sec.mid, candidate: init.candidate });
         } else {
           P.remoteEnd = true; // end-of-candidates (RFC 8840)
@@ -2819,9 +2869,11 @@
       if (init.maxPacketLifeTime !== null && init.maxRetransmits !== null) throw new TypeErrorC(`${what}: Both maxPacketLifeTime and maxRetransmits cannot be set.`);
       if (init.negotiated && init.id === null) throw new TypeErrorC(`${what}: negotiated channels need an id.`);
       if (init.id === 65535) throw new TypeErrorC(`${what}: The id 65535 is reserved.`);
-      if (init.id !== null && P.channels.some((c) => channels.get(c).id === init.id)) throw dom(`${what}: A data channel with this id exists.`, 'OperationError');
+      if (init.id !== null && P.channelIds.has(init.id)) throw dom(`${what}: A data channel with this id exists.`, 'OperationError');
+      if (P.channels.size >= MAX_CHANNELS) throw dom(`${what}: Too many data channels on this peer connection.`, 'NotSupportedError');
       const ch = new RTCDataChannel(token, P, lab, init);
-      P.channels.push(ch);
+      P.channels.add(ch);
+      if (init.id !== null) P.channelIds.add(init.id);
       if (P.dataSeq === null) P.dataSeq = P.seq++;
       updateNegotiationNeeded(P);
       return ch;
@@ -2830,6 +2882,8 @@
       const P = getPc(this, 'close');
       if (P.closed) return;
       P.closed = true;
+      if (livePcs > 0) livePcs--;
+      if (pcGone) pcGone.unregister(P.gcToken);
       P.signalingState = 'closed';
       P.nnFlag = false;
       for (const T of P.transceivers) {
@@ -2837,7 +2891,10 @@
         T.stopping = false;
         T.currentDirection = null;
       }
-      for (const ch of P.channels.splice(0)) {
+      const open = Array.from(P.channels);
+      P.channels.clear();
+      P.channelIds.clear();
+      for (const ch of open) {
         const c = channels.get(ch);
         if (c.state !== 'closed') {
           c.state = 'closed';

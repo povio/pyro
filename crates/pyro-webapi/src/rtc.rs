@@ -108,6 +108,14 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         Ok(s.string(&to_hex(&signature)))
     })?;
     native.set_atom("rsaSign", rsa_sign.value())?;
+    // random(n): n random bytes from the OS CSPRNG as hex (credentials, ids), n at most 1024.
+    let random = s.function("random", |s, _, a| {
+        let n = (a.get(0).to_number()? as usize).min(1024);
+        let mut bytes = vec![0u8; n];
+        getrandom::fill(&mut bytes).map_err(|e| JsError::dom("OperationError", format!("random source failed: {e}")))?;
+        Ok(s.string(&to_hex(&bytes)))
+    })?;
+    native.set_atom("random", random.value())?;
     // mediaStream(): this realm's media stream module (media_stream.js): remote tracks and streams are its.
     let media = s.function("mediaStream", |s, _, _| {
         let page = crate::target::page_of(s)?;
