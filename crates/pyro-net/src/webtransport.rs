@@ -33,7 +33,7 @@ use tokio::sync::mpsc;
 use url::Url;
 
 use super::{Io, NetClient};
-use crate::h3wt::{self, Capsule, CapsuleReader, FrameReader, PeerSettings};
+use crate::h3wt::{self, ControlEvent, ControlStream, FrameReader, Gauge, InFlight, PeerSettings, SessionCapsules, SessionEvent};
 use crate::request::RequestDefaults;
 
 /// How long the QUIC and HTTP/3 setup may take before the session fails.
@@ -51,6 +51,12 @@ const INCOMING_KEYS: u64 = 1 << 40;
 const MAX_SESSIONS: usize = 64;
 /// Informational (1xx) HEADERS frames accepted before the final response.
 const MAX_INFORMATIONAL: usize = 8;
+/// Datagrams of one session that were posted to the owner and not yet handled; more are dropped.
+const MAX_DATAGRAMS_IN_FLIGHT: usize = 256;
+/// Streams the peer opened that the owner has not read from, written to or cancelled yet. A server that opens a stream
+/// and resets it gets its credit back at once, so QUIC's own limit of 1024 concurrent streams does not bound how many
+/// stream objects a page that never reads them would queue; past this limit new streams are refused (H3_REQUEST_REJECTED).
+const MAX_UNREAD_STREAMS: usize = 256;
 /// Streams (open, or waiting for stream credit) of one session; the peer's own limit on streams it may open is 1024
 /// per direction.
 const MAX_STREAMS: usize = 16 * 1024;
@@ -124,7 +130,10 @@ pub enum WtEvent {
     Finished { id: u64 },
     /// The peer asked to stop receiving (STOP_SENDING).
     SendStopped { id: u64, code: Option<u32> },
-    Datagram(Bytes),
+    /// A datagram of the session. The guard is the datagram's place in the session's in-flight limit: it is given back
+    /// when the event has been handled or discarded, so a peer that sends faster than the owner runs loses datagrams
+    /// (RFC 9221 allows it) instead of growing a queue.
+    Datagram(Bytes, InFlight),
     /// The server's WT_DRAIN_SESSION.
     Drain,
     /// The session ended. `clean`: by a CLOSE capsule or a FIN of the session stream (code and reason from the
@@ -301,6 +310,9 @@ type Slots = Rc<RefCell<HashMap<u64, Slot>>>;
 struct Slot {
     send: Option<mpsc::UnboundedSender<SendCmd>>,
     recv: Option<mpsc::UnboundedSender<RecvCmd>>,
+    /// A stream the peer opened holds a place in the session's unread-streams limit until the owner first uses it
+    /// (reads, writes, resets or cancels it) or it ends.
+    unread: Option<InFlight>,
 }
 
 enum SendCmd {
@@ -323,6 +335,12 @@ struct Shared {
     next_incoming: Cell<u64>,
     /// Streams the owner asked for that QUIC has not opened yet.
     pending_opens: Cell<usize>,
+    /// Datagrams posted to the owner that it has not handled yet ([`MAX_DATAGRAMS_IN_FLIGHT`]).
+    datagrams: Gauge,
+    /// Peer-opened streams the owner has not touched yet ([`MAX_UNREAD_STREAMS`]).
+    unread: Gauge,
+    /// The peer's control stream was accepted (RFC 9114 6.2.1: a second one is an error).
+    control_seen: Cell<bool>,
     settings: RefCell<Option<tokio::sync::oneshot::Sender<PeerSettings>>>,
     /// Uni streams that are not ours to read (the peer's QPACK streams): kept so they are never reset.
     parked: RefCell<Vec<quinn::RecvStream>>,
@@ -363,6 +381,9 @@ impl Io {
             session_id: Cell::new(None),
             next_incoming: Cell::new(INCOMING_KEYS),
             pending_opens: Cell::new(0),
+            datagrams: Gauge::new(MAX_DATAGRAMS_IN_FLIGHT),
+            unread: Gauge::new(MAX_UNREAD_STREAMS),
+            control_seen: Cell::new(false),
             settings: RefCell::new(None),
             parked: RefCell::default(),
             parked_send: RefCell::default(),
@@ -504,7 +525,8 @@ impl Io {
             .map_err(|e| format!("net::ERR_QUIC_PROTOCOL_ERROR: {e}"))?;
 
         // The response: the first HEADERS frame (frames of unknown types are skipped).
-        let mut frames = FrameReader::default();
+        // Frames after the response are DATA (capsules, at most [`h3wt::MAX_CAPSULE`] each) or skipped.
+        let mut frames = FrameReader::with_limit(h3wt::MAX_CAPSULE);
         let mut informational_seen = 0;
         let fields = loop {
             let chunk = recv
@@ -603,8 +625,10 @@ fn transport_config() -> quinn::TransportConfig {
     t.max_concurrent_bidi_streams(VarInt::from_u32(1024));
     t.max_concurrent_uni_streams(VarInt::from_u32(1024));
     // What a peer may make this process buffer before the page reads it: the connection's receive window bounds the
-    // sum over all streams (quinn's default is unlimited, and 1.25 MB per stream times 2048 streams).
-    t.receive_window(VarInt::from_u32(16 << 20));
+    // sum over all streams (quinn's default is unlimited, and 1.25 MB per stream times 2048 streams). Both are credit
+    // QUIC gives back as the owner reads, so a reader that keeps up is not slowed on a fast path.
+    t.receive_window(VarInt::from_u32(2 << 20));
+    t.stream_receive_window(VarInt::from_u32(512 << 10));
     t.datagram_receive_buffer_size(Some(1 << 20));
     t.datagram_send_buffer_size(1 << 20);
     t.max_idle_timeout(Some(quinn::IdleTimeout::try_from(Duration::from_secs(30)).expect("idle timeout")));
@@ -700,33 +724,19 @@ enum CapsuleEvent {
     Broken,
 }
 
-/// Reads the session stream after the response: DATA frames carry capsules; other frames are ignored.
-async fn read_capsules(mut recv: quinn::RecvStream, mut frames: FrameReader, tx: mpsc::UnboundedSender<CapsuleEvent>) {
-    let mut capsules = CapsuleReader::default();
+/// Reads the session stream after the response: DATA frames carry capsules; other frames are ignored. `SessionCapsules`
+/// reports at most one DRAIN and the CLOSE, so what this task sends the owner does not grow with what the peer sends.
+async fn read_capsules(mut recv: quinn::RecvStream, frames: FrameReader, tx: mpsc::UnboundedSender<CapsuleEvent>) {
+    let mut session = SessionCapsules::new(frames);
     loop {
         loop {
-            match frames.next() {
-                Ok(Some((typ, payload))) => {
-                    if typ == h3wt::FRAME_DATA {
-                        capsules.push(&payload);
-                        loop {
-                            match capsules.next() {
-                                Ok(Some(Capsule::Close { code, reason })) => {
-                                    let _ = tx.send(CapsuleEvent::Close { code, reason });
-                                    return;
-                                }
-                                Ok(Some(Capsule::Drain)) => {
-                                    let _ = tx.send(CapsuleEvent::Drain);
-                                }
-                                Ok(Some(Capsule::Other)) => {}
-                                Ok(None) => break,
-                                Err(()) => {
-                                    let _ = tx.send(CapsuleEvent::Broken);
-                                    return;
-                                }
-                            }
-                        }
-                    }
+            match session.next() {
+                Ok(Some(SessionEvent::Close { code, reason })) => {
+                    let _ = tx.send(CapsuleEvent::Close { code, reason });
+                    return;
+                }
+                Ok(Some(SessionEvent::Drain)) => {
+                    let _ = tx.send(CapsuleEvent::Drain);
                 }
                 Ok(None) => break,
                 Err(()) => {
@@ -736,10 +746,10 @@ async fn read_capsules(mut recv: quinn::RecvStream, mut frames: FrameReader, tx:
             }
         }
         match recv.read_chunk(DEFAULT_READ, true).await {
-            Ok(Some(chunk)) => frames.push(&chunk.bytes),
+            Ok(Some(chunk)) => session.push(&chunk.bytes),
             Ok(None) => {
                 // A FIN in the middle of a frame or capsule is malformed.
-                let _ = tx.send(if frames.pending() == 0 && capsules.pending() == 0 { CapsuleEvent::Fin } else { CapsuleEvent::Broken });
+                let _ = tx.send(if session.pending() == 0 { CapsuleEvent::Fin } else { CapsuleEvent::Broken });
                 return;
             }
             Err(_) => {
@@ -798,7 +808,10 @@ async fn serve(
                 Ok(bytes) => {
                     if let Some((id, n)) = h3wt::get_varint(&bytes) {
                         if id == quarter {
-                            shared.emit.send(WtEvent::Datagram(bytes.slice(n..)));
+                            // The owner's backlog is bounded: past the limit the datagram is dropped, unannounced, as RFC 9221 allows.
+                            if let Some(place) = shared.datagrams.enter() {
+                                shared.emit.send(WtEvent::Datagram(bytes.slice(n..), place));
+                            }
                         }
                     }
                 }
@@ -823,16 +836,19 @@ fn handle(conn: &quinn::Connection, shared: &Rc<Shared>, cmd: Command) {
         Command::OpenBidi(id) => spawn_open(conn, shared, id, true),
         Command::OpenUni(id) => spawn_open(conn, shared, id, false),
         Command::Write(id, bytes) => {
+            touched(shared, id);
             if let Some(tx) = shared.slots.borrow().get(&id).and_then(|s| s.send.clone()) {
                 let _ = tx.send(SendCmd::Write(bytes));
             }
         }
         Command::Finish(id) => {
+            touched(shared, id);
             if let Some(tx) = shared.slots.borrow().get(&id).and_then(|s| s.send.clone()) {
                 let _ = tx.send(SendCmd::Finish);
             }
         }
         Command::ResetSend(id, code) => {
+            touched(shared, id);
             if let Some(tx) = shared.slots.borrow().get(&id).and_then(|s| s.send.clone()) {
                 let _ = tx.send(SendCmd::Reset(code));
             }
@@ -843,11 +859,13 @@ fn handle(conn: &quinn::Connection, shared: &Rc<Shared>, cmd: Command) {
             }
         }
         Command::StopRecv(id, code) => {
+            touched(shared, id);
             if let Some(tx) = shared.slots.borrow().get(&id).and_then(|s| s.recv.clone()) {
                 let _ = tx.send(RecvCmd::Stop(code));
             }
         }
         Command::Pull(id, max) => {
+            touched(shared, id);
             if let Some(tx) = shared.slots.borrow().get(&id).and_then(|s| s.recv.clone()) {
                 let _ = tx.send(RecvCmd::Pull(max));
             }
@@ -873,6 +891,13 @@ fn release(live: LiveSession, shared: &Shared) {
         }
         drop(live);
     });
+}
+
+/// The owner has used stream `id`: it no longer counts as unread.
+fn touched(shared: &Shared, id: u64) {
+    if let Some(slot) = shared.slots.borrow_mut().get_mut(&id) {
+        slot.unread = None;
+    }
 }
 
 /// Starts [`open_stream`], unless the session already has [`MAX_STREAMS`] streams and opens in flight: a page cannot
@@ -909,7 +934,7 @@ async fn open_stream(conn: quinn::Connection, shared: Rc<Shared>, id: u64, bidi:
         return;
     };
     let (stx, srx) = mpsc::unbounded_channel();
-    let mut slot = Slot { send: Some(stx), recv: None };
+    let mut slot = Slot { send: Some(stx), recv: None, unread: None };
     if let Some(recv) = recv {
         let (rtx, rrx) = mpsc::unbounded_channel();
         slot.recv = Some(rtx);
@@ -939,17 +964,28 @@ async fn accept_uni(conn: quinn::Connection, shared: Rc<Shared>) {
         tokio::task::spawn_local(async move {
             let Some((kind, rest)) = read_type(&mut recv).await else { return };
             match kind {
-                h3wt::STREAM_CONTROL => control_stream(recv, rest, shared).await,
+                h3wt::STREAM_CONTROL => {
+                    // One control stream per peer (RFC 9114 6.2.1).
+                    if shared.control_seen.replace(true) {
+                        close_connection(&shared, h3wt::H3_STREAM_CREATION_ERROR);
+                        return;
+                    }
+                    control_stream(recv, rest, shared).await
+                }
                 h3wt::WT_UNI => {
                     let Some((session, rest)) = read_session_id(&mut recv, rest).await else { return };
                     if Some(session) != shared.session_id.get() {
                         let _ = recv.stop(VarInt::from_u32(0x108)); // H3_ID_ERROR
                         return;
                     }
+                    let Some(unread) = shared.unread.enter() else {
+                        let _ = recv.stop(VarInt::from_u32(0x10b)); // H3_REQUEST_REJECTED
+                        return;
+                    };
                     let id = shared.next_incoming.get();
                     shared.next_incoming.set(id + 1);
                     let (rtx, rrx) = mpsc::unbounded_channel();
-                    shared.slots.borrow_mut().insert(id, Slot { send: None, recv: Some(rtx) });
+                    shared.slots.borrow_mut().insert(id, Slot { send: None, recv: Some(rtx), unread: Some(unread) });
                     shared.emit.send(WtEvent::Incoming { id, bidi: false });
                     recv_task(id, recv, Bytes::from(rest), rrx, shared).await;
                 }
@@ -974,30 +1010,40 @@ async fn read_session_id(recv: &mut quinn::RecvStream, mut buf: Vec<u8>) -> Opti
     }
 }
 
-/// The server's control stream: its SETTINGS first, then whatever frames it sends (GOAWAY and the rest are not
-/// acted on; the stream is read so QUIC flow control never stalls it).
+/// The server's control stream: its SETTINGS first and once, then whatever frames it sends (GOAWAY and the rest are
+/// not acted on; the stream is read so QUIC flow control never stalls it). A violation of RFC 9114 6.2.1 / 7.2.4 closes
+/// the connection, and a frame over [`h3wt::CONTROL_FRAME_MAX`] is refused at its header, never parsed.
 async fn control_stream(mut recv: quinn::RecvStream, rest: Vec<u8>, shared: Rc<Shared>) {
-    let mut frames = FrameReader::default();
-    frames.push(&rest);
+    let mut control = ControlStream::new();
+    control.push(&rest);
     loop {
-        match frames.next() {
-            Ok(Some((typ, payload))) => {
-                if typ == h3wt::FRAME_SETTINGS {
-                    if let Some(settings) = PeerSettings::parse(&payload) {
-                        if let Some(tx) = shared.settings.borrow_mut().take() {
-                            let _ = tx.send(settings);
-                        }
-                    }
+        match control.next() {
+            Ok(Some(ControlEvent::Settings(settings))) => {
+                if let Some(tx) = shared.settings.borrow_mut().take() {
+                    let _ = tx.send(settings);
                 }
                 continue;
             }
+            Ok(Some(ControlEvent::Other)) => continue,
             Ok(None) => {}
-            Err(()) => return,
+            Err(code) => {
+                // A session still waiting for SETTINGS fails now instead of at its timeout.
+                shared.settings.borrow_mut().take();
+                close_connection(&shared, code);
+                return;
+            }
         }
         match recv.read_chunk(4096, true).await {
-            Ok(Some(chunk)) => frames.push(&chunk.bytes),
+            Ok(Some(chunk)) => control.push(&chunk.bytes),
             _ => return,
         }
+    }
+}
+
+/// Closes the session's QUIC connection with an HTTP/3 error code.
+fn close_connection(shared: &Shared, code: u32) {
+    if let Some(conn) = shared.conn.borrow().as_ref() {
+        conn.close(VarInt::from_u32(code), b"");
     }
 }
 
@@ -1019,11 +1065,16 @@ async fn accept_bidi(conn: quinn::Connection, shared: Rc<Shared>) {
                 let _ = send.reset(VarInt::from_u32(0x108));
                 return;
             }
+            let Some(unread) = shared.unread.enter() else {
+                let _ = recv.stop(VarInt::from_u32(0x10b)); // H3_REQUEST_REJECTED
+                let _ = send.reset(VarInt::from_u32(0x10b));
+                return;
+            };
             let id = shared.next_incoming.get();
             shared.next_incoming.set(id + 1);
             let (stx, srx) = mpsc::unbounded_channel();
             let (rtx, rrx) = mpsc::unbounded_channel();
-            shared.slots.borrow_mut().insert(id, Slot { send: Some(stx), recv: Some(rtx) });
+            shared.slots.borrow_mut().insert(id, Slot { send: Some(stx), recv: Some(rtx), unread: Some(unread) });
             shared.emit.send(WtEvent::Incoming { id, bidi: true });
             tokio::task::spawn_local(send_task(id, send, Vec::new(), srx, shared.clone()));
             recv_task(id, recv, Bytes::from(rest), rrx, shared).await;

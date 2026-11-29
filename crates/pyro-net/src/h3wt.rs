@@ -6,7 +6,9 @@
 //! answer with the static table and literals (RFC 9204 3.2.3); a field section that refers to the dynamic table is
 //! a connection error. Strings may be Huffman coded (RFC 7541 Appendix B).
 
-use std::sync::OnceLock;
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 pub const STREAM_CONTROL: u64 = 0x00;
 pub const STREAM_QPACK_ENCODER: u64 = 0x02;
@@ -43,6 +45,18 @@ pub const MAX_FRAME: u64 = 1 << 20;
 pub const MAX_FIELDS: usize = 128;
 pub const MAX_FIELD_SECTION: usize = 64 * 1024;
 const SETTING_MAX_FIELD_SECTION_SIZE: u64 = 0x06;
+/// The largest frame accepted on the server's control stream (SETTINGS has a handful of entries; a peer's 1 MiB
+/// SETTINGS frame is 200,000 settings to parse).
+pub const CONTROL_FRAME_MAX: u64 = 4096;
+/// The largest capsule payload accepted on the session stream: CLOSE is at most 1028 bytes and DRAIN is empty; the
+/// rest are skipped, but only after being buffered whole.
+pub const MAX_CAPSULE: u64 = 64 * 1024;
+/// RFC 9114 8.1 connection error codes used for protocol violations on the control stream.
+pub const H3_STREAM_CREATION_ERROR: u32 = 0x103;
+pub const H3_FRAME_UNEXPECTED: u32 = 0x105;
+pub const H3_EXCESSIVE_LOAD: u32 = 0x107;
+pub const H3_SETTINGS_ERROR: u32 = 0x109;
+pub const H3_MISSING_SETTINGS: u32 = 0x10a;
 
 /// Appends the QUIC variable-length integer (RFC 9000 16).
 pub fn put_varint(out: &mut Vec<u8>, v: u64) {
@@ -130,7 +144,7 @@ impl PeerSettings {
     /// Parses a SETTINGS frame payload; `None` for a malformed one or a duplicated identifier (RFC 9114 7.2.4).
     pub fn parse(payload: &[u8]) -> Option<Self> {
         let mut s = PeerSettings::default();
-        let mut seen = Vec::new();
+        let mut seen = HashSet::new();
         let mut rest = payload;
         let mut legacy_enable = false;
         let mut legacy_max = None;
@@ -139,10 +153,9 @@ impl PeerSettings {
             rest = &rest[n..];
             let (value, n) = get_varint(rest)?;
             rest = &rest[n..];
-            if seen.contains(&id) {
+            if !seen.insert(id) {
                 return None;
             }
-            seen.push(id);
             match id {
                 SETTING_ENABLE_CONNECT_PROTOCOL => s.connect_protocol = value == 1,
                 SETTING_H3_DATAGRAM | SETTING_H3_DATAGRAM_DRAFT04 => s.datagram |= value == 1,
@@ -166,20 +179,28 @@ impl PeerSettings {
 }
 
 /// An HTTP/3 frame reader over bytes that arrive in pieces.
-#[derive(Default)]
 pub struct FrameReader {
     buf: Vec<u8>,
+    /// The largest payload accepted; a longer frame is an error as soon as its header is read.
+    limit: u64,
     /// Bytes of `buf` already returned. They are dropped once per [`FrameReader::push`], not once per frame: a peer
     /// that sends 32,768 empty frames in one chunk would otherwise cost 32,768 moves of the rest of the buffer.
     pos: usize,
 }
 
+impl Default for FrameReader {
+    fn default() -> Self {
+        FrameReader::with_limit(MAX_FRAME)
+    }
+}
+
 impl FrameReader {
+    pub fn with_limit(limit: u64) -> Self {
+        FrameReader { buf: Vec::new(), limit, pos: 0 }
+    }
+
     pub fn push(&mut self, bytes: &[u8]) {
-        if self.pos > 0 {
-            self.buf.drain(..self.pos);
-            self.pos = 0;
-        }
+        compact(&mut self.buf, &mut self.pos);
         self.buf.extend_from_slice(bytes);
     }
 
@@ -189,7 +210,7 @@ impl FrameReader {
         let data = &self.buf[self.pos..];
         let Some((typ, a)) = get_varint(data) else { return Ok(None) };
         let Some((len, b)) = get_varint(&data[a..]) else { return Ok(None) };
-        if len > MAX_FRAME {
+        if len > self.limit {
             return Err(());
         }
         let end = a + b + len as usize;
@@ -204,6 +225,15 @@ impl FrameReader {
     /// Bytes held that are not a whole frame.
     pub fn pending(&self) -> usize {
         self.buf.len() - self.pos
+    }
+}
+
+/// Drops the consumed prefix of a reader's buffer when it is at least half of it (so the cost of the move is paid for
+/// by the bytes consumed since the last one: linear over any sequence of pushes, whatever the peer's chunking).
+fn compact(buf: &mut Vec<u8>, pos: &mut usize) {
+    if *pos > 0 && *pos * 2 >= buf.len() {
+        buf.drain(..*pos);
+        *pos = 0;
     }
 }
 
@@ -446,10 +476,7 @@ pub struct CapsuleReader {
 
 impl CapsuleReader {
     pub fn push(&mut self, data: &[u8]) {
-        if self.pos > 0 {
-            self.buf.drain(..self.pos);
-            self.pos = 0;
-        }
+        compact(&mut self.buf, &mut self.pos);
         self.buf.extend_from_slice(data);
     }
 
@@ -458,7 +485,7 @@ impl CapsuleReader {
         let data = &self.buf[self.pos..];
         let Some((typ, a)) = get_varint(data) else { return Ok(None) };
         let Some((len, b)) = get_varint(&data[a..]) else { return Ok(None) };
-        if len > MAX_FRAME {
+        if len > MAX_CAPSULE {
             return Err(());
         }
         let end = a + b + len as usize;
@@ -484,6 +511,136 @@ impl CapsuleReader {
 
     pub fn pending(&self) -> usize {
         self.buf.len() - self.pos
+    }
+}
+
+/// What the server's control stream says.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ControlEvent {
+    Settings(PeerSettings),
+    /// A frame the client does not act on (GOAWAY, grease, ...).
+    Other,
+}
+
+/// The server's control stream (RFC 9114 6.2.1, 7.2.4): SETTINGS first and exactly once, frames of at most
+/// [`CONTROL_FRAME_MAX`] bytes. `Err` carries the connection error code the client closes with.
+pub struct ControlStream {
+    frames: FrameReader,
+    got_settings: bool,
+}
+
+impl ControlStream {
+    pub fn new() -> Self {
+        ControlStream { frames: FrameReader::with_limit(CONTROL_FRAME_MAX), got_settings: false }
+    }
+
+    pub fn push(&mut self, bytes: &[u8]) {
+        self.frames.push(bytes);
+    }
+
+    pub fn next(&mut self) -> Result<Option<ControlEvent>, u32> {
+        let Some((typ, payload)) = self.frames.next().map_err(|()| H3_EXCESSIVE_LOAD)? else { return Ok(None) };
+        match typ {
+            FRAME_SETTINGS if self.got_settings => Err(H3_FRAME_UNEXPECTED),
+            FRAME_SETTINGS => {
+                self.got_settings = true;
+                PeerSettings::parse(&payload).map(|s| Some(ControlEvent::Settings(s))).ok_or(H3_SETTINGS_ERROR)
+            }
+            _ if !self.got_settings => Err(H3_MISSING_SETTINGS),
+            // DATA and HEADERS belong to request streams (RFC 9114 7.2.1, 7.2.2).
+            FRAME_DATA | FRAME_HEADERS => Err(H3_FRAME_UNEXPECTED),
+            _ => Ok(Some(ControlEvent::Other)),
+        }
+    }
+}
+
+/// What the session stream says after the response: its capsules, which are the only thing the client acts on.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SessionEvent {
+    Close { code: u32, reason: String },
+    /// WT_DRAIN_SESSION; reported once, repeats cost nothing.
+    Drain,
+}
+
+/// The session stream's frames and capsules. Every event it returns is rare by construction (one DRAIN, one CLOSE):
+/// capsules of any other kind, repeated DRAINs and frames that are not DATA are consumed without allocating an event,
+/// so the peer cannot make the owner's queue grow by sending more.
+pub struct SessionCapsules {
+    frames: FrameReader,
+    capsules: CapsuleReader,
+    drained: bool,
+}
+
+impl SessionCapsules {
+    /// `frames` holds what was read past the response HEADERS frame.
+    pub fn new(frames: FrameReader) -> Self {
+        SessionCapsules { frames, capsules: CapsuleReader::default(), drained: false }
+    }
+
+    pub fn push(&mut self, bytes: &[u8]) {
+        self.frames.push(bytes);
+    }
+
+    /// The next event; `Ok(None)` when more bytes are needed, `Err` for a malformed or oversized frame or capsule.
+    pub fn next(&mut self) -> Result<Option<SessionEvent>, ()> {
+        loop {
+            match self.capsules.next()? {
+                Some(Capsule::Close { code, reason }) => return Ok(Some(SessionEvent::Close { code, reason })),
+                Some(Capsule::Drain) if !self.drained => {
+                    self.drained = true;
+                    return Ok(Some(SessionEvent::Drain));
+                }
+                Some(Capsule::Drain | Capsule::Other) => continue,
+                None => {}
+            }
+            match self.frames.next()? {
+                Some((FRAME_DATA, payload)) => self.capsules.push(&payload),
+                Some(_) => {}
+                None => return Ok(None),
+            }
+        }
+    }
+
+    /// Bytes held that are not a whole frame or capsule.
+    pub fn pending(&self) -> usize {
+        self.frames.pending() + self.capsules.pending()
+    }
+}
+
+/// Counts what a peer has made the owner hold and the owner has not yet dealt with. `enter` fails at the limit (the
+/// caller drops the datagram or refuses the stream); the returned guard gives the place back when it is dropped, which
+/// for an event is when the owner's task has run or was discarded.
+#[derive(Clone, Debug)]
+pub struct Gauge {
+    level: Arc<AtomicUsize>,
+    max: usize,
+}
+
+/// One place of a [`Gauge`].
+#[derive(Debug)]
+pub struct InFlight(Arc<AtomicUsize>);
+
+impl Gauge {
+    pub fn new(max: usize) -> Self {
+        Gauge { level: Arc::new(AtomicUsize::new(0)), max }
+    }
+
+    pub fn enter(&self) -> Option<InFlight> {
+        if self.level.fetch_add(1, Ordering::Relaxed) >= self.max {
+            self.level.fetch_sub(1, Ordering::Relaxed);
+            return None;
+        }
+        Some(InFlight(self.level.clone()))
+    }
+
+    pub fn level(&self) -> usize {
+        self.level.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -836,6 +993,154 @@ mod tests {
             n += 1;
         }
         assert_eq!((n, capsules.pending()), (32_768, 0));
+    }
+
+    fn settings_frame(entries: &[(u64, u64)]) -> Vec<u8> {
+        let mut payload = Vec::new();
+        for (id, value) in entries {
+            put_varint(&mut payload, *id);
+            put_varint(&mut payload, *value);
+        }
+        let mut out = Vec::new();
+        put_frame(&mut out, FRAME_SETTINGS, &payload);
+        out
+    }
+
+    #[test]
+    fn the_control_stream_takes_one_settings_frame() {
+        let mut control = ControlStream::new();
+        control.push(&settings_frame(&[(SETTING_ENABLE_CONNECT_PROTOCOL, 1)]));
+        assert!(matches!(control.next(), Ok(Some(ControlEvent::Settings(_)))));
+        // Grease and GOAWAY-like frames after SETTINGS are skipped.
+        let mut other = Vec::new();
+        put_frame(&mut other, 0x21, b"grease");
+        control.push(&other);
+        assert_eq!(control.next(), Ok(Some(ControlEvent::Other)));
+        // PRODUCT: a second SETTINGS frame is H3_FRAME_UNEXPECTED (RFC 9114 7.2.4), and is not parsed at all.
+        control.push(&settings_frame(&[(SETTING_QPACK_MAX_TABLE_CAPACITY, 0)]));
+        assert_eq!(control.next(), Err(H3_FRAME_UNEXPECTED));
+    }
+
+    #[test]
+    fn the_control_stream_refuses_what_rfc_9114_forbids() {
+        // Anything but SETTINGS first.
+        let mut control = ControlStream::new();
+        let mut other = Vec::new();
+        put_frame(&mut other, 0x21, b"x");
+        control.push(&other);
+        assert_eq!(control.next(), Err(H3_MISSING_SETTINGS));
+        // A duplicated setting identifier.
+        let mut control = ControlStream::new();
+        control.push(&settings_frame(&[(0x33, 1), (0x33, 1)]));
+        assert_eq!(control.next(), Err(H3_SETTINGS_ERROR));
+        // DATA on the control stream.
+        let mut control = ControlStream::new();
+        control.push(&settings_frame(&[(0x33, 1)]));
+        assert!(control.next().is_ok());
+        let mut data = Vec::new();
+        put_frame(&mut data, FRAME_DATA, b"x");
+        control.push(&data);
+        assert_eq!(control.next(), Err(H3_FRAME_UNEXPECTED));
+    }
+
+    #[test]
+    fn an_oversized_control_frame_is_refused_at_its_header() {
+        // A SETTINGS frame of 1 MiB (200,000 settings to parse) is an error as soon as its length is known, with
+        // none of its payload buffered or parsed.
+        let mut header = Vec::new();
+        put_varint(&mut header, FRAME_SETTINGS);
+        put_varint(&mut header, MAX_FRAME);
+        let mut control = ControlStream::new();
+        control.push(&header);
+        assert_eq!(control.next(), Err(H3_EXCESSIVE_LOAD));
+        assert!(header.len() < 16);
+        // The largest allowed size still parses.
+        let mut entries = Vec::new();
+        for i in 0..(CONTROL_FRAME_MAX / 4) {
+            entries.push((0x1000 + i, 0));
+        }
+        let mut control = ControlStream::new();
+        control.push(&settings_frame(&entries[..400]));
+        assert!(matches!(control.next(), Ok(Some(ControlEvent::Settings(_)))));
+    }
+
+    #[test]
+    fn a_drain_flood_produces_one_event_and_buffers_nothing() {
+        // 8 MiB of WT_DRAIN_SESSION capsules (3 bytes each, 2.8 million) in 64 KiB chunks, as a hostile server would
+        // send them: one event in all, and the bytes held never exceed one chunk.
+        let mut capsule = Vec::new();
+        put_varint(&mut capsule, CAPSULE_DRAIN_SESSION);
+        put_varint(&mut capsule, 0);
+        let mut frame = Vec::new();
+        put_frame(&mut frame, FRAME_DATA, &capsule.repeat(21_000));
+        let mut session = SessionCapsules::new(FrameReader::default());
+        let (mut events, mut capsules_read, mut most_pending) = (0usize, 0usize, 0usize);
+        for _ in 0..(8 << 20) / (capsule.len() * 21_000) + 1 {
+            session.push(&frame);
+            while let Some(event) = session.next().unwrap() {
+                assert_eq!(event, SessionEvent::Drain);
+                events += 1;
+            }
+            capsules_read += 21_000;
+            most_pending = most_pending.max(session.pending());
+        }
+        assert!(capsules_read >= 2_000_000);
+        assert_eq!(events, 1);
+        assert_eq!(most_pending, 0);
+        // CLOSE after the flood still ends the session; unknown capsules and non-DATA frames are skipped silently.
+        let mut unknown = Vec::new();
+        put_varint(&mut unknown, 0x1234);
+        put_varint(&mut unknown, 3);
+        unknown.extend_from_slice(b"abc");
+        let mut out = Vec::new();
+        put_frame(&mut out, 0x21, b"grease");
+        put_frame(&mut out, FRAME_DATA, &unknown);
+        session.push(&out);
+        assert_eq!(session.next(), Ok(None));
+        session.push(&close_capsule_frame(7, "bye"));
+        assert_eq!(session.next(), Ok(Some(SessionEvent::Close { code: 7, reason: "bye".into() })));
+    }
+
+    #[test]
+    fn capsules_are_buffered_up_to_a_limit() {
+        // A capsule that claims more than MAX_CAPSULE is an error at its header; one byte per DATA frame feeds a
+        // capsule that is within the limit in linear time (compaction is amortised).
+        let mut big = Vec::new();
+        put_varint(&mut big, 0x1234);
+        put_varint(&mut big, MAX_CAPSULE + 1);
+        let mut session = SessionCapsules::new(FrameReader::default());
+        let mut frame = Vec::new();
+        put_frame(&mut frame, FRAME_DATA, &big);
+        session.push(&frame);
+        assert_eq!(session.next(), Err(()));
+        let mut ok = Vec::new();
+        put_varint(&mut ok, 0x1234);
+        put_varint(&mut ok, MAX_CAPSULE);
+        ok.extend(std::iter::repeat(0u8).take(MAX_CAPSULE as usize));
+        let mut session = SessionCapsules::new(FrameReader::default());
+        for byte in &ok {
+            let mut frame = Vec::new();
+            put_frame(&mut frame, FRAME_DATA, &[*byte]);
+            session.push(&frame);
+            assert_eq!(session.next(), Ok(None));
+        }
+        assert_eq!(session.pending(), 0);
+    }
+
+    #[test]
+    fn a_gauge_refuses_at_its_limit_and_gives_places_back() {
+        let gauge = Gauge::new(256);
+        let held: Vec<InFlight> = (0..256).map(|_| gauge.enter().expect("room")).collect();
+        assert_eq!(gauge.level(), 256);
+        // Datagrams and unread streams past the limit are dropped by the caller, and cost nothing.
+        for _ in 0..10_000 {
+            assert!(gauge.enter().is_none());
+        }
+        assert_eq!(gauge.level(), 256);
+        drop(held);
+        assert_eq!(gauge.level(), 0);
+        assert!(gauge.enter().is_some());
+        assert_eq!(gauge.level(), 0);
     }
 
     #[test]

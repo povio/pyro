@@ -276,7 +276,8 @@ fn deliver(key: u64, event: WtEvent) {
         WtEvent::SendStopped { id, code } => {
             call_deliver(&session, "sendStopped", |s| Ok([s.number(id as f64), code_value(s, code), s.undefined(), s.undefined()]))
         }
-        WtEvent::Datagram(bytes) => {
+        // The in-flight place of the datagram is given back when this arm ends.
+        WtEvent::Datagram(bytes, _place) => {
             call_deliver(&session, "datagram", |s| Ok([crate::encoding::uint8_array(s, &bytes)?, s.undefined(), s.undefined(), s.undefined()]))
         }
         WtEvent::Drain => call_deliver(&session, "drain", |s| Ok([s.undefined(), s.undefined(), s.undefined(), s.undefined()])),
