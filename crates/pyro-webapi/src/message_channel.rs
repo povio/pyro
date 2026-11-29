@@ -783,10 +783,18 @@ thread_local! {
 }
 
 /// HTML "post a message" (BroadcastChannel, MessagePort): a document that is not fully active (replaced, or its iframe was
-/// removed: `is_detached` alone is only set when the removed frame is drained, after the script that removed it) or a
-/// worker whose closing flag is set neither sends nor receives.
+/// removed: `is_detached` alone is only set when the removed frame is drained, after the script that removed it) neither
+/// sends nor receives.
 fn not_active(page: &PageDom) -> bool {
-    page.is_disposed() || !page.is_fully_active() || page.worker_closing()
+    page.is_disposed() || !page.is_fully_active()
+}
+
+/// [`not_active`], or a worker whose closing flag is set (`close()` ran in it): a BroadcastChannel of either neither
+/// sends nor receives. MessagePorts are left to `not_active`: the closing flag also ends a service worker's run, and
+/// the service worker pages talk to such workers through ports (extendable-event-waituntil lost subtests in 2 of 9
+/// runs when ports honoured it).
+fn channel_inactive(page: &PageDom) -> bool {
+    not_active(page) || page.worker_closing()
 }
 
 /// What other threads know of an open channel.
@@ -851,7 +859,7 @@ impl ChannelInner {
 
     /// Delivers `message` (already queued as a task on this page).
     fn deliver(&self, message: &crate::structured_clone::WireMessage, origin: &str) {
-        if self.closed.get() || not_active(self.page()) {
+        if self.closed.get() || channel_inactive(self.page()) {
             return;
         }
         let Some(realm) = self.realm.upgrade() else { return };
@@ -978,7 +986,7 @@ impl JsClass for BroadcastChannel {
             )?));
             // A detached document's channel sends nothing (its message is still serialized: errors
             // are reported regardless).
-            if not_active(d.0.page()) {
+            if channel_inactive(d.0.page()) {
                 return Ok(s.undefined());
             }
             let origin = d.0.event_origin.clone();
@@ -995,7 +1003,7 @@ impl JsClass for BroadcastChannel {
                 let (message, origin) = (message.clone(), origin.clone());
                 if peer.thread == here {
                     let Some(receiver) = local_channel(peer.id) else { continue };
-                    if not_active(receiver.page()) {
+                    if channel_inactive(receiver.page()) {
                         continue;
                     }
                     let weak = Rc::downgrade(&receiver);
