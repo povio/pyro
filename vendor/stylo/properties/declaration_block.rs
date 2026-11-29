@@ -1857,7 +1857,7 @@ pub fn parse_property_declaration_list(
         ) {
             let _ = iter.input.parse_until_after(Delimiter::Semicolon, |input| {
                 while input.next().is_ok() {}
-                Ok::<(), cssparser::ParseError<'_, ()>>(())
+                Ok::<(), cssparser::ParseError<()>>(())
             });
             continue;
         }

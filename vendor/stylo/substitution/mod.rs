@@ -442,7 +442,7 @@ fn trim_comment_edges(text: &str, leading: bool, trailing: bool) -> &str {
         if opens_block {
             let _ = input.parse_nested_block(|nested| {
                 while nested.next_including_whitespace_and_comments().is_ok() {}
-                Ok::<(), ParseError<'_>>(())
+                Ok::<(), ParseError>(())
             });
         }
         if !is_comment {
