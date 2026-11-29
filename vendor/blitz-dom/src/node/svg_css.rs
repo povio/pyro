@@ -754,11 +754,30 @@ fn parse_path_prefix(d: &str) -> kurbo::BezPath {
     path
 }
 
+/// The length of an ellipse as usvg draws it: four quarter arcs, each as cubic curves.
+fn oval_length(cx: f64, cy: f64, rx: f64, ry: f64) -> f64 {
+    let (rx, ry) = (rx.max(0.0), ry.max(0.0));
+    let d = format!(
+        "M{} {} A{rx} {ry} 0 0 1 {} {} A{rx} {ry} 0 0 1 {} {} A{rx} {ry} 0 0 1 {} {} A{rx} {ry} 0 0 1 {} {} Z",
+        cx + rx,
+        cy,
+        cx,
+        cy + ry,
+        cx - rx,
+        cy,
+        cx,
+        cy - ry,
+        cx + rx,
+        cy
+    );
+    parse_path_prefix(&d).perimeter(1.0e-7)
+}
+
 /// The length of a shape's outline in user units, from its geometry attributes in user units
 /// (`None` when they are not, or the element is no basic shape or path).
 fn shape_length(data: &ElementData) -> Option<f64> {
     use kurbo::Ellipse;
-    const ACCURACY: f64 = 0.01;
+    const ACCURACY: f64 = 1.0e-7;
     let number = |name: &str| -> Option<f64> {
         let value = data.attr(markup5ever::LocalName::from(name))?.trim();
         value.strip_suffix("px").unwrap_or(value).trim().parse::<f64>().ok().filter(|n| n.is_finite())
@@ -767,8 +786,10 @@ fn shape_length(data: &ElementData) -> Option<f64> {
     let length = match data.name.local.as_ref() {
         "path" => parse_path_prefix(data.attr(markup5ever::LocalName::from("d"))?).perimeter(ACCURACY),
         "line" => (or_zero("x2") - or_zero("x1")).hypot(or_zero("y2") - or_zero("y1")),
-        "circle" => std::f64::consts::TAU * number("r")?.max(0.0),
-        "ellipse" => Ellipse::new((0.0, 0.0), (number("rx")?.max(0.0), number("ry")?.max(0.0)), 0.0).perimeter(ACCURACY),
+        // The quarter arcs usvg draws them with (as cubics), so that dashes measured along them
+        // end where the drawn outline does.
+        "circle" => oval_length(or_zero("cx"), or_zero("cy"), number("r")?, number("r")?),
+        "ellipse" => oval_length(or_zero("cx"), or_zero("cy"), number("rx")?, number("ry")?),
         "rect" => {
             let (w, h) = (number("width")?.max(0.0), number("height")?.max(0.0));
             // An `auto` radius is the other one's; both are at most half the side.
@@ -864,19 +885,32 @@ fn is_invertible_transform(value: &str) -> bool {
     })
 }
 
-/// An SVG `transform` attribute value as a CSS `matrix()`, or `None` when it is no transform
-/// list. SVG's list takes unitless angles (`rotate(45)`, `skewX(10)`) and three-argument
-/// `rotate`, which CSS's grammar does not, so the list is flattened by svgtypes first.
+/// An SVG `transform` attribute value as the CSS transform list it is (SVG 2 coords.html
+/// #TransformProperty), or `None` when it is no transform list. SVG's list takes unitless
+/// lengths and angles (`translate(10 20)`, `rotate(45)`) and a three-argument `rotate`, which
+/// CSS's grammar does not, so each function is written out in CSS's (as svgtypes splits them): a
+/// `translate` stays a function of lengths, which a `zoom` scales, as the `transform` property's.
 pub(crate) fn transform_attribute_as_css(value: &str) -> Option<String> {
+    use svgtypes::TransformListToken::*;
     // An empty list is the identity: no transform, not a stacking context.
     if value.trim().is_empty() || !is_transform_list(value) {
         return None;
     }
-    let t = value.parse::<svgtypes::Transform>().ok()?;
-    let parts = [t.a, t.b, t.c, t.d, t.e, t.f];
-    parts.iter().all(|n| n.is_finite()).then(|| {
-        format!("matrix({}, {}, {}, {}, {}, {})", parts[0], parts[1], parts[2], parts[3], parts[4], parts[5])
-    })
+    let mut css = String::new();
+    for token in svgtypes::TransformListParser::from(value) {
+        if !css.is_empty() {
+            css.push(' ');
+        }
+        let _ = match token.ok()? {
+            Matrix { a, b, c, d, e, f } => write!(css, "matrix({a}, {b}, {c}, {d}, {e}, {f})"),
+            Translate { tx, ty } => write!(css, "translate({tx}px, {ty}px)"),
+            Scale { sx, sy } => write!(css, "scale({sx}, {sy})"),
+            Rotate { angle } => write!(css, "rotate({angle}deg)"),
+            SkewX { angle } => write!(css, "skewX({angle}deg)"),
+            SkewY { angle } => write!(css, "skewY({angle}deg)"),
+        };
+    }
+    Some(css)
 }
 
 /// The property names this module writes itself (from computed values), as
@@ -980,13 +1014,16 @@ impl<'a> Writer<'a> {
     /// A `<path>` of the data of a `<textPath path="...">` in `defs` (SVG 2 text.html
     /// #TextPathElementPathAttribute: the data is the path the text follows, whatever its
     /// `href` names; usvg reads `href` only), as the id `textPath` takes for its `href`. Path
-    /// data is used up to its first error (paths.html#PathDataErrorHandling); none valid is an
-    /// empty path, which no text follows.
-    fn text_path_definition(&mut self, path: &str) -> String {
-        let d = parse_path_prefix(path).to_svg();
+    /// data is used up to its first error (paths.html#PathDataErrorHandling); data with no valid
+    /// segment (empty, blank, `Invalid path`) is no path: `None`, and the `href` is used.
+    fn text_path_definition(&mut self, path: &str) -> Option<String> {
+        let path = parse_path_prefix(path);
+        if path.elements().is_empty() {
+            return None;
+        }
         let id = self.new_id("textpath");
-        let _ = write!(self.defs, "<path id=\"{id}\" d=\"{d}\"/>");
-        id
+        let _ = write!(self.defs, "<path id=\"{id}\" d=\"{}\"/>", path.to_svg());
+        Some(id)
     }
 
     fn new_id(&mut self, kind: &str) -> String {
@@ -1402,13 +1439,12 @@ impl<'a> Writer<'a> {
         let mut style_attr = None;
         // `<textPath path>` is written as the `href` of a path of its data.
         let text_path = match data.attr(markup5ever::LocalName::from("path")) {
-            Some(path) if is_svg && tag == "textPath" => Some(self.text_path_definition(path)),
+            Some(path) if is_svg && tag == "textPath" => self.text_path_definition(path),
             _ => None,
         };
         // A `startOffset` that is a distance is in the units `pathLength` gives the path the text
         // follows (SVG 2 text.html#TextPathElementStartOffsetAttribute), which usvg does not
-        // scale; one along inline `path` data is not (that data has no `pathLength`). A zero
-        // `pathLength` (a factor of infinity) is left out: Chrome draws it as no scaling.
+        // scale; one along inline `path` data is not (that data has no `pathLength`).
         if is_svg
             && tag == "textPath"
             && text_path.is_none()
@@ -1422,9 +1458,16 @@ impl<'a> Writer<'a> {
                 .and_then(|id| self.element_node(id))
             && let Some(target) = target.element_data()
             && target.name.ns == ns!(svg)
-            && let Some(factor) = path_length_scale(target).filter(|f| f.is_finite())
+            && let Some(factor) = path_length_scale(target)
         {
-            rewrites.push(Rewrite { name: "startOffset", value: Some(num(offset * factor)), in_style: false });
+            // An infinite factor (`pathLength="0"`) puts any offset but zero out of the path
+            // (the text of it is not drawn, as Chrome, Firefox and Safari have it).
+            let scaled = match (factor.is_finite(), offset == 0.0) {
+                (true, _) => offset * factor,
+                (false, true) => 0.0,
+                (false, false) => offset.signum() * 1.0e9,
+            };
+            rewrites.push(Rewrite { name: "startOffset", value: Some(num(scaled)), in_style: false });
         }
         for attr in data.attrs() {
             let local: &str = attr.name.local.as_ref();
@@ -3376,8 +3419,11 @@ mod tests {
 
     #[test]
     fn outer_svg_transform_attribute_becomes_a_matrix() {
-        assert_eq!(transform_attribute_as_css("translate(10 20)").as_deref(), Some("matrix(1, 0, 0, 1, 10, 20)"));
-        assert!(transform_attribute_as_css("rotate(45)").is_some());
+        assert_eq!(transform_attribute_as_css("translate(10 20)").as_deref(), Some("translate(10px, 20px)"));
+        assert_eq!(
+            transform_attribute_as_css("rotate(90 0 10) scale(2)").as_deref(),
+            Some("translate(0px, 10px) rotate(90deg) translate(-0px, -10px) scale(2, 2)")
+        );
         assert!(transform_attribute_as_css("").is_none());
         assert!(transform_attribute_as_css("bogus").is_none());
     }

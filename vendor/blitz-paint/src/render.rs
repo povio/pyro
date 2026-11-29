@@ -7534,6 +7534,13 @@ impl ElementCx<'_, '_> {
             None
         };
         let svg = at_viewport.as_deref().unwrap_or(svg);
+        // pyro: a zero-size `viewBox` disables the rendering of an SVG image, as it does in a
+        // background or a border image (SVG 2 coords.html#ViewBoxAttribute; WPT svg
+        // `viewBox-zero-disables-rendering-contexts`, linking `svgview-viewbox-zero`). An inline
+        // `<svg>` is written without its content by blitz-dom's writer.
+        if self.element.name.local != local_name!("svg") && svg.intrinsic_dimensions.degenerate_view_box {
+            return;
+        }
         let sized = svg.sized(width / units, height / units);
         let svg = sized.as_ref().unwrap_or(svg);
         let svg_size = svg.tree.size();
