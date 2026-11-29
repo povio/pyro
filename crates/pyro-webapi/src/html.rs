@@ -6001,11 +6001,28 @@ fn run_parser_script(page: &Rc<PageDom>, doc: NodeId, node: NodeId) -> JsResult<
 /// An import map in written markup, registered when the parser reaches it (as
 /// the loader's `add_import_map` does for network markup) against the document
 /// base URL then, so the module scripts after it resolve through it.
-fn register_written_import_map(page: &PageDom, doc: NodeId, info: &pyro_dom::script::ScriptInfo) {
+fn register_written_import_map(page: &Rc<PageDom>, doc: NodeId, info: &pyro_dom::script::ScriptInfo) {
     let Some(realm) = page.main_world_realm() else { return };
     let Ok(scope) = realm.scope() else { return };
+    // HTML "prepare the script element": an import map with a `src` is not fetched; an `error` event is
+    // queued at the element.
     if info.src.is_some() {
-        scope.console_warn("External import maps are not supported: <script type=\"importmap\"> ignored its src.");
+        let node = info.node;
+        if page.dom.borrow_mut().add_ref(node).is_err() {
+            return;
+        }
+        let p = page.clone();
+        page.post_task(Box::new(move || {
+            if !p.is_disposed() {
+                crate::input::fire_simple(&p, node, "error", false, false);
+            }
+            p.dom.borrow_mut().release(node);
+        }));
+        return;
+    }
+    // CSP3 "Should element's inline type behavior be blocked": an import map is an inline script to the policy.
+    let nonce = crate::csp::element_nonce(page, info.node);
+    if !crate::csp::inline_allowed(page, crate::csp::InlineKind::Script, &nonce, &info.inline_text, Some(info.node)) {
         return;
     }
     let base = page.dom.borrow().document_base_url(doc).map(str::to_owned).unwrap_or_default();
