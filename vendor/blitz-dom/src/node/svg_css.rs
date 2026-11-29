@@ -732,6 +732,21 @@ fn is_transform_list(value: &str) -> bool {
     previous != Some(',')
 }
 
+/// An SVG `transform` attribute value as a CSS `matrix()`, or `None` when it is no transform
+/// list. SVG's list takes unitless angles (`rotate(45)`, `skewX(10)`) and three-argument
+/// `rotate`, which CSS's grammar does not, so the list is flattened by svgtypes first.
+pub(crate) fn transform_attribute_as_css(value: &str) -> Option<String> {
+    // An empty list is the identity: no transform, not a stacking context.
+    if value.trim().is_empty() || !is_transform_list(value) {
+        return None;
+    }
+    let t = value.parse::<svgtypes::Transform>().ok()?;
+    let parts = [t.a, t.b, t.c, t.d, t.e, t.f];
+    parts.iter().all(|n| n.is_finite()).then(|| {
+        format!("matrix({}, {}, {}, {}, {}, {})", parts[0], parts[1], parts[2], parts[3], parts[4], parts[5])
+    })
+}
+
 /// The property names this module writes itself (from computed values), as
 /// usvg reads them from a `style` attribute.
 fn is_handled_property(name: &str) -> bool {
@@ -1206,6 +1221,13 @@ impl Writer<'_> {
                 continue;
             }
             if attr.name.ns == ns!() && rewrites.iter().any(|r| r.name == local) {
+                continue;
+            }
+            // The outermost `<svg>`'s `transform` attribute is a presentation attribute of its
+            // CSS box (SVG 2 coords.html#TransformProperty; the hint is in stylo.rs), which
+            // blitz-paint applies as it does `style="transform"`: usvg would apply it a second
+            // time, inside the image.
+            if is_root && is_svg && tag == "svg" && attr.name.ns == ns!() && local == "transform" {
                 continue;
             }
             if (temp_id.is_some() || self.shadow_copy.is_some()) && attr.name.ns == ns!() && local == "id" {

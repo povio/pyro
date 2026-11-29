@@ -2490,6 +2490,29 @@ impl Node {
                 }
             }
 
+            // SVG 2 (coords.html#TransformProperty, struct.html#SVGElement): the `transform`
+            // attribute of the outermost `<svg>` is a presentation attribute of its CSS box,
+            // like `style="transform: ..."` (which overrides it); a nested `<svg>` takes none.
+            // The list is flattened to a matrix, as SVG's grammar (unitless angles) is not CSS's.
+            // The parent is read here although hints are cached until the attributes change: an
+            // `<svg>` is styled only once it is in its parent, and moving it is rare.
+            #[cfg(feature = "svg")]
+            {
+                if elem.name.ns == ns!(svg)
+                    && *tag == local_name!("svg")
+                    && attr.name.ns == ns!()
+                    && *name == local_name!("transform")
+                    && !self.parent.is_some_and(|parent| {
+                        self.tree()[parent].element_data().is_some_and(|data| data.name.ns == ns!(svg))
+                    })
+                    && let Some(matrix) = crate::node::svg_css::transform_attribute_as_css(value)
+                {
+                    for declaration in parse_svg_presentation_attr("transform", &matrix) {
+                        push_style(declaration);
+                    }
+                }
+            }
+
             // SVG 2 geometry properties (https://svgwg.org/svg2-draft/geometry.html): `cx`, `cy`, `r`,
             // `rx`, `ry`, `x`, `y`, `width` and `height` are CSS properties with presentation
             // attributes on the elements they apply to, a bare number a length in user units.
