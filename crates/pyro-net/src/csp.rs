@@ -68,6 +68,14 @@ fn is_ascii_ws(c: char) -> bool {
     matches!(c, '\t' | '\n' | '\x0c' | '\r' | ' ')
 }
 
+/// Whether a serialized directive (CSP3 §2.2.1: name and value tokens) holds only the code points the
+/// grammar allows: ASCII whitespace and `%x21-7E`. One with another code point (a control
+/// byte, DEL, a non-ASCII character such as a curly quote) is ignored whole, as Chrome and
+/// Firefox do, and so are its `report-uri` / `report-to`.
+pub fn is_valid_directive_text(directive: &str) -> bool {
+    directive.chars().all(|c| is_ascii_ws(c) || ('\u{21}'..='\u{7e}').contains(&c))
+}
+
 impl Policy {
     /// Parses one serialized policy (no commas: a header value is a list, see
     /// [`PolicyList::add_header`]). The first directive of a name wins; names are lowercased.
@@ -75,7 +83,7 @@ impl Policy {
         let mut directives: Vec<Directive> = Vec::new();
         for token in text.split(';') {
             let token = token.trim_matches(is_ascii_ws);
-            if token.is_empty() {
+            if token.is_empty() || !is_valid_directive_text(token) {
                 continue;
             }
             let (name, rest) = match token.find(is_ascii_ws) {
@@ -1211,6 +1219,22 @@ mod tests {
         // A known algorithm whose hash the policy lacks is a mismatch, whatever else the request holds.
         assert!(!integrity_matches(&list, "sha256-AAAA sha256-BBBB"));
         assert!(!integrity_matches(&list, "sha256-AAAA sha384-AAAA sha999-xyz"));
+    }
+
+    #[test]
+    fn a_directive_with_a_code_point_outside_the_grammar_is_ignored() {
+        let img = |policy: &str| allowed(policy, "https://a.test/i.png", RequestDest::Image);
+        assert!(!img("img-src 'none'"));
+        assert!(img("img-src 'none' \u{a1}invalid-source"));
+        assert!(img("img-src \u{2018}none\u{2019}"));
+        assert!(img("img-src 'none'\u{1}"));
+        assert!(img("img-src 'none'\u{7f}"));
+        assert!(img("img-src\u{b}'none'"));
+        assert!(img("img-src\u{a0}'none'"));
+        // The others stay, and ASCII whitespace still separates tokens.
+        assert!(!img("img-src 'none'; style-src \u{a1}x"));
+        assert!(!img("style-src \u{a1}x; img-src\u{c}'none'"));
+        assert!(!img("img-src\t'none'"));
     }
 
     #[test]

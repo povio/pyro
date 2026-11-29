@@ -98,6 +98,10 @@ impl ReportTargets {
         let mut seen: Vec<String> = Vec::new();
         let mut targets = ReportTargets::default();
         for part in policy.split(';') {
+            // A directive with a code point outside the grammar is ignored whole (`Policy::parse`).
+            if !pyro_net::csp::is_valid_directive_text(part) {
+                continue;
+            }
             let mut tokens = part.split(is_ascii_ws).filter(|t| !t.is_empty());
             let Some(name) = tokens.next() else { continue };
             let name = name.to_ascii_lowercase();
