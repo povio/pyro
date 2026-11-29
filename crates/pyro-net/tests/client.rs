@@ -678,13 +678,18 @@ fn opaque_response_blocking() {
     }
     let (_, _, _, e) = cross("/orb-nosniff", Destination::Script);
     assert_eq!(e, Some(NetError::Blocked(pyro_net::orb::BLOCKED.into())));
-    // A `no-cors` fetch() is not checked (Chrome resolves it opaque): the same HTML, a 404 JSON and
-    // `nosniff` text all resolve.
+    // A blocked `no-cors` fetch() is not an error (Chrome resolves it): an opaque response with an
+    // empty body, so no bytes of the blocked response exist for a service worker to hand on. That
+    // is the HTML, a 404 JSON (wptserve's, for a missing file) and `nosniff` text.
     for path in ["/orb-html", "/orb-404-json", "/orb-nosniff"] {
-        let (_, head, _, e) = cross(path, Destination::Fetch);
+        let (_, head, body, e) = cross(path, Destination::Fetch);
         assert_eq!(e, None, "{path}");
         assert_eq!(head.expect("a response").kind, ResponseKind::Opaque, "{path}");
+        assert!(body.is_empty(), "{path}: a blocked fetch keeps no body");
     }
+    // A fetch the check allows keeps its (opaque) bytes for the service worker that relays them.
+    let (_, _, body, e) = cross("/orb-js", Destination::Fetch);
+    assert_eq!((e, body), (None, b"window.ok = true;".to_vec()));
     // An element's request for an error page: blocked.
     let (_, _, _, e) = cross("/orb-404-json", Destination::Script);
     assert_eq!(e, Some(NetError::Blocked(pyro_net::orb::BLOCKED.into())));

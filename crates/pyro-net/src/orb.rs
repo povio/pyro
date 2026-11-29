@@ -25,7 +25,8 @@
 //! document came from (Chrome 158, measured, blocks the same responses for a sandboxed iframe and
 //! for a `file:` page). A request with no origin at all is the browser's own and is not checked.
 //!
-//! A `no-cors` `fetch()` is not checked (`Destination::is_orb_checked`): see there.
+//! A `no-cors` `fetch()` is checked too, but a block leaves an opaque response with an empty body
+//! instead of a network error, as in Chrome (`client::orb_neuters`).
 //!
 //! A response whose first bytes are a JSON parser breaker (`)]}'`, `{}&&`, `{} &&`: syntax errors
 //! as a script) is blocked whatever its type except `text/css`, as CORB did.
@@ -260,9 +261,8 @@ impl Gate {
         // (measured, headless 158 with `OpaqueResponseBlockingErrorsForAllFetches`: a 404 or 500 of
         // HTML, JSON, XML or `text/plain` markup is an error; a 404 `text/plain`, `image/png` or
         // `text/javascript` is not): an HTML, JSON or XML error page, or one that is plainly markup
-        // or JSON. Another error body is let through and not parsed. Only a 3xx status (a redirect
-        // that ends the chain: `status.sub`) and an element's own error-status request get here,
-        // and an element fails on an error status by itself.
+        // or JSON. Another error body is let through and not parsed. (A blocked `fetch()` is an
+        // opaque response with an empty body, so the draft's stricter rule costs a page nothing.)
         if !ok {
             return if blocklisted(essence) || (essence == "text/plain" && confirms_protected(essence, bytes)) {
                 Decision::Block
