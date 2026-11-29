@@ -363,7 +363,9 @@
       slotsOf = (v) => (isObject(v) && #k in v ? v.#k : undefined);
     }
   }
-  for (const key of getOwnPropertyNames(CryptoKey.prototype)) {
+  const keyProperties = getOwnPropertyNames(CryptoKey.prototype);
+  for (let n = 0; n < keyProperties.length; n++) {
+    const key = keyProperties[n];
     if (key === 'constructor') continue;
     const desc = ownDescriptor(CryptoKey.prototype, key);
     desc.enumerable = true;
@@ -409,7 +411,7 @@
     if (!has(k.usages, usage)) throw access(`The key does not allow '${usage}'`);
   };
   const checkUsages = (usages, allowed) => {
-    for (const usage of usages) if (!has(allowed, usage)) throw syntax(`Cannot create a key with usage '${usage}'`);
+    for (let i = 0; i < usages.length; i++) if (!has(allowed, usages[i])) throw syntax(`Cannot create a key with usage '${usages[i]}'`);
   };
 
   // ----- Per-algorithm steps ---------------------------------------------
@@ -462,7 +464,7 @@
       for (let i = 0; i < ops.length; i++) {
         for (let j = 0; j < i; j++) if (ops[j] === ops[i]) throw data("The JWK 'key_ops' member has duplicates");
       }
-      for (const usage of usages) if (!has(ops, usage)) throw data(`The JWK 'key_ops' member does not allow '${usage}'`);
+      for (let i = 0; i < usages.length; i++) if (!has(ops, usages[i])) throw data(`The JWK 'key_ops' member does not allow '${usages[i]}'`);
     }
     if (jwk.ext === false && extractable) throw data("The JWK 'ext' member is false but the key is extractable");
   };
@@ -1161,7 +1163,8 @@
     serializeKey(value) {
       const k = slotsOf(value);
       if (k === undefined) return undefined;
-      const alg = { name: k.alg.name };
+      // No prototype: the native reading it finds only what is set here.
+      const alg = { __proto__: null, name: k.alg.name };
       const fields = ['length', 'namedCurve', 'modulusLength', 'hash'];
       for (let i = 0; i < fields.length; i++) {
         if (k.alg[fields[i]] !== undefined) alg[fields[i]] = k.alg[fields[i]];

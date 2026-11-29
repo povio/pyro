@@ -91,6 +91,16 @@ pub(crate) fn clone_bytes(s: &Scope<'_>, v: Value<'_>) -> JsResult<Vec<u8>> {
     Ok(key_bytes(s, v)?.to_vec())
 }
 
+/// The key material a wrapper of this realm holds, to hand to another realm of the same thread (immutable: shared).
+pub(crate) fn shared_material(s: &Scope<'_>, v: Value<'_>) -> JsResult<Rc<Zeroizing<Vec<u8>>>> {
+    key_bytes(s, v)
+}
+
+/// A wrapper in this realm over key material `shared_material` took from another.
+pub(crate) fn material_handle<'s>(s: &Scope<'s>, material: Rc<Zeroizing<Vec<u8>>>) -> JsResult<Value<'s>> {
+    Ok(s.wrap::<KeyHandle>(material, None)?.value())
+}
+
 /// Key material over the bytes of the Uint8Array `v` (a DataCloneError for anything else).
 pub(crate) fn key_from_uint8_array<'s>(s: &Scope<'s>, v: Value<'s>) -> JsResult<Value<'s>> {
     let bad = || JsError::dom("DataCloneError", "Malformed CryptoKey");

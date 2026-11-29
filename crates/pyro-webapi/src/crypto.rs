@@ -339,26 +339,82 @@ pub(crate) fn clone_platform_object<'s>(s: &Scope<'s>, value: Value<'s>) -> JsRe
     module.get_atom("cloneKey")?.as_object().ok_or_else(unavailable)?.call(None, &[value])
 }
 
-/// The cross-VM form of a CryptoKey of this realm (`worker_wire.js`):
-/// `[type, extractable, algorithm, usages, key bytes]` as plain data, or
-/// `None` when `value` is not one. Costs a realm without subtle.js one lookup.
-pub(crate) fn serialize_key<'s>(s: &Scope<'s>, value: Value<'s>) -> JsResult<Option<Value<'s>>> {
+/// A CryptoKey in transit to another VM (or a session history entry): everything about it, held natively. The wire's
+/// tree carries only an index into the message's list of these, so neither the bytes nor the flags that decide what
+/// the receiver may do with them (`extractable`, type, usages) are values the wire's script reads or writes: that script
+/// is made after page script and uses functions the page may have replaced.
+#[derive(Clone)]
+pub(crate) struct WireKey {
+    kind: String,
+    extractable: bool,
+    name: String,
+    length: Option<f64>,
+    named_curve: Option<String>,
+    modulus_length: Option<f64>,
+    hash: Option<String>,
+    public_exponent: Option<Vec<u8>>,
+    usages: Vec<String>,
+    bytes: crypto_bigint::zeroize::Zeroizing<Vec<u8>>,
+}
+
+impl WireKey {
+    pub(crate) fn len(&self) -> usize {
+        self.bytes.len()
+    }
+}
+
+/// The parts subtle.js makes of a CryptoKey of this realm: `[type, extractable, algorithm, usages, key material]`,
+/// the material still a native wrapper (never bytes); `None` when `value` is not one. Costs a realm without
+/// subtle.js one lookup.
+fn key_parts<'s>(s: &Scope<'s>, value: Value<'s>) -> JsResult<Option<Value<'s>>> {
     let page = crate::target::page_of(s)?;
     let holder = crate::worker_scope::module_holder(s, &page)?;
     let Some(module) = s.get_hidden(holder, SUBTLE_KEY)?.and_then(|v| v.as_object()) else {
         return Ok(None);
     };
     let parts = module.get_atom("serializeKey")?.as_object().ok_or_else(unavailable)?.call(None, &[value])?;
-    let Some(list) = parts.as_object().filter(|_| !parts.is_undefined()) else { return Ok(None) };
-    // The key's bytes leave the native key material only here, as a Uint8Array this realm makes, on their way
-    // into a structured clone or a message (the receiving side makes key material of them again).
-    let bytes = crate::crypto_subtle::clone_bytes(s, list.get_index(4)?)?;
-    list.set_index(4, crate::encoding::uint8_array(s, &bytes)?)?;
-    Ok(Some(parts))
+    Ok((!parts.is_undefined()).then_some(parts))
 }
 
-/// Resolve a genuine same-origin sibling key through its realm's private
-/// brand and the normal CryptoKey serialization, preserving extractability.
+/// The cross-VM form of a CryptoKey of this realm (`worker_wire.js`): a [`WireKey`] in the message's native list and
+/// its index as the value the tree holds. `None` when `value` is not a key.
+pub(crate) fn serialize_key<'s>(s: &Scope<'s>, value: Value<'s>) -> JsResult<Option<Value<'s>>> {
+    let Some(parts) = key_parts(s, value)? else { return Ok(None) };
+    let bad = || JsError::dom("DataCloneError", "Malformed CryptoKey");
+    let list = parts.as_object().ok_or_else(bad)?;
+    let alg = list.get_index(2)?.as_object().ok_or_else(bad)?;
+    let text = |o: &Object<'_>, name: &'static str| -> JsResult<Option<String>> {
+        let v = o.get_atom(name)?;
+        Ok(v.as_string())
+    };
+    let number = |o: &Object<'_>, name: &'static str| -> JsResult<Option<f64>> {
+        let v = o.get_atom(name)?;
+        if v.is_number() { Ok(Some(v.to_number()?)) } else { Ok(None) }
+    };
+    let usages = list.get_index(3)?.as_object().ok_or_else(bad)?;
+    let mut names = Vec::new();
+    for i in 0..usages.get_atom("length")?.to_number()? as u32 {
+        names.push(usages.get_index(i)?.as_string().ok_or_else(bad)?);
+    }
+    let exponent = alg.get_atom("publicExponent")?;
+    let key = WireKey {
+        kind: list.get_index(0)?.as_string().ok_or_else(bad)?,
+        extractable: list.get_index(1)?.to_bool(),
+        name: text(&alg, "name")?.ok_or_else(bad)?,
+        length: number(&alg, "length")?,
+        named_curve: text(&alg, "namedCurve")?,
+        modulus_length: number(&alg, "modulusLength")?,
+        hash: text(&alg, "hash")?,
+        public_exponent: if exponent.is_undefined() { None } else { crate::encoding::buffer_source_bytes(s, exponent)? },
+        usages: names,
+        bytes: crypto_bigint::zeroize::Zeroizing::new(crate::crypto_subtle::clone_bytes(s, list.get_index(4)?)?),
+    };
+    Ok(Some(s.number(crate::structured_clone::wire_push_key(key) as f64)))
+}
+
+/// Resolve a genuine same-origin sibling key through its realm's private brand and the normal CryptoKey
+/// serialization, preserving extractability. Both realms are on this thread: the key material is shared natively
+/// (immutable), only the metadata is cloned.
 pub(crate) fn foreign_key<'s>(s: &Scope<'s>, value: Value<'s>) -> JsResult<Value<'s>> {
     let page = crate::target::page_of(s)?;
     let held = Persistent::new(s, value);
@@ -366,29 +422,63 @@ pub(crate) fn foreign_key<'s>(s: &Scope<'s>, value: Value<'s>) -> JsResult<Value
         let Ok(owner) = realm.scope() else { continue };
         let Ok(other) = crate::target::page_of(&owner) else { continue };
         if other.is_disposed() || other.origin_key() != page.origin_key() { continue; }
-        let Some(parts) = serialize_key(&owner, held.get(&owner))? else { continue };
+        let Some(parts) = key_parts(&owner, held.get(&owner))? else { continue };
+        let list = parts.as_object().ok_or_else(unavailable)?;
+        let material = crate::crypto_subtle::shared_material(&owner, list.get_index(4)?)?;
+        list.set_index(4, owner.number(0.0))?;
         let parts = Persistent::new(&owner, parts);
         let local = crate::structured_clone::clone_value(s, parts.get(s), s.undefined())?;
-        return deserialize_key(s, local);
+        let local_list = local.as_object().ok_or_else(unavailable)?;
+        local_list.set_index(4, crate::crypto_subtle::material_handle(s, material)?)?;
+        return finish_key(s, local);
     }
     Ok(s.undefined())
 }
 
-/// The CryptoKey, in this realm, of parts made by [`serialize_key`]
-/// (making the realm's subtle.js if it has none yet).
-pub(crate) fn deserialize_key<'s>(s: &Scope<'s>, parts: Value<'s>) -> JsResult<Value<'s>> {
+/// The CryptoKey, in this realm, of the [`WireKey`] a message's tree names by `index`: the parts subtle.js reads are
+/// made here, from the native record, with the bytes as new native key material.
+pub(crate) fn deserialize_key<'s>(s: &Scope<'s>, index: Value<'s>) -> JsResult<Value<'s>> {
+    let bad = || JsError::dom("DataCloneError", "Malformed CryptoKey");
+    if !index.is_number() {
+        return Err(bad());
+    }
+    let key = crate::structured_clone::wire_key(index.to_number()? as usize).ok_or_else(bad)?;
+    let alg = s.object();
+    alg.set("name", s.string(&key.name))?;
+    if let Some(length) = key.length {
+        alg.set("length", s.number(length))?;
+    }
+    if let Some(curve) = &key.named_curve {
+        alg.set("namedCurve", s.string(curve))?;
+    }
+    if let Some(bits) = key.modulus_length {
+        alg.set("modulusLength", s.number(bits))?;
+    }
+    if let Some(hash) = &key.hash {
+        alg.set("hash", s.string(hash))?;
+    }
+    if let Some(exponent) = &key.public_exponent {
+        alg.set("publicExponent", crate::encoding::uint8_array(s, exponent)?)?;
+    }
+    let usages: Vec<Value<'s>> = key.usages.iter().map(|u| s.string(u)).collect();
+    let parts = s.array(&[
+        s.string(&key.kind),
+        s.boolean(key.extractable),
+        alg.value(),
+        s.array(&usages)?.value(),
+        crate::crypto_subtle::key_handle(s, key.bytes.to_vec())?,
+    ])?;
+    finish_key(s, parts.value())
+}
+
+/// The CryptoKey of parts whose key material is already native (making the realm's subtle.js if it has none yet).
+fn finish_key<'s>(s: &Scope<'s>, parts: Value<'s>) -> JsResult<Value<'s>> {
     let page = crate::target::page_of(s)?;
     // CryptoKey is `[SecureContext, Serializable]`: an insecure receiver cannot deserialize one.
     if !crate::secure_context::secure(s, &page) {
         return Err(JsError::dom("DataCloneError", "A CryptoKey cannot be deserialized in an insecure context."));
     }
     let module = subtle_module(s, &page)?;
-    // The bytes that arrived become key material before subtle.js sees the parts.
-    let list = parts.as_object().ok_or_else(|| JsError::dom("DataCloneError", "Malformed CryptoKey"))?;
-    if list.get("length")?.to_number()? != 5.0 {
-        return Err(JsError::dom("DataCloneError", "Malformed CryptoKey"));
-    }
-    list.set_index(4, crate::crypto_subtle::key_from_uint8_array(s, list.get_index(4)?)?)?;
     module.get_atom("deserializeKey")?.as_object().ok_or_else(unavailable)?.call(None, &[parts])
 }
 

@@ -9,7 +9,7 @@
 //
 // `host` is native: `host(value, 0)` describes a Blob or File (['F', bytes
 // index, type, name or null, lastModified]), a FileList (['L', ...files]) or
-// a CryptoKey (['K', [type, extractable, algorithm, usages, key bytes]]),
+// a CryptoKey (['K', index of the key in the message's native list]),
 // else undefined; `host(tree, 1)` makes the Blob or File of an 'F' tree,
 // `host(files, 2)` the FileList of decoded files and `host(parts, 3)` the
 // CryptoKey of decoded key parts; `host(value, 4)` says whether `value` is a
@@ -277,7 +277,7 @@
             }
             const parts = host(source, 0);
             if (parts !== undefined) {
-                if (parts[0] === 'K') return '["K",' + node(parts[1]) + ']';
+                if (parts[0] === 'K') return '["K",' + parts[1] + ']';
                 if (parts[0] === 'C') return '["C",' + parts[1] + ']';
                 if (parts[0] === 'O') return '["O",' + parts[1] + ']';
                 if (parts[0] === 'F') {
@@ -413,8 +413,8 @@
                     return remember(id, host([tree[1], streamPorts], 7));
                 }
                 case 'K': {
-                    // Nothing can refer back into the key's parts.
-                    const key = host(node(tree[1]), 3);
+                    // The key's bytes and flags are the message's native record `tree[1]` names (never a value here).
+                    const key = host(tree[1], 3);
                     return remember(id, key);
                 }
                 case 'L': {
