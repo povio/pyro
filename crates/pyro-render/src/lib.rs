@@ -3037,7 +3037,10 @@ impl Renderer {
         let mut stack: Vec<_> = doc.try_root_element().map(|root| root.id).into_iter().collect();
         while let Some(id) = stack.pop() {
             let Some(node) = doc.get_node(id) else { continue };
-            stack.extend(node.children.iter().rev().copied());
+            // (The items of a flex or grid container in order-modified document order: the paint order.)
+            let mut children = node.children.to_vec();
+            hit::order_items(doc, id, &mut children);
+            stack.extend(children.iter().rev().copied());
             if !node.is_element() {
                 continue;
             }

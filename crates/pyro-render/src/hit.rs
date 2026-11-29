@@ -116,6 +116,22 @@ struct Descent<'a> {
 /// ancestors (see the module docs). `shifted`: the keys of the elements
 /// pyro-dom shifts (scrolled containers, sticky boxes); `offset`: the shift
 /// of any element's box, consulted when `shifted` is not empty.
+/// The items of a flex or grid container `id`, in `children` (its DOM children), in order-modified document
+/// order (the stable sort by `order`): a no-op for any other box and while no child has an `order`.
+pub(crate) fn order_items(doc: &BaseDocument, id: NodeId, children: &mut [NodeId]) {
+    let ordered = doc.get_node(id).is_some_and(|n| {
+        n.primary_styles().is_some_and(|s| {
+            matches!(
+                s.clone_display().inside(),
+                style::values::specified::box_::DisplayInside::Flex | style::values::specified::box_::DisplayInside::Grid
+            )
+        })
+    });
+    if ordered && children.iter().any(|&c| doc.get_node(c).is_some_and(|n| n.order() != 0)) {
+        children.sort_by_cached_key(|&c| doc.get_node(c).map_or(0, |n| n.order()));
+    }
+}
+
 pub(crate) fn candidates(
     g: &Geometry,
     m: &Mirror,
@@ -380,17 +396,7 @@ impl Descent<'_> {
             // The items of a flex or grid container paint, so are hit, in order-modified document order
             // (css-flexbox-1 § 5.4 "Z-Axis Ordering", css-grid-1 § 6.2): the visit order is the paint
             // order the hit test breaks ties by (`order` above). WPT css-flexbox `hittest-overlapping-order`.
-            let items_ordered = self.doc.get_node(id).is_some_and(|n| {
-                n.primary_styles().is_some_and(|s| {
-                    matches!(
-                        s.clone_display().inside(),
-                        style::values::specified::box_::DisplayInside::Flex | style::values::specified::box_::DisplayInside::Grid
-                    )
-                })
-            });
-            if items_ordered && children.iter().any(|&c| self.doc.get_node(c).is_some_and(|n| n.order() != 0)) {
-                children.sort_by_cached_key(|&c| self.doc.get_node(c).map_or(0, |n| n.order()));
-            }
+            order_items(self.doc, id, &mut children);
             for child in children {
                 blitz_dom::util::ensure_stack(|| self.visit(child));
             }
