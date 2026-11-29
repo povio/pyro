@@ -1,0 +1,83 @@
+# cargo-deny policy, run by .github/workflows/cargo-deny.yml (pull requests that touch a manifest, nightly, manual).
+# Locally: `cargo install cargo-deny --locked && cargo deny check`.
+#
+# The gate: a NEW advisory, a yanked crate, a license outside the list below, a wildcard version requirement or a
+# crate from an unknown registry/git source fails the job. Advisories already present on main's Cargo.lock are listed
+# in [advisories] ignore with the reason each is tolerated; delete an entry when its dependency is upgraded.
+
+[graph]
+# Every target (Linux, macOS and the Windows-only crates in Cargo.lock): the lock file is shared by all of them.
+all-features = false
+
+[advisories]
+# Fail on vulnerabilities, unmaintained and unsound crates, and yanked versions.
+yanked = "deny"
+unmaintained = "all"
+ignore = [
+    # RUSTSEC-2026-0387: crypto-bigint 0.5.5 has secret-dependent branches in constant-time arithmetic (timing
+    # side channel). Pulled in by elliptic-curve 0.13.8 (p256/p384/p521 for WebCrypto ECDSA/ECDH), whose `^0.5`
+    # requirement blocks the fixed 0.7.6+. Tolerated until the RustCrypto elliptic-curve stack moves to 0.14.
+    { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5.5 via elliptic-curve 0.13; fix needs elliptic-curve 0.14" },
+    # RUSTSEC-2024-0436: `paste` 1.0.15 is unmaintained (archived, no vulnerability). Pulled in by rav1d 1.1.0 (the AV1
+    # decoder of pyro-media); a macro-only crate with no runtime code. Tolerated until rav1d drops it.
+    { id = "RUSTSEC-2024-0436", reason = "paste unmaintained, macro-only, via rav1d (pyro-media AV1 decoder)" },
+]
+
+[licenses]
+# The licenses present in Cargo.lock on main (derived with `cargo deny list`); anything else, including GPL, AGPL
+# and LGPL-only crates and crates without a license, fails. Dual-licensed crates pass if one alternative is allowed
+# (r-efi is MIT OR Apache-2.0 OR LGPL-2.1-or-later; fiat-crypto is MIT OR Apache-2.0 OR BSD-1-Clause).
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+confidence-threshold = 0.9
+# Pyro's own crates are AGPL-3.0-only (workspace.package.license). That is the project's license, not a dependency's,
+# so it is excepted by crate name instead of being added to the allow list.
+exceptions = [
+    { allow = ["AGPL-3.0-only"], crate = "pyro" },
+    { allow = ["AGPL-3.0-only"], crate = "pyro-browser" },
+    { allow = ["AGPL-3.0-only"], crate = "pyro-canvas" },
+    { allow = ["AGPL-3.0-only"], crate = "pyro-cdp" },
+    { allow = ["AGPL-3.0-only"], crate = "pyro-cdp-protocol" },
+    { allow = ["AGPL-3.0-only"], crate = "pyro-dom" },
+    { allow = ["AGPL-3.0-only"], crate = "pyro-js" },
+    { allow = ["AGPL-3.0-only"], crate = "pyro-jsc-sys" },
+    { allow = ["AGPL-3.0-only"], crate = "pyro-layout" },
+    { allow = ["AGPL-3.0-only"], crate = "pyro-media" },
+    { allow = ["AGPL-3.0-only"], crate = "pyro-net" },
+    { allow = ["AGPL-3.0-only"], crate = "pyro-psl" },
+    { allow = ["AGPL-3.0-only"], crate = "pyro-raster" },
+    { allow = ["AGPL-3.0-only"], crate = "pyro-render" },
+    { allow = ["AGPL-3.0-only"], crate = "pyro-runtime" },
+    { allow = ["AGPL-3.0-only"], crate = "pyro-webapi" },
+]
+
+[bans]
+# The tree has many duplicate versions (RustCrypto 0.10/0.11, windows-sys, syn 2/3, ...): report, don't fail.
+multiple-versions = "warn"
+# Wanted: "deny". Today every wildcard cargo-deny finds (14 crates, 0 from crates.io) is a path dependency without a
+# version between the workspace crates and vendor/ (`pyro-psl = { path = "crates/pyro-psl" }`): cargo-deny treats a
+# crate without `publish = false` as public and then rejects path dependencies even with allow-wildcard-paths, so
+# "deny" is red on main. TODO: add `publish = false` to the workspace and vendor crates, then set wildcards = "deny".
+wildcards = "warn"
+allow-wildcard-paths = true
+
+[sources]
+# crates.io only, plus the in-tree `vendor/` path patches (path sources are not checked).
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

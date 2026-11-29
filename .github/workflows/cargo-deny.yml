@@ -1,0 +1,39 @@
+name: cargo-deny
+
+# Dependency audit: RustSec advisories, yanked crates, licenses, banned/wildcard dependencies and crate sources, from
+# deny.toml. Runs on GitHub-hosted Ubuntu (not lp-m1), reads only Cargo.lock/Cargo.toml (no build, no toolchain, no
+# JavaScriptCore), so it finishes in about a minute. The nightly run catches an advisory published against a
+# dependency that did not change. Advisories that main already has are in deny.toml's ignore list.
+on:
+  pull_request:
+    paths:
+      - Cargo.lock
+      - Cargo.toml
+      - crates/**/Cargo.toml
+      - vendor/**/Cargo.toml
+      - deny.toml
+      - .github/workflows/cargo-deny.yml
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cargo-deny-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  deny:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      # taiki-e/install-action downloads a prebuilt cargo-deny; pinned by commit SHA (v2.90.11) and by tool version.
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-deny@0.22.1
+      # Fetches the RustSec advisory database itself. Warnings (duplicate versions) don't fail; errors do.
+      - name: cargo deny check
+        run: cargo deny --locked check --show-stats
