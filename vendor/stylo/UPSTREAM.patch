@@ -773,7 +773,7 @@ diff -ruN a/context.rs b/context.rs
              element_context.opaque_parent(),
 diff -ruN a/counter_style/mod.rs b/counter_style/mod.rs
 --- a/counter_style/mod.rs	2026-11-11 19:55:57
-+++ b/counter_style/mod.rs	2026-11-29 11:40:54
++++ b/counter_style/mod.rs	2026-11-29 16:23:34
 @@ -260,22 +260,7 @@
      location: SourceLocation,
  ) -> Result<CounterStyleRule, ParseError> {
@@ -947,8 +947,25 @@ diff -ruN a/counter_style/mod.rs b/counter_style/mod.rs
  }
 diff -ruN a/custom_properties.rs b/custom_properties.rs
 --- a/custom_properties.rs	2026-11-11 19:55:57
-+++ b/custom_properties.rs	2026-11-23 06:58:46
-@@ -756,14 +756,14 @@
++++ b/custom_properties.rs	2026-11-29 17:34:06
+@@ -540,11 +540,14 @@
+         if !context.missing_closing_characters.is_empty() {
+             // Unescaped backslash at EOF in a quoted string is ignored.
+             if css.ends_with("\\")
+-                && matches!(
++                && (matches!(
+                     context.missing_closing_characters.as_bytes()[0],
+                     b'"' | b'\''
+-                )
++                ) || context.missing_closing_characters.starts_with('\u{FFFD}'))
+             {
++                // (A quoted string ignores the backslash at EOF; in an ident, dimension or url it escapes
++                // nothing and is U+FFFD, which the closing characters hold: css-syntax "consume an escaped
++                // code point".)
+                 css.pop();
+             }
+             css.push_str(&context.missing_closing_characters);
+@@ -756,14 +759,14 @@
      }
  
      let url_data = &value.url_data;
@@ -965,7 +982,7 @@ diff -ruN a/custom_properties.rs b/custom_properties.rs
  
      let Ok(substitution) = substitution else {
          if is_var {
-@@ -832,7 +832,7 @@
+@@ -832,7 +835,7 @@
  
      match kind {
          SubstitutionFunctionKind::Var => {
@@ -974,7 +991,7 @@ diff -ruN a/custom_properties.rs b/custom_properties.rs
                  url_data,
                  registration,
                  context,
-@@ -844,6 +844,7 @@
+@@ -844,6 +847,7 @@
                      return;
                  },
              };
@@ -982,7 +999,7 @@ diff -ruN a/custom_properties.rs b/custom_properties.rs
              context
                  .builder
                  .substitution_functions
-@@ -862,7 +863,7 @@
+@@ -862,7 +866,7 @@
                  .substitution_functions
                  .insert_attr(name, value);
          },
@@ -2407,7 +2424,7 @@ diff -ruN a/properties/counted_unknown_properties.py b/properties/counted_unknow
      "-webkit-app-region",
 diff -ruN a/properties/data.py b/properties/data.py
 --- a/properties/data.py	2026-11-11 19:55:57
-+++ b/properties/data.py	2026-11-29 11:40:54
++++ b/properties/data.py	2026-11-29 16:23:34
 @@ -246,6 +246,21 @@
  
  def to_phys(name, logical, physical):
@@ -2599,7 +2616,7 @@ diff -ruN a/properties/data.py b/properties/data.py
                  "text-emphasis-position",
 diff -ruN a/properties/declaration_block.rs b/properties/declaration_block.rs
 --- a/properties/declaration_block.rs	2026-11-11 19:55:57
-+++ b/properties/declaration_block.rs	2026-11-23 06:58:46
++++ b/properties/declaration_block.rs	2026-11-29 17:34:06
 @@ -1099,6 +1099,39 @@
      ///
      /// https://drafts.csswg.org/cssom/#serialize-a-css-declaration-block
@@ -2640,10 +2657,11 @@ diff -ruN a/properties/declaration_block.rs b/properties/declaration_block.rs
          let mut is_first_serialization = true; // trailing serializations should have a prepended space
  
          // Step 1 -> dest = result list
-@@ -1112,6 +1145,22 @@
+@@ -1111,6 +1144,22 @@
+         // shorthand) appear here. For shorthands, all the shorthands that we've
          // attempted to serialize appear here.
          let mut already_serialized = NonCustomPropertyIdSet::new();
- 
++
 +        #[cfg(feature = "servo")]
 +        if let Some((role, importance)) = self.declaration_importance_iter().find_map(|(decl, importance)| decl.get_system().map(|role| (role, importance))) {
 +            let mut shorthand = CssString::new();
@@ -2659,23 +2677,22 @@ diff -ruN a/properties/declaration_block.rs b/properties/declaration_block.rs
 +                }
 +            }
 +        }
-+
+ 
          // Step 3
          'declaration_loop: for (declaration, importance) in self.declaration_importance_iter() {
-             // Step 3.1
-@@ -1133,6 +1182,12 @@
-                     continue;
+@@ -1134,6 +1183,12 @@
                  },
              };
-+
+ 
 +            if let Some((_, css)) = typed.iter().find(|(name, _)| name == longhand_id.name()) {
 +                append_serialization(dest, &property, AppendableValue::Css(css), importance, &mut is_first_serialization)?;
 +                already_serialized.insert(longhand_id.into());
 +                continue;
 +            }
- 
++
              // Step 3.2
              if already_serialized.contains(longhand_id.into()) {
+                 continue;
 @@ -1141,6 +1196,11 @@
  
              // Steps 3.3 & 3.4
@@ -2688,6 +2705,33 @@ diff -ruN a/properties/declaration_block.rs b/properties/declaration_block.rs
                  // We already attempted to serialize this shorthand before.
                  if already_serialized.contains(shorthand.into()) {
                      continue;
+@@ -1784,7 +1844,25 @@
+         state: &mut state,
+     };
+     let mut iter = RuleBodyParser::new(input, &mut parser);
+-    while let Some(declaration) = iter.next() {
++    loop {
++        // css-syntax "consume a block's contents": a stray `}` (only a style attribute or a `cssText`
++        // value has one at this level; a nested block ends at its `}`) starts an item that is no
++        // declaration: it is dropped up to and including the next `;`. cssparser's iterator skips
++        // the `}` itself and goes on with the declaration after it.
++        iter.input.skip_whitespace();
++        let start = iter.input.state();
++        if matches!(
++            iter.input.next_including_whitespace_and_comments(),
++            Ok(cssparser::Token::CloseCurlyBracket)
++        ) {
++            let _ = iter.input.parse_until_after(Delimiter::Semicolon, |input| {
++                while input.next().is_ok() {}
++                Ok::<(), cssparser::ParseError<()>>(())
++            });
++            continue;
++        }
++        iter.input.reset(&start);
++        let Some(declaration) = iter.next() else { break };
+         match declaration {
+             Ok(()) => {},
+             Err((error, slice, location)) => {
 diff -ruN a/properties/font_face_descriptors.toml b/properties/font_face_descriptors.toml
 --- a/properties/font_face_descriptors.toml	2026-11-11 19:55:57
 +++ b/properties/font_face_descriptors.toml	2026-11-23 06:58:46
@@ -3056,7 +3100,7 @@ diff -ruN a/properties/helpers.mako.rs b/properties/helpers.mako.rs
                  self.${shorthand.sub_properties[i].ident},
 diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 --- a/properties/longhands.toml	2026-11-11 19:55:57
-+++ b/properties/longhands.toml	2026-11-29 11:40:56
++++ b/properties/longhands.toml	2026-11-29 16:23:34
 @@ -129,7 +129,6 @@
  type = "ColorOrAuto"
  initial = "generics::color::ColorOrAuto::Auto"
@@ -8174,7 +8218,7 @@ diff -ruN a/servo/restyle_damage.rs b/servo/restyle_damage.rs
          !self.transform.0.is_empty()
 diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
 --- a/servo/selector_parser.rs	2026-11-11 19:55:57
-+++ b/servo/selector_parser.rs	2026-11-29 11:40:55
++++ b/servo/selector_parser.rs	2026-11-29 16:23:34
 @@ -24,7 +24,6 @@
  use selectors::attr::{AttrSelectorOperation, CaseSensitivity, NamespaceConstraint};
  use selectors::parser::SelectorParseErrorKind;
@@ -12163,7 +12207,7 @@ diff -ruN a/substitution/function.rs b/substitution/function.rs
 +}
 diff -ruN a/substitution/mod.rs b/substitution/mod.rs
 --- a/substitution/mod.rs	2026-11-11 19:55:57
-+++ b/substitution/mod.rs	2026-11-28 20:31:28
++++ b/substitution/mod.rs	2026-11-29 17:34:06
 @@ -7,6 +7,8 @@
  
  pub mod attr;
@@ -12260,7 +12304,7 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
          Ok(Some(fallback))
      } else {
          let state = input.state();
-@@ -200,16 +244,29 @@
+@@ -200,22 +244,41 @@
      context: &mut SubstitutionParserContext,
      references: &mut References,
  ) -> Result<(TokenSerializationType, TokenSerializationType), ParseError> {
@@ -12289,8 +12333,37 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
 +        }
          let prev_token_type = last_token_type;
          let serialization_type = token.serialization_type();
-         last_token_type = serialization_type;
-@@ -270,12 +327,15 @@
+-        last_token_type = serialization_type;
+-        if is_first {
+-            first_token_type = last_token_type;
+-            is_first = false;
++        // A comment is not a token of the value: it neither starts, ends nor separates one
++        // (css-syntax: comments are dropped by the tokenizer), so the serialization decides on the tokens
++        // beside it (`a/**/var(--b)` needs its separator as `a var(--b)` does).
++        let is_comment = matches!(token, Token::Comment(_));
++        if !is_comment {
++            last_token_type = serialization_type;
++            if is_first {
++                first_token_type = last_token_type;
++                is_first = false;
++            }
+         }
+ 
+         macro_rules! nested {
+@@ -232,8 +295,10 @@
+                 result
+             }};
+         }
+-        if let Some(index) = prev_reference_index.take() {
+-            references.refs[index].next_token_type = serialization_type;
++        if !is_comment {
++            if let Some(index) = prev_reference_index.take() {
++                references.refs[index].next_token_type = serialization_type;
++            }
+         }
+         match *token {
+             Token::Comment(_) => {
+@@ -270,12 +335,15 @@
              },
              Token::Function(ref name) => {
                  let substitution_kind = SubstitutionFunctionKind::from_ident(name).ok();
@@ -12309,7 +12382,7 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
                          input.expect_exhausted()?;
                          input_end_position = Some(input.position());
                          Ok(function)
-@@ -289,7 +349,13 @@
+@@ -289,7 +357,13 @@
                      // Bubble up flags from our nested values, so we know what we might reference
                      // from the outer scope.
                      function.for_each_unparsed_value(|value| {
@@ -12324,7 +12397,47 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
                      });
                      prev_reference_index = Some(references.refs.len());
                      references.refs.push(SubstitutionFunctionReference {
-@@ -439,12 +505,18 @@
+@@ -348,6 +422,39 @@
+     Ok((first_token_type, last_token_type))
+ }
+ 
++/// `text` without the comments at its start (`leading`) and end (`trailing`), where it borders a substituted
++/// value. Only a comment is cut: whitespace and every other token stay.
++fn trim_comment_edges(text: &str, leading: bool, trailing: bool) -> &str {
++    let leading = leading && text.starts_with("/*");
++    let trailing = trailing && text.ends_with("*/");
++    if !leading && !trailing {
++        return text;
++    }
++    let mut input = Parser::new(text);
++    let (mut first, mut last) = (None, 0);
++    loop {
++        let begin = input.position().byte_index();
++        let Ok(token) = input.next_including_whitespace_and_comments() else { break };
++        let (is_comment, opens_block) = (
++            matches!(token, Token::Comment(_)),
++            matches!(token, Token::Function(_) | Token::ParenthesisBlock | Token::SquareBracketBlock | Token::CurlyBracketBlock),
++        );
++        if opens_block {
++            let _ = input.parse_nested_block(|nested| {
++                while nested.next_including_whitespace_and_comments().is_ok() {}
++                Ok::<(), ParseError>(())
++            });
++        }
++        if !is_comment {
++            first.get_or_insert(begin);
++            last = input.position().byte_index();
++        }
++    }
++    let start = if leading { first.unwrap_or(text.len()) } else { 0 };
++    let end = if trailing { last } else { text.len() };
++    text.get(start..end).unwrap_or("")
++}
++
+ /// An argument of a substitution function that is parsed as `T` at substitution time.
+ #[derive(Clone, Debug, MallocSizeOf, PartialEq, ToShmem)]
+ pub enum SubstitutionArgument<T> {
+@@ -439,12 +546,18 @@
  /// A substitution function along with the data specific to it.
  #[derive(Clone, Debug, MallocSizeOf, PartialEq, ToShmem)]
  pub enum SubstitutionFunction {
@@ -12343,7 +12456,7 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
  }
  
  impl SubstitutionFunction {
-@@ -456,7 +528,9 @@
+@@ -456,7 +569,9 @@
          context: &mut SubstitutionParserContext,
      ) -> Result<Self, ParseError> {
          Ok(match kind {
@@ -12354,7 +12467,7 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
              SubstitutionFunctionKind::Env => Self::Env(EnvFunction::parse(input, context)?),
              SubstitutionFunctionKind::Attr => Self::Attr(AttrFunction::parse(input, context)?),
          })
-@@ -466,7 +540,7 @@
+@@ -466,7 +581,7 @@
      #[inline]
      pub fn reference_flags(&self) -> ReferenceFlags {
          match self {
@@ -12363,7 +12476,7 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
              Self::Env(..) => ReferenceFlags::ENV,
              Self::Attr(..) => ReferenceFlags::ATTR,
          }
-@@ -478,7 +552,10 @@
+@@ -478,7 +593,10 @@
          context: &mut SubstitutionReplacementContext<'a, '_, '_, '_>,
      ) -> Result<Substitution<'a>, ()> {
          match self {
@@ -12375,7 +12488,7 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
              Self::Env(function) => function.replace(source, context),
              Self::Attr(function) => function.replace(source, context),
          }
-@@ -491,7 +568,9 @@
+@@ -491,7 +609,9 @@
          F: FnMut(&ArbitraryDeclarationValue),
      {
          match self {
@@ -12386,7 +12499,7 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
              Self::Env(function) => function.for_each_unparsed_value(f),
              Self::Attr(function) => function.for_each_unparsed_value(f),
          }
-@@ -545,6 +624,25 @@
+@@ -545,6 +665,25 @@
  }
  
  impl ReferenceFlags {
@@ -12412,7 +12525,7 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
      fn from_unit(value: &CowRcStr) -> Self {
          // For registered properties, any reference to font-relative dimensions
          // make it dependent on font-related properties.
-@@ -646,7 +744,7 @@
+@@ -646,7 +785,7 @@
      }
  
      #[inline(always)]
@@ -12421,7 +12534,7 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
          let mut taint = Self::default();
          taint.push(0, end);
          taint
-@@ -750,6 +848,15 @@
+@@ -750,6 +889,15 @@
      pub computed_context: &'b computed::Context<'c>,
      /// Tracks the attributes queried by `attr()`.
      pub attribute_tracker: &'b mut AttributeTracker<'t>,
@@ -12437,7 +12550,7 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
      /// The custom properties currently being resolved, for cycle detection.
      pub seen: SmallVec<[Name; 8]>,
  }
-@@ -770,6 +877,11 @@
+@@ -770,6 +918,11 @@
              computed_context,
              attribute_tracker,
              seen: SmallVec::new(),
@@ -12449,7 +12562,19 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
          }
      }
  
-@@ -849,6 +961,7 @@
+@@ -840,8 +993,10 @@
+         let mut attr_tainted = false;
+         for reference in references {
+             if reference.start != cur_pos {
++                // A comment beside a substituted value is not part of the result (its tokens are
++                // serialized apart by `/**/` where they need it); one inside the text stays.
+                 substituted.push(
+-                    &css[cur_pos..reference.start],
++                    trim_comment_edges(&css[cur_pos..reference.start], cur_pos != start, true),
+                     next_token_type,
+                     reference.prev_token_type,
+                     /* attr_taint */ None,
+@@ -849,6 +1004,7 @@
              }
  
              let substitution = reference.function.replace(source, self)?;
@@ -12457,6 +12582,15 @@ diff -ruN a/substitution/mod.rs b/substitution/mod.rs
  
              // Optimize the property: var(--...) case to avoid allocating at all.
              if reference.start == start && reference.end == end {
+@@ -873,7 +1029,7 @@
+         // Push the rest of the value if needed.
+         if cur_pos != end {
+             substituted.push(
+-                &css[cur_pos..end],
++                trim_comment_edges(&css[cur_pos..end], true, false),
+                 next_token_type,
+                 last_token_type,
+                 /* attr_taint */ None,
 diff -ruN a/substitution/var.rs b/substitution/var.rs
 --- a/substitution/var.rs	2026-11-11 19:55:57
 +++ b/substitution/var.rs	2026-11-23 06:58:46
@@ -18632,7 +18766,7 @@ diff -ruN a/values/specified/column.rs b/values/specified/column.rs
  #[derive(
 diff -ruN a/values/specified/counters.rs b/values/specified/counters.rs
 --- a/values/specified/counters.rs	2026-11-11 19:55:57
-+++ b/values/specified/counters.rs	2026-11-29 11:40:54
++++ b/values/specified/counters.rs	2026-11-29 16:23:34
 @@ -96,10 +96,13 @@
  
          let value = match input.try_parse(|input| Integer::parse(context, input)) {
