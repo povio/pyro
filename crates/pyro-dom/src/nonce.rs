@@ -232,7 +232,8 @@ impl Dom {
     /// `doc`'s base URL candidate (its first `<base href>`) changed: with a `base-uri` policy,
     /// its check is recorded, and what it held is no longer known to be allowed.
     pub(crate) fn note_base_changed(&mut self, doc: u32) {
-        if self.nonces.policies.is_empty() {
+        // No policy, or no `<base>` ever made in this DOM (a scan of the document would find none).
+        if self.nonces.policies.is_empty() || !self.base_seen {
             return;
         }
         let id = self.id_of(doc);
