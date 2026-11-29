@@ -715,10 +715,7 @@ fn respond_head(job: &mut FetchJob, info: &crate::response::RespondInfo, relay: 
         ResponseKind::OpaqueRedirect => request.redirect != pyro_net::RedirectMode::Manual,
         ResponseKind::Basic => false,
     };
-    // A document (a navigation: top-level, frame, object, embed) is the worker's own or a same-origin
-    // response's: a response of another origin (cors or opaque) never answers one, and what it says
-    // (its URL, its security headers) could not be told from the origin's own.
-    if unsuitable || (request.mode == pyro_net::RequestMode::Navigate && matches!(kind, ResponseKind::Cors | ResponseKind::Opaque)) {
+    if unsuitable {
         fail(sink, "its type does not suit the request's mode");
         return false;
     }
@@ -739,8 +736,15 @@ fn respond_head(job: &mut FetchJob, info: &crate::response::RespondInfo, relay: 
         fail(sink, "a redirected response was used for a request whose redirect mode is not 'follow'");
         return false;
     }
+    let navigation = request.mode == pyro_net::RequestMode::Navigate;
+    // A navigation judges the internal response's header list; every other request sees the one
+    // script can see.
+    let listed = match (&info.internal_headers, navigation) {
+        (Some(internal), true) => internal,
+        _ => &info.headers,
+    };
     let mut headers = HeaderMap::new();
-    for (name, value) in &info.headers {
+    for (name, value) in listed {
         if let (Ok(name), Ok(value)) = (HeaderName::from_bytes(name.as_bytes()), HeaderValue::from_str(value)) {
             headers.append(name, value);
         }
@@ -766,7 +770,7 @@ fn respond_head(job: &mut FetchJob, info: &crate::response::RespondInfo, relay: 
     // A navigation's document is at the request's URL, whatever URL list the worker's response has
     // (a script's, a cache's, a same-origin network response's, a redirected one's): the URL, the base
     // URL and the origin of the document are the ones it was asked for (Chrome).
-    if request.mode == pyro_net::RequestMode::Navigate {
+    if navigation {
         url = None;
     }
     let (mime, charset) = headers

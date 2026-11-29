@@ -41,6 +41,8 @@ pub struct ResponseData {
     /// `body` was read: its source holds this Response's body consumer, since
     /// the stream can outlive the Response.
     source_made: Cell<bool>,
+    /// `head.headers` is the list the network gave (not a script's or a cache's).
+    native_headers: bool,
 }
 impl Drop for ResponseData {
     fn drop(&mut self) {
@@ -350,6 +352,7 @@ fn wrap_script<'s>(
         credentials: Credentials::SameOrigin,
         script_stream: Cell::new(false),
         source_made: Cell::new(false),
+        native_headers: false,
     };
     let wrapper = match new_target {
         Some(nt) => s.wrap_new::<Response>(data, nt, Some(id))?,
@@ -475,6 +478,7 @@ pub(crate) fn wrap<'s>(
         credentials,
         script_stream: Cell::new(false),
         source_made: Cell::new(false),
+        native_headers: true,
     };
     let wrapper = s.wrap::<Response>(data, Some(id))?;
     let headers = s.wrap::<Headers>(filtered_headers(head, credentials), None)?;
@@ -562,6 +566,13 @@ pub(crate) struct RespondInfo {
     pub opaque_with_bytes: bool,
     /// A network response that followed a redirect (its URL list has more than one entry).
     pub redirected: bool,
+    /// The header list a navigation judges (X-Frame-Options, CSP, COOP, COEP, sandbox): for a response
+    /// that came from the network the internal response's, as the network gave it (Fetch: a filtered
+    /// response's checks look at its internal response, and Chrome's answer to a navigation does:
+    /// a cors response with `X-Frame-Options: DENY` does not load in a frame), without `Set-Cookie`,
+    /// which the worker's own fetch applied already. `None` for a response a script made or a cache
+    /// returned (it has no other list than `headers`).
+    pub internal_headers: Option<Vec<(String, String)>>,
 }
 
 /// "ok", "not-response", "error" (a network error) or "used" (its body was used): Service Worker
@@ -591,6 +602,14 @@ pub(crate) fn respond_info(s: &Scope<'_>, response: Value<'_>) -> Option<Respond
         source: network_source(response, s),
         opaque_with_bytes: d.origin == Origin::Network && d.head.kind == ResponseKind::Opaque && !d.body.no_bytes(),
         redirected: redirected_of(&d),
+        internal_headers: d.native_headers.then(|| {
+            d.head
+                .headers
+                .iter()
+                .filter(|(name, _)| !matches!(name.as_str(), "set-cookie" | "set-cookie2"))
+                .map(|(name, value)| (name.as_str().to_owned(), value.as_bytes().iter().map(|b| char::from(*b)).collect()))
+                .collect()
+        }),
     };
     if let Some((status, headers)) = internal_head(s, response) {
         info.status = status;
