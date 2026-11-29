@@ -237,8 +237,9 @@ const MAX_ENTITY_DEPTH: usize = 8;
 /// reference stands for (counted again at each use and inside each nesting level) plus one per
 /// reference, so an empty entity referenced a million times is not free either.
 const MAX_ENTITY_WORK: usize = 1 << 20;
-/// Attribute defaults declared by ATTLISTs.
-const MAX_ATTRIBUTE_DEFAULTS: usize = 4096;
+/// Attribute definitions declared by ATTLISTs, of any default (a `#IMPLIED` one costs a lookup
+/// entry too), and per element name (no tag has more attributes than [`MAX_ATTRIBUTES`]).
+const MAX_ATTRIBUTE_DEFS: usize = 4096;
 
 const BAD_SUBSET: &str = "Invalid XML doctype internal subset";
 
@@ -249,9 +250,20 @@ struct Dtd {
     /// replaced (XML 4.5) and general references left for the use.
     entities: FxHashMap<String, Rc<str>>,
     /// The attributes an ATTLIST declares, by element name; the first declaration of an attribute binds.
-    attlists: FxHashMap<String, Vec<AttDef>>,
-    /// How many `attlists` entries have a default.
-    defaults: usize,
+    attlists: FxHashMap<String, ElementAtts>,
+    /// How many definitions `attlists` holds (against [`MAX_ATTRIBUTE_DEFS`]); the ones a
+    /// duplicate declaration drops count too.
+    declared: usize,
+}
+
+/// The attribute definitions of one element name: in declaration order (defaults are applied in
+/// it), and by name, so no start tag scans them (cost per attribute is one hash lookup).
+#[derive(Default)]
+struct ElementAtts {
+    defs: Vec<AttDef>,
+    by_name: FxHashMap<String, usize>,
+    /// Some definition has a default to apply.
+    has_defaults: bool,
 }
 
 struct AttDef {
@@ -479,17 +491,20 @@ fn attlist_declaration(dtd: &mut Dtd, body: &str) -> Result<()> {
             }
             Some(c.literal()?.to_owned())
         };
-        let defs = dtd.attlists.entry(element.to_owned()).or_default();
-        if defs.iter().any(|def| def.name == attribute) {
+        dtd.declared += 1;
+        if dtd.declared > MAX_ATTRIBUTE_DEFS {
+            return Err("XML attribute definition limit exceeded");
+        }
+        let atts = dtd.attlists.entry(element.to_owned()).or_default();
+        if atts.by_name.contains_key(attribute) {
             continue;
         }
-        if default.is_some() {
-            dtd.defaults += 1;
-            if dtd.defaults > MAX_ATTRIBUTE_DEFAULTS {
-                return Err("XML attribute default limit exceeded");
-            }
+        if atts.defs.len() >= MAX_ATTRIBUTES {
+            return Err("XML attribute definition limit exceeded");
         }
-        defs.push(AttDef { name: attribute.to_owned(), tokenized, default });
+        atts.has_defaults |= default.is_some();
+        atts.by_name.insert(attribute.to_owned(), atts.defs.len());
+        atts.defs.push(AttDef { name: attribute.to_owned(), tokenized, default });
     }
 }
 
@@ -518,7 +533,7 @@ fn read_attribute<'a>(
     dtd: &Dtd,
     html_entities: bool,
     work: &Cell<usize>,
-    declared: Option<&[AttDef]>,
+    declared: Option<&ElementAtts>,
     namespaces: &mut NamespaceResolver,
 ) -> Result<(QName<'a>, String)> {
     if attr.value.contains('<') {
@@ -545,7 +560,9 @@ fn read_attribute<'a>(
     if !value.chars().all(xml_char) {
         return Err("Invalid XML character reference");
     }
-    if declared.is_some_and(|defs| defs.iter().any(|def| def.tokenized && def.name == attr.key.into_inner())) {
+    if declared.is_some_and(|atts| {
+        atts.by_name.get(attr.key.into_inner()).is_some_and(|&i| atts.defs[i].tokenized)
+    }) {
         value = collapse_spaces(&value);
     }
     if let Some(prefix) = attr.key.as_namespace_binding() {
@@ -602,7 +619,7 @@ impl Parser<'_> {
                     self.namespaces.set_level((self.stack.len() + 1) as u16);
                     // Decode declarations before namespace resolution (NsReader stores
                     // raw declaration values). Keep all explicit xmlns attributes.
-                    let declared = self.dtd.attlists.get(start.name().into_inner()).map(|defs| &defs[..]);
+                    let declared = self.dtd.attlists.get(start.name().into_inner());
                     let work = Cell::new(self.work);
                     let mut attributes = Vec::new();
                     for attr in start.attributes() {
@@ -621,23 +638,41 @@ impl Parser<'_> {
                     }
                     // ATTLIST defaults of the attributes the tag omits (XML 3.3.2; a `#FIXED` one is
                     // given the same way, a different explicit value being only a validity error).
-                    for def in declared.into_iter().flatten() {
-                        let Some(default) = &def.default else { continue };
-                        if attributes.iter().any(|(key, _)| key.into_inner() == def.name) {
-                            continue;
+                    if let Some(atts) = declared.filter(|atts| atts.has_defaults) {
+                        // The names the tag has, once (not a scan of them per declared default).
+                        let explicit: FxHashSet<&str> = attributes.iter().map(|(key, _)| key.into_inner()).collect();
+                        for def in &atts.defs {
+                            let Some(default) = &def.default else { continue };
+                            if explicit.contains(def.name.as_str()) {
+                                continue;
+                            }
+                            if attributes.len() >= MAX_ATTRIBUTES {
+                                return Err("XML attribute limit exceeded");
+                            }
+                            // Every element that omits it gets its own copy: charged to the same budget
+                            // as entity expansion, before it is made (a 200 KB default on 5000 elements
+                            // was 1.35 GB), then again at the length the value expands to.
+                            let spent = work.get().saturating_add(default.len() + def.name.len() + 1);
+                            work.set(spent);
+                            if spent > MAX_ENTITY_WORK {
+                                return Err("XML attribute default limit exceeded");
+                            }
+                            let attr = Attribute { key: QName(&def.name), value: Cow::Borrowed(default.as_str()) };
+                            let made = read_attribute(
+                                attr,
+                                &self.dtd,
+                                self.html_entities,
+                                &work,
+                                declared,
+                                &mut self.namespaces,
+                            )?;
+                            let spent = work.get().saturating_add(made.1.len());
+                            work.set(spent);
+                            if spent > MAX_ENTITY_WORK {
+                                return Err("XML attribute default limit exceeded");
+                            }
+                            attributes.push(made);
                         }
-                        if attributes.len() >= MAX_ATTRIBUTES {
-                            return Err("XML attribute limit exceeded");
-                        }
-                        let attr = Attribute { key: QName(&def.name), value: Cow::Borrowed(default.as_str()) };
-                        attributes.push(read_attribute(
-                            attr,
-                            &self.dtd,
-                            self.html_entities,
-                            &work,
-                            declared,
-                            &mut self.namespaces,
-                        )?);
                     }
                     self.work = work.get();
                     let name = qname(
@@ -1595,6 +1630,43 @@ mod dtd_tests {
         assert!(failed(&format!("<!DOCTYPE r [{many}]><r/>")));
         let big_subset = format!("<!-- {} -->", "c".repeat(MAX_DTD_BYTES));
         assert!(failed(&format!("<!DOCTYPE r [{big_subset}]><r/>")));
+    }
+
+    #[test]
+    fn attribute_defaults_are_charged_per_element_and_declarations_are_counted() {
+        // 20 000 elements each given its own copy of a 100 KB default: ended after a handful
+        // (1 MiB of work), not 2 GB of attribute text.
+        let default = "d".repeat(100 * 1024);
+        let doc = format!("<!DOCTYPE r [<!ATTLIST a x CDATA \"{default}\">]><r>{}</r>", "<a/>".repeat(20_000));
+        assert!(failed(&doc));
+        // A small default on a few elements is fine, and applied to each.
+        let (dom, document) = parse(&format!(
+            "<!DOCTYPE r [<!ATTLIST a x CDATA \"{}\">]><r>{}</r>",
+            "d".repeat(1024),
+            "<a/>".repeat(100)
+        ));
+        let root = dom.document_element(document).unwrap().unwrap();
+        let kids: Vec<_> = dom.element_children(root).unwrap().collect();
+        assert_eq!(kids.len(), 100);
+        assert_eq!(dom.get_attribute(kids[99], "x").unwrap().map(str::len), Some(1024));
+        // An entity-bearing default counts at its expanded size.
+        let expanding = format!(
+            "<!DOCTYPE r [<!ENTITY e \"{}\"><!ATTLIST a x CDATA \"&e;&e;&e;&e;\">]><r>{}</r>",
+            "e".repeat(10 * 1024),
+            "<a/>".repeat(100)
+        );
+        assert!(failed(&expanding));
+        // Every declaration counts, with or without a default, and per element name.
+        let declarations: String =
+            (0..=MAX_ATTRIBUTE_DEFS).map(|i| format!("<!ATTLIST e{} a ID #IMPLIED>", i % 64)).collect();
+        assert!(failed(&format!("<!DOCTYPE r [{declarations}]><r/>")));
+        let one_element: String = (0..=MAX_ATTRIBUTES).map(|i| format!("<!ATTLIST e a{i} ID #IMPLIED>")).collect();
+        assert!(failed(&format!("<!DOCTYPE r [{one_element}]><r/>")));
+        // Declared types are found by name: a tokenized attribute's spaces collapse, a CDATA one's do not.
+        let (dom, document) = parse("<!DOCTYPE r [<!ATTLIST r t NMTOKENS #IMPLIED c CDATA #IMPLIED>]><r t=' a   b ' c=' a   b '/>");
+        let root = dom.document_element(document).unwrap().unwrap();
+        assert_eq!(dom.get_attribute(root, "t").unwrap(), Some("a b"));
+        assert_eq!(dom.get_attribute(root, "c").unwrap(), Some(" a   b "));
     }
 
     #[test]
