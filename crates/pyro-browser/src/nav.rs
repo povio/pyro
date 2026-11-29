@@ -1310,9 +1310,6 @@ impl PageNav {
                 initiator_document: source
                     .document
                     .or_else(|| b.doc(page).and_then(|p| p.main_frame.page_dom.as_ref().map(|dom| dom.id()))),
-                // The policy container of the document that started it, as it began (a local-scheme
-                // target takes it).
-                initiator_csp: source.csp,
             };
             let nav = b.doc(page).map(|p| p.nav.clone());
             if let Some(nav) = &nav {
@@ -2226,7 +2223,6 @@ fn apply_traversal(
             // an earlier entry is attributed to its parent by the loader).
             initiator_origin: None,
             initiator_document: None,
-            initiator_csp: None,
         };
         if let Err(e) = b.navigate_frame_with_handling(page, opts, HistoryHandling::Traverse) {
             nav.abandon_traversal();
@@ -2402,7 +2398,6 @@ fn assign(s: &Scope<'_>, nav: &PageNav, input: Value<'_>, replace: bool) -> JsRe
             dom.document_data(page.document()).ok().map(|d| d.url.to_string())
         }),
         document: incumbent.as_ref().map(|page| page.id()),
-        csp: incumbent.as_ref().and_then(|page| crate::initiator_csp(target.as_str(), page)),
         initiator: Some(incumbent.map_or_else(|| "null".into(), |page| page.navigation_initiator_origin())),
     };
     if nav.rate_limit_allows() {
@@ -2429,9 +2424,8 @@ pub(crate) fn navigate_cross_origin(nav: &PageNav, base: &str, input: Value<'_>,
         let entry = pyro_js::entry_realm()
             .and_then(|realm| realm.scope().ok().and_then(|scope| pyro_webapi::target::page_of(&scope).ok()));
         let document = entry.as_ref().map(|page| page.id());
-        let csp = entry.as_ref().and_then(|page| crate::initiator_csp(target.as_str(), page));
         let initiator = entry.map_or_else(|| "null".into(), |page| page.navigation_initiator_origin());
-        navigate_to_from(nav, target, replace, NavSource { referrer: None, initiator: Some(initiator), document, csp }, false);
+        navigate_to_from(nav, target, replace, NavSource { referrer: None, initiator: Some(initiator), document }, false);
     }
     Ok(())
 }
@@ -2444,8 +2438,6 @@ pub(crate) struct NavSource {
     initiator: Option<String>,
     /// `PageDom::id` of the source document (`NavigateOpts::initiator_document`).
     document: Option<u64>,
-    /// Its policy container, for a navigation to a local-scheme URL (`NavigateOpts::initiator_csp`).
-    csp: Option<std::sync::Arc<pyro_webapi::csp::InheritedCsp>>,
 }
 
 /// Whether the script now running, the initiator of the navigation it asks for, has a user
@@ -3427,7 +3419,6 @@ pub(crate) fn navigation_module<'s>(s: &Scope<'s>, nav: &Rc<PageNav>) -> JsResul
             // (The referrer stays the navigated document's own, as it was.)
             referrer: None,
             document: incumbent.as_ref().map(|page| page.id()),
-            csp: incumbent.as_ref().and_then(|page| crate::initiator_csp(target.as_str(), page)),
             initiator: incumbent.map(|page| page.navigation_initiator_origin()),
         };
         let same = navigate_to_from(&nav, target, replace, source, true);

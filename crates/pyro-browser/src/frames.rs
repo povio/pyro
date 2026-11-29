@@ -2833,8 +2833,6 @@ impl Browser {
                         // The embedding document starts a frame's `src` navigation.
                         initiator_origin: Some(parent.origin.clone()),
                         initiator_document: None,
-                        // (Its policies are the parent's, which a local-scheme document takes by default.)
-                        initiator_csp: None,
                     },
                     handling,
                 )
@@ -3045,7 +3043,6 @@ impl Browser {
             // `about:srcdoc` is no request.
             initiator_origin: None,
             initiator_document: None,
-            initiator_csp: None,
         };
         self.emit(
             key.page,
@@ -3133,7 +3130,6 @@ impl Browser {
             // The result of a `javascript:` URL replaces the document in place: no request.
             initiator_origin: None,
             initiator_document: None,
-            initiator_csp: None,
         };
         self.emit(
             key.page,

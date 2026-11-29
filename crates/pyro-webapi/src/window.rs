@@ -1330,7 +1330,6 @@ pub(crate) fn window_open<'s>(s: &Scope<'s>, page: &Rc<PageDom>, a: &pyro_js::Ar
         if let Some(popup) = existing {
             // Connection-Allowlist: a refused URL leaves the popup where it is.
             if url_given && !crate::csp::allowlist_refuses_navigation(page, &url) {
-                popup.note_navigator(page, &url);
                 page.popup_command(popup.clone(), crate::popup::PopupCommand::OpenNamed {
                     url,
                     referrer: page.client_referrer().map(Into::into),

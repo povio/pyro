@@ -260,19 +260,6 @@ pub struct NavigateOpts {
     /// A prerender's activation is claimed by the document that asked for it only, not by any
     /// document of its origin (`prerender::claim_prerender`).
     pub initiator_document: Option<u64>,
-    /// The policy container of the document that started the navigation, snapshotted as it began and
-    /// only for a navigation to a local-scheme URL (`about:blank`, `blob:`, `data:`): HTML "determining
-    /// navigation params policy container" gives such a document its INITIATOR's CSP (and embedder
-    /// policy), not its parent's or its creator's. `None`: no document started it (the address bar, a
-    /// traversal, a frame's `src`, whose initiator is the embedder) or the URL is not local.
-    pub initiator_csp: Option<std::sync::Arc<pyro_webapi::csp::InheritedCsp>>,
-}
-
-/// [`NavigateOpts::initiator_csp`] of a navigation to `url` that `initiator`'s document starts: its
-/// policy container when `url` is a local scheme (a copy: the policies the document has now), else
-/// nothing, so a navigation to a network URL costs nothing.
-pub(crate) fn initiator_csp(url: &str, initiator: &pyro_webapi::PageDom) -> Option<std::sync::Arc<pyro_webapi::csp::InheritedCsp>> {
-    loader::is_local_scheme(url).then(|| std::sync::Arc::new(pyro_webapi::csp::InheritedCsp::of(initiator)))
 }
 
 impl NavigateOpts {
@@ -286,7 +273,6 @@ impl NavigateOpts {
             referrer_policy: None,
             initiator_origin: None,
             initiator_document: None,
-            initiator_csp: None,
         }
     }
 }
@@ -1030,10 +1016,6 @@ pub struct Browser {
     /// (opener page, URL, the opener's document for its reports), which the popup's first
     /// navigation to that URL takes so each redirect hop is checked against the OPENER's list.
     /// Bounded; `start_document_fetch` takes its entry.
-    /// The string result of a `window.open("javascript:...")` script, which becomes the popup's document
-    /// (HTML "navigate to a javascript: URL"), until the embedder has made the popup page
-    /// ([`Browser::adopt_popup`]). Weak: a popup nobody adopts keeps no ticket alive.
-    pub(crate) popup_documents: Vec<(std::rc::Weak<pyro_webapi::PopupTicket>, String)>,
     pub(crate) popup_allowlist_guards: Vec<(PageId, String, std::rc::Rc<pyro_webapi::PageDom>, std::sync::Arc<pyro_net::csp::RequestCsp>)>,
     /// The Document-Isolation-Policy of the document a frame's navigation is about to commit
     /// (`Browser::commit_document` takes it).
@@ -1441,7 +1423,6 @@ impl BrowserThread {
             ready_responses: Default::default(),
             prefetches: Default::default(),
             csp_inherit_next: None,
-            popup_documents: Vec::new(),
             popup_allowlist_guards: Vec::new(),
             isolation_next: None,
             cross_origin_redirect_next: None,
@@ -2053,7 +2034,6 @@ impl Browser {
                 referrer_policy: None,
                 initiator_origin: None,
                 initiator_document: None,
-                initiator_csp: None,
             },
         )?;
         Ok(id)
@@ -2226,18 +2206,6 @@ impl Browser {
             }
             return;
         };
-        // `window.open("javascript:...")` whose script returned a string: that string is the popup's
-        // document, which replaces its initial about:blank (with that document's policies, the creator's) once
-        // the page exists, as a task of its own (the embedder is still setting the popup up).
-        if let Some(at) = self.popup_documents.iter().position(|(t, _)| t.upgrade().is_some_and(|t| Rc::ptr_eq(&t, &ticket))) {
-            let (_, html) = self.popup_documents.remove(at);
-            let key = frames::FrameKey::from(page);
-            self.scheduler().post(pyro_runtime::TaskSource::Navigation, move |b| {
-                if b.doc(key).is_some_and(|d| d.nav.is_first_blank()) {
-                    let _ = b.begin_javascript_result(key, html);
-                }
-            });
-        }
         let opener_isolation = self.page(opener).and_then(|p| p.main_frame.page_dom.as_ref().map(|d| d.document_isolation())).unwrap_or(0);
         let opener_state = self.page(opener).map(|p| {
             let frame = &p.main_frame;
@@ -2771,15 +2739,8 @@ impl Browser {
         // HTML "determining navigation params policy container": the embedder policy (HTML § 7.1.4) of
         // an about:blank document is its creator's (a parent frame's, a popup's opener's) or, for a
         // top-level document that navigated itself, the one it leaves.
-        // The same container's CSP list goes with it (below): about:blank has its initiator's policies
-        // (or, reloaded, its own), not none.
-        // (A reload's own policies are read now, before the commit replaces the document.)
-        let inherited_csp = match self.reload_csp(page, history, &opts.url) {
-            Some(own) => Some(own),
-            None => self.navigation_csp(page, &opts, &opts.url),
-        };
-        let embedder = match &inherited_csp {
-            Some(i) => Some((i.embedder_policy, i.embedder_reporting.clone())),
+        let embedder = match self.local_scheme_csp(page, &opts.url) {
+            Some(i) => Some((i.embedder_policy, i.embedder_reporting)),
             None if page.child.is_none()
                 && opts.cdp_request_id.is_none()
                 && !matches!(opts.reason, NavigationReason::AddressBar | NavigationReason::History) =>
@@ -2802,13 +2763,6 @@ impl Browser {
             if let Some(dom) = self.doc(page).and_then(|d| d.main_frame.page_dom.clone()) {
                 dom.set_embedder_policy(policy);
                 dom.set_embedder_reporting(reporting);
-            }
-        }
-        // CSP3 § 4.2.1 "initialize a Document's CSP list": the new empty document's policies are a copy
-        // of its policy container's (a page that bypasses CSP records none).
-        if let Some(inherited) = inherited_csp.filter(|_| !self.page(page.page).is_some_and(|p| p.bypass_csp)) {
-            if let Some(dom) = self.doc(page).and_then(|d| d.main_frame.page_dom.clone()) {
-                inherited.apply(&dom);
             }
         }
         if let Some(policy) = &required_csp {

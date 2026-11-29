@@ -1462,7 +1462,6 @@ fn run_navigation(b: &mut Browser, task: NavigationTask, stops: Option<u64>, mut
         }
         if let Some((frame_id, false)) = frame {
             let from_link_or_form = request.source.is_some();
-            let popup_ticket = request.popup.clone();
             b.emit(
                 page.page,
                 crate::PageEvent::PopupRequested {
@@ -1491,15 +1490,7 @@ fn run_navigation(b: &mut Browser, task: NavigationTask, stops: Option<u64>, mut
             }
             if let Some((realm, source)) = popup_script {
                 if let Ok(scope) = realm.scope() {
-                    // A string result is the popup's document (HTML "navigate to a javascript: URL"); it
-                    // waits for the popup page the embedder is about to make (`Browser::adopt_popup`).
-                    if let (Some(html), Some(ticket)) = (crate::frames::javascript_url_result(&scope, &source), popup_ticket) {
-                        b.popup_documents.retain(|(t, _)| t.strong_count() > 0);
-                        if b.popup_documents.len() >= 64 {
-                            b.popup_documents.remove(0);
-                        }
-                        b.popup_documents.push((Rc::downgrade(&ticket), html));
-                    }
+                    let _ = crate::frames::javascript_url_result(&scope, &source);
                 }
             }
         }
@@ -1513,9 +1504,6 @@ fn run_navigation(b: &mut Browser, task: NavigationTask, stops: Option<u64>, mut
         if target.child.is_none() && target != page && crate::matches_about_blank(&request.url) {
             b.blank_initiator = Some((target, page));
         }
-        // A local-scheme target takes the policy container of the document that navigates it (`page`'s,
-        // not the target frame's or its parent's): HTML "determining navigation params policy container".
-        let initiator_csp = b.doc(page).and_then(|p| p.main_frame.page_dom.as_ref().and_then(|dom| crate::initiator_csp(&request.url, dom)));
         let navigated = b.navigate_frame_with_handling(
             target,
             NavigateOpts {
@@ -1537,7 +1525,6 @@ fn run_navigation(b: &mut Browser, task: NavigationTask, stops: Option<u64>, mut
                 // retargeted at a frame showing another site is still that form's document's navigation.
                 initiator_origin: Some(b.doc(page).map_or_else(|| "null".into(), |p| p.main_frame.origin.clone())),
                 initiator_document: b.doc(page).and_then(|p| p.main_frame.page_dom.as_ref().map(|dom| dom.id())),
-                initiator_csp,
             },
             if request.replace { crate::HistoryHandling::Replace } else { crate::HistoryHandling::Push },
         )
