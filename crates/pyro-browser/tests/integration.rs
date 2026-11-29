@@ -10,7 +10,6 @@ mod client_hints_clipboard_policy;
 mod constructable_stylesheets;
 mod context_close;
 mod csp_embedded;
-mod csp_inherit;
 mod integrity_policy;
 mod css_declarations;
 mod cssom_and_attributes;

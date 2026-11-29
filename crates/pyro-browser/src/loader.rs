@@ -3873,12 +3873,6 @@ impl Browser {
             state.nav.directive_gesture.set(None);
         }
         self.forget_network_activity(page, &loader_id);
-        // A popup's navigator note was for this navigation, which commits nothing.
-        if page.child.is_none() {
-            if let Some(ticket) = self.page(page.page).and_then(|p| p.frames.popup.borrow().clone()) {
-                ticket.clear_navigator_csp();
-            }
-        }
         self.emit(
             page.page,
             PageEvent::FrameNavigateFailed {
@@ -3931,80 +3925,50 @@ impl Browser {
         own.map(|dom| pyro_webapi::csp::InheritedCsp::of(&dom))
     }
 
+    /// The policies of the document that made the object a `blob:` `url` names (Chrome: "blob: always inherits
+    /// from creator", WPT inheritance-from-initiator?scheme=blob), which a document of that URL has: the
+    /// creator of any frame of the context, not the navigation's initiator or the new frame's parent.
+    /// `None` for another URL, a worker's blob or a revoked one (its navigation fails before it commits).
+    pub(crate) fn blob_creator_csp(&self, page: PageId, url: &str) -> Option<pyro_webapi::csp::InheritedCsp> {
+        if !url.starts_with("blob:") {
+            return None;
+        }
+        let creator = blob_creator(self, page, url).and_then(|(host, key)| host.page_dom(key))?;
+        Some(pyro_webapi::csp::InheritedCsp::of(&creator))
+    }
+
     /// The policy container a local-scheme document gets when `opts` navigates frame `page` to `url`
     /// (HTML "determining navigation params policy container", CSP3 § 4.2.1), in this order:
     /// 1. a `javascript:` result's, set aside ([`Browser::local_scheme_csp`]);
-    /// 2. (a reload's own, [`Browser::reload_csp`], taken before the commit by its callers);
-    /// 3. the navigation INITIATOR's (`NavigateOpts::initiator_csp`, or the note a popup's navigator left),
-    ///    for about:blank, `blob:` and `data:` alike, not the parent's, the popup creator's or the blob
-    ///    creator's: a window another one navigates to about:blank takes the navigator's policies (WPT
-    ///    window-open-local-after-network-scheme), and a strict page that navigates a frame to a blob a laxer
-    ///    document made imposes its own list. It is used only when the initiator owns the document's origin
-    ///    ([`Browser::initiator_owns_origin`]): origin and policy come from one document;
+    /// 2. (a reload's own, [`Browser::reload_csp`], and a blob's creator's, [`Browser::blob_creator_csp`]:
+    ///    both taken before the commit by its callers);
+    /// 3. the navigation INITIATOR's (`NavigateOpts::initiator_csp`), not the parent's or the popup
+    ///    creator's: a window another one navigates to about:blank takes the navigator's policies
+    ///    (WPT window-open-local-after-network-scheme), a cross-origin frame navigated to about:blank
+    ///    never keeps its own policies;
     /// 4. otherwise the parent's, or a popup's creator's ([`Browser::local_scheme_csp`]).
-    /// `None` for any other URL. Whatever the popup's navigator note says, it is spent here: the note is for
-    /// the navigation that commits next, never a later one.
+    /// `None` for any other URL. A document that does not know its initiator falls to 4, which can
+    /// only be what it had before (never fewer policies than the embedder gives).
     pub(crate) fn navigation_csp(&mut self, page: FrameKey, opts: &NavigateOpts, url: &str) -> Option<pyro_webapi::csp::InheritedCsp> {
-        let noted = if page.child.is_none() { self.take_navigator_note(page, url) } else { None };
         if self.csp_inherit_next.as_ref().is_some_and(|(k, _)| *k == page) || !is_local_scheme(url) {
             return self.local_scheme_csp(page, url);
         }
+        // 3. The initiator's, for about:blank, a blob whose creator is gone and data:. A document
+        // starting a navigation of its own frame is its own initiator: the same as the fallback.
         if !url.starts_with("about:srcdoc") {
-            let from = opts
-                .initiator_csp
-                .as_ref()
-                .map(|csp| (opts.initiator_origin.clone(), (**csp).clone()))
-                .or_else(|| {
-                    // The note is for the navigation the opener asked for, which the embedder starts with
-                    // the opener's origin as its initiator: a later one (`Page.navigate`, a traversal) has none.
-                    noted
-                        .filter(|(origin, _)| opts.initiator_origin.as_deref() == Some(origin.as_str()))
-                        .map(|(origin, csp)| (Some(origin), (*csp).clone()))
-                });
-            if let Some((origin, csp)) = from {
-                if self.initiator_owns_origin(page, url, origin.as_deref()) {
-                    return Some(csp);
+            if let Some(initiator) = &opts.initiator_csp {
+                return Some((**initiator).clone());
+            }
+            // A popup its opener (or another window) navigates by name: the embedder starts that
+            // navigation, the popup's ticket carries the navigator's container.
+            if page.child.is_none() {
+                let ticket = self.page(page.page).and_then(|p| p.frames.popup.borrow().clone());
+                if let Some(navigator) = ticket.and_then(|t| t.take_navigator_csp(url)) {
+                    return Some((*navigator).clone());
                 }
             }
         }
         self.local_scheme_csp(page, url)
-    }
-
-    /// Whether a navigation of frame `page` to the local-scheme `url`, started by a document of origin
-    /// `initiator` (serialized; `None`: unknown), may give the new document that document's policy list: the
-    /// document's origin must be the initiator's, as the list and the origin of a document belong together
-    /// (an ancestor of another site that navigates a victim's child frame to about:blank gets a document of
-    /// the VICTIM's origin, whose policy it must not set). about:blank takes its parent's (or its opener's)
-    /// origin, a `blob:` document the URL's; `data:` and a window nobody opened get an origin of their own,
-    /// which nobody else's documents share, so any initiator may give those its list. An opaque origin
-    /// of the parent or opener ("null") belongs to no initiator that can be told from another: it is refused.
-    fn initiator_owns_origin(&self, page: FrameKey, url: &str, initiator: Option<&str>) -> bool {
-        let document = if url.starts_with("blob:") {
-            Some(origin_of(url))
-        } else if crate::matches_about_blank(url) {
-            let Some(host) = self.page(page.page).map(|p| p.frames.clone()) else { return false };
-            if page.child.is_some() {
-                host.frame(host.parent_key(page)).map(|f| f.origin)
-            } else {
-                self.page(page.page).and_then(|p| p.opener_origin.as_ref().map(|o| o.0.clone()))
-            }
-        } else {
-            None
-        };
-        match document {
-            None => true,
-            Some(origin) if origin == "null" => url.starts_with("blob:"),
-            Some(origin) => initiator == Some(origin.as_str()),
-        }
-    }
-
-    /// What a popup's navigator noted for the navigation to `url` that is committing in top-level frame
-    /// `page` (`PopupState::note_navigator`): its origin and policy container. The note is taken by every
-    /// commit of the popup, whether or not it is for this URL, and dropped when a navigation fails, so a
-    /// stale one is never applied to a later navigation.
-    fn take_navigator_note(&self, page: FrameKey, url: &str) -> Option<(String, std::sync::Arc<pyro_webapi::csp::InheritedCsp>)> {
-        let ticket = self.page(page.page).and_then(|p| p.frames.popup.borrow().clone())?;
-        ticket.take_navigator_csp(url)
     }
 
     /// The Document-Isolation-Policy of the document that creates a local-scheme document in frame `page`: its
@@ -4159,10 +4123,11 @@ impl Browser {
                 kept_csp = Some(pyro_webapi::csp::InheritedCsp::of(&dom));
             }
         }
-        // A reload of a local-scheme document keeps the policies it has (`Browser::reload_csp`), read now,
-        // while the document is what it was (the commit below replaces it).
+        // A reload of a local-scheme document keeps the policies it has (`Browser::reload_csp`), and a
+        // `blob:` document has its creator's (`Browser::blob_creator_csp`): both read now, while the
+        // documents are what they were (the commit below replaces the frame's, which may be the creator).
         if kept_csp.is_none() && !bypass && unreachable.is_none() {
-            kept_csp = self.reload_csp(page, history, &resource.url);
+            kept_csp = self.reload_csp(page, history, &resource.url).or_else(|| self.blob_creator_csp(page.page, &resource.url));
         }
         // A popup's top-level local-scheme document (its first about:blank navigation, `blob:`,
         // `data:`) has its creator's policy container, CSP `sandbox` included (WPT

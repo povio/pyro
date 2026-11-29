@@ -142,7 +142,7 @@ pub struct PopupState {
     /// (`window.open(url, name)`, a link, `popup.location`), taken by that navigation's commit: its CSP is
     /// the new document's (HTML "determining navigation params policy container"; the embedder, which
     /// starts the load, knows nothing of it).
-    navigator_csp: RefCell<Option<(String, String, std::sync::Arc<crate::csp::InheritedCsp>)>>,
+    navigator_csp: RefCell<Option<(String, std::sync::Arc<crate::csp::InheritedCsp>)>>,
 }
 
 impl std::fmt::Debug for PopupState {
@@ -175,9 +175,8 @@ impl PopupState {
         let local = ["about:blank", "blob:", "data:"]
             .iter()
             .any(|scheme| url.get(..scheme.len()).is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme)));
-        *self.navigator_csp.borrow_mut() = local.then(|| {
-            (url.to_owned(), navigator.navigation_initiator_origin(), std::sync::Arc::new(crate::csp::InheritedCsp::of(navigator)))
-        });
+        *self.navigator_csp.borrow_mut() =
+            local.then(|| (url.to_owned(), std::sync::Arc::new(crate::csp::InheritedCsp::of(navigator))));
     }
 
     /// The popup's live document, if the page exists (and the opener may still reach it).
@@ -284,17 +283,15 @@ impl PopupTicket {
         self.0.prebuilt.borrow_mut().take()
     }
 
-    /// The origin and policy container of the document that asked the popup to navigate to exactly `url`
-    /// (a local-scheme one): the navigation that commits it is that document's (`note_navigator`). The note
-    /// is SPENT whatever `url` is: the commit of any other navigation of the popup drops it unused.
-    pub fn take_navigator_csp(&self, url: &str) -> Option<(String, std::sync::Arc<crate::csp::InheritedCsp>)> {
-        let (noted, origin, csp) = self.0.navigator_csp.borrow_mut().take()?;
-        (noted == url).then_some((origin, csp))
-    }
-
-    /// Drops the navigator's note: its navigation committed nothing (`take_navigator_csp`).
-    pub fn clear_navigator_csp(&self) {
-        self.0.navigator_csp.borrow_mut().take();
+    /// The policy container of the document that asked the popup to navigate to exactly `url` (a
+    /// local-scheme one), once: the navigation that commits it is that document's (`note_navigator`).
+    pub fn take_navigator_csp(&self, url: &str) -> Option<std::sync::Arc<crate::csp::InheritedCsp>> {
+        let mut slot = self.0.navigator_csp.borrow_mut();
+        if slot.as_ref().is_some_and(|(noted, _)| noted == url) {
+            slot.take().map(|(_, csp)| csp)
+        } else {
+            None
+        }
     }
 }
 
