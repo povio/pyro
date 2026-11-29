@@ -2480,9 +2480,9 @@ fn nel_failure(e: &SendError) -> Option<(&'static str, &'static str)> {
     }
 }
 
-/// Whether `e` is the end of a connection before any response byte: the peer reset it, closed it, or hyper
-/// found it closed before the message was complete. A connect failure and a malformed response are not.
-fn reused_connection_died(e: &hyper_util::client::legacy::Error) -> bool {
+/// Whether `e` is a connection that ended: the peer reset it or closed it, or hyper found it closed before the
+/// message was complete. A connect failure and a malformed response are not.
+fn connection_ended(e: &hyper_util::client::legacy::Error) -> bool {
     if e.is_connect() {
         return false;
     }
@@ -2500,6 +2500,21 @@ fn reused_connection_died(e: &hyper_util::client::legacy::Error) -> bool {
         src = s.source();
     }
     false
+}
+
+/// A response head arrived: its connection has served a request (see `ConnState`).
+fn note_served<E>(result: &Result<http::Response<hyper::body::Incoming>, E>) {
+    if let Some(tag) = result.as_ref().ok().and_then(|r| r.extensions().get::<crate::h2_probe::ConnTag>()) {
+        tag.0.note_response();
+    }
+}
+
+/// The state of the connection a request ran on, from the connection the pool captured for it.
+fn connection_of(captured: &hyper_util::client::legacy::connect::CaptureConnection) -> Option<Arc<crate::h2_probe::ConnState>> {
+    let metadata = captured.connection_metadata();
+    let mut extras = http::Extensions::new();
+    (*metadata).as_ref()?.get_extras(&mut extras);
+    extras.get::<crate::h2_probe::ConnTag>().map(|tag| tag.0.clone())
 }
 
 fn classify(e: &hyper_util::client::legacy::Error) -> SendError {
@@ -2637,21 +2652,29 @@ impl Io {
             }
             b.body(Full::new(body.unwrap_or_default())).map_err(|_| SendError::Net(NetError::InvalidUrl))
         };
-        let (client, sessions) = self.pooled();
-        let connects = sessions.connects();
+        let (client, _) = self.pooled();
+        // A server may close an idle keep-alive connection while the client writes its next request to it, and
+        // the request is then reset, or the connection ends before any byte of an answer. Chrome sends such a
+        // request again on a new connection, once (HttpNetworkTransaction::ShouldResendRequest: the connection
+        // was reused and no response byte came). Here: the connection has carried a response head before, and
+        // no byte was read from it since the request began to be written, so a server that started its answer
+        // (half a status line, a head without its blank line) and then closed is not asked again. A fresh
+        // connection's failure is the server's answer. The same bytes go to the same origin: no header, cookie
+        // or credential is added. (The copy costs one `HeaderMap` and a `Bytes` refcount per request: hyper
+        // consumes the request and hands nothing back on a failure.)
         let again = (headers.clone(), body.clone());
-        match client.request(build(headers, body)?).await {
-            // A server may close an idle keep-alive connection while the client writes its next request to it
-            // (the request is then reset or the connection ends before any response byte). Chrome sends such a
-            // request again on a new connection, once (HttpNetworkTransaction::ShouldResendRequest: the
-            // connection was reused and no response header arrived). The pool opened no connection while this
-            // request ran, so it ran on a reused one; with a fresh one a failure is the server's answer and is
-            // not repeated. The same bytes go to the same origin: no header, cookie or credential is added.
-            Err(e) if sessions.connects() == connects && reused_connection_died(&e) => {
-                client.request(build(again.0, again.1)?).await.map_err(|e| classify(&e))
-            }
-            result => result.map_err(|e| classify(&e)),
+        let mut first = build(headers, body)?;
+        let captured = hyper_util::client::legacy::connect::capture_connection(&mut first);
+        let result = client.request(first).await;
+        note_served(&result);
+        let resend = matches!(&result, Err(e) if connection_ended(e))
+            && connection_of(&captured).is_some_and(|state| state.responses() > 0 && state.since_write() == 0);
+        if !resend {
+            return result.map_err(|e| classify(&e));
         }
+        let result = client.request(build(again.0, again.1)?).await;
+        note_served(&result);
+        result.map_err(|e| classify(&e))
     }
 
     /// The pooled client for the context's current certificate mode, and the
