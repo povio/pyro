@@ -1189,6 +1189,15 @@ fn a_closed_page_is_released_whether_or_not_close_collected_it() {
     assert!(!t.browser.engine.release_pending());
 }
 
+/// [`eval`] as the script at `url`.
+fn eval_as(t: &BrowserThread, page: PageId, url: &str, src: &str) {
+    let realm = t.browser.page(page).unwrap().main_frame.main_realm().unwrap().clone();
+    let s = realm.scope().unwrap();
+    if let Err(e) = s.eval(src, Some(url), 1) {
+        s.report_exception(&e);
+    }
+}
+
 fn eval_string(t: &BrowserThread, page: PageId, src: &str) -> String {
     let realm = t.browser.page(page).unwrap().main_frame.main_realm().unwrap().clone();
     let s = realm.scope().unwrap();
@@ -1856,10 +1865,13 @@ fn a_cross_origin_frames_execution_is_invisible_to_a_profiler() {
         window.profiler = new Profiler({ sampleInterval: 10, maxBufferSize: 100000 });
         "#,
     );
-    // A later task: the sampler knows the thread's script thread from the first entry after it was made.
-    eval(
+    // A later task than the one that made the Profiler (the first one of a thread cannot sample its own task: the
+    // sampler knows the thread's script thread from the first entry after it was made), from a script with the
+    // document's origin (the helper's `test.js` belongs to no document, so its frames are not shown).
+    eval_as(
         &t,
         page,
+        "http://a.test/own.js",
         r#"
         window.result = 'running';
         const sleep = (ms) => new Promise(r => setTimeout(r, ms));
@@ -1928,4 +1940,32 @@ fn a_profiler_left_running_by_a_navigation_stops_the_sampler() {
     goto(&mut t, page, "http://b.test/");
     assert!(!pyro_js::sampling_profiler_enabled(), "the sampler stays on after its document went");
     assert!(!pyro_js::recording_entries(), "entries are still logged after the document went");
+}
+
+/// `IdleDeadline.prototype.timeRemaining.call(deadline)` of another window's interface works on a deadline (the
+/// deadline is branded by the agent, not by one window's class), and on nothing else.
+#[test]
+fn another_windows_idle_deadline_method_works_on_a_deadline() {
+    let (mut t, rec, page) = setup();
+    let loader = Rc::new(StaticLoader::default());
+    loader.insert("http://a.test/", "text/html", "<iframe src='http://a.test/child'></iframe>", Duration::ZERO);
+    loader.insert("http://a.test/child", "text/html", "<p>child</p>", Duration::ZERO);
+    t.browser.set_loader(Some(loader));
+    goto(&mut t, page, "http://a.test/");
+    t.run_until_idle(Some(Instant::now() + Duration::from_secs(2)));
+    eval(
+        &t,
+        page,
+        "const other = document.querySelector('iframe').contentWindow;
+         requestIdleCallback(d => {
+             const here = d.timeRemaining();
+             const there = other.IdleDeadline.prototype.timeRemaining.call(d);
+             let bad = 'none';
+             try { other.IdleDeadline.prototype.timeRemaining.call({}); } catch (e) { bad = e.constructor.name; }
+             console.log(other.IdleDeadline !== IdleDeadline, Math.abs(here - there) < 5, there <= 50, bad,
+                 Object.getOwnPropertyDescriptor(window, 'IdleDeadline').get === undefined);
+         });",
+    );
+    t.run_until_idle(Some(Instant::now() + Duration::from_secs(5)));
+    assert_eq!(*rec.console.borrow(), ["log:true true true TypeError true"], "{:?}", rec.errors.borrow());
 }
