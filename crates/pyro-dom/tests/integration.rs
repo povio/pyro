@@ -40,6 +40,7 @@ mod html_processing_instructions;
 mod xml;
 mod xml_navigation;
 mod xml_serialize;
+mod xml_stylesheet_pi;
 mod xml_template;
 mod xpath;
 

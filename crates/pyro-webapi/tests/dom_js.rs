@@ -4733,7 +4733,7 @@ fn dom_parser_xml_types_case_cdata_errors_and_inert_adoption() {
     assert_eq!(
         eval(
             &e.main,
-            r#"const d=new DOMParser().parseFromString("<!DOCTYPE r [<!ENTITY x 'y'><!ATTLIST r a CDATA '&x;1'>]><r>&x;</r>",'text/xml'); d.documentElement.textContent+':'+d.documentElement.getAttribute('a')+':'+new XMLSerializer().serializeToString(d.doctype)"#
+            r#"const subset=new DOMParser().parseFromString("<!DOCTYPE r [<!ENTITY x 'y'><!ATTLIST r a CDATA '&x;1'>]><r>&x;</r>",'text/xml'); subset.documentElement.textContent+':'+subset.documentElement.getAttribute('a')+':'+new XMLSerializer().serializeToString(subset.doctype)"#
         ),
         "y:y1:<!DOCTYPE r>"
     );
