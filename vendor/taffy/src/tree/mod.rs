@@ -37,3 +37,5 @@ mod taffy_tree;
 pub use taffy_tree::{TaffyError, TaffyResult, TaffyTree};
 
 pub use layout::DetailedLayoutInfo;
+#[cfg(feature = "flexbox")]
+pub use layout::{FlexLineInfo, FlexLinesInfo};

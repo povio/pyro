@@ -364,17 +364,18 @@ impl ElementCx<'_, '_> {
                 continue;
             }
             let rect = Rect::new(x0, y0, x0 + thickness, y1);
-            self.draw_rule(scene, rect, style, color, (seen_from - rect.y0, seen_to - rect.y0));
+            self.draw_rule(scene, rect, false, style, color, (seen_from - rect.y0, seen_to - rect.y0));
         }
     }
 
-    /// One column rule in `rect` (device px, the element's space), painted as Chromium paints
-    /// it: as the left side of a box (`BoxBorderPainter::DrawLineForBoxSide`), its style the one
-    /// a collapsed table border would have (`inset` as `ridge`, `outset` as `groove`).
-    fn draw_rule(&self, scene: &mut impl PaintScene, rect: Rect, style: BorderStyle, color: peniko::Color, visible: (f64, f64)) {
+    /// One rule in `rect` (device px, the element's space), painted as Chromium paints it: as the left
+    /// side of a box (`BoxBorderPainter::DrawLineForBoxSide`), or the top side of one when `horizontal`
+    /// (a row rule of a flex or grid container), its style the one a collapsed table border would have
+    /// (`inset` as `ridge`, `outset` as `groove`). `visible`: the part of the rule along it that shows.
+    pub(super) fn draw_rule(&self, scene: &mut impl PaintScene, rect: Rect, horizontal: bool, style: BorderStyle, color: peniko::Color, visible: (f64, f64)) {
         use super::border::{grooved_edge_colors, straight_side_marks};
         use crate::kurbo_css::Edge;
-        let t = rect.width();
+        let t = if horizontal { rect.height() } else { rect.width() };
         let style = match style {
             BorderStyle::Inset => BorderStyle::Ridge,
             BorderStyle::Outset => BorderStyle::Groove,
@@ -383,24 +384,40 @@ impl ElementCx<'_, '_> {
         let fill = |scene: &mut _, color, r: &Rect| PaintScene::fill(scene, Fill::NonZero, self.transform, color, None, r);
         match style {
             BorderStyle::Double if t >= 3.0 => {
-                fill(scene, color, &Rect::new(rect.x0, rect.y0, rect.x0 + t / 3.0, rect.y1));
-                fill(scene, color, &Rect::new(rect.x1 - t / 3.0, rect.y0, rect.x1, rect.y1));
+                if horizontal {
+                    fill(scene, color, &Rect::new(rect.x0, rect.y0, rect.x1, rect.y0 + t / 3.0));
+                    fill(scene, color, &Rect::new(rect.x0, rect.y1 - t / 3.0, rect.x1, rect.y1));
+                } else {
+                    fill(scene, color, &Rect::new(rect.x0, rect.y0, rect.x0 + t / 3.0, rect.y1));
+                    fill(scene, color, &Rect::new(rect.x1 - t / 3.0, rect.y0, rect.x1, rect.y1));
+                }
             }
             BorderStyle::Groove | BorderStyle::Ridge if t >= 2.0 => {
-                let (outer, inner) = grooved_edge_colors(color, Edge::Left, style == BorderStyle::Ridge);
-                let half = rect.x0 + t / 2.0;
-                fill(scene, outer, &Rect::new(rect.x0, rect.y0, half, rect.y1));
-                fill(scene, inner, &Rect::new(half, rect.y0, rect.x1, rect.y1));
+                let (outer, inner) = grooved_edge_colors(color, if horizontal { Edge::Top } else { Edge::Left }, style == BorderStyle::Ridge);
+                if horizontal {
+                    let half = rect.y0 + t / 2.0;
+                    fill(scene, outer, &Rect::new(rect.x0, rect.y0, rect.x1, half));
+                    fill(scene, inner, &Rect::new(rect.x0, half, rect.x1, rect.y1));
+                } else {
+                    let half = rect.x0 + t / 2.0;
+                    fill(scene, outer, &Rect::new(rect.x0, rect.y0, half, rect.y1));
+                    fill(scene, inner, &Rect::new(half, rect.y0, rect.x1, rect.y1));
+                }
             }
             BorderStyle::Dashed | BorderStyle::Dotted => {
                 let mut marks = kurbo::BezPath::new();
+                let (along, across, length) = if horizontal {
+                    (Vec2::new(1.0, 0.0), Vec2::new(0.0, 1.0), rect.width())
+                } else {
+                    (Vec2::new(0.0, 1.0), Vec2::new(1.0, 0.0), rect.height())
+                };
                 straight_side_marks(
                     &mut marks,
                     &mut Vec::new(),
                     style,
                     Point::new(rect.x0, rect.y0),
-                    (Vec2::new(0.0, 1.0), Vec2::new(1.0, 0.0)),
-                    (rect.height(), t),
+                    (along, across),
+                    (length, t),
                     self.scale,
                     Some(visible),
                 );

@@ -255,6 +255,9 @@ pub struct ElementData {
     /// grid track sizing information for grid containers only). Used by
     /// devtools grid inspection and out-of-flow grid-area positioning.
     pub detailed_layout_info: taffy::DetailedLayoutInfo<Atom>,
+    /// pyro: the lines of this flex container from its last layout, kept only while it paints gap
+    /// decorations (`Node::paints_gap_rules`; css-gaps-1).
+    pub flex_lines: Option<Box<taffy::FlexLinesInfo>>,
 
     // Taffy layout data:
     pub display_constructed_as: StyloDisplay,
@@ -562,6 +565,7 @@ impl Clone for ElementData {
             marker_style: None,
             scroll: None,
             detailed_layout_info: taffy::DetailedLayoutInfo::None,
+            flex_lines: None,
             display_constructed_as: StyloDisplay::Block,
             layout_data: None,
             transform: None,
@@ -704,6 +708,7 @@ impl ElementData {
             marker_style: None,
             scroll: None,
             detailed_layout_info: taffy::DetailedLayoutInfo::None,
+            flex_lines: None,
             display_constructed_as: StyloDisplay::Block,
             layout_data: None,
             transform: None,

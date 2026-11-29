@@ -1401,6 +1401,28 @@ impl Node {
         }
     }
 
+    /// pyro: whether this element's style has a gap decoration to paint: a `column-rule-style` or
+    /// `row-rule-style` with a value other than `none` and `hidden` (css-gaps-1). A flex container
+    /// that does keeps its lines (`ElementData::flex_lines`); the style is `rebuild_box` damage, so a
+    /// change of it lays the container out again.
+    pub fn paints_gap_rules(&self) -> bool {
+        use style::values::generics::column::RuleEntry;
+        let Some(style) = self.primary_styles() else { return false };
+        let column = style.get_column();
+        let draws = |list: &style::values::computed::column::RuleStyle| {
+            list.0.iter().any(|entry| match entry {
+                RuleEntry::Single(style) => !style.none_or_hidden(),
+                RuleEntry::Repeat(_, styles) => styles.iter().any(|style| !style.none_or_hidden()),
+            })
+        };
+        draws(&column.column_rule_style) || draws(&column.row_rule_style)
+    }
+
+    /// pyro: the lines of this flex container, when it paints gap decorations (`paints_gap_rules`).
+    pub fn flex_lines(&self) -> Option<&taffy::FlexLinesInfo> {
+        self.element_data()?.flex_lines.as_deref()
+    }
+
     /// Placed in-flow items of this grid, as recorded by Taffy.
     pub fn placed_grid_items(&self) -> Option<&[taffy::DetailedGridItemsInfo]> {
         match &self.element_data()?.detailed_layout_info {

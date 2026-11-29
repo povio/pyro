@@ -399,6 +399,10 @@ pub trait LayoutFlexboxContainer: LayoutPartialTree {
     where
         Self: 'a;
 
+    /// pyro: observe the lines of a laid-out container (for gap decorations): `lines` builds them, and costs
+    /// an allocation, so it is called only by an implementation that keeps them. The default never calls it.
+    fn record_flex_lines(&mut self, _owner: NodeId, _lines: impl FnOnce() -> crate::tree::FlexLinesInfo) {}
+
     /// Observe the already laid-out lines. The default never consumes the iterator.
     fn record_flex_item_positions(&mut self, _owner: NodeId, _items: impl Iterator<Item = (NodeId, usize, usize)>) {}
 

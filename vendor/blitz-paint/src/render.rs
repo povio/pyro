@@ -5,6 +5,7 @@ mod border_shape;
 mod box_shadow;
 mod clip_path;
 mod form_controls;
+mod gap_decorations;
 mod mask;
 mod multicol;
 mod three_d;
@@ -1978,6 +1979,11 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                 // (`render/multicol.rs`).
                 if paints_own_box {
                     cx.draw_column_rules(scene, child_clip_rect);
+                    // pyro: and a flex or grid container its gap decorations, the same way
+                    // (`render/gap_decorations.rs`).
+                    if !hidden {
+                        cx.draw_gap_rules(scene, child_clip_rect);
+                    }
                 }
                 if !cx.draw_columns(scene, content_position, child_clip_rect) {
                     // pyro: floats among the paint children: in the phases of CSS 2.1 Appendix E.

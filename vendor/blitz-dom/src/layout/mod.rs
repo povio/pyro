@@ -3788,6 +3788,16 @@ impl taffy::LayoutFlexboxContainer for LayoutPassState<'_> {
     where
         Self: 'a;
 
+    fn record_flex_lines(&mut self, owner: NodeId, lines: impl FnOnce() -> taffy::FlexLinesInfo) {
+        // pyro: only a container that paints gap decorations keeps its lines (css-gaps-1); the rest
+        // pay for nothing. The lines of an earlier layout go when it stops painting them.
+        let node = self.node_from_id_mut(owner);
+        let wanted = node.paints_gap_rules();
+        if let Some(el) = node.element_data_mut() {
+            el.flex_lines = if wanted { Some(Box::new(lines())) } else { None };
+        }
+    }
+
     fn record_flex_item_positions(&mut self, owner: NodeId, items: impl Iterator<Item = (NodeId, usize, usize)>) {
         let node = self.node_from_id_mut(owner);
         let requested = node.primary_styles().is_some_and(|s| s.get_position().reading_flow == style::values::computed::ReadingFlow::FlexVisual);
