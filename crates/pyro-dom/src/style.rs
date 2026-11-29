@@ -2107,8 +2107,13 @@ impl StyleEngine {
         if self.computed(dom, el).is_some_and(|c| c.in_hidden_contents) {
             return true;
         }
-        // `auto`: nothing skips `el` or its ancestors; or `el` is not the one skipping, so an
-        // ancestor is; or `el` skips its own contents and an ancestor skips it too.
+        // `auto`: without such an element in the document nothing is skipped (O(1): the walk up
+        // below is made for none of an observer's many targets); nothing skips `el` or its
+        // ancestors; or `el` is not the one skipping, so an ancestor is; or `el` skips its own
+        // contents and an ancestor skips it too.
+        if !self.external.borrow().as_ref().is_some_and(|(source, _)| source.has_content_visibility_auto()) {
+            return false;
+        }
         if !self.engine_skips_contents(dom, el, true) {
             return false;
         }

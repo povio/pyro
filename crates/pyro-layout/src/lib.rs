@@ -1105,6 +1105,10 @@ impl GeometrySource for BlitzGeometry {
             .unwrap_or_default()
     }
 
+    fn has_content_visibility_auto(&self) -> bool {
+        RENDERER.with(|r| r.try_borrow().ok().is_some_and(|r| r.as_ref().is_some_and(|r| r.has_content_visibility_auto(self.page))))
+    }
+
     fn content_visibility_skipped(&self, key: u64, ancestors: bool) -> bool {
         RENDERER.with(|r| {
             r.try_borrow().ok().is_some_and(|r| r.as_ref().is_some_and(|r| r.content_visibility_skipped(self.page, key, ancestors)))

@@ -1118,6 +1118,11 @@ pub trait GeometrySource {
     fn content_visibility_auto_states(&self) -> Vec<(u64, bool)> {
         Vec::new()
     }
+    /// pyro: whether the document has a `content-visibility: auto` element (O(1)): without one no
+    /// element is in contents `auto` skips, and walks up the ancestors to find out are saved.
+    fn has_content_visibility_auto(&self) -> bool {
+        false
+    }
     /// pyro: whether the element keyed `key` skips its contents as of the last sync, because it
     /// is a `content-visibility: auto` element not relevant to the user (`ancestors`: or an
     /// ancestor skips them, `auto` or `hidden`). One lookup, not a scan of the document.
