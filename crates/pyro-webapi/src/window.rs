@@ -1158,6 +1158,10 @@ pub fn css_namespace<'s>(s: &Scope<'s>) -> JsResult<Value<'s>> {
         }
         Ok(s.undefined())
     })?;
+    // registerProperty(PropertyDefinition definition): length 1.
+    let length = s.object();
+    length.set_atom("value", s.number(1.0))?;
+    define.as_object().expect("Object.defineProperty").call(None, &[register.value(), s.string("length"), length.value()])?;
     o.set_atom("registerProperty", register.value())?;
     let page = crate::target::page_of(s)?;
     o.set_atom("highlights", crate::highlights::member(s, &page, "highlights")?)?;
