@@ -161,6 +161,26 @@ pub(crate) fn page_gone(page: &PageDom) {
     }
 }
 
+/// For a browser thread about to serve another client ([`crate::thread_state::reset_thread`]): realms that are gone
+/// leave `RUNNING`, and with none left the sampler is paused and entry logging stops. Names the static when a live
+/// realm still has a profiler running (a page of the old client is alive).
+pub(crate) fn thread_leftover() -> Option<&'static str> {
+    if RUNNING.with(|running| running.borrow().is_empty()) {
+        return None;
+    }
+    let emptied = RUNNING.with(|running| {
+        let mut running = running.borrow_mut();
+        running.retain(|r| r.realm.upgrade().is_some());
+        running.is_empty()
+    });
+    if emptied {
+        pyro_js::record_entries(false);
+        pyro_js::sampling_profiler_disable_on_thread();
+        return None;
+    }
+    Some("profiler::RUNNING")
+}
+
 /// JavaScriptCore's JSON of samples (`Scope::sampling_profiler_take`) as samples.
 fn parse(json: &str) -> Vec<Sample> {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else { return Vec::new() };

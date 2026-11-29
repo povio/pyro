@@ -27,6 +27,8 @@
 //! - `script::PAUSED_MICROS`, `script::TIMED` and `script::RECORDED` (Long Animation Frames): running totals of
 //!   this thread (time paused in synchronous XHR; entry points timed and scripts kept), read only as a
 //!   difference within one script entry or by a test: they hold nothing of a page, and start again at 0;
+//! - `profiler::RUNNING` (JS Self-Profiling), the realms with a running `Profiler`: a registry of realms, checked
+//!   by `profiler::thread_leftover`, which also pauses the thread's sampler and its entry log once none is left;
 //! - `worker::ENDED`, a note that a worker's end left something to collect:
 //!   forgotten, since the engine it was about is dropped or recycled;
 //! - `paint_worklet::FORCE_GRAPH_FALLBACK`, a test hook compiled only with the
@@ -76,6 +78,7 @@ pub const STATICS: &[&str] = &[
     "popup::COOP_REPORTING_DOCUMENTS",
     "port_link::RELEASE_ACTIVE",
     "port_link::RELEASING",
+    "profiler::RUNNING",
     "public_key::PENDING",
     "public_key::QUEUE",
     "resource_timing::PAGES",
@@ -121,13 +124,14 @@ pub const STATICS: &[&str] = &[
 /// first static that still holds something of them; the thread must then not
 /// serve another client.
 pub fn reset_thread() -> Result<(), &'static str> {
-    let checks: [fn() -> Option<&'static str>; 37] = [
+    let checks: [fn() -> Option<&'static str>; 38] = [
         crate::dom_pages_leftover,
         crate::abort::thread_leftover,
         crate::coep_report::thread_leftover,
         crate::eme::thread_leftover,
         crate::fedcm::thread_leftover,
         crate::perf::thread_leftover,
+        crate::profiler::thread_leftover,
         crate::pointer_capture::thread_leftover,
         crate::sensors::thread_leftover,
         crate::canvas::thread_leftover,
