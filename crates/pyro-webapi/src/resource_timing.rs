@@ -311,6 +311,12 @@ fn entry_with_clock(report: &FetchReport, ms: impl Fn(Instant) -> f64) -> Resour
     e.content_type = r.mime.clone();
     e.content_encoding = r.content_encoding;
     if t.timing_allow_failed {
+        // Opaque timing (Resource Timing "mark resource timing" / Fetch "create an opaque timing info"): the page
+        // learns neither how long a redirect took nor when a cross-origin service worker started, so the fetch
+        // starts at `startTime` (hiding the redirect hops' duration) and `workerStart` reads 0. SECURITY: these
+        // were the two values that still leaked cross-origin timing past the TAO check. Chrome does the same.
+        e.fetch_start = e.start;
+        e.worker_start = 0.0;
         e.redirect_start = 0.0;
         e.redirect_end = 0.0;
         e.redirect_count = 0;
@@ -807,6 +813,30 @@ mod tests {
         assert_eq!((e.request_start, e.response_start, e.connect_start, e.domain_lookup_start), (0.0, 0.0, 0.0, 0.0));
         assert_eq!((e.transfer_size, e.encoded_body_size, e.decoded_body_size), (0, 0, 0));
         assert_eq!(e.next_hop_protocol, "");
+    }
+
+    /// A TAO failure behind redirect hops and a service worker hides how long the redirects took and when the
+    /// worker started: `fetchStart` is `startTime` and `workerStart` is 0 (Resource Timing, opaque timing info).
+    #[test]
+    fn timing_allow_failure_hides_redirect_duration_and_worker_start() {
+        let base = Instant::now();
+        let at = |ms: u64| base + Duration::from_millis(ms);
+        let timing = pyro_net::NetTiming {
+            start: Some(at(10)),
+            worker_start: Some(at(12)),
+            redirect_count: 1,
+            redirect_end: Some(at(40)),
+            fetch_start: Some(at(40)),
+            request_start: Some(at(41)),
+            response_start: Some(at(45)),
+            timing_allow_failed: true,
+            ..Default::default()
+        };
+        let response = ReportedResponse { timing, status: 200, ..Default::default() };
+        let (r, base) = report("https://b.test/x", Some(response));
+        let e = entry_of(&r, base, 0.0);
+        assert_eq!((e.start, e.fetch_start, e.worker_start), (10.0, 10.0, 0.0));
+        assert_eq!((e.redirect_start, e.redirect_end, e.redirect_count), (0.0, 0.0, 0));
     }
 
     /// A hit or a 304 reports the size its body had when stored, with the transfer it really cost
