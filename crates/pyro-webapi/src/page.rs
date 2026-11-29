@@ -178,6 +178,9 @@ pub struct PageDom {
     /// outbound view transition: the document's `pagereveal` takes it
     /// (`view_transition::start_inbound`).
     pub(crate) inbound_transition: Cell<Option<crate::view_transition::Outbound>>,
+    /// How many windows that keep their opener this document's script has opened (`window.open` with
+    /// a popup ticket): a prerender activation compares it before and after `pageswap`'s listeners.
+    kept_opener_popups: Cell<u32>,
     pub(crate) selectors: RefCell<SelectorCache>,
     /// Attribute and tag names by JavaScript string identity (see `names`).
     pub(crate) names: crate::names::NameTable,
@@ -1285,6 +1288,7 @@ impl PageDom {
             js_profiling: Cell::new(false),
             revealed: Cell::new(false),
             inbound_transition: Cell::new(None),
+            kept_opener_popups: Cell::new(0),
             selectors: RefCell::new(SelectorCache::default()),
             names: Default::default(),
             collection_members: RefCell::default(),
@@ -1738,6 +1742,16 @@ impl PageDom {
     /// Hands the document the old state of the one it replaces, for its `pagereveal`.
     pub fn set_inbound_transition(&self, from: crate::view_transition::Outbound) {
         self.inbound_transition.set(Some(from));
+    }
+
+    /// `window.open` made a window that keeps its opener (the count only grows).
+    pub(crate) fn note_kept_opener_popup(&self) {
+        self.kept_opener_popups.set(self.kept_opener_popups.get().wrapping_add(1));
+    }
+
+    /// How many windows with an opener this document has opened so far.
+    pub fn kept_opener_popups(&self) -> u32 {
+        self.kept_opener_popups.get()
     }
 
     /// Frees the old state still waiting for `pagereveal` (it expired: the document never revealed).

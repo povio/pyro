@@ -150,11 +150,16 @@ fn view_transition_capture_allowed(chain_proven: bool, opts: &NavigateOpts) -> b
 /// one that kept its opener (`window.open`, a link with a target) or has opened one, or a window
 /// holds a DOM handle to it. A `noopener` popup (it only has a creator on record, no ticket) has
 /// no such relation: nothing holds a WindowProxy into it.
-fn has_related_windows(old: &crate::Page) -> bool {
+fn has_related_windows(browser: &Browser, old: &crate::Page) -> bool {
     old.frames.popup.borrow().is_some()
         || old.frames.opener.borrow().is_some()
         || old.popup.is_some()
         || old.frames.dom_peers.borrow().iter().any(|w| w.strong_count() > 0)
+        // The opener side exactly (what `sever_openees` scans for): a popup that was adopted without
+        // being made ahead has no DOM peer link, but its `opener` names this tab's host.
+        || browser.pages.iter().any(|other| {
+            other.frames.opener.borrow().as_ref().and_then(std::rc::Weak::upgrade).is_some_and(|host| Rc::ptr_eq(&host, &old.frames))
+        })
 }
 
 /// Whether every cookie of the `Cookie` header `before` (the one a navigation to the URL would send
@@ -694,7 +699,7 @@ impl Browser {
         // A window that has auxiliary browsing contexts (an opener, a popup it opened) is never
         // activated into, COOP or not: Chrome cancels the prerender then (`PrerenderFinalStatus::
         // kActivatedWithAuxiliaryBrowsingContexts`) and the navigation loads the page afresh.
-        refuse = refuse || self.page(tab).is_some_and(has_related_windows);
+        refuse = refuse || self.page(tab).is_some_and(|old| has_related_windows(self, old));
         // A navigation the activating URL's Connection-Allowlist refuses is not activated.
         if !refuse && entry.url != *target {
             if let (Some(dom), Ok(url)) = (self.doc(FrameKey::from(entry.initiator)).and_then(|d| d.main_frame.page_dom.clone()), Url::parse(opts_url)) {
@@ -710,7 +715,7 @@ impl Browser {
         let (Some(old), Some(new)) = (self.page(tab), self.page(prerendered)) else { return true };
         let entered = new.frames.coop.borrow();
         let any_policy = chain.iter().any(|r| r.enforced.value != crate::loader::CoopValue::UnsafeNone) || entered.value != crate::loader::CoopValue::UnsafeNone;
-        let related = has_related_windows(old);
+        let related = has_related_windows(self, old);
         // (The whole redirect chain, each hop against the one before it, as navigation does.)
         let switch = old.frames.coop_requires_switch(chain, old.frames.coop.borrow().initial_blank);
         // The left document's reporting endpoints would see the group change too.
@@ -809,6 +814,7 @@ impl Browser {
         // prerender's redirects were bound to its initiator's origin, `prerender_response` checked the end.)
         let left_origin = chain.iter().any(|hop| hop.origin != origin);
         let tab_isolation = self.doc(page).and_then(|d| d.main_frame.page_dom.as_ref().map(|d| d.document_isolation()));
+        let popups_before = self.doc(page).and_then(|d| d.main_frame.page_dom.as_ref().map(|d| d.kept_opener_popups()));
         let outbound = self.fire_page_swap(page, &opts.url, history, &origin, left_origin, !capture);
         // (A script a listener removed takes its rule set, and so its prerender, away now.)
         self.drain_dom_resources(page);
@@ -825,9 +831,13 @@ impl Browser {
         // being left (it may set a cookie or open a popup), so the entry is judged again: an opener
         // relation made now must still meet a COOP-isolated prerender with a refusal, and a cookie
         // changed now still discards.
-        let stale = Url::parse(&opts.url).map(without_fragment).map_or(true, |target| {
-            self.prerender_refused(&self.prerenders.entries[at], page.page, &opts.url, &target)
-        });
+        // (A window the listeners opened with `window.open` is counted by the document itself: its
+        // page does not exist yet, the embedder makes it in a task of its own.)
+        let opened_popup = self.doc(page).and_then(|d| d.main_frame.page_dom.as_ref().map(|d| d.kept_opener_popups())) != popups_before;
+        let stale = opened_popup
+            || Url::parse(&opts.url).map(without_fragment).map_or(true, |target| {
+                self.prerender_refused(&self.prerenders.entries[at], page.page, &opts.url, &target)
+            });
         if stale {
             self.prerender_discard(id);
             self.pageswap_fired = Some(page);

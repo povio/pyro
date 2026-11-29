@@ -1348,6 +1348,7 @@ pub(crate) fn window_open<'s>(s: &Scope<'s>, page: &Rc<PageDom>, a: &pyro_js::Ar
     } else {
         let name = if named { target.clone() } else { String::new() };
         let (ticket, popup) = crate::popup::PopupTicket::new(name, copy_session_storage(s, page));
+        page.note_kept_opener_popup();
         (Some(ticket), Some(popup))
     };
     let opener = ticket.is_some();
