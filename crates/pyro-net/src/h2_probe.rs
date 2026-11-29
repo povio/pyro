@@ -15,7 +15,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll};
 
@@ -51,6 +51,9 @@ pub(crate) struct SessionTag(pub(crate) Arc<H2Session>);
 #[derive(Debug, Default)]
 pub(crate) struct H2Sessions {
     map: Mutex<HashMap<String, Vec<Weak<H2Session>>>>,
+    /// How many connections the pool has started, whatever their protocol: a request that failed while
+    /// this did not move ran on a connection that was already there (see `Io::send`'s retry).
+    connects: AtomicU64,
 }
 
 /// The pool key of a URI: hyper-util pools by scheme and authority.
@@ -59,6 +62,10 @@ pub(crate) fn pool_key(uri: &Uri) -> Option<String> {
 }
 
 impl H2Sessions {
+    pub(crate) fn connects(&self) -> u64 {
+        self.connects.load(Ordering::Acquire)
+    }
+
     fn register(&self, key: String) -> Arc<H2Session> {
         let session = Arc::new(H2Session::default());
         let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
@@ -113,6 +120,7 @@ where
     fn call(&mut self, uri: Uri) -> Self::Future {
         let key = pool_key(&uri);
         let sessions = self.sessions.clone();
+        sessions.connects.fetch_add(1, Ordering::AcqRel);
         let connecting = self.inner.call(uri);
         Box::pin(async move {
             let inner = connecting.await?;

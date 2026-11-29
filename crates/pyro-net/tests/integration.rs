@@ -11,6 +11,7 @@ mod h2;
 mod header_case;
 mod idle_release;
 mod proxy;
+mod stale_connection;
 mod static_files;
 mod timing;
 mod websocket;

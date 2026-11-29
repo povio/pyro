@@ -2480,6 +2480,28 @@ fn nel_failure(e: &SendError) -> Option<(&'static str, &'static str)> {
     }
 }
 
+/// Whether `e` is the end of a connection before any response byte: the peer reset it, closed it, or hyper
+/// found it closed before the message was complete. A connect failure and a malformed response are not.
+fn reused_connection_died(e: &hyper_util::client::legacy::Error) -> bool {
+    if e.is_connect() {
+        return false;
+    }
+    let mut src: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(e);
+    while let Some(s) = src {
+        if s.downcast_ref::<hyper::Error>().is_some_and(|h| h.is_incomplete_message()) {
+            return true;
+        }
+        if let Some(io) = s.downcast_ref::<std::io::Error>() {
+            use std::io::ErrorKind::*;
+            if matches!(io.kind(), ConnectionReset | BrokenPipe | ConnectionAborted | UnexpectedEof) {
+                return true;
+            }
+        }
+        src = s.source();
+    }
+    false
+}
+
 fn classify(e: &hyper_util::client::legacy::Error) -> SendError {
     let mut src: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(e);
     let mut text = e.to_string();
@@ -2605,15 +2627,31 @@ impl Io {
             return Err(SendError::Net(NetError::Other("request header value with NUL, CR or LF".into())));
         }
         let case = header_case_map(&headers, spelled);
-        let mut b = http::Request::builder().method(method).uri(url.as_str());
-        if let Some(h) = b.headers_mut() {
-            *h = headers;
+        let build = |headers: HeaderMap, body: Option<Bytes>| {
+            let mut b = http::Request::builder().method(method.clone()).uri(url.as_str());
+            if let Some(h) = b.headers_mut() {
+                *h = headers;
+            }
+            if let Some(case) = &case {
+                b = b.extension(case.clone());
+            }
+            b.body(Full::new(body.unwrap_or_default())).map_err(|_| SendError::Net(NetError::InvalidUrl))
+        };
+        let (client, sessions) = self.pooled();
+        let connects = sessions.connects();
+        let again = (headers.clone(), body.clone());
+        match client.request(build(headers, body)?).await {
+            // A server may close an idle keep-alive connection while the client writes its next request to it
+            // (the request is then reset or the connection ends before any response byte). Chrome sends such a
+            // request again on a new connection, once (HttpNetworkTransaction::ShouldResendRequest: the
+            // connection was reused and no response header arrived). The pool opened no connection while this
+            // request ran, so it ran on a reused one; with a fresh one a failure is the server's answer and is
+            // not repeated. The same bytes go to the same origin: no header, cookie or credential is added.
+            Err(e) if sessions.connects() == connects && reused_connection_died(&e) => {
+                client.request(build(again.0, again.1)?).await.map_err(|e| classify(&e))
+            }
+            result => result.map_err(|e| classify(&e)),
         }
-        if let Some(case) = case {
-            b = b.extension(case);
-        }
-        let r = b.body(Full::new(body.unwrap_or_default())).map_err(|_| SendError::Net(NetError::InvalidUrl))?;
-        self.pooled().0.request(r).await.map_err(|e| classify(&e))
     }
 
     /// The pooled client for the context's current certificate mode, and the
