@@ -224,7 +224,7 @@ export const expect: typeof pyro.expect = stock ? (stock.expect as any) : pyro.e
 | `browser.newContext: recordVideo encodes videos with ffmpeg, and there is none` | `video` or `recordVideo` is set and the machine has no ffmpeg. | Install one, or set `PYRO_FFMPEG`. See [Video](/playwright/runner#video). |
 | `getByTestId(/regex/)` or `click({ clickCount: 3 })` throws "not supported yet" | Not implemented. | Use a string test id; use `dblclick()` or `evaluate` for triple clicks. |
 | `ENOENT: no such file or directory, open 'e2e/.auth/user.json'` under plain `bun test` | Plain `bun test` runs no project dependencies, so the setup project did not write the storage state. | Use `pyro run`, or run the setup file first. |
-| `Pyro's browser for <platform> is missing: the package @povio/pyro-<platform> is not installed` | The package was installed from a checkout (no bundled browsers), or its optional platform package was skipped (`--omit=optional`). | Set `PYRO_BIN`; see [Before the first release](/guide/installation#try-today). |
+| `Missing bundled browser: .../native/<platform>/pyro` | The package was installed from a checkout, which has no bundled browsers. | Set `PYRO_BIN`; see [Before the first release](/guide/installation#try-today). |
 | App code reports an unsupported browser, or a web API is undefined | Pyro is not Chromium: its UA and API surface differ. | See [Web platform support](/reference/web-platform). |
 
 ## Checklist

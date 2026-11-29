@@ -42,7 +42,7 @@ The memory, tuning and diagnostic variables are listed in their own sections bel
 
 ### `PYRO_BIN` {#pyro-bin}
 
-Path to a `pyro` binary. The `pyro` npm command, `Pyro.launch()` (when no `bin` option is passed), the Playwright drop-in and the `e2e` runner use it in place of the bundled binary. Use it for a binary you built yourself, or on a platform with no bundled one. Default: a `pyro` next to the package (the release-archive layout), else the `pyro` of the installed `@povio/pyro-<platform>-<arch>` package, else `native/<platform>-<arch>/pyro` in the package (a development build only).
+Path to a `pyro` binary. The `pyro` npm command, `Pyro.launch()` (when no `bin` option is passed), the Playwright drop-in and the `e2e` runner use it in place of the bundled binary. Use it for a binary you built yourself, or on a platform with no bundled one. Default: a `pyro` next to the package (the release-archive layout), else `native/<platform>-<arch>/pyro` in the package.
 
 ```sh
 PYRO_BIN=$HOME/src/pyro/target/release/pyro bun test

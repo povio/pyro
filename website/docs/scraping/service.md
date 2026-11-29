@@ -27,18 +27,15 @@ The server stops on `SIGTERM` or `SIGINT`. Closing it closes every connection; c
 
 ## Getting the binary onto a server
 
-The browser for each platform is its own npm package, an optional dependency of `@povio/pyro` that the package manager installs only on a matching machine:
+The npm package carries the browser for each platform under `native/<platform>/`:
 
 ```
-node_modules/@povio/
-  pyro/                thin package: the client and the CLI
-  pyro-linux-x64/      pyro, lib/ (ICU)
-  pyro-linux-arm64/    pyro, lib/
-  pyro-darwin-arm64/   pyro
-  pyro-darwin-x64/     pyro
+node_modules/@povio/pyro/native/
+  linux-x64/    pyro, lib/ (ICU)
+  linux-arm64/  pyro, lib/
+  darwin-arm64/ pyro
+  darwin-x64/   pyro
 ```
-
-Only the one for the machine that ran the install is present. To install for another machine (an image built on a Mac for a Linux server), see [Installing for another platform](/guide/installation#another-platform).
 
 The patched JavaScriptCore is linked into the `pyro` binary. On Linux, keep `pyro` and its `lib/` directory together; the binary loads the bundled ICU libraries from there. You can run it directly, without Node.js, or through `npx pyro`, which spawns the same binary and forwards signals to it.
 
@@ -69,7 +66,7 @@ Wants=network-online.target
 User=pyro
 Group=pyro
 # linux-arm64 on ARM machines
-ExecStart=/opt/pyro/node_modules/@povio/pyro-linux-x64/pyro \
+ExecStart=/opt/pyro/node_modules/@povio/pyro/native/linux-x64/pyro \
   serve --host 127.0.0.1 --port 9222 --cdp-max-connections 32 --log-level info
 Restart=always
 RestartSec=2
@@ -109,11 +106,11 @@ journalctl -u pyro -f
 A two-stage image: the first stage fetches the npm package, the second is Ubuntu 24.04 with only what the browser loads.
 
 ```dockerfile
-# Stage 1: fetch the npm package; the Linux browser of this stage's architecture comes with it as an optional dependency.
+# Stage 1: fetch the npm package, which bundles the Linux browsers.
 FROM oven/bun:1 AS fetch
 WORKDIR /pkg
 RUN bun add @povio/pyro@X.Y.Z
-RUN cp -r "node_modules/@povio/pyro-linux-$(uname -m | sed 's/x86_64/x64/;s/aarch64/arm64/')" /pyro
+RUN cp -r "node_modules/@povio/pyro/native/linux-$(uname -m | sed 's/x86_64/x64/;s/aarch64/arm64/')" /pyro
 
 # Stage 2: Ubuntu 24.04 with the browser's libraries and some fonts.
 FROM ubuntu:24.04

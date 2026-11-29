@@ -44,7 +44,7 @@ Setup projects (`dependencies`, `teardown`), `--shard`, and `testInfo.status` in
 **3. Check the browser starts.** Before the first `@povio/pyro` release, a package installed from a checkout has no bundled browser. The first run then fails in global setup or in the first test with:
 
 ```text
-error: Pyro's browser for darwin-arm64 is missing: the package @povio/pyro-darwin-arm64 is not installed.
+error: Missing bundled browser: /Users/xban1x/Povio/pyro-rename/packages/pyro/native/darwin-arm64/pyro. Reinstall @povio/pyro or set PYRO_BIN to a built browser.
 ```
 
 Set `PYRO_BIN` to the browser you built. See [Before the first release](/guide/installation#try-today).

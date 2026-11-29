@@ -8,15 +8,9 @@ Common errors, what they mean, and how to fix them. For failing test steps in pa
 
 You are on a platform without a bundled browser, such as Windows or Linux on another architecture. Run the browser on a supported machine and connect to it with `Pyro.connect(ws)` or `PYRO_WS`, or point `PYRO_BIN` at a browser you built. See [Platforms](/guide/platforms).
 
-### `Pyro's browser for <platform>-<arch> is missing: the package @povio/pyro-<platform>-<arch> is not installed`
+### `Missing bundled browser: …/native/<platform>-<arch>/pyro`
 
-The browser is in a separate package, `@povio/pyro-<platform>-<arch>`, an optional dependency of `@povio/pyro`. The install skipped it. Usual causes:
-
-- `--omit=optional`, `--no-optional` or `--ignore-optional` (or `NPM_CONFIG_OPTIONAL=false`);
-- `node_modules` or the lockfile came from another platform: a macOS install copied into a Linux Docker image, or a lockfile written by an old npm on a Mac;
-- the platform is unsupported (Alpine/musl, Windows, glibc older than 2.39).
-
-Delete `node_modules` and run the install again on the machine that runs Pyro, or install for the target (`npm install --os=linux --cpu=x64 --libc=glibc`; see [Installing for another platform](/guide/installation#another-platform)), or set `PYRO_BIN`. The older message `Missing bundled browser: …/native/<platform>-<arch>/pyro` comes from `@povio/pyro` versions before the per-platform packages and means the same: reinstall.
+The package is installed but its binary is missing. This happens when a tool prunes "unneeded" files from `node_modules`, or when the package was copied without `native/`. Reinstall `@povio/pyro`, or set `PYRO_BIN`.
 
 ### `pyro serve did not start: …`
 
@@ -62,8 +56,8 @@ In fork mode, profile names are shared by every client of the server. Registerin
 If everything works but JavaScript-heavy pages are many times slower than expected, check that the binary still has its JIT entitlement:
 
 ```sh
-codesign -d --entitlements - node_modules/@povio/pyro-darwin-arm64/pyro
-# Intel Macs: node_modules/@povio/pyro-darwin-x64/pyro
+codesign -d --entitlements - node_modules/@povio/pyro/native/darwin-arm64/pyro
+# Intel Macs: native/darwin-x64/pyro
 ```
 
 Without `com.apple.security.cs.allow-jit`, JavaScriptCore runs only its interpreter. This happens when a binary was re-signed or stripped. See [Platforms](/guide/platforms#the-jit-entitlement-on-macos) to restore it.
