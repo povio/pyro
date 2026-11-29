@@ -4231,8 +4231,15 @@ impl BaseDocument {
 
     pub fn set_viewport(&mut self, viewport: Viewport) {
         let changes = DeviceChanges::from_viewports(&self.viewport, &viewport);
+        // pyro: sampled animations hold their keyframes resolved against the viewport (`vw`, `vh`):
+        // a finished one that fills forwards stays at its end value, which a new size moves (CSS
+        // Animations 1 § fill; WPT css-animations/responsive `fill-forwards-viewport-units`).
+        let resized = self.viewport.window_size != viewport.window_size || self.viewport.zoom() != viewport.zoom();
         self.viewport = viewport;
         self.queue_device_changes(changes);
+        if resized {
+            self.sampled_animations.invalidate_bases();
+        }
     }
 
     /// pyro: an inline `<svg>` whose source depends on its laid-out size (`SvgImageData::viewport_dependent`),
