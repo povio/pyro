@@ -970,6 +970,9 @@ pub struct Park {
     reused: AtomicU64,
     dropped: AtomicU64,
     expired: AtomicU64,
+    /// Words of browser threads' stacks that named a closed page's realm when an engine was proven
+    /// clean ([`Park::stack_words`]).
+    stack_words: AtomicU64,
     refusal: std::sync::Mutex<Option<&'static str>>,
 }
 
@@ -983,6 +986,7 @@ impl Default for Park {
             reused: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
             expired: AtomicU64::new(0),
+            stack_words: AtomicU64::new(0),
             refusal: std::sync::Mutex::new(None),
         }
     }
@@ -1001,6 +1005,13 @@ impl Park {
             dropped: self.dropped.load(Ordering::Relaxed),
             expired: self.expired.load(Ordering::Relaxed),
         }
+    }
+
+    /// How many words of the stacks of the threads that proved an engine clean named the realm of a page
+    /// of the connection before, summed over every proof. The proof runs from a frame that holds nothing
+    /// of the connection, so this is 0; a conservative collector counts each such word as a reference.
+    pub fn stack_words(&self) -> u64 {
+        self.stack_words.load(Ordering::Relaxed)
     }
 
     /// Why the last engine that was not kept was dropped.
@@ -1077,11 +1088,20 @@ fn reuse_log(what: &str) {
 /// everything else of it was dropped, resetting what is theirs to reset.
 /// The engine first: its collection is what frees the wrappers that keep
 /// closed pages' state alive.
-fn scrub(engine: &pyro_js::Engine, workers_joined: bool) -> Result<(), &'static str> {
+fn scrub(engine: &pyro_js::Engine, workers_joined: bool, park: &Park) -> Result<(), &'static str> {
     if !workers_joined {
         return Err("a worker thread is still running");
     }
-    engine.recycle(pyro_browser::clean_heap())?;
+    let proof = engine.recycle(pyro_browser::clean_heap());
+    park.stack_words.fetch_add(engine.last_proof_stack_words() as u64, Ordering::Relaxed);
+    if let Err(why) = proof {
+        // Rare by design (the proof runs from a frame that holds nothing of the connection): say what
+        // holds the survivor, where it is.
+        if let Some(detail) = engine.take_refusal_detail() {
+            eprintln!("pyro: engine reuse refused: {why}: {detail}");
+        }
+        return Err(why);
+    }
     scrub_thread(workers_joined)
 }
 
@@ -1205,14 +1225,25 @@ fn respawn(profile: &Arc<BrowserProfile>, park: &Arc<Park>, turn: Turn) {
 /// A browser thread's life: one connection after another, each with a new
 /// browser around the thread's engine, for as long as the engine and the
 /// thread come out of a connection provably clean and [`Park`] has room.
+///
+/// This function's own frame holds nothing of a connection: every value a
+/// connection makes (the browser thread's event loop and browser, moved by
+/// value several times, each copy 1.5 KB) lives in [`serve_turn`]'s frame,
+/// which is gone when [`scrub`] runs. `Engine::recycle`'s proof collects
+/// with a collector that reads this thread's stack conservatively, up to its
+/// base, and a copy that stays in a live frame names the first page's realm
+/// for as long as the frame lives: the proof then refused a clean engine
+/// ("a global object survived") in every build whose frame happened to keep
+/// such a copy in a slot nothing wrote again (what decides it is the layout
+/// of the compiled frame, so it came and went with unrelated changes).
 fn browser_thread(profile: &Arc<BrowserProfile>, park: &Arc<Park>, first: Turn) {
     let mut turn = first;
     let mut engine: Option<pyro_js::Engine> = None;
     let fresh = FreshStart::default();
     let mut turns_taken = 0u32;
     loop {
-        let Turn { assignment: rx, ahead } = turn;
         turns_taken += 1;
+        let ahead = turn.ahead;
         if ahead {
             // No connection waits: what is prepared now is prepared at the
             // priority its use of the processor gives the thread.
@@ -1225,135 +1256,76 @@ fn browser_thread(profile: &Arc<BrowserProfile>, park: &Arc<Park>, first: Turn) 
         }
         // Where the browser leaves the engine when it is dropped.
         let mode = park.mode();
-        let left = (mode != EngineReuse::Off).then(pyro_browser::EngineSlot::default);
-        let (ticket, turns) = {
-            let mut prepared = EngineHost::prepare_thread_around(profile, ahead, engine.take()).map(|mut thread| {
-                if let Some(left) = &left {
-                    thread.return_engine(left.clone());
-                }
-                let prebooted = EngineHost::preboot(&mut thread, &profile.prepared);
-                (thread, prebooted)
-            });
-            // Prepared pages boot while no connection exists yet; a
-            // connection arriving mid-boot takes the thread at the next task.
-            let claimed = RefCell::new(None);
-            if let Ok((thread, prebooted)) = &mut prepared {
-                if !prebooted.is_empty() {
-                    let deadline = std::time::Instant::now() + PREBOOT_LIMIT;
-                    let outcome = thread.run_until(Some(deadline), |_| {
-                        if claimed.borrow().is_none() {
-                            if let Ok(a) = rx.try_recv() {
-                                *claimed.borrow_mut() = Some(a);
-                            }
-                        }
-                        claimed.borrow().is_some()
-                    });
-                    // Booted with nobody waiting: shrink to the live size now.
-                    if matches!(outcome, RunOutcome::Idle | RunOutcome::TimedOut) {
-                        thread.browser.engine.settle();
+        let Some(ended) = serve_turn(profile, park, &fresh, mode, turn, engine.take()) else { return };
+        let TurnEnd { left, workers_joined, early, before } = ended;
+        // Gives up a place taken early; a connection that took the
+        // thread meanwhile is served by a new one.
+        let give_up = |place: Option<Place>| {
+            if let Some((ticket, turns)) = place {
+                if !park.leave(ticket) {
+                    if let Ok(turn) = turns.recv() {
+                        respawn(profile, park, turn);
                     }
                 }
             }
-            // No connection ever claims this thread when the sender is dropped.
-            let a = match claimed.into_inner() {
-                Some(a) => a,
-                None => {
-                    let Ok(a) = rx.recv() else { return };
-                    a
-                }
-            };
-            let finished = a.finished;
-            let before = pyro_js::process_footprint();
-            fresh.connection_started();
-            // The place is taken the moment the client is done, where the
-            // engine is kept whatever ran in it: a client that connects again
-            // at once then finds this thread, and its connection starts when
-            // the teardown and the proof are done, instead of on a new
-            // thread with a new engine.
-            let early: RefCell<Option<Option<Place>>> = RefCell::new(None);
-            let ended = || {
-                if mode == EngineReuse::Always {
-                    fresh.hold();
-                    *early.borrow_mut() = Some(park.enter());
-                }
-            };
-            let handover = Handover { fresh: &fresh, ended: &ended };
-            let workers_joined =
-                run_browser_thread(prepared, profile, a.socket, &a.buffered, a.config, Some(&handover));
-            let early = early.into_inner();
-            // Gives up a place taken early; a connection that took the
-            // thread meanwhile is served by a new one.
-            let give_up = |place: Option<Place>| {
-                if let Some((ticket, turns)) = place {
-                    if !park.leave(ticket) {
-                        if let Ok(turn) = turns.recv() {
-                            respawn(profile, park, turn);
-                        }
-                    }
-                }
-            };
-            // The connection is over for its client and for the server's
-            // count: what follows delays only a connection that takes this
-            // thread's place in the park while it is still proving itself.
-            drop(finished);
-            let Some(left) = left.and_then(|left| left.borrow_mut().take()) else {
-                release_if_grown(before);
-                give_up(early.flatten());
-                return;
-            };
-            let keep = match mode {
-                EngineReuse::Always => true,
-                EngineReuse::On => left.untouched(),
-                EngineReuse::Thread | EngineReuse::Off => false,
-            };
-            if !keep && mode == EngineReuse::On {
-                // A thread that ran pages is not kept (`EngineReuse::On`).
-                drop(left);
-                release_if_grown(before);
-                park.refuse("the engine was used");
-                return;
-            }
-            // The place first, the proof after: a connection that arrives
-            // during the proof takes this thread and starts when the proof
-            // is done, instead of making a thread and an engine of its own;
-            // and a thread that finds the place taken proves nothing.
-            let place = early.unwrap_or_else(|| {
-                fresh.hold();
-                park.enter()
-            });
-            let Some(place) = place else {
-                drop(left);
-                release_if_grown(before);
-                park.refuse("another engine already waits");
-                return;
-            };
-            let verdict = if keep {
-                match scrub(&left, workers_joined) {
-                    Ok(()) => Ok(Some(left)),
-                    Err(why) => {
-                        drop(left);
-                        Err(why)
-                    }
-                }
-            } else {
-                // The engine goes; what its wrappers held goes with it.
-                drop(left);
-                scrub_thread(workers_joined).map(|()| None)
-            };
-            match verdict {
-                Ok(kept) => {
-                    if kept.is_none() {
-                        release_if_grown(before);
-                    }
-                    engine = kept;
-                    place
-                }
+        };
+        let Some(left) = left else {
+            release_if_grown(before);
+            give_up(early.flatten());
+            return;
+        };
+        let keep = match mode {
+            EngineReuse::Always => true,
+            EngineReuse::On => left.untouched(),
+            EngineReuse::Thread | EngineReuse::Off => false,
+        };
+        if !keep && mode == EngineReuse::On {
+            // A thread that ran pages is not kept (`EngineReuse::On`).
+            drop(left);
+            release_if_grown(before);
+            park.refuse("the engine was used");
+            return;
+        }
+        // The place first, the proof after: a connection that arrives
+        // during the proof takes this thread and starts when the proof
+        // is done, instead of making a thread and an engine of its own;
+        // and a thread that finds the place taken proves nothing.
+        let place = early.unwrap_or_else(|| {
+            fresh.hold();
+            park.enter()
+        });
+        let Some(place) = place else {
+            drop(left);
+            release_if_grown(before);
+            park.refuse("another engine already waits");
+            return;
+        };
+        let verdict = if keep {
+            match scrub(&left, workers_joined, park) {
+                Ok(()) => Ok(Some(left)),
                 Err(why) => {
-                    release_if_grown(before);
-                    give_up(Some(place));
-                    park.refuse(why);
-                    return;
+                    drop(left);
+                    Err(why)
                 }
+            }
+        } else {
+            // The engine goes; what its wrappers held goes with it.
+            drop(left);
+            scrub_thread(workers_joined).map(|()| None)
+        };
+        let (ticket, turns) = match verdict {
+            Ok(kept) => {
+                if kept.is_none() {
+                    release_if_grown(before);
+                }
+                engine = kept;
+                place
+            }
+            Err(why) => {
+                release_if_grown(before);
+                give_up(Some(place));
+                park.refuse(why);
+                return;
             }
         };
         park.parked.fetch_add(1, Ordering::Relaxed);
@@ -1381,6 +1353,92 @@ fn browser_thread(profile: &Arc<BrowserProfile>, park: &Arc<Park>, first: Turn) 
             }
         };
     }
+}
+
+/// What a connection leaves for [`browser_thread`] to decide about.
+struct TurnEnd {
+    /// The engine, left by the connection's browser when it was dropped.
+    left: Option<pyro_js::Engine>,
+    workers_joined: bool,
+    /// The place in the [`Park`] taken when the client was done, if it was
+    /// (`None`: not asked yet).
+    early: Option<Option<Place>>,
+    /// The process footprint when the connection started.
+    before: Option<u64>,
+}
+
+/// One connection, from its thread's preparation to the end of its teardown:
+/// `None` when no connection ever claims the thread. Not inlined, and it
+/// returns only [`TurnEnd`]: the caller proves the engine clean after this
+/// frame, and every copy of the connection's values in it, is gone.
+#[inline(never)]
+fn serve_turn(
+    profile: &Arc<BrowserProfile>,
+    park: &Arc<Park>,
+    fresh: &FreshStart,
+    mode: EngineReuse,
+    turn: Turn,
+    engine: Option<pyro_js::Engine>,
+) -> Option<TurnEnd> {
+    let Turn { assignment: rx, ahead } = turn;
+    let left = (mode != EngineReuse::Off).then(pyro_browser::EngineSlot::default);
+    let mut prepared = EngineHost::prepare_thread_around(profile, ahead, engine).map(|mut thread| {
+        if let Some(left) = &left {
+            thread.return_engine(left.clone());
+        }
+        let prebooted = EngineHost::preboot(&mut thread, &profile.prepared);
+        // On the heap from here on: `BrowserThread` is 1.5 KB (the browser thread's loop and browser), and a
+        // by-value move of it, each a copy in some frame, is the residue the proof must not meet.
+        (Box::new(thread), prebooted)
+    });
+    // Prepared pages boot while no connection exists yet; a
+    // connection arriving mid-boot takes the thread at the next task.
+    let claimed = RefCell::new(None);
+    if let Ok((thread, prebooted)) = &mut prepared {
+        if !prebooted.is_empty() {
+            let deadline = std::time::Instant::now() + PREBOOT_LIMIT;
+            let outcome = thread.run_until(Some(deadline), |_| {
+                if claimed.borrow().is_none() {
+                    if let Ok(a) = rx.try_recv() {
+                        *claimed.borrow_mut() = Some(a);
+                    }
+                }
+                claimed.borrow().is_some()
+            });
+            // Booted with nobody waiting: shrink to the live size now.
+            if matches!(outcome, RunOutcome::Idle | RunOutcome::TimedOut) {
+                thread.browser.engine.settle();
+            }
+        }
+    }
+    // No connection ever claims this thread when the sender is dropped.
+    let a = match claimed.into_inner() {
+        Some(a) => a,
+        None => rx.recv().ok()?,
+    };
+    let finished = a.finished;
+    let before = pyro_js::process_footprint();
+    fresh.connection_started();
+    // The place is taken the moment the client is done, where the
+    // engine is kept whatever ran in it: a client that connects again
+    // at once then finds this thread, and its connection starts when
+    // the teardown and the proof are done, instead of on a new
+    // thread with a new engine.
+    let early: RefCell<Option<Option<Place>>> = RefCell::new(None);
+    let ended = || {
+        if mode == EngineReuse::Always {
+            fresh.hold();
+            *early.borrow_mut() = Some(park.enter());
+        }
+    };
+    let handover = Handover { fresh, ended: &ended };
+    let workers_joined = run_browser_thread(prepared, profile, a.socket, &a.buffered, a.config, Some(&handover));
+    // The connection is over for its client and for the server's
+    // count: what follows delays only a connection that takes this
+    // thread's place in the park while it is still proving itself.
+    drop(finished);
+    let left = left.and_then(|left| left.borrow_mut().take());
+    Some(TurnEnd { left, workers_joined, early: early.into_inner(), before })
 }
 
 impl SessionFactory for ThreadPerConnection {
@@ -1452,7 +1510,7 @@ const FLUSH_EVERY: usize = 16;
 /// Serves one connection on this (browser) thread until it ends: the
 /// connection's socket is read and written here (see [`crate::conn`]).
 pub(crate) fn run_browser_thread(
-    prepared: Result<(pyro_browser::BrowserThread, Vec<crate::engine::Prebooted>), crate::msg::CdpError>,
+    prepared: Result<(Box<pyro_browser::BrowserThread>, Vec<crate::engine::Prebooted>), crate::msg::CdpError>,
     profile: &BrowserProfile,
     socket: std::net::TcpStream,
     buffered: &[u8],
@@ -1461,7 +1519,7 @@ pub(crate) fn run_browser_thread(
 ) -> bool {
     let (outbox, outbound) = Outbox::channel(DEFAULT_OUTBOUND_BUDGET);
     let host = match prepared.and_then(|(t, prebooted)| {
-        let mut host = EngineHost::with_thread(t, outbox.clone(), EngineHost::body_budget())?;
+        let mut host = EngineHost::with_thread(*t, outbox.clone(), EngineHost::body_budget())?;
         host.adopt_prebooted(prebooted);
         Ok(host)
     }) {

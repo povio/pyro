@@ -288,3 +288,69 @@ fn code_the_counts_cannot_account_for_is_deleted() {
     let idle = engine.heap_counts().unwrap();
     assert_eq!((idle.cached_code, idle.protected), (clean.cached_code, clean.protected), "{idle:?} vs {clean:?}");
 }
+
+/// A realm made and disposed; the address of its global context, which is what a stale copy of
+/// a page's values in some frame holds.
+#[inline(never)]
+fn make_and_close(engine: &Engine) -> usize {
+    let realm = engine.create_realm(Default::default()).unwrap();
+    eval(&realm, "globalThis.leaked = { big: Array.from({ length: 100 }, (_, i) => ({ i })) }; 'done'");
+    let address = realm.scope().unwrap().ctx() as usize;
+    realm.dispose();
+    address
+}
+
+/// The proof must still refuse a REAL survivor, and say where it is. A word that names a closed
+/// realm in a frame that is still live (here this test's own) is what a stale copy of a page's values
+/// in `browser_thread`'s frame was: the collector reads it as a reference, so the global object
+/// survives and the engine is refused; the refusal names the word.
+#[test]
+fn a_stale_word_naming_a_closed_realm_in_a_live_frame_refuses_the_engine_and_is_named() {
+    let (engine, Some(clean)) = engine() else { return };
+    clear_stack();
+    let word = std::hint::black_box(make_and_close(&engine));
+    let verdict = engine.recycle(Some(clean));
+    std::hint::black_box(&word);
+    assert_eq!(verdict, Err("a global object survived"));
+    assert!(engine.last_proof_stack_words() >= 1, "the word is on the stack and the scan found none");
+    let detail = engine.take_refusal_detail().expect("a refusal for a global names where it is held");
+    assert!(detail.contains("stack word(s) name a realm of this engine"), "{detail}");
+    assert!(engine.take_refusal_detail().is_none(), "taken once");
+}
+
+/// The other half: a survivor that no stack word explains is reported as such, and a clean proof
+/// meets no word at all.
+#[test]
+fn a_clean_proof_meets_no_stack_word_naming_a_closed_realm() {
+    let (engine, Some(clean)) = engine() else { return };
+    for round in 0..3 {
+        use_and_leave(&engine);
+        assert_eq!(engine.recycle(Some(clean)), Ok(()), "round {round}");
+        assert_eq!(engine.last_proof_stack_words(), 0, "round {round}");
+        assert!(engine.take_refusal_detail().is_none());
+    }
+}
+
+/// A real survivor that is not on the stack (a protected value of the closed realm) is refused, with
+/// a detail: the stale-word diagnostic never turns a refusal into an acceptance.
+#[test]
+fn a_real_survivor_is_refused_with_a_detail() {
+    let (engine, Some(clean)) = engine() else { return };
+    #[inline(never)]
+    fn keep(engine: &Engine) -> Persistent {
+        let realm = engine.create_realm(Default::default()).unwrap();
+        let scope = realm.scope().unwrap();
+        let object = scope.eval("({ kept: true })", None, 1).unwrap();
+        let held = Persistent::new(&scope, object);
+        drop(scope);
+        realm.dispose();
+        held
+    }
+    let held = keep(&engine);
+    clear_stack();
+    let verdict = engine.recycle(Some(clean));
+    assert_eq!(verdict, Err("a global object survived"), "a protected value of a closed realm is a real survivor");
+    let detail = engine.take_refusal_detail().expect("a detail");
+    assert!(detail.contains("stack word"), "{detail}");
+    drop(held);
+}

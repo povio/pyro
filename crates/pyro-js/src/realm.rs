@@ -3162,6 +3162,7 @@ fn make_context(realm: &Realm) -> JsResult<()> {
         inner.global_target.set(t as sys::JSObjectRef);
     }
     engine.realms.borrow_mut().insert(ctx as usize, Rc::downgrade(inner));
+    engine.note_realm_addresses([ctx as usize, inner.global_object.get() as usize, inner.global_target.get() as usize]);
     // SAFETY: an alias of `inner` that is never dropped (no count of its
     // own); `RealmCore::live` hands it out only until `dispose`.
     let alias = std::mem::ManuallyDrop::new(unsafe { Rc::from_raw(Rc::as_ptr(inner)) });
