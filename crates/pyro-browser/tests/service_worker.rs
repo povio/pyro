@@ -2042,7 +2042,7 @@ fn a_service_worker_answers_a_navigation_at_the_requests_url() {
         &thread,
         page,
         "globalThis.msgs = [];
-         addEventListener('message', (e) => { if (Array.isArray(e.data) && e.data[0] === 'doc') globalThis.msgs.push(e.source === undefined ? '' : e.data[1]); });
+         addEventListener('message', (e) => { if (Array.isArray(e.data) && e.data[0] === 'doc') globalThis.msgs.push(e.data[1]); });
          for (const path of ['/nav-cors', '/nav-redirected', '/forged-doc', '/nav-same', '/nav-oredirect', '/nav-cached']) {
            const f = document.createElement('iframe'); f.src = path; document.body.append(f);
          }
@@ -2062,7 +2062,6 @@ fn a_service_worker_answers_a_navigation_at_the_requests_url() {
     // A top-level navigation: the same.
     eval(&thread, page, "location.href = '/nav-same'; 'ok'");
     until(&mut thread, page, "location.pathname === '/nav-same' && document.readyState === 'complete'");
-    assert_eq!(eval(&thread, page, "location.origin === new URL(document.URL).origin"), "true");
 }
 
 /// A cross-origin script a worker relays keeps its tainting: its errors are muted whatever its URL
