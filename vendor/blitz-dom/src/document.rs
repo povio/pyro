@@ -504,6 +504,12 @@ pub struct BaseDocument {
     /// id: `@font-palette-values` rules name the fonts they apply to by family
     /// (`BaseDocument::font_face_families`).
     pub(crate) font_face_families: HashMap<u64, Vec<String>>,
+    /// pyro: whether a font (its family list, size and weight) has every glyph one em wide, as this
+    /// document's fonts shaped it (the default width of a text field, `square_input_font`): a
+    /// handful of entries, emptied when a font is registered (a family name then means another
+    /// font) and when it grows. The document's own, never shared: another document's font of the
+    /// same name is another font.
+    pub(crate) square_fonts: HashMap<(String, u32, u32), bool>,
 
     /// The real (non-anonymous) node which is currently hovered (if any).
     /// This is never a layout-generated (anonymous) node, so it remains valid
@@ -1061,6 +1067,7 @@ impl BaseDocument {
             highlight_style_cache: RefCell::new(HashMap::new()),
             font_ctx,
             font_face_families: HashMap::new(),
+            square_fonts: HashMap::new(),
             #[cfg(feature = "parallel-construct")]
             thread_font_contexts: ThreadLocal::new(),
             layout_ctx: {
@@ -3252,6 +3259,8 @@ impl BaseDocument {
                 global_font_ctx
                     .collection
                     .register_fonts(font.clone(), Some(info_override));
+                // pyro: a family name may now mean this font: what was shaped before is forgotten.
+                self.square_fonts.clear();
                 if let Some(family) = &overrides.family_name {
                     let families = self.font_face_families.entry(font.id()).or_default();
                     if !families.contains(family) {

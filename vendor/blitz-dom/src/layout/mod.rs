@@ -62,10 +62,8 @@ const DEFAULT_OBJECT_SIZE: taffy::Size<f32> = taffy::Size {
 };
 
 thread_local! {
-    /// pyro: whether a font (its family list, size and weight) has every glyph one em wide
-    /// (`square_input_font`), by those; a handful of entries, cleared when it grows.
-    static SQUARE_FONTS: std::cell::RefCell<std::collections::HashMap<(String, u32, u32), bool>> = Default::default();
-    /// How many times `square_input_font` shaped its two probe glyphs on this thread (a cache miss).
+    /// pyro: how many times `square_input_font` shaped its two probe glyphs on this thread (a miss of
+    /// the document's record, `BaseDocument::square_fonts`).
     static SQUARE_FONT_SHAPINGS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -1281,7 +1279,9 @@ impl LayoutPassState<'_> {
                     let parley_style = crate::stylo_to_parley::style(dom_node_id(node_id), &styles);
                     let font_size = styles.slow_clone_font_size().used_size().px();
                     let key = (format!("{:?}", styles.get_font().font_family), font_size.to_bits(), styles.get_font().font_weight.value().to_bits());
-                    if let Some(known) = SQUARE_FONTS.with(|cache| cache.borrow().get(&key).copied()) {
+                    // (The record is the document's own: a family name means the fonts THIS document
+                    // registered, and says nothing about another document's font of the same name.)
+                    if let Some(known) = doc.square_fonts.get(&key).copied() {
                         return known;
                     }
                     SQUARE_FONT_SHAPINGS.with(|n| n.set(n.get() + 1));
@@ -1294,14 +1294,12 @@ impl LayoutPassState<'_> {
                         layout.width() / scale
                     };
                     let (narrow, wide) = (advance("i"), advance("W"));
+                    drop(font_ctx);
                     let square = font_size > 0.0 && (narrow - wide).abs() < 0.01 && (wide - font_size).abs() < 0.01;
-                    SQUARE_FONTS.with(|cache| {
-                        let mut cache = cache.borrow_mut();
-                        if cache.len() > 64 {
-                            cache.clear();
-                        }
-                        cache.insert(key, square);
-                    });
+                    if doc.square_fonts.len() > 64 {
+                        doc.square_fonts.clear();
+                    }
+                    doc.square_fonts.insert(key, square);
                     square
                 })
             } else {
