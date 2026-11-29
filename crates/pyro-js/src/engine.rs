@@ -1139,8 +1139,13 @@ fn scan_stack_for(from: usize, known: &rustc_hash::FxHashSet<usize>) -> Vec<Stac
     // The chain of frame records (saved frame pointer, return address) from this frame upward.
     let mut chain: Vec<(usize, usize)> = Vec::new();
     let mut record = frame_pointer();
-    while record != 0 && record % 8 == 0 && record + 16 <= high && chain.len() < 512 {
-        // SAFETY: inside the stack, below its base, aligned: a frame record or, where frames keep no
+    // A frame pointer register need not hold a frame pointer (a build without frame pointers keeps any
+    // value there): a record is followed only while it lies inside this thread's stack, at or above this
+    // function's stack pointer and wholly below the stack's base, so no address outside the stack is ever read.
+    let low = stack_pointer(); // this function's own frame: the chain starts in it, below the scan's start
+    let inside = |record: usize| record >= low && record % 8 == 0 && record.checked_add(16).is_some_and(|end| end <= high);
+    while inside(record) && chain.len() < 512 {
+        // SAFETY: inside the stack (checked above), aligned: a frame record or, where frames keep no
         // pointer, some word of the stack (read only; a wrong chain only gives a wrong name).
         let (next, ret) = unsafe { (std::ptr::read_volatile(record as *const usize), std::ptr::read_volatile((record + 8) as *const usize)) };
         chain.push((record, ret));
@@ -1953,6 +1958,9 @@ impl Engine {
     #[inline(never)]
     fn recycle_proof(&self, clean: Option<HeapCounts>) -> Result<(), &'static str> {
         let inner = &self.inner;
+        // (What an earlier proof found says nothing about this one.)
+        inner.refusal_detail.borrow_mut().take();
+        inner.proof_stack_words.set(0);
         let tls = callback_tls();
         if inner.is_shut_down() || !inner.is_current() {
             return Err("not this thread's live engine");

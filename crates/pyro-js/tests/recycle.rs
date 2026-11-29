@@ -351,6 +351,8 @@ fn a_real_survivor_is_refused_with_a_detail() {
     let verdict = engine.recycle(Some(clean));
     assert_eq!(verdict, Err("a global object survived"), "a protected value of a closed realm is a real survivor");
     let detail = engine.take_refusal_detail().expect("a detail");
-    assert!(detail.contains("stack word"), "{detail}");
+    // A real reference, not a stale stack word: the detail must say so (both messages contain "stack word").
+    assert_eq!(engine.last_proof_stack_words(), 0, "{detail}");
+    assert!(detail.contains("no stack word names a realm"), "{detail}");
     drop(held);
 }
