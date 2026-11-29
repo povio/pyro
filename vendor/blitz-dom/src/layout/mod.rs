@@ -898,6 +898,14 @@ impl LayoutPassState<'_> {
         {
             return None;
         }
+        // pyro: `field-sizing: content` makes a list box as tall as its options, whatever `size` or
+        // `multiple` say (CSS UI 4 § 6.2; WPT html/rendering/widgets `field-sizing-select`); but a
+        // `multiple` one of `size=1` stays a single row, as Chromium renders it (WPT
+        // html/semantics/forms/the-select-element `select-multiple-size-1`, a mismatch reftest
+        // against `size=4`).
+        if rows != 1 && style.get_ui().field_sizing == style::values::computed::FieldSizing::Content {
+            return None;
+        }
         let line = |s: &style::properties::ComputedValues| {
             use style::values::computed::font::LineHeight;
             let font_size = s.slow_clone_font_size().used_size().px();
@@ -1182,14 +1190,26 @@ impl LayoutPassState<'_> {
                 }) {
                     return (listbox, 0);
                 }
-                let longest = n
+                let options = n
                     .children
                     .iter()
                     .map(|&c| &self.nodes[c])
-                    .filter(|c| c.data.downcast_element().is_some_and(|e| e.name.local == local_name!("option")))
-                    .map(|c| c.text_content().trim().chars().count())
-                    .max()
-                    .unwrap_or(0);
+                    .filter(|c| c.data.downcast_element().is_some_and(|e| e.name.local == local_name!("option")));
+                // pyro: `field-sizing: content` sizes a drop-down by the label it shows, the
+                // selected option's (the first when none is), not by its longest (CSS UI 4 § 6.2).
+                if !listbox
+                    && n.primary_styles().is_some_and(|styles| {
+                        styles.get_ui().field_sizing == style::values::computed::FieldSizing::Content
+                    })
+                {
+                    let mut options = options.peekable();
+                    let first = options.peek().map(|c| c.text_content().trim().chars().count());
+                    let selected = options
+                        .find(|c| c.data.downcast_element().is_some_and(|e| e.element_state.contains(style_dom::ElementState::CHECKED)))
+                        .map(|c| c.text_content().trim().chars().count());
+                    return (listbox, selected.or(first).unwrap_or(0));
+                }
+                let longest = options.map(|c| c.text_content().trim().chars().count()).max().unwrap_or(0);
                 (listbox, longest)
             })
         };
@@ -1676,8 +1696,39 @@ impl LayoutPassState<'_> {
                                 .and_then(|input| input.editor.try_layout())
                                 .and_then(|layout| layout.lines().next())
                                 .map(|line| *line.metrics());
+                            // pyro: `field-sizing: content` (CSS UI 4 § 6.2) sizes a text field to
+                            // its shaped content, the shown placeholder when the value is empty, at
+                            // least a caret wide; the `size` attribute no longer counts. (Only the
+                            // types that show their text as typed: not the date and time fields.)
+                            let content_text = content_sized
+                                && matches!(
+                                    kind,
+                                    None | Some("text" | "password" | "email" | "tel" | "url" | "search" | "number")
+                                );
+                            let shown = content_text
+                                .then(|| {
+                                    element_data.text_input_data().and_then(|input| match input.shown_placeholder() {
+                                        Some(placeholder) => {
+                                            // (A private copy broken at its own line breaks only: the
+                                            // placeholder the control paints keeps its wrapping.)
+                                            let mut layout = placeholder.layout.clone();
+                                            layout.break_all_lines(None);
+                                            let height = layout
+                                                .lines()
+                                                .next()
+                                                .map_or(layout.height(), |line| line.metrics().line_height);
+                                            Some((layout.width() / scale, height / scale))
+                                        }
+                                        None => input.editor.try_layout().map(|layout| (layout.full_width() / scale, 0.0)),
+                                    })
+                                })
+                                .flatten();
                             let style = node.layout_style();
-                            let contribution_width = compressible_min_content.unwrap_or(width);
+                            let contribution_width = if content_text {
+                                shown.map_or(1.0, |(text_width, _)| text_width.max(1.0))
+                            } else {
+                                compressible_min_content.unwrap_or(width)
+                            };
                             // pyro: as tall as its text's line, which is `normal`
                             // for a line height of no more than the font size.
                             let line_height = line
@@ -1689,6 +1740,15 @@ impl LayoutPassState<'_> {
                                 })
                                 .map(|line| line.line_height / scale)
                                 .or(resolved_line_height);
+                            // pyro: a content-sized field is as tall as the taller of its own line
+                            // and its shown placeholder's (a larger placeholder grows it, a smaller
+                            // one does not: WPT html/rendering/widgets `field-sizing-input-text`).
+                            let line_height = match shown {
+                                Some((_, placeholder_height)) if placeholder_height > 0.0 => {
+                                    Some(line_height.unwrap_or(16.0).max(placeholder_height))
+                                }
+                                _ => line_height,
+                            };
                             let mut output = compute_leaf_layout(
                                 inputs,
                                 &style,
