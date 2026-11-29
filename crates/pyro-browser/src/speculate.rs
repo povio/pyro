@@ -285,15 +285,15 @@ impl Browser {
             if items.is_empty() {
                 return;
             }
-            let (fallback, document_base) = {
+            let (fallback, document_base, document_url) = {
                 let dom = load.dom.borrow();
                 let doc = parser.document();
                 (
                     dom.document_fallback_base_url(doc).unwrap_or_default().to_owned(),
                     dom.document_base_url(doc).unwrap_or_default().to_owned(),
+                    dom.document_url_parsed(doc).ok().flatten().cloned(),
                 )
             };
-            let document_url = url::Url::parse(&load.url).ok();
             // The base URL, parsed once: the document's (its first <base
             // href>, else the fallback) or the one a scanned <base> set.
             let mut base = url::Url::parse(spec.base.as_deref().unwrap_or(&document_base)).ok();
