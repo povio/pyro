@@ -438,3 +438,57 @@ fn an_svg_filter_does_not_apply_to_a_frame_in_a_foreign_object() {
     // A frame of the page's origin is filtered, as before.
     assert_ne!(pixel(&frame("", "filter='url(#f)'", ""), x, y), [0, 0, 0], "a readable frame is filtered");
 }
+
+/// An `<svg>` with a `<foreignObject>` over a frame the embedder may not read has NO SVG filter below
+/// its root, by whichever route one reaches the frame: a `<use>`, `<symbol>` or `<marker>` that
+/// instantiates the object, or an `!important` rule of the `<svg>`'s own `<style>` (usvg lets it beat
+/// the `filter: none` the writer puts in the element's style). A frame of the page's origin is
+/// filtered as before (the control of each case).
+#[test]
+fn no_svg_filter_reaches_an_unreadable_frame_by_use_symbol_marker_or_important() {
+    let frame = |attrs: &str| {
+        format!(
+            "<foreignObject width='100' height='100'><div xmlns='http://www.w3.org/1999/xhtml'>\
+               <iframe {attrs} srcdoc=\"&lt;body style='margin:0'&gt;&lt;div style='width:20px;height:20px;background:#000'&gt;&lt;/div&gt;\" \
+                style='display:block;border:0;width:100px;height:100px'></iframe></div></foreignObject>"
+        )
+    };
+    let page = |style: &str, body: String| {
+        render(&format!(
+            "<svg width='200' height='120' style='display:block'>{style}\
+               <filter id='f'><feGaussianBlur stdDeviation='5'/></filter>{body}</svg>"
+        ))
+    };
+    // A point on the black square's right edge: black when sharp, mid grey when blurred.
+    let (x, y) = (19, 10);
+    let cases: [(&str, Box<dyn Fn(&str) -> RgbaImage>); 4] = [
+        ("use", Box::new(|a| page("", format!("<defs><g id='gg'>{}</g></defs><use href='#gg' filter='url(#f)'/>", frame(a))))),
+        ("symbol", Box::new(|a| page("", format!("<symbol id='ss'>{}</symbol><use href='#ss' filter='url(#f)'/>", frame(a))))),
+        (
+            "marker",
+            Box::new(|a| {
+                page(
+                    "",
+                    format!(
+                        "<marker id='mm' markerWidth='100' markerHeight='100' markerUnits='userSpaceOnUse' refX='0' refY='0'>{}</marker>\
+                         <path d='M 0 0 L 1 0' stroke='none' marker-end='url(#mm)' filter='url(#f)'/>",
+                        frame(a)
+                    ),
+                )
+            }),
+        ),
+        (
+            "important",
+            Box::new(|a| page("<style>g { filter: url(#f) !important }</style>", format!("<g>{}</g>", frame(a)))),
+        ),
+    ];
+    for (name, draw) in &cases {
+        let sharp = pixel(&draw("sandbox"), x, y);
+        assert!(sharp == [0, 0, 0] || sharp == [255, 255, 255], "{name}: the sandboxed frame is not filtered: {sharp:?}");
+        let control = draw("");
+        let seen = pixel(&control, x, y);
+        // (A same-origin frame is blurred where it is drawn at all: a shape the renderer does not
+        // draw a foreignObject for gives white, which the sandboxed case then shares.)
+        assert!(seen != [0, 0, 0], "{name}: a readable frame keeps the filter: {seen:?}");
+    }
+}

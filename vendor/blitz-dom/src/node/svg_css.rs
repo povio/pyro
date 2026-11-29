@@ -274,22 +274,22 @@ pub(crate) fn svg_source(root: &Node) -> String {
 }
 
 thread_local! {
-    /// pyro (SECURITY): the elements whose SVG `filter` is left out of the source being written
+    /// pyro (SECURITY): the source being written has no SVG `filter` below its root
     /// ([`svg_source_without_filters`]).
-    static UNFILTERED: std::cell::RefCell<std::collections::HashSet<NodeId>> = std::cell::RefCell::new(std::collections::HashSet::new());
+    static NO_FILTERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// pyro (SECURITY): [`svg_source_for_viewport`] with the `filter` (attribute, style and sheet) of
-/// the elements `unfiltered` written as `none`: a `<foreignObject>` holding a frame the embedder
-/// may not read, and its ancestors, which a filter graph would otherwise read the frame through.
-pub(crate) fn svg_source_without_filters(
-    root: &Node,
-    viewport: Option<(f64, f64)>,
-    unfiltered: &std::collections::HashSet<NodeId>,
-) -> (String, bool) {
-    let old = UNFILTERED.with(|set| set.replace(unfiltered.clone()));
+/// pyro (SECURITY): [`svg_source_for_viewport`] with no SVG `filter` anywhere below the root, for an
+/// `<svg>` with a `<foreignObject>` holding a frame the embedder may not read (a filter graph would
+/// read the frame's pixels through an ancestor of it, or a `<use>`, `<symbol>` or `<marker>`
+/// instantiating it, or an `!important` rule of the `<svg>`'s own `<style>`, which usvg lets beat any
+/// `filter` the writer puts in the `style` attribute). Every non-root element is written with
+/// `filter: none` (its attribute left out), and the text of the `<svg>`'s `<style>` elements is left
+/// out: the page's cascade (those rules included) is already written into the elements' `style`.
+pub(crate) fn svg_source_without_filters(root: &Node, viewport: Option<(f64, f64)>) -> (String, bool) {
+    let old = NO_FILTERS.with(|flag| flag.replace(true));
     let source = svg_source_for_viewport(root, viewport);
-    let _ = UNFILTERED.with(|set| set.replace(old));
+    NO_FILTERS.with(|flag| flag.set(old));
     source
 }
 
@@ -1070,6 +1070,16 @@ impl<'a> Writer<'a> {
     fn write_node(&mut self, node: &Node, nesting: usize) {
         match &node.data {
             NodeData::Text(data) => {
+                // pyro (SECURITY): no style sheet text in a source without filters
+                // (`svg_source_without_filters`): a rule's `!important` filter would beat the writer's.
+                if NO_FILTERS.with(|flag| flag.get())
+                    && node
+                        .parent
+                        .and_then(|parent| node.tree()[parent].element_data())
+                        .is_some_and(|parent| parent.name.ns == ns!(svg) && &*parent.name.local == "style")
+                {
+                    return;
+                }
                 // pyro: selected text in its `::selection` paint (`inline_svg_with_selection`).
                 let selected = SELECTED_SVG_TEXT.with(|cell| cell.borrow().get(&node.id).cloned());
                 // pyro: a `::selection` shadow's copy: the text outside the selection unpainted.
@@ -1401,10 +1411,9 @@ impl<'a> Writer<'a> {
         // takes the fallback then.
         let mut invalid_server = false;
         if is_svg && !is_root {
-            // pyro (SECURITY): no filter on a `<foreignObject>` holding an unreadable frame or on its
-            // ancestors (`svg_source_without_filters`); `filter: none` in the style wins over the
-            // attribute and the sheets, as the other filter rewrites do.
-            if UNFILTERED.with(|set| set.borrow().contains(&node.id)) {
+            // pyro (SECURITY): no filter below the root (`svg_source_without_filters`); `filter: none`
+            // in the style wins over the attribute, as the other filter rewrites do.
+            if NO_FILTERS.with(|flag| flag.get()) {
                 rewrites.retain(|r| r.name != "filter");
                 rewrites.push(Rewrite { name: "filter", value: None, in_style: true });
             }

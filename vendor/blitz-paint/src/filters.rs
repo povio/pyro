@@ -74,26 +74,15 @@ pub(crate) fn holds_unreadable_frame(dom: &BaseDocument, node_id: blitz_dom::Nod
     })
 }
 
-/// The SVG elements of the inline `<svg>` `svg_id` (its `<foreignObject>`s holding an unreadable
-/// frame and their ancestors below the `<svg>`) that an SVG `filter` must not apply to: a filter on
-/// one of them is a usvg group filter (not a CSS box's: [`applicable_filters`]) that would read the
-/// frame's pixels. The `<svg>` is then drawn from a source without those filters
-/// (`BaseDocument::inline_svg_unfiltered`), as Chromium draws such a frame sharp. Empty without
-/// such a `<foreignObject>`.
+/// Whether a `<foreignObject>` of the inline `<svg>` `svg_id` holds an unreadable frame. An SVG
+/// `filter` below the `<svg>` is a usvg group filter (not a CSS box's: [`applicable_filters`]), and
+/// one can reach the object by any route: an ancestor of it, or a `<use>`, `<symbol>` or `<marker>`
+/// that instantiates it, or an `!important` rule of the `<svg>`'s own `<style>`. So such an `<svg>`
+/// is drawn from a source with NO SVG filter below its root (`BaseDocument::inline_svg_unfiltered`),
+/// as Chromium draws the frame sharp (a foreignObject through `<use>` it draws not at all).
 #[cfg(feature = "svg")]
-pub(crate) fn unfiltered_svg_nodes(dom: &BaseDocument, svg_id: blitz_dom::NodeId) -> std::collections::HashSet<blitz_dom::NodeId> {
-    let mut nodes = std::collections::HashSet::new();
-    for &object in dom.svg_foreign_object_nodes(svg_id) {
-        if !holds_unreadable_frame(dom, object) {
-            continue;
-        }
-        let mut id = Some(object);
-        while let Some(current) = id.filter(|&current| current != svg_id) {
-            nodes.insert(current);
-            id = dom.get_node(current).and_then(|node| node.parent);
-        }
-    }
-    nodes
+pub(crate) fn svg_holds_unreadable_frame(dom: &BaseDocument, svg_id: blitz_dom::NodeId) -> bool {
+    dom.svg_foreign_object_nodes(svg_id).iter().any(|&object| holds_unreadable_frame(dom, object))
 }
 
 /// Whether the frame element `frame_id` of `dom` shows a document that is not the origin of `dom`

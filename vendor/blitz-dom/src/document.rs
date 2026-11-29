@@ -680,6 +680,8 @@ pub struct BaseDocument {
     /// the size and the parse.
     #[cfg(feature = "svg")]
     pub(crate) viewport_svgs: RefCell<HashMap<NodeId, ((u32, u32), Option<Arc<crate::node::SvgImageData>>)>>,
+    /// pyro (SECURITY): the same for [`BaseDocument::inline_svg_unfiltered`].
+    pub(crate) unfiltered_svgs: RefCell<HashMap<NodeId, ((u32, u32), Option<Arc<crate::node::SvgImageData>>)>>,
     pub(crate) has_svg_image_documents: bool,
     /// A resolve ran since the paint tree was last built: `ensure_paint_tree`
     /// rebuilds the nodes flagged `PAINT_TREE_DIRTY` before the next paint or
@@ -1112,6 +1114,7 @@ impl BaseDocument {
             svg_image_documents: HashMap::new(),
             #[cfg(feature = "svg")]
             viewport_svgs: RefCell::new(HashMap::new()),
+            unfiltered_svgs: RefCell::new(HashMap::new()),
             has_svg_image_documents: false,
             paint_tree_dirty: true,
             hit_overflow_dirty: true,
@@ -4261,28 +4264,31 @@ impl BaseDocument {
         self.svg_foreign_objects.get(&svg).map_or(&[], |objects| &objects[..])
     }
 
-    /// pyro (SECURITY): the inline `<svg>` `node_id` serialized again for a content box of `width` x
-    /// `height` CSS px without the `filter` of the elements `unfiltered` (a `<foreignObject>` that
-    /// holds a frame the embedder may not read, and its ancestors: blitz-paint
-    /// `filters::unfiltered_svg_nodes`). Not kept (the frame may navigate): `None` when the source
-    /// does not parse.
+    /// pyro (SECURITY): the inline `<svg>` `node_id` serialized for a content box of `width` x
+    /// `height` CSS px with NO SVG `filter` below its root (attribute, style or `<style>` rule), for
+    /// an `<svg>` with a `<foreignObject>` holding a frame the embedder may not read (blitz-paint
+    /// `filters::svg_holds_unreadable_frame`). Kept until the `<svg>` is built again (as
+    /// [`Self::inline_svg_at_viewport`]'s); whether to use it is asked at each paint. `None` when the
+    /// source does not parse.
     #[cfg(feature = "svg")]
-    pub fn inline_svg_unfiltered(
-        &self,
-        node_id: NodeId,
-        width: f32,
-        height: f32,
-        unfiltered: &std::collections::HashSet<NodeId>,
-    ) -> Option<Arc<crate::node::SvgImageData>> {
+    pub fn inline_svg_unfiltered(&self, node_id: NodeId, width: f32, height: f32) -> Option<Arc<crate::node::SvgImageData>> {
+        let key = ((width * 64.0).round() as u32, (height * 64.0).round() as u32);
+        if let Some((size, svg)) = self.unfiltered_svgs.borrow().get(&node_id) {
+            if *size == key {
+                return svg.clone();
+            }
+        }
         let node = self.get_node(node_id)?;
-        let (source, _) = node.svg_source_without_filters(Some((width as f64, height as f64)), unfiltered);
+        let (source, _) = node.svg_source_without_filters(Some((width as f64, height as f64)));
         let source = self.with_cross_svg_references(self.with_svg_sprites(source));
-        crate::util::parse_svg_resources(source.as_bytes(), Some(&self.svg_images_for_paint()), &self.raster_budget).ok().map(|mut svg| {
+        let svg = crate::util::parse_svg_resources(source.as_bytes(), Some(&self.svg_images_for_paint()), &self.raster_budget).ok().map(|mut svg| {
             if svg.intrinsic_dimensions.view_box.is_none() {
                 svg.inline_source = crate::util::SvgSource::copy(&source, &self.raster_budget);
             }
             Arc::new(svg)
-        })
+        });
+        self.unfiltered_svgs.borrow_mut().insert(node_id, (key, svg.clone()));
+        svg
     }
 
     /// pyro: HTML-in-Canvas privacy: an inline `<svg>` painted for a canvas a page can read back
