@@ -238,3 +238,28 @@ fn a_documents_load_and_page_transition_events_have_it_as_target() {
         assert_eq!(seen(&t, label), want, "{label}");
     }
 }
+
+/// SVG 2 "svg element load event" (what headless Chrome does): an outermost `<svg>`'s `load` is
+/// fired at the element, non-bubbling, after readyState "complete" and before the window's `load`;
+/// an `<svg>` a script inserts after that gets none. WPT svg/animations/switch-animation-01 and 11
+/// more reftests wait for `<svg onload>` to run.
+#[test]
+fn an_outermost_svg_load_precedes_the_window_load() {
+    let html = "<body><script>window.order = [];\
+        addEventListener('load', () => order.push('window'));\
+        document.addEventListener('DOMContentLoaded', () => order.push('dcl'));</script>\
+        <svg id=a onload=\"order.push('a:' + event.type + ':' + event.bubbles + ':' + event.target.id + ':' + document.readyState)\"></svg>\
+        <svg id=b></svg>\
+        <script>b.addEventListener('load', () => order.push('b'));</script></body>";
+    let (mut t, page, _loader) = load(html);
+    assert_eq!(eval(&t, page, "order.join()"), "dcl,a:load:false:a:complete,b,window");
+    // One inserted after `load` fires nothing.
+    eval(
+        &t,
+        page,
+        "order = []; var s = document.createElementNS('http://www.w3.org/2000/svg', 'svg'); \
+         s.setAttribute('onload', \"order.push('late')\"); document.body.append(s);",
+    );
+    settle(&mut t);
+    assert_eq!(eval(&t, page, "order.join()"), "");
+}
