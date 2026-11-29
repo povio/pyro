@@ -45,8 +45,12 @@ const DEFAULT_READ: usize = 64 * 1024;
 /// Keys of streams the peer opened start here, above every key an owner allocates.
 const INCOMING_KEYS: u64 = 1 << 40;
 /// Sessions a context (one I/O thread) holds at once. Each has a UDP socket and a QUIC connection, so a page that
-/// opens them in a loop would otherwise run the browser process out of file descriptors.
-const MAX_SESSIONS: usize = 256;
+/// opens them in a loop would otherwise run the browser process out of file descriptors. A session counts until its
+/// socket is closed ([`release`]), which for a connection that was closed is the end of QUIC's closing period (three
+/// probe timeouts, longer when the peer asked for a long ack delay), not the moment the page called `close()`.
+const MAX_SESSIONS: usize = 64;
+/// Informational (1xx) HEADERS frames accepted before the final response.
+const MAX_INFORMATIONAL: usize = 8;
 /// Streams (open, or waiting for stream credit) of one session; the peer's own limit on streams it may open is 1024
 /// per direction.
 const MAX_STREAMS: usize = 16 * 1024;
@@ -325,6 +329,8 @@ struct Shared {
     /// Our control and QPACK streams, open for the connection's life. Cleared when the session ends: they hold the
     /// connection, which holds the UDP socket.
     parked_send: RefCell<Vec<quinn::SendStream>>,
+    /// The session's endpoint, which owns its UDP socket (see [`release`]).
+    endpoint: RefCell<Option<quinn::Endpoint>>,
     /// The connection from the moment it exists, so a session that fails or is abandoned can close it (the accept
     /// tasks hold clones, which would otherwise keep it open until the idle timeout).
     conn: RefCell<Option<quinn::Connection>>,
@@ -347,7 +353,7 @@ impl Io {
     pub(crate) async fn webtransport(self: Rc<Self>, start: Start) {
         let Start { req, mut rx, sink, conn: slot } = start;
         let emit = Emit(Rc::new(RefCell::new(sink)));
-        let Some(_live) = LiveSession::enter() else {
+        let Some(live) = LiveSession::enter() else {
             emit.send(WtEvent::Failed("net::ERR_INSUFFICIENT_RESOURCES: too many WebTransport sessions".into()));
             return;
         };
@@ -360,25 +366,29 @@ impl Io {
             settings: RefCell::new(None),
             parked: RefCell::default(),
             parked_send: RefCell::default(),
+            endpoint: RefCell::default(),
             conn: RefCell::default(),
         });
         // Setup runs against the owner's commands only to notice that the owner is gone or closed the session.
         let setup = tokio::time::timeout(SETUP_TIMEOUT, self.setup(&req, &shared));
         let established = tokio::select! {
-            r = setup => match r {
+            r = setup => Some(match r {
                 Ok(r) => r,
                 Err(_) => Err("the session was not established in time".to_owned()),
-            },
-            () = owner_left(&mut rx) => {
-                shared.teardown();
-                return;
-            }
+            }),
+            () = owner_left(&mut rx) => None,
         };
-        let (endpoint, conn, session, mut capsules, response) = match established {
+        let Some(established) = established else {
+            shared.teardown();
+            release(live, &shared);
+            return;
+        };
+        let (conn, session, mut capsules, response) = match established {
             Ok(v) => v,
             Err(message) => {
                 shared.teardown();
                 emit.send(WtEvent::Failed(message));
+                release(live, &shared);
                 return;
             }
         };
@@ -392,18 +402,17 @@ impl Io {
         slot.lock().unwrap_or_else(|e| e.into_inner()).take();
         // Every stream task ends (its channel closes), and nothing keeps the connection or the socket alive.
         shared.teardown();
-        let _ = tokio::time::timeout(Duration::from_millis(500), endpoint.wait_idle()).await;
+        release(live, &shared);
     }
 
-    /// QUIC, the HTTP/3 control streams and the CONNECT exchange. Returns the endpoint (it must outlive the
-    /// connection), the connection, the session stream's send half, the capsule events of its receive half, and
+    /// QUIC, the HTTP/3 control streams and the CONNECT exchange. Returns the connection, the session stream's send half, the capsule events of its receive half, and
     /// the negotiated protocol and response headers.
     #[allow(clippy::type_complexity)]
     async fn setup(
         &self,
         req: &WebTransportRequest,
         shared: &Rc<Shared>,
-    ) -> Result<(quinn::Endpoint, quinn::Connection, SessionStream, mpsc::UnboundedReceiver<CapsuleEvent>, (String, Vec<(String, String)>)), String>
+    ) -> Result<(quinn::Connection, SessionStream, mpsc::UnboundedReceiver<CapsuleEvent>, (String, Vec<(String, String)>)), String>
     {
         let host = req.url.host_str().ok_or("the URL has no host")?.trim_matches(['[', ']']).to_owned();
         let port = req.url.port_or_known_default().unwrap_or(443);
@@ -428,6 +437,7 @@ impl Io {
         config.transport_config(Arc::new(transport_config()));
         let bind: SocketAddr = if addr.is_ipv4() { ([0, 0, 0, 0], 0).into() } else { ([0u16; 8], 0).into() };
         let endpoint = quinn::Endpoint::client(bind).map_err(|e| format!("net::ERR_FAILED: {e}"))?;
+        *shared.endpoint.borrow_mut() = Some(endpoint.clone());
         // The certificate is checked for the host the URL names, whatever address the embedder mapped it to.
         let conn = endpoint
             .connect_with(config, addr, &host)
@@ -495,6 +505,7 @@ impl Io {
 
         // The response: the first HEADERS frame (frames of unknown types are skipped).
         let mut frames = FrameReader::default();
+        let mut informational_seen = 0;
         let fields = loop {
             let chunk = recv
                 .read_chunk(DEFAULT_READ, true)
@@ -510,6 +521,11 @@ impl Io {
                     if !informational {
                         found = Some(fields);
                         break;
+                    }
+                    // Each 1xx HEADERS frame is decoded in full: a server cannot make the dialer read them for ever.
+                    informational_seen += 1;
+                    if informational_seen > MAX_INFORMATIONAL {
+                        return Err("net::ERR_QUIC_PROTOCOL_ERROR: too many informational responses".into());
                     }
                 } else if typ == h3wt::FRAME_DATA {
                     return Err("net::ERR_QUIC_PROTOCOL_ERROR: DATA before the response".into());
@@ -551,7 +567,7 @@ impl Io {
         // The rest of the session stream is capsules.
         let (capsule_tx, capsule_rx) = mpsc::unbounded_channel();
         tokio::task::spawn_local(read_capsules(recv, frames, capsule_tx));
-        Ok((endpoint, conn, SessionStream { send, session_id }, capsule_rx, (protocol, headers)))
+        Ok((conn, SessionStream { send, session_id }, capsule_rx, (protocol, headers)))
     }
 
     /// The TLS configuration of a session: QUIC needs TLS 1.3 and ALPN `h3`.
@@ -607,11 +623,26 @@ async fn owner_left(rx: &mut mpsc::UnboundedReceiver<Command>) {
     }
 }
 
+/// Addresses that are not a host: multicast (224.0.0.0/4, ff00::/8: `https://224.0.0.251:5353/` would send to every
+/// mDNS listener), the unspecified address (0.0.0.0, `::`, which connects to this machine on some systems) and the
+/// IPv4 broadcast address, also in their IPv4-mapped IPv6 form. Private, loopback and link-local ranges stay allowed:
+/// that is the same policy as fetch and WebSocket, not a rule of this transport.
+fn forbidden_destination(ip: IpAddr) -> bool {
+    let ip = match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        v4 => v4,
+    };
+    ip.is_multicast() || ip.is_unspecified() || matches!(ip, IpAddr::V4(v4) if v4.is_broadcast())
+}
+
 async fn resolve(host: &str, port: u16) -> std::io::Result<SocketAddr> {
     if let Ok(ip) = host.parse::<IpAddr>() {
+        if forbidden_destination(ip) {
+            return Err(std::io::Error::other("destination address not allowed"));
+        }
         return Ok(SocketAddr::new(ip, port));
     }
-    let mut all: Vec<SocketAddr> = tokio::net::lookup_host((host, port)).await?.collect();
+    let mut all: Vec<SocketAddr> = tokio::net::lookup_host((host, port)).await?.filter(|a| !forbidden_destination(a.ip())).collect();
     // The first IPv4 address when there is one: the QUIC socket is bound for one family.
     all.sort_by_key(|a| !a.is_ipv4());
     all.into_iter().next().ok_or_else(|| std::io::Error::other("no address"))
@@ -823,6 +854,25 @@ fn handle(conn: &quinn::Connection, shared: &Rc<Shared>, cmd: Command) {
         }
         Command::Close(..) => {}
     }
+}
+
+/// Ends the session's claim on [`MAX_SESSIONS`] once its UDP socket is closed. The connection was closed by
+/// `teardown`, but quinn keeps it (and the endpoint's socket) until the closing period is over: three probe timeouts,
+/// which with a peer-chosen `max_ack_delay` can be most of a minute. Releasing at `close()` would let a page that
+/// creates and closes sessions in a loop pile up sockets without bound; here the slot is freed after
+/// `Endpoint::wait_idle` (no timeout: quinn ends it by itself) and the endpoint's driver task, which owns the socket,
+/// has had a turn to finish after the last handle was dropped.
+fn release(live: LiveSession, shared: &Shared) {
+    let endpoint = shared.endpoint.borrow_mut().take();
+    tokio::task::spawn_local(async move {
+        if let Some(endpoint) = endpoint {
+            endpoint.wait_idle().await;
+            drop(endpoint);
+            tokio::task::yield_now().await;
+            tokio::task::yield_now().await;
+        }
+        drop(live);
+    });
 }
 
 /// Starts [`open_stream`], unless the session already has [`MAX_STREAMS`] streams and opens in flight: a page cannot
@@ -1339,6 +1389,17 @@ mod tests {
         assert!(LiveSession::enter().is_none());
         drop(held);
         assert!(LiveSession::enter().is_some());
+    }
+
+    #[test]
+    fn multicast_broadcast_and_unspecified_are_not_destinations() {
+        for bad in ["224.0.0.251", "239.255.255.250", "0.0.0.0", "255.255.255.255", "::", "ff02::fb", "::ffff:224.0.0.251", "::ffff:0.0.0.0"] {
+            assert!(forbidden_destination(bad.parse().unwrap()), "{bad}");
+        }
+        // Private-network policy is not this transport's to decide.
+        for ok in ["127.0.0.1", "10.0.0.1", "169.254.169.254", "192.168.1.1", "::1", "fe80::1", "93.184.216.34", "2606:4700::1111"] {
+            assert!(!forbidden_destination(ok.parse().unwrap()), "{ok}");
+        }
     }
 
     #[test]

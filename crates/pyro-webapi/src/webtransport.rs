@@ -248,10 +248,12 @@ fn deliver(key: u64, event: WtEvent) {
             let headers = s.wrap::<crate::headers::Headers>(list, None)?;
             Ok([s.string(&protocol), headers.value(), s.undefined(), s.undefined()])
         }),
-        WtEvent::Failed(message) => {
+        WtEvent::Failed(_detail) => {
             SESSIONS.with(|sessions| sessions.borrow_mut().remove(&key));
             session.handle.borrow_mut().take();
-            call_deliver(&session, "failed", |s| Ok([s.string(&message), s.undefined(), s.undefined(), s.undefined()]));
+            // One message for every way a session fails, as Chrome gives: the transport's own text (a TLS alert, a
+            // failed lookup, a refused port) would tell a page what a host it must not see is running.
+            call_deliver(&session, "failed", |s| Ok([s.string("Opening handshake failed."), s.undefined(), s.undefined(), s.undefined()]));
         }
         WtEvent::Incoming { id, bidi } => {
             call_deliver(&session, "incoming", |s| Ok([s.number(id as f64), s.boolean(bidi), s.undefined(), s.undefined()]))

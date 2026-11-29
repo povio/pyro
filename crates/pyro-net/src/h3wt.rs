@@ -37,6 +37,12 @@ const CAPSULE_DRAIN_SESSION: u64 = 0x78ae;
 
 /// The largest frame or capsule payload read (a HEADERS frame is far smaller; a peer cannot make us buffer more).
 pub const MAX_FRAME: u64 = 1 << 20;
+/// A received field section may hold this many fields, and (RFC 9114 4.2.2: name + value + 32 each) this many bytes;
+/// the client says so in SETTINGS_MAX_FIELD_SECTION_SIZE. A hostile server's HEADERS frame (up to [`MAX_FRAME`]
+/// bytes of one-byte indexed lines) otherwise decodes to over a hundred MB of strings.
+pub const MAX_FIELDS: usize = 128;
+pub const MAX_FIELD_SECTION: usize = 64 * 1024;
+const SETTING_MAX_FIELD_SECTION_SIZE: u64 = 0x06;
 
 /// Appends the QUIC variable-length integer (RFC 9000 16).
 pub fn put_varint(out: &mut Vec<u8>, v: u64) {
@@ -96,6 +102,7 @@ pub fn control_stream_start() -> Vec<u8> {
     for (id, value) in [
         (SETTING_QPACK_MAX_TABLE_CAPACITY, 0),
         (SETTING_QPACK_BLOCKED_STREAMS, 0),
+        (SETTING_MAX_FIELD_SECTION_SIZE, MAX_FIELD_SECTION as u64),
         (SETTING_H3_DATAGRAM, 1),
         (SETTING_H3_DATAGRAM_DRAFT04, 1),
         // Draft-07 and later: the client's WebTransport enable is a non-zero WT_MAX_SESSIONS (it accepts no sessions).
@@ -162,33 +169,41 @@ impl PeerSettings {
 #[derive(Default)]
 pub struct FrameReader {
     buf: Vec<u8>,
+    /// Bytes of `buf` already returned. They are dropped once per [`FrameReader::push`], not once per frame: a peer
+    /// that sends 32,768 empty frames in one chunk would otherwise cost 32,768 moves of the rest of the buffer.
+    pos: usize,
 }
 
 impl FrameReader {
     pub fn push(&mut self, bytes: &[u8]) {
+        if self.pos > 0 {
+            self.buf.drain(..self.pos);
+            self.pos = 0;
+        }
         self.buf.extend_from_slice(bytes);
     }
 
     /// The next complete frame (type, payload); `Ok(None)` when more bytes are needed, `Err` for a frame over
     /// [`MAX_FRAME`].
     pub fn next(&mut self) -> Result<Option<(u64, Vec<u8>)>, ()> {
-        let Some((typ, a)) = get_varint(&self.buf) else { return Ok(None) };
-        let Some((len, b)) = get_varint(&self.buf[a..]) else { return Ok(None) };
+        let data = &self.buf[self.pos..];
+        let Some((typ, a)) = get_varint(data) else { return Ok(None) };
+        let Some((len, b)) = get_varint(&data[a..]) else { return Ok(None) };
         if len > MAX_FRAME {
             return Err(());
         }
         let end = a + b + len as usize;
-        if self.buf.len() < end {
+        if data.len() < end {
             return Ok(None);
         }
-        let payload = self.buf[a + b..end].to_vec();
-        self.buf.drain(..end);
+        let payload = data[a + b..end].to_vec();
+        self.pos += end;
         Ok(Some((typ, payload)))
     }
 
     /// Bytes held that are not a whole frame.
     pub fn pending(&self) -> usize {
-        self.buf.len()
+        self.buf.len() - self.pos
     }
 }
 
@@ -270,7 +285,16 @@ pub fn decode_fields(buf: &[u8]) -> Result<Vec<(String, String)>, FieldError> {
     let mut rest = &buf[n..];
     let (_, n) = get_prefix_int(rest, 7).ok_or(FieldError("truncated prefix"))?;
     rest = &rest[n..];
-    let mut out = Vec::new();
+    let mut out: Vec<(String, String)> = Vec::new();
+    // RFC 9114 4.2.2 size of the fields so far, checked before each field is copied.
+    let mut size = 0usize;
+    let mut admit = |out_len: usize, name: usize, value: usize| -> Result<(), FieldError> {
+        size = size.saturating_add(name + value + 32);
+        if out_len >= MAX_FIELDS || size > MAX_FIELD_SECTION {
+            return Err(FieldError("field section too large"));
+        }
+        Ok(())
+    };
     while let Some(&first) = rest.first() {
         if first & 0x80 != 0 {
             // Indexed field line: static only.
@@ -280,6 +304,7 @@ pub fn decode_fields(buf: &[u8]) -> Result<Vec<(String, String)>, FieldError> {
             let (index, n) = get_prefix_int(rest, 6).ok_or(FieldError("truncated field"))?;
             rest = &rest[n..];
             let (name, value) = static_entry(index)?;
+            admit(out.len(), name.len(), value.len())?;
             out.push((name.to_owned(), value.to_owned()));
         } else if first & 0x40 != 0 {
             // Literal with name reference.
@@ -291,6 +316,7 @@ pub fn decode_fields(buf: &[u8]) -> Result<Vec<(String, String)>, FieldError> {
             let (name, _) = static_entry(index)?;
             let (value, n) = decode_string(rest, 7)?;
             rest = &rest[n..];
+            admit(out.len(), name.len(), value.len())?;
             out.push((name.to_owned(), String::from_utf8_lossy(&value).into_owned()));
         } else if first & 0x20 != 0 {
             // Literal with literal name.
@@ -298,6 +324,7 @@ pub fn decode_fields(buf: &[u8]) -> Result<Vec<(String, String)>, FieldError> {
             rest = &rest[n..];
             let (value, n) = decode_string(rest, 7)?;
             rest = &rest[n..];
+            admit(out.len(), name.len(), value.len())?;
             out.push((
                 String::from_utf8_lossy(&name).to_ascii_lowercase(),
                 String::from_utf8_lossy(&value).into_owned(),
@@ -316,7 +343,7 @@ fn decode_string(buf: &[u8], prefix: u32) -> Result<(Vec<u8>, usize), FieldError
     let huffman = first & (1 << prefix) != 0;
     let (len, n) = get_prefix_int(buf, prefix).ok_or(FieldError("truncated string"))?;
     let len = usize::try_from(len).map_err(|_| FieldError("string too long"))?;
-    if len > MAX_FRAME as usize || buf.len() < n + len {
+    if len > MAX_FIELD_SECTION || buf.len() < n + len {
         return Err(FieldError("truncated string"));
     }
     let raw = &buf[n..n + len];
@@ -413,26 +440,33 @@ pub fn close_capsule_frame(code: u32, reason: &str) -> Vec<u8> {
 #[derive(Default)]
 pub struct CapsuleReader {
     buf: Vec<u8>,
+    /// As [`FrameReader`]: consumed bytes are dropped once per push.
+    pos: usize,
 }
 
 impl CapsuleReader {
     pub fn push(&mut self, data: &[u8]) {
+        if self.pos > 0 {
+            self.buf.drain(..self.pos);
+            self.pos = 0;
+        }
         self.buf.extend_from_slice(data);
     }
 
     /// The next complete capsule; `Err` for a malformed or oversized one (the session is then failed).
     pub fn next(&mut self) -> Result<Option<Capsule>, ()> {
-        let Some((typ, a)) = get_varint(&self.buf) else { return Ok(None) };
-        let Some((len, b)) = get_varint(&self.buf[a..]) else { return Ok(None) };
+        let data = &self.buf[self.pos..];
+        let Some((typ, a)) = get_varint(data) else { return Ok(None) };
+        let Some((len, b)) = get_varint(&data[a..]) else { return Ok(None) };
         if len > MAX_FRAME {
             return Err(());
         }
         let end = a + b + len as usize;
-        if self.buf.len() < end {
+        if data.len() < end {
             return Ok(None);
         }
-        let payload = self.buf[a + b..end].to_vec();
-        self.buf.drain(..end);
+        let payload = data[a + b..end].to_vec();
+        self.pos += end;
         Ok(Some(match typ {
             CAPSULE_CLOSE_SESSION => {
                 if payload.len() < 4 || payload.len() > 4 + 1024 {
@@ -449,7 +483,7 @@ impl CapsuleReader {
     }
 
     pub fn pending(&self) -> usize {
-        self.buf.len()
+        self.buf.len() - self.pos
     }
 }
 
@@ -726,6 +760,82 @@ mod tests {
         let mut reader = FrameReader::default();
         reader.push(&huge);
         assert!(reader.next().is_err());
+    }
+
+    #[test]
+    fn a_hostile_field_section_is_refused_without_being_decoded() {
+        // 1 MiB of one-byte indexed lines (static index 1 = ":path /"): 128 fields are the most that are admitted.
+        let mut bomb = vec![0, 0];
+        bomb.extend(std::iter::repeat(0xC1).take(MAX_FRAME as usize));
+        assert_eq!(decode_fields(&bomb), Err(FieldError("field section too large")));
+        // The fields of a normal response fit.
+        let mut ok = vec![0, 0];
+        ok.extend(std::iter::repeat(0xC1).take(MAX_FIELDS));
+        assert_eq!(decode_fields(&ok).unwrap().len(), MAX_FIELDS);
+        // One literal value over the byte budget.
+        let mut big = vec![0, 0];
+        put_prefix_int(&mut big, 0x20, 3, 1);
+        big.push(b'a');
+        put_prefix_int(&mut big, 0, 7, MAX_FIELD_SECTION as u64);
+        big.extend(std::iter::repeat(b'v').take(MAX_FIELD_SECTION));
+        assert_eq!(decode_fields(&big), Err(FieldError("field section too large")));
+    }
+
+    #[test]
+    fn our_settings_limit_the_field_section() {
+        let bytes = control_stream_start();
+        let (_, n) = get_varint(&bytes).unwrap();
+        let mut reader = FrameReader::default();
+        reader.push(&bytes[n..]);
+        let (_, payload) = reader.next().unwrap().unwrap();
+        let mut rest = &payload[..];
+        let mut found = None;
+        while !rest.is_empty() {
+            let (id, a) = get_varint(rest).unwrap();
+            let (value, b) = get_varint(&rest[a..]).unwrap();
+            rest = &rest[a + b..];
+            if id == SETTING_MAX_FIELD_SECTION_SIZE {
+                found = Some(value);
+            }
+        }
+        assert_eq!(found, Some(MAX_FIELD_SECTION as u64));
+    }
+
+    #[test]
+    fn tiny_frames_are_read_in_linear_time() {
+        // 32,768 empty DATA frames in one chunk: the read position moves, the buffer is not shifted per frame.
+        let mut chunk = Vec::new();
+        for _ in 0..32_768 {
+            put_frame(&mut chunk, FRAME_DATA, &[]);
+        }
+        let mut reader = FrameReader::default();
+        reader.push(&chunk);
+        let mut n = 0;
+        while let Some((typ, payload)) = reader.next().unwrap() {
+            assert_eq!((typ, payload.len()), (FRAME_DATA, 0));
+            n += 1;
+        }
+        assert_eq!((n, reader.pending()), (32_768, 0));
+        // Partial data after consumed frames survives the compaction of the next push.
+        let mut part = Vec::new();
+        put_frame(&mut part, FRAME_DATA, b"abc");
+        reader.push(&part[..3]);
+        assert_eq!(reader.next().unwrap(), None);
+        reader.push(&part[3..]);
+        assert_eq!(reader.next().unwrap(), Some((FRAME_DATA, b"abc".to_vec())));
+        let mut capsules = CapsuleReader::default();
+        let mut caps = Vec::new();
+        for _ in 0..32_768 {
+            put_varint(&mut caps, 0x21);
+            put_varint(&mut caps, 0);
+        }
+        capsules.push(&caps);
+        let mut n = 0;
+        while let Some(c) = capsules.next().unwrap() {
+            assert_eq!(c, Capsule::Other);
+            n += 1;
+        }
+        assert_eq!((n, capsules.pending()), (32_768, 0));
     }
 
     #[test]
