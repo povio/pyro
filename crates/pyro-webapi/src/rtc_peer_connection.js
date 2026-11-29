@@ -448,10 +448,11 @@
   const CAND_TYPES = ['host', 'srflx', 'prflx', 'relay'];
   // candidate-attribute (RFC 8839 5.1) after the optional "a=" and "candidate:" prefixes; null when it
   // does not parse (the fields are then null, the string is kept).
+  const MAX_CANDIDATE_CHARS = 4096;
   const parseCandidate = (text) => {
     let s = String(text);
     if (s.startsWith('a=')) s = s.slice(2);
-    if (!s.startsWith('candidate:')) return null;
+    if (s.length > MAX_CANDIDATE_CHARS || !s.startsWith('candidate:')) return null;
     const t = s.slice(10).split(' ').filter((x) => x !== '');
     if (t.length < 8 || t[6] !== 'typ') return null;
     const [foundation, comp, proto, prio, address, port] = t;
@@ -604,12 +605,13 @@
   const MAX_SDP_LINES = 2000;
   const MAX_SECTIONS = 1024;
   const MAX_PER_SECTION = 128;
-  const parseSdp = (text, type) => {
+  // `own`: a description this connection made itself (size is its transceivers', not the page's).
+  const parseSdp = (text, type, own) => {
     text = String(text);
-    if (text.length > MAX_SDP_CHARS) throw sdpError('Failed to parse SessionDescription: the SDP is longer than 256 KiB', 1);
+    if (!own && text.length > MAX_SDP_CHARS) throw sdpError('Failed to parse SessionDescription: the SDP is longer than 256 KiB', 1);
     const lines = text.split(/\r\n|\n/);
     if (lines.length && lines[lines.length - 1] === '') lines.pop();
-    if (lines.length > MAX_SDP_LINES) throw sdpError('Failed to parse SessionDescription: the SDP has more than 2000 lines', MAX_SDP_LINES + 1);
+    if (!own && lines.length > MAX_SDP_LINES) throw sdpError('Failed to parse SessionDescription: the SDP has more than 2000 lines', MAX_SDP_LINES + 1);
     // `list.push(item)` for a per-section list, refusing the 129th entry.
     const add = (list, item, n) => {
       if (list.length >= MAX_PER_SECTION) throw sdpError(`Failed to parse SessionDescription: more than ${MAX_PER_SECTION} entries of one kind in a media section (line ${n})`, n);
@@ -668,7 +670,14 @@
           target.setup = val;
           break;
         case 'group':
-          if (cur === session) session.groups.push(val.split(' '));
+          if (cur === session) {
+            // A group is its semantics then mids: bounded, and a mid appears once (RFC 5888 / 9143).
+            const g = val.split(' ').filter(Boolean);
+            if (session.groups.length >= 16) throw sdpError(`Failed to parse SessionDescription: too many a=group lines (line ${n})`, n);
+            if (g.length - 1 > MAX_SECTIONS) throw sdpError(`Failed to parse SessionDescription: too many mids in a=group (line ${n})`, n);
+            if (new Set(g.slice(1)).size !== g.length - 1) throw sdpError(`Failed to parse SessionDescription: a mid is listed twice in a=group (line ${n})`, n);
+            session.groups.push(g);
+          }
           break;
         case 'extmap-allow-mixed': session.extmapAllowMixed = true; break;
         case 'msid-semantic': session.msidSemantic = val; break;
@@ -786,9 +795,10 @@
       }
       if (m.direction === null && (m.media === 'audio' || m.media === 'video')) m.direction = 'sendrecv';
     }
+    const allMids = p.sections.every((m) => m.mid !== null);
     for (const g of p.session.groups) {
-      if (g[0] === 'BUNDLE') {
-        for (const mid of g.slice(1)) if (!mids.has(mid) && p.sections.every((m) => m.mid !== null)) throw invalidAccess('Failed to set remote description: BUNDLE group references an unknown mid');
+      if (g[0] === 'BUNDLE' && allMids) {
+        for (let i = 1; i < g.length; i++) if (!mids.has(g[i])) throw invalidAccess('Failed to set remote description: BUNDLE group references an unknown mid');
       }
     }
   };
@@ -1561,13 +1571,15 @@
       e.direction = mkDir(sendOf(T.direction) && theyRecv, recvOf(T.direction) && theySend);
       const local = usable(T.kind, T.codecPrefs.length ? T.codecPrefs : codecsOf(T.kind), e.direction);
       const codecs = [];
+      const taken = new Set();
       const wantRtx = local.some((c) => c.mimeType.toLowerCase() === 'video/rtx');
       for (const cap of local) {
         const mt = cap.mimeType.toLowerCase();
         if (mt === 'video/rtx') continue;
         const want = capToCodec(T.kind, cap);
-        const found = r.codecs.find((rc) => compatibleCodec(rc, want) && !codecs.some((x) => x.pt === rc.pt));
+        const found = r.codecs.find((rc) => compatibleCodec(rc, want) && !taken.has(rc.pt));
         if (!found) continue;
+        taken.add(found.pt);
         const c = { name: found.name, clock: found.clock, channels: found.channels, fmtp: found.fmtp, pt: found.pt, fb: found.fb.filter((f) => want.fb.includes(f) || T.kind === 'video' && RTCP_FB.video.includes(f)) };
         codecs.push(c);
         if (wantRtx && T.kind === 'video') {
@@ -1589,7 +1601,8 @@
     });
     const bundle = plan.filter((e) => !e.rejected).map((e) => e.mid);
     const offerGroup = remote.parsed.session.groups.find((g) => g[0] === 'BUNDLE');
-    const groupMids = offerGroup ? offerGroup.slice(1).filter((m) => bundle.includes(m)) : [];
+    const inBundle = new Set(bundle);
+    const groupMids = offerGroup ? offerGroup.slice(1).filter((m) => inBundle.has(m)) : [];
     return { plan, sdp: writeSdp(P, plan, sections, groupMids) };
   };
 
@@ -1785,6 +1798,16 @@
   // Whether a new offer/answer exchange is needed (WebRTC 4.7.3 "check if negotiation is needed").
   const negotiationNeeded = (P) => {
     if (P.channels.size && !(P.currentLocal && P.currentLocal.plan.some((e) => e.data && !e.rejected))) return true;
+    // The descriptions are indexed once: a connection can have 1024 transceivers and sections.
+    const cl0 = P.currentLocal;
+    const planOf = new Map();
+    const localSec = new Map();
+    const remoteSec = new Map();
+    if (cl0) {
+      for (const e of cl0.plan) if (e.T && !planOf.has(e.T)) planOf.set(e.T, e);
+      for (const x of cl0.parsed.sections) if (!localSec.has(x.mid)) localSec.set(x.mid, x);
+    }
+    if (P.currentRemote) for (const x of P.currentRemote.parsed.sections) if (!remoteSec.has(x.mid)) remoteSec.set(x.mid, x);
     for (const T of P.transceivers) {
       if (T.stopped && T.mid === null) continue;
       if (T.stopping && !T.stopped) return true;
@@ -1792,13 +1815,13 @@
       if (T.mid === null) return true;
       const cl = P.currentLocal;
       if (!cl) return true;
-      const e = cl.plan.find((x) => x.T === T);
+      const e = planOf.get(T);
       if (!e) return true;
       const rem = P.currentRemote;
       if (cl.type === 'offer') {
         if (e.direction !== T.direction) return true;
       } else if (rem) {
-        const r = rem.parsed.sections.find((s) => s.mid === T.mid) || null;
+        const r = remoteSec.get(T.mid) || null;
         if (r) {
           const rd = r.direction || 'sendrecv';
           const want = mkDir(sendOf(T.direction) && recvOf(rd), recvOf(T.direction) && sendOf(rd));
@@ -1806,7 +1829,7 @@
         }
       }
       if (sendOf(e.direction)) {
-        const sec = cl.parsed.sections.find((x) => x.mid === T.mid);
+        const sec = localSec.get(T.mid);
         const have = sec ? streamIdsOf(sec).slice().sort().join(',') : '';
         if (have !== T.sender.streams.map((x) => x.id).sort().join(',')) return true;
       }
@@ -1895,8 +1918,15 @@
   // else one per section. Sections that already have one keep it unless `rebind` (an answer's bundle).
   const bindTransports = (P, plan, group, rebind) => {
     const live = plan.filter((e) => !e.rejected);
+    // Sets, and the group's leader once: a remote description can list as many mids as it has sections.
+    const inGroup = group ? new Set(group) : null;
+    let groupLeader = null;
+    if (inGroup) {
+      const liveMids = new Set(live.map((x) => x.mid));
+      groupLeader = group.find((m) => liveMids.has(m));
+    }
     for (const e of live) {
-      const leader = group && group.includes(e.mid) ? group.find((m) => live.some((x) => x.mid === m)) : e.mid;
+      const leader = inGroup && inGroup.has(e.mid) ? groupLeader : e.mid;
       const t = transportFor(P, leader);
       if (e.T) {
         if (rebind || !e.T.dtls) e.T.dtls = t.dtls;
@@ -1965,13 +1995,12 @@
         T.firedRecv = fired;
         T.recvStreamIds = ids;
       }
-      for (const T of P.transceivers.slice()) {
-        if (!keep.has(T)) {
-          P.transceivers.splice(P.transceivers.indexOf(T), 1);
-          dropFromStreams(T);
-          T.mid = null;
-          stopTransceiver(T);
-        }
+      const gone = P.transceivers.filter((T) => !keep.has(T));
+      P.transceivers = P.transceivers.filter((T) => keep.has(T));
+      for (const T of gone) {
+        dropFromStreams(T);
+        T.mid = null;
+        stopTransceiver(T);
       }
       [P.ufrag, P.pwd] = s.creds;
     }
@@ -2077,6 +2106,16 @@
   const associateRemote = (P, parsed, type, created) => {
     const mlines = [];
     const used = new Set(P.mlines.map((e) => e.mid).concat(parsed.sections.map((s) => s.mid).filter((m) => m !== null)));
+    // Per kind, whether a later live section receives (computed backwards once), and the live transceivers by mid.
+    const laterRecv = new Array(parsed.sections.length).fill(false);
+    const seenRecv = { audio: false, video: false };
+    for (let i = parsed.sections.length - 1; i >= 0; i--) {
+      const o = parsed.sections[i];
+      laterRecv[i] = !!seenRecv[o.media];
+      if ((o.media === 'audio' || o.media === 'video') && o.port !== 0 && recvOf(o.direction || 'sendrecv')) seenRecv[o.media] = true;
+    }
+    const byMid = new Map();
+    for (const x of P.transceivers) if (x.mid !== null && !x.stopped && !byMid.has(x.mid)) byMid.set(x.mid, x);
     parsed.sections.forEach((s, i) => {
       if (s.mid === null) {
         const prev = P.mlines[i];
@@ -2093,14 +2132,14 @@
         mlines.push({ mid: s.mid, T: null, data: false, rejected: true, info });
         return;
       }
-      let T = P.transceivers.find((x) => x.mid === s.mid && !x.stopped);
+      let T = byMid.get(s.mid);
       if (type === 'answer' && !T) T = (P.mlines[i] && P.mlines[i].T) || null;
       if (!T) {
         // An unassociated transceiver of the kind, preferring one that can send what the section receives.
         // An unassociated transceiver of the kind; one that sends is kept for a section that receives.
         const free = P.transceivers.filter((x) => x.mid === null && !x.stopped && !x.stopping && !x.fromRemote && x.kind === s.media && !x.currentDirectionWasSending);
         const rd = s.direction || 'sendrecv';
-        const later = parsed.sections.slice(i + 1).some((o) => o.media === s.media && o.port !== 0 && recvOf(o.direction || 'sendrecv'));
+        const later = laterRecv[i];
         T = !rejected && ((recvOf(rd) ? free.find((x) => sendOf(x.direction)) : null) || (!later && free[0]) || (later && !recvOf(rd) ? free.find((x) => !sendOf(x.direction)) : null)) || null;
         if (!T) {
           T = makeTransceiver(P, s.media, null, [], 'recvonly', null);
@@ -2206,8 +2245,12 @@
     }
     const last = type === 'offer' ? P.lastOffer : P.lastAnswer;
     if (!last) throw dom(`Failed to set local ${type} sdp: no ${type} was created.`, 'InvalidModificationError');
-    const parsed = parseSdp(desc.sdp, type);
-    if (!sameLayout(parsed, last.plan) || stripEnd(desc.sdp) !== last.sdp) {
+    // Only text this connection made is accepted, so it is compared before it is parsed.
+    if (desc.sdp.length > last.sdp.length + 4096 || stripEnd(desc.sdp) !== last.sdp) {
+      throw dom(`Failed to set local ${type} sdp: The description does not match the last created ${type}.`, 'InvalidModificationError');
+    }
+    const parsed = parseSdp(desc.sdp, type, true);
+    if (!sameLayout(parsed, last.plan)) {
       throw dom(`Failed to set local ${type} sdp: The description does not match the last created ${type}.`, 'InvalidModificationError');
     }
     if (type === 'offer' && !P.snap) P.snap = snapshot(P);
@@ -2304,8 +2347,10 @@
           const ad = s.direction || 'sendrecv';
           if ((sendOf(ad) && !recvOf(od)) || (recvOf(ad) && !sendOf(od))) throw dom('Failed to set remote answer sdp: The answer direction is not allowed by the offer.', 'InvalidAccessError');
           // The answer may only pick payload types and header extensions the offer made.
-          for (const c of s.codecs) if (!e.codecs.some((o) => o.pt === c.pt && o.name.toLowerCase() === c.name.toLowerCase())) throw dom('Failed to set remote answer sdp: The answer has a codec the offer did not.', 'InvalidAccessError');
-          for (const x of s.extmaps) if (!e.exts.some((o) => o.uri === x.uri && o.id === x.id)) throw dom('Failed to set remote answer sdp: The answer has a header extension the offer did not.', 'InvalidAccessError');
+          const offeredCodecs = new Set(e.codecs.map((o) => `${o.pt}/${o.name.toLowerCase()}`));
+          for (const c of s.codecs) if (!offeredCodecs.has(`${c.pt}/${c.name.toLowerCase()}`)) throw dom('Failed to set remote answer sdp: The answer has a codec the offer did not.', 'InvalidAccessError');
+          const offeredExts = new Set(e.exts.map((o) => `${o.id} ${o.uri}`));
+          for (const x of s.extmaps) if (!offeredExts.has(`${x.id} ${x.uri}`)) throw dom('Failed to set remote answer sdp: The answer has a header extension the offer did not.', 'InvalidAccessError');
         }
       });
     }
@@ -2315,8 +2360,10 @@
       parsed.sections.forEach((s, i) => {
         const o = prevRemote.parsed.sections[i];
         if (!o || o.mid !== s.mid) return;
+        const before = new Map();
+        for (const y of o.extmaps) if (!before.has(y.id)) before.set(y.id, y);
         for (const x of s.extmaps) {
-          const was = o.extmaps.find((y) => y.id === x.id);
+          const was = before.get(x.id);
           if (was && was.uri !== x.uri) throw dom('Failed to set remote description: header extension id reassigned.', 'InvalidAccessError');
         }
       });
@@ -2440,8 +2487,19 @@
   const MAX_CHANNELS = 65534;
   const MAX_TONES = 4096;
   let livePcs = 0;
-  // A connection that is closed or collected no longer counts.
-  const pcGone = typeof FinalizationRegistry === 'function' ? new FinalizationRegistry(() => { if (livePcs > 0) livePcs--; }) : null;
+  // A connection counts until it is closed or collected, once: `state.counted` is the one place that says so, and the
+  // registry methods are taken now, so patching FinalizationRegistry.prototype later changes nothing.
+  const ReflectApply = Reflect.apply;
+  const FinReg = typeof FinalizationRegistry === 'function' ? FinalizationRegistry : null;
+  const finRegister = FinReg && FinReg.prototype.register;
+  const finUnregister = FinReg && FinReg.prototype.unregister;
+  const releasePc = (state) => {
+    if (state.counted) {
+      state.counted = false;
+      if (livePcs > 0) livePcs--;
+    }
+  };
+  const pcGone = FinReg ? new FinReg(releasePc) : null;
   const descObj = (d) => (d ? d.obj || (d.obj = makeDesc(d.type, d.sdp)) : null);
   const pendingOrCurrent = (a, b) => descObj(a || b);
   // ---- Statistics: what exists without a transport (WebRTC Statistics 8) ---------------------------
@@ -2513,11 +2571,11 @@
       const config = readConfiguration(configuration, "Failed to construct 'RTCPeerConnection'", null);
       if (livePcs >= MAX_PEER_CONNECTIONS) throw dom("Failed to construct 'RTCPeerConnection': too many peer connections in this page.", 'OperationError');
       livePcs++;
-      const gcToken = {};
-      if (pcGone) pcGone.register(this, 1, gcToken);
+      const gcState = { counted: true };
+      if (pcGone) ReflectApply(finRegister, pcGone, [this, gcState, gcState]);
       const P = {
         obj: this, config, closed: false, signalingState: 'stable', iceConnectionState: 'new', connectionState: 'new', gathering: 'new',
-        gcToken, transceivers: [], channels: new Set(), channelIds: new Set(), remoteStreams: new Map(), pendingLocal: null, pendingRemote: null, currentLocal: null, currentRemote: null,
+        gcState, transceivers: [], channels: new Set(), channelIds: new Set(), remoteStreams: new Map(), pendingLocal: null, pendingRemote: null, currentLocal: null, currentRemote: null,
         lastOffer: null, lastAnswer: null, chain: [], nnFlag: false, nnAfterChain: false, ufrag: null, pwd: null, cert: null, certs: null, ptMap: new Map(),
         ptUsed: new Map(), mlines: [], seq: 1, dataSeq: config.alwaysNegotiateDataChannels ? 0 : null, midCounter: 0, sctp: null, snap: null, canTrickle: null,
         cname: randomToken(16), sessId: String(parseInt(randomHex(6), 16) + 2 ** 40), sessVer: 2, gatherGen: 0, restartPending: false,
@@ -2681,6 +2739,7 @@
         if (init.usernameFragment !== null && init.usernameFragment !== credUfrag) {
           throw dom("Failed to execute 'addIceCandidate' on 'RTCPeerConnection': Unknown ufrag", 'OperationError');
         }
+        if (init.candidate.length > MAX_CANDIDATE_CHARS) throw dom("Failed to execute 'addIceCandidate' on 'RTCPeerConnection': the candidate is longer than 4 KiB", 'OperationError');
         if (init.candidate !== '') {
           const p = parseCandidate(init.candidate);
           if (!p) throw dom("Failed to execute 'addIceCandidate' on 'RTCPeerConnection': Error processing ICE candidate", 'OperationError');
@@ -2882,8 +2941,8 @@
       const P = getPc(this, 'close');
       if (P.closed) return;
       P.closed = true;
-      if (livePcs > 0) livePcs--;
-      if (pcGone) pcGone.unregister(P.gcToken);
+      releasePc(P.gcState);
+      if (pcGone) ReflectApply(finUnregister, pcGone, [P.gcState]);
       P.signalingState = 'closed';
       P.nnFlag = false;
       for (const T of P.transceivers) {
