@@ -1864,6 +1864,9 @@
     P.nnFlag = true;
     task(() => {
       if (P.closed || !P.nnFlag) return;
+      // The queued task checks the state again (WebRTC 4.7.3): a remote offer applied since leaves it
+      // have-remote-offer, and the flag is looked at again when the operations chain drains.
+      if (P.signalingState !== 'stable') { P.nnFlag = false; return; }
       fire(P.obj, new EventC('negotiationneeded'));
     });
   };
@@ -2148,7 +2151,9 @@
       if (!T) {
         // An unassociated transceiver of the kind, preferring one that can send what the section receives.
         // An unassociated transceiver of the kind; one that sends is kept for a section that receives.
-        const free = P.transceivers.filter((x) => x.mid === null && !x.stopped && !x.stopping && !x.fromRemote && x.kind === s.media && !x.currentDirectionWasSending);
+        // JSEP 5.10: only a transceiver "added by addTrack" is reused; one from addTransceiver() is not, so a glared
+        // remote offer is answered recvonly by a new transceiver rather than sendrecv by the local one.
+        const free = P.transceivers.filter((x) => x.mid === null && !x.stopped && !x.stopping && !x.fromRemote && x.addedByAddTrack && x.kind === s.media && !x.currentDirectionWasSending);
         const rd = s.direction || 'sendrecv';
         const later = laterRecv[i];
         T = !rejected && ((recvOf(rd) ? free.find((x) => sendOf(x.direction)) : null) || (!later && free[0]) || (later && !recvOf(rd) ? free.find((x) => !sendOf(x.direction)) : null)) || null;
