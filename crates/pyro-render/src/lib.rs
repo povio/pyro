@@ -130,6 +130,11 @@ pub fn blitz_rebuilds() -> (u64, u64) {
     blitz_dom::phase_profile::rebuilds()
 }
 
+/// Times the default-width probe of a text field shaped a font on this thread (a cache miss).
+pub fn blitz_square_font_shapings() -> u64 {
+    blitz_dom::square_font_shapings()
+}
+
 /// Nodes Blitz's style traversal visited on this thread.
 pub fn blitz_restyles() -> u64 {
     blitz_dom::phase_profile::restyles()

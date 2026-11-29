@@ -20,6 +20,7 @@ mod css2_intrinsic_and_hints;
 mod css_align_static_and_anonymous;
 mod compositing_rounding;
 mod container_queries;
+mod default_input_width;
 mod containing_block_chain;
 mod corner_border_shape;
 mod dictionary_line_breaks;

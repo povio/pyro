@@ -65,6 +65,14 @@ thread_local! {
     /// pyro: whether a font (its family list, size and weight) has every glyph one em wide
     /// (`square_input_font`), by those; a handful of entries, cleared when it grows.
     static SQUARE_FONTS: std::cell::RefCell<std::collections::HashMap<(String, u32, u32), bool>> = Default::default();
+    /// How many times `square_input_font` shaped its two probe glyphs on this thread (a cache miss).
+    static SQUARE_FONT_SHAPINGS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// pyro: the probes `square_input_font` shaped on this thread so far; a font it knows is looked up,
+/// not shaped again (a counter for tests: it counts work, not time).
+pub fn square_font_shapings() -> u64 {
+    SQUARE_FONT_SHAPINGS.with(std::cell::Cell::get)
 }
 
 /// The intrinsic dimensions and default object size for a replaced element
@@ -1242,6 +1250,19 @@ impl LayoutPassState<'_> {
         // `LayoutTextControlSingleLine::PreferredContentLogicalWidth`), not the 0.5em average
         // the estimate below assumes for text faces. Read on headless Chrome with Ahem at 13.333,
         // 16 and 30px, `size` 1, 2, 10, 20 and 40 (`field-sizing-placeholder-stretch`).
+        //
+        // This is the one-em, fixed-pitch case of Chromium's general rule (`size` x the font's average
+        // character width, plus its allowance for a wider glyph); other fonts are unchanged here. The
+        // target for a later general rule, `getBoundingClientRect().width` of an `<input size=N>` with
+        // no padding or border on headless Chrome (macOS), at 16px / 30px:
+        //   N            1         10          20          40
+        //   Helvetica    9 / 17    89 / 167    178 / 334   356 / 668
+        //   Times        8 / 15    80 / 150    160 / 300   320 / 600
+        //   Courier New  13 / 25   103 / 188   203 / 368   403 / 728
+        //   Menlo        15 / 28   105 / 191   205 / 372   405 / 733
+        //   Verdana      16 / 30   102 / 192   196 / 372   386 / 732
+        //   Ahem         16 / 30   160 / 300   320 / 600   640 / 1200   (what this branch gives)
+        // (Arial and `system-ui` give 166 / 312 and 175 / 296 at N=20: the estimate below.)
         let square_input_font = {
             let n = &self.nodes[dom_node_id(node_id)];
             let text_field = n.data.downcast_element().is_some_and(|e| {
@@ -1263,6 +1284,7 @@ impl LayoutPassState<'_> {
                     if let Some(known) = SQUARE_FONTS.with(|cache| cache.borrow().get(&key).copied()) {
                         return known;
                     }
+                    SQUARE_FONT_SHAPINGS.with(|n| n.set(n.get() + 1));
                     let mut font_ctx = doc.font_ctx.lock().unwrap();
                     let mut advance = |text: &str| {
                         let mut builder = doc.layout_ctx.tree_builder(&mut font_ctx, scale, true, &parley_style);
