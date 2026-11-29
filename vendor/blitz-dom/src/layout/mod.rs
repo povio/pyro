@@ -3232,7 +3232,15 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
         let horizontal = if reverse { match horizontal { taffy::AlignSelf::START => taffy::AlignSelf::END, taffy::AlignSelf::END => taffy::AlignSelf::START, other => other } } else { horizontal };
         let dx = if !trial && axes.0 { shift.x } else { 0.0 };
         let dy = if !trial && axes.1 { shift.y } else { 0.0 };
-        Some((wm.logical_size(taffy::Size { width: right-left, height: bottom-top }), wm.logical_point(taffy::Point { x:if reverse {mirror-right-dx} else {left+dx}, y:top+dy }), wm.logical_point(taffy::Point { x:horizontal, y:vertical })))
+        // The alignments above are physical (start = left/top). Taffy resolves them against the container's inline
+        // axis, which runs the other way along `x` when the container's Taffy direction is `rtl` (`direction: rtl`,
+        // or `sideways-lr` with `ltr`): flip that axis, or a box with the default alignment in a one-track area lands
+        // on the cell's far edge (css-anchor-position-1 § position-area; WPT `position-area-align-justify-wm-dir`).
+        let alignment = wm.logical_point(taffy::Point { x:horizontal, y:vertical });
+        let alignment = if stylo_taffy::WritingModeExt::direction(wm) == taffy::Direction::Rtl {
+            taffy::Point { x: match alignment.x { taffy::AlignSelf::START => taffy::AlignSelf::END, taffy::AlignSelf::END => taffy::AlignSelf::START, other => other }, y: alignment.y }
+        } else { alignment };
+        Some((wm.logical_size(taffy::Size { width: right-left, height: bottom-top }), wm.logical_point(taffy::Point { x:if reverse {mirror-right-dx} else {left+dx}, y:top+dy }), alignment))
     }
 
     fn clear_anchor_geometry_dependencies(&mut self, node_id: NodeId) {
