@@ -83,6 +83,10 @@ struct AnimationFrame {
     /// (`request_rendering_frame`): nothing else waits for it. Any other request
     /// (`schedule_animation_frame`) clears it.
     rendering_only: bool,
+    /// A waiter for the end of render-blocking is registered (`defer_frame_until_unblocked`): a
+    /// frame that is due again while it waits registers no second one, so a page that keeps asking
+    /// for frames while blocked cannot grow the list.
+    deferred: bool,
 }
 
 pub struct WindowData {
@@ -1008,12 +1012,16 @@ pub(crate) fn navigation_activation(scope: &Scope<'_>, ty: &str, url: &str) -> O
 /// transition's rendering suppression): its timers are dropped, the callbacks stay queued.
 fn defer_frame_until_unblocked(scope: &Scope<'_>, w: &WindowData) {
     clear_frame_timers(w);
+    if std::mem::replace(&mut w.animation.borrow_mut().deferred, true) {
+        return;
+    }
     let realm_weak = scope.realm().downgrade();
     w.target.page.when_render_unblocked(Box::new(move || {
         let Some(realm) = realm_weak.upgrade() else { return };
         let Ok(scope) = realm.scope() else { return };
         let Some(w) = scope.global_data::<Window>() else { return };
         let mut frame = w.animation.borrow_mut();
+        frame.deferred = false;
         // (A smooth scroll that was running when rendering blocked needs a frame too, though
         // no callback asks for one: it would stall otherwise.)
         if frame.timer.is_none()

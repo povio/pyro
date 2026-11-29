@@ -556,7 +556,6 @@ pub fn page_swap(
     let (scope, origin, transition) = (scope?, outbound?, transition?);
     // A dispatch the watchdog cut short (a runaway listener) aborts the transition, as one that took too long.
     if pyro_js::terminations() != terminations {
-        if std::env::var_os("PYRO_VT_DEBUG").is_some() { eprintln!("pyro: pageswap dispatch terminated, outbound view transition aborted"); }
         return None;
     }
     // The rendering update that follows `pageswap` runs its animation frame callbacks before the

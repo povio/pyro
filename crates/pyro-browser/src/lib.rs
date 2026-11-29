@@ -2795,7 +2795,7 @@ impl Browser {
             Some((d.main_frame.page_dom.clone()?, d.main_frame.origin.clone(), d.main_frame.main_realm().cloned()?))
         })?;
         let local = matches!(url, "about:blank" | "about:srcdoc");
-        let same_origin = local || (old_origin != "null" && old_origin == origin && !cross_redirect);
+        let same_origin = navigation_same_origin(url, &old_origin, origin, cross_redirect);
         let ty = match history {
             HistoryHandling::Push => "push",
             HistoryHandling::Replace => "replace",
@@ -2983,7 +2983,7 @@ impl Browser {
         // script-readable there, and never across a Document-Isolation-Policy change (another agent cluster), through the transition pseudo-elements' computed style and
         // `getAnimations`.
         if let Some(outbound) = outbound {
-            if actual_origin != "null" && !sandbox.opaque && actual_origin == outbound.origin() && old_isolation == Some(new_isolation) {
+            if lends_old_state(&actual_origin, sandbox.opaque, outbound.origin(), old_isolation, new_isolation) {
                 page_dom.set_inbound_transition(outbound);
             }
         }
@@ -3293,4 +3293,65 @@ pub(crate) fn matches_about_blank(url: &str) -> bool {
             && u.password().is_none()
             && u.host().is_none()
     })
+}
+
+/// Whether a navigation to `url` of origin `origin` is same-origin with the document `old_origin`
+/// it replaces, for `pageswap`'s activation and the outbound view transition: an about:blank or
+/// srcdoc document takes its creator's origin; otherwise the origins match, are not opaque, and no
+/// hop of the redirect chain left the origin (`cross_redirect`; also set when the loader gave no
+/// hops to prove it).
+fn navigation_same_origin(url: &str, old_origin: &str, origin: &str, cross_redirect: bool) -> bool {
+    matches!(url, "about:blank" | "about:srcdoc") || (old_origin != "null" && old_origin == origin && !cross_redirect)
+}
+
+/// Whether the old state of an outbound view transition (of a document of `outbound_origin` and
+/// Document-Isolation-Policy `old_isolation`) may go to the document that committed with origin
+/// `actual_origin` (`opaque`: sandboxed) and policy `new_isolation`: the same non-opaque origin in the
+/// same agent cluster, never across a Document-Isolation-Policy change.
+fn lends_old_state(actual_origin: &str, opaque: bool, outbound_origin: &str, old_isolation: Option<u8>, new_isolation: u8) -> bool {
+    actual_origin != "null" && !opaque && actual_origin == outbound_origin && old_isolation == Some(new_isolation)
+}
+
+#[cfg(test)]
+mod view_transition_handoff_tests {
+    use super::{lends_old_state, navigation_same_origin};
+    use crate::loader::{view_transition_chain_allowed, CoopResponse};
+
+    fn hop(origin: &str) -> CoopResponse {
+        CoopResponse { origin: origin.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn same_origin_same_policy_lends_the_state() {
+        assert!(lends_old_state("http://a.test", false, "http://a.test", Some(0), 0));
+    }
+
+    #[test]
+    fn a_document_isolation_policy_change_lends_nothing() {
+        assert!(!lends_old_state("http://a.test", false, "http://a.test", Some(0), 1));
+        assert!(!lends_old_state("http://a.test", false, "http://a.test", None, 0));
+    }
+
+    #[test]
+    fn an_opaque_or_other_origin_lends_nothing() {
+        assert!(!lends_old_state("null", false, "null", Some(0), 0));
+        assert!(!lends_old_state("http://a.test", true, "http://a.test", Some(0), 0));
+        assert!(!lends_old_state("http://b.test", false, "http://a.test", Some(0), 0));
+    }
+
+    #[test]
+    fn a_group_switch_blocks_the_chain_whatever_the_hops() {
+        assert!(!view_transition_chain_allowed(&[hop("http://a.test")], "http://a.test", true));
+    }
+
+    #[test]
+    fn an_empty_hop_list_gives_a_null_activation() {
+        // The loader sets `cross_redirect` when the chain is not proven; the activation exists
+        // only for a same-origin navigation.
+        let cross_redirect = !view_transition_chain_allowed(&[], "http://a.test", false);
+        assert!(cross_redirect);
+        assert!(!navigation_same_origin("http://a.test/next", "http://a.test", "http://a.test", cross_redirect));
+        let proven = !view_transition_chain_allowed(&[hop("http://a.test")], "http://a.test", false);
+        assert!(navigation_same_origin("http://a.test/next", "http://a.test", "http://a.test", proven));
+    }
 }
