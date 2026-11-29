@@ -4,6 +4,15 @@ on:
   push:
     tags:
       - 'v*'
+  # Re-run a release of an existing tag with a chosen npm layout (run it on the tag: gh workflow run
+  # publish-npm.yml --ref vX.Y.Z -f npm_layout=platform). On a branch it stops at the first step, which
+  # needs a tag. A push of a tag never sets the input: the repository variable decides, default bundled.
+  workflow_dispatch:
+    inputs:
+      npm_layout:
+        description: 'npm layout: bundled (default; one @povio/pyro with all four browsers) or platform (thin @povio/pyro plus four platform packages). Empty: the repository variable PYRO_NPM_LAYOUT, else bundled.'
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -19,6 +28,7 @@ jobs:
     outputs:
       version: ${{ steps.release.outputs.version }}
       dist-tag: ${{ steps.release.outputs.dist-tag }}
+      layout: ${{ steps.layout.outputs.layout }}
     steps:
       - uses: actions/checkout@v6
       - uses: oven-sh/setup-bun@v2
@@ -26,12 +36,28 @@ jobs:
           bun-version: '1.4.4'
       - name: Install Rust
         run: rustup toolchain install stable --profile minimal --no-self-update
-      - run: bun test --timeout 30000 scripts/npm/release.test.mjs scripts/npm/check-tarballs.test.mjs
+      - run: bun test --timeout 30000 scripts/npm/release.test.mjs
       - name: Stamp release versions from the Git tag
         id: release
         env:
           RELEASE_TAG: ${{ github.ref_name }}
         run: bun scripts/npm/release.mjs "$RELEASE_TAG" --write
+      # bundled (default): @povio/pyro is one package with the four browsers under native/, as always, and
+      # the platform packages are published afterwards by the optional `platform-packages` job.
+      # platform: @povio/pyro is thin and the four platform packages are published first, as part of the
+      # publish job. See docs/RELEASING.md. Anything but those two values means bundled.
+      - name: Choose the npm layout
+        id: layout
+        env:
+          REQUESTED: ${{ inputs.npm_layout || vars.PYRO_NPM_LAYOUT }}
+        run: |
+          layout="${REQUESTED:-bundled}"
+          case "$layout" in
+            bundled|platform) ;;
+            *) echo "::warning::PYRO_NPM_LAYOUT '$layout' is not bundled or platform: releasing the bundled layout"; layout=bundled ;;
+          esac
+          echo "npm layout: $layout"
+          echo "layout=$layout" >> "$GITHUB_OUTPUT"
       - name: Update workspace versions in the Rust lockfile
         run: cargo +stable update --workspace
       - uses: actions/upload-artifact@v4
@@ -144,7 +170,7 @@ jobs:
           codesign --verify --strict "$comparator"
           mkdir -p "archive/$ARCH"
           cp "$binary" "$comparator" "archive/$ARCH/"
-      # The @povio/pyro-darwin-x64 package's browser. The darwin-arm64 package's browser is the fork build
+      # The npm package's Intel browser. Its arm64 browser is the fork build
       # with its patched JavaScriptCore (the `fork` job).
       - uses: actions/upload-artifact@v4
         if: matrix.arch == 'x64'
@@ -207,7 +233,7 @@ jobs:
           "$binary" version | grep -q 'fork: true'
           mkdir -p archive/fork
           cp "$binary" target/release/pyro-snapshot-compare archive/fork/
-      - name: Stage the browser for the @povio/pyro-darwin-arm64 package
+      - name: Stage the browser for the npm package
         run: |
           mkdir -p native/darwin-arm64
           cp target/release/pyro native/darwin-arm64/
@@ -270,13 +296,12 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # Five tarballs: the thin @povio/pyro (JavaScript only) and one package per platform
-  # (@povio/pyro-darwin-arm64, -darwin-x64, -linux-arm64, -linux-x64), each carrying that
-  # platform's browser in the layout it had as native/<platform>-<arch>/.
   package:
     needs: [release, build, fork, linux-x64, linux-arm64]
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    outputs:
+      layout: ${{ needs.release.outputs.layout }}
     steps:
       - uses: actions/checkout@v6
       - uses: actions/download-artifact@v4
@@ -294,29 +319,33 @@ jobs:
         with:
           pattern: native-*
           merge-multiple: true
-          path: native
+          path: packages/pyro/native
       - name: Install build dependencies
         working-directory: packages/pyro
         run: bun install --frozen-lockfile
-      - name: Build and pack
+      # platform layout only: the tarball below is then the thin @povio/pyro (no native/, the four
+      # platform packages pinned to its exact version). After the install, whose lockfile does not know
+      # the pins. The browsers downloaded above stay where they are: prepack checks them, npm leaves
+      # them out of the thin tarball, and the platform packages are packed from them further down.
+      - name: Make the manifest thin (platform layout)
+        if: needs.release.outputs.layout == 'platform'
         run: |
-          set -euo pipefail
-          mkdir -p npm-package
-          # The thin package (its prepack builds the client and refuses manifests that disagree on the
-          # version or the pins), then the four platform packages (each browser checked for its format and
-          # CPU, the Linux ones for their ICU libraries).
-          (cd packages/pyro && npm pack --pack-destination ../../npm-package)
-          node scripts/npm/pack-packages.mjs --native native --out npm-package
-          # npm pack compresses at a low level; gzip -9 makes a tarball ~3% smaller, and zopfli (a deflate encoder
-          # that writes the same gzip format, so npm and the registry see an ordinary .tgz) another 3.3% on top of
-          # that (the one 189 MB package of rc.12: 189,187,178 -> 183,013,690 bytes; about 14 minutes on one core,
-          # the price of the gain; the five packages are compressed in parallel).
+          node --test scripts/npm/platforms.test.mjs scripts/npm/check-tarballs.test.mjs scripts/npm/pack-packages.test.mjs scripts/npm/publish-platform-packages.test.mjs
+          node scripts/npm/thin-manifest.mjs --write
+      - name: Build and pack
+        working-directory: packages/pyro
+        run: |
+          mkdir -p ../../npm-package
+          npm pack --pack-destination ../../npm-package
+          # npm pack compresses at a low level; gzip -9 makes the same tarball ~6 MB smaller, and zopfli (a
+          # deflate encoder that writes the same gzip format, so npm and the registry see an ordinary .tgz)
+          # another 3.3% on top of that (rc.12's tarball: 189,187,178 -> 183,013,690 bytes; about 14 minutes
+          # on one core, the price of the gain).
           # zopfli reads a named file only (stdin is not read: it prints "Please provide filename", writes an empty
           # file and exits 0), so the tar goes through a file. A missing zopfli is a hard failure, never a fallback.
+          set -euo pipefail
           sudo apt-get install -y --no-install-recommends zopfli
-          recompress() {
-            set -euo pipefail
-            file="$1"
+          for file in ../../npm-package/*.tgz; do
             gzip -dc "$file" > "$file.tar"
             zopfli --i5 -c "$file.tar" > "$file.z"
             test -s "$file.z"
@@ -325,41 +354,26 @@ jobs:
             mv "$file.z" "$file"
             rm "$file.tar"
             tar -tzf "$file" > /dev/null
-          }
-          export -f recompress
-          printf '%s\0' npm-package/*.tgz | xargs -0 -n1 -P5 bash -c 'recompress "$0"'
-          # Per-package budgets. npm sends a tarball base64-encoded in one request: the registry accepted
-          # 195,675,050 bytes (0.0.50-rc.6) and rejected 204,910,000 bytes with 413 Payload Too Large
-          # (0.0.50-rc.8). The 185 MiB ceiling, under the largest size known to be accepted, still applies to
-          # every tarball. The packages are far smaller: measured with gzip -9 on 0.0.17, darwin-arm64 40.1 MB,
-          # darwin-x64 35.2 MB, linux-arm64 55.3 MB, linux-x64 58.0 MB, the thin package 0.55 MB; the budgets
-          # leave about 40% above those, so a package that grows by a third fails here, not at the registry.
+          done
+          # Our compressed-payload budget. npm sends the tarball base64-encoded in one request: the registry accepted
+          # 195,675,050 bytes (0.0.50-rc.6) and rejected 204,910,000 bytes with 413 Payload Too Large (0.0.50-rc.8).
+          # 185 MiB stays under the largest size known to be accepted.
           bun --eval '
             import { readdirSync, statSync } from "node:fs";
-            const MiB = 1024 * 1024;
-            const dir = "npm-package";
-            const budgets = { "darwin-arm64": 56, "darwin-x64": 50, "linux-arm64": 78, "linux-x64": 82 };
-            const files = readdirSync(dir).filter(file => file.endsWith(".tgz"));
-            if (files.length !== 5) throw new Error(`expected 5 tarballs, found ${files.length}: ${files}`);
-            for (const file of files) {
+            const dir = "../../npm-package";
+            for (const file of readdirSync(dir).filter(file => file.endsWith(".tgz"))) {
               const size = statSync(`${dir}/${file}`).size;
-              const platform = Object.keys(budgets).find(name => file.startsWith(`povio-pyro-${name}-`));
-              const budget = (platform ? budgets[platform] : 4) * MiB;
-              console.log(`${file}: ${size} compressed bytes (budget ${budget})`);
+              console.log(`${file}: ${size} compressed bytes`);
               if (size > 185 * 1024 * 1024) throw new Error("npm tarball exceeds the 185 MiB release budget");
-              if (size > budget) throw new Error(`${file} exceeds its ${budget} byte budget`);
             }
           '
-          # The packed tarballs themselves agree on the version, the pins and the layout.
-          node scripts/npm/check-tarballs.mjs npm-package
-          cd packages/pyro
           bun test test/binary.test.ts
       - name: Verify client import on Linux
         run: |
           mkdir "$RUNNER_TEMP/npm-client"
           cd "$RUNNER_TEMP/npm-client"
           npm init -y
-          npm install --ignore-scripts "$GITHUB_WORKSPACE"/npm-package/povio-pyro-[0-9]*.tgz "$GITHUB_WORKSPACE"/npm-package/povio-pyro-linux-x64-*.tgz
+          npm install --ignore-scripts "$GITHUB_WORKSPACE"/npm-package/*.tgz
           node --input-type=module -e 'import { Pyro, button, check } from "@povio/pyro"; if (![Pyro, button, check].every(x => typeof x === "function")) process.exit(1);'
           cp "$GITHUB_WORKSPACE/scripts/npm/types.mts" .
           bun "$GITHUB_WORKSPACE/packages/pyro/node_modules/typescript/bin/tsc" types.mts --noEmit --strict --module NodeNext --moduleResolution NodeNext --target ES2022 --lib ES2022,DOM,ESNext.Disposable --typeRoots "$GITHUB_WORKSPACE/packages/pyro/node_modules/@types"
@@ -369,11 +383,50 @@ jobs:
           path: npm-package/*.tgz
           if-no-files-found: error
           retention-days: 7
+      # platform layout only: the four platform packages, packed, compressed and checked (sizes, tarballs),
+      # one artifact each so that a smoke runner downloads only its own.
+      - name: Pack the platform packages (platform layout)
+        if: needs.release.outputs.layout == 'platform'
+        env:
+          VERSION: ${{ needs.release.outputs.version }}
+        run: |
+          scripts/npm/pack-platform-packages.sh packages/pyro/native platform-packages "$VERSION"
+          # The thin tarball (packed above) and the four platform tarballs agree: one version, exact pins, no native/.
+          node scripts/npm/check-sizes.mjs npm-package --layout thin
+          mkdir "$RUNNER_TEMP/all-five"
+          ln -s "$PWD"/npm-package/*.tgz "$PWD"/platform-packages/*.tgz "$RUNNER_TEMP/all-five/"
+          node scripts/npm/check-tarballs.mjs "$RUNNER_TEMP/all-five" --layout platform
+      - uses: actions/upload-artifact@v4
+        if: needs.release.outputs.layout == 'platform'
+        with:
+          name: npm-platform-darwin-arm64
+          path: platform-packages/povio-pyro-darwin-arm64-*.tgz
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        if: needs.release.outputs.layout == 'platform'
+        with:
+          name: npm-platform-darwin-x64
+          path: platform-packages/povio-pyro-darwin-x64-*.tgz
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        if: needs.release.outputs.layout == 'platform'
+        with:
+          name: npm-platform-linux-arm64
+          path: platform-packages/povio-pyro-linux-arm64-*.tgz
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        if: needs.release.outputs.layout == 'platform'
+        with:
+          name: npm-platform-linux-x64
+          path: platform-packages/povio-pyro-linux-x64-*.tgz
+          if-no-files-found: error
+          retention-days: 7
 
   # Test the installed package on macOS arm64 using the self-hosted Apple Silicon
-  # runner (label lp-m1), and on Linux x64 and arm64. All three use fork builds. The
-  # darwin-x64 package has no runner here (lp-m1 has no Rosetta 2): check-tarballs.mjs
-  # checks its tarball's contents in the package job.
+  # runner (label lp-m1), and on Linux x64 and arm64. All three use fork builds.
   smoke:
     needs: package
     name: smoke (${{ matrix.runner }})
@@ -407,16 +460,51 @@ jobs:
         with:
           name: npm-package
           path: npm-package
-      # The thin package plus this runner's platform package, installed from the packed tarballs (no
-      # registry), then the negative case: the thin package alone must name the missing platform package.
+      # platform layout only: this runner's platform package joins the thin tarball, so the install below
+      # (every tarball of npm-package/) is the thin package plus the browser it will find. The darwin-x64
+      # package has no runner here (lp-m1 has no Rosetta 2): the package job's check-tarballs checked its
+      # tarball.
+      - uses: actions/download-artifact@v4
+        if: needs.package.outputs.layout == 'platform'
+        timeout-minutes: 15
+        with:
+          name: npm-platform-${{ startsWith(matrix.runner, 'ubuntu') && 'linux' || 'darwin' }}-${{ matrix.arch }}
+          path: npm-package
       - name: Test installed CLI and API with Node and Bun
-        timeout-minutes: 10
+        timeout-minutes: 5
         env:
           ARCH: ${{ matrix.arch }}
           FORK: ${{ matrix.fork }}
           # npm caches the installed tarball (about 150 MB): in the job's temporary directory, not lp-m1's home.
           npm_config_cache: ${{ runner.temp }}/npm-cache
-        run: scripts/npm/smoke-install.sh "$GITHUB_WORKSPACE/npm-package" "$FORK"
+        run: |
+          # The package picks its browser by process.arch: the leg tests its own architecture only if both run as it.
+          node_arch="$(node -p process.arch)"
+          bun_arch="$(bun -e 'console.log(process.arch)')"
+          if [[ "$node_arch" != "$ARCH" || "$bun_arch" != "$ARCH" ]]; then
+            echo "::error::Node runs as $node_arch and Bun as $bun_arch, not $ARCH"
+            exit 1
+          fi
+          mkdir "$RUNNER_TEMP/npm-smoke"
+          cd "$RUNNER_TEMP/npm-smoke"
+          npm init -y
+          npm install --ignore-scripts "$GITHUB_WORKSPACE"/npm-package/*.tgz
+          version="$(bun -e 'console.log(require("./node_modules/@povio/pyro/package.json").version)')"
+          ./node_modules/.bin/pyro version
+          ./node_modules/.bin/pyro version | grep -Fx "pyro $version"
+          ./node_modules/.bin/pyro version | grep -q "fork: $FORK"
+          node "$GITHUB_WORKSPACE/scripts/npm/smoke.mjs"
+          bun "$GITHUB_WORKSPACE/scripts/npm/smoke.mjs"
+      # platform layout only: the thin package alone must say which platform package is missing.
+      - name: The thin package alone names the missing platform package (platform layout)
+        if: needs.package.outputs.layout == 'platform'
+        timeout-minutes: 5
+        env:
+          npm_config_cache: ${{ runner.temp }}/npm-cache
+        run: |
+          mkdir "$RUNNER_TEMP/thin-only"
+          cp "$GITHUB_WORKSPACE"/npm-package/povio-pyro-[0-9]*.tgz "$RUNNER_TEMP/thin-only/"
+          scripts/npm/smoke-negative.sh "$RUNNER_TEMP/thin-only"
 
   # The GitHub release: the three platform archives, the client, the
   # JavaScriptCore source and checksums (docs/RELEASING.md), assembled from the
@@ -532,9 +620,26 @@ jobs:
         with:
           name: npm-package
           path: npm-package
-      # The four platform packages first, the thin package last: a thin package that is on the registry
-      # always finds its platform packages there.
-      - name: Publish the tested tarballs
+      # platform layout only, and BEFORE the step below: the thin @povio/pyro pins these four packages, so
+      # one that is not on the registry would break every install of it. Strict: a package that does not
+      # exist, a publish npm refuses or one that keeps failing fails this step and so the job, and the thin
+      # package is not published. A version already on the registry counts as published (re-runs).
+      - uses: actions/checkout@v6
+        if: needs.release.outputs.layout == 'platform'
+      - uses: actions/download-artifact@v4
+        if: needs.release.outputs.layout == 'platform'
+        with:
+          pattern: npm-platform-*
+          merge-multiple: true
+          path: platform-packages
+      - name: Publish the platform packages first (platform layout)
+        if: needs.release.outputs.layout == 'platform'
+        env:
+          VERSION: ${{ needs.release.outputs.version }}
+          DIST_TAG: ${{ needs.release.outputs.dist-tag }}
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: scripts/npm/publish-platform-packages.sh platform-packages strict
+      - name: Publish the tested tarball
         env:
           VERSION: ${{ needs.release.outputs.version }}
           DIST_TAG: ${{ needs.release.outputs.dist-tag }}
@@ -546,29 +651,95 @@ jobs:
         # TLOG_CREATE_ENTRY_ERROR 409 "an equivalent entry already exists" (the
         # v0.0.45 run), and nothing reached the registry. A new attempt signs
         # with a new key, so it is a new entry. A version already on the
-        # registry (an attempt whose reply was lost, or a re-run of this job,
-        # also after only some of the five packages were published) counts as
-        # published: npm versions are immutable, so each is skipped, not an error.
+        # registry (an attempt whose reply was lost, or a re-run of this job)
+        # counts as published: npm versions are immutable.
         # The ./ prefix makes npm treat this as a local tarball, not owner/repo.
         run: |
-          set -uo pipefail
-          publish_one() {
-            local tarball="$1" name
-            name="$(tar -xOzf "$tarball" package/package.json | node -p 'JSON.parse(require("fs").readFileSync(0, "utf8")).name')"
-            published() { [ "$(npm view "$name@$VERSION" version 2>/dev/null)" = "$VERSION" ]; }
-            for attempt in 1 2 3 4; do
-              if published; then
-                echo "$name@$VERSION is on the registry"
-                return 0
-              fi
-              if npm publish "./$tarball" --access public --tag "$DIST_TAG"; then
-                return 0
-              fi
-              echo "::warning::npm publish of $name attempt $attempt failed"
-              sleep $((attempt * 30))
-            done
-            published || { echo "::error::$name@$VERSION was not published"; return 1; }
-          }
-          for tarball in npm-package/povio-pyro-{darwin-arm64,darwin-x64,linux-arm64,linux-x64}-*.tgz npm-package/povio-pyro-[0-9]*.tgz; do
-            publish_one "$tarball" || exit 1
+          published() { [ "$(npm view "@povio/pyro@$VERSION" version 2>/dev/null)" = "$VERSION" ]; }
+          for attempt in 1 2 3 4; do
+            if published; then
+              echo "@povio/pyro@$VERSION is on the registry"
+              exit 0
+            fi
+            if npm publish ./npm-package/*.tgz --access public --tag "$DIST_TAG"; then
+              exit 0
+            fi
+            echo "::warning::npm publish attempt $attempt failed"
+            sleep $((attempt * 30))
           done
+          published || { echo "::error::@povio/pyro@$VERSION was not published"; exit 1; }
+
+  # Bundled layout (the default), AFTER the release: the four @povio/pyro-<platform>-<arch> packages, which
+  # nothing depends on yet (@povio/pyro still carries its browsers). Additive and never able to hurt the
+  # release: it needs `publish` (it runs only once that succeeded), no job needs it, and
+  # continue-on-error keeps a failure here from failing the workflow run. Until the four package names and
+  # their trusted-publisher bindings exist on npmjs.com (docs/NPM_PUBLISHING.md) it skips with a warning.
+  # In the platform layout the same packages are packed by `package` and published by `publish`, as a
+  # requirement of the thin package.
+  platform-packages:
+    needs: [release, build, fork, linux-x64, linux-arm64, publish]
+    if: needs.release.outputs.layout != 'platform'
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-manifests
+          path: .
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+      - run: npm install --global npm@11
+      # Per package: does the name exist on the registry? A 404 says it does not (yet): nothing to publish
+      # to, so no browsers are packed. Any other failure of the lookup is not a verdict: go on, and the
+      # publish step decides per package.
+      - name: Are the platform packages set up on npmjs.com?
+        id: probe
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          proceed=false
+          for p in darwin-arm64 darwin-x64 linux-arm64 linux-x64; do
+            name="@povio/pyro-$p"
+            if out="$(npm view "$name" name 2>&1)"; then
+              echo "$name exists"
+              proceed=true
+            elif grep -Eq 'E404|404 Not Found' <<< "$out"; then
+              echo "::warning::$name does not exist on npmjs.com yet: it is skipped. Create the name and its trusted publisher (docs/NPM_PUBLISHING.md); the release itself is not affected."
+            else
+              echo "::warning::could not look up $name ($(head -c 200 <<< "$out" | tr '\n' ' ')): trying to publish it anyway"
+              proceed=true
+            fi
+          done
+          if [ "$proceed" = false ]; then
+            echo "::warning::none of the four @povio/pyro-<platform> packages exists yet: nothing to publish. This is expected until the npm owner has created them (docs/NPM_PUBLISHING.md); the @povio/pyro release itself is complete."
+          fi
+          echo "proceed=$proceed" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v4
+        if: steps.probe.outputs.proceed == 'true'
+        with:
+          pattern: native-*
+          merge-multiple: true
+          path: native
+      - name: Pack, compress and check the platform packages
+        if: steps.probe.outputs.proceed == 'true'
+        env:
+          VERSION: ${{ needs.release.outputs.version }}
+        run: |
+          node --test scripts/npm/platforms.test.mjs scripts/npm/check-tarballs.test.mjs scripts/npm/pack-packages.test.mjs scripts/npm/publish-platform-packages.test.mjs
+          sudo apt-get install -y --no-install-recommends zopfli
+          scripts/npm/pack-platform-packages.sh native platform-packages "$VERSION"
+      - name: Publish the platform packages that exist
+        if: steps.probe.outputs.proceed == 'true'
+        env:
+          VERSION: ${{ needs.release.outputs.version }}
+          DIST_TAG: ${{ needs.release.outputs.dist-tag }}
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: scripts/npm/publish-platform-packages.sh platform-packages optional
