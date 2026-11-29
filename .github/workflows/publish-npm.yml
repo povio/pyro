@@ -4,15 +4,6 @@ on:
   push:
     tags:
       - 'v*'
-  # Re-run a release of an existing tag with a chosen npm layout (run it on the tag: gh workflow run
-  # publish-npm.yml --ref vX.Y.Z -f npm_layout=platform). Run on a branch, the stamp step rejects the ref
-  # name. A push of a tag never sets the input: the repository variable decides, default bundled.
-  workflow_dispatch:
-    inputs:
-      npm_layout:
-        description: 'npm layout: bundled (default; one @povio/pyro with all four browsers) or platform (thin @povio/pyro plus four platform packages). Empty: the repository variable PYRO_NPM_LAYOUT, else bundled.'
-        type: string
-        default: ''
 
 permissions:
   contents: read
@@ -49,7 +40,7 @@ jobs:
       - name: Choose the npm layout
         id: layout
         env:
-          REQUESTED: ${{ inputs.npm_layout || vars.PYRO_NPM_LAYOUT }}
+          REQUESTED: ${{ vars.PYRO_NPM_LAYOUT }}
         run: |
           layout="${REQUESTED:-bundled}"
           case "$layout" in
@@ -674,6 +665,8 @@ jobs:
   # release: it needs `publish` (it runs only once that succeeded), no job needs it, and
   # continue-on-error keeps a failure here from failing the workflow run. Until the four package names and
   # their trusted-publisher bindings exist on npmjs.com (docs/NPM_PUBLISHING.md) it skips with a warning.
+  # The workflow-level concurrency group holds the next release run until this job ends, so it has its own
+  # short timeout (20 minutes; a timeout is a failure the continue-on-error absorbs).
   # In the platform layout the same packages are packed by `package` and published by `publish`, as a
   # requirement of the thin package.
   platform-packages:
@@ -681,7 +674,7 @@ jobs:
     if: needs.release.outputs.layout != 'platform'
     continue-on-error: true
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 20
     permissions:
       contents: read
       id-token: write

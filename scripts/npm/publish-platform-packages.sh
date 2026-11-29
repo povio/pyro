@@ -9,8 +9,8 @@
 # optional  The additive stage-1 job. A package that does not exist on the registry yet, or whose
 #           trusted-publisher binding does not exist (npm answers 404 or 403 to the publish, or has no
 #           credentials for it), is SKIPPED with a ::warning::, never an error, and never created by
-#           accident; a version already on the registry is skipped too. Only a failure that is not
-#           about that (the registry kept failing for four attempts) exits 1.
+#           accident; a version already on the registry is skipped too. An unrecognised failure
+#           is retried once, then also a warning and a skip: this mode never exits 1 for a package.
 # strict    The platform layout, where a thin @povio/pyro that pins these packages is published
 #           afterwards: every package must end up on the registry at VERSION, or this exits 1.
 #
@@ -22,6 +22,9 @@ mode="${2:?usage: $0 DIR optional|strict}"
 : "${VERSION:?VERSION is required}" "${DIST_TAG:?DIST_TAG is required}"
 [[ "$mode" == optional || "$mode" == strict ]] || { echo "::error::mode must be optional or strict, not $mode"; exit 2; }
 sleep_unit="${NPM_PUBLISH_SLEEP:-30}"
+# strict: four attempts, then an error. optional: one retry, then a warning and a skip (never a failed job).
+attempts=4
+[[ "$mode" == optional ]] && attempts=2
 
 shopt -s nullglob
 tarballs=("$dir"/povio-pyro-{darwin-arm64,darwin-x64,linux-arm64,linux-x64}-*.tgz)
@@ -66,7 +69,7 @@ for tarball in "${tarballs[@]}"; do
   fi
 
   done_one=false
-  for attempt in 1 2 3 4; do
+  for attempt in $(seq 1 "$attempts"); do
     if on_registry; then done_one=true; published+=("$name (already there)"); break; fi
     out="$(npm publish "./$tarball" --access public --tag "$DIST_TAG" 2>&1)"
     status=$?
@@ -83,8 +86,12 @@ for tarball in "${tarballs[@]}"; do
     sleep $((attempt * sleep_unit))
   done
   if [[ "$done_one" == false ]]; then
-    echo "::error::$name@$VERSION was not published"
-    failed+=("$name")
+    if [[ "$mode" == optional ]]; then
+      skip "$name" "npm failed $attempts times in a row with an error that is not a missing package or a refused publisher; the next release publishes it"
+    else
+      echo "::error::$name@$VERSION was not published"
+      failed+=("$name")
+    fi
   fi
 done
 

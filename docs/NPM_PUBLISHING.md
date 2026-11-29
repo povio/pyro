@@ -50,7 +50,7 @@ exists). `@povio/pyro` itself already exists and is already bound; it needs no c
    no token). Leave `NPM_TOKEN` unset.
 4. Configure it shortly before a release tag: npm expires a trusted-publisher configuration that has not been
    used for a first successful publication within two days. A package that is configured is published by the
-   next release (or by re-running the tag's workflow; versions already published are skipped).
+   next release.
 
 Until step 1 is done for a package, the `platform-packages` job warns "does not exist on npmjs.com yet" and
 skips it. If the name exists but step 2 is missing, npm answers the publish with 404, 403 or a missing

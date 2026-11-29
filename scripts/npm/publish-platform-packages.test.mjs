@@ -105,11 +105,21 @@ test('optional and strict: a version already on the registry is skipped without 
   }
 });
 
-test('a transient failure is retried; one that never recovers fails the package (optional: exit 1, since it is not a missing package)', () => {
+test('optional: a transient failure is retried once; one that never recovers is a warning and a skip, exit 0', () => {
   const once = run('optional', all({ 'linux-x64': { publish: 'transient-once' } }));
   assert.equal(once.status, 0, once.output);
   assert.equal(once.calls.filter(call => call.includes('linux-x64')).length, 2);
   const never = run('optional', all({ 'linux-x64': { publish: 'transient' } }));
+  assert.equal(never.status, 0, never.output);
+  assert.equal(never.calls.filter(call => call.includes('linux-x64')).length, 2);
+  assert.match(never.output, /::warning::@povio\/pyro-linux-x64@1\.0\.0 not published \(skipped\)/);
+  assert.ok(!never.output.includes('::error::'));
+});
+
+test('strict: a transient failure is retried; one that never recovers is an error after four attempts', () => {
+  const once = run('strict', all({ 'linux-x64': { publish: 'transient-once' } }));
+  assert.equal(once.status, 0, once.output);
+  const never = run('strict', all({ 'linux-x64': { publish: 'transient' } }));
   assert.equal(never.status, 1);
   assert.equal(never.calls.filter(call => call.includes('linux-x64')).length, 4);
   assert.match(never.output, /::error::@povio\/pyro-linux-x64@1\.0\.0 was not published/);

@@ -82,10 +82,9 @@ for a release built outside CI.
 ## npm layouts: bundled and platform
 
 `@povio/pyro` can be published in two layouts. The layout is chosen per release by the repository
-variable `PYRO_NPM_LAYOUT` (Settings, Secrets and variables, Actions, Variables), or by the
-`npm_layout` input when the workflow is run by hand on a tag
-(`gh workflow run publish-npm.yml --ref vX.Y.Z -f npm_layout=platform`; the input wins over the
-variable). Unset, empty or any other value means `bundled`, with a warning for the latter.
+variable `PYRO_NPM_LAYOUT` (Settings, Secrets and variables, Actions, Variables), read when the tag is pushed.
+Unset, empty or any value other than `platform` means `bundled` (any other non-empty value also gives a
+warning). There is deliberately no manual trigger or input: a dispatch would re-run a release.
 
 | | `bundled` (the default, and what every release so far did) | `platform` (opt-in, stage 2) |
 | --- | --- | --- |
@@ -123,8 +122,15 @@ before. After `publish` succeeds, the job `platform-packages` (not required by a
 ends there with a second warning, having packed nothing. For the names that exist it packs, compresses and
 checks the four tarballs (per-package size budgets, `scripts/npm/check-tarballs.mjs`) and publishes each one
 on its own: a missing package, a 404, a 403 or a missing credential from npm (the trusted publisher not bound
-yet) is a warning and a skip for that package; a version already on the registry is skipped; four failed
-attempts of anything else fail the job.
+yet) is a warning and a skip for that package; a version already on the registry is skipped; any other npm
+failure is retried once and then also a warning and a skip, so this job never fails a package. (In stage 2 the
+same script is strict: four attempts, then an error.)
+
+The job cannot hold up a following release for long: the workflow's concurrency group (`publish-npm`, no
+cancel-in-progress) makes a second tag's run wait until the running one has finished, `platform-packages`
+included, so the job has its own 20-minute timeout. A run queued meanwhile simply starts when the job ends
+(or times out, which `continue-on-error` absorbs); GitHub keeps only one pending run per group, so a third tag
+pushed during the wait replaces a still-pending second one, as it already does today.
 
 What the release manager sees until the npm owner has done the setup in
 [NPM_PUBLISHING.md](NPM_PUBLISHING.md): a green workflow run whose `platform-packages` job carries warning
@@ -149,7 +155,9 @@ install of them has been tried. Set `PYRO_NPM_LAYOUT=platform` before tagging. T
    is skipped in this mode: the same four packages are published by `publish`. A re-run after a failure skips
    what is already published;
 4. attaches the thin tarball to the GitHub release instead of the whole one (`pyro-client/` in the archives
-   needs no browser: the archive's own is found first).
+   needs no browser: the archive's own is found first). In stage 1 the release asset `povio-pyro-X.Y.Z.tgz` stays
+   the whole package, as today; `paint-report.yml` takes the browser from it when it has one and from the macOS
+   arm64 fork archive when it is thin.
 
 Release notes for the first `platform` release must say:
 
