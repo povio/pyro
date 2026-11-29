@@ -938,6 +938,47 @@ mod tests {
         assert_eq!(blocked("frame-src", "https://a.test/x/y?q#f"), "https://a.test/x/y?q");
     }
 
+    fn page_of(url: &str, html: &str, header_policy: &str) -> Rc<PageDom> {
+        let dom: pyro_dom::parse::DomRef = Rc::new(std::cell::RefCell::new(pyro_dom::Dom::new()));
+        let doc = pyro_dom::parse::parse_document(&dom, url, html);
+        if !header_policy.is_empty() {
+            dom.borrow_mut().set_trusted_types_policies(doc, header_policy, "").unwrap();
+        }
+        PageDom::new(dom, doc)
+    }
+
+    #[test]
+    fn an_element_whose_start_tag_repeated_an_attribute_has_no_nonce() {
+        let page = page_of(
+            "https://a.test/page",
+            "<!doctype html><body><script id=dup a a nonce=x></script><script id=ok a b nonce=x></script>",
+            "script-src 'nonce-x'",
+        );
+        let (dup, ok) = {
+            let dom = page.dom.borrow();
+            (
+                dom.get_element_by_id(page.document(), "dup").unwrap().unwrap(),
+                dom.get_element_by_id(page.document(), "ok").unwrap().unwrap(),
+            )
+        };
+        assert_eq!(element_nonce(&page, ok), "x");
+        assert_eq!(element_nonce(&page, dup), "");
+    }
+
+    #[test]
+    fn media_src_blocks_a_blob_url() {
+        // The check `media.rs` `fetch_resource` runs for a blob: media resource.
+        let page = page_of("https://a.test/page", "<!doctype html><body>", "media-src https://example.com");
+        let media = |url: &str| {
+            check_request(&page, CspRequest::new(url::Url::parse(url).unwrap(), RequestDest::Media), None).is_err()
+        };
+        assert!(media("blob:https://a.test/0a1b2c"));
+        assert!(media("https://a.test/v.mp4"));
+        assert!(!media("https://example.com/v.mp4"));
+        let open = page_of("https://a.test/page", "<!doctype html><body>", "img-src 'none'");
+        assert!(check_request(&open, CspRequest::new(url::Url::parse("blob:https://a.test/1").unwrap(), RequestDest::Media), None).is_ok());
+    }
+
     #[test]
     fn report_parts_map_the_core_violation() {
         let (report, targets) = report_parts(&violation(PolicySource::Header, &["/r"], None));

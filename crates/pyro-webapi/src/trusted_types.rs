@@ -325,7 +325,8 @@ fn directives_of(text: &str) -> Vec<pyro_net::csp::Directive> {
 /// Whether the policy `text` has `require-trusted-types-for 'script'` (the first directive of the name decides, as
 /// CSP parses a policy). No allocation: sinks ask this on every use.
 fn requires_script(text: &str) -> bool {
-    for directive in text.split(';') {
+    // CSP3 2.2.1: a directive with a code point outside the grammar is ignored whole, so the next one of the name counts.
+    for directive in text.split(';').filter(|d| pyro_net::csp::is_valid_directive_text(d)) {
         let mut tokens = directive.split(|c| matches!(c, '\t' | '\n' | '\x0c' | '\r' | ' ')).filter(|t| !t.is_empty());
         let Some(name) = tokens.next() else { continue };
         if name.eq_ignore_ascii_case("require-trusted-types-for") {
@@ -333,6 +334,12 @@ fn requires_script(text: &str) -> bool {
         }
     }
     false
+}
+
+/// Whether `javascript:` + `script` parses as a URL (a string an authority-looking `//host:port`
+/// makes unparsable: `//make:invalid/` has an invalid port; any other string is an opaque path).
+fn parses_as_javascript_url(script: &str) -> bool {
+    url::Url::parse(&format!("javascript:{script}")).is_ok()
 }
 
 /// The script a `javascript:` URL runs (`source`: its percent-decoded script), through the
@@ -349,7 +356,7 @@ pub fn javascript_url_script(s: &Scope<'_>, page: &Rc<PageDom>, source: &str) ->
             // default policy made must still be a javascript: URL ("javascript:" + the string parses);
             // else the original script is the sample of a sink violation, and an enforced policy
             // blocks the navigation without an exception.
-            if script != source && url::Url::parse(&format!("javascript:{script}")).is_err() {
+            if script != source && !parses_as_javascript_url(&script) {
                 match sink_violation(s, page, "Location href", source) {
                     Ok(true) => return None,
                     Ok(false) => {}
@@ -880,5 +887,18 @@ mod tests {
         assert_eq!(clipped("short"), "short");
         // An astral character is two units: twenty of them fill forty.
         assert_eq!(clipped(&"\u{1F600}".repeat(30)).chars().count(), 20);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parses_as_javascript_url;
+
+    #[test]
+    fn a_default_policy_result_with_an_invalid_authority_is_not_a_javascript_url() {
+        // WPT trusted-types/navigate-to-javascript-url-004's default policy returns this.
+        assert!(!parses_as_javascript_url("//make:invalid/"));
+        assert!(parses_as_javascript_url("executeJavaScript();"));
+        assert!(parses_as_javascript_url("//make/valid"));
     }
 }

@@ -1698,6 +1698,17 @@ impl Dom {
             (e.is_html() && *e.local_name() == *"base").then(|| self.get_attribute(id, "target").ok().flatten().map(str::to_owned))?
         })
     }
+    /// Whether `doc` has a `<base>` with an `href` (one the base URL looks at first, whatever it
+    /// resolves to or CSP says of it): the preload scanner leaves the base URL to it then.
+    pub fn has_base_href(&self, doc: NodeId) -> bool {
+        self.base_seen
+            && self.descendants(doc).is_ok_and(|mut it| {
+                it.any(|id| {
+                    self.element(id).is_ok_and(|e| e.is_html() && *e.local_name() == *"base")
+                        && self.get_attribute(id, "href").ok().flatten().is_some()
+                })
+            })
+    }
     /// The first `<base>` of `doc` with an `href`, and the URL that `href` makes (HTML "set the frozen
     /// base URL"): a `data:` or `javascript:` one is ignored.
     pub(crate) fn base_candidate(&self, doc: NodeId) -> Option<(NodeId, url::Url)> {

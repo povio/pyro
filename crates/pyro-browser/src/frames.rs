@@ -1586,7 +1586,9 @@ impl Sandbox {
     pub fn from_csp(csp: &str) -> Option<Self> {
         csp.split(',')
             .filter_map(|policy| {
-                policy.split(';').find_map(|directive| {
+                // CSP3 2.2.1: a directive with a code point outside the grammar is ignored whole (the
+                // next `sandbox` of the policy then counts, as Chrome's).
+                policy.split(';').filter(|d| pyro_net::csp::is_valid_directive_text(d)).find_map(|directive| {
                     let directive = directive.trim();
                     let (name, value) =
                         directive.split_once(|c: char| c.is_ascii_whitespace()).unwrap_or((directive, ""));
