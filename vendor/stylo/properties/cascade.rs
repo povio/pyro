@@ -1188,6 +1188,31 @@ impl<'a> Cascade<'a> {
             context.scope = cascade_level;
             unsafe { self.do_apply_declaration(context, longhand_id, &declaration) }
             context.scope = old_scope;
+            // pyro: `display: inherit` on a child of a select that is not a base-appearance
+            // one (an option or group; whatwg/html#3748)
+            // computes to `contents`, not to the select's own `inline-block`: Chromium's
+            // computed style for `<option style="display:inherit">` (an explicit `inline-block`
+            // stays) and the engine's `construct` already lays out a `contents` option's
+            // children in place (WPT html/semantics/forms/the-select-element
+            // `select-option-display-inherit.tentative`).
+            if longhand_id == LonghandId::Display
+                && matches!(
+                    declaration.get_css_wide_keyword(),
+                    Some(CSSWideKeyword::Inherit)
+                )
+            {
+                let parent = context.builder.get_parent_box();
+                if matches!(
+                    *parent.get__moz_default_appearance(),
+                    computed::Appearance::Listbox | computed::Appearance::Menulist
+                ) && *parent.get_appearance() != computed::Appearance::BaseSelect
+                {
+                    context
+                        .builder
+                        .mutate_box()
+                        .set_display(computed::Display::Contents);
+                }
+            }
         }
     }
 

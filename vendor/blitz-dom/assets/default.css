@@ -1219,6 +1219,15 @@ object[usemap] {
     color: blue;
 }
 
+/* pyro: HTML § 15.4.4 (Images): `sizes=auto` takes its size from the layout, so until then the image
+ * is a 300x150 box that no intrinsic size changes (WPT html/rendering/replaced-elements/images
+ * `img-sizes-auto`). `contain` is `!important` so the author cannot give the image back its
+ * intrinsic size. */
+img:is([sizes="auto" i], [sizes^="auto," i]) {
+    contain: size !important;
+    contain-intrinsic-size: 300px 150px;
+}
+
 frameset {
     display: block ! important;
     overflow: clip;
@@ -1514,8 +1523,10 @@ marquee {
     display: inline-block;
     vertical-align: text-bottom;
     text-align: start;
-    /* pyro: the HTML rendering section's marquee rule (WPT form-controls/resets). */
-    overflow: hidden;
+    /* pyro: the HTML rendering section's marquee rule (WPT form-controls/resets). `!important`: a
+     * marquee always clips, whatever the author's `overflow` (HTML § 15.5.7; WPT html/obsolete
+     * `marquee-overflow`). */
+    overflow: hidden !important;
 }
 
 marquee:is([direction="up"], [direction="down"]) {
