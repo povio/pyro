@@ -1835,6 +1835,12 @@ Covered by `crates/pyro-render/tests/inline_leftovers.rs`.
 - `src/layout/inline/build.rs`, `layout.rs`: a `<br>` with `clear` (`TextLayout::br_clears`) starts the next
   line below the floats it clears, and a block ending with it ends there; a trimmed last line does not end the
   block above the float beside it (WPT `text-box-trim-float-clear-br-*`).
+- `src/layout/inline/build.rs`, `src/node/text.rs`: every `<br>` is recorded with the offset of its newline
+  (`TextLayout::br_offsets`); pyro-render's geometry reports its rect at its line's end (WPT cssom-view
+  `getClientRects-br-*`).
+- `src/layout/counters.rs`: a size or inline-size query container has style containment (`contains_style_of`;
+  WPT css-conditional `container-type-containment`); `src/resolve.rs`: the container re-match loop runs up to 64
+  passes (a chain of 50 nested inline-size containers settles one level per pass).
 - `src/layout/inline/build.rs`, `layout.rs`: an inline box with a border or padding over or under it
   (`TextLayout::span_block_edges`), and trimmed lines, set `FLOW_CONTENT_OVERFLOWS`: the box reaches over the
   next block, whose background is painted before it (Appendix E phases).
