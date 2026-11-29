@@ -1941,7 +1941,13 @@ struct OrbGate {
 /// `Ok(None)` lets it through unchecked by its body, `Ok(Some)` needs the body's first bytes.
 fn orb_begin(req: &Request, head: &ResponseHead) -> Result<Option<crate::orb::Gate>, NetError> {
     use crate::orb::{self, Media, Start};
-    if head.kind != ResponseKind::Opaque || req.mode != RequestMode::NoCors || !req.destination.is_orb_checked() {
+    // Only what came over HTTP(S): Chrome runs ORB in its network service on those, not on `file:`,
+    // `data:` or `blob:` bodies the browser itself produced.
+    if head.kind != ResponseKind::Opaque
+        || req.mode != RequestMode::NoCors
+        || !req.destination.is_orb_checked()
+        || !matches!(head.url.scheme(), "http" | "https")
+    {
         return Ok(None);
     }
     let media = match req.destination {
@@ -1964,8 +1970,7 @@ fn orb_begin(req: &Request, head: &ResponseHead) -> Result<Option<crate::orb::Ga
         _ => Media::No,
     };
     let (status, nosniff) = (head.status.as_u16(), is_nosniff(&head.headers));
-    let fetch = req.destination == Destination::Fetch;
-    match orb::start(status, &head.mime, head.charset.as_deref(), &head.headers, nosniff, media, fetch) {
+    match orb::start(status, &head.mime, head.charset.as_deref(), &head.headers, nosniff, media) {
         Start::Allow => Ok(None),
         Start::Block => Err(NetError::Blocked(orb::BLOCKED.into())),
         Start::Sniff(gate) => Ok(Some(gate)),
@@ -2013,7 +2018,9 @@ fn orb_data(orb: &mut Option<OrbGate>, sink: &SharedSink, data: Bytes) -> Result
     };
     held.len += data.len();
     held.held.push(data);
-    if !held.whole && held.len >= crate::orb::SNIFF_LEN {
+    // The first window decides what it can; a body waiting for the whole of it stops waiting at
+    // `WHOLE_BODY_MAX` (the check then judges the held prefix), so no download is held in full.
+    if (!held.whole && held.len >= crate::orb::SNIFF_LEN) || (held.whole && held.len > crate::orb::WHOLE_BODY_MAX) {
         orb_decide(orb, sink, false)?;
     }
     Ok(())
@@ -2046,7 +2053,7 @@ fn orb_decide(orb: &mut Option<OrbGate>, sink: &SharedSink, ended: bool) -> Resu
         orb_sniff(&held.gate, &held.url, &first)?
     };
     if needs_whole {
-        if !ended {
+        if !ended && held.len <= crate::orb::WHOLE_BODY_MAX {
             held.whole = true;
             *orb = Some(held);
             return Ok(());

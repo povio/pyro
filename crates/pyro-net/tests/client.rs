@@ -159,6 +159,12 @@ fn start_server() -> Server {
                             &[("Content-Type", "text/html".into())],
                             b"<!DOCTYPE html><title>secret</title>",
                         ),
+                        (_, "/orb-404-json") => respond(
+                            &mut stream,
+                            "404 Not Found",
+                            &[("Content-Type", "application/json".into())],
+                            b"{\"error\": {\"code\": 404}}",
+                        ),
                         (_, "/orb-js") => respond(
                             &mut stream,
                             "200 OK",
@@ -665,12 +671,22 @@ fn opaque_response_blocking() {
         r.mode = RequestMode::NoCors;
         collect(&c, r)
     };
-    for destination in [Destination::Script, Destination::Image, Destination::Fetch] {
+    for destination in [Destination::Script, Destination::Image] {
         let (kinds, head, body, e) = cross("/orb-html", destination);
         assert_eq!(e, Some(NetError::Blocked(pyro_net::orb::BLOCKED.into())), "{destination:?} {kinds:?}");
         assert!(head.is_none() && body.is_empty(), "{destination:?}: a blocked response delivers nothing: {kinds:?}");
     }
-    let (_, _, _, e) = cross("/orb-nosniff", Destination::Fetch);
+    let (_, _, _, e) = cross("/orb-nosniff", Destination::Script);
+    assert_eq!(e, Some(NetError::Blocked(pyro_net::orb::BLOCKED.into())));
+    // A `no-cors` fetch() is not checked (Chrome resolves it opaque): the same HTML, a 404 JSON and
+    // `nosniff` text all resolve.
+    for path in ["/orb-html", "/orb-404-json", "/orb-nosniff"] {
+        let (_, head, _, e) = cross(path, Destination::Fetch);
+        assert_eq!(e, None, "{path}");
+        assert_eq!(head.expect("a response").kind, ResponseKind::Opaque, "{path}");
+    }
+    // An element's request for an error page: blocked.
+    let (_, _, _, e) = cross("/orb-404-json", Destination::Script);
     assert_eq!(e, Some(NetError::Blocked(pyro_net::orb::BLOCKED.into())));
     // JavaScript, and a type that is not protected (`text/plain` that is no markup or JSON).
     let (_, head, body, e) = cross("/orb-js", Destination::Script);
@@ -679,6 +695,26 @@ fn opaque_response_blocking() {
     assert_eq!(body, b"window.ok = true;");
     let (_, _, body, e) = cross("/plain", Destination::Fetch);
     assert_eq!((e, body), (None, b"hello".to_vec()));
+    // An opaque origin ("null": a sandboxed document, a `data:` page) is the same origin as
+    // nothing, not even the server it came from: its no-cors responses are opaque and checked.
+    let opaque_origin = |path: &str| {
+        let mut r = Request::get(url(&s, path), Destination::Script);
+        r.origin = Some("null".into());
+        r.mode = RequestMode::NoCors;
+        collect(&c, r)
+    };
+    let (_, _, _, e) = opaque_origin("/orb-html");
+    assert_eq!(e, Some(NetError::Blocked(pyro_net::orb::BLOCKED.into())));
+    let (_, head, body, e) = opaque_origin("/orb-js");
+    assert_eq!(e, None);
+    assert_eq!(head.expect("a response").kind, ResponseKind::Opaque);
+    assert_eq!(body, b"window.ok = true;");
+    // A request with no initiator at all is the browser's own: nothing to protect.
+    let mut own = Request::get(url(&s, "/orb-html"), Destination::Script);
+    own.mode = RequestMode::NoCors;
+    let (_, _, body, e) = collect(&c, own);
+    assert_eq!(e, None);
+    assert!(!body.is_empty());
     // Same-origin and CORS responses are not opaque: nothing to block.
     let mut same = Request::get(url(&s, "/orb-html"), Destination::Script);
     same.origin = Some(url(&s, "/").origin().ascii_serialization());

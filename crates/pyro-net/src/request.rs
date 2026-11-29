@@ -78,19 +78,17 @@ impl Destination {
     }
 
     /// The destinations whose opaque (`no-cors`, cross-origin) responses are subject to Opaque
-    /// Response Blocking (`crate::orb`): what a page consumes as a script, style sheet, image,
-    /// media or a `no-cors` `fetch()`. Not navigations, workers' own scripts, beacons and
-    /// reports (their response is never observable), nor prefetches.
+    /// Response Blocking (`crate::orb`): what a page consumes as a script, style sheet, image or
+    /// media element. Not navigations, workers' own scripts, beacons and reports (their response
+    /// is never observable), nor prefetches, and not a `no-cors` `fetch()`: the draft turns a
+    /// blocked one into a network error, but Chrome 158 (headless, measured) resolves it with an
+    /// opaque response unless `OpaqueResponseBlockingErrorsForAllFetches` is on (it is off), and
+    /// the opaque body of a `fetch()` never reaches script (`pyro-webapi` drops it), so blocking
+    /// protects nothing there and would break pages that await such a request (analytics, reachability
+    /// probes). It also rejects wptserve's JSON 404 of a missing file, which `unknown-mime-type`
+    /// and `static-router-subresource` fetch no-cors and expect to resolve opaque.
     pub fn is_orb_checked(self) -> bool {
-        matches!(
-            self,
-            Destination::Script
-                | Destination::Style
-                | Destination::Image
-                | Destination::Audio
-                | Destination::Video
-                | Destination::Fetch
-        )
+        matches!(self, Destination::Script | Destination::Style | Destination::Image | Destination::Audio | Destination::Video)
     }
 
     /// CDP `Network.ResourceType` name.

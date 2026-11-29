@@ -19,6 +19,14 @@
 //! XML, JSON or `text/plain` is blocked when those bytes are an HTML or XML document or start a
 //! JSON value, anything else is allowed.
 //!
+//! "Cross-origin" is Fetch's: a request whose origin is opaque (serialises to "null": a sandboxed
+//! document without `allow-same-origin`, a `file:` or `data:` page) has no origin a response can
+//! match, so its `no-cors` responses are opaque and are checked, even those of the server the
+//! document came from (Chrome 158, measured, blocks the same responses for a sandboxed iframe and
+//! for a `file:` page). A request with no origin at all is the browser's own and is not checked.
+//!
+//! A `no-cors` `fetch()` is not checked (`Destination::is_orb_checked`): see there.
+//!
 //! A response whose first bytes are a JSON parser breaker (`)]}'`, `{}&&`, `{} &&`: syntax errors
 //! as a script) is blocked whatever its type except `text/css`, as CORB did.
 //!
@@ -40,6 +48,15 @@ pub const SNIFF_LEN: usize = 1024;
 
 /// The CDP/Chrome error text of a blocked response.
 pub const BLOCKED: &str = "net::ERR_BLOCKED_BY_ORB";
+
+/// The longest body the last step ("parses as JavaScript and not as JSON") parses. A response
+/// reaches that step only when it is declared as something other than a script (HTML, JSON,
+/// `text/plain`, an unknown type) and nothing earlier decided it, so a script that long under
+/// such a label is not worth a parse the requesting network thread waits for. The client also
+/// stops buffering at this size, instead of holding a whole large download. A longer body is
+/// judged by its first [`SNIFF_LEN`] bytes alone, as CORB's confirmation sniff does: blocked when
+/// plainly HTML, XML or JSON, else allowed.
+pub const WHOLE_BODY_MAX: usize = 1024 * 1024;
 
 /// Fetch "no-cors media request state" (the "N/A" one is the absence of a media element).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -70,8 +87,6 @@ pub struct Gate {
     charset: Option<String>,
     nosniff: bool,
     media: Media,
-    /// A `fetch()`: its result is never parsed or shown, only returned opaque.
-    fetch: bool,
 }
 
 /// The `opaque-response-safelisted` types: JavaScript, `text/css`, `image/svg+xml`.
@@ -145,7 +160,6 @@ pub fn start(
     headers: &HeaderMap,
     nosniff: bool,
     media: Media,
-    fetch: bool,
 ) -> Start {
     if !essence.is_empty() {
         // `text/css` is the one safelisted type that is never sniffed: a stylesheet may start with
@@ -172,7 +186,7 @@ pub fn start(
     if status == 206 && !content_range_starts_at_zero(headers) {
         return Start::Block;
     }
-    Start::Sniff(Gate { status, essence: essence.to_owned(), charset: charset.map(str::to_owned), nosniff, media, fetch })
+    Start::Sniff(Gate { status, essence: essence.to_owned(), charset: charset.map(str::to_owned), nosniff, media })
 }
 
 /// `Content-Range: bytes 0-N/total` (total a number or `*`).
@@ -228,19 +242,21 @@ impl Gate {
             return Decision::Block;
         }
         let ok = (200..300).contains(&self.status);
-        // No MIME type to judge by: allowed. The draft checks the status first, which blocks an
-        // unlabelled 404; for a `fetch()` (which nothing parses) Chrome lets it through, as
-        // `unknown-mime-type` expects, and so does this.
+        // No MIME type to judge by: allowed when the status is ok. The draft checks the status
+        // first, which blocks an unlabelled error status, and so does this.
         if essence.is_empty() {
-            return if ok || self.fetch { Decision::Allow } else { Decision::Block };
+            return if ok { Decision::Allow } else { Decision::Block };
         }
         if essence.starts_with("audio/") || essence.starts_with("image/") || essence.starts_with("video/") {
             return Decision::Block;
         }
-        // The draft blocks every error response here. Chrome (and `static-router-subresource`,
-        // which fetches a 404 `text/plain` no-cors and expects an opaque response) does it for
-        // the protected types only: an HTML, JSON or XML error page, or one that is plainly
-        // markup or JSON. Another error body is let through and not parsed.
+        // The draft blocks every error response here. Chrome does it for the protected types only
+        // (measured, headless 158 with `OpaqueResponseBlockingErrorsForAllFetches`: a 404 or 500 of
+        // HTML, JSON, XML or `text/plain` markup is an error; a 404 `text/plain`, `image/png` or
+        // `text/javascript` is not): an HTML, JSON or XML error page, or one that is plainly markup
+        // or JSON. Another error body is let through and not parsed. Only a 3xx status (a redirect
+        // that ends the chain: `status.sub`) and an element's own error-status request get here,
+        // and an element fails on an error status by itself.
         if !ok {
             return if blocklisted(essence) || (essence == "text/plain" && confirms_protected(essence, bytes)) {
                 Decision::Block
@@ -265,6 +281,11 @@ impl Gate {
     }
 
     fn body_allowed(&self, body: &[u8], parse: Option<fn(&str) -> bool>) -> bool {
+        if body.len() > WHOLE_BODY_MAX {
+            let first = &body[..SNIFF_LEN.min(body.len())];
+            let protected = blocklisted(&self.essence) || self.essence == "text/plain";
+            return !(protected && confirms_protected(&self.essence, first));
+        }
         if is_json(body) {
             return false;
         }
@@ -634,8 +655,9 @@ mod tests {
 
     const PNG: [u8; 10] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0];
 
+    /// Whether a no-cors response of `status` and `essence` with `body` gets through.
     fn run(status: u16, essence: &str, nosniff: bool, media: Media, body: &[u8]) -> bool {
-        match start(status, essence, None, &HeaderMap::new(), nosniff, media, true) {
+        match start(status, essence, None, &HeaderMap::new(), nosniff, media) {
             Start::Allow => true,
             Start::Block => false,
             Start::Sniff(gate) => match gate.finish(body) {
@@ -711,30 +733,26 @@ mod tests {
         assert!(!run(404, "text/html", false, Media::No, b"gone"));
         assert!(!run(302, "application/json", false, Media::No, b"{}"));
         assert!(!run(404, "image/png", false, Media::No, b"gone"));
-        assert!(run(404, "", false, Media::No, b"not found"));
+        // The draft's status step: an unlabelled error status is blocked.
+        assert!(!run(404, "", false, Media::No, b"not found"));
         assert!(!run(404, "", true, Media::No, b"not found"));
-        let unlabelled = |fetch| match start(404, "", None, &HeaderMap::new(), false, Media::No, fetch) {
-            Start::Sniff(gate) => gate.finish(b"<html>"),
-            _ => unreachable!(),
-        };
-        assert_eq!(unlabelled(false), Decision::Block);
-        assert_eq!(unlabelled(true), Decision::Allow);
+        assert!(run(200, "", false, Media::No, b"not found"));
     }
 
     #[test]
     fn partial_responses_start_at_zero() {
         let mut h = HeaderMap::new();
-        assert!(matches!(start(206, "image/png", None, &h, false, Media::No, false), Start::Block));
+        assert!(matches!(start(206, "image/png", None, &h, false, Media::No), Start::Block));
         h.insert(http::header::CONTENT_RANGE, "bytes 10-99/1010".parse().unwrap());
         assert!(matches!(start(206, "image/png", None, &h, false, Media::No, false), Start::Block));
         h.insert(http::header::CONTENT_RANGE, "bytes 0-99/1010".parse().unwrap());
         assert!(matches!(start(206, "image/png", None, &h, false, Media::No, false), Start::Sniff(_)));
-        assert!(matches!(start(206, "image/png", None, &HeaderMap::new(), false, Media::Subsequent, false), Start::Allow));
+        assert!(matches!(start(206, "image/png", None, &HeaderMap::new(), false, Media::Subsequent), Start::Allow));
     }
 
     #[test]
     fn the_javascript_step() {
-        let gate = |charset: Option<&str>| Gate { status: 200, essence: "text/plain".into(), charset: charset.map(str::to_owned), nosniff: false, media: Media::No, fetch: false };
+        let gate = |charset: Option<&str>| Gate { status: 200, essence: "text/plain".into(), charset: charset.map(str::to_owned), nosniff: false, media: Media::No };
         let braces = |s: &str| s.matches('{').count() == s.matches('}').count() && !s.contains("hello");
         // JSON is never JavaScript here; a parser decides the rest.
         assert!(!gate(None).body_allowed(b"{}\n", Some(braces)));
@@ -752,6 +770,15 @@ mod tests {
         assert!(gate(None).body_allowed("x = 1;".encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<_>>().as_slice(), Some(|_| false)));
         // Without a parser everything that is not JSON passes this step.
         assert!(gate(None).body_allowed(b"hello, world!", None));
+        // Too long to parse: the first bytes decide, as CORB's confirmation sniff does.
+        let long = |head: &str| {
+            let mut body = head.as_bytes().to_vec();
+            body.resize(body.len() + WHOLE_BODY_MAX, b' ');
+            body
+        };
+        assert!(!gate(None).body_allowed(&long("{\"a\": 1}"), Some(|_| true)));
+        assert!(!gate(None).body_allowed(&long("<!DOCTYPE html><title>"), Some(|_| true)));
+        assert!(gate(None).body_allowed(&long("var x = 1;"), Some(|_| false)));
     }
 
     #[test]
