@@ -3155,6 +3155,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "pyro-vpx-sys"
+version = "0.0.17"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "pyro-webapi"
 version = "0.0.17"
 dependencies = [

@@ -21,6 +21,7 @@ default-members = [
     "crates/pyro-raster",
     "crates/pyro-render",
     "crates/pyro-runtime",
+    "crates/pyro-vpx-sys",
     "crates/pyro-webapi",
 ]
 
