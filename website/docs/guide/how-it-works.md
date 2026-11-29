@@ -70,7 +70,7 @@ A Playwright test against Chrome sends many CDP messages per action: resolve a s
 
 ## Fork mode in one paragraph
 
-With `serve --fork`, the server starts a template process that boots one page per profile and waits. Each new connection is handed to the template, which calls `fork()`. The child serves that one connection with every profile's page already booted, shares memory with the template until it writes to it, and exits when the connection closes. JavaScriptCore's DFG and FTL optimizing tiers are off in forks, since a connection lives too briefly for them to pay off. Details, numbers and limits are in [Fork mode](/guide/fork-mode).
+With `serve --fork`, the server starts a template process; each profile's page boots once, in a template process of its own forked from it, and waits. Each new connection is handed to the template of the profile it asks for, which calls `fork()`. The child serves that one connection with the profile's page already booted, shares memory with the template until it writes to it, and exits when the connection closes. JavaScriptCore's DFG and FTL optimizing tiers are off in forks, since a connection lives too briefly for them to pay off. Details, numbers and limits are in [Fork mode](/guide/fork-mode).
 
 ## Lifetimes
 

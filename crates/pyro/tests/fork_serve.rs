@@ -172,7 +172,8 @@ fn connections_are_forks_of_the_booted_app() {
     assert_ne!(runs[0][3], runs[1][3]);
     assert_ne!(runs[1][3], runs[2][3]);
 
-    // A profile registered at run time boots in the template; later connections have it.
+    // A profile registered at run time boots in a template of its own:
+    // connections ask for its page by profile in the URL.
     let registered = call(
         &mut main,
         2,
@@ -189,8 +190,14 @@ fn connections_are_forks_of_the_booted_app() {
         None,
     );
     assert_eq!(again["profileId"], json!(1), "the same profile is booted once");
-    let seeded = eval_in_prepared(port, "http://app.test/other.html", "[window.__seeded, location.pathname].join()");
+    let seeded = eval_in_profile(port, 1, "[window.__seeded, location.pathname].join()");
     assert_eq!(seeded, json!("42,/other.html"));
+    // The root template still has only `--prepare`'s page.
+    let mut plain = connect(port);
+    let pages = call(&mut plain, 1, "Pyro.preparedPages", json!({}), None);
+    let profiles: Vec<&Value> = pages["pages"].as_array().unwrap().iter().map(|p| &p["profileId"]).collect();
+    assert_eq!(profiles, [&json!(0)], "{pages}");
+    drop(plain);
 
     // Setup steps run once in the template; every fork starts from their result.
     let with_setup = call(
@@ -205,16 +212,15 @@ fn connections_are_forks_of_the_booted_app() {
     );
     assert_eq!(with_setup["profileId"], json!(2));
     for _ in 0..2 {
-        let state = eval_in_prepared(
+        let state = eval_in_profile(
             port,
-            "http://app.test/setup.html",
+            2,
             "[document.getElementById('root').textContent, window.__setups, ++window.__store.n].join()",
         );
         assert_eq!(state, json!("set up,1,11"));
     }
 
-    // A snapshot built on that one: forked from it, runs only its own steps,
-    // and connections ask for it by profile in the URL.
+    // A snapshot built on that one: forked from it, runs only its own steps.
     let derived = call(
         &mut main,
         5,
@@ -244,7 +250,7 @@ fn connections_are_forks_of_the_booted_app() {
         assert_eq!(state, json!(expected), "profile {profile}");
     }
     // The base snapshot is unchanged by what was built on it.
-    let base = eval_in_prepared(port, "http://app.test/setup.html", "[window.__derived, window.__store.n].join()");
+    let base = eval_in_profile(port, 2, "[window.__derived, window.__store.n].join()");
     assert_eq!(base, json!(",10"));
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -583,4 +589,146 @@ fn setup_failures_reach_the_clients_and_profiles_send_their_user_agent() {
     let refused = call_message(&mut other, 3, "Pyro.registerPreparedPage", changed, None);
     let message = refused["error"]["message"].as_str().unwrap_or_default();
     assert!(message.contains("different definition"), "{refused}");
+}
+
+/// What a gated site saw, and which of its gates are open.
+#[derive(Default)]
+struct Gates {
+    state: std::sync::Mutex<(Vec<String>, std::collections::HashSet<String>)>,
+    changed: std::sync::Condvar,
+}
+
+impl Gates {
+    /// Lets `/<name>/gate` answer.
+    fn open(&self, name: &str) {
+        self.state.lock().unwrap().1.insert(name.to_owned());
+        self.changed.notify_all();
+    }
+
+    /// Waits until every one of `paths` was requested.
+    fn wait_seen(&self, paths: &[&str], why: &str) {
+        let all = |seen: &[String]| paths.iter().all(|p| seen.iter().any(|s| s == p));
+        let (state, timeout) = self
+            .changed
+            .wait_timeout_while(self.state.lock().unwrap(), Duration::from_secs(15), |(seen, _)| !all(seen))
+            .unwrap();
+        assert!(!timeout.timed_out(), "{why}: requested {:?}, not all of {paths:?}", state.0);
+    }
+}
+
+/// An HTTP server of pages whose script stops in the middle: `/<name>/page`
+/// is a document that fetches `/<name>/gate` with a synchronous XHR, which is
+/// answered (`open <name>`) once the test opens that gate. Until then the
+/// page's process is parked inside the page's script.
+fn gated_site() -> (std::net::SocketAddr, std::sync::Arc<Gates>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let gates = std::sync::Arc::new(Gates::default());
+    let site = gates.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let gates = site.clone();
+            std::thread::spawn(move || {
+                let mut request = Vec::new();
+                let mut chunk = [0; 1024];
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => request.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let head = String::from_utf8_lossy(&request).into_owned();
+                let path = head.lines().next().and_then(|l| l.split(' ').nth(1)).unwrap_or("/").to_owned();
+                let name = path.trim_start_matches('/').split('/').next().unwrap_or_default().to_owned();
+                gates.state.lock().unwrap().0.push(path.clone());
+                gates.changed.notify_all();
+                let (ty, body) = if path.ends_with("/page") {
+                    let page = "<!doctype html><p id=state>booting</p><script>\
+                                const gate = new XMLHttpRequest(); gate.open('GET', 'gate', false); gate.send();\
+                                document.getElementById('state').textContent = gate.responseText;</script>";
+                    ("text/html", page.to_owned())
+                } else {
+                    let closed = gates
+                        .changed
+                        .wait_timeout_while(gates.state.lock().unwrap(), Duration::from_secs(50), |(_, open)| {
+                            !open.contains(&name)
+                        })
+                        .unwrap()
+                        .1
+                        .timed_out();
+                    ("text/plain", if closed { format!("closed {name}") } else { format!("open {name}") })
+                };
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ty}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(body.as_bytes());
+            });
+        }
+    });
+    (address, gates)
+}
+
+/// Profiles boot apart: each in a template process of its own. Two boots
+/// stopped inside their pages' scripts are stopped at the same time (one
+/// process could be inside only one of them); meanwhile a profile that is
+/// ready hands out its page, and a profile registered then boots and hands
+/// out its own. Each stopped profile goes on when its own page does.
+#[test]
+fn profiles_boot_side_by_side_and_do_not_wait_for_each_other() {
+    if !pyro_js::Capabilities::detect().fork {
+        eprintln!("skipped: this JavaScriptCore cannot fork (scripts/jsc/build.sh)");
+        return;
+    }
+    let (site, gates) = gated_site();
+    let port = free_port();
+    let _server = Server(
+        Command::new(env!("CARGO_BIN_EXE_pyro"))
+            .args(["serve", "--port", &port.to_string(), "--fork", "--log-level", "warn"])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let mut main = connect(port);
+    let mut id = 0;
+    let mut register = |main: &mut TcpStream, name: &str| {
+        id += 1;
+        let profile = json!({ "url": format!("http://{site}/{name}/page") });
+        let registered = call(main, id, "Pyro.registerPreparedPage", profile, None);
+        registered["profileId"].as_u64().unwrap()
+    };
+    let mut status_id = 1000;
+    let mut state = |main: &mut TcpStream, profile: u64| {
+        status_id += 1;
+        call(main, status_id, "Pyro.preparedProfileStatus", json!({ "profileId": profile }), None)["state"].clone()
+    };
+    let shown = |profile: u64| eval_in_profile(port, profile as usize, "document.getElementById('state').textContent");
+
+    gates.open("ready");
+    let ready = register(&mut main, "ready");
+    assert_eq!(settled_status(&mut main, &mut 2000, ready)["state"], json!("ready"));
+
+    // Both boots are inside their page's script at once.
+    let first = register(&mut main, "first");
+    let second = register(&mut main, "second");
+    gates.wait_seen(&["/first/gate", "/second/gate"], "the two profiles did not boot side by side");
+
+    // Neither holds up a profile that is ready, or one that boots now.
+    assert_eq!(shown(ready), json!("open ready"));
+    gates.open("late");
+    let late = register(&mut main, "late");
+    assert_eq!(settled_status(&mut main, &mut 3000, late)["state"], json!("ready"));
+    assert_eq!(shown(late), json!("open late"));
+    assert_eq!((state(&mut main, first), state(&mut main, second)), (json!("booting"), json!("booting")));
+
+    // Each goes on with its own page, whatever the other does.
+    gates.open("second");
+    assert_eq!(settled_status(&mut main, &mut 4000, second)["state"], json!("ready"));
+    assert_eq!(shown(second), json!("open second"));
+    assert_eq!(state(&mut main, first), json!("booting"));
+    gates.open("first");
+    assert_eq!(settled_status(&mut main, &mut 5000, first)["state"], json!("ready"));
+    assert_eq!(shown(first), json!("open first"));
 }
