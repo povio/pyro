@@ -459,6 +459,7 @@ pub fn adopt_window(old: &PageDom, new: &Rc<PageDom>, realm: pyro_js::RealmId) -
         (&old.structured_clones, &new.structured_clones),
         (&old.define_properties, &new.define_properties),
         (&old.event_unforgeables, &new.event_unforgeables),
+        (&old.document_unforgeables, &new.document_unforgeables),
     ] {
         let moved = from.borrow_mut().remove(&realm);
         if let Some(moved) = moved {
