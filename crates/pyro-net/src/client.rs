@@ -3772,6 +3772,11 @@ impl Io {
                 }
             }
             self.shared.emit(NetEvent::LoadingFinished { id, encoded_len: encoded, timestamp: self.shared.now() });
+            // A blocked `fetch()` (its body dropped) reports no size: Resource Timing would otherwise
+            // show the size of the other site's response when it sends `Timing-Allow-Origin`, which
+            // is a length oracle on a response ORB exists to hide (Chrome reports 0, 0, 0).
+            let blocked = orb.as_ref().is_some_and(|g| g.empty);
+            let (encoded, decoded) = if blocked { (0, 0) } else { (encoded, decoded) };
             deliver(sink, ResponseEvent::Finished { encoded_len: encoded, decoded_len: decoded });
             return Ok(());
         }

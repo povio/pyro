@@ -733,6 +733,25 @@ fn opaque_response_blocking() {
         assert_eq!(head.expect("a response").kind, ResponseKind::Opaque, "{path}");
         assert!(body.is_empty(), "{path}: a blocked fetch keeps no body");
     }
+    // ... and reports no size: Resource Timing takes `Finished`'s lengths, and the other site's
+    // `Timing-Allow-Origin` would show a blocked response's size (Chrome reports 0, 0, 0).
+    for path in ["/orb-html", "/orb-404-json", "/orb-nosniff"] {
+        let mut r = Request::get(url(&s, path), Destination::Fetch);
+        r.origin = Some("http://localhost:1".into());
+        r.mode = RequestMode::NoCors;
+        let (tx, rx) = mpsc::channel();
+        c.fetch(r, Box::new(move |ev| tx.send(ev).unwrap()));
+        loop {
+            match rx.recv_timeout(Duration::from_secs(10)).expect("event") {
+                ResponseEvent::Finished { encoded_len, decoded_len } => {
+                    assert_eq!((encoded_len, decoded_len), (0, 0), "{path}: a blocked fetch reports no size");
+                    break;
+                }
+                ResponseEvent::Failed(e) => panic!("{path}: {e:?}"),
+                _ => {}
+            }
+        }
+    }
     // A fetch the check allows keeps its (opaque) bytes for the service worker that relays them.
     let (_, _, body, e) = cross("/orb-js", Destination::Fetch);
     assert_eq!((e, body), (None, b"window.ok = true;".to_vec()));

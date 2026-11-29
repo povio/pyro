@@ -642,6 +642,24 @@ mod tests {
         assert!(confirms_protected("text/html", b"<?xml?>"));
     }
 
+    /// DELIBERATELY stricter than Chrome 158 (it loads each of these as a cross-origin script; pyro
+    /// blocks them). None can be valid JavaScript, so no page loses anything, and each blocks a
+    /// document type Chrome lets through a script. Do not loosen them when "matching Chrome"
+    /// elsewhere in this sniff: it is a security decision, not an oversight.
+    #[test]
+    fn deliberately_stricter_than_chrome() {
+        // A generic XML element under an XML type (Chrome only blocks the HTML signatures there).
+        assert!(confirms_protected("text/xml", b"<root/>"));
+        assert!(confirms_protected("text/xml", b"<foo>s"));
+        // `<?xml` of any case, whatever the type (Chrome's is case-sensitive).
+        assert!(confirms_protected("text/plain", b"<?XML ?><a/>"));
+        // A doctype that is not HTML's, under an XML type.
+        assert!(confirms_protected("application/xml", b"<!doctype x>"));
+        // The same bodies are not blocked under a type with no XML claim, as in Chrome.
+        assert!(!confirms_protected("text/html", b"<foo>s"));
+        assert!(!confirms_protected("text/plain", b"<root/>"));
+    }
+
     /// Anything not plainly HTML, XML or JSON under a protected type is let through to a script, as
     /// in Chrome 158 (it loads these): the draft's JavaScript-and-not-JSON step is not implemented.
     #[test]
