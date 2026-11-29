@@ -204,6 +204,8 @@ fn read_nodes_into(source: &str, scripting: bool, context: Option<NamespaceResol
         html_entities: false,
         dtd: Dtd::default(),
         work: 0,
+        default_work: 0,
+        defaulted: 0,
     };
     parser.run(source, 0)?;
     if (!fragment && parser.roots != 1) || !parser.stack.is_empty() {
@@ -233,6 +235,14 @@ const MAX_ENTITY_DECLS: usize = 4096;
 const MAX_ENTITY_BYTES: usize = 64 * 1024;
 /// How deep references nest (an entity's text referencing another, and so on); a cycle ends here too.
 const MAX_ENTITY_DEPTH: usize = 8;
+/// What attribute defaults may cost in one document: each default an element gets is a copy (its
+/// value, its name and about 48 bytes of attribute record), charged once when made. Its own budget,
+/// apart from the entity one below: a 12-byte default on every element of a large document is no
+/// more memory than the elements themselves (Chrome parses a million of them), while one big
+/// default on many elements is what this stops (200 KB x 5000 was 1.35 GB).
+const MAX_DEFAULT_WORK: usize = 16 << 20;
+/// Attributes made from defaults in one document (a belt: [`MAX_NODES`] elements bound it too).
+const MAX_DEFAULTED_ATTRS: usize = 1 << 20;
 /// Work spent expanding references in one document: the bytes of every replacement text a
 /// reference stands for (counted again at each use and inside each nesting level) plus one per
 /// reference, so an empty entity referenced a million times is not free either.
@@ -574,6 +584,16 @@ fn read_attribute<'a>(
     Ok((attr.key, value))
 }
 
+/// The error of an attribute value that could not be made: the entity budget's own message when
+/// its expansion ran it out (the resolver refuses past it, which reads as an invalid value).
+fn expansion_error(work: &Cell<usize>, error: &'static str) -> &'static str {
+    if work.get() > MAX_ENTITY_WORK {
+        "XML entity expansion limit exceeded"
+    } else {
+        error
+    }
+}
+
 /// The state of one read of XML source: the document, a fragment, or the replacement text of an
 /// entity reference inside either (`run` at a depth).
 struct Parser<'n> {
@@ -588,8 +608,12 @@ struct Parser<'n> {
     /// The doctype names a public identifier that defines HTML's entities.
     html_entities: bool,
     dtd: Dtd,
-    /// Spent on entity references so far, against [`MAX_ENTITY_WORK`].
+    /// Spent on entity references so far, against [`MAX_ENTITY_WORK`] (the expansion of an
+    /// entity inside an attribute default too).
     work: usize,
+    /// Spent on the attribute defaults made so far, against [`MAX_DEFAULT_WORK`], and how many.
+    default_work: usize,
+    defaulted: usize,
 }
 
 impl Parser<'_> {
@@ -627,14 +651,17 @@ impl Parser<'_> {
                             return Err("XML attribute limit exceeded");
                         }
                         let attr = attr.map_err(|_| "Invalid/duplicate XML attribute")?;
-                        attributes.push(read_attribute(
-                            attr,
-                            &self.dtd,
-                            self.html_entities,
-                            &work,
-                            declared,
-                            &mut self.namespaces,
-                        )?);
+                        attributes.push(
+                            read_attribute(
+                                attr,
+                                &self.dtd,
+                                self.html_entities,
+                                &work,
+                                declared,
+                                &mut self.namespaces,
+                            )
+                            .map_err(|e| expansion_error(&work, e))?,
+                        );
                     }
                     // ATTLIST defaults of the attributes the tag omits (XML 3.3.2; a `#FIXED` one is
                     // given the same way, a different explicit value being only a validity error).
@@ -649,12 +676,13 @@ impl Parser<'_> {
                             if attributes.len() >= MAX_ATTRIBUTES {
                                 return Err("XML attribute limit exceeded");
                             }
-                            // Every element that omits it gets its own copy: charged to the same budget
-                            // as entity expansion, before it is made (a 200 KB default on 5000 elements
-                            // was 1.35 GB), then again at the length the value expands to.
-                            let spent = work.get().saturating_add(default.len() + def.name.len() + 1);
-                            work.set(spent);
-                            if spent > MAX_ENTITY_WORK {
+                            // Every element that omits it gets its own copy: charged to the defaults'
+                            // budget before it is made (a 200 KB default on 5000 elements was 1.35 GB).
+                            // What an entity in it expands to is the entity budget's (`read_attribute`).
+                            self.default_work =
+                                self.default_work.saturating_add(default.len() + def.name.len() + 48);
+                            self.defaulted += 1;
+                            if self.default_work > MAX_DEFAULT_WORK || self.defaulted > MAX_DEFAULTED_ATTRS {
                                 return Err("XML attribute default limit exceeded");
                             }
                             let attr = Attribute { key: QName(&def.name), value: Cow::Borrowed(default.as_str()) };
@@ -665,12 +693,8 @@ impl Parser<'_> {
                                 &work,
                                 declared,
                                 &mut self.namespaces,
-                            )?;
-                            let spent = work.get().saturating_add(made.1.len());
-                            work.set(spent);
-                            if spent > MAX_ENTITY_WORK {
-                                return Err("XML attribute default limit exceeded");
-                            }
+                            )
+                            .map_err(|e| expansion_error(&work, e))?;
                             attributes.push(made);
                         }
                     }
@@ -1568,6 +1592,11 @@ mod dtd_tests {
         let root = dom.document_element(doc).unwrap().unwrap();
         &*dom.element(root).unwrap().name.local == "parsererror"
     }
+    /// The message of the parsererror document `source` gives.
+    fn root_text_of_error(source: &str) -> String {
+        assert!(failed(source));
+        root_text(source)
+    }
     fn root_text(source: &str) -> String {
         let (dom, doc) = parse(source);
         let root = dom.document_element(doc).unwrap().unwrap();
@@ -1679,17 +1708,35 @@ mod dtd_tests {
         let kids: Vec<_> = dom.element_children(root).unwrap().collect();
         assert_eq!(kids.len(), 100);
         assert_eq!(dom.get_attribute(kids[99], "x").unwrap().map(str::len), Some(1024));
-        // An entity-bearing default counts at its expanded size.
+        assert_eq!(root_text_of_error(&doc), "XML attribute default limit exceeded");
+        // A small default on every element of a big document parses (the node limit is what ends
+        // a document of 100 000 elements: the root and 99 000 of them here).
+        let (dom, document) = parse(&format!("<!DOCTYPE r [<!ATTLIST a x CDATA \"twelve bytes\">]><r>{}</r>", "<a/>".repeat(99_000)));
+        let root = dom.document_element(document).unwrap().unwrap();
+        assert_eq!(dom.element_children(root).unwrap().count(), 99_000);
+        let last = dom.last_child(root).unwrap().unwrap();
+        assert_eq!(dom.get_attribute(last, "x").unwrap(), Some("twelve bytes"));
+        // An entity in a default is the entity budget's, at the length it expands to: here the
+        // default itself is 3 bytes and the budget of defaults is far from spent.
         let expanding = format!(
-            "<!DOCTYPE r [<!ENTITY e \"{}\"><!ATTLIST a x CDATA \"&e;&e;&e;&e;\">]><r>{}</r>",
+            "<!DOCTYPE r [<!ENTITY e \"{}\"><!ATTLIST a x CDATA \"&e;\">]><r>{}</r>",
             "e".repeat(10 * 1024),
-            "<a/>".repeat(100)
+            "<a/>".repeat(200)
         );
-        assert!(failed(&expanding));
+        assert_eq!(root_text_of_error(&expanding), "XML entity expansion limit exceeded");
+        // ... and 100 of them stay inside it.
+        let (dom, document) = parse(&expanding.replace(&"<a/>".repeat(200), &"<a/>".repeat(50)));
+        let root = dom.document_element(document).unwrap().unwrap();
+        let first = dom.first_child(root).unwrap().unwrap();
+        assert_eq!(dom.get_attribute(first, "x").unwrap().map(str::len), Some(10 * 1024));
         // Every declaration counts, with or without a default, and per element name.
         let declarations: String =
             (0..=MAX_ATTRIBUTE_DEFS).map(|i| format!("<!ATTLIST e{} a ID #IMPLIED>", i % 64)).collect();
         assert!(failed(&format!("<!DOCTYPE r [{declarations}]><r/>")));
+        // A declaration a duplicate drops is counted too: 4096 copies of one parse, 4097 do not.
+        let same = |n: usize| format!("<!DOCTYPE r [{}]><r/>", "<!ATTLIST a x CDATA #IMPLIED>".repeat(n));
+        assert!(!failed(&same(MAX_ATTRIBUTE_DEFS)));
+        assert!(failed(&same(MAX_ATTRIBUTE_DEFS + 1)));
         let one_element: String = (0..=MAX_ATTRIBUTES).map(|i| format!("<!ATTLIST e a{i} ID #IMPLIED>")).collect();
         assert!(failed(&format!("<!DOCTYPE r [{one_element}]><r/>")));
         // Declared types are found by name: a tokenized attribute's spaces collapse, a CDATA one's do not.
