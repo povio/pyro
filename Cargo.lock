@@ -3108,6 +3108,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tower-service",
+ "tracing",
  "twox-hash",
  "url",
  "urlpattern",

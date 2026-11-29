@@ -17,7 +17,7 @@
 //! then exactly the W3C WebTransport "custom certificate requirements" apply and nothing else does ([`HashVerifier`]).
 //! A context with a proxy for the URL does not open sessions (QUIC cannot use an HTTP proxy), except where the
 //! embedder maps hosts itself with `PYRO_HOST_RESOLVER_RULES` (Chrome's `--host-resolver-rules` syntax, `MAP`
-//! rules only), which is how the WPT runner reaches `web-platform.test`.
+//! rules only) while `PYRO_TEST_APIS=1` is also set, which is how the WPT runner reaches `web-platform.test`.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -44,6 +44,38 @@ const CLOSE_FLUSH: Duration = Duration::from_millis(1000);
 const DEFAULT_READ: usize = 64 * 1024;
 /// Keys of streams the peer opened start here, above every key an owner allocates.
 const INCOMING_KEYS: u64 = 1 << 40;
+/// Sessions a context (one I/O thread) holds at once. Each has a UDP socket and a QUIC connection, so a page that
+/// opens them in a loop would otherwise run the browser process out of file descriptors.
+const MAX_SESSIONS: usize = 256;
+/// Streams (open, or waiting for stream credit) of one session; the peer's own limit on streams it may open is 1024
+/// per direction.
+const MAX_STREAMS: usize = 16 * 1024;
+
+thread_local! {
+    /// Sessions of this I/O thread that are set up or established (see [`MAX_SESSIONS`]).
+    static LIVE_SESSIONS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Counts one session in [`LIVE_SESSIONS`] for as long as it lives.
+struct LiveSession;
+
+impl LiveSession {
+    fn enter() -> Option<LiveSession> {
+        LIVE_SESSIONS.with(|n| {
+            if n.get() >= MAX_SESSIONS {
+                return None;
+            }
+            n.set(n.get() + 1);
+            Some(LiveSession)
+        })
+    }
+}
+
+impl Drop for LiveSession {
+    fn drop(&mut self) {
+        LIVE_SESSIONS.with(|n| n.set(n.get().saturating_sub(1)));
+    }
+}
 
 /// What [`NetClient::webtransport`] opens.
 #[derive(Clone, Debug)]
@@ -108,7 +140,6 @@ enum Command {
     StopRecv(u64, u32),
     Pull(u64, usize),
     Priority(u64, i32),
-    Datagram(Bytes),
     Close(u32, String),
 }
 
@@ -173,7 +204,9 @@ impl WebTransportHandle {
     pub fn set_priority(&self, id: u64, order: i32) {
         self.send(Command::Priority(id, order));
     }
-    /// Sends a datagram now, or says why not.
+    /// Sends a datagram now, or says why not. It goes straight into the connection's datagram send buffer (1 MiB; the
+    /// oldest datagrams are dropped when it is full, RFC 9221), not through the command queue: a page that sends
+    /// datagrams in a loop cannot grow a queue on the I/O thread.
     pub fn send_datagram(&self, data: Bytes) -> Result<(), DatagramError> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner()).clone().ok_or(DatagramError::Closed)?;
         // The room is for the quarter-stream-id prefix too: a datagram that fits is queued now.
@@ -181,8 +214,13 @@ impl WebTransportHandle {
         if data.len() + DATAGRAM_PREFIX > room {
             return Err(DatagramError::TooLarge);
         }
-        self.send(Command::Datagram(data));
-        Ok(())
+        let mut out = Vec::with_capacity(data.len() + DATAGRAM_PREFIX);
+        out.push(SESSION_QUARTER_ID);
+        out.extend_from_slice(&data);
+        conn.send_datagram(Bytes::from(out)).map_err(|e| match e {
+            quinn::SendDatagramError::TooLarge => DatagramError::TooLarge,
+            _ => DatagramError::Closed,
+        })
     }
     pub fn close(&self, code: u32, reason: String) {
         self.send(Command::Close(code, reason));
@@ -214,6 +252,8 @@ impl WebTransportHandle {
 /// The prefix of a datagram is the session's quarter stream id as a varint. The session stream is the client's first
 /// bidirectional stream of its own connection (id 0), so the prefix is always the one byte 0.
 const DATAGRAM_PREFIX: usize = 1;
+/// That one byte: the session stream's id (0) divided by four.
+const SESSION_QUARTER_ID: u8 = 0;
 
 pub(crate) struct Start {
     req: WebTransportRequest,
@@ -277,6 +317,8 @@ struct Shared {
     slots: Slots,
     session_id: Cell<Option<u64>>,
     next_incoming: Cell<u64>,
+    /// Streams the owner asked for that QUIC has not opened yet.
+    pending_opens: Cell<usize>,
     settings: RefCell<Option<tokio::sync::oneshot::Sender<PeerSettings>>>,
     /// Uni streams that are not ours to read (the peer's QPACK streams): kept so they are never reset.
     parked: RefCell<Vec<quinn::RecvStream>>,
@@ -305,11 +347,16 @@ impl Io {
     pub(crate) async fn webtransport(self: Rc<Self>, start: Start) {
         let Start { req, mut rx, sink, conn: slot } = start;
         let emit = Emit(Rc::new(RefCell::new(sink)));
+        let Some(_live) = LiveSession::enter() else {
+            emit.send(WtEvent::Failed("net::ERR_INSUFFICIENT_RESOURCES: too many WebTransport sessions".into()));
+            return;
+        };
         let shared = Rc::new(Shared {
             emit: emit.clone(),
             slots: Rc::default(),
             session_id: Cell::new(None),
             next_incoming: Cell::new(INCOMING_KEYS),
+            pending_opens: Cell::new(0),
             settings: RefCell::new(None),
             parked: RefCell::default(),
             parked_send: RefCell::default(),
@@ -531,6 +578,9 @@ fn transport_config() -> quinn::TransportConfig {
     let mut t = quinn::TransportConfig::default();
     t.max_concurrent_bidi_streams(VarInt::from_u32(1024));
     t.max_concurrent_uni_streams(VarInt::from_u32(1024));
+    // What a peer may make this process buffer before the page reads it: the connection's receive window bounds the
+    // sum over all streams (quinn's default is unlimited, and 1.25 MB per stream times 2048 streams).
+    t.receive_window(VarInt::from_u32(16 << 20));
     t.datagram_receive_buffer_size(Some(1 << 20));
     t.datagram_send_buffer_size(1 << 20);
     t.max_idle_timeout(Some(quinn::IdleTimeout::try_from(Duration::from_secs(30)).expect("idle timeout")));
@@ -591,7 +641,14 @@ impl HostRules {
 fn host_rules() -> Option<&'static HostRules> {
     static RULES: OnceLock<Option<HostRules>> = OnceLock::new();
     RULES
-        .get_or_init(|| std::env::var("PYRO_HOST_RESOLVER_RULES").ok().map(|t| HostRules::parse(&t)).filter(|r| !r.0.is_empty()))
+        .get_or_init(|| {
+            // Only an embedder that turned the test APIs on (the WPT runner does) may redirect hosts and skip the proxy
+            // check: a production process ignores the variable, as the USB test API is ignored without it.
+            if !std::env::var("PYRO_TEST_APIS").is_ok_and(|v| v.trim() == "1") {
+                return None;
+            }
+            std::env::var("PYRO_HOST_RESOLVER_RULES").ok().map(|t| HostRules::parse(&t)).filter(|r| !r.0.is_empty())
+        })
         .as_ref()
 }
 
@@ -668,6 +725,7 @@ async fn serve(
     capsules: &mut mpsc::UnboundedReceiver<CapsuleEvent>,
 ) -> Outcome {
     let quarter = session.session_id / 4;
+    debug_assert_eq!(quarter, u64::from(SESSION_QUARTER_ID));
     loop {
         // Biased: a CLOSE capsule that arrived with the end of the connection is read before the connection's end.
         tokio::select! {
@@ -694,7 +752,7 @@ async fn serve(
                         let _ = tokio::time::timeout(CLOSE_FLUSH, session.send.stopped()).await;
                         return Outcome::Closed { clean: true, code, reason };
                     }
-                    other => handle(conn, shared, quarter, other),
+                    other => handle(conn, shared, other),
                 }
             }
             datagram = conn.read_datagram() => match datagram {
@@ -721,14 +779,10 @@ async fn serve(
 }
 
 /// One owner command other than `Close`.
-fn handle(conn: &quinn::Connection, shared: &Rc<Shared>, quarter: u64, cmd: Command) {
+fn handle(conn: &quinn::Connection, shared: &Rc<Shared>, cmd: Command) {
     match cmd {
-        Command::OpenBidi(id) => {
-            tokio::task::spawn_local(open_stream(conn.clone(), shared.clone(), id, true));
-        }
-        Command::OpenUni(id) => {
-            tokio::task::spawn_local(open_stream(conn.clone(), shared.clone(), id, false));
-        }
+        Command::OpenBidi(id) => spawn_open(conn, shared, id, true),
+        Command::OpenUni(id) => spawn_open(conn, shared, id, false),
         Command::Write(id, bytes) => {
             if let Some(tx) = shared.slots.borrow().get(&id).and_then(|s| s.send.clone()) {
                 let _ = tx.send(SendCmd::Write(bytes));
@@ -759,15 +813,23 @@ fn handle(conn: &quinn::Connection, shared: &Rc<Shared>, quarter: u64, cmd: Comm
                 let _ = tx.send(RecvCmd::Pull(max));
             }
         }
-        Command::Datagram(data) => {
-            let mut out = Vec::with_capacity(data.len() + 8);
-            h3wt::put_varint(&mut out, quarter);
-            out.extend_from_slice(&data);
-            // Unreliable by definition: a datagram the connection cannot take is dropped.
-            let _ = conn.send_datagram(Bytes::from(out));
-        }
         Command::Close(..) => {}
     }
+}
+
+/// Starts [`open_stream`], unless the session already has [`MAX_STREAMS`] streams and opens in flight: a page cannot
+/// make the I/O thread hold an unbounded number of tasks waiting for QUIC stream credit.
+fn spawn_open(conn: &quinn::Connection, shared: &Rc<Shared>, id: u64, bidi: bool) {
+    if shared.slots.borrow().len() + shared.pending_opens.get() >= MAX_STREAMS {
+        shared.emit.send(WtEvent::OpenFailed { id });
+        return;
+    }
+    shared.pending_opens.set(shared.pending_opens.get() + 1);
+    let (conn, shared) = (conn.clone(), shared.clone());
+    tokio::task::spawn_local(async move {
+        open_stream(conn, shared.clone(), id, bidi).await;
+        shared.pending_opens.set(shared.pending_opens.get() - 1);
+    });
 }
 
 /// Opens a stream for the owner and starts its tasks.
@@ -1260,6 +1322,15 @@ mod tests {
         let rsa = certificate("240229120000Z", "240314120000Z", &[0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00]);
         assert_eq!(check_custom_certificate(&rsa, now), Err("the certificate's key is not ECDSA P-256"));
         assert!(check_custom_certificate(&[0x30, 0x03, 1, 2, 3], now).is_err());
+    }
+
+    #[test]
+    fn a_context_holds_a_bounded_number_of_sessions() {
+        // Each test runs on a thread of its own, so the counter starts at zero.
+        let held: Vec<LiveSession> = (0..MAX_SESSIONS).map(|_| LiveSession::enter().expect("room")).collect();
+        assert!(LiveSession::enter().is_none());
+        drop(held);
+        assert!(LiveSession::enter().is_some());
     }
 
     #[test]
