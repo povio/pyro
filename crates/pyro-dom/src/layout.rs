@@ -4561,9 +4561,22 @@ impl Layout {
                 )
             }
         };
+        // pyro: `getComputedStyle` gives a length unzoomed, the layout (the boxes' rects) is in
+        // zoomed px: a `scroll-padding` / `scroll-margin` length scales by the element's zoom
+        // (CSS Viewport `zoom`; Chrome scrolls a `zoom: 2` target to twice the margin; WPT
+        // css-viewport `zoom/scroll-padding`, `zoom/scroll-margin`). A percentage already is a
+        // share of the zoomed scrollport.
+        let zoom_of = |el: NodeId| self.style.stylo_style(dom, el).map_or(1.0, |style| f64::from(style.effective_zoom.value()));
+        let padding_zoom = zoom_of(styled);
         let pad = |side: &str, basis: f64| {
             let v = value(styled, &format!("scroll-padding-{side}"));
-            if v == "auto" { 0.0 } else { px(&v, basis) }
+            if v == "auto" {
+                0.0
+            } else if v.trim().ends_with('%') {
+                px(&v, basis)
+            } else {
+                px(&v, basis) * padding_zoom
+            }
         };
         let (pt, pr, pb, pl) = (pad("top", height), pad("right", width), pad("bottom", height), pad("left", width));
         let mut best: [Option<(f64, SnapBox)>; 2] = [None, None];
@@ -4696,7 +4709,8 @@ impl Layout {
             }
             if element_area {
                 let r = self.bounding_client_rect(dom, id);
-                let margin = |side: &str| px(&value(id, &format!("scroll-margin-{side}")), 0.0);
+                let zoom = zoom_of(id);
+                let margin = |side: &str| px(&value(id, &format!("scroll-margin-{side}")), 0.0) * zoom;
                 let always = dir.is_some() && value(id, "scroll-snap-stop") == "always";
                 push_area((id, None), r, [margin("top"), margin("right"), margin("bottom"), margin("left")], &align, always, own);
             }
@@ -4706,7 +4720,8 @@ impl Layout {
                 let (dx, dy) = if is_scroller { (dx + current.0 as f64, dy + current.1 as f64) } else { (dx, dy) };
                 let (sx, sy) = if b.fixed { (0.0, 0.0) } else { (self.window_scroll.0 as f64, self.window_scroll.1 as f64) };
                 let r = Rect { x: b.x - sx - dx, y: b.y - sy - dy, width: b.width, height: b.height };
-                let margin = |side: &str| px(&self.computed_pseudo_style_value(dom, id, &pseudo, &format!("scroll-margin-{side}")), 0.0);
+                let zoom = zoom_of(id);
+                let margin = |side: &str| px(&self.computed_pseudo_style_value(dom, id, &pseudo, &format!("scroll-margin-{side}")), 0.0) * zoom;
                 let always = dir.is_some() && self.computed_pseudo_style_value(dom, id, &pseudo, "scroll-snap-stop") == "always";
                 push_area((id, Some(if matches!(pseudo, style::selector_parser::PseudoElement::Before) { SNAP_BEFORE } else { SNAP_AFTER })), r, [margin("top"), margin("right"), margin("bottom"), margin("left")], &align, always, own);
             }
@@ -6483,9 +6498,11 @@ impl Layout {
     /// "scroll an element into view" aligns).
     fn scroll_margin_rect(&self, dom: &Dom, el: NodeId) -> Rect {
         let r = self.bounding_client_rect(dom, el);
+        // (`getComputedStyle` gives the length unzoomed; the rect is in zoomed px.)
+        let zoom = self.style.stylo_style(dom, el).map_or(1.0, |style| f64::from(style.effective_zoom.value()));
         let margin = |side: &str| {
             let v = self.style.computed_value(dom, el, &format!("scroll-margin-{side}")).unwrap_or_default();
-            v.trim().trim_end_matches("px").parse::<f64>().unwrap_or(0.0)
+            v.trim().trim_end_matches("px").parse::<f64>().unwrap_or(0.0) * zoom
         };
         let (top, right, bottom, left) = (margin("top"), margin("right"), margin("bottom"), margin("left"));
         if top == 0.0 && right == 0.0 && bottom == 0.0 && left == 0.0 {
