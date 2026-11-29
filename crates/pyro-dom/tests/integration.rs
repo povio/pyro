@@ -8,6 +8,7 @@ mod attr_nodes;
 mod client_hint_metas;
 mod css_display;
 mod css_math;
+mod css_syntax_r10;
 mod custom_reactions;
 mod detached_changes;
 mod dispatch_targets;
