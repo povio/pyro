@@ -231,6 +231,7 @@ thread_local! {
 /// `elementtiming` cache (keyed by a process-unique page id) start again.
 pub(crate) fn thread_leftover() -> Option<&'static str> {
     NESTED_MS.with(|nested| nested.borrow_mut().clear());
+    script::reset_thread();
     element::forget_last();
     lcp::thread_leftover().or_else(shift::thread_leftover).or_else(softnav::thread_leftover)
 }

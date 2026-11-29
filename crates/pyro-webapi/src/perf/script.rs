@@ -80,6 +80,14 @@ thread_local! {
     static RECORDED: Cell<u64> = const { Cell::new(0) };
 }
 
+/// For a browser thread about to serve another client ([`crate::thread_state::reset_thread`]): the running totals
+/// start again. Nothing reads them but as a difference within one script entry, or a test.
+pub(crate) fn reset_thread() {
+    PAUSED_MICROS.with(|p| p.set(0));
+    TIMED.with(|n| n.set(0));
+    RECORDED.with(|n| n.set(0));
+}
+
 /// What the script bookkeeping of this thread has done so far: `(entry points timed, scripts
 /// recorded)`. A callback shorter than [`MIN_SCRIPT_MS`] only adds to the first.
 pub fn counters() -> (u64, u64) {

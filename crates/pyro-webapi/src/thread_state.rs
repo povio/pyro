@@ -24,6 +24,9 @@
 //! - `custom::REACTION_STACK_BASE`, `perf::NESTED_MS` and `element::LAST`: scratch values of a call
 //!   or a cache keyed by the process-unique page id, rewritten before they are read (the latter two
 //!   are cleared anyway);
+//! - `script::PAUSED_MICROS`, `script::TIMED` and `script::RECORDED` (Long Animation Frames): running totals of
+//!   this thread (time paused in synchronous XHR; entry points timed and scripts kept), read only as a
+//!   difference within one script entry or by a test: they hold nothing of a page, and start again at 0;
 //! - `worker::ENDED`, a note that a worker's end left something to collect:
 //!   forgotten, since the engine it was about is dropped or recycled;
 //! - `paint_worklet::FORCE_GRAPH_FALLBACK`, a test hook compiled only with the
@@ -76,6 +79,9 @@ pub const STATICS: &[&str] = &[
     "public_key::PENDING",
     "public_key::QUEUE",
     "resource_timing::PAGES",
+    "script::PAUSED_MICROS",
+    "script::RECORDED",
+    "script::TIMED",
     "sensors::PUMPS",
     "sensors::WATCHERS",
     "service_worker::FINISHERS",
