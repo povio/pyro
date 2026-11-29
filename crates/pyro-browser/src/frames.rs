@@ -202,6 +202,12 @@ struct KeptProxy {
     proxy: pyro_js::Persistent,
     /// Targets a shield realm (the frame's current document has another key).
     shielded: bool,
+    /// Whether a script other than the document's own was handed it while it reached the frame's document
+    /// (`FrameHost::window_value`'s same-origin answer). Only a script that holds it gets it back, shielded,
+    /// once the frame is cross-origin to it (`shielded_proxy`): any other reads the stand-in made for it, which
+    /// answers every internal method of a cross-origin window (property descriptors, keys, function names)
+    /// where the shield's stand-in, the global's prototype, cannot.
+    handed: std::cell::Cell<bool>,
 }
 
 /// How many origins' proxies one frame keeps; the oldest shielded one is dropped past it (what still holds
@@ -966,10 +972,10 @@ impl FrameHost {
                 // longer reaches the frame, and the realm's own proxy serves the origin from now on.
                 Ok(false) | Err(_) => {
                     let proxy = own()?;
-                    kept.entries[at] = KeptProxy { key: key.clone(), proxy, shielded: false };
+                    kept.entries[at] = KeptProxy { key: key.clone(), proxy, shielded: false, handed: Default::default() };
                 }
             },
-            None => kept.entries.push(KeptProxy { key: key.clone(), proxy: own()?, shielded: false }),
+            None => kept.entries.push(KeptProxy { key: key.clone(), proxy: own()?, shielded: false, handed: Default::default() }),
         }
         // Every other proxy that still reaches a document of this frame is retargeted before the new
         // document runs anything: a proxy of the origin the frame left now reaches the shield.
@@ -2128,6 +2134,9 @@ impl FrameHost {
             let realm = self.realm(target, name.as_deref())?;
             let scope = realm.scope()?;
             let value = pyro_js::Persistent::new(&scope, scope.global().value());
+            if let Some(key) = self.with_frame(source, proxy_key) {
+                self.note_handed(&key, target);
+            }
             return Ok(value.get(s));
         }
         // The accessor's own origin has a proxy of this frame that now shields the frame's current
@@ -2153,8 +2162,15 @@ impl FrameHost {
     fn shielded_proxy<'s>(&self, s: &pyro_js::Scope<'s>, key: &str, target: FrameKey) -> Option<pyro_js::Value<'s>> {
         let id = target.child?;
         let proxies = self.window_proxies.borrow();
-        let kept = proxies.get(&id)?.entries.iter().find(|e| e.shielded && e.key == key)?;
+        let kept = proxies.get(&id)?.entries.iter().find(|e| e.shielded && e.handed.get() && e.key == key)?;
         Some(kept.proxy.get(s))
+    }
+    /// Notes that the proxy of child frame `target` for the origin `key` was handed to a script of that origin.
+    fn note_handed(&self, key: &str, target: FrameKey) {
+        let Some(id) = target.child else { return };
+        if let Some(kept) = self.window_proxies.borrow().get(&id).and_then(|p| p.entries.iter().find(|e| e.key == key)) {
+            kept.handed.set(true);
+        }
     }
     /// `window.opener` of frame `key`: the window of the opener page's frame that opened it (its
     /// top-level window unless `window.open` ran in a child frame) for the top-level frame of a
@@ -2197,6 +2213,7 @@ impl FrameHost {
             let realm = opener.realm(target, world.as_deref())?;
             let scope = realm.scope()?;
             let value = pyro_js::Persistent::new(&scope, scope.global().value());
+            opener.note_handed(&proxy_key(&mine_frame), target);
             return Ok(value.get(s));
         }
         if let Some(proxy) = opener.shielded_proxy(s, &proxy_key(&mine_frame), target) {
@@ -2287,6 +2304,7 @@ impl FrameHost {
             let realm = self.realm(target, None)?;
             let scope = realm.scope()?;
             let value = pyro_js::Persistent::new(&scope, scope.global().value());
+            self.note_handed(&proxy_key(&mine), target);
             return Ok(value.get(s));
         }
         if let Some(proxy) = self.shielded_proxy(s, &proxy_key(&mine), target) {

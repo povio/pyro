@@ -331,10 +331,11 @@ fn a_window_of_a_third_origin_is_not_the_one_of_the_old_origin() {
     assert_eq!(rig.eval("leaks(probe(wb))"), "");
     assert_eq!(rig.eval("String(wb === f.contentWindow)"), "true");
     rig.frame_goes(&format!("f.src = '{a}/s'; 0"), &format!("{a}/s"));
-    // The embedder's own origin again: the window it held while the frame was cross-origin reaches the document.
-    assert_eq!(rig.eval("String(wb === f.contentWindow)"), "true");
-    let probed = rig.eval("probe(wb)");
-    assert!(probed.contains("text=S-OLD-TEX"), "{probed}");
+    // The embedder's own origin again. The window it took while the frame was cross-origin is the stand-in
+    // made for it, which stays cross-origin for good (a window taken while the frame was of the embedder's
+    // origin is the one object that follows it back, as the other tests check).
+    assert_eq!(rig.eval("leaks(probe(wb))"), "");
+    assert_eq!(rig.eval("probe(f.contentWindow)").contains("text=S-OLD-TEX"), true);
 }
 
 #[test]
