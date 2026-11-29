@@ -1534,12 +1534,16 @@ impl Writer<'_> {
                 (LonghandId::Rx, "rx"),
                 (LonghandId::Ry, "ry"),
             ],
-            "image" | "foreignObject" | "svg" | "use" => &[
+            "image" | "foreignObject" => &[
                 (LonghandId::X, "x"),
                 (LonghandId::Y, "y"),
                 (LonghandId::Width, "width"),
                 (LonghandId::Height, "height"),
             ],
+            // SVG 2 (https://github.com/w3c/svgwg/pull/1059) and Chrome: the CSS `width` and
+            // `height` of a nested `<svg>` or a `<use>` do not size it, only its attributes do
+            // (the outermost `<svg>`'s CSS box is not written here). `x` and `y` stay.
+            "svg" | "use" => &[(LonghandId::X, "x"), (LonghandId::Y, "y")],
             "circle" => &[(LonghandId::Cx, "cx"), (LonghandId::Cy, "cy"), (LonghandId::R, "r")],
             "ellipse" => {
                 &[(LonghandId::Cx, "cx"), (LonghandId::Cy, "cy"), (LonghandId::Rx, "rx"), (LonghandId::Ry, "ry")]
