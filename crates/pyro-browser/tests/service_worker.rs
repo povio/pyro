@@ -2135,7 +2135,7 @@ fn a_relayed_or_direct_cross_origin_script_has_muted_errors() {
         &thread,
         page,
         "globalThis.errors = []; globalThis.n = 0; globalThis.how = [];
-         addEventListener('error', (e) => { globalThis.errors.push([e.message, e.filename, e.lineno, e.error === null || e.error === undefined].join('|')); });
+         addEventListener('error', (e) => { globalThis.errors.push([e.message, e.filename, e.lineno, e.colno, e.error === null || e.error === undefined].join('|')); });
          globalThis.load = (src) => { const s = document.createElement('script'); s.src = src; s.onload = () => { globalThis.n++; globalThis.how.push('load'); }; s.onerror = () => { globalThis.n++; globalThis.how.push('error'); }; document.head.append(s); };
          'ok'",
     );
@@ -2151,7 +2151,7 @@ fn a_relayed_or_direct_cross_origin_script_has_muted_errors() {
         until(&mut thread, page, &format!("n === {}", done + 1));
         assert_eq!(
             eval(&thread, page, "errors[errors.length - 1] || 'none'"),
-            "Script error.||0|true",
+            "Script error.||0|0|true",
             "{src}: events seen {}",
             eval(&thread, page, "JSON.stringify({ errors, how })")
         );
@@ -2162,6 +2162,9 @@ fn a_relayed_or_direct_cross_origin_script_has_muted_errors() {
             eval(&thread, page, "JSON.stringify({ errors, how })")
         );
     }
+    // Each script was fetched and ran (its `load` fired): the event is the script's own muted error,
+    // not the failure to load it.
+    assert_eq!(eval(&thread, page, "how.join()"), "load,load,load");
 }
 
 /// `Cache.put` of an opaque response looks at the response as the network gave it: a 206 and a
