@@ -4724,9 +4724,18 @@ fn dom_parser_xml_types_case_cdata_errors_and_inert_adoption() {
     assert_eq!(
         eval(
             &e.main,
-            r#"['<r>','<r/><s/>','<r>&bad;</r>',"<!DOCTYPE r [<!ENTITY x 'y'>]><r>&x;</r>"].map(x=>new DOMParser().parseFromString(x,'text/xml').documentElement.localName).join()"#
+            r#"['<r>','<r/><s/>','<r>&bad;</r>',"<!DOCTYPE r [<!ENTITY x SYSTEM 'file:///etc/passwd'>]><r>&x;</r>"].map(x=>new DOMParser().parseFromString(x,'text/xml').documentElement.localName).join()"#
         ),
         "parsererror,parsererror,parsererror,parsererror"
+    );
+    // An internal general entity of the DOCTYPE's subset expands (the DocumentType has no member
+    // for the subset); an ATTLIST default is applied.
+    assert_eq!(
+        eval(
+            &e.main,
+            r#"const d=new DOMParser().parseFromString("<!DOCTYPE r [<!ENTITY x 'y'><!ATTLIST r a CDATA '&x;1'>]><r>&x;</r>",'text/xml'); d.documentElement.textContent+':'+d.documentElement.getAttribute('a')+':'+new XMLSerializer().serializeToString(d.doctype)"#
+        ),
+        "y:y1:<!DOCTYPE r>"
     );
     // A DOCTYPE (without entity declarations) is a DocumentType node.
     assert_eq!(

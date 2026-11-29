@@ -73,7 +73,8 @@ fn malformed_namespaces_and_xml_are_error_documents() {
         "<r><!--bad--comment--></r>",
         " <?xml version='1.0'?><r/>",
         "<?xml version='1.1'?><r/>",
-        "<!DOCTYPE r [<!ENTITY x 'xxx'>]><r>&x;</r>",
+        "<!DOCTYPE r [<!ENTITY x 'xxx'>]><r>&y;</r>",
+        "<!DOCTYPE r [<!ENTITY x 'xxx'>]><r>&x;&x</r>",
         "<r/><!DOCTYPE r>",
     ] {
         error(source);
