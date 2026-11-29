@@ -73,6 +73,7 @@ mod stylesheets;
 mod stylesheets_http;
 mod streams_realms;
 mod subresources;
+mod tls_sessions;
 mod user_agent;
 mod viewport;
 mod web_animations;

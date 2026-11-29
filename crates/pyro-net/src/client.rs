@@ -444,6 +444,8 @@ struct Shared {
     nel: crate::nel::Nel,
     /// Opaque Response Blocking: the URLs this context's responses sniffed as media (`crate::orb`).
     orb_media: Arc<crate::orb::MediaSeen>,
+    /// The TLS settings and sessions of this context's connections (see [`ContextTls`]).
+    tls: ContextTls,
 }
 
 impl Shared {
@@ -926,6 +928,7 @@ impl NetClient {
             proxy,
             nel: Default::default(),
             orb_media: Default::default(),
+            tls: ContextTls::new(),
         });
         let cookies = Arc::new(Mutex::new(CookieJar::new()));
         let (s2, c2) = (shared.clone(), cookies.clone());
@@ -1481,42 +1484,73 @@ fn fail_local(shared: &Shared, id: RequestId, req: &Request, sink: &mut Response
 
 type HttpClient = Client<ProbeConnector<hyper_rustls::HttpsConnector<ProxyConnector>>, Full<Bytes>>;
 
-/// The TLS settings of every client: Mozilla's root certificates (webpki-roots),
-/// rustls on ring. Plain data, built once per process (a fork child keeps it;
-/// connections live on the I/O thread, which forks stop and restart).
-fn tls_config() -> Arc<rustls::ClientConfig> {
-    static CONFIG: std::sync::OnceLock<Arc<rustls::ClientConfig>> = std::sync::OnceLock::new();
-    CONFIG
-        .get_or_init(|| {
-            let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
-            let provider = Arc::new(rustls::crypto::ring::default_provider());
-            let config = rustls::ClientConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()
-                .expect("rustls protocol versions")
-                .with_root_certificates(roots)
-                .with_no_client_auth();
-            Arc::new(config)
-        })
-        .clone()
+/// How many server names one TLS session store remembers (rustls' own default).
+const TLS_SESSION_SERVERS: usize = 256;
+
+/// The TLS settings of one browser context's network client: Mozilla's root certificates (webpki-roots), rustls on
+/// ring, and the TLS sessions (1.2 session IDs and tickets, 1.3 tickets) this context's connections made.
+///
+/// The sessions are the context's own: they live and die with its `NetClient`, so a server never gets a session
+/// resumed across two contexts, across the default contexts of two CDP connections, or into a context created after
+/// another was disposed. Resumption inside one context works as before. The verified and the
+/// certificate-errors-ignored configurations keep separate stores: a session whose certificate was not checked is
+/// never resumed by a connection that checks it. A fork child keeps the stores of the clients it was forked with
+/// (connections live on the I/O thread, which forks stop and restart).
+pub(crate) struct ContextTls {
+    verified: Arc<rustls::ClientConfig>,
+    /// Built at the first connection made while certificate errors are ignored.
+    insecure: std::sync::OnceLock<Arc<rustls::ClientConfig>>,
 }
 
-/// [`tls_config`] without certificate verification, for
-/// [`NetClient::set_ignore_certificate_errors`].
-fn tls_config_insecure() -> Arc<rustls::ClientConfig> {
-    static CONFIG: std::sync::OnceLock<Arc<rustls::ClientConfig>> = std::sync::OnceLock::new();
-    CONFIG
-        .get_or_init(|| {
-            let provider = Arc::new(rustls::crypto::ring::default_provider());
-            let verifier = Arc::new(AnyCertificate(provider.clone()));
-            let config = rustls::ClientConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()
-                .expect("rustls protocol versions")
+impl ContextTls {
+    pub(crate) fn new() -> Self {
+        ContextTls { verified: Arc::new(with_own_sessions(base_tls_config(false))), insecure: Default::default() }
+    }
+
+    /// The configuration of connections that verify the server certificate.
+    pub(crate) fn verified(&self) -> Arc<rustls::ClientConfig> {
+        self.verified.clone()
+    }
+
+    /// The configuration for [`NetClient::set_ignore_certificate_errors`].
+    pub(crate) fn insecure(&self) -> Arc<rustls::ClientConfig> {
+        self.insecure.get_or_init(|| Arc::new(with_own_sessions(base_tls_config(true)))).clone()
+    }
+}
+
+/// `base` with a session store of its own (empty, bounded by [`TLS_SESSION_SERVERS`]) in place of the one that
+/// refuses to store anything.
+fn with_own_sessions(mut base: rustls::ClientConfig) -> rustls::ClientConfig {
+    base.resumption = rustls::client::Resumption::in_memory_sessions(TLS_SESSION_SERVERS);
+    base
+}
+
+/// The settings every context shares: roots or the any-certificate verifier, provider, protocol versions, no client
+/// certificate, no early data. Built once per process and never used as it is: its session store stores nothing,
+/// so a connection made from it could not resume (or be resumed into) anything. [`ContextTls`] clones it and
+/// replaces nothing but that store.
+fn base_tls_config(insecure: bool) -> rustls::ClientConfig {
+    static VERIFIED: std::sync::OnceLock<rustls::ClientConfig> = std::sync::OnceLock::new();
+    static INSECURE: std::sync::OnceLock<rustls::ClientConfig> = std::sync::OnceLock::new();
+    let cell = if insecure { &INSECURE } else { &VERIFIED };
+    cell.get_or_init(|| {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .expect("rustls protocol versions");
+        let mut config = if insecure {
+            builder
                 .dangerous()
-                .with_custom_certificate_verifier(verifier)
-                .with_no_client_auth();
-            Arc::new(config)
-        })
-        .clone()
+                .with_custom_certificate_verifier(Arc::new(AnyCertificate(provider)))
+                .with_no_client_auth()
+        } else {
+            let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+            builder.with_root_certificates(roots).with_no_client_auth()
+        };
+        config.resumption = rustls::client::Resumption::disabled();
+        config
+    })
+    .clone()
 }
 
 /// Accepts every server certificate, and the handshake signature made with it.
@@ -1759,7 +1793,7 @@ fn io_main(mut rx: mpsc::UnboundedReceiver<Cmd>, shared: Arc<Shared>, cookies: A
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async move {
         let sessions = Arc::new(H2Sessions::default());
-        let client = http_client(&shared.config, &tls_config(), shared.proxy.clone(), sessions.clone());
+        let client = http_client(&shared.config, &shared.tls.verified(), shared.proxy.clone(), sessions.clone());
         let io = std::rc::Rc::new_cyclic(|me| Io {
             me: me.clone(),
             background_revalidations: Mutex::new(HashSet::new()),
@@ -2689,7 +2723,7 @@ impl Io {
             let client = self.insecure.get_or_init(|| {
                 http_client(
                     &self.shared.config,
-                    &tls_config_insecure(),
+                    &self.shared.tls.insecure(),
                     self.shared.proxy.clone(),
                     self.insecure_sessions.clone(),
                 )

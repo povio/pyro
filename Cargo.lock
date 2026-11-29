@@ -2918,6 +2918,7 @@ dependencies = [
  "pyro-render",
  "pyro-runtime",
  "pyro-webapi",
+ "rustls",
  "serde_json",
  "smallvec",
  "url",

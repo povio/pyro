@@ -14,6 +14,7 @@ mod proxy;
 mod stale_connection;
 mod static_files;
 mod timing;
+mod tls_sessions;
 mod websocket;
 mod websocket_deflate;
 mod websocket_h2;
