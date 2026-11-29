@@ -1911,14 +1911,15 @@ fn a_service_worker_answers_and_caches_with_the_headers_its_response_shows() {
     until(&mut thread, page, "globalThis.out !== null");
     let get = |path: &str| eval(&thread, page, &format!("String(JSON.parse(out).{path})"));
     assert_eq!(get("probe.error"), "undefined");
-    // The worker's own view of a cors response: unexposed and cookie headers are not there.
-    assert_eq!(get("probe.seen"), "cors|null|null|text/plain");
+    // The worker's own view of a cors response (a null header joins as nothing): unexposed and
+    // cookie headers are not there.
+    assert_eq!(get("probe.seen"), "cors|||text/plain");
     assert_eq!(get("probe.immutable"), "TypeError");
     // Through the cache: the same list, no write that the guard refused, Set-Cookie of a script
     // response dropped by its own guard, its other changes kept.
-    assert_eq!(get("probe.cached"), "cors|null|null|null|text/plain");
-    assert_eq!(get("probe.own"), "default|1|2|null");
+    assert_eq!(get("probe.cached"), "cors||||text/plain");
+    assert_eq!(get("probe.own"), "default|1|2|");
     // Through respondWith to a page's fetch.
-    assert_eq!(get("answered['/cors-answer']"), "cors|null|null|null|null|text/plain");
-    assert_eq!(get("answered['/mutated']"), "basic|null|null|1|2|text/plain;charset=UTF-8");
+    assert_eq!(get("answered['/cors-answer']"), "cors|||||text/plain");
+    assert_eq!(get("answered['/mutated']"), "basic|||1|2|text/plain;charset=UTF-8");
 }
