@@ -151,3 +151,89 @@ fn a_response_header_value_with_nul_fails_the_request_and_other_control_bytes_do
     };
     assert_eq!(head.headers.get("x-ctl").map(|v| v.as_bytes()), Some(&b"a\x01\x08\x7fb"[..]));
 }
+
+/// A spelling that only folds to the name under Unicode rules (the Kelvin sign for `k`, the long s for `s`), with
+/// the byte length of the name, is not the name in other ASCII letter case: the head keeps the Title-Case name.
+#[test]
+fn a_spelling_that_folds_only_under_unicode_rules_is_not_used() {
+    let (port, heads) = start();
+    let mut req = request(port);
+    // `X-\u{212A}` is 5 bytes like `x-ktest`'s first five, and `X-\u{17F}s` is 5 bytes like `x-sss`.
+    req.headers.insert(HeaderName::from_static("x-abc"), HeaderValue::from_static("t"));
+    req.header_case.push((HeaderName::from_static("x-abc"), Bytes::from_static("X-\u{212A}".as_bytes())));
+    req.headers.insert(HeaderName::from_static("x-sss"), HeaderValue::from_static("t"));
+    req.header_case.push((HeaderName::from_static("x-sss"), Bytes::from_static("X-\u{17F}s".as_bytes())));
+    run(req).unwrap();
+    let head = heads.recv_timeout(Duration::from_secs(5)).unwrap();
+    let lines = lines(&head);
+    assert!(lines.contains(&"X-Abc: t".to_owned()) && lines.contains(&"X-Sss: t".to_owned()), "{lines:?}");
+    assert!(head.iter().all(|b| b.is_ascii()), "{head:?}");
+}
+
+/// The lines hyper writes itself for a body are not doubled by a spelling of the same name: whether the request
+/// has the header or not, the head has one `Content-Length`, and it is the body's length.
+#[test]
+fn a_spelled_content_length_is_not_written_twice() {
+    for has_header in [false, true] {
+        let (port, heads) = start();
+        let mut req = request(port);
+        req.method = http::Method::POST;
+        req.body = Some(Bytes::from_static(b"payload"));
+        if has_header {
+            req.headers.insert(http::header::CONTENT_LENGTH, HeaderValue::from_static("7"));
+        }
+        req.header_case.push((http::header::CONTENT_LENGTH, Bytes::from_static(b"CONTENT-LENGTH")));
+        run(req).unwrap();
+        let lines = lines(&heads.recv_timeout(Duration::from_secs(5)).unwrap());
+        let lengths: Vec<_> = lines.iter().filter(|l| l.to_ascii_lowercase().starts_with("content-length:")).collect();
+        assert_eq!(lengths.len(), 1, "{lines:?}");
+        assert!(lengths[0].ends_with(": 7"), "{lines:?}");
+    }
+}
+
+fn websocket_request(port: u16, extra: http::HeaderMap) -> WebSocketRequest {
+    let mut defaults = RequestDefaults::default();
+    defaults.extra_headers = extra;
+    WebSocketRequest {
+        url: format!("ws://127.0.0.1:{port}/echo").parse().unwrap(),
+        protocols: Vec::new(),
+        origin: format!("http://127.0.0.1:{port}"),
+        top_level_site: None,
+        cross_site_ancestor: false,
+        frame_id: Some("F".into()),
+        defaults,
+    }
+}
+
+/// The WebSocket opening handshake: a header the page's context added opens as usual, and a value with CR, LF or
+/// NUL stops it before one byte of the request is written (the server never sees a request).
+#[test]
+fn the_websocket_handshake_sends_extra_headers_and_refuses_a_value_with_a_line_break() {
+    let server = crate::websocket::start_ws_server();
+    let client = NetClient::new(Default::default()).unwrap();
+    let mut extra = http::HeaderMap::new();
+    extra.insert(HeaderName::from_static("x-spelled"), HeaderValue::from_static("v"));
+    let (_, _handle, rx) = crate::websocket::open(&client, websocket_request(server.port, extra));
+    assert!(matches!(crate::websocket::next(&rx), WsEvent::Open { .. }));
+    assert_eq!(server.log.lock().unwrap().len(), 1);
+
+    for bad in [&b"a\r\nInjected: 1"[..], b"a\nb", b"a\rb", b"a\0b"] {
+        let mut extra = http::HeaderMap::new();
+        extra.insert(
+            HeaderName::from_static("x-bad"),
+            unsafe { HeaderValue::from_maybe_shared_unchecked(Bytes::copy_from_slice(bad)) },
+        );
+        let (_, _handle, rx) = crate::websocket::open(&client, websocket_request(server.port, extra));
+        loop {
+            match crate::websocket::next(&rx) {
+                WsEvent::Closed { failed, .. } => {
+                    assert!(failed, "{bad:?}");
+                    break;
+                }
+                WsEvent::Open { .. } => panic!("opened with {bad:?}"),
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(server.log.lock().unwrap().len(), 1, "no request reached the server");
+}
