@@ -13935,7 +13935,7 @@ new file mode 100644
 +                        list.0
 +                            .iter()
 +                            .filter_map(|tuple| {
-+                                Some((u32::try_from(tuple.weight.resolve_with_font_size(MEDIUM)?).ok()?, symbol_text(&tuple.symbol)))
++                                Some((u32::try_from(tuple.weight.resolve_with_font_size(MEDIUM)?.max(0)).ok()?, symbol_text(&tuple.symbol)))
 +                            })
 +                            .collect()
 +                    });
@@ -13947,7 +13947,7 @@ new file mode 100644
 +                own.negative = Some((symbol_text(&negative.0), negative.1.as_ref().map(symbol_text).unwrap_or_default()));
 +            }
 +            if let Some(pad) = &descriptors.pad {
-+                if let Some(minimum) = pad.0.resolve_with_font_size(MEDIUM).and_then(|minimum| usize::try_from(minimum).ok()) {
++                if let Some(minimum) = pad.0.resolve_with_font_size(MEDIUM).and_then(|minimum| usize::try_from(minimum.max(0)).ok()) {
 +                    own.pad = Some((minimum, symbol_text(&pad.1)));
 +                }
 +            }

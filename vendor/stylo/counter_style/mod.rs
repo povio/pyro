@@ -702,7 +702,9 @@ impl Parse for AdditiveSymbols {
         // FIXME maybe? https://github.com/w3c/csswg-drafts/issues/1220
         if tuples
             .windows(2)
-            .any(|window| window[0].weight.get() <= window[1].weight.get())
+            .any(|window| {
+                window[0].weight.resolve_with_font_size(16.0) <= window[1].weight.resolve_with_font_size(16.0)
+            })
         {
             return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
         }

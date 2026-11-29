@@ -773,7 +773,7 @@ diff -ruN a/context.rs b/context.rs
              element_context.opaque_parent(),
 diff -ruN a/counter_style/mod.rs b/counter_style/mod.rs
 --- a/counter_style/mod.rs	2026-11-11 19:55:57
-+++ b/counter_style/mod.rs	2026-11-29 09:52:22
++++ b/counter_style/mod.rs	2026-11-29 10:15:31
 @@ -260,22 +260,7 @@
      location: SourceLocation,
  ) -> Result<CounterStyleRule, ParseError> {
@@ -889,7 +889,7 @@ diff -ruN a/counter_style/mod.rs b/counter_style/mod.rs
              return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
          }
          let pad_with = pad_with.or_else(|_| Symbol::parse(context, input))?;
-@@ -674,7 +696,7 @@
+@@ -674,13 +696,15 @@
  impl Parse for AdditiveSymbols {
      fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
          let tuples = Vec::<AdditiveTuple>::parse(context, input)?;
@@ -898,7 +898,16 @@ diff -ruN a/counter_style/mod.rs b/counter_style/mod.rs
              return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
          }
          // FIXME maybe? https://github.com/w3c/csswg-drafts/issues/1220
-@@ -721,15 +743,14 @@
+         if tuples
+             .windows(2)
+-            .any(|window| window[0].weight.get() <= window[1].weight.get())
++            .any(|window| {
++                window[0].weight.resolve_with_font_size(16.0) <= window[1].weight.resolve_with_font_size(16.0)
++            })
+         {
+             return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
+         }
+@@ -721,15 +745,14 @@
      Numbers,
      /// words
      Words,
@@ -916,7 +925,7 @@ diff -ruN a/counter_style/mod.rs b/counter_style/mod.rs
          let result = input.try_parse(|input| {
              let ident = input.expect_ident().map_err(|_| ())?;
              match_ignore_ascii_case! { ident,
-@@ -737,18 +758,10 @@
+@@ -737,18 +760,10 @@
                  "bullets" => Ok(SpeakAs::Bullets),
                  "numbers" => Ok(SpeakAs::Numbers),
                  "words" => Ok(SpeakAs::Words),
