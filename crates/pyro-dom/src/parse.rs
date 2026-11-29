@@ -1013,6 +1013,9 @@ pub struct DocumentParser {
     /// Bytes the encoding decision has read, each time it looked: it looks while it waits for the
     /// bytes it needs (at most [`MAX_META_SCAN`] of them), never again once decided.
     sniffed: u64,
+    /// The encoding is being detected ([`Detect`]): the input is parsed as ASCII until the first byte
+    /// that is not, and held from there for the detector's window.
+    detect: Option<Detect>,
     /// Outer input set aside by `open_insertion_point` (innermost last).
     saved: Vec<BufferQueue>,
     /// Bytes appended to the back of the network input (`feed`,
@@ -1084,11 +1087,26 @@ const RAW_TEXT_TAGS: [&[u8]; 9] =
     [b"script", b"style", b"title", b"textarea", b"xmp", b"iframe", b"noembed", b"noframes", b"noscript"];
 /// The most bytes the scan waits for.
 const MAX_META_SCAN: usize = 64 * 1024;
-/// The bytes the encoding detector reads, and waits for (the end of the input ends the wait): a
-/// document without a declared encoding is detected on its first `DETECT_WINDOW` bytes, so the
-/// result does not depend on how the network cut the input. (HTML "prescan a byte stream": wait
-/// for 1024 bytes or the end of the input.)
+/// The bytes the encoding detector reads from the first byte that is not plain ASCII (or an ESC) on, and
+/// waits for (the end of the input ends the wait). A document that declares no encoding is ASCII for
+/// as long as it is, in every encoding the detector may pick, so it is parsed as it arrives; at that
+/// first byte the rest of the decision is held until `DETECT_WINDOW` bytes from it are there, and it
+/// reads only those (and the two ASCII bytes before them, which the detector looks back at): the same
+/// bytes however the network cut the input.
 const DETECT_WINDOW: usize = 1024;
+
+/// A document without a declared encoding while its encoding is detected: see [`DETECT_WINDOW`].
+#[derive(Default)]
+struct Detect {
+    /// The last (up to two) ASCII bytes before the first byte that is not.
+    tail: Vec<u8>,
+    /// The input from the first byte that is not ASCII (or an ESC, which starts an ISO-2022-JP
+    /// escape sequence) on, until the window is complete.
+    hold: Vec<u8>,
+    triggered: bool,
+    /// ASCII has been parsed (as the document's default encoding) already.
+    shown: bool,
+}
 
 /// The `<meta>` part of the prescan, as Chromium scans so that a `<meta>` the tree builder would
 /// act on ("change the encoding") is found before decoding starts: the contents of raw text
@@ -1419,6 +1437,7 @@ impl DocumentParser {
             decoded: String::new(),
             sniff: Vec::new(),
             sniffed: 0,
+            detect: None,
             saved: Vec::new(),
             appended: 0,
             written_low_mark: None,
@@ -1530,6 +1549,9 @@ impl DocumentParser {
         if self.decoder.is_some() {
             return self.decode(bytes, false);
         }
+        if self.detect.is_some() {
+            return self.detect_input(bytes, true);
+        }
         self.sniff.extend_from_slice(bytes);
         // A transport charset cannot win until a partial BOM is ruled out.
         if [b"\xef\xbb\xbf".as_slice(), b"\xff\xfe", b"\xfe\xff"]
@@ -1551,14 +1573,14 @@ impl DocumentParser {
         } else {
             matches!(meta_charset(window, false), MetaScan::More) && self.sniff.len() < MAX_META_SCAN
         };
-        // Detection looks at more than the meta window: keep buffering until its window is there
-        // when the prescan found no charset (a declared one wins over detection: nothing to wait for).
-        let detect_waiting = self.detect_charset
-            && !self.plaintext
-            && self.sniff.len() < DETECT_WINDOW
-            && prescan_charset(window).is_none();
-        if !decided && (waiting || detect_waiting) {
+        if !decided && waiting {
             return ParseStep::NeedInput;
+        }
+        // Nothing declares an encoding: the detector decides, from the first byte that is not ASCII.
+        if !decided && self.detect_charset && !self.plaintext && prescan_charset(window).is_none() {
+            self.detect = Some(Detect::default());
+            let buf = std::mem::take(&mut self.sniff);
+            return self.detect_input(&buf, true);
         }
         self.start_decoder();
         let buf = std::mem::take(&mut self.sniff);
@@ -1582,6 +1604,10 @@ impl DocumentParser {
             }
             return;
         }
+        if self.detect.is_some() {
+            self.detect_input(bytes, false);
+            return;
+        }
         let Some(dec) = self.decoder.as_mut() else {
             self.sniff.extend_from_slice(bytes);
             return;
@@ -1590,40 +1616,36 @@ impl DocumentParser {
         out.clear();
         out.reserve(dec.max_utf8_buffer_length(bytes.len()).unwrap_or(bytes.len() * 3));
         let _ = dec.decode_to_string(bytes, &mut out, false);
-        if !self.ended && !out.is_empty() {
-            // Network input at the back; while a script's insertion point is open it is the one set
-            // aside (the written input in front of it is `input`).
-            self.appended += out.len();
-            let chunk = StrTendril::from_slice(&out);
-            match self.saved.first_mut() {
-                Some(outer) => outer.push_back(chunk),
-                None => self.input.push_back(chunk),
-            }
-        }
+        self.queue_text(&out);
         self.decoded = out;
     }
 
-    fn start_decoder(&mut self) {
-        // The windows `feed_bytes` waits for: the decision is a function of the head of the input.
-        let window = &self.sniff[..self.sniff.len().min(MAX_META_SCAN)];
-        let sample = &self.sniff[..self.sniff.len().min(DETECT_WINDOW)];
-        let enc = encoding_rs::Encoding::for_bom(&self.sniff)
-            .map(|(e, _)| e)
-            .or(self.transport_charset)
-            .or_else(|| if self.plaintext { None } else { prescan_charset(window) })
-            .or_else(|| {
-                if !self.detect_charset || self.plaintext || sample.is_ascii() {
-                    return None;
-                }
-                let mut det = chardetng::EncodingDetector::new(chardetng::Iso2022JpDetection::Allow);
-                det.feed(sample, true);
-                // Chrome never detects UTF-8 for an http(s) document (encoding/sniffing.html,
-                // encoding-detection/utf-8.html): `Deny` yields the locale default, windows-1252.
-                Some(det.guess(self.detect_tld.as_deref(), chardetng::Utf8Detection::Deny))
-            })
-            .or(self.fallback_charset)
-            .unwrap_or(encoding_rs::UTF_8);
-        self.decoder = Some(enc.new_decoder_with_bom_removal());
+    /// Decoded input behind what the parser has not consumed, nothing tokenized: network input at the
+    /// back (while a script's insertion point is open, the one set aside: the written input in front
+    /// of it is `input`).
+    fn queue_text(&mut self, text: &str) {
+        if self.ended || text.is_empty() {
+            return;
+        }
+        self.appended += text.len();
+        let chunk = StrTendril::from_slice(text);
+        match self.saved.first_mut() {
+            Some(outer) => outer.push_back(chunk),
+            None => self.input.push_back(chunk),
+        }
+    }
+
+    /// `text` to the parser: tokenized now (`run`) or queued.
+    fn push_decoded(&mut self, text: &str, run: bool) -> ParseStep {
+        if run {
+            self.feed(text)
+        } else {
+            self.queue_text(text);
+            ParseStep::NeedInput
+        }
+    }
+
+    fn set_charset(&mut self, enc: &'static encoding_rs::Encoding) {
         if let Ok(mut d) = self.dom.try_borrow_mut() {
             if let Ok(i) = d.check(self.doc) {
                 if let NodeKind::Document(dd) = &mut d.n_mut(i).kind {
@@ -1631,6 +1653,82 @@ impl DocumentParser {
                 }
             }
         }
+    }
+
+    /// More input of a document whose encoding is being detected ([`Detect`]). Its ASCII is parsed at
+    /// once, as the document's default encoding (what any encoding makes of it) unless the window of
+    /// the detector from the first byte that is not ASCII is here too, which then decides before
+    /// anything is parsed; the bytes from that first byte on are held until the window is complete.
+    fn detect_input(&mut self, bytes: &[u8], run: bool) -> ParseStep {
+        let Some(mut st) = self.detect.take() else { return ParseStep::NeedInput };
+        let mut ascii: &[u8] = &[];
+        if !st.triggered {
+            // ESC: an ISO-2022-JP escape sequence is ASCII bytes that mean something else.
+            let at = bytes.iter().position(|&b| b >= 0x80 || b == 0x1b);
+            ascii = &bytes[..at.unwrap_or(bytes.len())];
+            let kept: Vec<u8> = st.tail.iter().chain(ascii).copied().collect();
+            st.tail = kept[kept.len().saturating_sub(2)..].to_vec();
+            if let Some(at) = at {
+                st.triggered = true;
+                st.hold.extend_from_slice(&bytes[at..]);
+            }
+        } else {
+            st.hold.extend_from_slice(bytes);
+        }
+        let ascii_text = String::from_utf8_lossy(ascii).into_owned();
+        if st.triggered && st.hold.len() >= DETECT_WINDOW {
+            // The window is complete: decided (before the first parse, when the input came whole).
+            let enc = self.detect_guess(&st);
+            self.decoder = Some(enc.new_decoder_without_bom_handling());
+            self.set_charset(enc);
+            let mut text = ascii_text;
+            text.push_str(&self.decode_text(&st.hold, false));
+            return self.push_decoded(&text, run);
+        }
+        // Not yet: the ASCII goes on, with the default encoding (the document has it until the
+        // detector says another).
+        if !ascii.is_empty() && !st.shown {
+            st.shown = true;
+            let default = self.fallback_charset.unwrap_or(encoding_rs::UTF_8);
+            self.set_charset(default);
+        }
+        self.detect = Some(st);
+        if ascii.is_empty() {
+            return ParseStep::NeedInput;
+        }
+        self.push_decoded(&ascii_text, run)
+    }
+
+    /// The detector's guess: from the bytes up to the end of its window (all there is of them when the
+    /// input ended before it).
+    fn detect_guess(&self, st: &Detect) -> &'static encoding_rs::Encoding {
+        let mut det = chardetng::EncodingDetector::new(chardetng::Iso2022JpDetection::Allow);
+        let window = &st.hold[..st.hold.len().min(DETECT_WINDOW)];
+        det.feed(&st.tail, false);
+        det.feed(window, true);
+        // Chrome never detects UTF-8 for an http(s) document (encoding/sniffing.html,
+        // encoding-detection/utf-8.html): `Deny` yields the locale default, windows-1252.
+        det.guess(self.detect_tld.as_deref(), chardetng::Utf8Detection::Deny)
+    }
+
+    fn decode_text(&mut self, bytes: &[u8], last: bool) -> String {
+        let Some(dec) = self.decoder.as_mut() else { return String::new() };
+        let mut out = String::with_capacity(dec.max_utf8_buffer_length(bytes.len()).unwrap_or(bytes.len() * 3));
+        let _ = dec.decode_to_string(bytes, &mut out, last);
+        out
+    }
+
+    fn start_decoder(&mut self) {
+        // The window `feed_bytes` waits for: the decision is a function of the head of the input.
+        let window = &self.sniff[..self.sniff.len().min(MAX_META_SCAN)];
+        let enc = encoding_rs::Encoding::for_bom(&self.sniff)
+            .map(|(e, _)| e)
+            .or(self.transport_charset)
+            .or_else(|| if self.plaintext { None } else { prescan_charset(window) })
+            .or(self.fallback_charset)
+            .unwrap_or(encoding_rs::UTF_8);
+        self.decoder = Some(enc.new_decoder_with_bom_removal());
+        self.set_charset(enc);
     }
 
     /// Flushes buffered bytes and the decoder at end of input (call before
@@ -1645,6 +1743,32 @@ impl DocumentParser {
                 xml.load = Some(load);
             }
             return self.resume();
+        }
+        if self.decoder.is_none() && self.detect.is_none() && self.detect_charset && !self.plaintext {
+            // The input ended while the `<meta>` scan waited: nothing declares an encoding if the
+            // scan finds none in what there is (the detector decides, below).
+            let sniff = std::mem::take(&mut self.sniff);
+            let window = &sniff[..sniff.len().min(MAX_META_SCAN)];
+            if encoding_rs::Encoding::for_bom(&sniff).is_none()
+                && self.transport_charset.is_none()
+                && prescan_charset(window).is_none()
+            {
+                self.detect = Some(Detect::default());
+                self.detect_input(&sniff, false);
+            } else {
+                self.sniff = sniff;
+            }
+        }
+        if let Some(st) = self.detect.take() {
+            // The input ended before the window was complete: the detector reads all there is, or no
+            // byte was not ASCII and the document has its default encoding (as for all-ASCII input).
+            if st.triggered {
+                let enc = self.detect_guess(&st);
+                self.decoder = Some(enc.new_decoder_without_bom_handling());
+                self.set_charset(enc);
+                let text = self.decode_text(&st.hold, false);
+                self.queue_text(&text);
+            }
         }
         if self.decoder.is_none() {
             self.start_decoder();

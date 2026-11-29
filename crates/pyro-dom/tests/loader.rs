@@ -312,6 +312,7 @@ fn parsed_in_pieces(
     p.set_transport_charset(transport);
     let mut from = 0;
     for (i, &cut) in cuts.iter().chain(std::iter::once(&bytes.len())).enumerate() {
+        let cut = cut.min(bytes.len());
         let piece = &bytes[from..cut];
         from = cut;
         // What a network delivers after the first piece may reach a parser a script holds.
@@ -346,13 +347,28 @@ fn encoding_is_the_same_wherever_the_input_is_cut() {
         b"\xef\xbb\xbf<p id=x>\xc3\xa9</p>".to_vec(),
         b"<?xml version=\"1.0\" encoding=\"windows-1251\"?><p id=x>\xe6</p>".to_vec(),
         b"<p id=x>plain</p>".to_vec(),
+        // The first byte that is not ASCII comes late: the detector reads from it on.
+        [b"<!doctype html><body>".as_slice(), pad(3000).as_bytes(), b"<p id=x>".as_slice(), b"\x82\xb1\x82\xf1\x82\xc9\x82\xbf\x82\xcd\x81\x41\x90\xa2\x8a\x45\x81\x42\x93\xfa\x96\x7b\x8c\xea\x82\xcc\x83\x65\x83\x4c\x83\x58\x83\x67\x82\xc5\x82\xb7\x81\x42\x82\xb1\x82\xea\x82\xcd\x95\xb6\x8e\x9a\x83\x52\x81\x5b\x83\x68\x82\xcc\x8c\x9f\x8f\x6f\x82\xcc\x82\xbd\x82\xdf\x82\xcc\x83\x65\x83\x4c\x83\x58\x83\x67\x82\xc5\x82\xb7\x81\x42".as_slice(), b"</p>"].concat(),
+        [b"<!doctype html><body>".as_slice(), pad(1500).as_bytes(), b"<p id=x>".as_slice(), b"\xcf\xf0\xe8\xe2\xe5\xf2\x2c\x20\xec\xe8\xf0\x21\x20\xdd\xf2\xee\x20\xf2\xe5\xf1\xf2\x20\xee\xef\xf0\xe5\xe4\xe5\xeb\xe5\xed\xe8\xff\x20\xea\xee\xe4\xe8\xf0\xee\xe2\xea\xe8\x20\xf0\xf3\xf1\xf1\xea\xee\xe3\xee\x20\xf2\xe5\xea\xf1\xf2\xe0\x2e".as_slice(), b"</p>", pad(3000).as_bytes()].concat(),
+        [b"<!doctype html><body>".as_slice(), pad(1200).as_bytes(), b"<p id=x>\x1b$B$3$s$K$A$O\x1b(B</p>".as_slice()].concat(),
+        // Only ASCII: the document's default encoding, as with a declared-nothing document ever.
+        [b"<!doctype html><body>".as_slice(), pad(5000).as_bytes(), b"<p id=x>ascii</p>".as_slice()].concat(),
+        // The first non-ASCII byte is the last.
+        [b"<!doctype html><body>".as_slice(), pad(2000).as_bytes(), b"<p id=x>a\xe9".as_slice()].concat(),
     ];
     for (n, doc) in docs.iter().enumerate() {
         for transport in [None, Some("windows-1250")] {
             let whole = parsed_in_pieces(doc, &[], transport, false);
             // Around the start, the 1024 and 4096 byte windows, and the end.
-            let mut every: Vec<usize> =
-                (0..=40).chain(1015..1035).chain(4090..4100).chain(doc.len().saturating_sub(4)..=doc.len()).collect();
+            // (And around the first byte that is not ASCII, and the end of the detector's window from it.)
+            let trigger = doc.iter().position(|&b| b >= 0x80 || b == 0x1b).unwrap_or(0);
+            let mut every: Vec<usize> = (0..=40)
+                .chain(1015..1035)
+                .chain(4090..4100)
+                .chain(doc.len().saturating_sub(4)..=doc.len())
+                .chain(trigger.saturating_sub(3)..trigger + 4)
+                .chain(trigger + 1021..trigger + 1028)
+                .collect();
             every.retain(|&cut| cut <= doc.len());
             every.sort_unstable();
             every.dedup();
@@ -366,7 +382,7 @@ fn encoding_is_the_same_wherever_the_input_is_cut() {
                 }
             }
             // A few pieces.
-            for (a, b) in [(1, 2), (3, 1030), (1023, 1024), (1024, 4096), (500, 4100)] {
+            for (a, b) in [(1, 2), (3, 1030), (1023, 1024), (1024, 4096), (500, 4100), (trigger, trigger + 1024), (trigger + 1, trigger + 1023)] {
                 let cuts: Vec<usize> = [a.min(doc.len()), b.min(doc.len())].to_vec();
                 assert_eq!(parsed_in_pieces(doc, &cuts, transport, false), whole, "document {n} cut at {cuts:?}");
             }
@@ -418,4 +434,27 @@ fn a_large_document_in_pieces_costs_per_piece() {
         }
         assert_eq!(seen, rows, "queued: {queued}");
     }
+}
+
+/// What the detector makes of a document whose first non-ASCII byte comes late: it reads from that
+/// byte, so the late bytes decide, and what came before (ASCII) is the same in every encoding.
+#[test]
+fn a_late_non_ascii_byte_decides_the_encoding() {
+    let pad = |n: usize| "<!-- ".to_string() + &"x".repeat(n) + " -->";
+    let sjis = b"\x82\xb1\x82\xf1\x82\xc9\x82\xbf\x82\xcd\x81\x41\x90\xa2\x8a\x45\x81\x42\x93\xfa\x96\x7b\x8c\xea\x82\xcc\x83\x65\x83\x4c\x83\x58\x83\x67\x82\xc5\x82\xb7\x81\x42\x82\xb1\x82\xea\x82\xcd\x95\xb6\x8e\x9a\x83\x52\x81\x5b\x83\x68\x82\xcc\x8c\x9f\x8f\x6f\x82\xcc\x82\xbd\x82\xdf\x82\xcc\x83\x65\x83\x4c\x83\x58\x83\x67\x82\xc5\x82\xb7\x81\x42";
+    let doc = [b"<!doctype html><body>".as_slice(), pad(9000).as_bytes(), b"<p id=x>".as_slice(), sjis.as_slice(), b"</p>"].concat();
+    for pieces in [vec![], vec![5000], vec![9100, 9140], vec![9050, 9060, 9070, 9080, 10000]] {
+        let (charset, text) = parsed_in_pieces(&doc, &pieces, None, false);
+        assert_eq!(charset, "Shift_JIS", "{pieces:?}");
+        assert!(text.starts_with("こんにちは"), "{pieces:?}: {text}");
+    }
+    let esc = [b"<!doctype html><body>".as_slice(), pad(9000).as_bytes(), b"<p id=x>\x1b$B$3$s$K$A$O\x1b(B</p>".as_slice()].concat();
+    for pieces in [vec![], vec![9040], vec![9034, 9035, 9036]] {
+        let (charset, text) = parsed_in_pieces(&esc, &pieces, None, false);
+        assert_eq!(charset, "ISO-2022-JP", "{pieces:?}");
+        assert_eq!(text, "こんにちは", "{pieces:?}");
+    }
+    // Nothing but ASCII: the encoding a document has when nothing says (windows-1252 here).
+    let plain = [b"<!doctype html><body>".as_slice(), pad(9000).as_bytes(), b"<p id=x>ok</p>".as_slice()].concat();
+    assert_eq!(parsed_in_pieces(&plain, &[100, 5000], None, false), ("windows-1252".to_string(), "ok".to_string()));
 }
