@@ -4418,9 +4418,32 @@ impl BaseDocument {
                 }
             }
         }
+        // pyro: the ids a `<use>` names (`href="#id"` on a `<use>` start tag): its target may be any
+        // SVG element of the page (SVG 2 § 5.6: a `<symbol>` of a hidden `<svg>` of sprites, a `<g>`
+        // or shape), not a resource only.
+        fn use_targets(text: &str, out: &mut Vec<String>) {
+            let mut rest = text;
+            while let Some(start) = rest.find("<use") {
+                let tag = &rest[start..];
+                let end = tag.find('>').unwrap_or(tag.len());
+                let mut attrs = &tag[..end];
+                while let Some(at) = attrs.find("href=\"#") {
+                    let after = &attrs[at + 7..];
+                    let Some(close) = after.find('"') else { break };
+                    let id = after[..close].trim();
+                    if !id.is_empty() && !out.iter().any(|known| known == id) {
+                        out.push(id.to_string());
+                    }
+                    attrs = &after[close..];
+                }
+                rest = &tag[end..];
+            }
+        }
         let defined = |text: &str, id: &str| text.contains(&format!(" id=\"{id}\""));
         let mut ids = Vec::new();
         referenced(&svg, &mut ids);
+        let mut use_ids = Vec::new();
+        use_targets(&svg, &mut use_ids);
         let mut defs = String::new();
         let mut next = 0;
         while next < ids.len() && next < 64 {
@@ -4434,10 +4457,10 @@ impl BaseDocument {
             };
             let resource = node.element_data().is_some_and(|data| {
                 data.name.ns == markup5ever::ns!(svg)
-                    && matches!(
+                    && (matches!(
                         data.name.local.as_ref(),
                         "filter" | "clipPath" | "mask" | "linearGradient" | "radialGradient" | "pattern" | "marker"
-                    )
+                    ) || use_ids.contains(&id))
             });
             // pyro: nor one in contents `content-visibility: hidden` skips (CSS Contain 2 § 4.1:
             // not rendered, its resources neither; WPT css-contain
@@ -4445,9 +4468,17 @@ impl BaseDocument {
             if !resource || self.skipped_by_content_visibility(node.id) {
                 continue;
             }
-            let source = node.svg_source();
+            // A `<use>` target that is no resource is written as a descendant of the `<defs>`.
+            let target = node.element_data().is_some_and(|data| {
+                !matches!(
+                    data.name.local.as_ref(),
+                    "filter" | "clipPath" | "mask" | "linearGradient" | "radialGradient" | "pattern" | "marker"
+                )
+            });
+            let source = if target { node.svg_fragment_source() } else { node.svg_source() };
             if svg.len().saturating_add(defs.len()).saturating_add(source.len()).saturating_add(13) > 8 << 20 { continue; }
             referenced(&source, &mut ids);
+            use_targets(&source, &mut use_ids);
             defs.push_str(&source);
         }
         if let (false, Some(end)) = (defs.is_empty(), svg.find('>')) {

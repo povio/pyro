@@ -1768,7 +1768,8 @@ Covered by `crates/pyro-render/tests/floats.rs`.
   `<filter>`, `<clipPath>`, `<mask>`, gradient, `<pattern>` or `<marker>` of another inline `<svg>` of the page
   (`url(#id)`, a gradient's `href="#id"`) gets a copy of it (and of what that references) in a `<defs>` first in
   its source: ids are the document's, usvg reads each `<svg>` alone. A later change to the definitions does not
-  rebuild the `<svg>`s that use them.
+  rebuild the `<svg>`s that use them. The same for any SVG element a `<use href="#id">` of the `<svg>` names (a
+  `<symbol>` of a hidden sprite `<svg>`, a `<g>`, a shape), written as a descendant (`svg_css::svg_fragment_source`).
 
 Covered by `crates/pyro-render/tests/svg_external_references.rs` and `svg_css_effects.rs`.
 ## A document whose root element is inline content

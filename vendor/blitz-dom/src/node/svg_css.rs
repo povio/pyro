@@ -270,6 +270,19 @@ pub(crate) fn svg_source_for_viewport(root: &Node, viewport: Option<(f64, f64)>)
 }
 
 pub(crate) fn svg_source(root: &Node) -> String {
+    svg_source_at(root, 0)
+}
+
+/// pyro: the source of `node`, an element of another `<svg>` of the page that a `<use>` references
+/// (`BaseDocument::with_cross_svg_references`), to stand inside a `<defs>` of the referencing
+/// `<svg>`: written as a descendant (nesting 1, as [`Writer::clip_in_user_space`] writes a
+/// `<clipPath>`), not as the root of a document: a root's own CSS is its box's and is not written,
+/// so the page's rules on a `<g>` or `<symbol>` would be lost.
+pub(crate) fn svg_fragment_source(node: &Node) -> String {
+    svg_source_at(node, 1)
+}
+
+fn svg_source_at(root: &Node, nesting: usize) -> String {
     let guard = root.element_data().and_then(|data| data.guard.as_ref()).map(|lock| lock.read());
     let mut writer = Writer {
         out: String::new(),
@@ -290,7 +303,7 @@ pub(crate) fn svg_source(root: &Node) -> String {
         imported: Vec::new(),
         typed_masks: Vec::new(),
     };
-    writer.write_node(root, 0);
+    writer.write_node(root, nesting);
     if !writer.needs_boxes {
         return writer.finish();
     }
@@ -305,7 +318,7 @@ pub(crate) fn svg_source(root: &Node) -> String {
     writer.typed_masks.clear();
     writer.next_id = 0;
     writer.pass = Pass::Final;
-    writer.write_node(root, 0);
+    writer.write_node(root, nesting);
     writer.finish()
 }
 
@@ -1001,11 +1014,14 @@ impl<'a> Writer<'a> {
     fn finish(&mut self) -> String {
         let mut out = std::mem::take(&mut self.out);
         if !self.defs.is_empty() {
-            // Before the root's end tag (or as its children when it had none).
-            if let Some(end) = out.rfind("</svg>") {
+            // Before the root's end tag (or as its children when it had none). pyro: the root
+            // is not always an `<svg>`: a `<symbol>` or `<g>` a `<use>` of another `<svg>`
+            // references is written as a root too (`with_cross_svg_references`).
+            let tag = self.root.element_data().map_or("svg", |data| data.name.local.as_ref());
+            if let Some(end) = out.rfind(&format!("</{tag}>")) {
                 out.insert_str(end, &format!("<defs>{}</defs>", self.defs));
             } else if let Some(end) = out.rfind("/>") {
-                out.replace_range(end..end + 2, &format!("><defs>{}</defs></svg>", self.defs));
+                out.replace_range(end..end + 2, &format!("><defs>{}</defs></{tag}>", self.defs));
             }
         }
         out
