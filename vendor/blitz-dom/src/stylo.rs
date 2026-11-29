@@ -2935,6 +2935,72 @@ impl Node {
                 }
             }
 
+            // pyro: the `<hr>` attributes (HTML rendering, "the hr element"; Chromium's
+            // HTMLHRElement::CollectStyleForPresentationAttribute, whose results were read with
+            // getComputedStyle): `align` places the rule with its margins (anything but `left` and
+            // `right` centres it), `color` a solid border and the colour (a legacy colour, when it
+            // parses) as border and background colour, `noshade` without a `color` a solid gray
+            // one, `size` the height less its two borders, the bottom border gone for a size of 1 or
+            // less (or none).
+            if elem.name.ns == ns!(html) && *tag == local_name!("hr") && attr.name.ns == ns!() {
+                use style::values::generics::length::GenericMargin;
+                use style::values::specified::{BorderStyle, Color, LengthPercentage, NoCalcLength};
+                let solid_rule = |push: &mut dyn FnMut(PropertyDeclaration), color: Option<AbsoluteColor>| {
+                    for style in [
+                        PropertyDeclaration::BorderTopStyle(BorderStyle::Solid),
+                        PropertyDeclaration::BorderRightStyle(BorderStyle::Solid),
+                        PropertyDeclaration::BorderBottomStyle(BorderStyle::Solid),
+                        PropertyDeclaration::BorderLeftStyle(BorderStyle::Solid),
+                    ] {
+                        push(style);
+                    }
+                    if let Some(color) = color {
+                        let color = Color::from_absolute_color(color);
+                        for decl in [
+                            PropertyDeclaration::BorderTopColor(color.clone()),
+                            PropertyDeclaration::BorderRightColor(color.clone()),
+                            PropertyDeclaration::BorderBottomColor(color.clone()),
+                            PropertyDeclaration::BorderLeftColor(color.clone()),
+                            PropertyDeclaration::BackgroundColor(color),
+                        ] {
+                            push(decl);
+                        }
+                    }
+                };
+                match &**name {
+                    "align" => {
+                        let zero = || GenericMargin::LengthPercentage(LengthPercentage::Length(NoCalcLength::from_px(0.0)));
+                        let (left, right) = if value.eq_ignore_ascii_case("left") {
+                            (zero(), GenericMargin::Auto)
+                        } else if value.eq_ignore_ascii_case("right") {
+                            (GenericMargin::Auto, zero())
+                        } else {
+                            (GenericMargin::Auto, GenericMargin::Auto)
+                        };
+                        push_style(PropertyDeclaration::MarginLeft(left));
+                        push_style(PropertyDeclaration::MarginRight(right));
+                    }
+                    "color" => solid_rule(&mut push_style, style::servo::attr::parse_legacy_color(value).ok()),
+                    "noshade" if elem.attr(local_name!("color")).is_none() => {
+                        solid_rule(&mut push_style, Some(AbsoluteColor::srgb_legacy(128, 128, 128, 1.0)))
+                    }
+                    "size" => {
+                        let size = style::servo::attr::parse_integer(value.chars()).unwrap_or(0);
+                        if size <= 1 {
+                            push_style(PropertyDeclaration::BorderBottomWidth(
+                                style::values::specified::BorderSideWidth::from_px(0.0),
+                            ));
+                        } else {
+                            use style::values::generics::{NonNegative, length::Size};
+                            push_style(PropertyDeclaration::Height(Size::LengthPercentage(NonNegative(
+                                LengthPercentage::Length(NoCalcLength::from_px((size - 2) as f32)),
+                            ))));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
             if *name == local_name!("bgcolor") {
                 use style::values::specified::Color;
                 if let Some((r, g, b, a)) = parse_color_attr(value) {
