@@ -2245,8 +2245,10 @@ impl<'doc> DocumentMutator<'doc> {
         // pyro: an `<img>` showing its alt text (`ElementData::image_broken`) is an image again
         // while it loads a new source; one with no usable source shows its alt text.
         let is_img = node.element_data().is_some_and(|e| e.name.local == local_name!("img"));
+        // An image button (`<input type=image>`) shows its `alt` text while it has no image too.
+        let shows_alt = is_img || node.element_data().is_some_and(crate::layout::replaced::is_image_input);
         let usable = node.attr(attr.clone()).filter(|src| !src.is_empty()).is_some_and(|src| self.doc.resolve_url(src).is_some());
-        if is_img && node.element_data().is_some_and(|e| e.image_broken) && usable {
+        if shows_alt && node.element_data().is_some_and(|e| e.image_broken) && usable {
             let alt_children = std::mem::take(&mut self.doc.nodes[target_id].children);
             for child in alt_children {
                 self.doc.remove_node_from_tree(child);
@@ -2258,7 +2260,7 @@ impl<'doc> DocumentMutator<'doc> {
             self.doc.nodes[target_id].clear_layout_cache();
             self.doc.nodes[target_id].insert_damage(ALL_DAMAGE);
         }
-        if is_img && !usable {
+        if shows_alt && !usable {
             self.doc.show_image_alt_text(target_id);
             return;
         }

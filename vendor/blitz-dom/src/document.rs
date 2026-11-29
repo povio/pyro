@@ -2974,7 +2974,8 @@ impl BaseDocument {
     pub fn show_image_alt_text(&mut self, node_id: NodeId) {
         let Some(node) = self.nodes.get(node_id) else { return };
         let Some(element) = node.element_data() else { return };
-        if element.name.local != local_name!("img") || element.image_broken {
+        // (An image button, `<input type=image>`, shows its `alt` the same way: HTML rendering "image button".)
+        if (element.name.local != local_name!("img") && !crate::layout::replaced::is_image_input(element)) || element.image_broken {
             return;
         }
         let Some(alt) = element.attr(local_name!("alt")).filter(|alt| !alt.is_empty()).map(str::to_owned) else {
