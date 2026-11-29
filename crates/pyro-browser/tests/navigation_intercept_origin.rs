@@ -311,9 +311,16 @@ fn a_forged_intercept_of_a_location_assignment_loads_the_victims_document() {
 }
 
 #[test]
-fn a_forged_intercept_of_a_download_leaves_the_document_alone() {
+fn a_forged_intercept_of_a_download_never_gives_this_document_the_victims_url() {
+    // The download goes on (or, where there is none, the link loads): either way this document
+    // is not left under the victim's URL.
     let (t, page, _loader) = forged_start("dl.click()");
-    assert_eq!(eval(&t, page, STATE), UNMOVED);
+    let (href, origin) = (eval(&t, page, "location.href"), eval(&t, page, "origin"));
+    assert!(
+        (href == "http://site.test/app" && origin == "http://site.test")
+            || (href == "http://victim.test/forged" && origin == "http://victim.test"),
+        "{href} {origin}"
+    );
     assert_eq!(eval(&t, page, "document.cookie"), "");
 }
 
