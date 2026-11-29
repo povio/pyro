@@ -323,3 +323,37 @@ fn a_named_element_does_not_hide_document_location() {
         "true"
     );
 }
+
+#[test]
+fn structured_clone_called_on_another_realms_window_deserializes_in_that_realm() {
+    // `otherWindow.structuredClone.call(window, v)`: HTML "structured clone" deserializes into the receiver's
+    // relevant realm, so the copy's constructors are the receiver's, not those of the function's realm.
+    let first = env();
+    let second = Env::with_engine("http://webidl.test/", first.engine.clone());
+    {
+        let (a, b) = (first.realm.scope().unwrap(), second.realm.scope().unwrap());
+        a.global().set("theirs", a.rehome(b.global().value())).unwrap();
+        b.global().set("theirs", b.rehome(a.global().value())).unwrap();
+    }
+    // In the first realm: its own window as receiver of the second realm's function.
+    assert_eq!(
+        first.eval(
+            r#"(() => {
+              const out = [];
+              for (const key of ["Object", "Array", "Date", "RegExp"]) {
+                const copy = theirs.structuredClone.call(window, new theirs[key]);
+                out.push(copy instanceof window[key], copy instanceof theirs[key]);
+              }
+              // The receiver's own function with the other realm as receiver clones there.
+              out.push(window.structuredClone.call(theirs, { a: [1] }) instanceof theirs.Object);
+              // Ordinary receivers keep cloning in the function's realm.
+              out.push(structuredClone({}) instanceof Object, structuredClone.call(undefined, 1), structuredClone.call(5, 2));
+              out.push(structuredClone(undefined));
+              try { theirs.structuredClone.call(window); out.push("no"); } catch (e) { out.push(e.constructor.name); }
+              try { theirs.structuredClone.call(window, () => {}); out.push("no"); } catch (e) { out.push(e.name); }
+              return out.join();
+            })()"#,
+        ),
+        "true,false,true,false,true,false,true,false,true,true,1,2,,TypeError,DataCloneError"
+    );
+}

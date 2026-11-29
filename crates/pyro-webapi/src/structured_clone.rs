@@ -112,6 +112,10 @@ pub(crate) fn install(s: &Scope<'_>, page: &crate::page::PageDom, factory: pyro_
                 23 => dom_exception_parts(s, value),
                 // The recorded bytes of a WebAssembly.Module of another realm of this VM.
                 24 => module_bytes_of_other_realm(s, value),
+                // `structuredClone` called on another realm's window: HTML "structured clone" deserializes in
+                // the receiver's relevant realm, so that realm's clone makes the copy (`[copy]`, or undefined
+                // when `value` is not the global of another realm of this VM).
+                25 => clone_in_receiver_realm(s, value, args.get(2), args.get(3)),
                 5 => prepare_stream_transfer(s, value),
                 6 => complete_stream_transfer(s, value, args.get(2)).map(|()| s.undefined()),
                 _ => crate::message_channel::complete_transfer(s, value, args.get(2)).map(|()| s.undefined()),
@@ -212,6 +216,28 @@ fn with_stream_realm<'s, T>(
         }
         None => Ok(None),
     }
+}
+
+/// `structuredClone` with `receiver` the global of another realm of this VM (`otherWindow.structuredClone.call(
+/// window, v)`): the value is cloned by that realm's own clone, so the copy's constructors and prototypes are the
+/// receiver's. A cross-origin WindowProxy is a Proxy of the caller's realm and never matches; a receiver that is
+/// not a realm's global object (or whose realm is the function's own) gets undefined and the ordinary clone.
+fn clone_in_receiver_realm<'s>(
+    s: &Scope<'s>,
+    receiver: pyro_js::Value<'s>,
+    value: pyro_js::Value<'s>,
+    options: pyro_js::Value<'s>,
+) -> JsResult<pyro_js::Value<'s>> {
+    let Some(object) = receiver.as_object() else { return Ok(s.undefined()) };
+    let Some(realm) = s.object_realm(object).filter(|r| r.id() != s.realm_id()) else { return Ok(s.undefined()) };
+    let target = realm.scope()?;
+    if !receiver.strict_equals(target.global().value()) {
+        return Ok(s.undefined());
+    }
+    let clone = realm_clone(&target)?;
+    let copy = clone.call(None, &[target.rehome(value), target.rehome(options)])?;
+    let copy = Persistent::new(&target, copy);
+    Ok(s.array(&[copy.get(s)])?.value())
 }
 
 /// The bytes install.js recorded for the WebAssembly.Module `value`, asked of the realm that made it:
