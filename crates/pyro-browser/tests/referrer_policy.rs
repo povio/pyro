@@ -184,6 +184,40 @@ fn referrerpolicy_is_ignored_on_object_and_embed() {
     assert_eq!(loader.referer_of("https://site.test/f.html"), Some(None), "<iframe> keeps its attribute");
 }
 
+/// The same for a `<frame>` of a frameset (`referrerpolicy=no-referrer` on it changes nothing), and
+/// the elements HTML does give the attribute to keep honouring it.
+#[test]
+fn referrerpolicy_is_ignored_on_frame_and_honoured_where_html_defines_it() {
+    let (mut thread, page, loader) = setup();
+    loader.insert(
+        PAGE,
+        "text/html",
+        "<!doctype html><iframe src=\"https://site.test/fs.html\"></iframe>\
+         <script src=\"https://other.test/s.js\" referrerpolicy=no-referrer></script>\
+         <link rel=stylesheet href=\"https://other.test/c.css\" referrerpolicy=no-referrer>\
+         <img src=\"https://other.test/i.png\" referrerpolicy=no-referrer>",
+        Duration::ZERO,
+    );
+    loader.insert(
+        "https://site.test/fs.html",
+        "text/html",
+        "<!doctype html><meta name=referrer content=unsafe-url>\
+         <frameset><frame src=\"https://other.test/g.html\" referrerpolicy=no-referrer></frameset>",
+        Duration::ZERO,
+    );
+    loader.insert("https://other.test/g.html", "text/html", "<p>frame</p>", Duration::ZERO);
+    thread.browser.navigate(page, NavigateOpts::address_bar(PAGE)).unwrap();
+    settle(&mut thread);
+    assert_eq!(
+        loader.referer_of("https://other.test/g.html"),
+        Some(Some("https://site.test/fs.html".to_owned())),
+        "<frame> falls back to its document's policy"
+    );
+    for url in ["https://other.test/s.js", "https://other.test/c.css", "https://other.test/i.png"] {
+        assert_eq!(loader.referer_of(url), Some(None), "{url} honours its attribute");
+    }
+}
+
 /// A `<meta name=referrer>` sets the document's policy when it is inserted
 /// or its `content` changes, wherever it is; an unknown value or the
 /// element's removal leaves the policy as it was; legacy keywords map.

@@ -2280,11 +2280,19 @@ impl<'doc> DocumentMutator<'doc> {
                 // attribute": a missing value is no CORS, an invalid one `anonymous`), its
                 // response kept apart from the same URL fetched otherwise.
                 let mut options = blitz_traits::net::FetchOptions::default();
-                if is_img {
+                // pyro: `referrerpolicy` is honoured by an `<img>`, a `<video poster>` and an image
+                // button (`<input type=image>`), as Chrome does; `<object>` and the other elements
+                // ignore it (`pyro-browser` `element_referrer_policy`).
+                let policy_honoured = is_img
+                    || is_video
+                    || self.doc.nodes[target_id].element_data().is_some_and(crate::layout::replaced::is_image_input);
+                if policy_honoured {
                     options.referrer_policy = node.attrs().and_then(|attrs| attrs.iter().find(|attr| attr.name.ns == markup5ever::ns!() && &*attr.name.local == "referrerpolicy")).and_then(|attr| {
                         ["no-referrer", "no-referrer-when-downgrade", "origin", "origin-when-cross-origin", "same-origin", "strict-origin", "strict-origin-when-cross-origin", "unsafe-url"]
                             .into_iter().find(|token| attr.value.eq_ignore_ascii_case(token)).map(str::to_owned)
                     });
+                }
+                if is_img {
                     if let Some(value) = node.attr(local_name!("crossorigin")) {
                         options.cors = Some(if value.eq_ignore_ascii_case("use-credentials") {
                             blitz_traits::net::CorsCredentials::Include

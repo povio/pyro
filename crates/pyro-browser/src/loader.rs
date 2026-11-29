@@ -2139,11 +2139,14 @@ pub(crate) fn request_referrer(browser: &Browser, request: &FetchRequest) -> pyr
 /// The state of `node`'s `referrerpolicy` attribute: the policy its request
 /// is sent with (`None`: its document's).
 ///
-/// HTML defines the attribute on `a`, `area`, `img`, `iframe`, `link` and `script` only; on any
-/// other element (`object`, `embed`, `frame`, `video`, ...) it is no referrer policy attribute and
-/// the request keeps the document's policy (WPT referrer-policy/generic/unsupported-elements;
-/// Chrome and Firefox ignore it there). Read only when the attribute is present, so the usual
-/// element costs one attribute lookup.
+/// HTML defines the attribute on `a`, `area`, `img`, `iframe`, `link` and `script`; on `object`,
+/// `embed`, `frame`, `<video src>`, `<audio>`, `<source>` and `<link rel=icon>` it is no referrer
+/// policy attribute and the request keeps the document's policy (WPT
+/// referrer-policy/generic/unsupported-elements; Chrome ignores it there, measured). Chrome also
+/// honours it on `<video poster>` and `<input type=image>`, whose requests the renderer makes
+/// (`blitz-dom` `load_image`, not this function); an SVG `<image href>` honours it in Chrome too
+/// and does not here yet. Read only when the attribute is present, so the usual element costs one
+/// attribute lookup.
 pub(crate) fn element_referrer_policy(dom: &pyro_dom::Dom, node: NodeId) -> Option<pyro_net::ReferrerPolicy> {
     let value = dom.get_attribute(node, "referrerpolicy").ok().flatten()?;
     let name = dom.tag_name(node).ok()?;
