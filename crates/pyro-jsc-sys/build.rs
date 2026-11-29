@@ -51,6 +51,7 @@ fn main() {
     println!("cargo::rustc-check-cfg=cfg(pyro_jsc_named_properties_chain)");
     println!("cargo::rustc-check-cfg=cfg(pyro_jsc_refuse_delete)");
     println!("cargo::rustc-check-cfg=cfg(pyro_jsc_immutable_prototype_wrappers)");
+    println!("cargo::rustc-check-cfg=cfg(pyro_jsc_parser_work_counter)");
 
     if target_os == "linux" {
         let Some(dir) = source_jsc(&inputs, &["libJavaScriptCore.a"], &linux_cache, false) else {
@@ -177,6 +178,10 @@ fn link_static(lib: &Path) {
     // Patch 0043 (JSGlobalContextSetGlobalProxyRefusesPreventExtensions), the same way.
     if lib.parent().is_some_and(|dir| dir.join("inputs/patches/0043-immutable-prototype-wrappers.patch").is_file()) {
         println!("cargo:rustc-cfg=pyro_jsc_immutable_prototype_wrappers");
+    }
+    // Patch 0050 (JSParserWorkTotal, for tests), the same way.
+    if lib.parent().is_some_and(|dir| dir.join("inputs/patches/0050-parser-retry-failure-memo.patch").is_file()) {
+        println!("cargo:rustc-cfg=pyro_jsc_parser_work_counter");
     }
 }
 

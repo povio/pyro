@@ -1,0 +1,612 @@
+Pyro patch 0050: what the parser decided at a position it does not decide again: nested '[', '{' and '(' no longer multiply its work.
+
+JavaScriptCore parses by backtracking. An AssignmentExpression that starts with '[' or '{' is parsed as an expression and,
+when that fails or '=' follows, again as a pattern; a pattern element that is not a pattern is parsed again as a member
+expression; the '(' of an arrow function's parameters is parsed as an expression, as parameters by a pre-check
+(isArrowFunctionParameters) and as parameters again for real. Each parse reaches the same inner positions again, so the work
+multiplied with each level and the arena kept every attempt: 24 unclosed '[' took 2 s and 1.2 GB, 28 took 15 GB, 60,000 killed
+the process (exit 137 after 35 s); `[a=` x n ... `=1]` x n took 470 MB at n=20 and over 4 GB at 24; `(a=` x n ... `)=>1` x n
+5 s at n=24 and over a minute at 28; `[{a=[` x n ... `] = 1}]` x n took 1.8 GB at n=1000 (quadratic memory); a closed
+'[[[...]]]' past the stack (5,000 on 8 MB) did the same, since every enclosing level retried its parse after the overflow.
+
+What it does (Parser.h, the comment above RetryPoint, has the details and the bounds):
+* Once the stack ran out every later recursion fails at once (m_hasStackOverflow is sticky): the retries unwind in linear time.
+* A failure of a literal or of a '(' at a token position is kept (the token it stopped at and its message) and given back
+  when an enclosing retry arrives at that position in the same context.
+* The verdict of the arrow-parameters pre-check is kept per position and context; from the third nested arrow-function head on
+  the pre-check runs first, and when it says arrow function the expression parse of the parameters is skipped.
+* A literal that parsed as an expression and held six expressions at least is logged; the pattern parse of the same literal
+  (parseDestructuringAssignment) takes the node of what it holds (default values) instead of parsing it again, in the same scope
+  at the same used-variable depth, with the counters adjusted by what the first parse changed.
+* The functions the pre-check parses are not put in the function cache: its fake scope is not a generator or async function, so
+  it accepted `(yield) => 1` and `(await) => 1`, and the real parse of the same function then took the cached entry and skipped the
+  check that refuses it (whenever its expression parse had failed first, so that the pre-check ran). This changes what the parser
+  accepts for exactly this: `function* g() { (a = (yield) => 1) => 2 }` and its nested and async variants are SyntaxErrors now, as in
+  Chrome 158 ("Yield expression not allowed in formal parameter"); they parsed before.
+* The tables are emptied when the outermost AssignmentExpression ends, and at fixed marks inside one that does not end (a
+  function body in an IIFE): 2^17 failures and verdicts, 2^14 logged results and pre-check functions. A parse that finds
+  nothing remembered does what it always did, so no answer depends on them, only time.
+* A work counter (JSParserWorkTotal) for tests: the AssignmentExpressions the parsers of a thread entered.
+
+The parse is the same: the old and the new archive give the same accept, reject and outcome on 45,144 hand-written programs and
+2.5 million random ones (sloppy and strict; the JIT on, and 150,000 with it off), and on 18,905 test262 tests (language/expressions, statements, destructuring
+and 5 more directories), but for the programs above (3 in the 2.4 million random programs).
+
+diff --git a/Source/JavaScriptCore/parser/Parser.cpp b/Source/JavaScriptCore/parser/Parser.cpp
+index db142aec39..129c2b2c42 100644
+--- a/Source/JavaScriptCore/parser/Parser.cpp
++++ b/Source/JavaScriptCore/parser/Parser.cpp
+@@ -53,7 +53,10 @@
+ #define consumeOrFail(tokenType, ...) do { if (!consume(tokenType)) [[unlikely]] { handleErrorToken(); internalFailWithMessage(true, __VA_ARGS__); } } while (0)
+ #define consumeOrFailWithFlags(tokenType, flags, ...) do { if (!consume(tokenType, flags)) [[unlikely]] { handleErrorToken(); internalFailWithMessage(true, __VA_ARGS__); } } while (0)
+ #define matchOrFail(tokenType, ...) do { if (!match(tokenType)) [[unlikely]] { handleErrorToken(); internalFailWithMessage(true, __VA_ARGS__); } } while (0)
+-#define failIfStackOverflow() do { if (!canRecurse()) [[unlikely]] failWithStackOverflow(); } while (0)
++// Once the stack ran out the parse is lost (the result is a StackOverflow error whatever else happens), so
++// every later recursion fails at once: without that, each enclosing construct that retries its parse
++// (as an arrow function's parameters, a pattern, a member expression) descended again to the same depth.
++#define failIfStackOverflow() do { if (m_hasStackOverflow || !canRecurse()) [[unlikely]] failWithStackOverflow(); } while (0)
+ #define semanticFail(...) do { internalFailWithMessage(false, __VA_ARGS__); } while (0)
+ #define semanticFailIfTrue(cond, ...) do { if ((cond)) [[unlikely]] internalFailWithMessage(false, __VA_ARGS__); } while (0)
+ #define semanticFailIfFalse(cond, ...) do { if (!(cond)) [[unlikely]] internalFailWithMessage(false, __VA_ARGS__); } while (0)
+@@ -197,8 +200,20 @@ public:
+     }
+ };
+ 
++static thread_local uint64_t parserWorkTotal;
++
+ template <typename LexerType>
+-Parser<LexerType>::~Parser() = default;
++Parser<LexerType>::~Parser()
++{
++    parserWorkTotal += m_assignmentExpressionCalls;
++}
++
++// For tests (crates/pyro-jsc-sys/tests/parser_nesting.rs): how many AssignmentExpressions the parsers of this
++// thread entered so far (one replayed from what was remembered counts as one): what the retries multiplied.
++extern "C" JS_EXPORT_PRIVATE uint64_t JSParserWorkTotal()
++{
++    return parserWorkTotal;
++}
+ 
+ void JSToken::dump(PrintStream& out) const
+ {
+@@ -1204,8 +1219,220 @@ template <class TreeBuilder> TreeDestructuringPattern Parser<LexerType>::parseOb
+     return createAssignmentElement(context, element, startPosition, lastTokenEndPosition());
+ }
+ 
++template <typename LexerType>
++typename Parser<LexerType>::ParseKey Parser<LexerType>::parseKey(RetryPoint point, int tokenOffset, bool ofThisScope, bool syntaxChecker)
++{
++    Scope* scope = currentScope();
++    uint64_t context = scope->lexicallyScopedFeatures();
++    auto flag = [&](unsigned bit, bool value) { context |= static_cast<uint64_t>(value) << bit; };
++    flag(2, scope->isFunction());
++    flag(3, scope->isGeneratorFunction());
++    flag(4, scope->isAsyncFunction());
++    flag(5, scope->isArrowFunction());
++    flag(6, scope->isStaticBlock());
++    flag(7, scope->isFunctionBoundary());
++    flag(8, scope->isGeneratorFunctionBoundary());
++    flag(9, scope->isAsyncFunctionBoundary());
++    flag(10, scope->isArrowFunctionBoundary());
++    flag(11, scope->isStaticBlockBoundary());
++    flag(12, m_allowsIn);
++    flag(13, m_parserState.allowAwait);
++    flag(14, m_parserState.isParsingClassFieldInitializer);
++    flag(15, m_parserState.classFieldInitMasksAsync);
++    flag(16, m_parserState.functionParsePhase == FunctionParsePhase::Parameters);
++    flag(17, syntaxChecker);
++    // The second half is never 0 or all ones (the empty and deleted keys of the table).
++    uint64_t scopeId = ofThisScope ? scope->memoSerial() : 0;
++    return { static_cast<uint32_t>(tokenOffset) | static_cast<uint64_t>(point) << 32 | context << 40, scopeId | static_cast<uint64_t>(1) << 62 };
++}
++
++template <typename LexerType>
++const typename Parser<LexerType>::RememberedParse* Parser<LexerType>::findRememberedParse(const ParseKey& key)
++{
++    auto it = m_rememberedParses.find(key);
++    return it == m_rememberedParses.end() ? nullptr : &it->value;
++}
++
++template <typename LexerType>
++void Parser<LexerType>::rememberParse(const ParseKey& key, RememberedParse&& parse)
++{
++    // Bounded: a parse that finds nothing remembered does what it always did.
++    constexpr unsigned maximumRememberedParses = 1 << 17;
++    if (m_rememberedParses.size() >= maximumRememberedParses) [[unlikely]]
++        m_rememberedParses.clear();
++    m_rememberedParses.set(key, WTF::move(parse));
++}
++
++template <typename LexerType>
++bool Parser<LexerType>::replayFailedParse(RetryPoint point, int tokenOffset, bool syntaxChecker)
++{
++    const RememberedParse* found = findRememberedParse(parseKey(point, tokenOffset, false, syntaxChecker));
++    if (!found || found->kind != RememberedParse::Kind::Failure)
++        return false;
++    // The state the failed parse left: the token it stopped at and its message, which the callers read.
++    restoreLexerState(found->lexerState);
++    m_errorMessage = found->errorMessage;
++    return true;
++}
++
++template <typename LexerType>
++void Parser<LexerType>::finishFailedParse(RetryPoint point, int tokenOffset, bool failed, bool syntaxChecker)
++{
++    // Only a parse inside another such parse can be asked for again (by the enclosing parse's retry); once
++    // the outermost one is done nothing can, so the table never outlives it.
++    if (m_failedParseFrames) {
++        if (failed && hasError()) [[unlikely]] {
++            RememberedParse parse;
++            parse.lexerState = internalSaveLexerState();
++            parse.errorMessage = m_errorMessage;
++            rememberParse(parseKey(point, tokenOffset, false, syntaxChecker), WTF::move(parse));
++        }
++    } else if (!m_rememberedParses.isEmpty() || !m_checkedFunctions.isEmpty() || !m_resultLog.isEmpty()) [[unlikely]] {
++        m_rememberedParses.clear();
++        m_checkedFunctions.clear();
++        m_resultLog.clear();
++        m_literalLogStart = 0;
++    }
++}
++
++template <typename LexerType>
++template <class TreeBuilder> bool Parser<LexerType>::replayParseResult(TreeBuilder& context, int tokenOffset, typename TreeBuilder::Expression& result)
++{
++    constexpr bool syntaxChecker = std::is_same_v<TreeBuilder, SyntaxChecker>;
++    const RememberedParse* found = findRememberedParse(parseKey(RetryPoint::AssignmentExpression, tokenOffset, true, syntaxChecker));
++    if (!found || found->kind != RememberedParse::Kind::Result || found->usedVariablesRevision != currentScope()->usedVariablesRevision())
++        return false;
++    // The parse again: where it stopped and the counters it changed (by how much, since the counters of the
++    // retry started elsewhere), and its node. What it left in the scope is there already.
++    restoreLexerState(found->lexerState);
++    m_parserState.assignmentCount += found->assignmentCount;
++    m_parserState.nonLHSCount += found->nonLHSCount;
++    m_parserState.nonTrivialExpressionCount += found->nonTrivialExpressionCount;
++    m_parserState.returnStatementCount += found->returnStatementCount;
++    m_parserState.lastIdentifier = found->lastIdentifier;
++    m_parserState.lastFunctionName = found->lastFunctionName;
++    m_parserState.lastPrivateName = found->lastPrivateName;
++    if constexpr (std::is_pointer_v<typename TreeBuilder::Expression>)
++        result = reinterpret_cast<typename TreeBuilder::Expression>(found->result);
++    else
++        result = static_cast<typename TreeBuilder::Expression>(found->result);
++    UNUSED_PARAM(context);
++    return true;
++}
++
++template <typename LexerType>
++template <class TreeBuilder> void Parser<LexerType>::logParseResult(TreeBuilder& context, int tokenOffset, const ParserState& before, int unaryTokenStackDepthBefore, typename TreeBuilder::Expression result)
++{
++    constexpr size_t maximumLoggedResults = 1 << 14;
++    if (!m_failedParseFrames || hasError())
++        return;
++    // At the mark the log is emptied (what an enclosing literal's retry would have read of it is parsed again).
++    if (m_resultLog.size() >= maximumLoggedResults) [[unlikely]] {
++        m_resultLog.clear();
++        m_literalLogStart = 0;
++    }
++    // Only a parse that changed nothing but what replayParseResult gives back.
++    const ParserState& after = m_parserState;
++    if (unaryTokenStackDepthBefore != context.unaryTokenStackDepth())
++        return;
++    if (before.functionParsePhase != after.functionParsePhase || before.allowAwait != after.allowAwait
++        || before.isParsingClassFieldInitializer != after.isParsingClassFieldInitializer || before.classFieldInitMasksAsync != after.classFieldInitMasksAsync)
++        return;
++    constexpr bool syntaxChecker = std::is_same_v<TreeBuilder, SyntaxChecker>;
++    m_resultLog.append(LoggedResult { });
++    LoggedResult& logged = m_resultLog.last();
++    RememberedParse& parse = logged.parse;
++    parse.kind = RememberedParse::Kind::Result;
++    parse.lexerState = internalSaveLexerState();
++    parse.assignmentCount = after.assignmentCount - before.assignmentCount;
++    parse.nonLHSCount = after.nonLHSCount - before.nonLHSCount;
++    parse.nonTrivialExpressionCount = after.nonTrivialExpressionCount - before.nonTrivialExpressionCount;
++    parse.returnStatementCount = after.returnStatementCount - before.returnStatementCount;
++    parse.lastIdentifier = after.lastIdentifier;
++    parse.lastFunctionName = after.lastFunctionName;
++    parse.lastPrivateName = after.lastPrivateName;
++    parse.usedVariablesRevision = currentScope()->usedVariablesRevision();
++    if constexpr (std::is_pointer_v<typename TreeBuilder::Expression>)
++        parse.result = reinterpret_cast<uintptr_t>(result);
++    else
++        parse.result = static_cast<uintptr_t>(result);
++    logged.key = parseKey(RetryPoint::AssignmentExpression, tokenOffset, true, syntaxChecker);
++    logged.remembered = false;
++}
++
++template <typename LexerType>
++void Parser<LexerType>::rememberLoggedResults()
++{
++    // The literal that is running parses again as a pattern: the results of what its first parse held are what the second
++    // reads (default values), and what an enclosing literal's retry will read in turn.
++    for (size_t index = m_literalLogStart; index < m_resultLog.size(); ++index) {
++        LoggedResult& logged = m_resultLog[index];
++        if (logged.remembered)
++            continue;
++        logged.remembered = true;
++        rememberParse(logged.key, RememberedParse(logged.parse));
++    }
++}
++
++template <typename LexerType>
++template <class TreeBuilder> bool Parser<LexerType>::isArrowFunctionParametersRemembered(TreeBuilder& context, bool beforeExpression)
++{
++    // The verdict of isArrowFunctionParameters at this '(' in this context, or the error it ended in. It
++    // leaves the lexer and the parser state where it found them, but for an error.
++    int tokenOffset = m_token.m_startPosition.offset;
++    ParseKey key = parseKey(RetryPoint::ArrowParameters, tokenOffset, false);
++    if (!m_rememberedParses.isEmpty()) {
++        if (const RememberedParse* found = findRememberedParse(key)) {
++            if (found->kind == RememberedParse::Kind::ArrowVerdict)
++                return found->verdict;
++            if (found->kind == RememberedParse::Kind::ArrowError) {
++                restoreLexerState(found->lexerState);
++                m_errorMessage = found->errorMessage;
++                return false;
++            }
++        }
++    }
++    ++m_failedParseFrames;
++    ++m_arrowParameterChecks;
++    bool verdict = isArrowFunctionParameters(context);
++    --m_arrowParameterChecks;
++    --m_failedParseFrames;
++    if (m_failedParseFrames) {
++        RememberedParse parse;
++        if (hasError()) {
++            parse.kind = RememberedParse::Kind::ArrowError;
++            parse.lexerState = internalSaveLexerState();
++            parse.errorMessage = m_errorMessage;
++        } else {
++            parse.kind = RememberedParse::Kind::ArrowVerdict;
++            parse.verdict = verdict;
++        }
++        rememberParse(key, WTF::move(parse));
++    }
++    return verdict;
++}
++
+ template <typename LexerType>
+ template <class TreeBuilder> TreeDestructuringPattern Parser<LexerType>::parseAssignmentElement(TreeBuilder& context, DestructuringKind kind, ExportType exportType, const Identifier** duplicateIdentifier, bool* hasDestructuringPattern, AssignmentContext bindingContext, int depth)
++{
++    // Only the expression kind retries (a binding element has no member expression alternative).
++    if (kind != DestructuringKind::DestructureToExpressions)
++        return parseAssignmentElementUnmemoized(context, kind, exportType, duplicateIdentifier, hasDestructuringPattern, bindingContext, depth);
++    if (!match(OPENBRACKET) && !match(OPENBRACE))
++        return parseAssignmentElementUnmemoized(context, kind, exportType, duplicateIdentifier, hasDestructuringPattern, bindingContext, depth);
++    constexpr bool syntaxChecker = std::is_same_v<TreeBuilder, SyntaxChecker>;
++    int tokenOffset = m_token.m_startPosition.offset;
++    if (!m_rememberedParses.isEmpty() && replayFailedParse(RetryPoint::AssignmentElement, tokenOffset, syntaxChecker)) [[unlikely]]
++        return 0;
++    ++m_failedParseFrames;
++    TreeDestructuringPattern result = parseAssignmentElementUnmemoized(context, kind, exportType, duplicateIdentifier, hasDestructuringPattern, bindingContext, depth);
++    --m_failedParseFrames;
++    finishFailedParse(RetryPoint::AssignmentElement, tokenOffset, !result, syntaxChecker);
++    return result;
++}
++
++template <typename LexerType>
++template <class TreeBuilder> TreeDestructuringPattern Parser<LexerType>::parseAssignmentElementUnmemoized(TreeBuilder& context, DestructuringKind kind, ExportType exportType, const Identifier** duplicateIdentifier, bool* hasDestructuringPattern, AssignmentContext bindingContext, int depth)
+ {
+     TreeDestructuringPattern assignmentTarget = 0;
+ 
+@@ -2884,7 +3111,17 @@ template <class TreeBuilder> bool Parser<LexerType>::parseFunctionInfo(TreeBuild
+             lexCurrentTokenAgainUnderCurrentContext(context);
+     }
+ 
+-    if (newInfo)
++    // What a pre-check of arrow function parameters that ran ahead of the expression parse parsed is kept apart: its
++    // scope allows `await` and `yield` as names where the real one does not, and a shared entry would let the real
++    // parse of the same function skip them.
++    if (newInfo && m_arrowParameterChecks) [[unlikely]] {
++        // Bounded like the table: a parse that finds nothing here parses the function.
++        constexpr unsigned maximumCheckedFunctions = 1 << 14;
++        if (m_checkedFunctions.size() >= maximumCheckedFunctions)
++            m_checkedFunctions.clear();
++        m_checkedFunctions.set(functionInfo.startOffset, WTF::move(newInfo));
++    }
++    else if (newInfo)
+         m_functionCache->add(functionInfo.startOffset, WTF::move(newInfo));
+     
+     return true;
+@@ -4237,6 +4474,7 @@ template <typename LexerType>
+ template <typename TreeBuilder> TreeExpression Parser<LexerType>::parseDestructuringAssignment(TreeBuilder& context, SavePoint& savePoint, const JSTokenLocation& location, bool isPossiblePattern)
+ {
+     SavePointWithError expressionErrorLocation = swapSavePointForError(context, savePoint);
++    rememberLoggedResults();
+     auto pattern = tryParseDestructuringPatternExpression(context, AssignmentContext::AssignmentExpression);
+ 
+     // The reason why we use restoreSavePointWithError only when isPossiblePattern = true is that
+@@ -4268,7 +4506,7 @@ template <typename TreeBuilder> TreeExpression Parser<LexerType>::parseArrowFunc
+         }
+     }
+ 
+-    if (isArrowFunctionParameters(context)) {
++    if (match(OPENPAREN) ? isArrowFunctionParametersRemembered(context) : isArrowFunctionParameters(context)) {
+         if (wasOpenParen)
+             currentScope()->revertToPreviousUsedVariables(usedVariablesSize);
+         shouldReturnResult = true;
+@@ -4292,6 +4530,50 @@ template <typename TreeBuilder> TreeExpression Parser<LexerType>::parseArrowFunc
+ 
+ template <typename LexerType>
+ template <typename TreeBuilder> TreeExpression Parser<LexerType>::parseAssignmentExpression(TreeBuilder& context)
++{
++    ASSERT(!hasError());
++    ++m_assignmentExpressionCalls;
++    // A failure is remembered at any position; a result only at one that starts a literal that can be a pattern
++    // (the expression parse and the pattern parse of parseDestructuringAssignment read the same text).
++    constexpr bool syntaxChecker = std::is_same_v<TreeBuilder, SyntaxChecker>;
++    bool literal = match(OPENBRACKET) || match(OPENBRACE);
++    int tokenOffset = m_token.m_startPosition.offset;
++    // (A failure is kept for a '(' too: its parse is also repeated, by the pre-check and by the expression parse.)
++    bool failureKept = literal || match(OPENPAREN);
++    if (failureKept && !m_rememberedParses.isEmpty()) [[unlikely]] {
++        if (replayFailedParse(RetryPoint::AssignmentExpression, tokenOffset, syntaxChecker))
++            return 0;
++        TreeExpression remembered;
++        if (literal && replayParseResult(context, tokenOffset, remembered))
++            return remembered;
++    }
++    ParserState before;
++    int unaryTokenStackDepthBefore = 0;
++    unsigned callsBefore = m_assignmentExpressionCalls;
++    if (literal) {
++        before = m_parserState;
++        unaryTokenStackDepthBefore = context.unaryTokenStackDepth();
++    }
++    // Every AssignmentExpression counts as running: the retry of one that is not a literal (an arrow
++    // function's parameters) parses the literals inside it again too.
++    ++m_failedParseFrames;
++    size_t literalLogStart = m_literalLogStart;
++    if (literal)
++        m_literalLogStart = m_resultLog.size();
++    TreeExpression result = parseAssignmentExpressionUnmemoized(context);
++    m_literalLogStart = literalLogStart;
++    --m_failedParseFrames;
++    // A result worth keeping holds a few expressions at least: what is less is parsed again at the price of one
++    // lookup, and a few levels of it cost at most a small constant factor.
++    constexpr unsigned minimumExpressionsOfARememberedResult = 6;
++    if (literal && result && m_assignmentExpressionCalls - callsBefore >= minimumExpressionsOfARememberedResult)
++        logParseResult(context, tokenOffset, before, unaryTokenStackDepthBefore, result);
++    finishFailedParse(RetryPoint::AssignmentExpression, tokenOffset, failureKept && !result, syntaxChecker);
++    return result;
++}
++
++template <typename LexerType>
++template <typename TreeBuilder> TreeExpression Parser<LexerType>::parseAssignmentExpressionUnmemoized(TreeBuilder& context)
+ {
+     ASSERT(!hasError());
+     
+@@ -4326,6 +4608,60 @@ template <typename TreeBuilder> TreeExpression Parser<LexerType>::parseAssignmen
+             currentScope()->mergeIntoPreviousUsedVariables(usedVariablesSize);
+     });
+ 
++    // How many of these are in each other decides the order (see below): the cost multiplies by nesting.
++    bool maybeArrowHead = wasOpenParen || (wasIdentifierOrKeyword && matchContextualKeyword(m_vm.propertyNames->async));
++    m_arrowHeadFrames += maybeArrowHead;
++    auto leaveArrowHead = makeScopeExit([&] { m_arrowHeadFrames -= maybeArrowHead; });
++    // From the third level of them on, an arrow function's head ('(' or `async (`) is decided first, by the pre-check that the candidate
++    // runs after the expression parse anyway: when it says arrow function, the expression parse of the
++    // parameters (which would parse the arrow functions in their defaults whole, and then the parameters
++    // are parsed once more, for real) is skipped. The same verdict follows from either order: the
++    // expression parse can only end before a '=>' that the pre-check sees after the parameters' ')'.
++    // (Only when what follows the '(' can start a parameter: a binding identifier, a pattern or a rest.)
++    // (Not in a class static block, where the expression parse reports `await` before the pre-check could.)
++    bool arrowHeadPossible = false;
++    constexpr unsigned minimumArrowHeadFramesForHeadFirst = 3;
++    if (wasOpenParen && m_arrowHeadFrames >= minimumArrowHeadFramesForHeadFirst && !currentScope()->isStaticBlock()) {
++        next();
++        // The first two tokens of parameters: a pattern or a rest or `)` first; a name is followed by `,`, `)` or
++        // `=` (not `(a + b)`, `(a.b)`, `(a(b))`, `(a ? b : c)`: which the pre-check would only turn down, at the price of
++        // a scope and a parse).
++        if (matchSpecIdentifier()) {
++            next();
++            arrowHeadPossible = match(COMMA) || match(CLOSEPAREN) || match(EQUAL);
++        } else if (match(OPENBRACE)) {
++            // An object pattern: `{}`, `{...`, `{[`, or a key followed by `}` `,` `=` or `:` and a pattern (not `({a: 1})`, a literal).
++            next();
++            if (match(CLOSEBRACE) || match(DOTDOTDOT) || match(OPENBRACKET))
++                arrowHeadPossible = true;
++            else if (matchIdentifierOrKeyword() || match(STRING) || match(INTEGER) || match(DOUBLE) || match(BIGINT)) {
++                next();
++                if (match(COLON)) {
++                    next();
++                    arrowHeadPossible = matchSpecIdentifier() || match(OPENBRACE) || match(OPENBRACKET);
++                } else
++                    arrowHeadPossible = match(COMMA) || match(CLOSEBRACE) || match(EQUAL);
++            }
++        } else
++            arrowHeadPossible = match(OPENBRACKET) || match(DOTDOTDOT) || match(CLOSEPAREN);
++        restoreSavePoint(context, *savePoint);
++    }
++    if (arrowHeadPossible) {
++        if (isArrowFunctionParametersRemembered(context, true)) {
++            currentScope()->revertToPreviousUsedVariables(usedVariablesSize);
++            return parseArrowFunctionExpression(context, false, location);
++        }
++        // An error of the pre-check is the candidate's to report, after the expression parse as before.
++        restoreSavePoint(context, *savePoint);
++    } else if (maybeArrowHead && !wasOpenParen && m_arrowHeadFrames >= minimumArrowHeadFramesForHeadFirst && !currentScope()->isStaticBlock()) {
++        next();
++        if (!m_lexer->hasLineTerminatorBeforeToken() && match(OPENPAREN)) {
++            if (isArrowFunctionParametersRemembered(context, true))
++                return parseArrowFunctionExpression(context, true, location);
++        }
++        restoreSavePoint(context, *savePoint);
++    }
++
+     TreeExpression lhs = parseConditionalExpression(context);
+ 
+     // Current implementation of parseAssignmentExpression causes a weird parsing loop 
+diff --git a/Source/JavaScriptCore/parser/Parser.h b/Source/JavaScriptCore/parser/Parser.h
+index ef57a3eea2..231a9ac5ce 100644
+--- a/Source/JavaScriptCore/parser/Parser.h
++++ b/Source/JavaScriptCore/parser/Parser.h
+@@ -686,11 +686,15 @@ public:
+         m_lastAddedUsedVariable = nullptr;
+     }
+     size_t currentUsedVariablesSize() { return m_usedVariables.size(); }
++    unsigned memoSerial() const { return m_memoSerial; }
++    void setMemoSerial(unsigned serial) { m_memoSerial = serial; }
+     void revertToPreviousUsedVariables(size_t size)
+     {
+         m_usedVariables.resize(size);
+         m_lastAddedUsedVariable = nullptr;
++        ++m_usedVariablesRevision;
+     }
++    unsigned usedVariablesRevision() const { return m_usedVariablesRevision; }
+     void mergeIntoPreviousUsedVariables(size_t size)
+     {
+         ASSERT(size);
+@@ -1094,6 +1098,10 @@ private:
+     UniquedStringImpl* m_lastAddedUsedVariable { nullptr };
+     Vector<UniquedStringImplPtrSet, 6> m_usedVariables;
+ 
++    // Pyro patch 0050: which scope of the parse this is (see Parser::m_rememberedParses).
++    unsigned m_memoSerial { 0 };
++    unsigned m_usedVariablesRevision { 0 };
++
+     static void verifyLayout();
+ };
+ 
+@@ -1383,6 +1391,7 @@ private:
+             isStaticBlock = parentScope->isStaticBlock();
+         }
+         m_currentScope = &m_scopeStack.alloc(m_vm, parentScope, implementationVisibility, lexicallyScopedFeatures, isFunction, isGeneratorFunction, isArrowFunction, isAsyncFunction, isStaticBlock);
++        m_currentScope->setMemoSerial(++m_scopeSerial);
+         return m_currentScope;
+     }
+ 
+@@ -1546,6 +1555,12 @@ private:
+     
+     const SourceProviderCacheItem* findCachedFunctionInfo(int openBracePos) 
+     {
++        if (m_arrowParameterChecks) [[unlikely]] {
++            // Inside a pre-check that runs ahead of the expression parse: its own parses first (see m_checkedFunctions).
++            auto it = m_checkedFunctions.find(openBracePos);
++            if (it != m_checkedFunctions.end())
++                return it->value.get();
++        }
+         return m_functionCache ? m_functionCache->get(openBracePos) : nullptr;
+     }
+ 
+@@ -1826,6 +1841,7 @@ private:
+     template <class TreeBuilder> TreeStatement parseBlockStatement(TreeBuilder&, BlockType = BlockType::Normal);
+     template <class TreeBuilder> TreeExpression parseExpression(TreeBuilder&);
+     template <class TreeBuilder> TreeExpression parseAssignmentExpression(TreeBuilder&);
++    template <class TreeBuilder> ALWAYS_INLINE TreeExpression parseAssignmentExpressionUnmemoized(TreeBuilder&);
+     template <typename TreeBuilder> NEVER_INLINE TreeExpression parseArrowFunctionCandidate(TreeBuilder&, SavePoint&, const JSTokenLocation&, bool isArrowFunctionToken, bool wasOpenParen, size_t usedVariablesSize, bool& shouldReturnResult);
+     template <typename TreeBuilder> NEVER_INLINE TreeExpression parseDestructuringAssignment(TreeBuilder&, SavePoint&, const JSTokenLocation&, bool isPossiblePattern);
+     template <class TreeBuilder> TreeExpression parseYieldExpression(TreeBuilder&);
+@@ -1860,6 +1876,7 @@ private:
+     template <class TreeBuilder> NEVER_INLINE TreeDestructuringPattern parseBindingOrAssignmentElement(TreeBuilder& context, DestructuringKind, ExportType, const Identifier** duplicateIdentifier, bool* hasDestructuringPattern, AssignmentContext bindingContext, int depth);
+     template <class TreeBuilder> NEVER_INLINE TreeDestructuringPattern parseObjectRestAssignmentElement(TreeBuilder& context);
+     template <class TreeBuilder> NEVER_INLINE TreeDestructuringPattern parseAssignmentElement(TreeBuilder& context, DestructuringKind, ExportType, const Identifier** duplicateIdentifier, bool* hasDestructuringPattern, AssignmentContext bindingContext, int depth);
++    template <class TreeBuilder> ALWAYS_INLINE TreeDestructuringPattern parseAssignmentElementUnmemoized(TreeBuilder& context, DestructuringKind, ExportType, const Identifier** duplicateIdentifier, bool* hasDestructuringPattern, AssignmentContext bindingContext, int depth);
+     template <class TreeBuilder> NEVER_INLINE TreeDestructuringPattern parseObjectRestElement(TreeBuilder&, DestructuringKind, ExportType, const Identifier** duplicateIdentifier = nullptr, AssignmentContext = AssignmentContext::DeclarationStatement);
+     template <class TreeBuilder> NEVER_INLINE TreeDestructuringPattern parseDestructuringPattern(TreeBuilder&, DestructuringKind, ExportType, const Identifier** duplicateIdentifier = nullptr, bool* hasDestructuringPattern = nullptr, AssignmentContext = AssignmentContext::DeclarationStatement, int depth = 0);
+     template <class TreeBuilder> NEVER_INLINE TreeDestructuringPattern tryParseDestructuringPatternExpression(TreeBuilder&, AssignmentContext);
+@@ -2122,6 +2139,70 @@ private:
+         m_errorMessage = String();
+     }
+ 
++    // Backtracking made nested '[', '{' and '(' exponential. An AssignmentExpression that starts with one
++    // is parsed as an expression and, when that fails or '=' follows, again as a pattern; a pattern
++    // element that is not a pattern is parsed again as a member expression; and the parenthesis of an
++    // arrow function's parameters is parsed as an expression, as parameters by a pre-check, and as
++    // parameters again. Each parse reaches the same inner positions again, so the work multiplied per level
++    // (24 unclosed '[' took 2 s and 1.2 GB, 28 took 15 GB; nested arrow functions in parameter defaults 5 s at
++    // 24 levels and minutes at 28). What the parser decided at a position it keeps, and gives back when an
++    // enclosing retry arrives there again, for as long as the outermost AssignmentExpression that contains
++    // them runs (inside the function bodies in it too):
++    //  - a failure of a literal or of a '(' (the token it stopped at and its message), by position and the context below;
++    //  - the verdict of the arrow parameters pre-check (isArrowFunctionParameters), by position and the context of
++    //    its scope. From the third level of arrow function heads in each other on, the pre-check runs first, and when
++    //    it says arrow function the expression parse of the parameters is skipped (it would parse the arrow
++    //    functions in the defaults whole, and the parameters are parsed again for real after it anyway);
++    //  - the result of an AssignmentExpression that starts with '[' or '{' and succeeded and held six expressions at
++    //    least (its node, where the parse stopped and the counters it changed), by position, context, the scope
++    //    object and the depth of its used variable sets. The expression parse and the pattern parse of one literal
++    //    run in the same scope at the same depth, so what the first parse recorded in the scope (used variables:
++    //    sets) is there already when the second one takes the node. They are kept in a log, which the pattern
++    //    parse enters in the table when it begins: a literal that stays an expression costs an append.
++    // The context: what a parse at a position depends on besides the text from it: the kind of function
++    // the position is in (the fake scope of an arrow function's parameters differs from the scope of the arrow
++    // function itself, and `await` and `yield` read it), strictness, `in`, the class field initializer and
++    // parameter states, and the tree builder (a syntax check or the tree).
++    // Bounds: the table holds at most 2^17 entries, the log 2^14, the functions of m_checkedFunctions 2^14, and each is
++    // emptied at its mark (a parse that finds nothing remembered does what it always did, so nothing depends on them
++    // but time). They are also emptied whenever no AssignmentExpression is running, which is between the statements of a
++    // program, but not between those of a function body inside an expression (an IIFE): there they last until a mark.
++    enum class RetryPoint : uint8_t { AssignmentExpression = 1, AssignmentElement = 2, ArrowParameters = 3 };
++    using ParseKey = std::pair<uint64_t, uint64_t>;
++    struct RememberedParse {
++        LexerState lexerState;
++        String errorMessage;
++        // A result: the counters it changed (by how much), the identifiers it left, and its node.
++        int assignmentCount { 0 };
++        int nonLHSCount { 0 };
++        int nonTrivialExpressionCount { 0 };
++        int returnStatementCount { 0 };
++        const Identifier* lastIdentifier { nullptr };
++        const Identifier* lastFunctionName { nullptr };
++        const Identifier* lastPrivateName { nullptr };
++        uintptr_t result { 0 };
++        unsigned usedVariablesRevision { 0 };
++        // What it was: a failure (errorMessage may be null), a result, the verdict of the pre-check, or the
++        // pre-check ending in an error (the token it stopped at and the message, no verdict).
++        enum class Kind : uint8_t { Failure, Result, ArrowVerdict, ArrowError } kind { Kind::Failure };
++        bool verdict { false };
++    };
++    ParseKey parseKey(RetryPoint, int tokenOffset, bool ofThisScope, bool syntaxChecker = false);
++    const RememberedParse* findRememberedParse(const ParseKey&);
++    void rememberParse(const ParseKey&, RememberedParse&&);
++    bool replayFailedParse(RetryPoint, int tokenOffset, bool syntaxChecker);
++    void finishFailedParse(RetryPoint, int tokenOffset, bool failed, bool syntaxChecker);
++    // The pre-check of arrow function parameters parses them in a fake scope that allows `await` and `yield` as names where
++    // the real scope of a generator or async function does not. What it parsed there (a nested arrow function with such a
++    // parameter) was put in the function cache, and the real parse of the same function then took it and skipped the
++    // check that would have refused it: `function* g() { (a = (yield) => 1) => 2 }` parsed. The functions the pre-check
++    // parses are kept apart (m_checkedFunctions), so the real parse parses them, whichever order the two run in.
++    template <class TreeBuilder> bool isArrowFunctionParametersRemembered(TreeBuilder&, bool beforeExpression = false);
++    // (`beforeExpression` is for the reader: whether the pre-check runs ahead of the expression parse.)
++    template <class TreeBuilder> bool replayParseResult(TreeBuilder&, int tokenOffset, typename TreeBuilder::Expression&);
++    template <class TreeBuilder> void logParseResult(TreeBuilder&, int tokenOffset, const ParserState& before, int unaryTokenStackDepthBefore, typename TreeBuilder::Expression);
++    void rememberLoggedResults();
++
+     // Fields up to m_seenArgumentsDotLength are grouped so that each group fills one cache line.
+     // The grouping follows measured co-access during parsing, not the order the code reads in, so
+     // do not rearrange without careful analysis.
+@@ -2160,6 +2241,31 @@ private:
+     bool m_hasStackOverflow;
+     ScopeStack m_scopeStack;
+ 
++    // Pyro patch 0050: what the parser decided at a position, for the retry of an enclosing construct
++    // (see the comment above RetryPoint).
++    UncheckedKeyHashMap<ParseKey, RememberedParse> m_rememberedParses;
++    // The results of the literals that parsed, in the order they did, since the outermost AssignmentExpression began:
++    // kept in this list at the price of an append, and entered in the table when a literal parses again as a pattern
++    // (parseDestructuringAssignment), which is when they are asked for. m_literalLogStart: where the literal that
++    // is running began in it.
++    struct LoggedResult {
++        ParseKey key;
++        RememberedParse parse;
++        bool remembered { false };
++    };
++    Vector<LoggedResult> m_resultLog;
++    size_t m_literalLogStart { 0 };
++    unsigned m_failedParseFrames { 0 };
++    // Inside isArrowFunctionParameters, whose fake scope is more permissive than the real one (`await`, `yield`).
++    unsigned m_arrowParameterChecks { 0 };
++    // The AssignmentExpressions that may be an arrow function's head ('(' and `async`) that are running, in each other.
++    unsigned m_arrowHeadFrames { 0 };
++    // The functions such a pre-check parsed, by offset, for the pre-checks that follow it: not for the real parse of
++    // the same code (see isArrowFunctionParametersRemembered), which gets only what the real parses cached.
++    UncheckedKeyHashMap<int, std::unique_ptr<SourceProviderCacheItem>> m_checkedFunctions;
++    unsigned m_scopeSerial { 0 };
++    unsigned m_assignmentExpressionCalls { 0 };
++
+     static void verifyLayout();
+ };
+ 
