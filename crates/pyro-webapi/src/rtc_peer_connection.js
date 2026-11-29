@@ -12,7 +12,7 @@
 // completes at once with no candidates (this realm binds no network interface for WebRTC), the ICE and
 // DTLS transports stay 'new', data channels stay 'connecting', and remote tracks stay muted.
 //
-// `native` (rtc.rs): `p256Generate()` -> "privHex:pubHex", `p256Sign(privHex, msgHex)` -> r||s hex
+// `native` (rtc.rs): `p256Generate()` -> [private key material, pubHex], `p256Sign(key material, msgHex)` -> r||s hex
 // (ECDSA over SHA-256), `sha256(msgHex)` -> hex, `mediaStream()` -> the media_stream.js module.
 (function (native) {
   'use strict';
@@ -323,14 +323,14 @@
     let spki;
     let sigAlg;
     if (rsaBits) {
-      const [p8, pub] = native.rsaGenerate(rsaBits).split(':');
-      priv = p8;
-      spki = fromHex(pub);
+      const generated = native.rsaGenerate(rsaBits);
+      priv = generated[0];
+      spki = fromHex(generated[1]);
       sigAlg = der(0x30, OID_RSA_SHA256, [0x05, 0x00]);
     } else {
-      const [p, pub] = native.p256Generate().split(':');
-      priv = p;
-      spki = der(0x30, der(0x30, OID_EC_PUBLIC_KEY, OID_P256), der(0x03, [0], fromHex(pub)));
+      const generated = native.p256Generate();
+      priv = generated[0];
+      spki = der(0x30, der(0x30, OID_EC_PUBLIC_KEY, OID_P256), der(0x03, [0], fromHex(generated[1])));
       sigAlg = der(0x30, OID_ECDSA_SHA256);
     }
     const tbs = der(0x30, [0xa0, 0x03, 0x02, 0x01, 0x02], derInt(fromHex(randomHex(8))), sigAlg, name,
