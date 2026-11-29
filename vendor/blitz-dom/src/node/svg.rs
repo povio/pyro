@@ -526,16 +526,19 @@ impl SvgImageData {
         let Ok(text) = std::str::from_utf8(source) else {
             return self;
         };
-        let fragment = url
-            .split_once('#')
-            .map(|(_, fragment)| fragment)
-            .filter(|fragment| !fragment.is_empty() && !fragment.starts_with("svgView("));
+        let raw_fragment = url.split_once('#').map(|(_, fragment)| fragment).filter(|fragment| !fragment.is_empty());
+        // pyro: an `svgView(...)` fragment is the root's own `viewBox`, `preserveAspectRatio` and
+        // `transform` (SVG 2 §5.8.3), not an element id; an invalid one is no fragment at all.
+        let svg_view = raw_fragment.filter(|fragment| is_svg_view_fragment(fragment));
+        let fragment = raw_fragment.filter(|fragment| !is_svg_view_fragment(fragment));
         // pyro: the element the fragment names is the document's `:target` (WPT css-masking
         // `mask-image-url-image-hash`): usvg's style sheets know no `:target`, so it is written
         // as that id selector.
         let targeted = fragment.and_then(|fragment| with_target(text, fragment));
         let text = targeted.as_deref().unwrap_or(text);
-        let viewed = fragment.and_then(|fragment| with_view(text, fragment));
+        let viewed = fragment
+            .and_then(|fragment| with_view(text, fragment))
+            .or_else(|| svg_view.and_then(|fragment| with_svg_view(text, fragment)));
         let (mut svg, text) = match viewed.as_deref().or(targeted.as_deref()) {
             Some(viewed) => match crate::util::parse_svg_resources(viewed.as_bytes(), None, &self.tree.page) {
                 Ok(svg) => (svg, viewed),
@@ -564,9 +567,104 @@ fn with_target(source: &str, fragment: &str) -> Option<String> {
     (plain && source.contains(":target")).then(|| source.replace(":target", &format!("#{fragment}")))
 }
 
+/// Whether a URL fragment is an SVG view specification (`svgView(...)`, spaces allowed inside).
+fn is_svg_view_fragment(fragment: &str) -> bool {
+    decoded_fragment(fragment).trim_start().starts_with("svgView(")
+}
+
+/// A URL fragment with its percent-escapes decoded (`%3B` is a semicolon, as SVG 2 §5.8.3 has
+/// it for lists of URLs).
+fn decoded_fragment(fragment: &str) -> String {
+    percent_encoding::percent_decode_str(fragment).decode_utf8_lossy().into_owned()
+}
+
+/// pyro: `source` with its root showing the view an `svgView(...)` fragment specifies (SVG 2
+/// §5.8.3, https://svgwg.org/svg2-draft/linking.html#SVGFragmentIdentifiers): the root takes its
+/// `viewBox` and `preserveAspectRatio`, and its `transform` is applied to the view. The
+/// attributes are in any order and separated by `;` (spaces allowed); the last of a kind wins.
+/// A `viewBox` or `preserveAspectRatio` that does not parse is ignored (a `viewBox` of a
+/// negative size too; one of no size disables rendering, as it does on an element), an unknown
+/// attribute, or anything after the `)` but a time segment (`&t=...`), makes the whole fragment
+/// invalid: `None`, the document as it is, like Chromium.
+fn with_svg_view(source: &str, fragment: &str) -> Option<String> {
+    let fragment = decoded_fragment(fragment);
+    let rest = fragment.trim_start().strip_prefix("svgView(")?;
+    // The `)` that closes `svgView(`: parentheses of the attributes nest inside it.
+    let mut depth = 1;
+    let close = rest.char_indices().find_map(|(i, c)| {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            _ => {}
+        }
+        (depth == 0).then_some(i)
+    })?;
+    let (body, after) = (&rest[..close], rest[close + 1..].trim_start());
+    if !(after.is_empty() || after.starts_with("&t=")) {
+        return None;
+    }
+    let mut depth = 0;
+    let mut items = Vec::new();
+    let mut start = 0;
+    for (i, c) in body.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            ';' if depth == 0 => {
+                items.push(&body[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    items.push(&body[start..]);
+    let mut attrs: Vec<(&str, String)> = Vec::new();
+    let mut set = |name: &'static str, value: String| {
+        attrs.retain(|(existing, _)| *existing != name);
+        attrs.push((name, value));
+    };
+    for item in items.iter().map(|item| item.trim()).filter(|item| !item.is_empty()) {
+        let (name, args) = item.split_once('(')?;
+        let args = args.trim().strip_suffix(')')?.trim();
+        match name.trim() {
+            "viewBox" => {
+                if let Some(view_box) = valid_view_box(args) {
+                    set("viewBox", view_box);
+                }
+            }
+            "preserveAspectRatio" => {
+                if args.parse::<svgtypes::AspectRatio>().is_ok() {
+                    set("preserveAspectRatio", args.to_string());
+                }
+            }
+            "transform" => {
+                if args.parse::<svgtypes::Transform>().is_ok() {
+                    set("transform", args.to_string());
+                }
+            }
+            "zoomAndPan" => {}
+            _ => return None,
+        }
+    }
+    with_root_attrs(source, &attrs)
+}
+
+/// A view's `viewBox` value as the root's attribute: four numbers, not of a negative size (one of
+/// no size is valid: it disables rendering). Anything else is as if not specified.
+fn valid_view_box(value: &str) -> Option<String> {
+    let numbers: Vec<f64> = value
+        .split(|c: char| c == ',' || c.is_ascii_whitespace())
+        .filter(|n| !n.is_empty())
+        .map(|n| n.parse::<f64>().ok().filter(|n| n.is_finite()))
+        .collect::<Option<_>>()?;
+    let [x, y, w, h] = numbers[..] else {
+        return None;
+    };
+    (w >= 0.0 && h >= 0.0).then(|| format!("{x} {y} {w} {h}"))
+}
+
 /// pyro: `source` with its root showing the `<view>` whose id is `fragment`: the root takes the
-/// view's `viewBox` and `preserveAspectRatio`. `None` without such a view (or without a
-/// `viewBox` on it).
+/// view's `viewBox` and `preserveAspectRatio`. `None` without such a view (or with neither valid).
 fn with_view(source: &str, fragment: &str) -> Option<String> {
     if !source.contains("<view") {
         return None;
@@ -579,9 +677,17 @@ fn with_view(source: &str, fragment: &str) -> Option<String> {
     let view = doc
         .descendants()
         .find(|n| n.has_tag_name("view") && n.attribute("id") == Some(fragment))?;
-    let mut attrs = vec![("viewBox", view.attribute("viewBox")?.to_string())];
-    if let Some(aspect) = view.attribute("preserveAspectRatio") {
+    // A `viewBox` that is not valid is as if not specified: the root's applies (SVG 2 coords.html
+    // #ViewBoxAttribute), with the view's `preserveAspectRatio`.
+    let mut attrs = Vec::new();
+    if let Some(view_box) = view.attribute("viewBox").and_then(valid_view_box) {
+        attrs.push(("viewBox", view_box));
+    }
+    if let Some(aspect) = view.attribute("preserveAspectRatio").filter(|a| a.parse::<svgtypes::AspectRatio>().is_ok()) {
         attrs.push(("preserveAspectRatio", aspect.to_string()));
+    }
+    if attrs.is_empty() {
+        return None;
     }
     with_root_attrs(source, &attrs)
 }
