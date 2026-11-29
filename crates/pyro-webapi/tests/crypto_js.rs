@@ -406,6 +406,54 @@ fn rsa_matches_known_answers_through_subtle() {
 }
 
 #[test]
+fn ed448_x448_and_the_kems_work_through_subtle() {
+    let server = Server::new();
+    let env = Env::new(&server.url);
+    let out = run(
+        &env,
+        r#"const s=crypto.subtle, out=[];
+        // RFC 8032 7.4, Ed448 with a one-octet message and the context "foo".
+        const seed='c4eab05d357007c632f3dbb48489924d552b08fe0c353a0d4a1f00acda2c463afbea67c5e8d2877c5e3bc397a659949ef8021e954e0a12274e';
+        const sk=await s.importKey('pkcs8',unhex('3047020100300506032b6571043b0439'+seed),'Ed448',false,['sign']);
+        const alg={name:'Ed448',context:unhex('666f6f')};
+        const sig=await s.sign(alg,sk,unhex('03'));
+        out.push(hex(sig).startsWith('d4f8f6131770dd46f40867d6fd5d5055de43541f8c5e35abbcd001b32a89f7d2'), sig.byteLength);
+        const pk=await s.importKey('raw',unhex('43ba28f430cdff456ae531545f7ecd0ac834a55d9358c0372bfa0c6c6798c0866aea01eb00742802b8438ea4cb82169c235160627b4c3a9480'),'Ed448',true,['verify']);
+        out.push(await s.verify(alg,pk,sig,unhex('03')), await s.verify({name:'Ed448'},pk,sig,unhex('03')),
+          await fails(s.sign({name:'Ed448',context:new Uint8Array(256)},sk,unhex('03'))));
+        // RFC 7748 6.2, X448.
+        const alice=await s.importKey('pkcs8',unhex('3046020100300506032b656f043a0438'+'9a8f4925d1519f5775cf46b04b5800d4ee9ee8bae8bc5565d498c28dd9c9baf574a9419744897391006382a6f127ab1d9ac2d8c0a598726b'),'X448',false,['deriveBits']);
+        const bob=await s.importKey('raw',unhex('3eb7a829b0cd20f5bcfc0b599b6feccf6da4627107bdb0d4f345b43027d8b972fc3e34fb4232a13ca706dcb57aec3dae07bdc1c67bf33609'),'X448',true,[]);
+        out.push(hex(await s.deriveBits({name:'X448',public:bob},alice,448)).startsWith('07fff4181ac6cc95ec1c16a94a0f74d1'));
+        const zero=await s.importKey('raw',new Uint8Array(56),'X448',true,[]);
+        out.push(await fails(s.deriveBits({name:'X448',public:zero},alice,448)));
+        // The KEMs: encapsulate and decapsulate agree, a seed imports to the same key, usages keep their order.
+        for (const name of ['ML-KEM-512','ML-KEM-768','ML-KEM-1024','MLKEM768-P256','MLKEM768-X25519','MLKEM1024-P384']) {
+          const pair=await s.generateKey(name,true,['decapsulateBits','encapsulateKey','decapsulateKey','encapsulateBits']);
+          const {ciphertext,sharedKey}=await s.encapsulateBits(name,pair.publicKey);
+          const seed=await s.exportKey('raw-seed',pair.privateKey);
+          const again=await s.importKey('raw-seed',seed,name,false,['decapsulateBits']);
+          const back=await s.decapsulateBits(name,again,ciphertext);
+          const wrapped=await s.encapsulateKey(name,pair.publicKey,{name:'AES-GCM',length:256},true,['encrypt']);
+          const opened=await s.decapsulateKey(name,pair.privateKey,wrapped.ciphertext,'AES-GCM',true,['decrypt']);
+          out.push(name, ciphertext.byteLength, sharedKey.byteLength, hex(back)===hex(sharedKey), seed.byteLength,
+            hex(await s.exportKey('raw',wrapped.sharedKey))===hex(await s.exportKey('raw',opened)), pair.privateKey.usages.join());
+        }
+        return out.join('|');"#,
+    );
+    assert_eq!(
+        out,
+        "true|114|true|false|OperationError|true|OperationError|\
+         ML-KEM-512|768|32|true|64|true|decapsulateKey,decapsulateBits|\
+         ML-KEM-768|1088|32|true|64|true|decapsulateKey,decapsulateBits|\
+         ML-KEM-1024|1568|32|true|64|true|decapsulateKey,decapsulateBits|\
+         MLKEM768-P256|1153|32|true|32|true|decapsulateKey,decapsulateBits|\
+         MLKEM768-X25519|1120|32|true|32|true|decapsulateKey,decapsulateBits|\
+         MLKEM1024-P384|1665|32|true|32|true|decapsulateKey,decapsulateBits"
+    );
+}
+
+#[test]
 fn crypto_keys_are_structured_cloneable() {
     let server = Server::new();
     let env = Env::new(&server.url);
