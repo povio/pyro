@@ -761,7 +761,22 @@ fn root_attrs_replaced(source: &str, set: &[(&str, String)], drop: &[&str]) -> O
 
 #[cfg(test)]
 mod sized_tests {
-    use super::with_root_size;
+    use super::{with_root_size, with_svg_view};
+
+    #[test]
+    fn svg_view_sets_the_root_attributes() {
+        let source = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200"><rect/></svg>"#;
+        let viewed = with_svg_view(source, "svgView(viewBox(100,0,100,100)%3BpreserveAspectRatio(none);transform(scale(2)))&t=0").unwrap();
+        assert!(viewed.contains(r#"viewBox="100 0 100 100""#), "{viewed}");
+        assert!(viewed.contains(r#"preserveAspectRatio="none""#), "{viewed}");
+        assert!(viewed.contains(r#"transform="scale(2)""#), "{viewed}");
+        // An unknown function, or other trailing text, invalidates the fragment.
+        assert!(with_svg_view(source, "svgView(bogus(1))").is_none());
+        assert!(with_svg_view(source, "svgView(viewBox(0,0,1,1))&xywh=0,0,1,1").is_none());
+        // A viewBox of a negative size is ignored.
+        let ignored = with_svg_view(source, "svgView(viewBox(0,0,-1,1))").unwrap();
+        assert!(ignored.contains(r#"viewBox="0 0 200 200""#), "{ignored}");
+    }
 
     #[test]
     fn the_root_gets_the_box_size_and_keeps_its_other_attributes() {

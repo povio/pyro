@@ -735,6 +735,107 @@ fn is_transform_list(value: &str) -> bool {
     previous != Some(',')
 }
 
+/// The path data `d` up to its first error (SVG 2 paths.html#PathDataErrorHandling).
+fn parse_path_prefix(d: &str) -> kurbo::BezPath {
+    use svgtypes::SimplePathSegment::*;
+    let mut path = kurbo::BezPath::new();
+    for segment in svgtypes::SimplifyingPathParser::from(d) {
+        let Ok(segment) = segment else {
+            break;
+        };
+        match segment {
+            MoveTo { x, y } => path.move_to((x, y)),
+            LineTo { x, y } => path.line_to((x, y)),
+            CurveTo { x1, y1, x2, y2, x, y } => path.curve_to((x1, y1), (x2, y2), (x, y)),
+            Quadratic { x1, y1, x, y } => path.quad_to((x1, y1), (x, y)),
+            ClosePath => path.close_path(),
+        }
+    }
+    path
+}
+
+/// The length of a shape's outline in user units, from its geometry attributes in user units
+/// (`None` when they are not, or the element is no basic shape or path).
+fn shape_length(data: &ElementData) -> Option<f64> {
+    use kurbo::Ellipse;
+    const ACCURACY: f64 = 0.01;
+    let number = |name: &str| -> Option<f64> {
+        let value = data.attr(markup5ever::LocalName::from(name))?.trim();
+        value.strip_suffix("px").unwrap_or(value).trim().parse::<f64>().ok().filter(|n| n.is_finite())
+    };
+    let or_zero = |name: &str| number(name).unwrap_or(0.0);
+    let length = match data.name.local.as_ref() {
+        "path" => parse_path_prefix(data.attr(markup5ever::LocalName::from("d"))?).perimeter(ACCURACY),
+        "line" => (or_zero("x2") - or_zero("x1")).hypot(or_zero("y2") - or_zero("y1")),
+        "circle" => std::f64::consts::TAU * number("r")?.max(0.0),
+        "ellipse" => Ellipse::new((0.0, 0.0), (number("rx")?.max(0.0), number("ry")?.max(0.0)), 0.0).perimeter(ACCURACY),
+        "rect" => {
+            let (w, h) = (number("width")?.max(0.0), number("height")?.max(0.0));
+            // An `auto` radius is the other one's; both are at most half the side.
+            let (rx, ry) = match (number("rx"), number("ry")) {
+                (None, None) => (0.0, 0.0),
+                (Some(r), None) | (None, Some(r)) => (r, r),
+                (Some(rx), Some(ry)) => (rx, ry),
+            };
+            let (rx, ry) = (rx.clamp(0.0, w / 2.0), ry.clamp(0.0, h / 2.0));
+            if rx == 0.0 || ry == 0.0 {
+                2.0 * (w + h)
+            } else {
+                2.0 * (w - 2.0 * rx) + 2.0 * (h - 2.0 * ry) + Ellipse::new((0.0, 0.0), (rx, ry), 0.0).perimeter(ACCURACY)
+            }
+        }
+        "polyline" | "polygon" => {
+            let points: Vec<(f64, f64)> = svgtypes::PointsParser::from(data.attr(markup5ever::LocalName::from("points"))?).collect();
+            let mut length: f64 = points.windows(2).map(|w| (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1)).sum();
+            if &*data.name.local == "polygon" && points.len() > 2 {
+                let (first, last) = (points[0], points[points.len() - 1]);
+                length += (first.0 - last.0).hypot(first.1 - last.1);
+            }
+            length
+        }
+        _ => return None,
+    };
+    length.is_finite().then_some(length)
+}
+
+/// How `pathLength` rescales distances along a shape (SVG 2 paths.html#PathLengthAttribute):
+/// the factor the shape's own length is over `pathLength`, infinity for a `pathLength` of zero
+/// ("a scaling factor of infinity"). `None` without a valid (not negative) one, or when the
+/// shape's length is not known.
+fn path_length_scale(data: &ElementData) -> Option<f64> {
+    let declared: f64 = data.attr(markup5ever::LocalName::from("pathLength"))?.trim().parse().ok()?;
+    if !declared.is_finite() || declared < 0.0 {
+        return None;
+    }
+    let length = shape_length(data)?;
+    if declared == 0.0 {
+        return Some(f64::INFINITY);
+    }
+    (length > 0.0).then(|| length / declared)
+}
+
+/// A computed `stroke-dasharray` (`stroke-dashoffset`) value with its distances scaled by
+/// `factor`, a shape's `pathLength` scale: a dash pattern of infinite length is a solid line.
+/// Values that are not plain lengths (percentages) are kept.
+fn scale_dash(id: LonghandId, value: String, factor: f64) -> String {
+    let offset = id == LonghandId::StrokeDashoffset;
+    if value == "none" {
+        return value;
+    }
+    if !factor.is_finite() {
+        return if offset { "0".to_string() } else { "none".to_string() };
+    }
+    let scaled: Option<Vec<String>> = value
+        .split(|c: char| c == ',' || c.is_ascii_whitespace())
+        .filter(|token| !token.is_empty())
+        .map(|token| token.strip_suffix("px").unwrap_or(token).parse::<f64>().ok().map(|n| num(n * factor)))
+        .collect();
+    match scaled {
+        Some(parts) if !parts.is_empty() => parts.join(","),
+        _ => value,
+    }
+}
+
 /// Whether a `viewBox` value is four numbers of which the width or the height is zero (the
 /// others are invalid, and ignored): the same test as `SvgIntrinsicDimensions::degenerate_view_box`.
 fn is_degenerate_view_box(value: &str) -> bool {
@@ -862,7 +963,7 @@ fn in_text(node: &Node) -> bool {
     false
 }
 
-impl Writer<'_> {
+impl<'a> Writer<'a> {
     fn finish(&mut self) -> String {
         let mut out = std::mem::take(&mut self.out);
         if !self.defs.is_empty() {
@@ -882,22 +983,7 @@ impl Writer<'_> {
     /// data is used up to its first error (paths.html#PathDataErrorHandling); none valid is an
     /// empty path, which no text follows.
     fn text_path_definition(&mut self, path: &str) -> String {
-        let mut d = String::new();
-        for segment in svgtypes::SimplifyingPathParser::from(path) {
-            let Ok(segment) = segment else {
-                break;
-            };
-            use svgtypes::SimplePathSegment::*;
-            let _ = match segment {
-                MoveTo { x, y } => write!(d, "M{} {}", num(x), num(y)),
-                LineTo { x, y } => write!(d, "L{} {}", num(x), num(y)),
-                CurveTo { x1, y1, x2, y2, x, y } => {
-                    write!(d, "C{} {} {} {} {} {}", num(x1), num(y1), num(x2), num(y2), num(x), num(y))
-                }
-                Quadratic { x1, y1, x, y } => write!(d, "Q{} {} {} {}", num(x1), num(y1), num(x), num(y)),
-                ClosePath => write!(d, "Z"),
-            };
-        }
+        let d = parse_path_prefix(path).to_svg();
         let id = self.new_id("textpath");
         let _ = write!(self.defs, "<path id=\"{id}\" d=\"{d}\"/>");
         id
@@ -1137,6 +1223,10 @@ impl Writer<'_> {
                 let in_style = !nested_parentheses(&value);
                 rewrites.push(Rewrite { name: "filter", value: Some(value), in_style });
             }
+            let dash_scale = (!is_root
+                && matches!(tag, "path" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon"))
+            .then(|| path_length_scale(data))
+            .flatten();
             for &(id, name) in STYLE_PROPERTIES {
                 // The root's box effects (`opacity`, `display`, `filter`, ...) are
                 // its CSS box's, which blitz-paint applies.
@@ -1146,8 +1236,15 @@ impl Writer<'_> {
                 if id == LonghandId::Filter {
                     continue;
                 }
-                if author.contains(&id) {
+                // pyro: the dashes of a shape with `pathLength` are in its scaled distances.
+                let dashed = dash_scale.is_some()
+                    && matches!(id, LonghandId::StrokeDasharray | LonghandId::StrokeDashoffset);
+                if author.contains(&id) || dashed {
                     let value = computed_value(style, id);
+                    let value = match dash_scale {
+                        Some(factor) if dashed => scale_dash(id, value, factor),
+                        _ => value,
+                    };
                     // pyro: usvg reads these keywords only in their SVG spelling, which
                     // Stylo serializes in lower case.
                     let value = match (id, value.as_str()) {
@@ -1308,6 +1405,27 @@ impl Writer<'_> {
             Some(path) if is_svg && tag == "textPath" => Some(self.text_path_definition(path)),
             _ => None,
         };
+        // A `startOffset` that is a distance is in the units `pathLength` gives the path the text
+        // follows (SVG 2 text.html#TextPathElementStartOffsetAttribute), which usvg does not
+        // scale; one along inline `path` data is not (that data has no `pathLength`). A zero
+        // `pathLength` (a factor of infinity) is left out: Chrome draws it as no scaling.
+        if is_svg
+            && tag == "textPath"
+            && text_path.is_none()
+            && let Some(offset) = data
+                .attr(markup5ever::LocalName::from("startOffset"))
+                .map(str::trim)
+                .and_then(|v| v.strip_suffix("px").unwrap_or(v).trim().parse::<f64>().ok())
+            && let Some(target) = data
+                .attr(local_name!("href"))
+                .and_then(|href| href.trim().strip_prefix('#'))
+                .and_then(|id| self.element_node(id))
+            && let Some(target) = target.element_data()
+            && target.name.ns == ns!(svg)
+            && let Some(factor) = path_length_scale(target).filter(|f| f.is_finite())
+        {
+            rewrites.push(Rewrite { name: "startOffset", value: Some(num(offset * factor)), in_style: false });
+        }
         for attr in data.attrs() {
             let local: &str = attr.name.local.as_ref();
             if text_path.is_some() && matches!(local, "path" | "href") {
@@ -2170,13 +2288,9 @@ impl Writer<'_> {
         ids.get(id).map(String::as_str)
     }
 
-    /// The `gradientTransform` (`patternTransform`) a `<linearGradient>`/`<radialGradient>`
-    /// (`<pattern>`) takes from the template its `href` chain names, when it specifies none:
-    /// usvg reads the attribute of the element itself only. The first template that specifies
-    /// one supplies it; a chain ends at an element that is no paint server of the kind.
-    fn inherited_server_transform(&mut self, data: &ElementData, tag: &str, name: &'static str) -> Option<String> {
-        let root = self.root;
-        let tree = root.tree();
+    /// The first element of the `<svg>` being written whose id is `id`.
+    fn element_node(&mut self, id: &str) -> Option<&'a Node> {
+        let root: &'a Node = self.root;
         let ids = self.node_ids.get_or_insert_with(|| {
             let mut ids = HashMap::new();
             let mut stack = vec![root];
@@ -2187,15 +2301,23 @@ impl Writer<'_> {
                     }
                 }
                 // In tree order: the first of an id wins.
-                stack.extend(node.children.iter().rev().map(|&child| &tree[child]));
+                stack.extend(node.children.iter().rev().map(|&child| &node.tree()[child]));
             }
             ids
         });
+        ids.get(id).map(|&found| &root.tree()[found])
+    }
+
+    /// The `gradientTransform` (`patternTransform`) a `<linearGradient>`/`<radialGradient>`
+    /// (`<pattern>`) takes from the template its `href` chain names, when it specifies none:
+    /// usvg reads the attribute of the element itself only. The first template that specifies
+    /// one supplies it; a chain ends at an element that is no paint server of the kind.
+    fn inherited_server_transform(&mut self, data: &ElementData, tag: &str, name: &'static str) -> Option<String> {
         let mut href = data.attr(local_name!("href")).map(str::to_string);
         // A bounded walk: a cycle of templates ends it.
         for _ in 0..32 {
             let fragment = href.as_deref()?.trim().strip_prefix('#')?;
-            let linked = tree[*ids.get(fragment)?].element_data()?;
+            let linked = self.element_node(fragment)?.element_data()?;
             let same_kind = linked.name.ns == ns!(svg)
                 && match tag {
                     "pattern" => &*linked.name.local == "pattern",
@@ -3245,8 +3367,43 @@ fn shape_element(shape: &BasicShape, reference: Rect) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_AXIS_TILES, axis_tiles, local_urls, num};
+    use super::{
+        MAX_AXIS_TILES, axis_tiles, is_degenerate_view_box, is_invertible_transform, is_specified_transform,
+        local_urls, num, scale_dash, transform_attribute_as_css,
+    };
+    use style::properties::LonghandId;
     use style::values::specified::background::BackgroundRepeatKeyword as Repeat;
+
+    #[test]
+    fn outer_svg_transform_attribute_becomes_a_matrix() {
+        assert_eq!(transform_attribute_as_css("translate(10 20)").as_deref(), Some("matrix(1, 0, 0, 1, 10, 20)"));
+        assert!(transform_attribute_as_css("rotate(45)").is_some());
+        assert!(transform_attribute_as_css("").is_none());
+        assert!(transform_attribute_as_css("bogus").is_none());
+    }
+
+    #[test]
+    fn zero_view_boxes_and_paint_server_transforms() {
+        assert!(is_degenerate_view_box("0 0 0 100"));
+        assert!(is_degenerate_view_box("0,0,100,0"));
+        assert!(!is_degenerate_view_box("0 0 10 10"));
+        assert!(!is_degenerate_view_box("0 0 -1 0"));
+        assert!(!is_degenerate_view_box("0 0 0"));
+        assert!(!is_specified_transform(" "));
+        assert!(is_specified_transform("scale(2)"));
+        assert!(!is_invertible_transform("scale(0)"));
+        assert!(!is_invertible_transform("matrix(0, 0, 0, 0, 0, 0)"));
+        assert!(is_invertible_transform("rotate(90)"));
+    }
+
+    #[test]
+    fn path_length_scales_dashes() {
+        assert_eq!(scale_dash(LonghandId::StrokeDasharray, "1px, 1px".to_string(), 25.0), "25,25");
+        assert_eq!(scale_dash(LonghandId::StrokeDashoffset, "2px".to_string(), 0.5), "1");
+        assert_eq!(scale_dash(LonghandId::StrokeDasharray, "none".to_string(), 3.0), "none");
+        assert_eq!(scale_dash(LonghandId::StrokeDasharray, "1px, 1px".to_string(), f64::INFINITY), "none");
+        assert_eq!(scale_dash(LonghandId::StrokeDasharray, "10%".to_string(), 2.0), "10%");
+    }
 
     #[test]
     fn urls_keep_their_fragment() {
