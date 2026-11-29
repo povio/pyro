@@ -652,3 +652,19 @@ fn file_stream_writes_observe_queued_bytes_and_abort_preserves_the_file() {
         return [beforeClose, final, await root.isSameEntry(await navigator.storage.getDirectory())].join('|');
     "#), "|1,9|true");
 }
+
+/// `crypto.subtle`, `SubtleCrypto` and `CryptoKey` are `[SecureContext]`: absent (not undefined) in a
+/// window that is not secure, present in one that is (WPT WebCryptoAPI/historical.any.js).
+#[test]
+fn subtle_crypto_is_absent_in_insecure_windows_only() {
+    let insecure = Env::new("http://subtle.test/");
+    assert_eq!(
+        insecure.eval(r#"['subtle' in crypto, crypto.subtle, 'SubtleCrypto' in globalThis, 'CryptoKey' in globalThis, typeof crypto.getRandomValues].join()"#),
+        "false,,false,false,function"
+    );
+    let secure = Env::new("https://subtle.test/");
+    assert_eq!(
+        secure.eval(r#"['subtle' in crypto, typeof crypto.subtle, 'SubtleCrypto' in globalThis, 'CryptoKey' in globalThis].join()"#),
+        "true,object,true,true"
+    );
+}

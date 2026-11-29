@@ -2401,6 +2401,8 @@ fn install(s: &Scope<'_>, page: &Rc<PageDom>, global: &str) -> JsResult<()> {
     if secure_worker(s) != Some(true) {
         s.global().delete("StorageBucketManager")?;
         s.global().delete("StorageBucket")?;
+        // `[SecureContext]` Web Crypto: an insecure worker has no `crypto.subtle`, `SubtleCrypto` or `CryptoKey`.
+        crate::secure_context::hide_subtle_crypto(s)?;
     }
     if s.global_data::<DedicatedWorkerGlobalScope>().is_some_and(|g| !g.secure) {
         s.global().delete("VideoDecoder")?;
