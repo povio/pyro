@@ -697,7 +697,10 @@ fn update(page: &Rc<PageDom>, defer: bool) {
         for known in previous.into_iter().flatten() {
             changed = true;
             known.live.set(false);
-            if !known.ended.get() && dom.is_alive(known.el) && dom.is_connected(known.el).unwrap_or(false) {
+            // (An animation whose element was removed is canceled too: its `animationcancel` reaches the
+            // element, as a `transitioncancel` does, in a task of its own; CSS Animations 2 "animation
+            // events"; WPT css-animations `cancel-events-on-remove`.)
+            if !known.ended.get() && dom.is_alive(known.el) {
                 planned.push(Planned {
                     el: known.el,
                     pseudo: pseudo_name(known.pseudo),
@@ -2125,7 +2128,7 @@ fn fire(page: &Rc<PageDom>, event: &Planned) {
     }
     {
         let dom = page.dom.borrow();
-        let detached_cancel = event.ty == "transitioncancel";
+        let detached_cancel = matches!(event.ty, "transitioncancel" | "animationcancel");
         if !dom.is_alive(event.el) || !(detached_cancel || dom.is_connected(event.el).unwrap_or(false)) {
             return;
         }
