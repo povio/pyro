@@ -895,7 +895,10 @@ mod tests {
         reader.push(&bytes[n..]);
         let (typ, payload) = reader.next().unwrap().unwrap();
         assert_eq!(typ, FRAME_SETTINGS);
-        assert!(PeerSettings::parse(&payload).unwrap().webtransport());
+        // SETTINGS_ENABLE_CONNECT_PROTOCOL is the server's to send, so `webtransport()` (the check on a server's
+        // SETTINGS) is false for ours; what a client's SETTINGS must carry is H3_DATAGRAM and a WebTransport session limit.
+        let settings = PeerSettings::parse(&payload).unwrap();
+        assert!(settings.datagram && settings.max_sessions > 0 && !settings.connect_protocol);
     }
 
     #[test]
@@ -1066,25 +1069,26 @@ mod tests {
 
     #[test]
     fn a_drain_flood_produces_one_event_and_buffers_nothing() {
-        // 8 MiB of WT_DRAIN_SESSION capsules (3 bytes each, 2.8 million) in 64 KiB chunks, as a hostile server would
-        // send them: one event in all, and the bytes held never exceed one chunk.
+        // 8 MiB of WT_DRAIN_SESSION capsules (5 bytes each, 1.7 million) in DATA frames of 60,000 bytes, as a hostile
+        // server would send them: one event in all, and nothing is held between frames.
         let mut capsule = Vec::new();
         put_varint(&mut capsule, CAPSULE_DRAIN_SESSION);
         put_varint(&mut capsule, 0);
         let mut frame = Vec::new();
-        put_frame(&mut frame, FRAME_DATA, &capsule.repeat(21_000));
-        let mut session = SessionCapsules::new(FrameReader::default());
+        put_frame(&mut frame, FRAME_DATA, &capsule.repeat(12_000));
+        assert_eq!(capsule.len() * 12_000, 60_000);
+        let mut session = SessionCapsules::new(FrameReader::with_limit(MAX_CAPSULE));
         let (mut events, mut capsules_read, mut most_pending) = (0usize, 0usize, 0usize);
-        for _ in 0..(8 << 20) / (capsule.len() * 21_000) + 1 {
+        for _ in 0..(8 << 20) / 60_000 + 1 {
             session.push(&frame);
             while let Some(event) = session.next().unwrap() {
                 assert_eq!(event, SessionEvent::Drain);
                 events += 1;
             }
-            capsules_read += 21_000;
+            capsules_read += 12_000;
             most_pending = most_pending.max(session.pending());
         }
-        assert!(capsules_read >= 2_000_000);
+        assert!(capsules_read >= 1_600_000);
         assert_eq!(events, 1);
         assert_eq!(most_pending, 0);
         // CLOSE after the flood still ends the session; unknown capsules and non-DATA frames are skipped silently.
