@@ -1131,7 +1131,8 @@ impl Browser {
                 || pyro_webapi::perf::element::wants_frame(&bindings)
                 || pyro_webapi::perf::container::wants_frame(&bindings)
                 || pyro_webapi::perf::lcp::wants_frame(&bindings)
-                || pyro_webapi::perf::shift::wants_frame(&bindings);
+                || pyro_webapi::perf::shift::wants_frame(&bindings)
+                || pyro_webapi::perf::softnav::wants_frame(&bindings);
             if wanted && !bindings.is_disposed() {
                 let has_body =
                     bindings.dom.try_borrow().is_ok_and(|dom| dom.body(bindings.document()).ok().flatten().is_some());

@@ -7130,6 +7130,46 @@ fn settle_leaves_a_resize_observer_loop_to_its_pacing() {
     assert!((6.0..=24.0).contains(&rounds), "{r}");
 }
 
+/// A trusted click at the page's top-left corner, as the Soft Navigations heuristic sees one.
+fn soft_click(h: &mut Harness) {
+    for (kind, buttons) in [("mousePressed", 1), ("mouseReleased", 0)] {
+        h.page("Input.dispatchMouseEvent", json!({"type": kind, "x": 5, "y": 5, "button": "left", "buttons": buttons, "clickCount": 1}));
+    }
+}
+
+/// `expression` (a promise), awaited.
+fn eval_awaited(h: &mut Harness, expression: &str) -> Value {
+    let r = h.page("Runtime.evaluate", json!({"expression": expression, "returnByValue": true, "awaitPromise": true}));
+    assert!(r["result"].get("exceptionDetails").is_none(), "{r}");
+    r["result"]["result"]["value"].clone()
+}
+
+const SOFT_NAV_PAGE: &str = r#"<!doctype html><body style="margin:0">
+<button id="b" style="position:fixed;left:0;top:0;width:60px;height:30px"></button>
+<div id="d" style="margin-top:40px"></div>
+<script>
+  window.entries = [];
+  new PerformanceObserver((list) => { for (const e of list.getEntries()) entries.push(e.entryType); })
+    .observe({ type: 'soft-navigation' });
+  document.getElementById('b').onclick = () => { CLICK_BODY };
+</script>"#;
+
+/// A trusted click whose touched nodes never paint (an empty box resized) gets one judgement of what it
+/// changed and no frame of its own after it: the number of judgements is a small constant (it was one per 5 ms
+/// frame for 300 frames), counted, never timed.
+#[test]
+fn an_interaction_that_paints_nothing_is_not_judged_frame_after_frame() {
+    let mut h = Harness::new();
+    load_html(&mut h, &SOFT_NAV_PAGE.replace("CLICK_BODY", "document.getElementById('d').style.width = '10px'"));
+    let before = pyro_webapi::perf::softnav::judgements();
+    soft_click(&mut h);
+    assert_eq!(eval_value(&mut h, "document.getElementById('d').style.width"), json!("10px"), "the click ran its listener");
+    // Several hundred milliseconds of timers, frames and tasks if anything asked for them.
+    eval_awaited(&mut h, "new Promise((r) => setTimeout(r, 400))");
+    let judged = pyro_webapi::perf::softnav::judgements() - before;
+    assert!(judged <= 3, "{judged} judgements of an interaction that paints nothing");
+}
+
 /// A scrollable pane whose `scroll` listener scrolls it again (a pixel to
 /// and fro, so that what is in view stays there) while `rounds` are left.
 /// `#go` scrolls it from its click handler, `#far` has to be scrolled to.

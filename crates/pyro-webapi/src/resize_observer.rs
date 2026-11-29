@@ -618,7 +618,9 @@ pub(crate) fn after_task(page: &PageDom) {
             page.resizes.queued.set(true);
             let weak = Rc::downgrade(&owner);
             let deliver: Box<dyn FnOnce()> = Box::new(move || {
-                if let Some(page) = weak.upgrade() {
+                // (A rendering update that delivered these records already ran `notify`: nothing is queued
+                // then, and a second round is not owed to this task.)
+                if let Some(page) = weak.upgrade().filter(|p| p.resizes.queued.get()) {
                     notify(&page)
                 }
             });
@@ -710,7 +712,7 @@ fn notify(page: &Rc<PageDom>) {
         page.resizes.next_gather.set(Some(Instant::now() + Duration::from_millis(32)));
         let streak = page.resizes.deferred_streak.get().saturating_add(1);
         page.resizes.deferred_streak.set(streak);
-        if streak <= 20 {
+        if streak <= LOOP_FRAMES {
             if let Some(hooks) = page.hooks() {
                 hooks.request_rendering_frame();
             }
@@ -722,6 +724,10 @@ fn notify(page: &Rc<PageDom>) {
         page.resizes.stamp.set(Some(observation_stamp(page)));
     }
 }
+
+/// Frames a loop that never settles may ask for in a row (one per round, through the normal frame
+/// request, at the cadence `requestAnimationFrame` gets); then it goes on at the checkpoints' pacing.
+const LOOP_FRAMES: u32 = 16;
 
 /// "Deliver resize loop error notification": an `error` event at the window, as Chromium's message
 /// (no console report: the loop is not an exception of a script).

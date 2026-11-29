@@ -61,8 +61,10 @@
 //! one rendering update; a frame judges, per context with touched nodes whose layout changed since it
 //! was last judged, the subtrees of at most 256 touched nodes, at most [`scan::SUBTREE_NODE_CAP`]
 //! nodes (the 60,000 nodes of a large document are never walked for this; the cap bounds a script that
-//! appends 60,000 nodes in one interaction), and asks for another frame only while a context with
-//! touched nodes has painted nothing yet, 300 judgements at most per context.
+//! appends 60,000 nodes in one interaction), 300 judgements at most per context. A frame never asks for
+//! another: a context that painted nothing is judged again by the next rendering update the document
+//! gets for its own reasons ([`wants_frame`]: the task that changed the layout asks), and ends with its
+//! lifetime, checked when a frame or the next interaction arrives.
 
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
@@ -380,7 +382,6 @@ pub fn on_frame(page: &Rc<PageDom>, frame: &FrameInfo) {
         }
     }
     contexts.retain(|c| c.opened.elapsed() < LIFETIME);
-    let mut again = false;
     for c in contexts.iter_mut() {
         // The paint criterion and the interaction contentful paints: what is painted under the touched nodes.
         let mut new_icp: Option<Rc<IcpEntry>> = None;
@@ -389,10 +390,13 @@ pub fn on_frame(page: &Rc<PageDom>, frame: &FrameInfo) {
             let stamp = page.layout().observation_stamp(&page.dom.borrow());
             if !roots.is_empty() && c.settled != Some((stamp, c.touched.len())) {
                 c.frames += 1;
+                JUDGEMENTS.fetch_add(1, Ordering::Relaxed);
                 let scan = scan::painted_candidates_in(page, frame, &roots);
                 if scan.candidates.is_empty() {
-                    // Still awaiting it (an image loading, a layout to come): another frame.
-                    again |= c.painted.is_none();
+                    // Nothing painted under them at this layout: judged again when the layout moves (a
+                    // frame a task that changed something asks for, [`wants_frame`]), never by a frame
+                    // asked for here.
+                    c.settled = Some((stamp, c.touched.len()));
                 } else {
                     c.painted.get_or_insert((frame.paint_time, frame.presented));
                     c.settled = Some((stamp, c.touched.len()));
@@ -456,9 +460,39 @@ pub fn on_frame(page: &Rc<PageDom>, frame: &FrameInfo) {
             dom.set_touch_watch(None);
         }
         page.timeline().set_soft_armed(false);
-    } else if again {
-        request_rendering(page);
     }
+}
+
+/// Whether the document should get a frame after the change a task made: a context with touched nodes
+/// that has painted nothing yet and whose layout moved since it was last judged. The frame is
+/// asked for by the task that changed the document (`Browser::note_first_paint`, as for the other
+/// modules), not by the judging frame: a paint candidate can only appear when something is laid out,
+/// which is such a change (an image that loads later resizes its box or paints into a layout that
+/// was waiting for it, and the task that delivered it asks), so no case needs a frame to be asked for
+/// again and again while nothing changes. Judgements are counted ([`judgements`], tests).
+pub fn wants_frame(page: &Rc<PageDom>) -> bool {
+    if !ENABLED || !page.timeline().soft_armed() {
+        return false;
+    }
+    let Ok(dom) = page.dom.try_borrow() else { return false };
+    let stamp = page.layout().observation_stamp(&dom);
+    drop(dom);
+    STATES.with(|states| {
+        let states = states.borrow();
+        let Some(state) = states.get(&page.id()) else { return false };
+        !state.frame_pending
+            && state.contexts.iter().any(|c| {
+                !c.touched.is_empty() && c.painted.is_none() && c.frames < MAX_FRAMES && c.settled != Some((stamp, c.touched.len()))
+            })
+    })
+}
+
+/// Contexts judged by a rendering update, process-wide (tests count them; a counter, never a clock).
+static JUDGEMENTS: AtomicU64 = AtomicU64::new(0);
+
+/// How many times a context was judged (scan of its touched nodes).
+pub fn judgements() -> u64 {
+    JUDGEMENTS.load(Ordering::Relaxed)
 }
 
 /// What a `soft-navigation` entry holds.
