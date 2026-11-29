@@ -672,7 +672,8 @@
     // 2d.canvas.context.extraargs.{create,cache}).
     const d = options !== null && (typeof options === 'object' || typeof options === 'function') ? options : {};
     // `alpha` (default true): false makes an opaque canvas, the word " opaque" of the result.
-    const alpha = d.alpha === undefined ? true : !!d.alpha;
+    const rawAlpha = d.alpha; // (one read of the getter, in dictionary order)
+    const alpha = rawAlpha === undefined ? true : !!rawAlpha;
     const raw = d.colorSpace;
     const space = raw === undefined ? 'srgb' : `${raw}`;
     if (!COLOR_SPACES.includes(space)) throw new TypeErrorC(`The provided value '${space}' is not a valid enum value of type PredefinedColorSpace.`);
