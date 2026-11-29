@@ -809,10 +809,9 @@ impl Browser {
         let group_switch = self.page(page.page).is_some_and(|old| old.frames.coop_requires_switch(chain, old.frames.coop.borrow().initial_blank));
         let chain_proven = crate::loader::view_transition_chain_allowed(chain, &origin, group_switch);
         let capture = view_transition_capture_allowed(chain_proven, opts);
-        // (`pageswap`'s activation is null for a chain that is KNOWN to have left the origin; a chain
-        // that merely proves nothing, a resource the embedder supplied, keeps the activation: the
-        // prerender's redirects were bound to its initiator's origin, `prerender_response` checked the end.)
-        let left_origin = chain.iter().any(|hop| hop.origin != origin);
+        // `pageswap`'s activation is null for a chain that is not PROVEN to have stayed at the origin
+        // (an empty one included), as `Browser::commit_document` has it.
+        let left_origin = !crate::loader::view_transition_chain_allowed(chain, &origin, false);
         let tab_isolation = self.doc(page).and_then(|d| d.main_frame.page_dom.as_ref().map(|d| d.document_isolation()));
         let popups_before = self.doc(page).and_then(|d| d.main_frame.page_dom.as_ref().map(|d| d.kept_opener_popups()));
         let outbound = self.fire_page_swap(page, &opts.url, history, &origin, left_origin, !capture);
