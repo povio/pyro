@@ -1,0 +1,103 @@
+Pyro patch 0051: a specifier resolved before the first import map is in the resolved module set, and merged scopes are sorted.
+
+HTML "resolve a module specifier" ends every successful resolution with "add module to resolved module set", so a
+second import map drops its rules for what was resolved already (merge existing and new import maps, steps 3.1
+and 5): a map that arrives later cannot change what a specifier meant. JSC only recorded the resolutions that went
+through ImportMap::resolve, which runs once a map exists, so everything resolved before the first
+<script type=importmap> (static imports of earlier module scripts, import.meta.resolve) was missing and the map's
+rule for it stayed. JSAPIGlobalObject::resolveModuleSpecifier now records them (ImportMap::addResolvedSpecifier,
+the same normalized specifier resolve() adds); the entry point case (no referrer, absolute URL) is still no
+resolution.
+
+mergeExistingAndNewImportMaps appended a scope key that the old map did not have to m_scopesVector without sorting,
+and resolve() walks that vector in order, so after a second map added a more specific scope the less specific one
+that came first won. The vector is re-sorted with the constructor's comparator (sort and normalize scopes, step 3).
+WPT import-maps/not-overridden/*, multiple-import-maps/already-resolved-dropped.html and scope-ordering.html,
+data-driven/resolving.html?empty-scopes.json.
+
+diff --git a/Source/JavaScriptCore/API/JSAPIGlobalObject.cpp b/Source/JavaScriptCore/API/JSAPIGlobalObject.cpp
+index c1f7b08b71..19b2a282b0 100644
+--- a/Source/JavaScriptCore/API/JSAPIGlobalObject.cpp
++++ b/Source/JavaScriptCore/API/JSAPIGlobalObject.cpp
+@@ -225,8 +225,17 @@ std::expected<String, String> JSAPIGlobalObject::resolveModuleSpecifier(const St
+     };
+     // Without a referrer an absolute URL is an entry point, which import maps
+     // do not apply to.
+-    if (!m_hasImportMap || (referrer.isEmpty() && URL(specifier).isValid()))
++    if (referrer.isEmpty() && URL(specifier).isValid())
+         return resolveWithoutMap();
++    if (!m_hasImportMap) {
++        // HTML "resolve a module specifier" adds every successful resolution to the resolved module set,
++        // also while there is no map: a map that arrives later (multiple import maps) drops its rules for
++        // what was resolved already, so that it cannot change what a specifier meant.
++        auto result = resolveWithoutMap();
++        if (result && base.isValid())
++            importMap().addResolvedSpecifier(specifier, base);
++        return result;
++    }
+     URL resolved = importMap().resolve(specifier, base);
+     if (resolved.isValid())
+         return resolved.string();
+diff --git a/Source/JavaScriptCore/runtime/ImportMap.cpp b/Source/JavaScriptCore/runtime/ImportMap.cpp
+index ad77559d0b..5e0c483438 100644
+--- a/Source/JavaScriptCore/runtime/ImportMap.cpp
++++ b/Source/JavaScriptCore/runtime/ImportMap.cpp
+@@ -65,6 +65,11 @@ ImportMap::ImportMap(SpecifierMap&& imports, ScopesMap&& scopesMap, IntegrityMap
+     // is code unit less than a’s key.</spec>
+     ASSERT(m_scopesVector.isEmpty());
+     m_scopesVector = copyToVector(m_scopesMap.keys());
++    sortScopesVector();
++}
++
++void ImportMap::sortScopesVector()
++{
+     std::ranges::sort(m_scopesVector, [](const auto& a, const auto& b) {
+         return codePointCompareLessThan(b.string(), a.string());
+     });
+@@ -165,6 +170,13 @@ URL ImportMap::resolve(const String& specifier, const URL& baseURL)
+     return resolvedURL;
+ }
+ 
++void ImportMap::addResolvedSpecifier(const String& specifier, const URL& baseURL)
++{
++    // The same normalized specifier resolve() adds for a resolution through a map.
++    URL asURL = parseURLLikeModuleSpecifier(specifier, baseURL);
++    addModuleToResolvedModuleSet(baseURL.string(), AtomString(asURL.isValid() ? asURL.string() : specifier));
++}
++
+ static String normalizeSpecifierKey(const String& specifierKey, const URL& baseURL, const ImportMap::Reporter& reporter)
+ {
+     // https://html.spec.whatwg.org/C#normalizing-a-specifier-key
+@@ -371,6 +383,10 @@ void ImportMap::mergeExistingAndNewImportMaps(Ref<ImportMap>&& newImportMap, con
+             m_scopesVector.append(scope.key);
+         }
+     }
++    // The scopes vector is what resolve() walks, longest key first (sort and normalize scopes, step 3): a
++    // key the new map added goes where it belongs, not after the old ones, or a more specific scope of the
++    // second map lost to a less specific scope of the first.
++    sortScopesVector();
+ 
+     // 4. For each url → integrity of newImportMap's integrity:
+     for (auto& url : newImportMapIntegrity.keys()) {
+diff --git a/Source/JavaScriptCore/runtime/ImportMap.h b/Source/JavaScriptCore/runtime/ImportMap.h
+index e2807205e4..63f32aa7fa 100644
+--- a/Source/JavaScriptCore/runtime/ImportMap.h
++++ b/Source/JavaScriptCore/runtime/ImportMap.h
+@@ -66,10 +66,17 @@ public:
+     JS_EXPORT_PRIVATE void mergeExistingAndNewImportMaps(Ref<ImportMap>&& newImportMap, const ImportMap::Reporter&);
+ 
+     void addModuleToResolvedModuleSet(String referringScriptURL, AtomString specifier);
++
++    // Records a resolution that no import map took part in (no map had been added yet): "resolve a module
++    // specifier" adds every successful resolution to the resolved module set, so that a map added later
++    // cannot change what this specifier meant to this script.
++    void addResolvedSpecifier(const String& specifier, const URL& baseURL);
+ private:
+     ImportMap() = default;
+     ImportMap(SpecifierMap&&, ScopesMap&&, IntegrityMap&&);
+ 
++    void sortScopesVector();
++
+     static std::expected<URL, String> resolveImportMatch(const AtomString&, const URL&, const SpecifierMap&);
+ 
+     SpecifierMap m_imports;

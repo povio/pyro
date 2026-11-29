@@ -853,6 +853,55 @@ fn imports_without_a_script_url_resolve_against_the_document_base() {
 }
 
 #[test]
+fn import_map_resolved_set_and_scope_order() {
+    let e = engine();
+    if !e.capabilities().import_maps {
+        eprintln!("import maps need the patched JavaScriptCore; skipping");
+        return;
+    }
+    struct Fetcher;
+    impl ModuleFetcher for Fetcher {
+        fn fetch(&self, realm: &Realm, _url: String, request: ModuleRequest) {
+            request.resolve(&realm.scope().unwrap(), "export const url = import.meta.url;").unwrap();
+        }
+    }
+    let r = e.create_realm(RealmOptions { origin: Some("http://site.test".into()), ..Default::default() }).unwrap();
+    r.set_module_fetcher(Some(Rc::new(Fetcher)));
+    let s = r.scope().unwrap();
+    // A specifier resolved before any map is in the resolved module set (patch 0051): a map added later
+    // cannot give it another meaning, while a specifier not resolved yet takes the map's rule.
+    s.eval_module(
+        "globalThis.early = import.meta.resolve('http://site.test/early.js');",
+        "http://site.test/dir/first.js",
+    )
+    .unwrap();
+    s.add_import_map(
+        r#"{"imports": {"http://site.test/early.js": "http://cdn.test/other-early.js",
+                        "http://site.test/late.js": "http://cdn.test/mapped-late.js"},
+            "scopes": {"http://site.test/a/": {"p": "http://cdn.test/general.js"}}}"#,
+        "http://site.test/dir/page.html",
+    )
+    .unwrap();
+    // A second map: a more specific scope that sorts before the one the first map added.
+    s.add_import_map(
+        r#"{"scopes": {"http://site.test/a/b/": {"p": "http://cdn.test/specific.js"}}}"#,
+        "http://site.test/dir/page.html",
+    )
+    .unwrap();
+    s.eval_module(
+        "const r = (x) => { try { return import.meta.resolve(x) } catch (e) { return e.name } }; \
+         globalThis.after = [r('http://site.test/early.js'), r('http://site.test/late.js'), r('p')].join(' ');",
+        "http://site.test/a/b/m.js",
+    )
+    .unwrap();
+    assert_eq!(eval_str(&r, "early"), "http://site.test/early.js");
+    assert_eq!(
+        eval_str(&r, "after"),
+        "http://site.test/early.js http://cdn.test/mapped-late.js http://cdn.test/specific.js"
+    );
+}
+
+#[test]
 fn import_maps_resolve_specifiers_like_the_html_spec() {
     let e = engine();
     if !e.capabilities().import_maps {
