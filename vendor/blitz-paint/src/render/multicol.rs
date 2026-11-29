@@ -15,6 +15,7 @@ use blitz_dom::CopyStyleGetters;
 use kurbo::{Affine, Point, Rect, Vec2};
 use peniko::{BlendMode, Fill};
 use style::values::computed::BorderStyle;
+use style::values::generics::column::RuleEntry;
 
 /// Far enough in every direction to leave a column's content unclipped sideways (device px).
 const UNBOUNDED: f64 = 1e7;
@@ -378,6 +379,70 @@ impl ElementCx<'_, '_> {
             let rect = Rect::new(x0, y0, x0 + thickness, y1);
             self.draw_rule(scene, rect, false, style, color, (seen_from - rect.y0, seen_to - rect.y0));
         }
+        if vertical.is_none() {
+            self.draw_row_rules(scene);
+        }
+    }
+
+    /// pyro: the row rules of a multi-column container (`row-rule`, css-gaps-1 § 3.2): one in the
+    /// middle of the gap between each two neighbouring rows of columns (`column-wrap: wrap`; a
+    /// column spanner's row has none beside it), across the columns' extent, snapped to whole
+    /// pixels. They paint after the column rules, over them where they cross (`rule-overlap:
+    /// row-over-column`, the initial value). Solid ones only: the other styles are not painted (a
+    /// dotted or double row rule needs the horizontal form of `draw_rule`), and neither are
+    /// `row-rule-break`, `*-visibility-items` or the insets, which stay at their initial values.
+    fn draw_row_rules(&self, scene: &mut impl PaintScene) {
+        let Some(columns) = self.context.dom.column_fragments(self.node.id) else { return };
+        let column = self.style.get_column();
+        // Without a row rule style nothing is painted: no scan of the fragments.
+        if column.row_rule_style.0.iter().all(rule_entry_is_none) {
+            return;
+        }
+        // (top, bottom, left, right) of each row of columns; `None`: a spanner's row.
+        let mut rows: Vec<Option<(f32, f32, f32, f32)>> = Vec::new();
+        for fragment in &columns.fragments {
+            if fragment.spanner {
+                rows.push(None);
+                continue;
+            }
+            let same_row = matches!(rows.last(), Some(Some(row)) if (row.0 - fragment.top).abs() <= 0.5);
+            if let (true, Some(Some(row))) = (same_row, rows.last_mut()) {
+                row.1 = row.1.max(fragment.top + fragment.height);
+                row.2 = row.2.min(fragment.x);
+                row.3 = row.3.max(fragment.x + fragment.width);
+            } else {
+                rows.push(Some((fragment.top, fragment.top + fragment.height, fragment.x, fragment.x + fragment.width)));
+            }
+        }
+        let gaps: Vec<(f32, f32, f32)> = rows
+            .windows(2)
+            .filter_map(|pair| match (pair[0], pair[1]) {
+                // (The rule's middle, and the columns' extent over the two rows.)
+                (Some(above), Some(below)) => Some(((above.1 + below.0) / 2.0, above.2.min(below.2), above.3.max(below.3))),
+                _ => None,
+            })
+            .collect();
+        let total = gaps.len();
+        let scale = self.scale;
+        for (index, &(middle, left, right)) in gaps.iter().enumerate() {
+            let style = *column.row_rule_style.for_gap(index, total);
+            if style != BorderStyle::Solid {
+                continue;
+            }
+            let width = column.row_rule_width.for_gap(index, total).0.to_f64_px();
+            let color = column.row_rule_color.for_gap(index, total).resolve_to_absolute(&self.style.clone_color()).as_srgb_color();
+            if width <= 0.0 || color.components[3] <= 0.0 {
+                continue;
+            }
+            let thickness = (width * scale).round().max(1.0);
+            let y0 = (middle as f64 * scale - thickness / 2.0).round();
+            let (x0, x1) = ((left as f64 * scale).round(), (right as f64 * scale).round());
+            if x1 <= x0 {
+                continue;
+            }
+            let paint = peniko::Color::from(color);
+            PaintScene::fill(scene, Fill::NonZero, self.transform, paint, None, &Rect::new(x0, y0, x1, y0 + thickness));
+        }
     }
 
     /// One rule in `rect` (device px, the element's space), painted as Chromium paints it: as the left
@@ -437,6 +502,14 @@ impl ElementCx<'_, '_> {
             }
             _ => fill(scene, color, &rect),
         }
+    }
+}
+
+/// pyro: whether a `row-rule-style` list entry paints nothing (`none`, `hidden`).
+fn rule_entry_is_none(entry: &RuleEntry<BorderStyle, i32>) -> bool {
+    match entry {
+        RuleEntry::Single(style) => style.none_or_hidden(),
+        RuleEntry::Repeat(_, styles) => styles.iter().all(|style| style.none_or_hidden()),
     }
 }
 
