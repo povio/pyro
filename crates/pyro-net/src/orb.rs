@@ -99,7 +99,8 @@ fn is_html(essence: &str) -> bool {
 }
 
 fn is_xml(essence: &str) -> bool {
-    essence == "text/xml" || essence == "application/xml" || essence.ends_with("+xml")
+    // `application/dash+xml`: see NEVER_SNIFFED.
+    essence == "text/xml" || essence == "application/xml" || (essence.ends_with("+xml") && essence != "application/dash+xml")
 }
 
 /// HTML, JSON or XML MIME type (MIME Sniffing).
@@ -108,8 +109,13 @@ fn blocklisted(essence: &str) -> bool {
 }
 
 /// The `opaque-blocklisted-never-sniffed` essences, sorted for a binary search.
+///
+/// Not in it, against the draft: `application/dash+xml` (a video manifest). Chrome 158 treats it
+/// as neither XML nor never-sniffed (a `nosniff` image labelled so loads: `fetch/corb/
+/// img-mime-types-coverage` expects that, `fetch/orb/tentative/` of the same name the opposite and
+/// Chrome fails it); we follow Chrome. It is not readable either way: only the image decoder, a
+/// script parser (it is not JavaScript) or a media element ever sees an opaque body.
 const NEVER_SNIFFED: &[&str] = &[
-    "application/dash+xml",
     "application/gzip",
     "application/msexcel",
     "application/mspowerpoint",
