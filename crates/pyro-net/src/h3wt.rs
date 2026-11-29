@@ -1070,14 +1070,15 @@ mod tests {
     #[test]
     fn a_drain_flood_produces_one_event_and_buffers_nothing() {
         // 8 MiB of WT_DRAIN_SESSION capsules (5 bytes each, 1.7 million) in DATA frames of 60,000 bytes, as a hostile
-        // server would send them: one event in all, and nothing is held between frames.
+        // server would send them: one event in all, and nothing is held between frames. (The reviewer's server used
+        // DATA frames of 160 KB: any frame up to MAX_FRAME is read, so the session survives them as well.)
         let mut capsule = Vec::new();
         put_varint(&mut capsule, CAPSULE_DRAIN_SESSION);
         put_varint(&mut capsule, 0);
         let mut frame = Vec::new();
         put_frame(&mut frame, FRAME_DATA, &capsule.repeat(12_000));
         assert_eq!(capsule.len() * 12_000, 60_000);
-        let mut session = SessionCapsules::new(FrameReader::with_limit(MAX_CAPSULE));
+        let mut session = SessionCapsules::new(FrameReader::default());
         let (mut events, mut capsules_read, mut most_pending) = (0usize, 0usize, 0usize);
         for _ in 0..(8 << 20) / 60_000 + 1 {
             session.push(&frame);
@@ -1091,7 +1092,22 @@ mod tests {
         assert!(capsules_read >= 1_600_000);
         assert_eq!(events, 1);
         assert_eq!(most_pending, 0);
+        // The same flood in DATA frames of 164 KB (what the reviewer's hostile server sent): still one event in all.
+        let mut session = SessionCapsules::new(FrameReader::default());
+        let mut big = Vec::new();
+        put_frame(&mut big, FRAME_DATA, &capsule.repeat(32_768));
+        let mut events = 0;
+        for _ in 0..(8 << 20) / (capsule.len() * 32_768) + 1 {
+            session.push(&big);
+            while let Some(event) = session.next().unwrap() {
+                assert_eq!(event, SessionEvent::Drain);
+                events += 1;
+            }
+            assert_eq!(session.pending(), 0);
+        }
+        assert_eq!(events, 1);
         // CLOSE after the flood still ends the session; unknown capsules and non-DATA frames are skipped silently.
+        let mut session = SessionCapsules::new(FrameReader::default());
         let mut unknown = Vec::new();
         put_varint(&mut unknown, 0x1234);
         put_varint(&mut unknown, 3);

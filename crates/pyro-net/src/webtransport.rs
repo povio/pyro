@@ -310,9 +310,6 @@ type Slots = Rc<RefCell<HashMap<u64, Slot>>>;
 struct Slot {
     send: Option<mpsc::UnboundedSender<SendCmd>>,
     recv: Option<mpsc::UnboundedSender<RecvCmd>>,
-    /// A stream the peer opened holds a place in the session's unread-streams limit until the owner first uses it
-    /// (reads, writes, resets or cancels it) or it ends.
-    unread: Option<InFlight>,
 }
 
 enum SendCmd {
@@ -337,8 +334,11 @@ struct Shared {
     pending_opens: Cell<usize>,
     /// Datagrams posted to the owner that it has not handled yet ([`MAX_DATAGRAMS_IN_FLIGHT`]).
     datagrams: Gauge,
-    /// Peer-opened streams the owner has not touched yet ([`MAX_UNREAD_STREAMS`]).
+    /// Peer-opened streams the owner has not touched yet ([`MAX_UNREAD_STREAMS`]): a stream holds its place until the
+    /// owner first uses it (reads, writes, resets or cancels it), also after the stream itself has ended, because the
+    /// owner's object for it is still queued then.
     unread: Gauge,
+    unread_streams: RefCell<HashMap<u64, InFlight>>,
     /// The peer's control stream was accepted (RFC 9114 6.2.1: a second one is an error).
     control_seen: Cell<bool>,
     settings: RefCell<Option<tokio::sync::oneshot::Sender<PeerSettings>>>,
@@ -358,6 +358,7 @@ impl Shared {
     /// Ends everything of the session: the connection, the stream tasks (their channels close), the parked streams.
     fn teardown(&self) {
         self.slots.borrow_mut().clear();
+        self.unread_streams.borrow_mut().clear();
         self.parked.borrow_mut().clear();
         self.parked_send.borrow_mut().clear();
         if let Some(conn) = self.conn.borrow_mut().take() {
@@ -383,6 +384,7 @@ impl Io {
             pending_opens: Cell::new(0),
             datagrams: Gauge::new(MAX_DATAGRAMS_IN_FLIGHT),
             unread: Gauge::new(MAX_UNREAD_STREAMS),
+            unread_streams: RefCell::default(),
             control_seen: Cell::new(false),
             settings: RefCell::new(None),
             parked: RefCell::default(),
@@ -525,8 +527,9 @@ impl Io {
             .map_err(|e| format!("net::ERR_QUIC_PROTOCOL_ERROR: {e}"))?;
 
         // The response: the first HEADERS frame (frames of unknown types are skipped).
-        // Frames after the response are DATA (capsules, at most [`h3wt::MAX_CAPSULE`] each) or skipped.
-        let mut frames = FrameReader::with_limit(h3wt::MAX_CAPSULE);
+        // Frames after the response are DATA (capsules, at most [`h3wt::MAX_CAPSULE`] each, so at most one frame of
+        // [`h3wt::MAX_FRAME`] bytes is held) or skipped.
+        let mut frames = FrameReader::default();
         let mut informational_seen = 0;
         let fields = loop {
             let chunk = recv
@@ -895,9 +898,7 @@ fn release(live: LiveSession, shared: &Shared) {
 
 /// The owner has used stream `id`: it no longer counts as unread.
 fn touched(shared: &Shared, id: u64) {
-    if let Some(slot) = shared.slots.borrow_mut().get_mut(&id) {
-        slot.unread = None;
-    }
+    shared.unread_streams.borrow_mut().remove(&id);
 }
 
 /// Starts [`open_stream`], unless the session already has [`MAX_STREAMS`] streams and opens in flight: a page cannot
@@ -934,7 +935,7 @@ async fn open_stream(conn: quinn::Connection, shared: Rc<Shared>, id: u64, bidi:
         return;
     };
     let (stx, srx) = mpsc::unbounded_channel();
-    let mut slot = Slot { send: Some(stx), recv: None, unread: None };
+    let mut slot = Slot { send: Some(stx), recv: None };
     if let Some(recv) = recv {
         let (rtx, rrx) = mpsc::unbounded_channel();
         slot.recv = Some(rtx);
@@ -985,7 +986,8 @@ async fn accept_uni(conn: quinn::Connection, shared: Rc<Shared>) {
                     let id = shared.next_incoming.get();
                     shared.next_incoming.set(id + 1);
                     let (rtx, rrx) = mpsc::unbounded_channel();
-                    shared.slots.borrow_mut().insert(id, Slot { send: None, recv: Some(rtx), unread: Some(unread) });
+                    shared.slots.borrow_mut().insert(id, Slot { send: None, recv: Some(rtx) });
+                    shared.unread_streams.borrow_mut().insert(id, unread);
                     shared.emit.send(WtEvent::Incoming { id, bidi: false });
                     recv_task(id, recv, Bytes::from(rest), rrx, shared).await;
                 }
@@ -1074,7 +1076,8 @@ async fn accept_bidi(conn: quinn::Connection, shared: Rc<Shared>) {
             shared.next_incoming.set(id + 1);
             let (stx, srx) = mpsc::unbounded_channel();
             let (rtx, rrx) = mpsc::unbounded_channel();
-            shared.slots.borrow_mut().insert(id, Slot { send: Some(stx), recv: Some(rtx), unread: Some(unread) });
+            shared.slots.borrow_mut().insert(id, Slot { send: Some(stx), recv: Some(rtx) });
+            shared.unread_streams.borrow_mut().insert(id, unread);
             shared.emit.send(WtEvent::Incoming { id, bidi: true });
             tokio::task::spawn_local(send_task(id, send, Vec::new(), srx, shared.clone()));
             recv_task(id, recv, Bytes::from(rest), rrx, shared).await;
