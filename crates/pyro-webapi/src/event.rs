@@ -2039,9 +2039,7 @@ impl JsClass for ErrorEvent {
         def.getter("filename", |s, e| Ok(s.string(&e.fields.borrow().filename)));
         def.getter("lineno", |s, e| Ok(s.number(e.fields.borrow().lineno as f64)));
         def.getter("colno", |s, e| Ok(s.number(e.fields.borrow().colno as f64)));
-        // `ErrorEventInit.error` is `any error = null`: an event without an error value (one the
-        // worker thread reported, where the value does not cross threads) reads `null`.
-        def.getter("error", |s, e| Ok(e.fields.borrow().error.as_ref().map_or(s.null(), |p| p.get(s))));
+        def.getter("error", |s, e| Ok(e.fields.borrow().error.as_ref().map_or(s.undefined(), |p| p.get(s))));
     }
 }
 

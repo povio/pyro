@@ -2683,10 +2683,18 @@ impl Io {
                 let covered = self.preflight.lock().unwrap().covers(&req, &origin);
                 if !covered {
                     let mut ph = cors::preflight_request_headers(&req, &origin);
-                    // The preflight is a browser-made request of the same agent: it carries the request's
-                    // `User-Agent` and `Accept-Language` too (Chrome sends both; a server that insists on a
-                    // user agent, as WPT's header-user-agent.py does, answers the OPTIONS with 400 otherwise).
-                    for name in [header::REFERER, header::USER_AGENT, header::ACCEPT_LANGUAGE, SEC_FETCH_SITE, SEC_FETCH_MODE, SEC_FETCH_DEST] {
+                    // The preflight is a browser-made request of the same agent: it carries the agent's default
+                    // `User-Agent` and `Accept-Language` too (Chrome sends both; a server that insists on a user
+                    // agent, as WPT's header-user-agent.py does, answers the OPTIONS with 400 otherwise). A value
+                    // the page set itself stays out of it: the preflight must not carry author-controlled headers.
+                    for name in [header::USER_AGENT, header::ACCEPT_LANGUAGE] {
+                        if !req.headers.contains_key(&name) {
+                            if let Some(v) = headers.get(&name) {
+                                ph.insert(name, v.clone());
+                            }
+                        }
+                    }
+                    for name in [header::REFERER, SEC_FETCH_SITE, SEC_FETCH_MODE, SEC_FETCH_DEST] {
                         if let Some(v) = headers.get(&name) {
                             ph.insert(name, v.clone());
                         }

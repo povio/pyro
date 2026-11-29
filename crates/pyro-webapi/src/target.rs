@@ -1131,8 +1131,7 @@ fn store_event_handler(
                 };
                 let cancel = match error_fields {
                     Some((message, filename, lineno, colno, error)) => {
-                        // The fifth argument is the event's `error` attribute, which is null without a value.
-                        let error = error.as_ref().map_or(s.null(), |e| e.get(s));
+                        let error = error.as_ref().map_or(s.undefined(), |e| e.get(s));
                         let args = [
                             s.string(&message),
                             s.string(&filename),

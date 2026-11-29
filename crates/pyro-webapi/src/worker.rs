@@ -468,6 +468,15 @@ impl WorkerInner {
                 fire_message(&s, &page, self.target.key, &message);
             }
             Up::Error { message, filename, line, column } => {
+                // HTML "run a worker" / "report an error" for a Worker object: the ErrorEvent's `error` is
+                // null (the thrown value does not cross the thread), where a synthetic `new ErrorEvent()`
+                // without one reads `undefined`. The same null reaches `window.onerror`'s fifth argument.
+                let null_error = || {
+                    let realm = self.realm.upgrade()?;
+                    let s = realm.scope().ok()?;
+                    let null = pyro_js::Persistent::new(&s, s.null());
+                    Some(null)
+                };
                 let ev = EventCore::trusted(&page, EventInterface::ErrorEvent, "error", false, true);
                 {
                     let mut fields = ev.fields.borrow_mut();
@@ -475,6 +484,7 @@ impl WorkerInner {
                     fields.filename = filename.clone();
                     fields.lineno = line;
                     fields.colno = column;
+                    fields.error = null_error();
                 }
                 // HTML "run a worker" step "onerror": an error the Worker object's listeners did
                 // not cancel is "not handled" and is reported at the owner's global, so
@@ -489,6 +499,7 @@ impl WorkerInner {
                             fields.filename = filename;
                             fields.lineno = line;
                             fields.colno = column;
+                            fields.error = null_error();
                         }
                         fire(&page, window, &ev);
                     }
