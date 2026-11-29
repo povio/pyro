@@ -2220,6 +2220,8 @@ impl Renderer {
         let viewport_size = (f64::from(viewport_width), f64::from(viewport_height));
         let scope = mirror.node(root).filter(|id| Some(*id) != document_root);
         *work = work.checked_sub(doc.tree().len() as u64)?;
+        // The old state's group styles by participant name (`BaseDocument::set_transition_old_styles`).
+        let mut group_styles: Vec<(String, String)> = Vec::new();
         let (valid, _) = self.collect_transition_boxes(page, root, |id, key, name| {
             if name.len() > 1024 { return false; }
             let Some(node) = doc.get_node(id) else { return false; };
@@ -2245,6 +2247,7 @@ impl Renderer {
             let size = if Some(id) == document_root { viewport_size } else { (size.width as f64 * scale, size.height as f64 * scale) };
             boxes.push(TransitionBox { key, name: name.to_owned(), size, transform: transform.as_coeffs(), ink: [0.0, 0.0, size.0, size.1], image: None });
             ids.push(id);
+            if old { group_styles.push((if name == "match-element" { format!("-ua-vt-{key}") } else { name.to_owned() }, doc.group_style_declarations(id))); }
             true
         });
         if !valid { return None; }
@@ -2288,6 +2291,11 @@ impl Renderer {
                 record.image = Some(RgbaImage { width, height, data });
                 Some(())
             })))?;
+        }
+        if old {
+            if let Some(mirror) = self.mirrors.get_mut(&page) {
+                if let Some(origin) = mirror.node(root) { mirror.doc.set_transition_old_styles(origin, group_styles); }
+            }
         }
         Some(boxes)
     }

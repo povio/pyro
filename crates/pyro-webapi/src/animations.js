@@ -2701,6 +2701,34 @@
 
   function viewRuns(target, entries) {
     const objects = new Map();
+    // The CSS animation events (CSS Animations 2 § 4.2) a run's object owes since they were last asked
+    // for, as [type, name, elapsed seconds, pseudo]: `animationstart` once its active phase is reached,
+    // `animationend` once its after phase is (a run that skips the active phase owes both, in this
+    // order). The engine sends events for elements' animations; these runs have none of its.
+    const owed = [];
+    function owe(a) {
+      if (!a.effect || playStateOf(a) === 'idle') return;
+      const c = computedTimingOf(a.effect);
+      if (c.phase === 'none') return;
+      const name = a.viewName, pseudo = a.viewPseudo;
+      if (c.phase !== 'before' && !a.viewStarted) {
+        a.viewStarted = true;
+        owed.push(['animationstart', name, Math.max(Math.min(-timingOn(a.effect).delay, c.active), 0) / 1000, pseudo]);
+      }
+      if (c.phase === 'after' && !a.viewEnded) {
+        a.viewEnded = true;
+        owed.push(['animationend', name, c.active / 1000, pseudo]);
+      }
+    }
+    // A run that started and did not end is canceled with its object.
+    function cancelRun(a) {
+      if (a.viewStarted && !a.viewEnded && a.effect) {
+        a.viewEnded = true;
+        const c = computedTimingOf(a.effect);
+        owed.push(['animationcancel', a.viewName, (c.activeTime === null ? 0 : c.activeTime) / 1000, a.viewPseudo]);
+      }
+      cancel(a);
+    }
     function sync(entries) {
       const seen = new Set();
       for (const [box, index, pseudo, name, delay, duration, iterations, direction, fill, easing, paused] of entries) {
@@ -2718,16 +2746,22 @@
           const object = cssRun(run);
           animations.get(object).viewRun = true;
           animations.get(object).viewSlot = [box, index];
+          animations.get(object).viewName = name;
+          animations.get(object).viewPseudo = pseudo;
           objects.set(key, object);
         }
       }
       for (const [key, object] of objects) {
-        if (!seen.has(key)) { cancel(animations.get(object)); objects.delete(key); }
+        if (!seen.has(key)) { cancelRun(animations.get(object)); objects.delete(key); }
       }
     }
     sync(entries);
     return {
       sync,
+      events() {
+        for (const object of objects.values()) owe(animations.get(object));
+        return owed.splice(0, owed.length);
+      },
       sample() {
         const values = [];
         for (const object of objects.values()) {
@@ -2739,7 +2773,11 @@
         return values;
       },
       active() { for (const object of objects.values()) { const state = playStateOf(animations.get(object)); if (state !== 'finished' && state !== 'idle') return true; } return false; },
-      release() { for (const object of objects.values()) cancel(animations.get(object)); objects.clear(); },
+      release() {
+        for (const object of objects.values()) cancelRun(animations.get(object));
+        objects.clear();
+        return owed.splice(0, owed.length);
+      },
     };
   }
   // An object script does not control follows its run's play state

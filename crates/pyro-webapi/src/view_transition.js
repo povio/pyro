@@ -2,7 +2,7 @@
 // `Element.startViewTransition`): per-scope lifecycle and native capture.
 (function (native) {
   'use strict';
-  const {captureValid, transitionAnimations, callbackGone, scopeState, activeState, sizeChanged, suppressRendering} = native;
+  const {captureValid, transitionAnimations, callbackGone, scopeState, activeState, sizeChanged, suppressRendering, animationEvent} = native;
   const global = globalThis;
   const rafFn = global.requestAnimationFrame, setTimeoutFn = global.setTimeout;
   const clearTimeoutFn = global.clearTimeout;
@@ -60,9 +60,19 @@
     st.suppressing = on;
     suppressRendering(st.root, on);
   }
+  // The animation events of the transition's pseudo-element animations ([type, name, seconds, pseudo]),
+  // sent at its root.
+  function sendEvents(st, list) {
+    for (const [type, name, elapsed, pseudo] of list) animationEvent(st.root, type, name, elapsed, pseudo);
+  }
+  function releaseRuns(st) {
+    const runs = st.runs;
+    st.runs = null;
+    sendEvents(st, runs.release());
+  }
   function finish(st) {
     if (st.phase !== 'animating' || !st.animationDone) return;
-    if (st.runs) { st.runs.release(); st.runs = null; }
+    if (st.runs) releaseRuns(st);
     if (st.admitted) { captureValid(st.root, false, true, st.scope); st.admitted = false; }
     if (st.waiting) return;
     unmark(st);
@@ -211,7 +221,7 @@
     if (st.phase === 'done') return;
     if (pyroOnly && !st.readySettled) handled(st.ready.promise);
     const before = st.phase === 'pending-capture';
-    if (st.runs) { st.runs.release(); st.runs = null; }
+    if (st.runs) releaseRuns(st);
     if (before) pending.delete(st.scope);
     if (st.admitted) { captureValid(st.root, false, true, st.scope); st.admitted = false; }
     suppress(st, false);
@@ -245,12 +255,18 @@
     let frames = 0;
     later(function checkAnimations() {
       if (st.phase !== 'animating') return;
+      // The document became hidden while the transition ran: it is skipped (css-view-transitions-1 "update the
+      // rendering": a hidden document skips its active transition).
+      if (native.isHidden(st.root)) { skip(st, new DOMException('Document is hidden', 'InvalidStateError')); return; }
       const entries = transitionAnimations(st.root, true);
       // The window was resized since the old state was captured: the transition is skipped.
       if (sizeChanged(st.root, st.scope)) { skip(st, new DOMException('The snapshot containing block size changed', 'InvalidStateError')); return; }
       if (entries === null || ++frames > 4096) { skip(st, abortError('Transition animation limit reached'), true); return; }
       st.runs.sync(entries);
       if (!native.sample(st.root, st.runs.sample())) { skip(st, abortError('Cannot sample transition boxes'), true); return; }
+      sendEvents(st, st.runs.events());
+      // (A listener may have skipped the transition.)
+      if (st.phase !== 'animating') return;
       if (st.runs.active()) { st.idleFrames = 0; later(checkAnimations); return; }
       // The frame that sees the animations done keeps the pseudo-elements and the active
       // transition (script in that frame and its tasks still read them); the next frame cleans
