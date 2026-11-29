@@ -2618,11 +2618,34 @@ fn shield_data(host: &Rc<FrameHost>, child: u64, holder: &str) -> CrossWindowDat
 /// proxy. A script of any other origin that came to hold it is nobody (`None`): the stand-in refuses it
 /// everything.
 fn holder_incumbent(host: &Rc<FrameHost>, holder: &str) -> Option<FrameKey> {
-    let (incumbent_host, key) = incumbent_window()?;
+    let Some((incumbent_host, key)) = incumbent_window() else {
+        // No script entry at all (a promise job after an await, a native task): nobody is known to be
+        // running, and the one who reads is a holder, of the proxy's origin (no script of another origin has
+        // the proxy). It is that origin's frame that sends and navigates.
+        return if pyro_js::entry_realm().is_none() { ambient_holder(host, holder) } else { None };
+    };
     if !Rc::ptr_eq(&incumbent_host, host) {
         return None;
     }
     host.with_frame(key, |f| proxy_key(f) == holder).filter(|same| *same).map(|_| key)
+}
+
+/// A frame of `host`'s page whose document has the origin `holder`, for a read nobody can be said to make: the
+/// top-level one first. None when the frames of that origin do not agree on navigating (one of them is
+/// sandboxed from navigating), as a navigation the reader may not make must not be made for it.
+fn ambient_holder(host: &Rc<FrameHost>, holder: &str) -> Option<FrameKey> {
+    let mut keys: Vec<FrameKey> = vec![FrameKey::from(host.page)];
+    keys.extend(host.children.borrow().keys().map(|id| FrameKey { page: host.page, child: Some(*id) }));
+    let mut found = None;
+    for key in keys {
+        if host.with_frame(key, |f| proxy_key(f) == holder) == Some(true) {
+            if host.with_frame(key, |f| f.sandbox.navigation_blocked) == Some(true) {
+                return None;
+            }
+            found.get_or_insert(key);
+        }
+    }
+    found
 }
 
 /// `location` of a cross-origin window: only `href` (set) and `replace()`.
@@ -2847,9 +2870,9 @@ fn holder_read<'s>(
     let source = w.source_of(&host).ok().flatten().ok_or_else(denied)?;
     // HTML CrossOriginGetOwnPropertyHelper: a child window named `then` is what `then` reads.
     if let (Key::Name("then"), Some(child)) = (&key, host.named_child(w.target, "then")) {
-        return answer_in_reader(s, |reader| host.window_value(reader, source, child).map(Some));
+        return answer_in_reader(s, source, &host, |reader| host.window_value(reader, source, child).map(Some));
     }
-    answer_in_reader(s, |reader| {
+    answer_in_reader(s, source, &host, |reader| {
         let data = CrossWindowData {
             host: Rc::downgrade(&host),
             source: Some(source),
@@ -2875,10 +2898,15 @@ fn holder_read<'s>(
 /// shield realm running its own code is nobody.
 fn answer_in_reader<'s>(
     s: &pyro_js::Scope<'s>,
+    ambient: FrameKey,
+    host: &Rc<FrameHost>,
     answer: impl for<'r> FnOnce(&pyro_js::Scope<'r>) -> pyro_js::JsResult<Option<pyro_js::Value<'r>>>,
 ) -> pyro_js::JsResult<Option<pyro_js::Value<'s>>> {
-    let Some(reader) = pyro_js::entry_realm().filter(|r| r.id() != s.realm().id()) else {
-        return Err(JsError::dom("SecurityError", "Blocked cross-origin frame access"));
+    let reader = match pyro_js::entry_realm() {
+        Some(realm) if realm.id() != s.realm().id() => realm,
+        Some(_) => return Err(JsError::dom("SecurityError", "Blocked cross-origin frame access")),
+        // No script entry (see `holder_incumbent`): the realm of the frame that stands for the reader.
+        None => host.realm(ambient, None)?,
     };
     let reader = reader.scope()?;
     match answer(&reader) {

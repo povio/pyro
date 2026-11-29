@@ -487,3 +487,26 @@ fn a_shielded_window_has_the_cross_origin_properties_and_does_nothing_of_its_rea
     assert_eq!(rig.eval("T(() => { w0.leftover = 1; return 'written' }) + ' ' + String(f.contentWindow === w0)"), "written true");
     assert_eq!(rig.eval("T(() => window.leftover)"), "undefined");
 }
+
+#[test]
+fn a_window_read_after_an_await_is_read_by_the_page_that_awaited() {
+    if !Realm::can_adopt_global_proxy() {
+        return;
+    }
+    let mut rig = Rig::new();
+    let a = rig.a.clone();
+    let b = rig.b.clone();
+    frame_with_window(&mut rig, Some(&format!("{a}/s")));
+    rig.eval(&format!(
+        "globalThis.after = []; (async () => {{ \
+           await new Promise(r => {{ f.addEventListener('load', r, {{once: true}}); f.src = '{b}/x'; }}); \
+           after.push(T(() => String(w0.length)), T(() => typeof w0.postMessage), T(() => String(w0[0])), T(() => typeof frames[0].postMessage), T(() => String(frames[0].closed))); \
+           frames[0].postMessage('ping', '*'); \
+           after.push('posted'); \
+         }})(); 0"
+    ));
+    rig.wait_for("after.length === 6");
+    assert_eq!(rig.eval("after.slice(0, 2).join() + ',' + after.slice(3).join()"), "0,function,function,false,posted");
+    // (w0[0] is past the child windows: refused, as for any cross-origin window.)
+    assert_eq!(rig.eval("after[2]"), "!SecurityError");
+}
