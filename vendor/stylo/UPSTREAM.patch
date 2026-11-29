@@ -947,7 +947,7 @@ diff -ruN a/counter_style/mod.rs b/counter_style/mod.rs
  }
 diff -ruN a/custom_properties.rs b/custom_properties.rs
 --- a/custom_properties.rs	2026-11-11 19:55:57
-+++ b/custom_properties.rs	2026-11-29 17:34:06
++++ b/custom_properties.rs	2026-11-29 18:33:52
 @@ -540,11 +540,14 @@
          if !context.missing_closing_characters.is_empty() {
              // Unescaped backslash at EOF in a quoted string is ignored.
@@ -1873,7 +1873,7 @@ diff -ruN a/parser.rs b/parser.rs
          &mut self,
 diff -ruN a/properties/cascade.rs b/properties/cascade.rs
 --- a/properties/cascade.rs	2026-11-11 19:55:57
-+++ b/properties/cascade.rs	2026-11-27 23:49:20
++++ b/properties/cascade.rs	2026-11-29 19:21:36
 @@ -329,6 +329,8 @@
          tree_counting_caches,
      );
@@ -1901,12 +1901,10 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                  LonghandIdSet::late_group()
              }
          },
-@@ -474,6 +487,15 @@
-         Appearance::Base => *box_style.get__moz_default_appearance() != Appearance::None,
-         _ => false,
+@@ -476,6 +489,15 @@
      }
-+}
-+
+ }
+ 
 +/// pyro: whether the element is a select (a widget `appearance: base-select` applies to).
 +fn is_select_widget(context: &computed::Context) -> bool {
 +    use computed::Appearance;
@@ -1914,9 +1912,11 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
 +        context.builder.get_box().get__moz_default_appearance(),
 +        Appearance::Listbox | Appearance::Menulist
 +    )
- }
- 
++}
++
  fn tweak_when_ignoring_colors(
+     context: &computed::Context,
+     longhand_id: LonghandId,
 @@ -639,6 +661,7 @@
  pub(crate) struct Declarations<'a> {
      /// Whether we have any prioritary property. This is just a minor optimization.
@@ -1969,10 +1969,44 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                      Self::recompute_math_font_size_if_needed(context);
                  }
                  if self.seen.longhands.contains(LonghandId::XLang)
-@@ -1506,6 +1541,43 @@
-         builder.mutate_font().set_font_size(new_size);
+@@ -1153,6 +1188,31 @@
+             context.scope = cascade_level;
+             unsafe { self.do_apply_declaration(context, longhand_id, &declaration) }
+             context.scope = old_scope;
++            // pyro: `display: inherit` on a child of a select that is not a base-appearance
++            // one (an option or group; whatwg/html#3748)
++            // computes to `contents`, not to the select's own `inline-block`: Chromium's
++            // computed style for `<option style="display:inherit">` (an explicit `inline-block`
++            // stays) and the engine's `construct` already lays out a `contents` option's
++            // children in place (WPT html/semantics/forms/the-select-element
++            // `select-option-display-inherit.tentative`).
++            if longhand_id == LonghandId::Display
++                && matches!(
++                    declaration.get_css_wide_keyword(),
++                    Some(CSSWideKeyword::Inherit)
++                )
++            {
++                let parent = context.builder.get_parent_box();
++                if matches!(
++                    *parent.get__moz_default_appearance(),
++                    computed::Appearance::Listbox | computed::Appearance::Menulist
++                ) && *parent.get_appearance() != computed::Appearance::BaseSelect
++                {
++                    context
++                        .builder
++                        .mutate_box()
++                        .set_display(computed::Display::Contents);
++                }
++            }
+         }
      }
  
+@@ -1504,6 +1564,43 @@
+             return;
+         }
+         builder.mutate_font().set_font_size(new_size);
++    }
++
 +    /// pyro: `font-size: math` for servo (MathML Core § 3.1.2): the parent's size scaled by the
 +    /// change of `math-depth`, by the first available font's MATH script scale-downs or else
 +    /// 0.71 a level (no `script-min-size` clamping, as Blink).
@@ -2008,12 +2042,10 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
 +            keyword_info: context.builder.get_font().slow_clone_font_size().keyword_info,
 +        };
 +        context.builder.mutate_font().set_font_size(size);
-+    }
-+
+     }
+ 
      /// Special handling of font-size: math (used for MathML).
-     /// https://w3c.github.io/mathml-core/#the-math-script-level-property
-     /// TODO: Bug: 1548471: MathML Core also does not specify a script min size
-@@ -2135,6 +2207,7 @@
+@@ -2135,6 +2232,7 @@
          /// Number of variables visited. This is used as the order index
          /// when we visit a new unresolved variable.
          count: usize,
@@ -2021,7 +2053,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
          /// The map from a substitution function name to its order index.
          index_map: OrderIndexMap,
          /// Mapping from a non-custom dependency to its order index.
-@@ -2254,6 +2327,7 @@
+@@ -2254,6 +2352,7 @@
          lowlink: &mut usize,
          self_ref: &mut bool,
          non_custom_references: &mut ReferenceFlags,
@@ -2029,7 +2061,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
      ) {
          macro_rules! check_declaration_value_cycle {
              ($arg:expr) => {{
-@@ -2270,6 +2344,7 @@
+@@ -2270,6 +2369,7 @@
                      &mut arg_lowlink,
                      &mut arg_self_ref,
                      non_custom_references,
@@ -2037,7 +2069,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                  );
                  *lowlink = cmp::min(*lowlink, arg_lowlink);
                  *self_ref |= arg_self_ref;
-@@ -2278,20 +2353,88 @@
+@@ -2278,20 +2378,88 @@
          }
  
          // FIXME: Maybe avoid visiting the same var twice if not needed?
@@ -2131,7 +2163,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                                  env_fn
                                      .replace_name(source, &mut replacement_context)
                                      .value
-@@ -2313,21 +2456,20 @@
+@@ -2313,21 +2481,20 @@
                              })
                              .is_some();
                          if !present && let Some(ref fallback) = env_fn.fallback {
@@ -2158,7 +2190,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                                      .value
                                      .map(|arg| Cow::Owned(arg.into_owned()))
                              },
-@@ -2336,7 +2478,7 @@
+@@ -2336,7 +2503,7 @@
                          };
                          let Some(arg) = arg else {
                              if let Some(ref fallback) = attr_fn.fallback {
@@ -2167,7 +2199,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                              }
                              continue;
                          };
-@@ -2359,14 +2501,16 @@
+@@ -2359,14 +2526,16 @@
                              attr_fn.fallback.as_ref(),
                          )
                      },
@@ -2185,7 +2217,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                                  var_fn
                                      .replace_name(source, &mut replacement_context)
                                      .value
-@@ -2377,10 +2521,21 @@
+@@ -2377,10 +2546,21 @@
                          };
                          let Some(name) = name else {
                              if let Some(ref fallback) = var_fn.fallback {
@@ -2208,7 +2240,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                          (VarType::Custom(name.0.clone()), var_fn.fallback.as_ref())
                      },
                  };
-@@ -2420,7 +2575,7 @@
+@@ -2420,7 +2600,7 @@
                  }
  
                  if !primary_valid && let Some(fallback) = fallback {
@@ -2217,7 +2249,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                  }
              }
          }
-@@ -2485,6 +2640,7 @@
+@@ -2485,6 +2665,7 @@
          // of the match so we can create the corresponding nodes once we've pushed this variable.
          let mut value_non_custom_refs = ReferenceFlags::empty();
          let mut registered = false;
@@ -2225,7 +2257,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
          let value = match var {
              VarType::Custom(ref name) | VarType::Attr(ref name) => {
                  let map = &context.computed_context.builder.substitution_functions;
-@@ -2506,6 +2662,11 @@
+@@ -2506,6 +2687,11 @@
                  let is_root = context.computed_context.is_root_element();
                  value_non_custom_refs = find_non_custom_references(registration, value, is_root);
                  registered = !registration.is_universal();
@@ -2237,7 +2269,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                  let has_dependency = value
                      .references
                      .flags
-@@ -2588,11 +2749,15 @@
+@@ -2588,11 +2774,15 @@
                  &mut lowlink,
                  &mut self_ref,
                  &mut value_non_custom_refs,
@@ -2253,7 +2285,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
              if registered && !value_non_custom_refs.is_empty() {
                  value_non_custom_refs.for_each_non_custom(is_root, |r| {
                      visit_link(
-@@ -2652,6 +2817,7 @@
+@@ -2652,6 +2842,7 @@
                          &mut lowlink,
                          &mut self_ref,
                          &mut Default::default(),
@@ -2261,7 +2293,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                      );
                  }
              }
-@@ -2709,6 +2875,8 @@
+@@ -2709,6 +2900,8 @@
                      };
                      // We know we're not in a loop now, perform substitution.
                      // TODO(emilio): Merge with the cycle detection loop instead?
@@ -2270,7 +2302,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                      substitute_references_if_needed_and_apply(
                          name,
                          kind,
-@@ -2717,6 +2885,7 @@
+@@ -2717,6 +2910,7 @@
                          context.computed_context,
                          context.attribute_tracker,
                      );
@@ -2278,7 +2310,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
                  }
              },
              VarType::NonCustom(non_custom) => {
-@@ -2729,6 +2898,7 @@
+@@ -2729,6 +2923,7 @@
  
      let mut context = Context {
          count: 0,
@@ -2286,7 +2318,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
          index_map: OrderIndexMap::default(),
          non_custom_index_map: NonCustomReferenceMap::default(),
          stack: SmallVec::new(),
-@@ -2747,6 +2917,44 @@
+@@ -2747,6 +2942,44 @@
          }
          first = false;
      };
@@ -2331,7 +2363,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
      // Note that `seen` doesn't contain names inherited from our parent, but
      // those can't have variable references (since we inherit the computed
      // variables) so we don't want to spend cycles traversing them anyway.
-@@ -2782,6 +2990,49 @@
+@@ -2782,6 +3015,49 @@
              &mut lowlink,
              &mut self_ref,
              &mut Default::default(),
@@ -2616,7 +2648,7 @@ diff -ruN a/properties/data.py b/properties/data.py
                  "text-emphasis-position",
 diff -ruN a/properties/declaration_block.rs b/properties/declaration_block.rs
 --- a/properties/declaration_block.rs	2026-11-11 19:55:57
-+++ b/properties/declaration_block.rs	2026-11-29 17:34:06
++++ b/properties/declaration_block.rs	2026-11-29 18:33:52
 @@ -1099,6 +1099,39 @@
      ///
      /// https://drafts.csswg.org/cssom/#serialize-a-css-declaration-block
@@ -12207,7 +12239,7 @@ diff -ruN a/substitution/function.rs b/substitution/function.rs
 +}
 diff -ruN a/substitution/mod.rs b/substitution/mod.rs
 --- a/substitution/mod.rs	2026-11-11 19:55:57
-+++ b/substitution/mod.rs	2026-11-29 17:34:06
++++ b/substitution/mod.rs	2026-11-29 18:33:52
 @@ -7,6 +7,8 @@
  
  pub mod attr;
@@ -17484,7 +17516,7 @@ diff -ruN a/values/specified/border.rs b/values/specified/border.rs
      #[inline]
 diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 --- a/values/specified/box.rs	2026-11-11 19:55:57
-+++ b/values/specified/box.rs	2026-11-29 00:17:19
++++ b/values/specified/box.rs	2026-11-29 19:21:36
 @@ -15,7 +15,7 @@
      GenericLineClamp, GenericOverflowClipMargin, GenericPerspective, GenericScrollbarInset,
      MaxLines, OverflowClipMarginBox,
@@ -17610,12 +17642,10 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      pub const WebkitInlineBox: Self = Self(
          ((DisplayOutside::Inline as u16) << Self::OUTSIDE_SHIFT) | DisplayInside::WebkitBox as u16,
      );
-@@ -368,8 +396,33 @@
-     #[inline]
-     pub fn is_inline_flow(&self) -> bool {
+@@ -370,6 +398,31 @@
          self.outside() == DisplayOutside::Inline && self.inside() == DisplayInside::Flow
-+    }
-+
+     }
+ 
 +    /// pyro: whether this is `display: run-in` (see [`Self::RUN_IN_MASK`]).
 +    #[inline]
 +    pub const fn is_run_in(&self) -> bool {
@@ -17626,8 +17656,8 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 +    #[inline]
 +    pub const fn is_pyro_ruby(&self) -> bool {
 +        (self.0 & Self::RUBY_MASK) != 0
-     }
- 
++    }
++
 +    /// pyro: whether this is `display: ruby-text` (see [`Self::RUBY_TEXT_MASK`]).
 +    #[inline]
 +    pub const fn is_pyro_ruby_text(&self) -> bool {
@@ -17810,7 +17840,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      ToShmem,
      ToComputedValue,
      ToResolvedValue,
-@@ -801,29 +916,96 @@
+@@ -801,31 +916,107 @@
      /// Use the text-under baseline.
      TextBottom,
      /// Use the alphabetic baseline.
@@ -17858,6 +17888,12 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 +    #[cfg(feature = "servo")]
 +    #[css(skip)]
 +    VerticalAlignTextTop,
++    /// pyro: the deprecated `align=middle | center` of HTML's embedded content and images (HTML
++    /// § 15.4.3, Gecko's `-moz-middle-with-baseline`, Blink's `-webkit-baseline-middle`): the
++    /// box's vertical midpoint on the parent's baseline.
++    #[cfg(feature = "servo")]
++    #[css(skip)]
++    WebkitBaselineMiddle,
 +}
 +
 +#[cfg(feature = "servo")]
@@ -17882,8 +17918,8 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 +            other => other,
 +        }
 +    }
-+}
-+
+ }
+ 
 +impl ToCss for AlignmentBaseline {
 +    fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
 +    where
@@ -17907,12 +17943,17 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 +            Self::MozMiddleWithBaseline => "-moz-middle-with-baseline",
 +            #[cfg(feature = "servo")]
 +            Self::VerticalAlignTextBottom | Self::VerticalAlignMiddle | Self::VerticalAlignTextTop => unreachable!(),
++            // (What Blink's computed style says for it.)
++            #[cfg(feature = "servo")]
++            Self::WebkitBaselineMiddle => "-webkit-baseline-middle",
 +        })
 +    }
- }
- 
++}
++
  /// A specified value for the `baseline-source` property.
-@@ -889,6 +1071,8 @@
+ /// https://drafts.csswg.org/css-inline-3/#baseline-source
+ #[derive(
+@@ -889,6 +1080,8 @@
      Block,
      Inline,
      Both,
@@ -17921,7 +17962,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
  }
  
  /// https://drafts.csswg.org/css-scroll-snap-1/#snap-strictness
-@@ -953,7 +1137,7 @@
+@@ -953,7 +1146,7 @@
  }
  
  impl Parse for ScrollSnapType {
@@ -17930,34 +17971,15 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      fn parse(_context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
          if input
              .try_parse(|input| input.expect_ident_matching("none"))
-@@ -1095,6 +1279,9 @@
+@@ -1093,6 +1286,35 @@
+ pub enum ScrollSnapStop {
+     Normal,
      Always,
- }
- 
++}
++
 +/// pyro: the `scroll-initial-target` property (CSS Scroll Snap 2): `none | nearest`. With
 +/// `nearest`, the element's nearest scroll container starts scrolled to it.
 +/// https://drafts.csswg.org/css-scroll-snap-2/#scroll-initial-target
- #[allow(missing_docs)]
- #[derive(
-     Clone,
-@@ -1102,6 +1289,8 @@
-     Debug,
-     Deserialize,
-     Eq,
-+    FromPrimitive,
-+    Hash,
-     MallocSizeOf,
-     Parse,
-     PartialEq,
-@@ -1114,6 +1303,30 @@
-     ToTyped,
- )]
- #[repr(u8)]
-+pub enum ScrollInitialTarget {
-+    None,
-+    Nearest,
-+}
-+
 +#[allow(missing_docs)]
 +#[derive(
 +    Clone,
@@ -17965,6 +17987,8 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 +    Debug,
 +    Deserialize,
 +    Eq,
++    FromPrimitive,
++    Hash,
 +    MallocSizeOf,
 +    Parse,
 +    PartialEq,
@@ -17977,10 +18001,13 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 +    ToTyped,
 +)]
 +#[repr(u8)]
- pub enum OverscrollBehavior {
-     Auto,
-     Contain,
-@@ -1336,11 +1549,17 @@
++pub enum ScrollInitialTarget {
++    None,
++    Nearest,
+ }
+ 
+ #[allow(missing_docs)]
+@@ -1336,11 +1558,17 @@
      ToShmem,
      ToTyped,
  )]
@@ -18001,7 +18028,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
          /// `none` variant
          const NONE = 1 << 0;
          /// `auto` variant
-@@ -1353,10 +1572,25 @@
+@@ -1353,10 +1581,25 @@
          const MANIPULATION = 1 << 4;
          /// `pinch-zoom` variant
          const PINCH_ZOOM = 1 << 5;
@@ -18027,7 +18054,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      #[inline]
      /// Get default `touch-action` as `auto`
      pub fn auto() -> TouchAction {
-@@ -1373,7 +1607,6 @@
+@@ -1373,7 +1616,6 @@
      Parse,
      PartialEq,
      SpecifiedValueInfo,
@@ -18035,7 +18062,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      ToCss,
      ToResolvedValue,
      ToShmem,
-@@ -1381,7 +1614,7 @@
+@@ -1381,7 +1623,7 @@
  )]
  #[css(bitflags(
      single = "none,strict,content",
@@ -18044,7 +18071,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      overlapping_bits
  ))]
  #[repr(C)]
-@@ -1407,7 +1640,26 @@
+@@ -1407,7 +1649,26 @@
          const CONTENT = 1 << 6 | Contain::LAYOUT.bits() | Contain::STYLE.bits() | Contain::PAINT.bits();
          /// `strict` variant, turns on all types of containment
          const STRICT = 1 << 7 | Contain::LAYOUT.bits() | Contain::STYLE.bits() | Contain::PAINT.bits() | Contain::SIZE.bits();
@@ -18071,7 +18098,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
  }
  
  impl Parse for ContainIntrinsicSize {
-@@ -1593,7 +1845,7 @@
+@@ -1593,7 +1854,7 @@
  )]
  #[css(bitflags(
      single = "normal",
@@ -18080,7 +18107,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      validate_mixed = "Self::validate_mixed_flags",
  ))]
  #[repr(C)]
-@@ -1614,6 +1866,8 @@
+@@ -1614,6 +1875,8 @@
          const SIZE = 1 << 1;
          /// The `scroll-state` variant.
          const SCROLL_STATE = 1 << 2;
@@ -18089,7 +18116,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      }
  }
  
-@@ -2013,8 +2267,17 @@
+@@ -2013,8 +2276,17 @@
      Auto,
      Page,
      Avoid,
@@ -18107,7 +18134,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
  }
  
  impl BreakBetween {
-@@ -2030,7 +2293,12 @@
+@@ -2030,7 +2302,12 @@
              BreakBetween::Auto | BreakBetween::Avoid | BreakBetween::Left | BreakBetween::Right => {
                  Ok(break_value)
              },
@@ -18121,7 +18148,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
          }
      }
  
-@@ -2047,7 +2315,12 @@
+@@ -2047,7 +2324,12 @@
                  self.to_css(dest)
              },
              BreakBetween::Page => dest.write_str("always"),
@@ -18135,7 +18162,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
          }
      }
  }
-@@ -2291,6 +2564,15 @@
+@@ -2291,6 +2573,15 @@
  pub enum ScrollBehavior {
      Auto,
      Smooth,
@@ -18151,7 +18178,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
  }
  
  /// https://drafts.fxtf.org/compositing/#isolation
-@@ -2320,6 +2602,16 @@
+@@ -2320,6 +2611,16 @@
      Isolate,
  }
  
@@ -18168,7 +18195,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
  /// https://drafts.csswg.org/css-transforms/#backface-visibility-property
  #[allow(missing_docs)]
  #[derive(
-@@ -2457,7 +2749,7 @@
+@@ -2457,7 +2758,7 @@
  pub enum TextOrientation {
      Mixed,
      Upright,
@@ -18177,7 +18204,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      Sideways,
  }
  
-@@ -2488,6 +2780,39 @@
+@@ -2488,6 +2789,39 @@
      None,
  }
  
@@ -18217,7 +18244,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
  /// Nonstandard (https://developer.mozilla.org/en-US/docs/Web/CSS/box-align)
  #[allow(missing_docs)]
  #[derive(
-@@ -2629,3 +2954,131 @@
+@@ -2629,3 +2963,131 @@
      Ltr,
      Rtl,
  }
