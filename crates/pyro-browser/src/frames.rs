@@ -3270,6 +3270,16 @@ mod sandbox_tests {
         assert!(!Sandbox::from_csp("sandbox allow-presentation").unwrap().presentation_blocked);
         assert!(Sandbox::from_csp("default-src 'self'").is_none());
     }
+
+    #[test]
+    fn a_csp_sandbox_directive_with_an_out_of_grammar_code_point_is_ignored_whole() {
+        // Chrome ignores the first `sandbox` (U+00A1) and uses the second, which allows scripts.
+        let second = Sandbox::from_csp("sandbox\u{a1}; sandbox allow-scripts").unwrap();
+        assert!(!second.scripts_disabled);
+        // The same directive alone leaves no sandbox at all.
+        assert!(Sandbox::from_csp("sandbox allow-scripts\u{a1}").is_none());
+        assert!(Sandbox::from_csp("sandbox\u{b}").is_none());
+    }
 }
 
 #[cfg(test)]

@@ -916,6 +916,9 @@ mod tests {
         // CSP keeps the first directive of a name: a later one is ignored.
         assert!(!requires_script("require-trusted-types-for 'foo'; require-trusted-types-for 'script'"));
         assert!(!requires_script("require-trusted-types-for"));
+        // A directive with a code point outside the CSP grammar is ignored whole: the next of the name counts.
+        assert!(!requires_script("require-trusted-types-for 'script'\u{a1}"));
+        assert!(requires_script("require-trusted-types-for 'foo'\u{a1}; require-trusted-types-for 'script'"));
         assert!(!requires_script("trusted-types default; script-src 'self'"));
         assert!(!requires_script(""));
     }
