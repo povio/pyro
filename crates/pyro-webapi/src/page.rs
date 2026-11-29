@@ -1982,6 +1982,7 @@ impl PageDom {
         self.connected_iframes.borrow_mut().clear();
         crate::fetch::dispose(self);
         crate::websocket::dispose(self);
+        crate::webtransport::dispose(self);
         self.cookie_observers.borrow_mut().clear();
         crate::xhr::dispose(self);
         crate::resource_timing::dispose(self);

@@ -195,6 +195,7 @@ pub mod validity;
 pub(crate) mod webaudio;
 pub(crate) mod webnn;
 pub mod websocket;
+pub mod webtransport;
 pub mod window;
 pub mod window_features;
 pub mod window_message;
