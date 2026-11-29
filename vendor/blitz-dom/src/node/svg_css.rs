@@ -732,6 +732,17 @@ fn is_transform_list(value: &str) -> bool {
     previous != Some(',')
 }
 
+/// Whether a `viewBox` value is four numbers of which the width or the height is zero (the
+/// others are invalid, and ignored): the same test as `SvgIntrinsicDimensions::degenerate_view_box`.
+fn is_degenerate_view_box(value: &str) -> bool {
+    let mut numbers = svgtypes::NumberListParser::from(value);
+    let mut next = || numbers.next()?.ok();
+    let (Some(_), Some(_), Some(w), Some(h)) = (next(), next(), next(), next()) else {
+        return false;
+    };
+    numbers.next().is_none() && w.is_finite() && h.is_finite() && w >= 0.0 && h >= 0.0 && (w == 0.0 || h == 0.0)
+}
+
 /// An SVG `transform` attribute value as a CSS `matrix()`, or `None` when it is no transform
 /// list. SVG's list takes unitless angles (`rotate(45)`, `skewX(10)`) and three-argument
 /// `rotate`, which CSS's grammar does not, so the list is flattened by svgtypes first.
@@ -1294,7 +1305,14 @@ impl Writer<'_> {
             }
         }
 
-        if node.children.is_empty() || foreign_object || unsized_foreign_object {
+        // SVG 2 (coords.html#ViewBoxAttribute) and Chrome: a `viewBox` of zero width or height
+        // disables the rendering of the element (an `<svg>`, `<symbol>`, `<marker>` or
+        // `<pattern>`), where usvg would ignore the `viewBox` and draw the content. An element
+        // written without its content draws nothing (a pattern of none is no paint server).
+        let disabled = is_svg
+            && matches!(tag, "svg" | "symbol" | "marker" | "pattern")
+            && data.attr(markup5ever::LocalName::from("viewBox")).is_some_and(is_degenerate_view_box);
+        if node.children.is_empty() || foreign_object || unsized_foreign_object || disabled {
             self.out.push_str(" />");
         } else {
             self.out.push('>');
