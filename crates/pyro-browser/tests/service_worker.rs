@@ -323,7 +323,7 @@ self.addEventListener('fetch', (e) => {
   if (u.pathname === '/relay-throw.js') return e.respondWith(realFetch(remote.replace('/real', '/victim-throw.js'), { mode: 'no-cors' }));
   // A document answered by the worker's own response that carries a URL of another origin.
   if (u.pathname === '/forged-doc') {
-    const r = new Response('<!doctype html><script>parent.postMessage(location.origin, "*")</script>', { headers: { 'content-type': 'text/html' } });
+    const r = new Response('<!doctype html><script>parent.postMessage(["doc", location.href], "*")</script>', { headers: { 'content-type': 'text/html' } });
     Object.defineProperty(r, 'url', { value: remote.replace('/real', '/victim.html') });
     Object.defineProperty(r, 'type', { value: 'basic' });
     return e.respondWith(r);
@@ -576,7 +576,9 @@ impl Server {
                         &[("Content-Type", "text/html"), ("Access-Control-Allow-Origin", "*")],
                         b"<!doctype html><title>cors doc</title><script>parent.postMessage(['doc', location.href], '*')</script>",
                     ),
-                    "/victim-throw.js" => respond(&mut stream, "200 OK", &js, b"throw new Error('victim-secret-message');"),
+                    p if p.starts_with("/victim-throw.js") => {
+                        respond(&mut stream, "200 OK", &js, b"throw new Error('victim-secret-message');")
+                    }
                     "/partial" => respond(&mut stream, "206 Partial Content", &[("Content-Type", "text/plain"), ("Content-Range", "bytes 0-3/9")], b"part"),
                     "/vary-star" => respond(&mut stream, "200 OK", &[("Content-Type", "text/plain"), ("Vary", "*")], b"vary"),
                     "/cors-resource" => respond(
@@ -2036,7 +2038,11 @@ fn a_service_worker_cannot_give_a_document_another_origin_by_forging_a_response_
          const f = document.createElement('iframe'); f.src = '/forged-doc'; document.body.append(f); 'ok'",
     );
     until(&mut thread, page, "globalThis.framed !== null");
-    assert_eq!(eval(&thread, page, "framed === location.origin"), "true");
+    // The document is of this origin, at the request's URL, not at the victim URL the response carries.
+    assert_eq!(
+        eval(&thread, page, "(() => { const u = new URL(framed[1]); return u.origin === location.origin && u.pathname === '/forged-doc'; })()"),
+        "true"
+    );
 }
 
 /// A document a service worker answers a navigation with is at the request's URL whatever the
@@ -2128,21 +2134,34 @@ fn a_relayed_or_direct_cross_origin_script_has_muted_errors() {
     eval(
         &thread,
         page,
-        &format!(
-            "globalThis.errors = [];
-             addEventListener('error', (e) => {{ globalThis.errors.push([e.message, e.filename, e.lineno, e.error === null || e.error === undefined].join('|')); }});
-             let n = 0;
-             const load = (src) => {{ const s = document.createElement('script'); s.src = src; s.onload = s.onerror = () => {{ n++; }}; document.head.append(s); }};
-             load('/relay-throw.js?q=1');
-             load('/relay-throw.js');
-             load('{origin}/victim-throw.js?q=2');
-             globalThis.loaded = () => n; 'ok'",
-            origin = other.origin
-        ),
+        "globalThis.errors = []; globalThis.n = 0; globalThis.how = [];
+         addEventListener('error', (e) => { globalThis.errors.push([e.message, e.filename, e.lineno, e.error === null || e.error === undefined].join('|')); });
+         globalThis.load = (src) => { const s = document.createElement('script'); s.src = src; s.onload = () => { globalThis.n++; globalThis.how.push('load'); }; s.onerror = () => { globalThis.n++; globalThis.how.push('error'); }; document.head.append(s); };
+         'ok'",
     );
-    until(&mut thread, page, "loaded() === 3");
-    until(&mut thread, page, "errors.length === 3");
-    assert_eq!(eval(&thread, page, "errors.join(',')"), "Script error.||0|true,Script error.||0|true,Script error.||0|true");
+    // One script at a time, the cross-origin one with a query (a relayed one, and a direct one):
+    // each reports a muted error, and a script of the same name without a query does too.
+    let scripts = [
+        "/relay-throw.js?q=1".to_owned(),
+        "/relay-throw.js".to_owned(),
+        format!("{}/victim-throw.js?q=2", other.origin),
+    ];
+    for (done, src) in scripts.iter().enumerate() {
+        eval(&thread, page, &format!("load('{src}'); 'ok'"));
+        until(&mut thread, page, &format!("n === {}", done + 1));
+        assert_eq!(
+            eval(&thread, page, "errors[errors.length - 1] || 'none'"),
+            "Script error.||0|true",
+            "{src}: events seen {}",
+            eval(&thread, page, "JSON.stringify({ errors, how })")
+        );
+        assert_eq!(
+            eval(&thread, page, "errors.length"),
+            (done + 1).to_string(),
+            "{src}: {}",
+            eval(&thread, page, "JSON.stringify({ errors, how })")
+        );
+    }
 }
 
 /// `Cache.put` of an opaque response looks at the response as the network gave it: a 206 and a
