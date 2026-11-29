@@ -482,7 +482,13 @@ impl MotionFrame {
         });
         let anchor = match &box_styles.offset_anchor {
             GenericPositionOrAuto::Auto => origin,
-            GenericPositionOrAuto::Position(p) => kurbo::Point::new(lp(&p.horizontal, width), lp(&p.vertical, height)),
+            // (In the reference box, as the transform origin is: a `fill-box` of an SVG element
+            // is where the element is, not at the user space's origin; Chrome, measured: WPT css
+            // motion `offset-anchor-transform-box-fill-box-002`.)
+            GenericPositionOrAuto::Position(p) => kurbo::Point::new(
+                reference_box.origin.x.px() as f64 + lp(&p.horizontal, width),
+                reference_box.origin.y.px() as f64 + lp(&p.vertical, height),
+            ),
         };
         MotionFrame { area, origin, anchor }
     }

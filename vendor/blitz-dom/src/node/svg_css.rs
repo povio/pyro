@@ -153,6 +153,8 @@ const TRANSFORM_PROPERTIES: &[LonghandId] = &[
     LonghandId::Scale,
     LonghandId::TransformOrigin,
     LonghandId::TransformBox,
+    // pyro: `offset-path` places the element too (CSS Motion Path 1 § 4: the offset transform).
+    LonghandId::OffsetPath,
 ];
 
 /// An element's object bounding box (fill box) and stroke bounding box, in its
@@ -1586,7 +1588,10 @@ impl Writer<'_> {
             _ => "transform",
         };
         let css_transform = author.iter().any(|id| {
-            matches!(id, LonghandId::Transform | LonghandId::Translate | LonghandId::Rotate | LonghandId::Scale)
+            matches!(
+                id,
+                LonghandId::Transform | LonghandId::Translate | LonghandId::Rotate | LonghandId::Scale | LonghandId::OffsetPath
+            )
         });
         let attr_transform = data
             .attr(markup5ever::LocalName::from(attribute_name))
@@ -1645,6 +1650,35 @@ impl Writer<'_> {
 
         use crate::stylo_to_kurbo::{Flattened, ResolvedTransform, flatten_transform, resolve_transform};
         let resolved = if css_transform { resolve_transform(&box_styles, size) } else { ResolvedTransform::Flat(None) };
+        // pyro: with an `offset-path` the offset transform is laid out in user space (CSS Motion
+        // Path 1 § 4; Chrome, measured: the element's anchor point, `offset-anchor` or else the
+        // transform origin, both in its `transform-box`, goes to the path's point, whatever the
+        // element's own position), so the whole transform is resolved with the box where it is
+        // and its real transform origin, not about a zero origin as a plain transform list is.
+        let motion = !matches!(style.get_box().offset_path, style::values::generics::motion::GenericOffsetPath::None);
+        let resolved = match resolved {
+            ResolvedTransform::Flat(_) if motion => {
+                let mut real = style.get_box().clone();
+                if !author.contains(&LonghandId::TransformOrigin) {
+                    real.transform_origin = box_styles.transform_origin.clone();
+                }
+                let placed = euclid::default::Rect::new(
+                    euclid::default::Point2D::new(CSSPixelLength::new(reference.x0 as f32), CSSPixelLength::new(reference.y0 as f32)),
+                    size.size,
+                );
+                match resolve_transform(&real, placed) {
+                    ResolvedTransform::Flat(transform) => {
+                        // (Already about the origin: the attribute's transform goes first.)
+                        let origin = Affine::translate((ox, oy));
+                        let attr = attr_transform.filter(|_| !author.contains(&LonghandId::Transform));
+                        let transform = transform.unwrap_or(Affine::IDENTITY) * attr.map_or(Affine::IDENTITY, |attr| origin * attr * origin.inverse());
+                        return self.push_matrix_rewrite(attribute_name, transform, rewrites);
+                    }
+                    other => other,
+                }
+            }
+            other => other,
+        };
         let matrix = match resolved {
             ResolvedTransform::Flat(transform) => {
                 let mut transform = transform.unwrap_or(Affine::IDENTITY);
@@ -1687,6 +1721,11 @@ impl Writer<'_> {
             }
         };
 
+        self.push_matrix_rewrite(attribute_name, matrix, rewrites);
+    }
+
+    /// The rewrite that gives the element `matrix` (its transform, origin folded in).
+    fn push_matrix_rewrite(&mut self, attribute_name: &'static str, matrix: Affine, rewrites: &mut Vec<Rewrite>) {
         let [a, b, c, d, e, f] = matrix.as_coeffs();
         let value = format!("matrix({} {} {} {} {} {})", num(a), num(b), num(c), num(d), num(e), num(f));
         if attribute_name == "transform" {
