@@ -1695,8 +1695,8 @@ impl Layout {
         let raw = match metric {
             Metric::ScrollWidth => self.scroll_width(dom, el),
             Metric::ScrollHeight => self.scroll_height(dom, el),
-            Metric::ClientWidth => self.client_width(dom, el),
-            Metric::ClientHeight => self.client_height(dom, el),
+            Metric::ClientWidth => self.client_width(dom, el) - self.input_clip_padding(dom, el).map_or(0.0, |p| p[LEFT] + p[RIGHT]),
+            Metric::ClientHeight => self.client_height(dom, el) - self.input_clip_padding(dom, el).map_or(0.0, |p| p[TOP] + p[BOTTOM]),
             Metric::OffsetTop => self.offset_top(dom, el),
             Metric::OffsetLeft => self.offset_left(dom, el),
             Metric::OffsetWidth => self.offset_width(dom, el),
@@ -1737,6 +1737,48 @@ impl Layout {
 
     pub fn client_left(&self, dom: &Dom, el: NodeId) -> f64 {
         self.client_border(dom, el, LEFT)
+    }
+
+    /// pyro: the padding an `<input>` text field clips its text inside of, in its inline axis: its
+    /// client area is the content box there, so `clientWidth`/`clientHeight` leave it out and
+    /// `clientLeft`/`clientTop` include the padding at the start (CSSOM View, csswg-drafts#13502;
+    /// WPT cssom-view `client-props-input`; Chromium). A `<textarea>` keeps its padding box. `None`
+    /// for anything else; the padding sides of the inline axis (the others 0) in layout px.
+    fn input_clip_padding(&self, dom: &Dom, el: NodeId) -> Option<[f64; 4]> {
+        if !dom.element(el).ok().is_some_and(|e| e.is_html() && &*e.name.local == "input") {
+            return None;
+        }
+        let kind = dom.get_attribute(el, "type").ok().flatten().map(str::to_ascii_lowercase);
+        if !matches!(kind.as_deref(), None | Some("" | "text" | "search" | "tel" | "url" | "email" | "password" | "number")) {
+            return None;
+        }
+        let b = self.layout_box(dom, el)?;
+        let vertical = self.style.computed_value(dom, el, "writing-mode").is_some_and(|m| m.starts_with("vertical") || m.starts_with("sideways"));
+        let mut padding = [0.0; 4];
+        if vertical {
+            (padding[TOP], padding[BOTTOM]) = (b.padding[TOP], b.padding[BOTTOM]);
+        } else {
+            (padding[LEFT], padding[RIGHT]) = (b.padding[LEFT], b.padding[RIGHT]);
+        }
+        Some(padding)
+    }
+
+    /// `clientLeft` as script reads it: [`Self::client_left`], with an input's inline padding.
+    pub fn script_client_left(&self, dom: &Dom, el: NodeId) -> f64 {
+        self.client_left(dom, el) + self.input_clip_padding_zoomed(dom, el, LEFT)
+    }
+
+    /// `clientTop` as script reads it: [`Self::client_top`], with an input's inline padding.
+    pub fn script_client_top(&self, dom: &Dom, el: NodeId) -> f64 {
+        self.client_top(dom, el) + self.input_clip_padding_zoomed(dom, el, TOP)
+    }
+
+    fn input_clip_padding_zoomed(&self, dom: &Dom, el: NodeId, side: usize) -> f64 {
+        if !self.is_visible(dom, el) {
+            return 0.0;
+        }
+        let zoom = if self.is_root_container(dom, el) { 1.0 } else { self.effective_zoom(dom, el) };
+        self.input_clip_padding(dom, el).map_or(0.0, |p| round_layout_unit(p[side] / zoom))
     }
 
     fn client_border(&self, dom: &Dom, el: NodeId, side: usize) -> f64 {

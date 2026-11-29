@@ -1493,11 +1493,11 @@ pub(crate) fn define_element_extras(def: &mut ClassDef<Element>) {
     def.getter("clientHeight", |s, n| crate::layout_api::metric(s, n, "clientHeight"));
     def.getter("clientTop", |s, n| {
         let page = n.page();
-        Ok(s.number(page.layout().client_top(&page.dom.borrow(), n.id)))
+        Ok(s.number(page.layout().script_client_top(&page.dom.borrow(), n.id)))
     });
     def.getter("clientLeft", |s, n| {
         let page = n.page();
-        Ok(s.number(page.layout().client_left(&page.dom.borrow(), n.id)))
+        Ok(s.number(page.layout().script_client_left(&page.dom.borrow(), n.id)))
     });
     def.method("setPointerCapture", 1, crate::pointer_capture::set_pointer_capture);
     def.method("releasePointerCapture", 1, crate::pointer_capture::release_pointer_capture);
