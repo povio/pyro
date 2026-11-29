@@ -422,7 +422,10 @@ impl Browser {
             for import in imports {
                 // pyro: under this sheet object (its node and generations), not the node alone.
                 let parent = pyro_webapi::css::current_sheet_parent_identity(bindings, node);
-                self.fetch_style_import(page, loader, node, generation, import, 1, &sheet_url, sheet_policy, &parent, &environment);
+                // (An external sheet without a `Referrer-Policy` has the default policy, never the document's:
+                // the renderer's request for the same import says so, `blitz-dom` `record_sheet_policy`, and
+                // the two must be one request, one entry in the timeline.)
+                self.fetch_style_import(page, loader, node, generation, import, 1, &sheet_url, Some(sheet_policy.unwrap_or_default()), &parent, &environment);
             }
             self.style_imports_settled(page, loader, node);
             self.stylesheets_changed(page);
@@ -776,7 +779,7 @@ impl Browser {
                 let base = url::Url::parse(&r.url).ok();
                 let nested = resolve_imports(pyro_dom::cssom::leading_import_requests(&text), base.as_ref());
                 for nested in nested {
-                    self.fetch_style_import(page, loader, node, generation, nested, depth + 1, &r.url, r.referrer_policy, request_key, encoding);
+                    self.fetch_style_import(page, loader, node, generation, nested, depth + 1, &r.url, Some(r.referrer_policy.unwrap_or_default()), request_key, encoding);
                 }
             }
         }
