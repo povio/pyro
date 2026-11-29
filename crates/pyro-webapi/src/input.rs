@@ -3112,7 +3112,7 @@ fn move_caret_vertically(page: &Rc<PageDom>, el: NodeId, up: bool, extend: bool)
 fn move_caret(page: &Rc<PageDom>, el: NodeId, key: &str, extend: bool) {
     let mut dom = page.dom.borrow_mut();
     let Ok((s, e)) = dom.selection(el) else { return };
-    let len = dom.value(el).map(|v| pyro_dom::dom::utf16_len(&v)).unwrap_or(0);
+    let len = dom.edit_value(el).map(|v| pyro_dom::dom::utf16_len(&v)).unwrap_or(0);
     let caret = match key {
         "ArrowLeft" => {
             if s != e && !extend {
@@ -4137,7 +4137,7 @@ fn control_selection_drag(page: &Rc<PageDom>, target: NodeId, m: &MouseInput) ->
     // A point past the end of the text resolves to the end of the value (Blink asks whether the
     // selection contains the position under the point): when the selection runs to the end, the
     // blank space after the last line's text, up to the control's edge, is on it.
-    let at_end = end == pyro_dom::dom::utf16_len(&dom.value(target).ok()?);
+    let at_end = end == pyro_dom::dom::utf16_len(&dom.edit_value(target).ok()?);
     let right = layout.client_rect(&dom, target).map_or(f64::MIN, |r| r.x + r.width);
     let rects = layout.value_range_rects(&dom, target, start, end);
     let last = rects.len().saturating_sub(1);

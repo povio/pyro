@@ -335,3 +335,60 @@ fn input_type_change_moves_the_value_between_value_modes() {
     dom.set_attribute(f, "value", "later").unwrap();
     assert_eq!(dom.value(f).unwrap(), "later", "not dirty: follows the attribute");
 }
+
+#[test]
+fn typed_number_with_a_trailing_dot_is_a_number() {
+    let (dom, d) = doc(r#"<input id=n type=number>"#);
+    let mut dom = dom.borrow_mut();
+    let n = el(&dom, d, "n");
+    // WPT the-input-element/number-constraint-validation.html: "1." typed is the value "1", no bad input.
+    assert!(dom.insert_text(n, "1.").unwrap());
+    assert_eq!(dom.value(n).unwrap(), "1");
+    assert!(!dom.validity(n).unwrap().bad_input);
+    // `.value = "1."` goes through the value sanitization algorithm: empty, and not bad input.
+    dom.set_value(n, "1.").unwrap();
+    assert_eq!(dom.value(n).unwrap(), "");
+    assert!(!dom.validity(n).unwrap().bad_input);
+    // `1.e` is not a number even typed.
+    assert!(dom.insert_text(n, "1.e").unwrap());
+    assert_eq!(dom.value(n).unwrap(), "");
+    assert!(dom.validity(n).unwrap().bad_input);
+}
+
+#[test]
+fn radios_inserted_together_keep_the_last_checked_one() {
+    let (dom, d) = doc("<body></body>");
+    let mut dom = dom.borrow_mut();
+    let form = dom.create_element(d, "form").unwrap();
+    pyro_dom::parse::set_inner_html(
+        &mut dom,
+        form,
+        r#"<input type=radio name=g checked><input type=radio name=g checked>"#,
+    )
+    .unwrap();
+    let kids: Vec<NodeId> = dom.children(form).unwrap().collect();
+    assert_eq!(kids.len(), 2);
+    assert!(!dom.checked(kids[0]).unwrap(), "the first radio is unchecked by the second");
+    assert!(dom.checked(kids[1]).unwrap());
+}
+
+#[test]
+fn a_clone_has_no_selection_direction_and_an_email_keeps_its_typed_spaces() {
+    let (dom, d) = doc(r#"<input id=t value=foobar><input id=e type=email><input id=c type=color>"#);
+    let mut dom = dom.borrow_mut();
+    let t = el(&dom, d, "t");
+    dom.set_selection_range(t, 1, 3).unwrap();
+    dom.set_selection_direction(t, Some(true)).unwrap();
+    let copy = dom.clone_node(t, false, None).unwrap();
+    assert_eq!(dom.selection(copy).unwrap(), (0, 0));
+    assert_eq!(dom.selection_direction(copy).unwrap(), None);
+    // WPT the-input-element/email-set-value.html: select() covers the typed text, not the value.
+    let e = el(&dom, d, "e");
+    assert!(dom.insert_text(e, " foo@bar   ").unwrap());
+    assert_eq!(dom.value(e).unwrap(), "foo@bar");
+    assert_eq!(dom.edit_value(e).unwrap(), " foo@bar   ");
+    // A system color keyword is a color (the-input-element/color.html).
+    let c = el(&dom, d, "c");
+    dom.set_value(c, "ActiveBorder").unwrap();
+    assert_ne!(dom.value(c).unwrap(), "#000000");
+}

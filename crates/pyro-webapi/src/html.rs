@@ -2660,7 +2660,7 @@ fn define_text_selection<C: JsClass<Data = NodeData>>(def: &mut ClassDef<C>) {
         if has_selection(n) || number {
             let before = selection_state(n);
             let mut dom = n.page().dom.borrow_mut();
-            let len = pyro_dom::dom::utf16_len(&dom.value(n.id).js()?);
+            let len = pyro_dom::dom::utf16_len(&dom.edit_value(n.id).js()?);
             dom.set_selection_range(n.id, 0, len).js()?;
             drop(dom);
             // Blink's `TextControlElement::select()` then focuses the control (without restoring

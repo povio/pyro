@@ -3781,9 +3781,14 @@ impl Dom {
                 let name = e.name.clone();
                 let attrs = e.attr_state();
                 let control = e.control.as_ref().map(|c| {
-                    // Clone steps copy value/checkedness for input elements.
+                    // Clone steps copy value/checkedness for input elements. The selection is
+                    // not copied: the clone's selection is the default (0, 0) with no direction,
+                    // so setting its `selectionDirection` is a change that fires `select` (WPT
+                    // html/semantics/forms/textfieldselection/select-event.html).
                     Box::new(ControlState {
                         selection: (0, 0),
+                        selection_set: false,
+                        selection_direction: None,
                         selectedcontent_option: None,
                         // `<output>` has no cloning steps: a clone's default value is its text.
                         output_default_override: None,

@@ -396,6 +396,24 @@ fn sanitize(ty: InputType, v: &str) -> String {
     }
 }
 
+/// The value of a number input whose raw text is `v`. What is typed is parsed
+/// the way Chrome's number field does, more leniently than the value
+/// sanitization algorithm: a number ending in a lone `.` (`1.`) is the number
+/// before the dot, so it has the value `1` and is not bad input (WPT
+/// html/semantics/forms/the-input-element/number-constraint-validation.html).
+/// `1.e` and other unparsable text still sanitize to the empty string.
+fn typed_number_value(v: &str) -> String {
+    if parse_float(v).is_some() {
+        return v.to_owned();
+    }
+    match v.strip_suffix('.') {
+        Some(whole) if whole.bytes().last().is_some_and(|b| b.is_ascii_digit()) && parse_float(whole).is_some() => {
+            whole.to_owned()
+        }
+        _ => String::new(),
+    }
+}
+
 /// Whether a sign typed into a number input fits where it goes (as Chrome,
 /// which rejects the key otherwise): a `-` at the start, or a sign right
 /// after the exponent's `e`, and never before another sign. Other text is
@@ -980,12 +998,17 @@ impl Dom {
 
     /// HTML radio button state: when `i` is a radio whose checkedness is true
     /// after it joined a group, the other radios of that group are unchecked.
-    fn radio_joined_group(&mut self, i: u32) {
+    ///
+    /// `pending` are radios of the same insertion that have not joined yet:
+    /// they are not in the group as far as this radio is concerned, so the
+    /// later radio of a fragment wins (Chrome inserts and joins them one at a
+    /// time in tree order) instead of the first one unchecking its siblings.
+    fn radio_joined_group(&mut self, i: u32, pending: &[u32]) {
         if !self.is_input(i) || self.input_type_idx(i) != InputType::Radio || !self.checkedness_idx(i) {
             return;
         }
         for other in self.radio_group(i) {
-            if other != i && self.checkedness_idx(other) {
+            if other != i && !pending.contains(&other) && self.checkedness_idx(other) {
                 let oid = self.id_of(other);
                 if let Ok(c) = self.control_state_mut(oid) {
                     c.checked = Some(false);
@@ -1010,9 +1033,9 @@ impl Dom {
                 cur = self.following_in(cur, k);
             }
         }
-        for r in radios {
+        for (k, &r) in radios.iter().enumerate() {
             if connected || self.form_owner_idx(r) != NIL {
-                self.radio_joined_group(r);
+                self.radio_joined_group(r, &radios[k + 1..]);
             }
         }
     }
@@ -1048,7 +1071,7 @@ impl Dom {
             _ => false,
         };
         if join {
-            self.radio_joined_group(i);
+            self.radio_joined_group(i, &[]);
         }
     }
 
@@ -1661,6 +1684,7 @@ impl Dom {
                         Some(v) if ty.has_length_limits() => v.clone(),
                         Some(v) if ty == InputType::Range => self.range_value(i, v),
                         Some(v) if ty == InputType::Color => self.color_value(i, v),
+                        Some(v) if ty == InputType::Number => typed_number_value(v),
                         Some(v) => sanitize(ty, v),
                         None if ty == InputType::Range => {
                             self.range_value(i, e.attr_local(&local_name!("value")).unwrap_or(""))
@@ -1951,14 +1975,22 @@ impl Dom {
 
     /// The text the user edits in a control: its value, except that a
     /// number input keeps what was typed (unparsable text makes its value
-    /// empty: it suffers from bad input).
+    /// empty: it suffers from bad input), and an email or URL field keeps
+    /// the spaces typed around the address (its value is sanitized, what it
+    /// shows is not: WPT the-input-element/email-set-value.html).
     fn edit_text(&self, i: u32) -> DomResult<String> {
-        if self.is_input(i) && self.input_type_idx(i) == InputType::Number {
+        if self.is_input(i) && matches!(self.input_type_idx(i), InputType::Number | InputType::Email | InputType::Url) {
             if let Some(v) = self.n(i).element().and_then(|e| e.control.as_ref()).and_then(|c| c.value.as_ref()) {
                 return Ok(v.clone());
             }
         }
         self.value(self.id_of(i))
+    }
+
+    /// The text a control shows and its selection runs over (see `edit_text`), for the bindings'
+    /// `select()`, copy and caret movement; unlike `value`, not sanitized.
+    pub fn edit_value(&self, id: NodeId) -> DomResult<String> {
+        self.edit_text(self.check(id)?)
     }
 
     fn selection_for_length(&self, id: NodeId, len: u32) -> DomResult<ControlSelection> {
