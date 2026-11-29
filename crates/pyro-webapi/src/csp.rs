@@ -711,6 +711,11 @@ pub fn report(page: &Rc<PageDom>, violations: Vec<Violation>, target: Option<Nod
                 report_connection_allowlist(&page, &violation);
                 return;
             }
+            // CSP3 "strip URL for use in reports": the event and the reports name the blocked URL
+            // without credentials or fragment, a non-HTTP(S) one by its scheme, and (Chrome) a
+            // cross-origin frame or object by its origin alone.
+            let mut violation = violation;
+            violation.blocked_url = blocked_uri_for_report(&page, &violation);
             let Some(realm) = page.main_world_realm() else { return };
             let Ok(s) = realm.scope() else { return };
             if let Err(e) = dispatch(&s, &page, &violation, target) {
@@ -724,6 +729,29 @@ pub fn report(page: &Rc<PageDom>, violations: Vec<Violation>, target: Option<Nod
             crate::reporting::queue_csp_violation(&s, &page, &report);
         }));
     }
+}
+
+/// What the `securitypolicyviolation` event's `blockedURI` and the report bodies hold for `violation` in
+/// `page`: CSP3 "strip URL for use in reports" ([`crate::csp_report::strip_url_for_report`]), and for
+/// a `frame-src` or `object-src` violation of a URL of another origin than the document's the
+/// origin alone (headless Chrome 2026-11: `frame-src` and `object-src` give `http://other:port`,
+/// where `img-src`, `script-src`, `connect-src` keep the path and query). The document's own
+/// origin is its precursor's for a sandboxed one ([`self_origin`]); none (opaque) makes every
+/// URL another origin's.
+fn blocked_uri_for_report(page: &PageDom, violation: &Violation) -> String {
+    let stripped = crate::csp_report::strip_blocked_url_for_report(&violation.blocked_url);
+    if !matches!(violation.effective_directive.as_str(), "frame-src" | "object-src") {
+        return stripped;
+    }
+    let Ok(url) = url::Url::parse(&stripped) else { return stripped };
+    if !matches!(url.scheme(), "http" | "https") {
+        return stripped;
+    }
+    let origin = url.origin().ascii_serialization();
+    if self_origin(page).as_deref() == Some(origin.as_str()) {
+        return stripped;
+    }
+    origin
 }
 
 /// The `connection-allowlist` report of `violation` (`{connection, disposition}`): to the
@@ -887,6 +915,26 @@ mod tests {
         for (input, expected) in cases {
             assert_eq!(strip_source_file(input), expected, "{input}");
         }
+    }
+
+    #[test]
+    fn blocked_uri_is_stripped_and_a_cross_origin_frame_keeps_only_its_origin() {
+        let dom = Rc::new(std::cell::RefCell::new(pyro_dom::Dom::new()));
+        let doc = dom.borrow_mut().create_document(pyro_dom::DocumentKind::Html, "https://a.test/page");
+        let page = PageDom::new(dom, doc);
+        let mut v = violation(PolicySource::Header, &[], None);
+        let mut blocked = |directive: &str, url: &str| {
+            v.effective_directive = directive.into();
+            v.blocked_url = url.into();
+            blocked_uri_for_report(&page, &v)
+        };
+        assert_eq!(blocked("img-src", "https://u:p@b.test/i.png?q#f"), "https://b.test/i.png?q");
+        assert_eq!(blocked("media-src", "data:video/mp4;base64,AAAA"), "data");
+        assert_eq!(blocked("media-src", "blob:https://a.test/1234"), "blob");
+        assert_eq!(blocked("script-src", "inline"), "inline");
+        assert_eq!(blocked("frame-src", "https://b.test:8443/x/y?q#f"), "https://b.test:8443");
+        assert_eq!(blocked("object-src", "https://b.test/o"), "https://b.test");
+        assert_eq!(blocked("frame-src", "https://a.test/x/y?q#f"), "https://a.test/x/y?q");
     }
 
     #[test]

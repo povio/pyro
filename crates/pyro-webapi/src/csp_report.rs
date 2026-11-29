@@ -130,6 +130,27 @@ pub fn strip_url_for_report(value: &str) -> String {
     url.into()
 }
 
+/// [`strip_url_for_report`] for a violation's blocked URL, which may already be an origin
+/// (`http://host:port`: a cross-origin frame's, [`crate::csp::dispatch`]'s reporting). A URL
+/// serialization always ends a bare origin in `/`, so one that does not is kept as it is.
+pub fn strip_blocked_url_for_report(value: &str) -> String {
+    match Url::parse(value) {
+        Ok(url)
+            if matches!(url.scheme(), "http" | "https")
+                && url.path() == "/"
+                && url.query().is_none()
+                && url.fragment().is_none()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && !value.ends_with('/')
+                && value.matches('/').count() == 2 =>
+        {
+            value.to_owned()
+        }
+        _ => strip_url_for_report(value),
+    }
+}
+
 fn disposition(v: &Violation) -> &'static str {
     if v.report_only {
         "report"
@@ -152,7 +173,7 @@ pub fn serialize_csp_report(v: &Violation) -> String {
     put("effective-directive", v.effective_directive.clone().into());
     put("original-policy", v.policy.clone().into());
     put("disposition", disposition(v).into());
-    put("blocked-uri", strip_url_for_report(&v.blocked).into());
+    put("blocked-uri", strip_blocked_url_for_report(&v.blocked).into());
     put("status-code", v.status_code.into());
     put("script-sample", v.sample.clone().into());
     if !v.source_file.is_empty() {
@@ -199,7 +220,7 @@ pub(crate) fn csp_violation_body(v: &Violation) -> Map<String, Json> {
     };
     put("documentURL", strip_url_for_report(&v.url).into());
     put("referrer", strip_url_for_report(&v.referrer).into());
-    put("blockedURL", strip_url_for_report(&v.blocked).into());
+    put("blockedURL", strip_blocked_url_for_report(&v.blocked).into());
     put("effectiveDirective", v.effective_directive.clone().into());
     put("originalPolicy", v.policy.clone().into());
     put("sourceFile", if located { strip_url_for_report(&v.source_file).into() } else { Json::Null });
@@ -697,6 +718,12 @@ mod tests {
         assert_eq!(strip_url_for_report("data:image/png;base64,AAAA"), "data");
         assert_eq!(strip_url_for_report("ftp://blah.test/"), "ftp");
         assert_eq!(strip_url_for_report("https://u:p@a.test/x?q#f"), "https://a.test/x?q");
+        // A blocked URL already reduced to its origin stays one; a full URL still strips.
+        assert_eq!(strip_blocked_url_for_report("https://a.test:8443"), "https://a.test:8443");
+        assert_eq!(strip_blocked_url_for_report("https://a.test/"), "https://a.test/");
+        assert_eq!(strip_blocked_url_for_report("https://u:p@a.test"), "https://a.test/");
+        assert_eq!(strip_blocked_url_for_report("blob"), "blob");
+        assert_eq!(strip_blocked_url_for_report("data:video/mp4;base64,AAAA"), "data");
     }
 
     #[test]
