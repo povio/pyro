@@ -2178,9 +2178,7 @@ impl FrameHost {
             let realm = self.realm(target, name.as_deref())?;
             let scope = realm.scope()?;
             let value = pyro_js::Persistent::new(&scope, scope.global().value());
-            if let Some(key) = self.with_frame(source, proxy_key) {
-                self.note_handed(&key, target);
-            }
+            self.note_handed(target);
             return Ok(value.get(s));
         }
         // The accessor's own origin has a proxy of this frame that now shields the frame's current
@@ -2209,11 +2207,15 @@ impl FrameHost {
         let kept = proxies.get(&id)?.entries.iter().find(|e| e.shielded && e.handed.get() && e.key == key)?;
         Some(kept.proxy.get(s))
     }
-    /// Notes that the proxy of child frame `target` for the origin `key` was handed to a script of that origin.
-    fn note_handed(&self, key: &str, target: FrameKey) {
+    /// Notes that the proxy of child frame `target` that reaches its document now (the one that is not
+    /// shielded) was handed to a script other than the document's own: `window_value` and its likes hand
+    /// out that proxy to a same-origin accessor.
+    fn note_handed(&self, target: FrameKey) {
         let Some(id) = target.child else { return };
-        if let Some(kept) = self.window_proxies.borrow().get(&id).and_then(|p| p.entries.iter().find(|e| e.key == key)) {
-            kept.handed.set(true);
+        if let Some(kept) = self.window_proxies.borrow().get(&id).and_then(|p| p.entries.iter().find(|e| !e.shielded)) {
+            if !kept.handed.get() {
+                kept.handed.set(true);
+            }
         }
     }
     /// `window.opener` of frame `key`: the window of the opener page's frame that opened it (its
@@ -2257,7 +2259,7 @@ impl FrameHost {
             let realm = opener.realm(target, world.as_deref())?;
             let scope = realm.scope()?;
             let value = pyro_js::Persistent::new(&scope, scope.global().value());
-            opener.note_handed(&proxy_key(&mine_frame), target);
+            opener.note_handed(target);
             return Ok(value.get(s));
         }
         if let Some(proxy) = opener.shielded_proxy(s, &proxy_key(&mine_frame), target) {
@@ -2348,7 +2350,7 @@ impl FrameHost {
             let realm = self.realm(target, None)?;
             let scope = realm.scope()?;
             let value = pyro_js::Persistent::new(&scope, scope.global().value());
-            self.note_handed(&proxy_key(&mine), target);
+            self.note_handed(target);
             return Ok(value.get(s));
         }
         if let Some(proxy) = self.shielded_proxy(s, &proxy_key(&mine), target) {
