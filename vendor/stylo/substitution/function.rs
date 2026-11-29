@@ -46,16 +46,6 @@ pub(crate) struct Frame {
     parameters: RefCell<Vec<Option<Value>>>,
     locals: RefCell<Vec<(Name, Binding)>>,
     resolving: RefCell<Vec<usize>>,
-    /// pyro: set when this invocation is part of a cycle of function calls (an inner call of a
-    /// function still being evaluated closed it): the invocation is invalid however the call that
-    /// closed the cycle was used, a local nothing reads or a default that is never needed
-    /// (css-mixins-1 § 4: a cycle makes every function in it guaranteed-invalid).
-    poisoned: std::cell::Cell<bool>,
-    /// pyro: the parameter whose default is being evaluated, while the parameters are: a default
-    /// sees the parameters before it and never one after it, nor the calling element's namesake
-    /// (css-mixins-1 § 4: a parameter shadows the element's property "whether or not it has been
-    /// resolved yet").
-    param_cursor: std::cell::Cell<Option<usize>>,
 }
 
 fn owned(v: Substitution, source: &VariableValue) -> Value {
@@ -193,13 +183,6 @@ pub(super) fn local_value(
 ) -> Option<Option<Substitution<'static>>> {
     let mut frame = cx.function_frame.clone();
     while let Some(f) = frame {
-        // A default does not see a later parameter: it is guaranteed-invalid, and shadows the
-        // calling element's property of its name.
-        if let (Some(cursor), Some(later)) = (f.param_cursor.get(), f.parameter(name)) {
-            if later > cursor {
-                return Some(None);
-            }
-        }
         let local = f.locals.borrow().iter().position(|(n, _)| n == name);
         let value = if let Some(i) = local {
             f.local(i, name, cx)
@@ -215,24 +198,6 @@ pub(super) fn local_value(
         }));
     }
     None
-}
-
-/// Whether `css` may call a dashed function (`--name(`).
-fn may_call_function(css: &str) -> bool {
-    let bytes = css.as_bytes();
-    let mut from = 0;
-    while let Some(at) = css[from..].find("--") {
-        let name = from + at + 2;
-        let mut end = name;
-        while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'-' | b'_') || bytes[end] >= 0x80) {
-            end += 1;
-        }
-        if end > name && bytes.get(end) == Some(&b'(') {
-            return true;
-        }
-        from = name;
-    }
-    false
 }
 
 /// Whether an unbraced argument's text is a named argument without a value: a dashed identifier
@@ -288,15 +253,6 @@ impl FunctionCall {
         let mut depth = 0;
         while let Some(f) = ancestors {
             if Arc::ptr_eq(&f.rule, &rule) || depth >= 64 {
-                // The invocations from the one that called this one up to the repeated function.
-                let mut cycle = parent.clone();
-                while let Some(member) = cycle {
-                    member.poisoned.set(true);
-                    if Arc::ptr_eq(&member.rule, &rule) {
-                        break;
-                    }
-                    cycle = member.parent.clone();
-                }
                 return Err(());
             }
             ancestors = f.parent.clone();
@@ -315,16 +271,11 @@ impl FunctionCall {
             parameters: RefCell::new(vec![None; rule.parameters.len()]),
             locals: Default::default(),
             resolving: Default::default(),
-            poisoned: std::cell::Cell::new(false),
-            param_cursor: std::cell::Cell::new(None),
             seed: hasher.finish(),
             rule,
             scope_skip,
             parent,
         });
-        // A parameter with no argument and no default makes the call invalid (css-mixins-1 § 4
-        // "evaluate a custom function": the missing argument is guaranteed-invalid).
-        let mut missing_argument = false;
         for (index, param) in frame.rule.parameters.iter().enumerate() {
             let previous_units = std::mem::take(&mut cx.function_units);
             let supplied = self.arguments.get(index)
@@ -338,54 +289,22 @@ impl FunctionCall {
             let binding = match (supplied, &param.default) {
                 (Some(v), _) => Binding::Ready(Some(v)),
                 (None, Some(default)) => Binding::Pending(default.clone()),
-                (None, None) => {
-                    missing_argument |= self.arguments.get(index).is_none();
-                    Binding::Ready(None)
-                }
+                (None, None) => Binding::Ready(None),
             };
             frame.locals.borrow_mut().push((param.name.clone(), binding));
         }
         // The argument rule is cascaded as a set. Every parameter shadows its
         // outer namesake, and defaults can depend on either earlier or later parameters.
         for (index, param) in frame.rule.parameters.iter().enumerate() {
-            frame.param_cursor.set(Some(index));
             let value = frame.local(index, &param.name, cx);
             frame.parameters.borrow_mut()[index] = value;
-        }
-        frame.param_cursor.set(None);
-        if missing_argument {
-            return Err(());
         }
         frame.locals.borrow_mut().clear();
         frame
             .locals
             .borrow_mut()
             .extend(frame.rule.locals.iter().map(|(n, v)| (n.clone(), Binding::Pending(v.clone()))));
-        // A local that calls a function is evaluated whether or not the result reads it: a cycle
-        // of function calls through it invalidates the invocation (css-mixins-1 § 4). Only the
-        // cycle is kept of that evaluation (the bindings, the attr() taint and the units a used
-        // local contributes are recorded when it is used, as before).
-        if frame.rule.locals.iter().any(|(_, value)| may_call_function(&value.css)) {
-            let snapshot = frame.locals.borrow().clone();
-            let (taint, units) = (cx.consulted_attr_taint, cx.function_units);
-            for index in 0..frame.rule.locals.len() {
-                if may_call_function(&frame.rule.locals[index].1.css) {
-                    let name = frame.rule.locals[index].0.clone();
-                    let _ = frame.local(index, &name, cx);
-                }
-            }
-            *frame.locals.borrow_mut() = snapshot;
-            frame.resolving.borrow_mut().clear();
-            cx.consulted_attr_taint = taint;
-            cx.function_units = units;
-            if frame.poisoned.get() {
-                return Err(());
-            }
-        }
         let v = frame.substitute(&result, cx).ok_or(())?;
-        if frame.poisoned.get() {
-            return Err(());
-        }
         let (v, tainted) = frame.typed(None, v, Some(&frame.rule.returns), cx).ok_or(())?;
         cx.function_units |= v.references.flags & ReferenceFlags::NON_CUSTOM;
         Ok(Substitution::from_value(v, tainted))
