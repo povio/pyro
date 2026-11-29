@@ -7,7 +7,8 @@
 // A CryptoKey keeps its internal slots in a private field: type, extractable,
 // the key algorithm (`alg`, plain data), usages and the key material as bytes
 // (secret bytes; PKCS #8 or SPKI DER for EC and RSA keys; the 32 raw bytes
-// for Ed25519, X25519, Ed448 and X448). `cloneKey` copies them for structured clone.
+// for Ed25519, X25519, Ed448 and X448; the 64-byte seed of an ML-KEM private key, the encapsulation key of a
+// public one). `cloneKey` copies them for structured clone.
 ((N) => {
   'use strict';
   const token = Symbol('pyro');
@@ -126,6 +127,7 @@
   // These are valid KeyUsage enum values even when the selected algorithm
   // cannot use them. Its own usage checks run after WebIDL conversion.
   const KEM_USAGES = ['encapsulateKey', 'encapsulateBits', 'decapsulateKey', 'decapsulateBits'];
+  const ALL_USAGES = [...USAGES, ...KEM_USAGES];
   const keyFormat = (v) => {
     const format = toString(v);
     if (!has(FORMATS, format)) throw new TypeErrorC(`The provided value '${format}' is not a valid enum value of type KeyFormat.`);
@@ -143,7 +145,8 @@
     }
     return out;
   };
-  const JWK_MEMBERS = ['alg', 'crv', 'd', 'dp', 'dq', 'e', 'ext', 'k', 'key_ops', 'kty', 'n', 'oth', 'p', 'q', 'qi', 'use', 'x', 'y'];
+  // `priv` and `pub` are the AKP members of RFC 9964 (the Modern Algorithms partial JsonWebKey).
+  const JWK_MEMBERS = ['alg', 'crv', 'd', 'dp', 'dq', 'e', 'ext', 'k', 'key_ops', 'kty', 'n', 'oth', 'p', 'priv', 'pub', 'q', 'qi', 'use', 'x', 'y'];
   const jsonWebKey = (v) => {
     const jwk = { __proto__: null };
     if (v === undefined || v === null) return jwk;
@@ -177,7 +180,11 @@
   const CHACHA = 'ChaCha20-Poly1305';
   const AES = ['AES-CTR', 'AES-CBC', 'AES-GCM', 'AES-KW', 'AES-OCB'];
   const RSA = ['RSASSA-PKCS1-v1_5', 'RSA-PSS', 'RSA-OAEP'];
-  const ASYMMETRIC = [...RSA, 'ECDSA', 'ECDH', 'Ed25519', 'X25519', 'Ed448', 'X448'];
+  // Key encapsulation mechanisms: ML-KEM (FIPS 203). Their keys are "AKP" JWKs and import/export raw-public and raw-seed.
+  const MLKEM = ['ML-KEM-512', 'ML-KEM-768', 'ML-KEM-1024'];
+  const KEMS = [...MLKEM];
+  const isKem = (name) => has(KEMS, name);
+  const ASYMMETRIC = [...RSA, 'ECDSA', 'ECDH', 'Ed25519', 'X25519', 'Ed448', 'X448', ...KEMS];
   const isEdDSA = (name) => name === 'Ed25519' || name === 'Ed448';
   const SHA = ['SHA-1', 'SHA-256', 'SHA-384', 'SHA-512'];
   const KMAC = ['KMAC128', 'KMAC256'];
@@ -201,20 +208,19 @@
     verify: signer,
     digest: { ...map(SHA, ''), ...XOF },
     generateKey: {
-      ...map(RSA, 'RsaHashedKeyGenParams'), ECDSA: 'EcKeyGenParams', ECDH: 'EcKeyGenParams', Ed25519: '', X25519: '', Ed448: '', X448: '',
+      ...map(RSA, 'RsaHashedKeyGenParams'), ECDSA: 'EcKeyGenParams', ECDH: 'EcKeyGenParams', Ed25519: '', X25519: '', Ed448: '', X448: '', ...map(KEMS, ''),
       [CHACHA]: '', ...map(AES, 'AesKeyGenParams'), HMAC: 'HmacKeyGenParams', ...map(KMAC, 'KmacKeyGenParams'),
     },
     deriveBits: { ECDH: 'EcdhKeyDeriveParams', X25519: 'EcdhKeyDeriveParams', X448: 'EcdhKeyDeriveParams', HKDF: 'HkdfParams', PBKDF2: 'Pbkdf2Params' },
     importKey: {
-      ...map(RSA, 'RsaHashedImportParams'), ECDSA: 'EcKeyImportParams', ECDH: 'EcKeyImportParams', Ed25519: '', X25519: '', Ed448: '', X448: '',
+      ...map(RSA, 'RsaHashedImportParams'), ECDSA: 'EcKeyImportParams', ECDH: 'EcKeyImportParams', Ed25519: '', X25519: '', Ed448: '', X448: '', ...map(KEMS, ''),
       [CHACHA]: '', ...map(AES, ''), HMAC: 'HmacImportParams', HKDF: '', PBKDF2: '', ...map(KMAC, 'KmacImportParams'),
     },
     exportKey: map([...ASYMMETRIC, ...AES, CHACHA, 'HMAC', ...KMAC], ''),
     wrapKey: { 'AES-KW': '' },
     unwrapKey: { 'AES-KW': '' },
-    // Key encapsulation: no algorithm of this build supports it (no ML-KEM), so every name is unrecognized.
-    encapsulate: {},
-    decapsulate: {},
+    encapsulate: map(KEMS, ''),
+    decapsulate: map(KEMS, ''),
     'get key length': { [CHACHA]: '', ...map(AES, 'AesDerivedKeyParams'), HMAC: 'HmacImportParams', HKDF: '', PBKDF2: '' },
   };
   const BS = 1, BS_OPT = 2, HASH = 3, ULONG = 4, ULONG_OPT = 5, USHORT = 6, OCTET = 7, OCTET_OPT = 8, STRING = 9, BIGINT = 10, KEY = 11;
@@ -362,7 +368,7 @@
   };
   const canonicalUsages = (usages) => {
     const out = [];
-    for (const usage of USAGES) if (has(usages, usage)) out.push(usage);
+    for (const usage of ALL_USAGES) if (has(usages, usage)) out.push(usage);
     return out;
   };
   const makeKey = (type, extractable, alg, usages, material) => {
@@ -394,12 +400,17 @@
   const asymKind = (name) => {
     if (name === 'ECDSA' || name === 'ECDH') return 'EC';
     if (name === 'Ed25519' || name === 'X25519' || name === 'Ed448' || name === 'X448') return name;
+    if (has(MLKEM, name)) return 'ML-KEM';
     return 'RSA';
   };
+  // The `curve` argument of the natives: the named curve of an EC key, the full name of a KEM key.
+  const asymParam = (name, namedCurve) => namedCurve || (isKem(name) ? name : '');
   const SIGN_KEY = { public: ['verify'], private: ['sign'] };
   const CRYPT_KEY = { public: ['encrypt', 'wrapKey'], private: ['decrypt', 'unwrapKey'] };
   const DERIVE_KEY = { public: [], private: ['deriveKey', 'deriveBits'] };
+  const KEM_KEY = { public: ['encapsulateKey', 'encapsulateBits'], private: ['decapsulateKey', 'decapsulateBits'] };
   const pairUsages = (name) => {
+    if (isKem(name)) return KEM_KEY;
     if (name === 'RSA-OAEP') return CRYPT_KEY;
     if (name === 'ECDH' || name === 'X25519' || name === 'X448') return DERIVE_KEY;
     return SIGN_KEY;
@@ -527,7 +538,14 @@
     const name = normalized.name;
     const kind = asymKind(name);
     const allowed = pairUsages(name);
-    checkUsages(usages, jwk.d !== undefined ? allowed.private : allowed.public);
+    checkUsages(usages, (isKem(name) ? jwk.priv : jwk.d) !== undefined ? allowed.private : allowed.public);
+    if (isKem(name)) {
+      // Modern Algorithms 6.4.5: an AKP key whose `alg` names the parameter set.
+      if (jwk.kty !== 'AKP') throw data("The JWK 'kty' member must be 'AKP'");
+      if (jwk.alg !== name) throw data(`The JWK 'alg' member must be '${name}'`);
+      jwkCommon(jwk, usages, extractable, 'enc');
+      return [jwk.pub, jwk.priv];
+    }
     if (kind === 'EC') {
       if (jwk.kty !== 'EC') throw data("The JWK 'kty' member must be 'EC'");
       if (jwk.crv !== normalized.namedCurve) throw data("The JWK 'crv' member does not match the namedCurve");
@@ -575,9 +593,40 @@
     return makeKey(type, extractable, alg, usages, view(result[1]));
   }
 
+  const KEM_FORMATS = { 'ML-KEM': ['spki', 'pkcs8', 'raw-public', 'raw-seed', 'jwk'] };
+  function importKem(format, keyData, normalized, extractable, usages) {
+    const name = normalized.name;
+    const kind = asymKind(name);
+    let input;
+    if (format === 'jwk') {
+      input = asymJwk(keyData.jwk, normalized, extractable, usages);
+    } else {
+      if (!has(KEM_FORMATS[kind], format)) throw notSupported(`${name} keys cannot be imported as '${format}'`);
+      const priv = format === 'pkcs8' || format === 'raw-seed';
+      checkUsages(usages, priv ? KEM_KEY.private : KEM_KEY.public);
+      input = copy(keyData.buffer);
+    }
+    const result = N.importAsym(kind, name, format, input);
+    return makeKey(result[0], extractable, { name }, usages, view(result[1]));
+  }
+  function exportKem(format, k) {
+    const name = k.alg.name;
+    const kind = asymKind(name);
+    if (!has(KEM_FORMATS[kind], format)) throw notSupported(`${name} keys cannot be exported as '${format}'`);
+    if ((format === 'spki' || format === 'raw-public') && k.type !== 'public') throw access(`Only public keys can be exported as '${format}'`);
+    if ((format === 'pkcs8' || format === 'raw-seed') && k.type !== 'private') throw access(`Only private keys can be exported as '${format}'`);
+    const out = N.exportAsym(kind, name, k.type, format, k.material);
+    if (format !== 'jwk') return out;
+    const jwk = { alg: name, ext: k.extractable, key_ops: [...k.usages], kty: 'AKP' };
+    if (k.type === 'private') jwk.priv = out[1];
+    jwk.pub = out[0];
+    return jwk;
+  }
+
   // Modern Web Crypto names raw formats by key type. Classic symmetric
   // and asymmetric algorithms retain raw as an alias for their existing format.
   function resolveKeyFormat(format, name) {
+    if (isKem(name)) return format;
     if (format === 'raw-secret' && !rawSecretOnly(name) && SECRET_USAGES[name]) return 'raw';
     if (format === 'raw-public' && !SECRET_USAGES[name]) return 'raw';
     return format;
@@ -588,7 +637,8 @@
       throw new TypeErrorC(format === 'jwk' ? 'Key data must be a JsonWebKey for the jwk format' : 'Key data must be a BufferSource for this format');
     }
     format = resolveKeyFormat(format, name);
-    const key = SECRET_USAGES[name] ? importSecret(format, keyData, normalized, extractable, usages) : importAsym(format, keyData, normalized, extractable, usages);
+    const key = SECRET_USAGES[name] ? importSecret(format, keyData, normalized, extractable, usages)
+      : isKem(name) ? importKem(format, keyData, normalized, extractable, usages) : importAsym(format, keyData, normalized, extractable, usages);
     const k = slotsOf(key);
     if ((k.type === 'secret' || k.type === 'private') && k.usages.length === 0) throw syntax('Usages cannot be empty when creating a key.');
     return key;
@@ -609,6 +659,7 @@
       else alg = `A${k.material.length * 8}${name.slice(4)}`;
       return { alg, ext: k.extractable, k: b64urlEncode(k.material), key_ops: [...k.usages], kty: 'oct' };
     }
+    if (isKem(name)) return exportKem(format, k);
     const kind = asymKind(name);
     if (format !== 'raw' && format !== 'pkcs8' && format !== 'spki' && format !== 'jwk') throw notSupported(`${name} keys cannot be exported as '${format}'`);
     if (format === 'raw' && kind === 'RSA') throw notSupported('RSA keys cannot be exported as raw');
@@ -681,7 +732,7 @@
       alg.publicExponent = normalized.publicExponent;
       alg.hash = normalized.hash.name;
     }
-    const pair = N.generateAsym(kind, alg.namedCurve || '', normalized.modulusLength || 0, normalized.publicExponent);
+    const pair = N.generateAsym(kind, asymParam(name, alg.namedCurve), normalized.modulusLength || 0, normalized.publicExponent);
     const privateUsages = usages.filter((u) => has(allowed.private, u));
     if (privateUsages.length === 0) throw syntax('Usages cannot be empty when creating a key.');
     return {
@@ -826,6 +877,8 @@
   // an unavailable key or data argument. Normalization reads the same Web IDL
   // dictionaries as the actual operation.
   function checkSupport(op, algorithm, length) {
+    if (op === 'encapsulateKey' || op === 'encapsulateBits') op = 'encapsulate';
+    if (op === 'decapsulateKey' || op === 'decapsulateBits') op = 'decapsulate';
     if (op === 'getPublicKey') return has(ASYMMETRIC, normalize(algorithm, 'exportKey').name);
     if (!ownDescriptor(REGISTRY, op)) return false;
     let n;
@@ -863,6 +916,17 @@
     }
     return true;
   }
+  function sharedKeySupported(algorithm) {
+    const normalized = normalize(algorithm, 'importKey');
+    const usages = SECRET_USAGES[normalized.name];
+    if (!usages) return false;
+    try {
+      importKeyStep('raw-secret', { buffer: [new ArrayBufferC(32), 0, 32] }, normalized, false, [usages[0]]);
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
   const asAlgorithm = value => isObject(value) ? value : toString(value);
   function supports(operationName, algorithmValue, lengthOrAlgorithm) {
     const op = toString(operationName), algorithm = asAlgorithm(algorithmValue);
@@ -877,6 +941,8 @@
       }
       if (hasAlgorithm && op === 'unwrapKey' && !checkSupport('importKey', other, null)) return false;
       if (hasAlgorithm && op === 'wrapKey' && !checkSupport('exportKey', other, null)) return false;
+      // The shared key is a 256-bit "raw-secret" import: the algorithm must accept 32 bytes that way.
+      if (hasAlgorithm && (op === 'encapsulateKey' || op === 'decapsulateKey') && !sharedKeySupported(other)) return false;
       // "get key length" is an internal operation, never a public operation name.
       return op !== 'get key length' && checkSupport(op, algorithm, length);
     } catch (_) {
@@ -896,41 +962,56 @@
       try { checkUsages(usages, pairUsages(name).public); }
       catch (error) { return N.rejectOnTask(error); }
       const algorithm = k.alg;
-      return N.publicOf(asymKind(name), algorithm.namedCurve || '', k.material, material =>
+      return N.publicOf(asymKind(name), asymParam(name, algorithm.namedCurve), k.material, material =>
         makeKey('public', true, algorithm, usages, view(material)));
     },
-    // The four (en|de)capsulate methods are kept although Pyro implements no KEM algorithm (no ML-KEM): Chrome 158
-    // stable exposes them on SubtleCrypto (and runs ML-KEM-768 through them), so scripts feature-detect on the method.
-    // They validate their arguments like Chrome and reject NotSupportedError for the algorithm: nothing is pretended.
+    // Key encapsulation (Modern Algorithms 3.2.1-3.2.4). The shared key is imported as "raw-secret" with the caller's
+    // algorithm, so its usages, extractability and any HMAC length are checked as by importKey.
     encapsulateKey(args) {
       required(args, 5, 'encapsulateKey');
-      keyArg(args[1], 'parameter 2');
-      toBoolean(args[3]);
-      keyUsages(args[4]);
-      normalize(args[0], 'encapsulate');
-      throw notSupported('Key encapsulation is not supported');
+      const k = keyArg(args[1], 'parameter 2');
+      const extractable = toBoolean(args[3]);
+      const usages = keyUsages(args[4]);
+      const normalized = normalize(args[0], 'encapsulate');
+      const sharedAlgorithm = normalize(args[2], 'importKey');
+      checkKey(k, normalized, 'encapsulateKey');
+      if (k.type !== 'public') throw access('Encapsulation needs a public key');
+      const [ciphertext, shared] = N.kemEncapsulate(k.alg.name, k.material);
+      const sharedKey = importKeyStep('raw-secret', { buffer: [shared, 0, apply(abLength, shared, [])] }, sharedAlgorithm, extractable, usages);
+      return { ciphertext, sharedKey };
     },
     encapsulateBits(args) {
       required(args, 2, 'encapsulateBits');
-      keyArg(args[1], 'parameter 2');
-      normalize(args[0], 'encapsulate');
-      throw notSupported('Key encapsulation is not supported');
+      const k = keyArg(args[1], 'parameter 2');
+      const normalized = normalize(args[0], 'encapsulate');
+      checkKey(k, normalized, 'encapsulateBits');
+      if (k.type !== 'public') throw access('Encapsulation needs a public key');
+      const [ciphertext, sharedKey] = N.kemEncapsulate(k.alg.name, k.material);
+      return { ciphertext, sharedKey };
     },
     decapsulateKey(args) {
       required(args, 6, 'decapsulateKey');
-      keyArg(args[1], 'parameter 2');
-      requireBuffer(args[2], 'parameter 3');
-      toBoolean(args[4]);
-      keyUsages(args[5]);
-      normalize(args[0], 'decapsulate');
-      throw notSupported('Key decapsulation is not supported');
+      const k = keyArg(args[1], 'parameter 2');
+      const source = requireBuffer(args[2], 'parameter 3');
+      const extractable = toBoolean(args[4]);
+      const usages = keyUsages(args[5]);
+      const normalized = normalize(args[0], 'decapsulate');
+      const sharedAlgorithm = normalize(args[3], 'importKey');
+      const ciphertext = copy(source);
+      checkKey(k, normalized, 'decapsulateKey');
+      if (k.type !== 'private') throw access('Decapsulation needs a private key');
+      const shared = N.kemDecapsulate(k.alg.name, k.material, ciphertext);
+      return importKeyStep('raw-secret', { buffer: [shared, 0, apply(abLength, shared, [])] }, sharedAlgorithm, extractable, usages);
     },
     decapsulateBits(args) {
       required(args, 3, 'decapsulateBits');
-      keyArg(args[1], 'parameter 2');
-      requireBuffer(args[2], 'parameter 3');
-      normalize(args[0], 'decapsulate');
-      throw notSupported('Key decapsulation is not supported');
+      const k = keyArg(args[1], 'parameter 2');
+      const source = requireBuffer(args[2], 'parameter 3');
+      const normalized = normalize(args[0], 'decapsulate');
+      const ciphertext = copy(source);
+      checkKey(k, normalized, 'decapsulateBits');
+      if (k.type !== 'private') throw access('Decapsulation needs a private key');
+      return N.kemDecapsulate(k.alg.name, k.material, ciphertext);
     },
     // Reached for the digests crypto.rs does not run itself (SHA-3, cSHAKE, TurboSHAKE, KangarooTwelve) and
     // for names that are none of them, which normalize() rejects.
@@ -1107,7 +1188,7 @@
       if (!isObject(usages) || !(material instanceof Uint8ArrayC)) throw bad();
       const list = [];
       for (let i = 0; i < usages.length; i++) {
-        if (!has(USAGES, usages[i])) throw bad();
+        if (!has(ALL_USAGES, usages[i])) throw bad();
         list.push(usages[i]);
       }
       // Own data properties only: nothing the receiving realm's prototypes add.
