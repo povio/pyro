@@ -506,6 +506,9 @@
   // reads the context's table ('prompt' is 'default'); requestPermission
   // has no user to ask, so it reports that state.
   const notificationPermission = () => {
+    // Notifications API "permission state": a non-secure context never has the permission
+    // ('denied', as Chrome reports; the Notification interface itself stays exposed).
+    if (!native.secure()) return 'denied';
     const state = native.permissionState('notifications');
     return state === 'prompt' ? 'default' : state;
   };

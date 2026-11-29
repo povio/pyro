@@ -2153,8 +2153,9 @@ impl JsClass for WorkerLocation {
         def.getter("hostname", |s, u| Ok(s.string(u.host_str().unwrap_or(""))));
         def.getter("port", |s, u| Ok(s.string(&u.port().map_or(String::new(), |p| p.to_string()))));
         def.getter("pathname", |s, u| Ok(s.string(u.path())));
-        def.getter("search", |s, u| Ok(s.string(&u.query().map_or(String::new(), |q| format!("?{q}")))));
-        def.getter("hash", |s, u| Ok(s.string(&u.fragment().map_or(String::new(), |f| format!("#{f}")))));
+        // URL spec "search"/"hash" getters: a null OR EMPTY query/fragment reads "" (`x.js?` has no `?`).
+        def.getter("search", |s, u| Ok(s.string(&u.query().filter(|q| !q.is_empty()).map_or(String::new(), |q| format!("?{q}")))));
+        def.getter("hash", |s, u| Ok(s.string(&u.fragment().filter(|f| !f.is_empty()).map_or(String::new(), |f| format!("#{f}")))));
     }
 }
 

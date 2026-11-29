@@ -332,7 +332,9 @@ impl Pending {
                     self.schedule(&page, 1);
                 }
             }
-            1 if self.bytes.borrow().is_some() => {
+            // File API "read operation" step 9: `progress` is queued as each chunk is read, so an
+            // empty blob (no chunk) goes from `loadstart` straight to `load`; Chrome does the same.
+            1 if self.total > 0 && self.bytes.borrow().is_some() => {
                 self.reader.fire(&page, "progress", self.total, self.total, true);
                 if self.current(&page) {
                     self.schedule(&page, 2);

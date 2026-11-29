@@ -498,6 +498,12 @@ fn make<'s>(s: &Scope<'s>) -> JsResult<pyro_js::Object<'s>> {
         Ok(s.string(permission_state(&page, &name).as_str()))
     })?;
     native.set_atom("permissionState", state.value())?;
+    // Whether this realm is a secure context (decided natively: page script cannot replace it).
+    let secure = s.function("secure", |s, _, _| {
+        let page = crate::target::page_of(s)?;
+        Ok(s.boolean(crate::secure_context::secure(s, &page)))
+    })?;
+    native.set_atom("secure", secure.value())?;
     // active(): the realm's document is fully active. topLevel(): it is the document of a top-level browsing
     // context (Keyboard Lock only works from one).
     let active = s.function("active", |s, _, _| Ok(s.boolean(crate::target::page_of(s)?.is_fully_active())))?;
