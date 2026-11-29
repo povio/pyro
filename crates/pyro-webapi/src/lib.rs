@@ -306,7 +306,7 @@ pub fn register(engine: &pyro_js::Engine) {
     engine.register::<indexeddb::IdbFactory>();
     opfs::register(engine);
     engine.register::<cache_storage::CacheHandle>();
-    engine.register::<cache_storage::StoredBody>();
+    engine.register::<cache_storage::PutOp>();
     engine.register::<headers::Headers>();
     engine.register::<url::URL>();
     engine.register::<url_pattern::URLPattern>();

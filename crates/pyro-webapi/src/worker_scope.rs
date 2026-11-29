@@ -2273,7 +2273,7 @@ fn register(engine: &Engine, service: bool, shared_worker: bool) -> pyro_js::Cla
     crate::storage_buckets::register(engine);
     crate::opfs::register(engine);
     engine.register::<crate::cache_storage::CacheHandle>();
-    engine.register::<crate::cache_storage::StoredBody>();
+    engine.register::<crate::cache_storage::PutOp>();
     engine.register::<crate::request::Request>();
     engine.register::<WorkerLocation>();
     engine.register::<WorkerNavigator>();

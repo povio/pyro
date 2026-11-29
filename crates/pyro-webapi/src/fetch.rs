@@ -113,7 +113,7 @@ struct Wire {
     scheduled: bool,
     null_body: bool,
     /// A service worker's fetch: an opaque response keeps its bytes (script sees a null body,
-    /// but `respondWith` hands the body on to the page, `Body::read_internal`).
+    /// but `respondWith` hands the body on to the page natively, `Body::read_chunks_native`).
     keep_opaque: bool,
     /// The response is opaque and `keep_opaque` holds its bytes: [`Body::is_null`] is still true.
     opaque: bool,
@@ -182,10 +182,19 @@ pub(crate) struct DocumentReferrer {
 }
 struct Reader {
     realm: WeakRealm,
-    promise: Deferred,
+    sink: ReadSink,
     kind: ReadKind,
     headers: Option<headers::HeadersData>,
 }
+/// Where a pending read's result goes: the promise a script awaits, or native code that keeps the
+/// bytes out of every script-visible value ([`Body::read_chunks_native`]).
+enum ReadSink {
+    Promise(Deferred),
+    Native(NativeDone),
+}
+/// What a native consumer of a body is told once it has arrived: the pieces the network delivered
+/// it in and whether the wire is an opaque response's, or why it failed.
+pub(crate) type NativeDone = Box<dyn for<'a> FnOnce(&Scope<'a>, JsResult<(Vec<Bytes>, bool)>)>;
 #[derive(Clone, Copy)]
 pub(crate) enum ReadKind {
     Text,
@@ -194,12 +203,6 @@ pub(crate) enum ReadKind {
     Bytes,
     Blob,
     FormData,
-    /// The body's pieces as they are, in a `cache_storage::StoredBody`: what
-    /// `cache.put` keeps, without a copy.
-    Chunks,
-    /// An opaque response's bytes, for the service worker that answers a request with it
-    /// (`Body::read_internal`): script never sees them.
-    Internal,
 }
 /// Package fully read bytes using the consuming Request or Response's own
 /// current headers. Clones can share body bytes but have separate header lists.
@@ -993,6 +996,12 @@ pub(crate) fn internal_fetch<'s>(s: &Scope<'s>, dest: pyro_net::csp::RequestDest
     s.function("fetch", move |s, _this, args| fetch_call(s, &args, None, Some(dest)))
 }
 
+/// The realm's `fetch` as a function of the engine's own (`cache.add()` and `addAll()` fetch with
+/// it), which page script cannot replace the way it can the global.
+pub(crate) fn pristine_fetch<'s>(s: &Scope<'s>) -> JsResult<pyro_js::Object<'s>> {
+    s.function("fetch", |s, _this, args| fetch_call(s, &args, None, None))
+}
+
 /// `fetch(input, init)`; `settled`: a call from `fetchBuffered` (see [`settled_fetch_function`]);
 /// `csp_dest`: the destination of an engine-internal request ([`internal_fetch`]), `None` for
 /// page script's.
@@ -1538,7 +1547,7 @@ impl Body {
     ) -> JsResult<Value<'s>> {
         let deferred = s.deferred()?;
         let promise = deferred.promise.get(s);
-        let ready = (self.is_null() && !matches!(kind, ReadKind::Internal | ReadKind::Chunks)) || self.visible_terminal.borrow().is_some();
+        let ready = self.is_null() || self.visible_terminal.borrow().is_some();
         if already_used {
             deferred.reject(s, JsError::Type("Response body has already been consumed".into()).to_value(s))?;
         } else if let Some(error) = self.error(s) {
@@ -1564,9 +1573,49 @@ impl Body {
             deferred.reject(s, JsError::Type("Too many pending body readers".into()).to_value(s))?;
             self.release_consumer();
         } else {
-            self.readers.borrow_mut().push(Reader { realm: s.realm().downgrade(), promise: deferred, kind, headers });
+            self.readers.borrow_mut().push(Reader { realm: s.realm().downgrade(), sink: ReadSink::Promise(deferred), kind, headers });
         }
         Ok(promise)
+    }
+    /// The body's pieces once it has fully arrived, handed to native code only (`done` runs at
+    /// once when it already has, else when the last piece lands): what `cache.put` keeps and what
+    /// a service worker relays of an opaque response. No script-visible value ever holds the
+    /// bytes, so nothing a page replaces (`Promise.prototype.then`, a getter) can read or swap
+    /// them. The caller counted a consumer for this read, released here like any read's.
+    pub(crate) fn read_chunks_native(&self, s: &Scope<'_>, done: NativeDone) {
+        if let Some(error) = self.error(s) {
+            done(s, Err(JsError::thrown(Persistent::new(s, error))));
+            self.release_consumer();
+        } else if self.visible_terminal.borrow().is_some() {
+            self.settle_native(s, done);
+        } else if self.readers.borrow().len() >= 1024 {
+            done(s, Err(JsError::Type("Too many pending body readers".into())));
+            self.release_consumer();
+        } else {
+            self.readers.borrow_mut().push(Reader {
+                realm: s.realm().downgrade(),
+                sink: ReadSink::Native(done),
+                kind: ReadKind::Bytes,
+                headers: None,
+            });
+        }
+    }
+    fn settle_native(&self, s: &Scope<'_>, done: NativeDone) {
+        // An opaque body has no error for script ([`Body::error`]), but a body that broke off is
+        // not one to keep or to relay.
+        let broken = self.visible_terminal.borrow().as_ref().and_then(|r| r.as_ref().err().cloned());
+        if let Some(error) = self.error(s) {
+            done(s, Err(JsError::thrown(Persistent::new(s, error))));
+        } else if let Some(error) = broken {
+            done(s, Err(JsError::Type(error.to_string().into())));
+        } else {
+            let (chunks, opaque) = {
+                let wire = self.wire.lock().unwrap();
+                (wire.chunks.clone(), wire.opaque)
+            };
+            done(s, Ok((chunks, opaque)));
+        }
+        self.release_consumer();
     }
     fn settle(&self, s: &Scope<'_>, deferred: Deferred, kind: ReadKind, headers: Option<&headers::HeadersData>) {
         if let Some(error) = self.error(s) {
@@ -1574,12 +1623,11 @@ impl Body {
             self.release_consumer();
             return;
         }
-        let bytes = if matches!(kind, ReadKind::Chunks) {
-            Vec::new()
-        } else {
+        let bytes = {
             let wire = self.wire.lock().unwrap();
-            // An opaque response's body is empty to script.
-            if wire.opaque && !matches!(kind, ReadKind::Internal) {
+            // An opaque response's body is empty to script: every read that makes a script-visible
+            // value ends here, whatever the Response object says of itself.
+            if wire.opaque {
                 Vec::new()
             } else {
                 let mut bytes = Vec::with_capacity(wire.bytes);
@@ -1590,10 +1638,6 @@ impl Body {
             }
         };
         let result = match kind {
-            ReadKind::Chunks => {
-                let chunks = self.wire.lock().unwrap().chunks.clone();
-                s.wrap::<crate::cache_storage::StoredBody>(chunks, None).map(|o| o.value())
-            }
             ReadKind::Text => Ok(
                 s.string(String::from_utf8_lossy(bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes)).as_ref())
             ),
@@ -1610,7 +1654,7 @@ impl Body {
                     Ok(unsafe { Value::from_raw(s.ctx(), raw) })
                 }
             }
-            ReadKind::ArrayBuffer | ReadKind::Internal => crate::encoding::array_buffer(s, &bytes),
+            ReadKind::ArrayBuffer => crate::encoding::array_buffer(s, &bytes),
             ReadKind::Bytes => crate::encoding::uint8_array(s, &bytes),
             ReadKind::Blob | ReadKind::FormData => package_body(s, kind, bytes, headers),
         };
@@ -1629,7 +1673,10 @@ impl Body {
         for reader in readers {
             if let Some(realm) = reader.realm.upgrade() {
                 if let Ok(s) = realm.scope() {
-                    self.settle(&s, reader.promise, reader.kind, reader.headers.as_ref());
+                    match reader.sink {
+                        ReadSink::Promise(promise) => self.settle(&s, promise, reader.kind, reader.headers.as_ref()),
+                        ReadSink::Native(done) => self.settle_native(&s, done),
+                    }
                     continue;
                 }
             }

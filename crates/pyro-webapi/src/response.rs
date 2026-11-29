@@ -8,7 +8,7 @@ use crate::{
     headers::{Headers, HeadersData},
 };
 use bytes::Bytes;
-use pyro_js::{ClassDef, IdentityKey, JsClass, JsError, JsResult, NoParent, Object, Scope, Value, WeakRealm};
+use pyro_js::{ClassDef, IdentityKey, JsClass, JsError, JsResult, NoParent, Object, Persistent, Scope, Value, WeakRealm};
 use pyro_net::{Credentials, ResponseHead, ResponseKind};
 use std::cell::Cell;
 use std::rc::Rc;
@@ -41,6 +41,8 @@ pub struct ResponseData {
     /// `body` was read: its source holds this Response's body consumer, since
     /// the stream can outlive the Response.
     source_made: Cell<bool>,
+    /// `head.headers` is the list the network gave (not a script's or a cache's).
+    native_headers: bool,
 }
 impl Drop for ResponseData {
     fn drop(&mut self) {
@@ -112,29 +114,12 @@ impl JsClass for Response {
             }
             construct(s, None, Origin::Script, status, status_text, headers, Some(Bytes::from(json)))
         });
-        def.getter("url", |s, d| {
-            // An opaque filtered response has an empty URL list; an opaque-redirect one keeps it.
-            let empty = d.origin != Origin::Network || d.head.kind == ResponseKind::Opaque;
-            Ok(s.string(if empty { "" } else { d.head.url.as_str() }))
-        });
+        def.getter("url", |s, d| Ok(s.string(url_of(d))));
         def.getter("status", |s, d| Ok(s.number(f64::from(status_of(d)))));
-        def.getter("statusText", |s, d| {
-            Ok(s.string(if d.origin == Origin::Error || opaque(d.head.kind) { "" } else { &d.head.status_text }))
-        });
+        def.getter("statusText", |s, d| Ok(s.string(status_text_of(d))));
         def.getter("ok", |s, d| Ok(s.boolean((200..300).contains(&status_of(d)))));
-        def.getter("redirected", |s, d| {
-            Ok(s.boolean(d.origin == Origin::Network && !opaque(d.head.kind) && d.head.redirected))
-        });
-        def.getter("type", |s, d| {
-            Ok(s.string(match (d.origin, d.head.kind) {
-                (Origin::Script, _) => "default",
-                (Origin::Error, _) => "error",
-                (Origin::Network, ResponseKind::Basic) => "basic",
-                (Origin::Network, ResponseKind::Cors) => "cors",
-                (Origin::Network, ResponseKind::Opaque) => "opaque",
-                (Origin::Network, ResponseKind::OpaqueRedirect) => "opaqueredirect",
-            }))
-        });
+        def.getter("redirected", |s, d| Ok(s.boolean(redirected_of(d))));
+        def.getter("type", |s, d| Ok(s.string(type_of(d))));
         def.getter("body", |s, d| body_stream(s, d));
         def.getter("headers", |s, d| hidden(s, d, HEADERS));
         def.getter("bodyUsed", |s, d| Ok(s.boolean(d.used.get() || stream_state(s, d)?.1)));
@@ -195,6 +180,7 @@ impl JsClass for Response {
 /// `response.body`: null, or the one stream this Response hands out (made on
 /// first use over the native body).
 fn body_stream<'s>(s: &Scope<'s>, d: &ResponseData) -> JsResult<Value<'s>> {
+    hide_opaque_body(d);
     if d.body.is_null() {
         return Ok(s.null());
     }
@@ -227,6 +213,44 @@ fn status_of(d: &ResponseData) -> u16 {
         0
     } else {
         d.head.status.as_u16()
+    }
+}
+
+// What script sees of a Response, from its native state. The getters above and everything native
+// that takes a Response (the cache, `respondWith`) read these, never a JS property of the object.
+fn url_of(d: &ResponseData) -> &str {
+    // An opaque filtered response has an empty URL list; an opaque-redirect one keeps it.
+    let empty = d.origin != Origin::Network || d.head.kind == ResponseKind::Opaque;
+    if empty { "" } else { d.head.url.as_str() }
+}
+fn status_text_of(d: &ResponseData) -> &str {
+    if d.origin == Origin::Error || opaque(d.head.kind) { "" } else { &d.head.status_text }
+}
+fn redirected_of(d: &ResponseData) -> bool {
+    d.origin == Origin::Network && !opaque(d.head.kind) && d.head.redirected
+}
+fn type_of(d: &ResponseData) -> &'static str {
+    match (d.origin, d.head.kind) {
+        (Origin::Script, _) => "default",
+        (Origin::Error, _) => "error",
+        (Origin::Network, ResponseKind::Basic) => "basic",
+        (Origin::Network, ResponseKind::Cors) => "cors",
+        (Origin::Network, ResponseKind::Opaque) => "opaque",
+        (Origin::Network, ResponseKind::OpaqueRedirect) => "opaqueredirect",
+    }
+}
+/// The response is a filtered opaque (or opaque-redirect) one: no script in any realm reads its
+/// body, status, headers or URL.
+fn hides_body(d: &ResponseData) -> bool {
+    d.origin == Origin::Network && opaque(d.head.kind)
+}
+/// Makes the body of an opaque response unreadable to script before any read that could hand
+/// its bytes to a script-visible value (`text()`, `arrayBuffer()`, `body`, ...): the wire's own
+/// flag is set when the head arrives, this keeps it consistent with the response's native type
+/// at the one place those reads start.
+fn hide_opaque_body(d: &ResponseData) {
+    if hides_body(d) {
+        d.body.mark_opaque();
     }
 }
 
@@ -328,6 +352,7 @@ fn wrap_script<'s>(
         credentials: Credentials::SameOrigin,
         script_stream: Cell::new(false),
         source_made: Cell::new(false),
+        native_headers: false,
     };
     let wrapper = match new_target {
         Some(nt) => s.wrap_new::<Response>(data, nt, Some(id))?,
@@ -390,6 +415,9 @@ fn stream_state(s: &Scope<'_>, data: &ResponseData) -> JsResult<(bool, bool)> {
     ))
 }
 fn consume<'s>(s: &Scope<'s>, data: &ResponseData, kind: ReadKind) -> JsResult<Value<'s>> {
+    // Every read here gives script a value; the cache's and `respondWith`'s hand-off does not come
+    // through it (`read_for_cache`, `read_opaque_for_relay`).
+    hide_opaque_body(data);
     let (locked, disturbed) = stream_state(s, data)?;
     if locked || disturbed {
         let deferred = s.deferred()?;
@@ -411,7 +439,7 @@ fn consume<'s>(s: &Scope<'s>, data: &ResponseData, kind: ReadKind) -> JsResult<V
             ReadKind::Text => "text",
             ReadKind::Json => "json",
             // A script's stream has no pieces to share: its bytes, in a buffer.
-            ReadKind::ArrayBuffer | ReadKind::Chunks | ReadKind::Internal => "arrayBuffer",
+            ReadKind::ArrayBuffer => "arrayBuffer",
             ReadKind::Bytes => "bytes",
         };
         data.used.set(true);
@@ -428,8 +456,7 @@ fn consume<'s>(s: &Scope<'s>, data: &ResponseData, kind: ReadKind) -> JsResult<V
         let args = [hidden(s, data, STREAM)?, s.string(name), package];
         return crate::streams::helper(s, &page, "consume", &args);
     }
-    let null = if matches!(kind, ReadKind::Chunks) { data.body.no_bytes() } else { data.body.is_null() };
-    let used = if null { false } else { data.used.replace(true) };
+    let used = if data.body.is_null() { false } else { data.used.replace(true) };
     data.body.read(s, kind, used, headers)
 }
 pub(crate) fn wrap<'s>(
@@ -451,6 +478,7 @@ pub(crate) fn wrap<'s>(
         credentials,
         script_stream: Cell::new(false),
         source_made: Cell::new(false),
+        native_headers: true,
     };
     let wrapper = s.wrap::<Response>(data, Some(id))?;
     let headers = s.wrap::<Headers>(filtered_headers(head, credentials), None)?;
@@ -461,30 +489,225 @@ pub(crate) fn wrap<'s>(
     Ok(wrapper.value())
 }
 
-/// Reads `response`'s body for `cache.put` (`cache_storage`): a promise of a
-/// `StoredBody` holding the pieces the network delivered (an ArrayBuffer for a
-/// script's stream), or null for a null body. Marks the body used, as
-/// `arrayBuffer()` does.
-pub(crate) fn read_for_cache<'s>(s: &Scope<'s>, response: Value<'_>) -> JsResult<Value<'s>> {
-    let data = s.unwrap::<Response>(response).ok_or_else(|| JsError::Type("Illegal invocation".into()))?;
-    // An opaque response's bytes are kept (a service worker's fetch): the cache stores them too.
-    if !data.script_stream.get() && data.body.no_bytes() {
-        return Ok(s.null());
+/// What a native consumer is told of a Response's body: its pieces as the network delivered them
+/// (`None`: a null body), or why it cannot be had.
+pub(crate) type ChunksDone = Box<dyn for<'a> FnOnce(&Scope<'a>, JsResult<Option<Vec<Bytes>>>)>;
+
+/// What `cache.put()` / `add()` keep of a Response, all of it from the Response's native state:
+/// type, URL, status, status text, header list, redirected flag, the `Cross-Origin-Resource-Policy`
+/// a filtered response hides, and whether its body was used.
+pub(crate) struct Snapshot {
+    pub kind: &'static str,
+    pub url: String,
+    pub status: u16,
+    pub status_text: String,
+    pub headers: Vec<(String, String)>,
+    pub redirected: bool,
+    pub corp: Option<String>,
+    pub body_used: bool,
+    /// What "Cache.put" looks at: the status and `Vary` of the response as the network gave it, for a
+    /// cors response (whose filtered headers hide a `Vary: *`); an opaque response's are the status 0
+    /// and no headers it shows, so one with `Vary: *` or a 206 is stored (WPT cache-put, which Chrome
+    /// passes: "Cache.put with a VARY:* opaque response should not reject", "... opaque-filtered HTTP
+    /// 206 response").
+    pub inner_status: u16,
+    pub inner_vary_all: bool,
+}
+impl Snapshot {
+    pub(crate) fn ok(&self) -> bool {
+        (200..300).contains(&self.status)
     }
-    consume(s, &data, ReadKind::Chunks)
+}
+
+/// Whether a `Vary` header among `values` names `*`.
+fn vary_names_all<'a>(values: impl Iterator<Item = &'a str>) -> bool {
+    values.flat_map(|v| v.split(',')).any(|v| v.trim() == "*")
+}
+
+/// A genuine Response's [`Snapshot`]; `None` for anything else (a Proxy, a plain object, a value
+/// with a forged prototype).
+pub(crate) fn snapshot(s: &Scope<'_>, response: Value<'_>) -> Option<Snapshot> {
+    let d = s.unwrap::<Response>(response)?;
+    // A header list that cannot be read is not an empty one: no Snapshot.
+    let headers = hidden(s, &d, HEADERS).ok().and_then(|v| s.unwrap::<Headers>(v).map(|h| h.pairs()))?;
+    let (inner_status, inner_vary_all) = if d.origin == Origin::Network && !opaque(d.head.kind) {
+        (
+            d.head.status.as_u16(),
+            vary_names_all(d.head.headers.get_all("vary").iter().filter_map(|v| v.to_str().ok())),
+        )
+    } else {
+        (
+            status_of(&d),
+            vary_names_all(headers.iter().filter(|(n, _)| n.eq_ignore_ascii_case("vary")).map(|(_, v)| v.as_str())),
+        )
+    };
+    Some(Snapshot {
+        inner_status,
+        inner_vary_all,
+        kind: type_of(&d),
+        url: url_of(&d).to_owned(),
+        status: status_of(&d),
+        status_text: status_text_of(&d).to_owned(),
+        headers,
+        redirected: redirected_of(&d),
+        corp: corp_header(response, s),
+        body_used: d.used.get() || stream_state(s, &d).map(|(_, disturbed)| disturbed).unwrap_or(false),
+    })
+}
+
+/// What `respondWith` answers the client with, from the Response's native state.
+pub(crate) struct RespondInfo {
+    pub kind: ResponseKind,
+    pub status: u16,
+    pub status_text: String,
+    pub headers: Vec<(String, String)>,
+    pub url: String,
+    /// The `Cross-Origin-Resource-Policy` and URL a network response arrived with ([`network_source`]).
+    pub source: Option<(Option<String>, String)>,
+    /// An opaque response whose bytes the worker's fetch kept: only [`read_opaque_for_relay`]
+    /// answers with it, never a body script streams.
+    pub opaque_with_bytes: bool,
+    /// A network response that followed a redirect (its URL list has more than one entry).
+    pub redirected: bool,
+    /// The header list a navigation judges (X-Frame-Options, CSP, COOP, COEP, sandbox): for a response
+    /// that came from the network the internal response's, as the network gave it (Fetch: a filtered
+    /// response's checks look at its internal response, and Chrome's answer to a navigation does:
+    /// a cors response with `X-Frame-Options: DENY` does not load in a frame), without `Set-Cookie`,
+    /// which the worker's own fetch applied already. `None` for a response a script made or a cache
+    /// returned (it has no other list than `headers`).
+    pub internal_headers: Option<Vec<(String, String)>>,
+    /// The MIME type and charset the network decided for the internal response (a response with two
+    /// `Content-Type` lines has one of them, not the two joined): what the navigation's document is.
+    pub internal_mime: Option<(String, Option<String>)>,
+}
+
+/// "ok", "not-response", "error" (a network error) or "used" (its body was used): Service Worker
+/// "handle fetch" steps for the value `respondWith` was given.
+pub(crate) fn respond_check(s: &Scope<'_>, value: Value<'_>) -> &'static str {
+    let Some(d) = s.unwrap::<Response>(value) else { return "not-response" };
+    if d.origin == Origin::Error {
+        "error"
+    } else if d.used.get() || stream_state(s, &d).map(|(_, disturbed)| disturbed).unwrap_or(false) {
+        "used"
+    } else {
+        "ok"
+    }
+}
+
+/// The head `respondWith` gives the client for a genuine Response; `None` for anything else. An
+/// opaque-redirect response's own redirect status and headers stand in for what script sees.
+pub(crate) fn respond_info(s: &Scope<'_>, response: Value<'_>) -> Option<RespondInfo> {
+    let d = s.unwrap::<Response>(response)?;
+    let headers = hidden(s, &d, HEADERS).ok().and_then(|v| s.unwrap::<Headers>(v).map(|h| h.pairs()))?;
+    let mut info = RespondInfo {
+        kind: d.head.kind,
+        status: status_of(&d),
+        status_text: status_text_of(&d).to_owned(),
+        headers,
+        url: url_of(&d).to_owned(),
+        source: network_source(response, s),
+        opaque_with_bytes: d.origin == Origin::Network && d.head.kind == ResponseKind::Opaque && !d.body.no_bytes(),
+        redirected: redirected_of(&d),
+        internal_mime: d.native_headers.then(|| (d.head.mime.clone(), d.head.charset.clone())),
+        internal_headers: d.native_headers.then(|| {
+            d.head
+                .headers
+                .iter()
+                .filter(|(name, _)| !matches!(name.as_str(), "set-cookie" | "set-cookie2"))
+                .map(|(name, value)| (name.as_str().to_owned(), value.as_bytes().iter().map(|b| char::from(*b)).collect()))
+                .collect()
+        }),
+    };
+    if let Some((status, headers)) = internal_head(s, response) {
+        info.status = status;
+        info.headers = headers;
+    }
+    Some(info)
+}
+
+/// Reads `response`'s body for `cache.put` / `add` (`cache_storage`) into native code: `done` gets
+/// the pieces the network delivered it in (an ArrayBuffer's for a script's stream), `None` for a
+/// null body. Marks the body used, as `arrayBuffer()` does. An opaque response's bytes (a service
+/// worker's fetch keeps them) go to `done` and nowhere else: no script-visible value holds them.
+pub(crate) fn read_for_cache(s: &Scope<'_>, response: Value<'_>, done: ChunksDone) -> JsResult<()> {
+    let data = s.unwrap::<Response>(response).ok_or_else(|| JsError::Type("Illegal invocation".into()))?;
+    if data.script_stream.get() {
+        // Its own bytes, from its own stream: they go through a script promise.
+        let promise = consume(s, &data, ReadKind::ArrayBuffer)?;
+        let (ok, failed) = shared_done(done);
+        return s.then(
+            promise,
+            move |s, value| {
+                let bytes = crate::encoding::buffer_source_bytes(s, value).ok().flatten().unwrap_or_default();
+                ok(s, Ok(Some(vec![Bytes::from(bytes)])));
+            },
+            move |s, error| failed(s, Err(JsError::thrown(Persistent::new(s, error)))),
+        );
+    }
+    if data.body.no_bytes() {
+        done(s, Ok(None));
+        return Ok(());
+    }
+    let (locked, disturbed) = stream_state(s, &data)?;
+    if locked || disturbed || data.used.replace(true) {
+        done(s, Err(JsError::Type("Response body has already been consumed".into())));
+        return Ok(());
+    }
+    // The wire keeps opaque bytes only for an opaque response: bytes of any other response never
+    // come out of an opaque wire, and an opaque response's never go on as another's.
+    let opaque_response = hides_body(&data);
+    data.body.read_chunks_native(
+        s,
+        Box::new(move |s, result| match result {
+            Ok((_, opaque_wire)) if opaque_wire != opaque_response => {
+                done(s, Err(JsError::Type("The response's body does not belong to its type".into())));
+            }
+            Ok((chunks, _)) => done(s, Ok(Some(chunks))),
+            Err(error) => done(s, Err(error)),
+        }),
+    );
+    Ok(())
 }
 
 /// The bytes of an opaque response a service worker's fetch made, for `respondWith` to hand on to
-/// the page (script sees a null body): a promise of an ArrayBuffer once the body has arrived;
-/// `undefined` for any other Response.
-pub(crate) fn read_internal<'s>(s: &Scope<'s>, response: Value<'_>) -> JsResult<Value<'s>> {
-    let Some(data) = s.unwrap::<Response>(response) else { return Ok(s.undefined()) };
-    if data.origin != Origin::Network || data.head.kind != ResponseKind::Opaque {
-        return Ok(s.undefined());
+/// the page (script sees a null body): `done` gets them natively once the body has arrived.
+/// `false` (and `done` unused) for any response that is not an opaque network one.
+pub(crate) fn read_opaque_for_relay(s: &Scope<'_>, response: Value<'_>, done: ChunksDone) -> bool {
+    let Some(data) = s.unwrap::<Response>(response) else { return false };
+    // No retained bytes (a body-less opaque response): the ordinary path answers head and end.
+    if data.origin != Origin::Network || data.head.kind != ResponseKind::Opaque || data.body.no_bytes() {
+        return false;
     }
     // `read` ends with the release of a consumer; this read is not the Response's own.
     data.body.add_consumer();
-    data.body.read(s, ReadKind::Internal, false, None)
+    data.body.read_chunks_native(
+        s,
+        Box::new(move |s, result| match result {
+            Ok((chunks, true)) => done(s, Ok(Some(chunks))),
+            Ok((_, false)) => done(s, Err(JsError::Type("The response's body does not belong to its type".into()))),
+            Err(error) => done(s, Err(error)),
+        }),
+    );
+    true
+}
+
+/// `done` for two reactions of which only one runs.
+fn shared_done(done: ChunksDone) -> (ChunksDone, ChunksDone) {
+    let cell = Rc::new(std::cell::RefCell::new(Some(done)));
+    let other = cell.clone();
+    let first: ChunksDone = Box::new(move |s, result| {
+        let taken = cell.borrow_mut().take();
+        if let Some(done) = taken {
+            done(s, result);
+        }
+    });
+    let second: ChunksDone = Box::new(move |s, result| {
+        let taken = other.borrow_mut().take();
+        if let Some(done) = taken {
+            done(s, result);
+        }
+    });
+    (first, second)
 }
 
 /// The checks WebAssembly's "compile a potential WebAssembly response" makes of `response`
