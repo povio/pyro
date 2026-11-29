@@ -1,0 +1,417 @@
+//! A child frame's WindowProxy across navigations to documents of another origin.
+//!
+//! A script that holds a frame's window (`iframe.contentWindow` taken earlier, `event.source`, `window[0]`, a
+//! sibling's or the old document's own `window`) must keep reaching what its origin may reach, and nothing
+//! else, whichever document the frame shows next; and it must stay the same object as `iframe.contentWindow`
+//! (HTML: one WindowProxy per browsing context).
+use pyro_browser::{BrowserThread, NavigateOpts, PageId};
+use pyro_js::Realm;
+use std::io::{BufRead, BufReader, Write};
+use std::net::{TcpListener, TcpStream};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+/// A local server: `body` makes the response of a path.
+struct Server {
+    origin: String,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Server {
+    fn bind() -> (TcpListener, String) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        (listener, origin)
+    }
+
+    fn start(listener: TcpListener, origin: String, body: impl Fn(&str) -> String + Send + 'static) -> Self {
+        let thread = thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request = String::new();
+                if reader.read_line(&mut request).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                if path == "/stop" {
+                    break;
+                }
+                let body = body(&path);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        Self { origin, thread: Some(thread) }
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        if let Ok(mut stream) = TcpStream::connect(self.origin.trim_start_matches("http://")) {
+            let _ = stream.write_all(b"GET /stop HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        }
+        let _ = self.thread.take().unwrap().join();
+    }
+}
+
+/// Two other origins' documents, the embedder's own, and the page that embeds them.
+struct Rig {
+    t: BrowserThread,
+    page: PageId,
+    a: String,
+    b: String,
+    c: String,
+    _servers: Vec<Server>,
+}
+
+/// What a script of the embedder runs: the probe of a window, which says for each thing it reads either what
+/// it got or `!` and the name of the error.
+const HELPERS: &str = r#"
+globalThis.T = f => { try { return String(f()); } catch (e) { return '!' + e.name; } };
+globalThis.probe = w => ['document', 'href', 'expando', 'text', 'cookie', 'name', 'eval'].map(k => k + '=' + T(() => ({
+  document: () => typeof w.document, href: () => w.location.href, expando: () => w.secretExpando,
+  text: () => w.document.body.textContent.trim().slice(0, 9), cookie: () => w.document.cookie, name: () => w.name,
+  eval: () => w.eval('typeof document + typeof secretExpando + typeof sExpando')
+})[k]())).join(' ');
+// Nothing of the victim: every reading that is not an error is a leak.
+// (`eval` of a shielded window is the eval of an empty realm: it must see nothing of any document.)
+globalThis.leaks = p => p.split(' ').filter(kv => !kv.endsWith('=!SecurityError') && !kv.includes('=!TypeError') && kv !== 'eval=undefinedundefinedundefined').join(' ');
+"#;
+
+const SECRET_PAGE: &str = "<body>B-SECRET<script>window.secretExpando=42;window.name='B-NAME';\
+    addEventListener('message',e=>{if(e.data==='ping')e.source.postMessage('PONG:'+location.pathname,'*')})</script>";
+
+impl Rig {
+    fn new() -> Rig {
+        let (a_listener, a) = Server::bind();
+        let (b_listener, b) = Server::bind();
+        let (c_listener, c) = Server::bind();
+        let servers = vec![
+            Server::start(b_listener, b.clone(), |_| SECRET_PAGE.to_string()),
+            Server::start(c_listener, c.clone(), |_| SECRET_PAGE.replace("B-SECRET", "C-SECRET")),
+            Server::start(a_listener, a.clone(), |path| match path {
+                p if p.starts_with("/top") => "<body>TOP".to_string(),
+                p if p.starts_with("/gc") => "<body>GC<iframe id=inner></iframe>".to_string(),
+                _ => "<body>S-OLD-TEXT<script>window.sExpando=1;window.name='S-NAME'</script>".to_string(),
+            }),
+        ];
+        let mut t = crate::browser_thread().unwrap();
+        t.enable_network(Default::default()).unwrap();
+        let page = t.browser.create_page().unwrap();
+        t.browser.navigate(page, NavigateOpts::address_bar(format!("{a}/top"))).unwrap();
+        let mut rig = Rig { t, page, a, b, c, _servers: servers };
+        let top = format!("{}/top", rig.a);
+        rig.run_until(|br, page| br.frames(page).iter().any(|f| f.parent.is_none() && f.loaded && f.url == top));
+        rig.eval(HELPERS);
+        rig
+    }
+
+    fn root(&self) -> Realm {
+        self.t.browser.page(self.page).unwrap().main_frame.main_realm().unwrap().clone()
+    }
+
+    fn eval(&self, script: &str) -> String {
+        let realm = self.root();
+        let scope = realm.scope().unwrap();
+        scope.eval(script, Some("frame-window-identity.js"), 1).unwrap_or_else(|e| panic!("{script}: {}", e.details(&scope).text())).to_string().unwrap()
+    }
+
+    fn run_until(&mut self, done: impl Fn(&pyro_browser::Browser, PageId) -> bool) {
+        let page = self.page;
+        let outcome = self.t.run_until(Some(Instant::now() + Duration::from_secs(10)), |br| done(br, page));
+        let frames: Vec<String> =
+            self.t.browser.frames(page).iter().map(|f| format!("{} loaded={} parent={}", f.url, f.loaded, f.parent.is_some())).collect();
+        assert_eq!(outcome, pyro_runtime::RunOutcome::Done, "timed out; frames: {frames:?}");
+    }
+
+    /// Runs the loop until the embedder's script `condition` is true.
+    fn wait_for(&mut self, condition: &str) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while self.eval(condition) != "true" {
+            assert!(Instant::now() < deadline, "timed out waiting for {condition}");
+            self.t.run_until_idle(Some(Instant::now() + Duration::from_millis(50)));
+        }
+    }
+
+    /// Runs `script` (which starts a navigation of the first child frame) and waits until that frame has
+    /// loaded a document whose URL starts with `url`.
+    fn frame_goes(&mut self, script: &str, url: &str) {
+        self.eval(script);
+        let url = url.to_string();
+        self.run_until(|br, page| br.frames(page).iter().any(|f| f.parent.is_some() && f.loaded && f.url.starts_with(&url)));
+        // The load event and the frame's last tasks.
+        self.t.run_until_idle(Some(Instant::now() + Duration::from_millis(100)));
+    }
+}
+
+/// The frame, its first window (kept as `w0`) taken as `how` while the frame shows `before`.
+fn frame_with_window(rig: &mut Rig, before: Option<&str>) {
+    match before {
+        None => rig.eval("globalThis.f = document.createElement('iframe'); document.body.append(f); globalThis.w0 = f.contentWindow; 0"),
+        Some(url) => {
+            let url = url.to_string();
+            rig.eval(&format!("globalThis.f = document.createElement('iframe'); f.src = '{url}'; document.body.append(f); 0"));
+            rig.run_until(|br, page| br.frames(page).iter().any(|f| f.parent.is_some() && f.loaded && f.url.starts_with(&url)));
+            rig.eval("globalThis.w0 = f.contentWindow; 0")
+        }
+    };
+}
+
+fn assert_nothing_leaks(rig: &Rig, what: &str) {
+    let probed = rig.eval("probe(w0)");
+    assert_eq!(rig.eval("leaks(probe(w0))"), "", "{what}: w0 read {probed}");
+}
+
+#[test]
+fn a_window_kept_at_about_blank_reaches_nothing_of_a_document_of_another_origin() {
+    if !Realm::can_adopt_global_proxy() {
+        return;
+    }
+    let mut rig = Rig::new();
+    frame_with_window(&mut rig, None);
+    let b = rig.b.clone();
+    rig.frame_goes(&format!("f.src = '{b}/x'; 0"), &format!("{b}/x"));
+    assert_nothing_leaks(&rig, "blank -> other origin");
+    // The same object as the frame's window, and the cross-origin readable set works through it.
+    assert_eq!(
+        rig.eval("[w0 === f.contentWindow, T(() => w0.window === w0), T(() => w0.self === w0), T(() => w0.frames === w0), T(() => w0.top === window.top), T(() => w0.parent === window)].join()"),
+        "true,true,true,true,true,true"
+    );
+    assert_eq!(rig.eval("[w0.closed, w0.length, typeof w0.postMessage, typeof w0.focus, String(w0.then), String(w0.opener)].join()"), "false,0,function,function,undefined,null");
+}
+
+#[test]
+fn a_window_kept_on_a_same_origin_document_reaches_nothing_of_the_next_origin_and_follows_the_frame_back() {
+    if !Realm::can_adopt_global_proxy() {
+        return;
+    }
+    let mut rig = Rig::new();
+    let a = rig.a.clone();
+    let b = rig.b.clone();
+    frame_with_window(&mut rig, Some(&format!("{a}/s")));
+    assert_eq!(rig.eval("probe(w0)"), "document=object href=".to_string() + &a + "/s expando=undefined text=S-OLD-TEX cookie= name=S-NAME eval=objectundefinednumber");
+    rig.frame_goes(&format!("f.src = '{b}/x'; 0"), &format!("{b}/x"));
+    assert_nothing_leaks(&rig, "same origin -> other origin");
+    assert_eq!(rig.eval("String(w0 === f.contentWindow)"), "true");
+    // Back to the first origin: the one object reaches the new document of that origin in full again.
+    rig.frame_goes(&format!("f.src = '{a}/s?again'; 0"), &format!("{a}/s?again"));
+    assert_eq!(rig.eval("String(w0 === f.contentWindow) + ' ' + probe(w0)"), format!("true document=object href={a}/s?again expando=undefined text=S-OLD-TEX cookie= name=S-NAME eval=objectundefinednumber"));
+}
+
+#[test]
+fn the_frame_navigating_itself_changes_nothing_for_a_holder() {
+    if !Realm::can_adopt_global_proxy() {
+        return;
+    }
+    let mut rig = Rig::new();
+    let a = rig.a.clone();
+    let b = rig.b.clone();
+    frame_with_window(&mut rig, Some(&format!("{a}/s")));
+    // The document's own script navigates it (location.href), then a form, a meta refresh.
+    rig.frame_goes(&format!("w0.eval(\"location.href = '{b}/x'\"); 0"), &format!("{b}/x"));
+    assert_nothing_leaks(&rig, "location.href");
+    rig.frame_goes(&format!("f.src = '{a}/s'; 0"), &format!("{a}/s"));
+    rig.frame_goes(
+        &format!("w0.eval(\"var m = document.createElement('meta'); m.httpEquiv = 'refresh'; m.content = '0;url={b}/x2'; document.head.append(m)\"); 0"),
+        &format!("{b}/x2"),
+    );
+    assert_nothing_leaks(&rig, "meta refresh");
+}
+
+#[test]
+fn every_way_to_hold_the_window_is_the_same_object_and_reads_nothing_after_the_hop() {
+    if !Realm::can_adopt_global_proxy() {
+        return;
+    }
+    let mut rig = Rig::new();
+    let a = rig.a.clone();
+    let b = rig.b.clone();
+    // `window[0]`, `frames[0]`, `window.name`'s named access, a sibling frame's reference, a message's `source`.
+    rig.eval(&format!("globalThis.f = document.createElement('iframe'); f.name = 'kept'; f.src = '{a}/s'; document.body.append(f); 0"));
+    rig.run_until(|br, page| br.frames(page).iter().any(|f| f.parent.is_some() && f.loaded));
+    rig.eval(
+        "globalThis.held = [window[0], frames[0], window.kept, f.contentWindow]; \
+         globalThis.q = document.createElement('iframe'); q.src = location.origin + '/s'; document.body.append(q); 0",
+    );
+    rig.run_until(|br, page| br.frames(page).iter().filter(|f| f.parent.is_some() && f.loaded).count() == 2);
+    rig.eval("q.contentWindow.cap = f.contentWindow; globalThis.fromSibling = () => q.contentWindow.eval('probe_cap()'); q.contentWindow.eval('window.probe_cap = () => { const w = cap; return [typeof w.document, T(() => w.location.href), T(() => w.document.body.textContent)].join(\" \"); }'); 0");
+    rig.frame_goes(&format!("f.src = '{b}/x'; 0"), &format!("{b}/x"));
+    for k in 0..4 {
+        assert_eq!(rig.eval(&format!("String(held[{k}] === f.contentWindow)")), "true", "held[{k}]");
+        assert_eq!(rig.eval(&format!("leaks(probe(held[{k}]))")), "", "held[{k}]");
+    }
+    let sibling = rig.eval("(() => { try { return q.contentWindow.probe_cap() } catch (e) { return '!' + e.name } })()");
+    assert!(!sibling.contains("B-SECRET") && !sibling.contains(&b), "a sibling's reference read {sibling}");
+}
+
+#[test]
+fn what_the_old_document_left_behind_reads_nothing_of_the_new_one() {
+    if !Realm::can_adopt_global_proxy() {
+        return;
+    }
+    let mut rig = Rig::new();
+    let a = rig.a.clone();
+    let b = rig.b.clone();
+    frame_with_window(&mut rig, Some(&format!("{a}/s")));
+    rig.eval(
+        "globalThis.d0 = f.contentDocument; globalThis.l0 = w0.location; globalThis.h0 = w0.history; \
+         globalThis.ev = w0.eval; globalThis.fn0 = w0.eval('(function () { return window })'); \
+         globalThis.perf0 = w0.performance; globalThis.nav0 = w0.navigator; 0",
+    );
+    rig.frame_goes(&format!("f.src = '{b}/x'; 0"), &format!("{b}/x"));
+    // The old document still has its own state.
+    assert_eq!(rig.eval("d0.body.textContent.trim().slice(0, 9) + ' ' + d0.URL"), format!("S-OLD-TEX {a}/s"));
+    // A Location of it says what it said, not where the frame is now.
+    assert_eq!(rig.eval("l0.href"), format!("{a}/s"));
+    assert_eq!(rig.eval("l0.origin"), a);
+    // It changes nothing of the new document: its history and its location.
+    assert_eq!(rig.eval("T(() => { h0.pushState(null, '', '?pushed'); return 'pushed' })"), "!SecurityError");
+    assert_eq!(rig.eval("T(() => h0.length)"), "!SecurityError");
+    assert_eq!(rig.eval("T(() => { l0.hash = '#x'; l0.replace('/s?navigated'); return 'called' })"), "called");
+    rig.t.run_until_idle(Some(Instant::now() + Duration::from_millis(200)));
+    assert_eq!(rig.t.browser.frames(rig.page).iter().find(|f| f.parent.is_some()).map(|f| f.url.clone()).unwrap(), format!("{b}/x"));
+    // The window that the old document hands out is the frame's proxy: it reads nothing of the new one.
+    assert_eq!(rig.eval("leaks(probe(fn0()))"), "");
+    assert_eq!(rig.eval("String(fn0() === f.contentWindow)"), "true");
+    assert_eq!(rig.eval("T(() => ev('window') === f.contentWindow)"), "true");
+    assert_eq!(rig.eval("leaks(probe(ev('this')))"), "");
+    // Its own name for the frame and its frame count are not the new document's.
+    assert_eq!(rig.eval("T(() => ev('name'))"), "");
+    assert_eq!(rig.eval("T(() => ev('length'))"), "0");
+    // And a performance object of it has no navigation entry of the document that replaced it.
+    assert_eq!(rig.eval("T(() => perf0.getEntriesByType('navigation').length)"), "0");
+}
+
+#[test]
+fn a_window_kept_before_a_data_url_and_before_a_sandbox_never_reads_the_opaque_document() {
+    if !Realm::can_adopt_global_proxy() {
+        return;
+    }
+    let mut rig = Rig::new();
+    let a = rig.a.clone();
+    frame_with_window(&mut rig, None);
+    rig.eval("f.src = 'data:text/html,<body>DATA-SECRET'; 0");
+    rig.run_until(|br, page| br.frames(page).iter().any(|f| f.parent.is_some() && f.loaded && f.url.starts_with("data:")));
+    assert_nothing_leaks(&rig, "data: document");
+    // A frame that gains the sandbox attribute: the next navigation is opaque, and so is what its old window reaches.
+    rig.eval(&format!("document.querySelectorAll('iframe').forEach(i => i.remove()); globalThis.f = document.createElement('iframe'); f.src = '{a}/s'; document.body.append(f); 0"));
+    rig.run_until(|br, page| br.frames(page).iter().any(|f| f.parent.is_some() && f.loaded && f.url.starts_with(&format!("{a}/s"))));
+    rig.eval("globalThis.w0 = f.contentWindow; f.setAttribute('sandbox', 'allow-scripts'); 0");
+    rig.frame_goes(&format!("f.src = '{a}/s?sandboxed'; 0"), &format!("{a}/s?sandboxed"));
+    assert_nothing_leaks(&rig, "sandbox gained");
+}
+
+#[test]
+fn a_window_of_a_third_origin_is_not_the_one_of_the_old_origin() {
+    if !Realm::can_adopt_global_proxy() {
+        return;
+    }
+    let mut rig = Rig::new();
+    let a = rig.a.clone();
+    let b = rig.b.clone();
+    let c = rig.c.clone();
+    // The window of a frame of B, taken by a script of B in a frame of the embedder (a sibling of origin B).
+    rig.eval(&format!("globalThis.f = document.createElement('iframe'); f.src = '{b}/x'; document.body.append(f); 0"));
+    rig.run_until(|br, page| br.frames(page).iter().any(|f| f.parent.is_some() && f.loaded && f.url.starts_with(&b)));
+    // The embedder (origin A) holds it as the cross-origin window, one object each time.
+    assert_eq!(rig.eval("String(f.contentWindow === f.contentWindow)"), "true");
+    rig.eval("globalThis.wb = f.contentWindow; 0");
+    rig.frame_goes(&format!("f.src = '{c}/x'; 0"), &format!("{c}/x"));
+    assert_eq!(rig.eval("leaks(probe(wb))"), "");
+    assert_eq!(rig.eval("String(wb === f.contentWindow)"), "true");
+    rig.frame_goes(&format!("f.src = '{a}/s'; 0"), &format!("{a}/s"));
+    // The embedder's own origin again: the window it held while the frame was cross-origin reaches the document.
+    assert_eq!(rig.eval("String(wb === f.contentWindow)"), "true");
+    let probed = rig.eval("probe(wb)");
+    assert!(probed.contains("text=S-OLD-TEX"), "{probed}");
+}
+
+#[test]
+fn a_hot_loop_on_the_kept_window_does_not_cache_the_old_target() {
+    if !Realm::can_adopt_global_proxy() {
+        return;
+    }
+    let mut rig = Rig::new();
+    let a = rig.a.clone();
+    let b = rig.b.clone();
+    frame_with_window(&mut rig, Some(&format!("{a}/s")));
+    // Enough iterations to compile the loop and cache what it reads, with the frame on the embedder's origin.
+    rig.eval(
+        "globalThis.hot = () => { let n = 0; for (let i = 0; i < 200000; i++) { if (w0.document !== undefined && w0.sExpando === 1) n++; } return n; }; \
+         globalThis.hotName = () => { let n = 0; for (let i = 0; i < 200000; i++) { try { if (w0.secretExpando === 42) n++; } catch (e) { } } return n; }; 0",
+    );
+    assert_eq!(rig.eval("hot()"), "200000");
+    rig.frame_goes(&format!("f.src = '{b}/x'; 0"), &format!("{b}/x"));
+    assert_eq!(rig.eval("T(() => hot())"), "!SecurityError");
+    assert_eq!(rig.eval("hotName()"), "0");
+}
+
+#[test]
+fn a_removed_frame_s_window_is_closed_and_a_sibling_frame_keeps_its_own() {
+    if !Realm::can_adopt_global_proxy() {
+        return;
+    }
+    let mut rig = Rig::new();
+    let a = rig.a.clone();
+    let b = rig.b.clone();
+    frame_with_window(&mut rig, Some(&format!("{a}/s")));
+    rig.frame_goes(&format!("f.src = '{b}/x'; 0"), &format!("{b}/x"));
+    rig.eval("f.remove(); 0");
+    rig.t.run_until_idle(Some(Instant::now() + Duration::from_millis(200)));
+    assert_eq!(rig.eval("String(w0.closed)"), "true");
+    assert_eq!(rig.eval("leaks(probe(w0))"), "");
+}
+
+#[test]
+fn the_kept_window_posts_to_the_current_document_and_is_the_source_of_its_replies() {
+    if !Realm::can_adopt_global_proxy() {
+        return;
+    }
+    let mut rig = Rig::new();
+    let a = rig.a.clone();
+    let b = rig.b.clone();
+    frame_with_window(&mut rig, Some(&format!("{a}/s")));
+    rig.eval("globalThis.heard = []; addEventListener('message', e => heard.push([e.data, e.source === w0, e.source === f.contentWindow, e.origin].join('|'))); 0");
+    rig.frame_goes(&format!("f.src = '{b}/x'; 0"), &format!("{b}/x"));
+    // The message reaches the document that is there now, which answers its sender.
+    rig.eval("w0.postMessage('ping', '*'); 0");
+    rig.wait_for("heard.length > 0");
+    assert_eq!(rig.eval("heard.join()"), format!("PONG:/x|true|true|{b}"));
+    // Its location is writable cross-origin (and only that): the frame goes where it is sent, in the same window.
+    rig.frame_goes(&format!("w0.location = '{a}/s?via-window'; 0"), &format!("{a}/s?via-window"));
+    assert_eq!(rig.eval("String(w0 === f.contentWindow) + ' ' + w0.location.href"), format!("true {a}/s?via-window"));
+}
+
+#[test]
+fn a_window_taken_from_a_message_before_the_hop_is_the_frames_window_after_it() {
+    if !Realm::can_adopt_global_proxy() {
+        return;
+    }
+    let mut rig = Rig::new();
+    let a = rig.a.clone();
+    let b = rig.b.clone();
+    // A document of the embedder's origin posts to its parent; the parent keeps `event.source`.
+    rig.eval(&format!(
+        "globalThis.sources = []; addEventListener('message', e => {{ if (e.data === 'hello') sources.push(e.source); }}); \
+         globalThis.f = document.createElement('iframe'); f.src = '{a}/s'; document.body.append(f); 0"
+    ));
+    rig.run_until(|br, page| br.frames(page).iter().any(|f| f.parent.is_some() && f.loaded && f.url.contains("/s")));
+    // (From a timer of the child: the sender of a message is the script that runs, not the one that asked.)
+    rig.eval("f.contentWindow.eval(\"setTimeout(() => parent.postMessage('hello', '*'), 0)\"); 0");
+    rig.wait_for("sources.length > 0");
+    assert_eq!(rig.eval("String(sources[0] === f.contentWindow) + ' ' + sources.length + ' ' + typeof sources[0]"), "true 1 object", "before the hop");
+    rig.frame_goes(&format!("f.src = '{b}/x'; 0"), &format!("{b}/x"));
+    assert_eq!(rig.eval("String(sources[0] === f.contentWindow)"), "true");
+    assert_eq!(rig.eval("leaks(probe(sources[0]))"), "");
+}

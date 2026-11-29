@@ -1356,6 +1356,7 @@ impl BrowserThread {
         let engine = Engine::new()?;
         pyro_webapi::register(&engine);
         engine.register::<frames::CrossWindow>();
+        engine.register::<frames::WindowShield>();
         engine.register::<frames::CrossLocation>();
         engine.register::<Window>();
         engine.register::<Location>();
