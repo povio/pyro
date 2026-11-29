@@ -51,14 +51,17 @@ const INCOMING_KEYS: u64 = 1 << 40;
 const MAX_SESSIONS: usize = 64;
 /// Informational (1xx) HEADERS frames accepted before the final response.
 const MAX_INFORMATIONAL: usize = 8;
+/// Streams the peer may have open at once in each direction (QUIC's limit; [`MAX_UNREAD_STREAMS`] bounds the ones the page
+/// has not used). quinn's own default is 100; 256 leaves the page room to hold a burst.
+const MAX_PEER_STREAMS: u32 = 256;
 /// Datagrams of one session that were posted to the owner and not yet handled; more are dropped.
 const MAX_DATAGRAMS_IN_FLIGHT: usize = 256;
-/// Streams the peer opened that the owner has not read from, written to or cancelled yet. A server that opens a stream
-/// and resets it gets its credit back at once, so QUIC's own limit of 1024 concurrent streams does not bound how many
-/// stream objects a page that never reads them would queue; past this limit new streams are refused (H3_REQUEST_REJECTED).
+/// Streams the peer opened that the owner has not read from, written to or cancelled yet, whether or not it has taken
+/// them from its queue (see `UnreadStreams`). A server that opens a stream and resets it gets its credit back at once, so
+/// QUIC's own limit of concurrent streams does not bound how many stream objects a page that never reads them would
+/// queue; past this limit new streams are refused (H3_REQUEST_REJECTED).
 const MAX_UNREAD_STREAMS: usize = 256;
-/// Streams (open, or waiting for stream credit) of one session; the peer's own limit on streams it may open is 1024
-/// per direction.
+/// Streams (open, or waiting for stream credit) of one session.
 const MAX_STREAMS: usize = 16 * 1024;
 
 thread_local! {
@@ -420,6 +423,14 @@ impl Io {
                 return;
             }
         };
+        // The context may have gone offline or got an interceptor while the handshake was in flight: a session that
+        // `serve` would close at once is never reported ready.
+        if let Some(refusal) = self.shared.webtransport_refusal() {
+            shared.teardown();
+            emit.send(WtEvent::Failed(refusal.into()));
+            release(live, &shared);
+            return;
+        }
         *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(conn.clone());
         emit.send(WtEvent::Ready { protocol: response.0, headers: response.1 });
         let outcome = serve(&conn, session, &shared, &self.shared, &mut rx, &mut capsules).await;
@@ -631,8 +642,8 @@ struct SessionStream {
 
 fn transport_config() -> quinn::TransportConfig {
     let mut t = quinn::TransportConfig::default();
-    t.max_concurrent_bidi_streams(VarInt::from_u32(1024));
-    t.max_concurrent_uni_streams(VarInt::from_u32(1024));
+    t.max_concurrent_bidi_streams(VarInt::from_u32(MAX_PEER_STREAMS));
+    t.max_concurrent_uni_streams(VarInt::from_u32(MAX_PEER_STREAMS));
     // What a peer may make this process buffer before the page reads it: the connection's receive window bounds the
     // sum over all streams (quinn's default is unlimited, and 1.25 MB per stream times 2048 streams). Both are credit
     // QUIC gives back as the owner reads, so a reader that keeps up is not slowed on a fast path.
@@ -904,7 +915,11 @@ fn handle(conn: &quinn::Connection, shared: &Rc<Shared>, cmd: Command) {
                 let _ = tx.send(RecvCmd::Pull(max));
             }
         }
-        Command::Accepted(id) => touched(shared, id),
+        Command::Accepted(id) => {
+            // The stream's task has ended when its slot is gone (both halves finished or reset).
+            let ended = !shared.slots.borrow().contains_key(&id);
+            shared.unread.borrow_mut().accept(id, ended);
+        }
         Command::Close(..) => {}
     }
 }
@@ -1128,6 +1143,8 @@ fn drop_half(shared: &Shared, id: u64, recv_half: bool) {
         }
         if slot.send.is_none() && slot.recv.is_none() {
             slots.remove(&id);
+            // A stream the page took but has not used gives its place back now that it is over.
+            shared.unread.borrow_mut().ended(id);
         }
     }
 }

@@ -671,12 +671,19 @@ impl Gauge {
     }
 }
 
-/// The peer-opened streams the owner has not used yet, by key. A stream keeps its place when the stream itself ends
-/// (a server that opens a stream and resets it gets its QUIC credit back at once, but the owner's object for it is still
-/// queued); the place is given back when the owner first touches the key, or when the session ends (`clear`).
+/// The peer-opened streams the owner has not used yet, by key. A stream holds a place from the moment the peer opens it
+/// until the owner has nothing queued for it and the stream is no longer open:
+/// * the owner's object for the stream waits in its incoming-streams queue (not `taken`): the place is held, also when
+///   the peer reset the stream (a server that opens and resets streams gets its QUIC credit back at once, so the count
+///   here is what bounds the queue);
+/// * the owner took the stream out of the queue (`accept`) but it is still open and unused: the place is held, so that a
+///   page that takes streams and never reads them cannot hold more than the limit either (QUIC's own limit is the
+///   number of streams at once, and it is higher);
+/// * it is given back when the owner uses the stream (`touch`: read, write, reset, cancel), or when the stream has ended
+///   and was taken (`accept` of an ended stream, or `ended` of a taken one), or with the session (`clear`).
 pub struct UnreadStreams {
     gauge: Gauge,
-    held: std::collections::HashMap<u64, InFlight>,
+    held: std::collections::HashMap<u64, (InFlight, bool)>,
 }
 
 impl UnreadStreams {
@@ -688,10 +695,26 @@ impl UnreadStreams {
     pub fn admit(&mut self, id: u64) -> bool {
         match self.gauge.enter() {
             Some(place) => {
-                self.held.insert(id, place);
+                self.held.insert(id, (place, false));
                 true
             }
             None => false,
+        }
+    }
+
+    /// The owner took stream `id` out of its queue; `ended`: the stream is no longer open (reset or finished).
+    pub fn accept(&mut self, id: u64, ended: bool) {
+        if ended {
+            self.held.remove(&id);
+        } else if let Some(entry) = self.held.get_mut(&id) {
+            entry.1 = true;
+        }
+    }
+
+    /// The stream is no longer open. A stream the owner has not taken keeps its place (its object is still queued).
+    pub fn ended(&mut self, id: u64) {
+        if self.held.get(&id).is_some_and(|entry| entry.1) {
+            self.held.remove(&id);
         }
     }
 
@@ -1362,6 +1385,60 @@ mod tests {
         }
         let more = (2000..2300u64).filter(|id| unread.admit(*id)).count();
         assert_eq!((more, unread.len()), (50, 256));
+    }
+
+    #[test]
+    fn a_page_that_takes_streams_and_never_reads_them_holds_at_most_the_limit() {
+        // 300 streams opened by the peer and taken by the page (it is at the queue as they arrive), none read, none ended:
+        // 256 places, and the 257th is refused. Taking a stream does not give its place back while it is open and unused.
+        let mut unread = UnreadStreams::new(256);
+        let mut refused = 0;
+        for id in 0..300u64 {
+            if unread.admit(id) {
+                unread.accept(id, false);
+            } else {
+                refused += 1;
+            }
+        }
+        assert_eq!((unread.len(), refused), (256, 44));
+        assert!(!unread.admit(1000), "the 257th stream was admitted");
+        // The first use of a taken stream frees it, and so does its end (a reset or a finished stream).
+        unread.touch(0);
+        unread.ended(1);
+        unread.ended(2);
+        assert_eq!(unread.len(), 253);
+        assert!(unread.admit(2000) && unread.admit(2001) && unread.admit(2002));
+        // A stream that ended before the page took it from the queue keeps its place until it is taken.
+        let mut unread = UnreadStreams::new(256);
+        assert!(unread.admit(7));
+        unread.ended(7);
+        assert_eq!(unread.len(), 1);
+        unread.accept(7, true);
+        assert_eq!(unread.len(), 0);
+    }
+
+    #[test]
+    fn open_reset_accept_cycles_free_their_places_in_either_order() {
+        let mut unread = UnreadStreams::new(256);
+        for id in 0..300u64 {
+            assert!(unread.admit(id), "stream {id} was refused");
+            if id % 2 == 0 {
+                // Reset by the peer before the page takes it, then taken.
+                unread.ended(id);
+                unread.accept(id, true);
+            } else {
+                // Taken first, reset afterwards.
+                unread.accept(id, false);
+                unread.ended(id);
+            }
+        }
+        assert_eq!(unread.len(), 0);
+        // Accept, then the first read: freed.
+        assert!(unread.admit(5000));
+        unread.accept(5000, false);
+        assert_eq!(unread.len(), 1);
+        unread.touch(5000);
+        assert_eq!(unread.len(), 0);
     }
 
     #[test]
