@@ -61,6 +61,12 @@ const DEFAULT_OBJECT_SIZE: taffy::Size<f32> = taffy::Size {
     height: 150.0,
 };
 
+thread_local! {
+    /// pyro: whether a font (its family list, size and weight) has every glyph one em wide
+    /// (`square_input_font`), by those; a handful of entries, cleared when it grows.
+    static SQUARE_FONTS: std::cell::RefCell<std::collections::HashMap<(String, u32, u32), bool>> = Default::default();
+}
+
 /// The intrinsic dimensions and default object size for a replaced element
 /// whose intrinsic dimensions are determined by its tag: an image (`<img>`,
 /// or an `<input type=image>` image button) with no loaded resource has no
@@ -1230,6 +1236,56 @@ impl LayoutPassState<'_> {
         } else {
             None
         };
+        // pyro: a text field set in a font whose every glyph is one em wide (an average character
+        // width equal to its widest, as Ahem's): Chromium's default width is then exactly `size`
+        // ems, rounded up (`size` x average character width, no allowance for a wider glyph:
+        // `LayoutTextControlSingleLine::PreferredContentLogicalWidth`), not the 0.5em average
+        // the estimate below assumes for text faces. Read on headless Chrome with Ahem at 13.333,
+        // 16 and 30px, `size` 1, 2, 10, 20 and 40 (`field-sizing-placeholder-stretch`).
+        let square_input_font = {
+            let n = &self.nodes[dom_node_id(node_id)];
+            let text_field = n.data.downcast_element().is_some_and(|e| {
+                e.name.local == local_name!("input")
+                    && e.attr(local_name!("type")).is_none_or(|t| {
+                        matches!(
+                            t.to_ascii_lowercase().as_str(),
+                            "text" | "search" | "tel" | "url" | "email" | "password" | "number" | ""
+                        )
+                    })
+            });
+            if text_field {
+                let doc = &mut *self.doc;
+                let styles = doc.nodes[dom_node_id(node_id)].primary_styles();
+                styles.map(|styles| {
+                    let parley_style = crate::stylo_to_parley::style(dom_node_id(node_id), &styles);
+                    let font_size = styles.slow_clone_font_size().used_size().px();
+                    let key = (format!("{:?}", styles.get_font().font_family), font_size.to_bits(), styles.get_font().font_weight.value().to_bits());
+                    if let Some(known) = SQUARE_FONTS.with(|cache| cache.borrow().get(&key).copied()) {
+                        return known;
+                    }
+                    let mut font_ctx = doc.font_ctx.lock().unwrap();
+                    let mut advance = |text: &str| {
+                        let mut builder = doc.layout_ctx.tree_builder(&mut font_ctx, scale, true, &parley_style);
+                        builder.push_text(text);
+                        let mut layout = builder.build().0;
+                        layout.break_all_lines(None);
+                        layout.width() / scale
+                    };
+                    let (narrow, wide) = (advance("i"), advance("W"));
+                    let square = font_size > 0.0 && (narrow - wide).abs() < 0.01 && (wide - font_size).abs() < 0.01;
+                    SQUARE_FONTS.with(|cache| {
+                        let mut cache = cache.borrow_mut();
+                        if cache.len() > 64 {
+                            cache.clear();
+                        }
+                        cache.insert(key, square);
+                    });
+                    square
+                })
+            } else {
+                None
+            }
+        };
         // pyro: an editing host with no content keeps one line (Chromium's `HasLineIfEmpty`):
         // the caret's.
         let empty_editing_host = empty_editing_host(&self.nodes, dom_node_id(node_id));
@@ -1686,7 +1742,9 @@ impl LayoutPassState<'_> {
                                 .filter(|&size| size > 0)
                                 .unwrap_or(20) as f32;
                             let font_size = font_size.unwrap_or(13.333);
-                            let width = if system_ui && font_size < 20.0 {
+                            let width = if square_input_font == Some(true) {
+                                (size * font_size).ceil()
+                            } else if system_ui && font_size < 20.0 {
                                 (0.525 * font_size * size).ceil() + (0.4375 * font_size).round()
                             } else {
                                 (size * 0.5 + 0.4) * font_size
