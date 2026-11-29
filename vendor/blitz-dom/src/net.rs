@@ -60,9 +60,17 @@ pub fn is_cors_request(request: &Request) -> bool {
 /// names it as its referrer, which finds its policy ([`url_fetch_options`]).
 pub type SheetPolicies = Arc<std::sync::Mutex<std::collections::HashMap<usize, (ServoArc<Url>, String)>>>;
 
-/// pyro: records `policy` as the policy of the sheet parsed with `url_data`.
+/// pyro: the policy of an external style sheet whose response has no `Referrer-Policy`: the
+/// default, never the embedding document's (the sheet's own policy container, CSS Values 5
+/// § 4.5.4; Chrome sends a `url()` of such a sheet its origin only across origins whatever
+/// the document's policy says).
+const SHEET_DEFAULT_POLICY: &str = "strict-origin-when-cross-origin";
+
+/// pyro: records `policy` as the policy of the external sheet parsed with `url_data`: its
+/// response's, else the default ([`SHEET_DEFAULT_POLICY`]). Inline CSS is recorded nowhere: its
+/// `url()`s keep the document's policy.
 pub(crate) fn record_sheet_policy(policies: &SheetPolicies, url_data: &ServoArc<Url>, policy: Option<String>) {
-    let Some(policy) = policy else { return };
+    let policy = policy.unwrap_or_else(|| SHEET_DEFAULT_POLICY.to_owned());
     if let Ok(mut map) = policies.lock() {
         map.insert((&**url_data as *const Url) as usize, (url_data.clone(), policy));
     }
@@ -474,6 +482,7 @@ struct NestedStylesheetHandler {
 impl NetHandler for ResourceHandler<NestedStylesheetHandler> {
     fn bytes(self: Box<Self>, resolved_url: String, bytes: Bytes) {
         let base = self.data.url.clone();
+        record_sheet_policy(&self.data.loader.policies, &base, None);
         self.parse_at(resolved_url, base, bytes)
     }
 
@@ -481,6 +490,7 @@ impl NetHandler for ResourceHandler<NestedStylesheetHandler> {
     /// sent with) resolve against its URL after redirects, not the URL the `@import` named.
     fn bytes_at(self: Box<Self>, resolved_url: String, final_url: String, bytes: Bytes) {
         let base = Url::parse(&final_url).map(ServoArc::new).unwrap_or_else(|_| self.data.url.clone());
+        record_sheet_policy(&self.data.loader.policies, &base, None);
         self.parse_at(resolved_url, base, bytes)
     }
 
