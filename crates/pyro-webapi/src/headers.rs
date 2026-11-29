@@ -22,7 +22,10 @@ pub struct HeaderList {
     /// Fetch's header list keeps a name as the author wrote it and a later `append`/`set` of the same
     /// name (any case) keeps the FIRST spelling; Chrome sends that spelling on an HTTP/1 request
     /// (fetch/api/basic/request-headers-case). Every name script wrote has one, a lowercase one included
-    /// (`x-test` goes out as `x-test`, not `X-Test`: xhr/setrequestheader-case-insensitive).
+    /// (`x-test` goes out as `x-test`, not `X-Test`: xhr/setrequestheader-case-insensitive). A Headers
+    /// object given as an init is read through its iterator, whose names are lowercase, so a request made
+    /// from one goes out lowercase, as in Chrome 158 (`new Headers([['X-A','1']])`, `fetch(url, request)`);
+    /// only a record or sequence given directly, or a Request's own headers, keep the author's case.
     spelled: BTreeMap<String, String>,
 }
 impl HeaderList {
@@ -178,17 +181,6 @@ pub(crate) fn from_init(s: &Scope<'_>, init: Value<'_>) -> JsResult<HeadersData>
             let mut list = list.borrow_mut();
             list.spell(&spelling, &name);
             list.append(name, value);
-        }
-        // A Headers object is read through its iterator, which yields lowercase names: its own spellings
-        // are the author's.
-        if let Some(source) = s.unwrap::<Headers>(init) {
-            let spellings = source.spellings();
-            let mut list = list.borrow_mut();
-            for (name, spelling) in spellings {
-                if list.values.contains_key(&name) {
-                    list.spelled.insert(name, spelling);
-                }
-            }
         }
     }
     Ok(HeadersData(list))

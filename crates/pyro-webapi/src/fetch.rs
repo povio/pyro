@@ -660,6 +660,7 @@ pub(crate) fn parse_request<'s>(
             (list.pairs(), list.spellings())
         }
     };
+    let spellings: std::collections::HashMap<String, String> = spellings.into_iter().collect();
     for (name, value) in header_pairs {
         if forbidden_header(&name) && !(inherited && name == "sec-purpose") {
             continue;
@@ -672,7 +673,7 @@ pub(crate) fn parse_request<'s>(
         let bytes: Vec<u8> = value.chars().map(|c| c as u8).collect();
         let key = HeaderName::from_bytes(name.as_bytes()).map_err(|_| JsError::Type("Invalid header".into()))?;
         let value = headers::request_header_value(bytes).ok_or_else(|| JsError::Type("Invalid header value".into()))?;
-        if let Some((_, spelling)) = spellings.iter().find(|(lower, _)| *lower == name) {
+        if let Some(spelling) = spellings.get(&name) {
             request.header_case.push((key.clone(), Bytes::from(spelling.clone().into_bytes())));
         }
         request.headers.append(key, value);

@@ -1185,19 +1185,38 @@ fn request_header_names_keep_the_authors_spelling() {
     assert!(lines.contains(&"THIS-is-A-test: 1, 2".to_owned()), "{lines:?}");
     assert!(lines.contains(&"x-lower: l".to_owned()), "{lines:?}");
     assert!(lines.iter().any(|l| l.starts_with("User-Agent: ")), "{lines:?}");
-    // Through a Headers object and a Request: set() keeps the spelling the name had, delete() forgets it.
+    // A Request keeps what its record init and its own headers were given: `Request.headers` appends, set()
+    // keeping the first spelling of a name, delete() forgetting it; clone() and new Request(request) copy it.
     env.eval(
-        "result='pending'; const h=new Headers([['X-Kept','1']]); h.set('x-kept','2'); h.append('X-Gone','1'); h.delete('x-gone'); h.append('x-GONE','3');
-         fetch(new Request('/json?b',{headers:h})).then(()=>result='done')",
+        "result='pending'; const q=new Request('/json?b',{headers:{'X-Req':'1'}}); q.headers.append('X-Late','2'); q.headers.set('x-late','3');
+         q.headers.append('X-Gone','1'); q.headers.delete('x-gone'); q.headers.append('x-GONE','4');
+         fetch(new Request(q.clone())).then(()=>result='done')",
     );
     env.until("result==='done'");
     let lines = wire("?b");
-    assert!(lines.contains(&"X-Kept: 2".to_owned()), "{lines:?}");
-    assert!(lines.contains(&"x-GONE: 3".to_owned()), "{lines:?}");
-    // XHR: the first setRequestHeader() of a name gives its spelling.
-    env.eval("result='pending'; const x=new XMLHttpRequest(); x.open('GET','/json?c'); x.setRequestHeader('x-test','t1'); x.setRequestHeader('X-TEST','t2'); x.setRequestHeader('content-TYPE','x/x'); x.onloadend=()=>result='done'; x.send()");
+    for expected in ["X-Req: 1", "X-Late: 3", "x-GONE: 4"] {
+        assert!(lines.contains(&expected.to_owned()), "{expected}: {lines:?}");
+    }
+    // A Headers object read as an init (iteration gives lowercase names) loses the spelling, as in Chrome 158:
+    // new Headers(...), a Headers given to fetch() or to Request, and a Request used as the init of fetch().
+    // PRODUCT at fault before: the first version of this test pinned `X-Kept: 2` for these.
+    env.eval(
+        "result='pending'; const h=new Headers([['X-Kept','1']]); h.set('x-kept','2'); h.append('X-App','3');
+         const r2=new Request('/json?x',{headers:{'X-RI':'1'}});
+         Promise.all([fetch('/json?c1',{headers:h}), fetch('/json?c2',{headers:new Headers({'X-Obj':'1'})}),
+           fetch(new Request('/json?c3',{headers:h})), fetch('/json?c4',r2), fetch('/json?c5',{headers:r2.headers})]).then(()=>result='done')",
+    );
     env.until("result==='done'");
-    let lines = wire("?c");
+    let (c1, c2, c3, c4, c5) = (wire("?c1"), wire("?c2"), wire("?c3"), wire("?c4"), wire("?c5"));
+    assert!(c1.contains(&"x-kept: 2".to_owned()) && c1.contains(&"x-app: 3".to_owned()), "{c1:?}");
+    assert!(c2.contains(&"x-obj: 1".to_owned()), "{c2:?}");
+    assert!(c3.contains(&"x-kept: 2".to_owned()) && c3.contains(&"x-app: 3".to_owned()), "{c3:?}");
+    assert!(c4.contains(&"x-ri: 1".to_owned()), "{c4:?}");
+    assert!(c5.contains(&"x-ri: 1".to_owned()), "{c5:?}");
+    // XHR: the first setRequestHeader() of a name gives its spelling.
+    env.eval("result='pending'; const x=new XMLHttpRequest(); x.open('GET','/json?xhrcase'); x.setRequestHeader('x-test','t1'); x.setRequestHeader('X-TEST','t2'); x.setRequestHeader('content-TYPE','x/x'); x.onloadend=()=>result='done'; x.send()");
+    env.until("result==='done'");
+    let lines = wire("?xhrcase");
     assert!(lines.contains(&"x-test: t1, t2".to_owned()), "{lines:?}");
     assert!(lines.contains(&"content-TYPE: x/x".to_owned()), "{lines:?}");
     // Values with NUL, CR and LF still throw at the API, before anything is sent.
