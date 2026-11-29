@@ -185,6 +185,16 @@ impl TimelineBuffers {
         self.paint.borrow_mut().clear();
     }
 
+    /// The document's frame was removed: its realms' observer queue functions go. Each is a
+    /// `Persistent` of a function of its realm, and the realm reaches this document again: held
+    /// here, it kept the removed frame's realm alive (`PageNav::release_realm_hooks` drops the
+    /// frame's own, for the entry types that are not queued here).
+    pub fn release_watchers(&self) {
+        let watchers = std::mem::take(&mut *self.watchers.borrow_mut());
+        drop(watchers);
+        self.observed.borrow_mut().clear();
+    }
+
     /// `natives.watch(queue)` of performance_observer.js: `queue` (or null
     /// to stop) gets the entries `queue_entry` makes for `s`'s realm.
     pub(crate) fn watch(&self, s: &Scope<'_>, queue: Value<'_>) {

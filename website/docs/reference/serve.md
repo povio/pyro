@@ -207,10 +207,10 @@ pyro serve --bytecode-cache ~/.cache/pyro-bytecode
 
 `--fork`, env `PYRO_FORK=1`. Serves every connection from a `fork()` of a template process that booted the prepared pages once. Needs the patched JavaScriptCore of the release builds (`pyro version` shows `fork: true`); otherwise the server exits `2` with `pyro serve: --fork needs the patched JavaScriptCore (scripts/jsc/build.sh)`.
 
-- One template process boots one page per prepared profile: `--prepare` URLs and every `Pyro.registerPreparedPage` from any connection. Registering a profile boots it in the template for the connections that follow.
-- Each connection is a fork of the template: it starts with every profile's page booted, shares the template's memory until it writes to it, and its process exits when the connection closes. Open one connection per test; `Pyro.capabilities` reports `{fork: true}`.
+- The template process boots one page per `--prepare` URL. A profile registered with `Pyro.registerPreparedPage` (from any connection) boots in a template process of its own, forked from that one: profiles boot side by side and none waits for another (newer than 0.0.49; up to then every profile booted in the one template).
+- Each connection is a fork of a template: it starts with that template's page booted, shares the template's memory until it writes to it, and its process exits when the connection closes. Open one connection per test; `Pyro.capabilities` reports `{fork: true}`.
 - A profile's `setup` (Pyro.run steps, `registerPreparedPage {setup}`) runs once in the template after the page loads; every connection starts from the state the steps left. A profile can derive from another (`base`), forking from its snapshot.
-- Connecting to `ws://HOST:PORT/?profile=<id>` gives a connection forked from that profile's snapshot (what `pyro.page({ as })` does).
+- Connecting to `ws://HOST:PORT/?profile=<id>` gives a connection forked from that profile's snapshot (what `pyro.page({ as })` does). A connection without `?profile` has the `--prepare` pages only (newer than 0.0.49; up to then also the page of every profile registered without `base`).
 - Each template keeps `PYRO_FORK_SPARES` (default `2`) forks waiting, so a connection does not wait for its fork.
 - Forks run without JavaScriptCore's DFG/FTL tiers (connections are too short for them to pay off) unless `JSC_useDFGJIT=true` is set; see [env](/reference/env#jsc).
 - The template starts while the server begins listening; the first connection waits for it. A template that fails to start ends the server (exit `1`).

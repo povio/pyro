@@ -58,7 +58,9 @@ test('completed fork profiles retire their templates and spares while active pag
       await browser.releaseProfile('feature');
       expect((await active.run([evaluate('window.marker', 'marker')])).values.marker).toBe(i);
       await active[Symbol.asyncDispose]();
-      await waitForBound(pid, 5);
+      // The server, the root template with its two spares, this client's
+      // connection, and app's own template with its two spares.
+      await waitForBound(pid, 8);
     }
     await using base = await browser.page({ as: 'app' });
     expect((await base.run([evaluate('window.marker === undefined', 'pristine')])).values.pristine).toBe(true);
@@ -94,7 +96,7 @@ test('an unready derived template is cancellable and a retired parent id cannot 
     const pending = browser.profile('pending', { base: 'app', url, setup: [check(css('#never')).visible()] });
     await browser.releaseProfile('pending');
     await pending;
-    await waitForBound(pid, 5);
+    await waitForBound(pid, 8); // as above: app's template and its spares stay
     await browser.releaseProfile('app');
     const retired = await browser.cdp.send('Pyro.unregisterPreparedPage', { profileId: 0 });
     expect(retired.removed).toBe(false);

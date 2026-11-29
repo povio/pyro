@@ -1077,10 +1077,12 @@ impl Source {
             }
             (progress(&effect.timing, effect.current(now)?, effect.rate)?, Some(effect.easing.as_deref().unwrap_or("linear")))
         } else {
-            let local = ((now - t.start_ms()) / FRAME_MS).floor().max(0.0) * FRAME_MS;
-            if t.has_ended() || local >= t.delay_ms + t.duration_ms {
+            // Over by the clock itself, it is over: its `CSSTransition` finishes on that time
+            // (a drawer's `await finished` then read the value a frame short of its end).
+            if t.has_ended() || now - t.start_ms() >= t.delay_ms + t.duration_ms {
                 return None;
             }
+            let local = ((now - t.start_ms()) / FRAME_MS).floor().max(0.0) * FRAME_MS;
             (progress(&transition_timing(t), local, 1.0)?, Some(t.easing().unwrap_or("ease")))
         };
         pyro_dom::animation::transition_value(longhand, before, after, sample.progress, sample.before, easing, au_per_dev_px)

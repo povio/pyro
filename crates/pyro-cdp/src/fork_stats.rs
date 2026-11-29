@@ -6,7 +6,9 @@
 //! (`"e":"child"`: forked, taken by a connection, served, closed, dropped),
 //! with what their module loads took from the template's precompiled modules
 //! (`"modules"`). The root template logs what it precompiled
-//! (`"e":"precompile"`).
+//! (`"e":"precompile"`). A template whose server or forker is gone logs how
+//! it ends (`"e":"exit"`: `"teardown"` is whether it dropped its pages and
+//! engine first, as only `PYRO_FORK_FAST_EXIT=0` makes it).
 
 use std::io::Write;
 use std::sync::{Mutex, OnceLock};
@@ -186,6 +188,22 @@ pub(crate) fn forked(kind: &str, child: libc::pid_t, fork_us: u64) {
         "pid": std::process::id(),
         "child": child,
         "fork_us": fork_us,
+        "self": Usage::now().json(),
+    }));
+}
+
+/// In a template that ends because its server or forker is gone: right
+/// before it exits, after its teardown if it ran one (`self` has what that
+/// cost).
+pub(crate) fn template_exit(teardown: bool) {
+    if file().is_none() {
+        return;
+    }
+    log(json!({
+        "e": "exit",
+        "kind": "template",
+        "pid": std::process::id(),
+        "teardown": teardown,
         "self": Usage::now().json(),
     }));
 }

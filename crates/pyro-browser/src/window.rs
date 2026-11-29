@@ -1280,9 +1280,10 @@ pub(crate) fn cancel_timers(realm: &Realm) {
 }
 
 /// Drops what the window of a lingering realm (`Realm::linger`) roots in its
-/// own realm, besides its timers: the frame index definer, idle.js and the
-/// nested timer caller. Each would keep the realm's global alive from the
-/// global's own payload, which the collector cannot see through.
+/// own realm, besides its timers: the frame index definer, idle.js, the
+/// nested timer caller and its User Timing entries. Each would keep the
+/// realm's global alive from the global's own payload, which the collector
+/// cannot see through.
 pub(crate) fn release_roots(realm: &Realm) {
     // A deferred realm was never made: entering it would make it now.
     if realm.is_deferred() {
@@ -1294,6 +1295,12 @@ pub(crate) fn release_roots(realm: &Realm) {
         drop(w.frame_definer.borrow_mut().take());
         drop(w.idle_module.borrow_mut().take());
         drop(w.nested_timer_call.borrow_mut().take());
+        // (User Timing's marks and measures, `PerformanceData::release_user_timing`.)
+        if let Some(performance) = w.performance.get().and_then(|identity| scope.lookup_identity(identity)) {
+            if let Some(data) = scope.unwrap::<Performance>(performance.value()) {
+                data.release_user_timing();
+            }
+        }
     }
 }
 

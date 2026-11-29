@@ -161,15 +161,17 @@ through proxyServer (proxyBypassList) instead of --proxy, in the syntax of
 Target.createBrowserContext, which takes userAgent too. Pyro.preparedPages
 lists what is waiting.
 
---fork: one template process boots one page per prepared profile (--prepare,
-and every Pyro.registerPreparedPage, from any connection), and each
-connection is served by a fork() of it. A connection therefore starts with
-every profile's page booted, sharing its memory with the template until it
-writes to it, and its process exits when it closes. Open one connection per
-test (Pyro.capabilities reports {fork: true}); registering a profile
-boots it in the template for the connections that follow. A profile's setup
-(Pyro.run steps, registerPreparedPage {setup}) runs once in the template after
-the page loads, so every connection starts from the state the steps left.
+--fork: a template process boots one page per --prepare profile, and every
+profile registered with Pyro.registerPreparedPage (from any connection) boots
+in a template process of its own, forked from that one: profiles boot side by
+side and none waits for another. Each connection is served by a fork() of a
+template: ws://HOST:PORT/?profile=<id> of that profile's, any other of the
+first one (--prepare's pages). It starts with that page booted, sharing its
+memory with the template until it writes to it, and its process exits when it
+closes. Open one connection per test (Pyro.capabilities reports {fork:
+true}). A profile's setup (Pyro.run steps, registerPreparedPage {setup}) runs
+once in its template after the page loads, so every connection starts from
+the state the steps left.
 registerPreparedPage replies {profileId, state}, and Pyro.preparedProfileStatus
 {profileId} -> {state, error?} says how far a profile is: booting until its
 page has loaded and its setup ran, then ready, or failed with why: the step

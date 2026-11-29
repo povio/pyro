@@ -491,9 +491,22 @@ JavaScriptCore` to iterate, then regenerate the patch with `git diff` (use `git 
 Copy-on-write page snapshots: an app's startup (parsing and running its JavaScript) is paid once, not per test.
 
 - The server forks a **template process** first thing (one thread, no engine yet; it goes on as
-  `serve --template <socket>` would with the same options) and listens while it starts. It boots one page per
-  prepared profile (`--prepare`, and every `Pyro.registerPreparedPage` from any connection) on its main
-  thread, settles each once loaded, and listens on a Unix socket.
+  `serve --template <socket>` would with the same options) and listens while it starts. This **root template**
+  boots one page per `--prepare` profile on its main thread, settles each once loaded, and listens on a Unix
+  socket.
+- A profile registered at run time (`Pyro.registerPreparedPage` from any connection) boots in a **template
+  process of its own**, forked from the root as it is then and listening on `<root socket>.<id>`: the root keeps
+  its definition, status and names, and never its page. Profiles therefore boot side by side (one process, and
+  one core, each), a profile that is booting or running its setup holds up no other profile's forks, and the
+  root stays as small as it started however many profiles are alive. Measured with 8 profiles of a page that
+  runs 180 ms of script (8-core M-series, test-fast build, before -> after): all 8 registered at once are ready
+  in 1,540 -> 560 ms (1,460 ms one after the other, either way); a ready profile's page, taken while another
+  profile boots, in 180-240 -> 2.6-3.0 ms. The price is a template and its spares per profile, as derived
+  profiles always had: with those 8 alive 5 -> 29 processes and 692 -> 929 MB of footprint
+  (`PYRO_FORK_SPARES=0` leaves the templates alone). A page that cannot be started (`cannot boot a page at
+  <url>`) fails its profile like a failed setup. A template watches a pipe whose other end only its forker
+  holds, and exits when that one is gone: a retired template can be killed before it has read that a template
+  forked from it is retired too.
 - Each upgraded connection is passed to the template with `SCM_RIGHTS`, plus the write end of a pipe. When the
   booted pages are loaded and quiet (or after 2 s of waiting), the template stops pyro-net's I/O threads
   (`pyro_net::client::suspend_for_fork`), calls `Engine::prepare_for_fork`, checks that no other thread is alive,
@@ -521,10 +534,12 @@ Copy-on-write page snapshots: an app's startup (parsing and running its JavaScri
   the client and its settings are copied, its I/O thread restarted. A derived profile has its base's. What the
   engine loads for a page by itself goes out the same way (see [Engine loads](#engine-loads-of-a-page)).
 - Snapshots build on snapshots: a profile with `base: <id>` is never booted. The root template asks the template
-  holding the base (itself or a derived one) to fork off a **derived template** listening on
+  holding the base (itself or a profile's own) to fork off a **derived template** listening on
   `<root socket>.<id>`; it runs only the profile's `setup` on its copy of the base page, relabels the page, and
-  serves forks itself. Clients ask for a snapshot with `ws://host/?profile=<id>`: the root forwards that
-  connection's fds to the template holding it. Registrations always go to the root, which assigns every id.
+  serves forks itself. Clients ask for a snapshot with `ws://host/?profile=<id>`: the server passes the
+  connection to that profile's template (the root forwards it while that template is not listening yet). A
+  connection without `?profile` is a fork of the root: it has `--prepare`'s pages only. Registrations always go
+  to the root, which assigns every id.
   A derive whose base's template is not listening yet (it forks once its own base is ready) waits in the root
   and is sent when it is, for up to 90 s; so do connections for that profile.
 - **Shared profiles**: the root keeps profiles by name for every client of the server (`registerPreparedPage
@@ -538,8 +553,10 @@ Copy-on-write page snapshots: an app's startup (parsing and running its JavaScri
 - **Spares** take the fork off a test's path: each template keeps `PYRO_FORK_SPARES` (default 2) forked
   children waiting, pages running. They accept connections themselves on the template's connection socket
   (`<socket>.conn`), so a test never waits for a template that is busy forking; a spare that took one closes its
-  pair with the template and sends `Taken`, and the template forks a replacement. Registering a profile drops the
-  spares (their pages are out of date). Measured on the 8 MB test app: 3.6 ms from connect to an evaluated
+  pair with the template and sends `Taken`, and the template forks a replacement. A template drops its spares
+  when its own pages change (its profile's setup ran or failed, a `--prepare` profile is retired); registering a
+  profile leaves every other template's spares alone, and they pass on connections for ids they do not know.
+  Measured on the 8 MB test app: 3.6 ms from connect to an evaluated
   expression in a booted page.
 - The template stops when the server does: its stdin is a pipe only the server writes to.
 - The server stops with the process it runs for (`--parent-pid`, which `Pyro.launch()` passes; a
@@ -561,7 +578,11 @@ Copy-on-write page snapshots: an app's startup (parsing and running its JavaScri
   times): a collection in a fork marks memory it shares with the template, for a process that exits seconds later.
   A child whose connection ends runs its pages' unload handlers, closes the socket and `_exit`s: no realm
   disposal, collection or engine teardown (`PYRO_FORK_FAST_EXIT=0` tears down as a shared process
-  does). Measured on the ToS suite (M1 Max,
+  does). A template whose server or forker is gone `_exit`s the same way, and it and its spares wake for that
+  (`FdWatch::also_wake_for`) instead of looking once a second: dropping its pages and engine wrote to the memory
+  it shares with the template it was forked from (6 templates derived from one 115 MB profile, 26 processes:
+  80 to 320 MB more for a quarter of a second and 350 to 460 ms until the last process was gone, 900 to 1,020 ms
+  when the server was killed; now nothing more and 12 to 26 ms). Measured on the ToS suite (M1 Max,
   `-j 16`): a page's test costs about 3.4 G instructions, 0.55 s user and 0.08 s system time, mostly the test's
   own work, with about 18k page faults (5k of them copy-on-write).
 - **Modules compiled once** (JavaScriptCore patch 0027, `Engine::precompile_module`). Before its first page the

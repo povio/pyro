@@ -1,10 +1,17 @@
 //! `serve --fork`: copy-on-write page snapshots.
 //!
 //! A booted app costs its startup (parsing and running its JavaScript) once
-//! per page. In fork mode one template process boots one page per prepared
-//! profile, and every CDP connection is served by a `fork()` of it: the
-//! connection starts with those pages already booted, sharing their memory
-//! with the template copy-on-write, and exits when the connection closes.
+//! per page. In fork mode a template process boots a profile's page once,
+//! and every CDP connection is served by a `fork()` of it: the connection
+//! starts with that page already booted, sharing its memory with the
+//! template copy-on-write, and exits when the connection closes.
+//!
+//! The root template boots `--prepare`'s profiles before it listens. A
+//! profile registered at run time boots in a template process of its own,
+//! forked from the root as it is then: profiles boot side by side, one that
+//! is booting holds up no other profile's forks, and the root stays as small
+//! as it started, whatever is registered. A profile with a `base` is forked
+//! the same way from the template that holds its base, with its base's page.
 //!
 //! The server process accepts and upgrades sockets as usual, then hands each
 //! one to the template over a Unix socket (`SCM_RIGHTS`), together with the
@@ -122,8 +129,8 @@ fn precompile_static_modules(engine: &pyro_js::Engine, files: &pyro_net::StaticF
     crate::fork_stats::precompiled(tried, kept, bytes, engine.module_precompile_stats().functions, started.elapsed());
 }
 
-/// Whether a forked connection's process leaves its teardown to the exit
-/// (`PYRO_FORK_FAST_EXIT=0` tears down as a shared process does).
+/// Whether a template or a forked connection's process leaves its teardown
+/// to the exit (`PYRO_FORK_FAST_EXIT=0` tears down as a shared process does).
 fn fast_exit() -> bool {
     std::env::var("PYRO_FORK_FAST_EXIT").map_or(true, |v| v != "0")
 }
@@ -139,6 +146,29 @@ fn exit_child(code: i32) -> ! {
         unsafe { libc::_exit(code) }
     }
     std::process::exit(code)
+}
+
+/// Ends a template whose server or forker is gone. With the fast exit,
+/// without dropping its pages and engine: disposing realms, sweeping the heap
+/// and freeing every allocation writes to memory this process shares
+/// copy-on-write with the template it was forked from, so each template
+/// first copied much of what it shared (6 templates of one base profile:
+/// 80 to 320 MB more for a quarter of a second) to hand it all back a moment
+/// later.
+/// Nothing a template holds outlives it otherwise: it writes its bytecode
+/// cache entries as it compiles, the templates forked from it and its spares
+/// see its descriptors close and end themselves, and the server kills the
+/// root template without any of this anyway.
+fn end_template(t: TemplateProcess) {
+    if fast_exit() {
+        crate::fork_stats::template_exit(false);
+        // What `std::process::exit` writes out before it ends the process.
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stderr().flush();
+        exit_child(0);
+    }
+    drop(t);
+    crate::fork_stats::template_exit(true);
 }
 
 /// Most file descriptors one message carries.
@@ -159,8 +189,9 @@ enum Message {
         buffered: Vec<u8>,
         profile: Option<usize>,
     },
-    /// Boot a profile for later connections (root only); replies `Registered`.
-    /// With a name, `lease` holds the profile under that name.
+    /// Boot a profile for later connections, in a template of its own (root
+    /// only); replies `Registered`. With a name, `lease` holds the profile
+    /// under that name.
     Register {
         profile: PreparedProfile,
         #[serde(default)]
@@ -187,7 +218,7 @@ enum Message {
     Status {
         profile_id: usize,
     },
-    /// A derived template's own profile is set up (no `error`) or failed:
+    /// A profile's template's own profile is set up (no `error`) or failed:
     /// to the root, which keeps every profile's status. No reply.
     Outcome {
         profile_id: usize,
@@ -558,7 +589,7 @@ struct ProfileState {
     /// its setup turns that page into its own.
     derive_from: Option<usize>,
     /// Booting until its page is loaded and set up, or its setup failed.
-    /// The root keeps every profile's (derived templates report theirs).
+    /// The root keeps every profile's (their templates report theirs).
     status: ProfileStatus,
     /// Its final status was passed on ([`TemplateProcess::report_statuses`]).
     reported: bool,
@@ -584,10 +615,12 @@ type Waiting = VecDeque<(Vec<u8>, Vec<OwnedFd>, Option<usize>, Instant)>;
 /// when it arrived.
 type Forward = (PathBuf, Vec<u8>, Option<usize>, Vec<OwnedFd>, Instant);
 
-/// A snapshot to fork off as a template of its own.
+/// A snapshot to fork off as a template of its own: for a profile derived
+/// from `base`, whose page becomes its own once its setup ran; without one
+/// (root only), for a profile whose page that template boots.
 #[derive(Clone)]
 struct Derive {
-    base: usize,
+    base: Option<usize>,
     id: usize,
     profile: PreparedProfile,
     socket: PathBuf,
@@ -600,8 +633,8 @@ struct Named {
     holders: HashSet<u64>,
 }
 
-/// One template process: the root (spawned by the server) or a derived one
-/// (forked from the template holding its base profile).
+/// One template process: the root (spawned by the server), or a profile's
+/// (forked from the root, or from the template holding its base profile).
 struct TemplateProcess {
     snapshot: Snapshot,
     /// The root's socket: registrations go there.
@@ -619,15 +652,23 @@ struct TemplateProcess {
     forwards: VecDeque<Forward>,
     /// Templates to fork off once the pages are ready.
     derives: VecDeque<Derive>,
-    /// Root only: where each profile's snapshot is served (`None`: here).
+    /// Root only: where each profile's snapshot is served (`None`: here, as
+    /// `--prepare`'s are, and every failed profile).
     holders: Vec<Option<PathBuf>>,
     derived_pids: HashMap<usize, libc::pid_t>,
+    /// The write ends of the pipes the templates forked here watch, by
+    /// profile: a template whose forker is gone, however it ended, reads EOF
+    /// and exits. (A retired template may be killed before it has read that
+    /// one forked from it is retired too.)
+    lifelines: HashMap<usize, OwnedFd>,
+    /// A forked template's end of its forker's pipe.
+    forker: Option<OwnedFd>,
     /// Retired derived templates told to exit, not reaped yet, with when
     /// they get SIGKILL instead. Nothing waits for them: a large process can
     /// take a while to exit, and this loop serves every other profile.
     terminating: Vec<(libc::pid_t, Instant, bool)>,
     is_root: bool,
-    /// A derived template's own profile (whose status it reports to the root).
+    /// A profile's template's own profile (whose status it reports to the root).
     own: Option<usize>,
     /// Root only: profiles shared by name, retired with their last holder.
     names: HashMap<String, Named>,
@@ -743,6 +784,8 @@ fn run_template(options: &ServeOptions, socket: &Path) -> Result<(), TemplateErr
         derives: VecDeque::new(),
         holders,
         derived_pids: HashMap::new(),
+        lifelines: HashMap::new(),
+        forker: None,
         terminating: Vec::new(),
         is_root: true,
         own: None,
@@ -773,11 +816,11 @@ fn run_template(options: &ServeOptions, socket: &Path) -> Result<(), TemplateErr
         t.report_statuses();
         if ready {
             while let Some(derive) = t.derives.pop_front() {
-                if t.snapshot.browser.prepared_profile_failure(derive.base).is_some() {
+                if derive.base.is_some_and(|base| t.snapshot.browser.prepared_profile_failure(base).is_some()) {
                     continue; // the root fails it with its base
                 }
                 if t.fork_template(derive) {
-                    continue 'serve; // this process is now the derived template
+                    continue 'serve; // this process is now that profile's template
                 }
             }
             while let Some((buffered, fds, profile, _)) = t.waiting.pop_front() {
@@ -790,8 +833,15 @@ fn run_template(options: &ServeOptions, socket: &Path) -> Result<(), TemplateErr
                 exit_child(child);
             }
         }
-        // Boot what is booting; wake for the next message.
-        let busy = !ready || !t.forwards.is_empty() || !t.pending_derives.is_empty() || !t.terminating.is_empty();
+        // Boot what is booting; wake for the next message. With no spare
+        // (`PYRO_FORK_SPARES=0`) the event loop sleeps on the connection
+        // socket alone: a template with no page running (the root, when
+        // nothing was prepared) looks at its control socket that often.
+        let busy = !ready
+            || !t.forwards.is_empty()
+            || !t.pending_derives.is_empty()
+            || !t.terminating.is_empty()
+            || t.spares.is_empty();
         let deadline = Instant::now() + Duration::from_millis(if busy { 20 } else { 1000 });
         t.watch_listener();
         let watch = t.watch.clone();
@@ -808,11 +858,15 @@ fn run_template(options: &ServeOptions, socket: &Path) -> Result<(), TemplateErr
             let mut fds = vec![t.listener.as_raw_fd(), t.conns.as_raw_fd(), 0];
             fds.extend(t.spares.iter().map(|s| s.as_raw_fd()));
             fds.extend(t.leases.values().map(|s| s.as_raw_fd()));
+            fds.extend(t.forker.iter().map(|f| f.as_raw_fd()));
             poll_readable(&fds, if busy { 20 } else { -1 });
         }
-        if server_gone() {
+        // The write end is closed: only the forker held it.
+        let forker_gone = t.forker.as_ref().is_some_and(|f| readable(f.as_raw_fd()));
+        if server_gone() || forker_gone {
             let _ = std::fs::remove_file(&t.socket);
             let _ = std::fs::remove_file(conn_socket(&t.socket));
+            end_template(t);
             return Ok(());
         }
     }
@@ -825,6 +879,9 @@ impl TemplateProcess {
         let fd = if self.spares.is_empty() { self.conns.as_raw_fd() } else { self.listener.as_raw_fd() };
         self.watch = pyro_runtime::FdWatch::new(fd);
         self.watch.set_interest(true, false);
+        // The server (every template has its stdin) or this template's forker
+        // gone: the template ends now, not at its next look.
+        self.watch.also_wake_for([0, self.forker.as_ref().map_or(-1, |f| f.as_raw_fd())]);
         self.snapshot.browser.host_mut().thread.event_loop.watch_fd(Some(self.watch.clone()));
     }
 
@@ -902,7 +959,7 @@ impl TemplateProcess {
                 }
                 Message::Taken => {}
                 Message::Derive { base, id, profile, socket } => {
-                    self.derives.push_back(Derive { base, id, profile, socket });
+                    self.derives.push_back(Derive { base: Some(base), id, profile, socket });
                     let _ = send(&mut stream, &Registered { profile_id: Some(id), error: None, status: None }, &[]);
                 }
             }
@@ -966,13 +1023,15 @@ impl TemplateProcess {
             if !self.snapshot.browser.prepared_profile_active(derive.id) {
                 continue; // retired meanwhile
             }
-            if deliver_derive(&holder, &derive) {
+            // Only derives for another template wait here: they have a base.
+            let Some(base) = derive.base else { continue };
+            if deliver_derive(&holder, base, &derive) {
                 continue;
             }
             if since.elapsed() < DERIVE_WAIT {
                 self.pending_derives.push_back((holder, derive, since));
             } else {
-                let error = format!("the template of its base profile {} did not start", self.label(derive.base));
+                let error = format!("the template of its base profile {} did not start", self.label(base));
                 self.report_failure(derive.id, error);
             }
         }
@@ -1093,7 +1152,7 @@ impl TemplateProcess {
         }
     }
 
-    /// A derived template's report on its own profile (root only).
+    /// A profile's template's report on its own profile (root only).
     fn outcome(&mut self, id: usize, error: Option<String>) {
         if !self.is_root || !self.snapshot.browser.prepared_profile_active(id) {
             return;
@@ -1152,9 +1211,10 @@ impl TemplateProcess {
         }
     }
 
-    /// The active profile with this definition, else a new one: a plain one
-    /// boots here, a derived one is forked off the template holding its base.
-    /// Not one whose setup failed: that is tried again.
+    /// The active profile with this definition, else a new one, in a
+    /// template of its own: a plain one is forked off this template, which
+    /// boots nothing itself, and a derived one off the template holding its
+    /// base. Not one whose setup failed: that is tried again.
     fn boot(&mut self, profile: PreparedProfile) -> Result<usize, String> {
         let browser = &self.snapshot.browser;
         if let Some(id) = browser.prepared_profiles().iter().enumerate().find_map(|(id, p)| {
@@ -1174,23 +1234,12 @@ impl TemplateProcess {
             return Err(conflict);
         }
         self.snapshot.profiles.push(ProfileState::new(&profile));
-        if profile.base.is_none() {
-            // Before the reply: a spare forked earlier must not take a
-            // connection that wants this profile. A derived profile's page is
-            // not here: spares pass on connections for ids they do not know.
-            self.snapshot.generation += 1;
-            self.spares.clear();
-        }
-        let id = self.snapshot.browser.add_prepared_profile(profile.clone());
+        // Its page is never here, so the pages here stay as they are, and so
+        // do the spares: they pass on connections for ids they do not know.
+        let id = self.snapshot.browser.add_unbooted_profile(profile.clone());
         self.holders.resize(id + 1, None);
-        let Some(base) = profile.base else {
-            if !self.snapshot.browser.prepared_pages().iter().any(|(p, _)| *p == id) {
-                let _ = self.snapshot.browser.unregister_prepared_profile(id);
-                return Err(format!("cannot boot a page at {}", profile.url));
-            }
-            return Ok(id);
-        };
-        if let Some(error) = self.snapshot.browser.prepared_profile_failure(base) {
+        let base = profile.base;
+        if let Some((base, error)) = base.and_then(|b| Some((b, self.snapshot.browser.prepared_profile_failure(b)?))) {
             // Built on a profile that failed: it fails with it.
             let error = format!("base profile {} failed: {error}", self.label(base));
             self.report_failure(id, error);
@@ -1200,12 +1249,13 @@ impl TemplateProcess {
         let _ = std::fs::remove_file(&socket);
         self.holders[id] = Some(socket.clone());
         let derive = Derive { base, id, profile, socket };
-        match self.holders[base].clone() {
+        match base.and_then(|base| Some((base, self.holders[base].clone()?))) {
+            // Off this template: its own profile, or one built on a page here.
             None => self.derives.push_back(derive),
             // That template may not be listening yet: it is forked once its
             // own base is ready, and only then can it take derives.
-            Some(holder) => {
-                if !deliver_derive(&holder, &derive) {
+            Some((base, holder)) => {
+                if !deliver_derive(&holder, base, &derive) {
                     self.pending_derives.push_back((holder, derive, Instant::now()));
                 }
             }
@@ -1325,6 +1375,9 @@ impl TemplateProcess {
             // in `derived_pids` then): its profile has no snapshot any more.
             let lost = self.derived_pids.iter().find(|(_, child)| **child == pid).map(|(id, _)| *id);
             self.derived_pids.retain(|_, child| *child != pid);
+            if let Some(id) = lost {
+                self.lifelines.remove(&id);
+            }
             self.terminating.retain(|(child, _, _)| *child != pid);
             if let Some(id) = lost {
                 use std::os::unix::process::ExitStatusExt;
@@ -1346,6 +1399,7 @@ impl TemplateProcess {
         let before = self.derives.len();
         self.derives.retain(|derive| derive.id != id);
         let mut removed = self.derives.len() != before;
+        self.lifelines.remove(&id);
         if let Some(pid) = self.derived_pids.remove(&id) {
             // SAFETY: our child, not reaped yet (reaping removes it from derived_pids).
             unsafe { libc::kill(pid, libc::SIGTERM) };
@@ -1376,17 +1430,20 @@ impl TemplateProcess {
         Ok(retired)
     }
 
-    /// Retires profile `id` (its derived template too) unless profiles derive from it.
+    /// Retires profile `id` (its own template too) unless profiles derive from it.
     fn retire(&mut self, id: usize) -> Result<bool, String> {
         if !self.snapshot.browser.check_profile_retirement(id).map_err(|e| e.message)? {
             return Ok(false);
         }
-        let derived = self.snapshot.browser.prepared_profiles()[id].base;
-        if let Some(base) = derived {
+        let base = self.snapshot.browser.prepared_profiles()[id].base;
+        // `--prepare`'s page is here; any other profile's is in its own template.
+        let here = base.is_none() && self.holders[id].is_none();
+        if !here {
             let pending = self.pending_derives.len();
             self.pending_derives.retain(|(_, derive, _)| derive.id != id);
             if self.pending_derives.len() == pending {
-                match self.holders.get(base).cloned().flatten() {
+                // Its template was forked by the one holding its base, else by this one.
+                match base.and_then(|base| self.holders.get(base).cloned().flatten()) {
                     // Not waiting for that template: it may be running a setup.
                     Some(holder) => notify(&holder, &Message::RetireDerived { profile_id: id }),
                     None => {
@@ -1397,17 +1454,18 @@ impl TemplateProcess {
         }
         self.snapshot.browser.unregister_prepared_profile(id).map_err(|e| e.message)?;
         self.holders[id] = None;
-        if derived.is_none() {
-            // Spares still have its page. (They pass connections for a derived
-            // profile on to this template, which refuses a retired one.)
+        if here {
+            // Spares still have its page. (They pass connections for any
+            // other profile on to this template, which refuses a retired one.)
             self.snapshot.generation += 1;
             self.spares.clear();
         }
         Ok(true)
     }
 
-    /// Forks a derived template: the child continues as the template of
-    /// `derive.id`, listening on its own socket. Whether this process is now
+    /// Forks a profile's template: the child continues as the template of
+    /// `derive.id`, listening on its own socket, and starts booting that
+    /// profile's page unless it has its base's. Whether this process is now
     /// that child.
     fn fork_template(&mut self, derive: Derive) -> bool {
         let (conns, listener) = match bind_nonblocking(&conn_socket(&derive.socket))
@@ -1419,9 +1477,17 @@ impl TemplateProcess {
                 return false;
             }
         };
+        let (forker, lifeline) = match pipe() {
+            Ok(ends) => ends,
+            Err(e) => {
+                self.report_failure(derive.id, format!("its template could not be forked: {e}"));
+                return false;
+            }
+        };
         match fork_process(&self.snapshot, "template") {
             Forked::Parent(pid) => {
                 self.derived_pids.insert(derive.id, pid);
+                self.lifelines.insert(derive.id, lifeline);
                 false
             }
             Forked::Failed => {
@@ -1436,6 +1502,11 @@ impl TemplateProcess {
                 self.own = Some(derive.id);
                 self.holders.clear();
                 self.derived_pids.clear();
+                // Our copies of the pipes of the forker's other templates,
+                // and of this one's write end: only the forker holds them.
+                self.lifelines.clear();
+                drop(lifeline);
+                self.forker = Some(forker);
                 self.terminating.clear();
                 self.waiting.clear();
                 self.forwards.clear();
@@ -1450,12 +1521,16 @@ impl TemplateProcess {
                 while profiles.len() <= derive.id {
                     profiles.push(ProfileState { set_up: true, ..ProfileState::new(&derive.profile) });
                 }
-                profiles[derive.id] = ProfileState {
-                    set_up: false,
-                    derive_from: Some(derive.base),
-                    ..ProfileState::new(&derive.profile)
+                let state = ProfileState::new(&derive.profile);
+                profiles[derive.id] = match derive.base {
+                    Some(base) => ProfileState { set_up: false, derive_from: Some(base), ..state },
+                    None => state,
                 };
+                let url = derive.profile.url.clone();
                 self.snapshot.browser.set_prepared_profile(derive.id, derive.profile);
+                if derive.base.is_none() && !self.snapshot.browser.boot_prepared_profile(derive.id) {
+                    self.snapshot.fail(derive.id, format!("cannot boot a page at {url}"));
+                }
                 true
             }
         }
@@ -1511,6 +1586,8 @@ impl TemplateProcess {
     fn wait_as_spare(&mut self, config: &ServerConfig, to_template: UnixStream) -> i32 {
         let watch = pyro_runtime::FdWatch::new(self.conns.as_raw_fd());
         watch.set_interest(true, false);
+        // Dropped by its template, or the template is gone: it exits now.
+        watch.also_wake_for([to_template.as_raw_fd(), -1]);
         self.snapshot.browser.host_mut().thread.event_loop.watch_fd(Some(watch.clone()));
         loop {
             let deadline = Instant::now() + Duration::from_millis(250);
@@ -1581,6 +1658,9 @@ impl TemplateProcess {
         self.leases.clear();
         self.pending_derives.clear();
         self.terminating.clear();
+        // Held by the template alone: its templates exit when it is gone.
+        self.lifelines.clear();
+        self.forker = None;
         // `holders` stays: a spare of the root passes on connections for derived snapshots.
         unsafe { libc::close(self.listener.as_raw_fd()) };
     }
@@ -1657,7 +1737,7 @@ fn fork_process(snapshot: &Snapshot, kind: &str) -> Forked {
         // Keep inherited handles, but isolate their pipe from sibling readers.
         if let Err(e) = unsafe { snapshot.browser.host().thread.event_loop.reset_after_fork() } {
             eprintln!("pyro: child wake pipe reset failed: {e}");
-            std::process::exit(1);
+            exit_child(1);
         }
     }
     engine.did_fork(pid == 0);
@@ -1668,7 +1748,7 @@ fn fork_process(snapshot: &Snapshot, kind: &str) -> Forked {
     if let Err(e) = pyro_net::client::resume_after_fork() {
         eprintln!("pyro: network restart failed: {e}");
         if pid == 0 {
-            std::process::exit(1);
+            exit_child(1);
         }
     }
     if pid > 0 {
@@ -1901,10 +1981,10 @@ fn retire_with(template: &Path, message: Message) -> Result<bool, String> {
 /// Sends `derive` to the template holding its base, without waiting for a
 /// reply (that template may be running a setup); false when that template is
 /// not listening (yet).
-fn deliver_derive(holder: &Path, derive: &Derive) -> bool {
+fn deliver_derive(holder: &Path, base: usize, derive: &Derive) -> bool {
     let Ok(mut stream) = UnixStream::connect(holder) else { return false };
     let message = Message::Derive {
-        base: derive.base,
+        base,
         id: derive.id,
         profile: derive.profile.clone(),
         socket: derive.socket.clone(),

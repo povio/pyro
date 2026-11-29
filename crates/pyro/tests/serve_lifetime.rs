@@ -4,8 +4,23 @@ use std::net::TcpStream;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+/// A port for a server to listen on: one nothing answers on, given to no
+/// other test of this process, below the range the system takes port 0 and
+/// outgoing connections from.
+///
+/// Never a listener bound here to find one (fork_serve.rs has the same): a
+/// socket is not close-on-exec at once on macOS, and a process the other test
+/// spawned in between inherited the listener, holding the port while this
+/// test's server tried to bind it.
 fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    loop {
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let port = 20_000 + (std::process::id().wrapping_mul(64).wrapping_add(n) % 25_000) as u16;
+        if TcpStream::connect(("127.0.0.1", port)).is_err() {
+            return port;
+        }
+    }
 }
 
 #[test]

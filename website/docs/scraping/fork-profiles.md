@@ -13,7 +13,7 @@ pyro serve --fork
 
 With `--fork`, the server starts a **template process**. When you register a profile, the template opens a page at the profile's URL, waits for it to load, and runs the profile's `setup` steps (fill the login form, click Sign in, wait for the account page). The result stays in the template.
 
-Each new CDP connection is then served by a `fork()` of the template. The forked process starts with every profile's page already booted, and shares its memory with the template copy-on-write: a page uses new memory only for what it changes. When the connection closes, its process exits and all of its memory goes back to the operating system at once.
+Each new CDP connection is then served by a `fork()` of the template of the profile it asks for (`?profile=<id>`). The forked process starts with that profile's page already booted, and shares its memory with the template copy-on-write: a page uses new memory only for what it changes. When the connection closes, its process exits and all of its memory goes back to the operating system at once.
 
 The SDK detects fork mode by itself (the CDP command `Pyro.capabilities` reports `{ fork: true }`). Each `pyro.page({ as })` opens its own connection, forked from that profile's snapshot, and closing the page ends the process.
 
