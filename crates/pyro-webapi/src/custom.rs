@@ -394,7 +394,10 @@ fn upgrade_with<'s>(
             .map(|a| (a.name.local.clone(), a.name.ns.to_string(), a.value.to_string()))
             .collect();
         let connected = dom.is_connected(el).js()?;
-        dom.prepare_custom_element(el, !observed.is_empty(), face).js()?;
+        // HTML "upgrade an element": the element is not yet custom while its constructor runs, so
+        // its own attribute changes there enqueue no `attributeChangedCallback` (observing starts
+        // after it returns, below).
+        dom.prepare_custom_element(el, false, face).js()?;
         if face {
             // `setFormValue()` and the like work in the constructor.
             dom.begin_form_associated(el).js()?;
@@ -419,6 +422,7 @@ fn upgrade_with<'s>(
         let _ = page.dom.borrow_mut().set_custom_failed(el);
         return Err(e);
     }
+    page.dom.borrow_mut().prepare_custom_element(el, !observed.is_empty(), false).js()?;
     page.dom.borrow_mut().set_custom_defined(el).js()?;
     let callbacks: (Option<Value<'s>>, Option<Value<'s>>) = {
         let pick = |p: Option<&RegistryValue>| p.map(|p| p.get(s));
@@ -487,6 +491,28 @@ pub(crate) fn run_reactions(page: &Rc<PageDom>) {
     }
 }
 
+/// HTML keeps one reaction queue per element and processes the element queue in order of the
+/// elements' first reaction: all of an element's reactions (an insertion's `adoptedCallback` and
+/// `connectedCallback`) run before the next element's. The DOM queues them in the order they were
+/// enqueued (all adoptions, then all insertions), so a batch with several reactions for some
+/// element is regrouped by element, each element's reactions in their order.
+fn by_element_queue(mut batch: Vec<(NodeId, CustomReaction)>) -> Vec<(NodeId, CustomReaction)> {
+    if batch.len() < 3 {
+        return batch;
+    }
+    let mut first: FxHashMap<NodeId, usize> = FxHashMap::default();
+    for (el, _) in &batch {
+        let next = first.len();
+        first.entry(*el).or_insert(next);
+    }
+    if first.len() == batch.len() {
+        return batch;
+    }
+    // Stable: an element's reactions keep their order.
+    batch.sort_by_key(|(el, _)| first[el]);
+    batch
+}
+
 /// The batch a running reaction loop still has to run, innermost last: a callback's own DOM calls
 /// run their reactions nested in it ([CEReactions]), and an element they touch must first run what
 /// the outer batches still hold for it (the element's own reaction queue is in order).
@@ -536,6 +562,7 @@ fn run_document_reactions(page: &Rc<PageDom>) {
         if batch.is_empty() {
             return;
         }
+        let batch = by_element_queue(batch);
         let below = FRAMES.with(|f| f.borrow().len());
         let marker = 0u8;
         let here = std::ptr::addr_of!(marker) as usize;
