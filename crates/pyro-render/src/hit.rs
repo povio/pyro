@@ -376,7 +376,21 @@ impl Descent<'_> {
                 self.enter_inline_roots(id);
                 self.enter_table(id);
             }
-            let children: Vec<NodeId> = self.doc.get_node(id).map(|n| n.children.to_vec()).unwrap_or_default();
+            let mut children: Vec<NodeId> = self.doc.get_node(id).map(|n| n.children.to_vec()).unwrap_or_default();
+            // The items of a flex or grid container paint, so are hit, in order-modified document order
+            // (css-flexbox-1 § 5.4 "Z-Axis Ordering", css-grid-1 § 6.2): the visit order is the paint
+            // order the hit test breaks ties by (`order` above). WPT css-flexbox `hittest-overlapping-order`.
+            let items_ordered = self.doc.get_node(id).is_some_and(|n| {
+                n.primary_styles().is_some_and(|s| {
+                    matches!(
+                        s.clone_display().inside(),
+                        style::values::specified::box_::DisplayInside::Flex | style::values::specified::box_::DisplayInside::Grid
+                    )
+                })
+            });
+            if items_ordered && children.iter().any(|&c| self.doc.get_node(c).is_some_and(|n| n.order() != 0)) {
+                children.sort_by_cached_key(|&c| self.doc.get_node(c).map_or(0, |n| n.order()));
+            }
             for child in children {
                 blitz_dom::util::ensure_stack(|| self.visit(child));
             }
