@@ -1011,7 +1011,10 @@ fn integrity_matches(list: &[String], integrity: &str) -> bool {
     for item in integrity.split(is_ascii_ws).filter(|t| !t.is_empty()) {
         let item = item.split('?').next().unwrap_or(item);
         let Some((algorithm, value)) = item.split_once('-') else { return false };
-        let Some(algorithm) = HashAlgorithm::parse(algorithm) else { return false };
+        // SRI "parse metadata": a token of an algorithm this does not know is not metadata, it is
+        // skipped (a `sha256-ok sha999-x` request is a `sha256-ok` one). A known algorithm with a
+        // hash the list lacks stays a mismatch below, and a request of unknown tokens only has none (`any`).
+        let Some(algorithm) = HashAlgorithm::parse(algorithm) else { continue };
         let value = normalize_base64(value);
         if !sources.iter().any(|(a, v)| *a == algorithm && *v == value) {
             return false;
@@ -1197,6 +1200,17 @@ mod tests {
 
     fn allowed(policy: &str, url: &str, dest: RequestDest) -> bool {
         list(policy, "https://a.test/page.html").pre_request(&CspRequest::new(Url::parse(url).unwrap(), dest)).allowed()
+    }
+
+    #[test]
+    fn integrity_metadata_with_an_unknown_algorithm_skips_that_token() {
+        let list = vec!["'sha256-AAAA'".to_owned()];
+        assert!(integrity_matches(&list, "sha256-AAAA"));
+        assert!(integrity_matches(&list, "sha256-AAAA sha999-xyz"));
+        assert!(!integrity_matches(&list, "sha999-xyz"));
+        // A known algorithm whose hash the policy lacks is a mismatch, whatever else the request holds.
+        assert!(!integrity_matches(&list, "sha256-AAAA sha256-BBBB"));
+        assert!(!integrity_matches(&list, "sha256-AAAA sha384-AAAA sha999-xyz"));
     }
 
     #[test]
