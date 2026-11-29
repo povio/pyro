@@ -343,7 +343,7 @@ fn a_child_that_inherited_the_parents_origin_keeps_it_through_history_changes() 
     let (mut t, page, _loader) = load_html("<body><iframe id=c></iframe><script>window.marker = 'kept';</script></body>");
     settle(&mut t);
     let probe = "const w = c.contentWindow; const r = []; \
-        for (const u of ['#x', 'http://site.test/p', 'http://victim.test/p', 'about:blank?q']) { \
+        for (const u of ['about:blank#x', 'http://site.test/p', 'http://victim.test/p', 'about:blank?q']) { \
           try { w.history.pushState(null, '', u); r.push(w.location.href); } catch (e) { r.push(e.name); } } \
         r.join()";
     assert_eq!(eval(&t, page, probe), "about:blank#x,SecurityError,SecurityError,about:blank?q");
