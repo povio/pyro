@@ -3821,9 +3821,9 @@ impl Layout {
                 out_x || out_y
             });
             if !clipped {
-                let target = if svg_viewport {
-                    // SVG graphics are painted inside the viewport's CSS box and
-                    // have no CSS boxes of their own. Hit them in local user space.
+                // SVG graphics are painted inside the viewport's CSS box and have no CSS boxes of
+                // their own. Hit them in local user space: the viewport's size and the point in it.
+                let svg_probe = svg_viewport.then(|| {
                     let left = b.border[LEFT] + b.padding[LEFT];
                     let top = b.border[TOP] + b.padding[TOP];
                     let viewport = (
@@ -3831,20 +3831,21 @@ impl Layout {
                         b.client_height - b.padding[TOP] - b.padding[BOTTOM],
                     );
                     let text = self.text_cells.as_deref().map(|source| crate::svg_geometry::TextHit { source, layout: self });
-                    crate::svg_geometry::hit_test(dom, &self.style, el, viewport, x - r.x - left, y - r.y - top, text.as_ref())
-                } else {
-                    None
-                };
+                    (viewport, x - r.x - left, y - r.y - top, text)
+                });
+                let target = svg_probe.as_ref().and_then(|(viewport, px, py, text)| {
+                    crate::svg_geometry::hit_test(dom, &self.style, el, *viewport, *px, *py, text.as_ref())
+                });
                 if let Some(list) = all.as_deref_mut() {
-                    // The graphic, its SVG ancestors inside the viewport, then the viewport.
+                    // Every SVG element the point hits, topmost first (a shape under another is listed;
+                    // an SVG ancestor only where its own `pointer-events: bounding-box` hits), then the viewport.
                     let mut chain = Vec::new();
-                    if let Some(graphic) = target {
-                        let mut cur = Some(graphic);
-                        while let Some(n) = cur.filter(|&n| n != el) {
-                            if n == graphic || self.style.is_hit_testable(dom, n) {
+                    if let Some((viewport, px, py, text)) = svg_probe.as_ref().filter(|_| target.is_some()) {
+                        let graphics = crate::svg_geometry::hit_test_all(dom, &self.style, el, *viewport, *px, *py, text.as_ref());
+                        for (i, n) in graphics.into_iter().enumerate() {
+                            if (i == 0 || self.style.is_hit_testable(dom, n)) && !chain.contains(&n) {
                                 chain.push(n);
                             }
-                            cur = dom.parent_element(n).ok().flatten();
                         }
                     }
                     if self_hit || target == Some(el) {
