@@ -132,6 +132,20 @@ impl TabFingerprint {
     }
 }
 
+/// Whether an activation may start the outbound cross-document view transition of the document it
+/// leaves (css-view-transitions-2 "navigate" steps): the prerender's redirect chain is proven to
+/// have stayed at its origin and in the browsing context group (`chain_proven`:
+/// `view_transition_chain_allowed`, which refuses an empty chain, a hop at another origin and a
+/// group switch), and the navigation is a document's own (HTML: not "browser UI"): the address bar,
+/// an automation client's `Page.navigate` and a history traversal start none. The activated
+/// document must also be of the same non-opaque origin and Document-Isolation-Policy
+/// (`lends_old_state`, checked where the state is handed over).
+fn view_transition_capture_allowed(chain_proven: bool, opts: &NavigateOpts) -> bool {
+    chain_proven
+        && opts.cdp_request_id.is_none()
+        && !matches!(opts.reason, NavigationReason::AddressBar | NavigationReason::History)
+}
+
 impl PrerenderTag {
     /// The initiator's origin, serialized.
     pub(crate) fn origin_text(&self) -> String {
@@ -722,9 +736,23 @@ impl Browser {
         // navigation an ordinary one.
         let (id, p) = (self.prerenders.entries[at].id, self.prerenders.entries[at].page);
         let origin = self.page(p)?.main_frame.origin.clone();
-        // (A prerender activation hands over no view transition state in this round: no cross-document
-        // transition for it, so the returned state is dropped.)
-        let _ = self.fire_page_swap(page, &opts.url, history, &origin, false, true);
+        // The outbound cross-document view transition of the document being left: the same rules
+        // as an ordinary navigation (`Browser::commit_document`). The prerender's own redirect
+        // chain must be PROVEN to have stayed at the document's origin (an empty chain proves
+        // nothing: it also leaves `pageswap`'s activation null), and a navigation the user agent
+        // started (the address bar, a traversal, an automation client) starts none. No browsing
+        // context group switch can be pending: `claim_prerender` refused one. The isolation
+        // policy of the document being left is taken now, before activation disposes it.
+        let chain = &self.prerenders.entries[at].coop;
+        let group_switch = self.page(page.page).is_some_and(|old| old.frames.coop_requires_switch(chain, old.frames.coop.borrow().initial_blank));
+        let chain_proven = crate::loader::view_transition_chain_allowed(chain, &origin, group_switch);
+        let capture = view_transition_capture_allowed(chain_proven, opts);
+        // (`pageswap`'s activation is null for a chain that is KNOWN to have left the origin; a chain
+        // that merely proves nothing, a resource the embedder supplied, keeps the activation: the
+        // prerender's redirects were bound to its initiator's origin, `prerender_response` checked the end.)
+        let left_origin = chain.iter().any(|hop| hop.origin != origin);
+        let tab_isolation = self.doc(page).and_then(|d| d.main_frame.page_dom.as_ref().map(|d| d.document_isolation()));
+        let outbound = self.fire_page_swap(page, &opts.url, history, &origin, left_origin, !capture);
         // (A script a listener removed takes its rule set, and so its prerender, away now.)
         self.drain_dom_resources(page);
         let at = self.prerenders.entries.iter().position(|e| e.id == id);
@@ -738,7 +766,7 @@ impl Browser {
         };
         let entry = self.prerenders.entries.remove(at);
         let page_id = entry.page;
-        match self.activate_prerender(page, entry, opts, history) {
+        match self.activate_prerender(page, entry, opts, history, outbound, tab_isolation) {
             Some(loader) => {
                 self.prerenders.stats.activated += 1;
                 Some(loader)
@@ -754,7 +782,10 @@ impl Browser {
     }
 
     /// HTML "activate" a prerendering navigable: see the module header.
-    fn activate_prerender(&mut self, page: FrameKey, entry: Entry, opts: &NavigateOpts, history: HistoryHandling) -> Option<LoaderId> {
+    fn activate_prerender(
+        &mut self, page: FrameKey, entry: Entry, opts: &NavigateOpts, history: HistoryHandling,
+        outbound: Option<pyro_webapi::lifecycle::Outbound>, tab_isolation: Option<u8>,
+    ) -> Option<LoaderId> {
         let tab = page.page;
         let p = entry.page;
         // The documents the tab shows leave: `pagehide`, `visibilitychange`, `unload`.
@@ -772,8 +803,27 @@ impl Browser {
         self.aliases.extend(sources.into_iter().map(|s| (s, p)));
         crate::report_as(&self.observer, p, reported);
         self.sync_root(p);
-        // Every document of the tree is no longer prerendering: top-level first, as the tree is listed.
         let host = self.page(p)?.frames.clone();
+        // The old state of the outbound view transition goes to the activated document under the
+        // rules of `lends_old_state` (never to an opaque origin, another origin or another
+        // Document-Isolation-Policy: its images are script-readable there). It is handed over before
+        // the document is told it is no longer prerendering: `resume_frames` below asks for the
+        // frame that reveals it (`pagereveal`) only for a document that has one waiting.
+        if let Some(outbound) = outbound {
+            let state = self.page(p)?;
+            let (actual_origin, opaque) = (state.main_frame.origin.clone(), state.main_frame.sandbox.opaque);
+            let top = host.page_dom(FrameKey::from(p));
+            let lends = top.as_ref().is_some_and(|dom| {
+                crate::lends_old_state(&actual_origin, opaque, outbound.origin(), tab_isolation, dom.document_isolation())
+            });
+            if let (true, Some(dom)) = (lends, top) {
+                dom.set_inbound_transition(outbound);
+                if let Some(realm) = state.main_frame.main_realm().cloned() {
+                    crate::window::expire_inbound_transition(&realm, &dom);
+                }
+            }
+        }
+        // Every document of the tree is no longer prerendering: top-level first, as the tree is listed.
         let hidden = self.page(p).is_some_and(|pg| pg.window_hidden);
         for key in host.keys() {
             let Some(dom) = host.page_dom(key) else { continue };
@@ -917,5 +967,79 @@ mod tests {
         assert_eq!(crate::reported_page(&other, p), p);
         crate::forget_reported_page(&cell, p);
         assert_eq!(crate::reported_page(&cell, p), p);
+    }
+
+    fn hop(origin: &str) -> crate::loader::CoopResponse {
+        crate::loader::CoopResponse { origin: origin.into(), ..Default::default() }
+    }
+
+    fn script_navigation() -> NavigateOpts {
+        NavigateOpts {
+            post: None,
+            url: "http://a.test/next".into(),
+            reason: NavigationReason::Script,
+            cdp_request_id: None,
+            referrer: Some("http://a.test/init".into()),
+            referrer_policy: None,
+            initiator_origin: Some("http://a.test".into()),
+        }
+    }
+
+    // The conditions under which an activation does NOT hand the old document's pixels to the
+    // prerendered document (SECURITY REVIEW NOTES of the lane), one test each.
+
+    #[test]
+    fn a_document_started_script_navigation_over_a_proven_chain_may_transition() {
+        let chain = [hop("http://a.test")];
+        assert!(view_transition_capture_allowed(crate::loader::view_transition_chain_allowed(&chain, "http://a.test", false), &script_navigation()));
+    }
+
+    #[test]
+    fn a_redirect_chain_that_left_the_origin_hands_over_nothing() {
+        let chain = [hop("http://a.test"), hop("http://b.test"), hop("http://a.test")];
+        assert!(!view_transition_capture_allowed(crate::loader::view_transition_chain_allowed(&chain, "http://a.test", false), &script_navigation()));
+        // A chain that proves nothing (no hops recorded) counts as crossing.
+        assert!(!view_transition_capture_allowed(crate::loader::view_transition_chain_allowed(&[], "http://a.test", false), &script_navigation()));
+    }
+
+    #[test]
+    fn a_browsing_context_group_switch_hands_over_nothing() {
+        let chain = [hop("http://a.test")];
+        assert!(!view_transition_capture_allowed(crate::loader::view_transition_chain_allowed(&chain, "http://a.test", true), &script_navigation()));
+    }
+
+    #[test]
+    fn a_chain_ending_at_another_origin_hands_over_nothing() {
+        let chain = [hop("http://b.test")];
+        assert!(!view_transition_capture_allowed(crate::loader::view_transition_chain_allowed(&chain, "http://a.test", false), &script_navigation()));
+    }
+
+    #[test]
+    fn a_navigation_the_user_agent_started_hands_over_nothing() {
+        let mut opts = script_navigation();
+        opts.reason = NavigationReason::AddressBar;
+        assert!(!view_transition_capture_allowed(true, &opts));
+        opts.reason = NavigationReason::History;
+        assert!(!view_transition_capture_allowed(true, &opts));
+        let mut opts = script_navigation();
+        opts.cdp_request_id = Some(1);
+        assert!(!view_transition_capture_allowed(true, &opts));
+        // The ones a document starts all may.
+        for reason in [NavigationReason::Anchor, NavigationReason::FormGet, NavigationReason::Script] {
+            opts = script_navigation();
+            opts.reason = reason;
+            assert!(view_transition_capture_allowed(true, &opts));
+        }
+    }
+
+    #[test]
+    fn an_opaque_other_origin_or_other_isolation_document_takes_no_old_state() {
+        // The activated document's side: `lends_old_state` (a sandboxed response's opaque origin, another
+        // origin, another Document-Isolation-Policy).
+        assert!(crate::lends_old_state("http://a.test", false, "http://a.test", Some(0), 0));
+        assert!(!crate::lends_old_state("null", true, "http://a.test", Some(0), 0));
+        assert!(!crate::lends_old_state("http://a.test", true, "http://a.test", Some(0), 0));
+        assert!(!crate::lends_old_state("http://b.test", false, "http://a.test", Some(0), 0));
+        assert!(!crate::lends_old_state("http://a.test", false, "http://a.test", Some(1), 0));
     }
 }
