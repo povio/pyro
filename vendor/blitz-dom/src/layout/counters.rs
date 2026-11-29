@@ -56,8 +56,7 @@ impl CounterInputs {
             false => inputs(styles.pseudos.get(&pseudo)),
         };
         let style_contained = styles.primary.as_ref().is_some_and(|style| {
-            style.get_box().used_containment().contains(style::values::specified::box_::Contain::STYLE)
-                || style.get_box().container_type.contains(style::values::specified::ContainerType::ANCHORED)
+            contains_style_of(style.get_box())
         });
         Self([inputs(styles.primary.as_ref()), pseudo(PseudoElement::Before), pseudo(PseudoElement::After)], style_contained)
     }
@@ -89,6 +88,16 @@ pub(crate) enum Piece {
 /// The generated content of an element's `::after` (0) and `::before` (1), the pseudo-element
 /// indices of `Node::pe_by_index`.
 pub(crate) type GeneratedText = [Option<Vec<Piece>>; 2];
+
+/// Whether `contain`, `content-visibility` or `container-type` give this box style containment, which
+/// scopes the counters and quotes of its subtree (CSS Contain 2 § 3.3). A size or inline-size query
+/// container has it too (CSS Conditional 5 § 3.1 `container-type`: layout, style and size containment;
+/// WPT css-conditional `container-queries/container-type-containment`), as an anchored one does.
+pub(crate) fn contains_style_of(b: &style_structs::Box) -> bool {
+    use style::values::specified::{box_::Contain, ContainerType};
+    b.used_containment().contains(Contain::STYLE)
+        || b.container_type.intersects(ContainerType::SIZE | ContainerType::INLINE_SIZE | ContainerType::ANCHORED)
+}
 
 /// Whether `content` in this style reads a counter or a quote.
 pub(crate) fn reads_counters(style: &ComputedValues) -> bool {
@@ -576,8 +585,7 @@ fn walk_element(doc: &BaseDocument, node_id: NodeId, parent: NodeId, walk: &mut 
     // its `::before` and `::after` included (CSS Contain 2 § 3.3); the element's own counter
     // properties (above) are outside it.
     let contains_style = !display.is_contents()
-        && (style.get_box().used_containment().contains(style::values::specified::box_::Contain::STYLE)
-            || style.get_box().container_type.contains(style::values::specified::ContainerType::ANCHORED));
+        && contains_style_of(style.get_box());
     let saved_quote_depth = walk.quote_depth;
     if contains_style {
         let base = walk.counters.iter().map(|(name, stack)| (name.clone(), stack.len())).collect();
@@ -794,8 +802,7 @@ fn scan_reversed_element(
         // pyro: style containment keeps its descendants' counter changes in its subtree
         // (CSS Contain 2 § 3.3; WPT css-contain `contain-style-ol-ordinal-reversed`).
         let contains_style = !display.is_contents()
-            && (style.get_box().used_containment().contains(style::values::specified::box_::Contain::STYLE)
-                || style.get_box().container_type.contains(style::values::specified::ContainerType::ANCHORED));
+            && contains_style_of(style.get_box());
         if contains_style {
             return false;
         }

@@ -185,7 +185,13 @@ impl BaseDocument {
         // only when an actually queried size changes; bound cyclic feedback.
         self.container_float_floors.clear();
         let mut checked_query_scrollbars = false;
-        for pass in 0..32 {
+        // pyro: each pass settles one level of nested size containers whose sizes depend on the
+        // query above (a chain of 50 `inline-size` containers, each one 1px narrower than its
+        // parent by an `@container` rule: WPT css-conditional `container-queries/
+        // deep-nested-inline-size-containers`; Chrome iterates style and layout per container,
+        // with no pass count). A cycle that never settles stops here.
+        const MAX_CONTAINER_PASSES: usize = 64;
+        for pass in 0..MAX_CONTAINER_PASSES {
             // we need to resolve stylist first since it will need to drive our layout bits
             self.resolve_stylist(current_time_for_animations);
             // pyro: a new `content-visibility: auto` element is skipped until its relevance is
@@ -286,7 +292,7 @@ impl BaseDocument {
             // relevant to the user at this layout; a change lays out again.
             let visibility_changed = !container_sizes_changed && pass < 8 && self.update_content_visibility();
             if (!choices_changed && !scrollable_changed && !container_sizes_changed && !scroll_states_changed && !marker_counters && !timelines_changed && !visibility_changed)
-                || pass == 31
+                || pass == MAX_CONTAINER_PASSES - 1
             {
                 break;
             }

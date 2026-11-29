@@ -6790,6 +6790,22 @@ impl Layout {
         if name == "content" && pseudo.is_before_or_after() && value == "normal" {
             return "none".into();
         }
+        // pyro: the width and height of a `::before` / `::after` that has a box (a block or inline-block
+        // one) are its used size, as an element's are (CSSOM resolved value: Chromium `50px` for an
+        // `auto`-sized `display: inline-block` pseudo-element; WPT css-conditional
+        // `container-queries/counters-flex-circular` reads it). One that generates no box, or an
+        // inline one, keeps its computed value, where the engine reports no used size.
+        if matches!(&*name, "width" | "height") && !value.ends_with("px") && !self.style.style_overridden() {
+            let key = match pseudo {
+                style::selector_parser::PseudoElement::Before => Some(crate::snapshot::pseudo_render_key(el, 1)),
+                style::selector_parser::PseudoElement::After => Some(crate::snapshot::pseudo_render_key(el, 2)),
+                _ => None,
+            };
+            let used = key.zip(self.synced_geometry_source(dom)).and_then(|(key, source)| source.resolved_style_value(key, &name));
+            if let Some(used) = used.filter(|used| used.ends_with("px")) {
+                return used;
+            }
+        }
         // A view-transition pseudo-element whose size is `auto` (`::view-transition` fills the
         // viewport by its insets) resolves to the used size of its box, like an element's
         // (cssom § resolved value; WPT css-view-transitions `finished-promise-defers-cleanup`).
@@ -7038,6 +7054,21 @@ impl Layout {
                     }
                 }
                 return px;
+            }
+            // pyro: a box a multi-column container shows in columns has the size of its one box in
+            // the strip (a column wide, its whole block size tall), not the union of its fragments
+            // that the box queries report (Chromium: `getComputedStyle` 300px x 240px, `offsetWidth`
+            // 900 and `getBoundingClientRect` 900x100 for a box of four 60px blocks in three 300px
+            // columns; WPT css-conditional `container-queries/column-spanner-in-container`).
+            if !self.style.style_overridden() {
+                let key = crate::snapshot::render_key(el);
+                if let Some(used) = self.synced_geometry_source(dom)
+                    .filter(|source| source.has_fragmented_boxes() && source.element_fragments(key).is_some_and(|pieces| pieces.len() > 1))
+                    .and_then(|source| source.resolved_style_value(key, name))
+                    .filter(|value| value.ends_with("px"))
+                {
+                    return used;
+                }
             }
             // The used size: content box, or border box under `box-sizing: border-box`.
             let Some(b) = self.layout_box(dom, el) else { return "auto".into() };
