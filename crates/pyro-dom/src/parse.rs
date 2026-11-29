@@ -1096,10 +1096,11 @@ const MAX_META_SCAN: usize = 64 * 1024;
 /// byte is held from its start (a script in it reads the detected encoding), with what follows, until
 /// `DETECT_WINDOW` bytes from the byte are there (or the input ends). The detector reads those (and the
 /// two ASCII bytes before them, which it looks back at): the same bytes however the network cut the
-/// input. The window is long, so that the bytes whoever supplies the first non-ASCII byte controls do not
-/// decide the encoding of a page that has much more text after them; a body that is not streamed is read
-/// whole, as the detector always read it.
-const DETECT_WINDOW: usize = 64 * 1024;
+/// input. The window is long so that whoever supplies the first non-ASCII byte does not decide the
+/// encoding of a page that has its own text further on: a body under the window is read whole, as the
+/// detector always read it, and so is a body that is not streamed. Memory: the piece that holds the byte
+/// (the size of one decoded network frame) and the window.
+const DETECT_WINDOW: usize = 2 * 1024 * 1024;
 
 /// A document without a declared encoding while its encoding is detected: see [`DETECT_WINDOW`].
 #[derive(Default)]

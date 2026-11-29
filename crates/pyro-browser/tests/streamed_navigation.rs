@@ -172,6 +172,36 @@ fn respond(mut stream: TcpStream, path: String, gate: Arc<Gate>, log: Log) {
             gate.wait(2);
             let _ = stream.write_all(b"0\r\n\r\n");
         }
+        // A top-level document that a response header puts under a policy from its first byte: its first
+        // piece names a script to run, a request to make and an image to load; the policy is the
+        // header's, which the commit applies before the first byte is parsed.
+        "/pol" => {
+            let case = query.strip_prefix("case=").unwrap_or("");
+            let (headers, first) = match case {
+                "csp" => (
+                    "Content-Security-Policy: script-src 'none'; img-src 'none'; connect-src 'none'\r\n",
+                    "<script>window.ran = 1; fetch('/leak_fetch')</script><img src=/leak_img><p id=a>first</p>",
+                ),
+                "sandbox" => (
+                    "Content-Security-Policy: sandbox\r\n",
+                    "<script>window.ran = 1; fetch('/leak_fetch')</script><p id=a>first</p>",
+                ),
+                "integrity" => (
+                    "Integrity-Policy: blocked-destinations=(script)\r\n",
+                    "<script src=/leak_script.js></script><script>window.ran = 1</script><p id=a>first</p>",
+                ),
+                "allowlist" => (
+                    "Connection-Allowlist: ()\r\n",
+                    "<script>window.ran = 1; fetch('/leak_fetch').catch(() => {})</script><img src=/leak_img><p id=a>first</p>",
+                ),
+                _ => ("Document-Isolation-Policy: isolate-and-require-corp\r\n", "<script>window.ran = 1</script><p id=a>first</p>"),
+            };
+            let _ = head(&mut stream, "200 OK", headers);
+            let _ = chunk(&mut stream, &format!("<!doctype html><body>{first}"));
+            gate.wait(1);
+            let _ = chunk(&mut stream, "<p id=late>late</p>");
+            let _ = stream.write_all(b"0\r\n\r\n");
+        }
         // A document a newer navigation supersedes, and one `window.stop()` ends, while their body
         // is still arriving: what comes later is not parsed and the transfer is cancelled.
         "/stream-a" | "/stream-stop" => {
@@ -209,7 +239,9 @@ fn respond(mut stream: TcpStream, path: String, gate: Arc<Gate>, log: Log) {
             let coep = if query.contains("coep") { "Cross-Origin-Embedder-Policy: require-corp\r\n" } else { "" };
             // CSP Embedded Enforcement: the frame's response must accept the policy (`Allow-CSP-From`).
             let csp = if query.contains("csp") { " csp=\"script-src 'none'\"" } else { "" };
-            let body = format!("<!doctype html><iframe id=f{csp} src='{src}'></iframe>");
+            // Connection-Allowlist embedded enforcement: a required allowlist the response does not accept.
+            let ca = if query.split('&').any(|p| p == "ca") { " connectionallowlist=\"()\"" } else { "" };
+            let body = format!("<!doctype html><iframe id=f{csp}{ca} src='{src}'></iframe>");
             let _ = write!(
                 stream,
                 "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n{coep}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -595,4 +627,54 @@ fn a_body_that_fails_with_bytes_held_for_the_encoding_is_parsed_up_to_the_failur
     assert_eq!(outcome, pyro_runtime::RunOutcome::Done);
     assert_eq!(eval(&t, page, "String(!!document.getElementById('c'))"), "true");
     assert_eq!(eval(&t, page, "document.readyState"), "loading");
+}
+
+/// The policies of a response header (a CSP, a CSP `sandbox`, an Integrity Policy, a Connection-Allowlist,
+/// a Document-Isolation-Policy) are the document's before its first byte is parsed: what the first piece
+/// asks for (a script, a request, an image) is judged by them, whatever the body goes on to say.
+#[test]
+fn the_policies_of_the_response_head_apply_from_the_first_streamed_byte() {
+    for case in ["csp", "sandbox", "integrity", "allowlist", "dip"] {
+        let server = Server::new();
+        let (mut t, page) = start(&server, &format!("/pol?case={case}"));
+        let outcome = t.run_until(within(10), |b| probe(b, page, "String(!!document.getElementById('a'))") == Some("true".into()));
+        assert_eq!(outcome, pyro_runtime::RunOutcome::Done, "{case}");
+        t.run_until(within(1), |_| false);
+        let ran = eval(&t, page, "String(window.ran)");
+        let seen = server.requests();
+        let leaked: Vec<&String> = seen.iter().filter(|r| r.contains("leak_")).collect();
+        match case {
+            // The inline script is refused, and so are the request and the image.
+            "csp" => assert!(ran == "undefined" && leaked.is_empty(), "{case}: ran {ran}, {seen:?}"),
+            // A sandboxed document has no scripts (and an opaque origin).
+            "sandbox" => {
+                assert_eq!(ran, "undefined", "{case}");
+                assert_eq!(eval(&t, page, "String(self.origin)"), "null", "{case}");
+                assert!(!seen.contains(&"GET /leak_fetch".to_string()), "{case}: {seen:?}");
+            }
+            // A script without integrity metadata is blocked and never requested; the inline one runs.
+            "integrity" => assert!(ran == "1" && !seen.contains(&"GET /leak_script.js".to_string()), "{case}: ran {ran}, {seen:?}"),
+            // Nothing connects, the image included.
+            "allowlist" => assert!(leaked.is_empty(), "{case}: {seen:?}"),
+            // The document is in the isolation policy's agent cluster from its first byte.
+            _ => {
+                let dom = t.browser.page(page).unwrap().main_frame.page_dom.clone().unwrap();
+                assert_ne!(dom.document_isolation(), 0, "{case}");
+                assert_eq!(ran, "1", "{case}");
+            }
+        }
+        server.gate.release();
+        let outcome = t.run_until(within(10), |b| loaded(b, page));
+        assert_eq!(outcome, pyro_runtime::RunOutcome::Done, "{case}");
+        // The late piece is parsed under the same policy.
+        assert_eq!(eval(&t, page, "String(!!document.getElementById('late'))"), "true", "{case}");
+        if case != "sandbox" {
+            assert!(!server.requests().iter().any(|r| r.contains("leak_")), "{case}: {:?}", server.requests());
+        }
+    }
+}
+
+#[test]
+fn a_response_that_does_not_accept_the_required_connection_allowlist_feeds_its_parser_nothing() {
+    refused_at_its_head("/frame-ok", "ca&");
 }

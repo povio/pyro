@@ -353,7 +353,7 @@ fn encoding_is_the_same_wherever_the_input_is_cut() {
         [b"<!doctype html><body>".as_slice(), pad(1200).as_bytes(), b"<p id=x>\x1b$B$3$s$K$A$O\x1b(B</p>".as_slice()].concat(),
         // Only ASCII: the document's default encoding, as with a declared-nothing document ever.
         [b"<!doctype html><body>".as_slice(), pad(5000).as_bytes(), b"<p id=x>ascii</p>".as_slice()].concat(),
-        // The detector's window (64 KiB from the first non-ASCII byte) ends inside the document.
+        // Much text after the first non-ASCII byte (the detector reads it all, up to its window).
         [b"<!doctype html><body>".as_slice(), pad(300).as_bytes(), b"<p>ab\xe9\xe8</p><p id=x>caf\xe9</p>".as_slice(), pad(70000).as_bytes(), "<p>Привет, мир</p>".as_bytes()].concat(),
         // The first non-ASCII byte is the last.
         [b"<!doctype html><body>".as_slice(), pad(2000).as_bytes(), b"<p id=x>a\xe9".as_slice()].concat(),
@@ -370,7 +370,6 @@ fn encoding_is_the_same_wherever_the_input_is_cut() {
                 .chain(doc.len().saturating_sub(4)..=doc.len())
                 .chain(trigger.saturating_sub(3)..trigger + 4)
                 .chain(trigger + 1021..trigger + 1028)
-                .chain(trigger + 64 * 1024 - 3..trigger + 64 * 1024 + 4)
                 .collect();
             every.retain(|&cut| cut <= doc.len());
             every.sort_unstable();
@@ -385,7 +384,7 @@ fn encoding_is_the_same_wherever_the_input_is_cut() {
                 }
             }
             // A few pieces.
-            for (a, b) in [(1, 2), (3, 1030), (1023, 1024), (1024, 4096), (500, 4100), (trigger, trigger + 1024), (trigger + 1, trigger + 1023), (trigger + 64 * 1024 - 1, trigger + 64 * 1024 + 1)] {
+            for (a, b) in [(1, 2), (3, 1030), (1023, 1024), (1024, 4096), (500, 4100), (trigger, trigger + 1024), (trigger + 1, trigger + 1023)] {
                 let cuts: Vec<usize> = [a.min(doc.len()), b.min(doc.len())].to_vec();
                 assert_eq!(parsed_in_pieces(doc, &cuts, transport, false), whole, "document {n} cut at {cuts:?}");
             }
@@ -470,9 +469,9 @@ fn a_late_non_ascii_byte_decides_the_encoding() {
 fn the_piece_with_the_first_non_ascii_byte_is_parsed_with_the_detected_encoding() {
     let (sj, _, _) = encoding_rs::SHIFT_JIS.encode("こんにちは、世界。日本語のテキストです。これは文字コードの検出のためのテキストです。");
     let charset = |dom: &DomRef, doc: NodeId| dom.borrow().document_data(doc).unwrap().charset.to_string();
-    // The window (64 KiB from the byte) is in the piece: decided before anything of it is parsed.
-    let body = sj.repeat(900);
-    assert!(body.len() > 64 * 1024);
+    // The window (2 MiB from the byte) is in the piece: decided before anything of it is parsed.
+    let body = sj.repeat(26_000);
+    assert!(body.len() > 2 * 1024 * 1024);
     let (dom, doc, mut p) = detecting_parser();
     let head = format!("<!doctype html><p>ascii</p><!-- {} -->", "x".repeat(1100));
     p.feed_bytes(head.as_bytes());
@@ -517,65 +516,107 @@ fn short_run_then_latin1_text() -> Vec<u8> {
     [b"<!doctype html><body><p>".as_slice(), &sj, b"</p><!-- ".as_slice(), "x".repeat(1500).as_bytes(), b" --><p id=x>".as_slice(), &latin, b"</p>"].concat()
 }
 
-/// A body that is not streamed is read whole by the detector, as it always was: bytes far past 1024
-/// from the first non-ASCII byte decide with the rest.
+const WINDOW: usize = 2 * 1024 * 1024;
+
+/// A body that is not streamed is read whole by the detector, as it always was: decisive bytes more than
+/// the streamed window past the first non-ASCII byte count.
 #[test]
 fn a_body_that_is_not_streamed_is_detected_on_all_of_it() {
-    let doc = short_run_then_latin1_text();
-    let trigger = doc.iter().position(|&b| b >= 0x80).unwrap();
+    let (sj, _, _) = encoding_rs::SHIFT_JIS.encode("日本語の短い文");
+    let text = "Le café est très bon à Noël, après l'été. ".repeat(8000);
+    let (latin, _, _) = encoding_rs::WINDOWS_1252.encode(&text);
+    let head = [b"<!doctype html><body><p>".as_slice(), &sj, b"</p><!-- ".as_slice()].concat();
+    let trigger = head.iter().position(|&b| b >= 0x80).unwrap();
+    // The comment ends more than the window past the first non-ASCII byte; the text follows it.
+    let comment = "x".repeat(WINDOW + 4000 - (head.len() - trigger));
+    let doc = [head.as_slice(), comment.as_bytes(), b" --><p id=x>".as_slice(), &latin, b"</p>"].concat();
     let whole = detector_on(&doc);
-    let first_kilobyte = detector_on(&doc[trigger..trigger + 1024]);
-    // (The case is one where the far text matters.)
-    assert_ne!(whole, first_kilobyte);
+    let window = detector_on(&doc[trigger.saturating_sub(2)..trigger + WINDOW]);
+    // (The case is one where what comes after the window decides.)
+    assert_ne!(whole, window);
     assert_eq!(parsed_whole(&doc).0, whole);
-    // A body whose decision is made on what the meta scan holds, too.
-    let (charset, dom, doc_node) = parsed_whole(&[doc.as_slice(), b"<!-- end -->"].concat());
-    assert_eq!(charset, whole);
-    assert!(dom.borrow().get_element_by_id(doc_node, "x").unwrap().is_some());
+    // Streamed (the same bytes through `feed_bytes`): only the window, as the streamed rule says.
+    assert_eq!(parsed_in_pieces(&doc, &[], None, false).0, window);
 }
 
-/// A streamed body is read from its first non-ASCII byte for 64 KiB (and the two ASCII bytes before it):
-/// the same bytes at every cut, and what comes after them changes nothing.
+/// A streamed body is read from its first non-ASCII byte for exactly `WINDOW` bytes (and the two ASCII
+/// bytes before it): text just inside the end of the window counts, text just outside does not, and
+/// where the network cuts the input around the end of the window changes nothing.
 #[test]
 fn a_streamed_body_is_detected_on_the_window_from_the_first_non_ascii_byte() {
     let (sj, _, _) = encoding_rs::SHIFT_JIS.encode("日本語の短い文");
-    let text = "Le café est très bon à Noël, après l'été. ".repeat(3000);
+    let text = "Le café est très bon à Noël, après l'été. ".repeat(500);
     let (latin, _, _) = encoding_rs::WINDOWS_1252.encode(&text);
-    let head = [b"<!doctype html><body><p>ab".as_slice(), &sj, b"</p>".as_slice()].concat();
-    let window_fill = |n: usize| -> Vec<u8> { [b"<p id=x>".as_slice(), &latin].concat().into_iter().take(n).collect() };
-    let build = |tail: &[u8]| [head.as_slice(), &window_fill(64 * 1024), tail].concat();
+    let latin = &latin[..20_000];
+    let head = [b"<!doctype html><body><p>".as_slice(), &sj, b"</p><!-- ".as_slice()].concat();
     let trigger = head.iter().position(|&b| b >= 0x80).unwrap();
-    let a = build(b"<p>after the window</p>");
-    let b = build(&latin);
-    // What the detector gets: two look-back bytes, then 64 KiB from the byte.
-    let expected = detector_on(&a[trigger - 2..trigger + 64 * 1024]);
-    for pieces in [vec![], vec![trigger], vec![trigger + 1, 5000], vec![20_000, 40_000, 66_000]] {
-        for doc in [&a, &b] {
-            assert_eq!(parsed_in_pieces(doc, &pieces, None, false).0, expected, "{pieces:?}");
-            assert_eq!(parsed_in_pieces(doc, &pieces, None, true).0, expected, "{pieces:?} queued");
-        }
+    // `Latin-1 text` of 20,000 bytes starting `at` bytes after the first non-ASCII byte, after a comment.
+    let build = |at: usize, with_text: bool| -> Vec<u8> {
+        let comment = "x".repeat(at - (head.len() - trigger) - " -->".len());
+        let text: Vec<u8> = if with_text { latin.to_vec() } else { vec![b'a'; latin.len()] };
+        [head.as_slice(), comment.as_bytes(), b" -->".as_slice(), &text, b"<p id=x>end</p>".as_slice()].concat()
+    };
+    let inside = |with_text| build(WINDOW - latin.len(), with_text);
+    let outside = |with_text| build(WINDOW, with_text);
+    let result = |doc: &[u8], cuts: &[usize]| parsed_in_pieces(doc, cuts, None, false).0;
+    // Just inside: the text decides; without it the Shift_JIS text does.
+    let (a, b) = (result(&inside(true), &[]), result(&inside(false), &[]));
+    assert_ne!(a, b, "text in the last bytes of the window is read");
+    assert_eq!(b, "Shift_JIS");
+    // Just outside (the first byte after the window): nothing of it is read.
+    let (c, d) = (result(&outside(true), &[]), result(&outside(false), &[]));
+    assert_eq!(c, d, "text after the window is not read");
+    assert_eq!(c, "Shift_JIS");
+    // Cuts around the end of the window: the same.
+    let doc = outside(true);
+    for cuts in [vec![trigger + WINDOW - 3], vec![trigger + WINDOW + 3], vec![trigger + WINDOW - 3, trigger + WINDOW + 3]] {
+        assert_eq!(result(&doc, &cuts), c, "{cuts:?}");
+        assert_eq!(parsed_in_pieces(&doc, &cuts, None, true).0, c, "{cuts:?} queued");
     }
 }
 
-/// A body that fails with the encoding's decision still waiting: what was held is parsed, as an input
-/// that was not held would be (a twin with only ASCII), and the parser stops there.
+/// A body that fails with the encoding's decision still waiting: what was held is decoded with the
+/// detector's verdict, parsed once, as an input that was not held would be, and the parser stops there.
 #[test]
 fn a_body_that_fails_with_bytes_held_leaves_what_an_ascii_twin_leaves() {
-    let ids = |bytes: &[u8], held: bool| {
-        let (dom, doc, mut p) = detecting_parser();
-        let head = format!("<!doctype html><!-- {} --><body><p id=a>one</p>", "x".repeat(1200));
-        p.feed_bytes(head.as_bytes());
-        p.feed_bytes(bytes);
-        // The body fails: the loader asks for what is held, tokenizes it, then stops the parser.
-        assert_eq!(p.release_held(), held);
-        p.resume();
-        assert!(!p.release_held());
-        p.stop();
+    let (sj, _, _) = encoding_rs::SHIFT_JIS.encode("こんにちは、世界。日本語のテキストです。");
+    let head = format!("<!doctype html><!-- {} --><body><p id=a>one</p>", "x".repeat(1200));
+    let count = |dom: &DomRef, doc: NodeId| {
         let d = dom.borrow();
-        ["a", "b", "c"].map(|id| d.get_element_by_id(doc, id).unwrap().is_some())
+        d.descendants(doc).unwrap().filter(|&n| d.element(n).is_ok_and(|e| &*e.name.local == "p")).count()
     };
-    let ascii = ids(b"<p id=b>caf\x65</p><p id=c>end</p>", false);
-    let held = ids(b"<p id=b>caf\xe9</p><p id=c>end</p>", true);
-    assert_eq!(ascii, [true, true, true]);
-    assert_eq!(held, ascii);
+    // Held bytes (Shift_JIS text): decoded by the verdict, each paragraph there once.
+    let (dom, doc, mut p) = detecting_parser();
+    p.feed_bytes(head.as_bytes());
+    p.feed_bytes(&[b"<p id=b>".as_slice(), &sj, b"</p><p id=c>end</p>"].concat());
+    assert_eq!(count(&dom, doc), 1, "held: nothing of it is parsed yet");
+    assert!(p.release_held());
+    p.resume();
+    assert!(!p.release_held(), "released once");
+    p.stop();
+    assert_eq!(count(&dom, doc), 3, "each paragraph once");
+    let d = dom.borrow();
+    assert_eq!(d.document_data(doc).unwrap().charset, "Shift_JIS");
+    let b = d.get_element_by_id(doc, "b").unwrap().unwrap();
+    assert_eq!(d.text_content(b).unwrap().unwrap(), "こんにちは、世界。日本語のテキストです。");
+    drop(d);
+    // The ASCII twin has nothing held and the same three paragraphs.
+    let (dom, doc, mut p) = detecting_parser();
+    p.feed_bytes(head.as_bytes());
+    p.feed_bytes(b"<p id=b>caf\x65</p><p id=c>end</p>");
+    assert!(!p.release_held());
+    p.stop();
+    assert_eq!(count(&dom, doc), 3);
+    // The `<meta>` scan's buffer (under 1024 ASCII bytes and a `café`): released and parsed once.
+    let (dom, doc, mut p) = detecting_parser();
+    p.feed_bytes(b"<p id=a>caf\xe9</p>");
+    assert_eq!(count(&dom, doc), 0, "still in the scan's buffer");
+    assert!(p.release_held());
+    p.resume();
+    assert!(!p.release_held());
+    p.stop();
+    assert_eq!(count(&dom, doc), 1);
+    let d = dom.borrow();
+    let a = d.get_element_by_id(doc, "a").unwrap().unwrap();
+    assert_eq!(d.text_content(a).unwrap().unwrap(), "café");
 }
