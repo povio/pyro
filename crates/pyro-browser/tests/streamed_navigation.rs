@@ -110,7 +110,9 @@ fn respond(mut stream: TcpStream, path: String, gate: Arc<Gate>, log: Log) {
         "/parent" => {
             let src = query.split('&').find_map(|pair| pair.strip_prefix("src=")).unwrap_or("/none");
             let coep = if query.contains("coep") { "Cross-Origin-Embedder-Policy: require-corp\r\n" } else { "" };
-            let body = format!("<!doctype html><iframe id=f src='{src}'></iframe>");
+            // CSP Embedded Enforcement: the frame's response must accept the policy (`Allow-CSP-From`).
+            let csp = if query.contains("csp") { " csp=\"script-src 'none'\"" } else { "" };
+            let body = format!("<!doctype html><iframe id=f{csp} src='{src}'></iframe>");
             let _ = write!(
                 stream,
                 "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n{coep}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -133,6 +135,15 @@ fn respond(mut stream: TcpStream, path: String, gate: Arc<Gate>, log: Log) {
                 write(&log, result);
                 thread::sleep(Duration::from_millis(40));
             }
+            let _ = stream.write_all(b"0\r\n\r\n");
+        }
+        "/nocontent" => {
+            let _ = write!(stream, "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
+        }
+        "/attach" => {
+            let _ = head(&mut stream, "200 OK", "Content-Disposition: attachment; filename=x.html\r\n");
+            let _ = chunk(&mut stream, &format!("<!doctype html><body>{MARKER}"));
+            gate.wait(1);
             let _ = stream.write_all(b"0\r\n\r\n");
         }
         "/image.png" | "/late-a.png" | "/split.png" => {
@@ -298,6 +309,27 @@ fn a_response_frame_ancestors_refuses_feeds_its_parser_nothing() {
 #[test]
 fn a_response_the_embedders_policy_refuses_feeds_its_parser_nothing() {
     refused_at_its_head("/frame-coep", "coep&");
+}
+
+#[test]
+fn a_response_that_does_not_accept_the_required_csp_feeds_its_parser_nothing() {
+    refused_at_its_head("/frame-ok", "csp&");
+}
+
+/// A response that is no navigation (a 204) or is a download (`Content-Disposition: attachment`)
+/// is not given to a parser: the frame keeps its document.
+#[test]
+fn a_204_and_a_download_are_not_parsed() {
+    for target in ["/nocontent", "/attach"] {
+        let server = Server::new();
+        let (mut t, page) = start(&server, target);
+        let outcome = t.run_until(within(10), |_| server.requests().contains(&format!("GET {target}")));
+        assert_eq!(outcome, pyro_runtime::RunOutcome::Done);
+        server.gate.release();
+        t.run_until(within(1), |_| false);
+        assert_eq!(eval(&t, page, "String(top.leaked)"), "undefined", "{target}");
+        assert_eq!(eval(&t, page, "document.URL"), "about:blank", "{target}");
+    }
 }
 
 /// The same frame without a policy against it parses its body: the refusals above are the policies'.
