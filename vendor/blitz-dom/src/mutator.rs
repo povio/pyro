@@ -1215,6 +1215,8 @@ impl DocumentMutator<'_> {
                         | "accent"
                         | "accentunder"
                         | "form"
+                        // An `<mtd>`'s span (`layout::table`).
+                        | "columnspan"
                 ));
         // A table's `cellpadding` is a presentational hint on its cells, not on the table.
         let restyles_cells = *attr == local_name!("cellpadding")

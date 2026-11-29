@@ -3696,8 +3696,16 @@ fn collect_table_cells(
             let percent_width = stylo_taffy::convert::dimension(stylo_style.get_width()).tag() == taffy::CompactLength::PERCENT_TAG;
             // pyro: HTML § 4.9.11: `colspan` is 1 to 1000 (0 and junk are 1); `rowspan` 0 to
             // 65534 (0: the rest of the row group, above).
+            // pyro: a MathML `<mtd>` takes its span from `columnspan` (MathML Core, "table or
+            // matrix"; it has no `colspan`), `rowspan` as HTML's (WPT mathml/presentation-markup/tables
+            // `columnspan-rowspan-*`).
+            let mathml_cell = node
+                .element_data()
+                .is_some_and(|element| element.name.ns == markup5ever::ns!(mathml) && &*element.name.local == "mtd");
+            let colspan_attr =
+                if mathml_cell { markup5ever::LocalName::from("columnspan") } else { local_name!("colspan") };
             let colspan: u16 = node
-                .attr(local_name!("colspan"))
+                .attr(colspan_attr)
                 .and_then(|val| val.trim().parse::<u32>().ok())
                 .map_or(1, |v| v.clamp(1, 1000) as u16);
             let mut style = table_taffy_style(node, wm);
