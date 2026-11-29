@@ -1297,7 +1297,7 @@ impl PageNav {
                 cdp_request_id: None,
                 // The document that navigates (`location`, `window.open`).
                 referrer: source.referrer.or_else(|| b.doc(page).map(|p| p.main_frame.url.clone())),
-                referrer_policy: None,
+                referrer_policy: source.policy,
                 // Who started it: the source document the caller named (the incumbent's), else the
                 // navigated document itself (its own script: a reload, `navigation.navigate()`).
                 initiator_origin: Some(
@@ -2399,14 +2399,7 @@ fn assign(s: &Scope<'_>, nav: &PageNav, input: Value<'_>, replace: bool) -> JsRe
     // HTML "Location-object navigate": the source document is the incumbent's (the calling
     // script's document), whose URL is the request's referrer: a parent navigating its child
     // frame sends the parent's URL, not the child's (initial about:blank) one.
-    let incumbent = incumbent_page(s);
-    let source = NavSource {
-        referrer: incumbent.as_ref().and_then(|page| {
-            let dom = page.dom.borrow();
-            dom.document_data(page.document()).ok().map(|d| d.url.to_string())
-        }),
-        initiator: Some(incumbent.map_or_else(|| "null".into(), |page| page.navigation_initiator_origin())),
-    };
+    let source = NavSource::of_incumbent(incumbent_page(s));
     if nav.rate_limit_allows() {
         navigate_to_from(nav, target, replace || loading, source, true);
     }
@@ -2428,10 +2421,11 @@ pub(crate) fn navigate_cross_origin(nav: &PageNav, base: &str, input: Value<'_>,
         // A text directive of a cross-origin navigation needs a user activation. The navigation is the
         // calling script's: its document, not the navigated window's, is the initiator (a page holding a
         // handle to a window that shows another site must not look like that site).
+        // Its URL is the request's referrer and its policy the request's policy: the navigated document's
+        // own (the other site's) would send its URL to the script that started this.
         let initiator = pyro_js::entry_realm()
-            .and_then(|realm| realm.scope().ok().and_then(|scope| pyro_webapi::target::page_of(&scope).ok()))
-            .map_or_else(|| "null".into(), |page| page.navigation_initiator_origin());
-        navigate_to_from(nav, target, replace, NavSource { referrer: None, initiator: Some(initiator) }, false);
+            .and_then(|realm| realm.scope().ok().and_then(|scope| pyro_webapi::target::page_of(&scope).ok()));
+        navigate_to_from(nav, target, replace, NavSource::of_incumbent(initiator), false);
     }
     Ok(())
 }
@@ -2449,6 +2443,25 @@ fn navigate_to(nav: &PageNav, target: Url, replace: bool) -> bool {
 pub(crate) struct NavSource {
     referrer: Option<String>,
     initiator: Option<String>,
+    /// The source document's referrer policy: the request's (`None`: the navigated document's, for a
+    /// navigation it starts itself).
+    policy: Option<pyro_net::ReferrerPolicy>,
+}
+
+impl NavSource {
+    /// The navigation started by the script now running (HTML: the incumbent's document), whichever
+    /// document is navigated: its URL is the request's referrer, its policy the request's policy, its
+    /// origin the initiator. Nothing of the navigated document goes into them.
+    fn of_incumbent(page: Option<Rc<pyro_webapi::PageDom>>) -> NavSource {
+        NavSource {
+            referrer: page.as_ref().and_then(|page| {
+                let dom = page.dom.borrow();
+                dom.document_data(page.document()).ok().map(|d| d.url.to_string())
+            }),
+            initiator: Some(page.as_ref().map_or_else(|| "null".into(), |page| page.navigation_initiator_origin())),
+            policy: page.as_ref().map(|page| page.referrer_policy()),
+        }
+    }
 }
 
 /// Whether the script now running, the initiator of the navigation it asks for, has a user

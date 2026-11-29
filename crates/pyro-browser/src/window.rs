@@ -598,6 +598,9 @@ impl JsClass for Window {
         def.method("postMessage", 1, |s, w, a| {
             pyro_webapi::note_window_call(&w.target.page, "postMessage");
             match (w.frames.upgrade(), w.frame) {
+                // The window of a document the frame left has no message port: nothing it posts to itself
+                // reaches the document the frame shows now.
+                (Some(host), Some(key)) if !host.owns_realm(key, s.realm().id()) => {}
                 (Some(host), Some(key)) => {
                     crate::frames::post_message(s, &a, crate::frames::incumbent_window(), &host, key)?
                 }

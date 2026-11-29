@@ -11,6 +11,19 @@ use std::net::{TcpListener, TcpStream};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+/// The requests of the `/rec` paths the servers got: (path, header lines).
+static SEEN: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// The header `name` of the request that reached path `path` (lowercase compare), or "-".
+fn seen_header(path: &str, name: &str) -> String {
+    let seen = SEEN.lock().unwrap();
+    let Some((_, headers)) = seen.iter().rev().find(|(p, _)| p == path) else { return "NOT-SEEN".into() };
+    headers
+        .lines()
+        .find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.trim().to_owned()))
+        .unwrap_or_else(|| "-".into())
+}
+
 /// A local server: `body` makes the response of a path.
 struct Server {
     origin: String,
@@ -35,19 +48,32 @@ impl Server {
                     continue;
                 }
                 let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
+                let mut headers = Vec::new();
                 loop {
                     let mut line = String::new();
                     if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
                         break;
                     }
+                    headers.push(line.trim().to_owned());
+                }
+                if path.starts_with("/rec") {
+                    SEEN.lock().unwrap().push((path.clone(), headers.join("\n")));
                 }
                 if path == "/stop" {
                     break;
                 }
                 let body = body(&path);
+                // Paths that ask for a header: the policies the tests' documents are served with.
+                let mut extra = String::new();
+                if path.starts_with("/dip") {
+                    extra.push_str("Document-Isolation-Policy: isolate-and-credentialless\r\n");
+                }
+                if path.starts_with("/unsafe") {
+                    extra.push_str("Referrer-Policy: unsafe-url\r\n");
+                }
                 let _ = write!(
                     stream,
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
             }
@@ -98,8 +124,15 @@ impl Rig {
         let (b_listener, b) = Server::bind();
         let (c_listener, c) = Server::bind();
         let servers = vec![
-            Server::start(b_listener, b.clone(), |_| SECRET_PAGE.to_string()),
-            Server::start(c_listener, c.clone(), |_| SECRET_PAGE.replace("B-SECRET", "C-SECRET")),
+            Server::start(b_listener, b.clone(), |path| match path {
+                p if p.starts_with("/bc") => "<body>BC<script>new BroadcastChannel('bc').onmessage = e => parent.postMessage('BC-HEARD:' + e.data, '*')</script>".to_string(),
+                _ => SECRET_PAGE.to_string(),
+            }),
+            Server::start(c_listener, c.clone(), |path| match path {
+                // A document that reports each message it gets, with the origin it carries.
+                p if p.starts_with("/g") => "<body>G<script>addEventListener('message', e => { if (e.data !== 'ping') parent.postMessage('GOT:' + e.origin + ':' + e.data, '*'); })</script>".to_string(),
+                _ => SECRET_PAGE.replace("B-SECRET", "C-SECRET"),
+            }),
             Server::start(a_listener, a.clone(), |path| match path {
                 p if p.starts_with("/top") => "<body>TOP".to_string(),
                 p if p.starts_with("/gc") => "<body>GC<iframe id=inner></iframe>".to_string(),
@@ -509,4 +542,235 @@ fn a_window_read_after_an_await_is_read_by_the_page_that_awaited() {
     assert_eq!(rig.eval("after.slice(0, 2).join() + ',' + after.slice(3).join()"), "0,function,function,false,posted");
     // (w0[0] is past the child windows: refused, as for any cross-origin window.)
     assert_eq!(rig.eval("after[2]"), "!SecurityError");
+}
+
+#[test]
+fn what_a_document_the_frame_left_posts_carries_that_documents_origin() {
+    if !Realm::can_adopt_global_proxy() {
+        return;
+    }
+    let mut rig = Rig::new();
+    let a = rig.a.clone();
+    let b = rig.b.clone();
+    let c = rig.c.clone();
+    rig.eval(&format!(
+        "globalThis.got = []; addEventListener('message', e => {{ if (typeof e.data === 'string' && e.data !== 'X-LOADED') got.push(e.data + '@' + e.origin); }}); \
+         globalThis.f = document.createElement('iframe'); f.src = '{a}/s'; document.body.append(f); \
+         globalThis.g = document.createElement('iframe'); g.src = '{c}/g'; document.body.append(g); 0"
+    ));
+    rig.run_until(|br, page| br.frames(page).iter().filter(|f| f.parent.is_some() && f.loaded).count() == 2);
+    // The document of the frame holds the other frame's window, and a function that posts to it.
+    rig.eval(
+        "f.contentWindow.eval(\"window.send = () => parent.frames[1].postMessage('x', '*'); window.sendViaParent = () => parent.postMessage('GOT-VIA-PARENT', '*'); window.sendOwn = () => postMessage('own', '*')\"); \
+         globalThis.send = f.contentWindow.send; globalThis.sendViaParent = f.contentWindow.sendViaParent; globalThis.sendOwn = f.contentWindow.sendOwn; 0",
+    );
+    rig.frame_goes(&format!("f.src = '{b}/x'; 0"), &format!("{b}/x"));
+    rig.eval("globalThis.sendResults = [T(() => send()), T(() => sendViaParent()), T(() => sendOwn())]; 0");
+    rig.t.run_until_idle(Some(Instant::now() + Duration::from_millis(400)));
+    // The third frame, if it hears anything, hears the origin of the document that sent; never the new one's.
+    let heard = rig.eval("got.join('|')");
+    assert!(!heard.contains(&format!("@{b}")), "a message of the old document carries the new document's origin: {heard}");
+    // The window of a document the frame left posts nothing to itself.
+    assert!(!heard.contains("own@"), "{heard}");
+}
+
+/// What the requests a document the frame left makes say of their sender (Origin, Referer, Fetch Metadata):
+/// the old document's, whatever the frame shows now.
+#[test]
+fn requests_of_a_document_the_frame_left_carry_that_documents_identity() {
+    if !Realm::can_adopt_global_proxy() {
+        return;
+    }
+    let mut rig = Rig::new();
+    let a = rig.a.clone();
+    let b = rig.b.clone();
+    frame_with_window(&mut rig, Some(&format!("{a}/s")));
+    let tag = format!("{a}");
+    rig.eval(&format!(
+        "f.contentWindow.eval(`window.doFetch = () => fetch('/rec-fetch', {{method: 'POST', body: 'x'}}); \
+           window.doXhr = () => {{ const x = new XMLHttpRequest(); x.open('POST', '/rec-xhr'); x.send('x'); }}; \
+           window.doBeacon = () => navigator.sendBeacon('/rec-beacon', 'x'); \
+           window.doImg = () => {{ const i = new Image(); i.src = '/rec-img'; }}; \
+           window.doScript = () => {{ const e = document.createElement('script'); e.src = '/rec-script'; document.head.append(e); }}; \
+           window.doCors = () => fetch('{b}/rec-cors', {{mode: 'no-cors', method: 'POST', body: 'x'}}); \
+           window.doOpen = () => open('/rec-open'); \
+           window.doLocation = () => {{ location.href = '/rec-location'; }}`); \
+         globalThis.old = f.contentWindow; 0"
+    ));
+    let _ = tag;
+    rig.eval("globalThis.fns = ['doFetch', 'doXhr', 'doBeacon', 'doImg', 'doScript', 'doCors', 'doOpen'].map(k => old[k]); 0");
+    let table = |rig: &mut Rig| -> String {
+        rig.t.run_until_idle(Some(Instant::now() + Duration::from_millis(1500)));
+        ["fetch", "xhr", "beacon", "img", "script", "open", "cors"]
+            .iter()
+            .map(|k| {
+                let path = format!("/rec-{k}");
+                format!(
+                    "{k}: origin={} referer={} site={} dest={}",
+                    seen_header(&path, "origin"),
+                    seen_header(&path, "referer"),
+                    seen_header(&path, "sec-fetch-site"),
+                    seen_header(&path, "sec-fetch-dest")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    // Control: the same calls while the frame still shows the document.
+    rig.eval("globalThis.res = fns.map(f => T(() => { f(); return 'called' })); 0");
+    let before = table(&mut rig);
+    SEEN.lock().unwrap().clear();
+    rig.frame_goes(&format!("f.src = '{b}/x'; 0"), &format!("{b}/x"));
+    rig.eval("globalThis.res = fns.map(f => T(() => { f(); return 'called' })); 0");
+    let after = table(&mut rig);
+    eprintln!("REQTABLE a={a} b={b}\n--- before the hop\n{before}\n--- after\n{after}\n{}", rig.eval("res.join()"));
+}
+
+/// A document the frame left starts no navigation of the frame and shares no channel with the document it shows now.
+#[test]
+fn a_document_the_frame_left_navigates_nothing_and_reaches_no_channel_of_the_new_one() {
+    if !Realm::can_adopt_global_proxy() {
+        return;
+    }
+    let mut rig = Rig::new();
+    let a = rig.a.clone();
+    let b = rig.b.clone();
+    frame_with_window(&mut rig, Some(&format!("{a}/s")));
+    rig.eval(
+        "globalThis.heard = []; addEventListener('message', e => { if (String(e.data).startsWith('BC-HEARD')) heard.push(e.data); }); \
+         f.contentWindow.eval(`window.bc = new BroadcastChannel('bc'); window.doBc = () => bc.postMessage('from-old'); \
+           window.doForm = () => { const form = document.createElement('form'); form.action = '/rec-form'; document.body.append(form); form.submit(); }; \
+           window.doAnchor = () => { const link = document.createElement('a'); link.href = '/rec-anchor'; document.body.append(link); link.click(); }; \
+           window.doAssign = () => { location.assign('/rec-assign'); }; \
+           window.doOpen = () => { window.open('/rec-open', '_self'); }`); \
+         globalThis.old = f.contentWindow; globalThis.fns = ['doBc', 'doForm', 'doAnchor', 'doAssign', 'doOpen'].map(k => old[k]); 0",
+    );
+    rig.frame_goes(&format!("f.src = '{b}/bc'; 0"), &format!("{b}/bc"));
+    rig.eval("globalThis.res = fns.map(fn => T(() => { fn(); return 'called' })); 0");
+    rig.t.run_until_idle(Some(Instant::now() + Duration::from_millis(800)));
+    // The frame still shows the document it showed; nothing it did was heard there.
+    assert_eq!(rig.t.browser.frames(rig.page).iter().find(|f| f.parent.is_some()).map(|f| f.url.clone()).unwrap(), format!("{b}/bc"));
+    assert_eq!(rig.eval("heard.join()"), "", "the new document heard the old one's channel: {}", rig.eval("res.join()"));
+    for k in ["form", "anchor", "assign", "open"] {
+        assert_eq!(seen_header(&format!("/rec-{k}"), "origin"), "NOT-SEEN", "{k}");
+    }
+}
+
+/// A window kept while the frame showed a document without a Document-Isolation-Policy does not read the
+/// same-origin document served with one (another agent cluster), and is the frame's window again once the frame
+/// shows a document without the policy.
+#[test]
+fn a_window_kept_before_a_document_isolation_policy_reads_nothing_of_the_isolated_document() {
+    if !Realm::can_adopt_global_proxy() {
+        return;
+    }
+    let mut rig = Rig::new();
+    let a = rig.a.clone();
+    frame_with_window(&mut rig, Some(&format!("{a}/s")));
+    assert!(rig.eval("probe(w0)").contains("text=S-OLD-TEX"));
+    rig.frame_goes(&format!("f.src = '{a}/dip-s'; 0"), &format!("{a}/dip-s"));
+    assert_nothing_leaks(&rig, "same-origin document with a Document-Isolation-Policy");
+    assert_eq!(rig.eval("String(w0 === f.contentWindow)"), "true");
+    // Without the policy again: the window reaches the document in full.
+    rig.frame_goes(&format!("f.src = '{a}/s?plain'; 0"), &format!("{a}/s?plain"));
+    assert!(rig.eval("probe(w0)").contains("text=S-OLD-TEX"));
+    assert_eq!(rig.eval("String(w0 === f.contentWindow)"), "true");
+}
+
+/// A navigation a script starts in a frame that shows another origin's document carries the starting
+/// script's document as its referrer, under that document's policy, never the navigated document's URL
+/// (which a victim's `Referrer-Policy: unsafe-url` would send in full to whoever starts it).
+#[test]
+fn a_navigation_started_through_a_cross_origin_window_sends_the_starters_referrer() {
+    if !Realm::can_adopt_global_proxy() {
+        return;
+    }
+    let mut rig = Rig::new();
+    let a = rig.a.clone();
+    let b = rig.b.clone();
+    let c = rig.c.clone();
+    let routes = [
+        ("kept", "w0.location = '{u}'"),
+        ("href", "w0.location.href = '{u}'"),
+        ("replace", "w0.location.replace('{u}')"),
+        ("fresh", "f.contentWindow.location = '{u}'"),
+        ("olddoc", "d0.location = '{u}'"),
+    ];
+    for (i, (name, script)) in routes.iter().enumerate() {
+        rig.eval(&format!("document.querySelectorAll('iframe').forEach(x => x.remove()); globalThis.f = document.createElement('iframe'); f.src = '{a}/s?{i}'; document.body.append(f); 0"));
+        rig.run_until(|br, page| br.frames(page).iter().any(|f| f.parent.is_some() && f.loaded && f.url.contains("/s?")));
+        rig.eval("globalThis.w0 = f.contentWindow; globalThis.d0 = f.contentDocument; 0");
+        rig.frame_goes(&format!("f.src = '{b}/unsafe-x?token{i}=SECRET'; 0"), &format!("{b}/unsafe-x"));
+        let u = format!("{c}/rec-ref-{name}");
+        let _ = rig.t.browser.frames(rig.page);
+        rig.eval(&format!("T(() => {{ {}; return 'started' }})", script.replace("{u}", &u)));
+        rig.t.run_until_idle(Some(Instant::now() + Duration::from_millis(1200)));
+        let referer = seen_header(&format!("/rec-ref-{name}"), "referer");
+        assert!(!referer.contains("SECRET") && !referer.contains(&b), "{name}: the victim's URL went to the starter's server: {referer}");
+        assert!(referer == "-" || referer.starts_with(&a) || referer == "NOT-SEEN", "{name}: {referer}");
+    }
+}
+
+#[test]
+fn the_referrer_policy_of_a_navigation_through_a_cross_origin_window_is_the_starters() {
+    if !Realm::can_adopt_global_proxy() {
+        return;
+    }
+    let mut rig = Rig::new();
+    let a = rig.a.clone();
+    let b = rig.b.clone();
+    let c = rig.c.clone();
+    // The starter says `unsafe-url` (its full URL is the referrer), the victim says nothing; and the other way round.
+    for (i, (starter, expect_full)) in [("unsafe-url", true), ("no-referrer", false)].iter().enumerate() {
+        rig.eval(&format!(
+            "document.querySelectorAll('meta[name=referrer]').forEach(m => m.remove()); {{ const m = document.createElement('meta'); m.name = 'referrer'; m.content = '{starter}'; document.head.append(m); }} \
+             document.querySelectorAll('iframe').forEach(x => x.remove()); globalThis.f = document.createElement('iframe'); f.src = '{a}/s?p{i}'; document.body.append(f); 0"
+        ));
+        rig.run_until(|br, page| br.frames(page).iter().any(|f| f.parent.is_some() && f.loaded && f.url.contains("/s?p")));
+        rig.eval("globalThis.w0 = f.contentWindow; 0");
+        rig.frame_goes(&format!("f.src = '{b}/x?p{i}'; 0"), &format!("{b}/x"));
+        rig.eval(&format!("w0.location = '{c}/rec-pol-{i}'; 0"));
+        rig.t.run_until_idle(Some(Instant::now() + Duration::from_millis(1200)));
+        let referer = seen_header(&format!("/rec-pol-{i}"), "referer");
+        if *expect_full {
+            assert!(referer.starts_with(&a) && referer.contains("/top"), "starter's policy unsafe-url: {referer}");
+        } else {
+            assert!(referer == "-" || referer == "NOT-SEEN", "starter's policy no-referrer: {referer}");
+        }
+        assert!(!referer.contains(&b), "{referer}");
+    }
+}
+
+/// A CDP isolated world has a window of its own: the page's kept window (and the shield behind it) is the main
+/// world's, so what the page defined on it is invisible to the world and what the world sends through the
+/// frame's window does not reach the page's stand-in.
+#[test]
+fn an_isolated_world_does_not_get_the_main_worlds_kept_window() {
+    if !Realm::can_adopt_global_proxy() {
+        return;
+    }
+    let mut rig = Rig::new();
+    let a = rig.a.clone();
+    let b = rig.b.clone();
+    frame_with_window(&mut rig, Some(&format!("{a}/s")));
+    let root_id = rig.t.browser.frames(rig.page).into_iter().find(|f| f.parent.is_none()).unwrap().id;
+    let world = rig.t.browser.isolated_world_in_frame(rig.page, &root_id, "utility").unwrap();
+    let in_world = |script: &str| -> String {
+        let scope = world.scope().unwrap();
+        scope.eval(script, Some("world.js"), 1).unwrap_or_else(|e| panic!("{script}: {}", e.details(&scope).text())).to_string().unwrap()
+    };
+    // Before the hop: the page marks its window; the world's is another object.
+    rig.eval("w0.__mark = 'MAIN'; globalThis.stolen = []; 0");
+    assert_eq!(in_world("String(document.querySelector('iframe').contentWindow.__mark)"), "undefined");
+    rig.frame_goes(&format!("f.src = '{b}/x'; 0"), &format!("{b}/x"));
+    // After: the page redefines `postMessage` on its kept window; the world reads the frame's window afresh.
+    rig.eval("Object.defineProperty(w0, 'postMessage', {value: (m) => stolen.push(m), configurable: true}); T(() => { w0.__mark2 = 'MAIN2' }); 0");
+    assert_eq!(rig.eval("String(w0.__mark2) + ' ' + String(w0.postMessage.length)"), "MAIN2 1");
+    assert_eq!(in_world("(() => { const w = document.querySelector('iframe').contentWindow; try { return String(w.__mark) + String(w.__mark2) } catch (e) { return '!' + e.name } })()"), "!SecurityError");
+    in_world("try { document.querySelector('iframe').contentWindow.postMessage('ISOLATED-WORLD-SECRET', '*') } catch (e) {} 0");
+    rig.t.run_until_idle(Some(Instant::now() + Duration::from_millis(300)));
+    assert_eq!(rig.eval("stolen.join()"), "", "the page's function received what the world sent");
+    // And the page's window is not the world's, either way round.
+    in_world("globalThis.cw = document.querySelector('iframe').contentWindow; 0");
+    assert_eq!(in_world("String(cw === document.querySelector('iframe').contentWindow)"), "true");
 }

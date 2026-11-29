@@ -2180,20 +2180,28 @@ impl FrameHost {
         if source == target {
             return Ok(s.global().value());
         }
+        // A realm that is not one of the frame's present realms (its document was left) has no window
+        // relations: what it reaches through `parent`, `top` or `frames` would be reached as the document the
+        // frame shows now, which can be of another origin.
+        let name = self.world_of(source, s.realm().id())?;
         if self.same_origin(source, target) {
-            let name = self.world_of(source, s.realm().id())?;
             let realm = self.realm(target, name.as_deref())?;
             let scope = realm.scope()?;
             let value = pyro_js::Persistent::new(&scope, scope.global().value());
-            self.note_handed(target);
+            if name.is_none() {
+                self.note_handed(target);
+            }
             return Ok(value.get(s));
         }
         // The accessor's own origin has a proxy of this frame that now shields the frame's current
         // document: that proxy is what it holds as the frame's window (one object across the frame's
-        // navigations, as `iframe.contentWindow` is in a browser).
-        if let Some(key) = self.with_frame(source, proxy_key) {
-            if let Some(proxy) = self.shielded_proxy(s, &key, target) {
-                return Ok(proxy);
+        // navigations, as `iframe.contentWindow` is in a browser). Only the main world has it: the proxies
+        // are the page's, and an isolated world's script has a window of its own.
+        if name.is_none() {
+            if let Some(key) = self.with_frame(source, proxy_key) {
+                if let Some(proxy) = self.shielded_proxy(s, &key, target) {
+                    return Ok(proxy);
+                }
             }
         }
         let data = CrossWindowData {
@@ -2261,16 +2269,20 @@ impl FrameHost {
             .unwrap_or_else(|| FrameKey::from(opener.page));
         let (Some(mine_frame), Some(theirs)) = (self.frame(mine), opener.frame(target)) else { return Ok(s.null()) };
         let same_origin = frames_same_origin(&mine_frame, &theirs);
+        let world = self.world_of(mine, s.realm().id())?;
         if same_origin {
-            let world = self.world_of(mine, s.realm().id())?;
             let realm = opener.realm(target, world.as_deref())?;
             let scope = realm.scope()?;
             let value = pyro_js::Persistent::new(&scope, scope.global().value());
-            opener.note_handed(target);
+            if world.is_none() {
+                opener.note_handed(target);
+            }
             return Ok(value.get(s));
         }
-        if let Some(proxy) = opener.shielded_proxy(s, &proxy_key(&mine_frame), target) {
-            return Ok(proxy);
+        if world.is_none() {
+            if let Some(proxy) = opener.shielded_proxy(s, &proxy_key(&mine_frame), target) {
+                return Ok(proxy);
+            }
         }
         opener_proxy(s, &opener, target, Some((Rc::downgrade(self), mine)))
     }
@@ -2353,15 +2365,21 @@ impl FrameHost {
         let (Some(theirs), Some(mine)) = (self.frame(target), accessor.0.frame(accessor.1)) else {
             return Err(JsError::ContextDestroyed);
         };
+        // The accessor's realm must be one of its frame's present realms, and a world's script has its own window.
+        let world = accessor.0.world_of(accessor.1, s.realm().id())?;
         if frames_same_origin(&theirs, &mine) {
-            let realm = self.realm(target, None)?;
+            let realm = self.realm(target, world.as_deref())?;
             let scope = realm.scope()?;
             let value = pyro_js::Persistent::new(&scope, scope.global().value());
-            self.note_handed(target);
+            if world.is_none() {
+                self.note_handed(target);
+            }
             return Ok(value.get(s));
         }
-        if let Some(proxy) = self.shielded_proxy(s, &proxy_key(&mine), target) {
-            return Ok(proxy);
+        if world.is_none() {
+            if let Some(proxy) = self.shielded_proxy(s, &proxy_key(&mine), target) {
+                return Ok(proxy);
+            }
         }
         let key = pyro_js::IdentityKey(
             0x464f_5245_4947_4e00 ^ u64::from(self.page.0),
@@ -2518,8 +2536,11 @@ pub(crate) fn post_message<'s>(
     target: FrameKey,
 ) -> pyro_js::JsResult<()> {
     let (source_host, source) = source.unwrap_or_else(|| (host.clone(), target));
-    // Origins compared by key: an opaque origin ("null" serialized) equals only itself.
-    let incumbent_key = source_host.with_frame(source, frame_origin_key);
+    // Origins compared by key: an opaque origin ("null" serialized) equals only itself. The sender's origin is
+    // the one of the document whose script runs (HTML: the incumbent settings object's), not the one the
+    // frame shows now: a script of a document the frame left sends as that document.
+    let sender = pyro_js::entry_realm().unwrap_or_else(|| s.realm());
+    let incumbent_key = realm_origin_key(&sender).or_else(|| source_host.with_frame(source, frame_origin_key));
     let (message, target_origin, options) = pyro_webapi::window_message::post_message_args(s, a, incumbent_key.as_deref().unwrap_or("opaque:gone"))?;
     let found = host.with_frame(target, |f| Some((f.page_dom.clone()?, f.main_realm()?.clone(), frame_origin_key(f))));
     // A window whose document is gone receives nothing.
@@ -2528,6 +2549,22 @@ pub(crate) fn post_message<'s>(
     let window = (!Rc::ptr_eq(&source_host, host) || source != target)
         .then(|| message_source(host, target, &source_host, source));
     pyro_webapi::window_message::send_window_message(s, message, options, &page, &realm, incumbent_key, window, deliver)
+}
+
+/// The origin key of the document whose script runs in `realm`: its frame's present one while the realm is
+/// one of the frame's present realms; else (the document was left) the origin the realm was made with, or a
+/// key that equals no origin when that was opaque. `None` for a realm of no frame.
+pub(crate) fn realm_origin_key(realm: &pyro_js::Realm) -> Option<String> {
+    let scope = realm.scope().ok()?;
+    let window = scope.global_data::<Window>()?;
+    let (host, key) = (window.frame_host()?, window.frame_key()?);
+    if host.owns_realm(key, realm.id()) {
+        return host.with_frame(key, frame_origin_key);
+    }
+    Some(match realm.origin() {
+        Some(origin) if origin != "null" => origin,
+        _ => "opaque:gone".to_owned(),
+    })
 }
 
 /// The Document-Isolation-Policy of the document a frame shows (0 when it shows none yet).
