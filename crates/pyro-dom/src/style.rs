@@ -2098,6 +2098,28 @@ impl StyleEngine {
         self.computed(dom, el).is_some_and(|c| c.skips_contents) || self.engine_skips_contents(dom, el, false)
     }
 
+    /// pyro: whether `el` is in contents an ancestor skips (`content-visibility: hidden`, or `auto`
+    /// while not relevant to the user), not counting its own: such an element is not rendered, so
+    /// an IntersectionObserver finds it not intersecting and a ResizeObserver does not observe it
+    /// (CSS Contain 2 § 4.1; WPT css-contain `content-visibility-030`, `-031`). The element that
+    /// skips its contents is rendered itself.
+    pub fn in_ancestors_skipped_contents(&self, dom: &Dom, el: NodeId) -> bool {
+        if self.computed(dom, el).is_some_and(|c| c.in_hidden_contents) {
+            return true;
+        }
+        // `auto`: nothing skips `el` or its ancestors; or `el` is not the one skipping, so an
+        // ancestor is; or `el` skips its own contents and an ancestor skips it too.
+        if !self.engine_skips_contents(dom, el, true) {
+            return false;
+        }
+        if !self.engine_skips_contents(dom, el, false) {
+            return true;
+        }
+        self.owns(dom, el)
+            .and_then(|idx| flat_tree_parent_element(dom, idx))
+            .is_some_and(|parent| self.engine_skips_contents(dom, dom.id_of(parent), true))
+    }
+
     /// pyro: whether `el` is in contents an ancestor skips, or skips its own
     /// ([`Self::skips_own_contents`]).
     pub fn in_skipped_contents(&self, dom: &Dom, el: NodeId) -> bool {

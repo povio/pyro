@@ -649,6 +649,12 @@ fn gather(page: &PageDom, owner: &Rc<PageDom>, limit: Option<usize>) -> bool {
             continue;
         }
         for target in observer.targets.borrow_mut().iter_mut() {
+            // Contents `content-visibility` skips are not rendered, so their targets are not
+            // observed until they are again: what they had last stays the size to compare (CSS
+            // Contain 2 § 4.1; WPT css-contain `content-visibility-031`).
+            if page.layout().style().in_ancestors_skipped_contents(&page.dom.borrow(), target.node.id) {
+                continue;
+            }
             let sizes = measure(page, target.node.id);
             let size = sizes.of(target.observed);
             if target.last == Some(size) {

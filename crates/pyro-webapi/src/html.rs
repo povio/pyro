@@ -524,6 +524,11 @@ fn parsed_attr<T>(n: &NodeData, attr: &str, parse: fn(&str) -> Option<T>) -> JsR
     Ok(n.page().dom.borrow().get_attribute(n.id, attr).js()?.and_then(parse))
 }
 
+/// Whether `n` is an `<input>` in the Image Button state (`type=image`, ASCII case-insensitive).
+fn is_image_input(n: &NodeData) -> bool {
+    n.page().dom.borrow().get_attribute(n.id, "type").ok().flatten().is_some_and(|t| t.eq_ignore_ascii_case("image"))
+}
+
 fn img_position(n: &NodeData) -> (i32, i32) {
     let page = n.page();
     if !page.dom.borrow().is_connected(n.id).unwrap_or(false) {
@@ -2793,8 +2798,19 @@ simple_class!(HtmlInputElement, "HTMLInputElement", HtmlElement, |def| {
     reflect_limited_long!(def, "maxLength", "maxlength");
     reflect_limited_long!(def, "minLength", "minlength");
     reflect_positive_ulong!(def, "size", "size", 20);
-    reflect_ulong!(def, "width", "width", 0);
-    reflect_ulong!(def, "height", "height", 0);
+    // HTML: `width` and `height` of an `<input type=image>` are an image's (the rendered size, else
+    // the attribute, else the natural size, even in contents `content-visibility` skips: WPT
+    // css-contain `content-visibility-input-image`); any other type reflects the attribute.
+    def.accessor(
+        "width",
+        |s, n| Ok(s.number(if is_image_input(n) { img_dimension(n, true)? } else { int_attr(n, "width", 0, 0)? })),
+        |_s, n, v| set_ulong(n, "width", to_u32(v)?, 0),
+    );
+    def.accessor(
+        "height",
+        |s, n| Ok(s.number(if is_image_input(n) { img_dimension(n, false)? } else { int_attr(n, "height", 0, 0)? })),
+        |_s, n, v| set_ulong(n, "height", to_u32(v)?, 0),
+    );
     def.getter("form", form_value);
     def.accessor(
         "type",
