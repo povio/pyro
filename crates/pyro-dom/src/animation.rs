@@ -392,6 +392,15 @@ pub fn transition_value(
     };
     let mut style = (**after).clone();
     value.set_longhand_in_style(&mut style);
+    // pyro: an animated value is zoom-independent (`to_animated_value` unzooms its lengths and
+    // `from_animated_value`, with no style at hand, cannot zoom them again), so the length just set
+    // is the unzoomed one: serialized under the style's `zoom` it would be unzoomed once more (a
+    // `font-size` transition at `zoom: 2` read half of what it is; WPT css-fonts
+    // animations/font-size-interpolation-003). The sample is read for this longhand only, so it is
+    // read as the unzoomed style it holds. (`line-height: <number>` is a multiple of the zoomed font size.)
+    if longhand != "line-height" {
+        style.effective_zoom = style::values::computed::Zoom::ONE;
+    }
     // A computed `<opacity-value>` is clamped to [0, 1] (an easing can overshoot), as the
     // cascade clamps an animation's value.
     use style::properties::LonghandId as L;
