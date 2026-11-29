@@ -9,90 +9,116 @@ import { Pyro } from '../src/index';
 
 const PLATFORMS = [['darwin', 'arm64'], ['darwin', 'x64'], ['linux', 'arm64'], ['linux', 'x64']];
 
-/** A project layout: <dir>/node_modules/@povio/pyro (the root) and, optionally, platform packages beside it. */
-function project() {
+/**
+ * A project: <dir>/node_modules/@povio/pyro (the root), with the browser it bundles in native/ (the
+ * published layout today) and/or platform packages beside it (the optional thin layout).
+ * Bun remembers a failed module lookup, so each resolution state gets its own project.
+ */
+function project({ version = '1.0.0' } = {}) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'pyro-package-')));
   const root = join(dir, 'node_modules', '@povio', 'pyro');
   mkdirSync(join(root, 'dist'), { recursive: true });
+  writeFileSync(join(root, 'package.json'), JSON.stringify({ name: '@povio/pyro', version }));
   const from = join(root, 'dist', 'binary.js');
-  const install = (platform: string, arch: string, { binary = true } = {}) => {
+  const install = (platform: string, arch: string, { binary = true, version: installed = version } = {}) => {
     const pkg = join(dir, 'node_modules', '@povio', `pyro-${platform}-${arch}`);
     mkdirSync(pkg, { recursive: true });
-    writeFileSync(join(pkg, 'package.json'), JSON.stringify({ name: `@povio/pyro-${platform}-${arch}`, version: '1.0.0' }));
+    writeFileSync(join(pkg, 'package.json'), JSON.stringify({ name: `@povio/pyro-${platform}-${arch}`, version: installed }));
     if (binary) writeFileSync(join(pkg, 'pyro'), 'fixture');
     return join(pkg, 'pyro');
   };
-  const legacy = (platform: string, arch: string) => {
+  const bundle = (platform: string, arch: string) => {
     const bundled = join(root, 'native', `${platform}-${arch}`);
     mkdirSync(bundled, { recursive: true });
     writeFileSync(join(bundled, 'pyro'), 'fixture');
     return join(bundled, 'pyro');
   };
-  return { dir, root, from, install, legacy };
+  const resolve = (platform: string, arch: string, env: NodeJS.ProcessEnv = {}) => resolveBinary({ root, from, platform, arch, env });
+  return { dir, root, from, install, bundle, resolve, clean: () => rmSync(dir, { recursive: true, force: true }) };
 }
 
-test('resolves the platform package of each architecture and gives an explicit override precedence', () => {
+function message(run: () => unknown): string {
+  try { run(); } catch (error) { return (error as Error).message; }
+  throw new Error('expected an error');
+}
+
+test('the bundled browser of each architecture is resolved, and PYRO_BIN takes precedence (the layout published today)', () => {
+  const p = project();
+  try {
+    for (const [platform, arch] of PLATFORMS) {
+      const binary = p.bundle(platform, arch);
+      expect(p.resolve(platform, arch)).toBe(binary);
+      expect(p.resolve(platform, arch, { PYRO_BIN: '/custom/browser' })).toBe('/custom/browser');
+    }
+    expect(() => p.resolve('win32', 'x64')).toThrow('connect()');
+    expect(() => p.resolve('darwin', 'unknown')).toThrow('no bundled browser');
+  } finally { p.clean(); }
+});
+
+test('the bundled browser wins over an installed platform package, which an old release may have left', () => {
+  const p = project({ version: '2.0.0' });
+  try {
+    const bundled = p.bundle('linux', 'x64');
+    p.install('linux', 'x64', { version: '1.0.0' });
+    expect(p.resolve('linux', 'x64')).toBe(bundled);
+    // Also when the platform package is of the same version.
+  } finally { p.clean(); }
+  const same = project();
+  try {
+    const bundled = same.bundle('darwin', 'arm64');
+    same.install('darwin', 'arm64');
+    expect(same.resolve('darwin', 'arm64')).toBe(bundled);
+  } finally { same.clean(); }
+});
+
+test('with no bundled browser (the thin layout) the platform package of each architecture is resolved', () => {
   const p = project();
   try {
     for (const [platform, arch] of PLATFORMS) {
       const binary = p.install(platform, arch);
-      expect(resolveBinary({ root: p.root, from: p.from, platform, arch, env: {} })).toBe(binary);
-      expect(resolveBinary({ root: p.root, from: p.from, platform, arch, env: { PYRO_BIN: '/custom/browser' } })).toBe('/custom/browser');
+      expect(p.resolve(platform, arch)).toBe(binary);
+      expect(p.resolve(platform, arch, { PYRO_BIN: '/custom/browser' })).toBe('/custom/browser');
     }
-    expect(() => resolveBinary({ root: p.root, from: p.from, platform: 'win32', arch: 'x64', env: {} })).toThrow('connect()');
-    expect(() => resolveBinary({ root: p.root, from: p.from, platform: 'darwin', arch: 'unknown', env: {} })).toThrow('no bundled browser');
-  } finally { rmSync(p.dir, { recursive: true, force: true }); }
+  } finally { p.clean(); }
 });
 
-test('the platform package wins over a legacy native/ directory, which still works alone', () => {
-  // Bun remembers a failed module lookup, so each state gets its own project.
-  const legacyOnly = project();
-  const both = project();
+test('a platform package of another version than @povio/pyro is refused, one without a browser names itself', () => {
+  const mismatch = project({ version: '2.0.0' });
+  const empty = project();
   try {
-    const legacy = legacyOnly.legacy('linux', 'x64');
-    expect(resolveBinary({ root: legacyOnly.root, from: legacyOnly.from, platform: 'linux', arch: 'x64', env: {} })).toBe(legacy);
-    both.legacy('linux', 'x64');
-    const packaged = both.install('linux', 'x64');
-    both.install('darwin', 'arm64');
-    expect(resolveBinary({ root: both.root, from: both.from, platform: 'linux', arch: 'x64', env: {} })).toBe(packaged);
-  } finally {
-    rmSync(legacyOnly.dir, { recursive: true, force: true });
-    rmSync(both.dir, { recursive: true, force: true });
-  }
+    mismatch.install('darwin', 'arm64', { version: '1.0.0' });
+    const text = message(() => mismatch.resolve('darwin', 'arm64'));
+    expect(text).toContain('@povio/pyro-darwin-arm64@1.0.0');
+    expect(text).toContain('@povio/pyro is 2.0.0');
+    empty.install('darwin', 'arm64', { binary: false });
+    expect(message(() => empty.resolve('darwin', 'arm64'))).toMatch(/@povio\/pyro-darwin-arm64 is installed .* holds no browser/);
+    // The bundled browser still wins over both.
+    empty.bundle('darwin', 'arm64');
+    expect(empty.resolve('darwin', 'arm64')).toBe(join(empty.root, 'native', 'darwin-arm64', 'pyro'));
+  } finally { mismatch.clean(); empty.clean(); }
 });
 
-test('an installed platform package with no browser falls back to native/, then names itself in the error', () => {
+test('with neither, the error names both places, the usual causes and the fix', () => {
   const p = project();
   try {
-    p.install('darwin', 'arm64', { binary: false });
-    const legacy = p.legacy('darwin', 'arm64');
-    expect(resolveBinary({ root: p.root, from: p.from, platform: 'darwin', arch: 'arm64', env: {} })).toBe(legacy);
-    rmSync(join(p.root, 'native'), { recursive: true });
-    expect(() => resolveBinary({ root: p.root, from: p.from, platform: 'darwin', arch: 'arm64', env: {} })).toThrow(/@povio\/pyro-darwin-arm64 is installed .* holds no browser/);
-  } finally { rmSync(p.dir, { recursive: true, force: true }); }
-});
-
-test('a missing platform package gives an error that names it, the usual causes and the fix', () => {
-  const p = project();
-  try {
-    let message = '';
-    try { resolveBinary({ root: p.root, from: p.from, platform: 'linux', arch: 'arm64', env: {} }); } catch (error) { message = (error as Error).message; }
-    expect(message).toContain('@povio/pyro-linux-arm64');
-    expect(message).toContain('optional dependency');
-    expect(message).toContain('--omit=optional');
-    expect(message).toContain('--no-optional');
-    expect(message).toContain('lockfile');
-    expect(message).toContain('glibc 2.39');
-    expect(message).toContain('npm install --os=linux --cpu=arm64 --libc=glibc');
-    expect(message).toContain('PYRO_BIN');
+    const text = message(() => p.resolve('linux', 'arm64'));
+    expect(text).toContain(join(p.root, 'native', 'linux-arm64', 'pyro'));
+    expect(text).toContain('@povio/pyro-linux-arm64');
+    expect(text).toContain('optional dependency');
+    expect(text).toContain('--omit=optional');
+    expect(text).toContain('--no-optional');
+    expect(text).toContain('lockfile');
+    expect(text).toContain('glibc 2.39');
+    expect(text).toContain('npm install --os=linux --cpu=arm64 --libc=glibc');
+    expect(text).toContain('PYRO_BIN');
     // Only another platform's package is installed: still the missing one that is named.
     p.install('darwin', 'arm64');
-    expect(() => resolveBinary({ root: p.root, from: p.from, platform: 'linux', arch: 'arm64', env: {} })).toThrow('@povio/pyro-linux-arm64');
-    expect(() => resolveBinary({ root: p.root, from: p.from, platform: 'darwin', arch: 'x64', env: {} })).toThrow(/--os=darwin --cpu=x64\b(?! --libc)/);
-  } finally { rmSync(p.dir, { recursive: true, force: true }); }
+    expect(() => p.resolve('linux', 'arm64')).toThrow('@povio/pyro-linux-arm64');
+    expect(() => p.resolve('darwin', 'x64')).toThrow(/--os=darwin --cpu=x64\b(?! --libc)/);
+  } finally { p.clean(); }
 });
 
-test('a release archive client takes the browser beside it over the platform package and native/', () => {
+test('a release archive client takes the browser beside it over its bundled one and the platform package', () => {
   const archive = realpathSync(mkdtempSync(join(tmpdir(), 'pyro-archive-')));
   try {
     const root = join(archive, 'pyro-client');
@@ -109,10 +135,10 @@ test('a release archive client takes the browser beside it over the platform pac
     expect(resolveBinary({ root, from, platform: 'darwin', arch: 'arm64', env: {} })).toBe(beside);
     expect(resolveBinary({ root, from, platform: 'darwin', arch: 'arm64', env: { PYRO_BIN: '/custom/browser' } })).toBe('/custom/browser');
     rmSync(beside);
-    expect(resolveBinary({ root, from, platform: 'darwin', arch: 'arm64', env: {} })).toBe(join(pkg, 'pyro'));
-    rmSync(pkg, { recursive: true });
     expect(resolveBinary({ root, from, platform: 'darwin', arch: 'arm64', env: {} })).toBe(join(bundledDir, 'pyro'));
     rmSync(join(root, 'native'), { recursive: true });
+    expect(resolveBinary({ root, from, platform: 'darwin', arch: 'arm64', env: {} })).toBe(join(pkg, 'pyro'));
+    rmSync(pkg, { recursive: true });
     expect(() => resolveBinary({ root, from, platform: 'darwin', arch: 'arm64', env: {} })).toThrow('@povio/pyro-darwin-arm64');
   } finally { rmSync(archive, { recursive: true, force: true }); }
 });
