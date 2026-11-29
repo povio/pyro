@@ -1016,6 +1016,9 @@ pub struct DocumentParser {
     /// The encoding is being detected ([`Detect`]): the input is parsed as ASCII until the first byte
     /// that is not, and held from there for the detector's window.
     detect: Option<Detect>,
+    /// The bytes being fed are the whole body (it did not stream): the end of the input is known, so a
+    /// decision that waits for a window does not wait.
+    whole: bool,
     /// Outer input set aside by `open_insertion_point` (innermost last).
     saved: Vec<BufferQueue>,
     /// Bytes appended to the back of the network input (`feed`,
@@ -1438,6 +1441,7 @@ impl DocumentParser {
             sniff: Vec::new(),
             sniffed: 0,
             detect: None,
+            whole: false,
             saved: Vec::new(),
             appended: 0,
             written_low_mark: None,
@@ -1587,6 +1591,15 @@ impl DocumentParser {
         self.decode(&buf, false)
     }
 
+    /// [`DocumentParser::feed_bytes`] of a body that arrived whole: nothing follows it, so the
+    /// encoding is decided on all of it at once, before anything is parsed.
+    pub fn feed_bytes_whole(&mut self, bytes: &[u8]) -> ParseStep {
+        self.whole = true;
+        let step = self.feed_bytes(bytes);
+        self.whole = false;
+        step
+    }
+
     /// The bytes the encoding decision of [`DocumentParser::feed_bytes`] has read so far, counted
     /// each time it read them: bounded whatever the size of the document (a test of the cost of
     /// feeding it in pieces).
@@ -1676,7 +1689,7 @@ impl DocumentParser {
             st.hold.extend_from_slice(bytes);
         }
         let ascii_text = String::from_utf8_lossy(ascii).into_owned();
-        if st.triggered && st.hold.len() >= DETECT_WINDOW {
+        if st.triggered && (st.hold.len() >= DETECT_WINDOW || self.whole) {
             // The window is complete: decided (before the first parse, when the input came whole).
             let enc = self.detect_guess(&st);
             self.decoder = Some(enc.new_decoder_without_bom_handling());

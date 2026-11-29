@@ -4784,7 +4784,7 @@ impl Browser {
             // The parser runs with no borrow of the frame state held: it
             // runs custom element constructors and callbacks (HTML "create
             // an element for a token"), which may reach the frame tree.
-            let (mut parser, phase, loader_id) = {
+            let (mut parser, phase, loader_id, whole) = {
                 let Some(mut guard) = self.load_mut(page) else { return };
                 let load = &mut *guard;
                 if load.blocked || load.parsing_done || matches!(load.phase, ParsePhase::Done | ParsePhase::AwaitBody) {
@@ -4795,9 +4795,11 @@ impl Browser {
                     ParsePhase::Finish | ParsePhase::FinishResume => ParsePhase::FinishResume,
                     _ => ParsePhase::Resume,
                 };
-                (parser, std::mem::replace(&mut load.phase, next), load.loader_id.clone())
+                // (A body that is not streamed is fed whole: nothing follows it.)
+                (parser, std::mem::replace(&mut load.phase, next), load.loader_id.clone(), load.stream.is_none())
             };
             let step = match phase {
+                ParsePhase::Feed(body) if whole => parser.feed_bytes_whole(&body),
                 ParsePhase::Feed(body) => parser.feed_bytes(&body),
                 ParsePhase::Resume | ParsePhase::FinishResume => parser.resume(),
                 ParsePhase::Finish => parser.finish_bytes(),
