@@ -1105,11 +1105,21 @@ impl FrameHost {
                 descriptor.set("configurable", scope.boolean(true))?;
                 define.call(None, &[scope.global().value(), scope.string(name), descriptor.value()])?;
             }
-            // Nothing else of the realm's own builtins is the window's to show: they go, so that a name the
-            // global does not have is the stand-in's to refuse (the three that cannot be deleted are values).
+            // Nothing of the host's own interfaces is the window's to show: they go, so that a name the global does
+            // not have is the stand-in's to refuse. What stays is what the realm's old scripts and natives look up by
+            // name through the same proxy (the ECMAScript builtins, and `DOMException`, which errors made by natives
+            // are made from), minus the ones that run code (`eval`, `Function`, `WebAssembly`). `undefined`, `NaN`,
+            // `Infinity` and `globalThis` cannot be deleted at all.
             let keep: Vec<_> = [
                 "window", "self", "frames", "length", "top", "opener", "parent", "closed", "location", "close", "focus", "blur",
-                "postMessage",
+                "postMessage", "DOMException", "Object", "Array", "RegExp", "Iterator", "SuppressedError", "DisposableStack",
+                "AsyncDisposableStack", "String", "Promise", "BigInt", "Symbol", "Intl", "Temporal", "Reflect", "Proxy",
+                "WeakMap", "Set", "Error", "Date", "Map", "WeakSet", "ArrayBuffer", "SharedArrayBuffer", "DataView", "JSON",
+                "Number", "Boolean", "Math", "Atomics", "WeakRef", "FinalizationRegistry", "AggregateError", "EvalError",
+                "RangeError", "ReferenceError", "SyntaxError", "TypeError", "URIError", "Int8Array", "Uint8Array",
+                "Uint8ClampedArray", "Int16Array", "Uint16Array", "Int32Array", "Uint32Array", "Float16Array",
+                "Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array", "isFinite", "isNaN", "parseFloat",
+                "parseInt", "decodeURI", "decodeURIComponent", "encodeURI", "encodeURIComponent", "escape", "unescape",
             ]
             .iter()
             .map(|name| scope.string(name))

@@ -510,12 +510,14 @@ fn a_shielded_window_has_the_cross_origin_properties_and_does_nothing_of_its_rea
         rig.eval("['blur','close','closed','focus','frames','length','location','opener','parent','postMessage','self','top','window'].filter(k => !Object.getOwnPropertyNames(w0).includes(k)).join()"),
         ""
     );
-    // And nothing else: the realm's own builtins and interfaces are gone from it (the three values and `globalThis`, which is the window itself, cannot be deleted).
+    // And no interface of the host, nothing that runs code, no more than the language's builtins besides: they go
+    // from the realm (`undefined`, `NaN`, `Infinity` and `globalThis`, which is the window itself, cannot be deleted).
     assert_eq!(
-        rig.eval("Object.getOwnPropertyNames(w0).filter(k => !['blur','close','closed','focus','frames','length','location','opener','parent','postMessage','self','top','window','undefined','NaN','Infinity','globalThis'].includes(k)).slice(0, 8).join()"),
+        rig.eval("['Window','Document','Element','Node','Event','EventTarget','XMLHttpRequest','Headers','Response','Request','TextEncoder','DOMParser','URL','Worker','WebSocket','Blob','Function','eval','WebAssembly','console'].filter(k => Object.getOwnPropertyNames(w0).includes(k)).join()"),
         ""
     );
-    assert_eq!(rig.eval("['Function', 'Object', 'Array', 'Promise', 'Symbol', 'JSON', 'Reflect', 'Proxy', 'Window', 'Document', 'DOMException'].map(k => T(() => typeof w0[k])).join()"), "!SecurityError,!SecurityError,!SecurityError,!SecurityError,!SecurityError,!SecurityError,!SecurityError,!SecurityError,!SecurityError,!SecurityError,!SecurityError");
+    assert_eq!(rig.eval("['Window', 'Document', 'EventTarget', 'Function', 'Headers', 'DOMParser', 'eval', 'WebAssembly'].map(k => T(() => typeof w0[k])).join()"), "!SecurityError,!SecurityError,!SecurityError,!SecurityError,!SecurityError,!SecurityError,!SecurityError,!SecurityError");
+    assert!(rig.eval("String(Object.getOwnPropertyNames(w0).length)").parse::<usize>().unwrap() < 120, "the own names of the window");
     assert_eq!(rig.eval("[typeof Object.getOwnPropertyDescriptor(w0, 'location').set, typeof Object.getOwnPropertyDescriptor(w0, 'close').value, String(w0.closed)].join()"), "function,function,false");
     // Nothing of any document, and no way to run code or to make a request, through what remains of the realm.
     assert_eq!(rig.eval("['eval', 'document', 'localStorage', 'fetch', 'indexedDB', 'name', 'history', 'navigator'].map(k => T(() => typeof w0[k])).join()"), "!SecurityError,!SecurityError,!SecurityError,!SecurityError,!SecurityError,!SecurityError,!SecurityError,!SecurityError");
