@@ -699,7 +699,9 @@ fn the_policies_of_the_response_head_apply_from_the_first_streamed_byte() {
             "integrity" => assert!(ran == "1" && !seen.contains(&"GET /leak_script.js".to_string()), "{case}: ran {ran}, {seen:?}"),
             // Nothing connects, the image included.
             "allowlist" => assert!(leaked.is_empty(), "{case}: {seen:?}"),
-            // The document is in the isolation policy's agent cluster from its first byte.
+            // The document has its isolation key by the time its first piece's script has run, while the body
+            // is held (what the key changes is observable only across documents: crossOriginIsolated and
+            // SharedArrayBuffer read the same here with and without the header, so the test says no more).
             _ => {
                 let dom = t.browser.page(page).unwrap().main_frame.page_dom.clone().unwrap();
                 assert_ne!(dom.document_isolation(), 0, "{case}");
@@ -760,4 +762,29 @@ fn a_prerender_navigation_is_not_streamed() {
     let outcome = t.run_until(within(10), |_| server.requests().contains(&"GET /leak_prerender_ran".to_string()));
     assert_eq!(outcome, pyro_runtime::RunOutcome::Done, "{:?}", server.requests());
     let _ = page;
+}
+
+/// Only what came over HTTP(S) streams: a `data:` and a `blob:` document are answered whole.
+#[test]
+fn a_data_and_a_blob_navigation_are_not_streamed() {
+    let server = Server::new();
+    let (mut t, page) = start(&server, "/sw-page");
+    let outcome = t.run_until(within(10), |b| probe(b, page, "location.pathname + document.readyState") == Some("/sw-pagecomplete".into()));
+    assert_eq!(outcome, pyro_runtime::RunOutcome::Done);
+    // The page itself streamed (an HTTP response).
+    let before = t.browser.streamed_documents();
+    assert!(before >= 1, "{before}");
+    t.browser.navigate(page, NavigateOpts::address_bar("data:text/html,<!doctype html><p id=d>data</p>".to_string())).unwrap();
+    let outcome = t.run_until(within(10), |b| probe(b, page, "String(!!document.getElementById('d'))") == Some("true".into()));
+    assert_eq!(outcome, pyro_runtime::RunOutcome::Done);
+    assert_eq!(t.browser.streamed_documents(), before, "a data: document streamed");
+    // A `blob:` document: made by a document of the origin, then navigated to.
+    t.browser.navigate(page, NavigateOpts::address_bar(format!("{}/sw-page", server.origin))).unwrap();
+    let outcome = t.run_until(within(10), |b| probe(b, page, "location.pathname + document.readyState") == Some("/sw-pagecomplete".into()));
+    assert_eq!(outcome, pyro_runtime::RunOutcome::Done);
+    let before = t.browser.streamed_documents();
+    eval(&t, page, "location.href = URL.createObjectURL(new Blob(['<!doctype html><p id=b>blob</p>'], {type: 'text/html'})); 'ok'");
+    let outcome = t.run_until(within(10), |b| probe(b, page, "String(!!document.getElementById('b'))") == Some("true".into()));
+    assert_eq!(outcome, pyro_runtime::RunOutcome::Done);
+    assert_eq!(t.browser.streamed_documents(), before, "a blob: document streamed");
 }

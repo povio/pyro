@@ -934,7 +934,10 @@ impl ResourceLoader for NetLoader {
         let hop_eligible = document && request.purpose.is_none() && part.is_none();
         let stop = if hop_eligible && service_worker.is_none() { navigation_redirect_stop(browser, request.page) } else { None };
         // (A prerendered document is activated whole, `Browser::prerender_response`.)
+        // (Only what came over HTTP(S): a `data:` or `blob:` document is answered by the client whole, and
+        // streaming it buys nothing.)
         let stream_target = (hop_eligible
+            && matches!(req.url.scheme(), "http" | "https")
             && priority.is_none()
             && service_worker.is_none()
             && stop.is_none()
@@ -1252,12 +1255,13 @@ impl ResourceLoader for NetLoader {
 }
 
 /// Whether the response with head `h` is a document whose body goes to its parser as it arrives: an
-/// HTML one that commits (2xx, not 204 or 205) and is no download. What the judgement of a response
+/// HTML one that commits (2xx, not 204 or 205) that came over HTTP(S) and is no download. What the judgement of a response
 /// reads of its body (sniffing an unknown type, a download's bytes) is not asked of these.
 fn streams_to_parser(h: &pyro_net::ResponseHead) -> bool {
     let status = h.status.as_u16();
     (200..300).contains(&status)
         && !matches!(status, 204 | 205)
+        && matches!(h.url.scheme(), "http" | "https")
         && h.mime == "text/html"
         && !h.headers.get(http::header::CONTENT_DISPOSITION).and_then(|v| v.to_str().ok()).is_some_and(is_attachment)
         && h.kind != pyro_net::ResponseKind::Opaque
@@ -3312,9 +3316,15 @@ impl Browser {
         // The frame's earlier documents' streams, cancelled with them, say nothing more.
         self.body_streams.retain(|_, frame| *frame != Some(page));
         self.body_streams.insert(loader_id.0.clone(), Some(page));
+        self.streamed_documents += 1;
         if let Some(nav) = self.doc(page).map(|d| d.nav.clone()) {
             nav.fetch_body_pending();
         }
+    }
+
+    /// How many documents committed at the head of a response whose body streamed to their parser.
+    pub fn streamed_documents(&self) -> u64 {
+        self.streamed_documents
     }
 
     /// A piece of the body of the document whose navigation has the loader id `target`, in order

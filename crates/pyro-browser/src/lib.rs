@@ -1011,6 +1011,9 @@ pub struct Browser {
     /// the document committed in once it did (`None` before that, and for a response a judgement
     /// refused: its pieces go nowhere).
     pub(crate) body_streams: std::collections::HashMap<String, Option<frames::FrameKey>>,
+    /// Documents that committed at the head of a response whose body then streamed to their parser (a count
+    /// for tests: what streams and what takes the whole-body path).
+    streamed_documents: u64,
     /// The speculation-rules prefetches of this browser's documents (`prefetch`).
     prefetches: prefetch::PrefetchCache,
     /// The CSP the next document committed in this frame inherits instead of what its URL would
@@ -1426,6 +1429,7 @@ impl BrowserThread {
             completions: std::collections::HashMap::new(),
             ready_responses: Default::default(),
             body_streams: std::collections::HashMap::new(),
+            streamed_documents: 0,
             prefetches: Default::default(),
             csp_inherit_next: None,
             popup_allowlist_guards: Vec::new(),
