@@ -259,6 +259,31 @@ fn named_noopener_chooses_an_existing_frame_and_names_a_fresh_context() {
 }
 
 #[test]
+fn a_noopener_popup_is_not_found_by_its_name() {
+    // Its creator holds no handle to it (no ticket) and no window lookup reaches it: opening the same
+    // name again makes another window, and the first keeps its document. (A prerender claim relies on
+    // this: only the document that asked for a prerender can take it, whoever can navigate the tab.)
+    let (mut t, events) = setup();
+    let a = open_page(&mut t, "http://app.test/a");
+    assert_eq!(eval(&t, a, "String(window.open('b', 'Hidden', 'noopener'))"), "null");
+    settle(&mut t);
+    let (opener, url, _, ticket) = events.popups().pop().expect("a popup was requested");
+    assert!(ticket.is_none());
+    let hidden = t.browser.create_page_in(DEFAULT_CONTEXT).unwrap();
+    t.browser.configure_popup(hidden, opener, "Hidden", Default::default());
+    t.browser.adopt_popup(hidden, opener, None);
+    t.browser.navigate(hidden, NavigateOpts::address_bar(&url)).unwrap();
+    settle(&mut t);
+    assert_eq!(events.popups().len(), 1);
+    for call in ["window.open('c', 'Hidden', 'noopener')", "window.open('c', 'Hidden')"] {
+        eval(&t, a, &format!("String({call})"));
+        settle(&mut t);
+    }
+    assert_eq!(events.popups().len(), 3, "each asked for a window of its own");
+    assert_eq!(eval(&t, hidden, "location.href"), "http://app.test/b");
+}
+
+#[test]
 fn noopener_and_cross_origin_popups() {
     let (mut t, events) = setup();
     let a = open_page(&mut t, "http://app.test/a");
