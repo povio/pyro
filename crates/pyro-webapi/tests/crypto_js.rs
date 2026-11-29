@@ -406,6 +406,59 @@ fn rsa_matches_known_answers_through_subtle() {
 }
 
 #[test]
+fn the_kems_round_trip_and_reject_what_the_spec_rejects() {
+    let server = Server::new();
+    let env = Env::new(&server.url);
+    let out = run(
+        &env,
+        r#"const s=crypto.subtle, out=[];
+        const all=['decapsulateBits','encapsulateKey','decapsulateKey','encapsulateBits'];
+        for (const name of ['ML-KEM-512','ML-KEM-768','ML-KEM-1024','MLKEM768-P256','MLKEM768-X25519','MLKEM1024-P384']) {
+          const pair=await s.generateKey(name,true,all);
+          const {ciphertext,sharedKey}=await s.encapsulateBits(name,pair.publicKey);
+          const again=await s.importKey('raw-seed',await s.exportKey('raw-seed',pair.privateKey),name,false,['decapsulateBits']);
+          const back=await s.decapsulateBits(name,again,ciphertext);
+          const wrapped=await s.encapsulateKey(name,pair.publicKey,{name:'AES-GCM',length:256},true,['encrypt']);
+          const opened=await s.decapsulateKey(name,pair.privateKey,wrapped.ciphertext,'AES-GCM',true,['decrypt']);
+          out.push(name, ciphertext.byteLength, sharedKey.byteLength, hex(back)===hex(sharedKey),
+            hex(await s.exportKey('raw',wrapped.sharedKey))===hex(await s.exportKey('raw',opened)), pair.privateKey.usages.join());
+          // A wrong ciphertext of the right length is not an error: it decapsulates to the implicit-rejection key.
+          const wrong=new Uint8Array(ciphertext); wrong[0]^=1;
+          const r1=await s.decapsulateBits(name,pair.privateKey,wrong), r2=await s.decapsulateBits(name,pair.privateKey,wrong);
+          out.push(r1.byteLength===32 && hex(r1)!==hex(sharedKey) && hex(r1)===hex(r2));
+          out.push(await fails(s.decapsulateBits(name,pair.privateKey,ciphertext.slice(1))));
+          // A non-extractable private key exports in no format.
+          const locked=await s.importKey('raw-seed',await s.exportKey('raw-seed',pair.privateKey),name,false,['decapsulateBits']);
+          for (const f of ['raw-seed','pkcs8','jwk','raw','spki','raw-public']) out.push(await fails(s.exportKey(f,locked)));
+          // A private JWK whose pub is another key's is a DataError.
+          const other=await s.generateKey(name,true,all);
+          const jwk=await s.exportKey('jwk',pair.privateKey), jwkOther=await s.exportKey('jwk',other.privateKey);
+          out.push(await fails(s.importKey('jwk',{...jwk,pub:jwkOther.pub},name,true,['decapsulateBits'])));
+        }
+        // Key material of a deserialized CryptoKey must have its algorithm's length (structuredClone of a forged key fails).
+        const pk=(await s.generateKey('ML-KEM-768',true,all)).publicKey;
+        out.push((await s.exportKey('raw-public',structuredClone(pk))).byteLength);
+        return out.join('|');"#,
+    );
+    let locked = "InvalidAccessError|".repeat(6);
+    let mut expected = String::new();
+    for (name, ct) in [
+        ("ML-KEM-512", 768),
+        ("ML-KEM-768", 1088),
+        ("ML-KEM-1024", 1568),
+        ("MLKEM768-P256", 1153),
+        ("MLKEM768-X25519", 1120),
+        ("MLKEM1024-P384", 1665),
+    ] {
+        expected += &format!(
+            "{name}|{ct}|32|true|true|decapsulateKey,decapsulateBits|true|OperationError|{locked}DataError|"
+        );
+    }
+    expected += "1184";
+    assert_eq!(out, expected);
+}
+
+#[test]
 fn crypto_keys_are_structured_cloneable() {
     let server = Server::new();
     let env = Env::new(&server.url);
