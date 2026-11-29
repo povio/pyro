@@ -5,8 +5,8 @@ on:
     tags:
       - 'v*'
   # Re-run a release of an existing tag with a chosen npm layout (run it on the tag: gh workflow run
-  # publish-npm.yml --ref vX.Y.Z -f npm_layout=platform). On a branch it stops at the first step, which
-  # needs a tag. A push of a tag never sets the input: the repository variable decides, default bundled.
+  # publish-npm.yml --ref vX.Y.Z -f npm_layout=platform). Run on a branch, the stamp step rejects the ref
+  # name. A push of a tag never sets the input: the repository variable decides, default bundled.
   workflow_dispatch:
     inputs:
       npm_layout:
