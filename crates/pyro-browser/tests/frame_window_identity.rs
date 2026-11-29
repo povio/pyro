@@ -843,3 +843,75 @@ fn many_origins_keep_the_windows_of_the_ones_visited_last_and_never_leak() {
     assert_eq!(rig.eval("String(wa === f.contentWindow)"), "true");
     assert!(rig.eval("probe(wa)").contains("text=S-OLD-TEX"));
 }
+
+/// Collects what can be, with the browser's own checkpoints around it, and says how many realms are alive.
+fn settled_counts(rig: &mut Rig) -> (usize, u64) {
+    for _ in 0..3 {
+        rig.t.run_until_idle(Some(Instant::now() + Duration::from_millis(20)));
+        rig.t.browser.checkpoint();
+        rig.t.browser.engine.collect_garbage_now();
+    }
+    let counts = rig.t.browser.engine.heap_counts().expect("heap counts");
+    (rig.t.browser.engine.lingering_realms(), counts.globals)
+}
+
+/// A frame removed while a script still holds its window: the window reads as closed and reaches nothing, and what the
+/// frame kept for it is released with the last reference to that window.
+#[test]
+fn a_frame_removed_while_a_script_holds_its_window_leaves_nothing_behind() {
+    if !Realm::can_adopt_global_proxy() {
+        return;
+    }
+    let mut rig = Rig::new();
+    let a = rig.a.clone();
+    let b = rig.b.clone();
+    let before = settled_counts(&mut rig);
+    frame_with_window(&mut rig, Some(&format!("{a}/s")));
+    rig.frame_goes(&format!("f.src = '{b}/x'; 0"), &format!("{b}/x"));
+    rig.eval("f.remove(); 0");
+    rig.t.run_until_idle(Some(Instant::now() + Duration::from_millis(200)));
+    assert_eq!(rig.eval("String(w0.closed)"), "true");
+    assert_eq!(rig.eval("leaks(probe(w0))"), "");
+    assert_eq!(rig.eval("T(() => w0.postMessage('x', '*'))"), "undefined");
+    rig.eval("globalThis.f = null; 0");
+    let held = settled_counts(&mut rig);
+    rig.eval("globalThis.w0 = null; 0");
+    let freed = settled_counts(&mut rig);
+    eprintln!("realms before {before:?}, with the window held {held:?}, after it is dropped {freed:?}");
+    assert!(freed.0 <= before.0, "no realm lingers for the frame after its window is dropped: {freed:?} vs {before:?}");
+    assert!(freed.1 <= before.1, "no global object stays alive for the frame: {freed:?} vs {before:?}");
+}
+
+/// Hops between two origins, many times, with a script holding the window of each: the realms the frame keeps and the
+/// memory they take stay bounded by what the frame keeps, not by the number of hops. `WINID_HOPS` sets the count.
+#[test]
+fn many_hops_between_two_origins_keep_the_realms_bounded() {
+    if !Realm::can_adopt_global_proxy() {
+        return;
+    }
+    let hops: usize = std::env::var("WINID_HOPS").ok().and_then(|v| v.parse().ok()).unwrap_or(60);
+    let mut rig = Rig::new();
+    let a = rig.a.clone();
+    let b = rig.b.clone();
+    frame_with_window(&mut rig, Some(&format!("{a}/s")));
+    rig.eval("globalThis.held = []; 0");
+    let mut samples = Vec::new();
+    for k in 0..hops {
+        let (url, other) = if k % 2 == 0 { (format!("{b}/y{k}"), "b") } else { (format!("{a}/s?h{k}"), "a") };
+        rig.frame_goes(&format!("f.src = '{url}'; held.push(f.contentWindow); if (held.length > 4) held.shift(); 0"), &url);
+        if k % (hops / 4).max(1) == 0 {
+            let (linger, globals) = settled_counts(&mut rig);
+            let heap = rig.t.browser.engine.heap_counts().unwrap().heap_size;
+            eprintln!("hop {k} ({other}): lingering {linger}, globals {globals}, heap {heap}");
+            samples.push((linger, globals, heap));
+        }
+    }
+    let c = rig.c.clone();
+    rig.frame_goes(&format!("f.src = '{c}/x'; 0"), &format!("{c}/x"));
+    assert_nothing_leaks(&rig, "after a last hop to a third origin");
+    let first = samples.iter().skip(1).next().copied().unwrap_or(samples[0]);
+    let last = *samples.last().unwrap();
+    assert!(last.0 <= first.0 + 2, "lingering realms grow with the hops: {samples:?}");
+    assert!(last.1 <= first.1 + 4, "global objects grow with the hops: {samples:?}");
+    assert!(last.2 <= first.2 + first.2 / 2 + (4 << 20), "the heap grows with the hops: {samples:?}");
+}
