@@ -807,11 +807,31 @@
       const m = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(%|px)$/i.exec(t);
       if (m) return [Number(m[1]), m[2] === '%' ? 'percent' : 'px'];
       if (/^[+-]?0$/.test(t)) return [0, 'px'];
+      // A sum of terms in one unit (`calc(60% + 40%)`) is that unit's value; a mixed one has no
+      // CSSUnitValue to be.
+      const calc = /^calc\((.*)\)$/i.exec(t);
+      if (calc) {
+        const terms = calc[1].trim().replace(/\s+([+-])\s+/g, ' $1 ').split(/\s+(?=[+-] )/);
+        let total = 0, unit = null;
+        for (const term of terms) {
+          const sign = term.startsWith('- ') ? -1 : 1;
+          const one = lp(term.replace(/^[+-] /, ''));
+          if (one === null || (unit !== null && unit !== one[1])) return null;
+          unit = one[1];
+          total += sign * one[0];
+        }
+        return unit === null ? null : [total, unit];
+      }
       return null;
     };
     if (typeof v === 'string') {
       const t = v.trim().toLowerCase();
       if (t === 'normal') return 'normal';
+      const calcRange = /^(?:([a-z-]+)\s+)?(calc\(.*\))$/.exec(t);
+      if (calcRange && (calcRange[1] === undefined || RANGE_NAMES.includes(calcRange[1]))) {
+        const o = lp(calcRange[2]);
+        if (o) return { rangeName: calcRange[1] === undefined ? null : calcRange[1], offset: o };
+      }
       const parts = t.split(/\s+/);
       if (parts.length === 1) {
         if (RANGE_NAMES.includes(parts[0])) return { rangeName: parts[0], offset: dflt };

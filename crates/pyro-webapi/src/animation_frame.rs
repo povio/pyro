@@ -732,8 +732,9 @@ fn walk_motion(page: &PageDom, clock: Clock, transitions: bool, visit: &mut dyn 
             // its timeline has no current time until a frame took the scroll position (Web
             // Animations 2: the start time is auto-aligned when the animation is ready; WPT
             // scroll-animations `css/view-timeline-used-values`, `css/scroll-timeline-inactive`).
-            // (The task that started it: the page clock is one reading for the task.)
-            if !settled && now - t.start_ms() < 1.0 {
+            // (The task that started it: the document timeline's time is one reading for a task, and
+            // the one the animation started at; a later task reads a later time.)
+            if !settled && state.task_now(page) <= t.start_ms() {
                 moving = true;
                 continue;
             }
