@@ -1150,7 +1150,7 @@ impl Node {
                     corner_exponents: parent.cb_corner_exponents,
                 });
             let previous = crate::stylo_to_kurbo::MOTION_CONTAINING_BLOCK.with(|c| c.replace(motion));
-            let resolved = crate::stylo_to_kurbo::resolve_transform(box_styles, reference_box);
+            let resolved = crate::stylo_to_kurbo::resolve_transform_zoomed(box_styles, reference_box, s.effective_zoom.value());
             crate::stylo_to_kurbo::MOTION_CONTAINING_BLOCK.with(|c| c.set(previous));
             // pyro: an anonymous box has no `transform-style` of its own: it is in its parent's
             // 3D rendering context, if any, and passes it on (CSS Transforms 2 WPT

@@ -438,11 +438,11 @@ impl BaseDocument {
                 self.anchor_transform_users.borrow_mut().entry(cursor).or_insert_with(|| (style.clone(), Default::default())).1.insert(container.id);
             }
             if current.has_transform_style() {
-                use crate::stylo_to_kurbo::{ResolvedTransform, resolve_transform};
+                use crate::stylo_to_kurbo::{ResolvedTransform, resolve_transform_zoomed};
                 let style = current.primary_styles()?;
                 let box_style = style.get_box();
                 let reference = Node::layout_transform_reference_box(layout, box_style.transform_box);
-                match resolve_transform(box_style, reference) {
+                match resolve_transform_zoomed(box_style, reference, style.effective_zoom.value()) {
                     ResolvedTransform::Spatial(own) => matrix = matrix.then(&own),
                     ResolvedTransform::Flat(Some(own)) => {
                         let [a, b, c, d, e, f] = own.as_coeffs();
