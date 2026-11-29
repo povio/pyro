@@ -3551,6 +3551,15 @@ pub(crate) fn mouse_event(
         f.client_y = m.y;
         f.screen_x = m.x;
         f.screen_y = m.y;
+        // Chrome: a click, auxclick, dblclick or contextmenu has whole-number coordinates (the
+        // frame's own space, truncated) though the pointer events before it kept their fractions
+        // (WPT pointerevents/pointerevent_fractional_coordinates.html). Other mouse events stay.
+        if matches!(ty, "click" | "auxclick" | "dblclick" | "contextmenu") {
+            f.client_x = f.client_x.floor();
+            f.client_y = f.client_y.floor();
+            f.screen_x = f.screen_x.floor();
+            f.screen_y = f.screen_y.floor();
+        }
         // A physical mouse move or a boundary crossing changes no button.
         // MouseEvent uses 0 here; PointerEvent reserves -1 for this case.
         f.button = match ty {
