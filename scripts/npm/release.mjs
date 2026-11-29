@@ -1,6 +1,7 @@
-import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { join, resolve } from 'node:path';
+import { PLATFORMS } from './platforms.mjs';
 
 export function releaseInfo(tag) {
   const match = /^v((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(-rc(?:\.(?:0|[1-9]\d*))?)?)$/.exec(tag ?? '');
@@ -9,7 +10,14 @@ export function releaseInfo(tag) {
   return { version, distTag: match[2] ? 'next' : 'latest' };
 }
 
-/** Stamp the CI checkout; Cargo updates its own lockfile in the release job. */
+/**
+ * Stamp the CI checkout; Cargo updates its own lockfile in the release job. The
+ * bundled `@povio/pyro` manifest keeps its shape (only `version` changes); the four
+ * platform packages' manifests get the same version. The thin manifest's pins are
+ * made from that version when the thin package is packed (pack-thin.mjs).
+ * A platform manifest that is missing is reported, not fatal: the platform packages
+ * are optional, and stamping them must never be what stops a release.
+ */
 export function stampRelease(tag, root) {
   const info = releaseInfo(tag);
   const packagePath = join(root, 'packages/pyro/package.json');
@@ -27,7 +35,17 @@ export function stampRelease(tag, root) {
   const index = versionLines[0];
   lines[index] = lines[index].replace(/^(\s*version\s*=\s*")[^"]+(".*)$/, (_, before, after) => `${before}${info.version}${after}`);
   pkg.version = info.version;
-  writeFileSync(packagePath, `${JSON.stringify(pkg, null, 2)}\n`);
+  const manifests = [[packagePath, pkg]];
+  // Read every platform manifest before writing anything.
+  for (const platform of PLATFORMS) {
+    const path = join(root, platform.dir, 'package.json');
+    if (!existsSync(path)) {
+      console.warn(`warning: ${platform.dir}/package.json is missing; ${platform.name} is not stamped`);
+      continue;
+    }
+    manifests.push([path, { ...JSON.parse(readFileSync(path, 'utf8')), version: info.version }]);
+  }
+  for (const [path, manifest] of manifests) writeFileSync(path, `${JSON.stringify(manifest, null, 2)}\n`);
   writeFileSync(cargoPath, lines.join('\n'));
   return info;
 }

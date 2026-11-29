@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { releaseInfo, stampRelease } from './release.mjs';
+import { PLATFORMS, checkManifests, pinsFor, thinManifest } from './platforms.mjs';
 
 test('stable versions go to latest; release candidates go to next', () => {
   assert.deepEqual(releaseInfo('v0.0.17'), { version: '0.0.17', distTag: 'latest' });
@@ -71,5 +72,57 @@ test('invalid tags or missing workspace version fail before changing manifests',
     writeFileSync(cargoPath, '[workspace]\nmembers = []\n');
     assert.throws(() => stampRelease('v1.0.0', root), /exactly one version/);
     assert.equal(readFileSync(packagePath, 'utf8'), pkg);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+/** The fixture plus the four committed platform manifests, and a bundled manifest as packages/pyro/package.json has it. */
+function fixtureWithPlatforms() {
+  const root = fixture();
+  writeFileSync(join(root, 'packages/pyro/package.json'), JSON.stringify({ name: '@povio/pyro', version: '0.0.1', exports: './dist/index.js', files: ['dist', 'native', 'LICENSE'] }));
+  for (const platform of PLATFORMS) {
+    mkdirSync(join(root, platform.dir), { recursive: true });
+    writeFileSync(join(root, platform.dir, 'package.json'), JSON.stringify({ name: platform.name, version: '0.0.1', os: [platform.os], cpu: [platform.cpu], ...(platform.libc ? { libc: [platform.libc] } : {}) }));
+  }
+  return root;
+}
+
+test('stamping sets one version on all five manifests and leaves the bundled manifest\'s shape alone', () => {
+  const root = fixtureWithPlatforms();
+  try {
+    const before = JSON.parse(readFileSync(join(root, 'packages/pyro/package.json'), 'utf8'));
+    stampRelease('v1.2.3-rc.4', root);
+    const main = JSON.parse(readFileSync(join(root, 'packages/pyro/package.json'), 'utf8'));
+    // Only `version` changed: no optionalDependencies, native/ still shipped.
+    assert.deepEqual(main, { ...before, version: '1.2.3-rc.4' });
+    assert.equal(checkManifests(root), '1.2.3-rc.4');
+    for (const platform of PLATFORMS) {
+      const pkg = JSON.parse(readFileSync(join(root, platform.dir, 'package.json'), 'utf8'));
+      assert.equal(pkg.version, '1.2.3-rc.4');
+      assert.deepEqual(pkg.os, [platform.os]);
+    }
+    // The thin manifest made at pack time from the stamped one carries the pins at that version.
+    assert.deepEqual(thinManifest(main).optionalDependencies, pinsFor('1.2.3-rc.4'));
+    assert.equal(checkManifests(root, { layout: 'platform', main: thinManifest(main) }), '1.2.3-rc.4');
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a missing platform manifest never stops a release: the rest is stamped and the gap is reported', () => {
+  const root = fixtureWithPlatforms();
+  try {
+    rmSync(join(root, PLATFORMS[3].dir, 'package.json'));
+    stampRelease('v1.0.0', root);
+    assert.equal(JSON.parse(readFileSync(join(root, 'packages/pyro/package.json'), 'utf8')).version, '1.0.0');
+    assert.equal(JSON.parse(readFileSync(join(root, PLATFORMS[0].dir, 'package.json'), 'utf8')).version, '1.0.0');
+    assert.throws(() => checkManifests(root), /missing packages\/pyro-platforms\/linux-x64\/package.json/);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('an invalid tag changes none of the five manifests', () => {
+  const root = fixtureWithPlatforms();
+  try {
+    const read = () => [join(root, 'packages/pyro/package.json'), ...PLATFORMS.map(platform => join(root, platform.dir, 'package.json'))].map(path => readFileSync(path, 'utf8'));
+    const before = read();
+    assert.throws(() => stampRelease('v1.2', root));
+    assert.deepEqual(read(), before);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });

@@ -18,7 +18,10 @@ Push a tag `vX.Y.Z` (or `vX.Y.Z-rc.N`) on the commit to release. The
 - assembles, signs and checks the three archives (`scripts/release/assemble.sh`);
 - tests the client against the extracted ARM64 browsers;
 - publishes the npm package and creates the GitHub release with all six assets
-  and generated notes, then downloads them and verifies the checksums.
+  and generated notes, then downloads them and verifies the checksums;
+- afterwards, and only as a bonus, tries to publish the four
+  `@povio/pyro-<platform>-<arch>` packages (see [npm layouts](#npm-layouts-bundled-and-platform)).
+  That job cannot fail the release.
 
 A release candidate tag makes a GitHub prerelease and publishes to npm `next`.
 Linux release executables have debug information removed from staged copies
@@ -75,6 +78,102 @@ hosted runner).
 
 The rest of this document is what those scripts do, and the manual procedure
 for a release built outside CI.
+
+## npm layouts: bundled and platform
+
+`@povio/pyro` can be published in two layouts. The layout is chosen per release by the repository
+variable `PYRO_NPM_LAYOUT` (Settings, Secrets and variables, Actions, Variables), read when the tag is pushed.
+Unset, empty or any value other than `platform` means `bundled` (any other non-empty value also gives a
+warning). There is deliberately no manual trigger or input: a dispatch would re-run a release.
+
+| | `bundled` (the default, and what every release so far did) | `platform` (opt-in, stage 2) |
+| --- | --- | --- |
+| `@povio/pyro` | one package: the client and the four browsers under `native/<platform>-<arch>/` (about 183 MB) | the client only (about 0.5 MB); the four platform packages are `optionalDependencies` at exactly its version |
+| `@povio/pyro-darwin-arm64`, `-darwin-x64`, `-linux-arm64`, `-linux-x64` | published after the release if they exist on npmjs.com; nothing depends on them | required: published before `@povio/pyro`, and a failure stops it |
+| install | unchanged | the package manager installs the one platform package that matches the machine |
+
+The platform packages hold the browser in the layout it has in `native/<platform>-<arch>/` (`pyro`, and on
+Linux `lib/` with the ICU libraries beside it, found through the binary's `$ORIGIN/lib` rpath). Their manifests
+are in `packages/pyro-platforms/<platform>-<arch>/` (`os`, `cpu` and, on Linux, `libc: glibc` restrict where
+they install); the browsers are staged into them at pack time and never committed.
+
+The checked-in `packages/pyro/package.json` is always the bundled manifest (`native` in `files`, no
+`optionalDependencies`), so a local `npm pack` and every script behave as before. The thin manifest is made at
+pack time by `scripts/npm/thin-manifest.mjs --write`, in the CI checkout of a `platform` release only.
+
+### How the client finds its browser
+
+`packages/pyro/src/binary.ts` tries, in order: `PYRO_BIN`; the `pyro` beside the client of a release archive;
+the package's own `native/<platform>-<arch>/pyro` (bundled); the platform package
+`@povio/pyro-<platform>-<arch>`; then an error that names both. Bundled comes first so that, in stage 1, an
+old platform package lying in `node_modules` (an earlier release's, hoisted from another dependency) can never
+shadow the browser that this exact `@povio/pyro` ships. In stage 2 the order has the reverse risk: a stale
+`native/` directory would shadow a newer platform package. It cannot arise in an install, because installing
+the thin tarball replaces the whole package directory, so there is no `native/`; the platform package it then
+finds is the one its exact pin installed, and a platform package of another version than `@povio/pyro` is
+refused with an error rather than launched.
+
+### Stage 1: publish the platform packages beside the unchanged bundled package
+
+No user impact: `@povio/pyro` is the same single tarball, packed, smoked and published by the same steps as
+before. After `publish` succeeds, the job `platform-packages` (not required by any other job, and
+`continue-on-error`) looks the four names up on npm. A name that does not exist yet gives
+`::warning::@povio/pyro-<platform> does not exist on npmjs.com yet: it is skipped`, and if none exists the job
+ends there with a second warning, having packed nothing. For the names that exist it packs, compresses and
+checks the four tarballs (per-package size budgets, `scripts/npm/check-tarballs.mjs`) and publishes each one
+on its own: a missing package, a 404, a 403 or a missing credential from npm (the trusted publisher not bound
+yet) is a warning and a skip for that package; a version already on the registry is skipped; any other npm
+failure is retried once and then also a warning and a skip, so this job never fails a package. (In stage 2 the
+same script is strict: four attempts, then an error.)
+
+The job cannot hold up a following release for long: the workflow's concurrency group (`publish-npm`, no
+cancel-in-progress) makes a second tag's run wait until the running one has finished, `platform-packages`
+included, so the job has its own 20-minute timeout. A run queued meanwhile simply starts when the job ends
+(or times out, which `continue-on-error` absorbs); GitHub keeps only one pending run per group, so a third tag
+pushed during the wait replaces a still-pending second one, as it already does today.
+
+What the release manager sees until the npm owner has done the setup in
+[NPM_PUBLISHING.md](NPM_PUBLISHING.md): a green workflow run whose `platform-packages` job carries warning
+annotations ("does not exist on npmjs.com yet") and a step summary listing every package as skipped. The same
+tag can be re-run later to publish them: published versions are skipped and the rest goes out.
+
+### Stage 2: switch to the thin package
+
+Do this in a later release, once stage 1 has published the platform packages of at least one release and an
+install of them has been tried. Set `PYRO_NPM_LAYOUT=platform` before tagging. The workflow then:
+
+1. makes the manifest thin in the `package` job and packs the thin tarball and the four platform tarballs
+   (`npm-package` holds the thin one, `npm-platform-<platform>-<arch>` one platform package each);
+2. smokes on each runner the thin tarball together with that runner's platform tarball, with Node and Bun,
+   and then the thin tarball alone (`--omit=optional`), which must fail with the error naming the missing
+   platform package. The darwin-x64 package has no runner (`lp-m1` has no Rosetta 2); `check-tarballs.mjs`
+   checks its tarball;
+3. in the `publish` job, **publishes the four platform packages first, strictly**: a package that does not
+   exist, a publish npm refuses or one that keeps failing fails the job, and the thin `@povio/pyro` is then
+   not published (a thin package without its platform packages would be broken for everyone). Only when all
+   four are on the registry at this version does the existing step publish `@povio/pyro`. `platform-packages`
+   is skipped in this mode: the same four packages are published by `publish`. A re-run after a failure skips
+   what is already published;
+4. attaches the thin tarball to the GitHub release instead of the whole one (`pyro-client/` in the archives
+   needs no browser: the archive's own is found first). In stage 1 the release asset `povio-pyro-X.Y.Z.tgz` stays
+   the whole package, as today; `paint-report.yml` takes the browser from it when it has one and from the macOS
+   arm64 fork archive when it is thin.
+
+Release notes for the first `platform` release must say:
+
+- `npm install --omit=optional`, `--no-optional`, `NPM_CONFIG_OPTIONAL=false` and `pnpm install --no-optional`
+  leave out the browser: Pyro then fails with an error naming the missing `@povio/pyro-<platform>-<arch>`;
+- `node_modules` copied to another machine or Docker image of another OS or CPU (a macOS install copied into a
+  Linux container, or an arm64 install into an x64 one) has the wrong browser: install on the target, or
+  `npm install --os=linux --cpu=x64 --libc=glibc` (pnpm: `supportedArchitectures`);
+- a lockfile created on another OS may lack the platform package for this machine: npm normally adds it,
+  but an old npm or a pruned lockfile may not; regenerate the lockfile or install with `--force`;
+- Alpine and other musl systems are not supported by the browser (glibc 2.39+), as before; in the platform
+  layout the install simply gets no browser, where the bundled one installed a binary that could not run;
+- `PYRO_BIN` and `Pyro.connect()` work as before. Anything that read `node_modules/@povio/pyro/native/`
+  directly must look in `node_modules/@povio/pyro-<platform>-<arch>/` instead.
+
+To go back, unset the variable: the next release is bundled again.
 
 ## Contents
 

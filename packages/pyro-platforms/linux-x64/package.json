@@ -1,0 +1,29 @@
+{
+  "name": "@povio/pyro-linux-x64",
+  "version": "0.0.17",
+  "description": "Pyro browser binary for Linux x64 (glibc 2.39+); installed by @povio/pyro, not used on its own",
+  "license": "AGPL-3.0-only",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/povio/pyro.git",
+    "directory": "packages/pyro-platforms/linux-x64"
+  },
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "libc": [
+    "glibc"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "files": [
+    "pyro",
+    "lib",
+    "LICENSE",
+    "NOTICE"
+  ]
+}

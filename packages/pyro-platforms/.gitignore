@@ -1,0 +1,6 @@
+# Staged by scripts/npm/pack-packages.mjs; never committed.
+*/pyro
+*/lib/
+*/LICENSE
+*/NOTICE
+*.tgz
