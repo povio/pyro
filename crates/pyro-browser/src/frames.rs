@@ -1647,13 +1647,10 @@ impl FrameHost {
         if target == source {
             return Some(Some(source));
         }
-        let Some(sandbox) = self.with_frame(source, |f| f.sandbox) else { return Some(None) };
-        let allowed = if target.child.is_none() {
-            !sandbox.top_navigation_blocked && (!sandbox.top_navigation_needs_activation || user_activation)
-        } else {
-            !sandbox.navigation_blocked
-        };
-        Some(allowed.then_some(target))
+        if self.with_frame(source, |f| f.sandbox).is_none() {
+            return Some(None);
+        }
+        Some(self.can_navigate(source, target, user_activation).then_some(target))
     }
     pub fn named_frame(&self, source: FrameKey, name: &str) -> Option<FrameKey> {
         if ["", "_blank", "_self", "_parent", "_top"].iter().any(|k| name.eq_ignore_ascii_case(k)) {
@@ -1835,26 +1832,60 @@ impl FrameHost {
         }
         descendant || !sandbox.navigation_blocked
     }
-    /// Chrome's rule beside HTML "allowed by sandboxing to navigate" (`LocalFrame::CanNavigate`: "The frame
-    /// attempting navigation is neither same-origin with the target, nor is it the target's parent or
-    /// opener"): a frame may not navigate an ancestor that is not the top-level frame and is not
-    /// same-origin with it. The top-level frame keeps its own sandbox and activation rules, and a
-    /// sibling or a descendant is not an ancestor.
-    pub(crate) fn cross_origin_ancestor_navigation(&self, source: FrameKey, target: FrameKey) -> bool {
-        if source == target || target == FrameKey::from(self.page) || self.same_origin(source, target) {
+    /// Whether frame `source` may navigate frame `target` of this page: the one predicate every route
+    /// (`location`, a link, a form, `window.open` with a target name, `_parent`, `_top`) asks.
+    ///
+    /// HTML "allowed by sandboxing to navigate" first, then Chrome's rule (`LocalFrame::CanNavigate`: "The
+    /// frame attempting navigation is neither same-origin with the target, nor is it the target's parent
+    /// or opener"), as measured: a frame that is not the top-level one may be navigated by a source that is
+    /// same-origin with it or with any of its ancestors, and by an ancestor (the chain from the target up
+    /// reaches the source). The top-level frame has only the sandbox rules (any frame may navigate it).
+    /// A frame that cannot be told (gone, no origin) is not the source's: it fails closed.
+    pub(crate) fn can_navigate(&self, source: FrameKey, target: FrameKey, activation: bool) -> bool {
+        if !self.allowed_by_sandboxing(source, target, activation) {
             return false;
         }
-        let mut current = source;
+        source == target || target == FrameKey::from(self.page) || self.origin_allows_navigation(source, target)
+    }
+    /// The origin half of [`FrameHost::can_navigate`]: `target` is `source` or below it, or `source` is
+    /// same-origin with `target` or with one of its ancestors (the walk up to the top-level frame).
+    pub(crate) fn origin_allows_navigation(&self, source: FrameKey, target: FrameKey) -> bool {
+        let mut frame = target;
         loop {
-            let parent = self.parent_key(current);
-            if parent == current {
-                return false;
-            }
-            if parent == target {
+            if frame == source || self.same_origin(source, frame) {
                 return true;
             }
-            current = parent;
+            let parent = self.parent_key(frame);
+            if parent == frame {
+                return false;
+            }
+            frame = parent;
         }
+    }
+    /// [`FrameHost::can_navigate`] for a script of `source` (a `location` setter), with the transient
+    /// activation its document has now. `origin_decided`: the caller already knows the origin rule holds
+    /// (a same-origin Location), so only the sandbox half is asked.
+    pub(crate) fn script_may_navigate(&self, source: FrameKey, target: FrameKey, origin_decided: bool) -> bool {
+        let activation = self.frame(source).and_then(|f| f.page_dom).is_some_and(|d| d.has_transient_activation());
+        if origin_decided {
+            self.allowed_by_sandboxing(source, target, activation)
+        } else {
+            self.can_navigate(source, target, activation)
+        }
+    }
+    /// The frame a navigation of `source` to the target name `name` chooses, with [`FrameHost::can_navigate`]
+    /// applied: `Some(Some(frame))` navigates it, `Some(None)` is a frame the source may not navigate
+    /// (nothing happens, and no window opens in its place), `None` names no frame of the page (a new window,
+    /// or nothing for `_self`). `_parent` and `_top` first, then a named frame.
+    pub fn navigation_target(&self, source: FrameKey, name: &str, user_activation: bool) -> Option<Option<FrameKey>> {
+        if let Some(ancestor) = self.ancestor_target(source, name, user_activation) {
+            return Some(ancestor);
+        }
+        // The name only finds a same-origin frame, a descendant or the top-level one (else it names nothing
+        // and a new window opens, as in Chrome); a sandbox that forbids navigating it blocks the
+        // navigation outright, with no window opened.
+        let key = self.named_frame(source, name)?;
+        Some(self.allowed_by_sandboxing(source, key, user_activation).then_some(key))
     }
     pub fn child_keys(&self, key: FrameKey) -> FrameKeys {
         if !self.has_children() {
@@ -2341,11 +2372,9 @@ impl CrossLocationData {
         // HTML "navigate": a source not allowed by sandboxing to navigate the target throws.
         if let Some((source_host, source)) = self.source.as_ref().and_then(|(h, k)| Some((h.upgrade()?, *k))) {
             let allowed = if Rc::ptr_eq(&source_host, &target_host) {
-                let activation =
-                    source_host.frame(source).and_then(|f| f.page_dom).is_some_and(|d| d.has_transient_activation());
-                // A cross-origin frame cannot navigate a non-top ancestor (WPT child-navigates-parent-cross-origin).
-                source_host.allowed_by_sandboxing(source, self.target, activation)
-                    && !source_host.cross_origin_ancestor_navigation(source, self.target)
+                // Sandbox flags, and Chrome's rule for non-top targets (`can_navigate`; WPT
+                // child-navigates-parent-cross-origin).
+                source_host.script_may_navigate(source, self.target, false)
             } else {
                 // Another page's navigable (a popup): neither an ancestor nor the source's top.
                 !source_host.with_frame(source, |f| f.sandbox.navigation_blocked).unwrap_or(false)
@@ -2353,7 +2382,7 @@ impl CrossLocationData {
             if !allowed {
                 return Err(JsError::dom(
                     "SecurityError",
-                    "The frame attempting navigation is sandboxed, or is neither same-origin with the target nor its parent or opener, and is not allowed to navigate this frame.",
+                    "The current window does not have permission to navigate the target frame.",
                 ));
             }
         }

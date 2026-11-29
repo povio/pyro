@@ -1073,6 +1073,145 @@ fn a_cross_origin_frame_cannot_navigate_a_non_top_ancestor() {
     assert_eq!(attempt("top.location = 'http://a.test/elsewhere'"), "allowed");
 }
 
+/// One frame tree TOP -> [G -> [P -> [S -> [D], Sib]], U -> [Cz]] over the origins `o` (top, g, p, s, sib, u,
+/// cz: `a`, `b` or `c`, `<origin>.test`); the iframe of S carries `sandbox`. `tag` keeps each tree's URLs apart.
+fn nav_tree(t: &mut BrowserThread, tag: &str, o: [&str; 7], sandbox: Option<&str>) -> (PageId, Realm) {
+    let loader = Rc::new(StaticLoader::default());
+    let url = |origin: &str, name: &str| format!("http://{origin}.test/{name}-{tag}");
+    let sb = sandbox.map(|f| format!(" sandbox='{f}'")).unwrap_or_default();
+    let page_html = |body: String| format!("<!doctype html><body>{body}");
+    loader.insert(&url(o[0], "top"), "text/html", &page_html(format!("<iframe name=G src='{}'></iframe><iframe name=U src='{}'></iframe>", url(o[1], "g"), url(o[5], "u"))), Duration::ZERO);
+    loader.insert(&url(o[1], "g"), "text/html", &page_html(format!("<iframe name=P src='{}'></iframe>", url(o[2], "p"))), Duration::ZERO);
+    loader.insert(&url(o[2], "p"), "text/html", &page_html(format!("<iframe name=S{sb} src='{}'></iframe><iframe name=Sib src='{}'></iframe>", url(o[3], "s"), url(o[4], "sib"))), Duration::ZERO);
+    loader.insert(&url(o[3], "s"), "text/html", &page_html(format!("<iframe name=D src='{}'></iframe>", url(o[3], "d"))), Duration::ZERO);
+    loader.insert(&url(o[5], "u"), "text/html", &page_html(format!("<iframe name=Cz src='{}'></iframe>", url(o[6], "cz"))), Duration::ZERO);
+    for (origin, name) in [(o[3], "d"), (o[4], "sib"), (o[6], "cz")] {
+        loader.insert(&url(origin, name), "text/html", &page_html(format!("<p>{name}</p>")), Duration::ZERO);
+    }
+    loader.insert("http://a.test/dest", "text/html", "<p>dest</p>", Duration::ZERO);
+    t.browser.set_loader(Some(loader));
+    let page = t.browser.create_page().unwrap();
+    t.browser.navigate(page, NavigateOpts::address_bar(&url(o[0], "top"))).unwrap();
+    settle(t);
+    let s = t.browser.frames(page).into_iter().find(|f| f.name == "S").expect("S loaded");
+    let realm = t.browser.frame(page, &s.id).unwrap().main_realm().unwrap().clone();
+    (page, realm)
+}
+
+/// What `code`, run by S, did: the error name it threw (or `ok`), and the frames that navigated to /dest.
+fn nav_outcome(t: &mut BrowserThread, page: PageId, realm: &Realm, code: &str) -> String {
+    let at_dest = |t: &BrowserThread| -> Vec<String> {
+        t.browser
+            .frames(page)
+            .into_iter()
+            .filter(|f| f.url == "http://a.test/dest")
+            .map(|f| if f.parent.is_none() { "TOP".to_owned() } else { f.name })
+            .collect()
+    };
+    let before = at_dest(t);
+    let threw = eval(realm, &format!("try {{ {code}; 'ok' }} catch (e) {{ e.name }}"));
+    settle(t);
+    let mut moved: Vec<String> = at_dest(t).into_iter().filter(|n| !before.contains(n)).collect();
+    moved.sort();
+    format!("{threw}:{}", moved.join(","))
+}
+
+const DEST: &str = "'http://a.test/dest'";
+
+/// Chrome's rule (`LocalFrame::CanNavigate`) for a frame that is not the top-level one, measured in Chrome 158:
+/// a source may navigate it when it is same-origin with it OR WITH ANY OF ITS ANCESTORS, and may always
+/// navigate its descendants. `FrameHost::can_navigate` is the one predicate for the `location` setters.
+#[test]
+fn a_frame_navigates_a_non_top_frame_when_same_origin_with_it_or_an_ancestor() {
+    let mut t = crate::browser_thread().unwrap();
+    // [top, g, p, s, sib, u, cz]
+    // S (a) is same-origin with the top and G, not with P (b): Chrome navigates P (it blocked it before).
+    let (page, realm) = nav_tree(&mut t, "anc1", ["a", "a", "b", "a", "a", "a", "a"], None);
+    assert_eq!(nav_outcome(&mut t, page, &realm, &format!("parent.location = {DEST}")), "ok:P");
+    // S (a) and the top (a) apart from P (b) and G (b)? the top alone is an ancestor of P too.
+    let (page, realm) = nav_tree(&mut t, "anc2", ["a", "b", "c", "a", "a", "a", "a"], None);
+    assert_eq!(nav_outcome(&mut t, page, &realm, &format!("parent.location = {DEST}")), "ok:P");
+    // Nothing on the chain P, G, top is S's origin: refused, and nothing moved.
+    let (page, realm) = nav_tree(&mut t, "anc3", ["a", "a", "a", "b", "a", "a", "a"], None);
+    assert_eq!(nav_outcome(&mut t, page, &realm, &format!("parent.location = {DEST}")), "SecurityError:");
+    assert_eq!(nav_outcome(&mut t, page, &realm, &format!("parent.location.replace({DEST})")), "SecurityError:");
+    assert_eq!(nav_outcome(&mut t, page, &realm, &format!("parent.parent.location = {DEST}")), "SecurityError:");
+    // A descendant is always allowed, whatever its origin.
+    assert_eq!(nav_outcome(&mut t, page, &realm, &format!("frames[0].location = {DEST}")), "ok:D");
+    // Siblings, cousins and uncles are not ancestors, but the same rule applies: S (b) has nothing in common
+    // with Sib (a) or its chain (P, G, top: a), nor with the uncle U (a) and the cousin Cz (a).
+    for target in ["parent.frames[1]", "top.frames[1]", "top.frames[1].frames[0]"] {
+        assert_eq!(nav_outcome(&mut t, page, &realm, &format!("{target}.location = {DEST}")), "SecurityError:", "{target}");
+        assert_eq!(nav_outcome(&mut t, page, &realm, &format!("{target}.location.replace({DEST})")), "SecurityError:", "{target}");
+    }
+    // The top-level frame has only the sandbox rules: any frame may navigate it.
+    assert_eq!(nav_outcome(&mut t, page, &realm, &format!("top.location = {DEST}")), "ok:TOP");
+    // A sibling with S's own origin is navigable (same-origin with the target).
+    let (page, realm) = nav_tree(&mut t, "anc4", ["a", "a", "a", "b", "b", "a", "a"], None);
+    assert_eq!(nav_outcome(&mut t, page, &realm, &format!("parent.frames[1].location = {DEST}")), "ok:Sib");
+    // The cousin Cz (b) under an uncle U (a): S (b) is same-origin with Cz itself.
+    let (page, realm) = nav_tree(&mut t, "anc5", ["a", "a", "a", "b", "a", "a", "b"], None);
+    assert_eq!(nav_outcome(&mut t, page, &realm, &format!("top.frames[1].frames[0].location = {DEST}")), "ok:Cz");
+}
+
+/// The same predicate for the target-name routes: `_parent` towards a parent the source may not navigate
+/// does nothing (no new window either), and a name finds only frames the source may navigate.
+#[test]
+fn parent_and_named_targets_follow_the_same_navigation_rule() {
+    let mut t = crate::browser_thread().unwrap();
+    let click = |target: &str| {
+        format!(
+            "const a = document.createElement('a'); a.href = {DEST}; a.target = '{target}'; document.body.append(a); a.click()"
+        )
+    };
+    // _parent: P is cross-origin to S and nothing above it is S's (Chrome blocks it, as it did not before).
+    let (page, realm) = nav_tree(&mut t, "par1", ["a", "a", "a", "b", "a", "a", "a"], None);
+    assert_eq!(nav_outcome(&mut t, page, &realm, &click("_parent")), "ok:");
+    // ... but P under a same-origin G navigates, and a same-origin parent too.
+    let (page, realm) = nav_tree(&mut t, "par2", ["a", "a", "b", "a", "a", "a", "a"], None);
+    assert_eq!(nav_outcome(&mut t, page, &realm, &click("_parent")), "ok:P");
+    let (page, realm) = nav_tree(&mut t, "par3", ["a", "a", "b", "b", "a", "a", "a"], None);
+    assert_eq!(nav_outcome(&mut t, page, &realm, &click("_parent")), "ok:P");
+    // _top keeps the sandbox rules only.
+    let (page, realm) = nav_tree(&mut t, "par3top", ["a", "a", "b", "b", "a", "a", "a"], None);
+    assert_eq!(nav_outcome(&mut t, page, &realm, &click("_top")), "ok:TOP");
+    // A name finds a same-origin sibling.
+    let (page, realm) = nav_tree(&mut t, "par4", ["a", "a", "a", "a", "a", "a", "a"], None);
+    assert_eq!(nav_outcome(&mut t, page, &realm, &click("Sib")), "ok:Sib");
+}
+
+/// A frame sandboxed without `allow-top-navigation` navigates only itself and its descendants, whatever
+/// route and even when `allow-same-origin` keeps its origin (the same-origin Location path); the top-level
+/// frame needs `allow-top-navigation` (Chrome 158).
+#[test]
+fn a_sandboxed_frame_navigates_only_itself_and_its_descendants() {
+    let mut t = crate::browser_thread().unwrap();
+    let all_a = ["a"; 7];
+    let click = |target: &str| {
+        format!(
+            "const a = document.createElement('a'); a.href = {DEST}; a.target = '{target}'; document.body.append(a); a.click()"
+        )
+    };
+    let (page, realm) = nav_tree(&mut t, "sbx1", all_a, Some("allow-scripts allow-same-origin"));
+    for target in ["parent", "top", "parent.frames[1]", "top.frames[1]", "top.frames[1].frames[0]"] {
+        assert_eq!(nav_outcome(&mut t, page, &realm, &format!("{target}.location = {DEST}")), "SecurityError:", "{target}");
+    }
+    assert_eq!(nav_outcome(&mut t, page, &realm, &format!("parent.location.href = {DEST}")), "SecurityError:");
+    assert_eq!(nav_outcome(&mut t, page, &realm, &format!("parent.location.replace({DEST})")), "SecurityError:");
+    assert_eq!(nav_outcome(&mut t, page, &realm, &click("Sib")), "ok:", "a named sibling is not navigated, nor a window opened");
+    assert_eq!(nav_outcome(&mut t, page, &realm, &click("_parent")), "ok:");
+    assert_eq!(nav_outcome(&mut t, page, &realm, &click("_top")), "ok:");
+    // Itself and its descendants stay allowed.
+    assert_eq!(nav_outcome(&mut t, page, &realm, &format!("frames[0].location = {DEST}")), "ok:D");
+    // `allow-top-navigation` opens the top-level frame and nothing else.
+    let (page, realm) = nav_tree(&mut t, "sbx2", all_a, Some("allow-scripts allow-same-origin allow-top-navigation"));
+    assert_eq!(nav_outcome(&mut t, page, &realm, &format!("parent.location = {DEST}")), "SecurityError:");
+    assert_eq!(nav_outcome(&mut t, page, &realm, &format!("top.location = {DEST}")), "ok:TOP");
+    // An opaque origin (no allow-same-origin) cannot touch the same-origin routes at all.
+    let (page, realm) = nav_tree(&mut t, "sbx3", all_a, Some("allow-scripts"));
+    assert_eq!(nav_outcome(&mut t, page, &realm, &format!("top.location = {DEST}")), "SecurityError:");
+}
+
 /// An `<object>` is fetched first even when its `type` says text/html: a failed fetch fires
 /// `error` and leaves the fallback (no child navigable); one not being rendered is not fetched
 /// until it is, then shows its document.

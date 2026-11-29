@@ -789,10 +789,7 @@ impl PageHooks for Hooks {
         if !host.matches(self.page, &self.loader) {
             return None;
         }
-        let key = match host.ancestor_target(self.page, name, false) {
-            Some(ancestor) => ancestor?,
-            None => host.named_frame(self.page, name)?,
-        };
+        let key = host.navigation_target(self.page, name, false)??;
         match host.window_value(scope, self.page, key) {
             Ok(v) => Some(v),
             Err(e) => {
@@ -1271,10 +1268,7 @@ fn before_navigation(
         let key = if own_frame {
             Some(page)
         } else {
-            request.target.as_deref().and_then(|t| match host.ancestor_target(page, t, user_gesture) {
-                Some(ancestor) => ancestor,
-                None => lookup_target.and_then(|t| host.named_frame(page, t)),
-            })
+            lookup_target.and_then(|t| host.navigation_target(page, t, user_gesture)).flatten()
         };
         cross_origin_target = key.is_some_and(|key| !host.same_origin(page, key));
         key.and_then(|key| host.nav(key))
@@ -1350,14 +1344,11 @@ fn run_navigation(b: &mut Browser, task: NavigationTask, stops: Option<u64>, mut
         }
     }
     // `_parent` and `_top` choose an ancestor (noopener or not), unless sandboxing forbids it.
-    let ancestor = request.target.as_deref().and_then(|t| b.page(page.page)?.frames.ancestor_target(page, t, user_gesture));
-    if ancestor == Some(None) {
+    let chosen = request.target.as_deref().and_then(|t| b.page(page.page)?.frames.navigation_target(page, t, user_gesture));
+    if chosen == Some(None) {
         return;
     }
-    let named = match ancestor {
-        Some(target) => target,
-        None => request.target.as_deref().and_then(|t| b.page(page.page)?.frames.named_frame(page, t)),
-    };
+    let named = chosen.flatten();
     let opens_context = named.is_none()
         && request
             .target
