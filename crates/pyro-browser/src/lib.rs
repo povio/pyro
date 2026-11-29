@@ -2242,6 +2242,9 @@ impl Browser {
             if sandbox.storage_access_blocked {
                 dom.set_storage_access_sandboxed(true);
             }
+            if sandbox.presentation_blocked {
+                dom.set_presentation_sandboxed(true);
+            }
             dom.set_document_domain_sandboxed(true);
             if opaque {
                 dom.set_opaque_origin_token(token);

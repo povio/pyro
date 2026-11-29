@@ -415,6 +415,9 @@ pub(crate) fn construct<'s>(
         return Ok(object);
     };
     let origin = s.realm().origin().unwrap_or_else(|| url.origin().ascii_serialization());
+    // An opaque origin serializes as "null" for every sandboxed document: the key takes the document's own
+    // identity (`opaque:<token>`), so two unrelated opaque documents never share a worker.
+    let origin = if origin == "null" { page.origin_key() } else { origin };
     // A live worker retains its context's network client. A different
     // profile or top-level site must not reuse that worker's cookie jar.
     let network_context = page.net.borrow().as_ref().map_or(0, |net| Arc::as_ptr(net.cookies()) as usize);

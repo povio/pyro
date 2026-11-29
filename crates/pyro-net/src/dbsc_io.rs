@@ -85,7 +85,9 @@ impl Io {
             origin_url.filter(|_| !navigation),
             req.initiator_origin.as_deref(),
             initiator_url.as_ref(),
-            req.destination == Destination::Iframe,
+            // Only a top-level navigation nobody started is the browser's: a frame's load, or any other request
+            // that names no origin, is an opaque initiator (fail closed).
+            req.destination != Destination::Document,
         );
         let mut deferred: Vec<(String, String)> = Vec::new();
         let mut waited = false;

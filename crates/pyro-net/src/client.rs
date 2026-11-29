@@ -3326,11 +3326,14 @@ impl Io {
             // 200 to a GET without a range, from a potentially trustworthy URL,
             // with Use-As-Dictionary registers its whole decoded body as one.
             let clear = crate::dictionary::clear_site_data(&resp_headers);
-            if clear.cache || clear.cookies {
+            // Never for a speculation-rules prefetch (as for cookies and storage below): a page that merely lists a
+            // victim's URL in a prefetch rule must not make the victim's response wipe the victim's cache.
+            let speculative = req.cross_site_prefetch || req.headers.contains_key(SEC_PURPOSE);
+            if (clear.cache || clear.cookies) && !speculative {
                 self.shared.dictionaries.lock().unwrap().clear_origin(&url);
             }
             // Clear-Site-Data "cache": the origin's responses in the HTTP cache go too.
-            if clear.cache {
+            if clear.cache && !speculative {
                 self.shared.cache.lock().unwrap().clear_origin(&url);
             }
             // Clear-Site-Data "cookies" and "storage" (https://w3c.github.io/webappsec-clear-site-data/): only for a
