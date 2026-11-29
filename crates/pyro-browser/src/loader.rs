@@ -809,7 +809,7 @@ impl ResourceLoader for NetLoader {
             );
         }
         req.frame_id = request.frame_id;
-        req.loader_id = request.loader_id;
+        req.loader_id = request.loader_id.clone();
         let document = matches!(request.kind, ResourceKind::Document | ResourceKind::Iframe);
         // A service worker's `fetch` event first, in a context with
         // registrations; one emptiness test otherwise.
@@ -929,6 +929,20 @@ impl ResourceLoader for NetLoader {
         if request.kind == ResourceKind::ModuleScript {
             module_trace!("sent to the network {}", req.url);
         }
+        // A navigation no service worker handles and whose redirects the client follows (the loader
+        // follows the hops itself otherwise: `hops` below) may parse its document as the body arrives.
+        let hop_eligible = document && request.purpose.is_none() && part.is_none();
+        let stop = if hop_eligible && service_worker.is_none() { navigation_redirect_stop(browser, request.page) } else { None };
+        // (A prerendered document is activated whole, `Browser::prerender_response`.)
+        let stream_target = (hop_eligible
+            && priority.is_none()
+            && service_worker.is_none()
+            && stop.is_none()
+            && !browser.page(request.page).is_some_and(|p| p.prerender.is_some()))
+        .then(|| request.loader_id.clone())
+        .flatten();
+        // The head of the streamed response, kept for the report of its end.
+        let mut streamed: Option<pyro_net::ResponseHead> = None;
         let mut head: Option<pyro_net::ResponseHead> = None;
         let mut body: Vec<u8> = Vec::new();
         // A navigation's Cross-Origin-Opener-Policy per redirect response (the final one joins at the end).
@@ -1023,9 +1037,44 @@ impl ResourceLoader for NetLoader {
                     total =
                         h.headers.get(http::header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.trim().parse().ok());
                 }
+                // The document commits at the head, as in Chrome, and its parser takes the body as it
+                // arrives (`Browser::body_stream_chunk`). Every judgement of the response runs on this
+                // head before a byte of the body reaches the parser (the loader's `done`).
+                if let Some(target) = stream_target.as_ref().filter(|_| streams_to_parser(&h)) {
+                    let timing = navigation_url
+                        .clone()
+                        .map(|url| navigation_report(url, start, &h, 0, 0, &redirect_tao, no_referrer_navigation));
+                    let resource = response_resource(
+                        h.clone(),
+                        document,
+                        ephemeral_jar,
+                        &mut coop_responses,
+                        chain.as_ref(),
+                        timing,
+                        Vec::new(),
+                    );
+                    streamed = Some(h);
+                    let (priority, target) = (priority.clone(), target.clone());
+                    let _ = handle.post(move |b: &mut Browser| {
+                        b.body_streams.insert(target.clone(), None);
+                        b.fetch_ready(priority, id, Ok(resource));
+                        // No document took the body (a judgement refused the response, a newer
+                        // navigation superseded it): nothing parses it, and its transfer was
+                        // cancelled with the navigation's completion.
+                        if b.body_streams.get(&target).is_some_and(Option::is_none) {
+                            b.body_streams.remove(&target);
+                        }
+                    });
+                    return;
+                }
                 head = Some(h);
             }
             pyro_net::ResponseEvent::Data(chunk) => {
+                if let (Some(_), Some(target)) = (&streamed, &stream_target) {
+                    let target = target.clone();
+                    let _ = handle.post(move |b: &mut Browser| b.body_stream_chunk(&target, chunk.to_vec()));
+                    return;
+                }
                 body.extend_from_slice(&chunk);
                 let Some(part) = part.as_ref() else { return };
                 let Some(keep) = body_cut(part, &body, total, &mut checked) else { return };
@@ -1074,177 +1123,32 @@ impl ResourceLoader for NetLoader {
             pyro_net::ResponseEvent::Finished { encoded_len, decoded_len } => {
                 let timing = |h: &pyro_net::ResponseHead| {
                     let url = navigation_url.clone()?;
-                    let mut response = pyro_webapi::resource_timing::ReportedResponse::for_navigation(h);
-                    response.encoded = encoded_len;
-                    response.decoded = decoded_len;
-                    // The document's own timing is not cross-origin to
-                    // it (an iframe's TAO check was for its parent).
-                    response.timing.timing_allow_failed = false;
-                    // Redirects through other origins stay hidden unless every hop of the chain (a
-                    // same-origin one too) opted in to the destination origin by name or `*` (WPT
-                    // nav2-test-redirect-chain-xserver-final-original-origin: a first hop without
-                    // the header hides the chain); a no-referrer navigation never exposes them.
-                    let destination = h.url.origin().ascii_serialization();
-                    response.redirects_exposed = !no_referrer_navigation
-                        && !redirect_tao.is_empty()
-                        && redirect_tao.iter().all(|(_, tao)| tao.iter().any(|v| v == "*" || *v == destination));
-                    Some(Box::new(pyro_webapi::resource_timing::FetchReport {
-                        url,
-                        initiator: pyro_webapi::resource_timing::Initiator::Other,
-                        start,
-                        end: std::time::Instant::now(),
-                        response: Some(response),
-                        render_blocking: false,
-                    }))
+                    Some(navigation_report(url, start, h, encoded_len, decoded_len, &redirect_tao, no_referrer_navigation))
                 };
+                // A streamed body ends: the document that commits at its head learns when and what
+                // the whole transfer was (Navigation Timing's `responseEnd` and sizes).
+                if let (Some(h), Some(target)) = (streamed.take(), stream_target.as_ref()) {
+                    let (report, target) = (timing(&h), target.clone());
+                    let _ = handle.post(move |b: &mut Browser| b.body_stream_end(&target, Ok(report)));
+                    return;
+                }
                 let finished = head.take();
                 if let (Some(slot), Some(h)) = (&prefetch_head, &finished) {
                     slot.set(h.clone());
                 }
                 let result = match finished {
-                    Some(h) => Ok(Resource {
-                        allow_csp_from: document.then(|| allow_csp_from_header(&h.headers)).flatten(),
-                        allow_connection_allowlist_from: document.then(|| allow_from_header(&h.headers, "allow-connection-allowlist-from")).flatten(),
-                        timing: timing(&h),
-                        partial: None,
-                        opaque: h.kind == pyro_net::ResponseKind::Opaque,
-                        nosniff: pyro_net::is_nosniff(&h.headers),
-                        url: h.url.to_string(),
-                        status: h.status.as_u16(),
-                        mime: h.mime,
-                        charset: h.charset,
-                        content_disposition: h
-                            .headers
-                            .get(http::header::CONTENT_DISPOSITION)
-                            .and_then(|v| v.to_str().ok())
-                            .map(str::to_owned),
-                        header_csp: {
-                            let joined = |name: http::header::HeaderName| -> String {
-                                // Decoded from the bytes, not `to_str`: a response header value may now
-                                // hold a C0 control byte (vendor/httparse), and `to_str` would drop the
-                                // whole policy for it, which fails open. The CSP parser ignores a bad
-                                // token and keeps the rest, like Chrome.
-                                let values: Vec<String> = h
-                                    .headers
-                                    .get_all(name)
-                                    .iter()
-                                    .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
-                                    .collect();
-                                values.join(",")
-                            };
-                            let enforce = joined(http::header::CONTENT_SECURITY_POLICY);
-                            let report_only = joined(http::header::CONTENT_SECURITY_POLICY_REPORT_ONLY);
-                            (!enforce.is_empty() || !report_only.is_empty()).then(|| format!("{enforce}\n{report_only}"))
-                        },
-                        // Only a document honours it; other kinds skip the lookup.
-                        refresh: document
-                            .then(|| h.headers.get(http::header::REFRESH)?.to_str().ok().map(str::to_owned))
-                            .flatten(),
-                        content_language: document
-                            .then(|| h.headers.get(http::header::CONTENT_LANGUAGE)?.to_str().ok().map(str::to_owned))
-                            .flatten(),
-                        last_modified: document
-                            .then(|| h.headers.get(http::header::LAST_MODIFIED)?.to_str().ok())
-                            .flatten()
-                            .and_then(pyro_net::parse_http_date)
-                            .map(|secs| secs * 1000.0),
-                        // `Reporting-Endpoints` and the legacy `Report-To`, packed in one value
-                        // (`pyro_webapi::csp_report::pack_reporting_headers`).
-                        reporting_endpoints: document
-                            .then(|| {
-                                let joined = |name: &str| {
-                                    let values = h.headers.get_all(name);
-                                    let values: Vec<&str> = values.iter().filter_map(|v| v.to_str().ok()).collect();
-                                    (!values.is_empty()).then(|| values.join(","))
-                                };
-                                pyro_webapi::csp_report::pack_reporting_headers(joined("reporting-endpoints"), joined("report-to"))
-                            })
-                            .flatten(),
-                        connection_allowlist: document
-                            .then(|| {
-                                let joined = |name: &str| {
-                                    let values: Vec<&str> =
-                                        h.headers.get_all(name).iter().filter_map(|v| v.to_str().ok()).collect();
-                                    (!values.is_empty()).then(|| values.join(", "))
-                                };
-                                let (enforce, report_only) = (joined("connection-allowlist"), joined("connection-allowlist-report-only"));
-                                if enforce.is_none() && report_only.is_none() {
-                                    return None;
-                                }
-                                pyro_net::connection_allowlist::ConnectionPolicy::from_headers(enforce.as_deref(), report_only.as_deref(), &h.url)
-                            })
-                            .flatten(),
-                        integrity_headers: pyro_webapi::signature_sri::capture(&h.url, h.status.as_u16(), &h.headers),
-                        integrity_policy: document
-                            .then(|| {
-                                let joined = |name: &str| {
-                                    let values: Vec<&str> =
-                                        h.headers.get_all(name).iter().filter_map(|v| v.to_str().ok()).collect();
-                                    (!values.is_empty()).then(|| values.join(", "))
-                                };
-                                pyro_webapi::integrity_policy::IntegrityPolicy::from_headers(
-                                    joined("integrity-policy").as_deref(),
-                                    joined("integrity-policy-report-only").as_deref(),
-                                )
-                                .map(std::sync::Arc::new)
-                            })
-                            .flatten(),
-                        x_frame_options: if document { x_frame_options_header(&h.headers) } else { None },
-                        link_fetches: if document {
-                            crate::preload::link_header_fetches(
-                                h.headers.get_all(http::header::LINK).iter().filter_map(|v| v.to_str().ok()),
-                                &h.url,
-                            )
-                        } else {
-                            Vec::new()
-                        },
-                        permissions_policy: document
-                            .then(|| {
-                                let joined = |name: &str| {
-                                    let values = h.headers.get_all(name);
-                                    let values: Vec<&str> = values.iter().filter_map(|v| v.to_str().ok()).collect();
-                                    (!values.is_empty()).then(|| values.join(","))
-                                };
-                                pyro_webapi::permissions_policy::pack_headers(joined("permissions-policy"), joined("permissions-policy-report-only"))
-                            })
-                            .flatten(),
-                        dictionary_links: if document {
-                            crate::preload::compression_dictionary_links(
-                                h.headers.get_all(http::header::LINK).iter().filter_map(|v| v.to_str().ok()),
-                                &h.url,
-                            )
-                        } else {
-                            Vec::new()
-                        },
-                        speculation_rules: if document {
-                            h.headers.get_all("speculation-rules").iter().filter_map(|v| v.to_str().ok().map(str::to_owned)).collect()
-                        } else {
-                            Vec::new()
-                        },
-                        no_vary_search: document
-                            .then(|| pyro_net::nvs::NoVarySearch::from_headers(&h.headers))
-                            .filter(|nvs| !nvs.is_default()),
-                        referrer_policy: pyro_net::ReferrerPolicy::from_header(
-                            h.headers.get_all("referrer-policy").iter().filter_map(|v| v.to_str().ok()),
-                        ),
-                        origin_agent_cluster: document && origin_agent_cluster_requested(&h.headers),
-                        force_load_at_top: document && force_load_at_top_policy(&h.headers),
-                        js_profiling: document && js_profiling_policy(&h.headers),
-                        isolation_policy: if document { pyro_webapi::coep_report::obtain_isolation_policy(&h.headers, &h.url) } else { 0 },
-                        ephemeral_jar,
-                        embedder_policy: if document { obtain_embedder(&h.headers, &h.url).0 } else { pyro_net::EmbedderPolicy::UnsafeNone },
-                        embedder_reporting: if document { obtain_embedder(&h.headers, &h.url).1 } else { Default::default() },
-                        coop: if document {
-                            let mut responses = std::mem::take(&mut coop_responses);
-                            responses.push(coop_response(&h.headers, &h.url, false));
-                            responses
-                        } else {
-                            Vec::new()
-                        },
-                        sent_referrer: chain.as_ref().map(|c| c.header(&h.url).unwrap_or_default()),
-                        body: std::mem::take(&mut body).into(),
-                        immutable_local: false,
-                    }),
+                    Some(h) => {
+                        let timing = timing(&h);
+                        Ok(response_resource(
+                            h,
+                            document,
+                            ephemeral_jar,
+                            &mut coop_responses,
+                            chain.as_ref(),
+                            timing,
+                            std::mem::take(&mut body),
+                        ))
+                    }
                     None => Err("net::ERR_EMPTY_RESPONSE".to_string()),
                 };
                 // Err: the browser thread has exited; nothing to deliver.
@@ -1253,6 +1157,12 @@ impl ResourceLoader for NetLoader {
             }
             pyro_net::ResponseEvent::Failed(e) => {
                 let msg = e.to_string();
+                // A streamed body that fails ends the document where it stopped (`Browser::body_stream_end`).
+                if let (Some(_), Some(target)) = (streamed.take(), &stream_target) {
+                    let target = target.clone();
+                    let _ = handle.post(move |b: &mut Browser| b.body_stream_end(&target, Err(msg)));
+                    return;
+                }
                 let priority = priority.clone();
                 let _ = handle.post(move |b: &mut Browser| b.fetch_ready(priority, id, Err(msg)));
             }
@@ -1283,8 +1193,6 @@ impl ResourceLoader for NetLoader {
                 }));
             }
         }
-        let hop_eligible = document && request.purpose.is_none() && part.is_none();
-        let stop = if hop_eligible && service_worker.is_none() { navigation_redirect_stop(browser, request.page) } else { None };
         let mut hops: Option<std::sync::Arc<NavigationHops>> = None;
         let sink = if hop_eligible && (service_worker.is_some() || stop.is_some()) {
             let state = std::sync::Arc::new(NavigationHops {
@@ -1341,6 +1249,209 @@ impl ResourceLoader for NetLoader {
             None => Some(ResourceCancellation::new(move || client.cancel(native_id))),
         }
     }
+}
+
+/// Whether the response with head `h` is a document whose body goes to its parser as it arrives: an
+/// HTML one that commits (2xx, not 204 or 205) and is no download. What the judgement of a response
+/// reads of its body (sniffing an unknown type, a download's bytes) is not asked of these.
+fn streams_to_parser(h: &pyro_net::ResponseHead) -> bool {
+    let status = h.status.as_u16();
+    (200..300).contains(&status)
+        && !matches!(status, 204 | 205)
+        && h.mime == "text/html"
+        && !h.headers.get(http::header::CONTENT_DISPOSITION).and_then(|v| v.to_str().ok()).is_some_and(is_attachment)
+        && h.kind != pyro_net::ResponseKind::Opaque
+}
+
+/// The [`Resource`] of the response whose head is `h`, with `body` (empty for the head of a response
+/// whose body streams: [`Browser::body_stream_chunk`]).
+fn response_resource(
+    h: pyro_net::ResponseHead,
+    document: bool,
+    ephemeral_jar: bool,
+    coop_responses: &mut Vec<CoopResponse>,
+    chain: Option<&pyro_net::referrer::ReferrerChain>,
+    timing: Option<Box<pyro_webapi::resource_timing::FetchReport>>,
+    body: Vec<u8>,
+) -> Resource {
+    Resource {
+            allow_csp_from: document.then(|| allow_csp_from_header(&h.headers)).flatten(),
+            allow_connection_allowlist_from: document.then(|| allow_from_header(&h.headers, "allow-connection-allowlist-from")).flatten(),
+            timing,
+            partial: None,
+            opaque: h.kind == pyro_net::ResponseKind::Opaque,
+            nosniff: pyro_net::is_nosniff(&h.headers),
+            url: h.url.to_string(),
+            status: h.status.as_u16(),
+            mime: h.mime,
+            charset: h.charset,
+            content_disposition: h
+                .headers
+                .get(http::header::CONTENT_DISPOSITION)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned),
+            header_csp: {
+                let joined = |name: http::header::HeaderName| -> String {
+                    // Decoded from the bytes, not `to_str`: a response header value may now
+                    // hold a C0 control byte (vendor/httparse), and `to_str` would drop the
+                    // whole policy for it, which fails open. The CSP parser ignores a bad
+                    // token and keeps the rest, like Chrome.
+                    let values: Vec<String> = h
+                        .headers
+                        .get_all(name)
+                        .iter()
+                        .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
+                        .collect();
+                    values.join(",")
+                };
+                let enforce = joined(http::header::CONTENT_SECURITY_POLICY);
+                let report_only = joined(http::header::CONTENT_SECURITY_POLICY_REPORT_ONLY);
+                (!enforce.is_empty() || !report_only.is_empty()).then(|| format!("{enforce}\n{report_only}"))
+            },
+            // Only a document honours it; other kinds skip the lookup.
+            refresh: document
+                .then(|| h.headers.get(http::header::REFRESH)?.to_str().ok().map(str::to_owned))
+                .flatten(),
+            content_language: document
+                .then(|| h.headers.get(http::header::CONTENT_LANGUAGE)?.to_str().ok().map(str::to_owned))
+                .flatten(),
+            last_modified: document
+                .then(|| h.headers.get(http::header::LAST_MODIFIED)?.to_str().ok())
+                .flatten()
+                .and_then(pyro_net::parse_http_date)
+                .map(|secs| secs * 1000.0),
+            // `Reporting-Endpoints` and the legacy `Report-To`, packed in one value
+            // (`pyro_webapi::csp_report::pack_reporting_headers`).
+            reporting_endpoints: document
+                .then(|| {
+                    let joined = |name: &str| {
+                        let values = h.headers.get_all(name);
+                        let values: Vec<&str> = values.iter().filter_map(|v| v.to_str().ok()).collect();
+                        (!values.is_empty()).then(|| values.join(","))
+                    };
+                    pyro_webapi::csp_report::pack_reporting_headers(joined("reporting-endpoints"), joined("report-to"))
+                })
+                .flatten(),
+            connection_allowlist: document
+                .then(|| {
+                    let joined = |name: &str| {
+                        let values: Vec<&str> =
+                            h.headers.get_all(name).iter().filter_map(|v| v.to_str().ok()).collect();
+                        (!values.is_empty()).then(|| values.join(", "))
+                    };
+                    let (enforce, report_only) = (joined("connection-allowlist"), joined("connection-allowlist-report-only"));
+                    if enforce.is_none() && report_only.is_none() {
+                        return None;
+                    }
+                    pyro_net::connection_allowlist::ConnectionPolicy::from_headers(enforce.as_deref(), report_only.as_deref(), &h.url)
+                })
+                .flatten(),
+            integrity_headers: pyro_webapi::signature_sri::capture(&h.url, h.status.as_u16(), &h.headers),
+            integrity_policy: document
+                .then(|| {
+                    let joined = |name: &str| {
+                        let values: Vec<&str> =
+                            h.headers.get_all(name).iter().filter_map(|v| v.to_str().ok()).collect();
+                        (!values.is_empty()).then(|| values.join(", "))
+                    };
+                    pyro_webapi::integrity_policy::IntegrityPolicy::from_headers(
+                        joined("integrity-policy").as_deref(),
+                        joined("integrity-policy-report-only").as_deref(),
+                    )
+                    .map(std::sync::Arc::new)
+                })
+                .flatten(),
+            x_frame_options: if document { x_frame_options_header(&h.headers) } else { None },
+            link_fetches: if document {
+                crate::preload::link_header_fetches(
+                    h.headers.get_all(http::header::LINK).iter().filter_map(|v| v.to_str().ok()),
+                    &h.url,
+                )
+            } else {
+                Vec::new()
+            },
+            permissions_policy: document
+                .then(|| {
+                    let joined = |name: &str| {
+                        let values = h.headers.get_all(name);
+                        let values: Vec<&str> = values.iter().filter_map(|v| v.to_str().ok()).collect();
+                        (!values.is_empty()).then(|| values.join(","))
+                    };
+                    pyro_webapi::permissions_policy::pack_headers(joined("permissions-policy"), joined("permissions-policy-report-only"))
+                })
+                .flatten(),
+            dictionary_links: if document {
+                crate::preload::compression_dictionary_links(
+                    h.headers.get_all(http::header::LINK).iter().filter_map(|v| v.to_str().ok()),
+                    &h.url,
+                )
+            } else {
+                Vec::new()
+            },
+            speculation_rules: if document {
+                h.headers.get_all("speculation-rules").iter().filter_map(|v| v.to_str().ok().map(str::to_owned)).collect()
+            } else {
+                Vec::new()
+            },
+            no_vary_search: document
+                .then(|| pyro_net::nvs::NoVarySearch::from_headers(&h.headers))
+                .filter(|nvs| !nvs.is_default()),
+            referrer_policy: pyro_net::ReferrerPolicy::from_header(
+                h.headers.get_all("referrer-policy").iter().filter_map(|v| v.to_str().ok()),
+            ),
+            origin_agent_cluster: document && origin_agent_cluster_requested(&h.headers),
+            force_load_at_top: document && force_load_at_top_policy(&h.headers),
+            js_profiling: document && js_profiling_policy(&h.headers),
+            isolation_policy: if document { pyro_webapi::coep_report::obtain_isolation_policy(&h.headers, &h.url) } else { 0 },
+            ephemeral_jar,
+            embedder_policy: if document { obtain_embedder(&h.headers, &h.url).0 } else { pyro_net::EmbedderPolicy::UnsafeNone },
+            embedder_reporting: if document { obtain_embedder(&h.headers, &h.url).1 } else { Default::default() },
+            coop: if document {
+                let mut responses = std::mem::take(coop_responses);
+                responses.push(coop_response(&h.headers, &h.url, false));
+                responses
+            } else {
+                Vec::new()
+            },
+            sent_referrer: chain.map(|c| c.header(&h.url).unwrap_or_default()),
+            body: body.into(),
+            immutable_local: false,
+        }
+}
+
+/// A navigation's fetch as the network saw it (Navigation Timing of the document it commits). For the
+/// head of a streamed response `encoded` and `decoded` are 0 and the end is the head's.
+fn navigation_report(
+    url: String,
+    start: std::time::Instant,
+    h: &pyro_net::ResponseHead,
+    encoded: u64,
+    decoded: u64,
+    redirect_tao: &[(String, Vec<String>)],
+    no_referrer_navigation: bool,
+) -> Box<pyro_webapi::resource_timing::FetchReport> {
+    let mut response = pyro_webapi::resource_timing::ReportedResponse::for_navigation(h);
+    response.encoded = encoded;
+    response.decoded = decoded;
+    // The document's own timing is not cross-origin to
+    // it (an iframe's TAO check was for its parent).
+    response.timing.timing_allow_failed = false;
+    // Redirects through other origins stay hidden unless every hop of the chain (a
+    // same-origin one too) opted in to the destination origin by name or `*` (WPT
+    // nav2-test-redirect-chain-xserver-final-original-origin: a first hop without
+    // the header hides the chain); a no-referrer navigation never exposes them.
+    let destination = h.url.origin().ascii_serialization();
+    response.redirects_exposed = !no_referrer_navigation
+        && !redirect_tao.is_empty()
+        && redirect_tao.iter().all(|(_, tao)| tao.iter().any(|v| v == "*" || *v == destination));
+    Box::new(pyro_webapi::resource_timing::FetchReport {
+        url,
+        initiator: pyro_webapi::resource_timing::Initiator::Other,
+        start,
+        end: std::time::Instant::now(),
+        response: Some(response),
+        render_blocking: false,
+    })
 }
 
 /// The hops of one navigation that service workers may handle (see `fetch_cancellable`): the
@@ -2406,8 +2517,11 @@ pub(crate) struct InOrderScripts {
 }
 
 enum ParsePhase {
-    /// Whole body not yet fed.
+    /// A piece of the body not yet fed (all of it for a body that arrived whole).
     Feed(Vec<u8>),
+    /// The body is still arriving and the parser has consumed all of it so far: the next piece
+    /// (`Browser::body_stream_chunk`) feeds it, the end of the body flushes it.
+    AwaitBody,
     /// Body fed; continue the tokenizer.
     Resume,
     /// Flush the decoder at end of input.
@@ -2448,6 +2562,29 @@ pub(crate) struct DocumentLoad {
     load_fired: bool,
     async_pending: usize,
     inline_module_seq: u32,
+    /// The response body is still arriving (the document committed at its head): see [`BodyStream`].
+    pub(crate) stream: Option<BodyStream>,
+}
+
+/// A document's response body that arrives after the document committed. Chrome commits a
+/// navigation at its response head and parses what comes as it comes, so a script of the first
+/// bytes runs while the rest is on the wire, and `load` waits for the end of the body.
+pub(crate) struct BodyStream {
+    /// The transfer: dropping it cancels it, so a navigation away, `window.stop()` and `document.open()`
+    /// (which drop or end the document's load) stop the body, and nothing more of it is parsed.
+    cancel: Option<ResourceCancellation>,
+    /// The body is complete (or ended by an error): what the parser has been given is all of it.
+    done: bool,
+    /// The body ended in an error: the parser stops where the input did (no end of input reaches it).
+    failed: bool,
+    /// Pieces that arrived while the parser was out running a step (a task run inside it).
+    deferred: Vec<u8>,
+}
+
+impl BodyStream {
+    pub(crate) fn ended(&self) -> bool {
+        self.done
+    }
 }
 
 /// The realm's ES module source: fetches through the page's loader.
@@ -3152,6 +3289,136 @@ impl Browser {
         }
     }
 
+    /// The document of `page` committed at the head of a response whose body is still arriving
+    /// (`NetLoader`): its parser takes the body as it comes. `cancel` is the transfer's: it is the
+    /// document load's from here on (a navigation away, `window.stop()`, `document.open()`
+    /// drop the load and so stop the transfer), until the body ends.
+    fn attach_body_stream(&mut self, page: FrameKey, loader_id: &LoaderId, cancel: Option<ResourceCancellation>) {
+        let attached = match self.load_mut(page) {
+            Some(mut load) if load.loader_id == *loader_id => {
+                load.stream = Some(BodyStream { cancel, done: false, failed: false, deferred: Vec::new() });
+                // Nothing has arrived yet: the parser waits for the first piece.
+                load.phase = ParsePhase::AwaitBody;
+                true
+            }
+            // Another document's load: this response lost the frame to it, and dropping `cancel`
+            // ends its transfer.
+            _ => false,
+        };
+        if !attached {
+            self.body_streams.remove(&loader_id.0);
+            return;
+        }
+        // The frame's earlier documents' streams, cancelled with them, say nothing more.
+        self.body_streams.retain(|_, frame| *frame != Some(page));
+        self.body_streams.insert(loader_id.0.clone(), Some(page));
+        if let Some(nav) = self.doc(page).map(|d| d.nav.clone()) {
+            nav.fetch_body_pending();
+        }
+    }
+
+    /// A piece of the body of the document whose navigation has the loader id `target`, in order
+    /// (`NetLoader`). A parser waiting for it is fed it; one held by a script has it queued behind
+    /// the input it has not consumed, where the preload scan reads it as it arrives. Costs
+    /// O(piece) however much of the body there is: the decoder is incremental and the tokenizer
+    /// reads only what is new.
+    pub(crate) fn body_stream_chunk(&mut self, target: &str, chunk: Vec<u8>) {
+        let Some(page) = self.body_streams.get(target).copied().flatten() else {
+            // Nothing parses it: the response was refused at its head, or its document is gone.
+            self.body_streams.remove(target);
+            return;
+        };
+        let live = self
+            .load_mut(page)
+            .is_some_and(|l| l.loader_id.0 == target && l.stream.as_ref().is_some_and(|s| !s.done));
+        if !live {
+            self.body_streams.remove(target);
+            return;
+        }
+        // `window.stop()` ends the load of the document: what comes is dropped and the transfer
+        // cancelled with the stream. (`document.open()` cannot: it throws while the network
+        // parser is active, `open_document`.)
+        if self.document_aborted(page) {
+            self.abort_document_load(page);
+            self.body_streams.remove(target);
+            return;
+        }
+        let (feed, scan) = {
+            let Some(mut load) = self.load_mut(page) else { return };
+            let load = &mut *load;
+            let Some(stream) = load.stream.as_mut() else { return };
+            if matches!(load.phase, ParsePhase::AwaitBody) {
+                load.phase = ParsePhase::Feed(chunk);
+                (true, false)
+            } else if let ParsePhase::Feed(pending) = &mut load.phase {
+                // The piece before it has not been fed yet: this one follows it.
+                pending.extend_from_slice(&chunk);
+                (false, false)
+            } else if matches!(load.phase, ParsePhase::Done) {
+                (false, false)
+            } else if let Some(parser) = load.parser.as_mut() {
+                parser.queue_bytes(&chunk);
+                (false, true)
+            } else {
+                // The parser is out running a step (a task ran inside it): it takes the piece back.
+                stream.deferred.extend_from_slice(&chunk);
+                (false, false)
+            }
+        };
+        if feed {
+            self.scheduler().post(TaskSource::Networking, move |b| b.continue_parsing(page));
+        } else if scan {
+            self.speculate_arrived(page);
+        }
+    }
+
+    /// The body of the document whose navigation has the loader id `target` ended: complete
+    /// (`Ok`, with the fetch's report) or cut by an error. As in Chrome a network error after the
+    /// commit leaves the document it has: what was parsed stays, no error page replaces it, the
+    /// parser stops where the input did, and the document stays "loading" (no `DOMContentLoaded`,
+    /// no `load`, no `responseEnd`).
+    pub(crate) fn body_stream_end(
+        &mut self,
+        target: &str,
+        end: Result<Option<Box<pyro_webapi::resource_timing::FetchReport>>, String>,
+    ) {
+        let Some(page) = self.body_streams.remove(target).flatten() else { return };
+        let Some(nav) = self.doc(page).map(|d| d.nav.clone()) else { return };
+        let wake = {
+            let Some(mut load) = self.load_mut(page) else { return };
+            if load.loader_id.0 != target {
+                return;
+            }
+            let load = &mut *load;
+            let Some(stream) = load.stream.as_mut() else { return };
+            stream.done = true;
+            stream.failed = end.is_err();
+            // The transfer is over: there is nothing left to cancel.
+            if let Some(cancel) = stream.cancel.take() {
+                cancel.disarm();
+            }
+            if !matches!(load.phase, ParsePhase::AwaitBody) {
+                false
+            } else if end.is_err() {
+                load.phase = ParsePhase::Done;
+                if let Some(mut parser) = load.parser.take() {
+                    parser.stop();
+                }
+                false
+            } else {
+                load.phase = ParsePhase::Finish;
+                true
+            }
+        };
+        // Navigation Timing's `responseEnd` and sizes are known before the document can finish.
+        if let Ok(report) = end {
+            nav.fetch_body_done(report);
+        }
+        if wake {
+            self.scheduler().post(TaskSource::Networking, move |b| b.continue_parsing(page));
+        }
+    }
+
     /// Cancels the uncommitted navigation when the frame's scripts started
     /// it (`Browser::document_reopened`), reported as an aborted one. Not
     /// `navigation_failed`: a child frame's opened document fires its own
@@ -3308,14 +3575,26 @@ impl Browser {
                 if let Some((dom, guard)) = &nav_guard {
                     pyro_webapi::csp::report_guard(dom, Some(guard), None);
                 }
+                // The response is the head of a body still on its way (`NetLoader`): its transfer
+                // stays cancellable by the document it commits, and is cancelled with this closure
+                // when nothing commits (no byte of a refused response reaches a parser).
+                let streaming = b.body_streams.contains_key(&loader_id.0);
                 let current = b.doc(page).and_then(|p| p.pending_loader.clone());
                 if current.as_ref() != Some(&loader_id) {
+                    if streaming {
+                        b.body_streams.remove(&loader_id.0);
+                    }
                     return; // superseded by another navigation
                 }
+                let mut body_cancel = None;
                 if let Some(mut p) = b.doc_mut(page) {
                     p.pending_loader = None;
                     if let Some(cancel) = p.pending_cancel.take() {
-                        cancel.disarm();
+                        if streaming {
+                            body_cancel = Some(cancel);
+                        } else {
+                            cancel.disarm();
+                        }
                     }
                 }
                 // A prerender whose response cannot be activated (not a success, a download, a
@@ -3414,7 +3693,12 @@ impl Browser {
                         opts.url = resource.url.clone();
                         b.prepare_required_csp(page, required_csp, enforce);
                         match b.begin_document(page, &opts, loader_id.clone(), resource, history) {
-                            Ok(()) => b.prefetch_committed(page, &loader_id.0),
+                            Ok(()) => {
+                                b.prefetch_committed(page, &loader_id.0);
+                                if streaming {
+                                    b.attach_body_stream(page, &loader_id, body_cancel.take());
+                                }
+                            }
                             Err(e) => b.navigation_failed(page, &opts, loader_id, e.to_string()),
                         }
                     }
@@ -4474,6 +4758,7 @@ impl Browser {
             load_fired: false,
             async_pending: 0,
             inline_module_seq: 0,
+            stream: None,
         });
         drop(p);
         self.scheduler().post(TaskSource::Networking, move |b| b.continue_parsing(page));
@@ -4501,7 +4786,7 @@ impl Browser {
             let (mut parser, phase, loader_id) = {
                 let Some(mut guard) = self.load_mut(page) else { return };
                 let load = &mut *guard;
-                if load.blocked || load.parsing_done || matches!(load.phase, ParsePhase::Done) {
+                if load.blocked || load.parsing_done || matches!(load.phase, ParsePhase::Done | ParsePhase::AwaitBody) {
                     return;
                 }
                 let Some(parser) = load.parser.take() else { return };
@@ -4515,11 +4800,22 @@ impl Browser {
                 ParsePhase::Feed(body) => parser.feed_bytes(&body),
                 ParsePhase::Resume | ParsePhase::FinishResume => parser.resume(),
                 ParsePhase::Finish => parser.finish_bytes(),
-                ParsePhase::Done => unreachable!("checked above"),
+                ParsePhase::Done | ParsePhase::AwaitBody => unreachable!("checked above"),
             };
+            let mut arrived = false;
             match self.load_mut(page) {
                 // A constructor may have started another document's load.
-                Some(mut load) if load.loader_id == loader_id => load.parser = Some(parser),
+                Some(mut load) if load.loader_id == loader_id => {
+                    let load = &mut *load;
+                    load.parser = Some(parser);
+                    // Pieces of the body that arrived while the step ran follow what it was given.
+                    if let (Some(stream), Some(parser)) = (load.stream.as_mut(), load.parser.as_mut()) {
+                        if !stream.deferred.is_empty() {
+                            parser.queue_bytes(&std::mem::take(&mut stream.deferred));
+                            arrived = true;
+                        }
+                    }
+                }
                 _ => return,
             }
             self.drain_dom_resources(page);
@@ -4528,6 +4824,21 @@ impl Browser {
                 ParseStep::NeedInput => {
                     let mut load = self.load_mut(page).expect("load");
                     match load.phase {
+                        // The body is still arriving: the parser has all of it so far and waits for
+                        // the next piece (which feeds it) or the end of the body (which flushes it).
+                        ParsePhase::Resume if arrived => {}
+                        ParsePhase::Resume if load.stream.as_ref().is_some_and(|s| !s.done) => {
+                            load.phase = ParsePhase::AwaitBody;
+                            return;
+                        }
+                        // The body failed: the parser has what came before the error, and stops.
+                        ParsePhase::Resume if load.stream.as_ref().is_some_and(|s| s.failed) => {
+                            load.phase = ParsePhase::Done;
+                            if let Some(mut p) = load.parser.take() {
+                                p.stop();
+                            }
+                            return;
+                        }
                         ParsePhase::Resume => load.phase = ParsePhase::Finish,
                         _ => {
                             load.phase = ParsePhase::Done;
@@ -5710,8 +6021,12 @@ impl Browser {
     /// "complete" in `window.stop()`, as in Chromium.
     fn abort_document_load(&mut self, page: FrameKey) {
         let Some(mut state) = self.doc_mut(page) else { return };
+        // The body still arriving goes with the parser: its transfer is cancelled (below, with the
+        // frame's state released).
+        let mut stream = None;
         if let Some(load) = &mut state.load {
             load.parser = None;
+            stream = load.stream.take();
             load.phase = ParsePhase::Done;
             load.parsing_done = true;
             load.blocked = false;
@@ -5723,6 +6038,7 @@ impl Browser {
         state.main_frame.dom_content_loaded = true;
         state.main_frame.loaded = true;
         drop(state);
+        drop(stream);
         self.sync_root(page.page);
         // No load event comes: what waited for it is fetched now.
         self.start_dictionary_fetches(page);

@@ -58,6 +58,8 @@ use crate::{Browser, LoaderId};
 const MAX_IN_FLIGHT: usize = 16;
 /// Speculative fetches per document at most.
 const MAX_SPECULATED: usize = 1024;
+/// The most markup a scan keeps to read again with the next piece of the body.
+const MAX_CARRY: usize = 64 * 1024;
 
 #[derive(Default)]
 pub(crate) struct Speculation {
@@ -67,6 +69,13 @@ pub(crate) struct Speculation {
     /// the front, written by a script, or past that count at the back).
     tail_scanned: usize,
     seen_appended: usize,
+    /// The end of what the scan covered that it left unread (the input stopped inside a tag, a
+    /// comment, a raw text element's end tag: [`Prescan::scan`] asks for it again); the next scan
+    /// of the input behind it starts with it, so what a network delivers in pieces is scanned as
+    /// if it came whole. Kept only while the document's body is still arriving, and short.
+    carry: String,
+    /// A scan ran: what arrives from now on is scanned as it arrives (`Browser::speculate_arrived`).
+    started: bool,
     /// A scanned `<base href>`, resolved: scanned URLs after it resolve
     /// against it.
     base: Option<String>,
@@ -238,6 +247,16 @@ impl Requester {
 }
 
 impl Browser {
+    /// A piece of the document's body arrived and is queued behind the input the parser has not
+    /// consumed: once a scan began (the parser stopped at a script), the piece is scanned as it
+    /// arrives, before the parser reads it, so the scan reads all of the input in order whatever
+    /// the network's pieces are.
+    pub(crate) fn speculate_arrived(&mut self, page: FrameKey) {
+        if self.load_mut(page).is_some_and(|l| l.speculation.started) {
+            self.speculate_ahead(page);
+        }
+    }
+
     /// The parser stopped at a blocking script: scans the input it has not
     /// reached for the document's next requests and starts them.
     pub(crate) fn speculate_ahead(&mut self, page: FrameKey) {
@@ -252,6 +271,7 @@ impl Browser {
             if parser.in_insertion_point() {
                 return;
             }
+            spec.started = true;
             let appended = parser.appended_input();
             let back_new = appended.saturating_sub(spec.seen_appended);
             // What remains of the input the last scan covered: at most what
@@ -262,24 +282,42 @@ impl Browser {
                 let behind = (mark + spec.seen_appended as isize).max(0) as usize;
                 scanned_left = scanned_left.min(behind);
             }
+            let carry = std::mem::take(&mut spec.carry);
             let seen = &mut spec.seen_appended;
             let parser = &*parser;
             let texts = parser.unconsumed_input(|total, chunks| {
                 *seen = appended;
-                // Front to back: [written since][scanned][appended since].
+                // Front to back: [written since][scanned][appended since]. The parser consumes from
+                // the front: when it consumed some of what was appended since (before a scan could
+                // read it: the first scan starts wherever the parser stopped), the scan has a gap:
+                // its next piece does not continue the last (`gap`). The `carry` is a copy of the end
+                // of what was scanned, the parser having consumed it or not.
+                let gap = total < back_new;
                 let old = total.saturating_sub(back_new);
                 let front_new = old.saturating_sub(scanned_left);
-                (copy_range(chunks, 0, front_new), copy_range(chunks, old, total), total)
+                (copy_range(chunks, 0, front_new), copy_range(chunks, old, total), total, gap)
             });
-            let Some((front, back, total)) = texts else { return };
+            let Some((front, back, total, gap)) = texts else { return };
             spec.tail_scanned = total;
-            if front.is_empty() && back.is_empty() {
-                return;
+            if gap {
+                spec.scanner.restart();
             }
             let mut items = Vec::new();
-            for text in [front, back] {
-                if !text.is_empty() {
-                    spec.scanner.scan(&text, |item| items.push(item));
+            if !front.is_empty() {
+                spec.scanner.scan_written(&front, |item| items.push(item));
+            }
+            // The body may still be arriving: markup the input cut short is read again with the rest.
+            let more_to_come = load.stream.as_ref().is_some_and(|s| !s.ended());
+            let back = if gap || carry.is_empty() { back } else { carry + &back };
+            if !back.is_empty() {
+                let done = spec.scanner.scan(&back, |item| items.push(item));
+                if more_to_come && done < back.len() {
+                    if back.len() - done <= MAX_CARRY {
+                        spec.carry = back[done..].to_owned();
+                    } else {
+                        // A construct that long is not a tag a request comes of: skip it.
+                        spec.scanner.restart();
+                    }
                 }
             }
             if items.is_empty() {

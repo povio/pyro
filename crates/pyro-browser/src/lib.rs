@@ -1007,6 +1007,10 @@ pub struct Browser {
     /// Completions of in-flight fetches, keyed by completion id.
     pub(crate) completions: std::collections::HashMap<u64, FetchDone>,
     ready_responses: loader::ReadyResponses,
+    /// Navigations whose document parses the response body as it arrives, by loader id: the frame
+    /// the document committed in once it did (`None` before that, and for a response a judgement
+    /// refused: its pieces go nowhere).
+    pub(crate) body_streams: std::collections::HashMap<String, Option<frames::FrameKey>>,
     /// The speculation-rules prefetches of this browser's documents (`prefetch`).
     prefetches: prefetch::PrefetchCache,
     /// The CSP the next document committed in this frame inherits instead of what its URL would
@@ -1421,6 +1425,7 @@ impl BrowserThread {
             local_storage_seed: Default::default(),
             completions: std::collections::HashMap::new(),
             ready_responses: Default::default(),
+            body_streams: std::collections::HashMap::new(),
             prefetches: Default::default(),
             csp_inherit_next: None,
             popup_allowlist_guards: Vec::new(),

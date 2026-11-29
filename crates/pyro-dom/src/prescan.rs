@@ -79,6 +79,10 @@ pub struct Prescan {
     /// a `<meta http-equiv>` after it is a body's, which the parser does not honour.
     head_done: bool,
     stopped: bool,
+    /// The input ended inside the text of a raw text element (`script`, `style`, ...) whose end tag has not
+    /// been read: the next input continues there (state and element), in the state of the script data
+    /// (its escaped `<!--` states) the last input ended in.
+    raw: Option<(&'static str, ScriptState)>,
 }
 
 /// What a `<picture>`'s `<source>` children before the current position select.
@@ -234,6 +238,21 @@ impl Prescan {
         self.stopped
     }
 
+    /// The input the scanner is given next does not continue the input it was given last (the parser
+    /// read what lay between): the elements it had open and the raw text element it was in are
+    /// forgotten, as at the start of a document; what it learned of the head and the `<base>` stays.
+    pub fn restart(&mut self) {
+        *self = Prescan { base_seen: self.base_seen, head_done: self.head_done, stopped: self.stopped, ..Default::default() };
+    }
+
+    /// [`Prescan::scan`] of markup a script wrote, which goes in front of the input and so does not
+    /// continue where the last input ended: the raw text element that input ended in stays open.
+    pub fn scan_written(&mut self, input: &str, emit: impl FnMut(Prescanned)) {
+        let raw = self.raw.take();
+        self.scan(input, emit);
+        self.raw = raw;
+    }
+
     /// Whether the current node is inside an inert `<template>`.
     fn inert(&self) -> bool {
         self.templates.last().copied().unwrap_or(false)
@@ -244,10 +263,24 @@ impl Prescan {
         self.foreign.last().is_some_and(|o| o.ns != Ns::Html)
     }
 
-    /// Scans one chunk of markup, reporting what it finds in document order.
-    pub fn scan(&mut self, input: &str, mut emit: impl FnMut(Prescanned)) {
+    /// Scans one chunk of markup, reporting what it finds in document order. Returns the offset in
+    /// `input` from which the markup must be given again, in front of the next chunk: what comes
+    /// before it was read to its end, what comes after it ends inside a construct (a tag, a
+    /// comment, the end tag of a raw text element) that more input completes. Nothing at or after
+    /// the offset has been reported or has changed the scanner's state, so a document scanned in
+    /// chunks reports what it reports scanned whole (the input a network delivers is cut anywhere).
+    pub fn scan(&mut self, input: &str, mut emit: impl FnMut(Prescanned)) -> usize {
         let b = input.as_bytes();
         let mut pos = 0;
+        if let Some((name, mut state)) = self.raw.take() {
+            match raw_text_end(b, 0, name, &mut state) {
+                Ok(end) => pos = end,
+                Err(carry) => {
+                    self.raw = Some((name, state));
+                    return carry;
+                }
+            }
+        }
         while !self.stopped && pos < b.len() {
             let Some(off) = b[pos..].iter().position(|&c| c == b'<') else { break };
             let i = pos + off;
@@ -265,53 +298,59 @@ impl Prescan {
                         };
                         match end {
                             Some(e) => pos = e,
-                            None => return,
+                            None => return i,
                         }
                     } else if self.in_foreign_element() && b[i + 1..].starts_with(b"![CDATA[") {
                         // A CDATA section (the current node is not HTML).
                         match b[i + 9..].windows(3).position(|w| w == b"]]>") {
                             Some(e) => pos = i + 9 + e + 3,
-                            None => return,
+                            None => return i,
                         }
                     } else {
                         // DOCTYPE, or a bogus comment (`<![CDATA[` in HTML).
                         match b[i..].iter().position(|&c| c == b'>') {
                             Some(e) => pos = i + e + 1,
-                            None => return,
+                            None => return i,
                         }
                     }
                 }
                 Some(b'?') => match b[i..].iter().position(|&c| c == b'>') {
                     Some(e) => pos = i + e + 1,
-                    None => return,
+                    None => return i,
                 },
                 Some(b'/') => {
                     if b.get(i + 2).is_some_and(u8::is_ascii_alphabetic) {
-                        let Some((name, _, _, end)) = parse_tag(input, i + 2) else { return };
+                        let Some((name, _, _, end)) = parse_tag(input, i + 2) else { return i };
                         pos = end;
                         self.end_tag(name);
                     } else {
                         match b[i..].iter().position(|&c| c == b'>') {
                             Some(e) => pos = i + e + 1,
-                            None => return,
+                            None => return i,
                         }
                     }
                 }
                 Some(c) if c.is_ascii_alphabetic() => {
-                    let Some((name, attrs, self_closing, end)) = parse_tag(input, i + 1) else { return };
+                    let Some((name, attrs, self_closing, end)) = parse_tag(input, i + 1) else { return i };
                     pos = end;
                     if let Some(skip_to) = self.start_tag(name, &attrs, self_closing, &mut emit) {
-                        // Raw text: continue after the element's end tag.
-                        match raw_text_end(b, pos, skip_to) {
-                            Some(e) => pos = e,
-                            None => return,
+                        // Raw text: continue after the element's end tag; the input may end inside
+                        // it, then the next input continues in it.
+                        let mut state = ScriptState::Data;
+                        match raw_text_end(b, pos, skip_to, &mut state) {
+                            Ok(e) => pos = e,
+                            Err(carry) => {
+                                self.raw = Some((skip_to, state));
+                                return carry;
+                            }
                         }
                     }
                 }
                 Some(_) => pos = i + 1,
-                None => return,
+                None => return i,
             }
         }
+        b.len()
     }
 
     /// Handles a start tag; returns the raw-text element name whose
@@ -627,44 +666,63 @@ fn tag_at(b: &[u8], at: usize, prefix: &[u8], name: &str, open_end: bool) -> boo
 }
 
 /// The position after `</name` (any case) followed by whitespace, `/` or
-/// `>`, and then its `>`; `None` when the rest of the input is the element's
-/// text.
-fn raw_text_end(b: &[u8], from: usize, name: &str) -> Option<usize> {
+/// `>`, and then its `>`; `Err(carry)` when the rest of the input is the element's
+/// text (more input may hold its end tag): `carry` is where a start of that end tag
+/// may lie, from which the input must be given again.
+fn raw_text_end(b: &[u8], from: usize, name: &str, state: &mut ScriptState) -> Result<usize, usize> {
     if name == "script" {
-        return script_data_end(b, from);
+        return script_data_end(b, from, state);
     }
     let mut i = from;
     loop {
-        let off = b[i..].windows(2).position(|w| w == b"</")?;
+        let Some(off) = b[i..].windows(2).position(|w| w == b"</") else {
+            // A lone `<` at the end may start the end tag.
+            return Err(if b.len() > i && b[b.len() - 1] == b'<' { b.len() - 1 } else { b.len() });
+        };
         let at = i + off + 2;
+        let tail = &b[at.min(b.len())..];
+        // The end tag may be cut short by the end of the input.
+        if tail.len() <= name.len() && name.as_bytes()[..tail.len()].eq_ignore_ascii_case(tail) {
+            return Err(at - 2);
+        }
         let matched = b.get(at..at + name.len()).is_some_and(|t| t.eq_ignore_ascii_case(name.as_bytes()))
             && b.get(at + name.len()).is_none_or(|&c| is_space(c) || c == b'/' || c == b'>');
         if matched {
-            return b[at..].iter().position(|&c| c == b'>').map(|e| at + e + 1);
+            return b[at..].iter().position(|&c| c == b'>').map(|e| at + e + 1).ok_or(at - 2);
         }
         i = at;
     }
 }
 
+/// Where script data has got to (HTML "script data escaped" states).
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum ScriptState {
+    #[default]
+    Data,
+    Escaped,
+    DoubleEscaped,
+}
+
 /// `raw_text_end` for script data, through its escaped (`<!--`) and
 /// double-escaped (`<!--<script>`) states: in the latter, `</script>`
 /// returns to escaped text instead of ending the element, and `-->` returns
-/// to plain script data from either.
-fn script_data_end(b: &[u8], from: usize) -> Option<usize> {
-    #[derive(PartialEq)]
-    enum State {
-        Data,
-        Escaped,
-        DoubleEscaped,
-    }
-    let mut state = State::Data;
+/// to plain script data from either. `state` is where the data is at `from`
+/// and, on `Err`, at the offset the input must be given again from.
+fn script_data_end(b: &[u8], from: usize, state: &mut ScriptState) -> Result<usize, usize> {
     let mut i = from;
     loop {
         // Only `<` (and in escaped text `-`) can change the state.
-        let escaped = state != State::Data;
-        i += b[i..].iter().position(|&c| c == b'<' || (escaped && c == b'-'))?;
+        let escaped = *state != ScriptState::Data;
+        let Some(off) = b[i..].iter().position(|&c| c == b'<' || (escaped && c == b'-')) else { return Err(b.len()) };
+        i += off;
+        // A token cut short by the end of the input: it is read again with the rest.
+        let tail = &b[i..];
+        let cut = |token: &[u8]| tail.len() <= token.len() && token[..tail.len()].eq_ignore_ascii_case(tail);
+        if cut(b"</script") || (*state != ScriptState::Data && cut(b"<script")) || cut(b"<!--") || (escaped && cut(b"-->")) {
+            return Err(i);
+        }
         if escaped && b[i..].starts_with(b"-->") {
-            state = State::Data;
+            *state = ScriptState::Data;
             i += 3;
             continue;
         }
@@ -672,22 +730,22 @@ fn script_data_end(b: &[u8], from: usize) -> Option<usize> {
             i += 1;
             continue;
         }
-        match state {
-            State::Data if b[i..].starts_with(b"<!--") => {
+        match *state {
+            ScriptState::Data if b[i..].starts_with(b"<!--") => {
                 // At the `--`: `<!-->` and `<!--->` return at once.
-                state = State::Escaped;
+                *state = ScriptState::Escaped;
                 i += 2;
             }
-            State::Data | State::Escaped if tag_at(b, i, b"</", "script", true) => {
+            ScriptState::Data | ScriptState::Escaped if tag_at(b, i, b"</", "script", true) => {
                 let at = i + 2;
-                return b[at..].iter().position(|&c| c == b'>').map(|e| at + e + 1);
+                return b[at..].iter().position(|&c| c == b'>').map(|e| at + e + 1).ok_or(i);
             }
-            State::Escaped if tag_at(b, i, b"<", "script", false) => {
-                state = State::DoubleEscaped;
+            ScriptState::Escaped if tag_at(b, i, b"<", "script", false) => {
+                *state = ScriptState::DoubleEscaped;
                 i += 7;
             }
-            State::DoubleEscaped if tag_at(b, i, b"</", "script", false) => {
-                state = State::Escaped;
+            ScriptState::DoubleEscaped if tag_at(b, i, b"</", "script", false) => {
+                *state = ScriptState::Escaped;
                 i += 8;
             }
             _ => i += 1,
@@ -1113,6 +1171,58 @@ mod tests {
         );
         // In HTML, a bogus comment up to the first `>`.
         assert_eq!(scan(r#"<![CDATA[ x ><script src="/html.js"></script>"#), [script("/html.js")]);
+    }
+
+    /// The document cut at `at` and scanned as the loader scans what it receives: what the first
+    /// scan left unfinished is given again in front of the rest.
+    fn scan_cut(html: &str, at: usize) -> Vec<Prescanned> {
+        let mut out = Vec::new();
+        let mut p = Prescan::default();
+        let (first, rest) = html.split_at(at);
+        let done = p.scan(first, |item| out.push(item));
+        assert!(done <= first.len());
+        let again = format!("{}{}", &first[done..], rest);
+        p.scan(&again, |item| out.push(item));
+        out
+    }
+
+    #[test]
+    fn a_document_scanned_in_two_chunks_reports_what_it_reports_whole() {
+        let html = concat!(
+            "<!DOCTYPE html><!-- <img src=/c.png> --><meta charset=utf-8><link rel=stylesheet href=/a.css>",
+            "<script>var s = '<img src=/in-script.png>'; /* </scr */ x = \"</SCRIPT\"; <!-- <script> </script> --> </script>",
+            "<style>a { b: url(</style\n>/x) }</style><title>t </title >",
+            "<svg><![CDATA[ <script src=/cd.js></script> ]]><script href=/svg.js></script></svg>",
+            "<img src=/i.png alt='a > b'><script src=/s.js></script><textarea><img src=/ta.png></textarea>",
+            "<script src=/last.js></script>"
+        );
+        let whole = scan(html);
+        assert!(!whole.is_empty());
+        for at in 0..=html.len() {
+            assert_eq!(scan_cut(html, at), whole, "cut at {at}: {:?}|{:?}", &html[..at], &html[at..]);
+        }
+    }
+
+    #[test]
+    fn an_unfinished_tag_is_given_again_and_nothing_is_reported_twice() {
+        let mut p = Prescan::default();
+        let mut out = Vec::new();
+        let text = "<img src=/a.png><script src='/b";
+        let done = p.scan(text, |item| out.push(item));
+        assert_eq!(&text[done..], "<script src='/b");
+        assert_eq!(out, [img("/a.png")]);
+        p.scan("<script src='/b.js'></script>", |item| out.push(item));
+        assert_eq!(out, [img("/a.png"), script("/b.js")]);
+    }
+
+    #[test]
+    fn script_text_is_not_markup_across_chunks() {
+        let mut p = Prescan::default();
+        let mut out = Vec::new();
+        let text = "<script>document.write('<img src=/x.png>');";
+        assert_eq!(p.scan(text, |item| out.push(item)), text.len());
+        p.scan(" </script><img src=/y.png>", |item| out.push(item));
+        assert_eq!(out, [img("/y.png")]);
     }
 
     #[test]

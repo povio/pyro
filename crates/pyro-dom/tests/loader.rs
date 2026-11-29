@@ -289,3 +289,133 @@ fn document_parser_keeps_sanitize_patches_inert() {
     let b = d.get_element_by_id(doc, "b").unwrap().unwrap();
     assert_eq!(d.text_content(b).unwrap().unwrap(), "new");
 }
+
+/// A parser the way the loader sets one up for an http document with no encoding declared.
+fn detecting_parser() -> (DomRef, NodeId, DocumentParser) {
+    let dom: DomRef = Rc::new(RefCell::new(Dom::new()));
+    let doc = dom.borrow_mut().create_document(DocumentKind::Html, "http://example.com/");
+    let mut p = DocumentParser::new(dom.clone(), doc, false).unwrap();
+    p.set_detect_charset(true);
+    p.set_detect_tld(Some("com"));
+    p.set_fallback_charset(Some("windows-1252"));
+    (dom, doc, p)
+}
+
+/// The encoding a document got and the text of its `#x`, with its bytes fed in `pieces`.
+fn parsed_in_pieces(
+    bytes: &[u8],
+    cuts: &[usize],
+    transport: Option<&str>,
+    queued: bool,
+) -> (String, String) {
+    let (dom, doc, mut p) = detecting_parser();
+    p.set_transport_charset(transport);
+    let mut from = 0;
+    for (i, &cut) in cuts.iter().chain(std::iter::once(&bytes.len())).enumerate() {
+        let piece = &bytes[from..cut];
+        from = cut;
+        // What a network delivers after the first piece may reach a parser a script holds.
+        if queued && i > 0 {
+            p.queue_bytes(piece);
+        } else {
+            p.feed_bytes(piece);
+        }
+    }
+    p.resume();
+    p.finish_bytes();
+    p.end();
+    let d = dom.borrow();
+    let charset = d.document_data(doc).unwrap().charset.to_string();
+    let text = d.get_element_by_id(doc, "x").unwrap().map(|x| d.text_content(x).unwrap().unwrap()).unwrap_or_default();
+    (charset, text)
+}
+
+/// The encoding of a document depends on its first bytes, never on where the network cut them:
+/// BOM, transport label, the `<meta>` prescan (1024 bytes and on while the head lasts), then detection
+/// of the first 4096 bytes.
+#[test]
+fn encoding_is_the_same_wherever_the_input_is_cut() {
+    let pad = |n: usize| "<!-- ".to_string() + &"x".repeat(n) + " -->";
+    let docs: Vec<Vec<u8>> = vec![
+        b"<meta charset=windows-1251><p id=x>\xe6</p>".to_vec(),
+        // A <meta> after the first 1024 bytes of a head.
+        [b"<!doctype html><head>".as_slice(), pad(1500).as_bytes(), b"<meta charset=windows-1251></head><p id=x>\xe6</p>"].concat(),
+        // No declaration, ASCII for a long time, then bytes only a detector can place.
+        [b"<!doctype html><body>".as_slice(), pad(900).as_bytes(), b"<p id=x>".as_slice(), "Привет, мир".as_bytes(), b"</p>"].concat(),
+        [b"<p id=x>".as_slice(), b"\xe3\x81\x93\xe3\x82\x93\xe3\x81\xab\xe3\x81\xa1\xe3\x81\xaf".as_slice(), b"</p>"].concat(),
+        b"\xef\xbb\xbf<p id=x>\xc3\xa9</p>".to_vec(),
+        b"<?xml version=\"1.0\" encoding=\"windows-1251\"?><p id=x>\xe6</p>".to_vec(),
+        b"<p id=x>plain</p>".to_vec(),
+    ];
+    for (n, doc) in docs.iter().enumerate() {
+        for transport in [None, Some("windows-1250")] {
+            let whole = parsed_in_pieces(doc, &[], transport, false);
+            // Around the start, the 1024 and 4096 byte windows, and the end.
+            let mut every: Vec<usize> =
+                (0..=40).chain(1015..1035).chain(4090..4100).chain(doc.len().saturating_sub(4)..=doc.len()).collect();
+            every.retain(|&cut| cut <= doc.len());
+            every.sort_unstable();
+            every.dedup();
+            for cut in every {
+                for queued in [false, true] {
+                    assert_eq!(
+                        parsed_in_pieces(doc, &[cut], transport, queued),
+                        whole,
+                        "document {n} with {transport:?} cut at {cut} (queued: {queued})"
+                    );
+                }
+            }
+            // A few pieces.
+            for (a, b) in [(1, 2), (3, 1030), (1023, 1024), (1024, 4096), (500, 4100)] {
+                let cuts: Vec<usize> = [a.min(doc.len()), b.min(doc.len())].to_vec();
+                assert_eq!(parsed_in_pieces(doc, &cuts, transport, false), whole, "document {n} cut at {cuts:?}");
+            }
+        }
+    }
+}
+
+/// A large document fed in 16 KB pieces costs what its pieces cost: the encoding is decided from its
+/// head, once, and what the parser reads of the input per piece is the piece.
+#[test]
+fn a_large_document_in_pieces_costs_per_piece() {
+    let mut html = String::from("<!doctype html><meta charset=utf-8><body>");
+    let unit = "<div class=row><span>cell</span><a href=\"/x\">link</a> text &amp; more</div>\n";
+    while html.len() < 3 * 1024 * 1024 {
+        html.push_str(unit);
+    }
+    html.push_str("<p id=x>end</p>");
+    let rows = html.matches("class=row").count();
+    for queued in [false, true] {
+        let (dom, doc, mut p) = detecting_parser();
+        let bytes = html.as_bytes();
+        let pieces = bytes.chunks(16 * 1024);
+        let count = pieces.len();
+        for (i, piece) in pieces.enumerate() {
+            if queued && i > 0 {
+                p.queue_bytes(piece);
+            } else {
+                p.feed_bytes(piece);
+            }
+            // A parser a script holds is resumed once, with whatever queued up.
+            if queued && i % 64 == 63 {
+                p.resume();
+            }
+        }
+        p.resume();
+        p.finish_bytes();
+        p.end();
+        assert!(count > 150);
+        assert_eq!(p.appended_input(), html.len(), "queued: {queued}");
+        // The encoding was decided from the first piece(s), however many pieces came after.
+        assert!(p.encoding_bytes_read() <= 2 * 64 * 1024, "{} bytes read (queued: {queued})", p.encoding_bytes_read());
+        let d = dom.borrow();
+        assert_eq!(d.text_content(d.get_element_by_id(doc, "x").unwrap().unwrap()).unwrap().unwrap(), "end");
+        let mut seen = 0;
+        for node in d.descendants(doc).unwrap() {
+            if d.element(node).is_ok_and(|e| &*e.name.local == "div") {
+                seen += 1;
+            }
+        }
+        assert_eq!(seen, rows, "queued: {queued}");
+    }
+}

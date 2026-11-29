@@ -1010,6 +1010,9 @@ pub struct DocumentParser {
     decoded: String,
     /// Bytes held back until 1024 bytes (or EOF) are available for prescan.
     sniff: Vec<u8>,
+    /// Bytes the encoding decision has read, each time it looked: it looks while it waits for the
+    /// bytes it needs (at most [`MAX_META_SCAN`] of them), never again once decided.
+    sniffed: u64,
     /// Outer input set aside by `open_insertion_point` (innermost last).
     saved: Vec<BufferQueue>,
     /// Bytes appended to the back of the network input (`feed`,
@@ -1081,6 +1084,10 @@ const RAW_TEXT_TAGS: [&[u8]; 9] =
     [b"script", b"style", b"title", b"textarea", b"xmp", b"iframe", b"noembed", b"noframes", b"noscript"];
 /// The most bytes the scan waits for.
 const MAX_META_SCAN: usize = 64 * 1024;
+/// The bytes the encoding detector reads, and waits for (the end of the input ends the wait): a
+/// document without a declared encoding is detected on its first `DETECT_WINDOW` bytes, so the
+/// result does not depend on how the network cut the input.
+const DETECT_WINDOW: usize = 4096;
 
 /// The `<meta>` part of the prescan, as Chromium scans so that a `<meta>` the tree builder would
 /// act on ("change the encoding") is found before decoding starts: the contents of raw text
@@ -1195,6 +1202,12 @@ fn meta_charset(b: &[u8], eof: bool) -> MetaScan {
             continue;
         }
         pos += 1;
+    }
+    // The head has ended and the first 1024 bytes are in: the scan stops at the next `<`, wherever the
+    // next bytes put it, so nothing they hold is a `<meta>` (a stream of text after the head waits for
+    // no more of the body).
+    if !in_head && b.len() >= 1024 {
+        return MetaScan::None;
     }
     more
 }
@@ -1404,6 +1417,7 @@ impl DocumentParser {
             bom_checked: false,
             decoded: String::new(),
             sniff: Vec::new(),
+            sniffed: 0,
             saved: Vec::new(),
             appended: 0,
             written_low_mark: None,
@@ -1524,20 +1538,24 @@ impl DocumentParser {
             return ParseStep::NeedInput;
         }
         let decided = encoding_rs::Encoding::for_bom(&self.sniff).is_some() || self.transport_charset.is_some();
+        // What the decision below reads is a window at the head of the input, never what else the
+        // chunk that completes it happens to hold, and it waits until the window is there (or the
+        // input ends): the document gets the same encoding however the network cut its bytes.
+        let window = &self.sniff[..self.sniff.len().min(MAX_META_SCAN)];
+        self.sniffed += window.len() as u64;
         // The `<meta>` scan waits for its decision (at least the first 1024 bytes, more while
         // the head lasts).
         let waiting = if self.plaintext {
             self.sniff.len() < 1024
         } else {
-            matches!(meta_charset(&self.sniff, false), MetaScan::More) && self.sniff.len() < MAX_META_SCAN
+            matches!(meta_charset(window, false), MetaScan::More) && self.sniff.len() < MAX_META_SCAN
         };
-        // Detection looks at more than the meta window: keep buffering while the bytes are all ASCII
-        // and the prescan found no charset (a declared one wins over detection: nothing to wait for).
+        // Detection looks at more than the meta window: keep buffering until its window is there
+        // when the prescan found no charset (a declared one wins over detection: nothing to wait for).
         let detect_waiting = self.detect_charset
             && !self.plaintext
-            && self.sniff.len() < 4096
-            && self.sniff.is_ascii()
-            && prescan_charset(&self.sniff).is_none();
+            && self.sniff.len() < DETECT_WINDOW
+            && prescan_charset(window).is_none();
         if !decided && (waiting || detect_waiting) {
             return ParseStep::NeedInput;
         }
@@ -1546,17 +1564,58 @@ impl DocumentParser {
         self.decode(&buf, false)
     }
 
+    /// The bytes the encoding decision of [`DocumentParser::feed_bytes`] has read so far, counted
+    /// each time it read them: bounded whatever the size of the document (a test of the cost of
+    /// feeding it in pieces).
+    pub fn encoding_bytes_read(&self) -> u64 {
+        self.sniffed
+    }
+
+    /// [`DocumentParser::feed_bytes`] for bytes that arrive while the parser cannot run (a script
+    /// holds it): decoded and queued behind the input it has not consumed, nothing is tokenized. The
+    /// encoding was decided when the tokenizer first ran; before that the bytes wait with the rest.
+    pub fn queue_bytes(&mut self, bytes: &[u8]) {
+        if let Some(xml) = &mut self.xml {
+            if xml.load.is_none() {
+                xml.bytes.extend_from_slice(bytes);
+            }
+            return;
+        }
+        let Some(dec) = self.decoder.as_mut() else {
+            self.sniff.extend_from_slice(bytes);
+            return;
+        };
+        let mut out = std::mem::take(&mut self.decoded);
+        out.clear();
+        out.reserve(dec.max_utf8_buffer_length(bytes.len()).unwrap_or(bytes.len() * 3));
+        let _ = dec.decode_to_string(bytes, &mut out, false);
+        if !self.ended && !out.is_empty() {
+            // Network input at the back; while a script's insertion point is open it is the one set
+            // aside (the written input in front of it is `input`).
+            self.appended += out.len();
+            let chunk = StrTendril::from_slice(&out);
+            match self.saved.first_mut() {
+                Some(outer) => outer.push_back(chunk),
+                None => self.input.push_back(chunk),
+            }
+        }
+        self.decoded = out;
+    }
+
     fn start_decoder(&mut self) {
+        // The windows `feed_bytes` waits for: the decision is a function of the head of the input.
+        let window = &self.sniff[..self.sniff.len().min(MAX_META_SCAN)];
+        let sample = &self.sniff[..self.sniff.len().min(DETECT_WINDOW)];
         let enc = encoding_rs::Encoding::for_bom(&self.sniff)
             .map(|(e, _)| e)
             .or(self.transport_charset)
-            .or_else(|| if self.plaintext { None } else { prescan_charset(&self.sniff) })
+            .or_else(|| if self.plaintext { None } else { prescan_charset(window) })
             .or_else(|| {
-                if !self.detect_charset || self.plaintext || self.sniff.is_ascii() {
+                if !self.detect_charset || self.plaintext || sample.is_ascii() {
                     return None;
                 }
                 let mut det = chardetng::EncodingDetector::new(chardetng::Iso2022JpDetection::Allow);
-                det.feed(&self.sniff, true);
+                det.feed(sample, true);
                 // Chrome never detects UTF-8 for an http(s) document (encoding/sniffing.html,
                 // encoding-detection/utf-8.html): `Deny` yields the locale default, windows-1252.
                 Some(det.guess(self.detect_tld.as_deref(), chardetng::Utf8Detection::Deny))
@@ -1747,6 +1806,17 @@ impl DocumentParser {
                 TokenizerResult::EncodingIndicator(_) => continue,
                 TokenizerResult::Done => return ParseStep::NeedInput,
             }
+        }
+    }
+
+    /// Stops where the parser is: the input ended in an error (a body cut short by the network). What
+    /// was tokenized stays; unlike [`DocumentParser::end`] the input is not completed (no end of file
+    /// reaches the tokenizer, so a tag it had not finished is not turned into text and no element is
+    /// closed or implied).
+    pub fn stop(&mut self) {
+        if !self.ended {
+            self.ended = true;
+            self.tok.sink.sink.release_pins();
         }
     }
 

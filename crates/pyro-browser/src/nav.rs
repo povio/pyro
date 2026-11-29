@@ -283,6 +283,9 @@ pub struct PageNav {
     /// The fetch of the document about to commit (`begin_document`): its
     /// start becomes the time origin, its phases the Navigation Timing.
     incoming_fetch: RefCell<Option<Box<pyro_webapi::resource_timing::FetchReport>>>,
+    /// The document committed at its response head and its body is still arriving
+    /// ([`PageNav::fetch_body_pending`]): the fetch's end and sizes are not known yet.
+    body_pending: Cell<bool>,
     /// The current document's fetch phases, in milliseconds since its time
     /// origin (`None`: no network fetch, as for `about:blank`).
     fetch_timing: RefCell<Option<Rc<pyro_webapi::resource_timing::ResourceEntry>>>,
@@ -444,6 +447,7 @@ impl PageNav {
             pending_unload: Cell::new(None),
             unload_times: Cell::new((0.0, 0.0)),
             incoming_fetch: RefCell::new(None),
+            body_pending: Cell::new(false),
             fetch_timing: RefCell::new(None),
             timeline_watchers: RefCell::new(Vec::new()),
             navigation_hooks: RefCell::new(Vec::new()),
@@ -790,6 +794,8 @@ impl PageNav {
         // the navigation's start), so its phases have their own times.
         let now = crate::clock::now();
         let fetch = self.incoming_fetch.take();
+        // (A body still arriving for the document this one replaces ends with it.)
+        self.body_pending.set(false);
         let cross_origin_redirect = fetch.as_ref().and_then(|f| f.response.as_ref()).is_some_and(|r| r.timing.cross_origin_redirect);
         let redirects_exposed = fetch.as_ref().and_then(|f| f.response.as_ref()).is_some_and(|r| r.redirects_exposed);
         let origin = fetch
@@ -937,6 +943,39 @@ impl PageNav {
     /// `None` clears one a failed commit left.
     pub(crate) fn set_incoming_fetch(&self, fetch: Option<Box<pyro_webapi::resource_timing::FetchReport>>) {
         *self.incoming_fetch.borrow_mut() = fetch;
+    }
+
+    /// The document just committed at the head of its response, whose body is still arriving (Navigation
+    /// Timing: `responseEnd`, `transferSize` and the body sizes are 0 until the body ends).
+    pub(crate) fn fetch_body_pending(&self) {
+        if let Some(entry) = self.fetch_timing.borrow_mut().as_mut() {
+            let entry = Rc::make_mut(entry);
+            entry.response_end = 0.0;
+            entry.transfer_size = 0;
+            entry.encoded_body_size = 0;
+            entry.decoded_body_size = 0;
+        }
+        self.body_pending.set(true);
+    }
+
+    /// The body of the document ended: its fetch's end and sizes, from `report` (`None`: a fetch
+    /// the document has no timing of), complete the entry the document committed with.
+    pub(crate) fn fetch_body_done(&self, report: Option<Box<pyro_webapi::resource_timing::FetchReport>>) {
+        self.body_pending.set(false);
+        let mut slot = self.fetch_timing.borrow_mut();
+        let (Some(entry), Some(report)) = (slot.as_mut(), report) else { return };
+        // On the clock the entry was made on (`commit_document`): the fetch's start is its time origin.
+        let done = pyro_webapi::resource_timing::entry_of(&report, report.start, 0.0);
+        let entry = Rc::make_mut(entry);
+        entry.response_end = done.response_end.max(entry.response_start);
+        entry.transfer_size = done.transfer_size;
+        entry.encoded_body_size = done.encoded_body_size;
+        entry.decoded_body_size = done.decoded_body_size;
+    }
+
+    /// Changes with each document the frame commits.
+    pub(crate) fn doc_seq(&self) -> u64 {
+        self.state.borrow().doc_seq
     }
 
     pub(crate) fn set_document(&self, document: Option<(DomRef, NodeId)>) {
@@ -2958,6 +2997,17 @@ fn timeline_entries<'s>(
     perf::sorted_entries(s, entries)
 }
 
+/// [`navigation_values`] as a script may see them: Server-Timing only where the document exposes it.
+fn exposed_navigation_values(page: &pyro_webapi::PageDom, nav: &PageNav) -> NavigationValues {
+    let mut values = navigation_values(page, nav);
+    if let Some(fetch) = &mut values.fetch {
+        if !fetch.server_timing.is_empty() && !page.exposes_server_timing() {
+            Rc::make_mut(fetch).server_timing.clear();
+        }
+    }
+    values
+}
+
 fn navigation_values(page: &pyro_webapi::PageDom, nav: &PageNav) -> NavigationValues {
     let t = page.timing();
     NavigationValues {
@@ -2972,6 +3022,7 @@ fn navigation_values(page: &pyro_webapi::PageDom, nav: &PageNav) -> NavigationVa
         unload_end: nav.unload_times.get().1,
         activation_start: page.activation_start(),
         fetch: nav.fetch_timing.borrow().clone(),
+        response_pending: nav.body_pending.get(),
     }
 }
 
@@ -2984,14 +3035,18 @@ fn navigation_entry(p: &PerformanceData) -> Option<PerformanceEntryData> {
     if !(url.starts_with("http:") || url.starts_with("https:") || url.starts_with("file:")) {
         return None;
     }
-    let mut values = navigation_values(&p.target.page, &p.nav);
-    if let Some(fetch) = &mut values.fetch {
-        if !fetch.server_timing.is_empty() && !p.target.page.exposes_server_timing() {
-            Rc::make_mut(fetch).server_timing.clear();
-        }
-    }
+    let values = exposed_navigation_values(&p.target.page, &p.nav);
     let mut entry = PerformanceEntryData::new(&url, "navigation", 0.0, values.load_end);
     entry.navigation = Some(Box::new(values));
+    // The entry is one object that follows its document's load (a document whose body is still
+    // arriving reads `responseEnd` 0 until it ends). It does not keep the document alive.
+    let (page, nav) = (Rc::downgrade(&p.target.page), Rc::downgrade(&p.nav));
+    let document = p.nav.doc_seq();
+    entry.live = Some(Rc::new(move || {
+        let (page, nav) = (page.upgrade()?, nav.upgrade()?);
+        // Another document's: the entry stays what it was.
+        (nav.doc_seq() == document).then(|| exposed_navigation_values(&page, &nav))
+    }));
     // The document's own navigation: a soft navigation does not change what its load reported.
     entry.navigation_id = p.target.page.timeline().initial_navigation_id();
     Some(entry)
@@ -3048,7 +3103,8 @@ fn legacy_timing(origin: f64, n: &NavigationValues, name: &str) -> f64 {
         "connectEnd" => phase(|f| f.connect_end),
         "requestStart" => phase(|f| f.request_start),
         "responseStart" | "domLoading" => phase(|f| f.response_start),
-        "responseEnd" => phase(|f| f.response_end),
+        // Not known while the body is still arriving.
+        "responseEnd" => if n.response_pending { 0.0 } else { phase(|f| f.response_end) },
         "secureConnectionStart" => n.fetch.as_ref().map_or(0.0, |f| at(f.secure_connection_start)),
         "redirectStart" => n.fetch.as_ref().filter(|f| f.redirect_count > 0).map_or(0.0, |_| origin.round()),
         "redirectEnd" => n.fetch.as_ref().map_or(0.0, |f| at(f.redirect_end)),

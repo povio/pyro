@@ -30,8 +30,13 @@ pub struct PerformanceEntryData {
     pub duration: f64,
     /// `detail` of a mark or measure (a structured clone), null when absent.
     pub detail: Option<Persistent>,
-    /// The document's Navigation Timing (`navigation` entries only).
+    /// The document's Navigation Timing (`navigation` entries only), as it was when the entry was made.
     pub navigation: Option<Box<NavigationValues>>,
+    /// A `navigation` entry is one object that stays current while its document loads (Navigation
+    /// Timing: `responseEnd`, the sizes and `duration` of a document whose body is still arriving
+    /// read 0 and are set as it ends): its values now, `None` once the document is gone (the
+    /// values of `navigation` stand then).
+    pub live: Option<Rc<dyn Fn() -> Option<NavigationValues>>>,
     /// A `resource` entry's values (shared with the document's buffer).
     pub resource: Option<Rc<ResourceEntry>>,
     /// A `paint` entry's `paintTime` (PaintTimingMixin); `None` for other entries.
@@ -76,16 +81,32 @@ impl PerformanceEntryData {
             duration,
             detail: None,
             navigation: None,
+            live: None,
             resource: None,
             paint_time: None,
             presentation_time: None,
             navigation_id: WRAP_NAVIGATION_ID.with(|c| c.get()),
         }
     }
+    /// A `navigation` entry's Navigation Timing: the document's now while it is current.
+    pub fn nav(&self) -> Option<std::borrow::Cow<'_, NavigationValues>> {
+        if let Some(values) = self.live.as_ref().and_then(|live| live()) {
+            return Some(std::borrow::Cow::Owned(values));
+        }
+        self.navigation.as_deref().map(std::borrow::Cow::Borrowed)
+    }
     /// The fetch phases: a resource entry's, or the navigation entry's
     /// document fetch.
-    pub fn fetch(&self) -> Option<&ResourceEntry> {
-        self.resource.as_deref().or_else(|| self.navigation.as_ref()?.fetch.as_deref())
+    pub fn fetch(&self) -> Option<Rc<ResourceEntry>> {
+        self.resource.clone().or_else(|| self.nav()?.fetch.clone())
+    }
+    /// `PerformanceEntry.duration`: a navigation entry's runs to the end of its load, which the
+    /// document reaches after the entry was made.
+    pub fn duration(&self) -> f64 {
+        match (&self.live, self.nav()) {
+            (Some(_), Some(n)) => n.load_end,
+            _ => self.duration,
+        }
     }
 }
 
@@ -125,6 +146,9 @@ pub struct NavigationValues {
     pub activation_start: f64,
     /// The document's fetch (`None`: none, as for a document without one).
     pub fetch: Option<Rc<ResourceEntry>>,
+    /// The document committed at its response head and the body is still arriving: its
+    /// `responseEnd` and sizes are not known yet (they read 0, and `performance.timing` says so).
+    pub response_pending: bool,
 }
 
 impl NavigationValues {
@@ -140,6 +164,7 @@ impl NavigationValues {
         unload_end: 0.0,
         activation_start: 0.0,
         fetch: None,
+        response_pending: false,
     };
 }
 
@@ -148,7 +173,7 @@ fn entry_json<'s>(s: &Scope<'s>, e: &PerformanceEntryData, detail: bool) -> JsRe
     o.set("name", s.string(&e.name))?;
     o.set("entryType", s.string(e.entry_type))?;
     o.set("startTime", s.number(e.start))?;
-    o.set("duration", s.number(e.duration))?;
+    o.set("duration", s.number(e.duration()))?;
     o.set("navigationId", s.number(e.navigation_id as f64))?;
     if detail {
         o.set("detail", e.detail.as_ref().map_or(s.null(), |d| d.get(s)))?;
@@ -159,6 +184,7 @@ fn entry_json<'s>(s: &Scope<'s>, e: &PerformanceEntryData, detail: bool) -> JsRe
     }
     if e.navigation.is_some() || e.resource.is_some() {
         let f = e.fetch();
+        let f = f.as_deref();
         o.set("initiatorType", s.string(initiator_type(e)))?;
         o.set("deliveryType", s.string(f.map_or("", |f| f.delivery_type)))?;
         o.set("nextHopProtocol", s.string(f.map_or("", |f| f.next_hop_protocol)))?;
@@ -170,12 +196,12 @@ fn entry_json<'s>(s: &Scope<'s>, e: &PerformanceEntryData, detail: bool) -> JsRe
         }
         o.set("serverTiming", server_metrics(s, e)?)?;
     }
-    if let Some(n) = &e.navigation {
-        for (key, value) in navigation_fields(n) {
+    if let Some(n) = e.nav() {
+        for (key, value) in navigation_fields(&n) {
             o.set(key, s.number(value))?;
         }
         o.set("type", s.string(n.nav_type))?;
-        o.set("redirectCount", s.number(redirect_count(n)))?;
+        o.set("redirectCount", s.number(redirect_count(&n)))?;
         // Pyro has no back/forward cache: a document is never "not restored".
         o.set("notRestoredReasons", s.null())?;
         // The default toJSON operation reads the attribute: the [SameObject] PerformanceTimingConfidence itself
@@ -270,7 +296,7 @@ impl JsClass for PerformanceEntry {
         def.getter("name", |s, e| Ok(s.string(&e.name)));
         def.getter("entryType", |s, e| Ok(s.string(e.entry_type)));
         def.getter("startTime", |s, e| Ok(s.number(e.start)));
-        def.getter("duration", |s, e| Ok(s.number(e.duration)));
+        def.getter("duration", |s, e| Ok(s.number(e.duration())));
         def.getter("navigationId", |s, e| Ok(s.number(e.navigation_id as f64)));
         def.method("toJSON", 0, |s, e, _a| entry_json(s, e, false));
     }
@@ -306,7 +332,7 @@ impl JsClass for PerformanceResourceTiming {
     fn define(def: &mut ClassDef<Self>) {
         macro_rules! values {
             ($table:ident: $($i:literal),*) => {$(
-                def.getter($table[$i].0, |s, e| Ok(s.number(e.fetch().map_or(0.0, $table[$i].1))));
+                def.getter($table[$i].0, |s, e| Ok(s.number(e.fetch().as_deref().map_or(0.0, $table[$i].1))));
             )*};
         }
         values!(RESOURCE_TIMES: 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13);
@@ -315,7 +341,7 @@ impl JsClass for PerformanceResourceTiming {
         def.getter("nextHopProtocol", |s, e| Ok(s.string(e.fetch().map_or("", |f| f.next_hop_protocol))));
         def.getter("deliveryType", |s, e| Ok(s.string(e.fetch().map_or("", |f| f.delivery_type))));
         def.getter("renderBlockingStatus", |s, e| Ok(s.string(render_blocking_status(e))));
-        def.getter("contentType", |s, e| Ok(s.string(e.fetch().map_or("", |f| &f.content_type))));
+        def.getter("contentType", |s, e| Ok(s.string(e.fetch().as_deref().map_or("", |f| &f.content_type))));
         def.getter("contentEncoding", |s, e| Ok(s.string(e.fetch().map_or("", |f| f.content_encoding))));
         def.getter("serverTiming", server_metrics);
         def.method("toJSON", 0, |s, e, _a| entry_json(s, e, false));
@@ -334,13 +360,13 @@ impl JsClass for PerformanceNavigationTiming {
         macro_rules! fields {
             ($($i:literal),*) => {$(
                 def.getter(navigation_fields(&NavigationValues::EMPTY)[$i].0, |s, e| {
-                    Ok(s.number(e.navigation.as_ref().map_or(0.0, |n| navigation_fields(n)[$i].1)))
+                    Ok(s.number(e.nav().map_or(0.0, |n| navigation_fields(&n)[$i].1)))
                 });
             )*};
         }
         fields!(0, 1, 2, 3, 4, 5, 6, 7, 8, 9);
-        def.getter("type", |s, e| Ok(s.string(e.navigation.as_ref().map_or("navigate", |n| n.nav_type))));
-        def.getter("redirectCount", |s, e| Ok(s.number(e.navigation.as_deref().map_or(0.0, redirect_count))));
+        def.getter("type", |s, e| Ok(s.string(e.nav().map_or("navigate", |n| n.nav_type))));
+        def.getter("redirectCount", |s, e| Ok(s.number(e.nav().map_or(0.0, |n| redirect_count(&n)))));
         def.getter("notRestoredReasons", |s, _e| Ok(s.null()));
         def.getter("confidence", |s, _e| confidence(s));
         def.method("toJSON", 0, |s, e, _a| entry_json(s, e, false));
@@ -459,6 +485,7 @@ pub fn mark_data<'s>(s: &Scope<'s>, name: &str, options: Value<'s>, now: f64) ->
         duration: 0.0,
         detail,
         navigation: None,
+        live: None,
         resource: None,
         paint_time: None,
         presentation_time: None,
@@ -604,6 +631,7 @@ impl UserTiming {
             duration: end_time - start_time,
             detail: clone_detail(s, detail)?,
             navigation: None,
+            live: None,
             resource: None,
             paint_time: None,
             presentation_time: None,

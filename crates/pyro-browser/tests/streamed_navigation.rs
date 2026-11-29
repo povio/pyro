@@ -1,0 +1,346 @@
+//! A navigation commits at its response head and its document parses the body as it arrives
+//! (Chrome does): a script of the first bytes runs while the rest is on the wire, `load` waits for
+//! the end of the body, Navigation Timing's `responseEnd` is 0 until then, and every judgement of
+//! the response (framing policies) runs on the head before a byte of the body reaches a parser.
+use pyro_browser::{BrowserThread, NavigateOpts, PageId};
+use std::io::{BufRead, BufReader, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+/// What the server did, in order: `"GET /path"` for a request, `"cut /path"` when a write to a
+/// client that had gone away failed.
+type Log = Arc<Mutex<Vec<String>>>;
+
+/// A release the test gives the responses that wait for it (one count per call).
+#[derive(Default)]
+struct Gate {
+    released: Mutex<u32>,
+    changed: Condvar,
+}
+
+impl Gate {
+    fn release(&self) {
+        *self.released.lock().unwrap() += 1;
+        self.changed.notify_all();
+    }
+
+    /// Waits for the release number `n` (a response gives up after ten seconds).
+    fn wait(&self, n: u32) {
+        let mut released = self.released.lock().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while *released < n {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            released = self.changed.wait_timeout(released, left).unwrap().0;
+        }
+    }
+}
+
+struct Server {
+    origin: String,
+    log: Log,
+    gate: Arc<Gate>,
+    thread: Option<JoinHandle<()>>,
+}
+
+fn chunk(stream: &mut TcpStream, text: &str) -> std::io::Result<()> {
+    write!(stream, "{:x}\r\n{text}\r\n", text.len())?;
+    stream.flush()
+}
+
+/// The head of a chunked response.
+fn head(stream: &mut TcpStream, status: &str, headers: &str) -> std::io::Result<()> {
+    write!(
+        stream,
+        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n{headers}\r\n"
+    )?;
+    stream.flush()
+}
+
+const MARKER: &str = "<script>top.leaked = (top.leaked || 0) + 1</script><p id=marker>parsed</p>";
+
+fn respond(mut stream: TcpStream, path: String, gate: Arc<Gate>, log: Log) {
+    let (route, query) = path.split_once('?').unwrap_or((path.as_str(), ""));
+    let write = |log: &Log, result: std::io::Result<()>| {
+        if result.is_err() {
+            log.lock().unwrap().push(format!("cut {route}"));
+        }
+    };
+    match route {
+        // The body in two pieces: the second waits for the release.
+        "/slow" => {
+            let _ = head(&mut stream, "200 OK", "");
+            let _ = chunk(
+                &mut stream,
+                "<!doctype html><body><p id=a>first</p><script>window.early = [document.readyState, \
+                 document.getElementById('a') !== null, document.getElementById('b') === null, \
+                 performance.getEntriesByType('navigation')[0].responseEnd].join()</script>",
+            );
+            gate.wait(1);
+            let _ = chunk(&mut stream, "<p id=b>second</p><script>window.late = document.getElementById('b') !== null</script>");
+            let _ = stream.write_all(b"0\r\n\r\n");
+        }
+        // The body ends in an error: the connection goes away in the middle of it.
+        "/cut" => {
+            let _ = head(&mut stream, "200 OK", "");
+            let _ = chunk(&mut stream, "<!doctype html><body><p id=a>before the end</p><script>window.ran = 1</script>");
+            gate.wait(1);
+            // (No terminating chunk: the response is cut short.)
+        }
+        // A blocking script whose fetch is slow, then more markup that names images.
+        "/preload" => {
+            let _ = head(&mut stream, "200 OK", "");
+            let _ = chunk(&mut stream, "<!doctype html><body><script src=/blocker.js></script>");
+            thread::sleep(Duration::from_millis(300));
+            let _ = chunk(&mut stream, "<img src=/late-a.png><img src=/spl");
+            thread::sleep(Duration::from_millis(100));
+            let _ = chunk(&mut stream, "it.png><p id=x>x</p>");
+            gate.wait(2);
+            let _ = stream.write_all(b"0\r\n\r\n");
+        }
+        "/blocker.js" => {
+            gate.wait(2);
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\nContent-Length: 18\r\nConnection: close\r\n\r\nwindow.blocked = 1");
+        }
+        // The page that frames what the query names.
+        "/parent" => {
+            let src = query.split('&').find_map(|pair| pair.strip_prefix("src=")).unwrap_or("/none");
+            let coep = if query.contains("coep") { "Cross-Origin-Embedder-Policy: require-corp\r\n" } else { "" };
+            let body = format!("<!doctype html><iframe id=f src='{src}'></iframe>");
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n{coep}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+        // Framing policies that refuse the response at its head; each sends its body regardless.
+        "/frame-xfo" | "/frame-ancestors" | "/frame-coep" | "/frame-ok" => {
+            let headers = match route {
+                "/frame-xfo" => "X-Frame-Options: DENY\r\n",
+                "/frame-ancestors" => "Content-Security-Policy: frame-ancestors 'none'\r\n",
+                _ => "",
+            };
+            let _ = head(&mut stream, "200 OK", headers);
+            let _ = chunk(&mut stream, &format!("<!doctype html><body>{MARKER}"));
+            gate.wait(1);
+            // A client that cancelled the transfer is gone by now.
+            for _ in 0..5 {
+                let result = chunk(&mut stream, "<p>more</p>");
+                write(&log, result);
+                thread::sleep(Duration::from_millis(40));
+            }
+            let _ = stream.write_all(b"0\r\n\r\n");
+        }
+        "/image.png" | "/late-a.png" | "/split.png" => {
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        }
+        _ => {
+            let _ = write!(stream, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        }
+    }
+}
+
+impl Server {
+    fn new() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let log: Log = Arc::default();
+        let gate = Arc::new(Gate::default());
+        let (seen, released) = (log.clone(), gate.clone());
+        let thread = thread::spawn(move || {
+            let mut handlers = Vec::new();
+            for stream in listener.incoming() {
+                let stream = stream.unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request = String::new();
+                if reader.read_line(&mut request).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                if path == "/stop" {
+                    break;
+                }
+                seen.lock().unwrap().push(format!("GET {}", path.split('?').next().unwrap_or("/")));
+                let (gate, log) = (released.clone(), seen.clone());
+                handlers.push(thread::spawn(move || respond(stream, path, gate, log)));
+            }
+            for handler in handlers {
+                let _ = handler.join();
+            }
+        });
+        Self { origin, log, gate, thread: Some(thread) }
+    }
+
+    fn requests(&self) -> Vec<String> {
+        self.log.lock().unwrap().clone()
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        // Whatever still waits for a release goes on, and the server ends.
+        for _ in 0..4 {
+            self.gate.release();
+        }
+        if let Ok(mut stream) = TcpStream::connect(self.origin.trim_start_matches("http://")) {
+            let _ = stream.write_all(b"GET /stop HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        }
+        let _ = self.thread.take().unwrap().join();
+    }
+}
+
+fn probe(b: &pyro_browser::Browser, page: PageId, script: &str) -> Option<String> {
+    let realm = b.page(page)?.main_frame.main_realm()?;
+    let scope = realm.scope().ok()?;
+    scope.eval(script, None, 1).ok()?.to_string().ok()
+}
+
+fn eval(t: &BrowserThread, page: PageId, script: &str) -> String {
+    probe(&t.browser, page, script).unwrap_or_else(|| panic!("{script} does not evaluate"))
+}
+
+fn start(server: &Server, path: &str) -> (BrowserThread, PageId) {
+    let mut t = crate::browser_thread().unwrap();
+    t.enable_network(Default::default()).unwrap();
+    let page = t.browser.create_page().unwrap();
+    t.browser.navigate(page, NavigateOpts::address_bar(format!("{}{path}", server.origin))).unwrap();
+    (t, page)
+}
+
+fn within(secs: u64) -> Option<Instant> {
+    Some(Instant::now() + Duration::from_secs(secs))
+}
+
+fn loaded(b: &pyro_browser::Browser, page: PageId) -> bool {
+    let frames = b.frames(page);
+    !frames.is_empty() && frames.iter().all(|f| f.loaded)
+}
+
+#[test]
+fn the_document_parses_while_its_body_arrives_and_loads_when_it_ends() {
+    let server = Server::new();
+    let (mut t, page) = start(&server, "/slow");
+    // The first piece: committed, parsed, its script ran, and the rest is still on the wire.
+    let outcome = t.run_until(within(10), |b| probe(b, page, "typeof window.early") == Some("string".into()));
+    assert_eq!(outcome, pyro_runtime::RunOutcome::Done);
+    // (Interactive until it ends: loading; the element after the script is not there yet; `responseEnd` is 0.)
+    assert_eq!(eval(&t, page, "window.early"), "loading,true,true,0");
+    assert_eq!(eval(&t, page, "document.readyState"), "loading");
+    assert_eq!(eval(&t, page, "String(window.late)"), "undefined");
+    assert!(!loaded(&t.browser, page));
+    let entry = "performance.getEntriesByType('navigation')[0]";
+    assert_eq!(eval(&t, page, &format!("{entry}.responseEnd + ',' + {entry}.transferSize + ',' + {entry}.duration")), "0,0,0");
+    // The entry a script holds is the one that fills in.
+    eval(&t, page, &format!("window.held = {entry}; 0"));
+    // Even running longer, nothing more arrives and nothing loads.
+    t.run_until(within(1), |b| loaded(b, page));
+    assert!(!loaded(&t.browser, page));
+    server.gate.release();
+    let outcome = t.run_until(within(10), |b| loaded(b, page));
+    assert_eq!(outcome, pyro_runtime::RunOutcome::Done);
+    assert_eq!(eval(&t, page, "window.late"), "true");
+    assert_eq!(eval(&t, page, "document.readyState"), "complete");
+    assert_eq!(eval(&t, page, &format!("String({entry}.responseEnd > 0 && {entry}.transferSize > 0 && {entry}.decodedBodySize > 0)")), "true");
+    assert_eq!(eval(&t, page, "String(held.responseEnd > 0 && held.duration > 0 && held.duration >= held.responseEnd)"), "true");
+}
+
+/// A response refused at its head (a framing policy) feeds no byte of its body to a parser, and its
+/// transfer is cancelled.
+fn refused_at_its_head(target: &str, parent: &str) {
+    let server = Server::new();
+    let (mut t, page) = start(&server, &format!("/parent?{parent}src={target}"));
+    let outcome = t.run_until(within(10), |b| {
+        let frames = b.frames(page);
+        frames.len() == 2 && frames.iter().all(|f| f.loaded)
+    });
+    assert_eq!(outcome, pyro_runtime::RunOutcome::Done, "{target}");
+    assert!(server.requests().contains(&format!("GET {target}")), "{:?}", server.requests());
+    server.gate.release();
+    // Time for the server to send what it has and for a parser to take it, if one would.
+    t.run_until(within(1), |_| false);
+    assert_eq!(eval(&t, page, "String(top.leaked)"), "undefined", "{target}: its script ran");
+    assert_eq!(eval(&t, page, "String(document.getElementById('f').contentDocument.getElementById('marker'))"), "null", "{target}");
+    // The transfer was cancelled: the server's later writes failed.
+    assert!(server.requests().iter().any(|r| r == &format!("cut {target}")), "{target}: not cancelled: {:?}", server.requests());
+}
+
+#[test]
+fn a_response_x_frame_options_refuses_feeds_its_parser_nothing() {
+    refused_at_its_head("/frame-xfo", "");
+}
+
+#[test]
+fn a_response_frame_ancestors_refuses_feeds_its_parser_nothing() {
+    refused_at_its_head("/frame-ancestors", "");
+}
+
+#[test]
+fn a_response_the_embedders_policy_refuses_feeds_its_parser_nothing() {
+    refused_at_its_head("/frame-coep", "coep&");
+}
+
+/// The same frame without a policy against it parses its body: the refusals above are the policies'.
+#[test]
+fn an_allowed_frame_parses_its_streamed_body() {
+    let server = Server::new();
+    let (mut t, page) = start(&server, "/parent?src=/frame-ok");
+    let outcome = t.run_until(within(10), |b| probe(b, page, "String(top.leaked)") == Some("1".into()));
+    assert_eq!(outcome, pyro_runtime::RunOutcome::Done);
+    // Its load waits for the end of the body (and so does the top document's).
+    assert!(!loaded(&t.browser, page));
+    server.gate.release();
+    let outcome = t.run_until(within(10), |b| loaded(b, page));
+    assert_eq!(outcome, pyro_runtime::RunOutcome::Done);
+}
+
+/// What the preload scan finds in the pieces of a body that arrive while a script holds the parser
+/// is requested as they arrive, cut anywhere (an `<img src=/spl` in one piece, `it.png>` in the next).
+#[test]
+fn the_preload_scan_reads_the_pieces_that_arrive_behind_a_blocking_script() {
+    let server = Server::new();
+    let (mut t, page) = start(&server, "/preload");
+    let outcome = t.run_until(within(10), |_| {
+        let seen = server.requests();
+        seen.contains(&"GET /late-a.png".to_string()) && seen.contains(&"GET /split.png".to_string())
+    });
+    // (The blocking script's response is still held: nothing but the scan could have asked.)
+    assert_eq!(outcome, pyro_runtime::RunOutcome::Done, "{:?}", server.requests());
+    let seen = server.requests();
+    let at = |r: &str| seen.iter().position(|s| s == r).unwrap();
+    assert!(at("GET /blocker.js") < at("GET /late-a.png"), "{seen:?}");
+    server.gate.release();
+    server.gate.release();
+    let outcome = t.run_until(within(10), |b| loaded(b, page));
+    assert_eq!(outcome, pyro_runtime::RunOutcome::Done);
+}
+
+/// A body cut short by the network leaves the document it committed, as Chrome does (a headless Chrome
+/// 150 shows the same for a connection closed in the middle of a chunked body or reset): what arrived
+/// is parsed and stays, no error page replaces it, the document is still loading (no
+/// `DOMContentLoaded`, no `load`) and its `responseEnd` is still 0.
+#[test]
+fn a_body_that_fails_leaves_the_document_it_committed_loading() {
+    let server = Server::new();
+    let (mut t, page) = start(&server, "/cut");
+    let outcome = t.run_until(within(10), |b| probe(b, page, "String(window.ran)") == Some("1".into()));
+    assert_eq!(outcome, pyro_runtime::RunOutcome::Done);
+    server.gate.release();
+    // Time for the server to close the connection and for the client to notice.
+    t.run_until(within(2), |b| loaded(b, page));
+    assert!(!loaded(&t.browser, page));
+    assert_eq!(eval(&t, page, "document.getElementById('a').textContent"), "before the end");
+    assert_eq!(eval(&t, page, "document.readyState"), "loading");
+    let entry = "performance.getEntriesByType('navigation')[0]";
+    assert_eq!(eval(&t, page, &format!("String({entry}.responseEnd)")), "0");
+}
