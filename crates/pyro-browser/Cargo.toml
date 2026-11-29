@@ -26,6 +26,8 @@ pyro-layout.workspace = true
 # Every codec in this crate's tests (tests/media_decoding.rs).
 pyro-media = { workspace = true, features = ["av1", "h264"] }
 pyro-render.workspace = true
+# The local TLS server of tests/tls_sessions.rs (the version pyro-net links).
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
 [[test]]
 name = "integration"

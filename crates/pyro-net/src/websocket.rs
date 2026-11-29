@@ -34,7 +34,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 use url::Url;
 
-use super::{tls_config, tls_config_insecure, wall_time, Cmd, Io, NetClient, NetEvent};
+use super::{wall_time, Cmd, Io, NetClient, NetEvent};
 use crate::cookies::{site_context, SiteContext};
 use crate::proxy::{ProxyConnector, ProxyError};
 use crate::request::{RequestDefaults, RequestId};
@@ -510,9 +510,9 @@ impl Io {
         tcp.enforce_http(false);
         let proxy = ProxyConnector::new(tcp, self.shared.proxy.clone(), config.connect_timeout).tunneling();
         let tls = if self.shared.ignore_certificate_errors.load(std::sync::atomic::Ordering::Relaxed) {
-            tls_config_insecure()
+            self.shared.tls.insecure()
         } else {
-            tls_config()
+            self.shared.tls.verified()
         };
         // HTTP/1.1 only in ALPN: the upgrade is an HTTP/1.1 mechanism.
         hyper_rustls::HttpsConnectorBuilder::new()
