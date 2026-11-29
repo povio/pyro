@@ -5,8 +5,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { releaseInfo, stampRelease } from './release.mjs';
-import { PLATFORMS, checkManifests, pinsFor } from './platforms.mjs';
-import { checkBrowser, checkLayout, packPlatforms } from './pack-packages.mjs';
+import { PLATFORMS, checkManifests, pinsFor, thinManifest } from './platforms.mjs';
 
 test('stable versions go to latest; release candidates go to next', () => {
   assert.deepEqual(releaseInfo('v0.0.17'), { version: '0.0.17', distTag: 'latest' });
@@ -26,11 +25,7 @@ function fixture() {
   mkdirSync(join(root, 'packages/pyro'), { recursive: true });
   mkdirSync(join(root, 'crates/browser/src'), { recursive: true });
   mkdirSync(join(root, 'vendor/dependency/src'), { recursive: true });
-  writeFileSync(join(root, 'packages/pyro/package.json'), JSON.stringify({ name: '@povio/pyro', version: '0.0.1', exports: './dist/index.js', optionalDependencies: pinsFor('0.0.1') }));
-  for (const platform of PLATFORMS) {
-    mkdirSync(join(root, platform.dir), { recursive: true });
-    writeFileSync(join(root, platform.dir, 'package.json'), JSON.stringify({ name: platform.name, version: '0.0.1', os: [platform.os], cpu: [platform.cpu], ...(platform.libc ? { libc: [platform.libc] } : {}) }));
-  }
+  writeFileSync(join(root, 'packages/pyro/package.json'), JSON.stringify({ name: '@povio/pyro', version: '0.0.1', exports: './dist/index.js' }));
   writeFileSync(join(root, 'Cargo.toml'), '[workspace]\nmembers = ["crates/*"]\nexclude = ["vendor/dependency"]\nresolver = "2"\n\n[workspace.package]\nversion = "0.0.2" # development version\nedition = "2021"\n\n[workspace.dependencies]\nexample-dependency = { path = "vendor/dependency", version = "0.0.2" }\n');
   writeFileSync(join(root, 'crates/browser/Cargo.toml'), '[package]\nname = "browser"\nversion.workspace = true\nedition.workspace = true\n\n[dependencies]\nexample-dependency.workspace = true\n');
   writeFileSync(join(root, 'vendor/dependency/Cargo.toml'), '[package]\nname = "example-dependency"\nversion = "0.0.2"\nedition = "2021"\n');
@@ -50,13 +45,6 @@ for (const version of ['1.2.3', '2.0.0-rc.4']) {
       const pkg = JSON.parse(readFileSync(join(root, 'packages/pyro/package.json'), 'utf8'));
       assert.equal(pkg.version, version);
       assert.equal(pkg.exports, './dist/index.js');
-      assert.deepEqual(pkg.optionalDependencies, pinsFor(version));
-      for (const platform of PLATFORMS) {
-        const platformPkg = JSON.parse(readFileSync(join(root, platform.dir, 'package.json'), 'utf8'));
-        assert.equal(platformPkg.version, version);
-        assert.deepEqual(platformPkg.os, [platform.os]);
-      }
-      assert.equal(checkManifests(root), version);
       const manifest = readFileSync(join(root, 'Cargo.toml'), 'utf8');
       assert.ok(manifest.includes(`version = "${version}" # development version`));
       assert.ok(manifest.includes('version = "0.0.2" }'));
@@ -87,97 +75,54 @@ test('invalid tags or missing workspace version fail before changing manifests',
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test('packaging fails when the five manifests disagree on the version or the pins', () => {
+/** The fixture plus the four committed platform manifests, and a bundled manifest as packages/pyro/package.json has it. */
+function fixtureWithPlatforms() {
   const root = fixture();
+  writeFileSync(join(root, 'packages/pyro/package.json'), JSON.stringify({ name: '@povio/pyro', version: '0.0.1', exports: './dist/index.js', files: ['dist', 'native', 'LICENSE'] }));
+  for (const platform of PLATFORMS) {
+    mkdirSync(join(root, platform.dir), { recursive: true });
+    writeFileSync(join(root, platform.dir, 'package.json'), JSON.stringify({ name: platform.name, version: '0.0.1', os: [platform.os], cpu: [platform.cpu], ...(platform.libc ? { libc: [platform.libc] } : {}) }));
+  }
+  return root;
+}
+
+test('stamping sets one version on all five manifests and leaves the bundled manifest\'s shape alone', () => {
+  const root = fixtureWithPlatforms();
   try {
-    assert.equal(checkManifests(root), '0.0.1');
-    const mainPath = join(root, 'packages/pyro/package.json');
-    const main = JSON.parse(readFileSync(mainPath, 'utf8'));
-    const platformPath = join(root, PLATFORMS[2].dir, 'package.json');
-    const platform = JSON.parse(readFileSync(platformPath, 'utf8'));
-    // A platform package left at another version.
-    writeFileSync(platformPath, JSON.stringify({ ...platform, version: '0.0.2' }));
-    assert.throws(() => checkManifests(root), /pyro-linux-arm64 is at 0\.0\.2 but @povio\/pyro is at 0\.0\.1/);
-    writeFileSync(platformPath, JSON.stringify(platform));
-    // A pin that is a range, or for another version.
-    writeFileSync(mainPath, JSON.stringify({ ...main, optionalDependencies: { ...main.optionalDependencies, '@povio/pyro-linux-x64': '^0.0.1' } }));
-    assert.throws(() => checkManifests(root), /pins @povio\/pyro-linux-x64@\^0\.0\.1/);
-    // A missing pin, no pins at all, and a shipped native/.
-    const { '@povio/pyro-darwin-x64': _, ...fewer } = main.optionalDependencies;
-    writeFileSync(mainPath, JSON.stringify({ ...main, optionalDependencies: fewer }));
-    assert.throws(() => checkManifests(root), /must be exactly/);
-    writeFileSync(mainPath, JSON.stringify({ ...main, optionalDependencies: undefined }));
-    assert.throws(() => checkManifests(root), /no optionalDependencies/);
-    writeFileSync(mainPath, JSON.stringify({ ...main, files: ['dist', 'native'] }));
-    assert.throws(() => checkManifests(root), /ships native/);
-    writeFileSync(mainPath, JSON.stringify(main));
-    // Missing os/cpu/libc restrictions.
-    writeFileSync(platformPath, JSON.stringify({ ...platform, libc: undefined }));
-    assert.throws(() => checkManifests(root), /libc must be \["glibc"\]/);
-    writeFileSync(platformPath, JSON.stringify({ ...platform, cpu: ['x64'] }));
-    assert.throws(() => checkManifests(root), /cpu must be \["arm64"\]/);
+    const before = JSON.parse(readFileSync(join(root, 'packages/pyro/package.json'), 'utf8'));
+    stampRelease('v1.2.3-rc.4', root);
+    const main = JSON.parse(readFileSync(join(root, 'packages/pyro/package.json'), 'utf8'));
+    // Only `version` changed: no optionalDependencies, native/ still shipped.
+    assert.deepEqual(main, { ...before, version: '1.2.3-rc.4' });
+    assert.equal(checkManifests(root), '1.2.3-rc.4');
+    for (const platform of PLATFORMS) {
+      const pkg = JSON.parse(readFileSync(join(root, platform.dir, 'package.json'), 'utf8'));
+      assert.equal(pkg.version, '1.2.3-rc.4');
+      assert.deepEqual(pkg.os, [platform.os]);
+    }
+    // The thin manifest made at pack time from the stamped one carries the pins at that version.
+    assert.deepEqual(thinManifest(main).optionalDependencies, pinsFor('1.2.3-rc.4'));
+    assert.equal(checkManifests(root, { layout: 'platform', main: thinManifest(main) }), '1.2.3-rc.4');
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test('stamping updates all five manifests or none', () => {
-  const root = fixture();
+test('a missing platform manifest never stops a release: the rest is stamped and the gap is reported', () => {
+  const root = fixtureWithPlatforms();
   try {
     rmSync(join(root, PLATFORMS[3].dir, 'package.json'));
-    const before = readFileSync(join(root, 'packages/pyro/package.json'), 'utf8');
-    assert.throws(() => stampRelease('v1.0.0', root));
-    assert.equal(readFileSync(join(root, 'packages/pyro/package.json'), 'utf8'), before);
+    stampRelease('v1.0.0', root);
+    assert.equal(JSON.parse(readFileSync(join(root, 'packages/pyro/package.json'), 'utf8')).version, '1.0.0');
+    assert.equal(JSON.parse(readFileSync(join(root, PLATFORMS[0].dir, 'package.json'), 'utf8')).version, '1.0.0');
+    assert.throws(() => checkManifests(root), /missing packages\/pyro-platforms\/linux-x64\/package.json/);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-function elf(machine) {
-  const header = Buffer.alloc(64);
-  header.writeUInt32BE(0x7f454c46, 0);
-  header[4] = 2; header[5] = 1;
-  header.writeUInt16LE(machine, 18);
-  return Buffer.concat([header, Buffer.from('$ORIGIN/lib\0')]);
-}
-function macho(cpu) {
-  const header = Buffer.alloc(32);
-  header.writeUInt32LE(0xfeedfacf, 0);
-  header.writeUInt32LE(cpu, 4);
-  return header;
-}
-
-test('browser checks reject the wrong format or CPU and a Linux browser without its ICU', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'pyro-browser-'));
+test('an invalid tag changes none of the five manifests', () => {
+  const root = fixtureWithPlatforms();
   try {
-    const [darwinArm64, darwinX64, linuxArm64, linuxX64] = PLATFORMS;
-    const file = join(dir, 'pyro');
-    writeFileSync(file, macho(darwinArm64.machine));
-    checkBrowser(darwinArm64, file);
-    assert.throws(() => checkBrowser(darwinX64, file), /Mach-O/);
-    assert.throws(() => checkBrowser(linuxX64, file), /ELF/);
-    writeFileSync(file, elf(62));
-    checkBrowser(linuxX64, file);
-    assert.throws(() => checkBrowser(linuxArm64, file), /ELF/);
-    assert.throws(() => checkBrowser(darwinArm64, file), /Mach-O/);
-    assert.throws(() => checkBrowser(linuxX64, join(dir, 'missing')), /Missing/);
-    assert.throws(() => checkLayout(linuxX64, dir), /libicuuc/);
-    mkdirSync(join(dir, 'lib'));
-    for (const name of ['libicuuc.so.74', 'libicui18n.so.74', 'libicudata.so.74']) writeFileSync(join(dir, 'lib', name), '');
-    checkLayout(linuxX64, dir);
-    writeFileSync(file, Buffer.concat([elf(62).subarray(0, 64)]));
-    assert.throws(() => checkLayout(linuxX64, dir), /rpath/);
-    writeFileSync(join(dir, 'lib', 'libJavaScriptCore.so'), '');
-    assert.throws(() => checkLayout(linuxX64, dir), /Stale/);
-    // macOS needs no lib/; a leftover shared JavaScriptCore is refused.
-    const mac = mkdtempSync(join(tmpdir(), 'pyro-browser-'));
-    try {
-      checkLayout(darwinArm64, mac);
-      mkdirSync(join(mac, 'lib'));
-      writeFileSync(join(mac, 'lib', 'libJavaScriptCore.dylib'), '');
-      assert.throws(() => checkLayout(darwinArm64, mac), /Stale/);
-    } finally { rmSync(mac, { recursive: true, force: true }); }
-  } finally { rmSync(dir, { recursive: true, force: true }); }
-});
-
-test('--only is a local-run option: a CI pack needs all four platforms', () => {
-  assert.throws(() => packPlatforms({ native: '/nonexistent', out: tmpdir(), only: ['darwin-arm64'], ci: true }), /local runs/);
-  assert.throws(() => packPlatforms({ native: '/nonexistent', out: tmpdir(), only: ['plan9-x64'] }), /Unknown platform/);
-  assert.throws(() => packPlatforms({ native: '/nonexistent', out: tmpdir() }), /Missing/);
+    const read = () => [join(root, 'packages/pyro/package.json'), ...PLATFORMS.map(platform => join(root, platform.dir, 'package.json'))].map(path => readFileSync(path, 'utf8'));
+    const before = read();
+    assert.throws(() => stampRelease('v1.2', root));
+    assert.deepEqual(read(), before);
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });

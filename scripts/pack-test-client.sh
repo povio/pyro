@@ -7,8 +7,8 @@
 # attach to the GitHub release (`bun add <its download URL>`). With ARCHIVE_DIR,
 # the directory a release archive is made from (the one holding the
 # `pyro` binary), also unpacks it there as `pyro-client/`,
-# where `Pyro.launch()` finds the browser beside it. The package is the thin
-# client: no browser is staged or needed (see docs/NPM_PUBLISHING.md).
+# where `Pyro.launch()` finds its bundled binary. Both native builds
+# must already be staged; see docs/NPM_PUBLISHING.md.
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -20,7 +20,7 @@ pkg="$root/packages/pyro"
 cd "$pkg"
 bun install --frozen-lockfile
 node "$root/scripts/npm/release.mjs" "v$version"
-# npm pack runs prepack: builds JS/types, checks the manifests, copies notices.
+# npm pack runs prepack: builds JS/types, checks binaries, copies notices.
 npm pack --silent --pack-destination "$out"
 # Lifecycle scripts can write to stdout even with --silent; do not treat their
 # build output as part of npm's filename.

@@ -1,5 +1,5 @@
 // Stages each platform's browser into its package directory and packs the platform
-// tarballs (the thin package is packed by `npm pack` in packages/pyro).
+// tarballs (the thin package is packed by pack-thin.mjs, the whole one by `npm pack` in packages/pyro).
 //
 //   node scripts/npm/pack-packages.mjs --native DIR --out DIR [--only darwin-arm64,...]
 //
@@ -7,11 +7,11 @@
 // DIR/linux-<arch>/lib/ (the ICU libraries the browser loads through its $ORIGIN/lib
 // rpath: the same layout the package shipped as native/<platform>-<arch>/). Every
 // platform is required. `--only` packs a subset for a local run and is refused in CI.
-import { chmodSync, copyFileSync, cpSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { chmodSync, copyFileSync, cpSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { join, resolve } from 'node:path';
-import { PLATFORMS, checkManifests } from './platforms.mjs';
+import { MAIN_MANIFEST, PLATFORMS, checkManifests, readJson } from './platforms.mjs';
 
 const repo = fileURLToPath(new URL('../../', import.meta.url));
 
@@ -45,17 +45,18 @@ export function checkLayout(platform, dir) {
   }
 }
 
-export function packPlatforms({ native, out, only, ci = false, npm = 'npm' }) {
+export function packPlatforms({ native, out, only, ci = false, npm = 'npm', root = repo }) {
   const wanted = only ?? PLATFORMS.map(platform => platform.id);
   if (only && ci) throw new Error('--only is for local runs; a release packs all four platforms.');
   const unknown = wanted.filter(id => !PLATFORMS.some(platform => platform.id === id));
   if (unknown.length || wanted.length === 0) throw new Error(`Unknown platform ${unknown.join(', ')}; expected: ${PLATFORMS.map(platform => platform.id).join(', ')}`);
-  checkManifests(repo);
+  // The checkout holds the bundled manifest (stage 1) or, in the platform layout, the thin one made by thin-manifest.mjs.
+  checkManifests(root, { layout: readJson(join(root, MAIN_MANIFEST)).optionalDependencies ? 'platform' : 'bundled' });
   mkdirSync(out, { recursive: true });
   const tarballs = [];
   for (const platform of PLATFORMS.filter(platform => wanted.includes(platform.id))) {
     const source = join(native, platform.id);
-    const target = join(repo, platform.dir);
+    const target = join(root, platform.dir);
     checkBrowser(platform, join(source, 'pyro'));
     checkLayout(platform, source);
     // Start from the committed manifest and README only.
@@ -65,7 +66,7 @@ export function packPlatforms({ native, out, only, ci = false, npm = 'npm' }) {
     // GitHub artifact downloads do not retain executable permissions.
     chmodSync(join(target, 'pyro'), 0o755);
     if (platform.os === 'linux') cpSync(join(source, 'lib'), join(target, 'lib'), { recursive: true });
-    for (const name of ['LICENSE', 'NOTICE']) copyFileSync(join(repo, name), join(target, name));
+    for (const name of ['LICENSE', 'NOTICE']) copyFileSync(join(root, name), join(target, name));
     const result = execFileSync(npm, ['pack', '--json', '--pack-destination', out], { cwd: target, encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] });
     const [{ filename, files }] = JSON.parse(result);
     if (!files.some(file => file.path === 'pyro' && (file.mode & 0o111))) throw new Error(`${filename}: the browser is missing or not executable`);
@@ -74,7 +75,7 @@ export function packPlatforms({ native, out, only, ci = false, npm = 'npm' }) {
   return tarballs;
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {
   const args = process.argv.slice(2);
   const option = name => {
     const index = args.indexOf(name);

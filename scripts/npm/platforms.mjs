@@ -1,7 +1,7 @@
-// The npm packages a release publishes: the thin `@povio/pyro` (JavaScript only)
-// and one package per platform carrying that platform's browser. Shared by
-// release.mjs (stamping), prepare-package.mjs (prepack of the thin package)
-// and pack-packages.mjs (the platform tarballs).
+// The npm packages of a release. `@povio/pyro` is published whole today (its tarball
+// holds the four browsers under native/); the optional thin layout publishes it as
+// JavaScript only, with the four browsers in one package per platform. Shared by
+// release.mjs (stamping), pack-thin.mjs, pack-packages.mjs and check-tarballs.mjs.
 import { readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -17,6 +17,8 @@ export const PLATFORMS = [
 
 export const MAIN_MANIFEST = 'packages/pyro/package.json';
 
+export const LAYOUTS = ['bundled', 'platform'];
+
 export function readJson(path) {
   return JSON.parse(readFileSync(path, 'utf8'));
 }
@@ -27,23 +29,38 @@ export function pinsFor(version) {
 }
 
 /**
- * Throws unless the thin package and the four platform packages agree on one version,
- * the thin package pins exactly the four platform packages at that version, and each
- * platform manifest names its package and restricts os, cpu and (Linux) libc.
+ * The manifest of the thin package, made from the checked-in (bundled) one: no native/ in
+ * `files`, and the four platform packages as optionalDependencies at exactly its version.
  */
-export function checkManifests(root) {
-  const main = readJson(join(root, MAIN_MANIFEST));
+export function thinManifest(main) {
+  if (!main.version) throw new Error('the manifest has no version');
+  return { ...main, files: main.files.filter(file => file !== 'native'), optionalDependencies: pinsFor(main.version) };
+}
+
+/**
+ * Throws unless the main manifest has the shape of `layout` (bundled: native/ in `files`, no
+ * optionalDependencies; platform: no native/, exact pins on the four platform packages) and
+ * each platform manifest names its package, restricts os, cpu and (Linux) libc, and is at the
+ * main package's version. `main` defaults to the checked-in manifest. Returns the version.
+ */
+export function checkManifests(root, { layout = 'bundled', main = readJson(join(root, MAIN_MANIFEST)) } = {}) {
+  if (!LAYOUTS.includes(layout)) throw new Error(`unknown layout ${layout}; expected ${LAYOUTS.join(' or ')}`);
   const problems = [];
   if (main.name !== MAIN_PACKAGE) problems.push(`${MAIN_MANIFEST} is named ${main.name}, not ${MAIN_PACKAGE}`);
-  if (main.files?.includes('native')) problems.push(`${MAIN_MANIFEST} ships native/: the browsers belong in the platform packages`);
   const pins = main.optionalDependencies;
-  if (pins === undefined) {
-    problems.push(`${MAIN_MANIFEST} has no optionalDependencies on the platform packages`);
+  if (layout === 'bundled') {
+    if (!main.files?.includes('native')) problems.push(`the bundled ${MAIN_MANIFEST} must ship native/`);
+    if (pins !== undefined) problems.push(`the bundled ${MAIN_MANIFEST} must have no optionalDependencies (the thin manifest is made at pack time)`);
   } else {
-    const want = Object.keys(pinsFor(main.version)).sort().join(',');
-    if (Object.keys(pins).sort().join(',') !== want) problems.push(`optionalDependencies of ${MAIN_PACKAGE} must be exactly: ${want}`);
-    for (const [name, pin] of Object.entries(pins)) {
-      if (pin !== main.version) problems.push(`${MAIN_PACKAGE}@${main.version} pins ${name}@${pin}: pins must equal the package's own version`);
+    if (main.files?.includes('native')) problems.push(`the thin ${MAIN_MANIFEST} ships native/: the browsers belong in the platform packages`);
+    if (pins === undefined) {
+      problems.push(`the thin ${MAIN_MANIFEST} has no optionalDependencies on the platform packages`);
+    } else {
+      const want = Object.keys(pinsFor(main.version)).sort().join(',');
+      if (Object.keys(pins).sort().join(',') !== want) problems.push(`optionalDependencies of ${MAIN_PACKAGE} must be exactly: ${want}`);
+      for (const [name, pin] of Object.entries(pins)) {
+        if (pin !== main.version) problems.push(`${MAIN_PACKAGE}@${main.version} pins ${name}@${pin}: pins must equal the package's own version`);
+      }
     }
   }
   for (const platform of PLATFORMS) {

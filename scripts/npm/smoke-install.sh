@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Installs the packed tarballs (no registry for the packages under test) and
-# smokes them, as CI does on each runner and as anyone can locally:
+# The platform layout's smoke (PYRO_NPM_LAYOUT=platform; see docs/RELEASING.md): installs the
+# packed thin and platform tarballs (no registry for the packages under test) and smokes
+# them, as anyone can locally:
 #
 #   scripts/npm/smoke-install.sh TARBALL_DIR [FORK]
 #
@@ -44,12 +45,5 @@ node "$root/scripts/npm/smoke.mjs"
 bun "$root/scripts/npm/smoke.mjs"
 
 echo "== the thin package alone fails with the platform package named"
-mkdir "$tmp/bare" && cd "$tmp/bare"
-npm init -y > /dev/null
-npm install --ignore-scripts --omit=optional --no-audit --no-fund "${thin[0]}"
-[[ ! -e node_modules/@povio/pyro-$node_id ]] || { echo "::error::an optional dependency was installed despite --omit=optional"; exit 1; }
-if ./node_modules/.bin/pyro version > "$tmp/neg.out" 2>&1; then echo "::error::the thin package alone launched a browser"; exit 1; fi
-grep -F "@povio/pyro-$node_id" "$tmp/neg.out" | grep -qF "is not installed"
-grep -qF "optional dependency" "$tmp/neg.out"
-grep -qF -- "--omit=optional" "$tmp/neg.out"
+"$root/scripts/npm/smoke-negative.sh" "$tarballs"
 echo "smoke-install ok ($node_id, pyro $version)"
