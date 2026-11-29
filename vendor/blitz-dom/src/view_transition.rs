@@ -332,7 +332,7 @@ impl BaseDocument {
     /// `origin` (`pseudo` as script spells it: `::view-transition-group(x)`): the author's
     /// `@keyframes` or, for a group's UA `-ua-view-transition-group-anim-*`, the old state's
     /// declarations (the `to` keyframe is the group's own style, implicit).
-    pub fn transition_animation_frames(&self, origin: NodeId, pseudo: &str, name: &str) -> Option<Vec<(f64, Option<String>, Option<String>, Vec<(String, String, String)>)>> {
+    pub fn transition_animation_frames(&self, origin: NodeId, pseudo: &str, name: &str) -> Option<Vec<crate::animation::KeyframeStep>> {
         let tree = self.transition_trees.as_ref()?.get(&origin)?;
         let item = tree.nodes.iter().find(|item| item.public_pseudo == pseudo)?;
         let node = self.nodes.get(origin)?;

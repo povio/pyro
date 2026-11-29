@@ -9,8 +9,10 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
-/// Offset, declared timing, composition and property values (name, computed, underlying).
-pub type CssKeyframeStep = (f64, Option<String>, Option<String>, Vec<(String, String, String)>);
+/// Offset, declared timing, composition, property values (name, computed, underlying) and, for a
+/// keyframe at a timeline range offset (`entry 25%`), its range name and percentage (the offset is
+/// then NaN).
+pub type CssKeyframeStep = (f64, Option<String>, Option<String>, Vec<(String, String, String)>, Option<(String, f64)>);
 
 /// How a keyframe's value combines with the value underneath it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

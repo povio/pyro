@@ -42,13 +42,41 @@ struct Scroll {
     port: f64,
 }
 
-/// The progress of the animation at `index` of `node`'s style (`style`: the node's, or its
-/// pseudo-element's) through its attachment range: 0 at the range's start, 1 at its end (outside
-/// it below 0 or above 1). `None` when its timeline is `auto` (time-based) or inactive.
-/// pyro: and whether the timeline is at its end (its scroll container scrolled to the end of its
-/// range), where an animation's active end is inclusive (Web Animations 2, the "at progress
-/// timeline boundary" of the after phase).
-pub(crate) fn progress(doc: &BaseDocument, node: NodeId, style: &ComputedValues, index: usize) -> Option<(f64, bool)> {
+/// pyro: an animation's attachment range on its timeline, as scroll offsets.
+pub(crate) struct Attachment {
+    scroll: Scroll,
+    start: f64,
+    end: f64,
+    /// The view timeline's named ranges (`None`: a scroll timeline, whose only range is the whole).
+    view: Option<ViewRanges>,
+}
+
+impl Attachment {
+    /// The place of `pct` percent of the range `name` (a keyframe selector's `entry 25%`) as a
+    /// fraction of the attachment range: below 0 or above 1 outside it (Scroll-driven Animations 1,
+    /// "named range keyframes"). A scroll timeline has the one range `cover`, its whole (NaN: none).
+    pub(crate) fn keyframe_offset(&self, name: &TimelineRangeName, pct: f64) -> f64 {
+        let (from, to) = match &self.view {
+            Some(ranges) => ranges.named(name),
+            None if matches!(name, TimelineRangeName::Cover) => (0.0, self.scroll.max),
+            None => return f64::NAN,
+        };
+        (from + (to - from) * pct / 100.0 - self.start) / (self.end - self.start)
+    }
+
+    /// The progress of the animation through its attachment range: 0 at the range's start, 1 at its
+    /// end (outside it below 0 or above 1), and whether the timeline is at its end (its scroll
+    /// container scrolled to the end of its range), where an animation's active end is inclusive
+    /// (Web Animations 2, the "at progress timeline boundary" of the after phase).
+    pub(crate) fn progress(&self) -> (f64, bool) {
+        ((self.scroll.offset - self.start) / (self.end - self.start), self.scroll.offset >= self.scroll.max)
+    }
+}
+
+/// The attachment range of the animation at `index` of `node`'s style (`style`: the node's, or its
+/// pseudo-element's): `None` when its timeline is `auto` (time-based) or inactive, or the range has
+/// no length.
+pub(crate) fn attachment(doc: &BaseDocument, node: NodeId, style: &ComputedValues, index: usize) -> Option<Attachment> {
     let ui = style.get_ui();
     let count = ui.animation_timeline_count();
     if count == 0 {
@@ -61,23 +89,23 @@ pub(crate) fn progress(doc: &BaseDocument, node: NodeId, style: &ComputedValues,
     let end_count = ui.animation_range_end_count().max(1);
     let range_start: AnimationRangeStart = ui.animation_range_start_at(index % start_count);
     let range_end: AnimationRangeEnd = ui.animation_range_end_at(index % end_count);
-    let (start, end) = match resolved.kind {
+    let (start, end, view) = match resolved.kind {
         Kind::Scroll => {
             if scroll.max <= 0.0 {
                 return None;
             }
             let whole = (0.0, scroll.max);
-            (offset_in(&range_start.0, whole, whole, 0.0), offset_in(&range_end.0, whole, whole, 1.0))
+            (offset_in(&range_start.0, whole, whole, 0.0), offset_in(&range_end.0, whole, whole, 1.0), None)
         }
         Kind::View { subject } => {
             let ranges = view_ranges(doc, subject, &resolved, &scroll)?;
-            (ranges.offset(&range_start.0, 0.0), ranges.offset(&range_end.0, 1.0))
+            (ranges.offset(&range_start.0, 0.0), ranges.offset(&range_end.0, 1.0), Some(ranges))
         }
     };
     if !(end - start).is_finite() || end - start <= 0.0 {
         return None;
     }
-    Some(((scroll.offset - start) / (end - start), scroll.offset >= scroll.max))
+    Some(Attachment { scroll, start, end, view })
 }
 
 /// One inset of a script-made view progress timeline (`ViewTimeline` `inset`): `auto`, a length
@@ -224,16 +252,20 @@ struct ViewRanges {
 }
 
 impl ViewRanges {
-    fn offset(&self, value: &AnimationRangeValue<LengthPercentage>, default: f64) -> f64 {
-        let range = match value.name {
+    /// The scroll offsets of the named range (`cover` for any other name).
+    fn named(&self, name: &TimelineRangeName) -> (f64, f64) {
+        match name {
             TimelineRangeName::Contain => self.contain,
             TimelineRangeName::Entry => self.entry,
             TimelineRangeName::Exit => self.exit,
             TimelineRangeName::EntryCrossing => self.entry_crossing,
             TimelineRangeName::ExitCrossing => self.exit_crossing,
             _ => self.cover,
-        };
-        offset_in(value, range, self.cover, default)
+        }
+    }
+
+    fn offset(&self, value: &AnimationRangeValue<LengthPercentage>, default: f64) -> f64 {
+        offset_in(value, self.named(&value.name), self.cover, default)
     }
 }
 

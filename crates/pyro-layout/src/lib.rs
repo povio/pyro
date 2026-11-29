@@ -336,6 +336,7 @@ pub fn animation_frame(frame: &pyro_dom::animation::AnimationFrame) -> pyro_rend
         easing: e.easing.clone(),
         composite: composite(e.composite),
         iteration_accumulate: e.iteration_accumulate,
+        range_offsets: None,
         timeline: e.timeline.map(|t| b::TimelineDriven {
             index: t.index,
             iterations: t.iterations,

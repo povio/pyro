@@ -577,20 +577,27 @@
   // beyond it); null when it cannot (no such timeline, inactive, a zero-length range).
   function frameOffset(effect, f) {
     if (!isRangeOffset(f.offset)) return f.computed;
+    return rangeFrameOffset(effect, f.offset.rangeName, f.offset.pct);
+  }
+  // [frameOffset] of a keyframe at `pct`% of the range `rangeName`. A zero-length attachment range
+  // leaves the offset unresolved (NaN), not infinite; an inactive timeline, or none, null. A scroll
+  // timeline has the one range `cover`: its whole.
+  function rangeFrameOffset(effect, rangeName, pct) {
     const anim = effect.animation;
     if (!anim || !progressBased(anim)) return null;
     const st = timelines.get(anim.timeline);
-    if (st.subject === null) return null;
+    if (st.subject === null && rangeName !== 'cover') return null;
     const bounds = rangeOffsets(anim);
-    const at = rangeBoundary(st, f.offset.rangeName, f.offset.pct);
-    if (bounds === null || at === null || !(bounds[1] > bounds[0])) return null;
+    const at = rangeBoundary(st, rangeName, pct);
+    if (bounds === null || at === null) return null;
+    if (!(bounds[1] > bounds[0])) return NaN;
     return (at - bounds[0]) / (bounds[1] - bounds[0]);
   }
   // The frames of `effect` with their computed offsets, in offset order, without the ones that
   // have none (a range offset the effect's timeline cannot resolve).
   function sampledFrames(effect) {
     if (!effect.frames.some(f => isRangeOffset(f.offset))) return effect.frames.map(f => ({ frame: f, offset: f.computed }));
-    return effect.frames.map(f => ({ frame: f, offset: frameOffset(effect, f) })).filter(x => x.offset !== null)
+    return effect.frames.map(f => ({ frame: f, offset: frameOffset(effect, f) })).filter(x => x.offset !== null && !Number.isNaN(x.offset))
       .sort((a, b) => a.offset - b.offset);
   }
 
@@ -1053,23 +1060,44 @@
     const steps = native.animationFrames(target, name, pseudo);
     if (!steps) return st.cssFrames ?? [];
     const frames = [];
+    // The keyframes at timeline range offsets (`entry 25%`), in the order the rule gives them, with
+    // where this effect's timeline puts them now (null: nowhere, as for a document timeline).
+    const ranged = [];
     const underlying = new Map();
-    for (const [offset, timing, composition, properties] of steps) {
+    for (const [offset, timing, composition, properties, range] of steps) {
       const frameEasing = timing ?? easing, composite = composition ?? 'auto';
-      let frame = frames.find(f => f.offset === offset && f.easing === frameEasing && f.composite === composite);
-      if (!frame) {
-        frame = { offset, easing: frameEasing, composite };
-        frames.push(frame);
+      let frame, entry = null;
+      if (range) {
+        const [rangeName, pct] = range;
+        // (Keyframes of one range position, easing and composite are one: the later declarations
+        // win, in the later one's place.)
+        const same = ranged.findIndex(r => r.rangeName === rangeName && r.pct === pct && r.frame.easing === frameEasing && r.frame.composite === composite);
+        entry = same < 0 ? { rangeName, pct, frame: { offset: `${rangeName} ${pct}%`, easing: frameEasing, composite }, at: rangeFrameOffset(st, rangeName, pct) } : ranged.splice(same, 1)[0];
+        ranged.push(entry);
+        frame = entry.frame;
+      } else {
+        frame = frames.find(f => f.offset === offset && f.easing === frameEasing && f.composite === composite);
+        if (!frame) {
+          frame = { offset, easing: frameEasing, composite };
+          frames.push(frame);
+        }
       }
+      // (A keyframe the timeline places nowhere has no say in which properties are animated.)
+      const counts = !entry || (entry.at !== null && !Number.isNaN(entry.at));
       for (const [property, value, base] of properties) {
         const member = keyframeMember(property);
         frame[member] = value;
-        underlying.set(member, base);
+        if (counts) underlying.set(member, base);
       }
     }
-    if (!underlying.size) return st.cssFrames = [];
+    if (!underlying.size && !ranged.length) return st.cssFrames = [];
+    // A property no keyframe at or beyond the start (the end) gives gets a neutral keyframe there:
+    // one at a negative (past-1) range offset covers it, as in Chromium.
+    const placed = ranged.filter(r => r.at !== null && !Number.isNaN(r.at));
     for (const offset of [0, 1]) {
-      const missing = [...underlying].filter(([key]) => !frames.some(f => f.offset === offset && Object.hasOwn(f, key)));
+      const reaches = at => (offset === 0 ? at <= 0 : at >= 1);
+      const missing = [...underlying].filter(([key]) => !frames.some(f => reaches(f.offset) && Object.hasOwn(f, key)) &&
+        !placed.some(r => reaches(r.at) && Object.hasOwn(r.frame, key)));
       if (missing.length) {
         const endpoint = frames.find(f => f.offset === offset && f.easing === easing &&
           (f.composite === 'auto' || f.composite === 'replace'));
@@ -1081,6 +1109,10 @@
         }
       }
     }
+    // The range keyframes follow the others: in the rule's order, or, with each placed on the
+    // timeline, in the order of their offsets.
+    if (ranged.every(r => r.at !== null && !Number.isNaN(r.at))) ranged.sort((a, b) => a.at - b.at);
+    frames.push(...ranged.map(r => r.frame));
     return st.cssFrames = processKeyframes(frames);
   }
 

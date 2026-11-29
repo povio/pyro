@@ -124,6 +124,11 @@ pub struct Effect {
     /// its progress comes from the scroll position at each sample (`scroll_timeline`), not from
     /// `progress`.
     pub timeline: Option<TimelineDriven>,
+    /// pyro: for a scroll-driven CSS animation whose `@keyframes` have keyframes at timeline range
+    /// offsets (`entry 0%`): where each of them falls on the animation's attachment range now, as a
+    /// fraction of it (`KeyframesAnimation::steps_with_range_name` order; `None`: unresolved). Set at
+    /// each sample (`drive`); `None` for every other effect, whose range keyframes do not apply.
+    pub range_offsets: Option<Arc<[Option<f64>]>>,
 }
 
 /// pyro: what a scroll-driven CSS animation's progress needs besides the scroll position: the index
@@ -388,15 +393,23 @@ impl SiblingDependency {
 
 struct ResolvedFrame {
     offset: f64,
+    /// pyro: the position in `KeyframesAnimation::steps_with_range_name` of a keyframe at a timeline
+    /// range offset, whose `offset` is then not known (`Effect::range_offsets` gives it).
+    range: Option<usize>,
     easing: Option<TimingFunction>,
     composite: Option<Composite>,
     /// By index into `Resolved::properties`.
     values: Vec<Option<AnimationValue>>,
 }
 
+/// A keyframe as script reads it: offset, declared timing function, declared composition, the
+/// property values (name, computed, underlying) and, for a keyframe at a timeline range offset
+/// (`entry 25%`), its range name and percentage (the offset is then NaN).
+pub type KeyframeStep = (f64, Option<String>, Option<String>, Vec<(String, String, String)>, Option<(String, f64)>);
+
 impl BaseDocument {
     /// Compute CSS animation declarations for script without changing playback.
-    pub fn css_animation_frames(&self, id: NodeId, name: &str) -> Option<Vec<(f64, Option<String>, Option<String>, Vec<(String, String, String)>)>> {
+    pub fn css_animation_frames(&self, id: NodeId, name: &str) -> Option<Vec<KeyframeStep>> {
         let node = self.nodes.get(id)?;
         let primary = node.primary_styles()?.clone();
         self.animation_frames_in(node, primary, name, None, None)
@@ -405,7 +418,7 @@ impl BaseDocument {
     pub(crate) fn animation_frames_in(
         &self, node: &Node, primary: ServoArc<ComputedValues>, name: &str,
         pseudo: Option<(&style::selector_parser::PseudoElement, &ServoArc<ComputedValues>)>, generated: Option<&str>,
-    ) -> Option<Vec<(f64, Option<String>, Option<String>, Vec<(String, String, String)>)>> {
+    ) -> Option<Vec<KeyframeStep>> {
         use style_traits::ToCss;
         let _scope = crate::stylo::LayoutThreadScope::enter();
         let guard = self.guard.read();
@@ -428,7 +441,7 @@ impl BaseDocument {
         let base_rules = tree.remove_animation_rules(primary.rules());
         let base = if base_rules == *primary.rules() { primary } else { cascade_for(node, pseudo, &mut context, base_rules.clone(), &primary) };
         let mut frames = Vec::new();
-        let mut step = |offset: f64, specified: &PropertyDeclarationBlock| {
+        let mut step = |offset: f64, range: Option<(String, f64)>, specified: &PropertyDeclarationBlock| {
             let mut easing = None;
             let mut composite = None;
             for declaration in specified.normal_declaration_iter() {
@@ -449,15 +462,22 @@ impl BaseDocument {
                 let id = id.as_borrowed();
                 (id.name().into_owned(), computed.computed_value_to_string(id), base.computed_value_to_string(id))
             }).collect();
-            frames.push((offset, easing, composite, values));
+            frames.push((offset, easing, composite, values, range));
         };
         if let Some(animation) = &animation {
             for keyframe in &animation.steps {
                 let KeyframesStepValue::Declarations { block } = &keyframe.value else { continue };
-                step(f64::from(keyframe.start_offset.percentage.0), block.read_with(&guard));
+                step(f64::from(keyframe.start_offset.percentage.0), None, block.read_with(&guard));
+            }
+            // pyro: the keyframes at timeline range offsets follow, in the order the rule gives them
+            // (css-animations-2 "keyframe processing"): whether they apply is for script to say.
+            for keyframe in &animation.steps_with_range_name {
+                let KeyframesStepValue::Declarations { block } = &keyframe.value else { continue };
+                let pct = (f64::from(keyframe.start_offset.percentage.0) * 100.0 * 1e6).round() / 1e6;
+                step(f64::NAN, Some((keyframe.start_offset.range_name.to_css_string(), pct)), block.read_with(&guard));
             }
         } else if let Some(css) = generated {
-            step(0.0, &parse_declarations_at(css, &self.url.url_extra_data()));
+            step(0.0, None, &parse_declarations_at(css, &self.url.url_extra_data()));
         }
         Some(frames)
     }
@@ -521,7 +541,7 @@ impl BaseDocument {
                 Keyframes::Text(Arc::new(TextKeyframes { frames:vec![TextKeyframe { offset:0.0,easing:Some(easing),composite:None,declarations:css.clone() },TextKeyframe {offset:1.0,easing:None,composite:None,declarations:String::new()}] }))
             } else { continue; };
             state.resolved.push((keyframes.clone(),resolve(self,node,&base,&keyframes,&mut context,&mut easings)));
-            state.effects.animations.push(Effect {keyframes,progress,before:false,easing:None,composite:Composite::Replace,iteration_accumulate:0,timeline:None});
+            state.effects.animations.push(Effect {keyframes,progress,before:false,easing:None,composite:Composite::Replace,iteration_accumulate:0,timeline:None,range_offsets:None});
         }
         if let Some(values) = sample(&state,&mut easings).animations {
             let block = ServoArc::new(self.guard.wrap(PropertyDeclarationBlock::from_animation_value_map(&values)));
@@ -947,6 +967,18 @@ impl BaseDocument {
 }
 
 impl BaseDocument {
+    /// pyro: the keyframes of `@keyframes` `name` (as `node` sees it) at timeline range offsets, in the
+    /// order the rule gives them: the range and the percentage.
+    fn range_keyframes(&self, node: &Node, name: &Atom) -> Vec<(style::values::specified::animation::TimelineRangeName, f64)> {
+        let animation = match animation_name_scope(self, node) {
+            Some(scope) => self.stylist.lookup_keyframes_scoped(name, scope, node),
+            None => self.stylist.lookup_keyframes(name, node),
+        };
+        animation.map_or_else(Vec::new, |a| {
+            a.steps_with_range_name.iter().map(|s| (s.start_offset.range_name, f64::from(s.start_offset.percentage.0) * 100.0)).collect()
+        })
+    }
+
     /// pyro: `effects` with each scroll-driven one at its progress now (`scroll_timeline`), and
     /// those outside their range without a fill (or on an inactive timeline) left out.
     fn drive(&self, id: NodeId, effects: &ElementEffects) -> ElementEffects {
@@ -981,9 +1013,20 @@ impl BaseDocument {
                             1 => node.and_then(|n| n.before()).unwrap_or(id),
                             _ => node.and_then(|n| n.after()).unwrap_or(id),
                         };
-                        let (p, at_end) = crate::scroll_timeline::progress(self, at, &style, t.index)?;
+                        let attached = crate::scroll_timeline::attachment(self, at, &style, t.index)?;
+                        let (p, at_end) = attached.progress();
                         let (progress, before) = t.iteration_progress(p, at_end)?;
-                        Some(Effect { progress, before, ..e.clone() })
+                        // (A range keyframe the timeline cannot place stays out of the sampling.)
+                        let range_offsets = match (&e.keyframes, node) {
+                            (Keyframes::Css { name, .. }, Some(node)) => {
+                                let steps = self.range_keyframes(node, name);
+                                (!steps.is_empty()).then(|| {
+                                    steps.iter().map(|(range, pct)| Some(attached.keyframe_offset(range, *pct)).filter(|o| o.is_finite())).collect::<Arc<[_]>>()
+                                })
+                            }
+                            _ => None,
+                        };
+                        Some(Effect { progress, before, range_offsets, ..e.clone() })
                     }
                 })
                 .collect()
@@ -1185,6 +1228,7 @@ fn resolve<'a>(
         Option<TimingFunction>,
         Option<Composite>,
         PropertyDeclarationBlock,
+        Option<usize>,
     )> = Vec::new();
     let implicit_easing;
     match keyframes {
@@ -1205,8 +1249,8 @@ fn resolve<'a>(
             };
             if animation.is_none() && let Some(css) = doc.transition_group_from(node.id, name) {
                 let block = keyframe_block(&parse_declarations_at(css, &doc.url.url_extra_data()), &base.base_style);
-                frames.push((0.0, default_easing.clone(), Some(*composite), block));
-                frames.push((1.0, default_easing, Some(*composite), PropertyDeclarationBlock::new()));
+                frames.push((0.0, default_easing.clone(), Some(*composite), block, None));
+                frames.push((1.0, default_easing, Some(*composite), PropertyDeclarationBlock::new(), None));
             } else if let Some(animation) = animation {
             let guard = &shared.guards.author;
             for step in &animation.steps {
@@ -1239,8 +1283,30 @@ fn resolve<'a>(
                         easing.or_else(|| default_easing.clone()),
                         Some(own_composite.unwrap_or(*composite)),
                         block,
+                        None,
                     )),
                 }
+            }
+            // pyro: the keyframes at timeline range offsets (`entry 0%`), in the order the rule gives
+            // them; their offsets come with each sample (`Effect::range_offsets`).
+            for (i, step) in animation.steps_with_range_name.iter().enumerate() {
+                let easing = step
+                    .get_animation_timing_function(guard)
+                    .map(|f| f.to_computed_value_without_context());
+                let own_composite = step.get_animation_composition(guard).map(composite_of);
+                let block = match &step.value {
+                    KeyframesStepValue::Declarations { block } => {
+                        keyframe_block(&block.read_with(guard), &base.base_style)
+                    }
+                    KeyframesStepValue::ComputedValues => PropertyDeclarationBlock::new(),
+                };
+                frames.push((
+                    f64::NAN,
+                    easing.or_else(|| default_easing.clone()),
+                    Some(own_composite.unwrap_or(*composite)),
+                    block,
+                    Some(i),
+                ));
             }
             } else { return Resolved::default(); }
         }
@@ -1256,13 +1322,13 @@ fn resolve<'a>(
                     .easing
                     .as_deref()
                     .and_then(|e| easing(easings, &Arc::from(e)));
-                frames.push((frame.offset, easing, frame.composite, block));
+                frames.push((frame.offset, easing, frame.composite, block, None));
             }
         }
     }
     // The properties, in first-seen order.
     let mut properties: Vec<(OwnedPropertyDeclarationId, Option<AnimationValue>)> = Vec::new();
-    for (_, _, _, block) in &frames {
+    for (_, _, _, block, _) in &frames {
         for d in block.normal_declaration_iter() {
             let id = d.id();
             if !properties.iter().any(|(p, _)| p.as_borrowed() == id) {
@@ -1276,7 +1342,7 @@ fn resolve<'a>(
     let mut frame_flags = ComputedValueFlags::empty();
     let resolved_frames = frames
         .into_iter()
-        .map(|(offset, easing, composite, block)| {
+        .map(|(offset, easing, composite, block, range)| {
             let mut values = vec![None; properties.len()];
             if block.any_normal() {
                 let ids: Vec<usize> = block
@@ -1312,6 +1378,7 @@ fn resolve<'a>(
             }
             ResolvedFrame {
                 offset,
+                range,
                 easing,
                 composite,
                 values,
@@ -1363,7 +1430,7 @@ fn sample(
             for (i, (property, base)) in resolved.properties.iter().enumerate() {
                 let underlying = map.get(property).cloned().or_else(|| base.clone());
                 if let Some(value) =
-                    sample_property(resolved, i, progress, underlying.as_ref(), effect.composite, effect.iteration_accumulate, effect.before)
+                    sample_property(resolved, i, progress, underlying.as_ref(), effect.composite, effect.iteration_accumulate, effect.before, effect.range_offsets.as_deref())
                 {
                     map.insert(property.clone(), value);
                 }
@@ -1433,6 +1500,7 @@ fn sample_property(
     effect_composite: Composite,
     accumulate: u64,
     before: bool,
+    range_offsets: Option<&[Option<f64>]>,
 ) -> Option<AnimationValue> {
     struct Frame<'a> {
         offset: f64,
@@ -1457,8 +1525,14 @@ fn sample_property(
         .iter()
         .filter_map(|f| {
             let value = f.values[i].as_ref()?;
+            // pyro: a keyframe at a timeline range offset is where the effect's timeline puts it, and
+            // takes no part where it has none (a time-based effect, an inactive timeline).
+            let offset = match f.range {
+                None => f.offset,
+                Some(at) => (*range_offsets?.get(at)?)?,
+            };
             Some(Frame {
-                offset: f.offset,
+                offset,
                 easing: f.easing.as_ref(),
                 value: compose(value, f.composite.unwrap_or(effect_composite)),
             })
@@ -1470,8 +1544,10 @@ fn sample_property(
     // pyro: a keyframe at a timeline range offset (`cover 0%`) has a computed offset outside 0..1;
     // the frames are in offset order (stable: equal offsets keep their order).
     frames.sort_by(|a, b| a.offset.partial_cmp(&b.offset).unwrap_or(std::cmp::Ordering::Equal));
-    // Neutral keyframes: the underlying value, where no keyframe has offset 0 or 1.
-    if !frames.iter().any(|f| f.offset == 0.0) {
+    // Neutral keyframes: the underlying value, where no keyframe has offset 0 or 1 (nor, as Chromium
+    // has it, lies beyond it: a keyframe at a timeline range offset, `cover 0%`, before 0 stands for
+    // the start).
+    if !frames.iter().any(|f| f.offset <= 0.0) {
         let value = underlying?.clone();
         let at = frames.partition_point(|f| f.offset < 0.0);
         frames.insert(
@@ -1483,7 +1559,7 @@ fn sample_property(
             },
         );
     }
-    if !frames.iter().any(|f| f.offset == 1.0) {
+    if !frames.iter().any(|f| f.offset >= 1.0) {
         let value = underlying?.clone();
         let at = frames.partition_point(|f| f.offset <= 1.0);
         frames.insert(

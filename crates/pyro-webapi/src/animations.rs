@@ -136,13 +136,14 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
             return Ok(s.null());
         };
         let mut frames = Vec::with_capacity(steps.len());
-        for (offset, easing, composite, values) in steps {
+        for (offset, easing, composite, values, range) in steps {
             let mut properties = Vec::with_capacity(values.len());
             for (name, value, underlying) in values {
                 properties.push(s.array(&[s.string(&name), s.string(&value), s.string(&underlying)])?.value());
             }
             frames.push(s.array(&[s.number(offset), easing.as_deref().map_or_else(|| s.null(), |v| s.string(v)),
-                composite.as_deref().map_or_else(|| s.null(), |v| s.string(v)), s.array(&properties)?.value()])?.value());
+                composite.as_deref().map_or_else(|| s.null(), |v| s.string(v)), s.array(&properties)?.value(),
+                match &range { Some((name, pct)) => s.array(&[s.string(name), s.number(*pct)])?.value(), None => s.null() }])?.value());
         }
         Ok(s.array(&frames)?.value())
     })?;
