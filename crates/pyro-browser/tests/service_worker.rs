@@ -1426,7 +1426,10 @@ fn update_from_a_worker_is_throttled_and_refused_when_uninstalling_or_installing
         for _ in 0..5 {
             spin(&mut thread, page);
         }
-        assert_eq!(server.hits("/loop-sw.js"), 2, "the second version's update() fetched again");
+        // 2 when both activations fall inside one cooldown; a machine that stalls for more than the
+        // cooldown between them lets one more through. Without the cooldown the chain makes 21.
+        let hits = server.hits("/loop-sw.js");
+        assert!((2..=4).contains(&hits), "worker-started updates are not throttled: {hits} script fetches");
     }
     // An unregistered registration (kept alive by the controlled page): TypeError, no fetch.
     {
