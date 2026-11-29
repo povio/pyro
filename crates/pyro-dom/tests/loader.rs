@@ -361,7 +361,7 @@ fn encoding_is_the_same_wherever_the_input_is_cut() {
             let whole = parsed_in_pieces(doc, &[], transport, false);
             // Around the start, the 1024 and 4096 byte windows, and the end.
             // (And around the first byte that is not ASCII, and the end of the detector's window from it.)
-            let trigger = doc.iter().position(|&b| b >= 0x80 || b == 0x1b).unwrap_or(0);
+            let trigger = doc.iter().position(|&b| b >= 0x80).unwrap_or(0);
             let mut every: Vec<usize> = (0..=40)
                 .chain(1015..1035)
                 .chain(4090..4100)
@@ -448,11 +448,12 @@ fn a_late_non_ascii_byte_decides_the_encoding() {
         assert_eq!(charset, "Shift_JIS", "{pieces:?}");
         assert!(text.starts_with("こんにちは"), "{pieces:?}: {text}");
     }
+    // An ISO-2022-JP escape sequence is ASCII, and ISO-2022-JP is not detected: windows-1252.
     let esc = [b"<!doctype html><body>".as_slice(), pad(9000).as_bytes(), b"<p id=x>\x1b$B$3$s$K$A$O\x1b(B</p>".as_slice()].concat();
     for pieces in [vec![], vec![9040], vec![9034, 9035, 9036]] {
         let (charset, text) = parsed_in_pieces(&esc, &pieces, None, false);
-        assert_eq!(charset, "ISO-2022-JP", "{pieces:?}");
-        assert_eq!(text, "こんにちは", "{pieces:?}");
+        assert_eq!(charset, "windows-1252", "{pieces:?}");
+        assert_eq!(text, "\u{1b}$B$3$s$K$A$O\u{1b}(B", "{pieces:?}");
     }
     // Nothing but ASCII: the encoding a document has when nothing says (windows-1252 here).
     let plain = [b"<!doctype html><body>".as_slice(), pad(9000).as_bytes(), b"<p id=x>ok</p>".as_slice()].concat();

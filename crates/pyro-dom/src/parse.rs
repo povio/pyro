@@ -1090,7 +1090,7 @@ const RAW_TEXT_TAGS: [&[u8]; 9] =
     [b"script", b"style", b"title", b"textarea", b"xmp", b"iframe", b"noembed", b"noframes", b"noscript"];
 /// The most bytes the scan waits for.
 const MAX_META_SCAN: usize = 64 * 1024;
-/// The bytes the encoding detector reads from the first byte that is not plain ASCII (or an ESC) on, and
+/// The bytes the encoding detector reads from the first byte that is not ASCII on, and
 /// waits for (the end of the input ends the wait). A document that declares no encoding is ASCII for
 /// as long as it is, in every encoding the detector may pick, so it is parsed as it arrives; at that
 /// first byte the rest of the decision is held until `DETECT_WINDOW` bytes from it are there, and it
@@ -1103,8 +1103,7 @@ const DETECT_WINDOW: usize = 1024;
 struct Detect {
     /// The last (up to two) ASCII bytes before the first byte that is not.
     tail: Vec<u8>,
-    /// The input from the first byte that is not ASCII (or an ESC, which starts an ISO-2022-JP
-    /// escape sequence) on, until the window is complete.
+    /// The input from the first byte that is not ASCII on, until the window is complete.
     hold: Vec<u8>,
     triggered: bool,
     /// ASCII has been parsed (as the document's default encoding) already.
@@ -1676,8 +1675,8 @@ impl DocumentParser {
         let Some(mut st) = self.detect.take() else { return ParseStep::NeedInput };
         let mut ascii: &[u8] = &[];
         if !st.triggered {
-            // ESC: an ISO-2022-JP escape sequence is ASCII bytes that mean something else.
-            let at = bytes.iter().position(|&b| b >= 0x80 || b == 0x1b);
+            // (An ESC is ASCII: ISO-2022-JP is not detected, `encoding-detection/ja-ISO-2022-JP`.)
+            let at = bytes.iter().position(|&b| b >= 0x80);
             ascii = &bytes[..at.unwrap_or(bytes.len())];
             let kept: Vec<u8> = st.tail.iter().chain(ascii).copied().collect();
             st.tail = kept[kept.len().saturating_sub(2)..].to_vec();
