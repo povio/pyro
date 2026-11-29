@@ -858,3 +858,60 @@ fn templates_end_with_their_server_without_tearing_down() {
     assert_eq!(templates_end_with_their_server(None), vec![json!(false); 4]);
     assert_eq!(templates_end_with_their_server(Some("0")), vec![json!(true); 4]);
 }
+
+/// A prepared page whose frame went to another origin after the page kept its window: the template holds the
+/// frame's proxies and the realm that shields one, and every fork has them, working: the kept window is still
+/// the frame's window and reads nothing of its document.
+#[test]
+fn a_prepared_page_with_a_shielded_frame_window_forks() {
+    if !pyro_js::Capabilities::detect().fork {
+        eprintln!("skipped: this JavaScriptCore cannot fork (scripts/jsc/build.sh)");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("pyro-fork-frame-test-{}", std::process::id()));
+    let other = dir.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(
+        dir.join("index.html"),
+        "<!doctype html><title>app</title><iframe id=f></iframe><script>\
+         window.w0 = f.contentWindow; f.src = 'http://other.test/x.html'; window.kept = [];</script>",
+    )
+    .unwrap();
+    std::fs::write(other.join("x.html"), "<!doctype html><body>OTHER-SECRET<script>window.secret = 1</script>").unwrap();
+    let port = free_port();
+    let _server = Server(
+        Command::new(env!("CARGO_BIN_EXE_pyro"))
+            .args(["serve", "--port", &port.to_string(), "--fork", "--log-level", "warn"])
+            .arg("--static")
+            .arg(format!("http://app.test={}", dir.display()))
+            .arg("--static")
+            .arg(format!("http://other.test={}", other.display()))
+            .args(["--prepare", "http://app.test/"])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let expression = "(async () => { for (let i = 0; i < 100 && f.contentWindow.length === undefined; i++) await new Promise(r => setTimeout(r, 20)); \
+        const T = fn => { try { return String(fn()) } catch (e) { return '!' + e.name } }; \
+        return JSON.stringify([w0 === f.contentWindow, T(() => w0.document), T(() => w0.secret), T(() => typeof w0.postMessage), T(() => w0.closed), T(() => { w0.postMessage('x', '*'); return 'sent' })]) })()";
+    for _ in 0..3 {
+        let value = eval_in_prepared_async(port, "http://app.test/", expression);
+        assert_eq!(value, json!("[true,\"!SecurityError\",\"!SecurityError\",\"function\",\"false\",\"sent\"]"));
+    }
+}
+
+/// `eval_in_prepared` for an expression that is a promise.
+fn eval_in_prepared_async(port: u16, url: &str, expression: &str) -> Value {
+    let mut c = connect(port);
+    let page = call(&mut c, 1, "Pyro.acquirePreparedPage", json!({ "url": url, "attach": true }), None);
+    assert_eq!(page["ready"], json!(true));
+    let session = page["sessionId"].as_str().unwrap().to_owned();
+    let r = call(
+        &mut c,
+        2,
+        "Runtime.evaluate",
+        json!({ "expression": expression, "returnByValue": true, "awaitPromise": true }),
+        Some(&session),
+    );
+    r["result"]["value"].clone()
+}
