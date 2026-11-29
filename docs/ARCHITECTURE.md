@@ -578,7 +578,11 @@ Copy-on-write page snapshots: an app's startup (parsing and running its JavaScri
   times): a collection in a fork marks memory it shares with the template, for a process that exits seconds later.
   A child whose connection ends runs its pages' unload handlers, closes the socket and `_exit`s: no realm
   disposal, collection or engine teardown (`PYRO_FORK_FAST_EXIT=0` tears down as a shared process
-  does). Measured on the ToS suite (M1 Max,
+  does). A template whose server or forker is gone `_exit`s the same way, and it and its spares wake for that
+  (`FdWatch::also_wake_for`) instead of looking once a second: dropping its pages and engine wrote to the memory
+  it shares with the template it was forked from (6 templates derived from one 115 MB profile, 26 processes:
+  80 to 320 MB more for a quarter of a second and 350 to 460 ms until the last process was gone, 900 to 1,020 ms
+  when the server was killed; now nothing more and 12 to 26 ms). Measured on the ToS suite (M1 Max,
   `-j 16`): a page's test costs about 3.4 G instructions, 0.55 s user and 0.08 s system time, mostly the test's
   own work, with about 18k page faults (5k of them copy-on-write).
 - **Modules compiled once** (JavaScriptCore patch 0027, `Engine::precompile_module`). Before its first page the

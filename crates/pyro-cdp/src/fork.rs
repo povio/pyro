@@ -129,8 +129,8 @@ fn precompile_static_modules(engine: &pyro_js::Engine, files: &pyro_net::StaticF
     crate::fork_stats::precompiled(tried, kept, bytes, engine.module_precompile_stats().functions, started.elapsed());
 }
 
-/// Whether a forked connection's process leaves its teardown to the exit
-/// (`PYRO_FORK_FAST_EXIT=0` tears down as a shared process does).
+/// Whether a template or a forked connection's process leaves its teardown
+/// to the exit (`PYRO_FORK_FAST_EXIT=0` tears down as a shared process does).
 fn fast_exit() -> bool {
     std::env::var("PYRO_FORK_FAST_EXIT").map_or(true, |v| v != "0")
 }
@@ -146,6 +146,29 @@ fn exit_child(code: i32) -> ! {
         unsafe { libc::_exit(code) }
     }
     std::process::exit(code)
+}
+
+/// Ends a template whose server or forker is gone. With the fast exit,
+/// without dropping its pages and engine: disposing realms, sweeping the heap
+/// and freeing every allocation writes to memory this process shares
+/// copy-on-write with the template it was forked from, so each template
+/// first copied much of what it shared (6 templates of one base profile:
+/// 80 to 320 MB more for a quarter of a second) to hand it all back a moment
+/// later.
+/// Nothing a template holds outlives it otherwise: it writes its bytecode
+/// cache entries as it compiles, the templates forked from it and its spares
+/// see its descriptors close and end themselves, and the server kills the
+/// root template without any of this anyway.
+fn end_template(t: TemplateProcess) {
+    if fast_exit() {
+        crate::fork_stats::template_exit(false);
+        // What `std::process::exit` writes out before it ends the process.
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stderr().flush();
+        exit_child(0);
+    }
+    drop(t);
+    crate::fork_stats::template_exit(true);
 }
 
 /// Most file descriptors one message carries.
@@ -843,6 +866,7 @@ fn run_template(options: &ServeOptions, socket: &Path) -> Result<(), TemplateErr
         if server_gone() || forker_gone {
             let _ = std::fs::remove_file(&t.socket);
             let _ = std::fs::remove_file(conn_socket(&t.socket));
+            end_template(t);
             return Ok(());
         }
     }
@@ -855,6 +879,9 @@ impl TemplateProcess {
         let fd = if self.spares.is_empty() { self.conns.as_raw_fd() } else { self.listener.as_raw_fd() };
         self.watch = pyro_runtime::FdWatch::new(fd);
         self.watch.set_interest(true, false);
+        // The server (every template has its stdin) or this template's forker
+        // gone: the template ends now, not at its next look.
+        self.watch.also_wake_for([0, self.forker.as_ref().map_or(-1, |f| f.as_raw_fd())]);
         self.snapshot.browser.host_mut().thread.event_loop.watch_fd(Some(self.watch.clone()));
     }
 
@@ -1559,6 +1586,8 @@ impl TemplateProcess {
     fn wait_as_spare(&mut self, config: &ServerConfig, to_template: UnixStream) -> i32 {
         let watch = pyro_runtime::FdWatch::new(self.conns.as_raw_fd());
         watch.set_interest(true, false);
+        // Dropped by its template, or the template is gone: it exits now.
+        watch.also_wake_for([to_template.as_raw_fd(), -1]);
         self.snapshot.browser.host_mut().thread.event_loop.watch_fd(Some(watch.clone()));
         loop {
             let deadline = Instant::now() + Duration::from_millis(250);
@@ -1708,7 +1737,7 @@ fn fork_process(snapshot: &Snapshot, kind: &str) -> Forked {
         // Keep inherited handles, but isolate their pipe from sibling readers.
         if let Err(e) = unsafe { snapshot.browser.host().thread.event_loop.reset_after_fork() } {
             eprintln!("pyro: child wake pipe reset failed: {e}");
-            std::process::exit(1);
+            exit_child(1);
         }
     }
     engine.did_fork(pid == 0);
@@ -1719,7 +1748,7 @@ fn fork_process(snapshot: &Snapshot, kind: &str) -> Forked {
     if let Err(e) = pyro_net::client::resume_after_fork() {
         eprintln!("pyro: network restart failed: {e}");
         if pid == 0 {
-            std::process::exit(1);
+            exit_child(1);
         }
     }
     if pid > 0 {

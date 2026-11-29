@@ -749,3 +749,112 @@ fn profiles_boot_side_by_side_and_do_not_wait_for_each_other() {
     assert_eq!(settled_status(&mut main, &mut 5000, first)["state"], json!("ready"));
     assert_eq!(shown(first), json!("open first"));
 }
+
+/// Whether process `pid` is gone (reaped, not merely exited).
+fn process_gone(pid: i64) -> bool {
+    // SAFETY: signal 0 only checks that the process exists.
+    let failed = unsafe { libc::kill(pid as libc::pid_t, 0) } != 0;
+    failed && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+/// A server with a profile and two derived from it, each in a template of its
+/// own with its spares, is killed. Every template logs how it ended
+/// (`PYRO_FORK_STATS`, `"e":"exit"`) and whether it tore its pages and engine
+/// down first; no template or spare is left. Returns each template's
+/// `teardown`.
+fn templates_end_with_their_server(fast_exit: Option<&str>) -> Vec<Value> {
+    let (site, _) = recording_site();
+    let tag = fast_exit.unwrap_or("default");
+    let stats = std::env::temp_dir().join(format!("pyro-fork-exit-{}-{tag}.stats", std::process::id()));
+    let _ = std::fs::remove_file(&stats);
+    let port = free_port();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pyro"));
+    command
+        .args(["serve", "--port", &port.to_string(), "--fork", "--log-level", "warn"])
+        .env("PYRO_FORK_STATS", &stats)
+        .env_remove("PYRO_FORK_SPARES")
+        .env_remove("PYRO_FORK_FAST_EXIT")
+        .stdout(Stdio::null());
+    if let Some(value) = fast_exit {
+        command.env("PYRO_FORK_FAST_EXIT", value);
+    }
+    let mut server = Server(command.spawn().unwrap());
+
+    let mut main = connect(port);
+    let url = format!("http://{site}/app/page");
+    let base = call(&mut main, 1, "Pyro.registerPreparedPage", json!({ "url": url }), None)["profileId"].clone();
+    let mut profiles = vec![base.as_u64().unwrap()];
+    for n in 0..2 {
+        let setup = json!([{ "eval": { "expression": format!("window.__derived = {n}") } }]);
+        let profile = json!({ "url": url, "base": base, "setup": setup });
+        let registered = call(&mut main, 2 + n, "Pyro.registerPreparedPage", profile, None);
+        profiles.push(registered["profileId"].as_u64().unwrap());
+    }
+    for profile in &profiles {
+        assert_eq!(settled_status(&mut main, &mut 1000, *profile)["state"], json!("ready"));
+    }
+    let records = || -> Vec<Value> {
+        let text = std::fs::read_to_string(&stats).unwrap_or_default();
+        text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
+    };
+    let forked = |records: &[Value], kind: &str, by: Option<i64>| -> Vec<i64> {
+        let of_kind = records.iter().filter(|r| r["e"] == json!("fork") && r["kind"] == json!(kind));
+        of_kind.filter(|r| by.is_none_or(|by| r["pid"] == json!(by))).filter_map(|r| r["child"].as_i64()).collect()
+    };
+    // The root (it forked the base's template) and the three profiles' templates,
+    // once each has forked its spares.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let (templates, spares) = loop {
+        let records = records();
+        let mut templates = forked(&records, "template", None);
+        let root = records.iter().find(|r| r["e"] == json!("fork") && r["kind"] == json!("template"));
+        templates.extend(root.and_then(|r| r["pid"].as_i64()));
+        if templates.len() == 4 && templates.iter().all(|t| forked(&records, "spare", Some(*t)).len() >= 2) {
+            break (templates, forked(&records, "spare", None));
+        }
+        assert!(Instant::now() < deadline, "templates and spares did not start: {records:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+
+    drop(main);
+    server.0.kill().unwrap();
+    server.0.wait().unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let exits = loop {
+        let records = records();
+        let exits: Vec<&Value> = records.iter().filter(|r| r["e"] == json!("exit")).collect();
+        let left: Vec<i64> = templates.iter().chain(&spares).copied().filter(|pid| !process_gone(*pid)).collect();
+        if exits.len() == templates.len() && left.is_empty() {
+            break exits.into_iter().cloned().collect::<Vec<_>>();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "templates {templates:?} and spares {spares:?}: still running {left:?}, exits logged {exits:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let _ = std::fs::remove_file(&stats);
+    let mut ended: Vec<i64> = exits.iter().filter_map(|r| r["pid"].as_i64()).collect();
+    let mut expected = templates.clone();
+    ended.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(ended, expected, "{exits:?}");
+    exits.iter().map(|r| r["teardown"].clone()).collect()
+}
+
+/// A template whose server (or the template that forked it) is gone exits
+/// without tearing down what it holds: dropping its pages and engine writes
+/// to the memory it shares copy-on-write with its forker, so every template
+/// of a server that closed copied that memory first. Its spares and the
+/// templates forked from it end with it. `PYRO_FORK_FAST_EXIT=0` still tears
+/// down.
+#[test]
+fn templates_end_with_their_server_without_tearing_down() {
+    if !pyro_js::Capabilities::detect().fork {
+        eprintln!("skipped: this JavaScriptCore cannot fork (scripts/jsc/build.sh)");
+        return;
+    }
+    assert_eq!(templates_end_with_their_server(None), vec![json!(false); 4]);
+    assert_eq!(templates_end_with_their_server(Some("0")), vec![json!(true); 4]);
+}
