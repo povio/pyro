@@ -2115,8 +2115,15 @@ impl BaseDocument {
     fn line_bounds(&self, node_id: NodeId, l: &taffy::Layout, scale: f64) -> Option<(Rect, bool)> {
         let element = self.nodes[node_id].element_data();
         let editor_layout = element.and_then(|e| e.text_input_data()).and_then(|i| i.editor.try_layout());
+        // pyro: a textarea whose value is empty shows its placeholder, which is then its content: its
+        // lines are scrollable overflow as the value's would be (WPT html/rendering/widgets
+        // `placeholder-scroll`, replaced-elements `textarea-placeholder-scroll`). An `<input>`'s
+        // placeholder is no overflow (Chrome: `Placeholder does not cause overflow on input`).
+        let textarea = element.and_then(|e| e.text_input_data()).filter(|i| i.is_multiline);
+        let placeholder_layout = textarea.and_then(|i| i.shown_placeholder()).map(|p| &p.layout);
         let inline = element.and_then(|e| e.inline_layout_data.as_deref());
-        let (text_layout, block_offset) = inline.map(|t| (&t.layout, t.block_offset)).or(editor_layout.map(|l| (l, 0.0)))?;
+        let (text_layout, block_offset) =
+            inline.map(|t| (&t.layout, t.block_offset)).or(placeholder_layout.or(editor_layout).map(|l| (l, 0.0)))?;
         // pyro: the lines a line clamp discarded are no overflow (`layout::line_clamp`).
         let kept = inline.and_then(|t| t.clamp.as_ref()).map_or(usize::MAX, |clamp| clamp.lines as usize);
         // pyro: the clamp line of a clamp that discarded lines ends at its block ellipsis, which
@@ -2164,6 +2171,22 @@ impl BaseDocument {
         let x0 = (l.border.left + l.padding.left + g.left) as f64 * scale;
         let y0 = (l.border.top + l.padding.top + g.top + block_offset) as f64 * scale;
         let style = self.nodes[node_id].primary_styles();
+        // pyro: a textarea's content is never shorter than the one line `rows` counts, an empty value
+        // included (Chrome: `height: 1px` and `rows=1` have the same scrollHeight; WPT
+        // replaced-elements `textarea-scrollheight-empty`).
+        let height = match (&style, textarea) {
+            (Some(style), Some(_)) if self.nodes[node_id].vertical_block_axis().is_none() => {
+                use style::values::computed::font::LineHeight;
+                let font_size = style.slow_clone_font_size().used_size().px();
+                let line = match style.clone_line_height() {
+                    LineHeight::Normal => font_size * 1.2,
+                    LineHeight::Number(num) => font_size * num.0,
+                    LineHeight::Length(value) => value.0.px(),
+                };
+                height.max(line as f64 * scale)
+            }
+            _ => height,
+        };
         // Text controls scroll their value whatever their `overflow`.
         let scrolls = editor_layout.is_some()
             || style.as_ref().is_some_and(|s| {
