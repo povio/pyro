@@ -1071,7 +1071,16 @@ impl Dom {
         let mut inserted: rustc_hash::FxHashSet<u32> = rustc_hash::FxHashSet::default();
         for c in self.changes_since(since)? {
             match c {
-                Change::Attr(i, _, _) => {
+                Change::Attr(i, hash, _) => {
+                    // An SVG `<style>` whose `type` changed gains or loses its sheet, which is its
+                    // text child in the render tree (the serializer leaves the text out of a
+                    // non-CSS one, see `render_walk_from`): the element alone cannot say that.
+                    if hash == crate::dom::attr_name_hash("type")
+                        && self.slot_live(i)
+                        && self.n(i).element().is_some_and(|e| e.name.ns == ns!(svg) && &*e.name.local == "style")
+                    {
+                        return None;
+                    }
                     if is_textarea(i) {
                         textarea_attributes.entry(i).or_insert(true);
                     }

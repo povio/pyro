@@ -514,7 +514,7 @@ impl Dom {
         // `async` attribute.
         if local == "async" && added {
             if let Some(e) = self.n_mut(idx).element_mut() {
-                if e.is_html() && e.name.local == local_name!("script") {
+                if (e.is_html() || e.name.ns == ns!(svg)) && e.name.local == local_name!("script") {
                     e.script_force_async = false;
                 }
             }
@@ -752,8 +752,10 @@ impl Dom {
                 _ => ScriptKind::Classic,
             },
         };
-        // An SVG script's source is its `href`, else its `xlink:href` (SVG 2), and it has no
-        // `async`, `defer` or `nomodule` (Chrome: SVGScriptElement is never async or deferred).
+        // An SVG script's source is its `href`, else its `xlink:href` (SVG 2). It honours `async`
+        // (SVG 2 "prepare the script element" is HTML's; Chrome, Firefox and Safari run an `async`
+        // SVG script without blocking the parser and reflect `script.async`), but has no `defer`
+        // or `nomodule` (SVGScriptElement has no such attribute).
         let svg = e.name.ns == ns!(svg);
         let src = if svg {
             e.attr_local(&local_name!("href")).or_else(|| {
@@ -775,7 +777,7 @@ impl Dom {
         Ok(ScriptInfo {
             kind,
             src: src.map(str::to_owned),
-            async_: !svg && e.attr_local(&local_name!("async")).is_some(),
+            async_: e.attr_local(&local_name!("async")).is_some(),
             defer: !svg && e.attr_local(&local_name!("defer")).is_some(),
             nomodule: !svg && (e.attr_local(&local_name!("nomodule")).is_some() || !for_window_onload(e)),
             parser_inserted: e.flags & element_flags::PARSER_INSERTED != 0,

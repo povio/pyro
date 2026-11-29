@@ -2078,6 +2078,25 @@ simple_class!(HtmlStyleElement, "HTMLStyleElement", HtmlElement, |def| {
     reflect_tokens!(def, "blocking", "blocking");
     def.getter("sheet", crate::css::element_sheet);
 });
+/// `async` of HTMLScriptElement and SVGScriptElement (both use HTML's prepare steps).
+fn script_async<C: JsClass<Data = NodeData>>(def: &mut ClassDef<C>) {
+    def.accessor(
+        "async",
+        |s, n| {
+            // HTML: true when the element is force async (created by script,
+            // never given `async = false`) or has an `async` attribute.
+            let info = n.page().dom.borrow().script_info(n.id).js()?;
+            Ok(s.boolean(info.force_async || info.async_))
+        },
+        |_s, n, v| {
+            // The setter clears force async, then sets or removes the attribute.
+            let mut dom = n.page().dom.borrow_mut();
+            dom.set_script_force_async(n.id, false).js()?;
+            dom.toggle_attribute(n.id, "async", Some(v.to_bool())).js()?;
+            Ok(())
+        },
+    );
+}
 simple_class!(HtmlScriptElement, "HTMLScriptElement", HtmlElement, |def| {
     reflect_tokens!(def, "blocking", "blocking");
     reflect_enum!(def, "fetchPriority", "fetchpriority", FETCH_PRIORITY);
@@ -2095,22 +2114,7 @@ simple_class!(HtmlScriptElement, "HTMLScriptElement", HtmlElement, |def| {
     reflect_str!(def, "htmlFor", "for");
     reflect_bool!(def, "defer", "defer");
     reflect_bool!(def, "noModule", "nomodule");
-    def.accessor(
-        "async",
-        |s, n| {
-            // HTML: true when the element is force async (created by script,
-            // never given `async = false`) or has an `async` attribute.
-            let info = n.page().dom.borrow().script_info(n.id).js()?;
-            Ok(s.boolean(info.force_async || info.async_))
-        },
-        |_s, n, v| {
-            // The setter clears force async, then sets or removes the attribute.
-            let mut dom = n.page().dom.borrow_mut();
-            dom.set_script_force_async(n.id, false).js()?;
-            dom.toggle_attribute(n.id, "async", Some(v.to_bool())).js()?;
-            Ok(())
-        },
-    );
+    script_async(def);
     def.accessor(
         "text",
         |s, n| Ok(s.string(&n.page().dom.borrow().script_info(n.id).js()?.inline_text)),
@@ -4462,8 +4466,13 @@ simple_class!(SvgDefsElement, "SVGDefsElement", SvgGraphicsElement);
 simple_class!(SvgSwitchElement, "SVGSwitchElement", SvgGraphicsElement);
 // SVG 2: `<desc>` and `<metadata>` have their own interfaces, plain SVGElements (not graphics).
 simple_class!(SvgDescElement, "SVGDescElement", SvgElement);
-// `SVGScriptElement`: `href` (an SVGAnimatedString whose `baseVal` setter is a Trusted Types sink, see `SvgAnimatedString`).
-simple_class!(SvgScriptElement, "SVGScriptElement", SvgElement, svg_href);
+// `SVGScriptElement`: `href` (an SVGAnimatedString whose `baseVal` setter is a Trusted Types sink, see `SvgAnimatedString`),
+// `type` (a reflected string) and `async` (Chrome's SVGScriptElement has these three; no `defer`, no `crossOrigin`).
+simple_class!(SvgScriptElement, "SVGScriptElement", SvgElement, |def| {
+    svg_href(def);
+    reflect_str!(def, "type", "type");
+    script_async(def);
+});
 // SVG 2 `<style>`: `type`, `media` and `title` as reflected strings (a missing one is ""), and its sheet
 // (LinkStyle), as HTMLStyleElement's.
 simple_class!(SvgStyleElement, "SVGStyleElement", SvgElement, |def| {
