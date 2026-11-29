@@ -1081,6 +1081,10 @@
     isCrossOriginWindow(value) {
       return !!crossOriginWindows && apply(wmHas, crossOriginWindows, [value]);
     },
+    // Whether `value` is a popup handle made by `windowProxy` in this realm (whatever its origin is now).
+    isPopupWindowProxy(value) {
+      return !!popupWindowTargets && apply(wmHas, popupWindowTargets, [value]);
+    },
     // The SyntaxError `JSON.parse(text)` throws for a JSON module's text, located at the module
     // (`sourceURL`: where HTML "report an exception" takes the filename from), or undefined.
     jsonModuleError(text, url) {

@@ -634,3 +634,31 @@ fn broadcast_channel_reaches_same_origin_documents_of_the_browser_context() {
     settle(&mut t);
     assert_eq!(eval(&t, b, "log.join('|')"), "http://app.test:{\"n\":1}:true:true|kept:4");
 }
+
+/// `structuredClone.call(popup, v)`: a popup of another origin is no window the caller may clone for (SecurityError,
+/// as in Chrome), a same-origin one is cloned for in its own realm. The decision never depends on what page script
+/// replaced (`WeakMap.prototype`, `Reflect`), and a handle that cannot be told is refused, not cloned for.
+#[test]
+fn structured_clone_on_a_popup_handle_follows_the_popup_origin() {
+    let (mut t, events) = setup();
+    let a = open_page(&mut t, "http://app.test/a");
+    eval(&t, a, "globalThis.px = window.open('http://other.test/x', 'px');");
+    settle(&mut t);
+    create_popup(&mut t, &events);
+    eval(&t, a, "globalThis.py = window.open('http://app.test/b', 'py');");
+    settle(&mut t);
+    create_popup(&mut t, &events);
+    let attempt = |t: &BrowserThread, code: &str| eval(t, a, &format!("try {{ {code} }} catch (e) {{ e.name }}"));
+    assert_eq!(attempt(&t, "structuredClone.call(px, {a: 1}); 'cloned'"), "SecurityError");
+    assert_eq!(attempt(&t, "structuredClone.call(py, {a: 1}) instanceof py.Object"), "true");
+    assert_eq!(attempt(&t, "structuredClone.call(py, {a: 1}) instanceof Object"), "false", "cloned in the popup's realm");
+    // Replaced intrinsics change nothing: the helpers took theirs before page script ran.
+    eval(
+        &t,
+        a,
+        "WeakMap.prototype.has = () => false; WeakMap.prototype.get = () => undefined; WeakMap.prototype.set = () => {};
+         Reflect.apply = () => { throw new Error('patched'); }; Function.prototype.call = () => 'patched';",
+    );
+    assert_eq!(attempt(&t, "structuredClone.call(px, {a: 1}); 'cloned'"), "SecurityError");
+    assert_eq!(attempt(&t, "structuredClone({a: 1}).a"), "1");
+}

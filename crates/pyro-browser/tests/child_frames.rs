@@ -1022,6 +1022,36 @@ fn object_content_type_and_attribute_changes_decide_its_navigable() {
     assert_eq!(eval(&root, "[text('a'), text('b'), text('c'), frameTexts()].join('|')"), "none|doc|other|doc,doc,other");
 }
 
+/// `structuredClone.call(win, v)` deserializes in `win`'s realm; for a window of another origin it throws a
+/// SecurityError before any work (Chrome), instead of cloning in the caller's realm, whatever page script
+/// replaced.
+#[test]
+fn structured_clone_on_a_cross_origin_window_throws() {
+    let mut t = crate::browser_thread().unwrap();
+    let loader = Rc::new(StaticLoader::default());
+    loader.insert("http://a.test/top", "text/html", "<iframe name=P src='http://b.test/p'></iframe>", Duration::ZERO);
+    loader.insert("http://b.test/p", "text/html", "<iframe name=S src='http://a.test/s'></iframe>", Duration::ZERO);
+    loader.insert("http://a.test/s", "text/html", "<p>s</p>", Duration::ZERO);
+    t.browser.set_loader(Some(loader));
+    let page = t.browser.create_page().unwrap();
+    t.browser.navigate(page, NavigateOpts::address_bar("http://a.test/top")).unwrap();
+    settle(&mut t);
+    let s = t.browser.frames(page).into_iter().find(|f| f.name == "S").expect("S loaded");
+    let realm = t.browser.frame(page, &s.id).unwrap().main_realm().unwrap().clone();
+    let attempt = |code: &str| eval(&realm, &format!("try {{ {code} }} catch (e) {{ e.name }}"));
+    // S (a) under a cross-origin P (b) under the top (a).
+    assert_eq!(attempt("structuredClone.call(parent, {a: 1}); 'cloned'"), "SecurityError");
+    assert_eq!(attempt("structuredClone.call(top, [1]) instanceof top.Array"), "true");
+    assert_eq!(attempt("structuredClone({a: 1}).a"), "1");
+    // The decision does not use anything page script can replace.
+    eval(
+        &realm,
+        "WeakMap.prototype.has = () => false; WeakMap.prototype.get = () => undefined; WeakMap.prototype.set = () => {};
+         Reflect.apply = () => { throw new Error('patched'); }; Function.prototype.call = () => 'patched';",
+    );
+    assert_eq!(attempt("structuredClone.call(parent, {a: 1}); 'cloned'"), "SecurityError");
+}
+
 /// An `<object>` is fetched first even when its `type` says text/html: a failed fetch fires
 /// `error` and leaves the fallback (no child navigable); one not being rendered is not fetched
 /// until it is, then shows its document.
