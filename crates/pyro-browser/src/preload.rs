@@ -357,6 +357,13 @@ impl InlineNonce {
         }
     }
 
+    /// A script that carries no nonce (allowed by `'self'`, a hash, `'unsafe-inline'`, a host) runs: no
+    /// nonce can be told to be the imports' any more (fail closed for good). Only for the fallback that
+    /// cannot tell which script an import comes from (`Preloads::script_nonce`).
+    pub(crate) fn note_without_nonce(&mut self) {
+        *self = InlineNonce::Conflicting;
+    }
+
     /// The nonce, while every nonced inline script that ran had it.
     pub(crate) fn get(&self) -> Option<&str> {
         match self {
@@ -392,6 +399,9 @@ impl Preloads {
 
     /// A script element's own options (its `crossorigin` and `referrerpolicy`).
     pub(crate) fn set_module_options(&mut self, key: String, mut options: ModuleFetchOptions) {
+        if options.nonce.is_none() {
+            self.script_nonce.note_without_nonce();
+        }
         if options == ModuleFetchOptions::default() && !self.module_options.contains_key(&key) {
             return;
         }
@@ -412,10 +422,16 @@ impl Preloads {
     /// An inline script of the document with `nonce` ran ([`InlineNonce::note`]).
     pub(crate) fn note_inline_nonce(&mut self, nonce: &str) {
         self.inline_nonce.note(nonce);
-        self.script_nonce.note(nonce);
+        if nonce.is_empty() {
+            self.script_nonce.note_without_nonce();
+        } else {
+            self.script_nonce.note(nonce);
+        }
     }
 
-    /// The nonce of the document's script elements, inline and external ([`InlineNonce::get`]).
+    /// The nonce of the document's script elements, inline and external ([`InlineNonce::get`]), while
+    /// EVERY one that ran carried it: with an engine that reports no referrer an import cannot be
+    /// attributed to a script, so a script without the nonce could not be told apart from one with it.
     pub(crate) fn script_nonce(&self) -> Option<&str> {
         self.script_nonce.get()
     }
