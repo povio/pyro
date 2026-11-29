@@ -173,6 +173,8 @@ pub struct InheritedCsp {
     /// or `blob:` document, or a popup's first document, cannot connect where its creator
     /// could not).
     pub connection_allowlist: Option<Arc<pyro_net::connection_allowlist::ConnectionPolicy>>,
+    /// The creator's Integrity Policy (also part of its policy container).
+    pub integrity_policy: Option<Arc<crate::integrity_policy::IntegrityPolicy>>,
 }
 
 impl InheritedCsp {
@@ -184,6 +186,7 @@ impl InheritedCsp {
             embedder_policy: page.embedder_policy(),
             embedder_reporting: page.embedder_reporting(),
             connection_allowlist: page.connection_allowlist(),
+            integrity_policy: page.integrity_policy(),
         }
     }
 
@@ -195,6 +198,9 @@ impl InheritedCsp {
         page.set_embedder_reporting(self.embedder_reporting.clone());
         if self.connection_allowlist.is_some() {
             page.set_connection_allowlist(self.connection_allowlist.clone());
+        }
+        if self.integrity_policy.is_some() {
+            page.set_integrity_policy(self.integrity_policy.clone());
         }
         if !self.policies.is_empty() {
             let _ = page.dom.borrow_mut().inherit_csp_policies(page.document(), &self.policies);

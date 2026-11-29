@@ -296,7 +296,7 @@ fn the_required_policy_is_snapshot_when_the_navigation_starts() {
             reporting_endpoints: None, permissions_policy: None,
             connection_allowlist: None,
             link_fetches: Vec::new(),
-            integrity_headers: None,
+            integrity_headers: None, integrity_policy: None,
             x_frame_options: None,
             allow_connection_allowlist_from: None,
             dictionary_links: Vec::new(),

@@ -138,6 +138,9 @@ pub struct PageDom {
     /// The `Connection-Allowlist` headers of the document shown, with the document they belong
     /// to (another document has none: [`PageDom::connection_allowlist`]).
     connection_allowlist: RefCell<Option<(NodeId, std::sync::Arc<pyro_net::connection_allowlist::ConnectionPolicy>)>>,
+    /// The `Integrity-Policy` headers of the document shown, with the document they belong to
+    /// ([`PageDom::integrity_policy`]).
+    integrity_policy: RefCell<Option<(NodeId, std::sync::Arc<crate::integrity_policy::IntegrityPolicy>)>>,
     /// Schemeful site of this environment's top-level document at creation.
     cookie_partition_key: RefCell<Option<String>>,
     cookie_site_context: Cell<pyro_net::cookies::SiteContext>,
@@ -1267,6 +1270,7 @@ impl PageDom {
             opaque_origin: Cell::new(false),
             csp_precursor_origin: RefCell::new(None),
             connection_allowlist: RefCell::new(None),
+            integrity_policy: RefCell::new(None),
             cookie_site_context: Cell::new(if cookie_partition_key.is_some() {
                 pyro_net::cookies::SiteContext::SameSite
             } else {
@@ -2052,6 +2056,17 @@ impl PageDom {
     /// The `Connection-Allowlist` of the document shown, if it has one.
     pub fn connection_allowlist(&self) -> Option<std::sync::Arc<pyro_net::connection_allowlist::ConnectionPolicy>> {
         let held = self.connection_allowlist.borrow();
+        let (doc, policy) = held.as_ref()?;
+        (*doc == self.document()).then(|| policy.clone())
+    }
+    /// The document shown has this Integrity Policy (`None`: none): its own response's, or a
+    /// local-scheme document's inherited from its creator.
+    pub fn set_integrity_policy(&self, policy: Option<std::sync::Arc<crate::integrity_policy::IntegrityPolicy>>) {
+        *self.integrity_policy.borrow_mut() = policy.map(|p| (self.document(), p));
+    }
+    /// The Integrity Policy of the document shown, if it has one.
+    pub fn integrity_policy(&self) -> Option<std::sync::Arc<crate::integrity_policy::IntegrityPolicy>> {
+        let held = self.integrity_policy.borrow();
         let (doc, policy) = held.as_ref()?;
         (*doc == self.document()).then(|| policy.clone())
     }

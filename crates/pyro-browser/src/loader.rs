@@ -294,6 +294,9 @@ pub struct Resource {
     /// for the element's integrity check (`pyro_webapi::signature_sri`); `None` for a response with
     /// neither header.
     pub integrity_headers: Option<Box<pyro_webapi::signature_sri::Facts>>,
+    /// A document's `Integrity-Policy` and `Integrity-Policy-Report-Only` response headers, parsed
+    /// (`pyro_webapi::integrity_policy`); `None` without one that has an effect.
+    pub integrity_policy: Option<std::sync::Arc<pyro_webapi::integrity_policy::IntegrityPolicy>>,
     /// A document navigation's `X-Frame-Options` response header lines joined by `, ` (HTML "get,
     /// decode, and split" reads them as one list; empty lines kept); `None`: no such header. Only the
     /// final response's (a redirect hop's is ignored). `Browser::x_frame_options_block` reads it.
@@ -889,7 +892,7 @@ impl ResourceLoader for NetLoader {
                 reporting_endpoints: None, permissions_policy: None,
                 connection_allowlist: None,
                 link_fetches: Vec::new(),
-                integrity_headers: None,
+                integrity_headers: None, integrity_policy: None,
                 x_frame_options: None,
                 allow_connection_allowlist_from: None,
                 dictionary_links: Vec::new(),
@@ -995,7 +998,7 @@ impl ResourceLoader for NetLoader {
                         reporting_endpoints: None, permissions_policy: None,
                         connection_allowlist: None,
                         link_fetches: Vec::new(),
-                        integrity_headers: None,
+                        integrity_headers: None, integrity_policy: None,
                         x_frame_options: None,
                         allow_connection_allowlist_from: None,
                         dictionary_links: Vec::new(),
@@ -1046,7 +1049,7 @@ impl ResourceLoader for NetLoader {
                     reporting_endpoints: None, permissions_policy: None,
                     connection_allowlist: None,
                     link_fetches: Vec::new(),
-                    integrity_headers: None,
+                    integrity_headers: None, integrity_policy: None,
                     x_frame_options: None,
                     allow_connection_allowlist_from: None,
                     dictionary_links: Vec::new(),
@@ -1172,6 +1175,20 @@ impl ResourceLoader for NetLoader {
                             })
                             .flatten(),
                         integrity_headers: pyro_webapi::signature_sri::capture(&h.url, h.status.as_u16(), &h.headers),
+                        integrity_policy: document
+                            .then(|| {
+                                let joined = |name: &str| {
+                                    let values: Vec<&str> =
+                                        h.headers.get_all(name).iter().filter_map(|v| v.to_str().ok()).collect();
+                                    (!values.is_empty()).then(|| values.join(", "))
+                                };
+                                pyro_webapi::integrity_policy::IntegrityPolicy::from_headers(
+                                    joined("integrity-policy").as_deref(),
+                                    joined("integrity-policy-report-only").as_deref(),
+                                )
+                                .map(std::sync::Arc::new)
+                            })
+                            .flatten(),
                         x_frame_options: if document { x_frame_options_header(&h.headers) } else { None },
                         link_fetches: if document {
                             crate::preload::link_header_fetches(
@@ -2306,7 +2323,7 @@ impl ResourceLoader for StaticLoader {
                         reporting_endpoints: None, permissions_policy: None,
                         connection_allowlist: None,
                         link_fetches: Vec::new(),
-                        integrity_headers: None,
+                        integrity_headers: None, integrity_policy: None,
                         x_frame_options: None,
                         allow_connection_allowlist_from: None,
                         dictionary_links: Vec::new(),
@@ -3781,7 +3798,7 @@ impl Browser {
             reporting_endpoints: None, permissions_policy: None,
             connection_allowlist: None,
             link_fetches: Vec::new(),
-            integrity_headers: None,
+            integrity_headers: None, integrity_policy: None,
             x_frame_options: None,
             allow_connection_allowlist_from: None,
             dictionary_links: Vec::new(),
@@ -4242,6 +4259,10 @@ impl Browser {
         // stands: its resource carries none).
         if resource.connection_allowlist.is_some() {
             page_dom.set_connection_allowlist(resource.connection_allowlist.clone());
+        }
+        // Likewise its own `Integrity-Policy` (a local-scheme document's inherited policy stands).
+        if resource.integrity_policy.is_some() {
+            page_dom.set_integrity_policy(resource.integrity_policy.clone());
         }
         if let Some(csp) = resource.header_csp.as_deref().filter(|_| !bypass_csp) {
             let (enforce, report_only) = csp.split_once('\n').unwrap_or((csp, ""));
@@ -4943,6 +4964,19 @@ impl Browser {
                 }
             },
         };
+        // Integrity Policy (`Integrity-Policy` header of the document): a script request with no valid
+        // hash, or in `no-cors` mode, is a network error under the enforced header (reported under
+        // both). Decided here, natively, from the document's own policy container.
+        if let Some(bindings) = &page_dom {
+            let metadata = integrity.as_deref().unwrap_or_default();
+            if pyro_webapi::integrity_policy::blocks_script(bindings, &url, metadata, cors) {
+                let error = format!(
+                    "Integrity Policy: the script '{url}' has no valid integrity metadata (or is not a CORS request) and was blocked."
+                );
+                self.scheduler().post(TaskSource::Networking, move |b| done(b, Err(error)));
+                return;
+            }
+        }
         if let Some(options) = element_options {
             self.note_script_fetch_options(page, &url, options);
         }
@@ -6869,7 +6903,7 @@ mod disposition_tests {
             reporting_endpoints: None, permissions_policy: None,
             connection_allowlist: None,
             link_fetches: Vec::new(),
-            integrity_headers: None,
+            integrity_headers: None, integrity_policy: None,
             x_frame_options: None,
             allow_connection_allowlist_from: None,
             dictionary_links: Vec::new(),
