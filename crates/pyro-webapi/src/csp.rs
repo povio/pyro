@@ -72,7 +72,8 @@ pub fn element_nonce(page: &PageDom, el: NodeId) -> String {
 fn nonceable(page: &PageDom, el: NodeId) -> bool {
     let dom = page.dom.borrow();
     let Ok(attrs) = dom.attributes(el) else { return false };
-    !attrs.iter().any(|a| holds_markup(&a.name.local) || holds_markup(&a.value))
+    // CSP3 "is element nonceable" step 2: the parser saw a duplicate attribute on its start tag.
+    !dom.had_duplicate_attributes(el) && !attrs.iter().any(|a| holds_markup(&a.name.local) || holds_markup(&a.value))
 }
 
 /// Whether an attribute name or value holds the start of a `<script`, `<style` or (Chrome's

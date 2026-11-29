@@ -419,6 +419,9 @@ pub struct ElementData {
     /// HTML tree builder learns the intended parent after allocating a token.
     pub(crate) parser_needs_registry: bool,
     pub(crate) link_explicitly_enabled: bool,
+    /// The parser dropped a duplicate attribute of this element's start tag (a parse error):
+    /// CSP3 "is element nonceable" does not trust its nonce.
+    pub(crate) had_duplicate_attributes: bool,
     /// HTML script "force async": true for a script element created by
     /// script (`createElement`, cloning), false for one a parser created.
     /// Meaningless for other elements.
@@ -489,6 +492,7 @@ impl ElementData {
         ElementData {
             parser_needs_registry: false,
             link_explicitly_enabled: false,
+            had_duplicate_attributes: false,
             script_force_async: true,
             script_start_line: 0,
             name,

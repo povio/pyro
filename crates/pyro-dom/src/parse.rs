@@ -313,7 +313,13 @@ impl<A: DomAccess> TreeSink for Sink<A> {
                 && d.parser_may_construct(self.doc_owner(d), &name, is) {
                 return Err((name, attrs));
             }
-            Ok(self.new_element(d, name, attrs, template))
+            let created = self.new_element(d, name, attrs, template);
+            if flags.had_duplicate_attributes {
+                if let Some(e) = d.n_mut(created).element_mut() {
+                    e.had_duplicate_attributes = true;
+                }
+            }
+            Ok(created)
         });
         match created {
             Ok(created) => created,

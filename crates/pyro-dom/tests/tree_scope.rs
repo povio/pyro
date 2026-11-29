@@ -361,3 +361,13 @@ fn a_base_under_a_base_uri_policy_counts_once_its_check_allowed_it() {
     assert_eq!(dom.document_base_url(d).unwrap(), "http://test/b/");
     verify(&dom);
 }
+
+#[test]
+fn the_parser_notes_an_element_whose_start_tag_repeated_an_attribute() {
+    let (dom, d) = doc("http://test/", "<!doctype html><body><script a a nonce=x></script><script a b nonce=x></script>");
+    let dom = dom.borrow();
+    let scripts = all(&dom, d, "script");
+    assert_eq!(scripts.len(), 2);
+    assert!(dom.had_duplicate_attributes(scripts[0]));
+    assert!(!dom.had_duplicate_attributes(scripts[1]));
+}
