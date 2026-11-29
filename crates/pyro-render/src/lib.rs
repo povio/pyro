@@ -2273,7 +2273,7 @@ impl Renderer {
                 let ink = if Some(id) == document_root {
                     let [_, _, _, _, left, top] = record.transform;
                     kurbo::Rect::new(-left, -top, viewport_size.0 - left, viewport_size.1 - top)
-                } else { ink };
+                } else { clamp_transition_ink(ink, *phase, record.transform, viewport_size) };
                 record.ink = [ink.x0-phase.0, ink.y0-phase.1, ink.x1-phase.0, ink.y1-phase.1];
                 if !ink.is_finite() { return None; }
                 let (width, height) = (ink.width() as u32, ink.height() as u32);
@@ -3341,6 +3341,32 @@ impl Renderer {
         let (image, timings) = self.raster(painted, backend);
         Ok((image, hash, timings))
     }
+}
+
+/// The part of an element's ink (scene space, its border box's top left at `phase`) that a view
+/// transition rasterizes when the whole of it is too big to (`pyro_canvas::valid_size`): a massive
+/// element is captured over the viewport, a viewport's width and height more on every side
+/// (`transform` maps the element to the viewport), or, with none of it near the viewport, over a
+/// viewport's worth of it from its top left corner (css-view-transitions-1 "capture the image": a
+/// UA may clip a massive image; Chrome keeps what can show). The image is drawn at its ink's
+/// offset, so a part of the element shows where that part is (`object-fit: none`). An ink that fits is
+/// kept whole.
+pub(crate) fn clamp_transition_ink(ink: Rect, phase: (f64, f64), transform: [f64; 6], viewport: (f64, f64)) -> Rect {
+    let (width, height) = (ink.width(), ink.height());
+    if !(width.is_finite() && height.is_finite()) || width < 1.0 || height < 1.0
+        || pyro_canvas::valid_size(width as u32, height as u32) { return ink; }
+    let local = Rect::new(ink.x0 - phase.0, ink.y0 - phase.1, ink.x1 - phase.0, ink.y1 - phase.1);
+    let (viewport_width, viewport_height) = viewport;
+    let to_viewport = Affine::new(transform);
+    let near = (to_viewport.determinant().abs() > 1e-12).then(|| {
+        to_viewport.inverse().transform_rect_bbox(Rect::new(-viewport_width, -viewport_height, 2.0 * viewport_width, 2.0 * viewport_height))
+    });
+    let part = |rect: Rect| { let part = local.intersect(rect); (part.width() > 0.0 && part.height() > 0.0).then_some(part) };
+    let chosen = near.and_then(part)
+        .or_else(|| part(Rect::new(0.0, 0.0, viewport_width, viewport_height)))
+        .unwrap_or(Rect::new(local.x0, local.y0, local.x0, local.y0));
+    // Whole pixels, so the image's size is what its ink's width and height say.
+    Rect::new(chosen.x0.floor() + phase.0, chosen.y0.floor() + phase.1, chosen.x1.ceil() + phase.0, chosen.y1.ceil() + phase.1)
 }
 
 /// Premultiplied RGBA8 (the rasterizers' output) to straight alpha.

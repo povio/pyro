@@ -57,7 +57,8 @@ impl Resolved {
                 if allowance.work == 0 || allowance.pixels == 0 { return None; }
                 let before = allowance.work;
                 let phases: Vec<_> = self.frame.new.iter().zip(&self.targets).filter_map(|(item,target)|target.map(|_|super::transition_phase(item.transform))).collect();
-                let result = record_live(doc, &self.targets, &phases, &mut allowance, recordings, threshold);
+                let transforms: Vec<_> = self.frame.new.iter().zip(&self.targets).filter_map(|(item,target)|target.map(|_|item.transform)).collect();
+                let result = record_live(doc, &self.targets, &phases, &transforms, &mut allowance, recordings, threshold);
                 if result.is_none() { job.lease.debit_failure((before - allowance.work).max(1)); allowance.work = 0; }
                 result
             }).unwrap_or_default();
@@ -127,7 +128,7 @@ fn under_base(pixels: &std::sync::Arc<Vec<u8>>, base: [u8; 3]) -> std::sync::Arc
     std::sync::Arc::new(out)
 }
 
-fn record_live(doc: &mut BaseDocument, targets: &[Option<NodeId>], phases:&[(f64,f64)], budget: &mut pyro_dom::geometry::TransitionAllowance, recordings: &mut usize, threshold: Option<u8>) -> Option<FxHashMap<NodeId, blitz_dom::view_transition::Raster>> {
+fn record_live(doc: &mut BaseDocument, targets: &[Option<NodeId>], phases:&[(f64,f64)], transforms:&[[f64;6]], budget: &mut pyro_dom::geometry::TransitionAllowance, recordings: &mut usize, threshold: Option<u8>) -> Option<FxHashMap<NodeId, blitz_dom::view_transition::Raster>> {
     use anyrender::{ImageRenderer, PaintScene};
     use blitz_dom::view_transition::Raster;
     use kurbo::{Affine, Rect};
@@ -152,11 +153,12 @@ fn record_live(doc: &mut BaseDocument, targets: &[Option<NodeId>], phases:&[(f64
         sizes.insert(*id,(size,area));
     }
     let mut images = FxHashMap::default();
-    let mut offsets = phases.iter();
+    let mut offsets = phases.iter().zip(transforms);
+    let window = (viewport.0 as f64, viewport.1 as f64);
     blitz_paint::record_transition_boxes(doc,&ids,phases,recordings,&mut budget.work,|id,scene,ink| {
-        let phase = offsets.next()?;
+        let (phase, transform) = offsets.next()?;
         let (size, reserved) = sizes.remove(&id)?;
-        let ink = if Some(id) == root { Rect::new(0.,0.,size.0,size.1) } else { ink };
+        let ink = if Some(id) == root { Rect::new(0.,0.,size.0,size.1) } else { super::clamp_transition_ink(ink, *phase, *transform, window) };
         if !ink.is_finite() { return None; }
         let (width,height) = (ink.width() as u32,ink.height() as u32);
         let mut data = Vec::new();
