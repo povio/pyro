@@ -3016,7 +3016,19 @@ fn timeline_entries<'s>(
     perf::sorted_entries(s, entries)
 }
 
+/// Whether `page` is the document `nav` (the frame's navigation state, shared by its documents in turn) shows now.
+fn shows_page(nav: &PageNav, page: &pyro_webapi::PageDom) -> bool {
+    let current = nav.page_dom.borrow();
+    match current.upgrade() {
+        Some(shown) => std::ptr::eq(Rc::as_ptr(&shown), page),
+        None => current.ptr_eq(&std::rc::Weak::new()),
+    }
+}
+
 fn navigation_values(page: &pyro_webapi::PageDom, nav: &PageNav) -> NavigationValues {
+    // What the frame's state records of its fetch, its navigation type and its unload is the present document's: a
+    // document the frame left reports none of it (its own timings are the page's).
+    let own = shows_page(nav, page);
     let t = page.timing();
     NavigationValues {
         dom_interactive: t.dom_interactive.unwrap_or(0.0),
@@ -3025,11 +3037,11 @@ fn navigation_values(page: &pyro_webapi::PageDom, nav: &PageNav) -> NavigationVa
         dom_complete: t.dom_complete.unwrap_or(0.0),
         load_start: t.load_start.unwrap_or(0.0),
         load_end: t.load_end.unwrap_or(0.0),
-        nav_type: nav.nav_type.get(),
-        unload_start: nav.unload_times.get().0,
-        unload_end: nav.unload_times.get().1,
+        nav_type: if own { nav.nav_type.get() } else { "navigate" },
+        unload_start: if own { nav.unload_times.get().0 } else { 0.0 },
+        unload_end: if own { nav.unload_times.get().1 } else { 0.0 },
         activation_start: page.activation_start(),
-        fetch: nav.fetch_timing.borrow().clone(),
+        fetch: if own { nav.fetch_timing.borrow().clone() } else { None },
     }
 }
 
@@ -3167,12 +3179,13 @@ impl JsClass for PerformanceNavigation {
         def.constant("TYPE_RELOAD", 1.0);
         def.constant("TYPE_BACK_FORWARD", 2.0);
         def.constant("TYPE_RESERVED", 255.0);
-        def.getter("type", |s, n| Ok(s.number(legacy_navigation_type(n))));
-        def.getter("redirectCount", |s, n| Ok(s.number(legacy_redirect_count(n))));
+        def.getter("type", |s, n| Ok(s.number(if is_current_document(s, n) { legacy_navigation_type(n) } else { 0.0 })));
+        def.getter("redirectCount", |s, n| Ok(s.number(if is_current_document(s, n) { legacy_redirect_count(n) } else { 0.0 })));
         def.method("toJSON", 0, |s, n, _a| {
             let o = s.object();
-            o.set("type", s.number(legacy_navigation_type(n)))?;
-            o.set("redirectCount", s.number(legacy_redirect_count(n)))?;
+            let own = is_current_document(s, n);
+            o.set("type", s.number(if own { legacy_navigation_type(n) } else { 0.0 }))?;
+            o.set("redirectCount", s.number(if own { legacy_redirect_count(n) } else { 0.0 }))?;
             Ok(o.value())
         });
     }

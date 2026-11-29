@@ -110,9 +110,10 @@ globalThis.probe = w => ['document', 'href', 'expando', 'text', 'cookie', 'name'
   text: () => w.document.body.textContent.trim().slice(0, 9), cookie: () => w.document.cookie, name: () => w.name,
   eval: () => w.eval('typeof document + typeof secretExpando + typeof sExpando')
 })[k]())).join(' ');
-// Nothing of the victim: every reading that is not an error is a leak.
+// Nothing of the victim: every reading that is not a SecurityError is a leak (a TypeError or a ReferenceError is a
+// broken native, not a refusal by design).
 // (`eval` of a shielded window is the eval of an empty realm: it must see nothing of any document.)
-globalThis.leaks = p => p.split(' ').filter(kv => !kv.endsWith('=!SecurityError') && !kv.includes('=!TypeError') && kv !== 'eval=undefinedundefinedundefined').join(' ');
+globalThis.leaks = p => p.split(' ').filter(kv => !kv.endsWith('=!SecurityError') && kv !== 'eval=undefinedundefinedundefined').join(' ');
 "#;
 
 const SECRET_PAGE: &str = "<body>B-SECRET<script>window.secretExpando=42;window.name='B-NAME';\
@@ -594,14 +595,17 @@ fn requests_of_a_document_the_frame_left_carry_that_documents_identity() {
            window.doScript = () => {{ const e = document.createElement('script'); e.src = '/rec-script'; document.head.append(e); }}; \
            window.doCors = () => fetch('{b}/rec-cors', {{mode: 'no-cors', method: 'POST', body: 'x'}}); \
            window.doOpen = () => open('/rec-open'); \
+           window.doWs = () => {{ new WebSocket('ws://' + location.host + '/rec-ws'); }}; \
+           window.doEs = () => {{ new EventSource('/rec-es'); }}; \
+           window.doWorker = () => {{ new Worker('/rec-worker'); }}; \
            window.doLocation = () => {{ location.href = '/rec-location'; }}`); \
          globalThis.old = f.contentWindow; 0"
     ));
     let _ = tag;
-    rig.eval("globalThis.fns = ['doFetch', 'doXhr', 'doBeacon', 'doImg', 'doScript', 'doCors', 'doOpen'].map(k => old[k]); 0");
+    rig.eval("globalThis.fns = ['doFetch', 'doXhr', 'doBeacon', 'doImg', 'doScript', 'doCors', 'doOpen', 'doWs', 'doEs', 'doWorker'].map(k => old[k]); 0");
     let table = |rig: &mut Rig| -> String {
         rig.t.run_until_idle(Some(Instant::now() + Duration::from_millis(1500)));
-        ["fetch", "xhr", "beacon", "img", "script", "open", "cors"]
+        ["fetch", "xhr", "beacon", "img", "script", "open", "cors", "ws", "es", "worker"]
             .iter()
             .map(|k| {
                 let path = format!("/rec-{k}");
@@ -623,7 +627,15 @@ fn requests_of_a_document_the_frame_left_carry_that_documents_identity() {
     rig.frame_goes(&format!("f.src = '{b}/x'; 0"), &format!("{b}/x"));
     rig.eval("globalThis.res = fns.map(f => T(() => { f(); return 'called' })); 0");
     let after = table(&mut rig);
-    eprintln!("REQTABLE a={a} b={b}\n--- before the hop\n{before}\n--- after\n{after}\n{}", rig.eval("res.join()"));
+    // While the frame shows the document, its requests say what the document is.
+    for line in before.lines().filter(|l| l.starts_with("fetch") || l.starts_with("xhr") || l.starts_with("beacon")) {
+        assert!(line.contains(&format!("origin={a} ")) && line.contains("site=same-origin"), "{line}");
+    }
+    // Once the frame left it, its script makes no request in the name of the document the frame shows now (or
+    // any other): nothing reaches the server.
+    for line in after.lines() {
+        assert!(line.contains("origin=NOT-SEEN"), "a document the frame left made a request: {line}\n{after}\n(b = {b})");
+    }
 }
 
 /// A document the frame left starts no navigation of the frame and shares no channel with the document it shows now.
@@ -773,4 +785,61 @@ fn an_isolated_world_does_not_get_the_main_worlds_kept_window() {
     // And the page's window is not the world's, either way round.
     in_world("globalThis.cw = document.querySelector('iframe').contentWindow; 0");
     assert_eq!(in_world("String(cw === document.querySelector('iframe').contentWindow)"), "true");
+}
+
+#[test]
+fn the_timing_of_a_document_the_frame_left_is_not_the_new_documents() {
+    if !Realm::can_adopt_global_proxy() {
+        return;
+    }
+    let mut rig = Rig::new();
+    let a = rig.a.clone();
+    let b = rig.b.clone();
+    frame_with_window(&mut rig, Some(&format!("{a}/s")));
+    rig.eval("globalThis.perf0 = w0.performance; 0");
+    rig.frame_goes(&format!("f.src = '{b}/x'; 0"), &format!("{b}/x"));
+    let read = rig.eval(
+        "[perf0.timing.responseEnd - perf0.timing.navigationStart, perf0.timing.fetchStart - perf0.timing.navigationStart, \
+          perf0.navigation.type, perf0.navigation.redirectCount, perf0.getEntriesByType('navigation').length].join()",
+    );
+    assert_eq!(read, "0,0,0,0,0");
+}
+
+#[test]
+fn many_origins_keep_the_windows_of_the_ones_visited_last_and_never_leak() {
+    if !Realm::can_adopt_global_proxy() {
+        return;
+    }
+    let mut rig = Rig::new();
+    let a = rig.a.clone();
+    // Ten more origins, each its own server.
+    let more: Vec<Server> = (0..10)
+        .map(|_| {
+            let (listener, origin) = Server::bind();
+            Server::start(listener, origin, |_| SECRET_PAGE.to_string())
+        })
+        .collect();
+    frame_with_window(&mut rig, Some(&format!("{a}/s")));
+    for (i, server) in more.iter().enumerate() {
+        let url = format!("{}/x{i}", server.origin);
+        rig.frame_goes(&format!("f.src = '{url}'; 0"), &url);
+        assert_nothing_leaks(&rig, &format!("hop {i}"));
+        if i < 7 {
+            assert_eq!(rig.eval("String(w0 === f.contentWindow)"), "true", "the window of the embedder's origin follows the frame while it is kept (hop {i})");
+        }
+    }
+    // Back to the first origin after more origins than the frame keeps: the window its script held is not the
+    // frame's any more, and reaches nothing (refused, not misdirected).
+    rig.frame_goes(&format!("f.src = '{a}/s?back'; 0"), &format!("{a}/s?back"));
+    assert_eq!(rig.eval("leaks(probe(w0))"), "");
+    assert_eq!(rig.eval("probe(f.contentWindow)").contains("text=S-OLD-TEX"), true);
+    // Two origins in turn, many times: both windows stay the frame's.
+    let b = more[0].origin.clone();
+    rig.eval("globalThis.wa = f.contentWindow; 0");
+    for k in 0..12 {
+        rig.frame_goes(&format!("f.src = '{b}/y{k}'; 0"), &format!("{b}/y{k}"));
+        rig.frame_goes(&format!("f.src = '{a}/s?r{k}'; 0"), &format!("{a}/s?r{k}"));
+    }
+    assert_eq!(rig.eval("String(wa === f.contentWindow)"), "true");
+    assert!(rig.eval("probe(wa)").contains("text=S-OLD-TEX"));
 }

@@ -964,10 +964,16 @@ impl FrameHost {
             let scope = realm.scope()?;
             Ok(pyro_js::Persistent::new(&scope, scope.global().value()))
         };
-        // The proxy of the new document's origin: adopted when the frame had one, else the realm's own.
+        // The proxy of the new document's origin: adopted when the frame had one, else the realm's own. Entries
+        // stay in order of use (the last is the present one's), so that what is dropped past the cap is the shield
+        // whose origin the frame visited least recently.
         match kept.entries.iter().position(|e| e.key == key) {
             Some(at) => match realm.adopt_global_proxy(&kept.entries[at].proxy) {
-                Ok(true) => kept.entries[at].shielded = false,
+                Ok(true) => {
+                    kept.entries[at].shielded = false;
+                    let used = kept.entries.remove(at);
+                    kept.entries.push(used);
+                }
                 // Not adoptable (not a proxy of this engine): the holders keep what they have, which no
                 // longer reaches the frame, and the realm's own proxy serves the origin from now on.
                 Ok(false) | Err(_) => {
