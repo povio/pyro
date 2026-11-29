@@ -235,14 +235,27 @@ fn clone_in_receiver_realm<'s>(
     }
     let Some(realm) = s.object_realm(object) else { return Ok(s.undefined()) };
     let target = realm.scope()?;
+    let denied = || JsError::dom("SecurityError", "Blocked a frame from accessing a cross-origin frame.");
     // A WindowProxy of another origin is no window this one may clone for (the proxy lives in the caller's
     // realm, so the checks below would not see another realm in it): SecurityError before any work.
     if target.is_cross_origin_window(object) {
-        return Err(JsError::dom("SecurityError", "Blocked a frame from accessing a cross-origin frame."));
+        return Err(denied());
     }
+    // A popup handle: the popup's own window while it is accessible (Chrome clones in its realm),
+    // a SecurityError once it is cross-origin or closed.
+    let receiver = if target.is_popup_window_proxy(object) {
+        match target.accessible_popup_window(object) {
+            Ok(Some(window)) => s.rehome_object(window).value(),
+            _ => return Err(denied()),
+        }
+    } else {
+        receiver
+    };
+    let Some(realm) = receiver.as_object().and_then(|o| s.object_realm(o)) else { return Ok(s.undefined()) };
     if realm.id() == s.realm_id() {
         return Ok(s.undefined());
     }
+    let target = realm.scope()?;
     if !receiver.strict_equals(target.global().value()) {
         return Ok(s.undefined());
     }

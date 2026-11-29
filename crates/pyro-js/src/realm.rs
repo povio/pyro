@@ -1789,10 +1789,22 @@ impl<'s> Scope<'s> {
     }
 
     /// Whether `object` is a cross-origin WindowProxy made by [`Scope::cross_origin_window`] in this
-    /// realm. Runs no author script (a Proxy of the helpers' own is only looked up in a WeakMap).
+    /// realm. Runs no author script (a Proxy of the helpers' own is only looked up in a WeakMap). When
+    /// the helper cannot answer it says yes: callers use this to REFUSE, so they fail closed.
     pub fn is_cross_origin_window(&self, object: Object<'_>) -> bool {
-        let Ok(is) = self.realm.cached_helper(self, "isCrossOriginWindow") else { return false };
-        is.call(None, &[self.rehome_object(object).value()]).ok().is_some_and(|v| v.to_bool())
+        self.helper_says("isCrossOriginWindow", object)
+    }
+
+    /// Whether `object` is a popup handle the helpers made in this realm (`window.open`'s result),
+    /// whether the popup is still accessible or not: [`Scope::accessible_popup_window`] tells. Fails
+    /// closed like [`Scope::is_cross_origin_window`].
+    pub fn is_popup_window_proxy(&self, object: Object<'_>) -> bool {
+        self.helper_says("isPopupWindowProxy", object)
+    }
+
+    fn helper_says(&self, name: &'static str, object: Object<'_>) -> bool {
+        let Ok(is) = self.realm.cached_helper(self, name) else { return true };
+        is.call(None, &[self.rehome_object(object).value()]).map_or(true, |v| v.to_bool())
     }
 
     /// Whether this JavaScriptCore runs a module script in HTML's two steps
