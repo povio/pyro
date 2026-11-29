@@ -1969,3 +1969,49 @@ fn another_windows_idle_deadline_method_works_on_a_deadline() {
     t.run_until_idle(Some(Instant::now() + Duration::from_secs(5)));
     assert_eq!(*rec.console.borrow(), ["log:true true true TypeError true"], "{:?}", rec.errors.borrow());
 }
+
+/// A document that stays never gets a URL of another origin (or other components): `may_rewrite_to`
+/// says no, an intercepted commit does nothing, and the one place that sets the URL
+/// (`PageNav::same_document`) asserts in debug builds and refuses in release builds.
+#[test]
+fn a_same_document_navigation_never_leaves_the_documents_origin() {
+    let mut t = BrowserThread::new().unwrap();
+    let loader = Rc::new(StaticLoader::default());
+    loader.insert("http://site.test/app", "text/html", "<p>app</p>", Duration::ZERO);
+    t.browser.set_loader(Some(loader));
+    let page = t.browser.create_page().unwrap();
+    goto(&mut t, page, "http://site.test/app");
+    let nav = t.browser.page(page).unwrap().nav.clone();
+    for url in [
+        "http://site.test/other?q=1#f",
+        "http://site.test:80/other",
+        "http://SITE.test/other",
+    ] {
+        assert!(nav.may_rewrite_to(url), "{url}");
+    }
+    for url in [
+        "http://victim.test/forged",
+        "https://site.test/app",
+        "http://site.test:81/app",
+        "http://user@site.test/app",
+        "http://site.test.victim.test/app",
+        "about:blank#x",
+        "data:text/html,x",
+        "blob:http://site.test/uuid",
+        "javascript:void 0",
+        "not a url",
+        "",
+    ] {
+        assert!(!nav.may_rewrite_to(url), "{url}");
+        nav.commit_intercepted(url, "push");
+        assert_eq!(nav.url(), "http://site.test/app", "{url}");
+        let direct = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            nav.same_document(url, None, SameDocumentKind::Push)
+        }));
+        match direct {
+            Err(_) => assert!(cfg!(debug_assertions), "{url}: a release build refuses without panicking"),
+            Ok(committed) => assert!(!committed, "{url}"),
+        }
+        assert_eq!(nav.url(), "http://site.test/app", "{url}");
+    }
+}

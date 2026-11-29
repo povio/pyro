@@ -5758,6 +5758,13 @@ fn entry_document_url(page: &Rc<PageDom>, doc: NodeId) -> Option<String> {
     if Rc::ptr_eq(&entry, page) && entry_doc == doc {
         return None;
     }
+    // HTML document open steps: the URL is the entry document's only for a document of the same
+    // origin (the document's own origin does not change with it; a URL of another tuple origin
+    // is never taken). Opaque origins are told apart by the embedder's own identity checks.
+    let (own, entry_key) = (page.origin_key(), entry.origin_key());
+    if !own.starts_with("opaque") && !entry_key.starts_with("opaque") && own != entry_key {
+        return None;
+    }
     let dom = entry.dom.borrow();
     let url = &dom.document_data(entry_doc).ok()?.url;
     Some(url.split('#').next().unwrap_or_default().to_owned())

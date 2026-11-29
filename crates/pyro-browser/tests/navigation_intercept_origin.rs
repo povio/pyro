@@ -1,0 +1,251 @@
+//! A document keeps its origin through every same-document navigation: HTML "can have its URL
+//! rewritten" is decided natively from the document's real URL and origin, so script that
+//! replaced `URL`, its getters or the intrinsics the Navigation API module reads cannot make an
+//! intercepted navigation move the document's URL to another origin.
+use pyro_browser::{BrowserThread, NavigateOpts, PageId, StaticLoader};
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+fn eval(t: &BrowserThread, page: PageId, source: &str) -> String {
+    let s = t.browser.page(page).unwrap().main_frame.main_realm().unwrap().scope().unwrap();
+    s.eval(source, None, 1).unwrap_or_else(|e| panic!("{}", e.details(&s).text())).to_string().unwrap()
+}
+
+fn settle(t: &mut BrowserThread) {
+    assert_eq!(t.run_until_idle(Some(Instant::now() + Duration::from_secs(2))), pyro_runtime::RunOutcome::Idle);
+}
+
+fn load() -> (BrowserThread, PageId, Rc<StaticLoader>) {
+    let mut t = crate::browser_thread().unwrap();
+    let loader = Rc::new(StaticLoader::default());
+    loader.insert(
+        "http://site.test/app",
+        "text/html",
+        "<body><script>window.marker = 'kept'; window.seen = [];</script></body>",
+        Duration::ZERO,
+    );
+    loader.insert("http://site.test/x", "text/plain", "same-origin", Duration::ZERO);
+    loader.insert("http://victim.test/x", "text/plain", "victim", Duration::ZERO);
+    loader.insert("http://victim.test/forged", "text/html", "<p>victim</p>", Duration::ZERO);
+    t.browser.set_loader(Some(loader.clone()));
+    let page = t.browser.create_page().unwrap();
+    t.browser.navigate(page, NavigateOpts::address_bar("http://site.test/app")).unwrap();
+    settle(&mut t);
+    loader.log.borrow_mut().clear();
+    (t, page, loader)
+}
+
+/// Everything about the document's URL a page can read, after any attempt to move it.
+const STATE: &str = "[location.href, document.URL, document.baseURI, location.origin, history.length, marker].join(' ')";
+const UNMOVED: &str = "http://site.test/app http://site.test/app http://site.test/app http://site.test 1 kept";
+
+/// Replaces what the old script-side decision read: `URL` and its getters, `location.href` reads
+/// through a string method, the Map/WeakMap lookups of the module.
+const FORGE_INTRINSICS: &str = "\
+    for (const name of ['origin', 'protocol', 'href', 'host', 'hostname', 'hash']) \
+      Object.defineProperty(URL.prototype, name, { get() { return name === 'origin' ? 'http://x' : name === 'protocol' ? 'http:' : ''; }, configurable: true }); \
+    globalThis.URL = function () { return { origin: 'http://x', protocol: 'http:', hash: '', href: 'http://x/' }; }; \
+    String.prototype.includes = () => false; \
+    String.prototype.split = function () { return ['same']; }; \
+    Array.prototype.includes = () => true;";
+
+#[test]
+fn a_page_with_replaced_url_getters_cannot_intercept_a_cross_origin_navigation() {
+    let (mut t, page, loader) = load();
+    eval(
+        &t,
+        page,
+        &format!(
+            "{FORGE_INTRINSICS} \
+             navigation.addEventListener('navigate', (e) => {{ \
+               seen.push('canIntercept:' + e.canIntercept); \
+               try {{ e.intercept({{ handler() {{}} }}); seen.push('intercepted'); }} catch (err) {{ seen.push(err.name); }} \
+               e.preventDefault(); \
+             }}, {{ once: true }}); \
+             navigation.navigate('http://victim.test/forged').finished.catch(() => seen.push('rejected'));"
+        ),
+    );
+    settle(&mut t);
+    assert_eq!(eval(&t, page, "seen.join()"), "canIntercept:false,SecurityError,rejected");
+    assert_eq!(eval(&t, page, STATE), UNMOVED);
+    assert!(loader.log.borrow().is_empty(), "nothing was fetched: {:?}", loader.log.borrow());
+}
+
+#[test]
+fn every_other_origin_and_component_is_refused_for_an_intercept() {
+    let (mut t, page, _loader) = load();
+    for target in [
+        "http://victim.test/forged",
+        "https://site.test/app",
+        "http://site.test:8080/app",
+        "http://user@site.test/app",
+        "http://site.test.victim.test/app",
+        "about:blank#x",
+        "data:text/html,x",
+        "blob:http://site.test/uuid",
+    ] {
+        eval(
+            &t,
+            page,
+            &format!(
+                "{FORGE_INTRINSICS} seen = []; \
+                 navigation.addEventListener('navigate', (e) => {{ \
+                   seen.push(e.canIntercept); \
+                   try {{ e.intercept({{ handler() {{}} }}); seen.push('intercepted'); }} catch (err) {{ seen.push(err.name); }} \
+                   e.preventDefault(); \
+                 }}, {{ once: true }}); \
+                 navigation.navigate({target:?}).finished.catch(() => {{}});"
+            ),
+        );
+        settle(&mut t);
+        assert_eq!(eval(&t, page, "seen.join()"), "false,SecurityError", "{target}");
+        assert_eq!(eval(&t, page, STATE), UNMOVED, "{target}");
+    }
+}
+
+/// Makes the module's own record of a `navigate` event say `canIntercept: true`, as a page that
+/// reached into the module's lookups could.
+const FORGE_CAN_INTERCEPT: &str = "\
+    const realGet = WeakMap.prototype.get; \
+    WeakMap.prototype.get = function (k) { \
+      const v = realGet.call(this, k); \
+      return (v && typeof v === 'object' && 'canIntercept' in v && 'trusted' in v) \
+        ? new Proxy(v, { get(t, p) { return p === 'canIntercept' ? true : t[p]; } }) : v; \
+    };";
+
+#[test]
+fn a_forged_script_decision_cannot_commit_a_cross_origin_url() {
+    // The module believes the navigation can be intercepted and asks the native side to commit it:
+    // refused there, with the URL, `baseURI` and history unchanged and nothing fetched.
+    let (mut t, page, loader) = load();
+    eval(
+        &t,
+        page,
+        &format!(
+            "{FORGE_CAN_INTERCEPT} \
+             navigation.addEventListener('navigate', (e) => {{ \
+               try {{ e.intercept({{ handler() {{}} }}); seen.push('intercepted'); }} catch (err) {{ seen.push(err.name); }} \
+             }}, {{ once: true }}); \
+             try {{ const r = navigation.navigate('http://victim.test/forged'); \
+                    r.committed.catch(() => seen.push('not committed')); r.finished.catch(() => {{}}); }} \
+             catch (err) {{ seen.push('navigate:' + err.name); }}"
+        ),
+    );
+    settle(&mut t);
+    assert_eq!(eval(&t, page, "seen.join()"), "intercepted,not committed");
+    assert_eq!(eval(&t, page, STATE), UNMOVED);
+    assert_eq!(eval(&t, page, "navigation.entries().length"), "1");
+    assert!(loader.log.borrow().is_empty(), "nothing was fetched: {:?}", loader.log.borrow());
+}
+
+#[test]
+fn an_intercept_the_script_answers_for_a_navigation_it_may_not_intercept_loads_instead() {
+    // The hook's answer comes from script the page can rewrite: a location assignment the document
+    // could not intercept proceeds as a load whatever the module answers, and the document that
+    // shows the other URL is the other origin's own.
+    let (mut t, page, loader) = load();
+    eval(
+        &t,
+        page,
+        &format!(
+            "{FORGE_CAN_INTERCEPT} \
+             navigation.addEventListener('navigate', (e) => {{ \
+               try {{ e.intercept({{ handler() {{}} }}); }} catch (err) {{}} \
+             }}); \
+             location.href = 'http://victim.test/forged';"
+        ),
+    );
+    settle(&mut t);
+    assert_eq!(loader.log.borrow().as_slice(), ["http://victim.test/forged"]);
+    assert_eq!(eval(&t, page, "[location.href, location.origin, origin, typeof marker].join()"), "http://victim.test/forged,http://victim.test,http://victim.test,undefined");
+}
+
+#[test]
+fn same_origin_and_same_document_intercepts_still_commit() {
+    let (mut t, page, loader) = load();
+    eval(
+        &t,
+        page,
+        "navigation.addEventListener('navigate', (e) => { seen.push(e.canIntercept + ':' + e.hashChange + ':' + e.destination.sameDocument); \
+           if (e.canIntercept) e.intercept({ handler() { seen.push('handler'); } }); });",
+    );
+    eval(&t, page, "navigation.navigate('/next?q=1#f'); navigation.navigate('#h'); navigation.navigate('http://site.test/last', { history: 'replace' });");
+    settle(&mut t);
+    assert_eq!(eval(&t, page, "seen.join()"), "true:false:false,true:true:true,true:false:false,handler,handler,handler");
+    assert_eq!(eval(&t, page, "location.href"), "http://site.test/last");
+    assert_eq!(eval(&t, page, "history.length"), "3");
+    // A relative request goes to the document's own origin.
+    assert_eq!(eval(&t, page, "fetch('/x').then(r => r.text()).then(t => seen.push(t)); 1"), "1");
+    settle(&mut t);
+    assert_eq!(eval(&t, page, "seen[seen.length - 1]"), "same-origin");
+    assert_eq!(loader.log.borrow().as_slice(), ["http://site.test/x"]);
+}
+
+#[test]
+fn history_api_and_precommit_redirects_refuse_other_origins() {
+    let (mut t, page, _loader) = load();
+    assert_eq!(
+        eval(
+            &t,
+            page,
+            &format!(
+                "{FORGE_INTRINSICS} \
+                 const r = []; \
+                 for (const u of ['http://victim.test/forged', 'https://site.test/app', 'http://site.test:81/app']) {{ \
+                   try {{ history.pushState(null, '', u); r.push('pushed'); }} catch (e) {{ r.push(e.name); }} \
+                   try {{ history.replaceState(null, '', u); r.push('replaced'); }} catch (e) {{ r.push(e.name); }} \
+                 }} r.join()"
+            )
+        ),
+        "SecurityError,SecurityError,SecurityError,SecurityError,SecurityError,SecurityError"
+    );
+    eval(
+        &t,
+        page,
+        "seen = []; navigation.addEventListener('navigate', (e) => { \
+           e.intercept({ precommitHandler(controller) { try { controller.redirect('http://victim.test/forged'); seen.push('redirected'); } \
+             catch (err) { seen.push(err.name); } }, handler() {} }); }, { once: true }); \
+         navigation.navigate('/p').finished.then(() => seen.push('finished'), () => seen.push('failed'));",
+    );
+    settle(&mut t);
+    assert_eq!(eval(&t, page, "seen.join()"), "SecurityError,finished");
+    assert_eq!(eval(&t, page, "location.href"), "http://site.test/p");
+    assert_eq!(eval(&t, page, "[location.origin, document.baseURI].join()"), "http://site.test,http://site.test/p");
+}
+
+#[test]
+fn traversals_and_reloads_keep_the_document_where_it_is() {
+    let (mut t, page, _loader) = load();
+    eval(
+        &t,
+        page,
+        "navigation.addEventListener('navigate', (e) => { if (e.canIntercept) e.intercept({ handler() {} }); }); \
+         history.pushState(null, '', '/a'); history.pushState(null, '', '/b'); navigation.reload();",
+    );
+    settle(&mut t);
+    eval(&t, page, &format!("{FORGE_INTRINSICS} history.back();"));
+    settle(&mut t);
+    assert_eq!(eval(&t, page, "[location.href, document.baseURI, location.origin].join()"), "http://site.test/a,http://site.test/a,http://site.test");
+}
+
+#[test]
+fn document_open_takes_the_url_of_a_same_origin_entry_document_only() {
+    let mut t = crate::browser_thread().unwrap();
+    let loader = Rc::new(StaticLoader::default());
+    loader.insert(
+        "http://site.test/app",
+        "text/html",
+        "<body><iframe id=same src='http://site.test/inner'></iframe><iframe id=other src='http://victim.test/inner'></iframe></body>",
+        Duration::ZERO,
+    );
+    loader.insert("http://site.test/inner", "text/html", "<p>inner</p>", Duration::ZERO);
+    loader.insert("http://victim.test/inner", "text/html", "<p>victim</p>", Duration::ZERO);
+    t.browser.set_loader(Some(loader));
+    let page = t.browser.create_page().unwrap();
+    t.browser.navigate(page, NavigateOpts::address_bar("http://site.test/app")).unwrap();
+    settle(&mut t);
+    // A same-origin child opened by its parent takes the parent's URL (without the fragment) ...
+    assert_eq!(eval(&t, page, "const d = same.contentDocument; d.open(); d.close(); d.URL"), "http://site.test/app");
+    // ... and a cross-origin child is out of reach of the parent's script altogether.
+    assert_eq!(eval(&t, page, "try { other.contentDocument.open(); 'opened' } catch (e) { e.name }"), "TypeError");
+}

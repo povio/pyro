@@ -9,6 +9,7 @@
 //     once it committed in this document.
 //   entries() -> [currentIndex, [key, id, url, sameDocument, stateJSON]...]
 //   resolve(url) -> absolute URL (SyntaxError otherwise)
+//   classify(url, type) -> [canIntercept, hashChange, sameDocument] (native, from the real URLs)
 //   navigate(url, replace, stateJSON, explicitPush) -> whether it stayed in the document (explicitPush: history
 //     "push" was asked for, so a cross-document load of the document's own URL is still a push)
 //   commit(url, type, stateJSON): an intercepted navigation's commit
@@ -42,7 +43,6 @@
   const PromiseC = Promise;
   const TypeErrorC = TypeError;
   const parse = JSON.parse;
-  const URLC = URL;
   const ArrayFromKeys = (map) => Array.from(map.keys());
   const stringify = JSON.stringify;
   const addListener = EventTargetC.prototype.addEventListener;
@@ -493,6 +493,19 @@
     }
   };
 
+  // The same-document commit of the ongoing navigation. The native side commits only a URL the
+  // document may take (its origin and components) and throws a SecurityError otherwise: then the
+  // ongoing navigation fails with it and nothing changed.
+  const commitNative = (url, type, state) => {
+    try {
+      native.commit(url, type, state);
+      return true;
+    } catch (e) {
+      if (ongoing !== null) fail(ongoing, e);
+      return false;
+    }
+  };
+
   // HTML NavigationPrecommitController: handed to the `precommitHandler`s of an intercepted
   // navigation, which run before the navigation commits (the URL, the entries and
   // `location` are still the old ones).
@@ -583,7 +596,7 @@
       }
       return;
     }
-    native.commit(o.url, o.type, o.commitState);
+    if (!commitNative(o.url, o.type, o.commitState)) return;
     onCommit(o.type);
   };
   // Runs the `precommitHandler`s in order, then commits when all fulfilled; the first rejection
@@ -800,12 +813,10 @@
   // Navigations this script starts: the event first, then the commit.
   const start = (type, url, info, state, explicitPush = false) => {
     const result = newResult();
-    const target = new URLC(url);
-    const here = new URLC(location.href);
-    const hashChange = type !== 'reload' && target.hash !== '' && target.hash !== here.hash
-      && target.href.split('#')[0] === here.href.split('#')[0];
-    const canIntercept = target.origin === here.origin && target.protocol === here.protocol;
-    const sameDocument = type !== 'reload' && target.href.includes('#') && target.href.split('#')[0] === here.href.split('#')[0];
+    // Decided natively from the document's real URL and origin (nav.rs `classify`); nothing here
+    // reads `URL` or `location`, which the page can replace. Native also refuses an intercept and
+    // a commit of a URL the document may not take, whatever this script says.
+    const [canIntercept, hashChange, sameDocument] = native.classify(url, type);
     const decision = fireNavigate(type, url, hashChange, true, canIntercept, '', result, info, state, undefined, undefined, false, sameDocument);
     if (decision === 'cancel') return apiResult(result);
     if (decision === 'defer') {
@@ -813,7 +824,8 @@
       return apiResult(result);
     }
     if (decision === 'intercept') {
-      native.commit(url, type, state);
+      // Native refuses a URL the document may not take (SecurityError): the navigation fails.
+      if (!commitNative(url, type, state)) return apiResult(result);
       onCommit(type);
     } else if (type === 'reload') {
       native.reload();
