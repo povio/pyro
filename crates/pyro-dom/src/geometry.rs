@@ -571,15 +571,6 @@ impl SubresourceBodies {
         slots.get(key).map(|_| generation)
     }
 
-    /// pyro: forgets the load of `key` that is marked in flight when whoever marked it will not
-    /// answer (a stale import): the next ask starts it again. A body or a failure stays.
-    pub fn release_pending(&self, key: &LayoutBodyKey) {
-        let mut slots = locked(&self.slots);
-        if matches!(slots.get(key), Some(Slot::Pending(_))) {
-            slots.remove(key);
-        }
-    }
-
     /// `key`'s response arrived and passed its checks: its body, final URL, tainting and status,
     /// written together. The document's layout lays out again.
     pub fn finish(&self, key: LayoutBodyKey, body: LayoutBody) {

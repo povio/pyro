@@ -700,16 +700,7 @@ impl Browser {
             part: None,
             accept_signature: None,
         };
-        let key = crate::layout_key_of(&frame, &request, import.integrity.as_deref());
-        // pyro: this request is the import's one: marked in flight before it is queued or sent, so the
-        // document's layout, which meets the same import in the sheet's text, does not make a second
-        // request for it (it waits for this body, `Browser::provide_layout_body`).
-        if request.url.starts_with("http") {
-            if let Some(bodies) = self.layout_bodies(page.page) {
-                bodies.start(&key);
-            }
-        }
-        *layout_key.borrow_mut() = Some(key);
+        *layout_key.borrow_mut() = Some(crate::layout_key_of(&frame, &request, import.integrity.as_deref()));
         let cancel = self.fetch_document_resource(page, &resource_loader, request, Box::new(finish));
         if let Some(mut doc) = self.doc_mut(page) {
             if let Some(slot) = doc
@@ -750,11 +741,6 @@ impl Browser {
             let document_url = doc.main_frame.url.clone();
             let Some(entry) = doc.stylesheets.style_imports.get_mut(&node).filter(|e| e.generation == generation)
             else {
-                // (A stale import: its mark in flight is let go, for a later ask to start it again.)
-                drop(doc);
-                if let (Some(key), Some(bodies)) = (layout_key.as_ref(), self.layout_bodies(page.page)) {
-                    bodies.release_pending(key);
-                }
                 return;
             };
             if let Some(cancel) = entry.cancels.get_mut(index).and_then(Option::take) {
@@ -795,11 +781,6 @@ impl Browser {
                     self.fetch_style_import(page, loader, node, generation, nested, depth + 1, &r.url, r.referrer_policy, request_key, encoding);
                 }
             }
-        } else if let (Some(key), Some(bodies)) = (layout_key.filter(|_| url.starts_with("http")), self.layout_bodies(page.page)) {
-            // pyro: a request that failed is a failure the layout's ask for it finds (it does not ask
-            // the network again); one that answered with another type than text/css is let go (the
-            // layout takes it as it always did: a quirks-mode document uses it).
-            if ok { bodies.release_pending(&key) } else { bodies.fail(&key) }
         }
         if self.style_imports_settled(page, loader, node) {
             // As in Chromium, the parser goes on before the event fires.
