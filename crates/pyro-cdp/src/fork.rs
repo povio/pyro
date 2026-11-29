@@ -352,6 +352,7 @@ impl Template {
         let socket = socket_path(std::process::id());
         let (stdin, ours) = pipe()?;
         // SAFETY: the caller's contract; the child continues on this thread.
+        // A bare `fork()`: there is no JIT code yet (`fork_call`).
         let pid = unsafe { libc::fork() };
         if pid < 0 {
             return Err(std::io::Error::last_os_error());
@@ -1726,8 +1727,9 @@ fn fork_process(snapshot: &Snapshot, kind: &str) -> Forked {
     }
     // SAFETY: only this thread is alive (checked above, best effort), and
     // each process continues on it after JSC and the network are told.
+    // Not a bare `fork()`: the child must have the JIT code (`fork_call`).
     let forking = Instant::now();
-    let pid = unsafe { libc::fork() };
+    let pid = unsafe { crate::fork_call::fork() };
     let fork_us = forking.elapsed().as_micros() as u64;
     if pid == 0 {
         #[cfg(pyro_pgo_training)]
