@@ -349,7 +349,12 @@ pub(crate) fn serialize_key<'s>(s: &Scope<'s>, value: Value<'s>) -> JsResult<Opt
         return Ok(None);
     };
     let parts = module.get_atom("serializeKey")?.as_object().ok_or_else(unavailable)?.call(None, &[value])?;
-    Ok((!parts.is_undefined()).then_some(parts))
+    let Some(list) = parts.as_object().filter(|_| !parts.is_undefined()) else { return Ok(None) };
+    // The key's bytes leave the native key material only here, as a Uint8Array this realm makes, on their way
+    // into a structured clone or a message (the receiving side makes key material of them again).
+    let bytes = crate::crypto_subtle::clone_bytes(s, list.get_index(4)?)?;
+    list.set_index(4, crate::encoding::uint8_array(s, &bytes)?)?;
+    Ok(Some(parts))
 }
 
 /// Resolve a genuine same-origin sibling key through its realm's private
@@ -378,6 +383,12 @@ pub(crate) fn deserialize_key<'s>(s: &Scope<'s>, parts: Value<'s>) -> JsResult<V
         return Err(JsError::dom("DataCloneError", "A CryptoKey cannot be deserialized in an insecure context."));
     }
     let module = subtle_module(s, &page)?;
+    // The bytes that arrived become key material before subtle.js sees the parts.
+    let list = parts.as_object().ok_or_else(|| JsError::dom("DataCloneError", "Malformed CryptoKey"))?;
+    if list.get("length")?.to_number()? != 5.0 {
+        return Err(JsError::dom("DataCloneError", "Malformed CryptoKey"));
+    }
+    list.set_index(4, crate::crypto_subtle::key_from_uint8_array(s, list.get_index(4)?)?)?;
     module.get_atom("deserializeKey")?.as_object().ok_or_else(unavailable)?.call(None, &[parts])
 }
 
@@ -391,6 +402,7 @@ pub fn crypto_value<'s>(s: &Scope<'s>) -> JsResult<Value<'s>> {
 pub(crate) fn register(engine: &pyro_js::Engine) {
     engine.register::<Crypto>();
     engine.register::<SubtleCrypto>();
+    crate::crypto_subtle::register(engine);
 }
 
 #[cfg(test)]
