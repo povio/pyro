@@ -315,6 +315,7 @@ pub fn register(engine: &pyro_js::Engine) {
     engine.register::<response::Response>();
     engine.register::<request::Request>();
     engine.register::<response::BodySource>();
+    engine.register::<xhr::XMLHttpRequestEventTarget>();
     engine.register::<xhr::XMLHttpRequest>();
     engine.register::<xhr::XMLHttpRequestUpload>();
 }

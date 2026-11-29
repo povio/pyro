@@ -216,6 +216,18 @@ where
     );
     def.getter("ClipboardItem", |s, w| crate::navigator_extras::member(s, w.page(), "ClipboardItem"));
     def.getter("Notification", |s, w| crate::navigator_extras::member(s, w.page(), "Notification"));
+    // `[LegacyWindowAlias=webkitURL]` on URL (URL spec "URL class"): a second name for the same interface
+    // object, Window only. Like the interface objects below it is a data property of the global (writable,
+    // configurable, not enumerable) made on first read, so nothing is paid until a page asks for it.
+    def.global_value_accessor(
+        "webkitURL",
+        |s, w| {
+            let value = s.global().get_atom("URL")?;
+            crate::lazy_module::replace(s, w.page(), "webkitURL", value)?;
+            Ok(value)
+        },
+        |s, w, v| crate::lazy_module::replace(s, w.page(), "webkitURL", v),
+    );
     def.getter("Clipboard", |s, w| crate::navigator_extras::member(s, w.page(), "Clipboard"));
     // Interfaces made by navigator_extras.js (Keyboard Lock/Map, the Virtual Keyboard API, Permissions): data
     // properties of the global, made on first read (WebIDL: an interface object has no getter). `Keyboard` and

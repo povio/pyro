@@ -2268,6 +2268,7 @@ fn register(engine: &Engine, service: bool, shared_worker: bool) -> pyro_js::Cla
     engine.register::<crate::url_search_params::ParamsIterator>();
     engine.register::<crate::response::Response>();
     engine.register::<crate::response::BodySource>();
+    engine.register::<crate::xhr::XMLHttpRequestEventTarget>();
     engine.register::<crate::xhr::WorkerXMLHttpRequest>();
     engine.register::<crate::xhr::XMLHttpRequestUpload>();
     engine.register::<crate::indexeddb::IdbFactory>();

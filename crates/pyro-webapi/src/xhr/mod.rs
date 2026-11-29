@@ -166,12 +166,41 @@ fn sync_access(message: &str) -> JsError {
     JsError::dom("InvalidAccessError", message)
 }
 
+/// `XMLHttpRequestEventTarget` (XHR spec): the interface both `XMLHttpRequest` and
+/// `XMLHttpRequestUpload` inherit, which owns the seven progress event handlers and nothing
+/// else. It has no constructor ("Illegal constructor"); it shares `EventTarget`'s data, so the
+/// children need no further `upcast` than the one to `EventTargetData`.
+pub struct XMLHttpRequestEventTarget;
+impl JsClass for XMLHttpRequestEventTarget {
+    const NAME: &'static str = "XMLHttpRequestEventTarget";
+    type Data = EventTargetData;
+    type Parent = EventTarget;
+    fn define(def: &mut ClassDef<Self>) {
+        macro_rules! handler {
+            ($name:literal, $ty:literal) => {
+                def.accessor(
+                    $name,
+                    |s, d| crate::target::event_handler(s, d, $ty),
+                    |s, d, value| crate::target::set_event_handler(s, d, $ty, value),
+                );
+            };
+        }
+        handler!("onloadstart", "loadstart");
+        handler!("onprogress", "progress");
+        handler!("onabort", "abort");
+        handler!("onerror", "error");
+        handler!("ontimeout", "timeout");
+        handler!("onload", "load");
+        handler!("onloadend", "loadend");
+    }
+}
+
 /// `XMLHttpRequest` of a Window.
 pub struct XMLHttpRequest;
 impl JsClass for XMLHttpRequest {
     const NAME: &'static str = "XMLHttpRequest";
     type Data = XhrData;
-    type Parent = EventTarget;
+    type Parent = XMLHttpRequestEventTarget;
     fn define(def: &mut ClassDef<Self>) {
         define_members(def, false);
     }
@@ -184,13 +213,13 @@ pub struct WorkerXMLHttpRequest;
 impl JsClass for WorkerXMLHttpRequest {
     const NAME: &'static str = "XMLHttpRequest";
     type Data = XhrData;
-    type Parent = EventTarget;
+    type Parent = XMLHttpRequestEventTarget;
     fn define(def: &mut ClassDef<Self>) {
         define_members(def, true);
     }
 }
 
-fn define_members<C: JsClass<Data = XhrData, Parent = EventTarget>>(def: &mut ClassDef<C>, worker: bool) {
+fn define_members<C: JsClass<Data = XhrData, Parent = XMLHttpRequestEventTarget>>(def: &mut ClassDef<C>, worker: bool) {
     def.upcast(|d: &XhrData| &d.target);
     def.constructor(0, |s, nt, _| {
         let page = page_of(s)?;
@@ -411,14 +440,8 @@ fn define_members<C: JsClass<Data = XhrData, Parent = EventTarget>>(def: &mut Cl
             );
         };
     }
+    // The other seven handlers live on XMLHttpRequestEventTarget.
     handler!("onreadystatechange", "readystatechange");
-    handler!("onloadstart", "loadstart");
-    handler!("onprogress", "progress");
-    handler!("onabort", "abort");
-    handler!("onerror", "error");
-    handler!("ontimeout", "timeout");
-    handler!("onload", "load");
-    handler!("onloadend", "loadend");
 }
 
 const UPLOAD: &str = "__lpXhrUpload";
@@ -445,25 +468,9 @@ pub struct XMLHttpRequestUpload;
 impl JsClass for XMLHttpRequestUpload {
     const NAME: &'static str = "XMLHttpRequestUpload";
     type Data = UploadData;
-    type Parent = EventTarget;
+    type Parent = XMLHttpRequestEventTarget;
     fn define(def: &mut ClassDef<Self>) {
         def.upcast(|d: &UploadData| &d.xhr.upload_target);
-        macro_rules! handler {
-            ($name:literal, $ty:literal) => {
-                def.accessor(
-                    $name,
-                    |s, d| crate::target::event_handler(s, &d.xhr.upload_target, $ty),
-                    |s, d, value| crate::target::set_event_handler(s, &d.xhr.upload_target, $ty, value),
-                );
-            };
-        }
-        handler!("onloadstart", "loadstart");
-        handler!("onprogress", "progress");
-        handler!("onabort", "abort");
-        handler!("onerror", "error");
-        handler!("ontimeout", "timeout");
-        handler!("onload", "load");
-        handler!("onloadend", "loadend");
     }
 }
 
