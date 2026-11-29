@@ -439,6 +439,8 @@ fn a_script_made_base_that_base_uri_refuses_is_ignored_at_once() {
         &[],
         Some("base-uri 'self'"),
     );
+    // The `<img>` the script made is requested (and answered here); the page's one log line is the matrix.
+    m.settle();
     m.wait_load();
     let console = m.console();
     assert_eq!(console.len(), 1, "{console:?}");

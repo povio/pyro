@@ -936,11 +936,6 @@ mod tests {
         // An astral character is two units: twenty of them fill forty.
         assert_eq!(clipped(&"\u{1F600}".repeat(30)).chars().count(), 20);
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::parses_as_javascript_url;
 
     #[test]
     fn a_default_policy_result_with_an_invalid_authority_is_not_a_javascript_url() {
