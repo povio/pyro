@@ -416,3 +416,47 @@ fn a_window_taken_from_a_message_before_the_hop_is_the_frames_window_after_it() 
     assert_eq!(rig.eval("String(sources[0] === f.contentWindow)"), "true");
     assert_eq!(rig.eval("leaks(probe(sources[0]))"), "");
 }
+
+#[test]
+fn a_grandparent_s_window_of_a_grandchild_reads_nothing_after_the_grandchild_goes_to_another_origin() {
+    if !Realm::can_adopt_global_proxy() {
+        return;
+    }
+    let mut rig = Rig::new();
+    let a = rig.a.clone();
+    let b = rig.b.clone();
+    rig.eval(&format!("globalThis.f = document.createElement('iframe'); f.src = '{a}/gc'; document.body.append(f); 0"));
+    rig.run_until(|br, page| br.frames(page).iter().filter(|f| f.parent.is_some()).count() == 2);
+    // The grandchild's window, taken by the grandparent through the child (all of the embedder's origin).
+    rig.eval("globalThis.g = f.contentDocument.getElementById('inner'); globalThis.w0 = g.contentWindow; 0");
+    rig.eval(&format!("f.contentWindow.eval(\"document.getElementById('inner').src = '{b}/x'\"); 0"));
+    rig.run_until(|br, page| br.frames(page).iter().any(|f| f.url.starts_with(&b) && f.loaded));
+    rig.t.run_until_idle(Some(Instant::now() + Duration::from_millis(100)));
+    assert_nothing_leaks(&rig, "grandchild");
+    assert_eq!(rig.eval("String(w0 === g.contentWindow && w0.parent === f.contentWindow && w0.top === window)"), "true");
+}
+
+#[test]
+fn a_form_submission_and_history_traversal_follow_the_same_window() {
+    if !Realm::can_adopt_global_proxy() {
+        return;
+    }
+    let mut rig = Rig::new();
+    let a = rig.a.clone();
+    let b = rig.b.clone();
+    frame_with_window(&mut rig, Some(&format!("{a}/s")));
+    // The document's own form takes the frame to the other origin.
+    rig.frame_goes(
+        &format!("w0.eval(\"var form = document.createElement('form'); form.action = '{b}/x'; document.body.append(form); form.submit()\"); 0"),
+        &format!("{b}/x"),
+    );
+    assert_nothing_leaks(&rig, "form submission");
+    assert_eq!(rig.eval("String(w0 === f.contentWindow)"), "true");
+    // Back to the first document: the same window reaches it in full.
+    rig.eval("history.back(); 0");
+    rig.run_until(|br, page| br.frames(page).iter().any(|f| f.parent.is_some() && f.loaded && f.url.starts_with(&format!("{a}/s"))));
+    rig.t.run_until_idle(Some(Instant::now() + Duration::from_millis(100)));
+    let probed = rig.eval("probe(w0)");
+    assert!(probed.contains("text=S-OLD-TEX"), "{probed}");
+    assert_eq!(rig.eval("String(w0 === f.contentWindow)"), "true");
+}
