@@ -7548,11 +7548,17 @@ impl ElementCx<'_, '_> {
         // `filters::svg_holds_unreadable_frame`) that would read the frame's pixels. Chromium draws
         // such a frame sharp. Asked at each paint (the frame may navigate); the source is kept
         // like the viewport one, until the `<svg>` is built again.
-        let unfiltered = if privacy_inline || !crate::filters::svg_holds_unreadable_frame(self.context.dom, self.node.id) {
-            None
-        } else {
+        let holds_frame = !privacy_inline && crate::filters::svg_holds_unreadable_frame(self.context.dom, self.node.id);
+        let unfiltered = if holds_frame {
             self.context.dom.as_ref().inline_svg_unfiltered(self.node.id, width / units, height / units)
+        } else {
+            None
         };
+        // Fail closed: when the source without filters cannot be made (it does not parse, the raster
+        // budget has no room), the filtered one is not drawn in its place.
+        if holds_frame && unfiltered.is_none() {
+            return;
+        }
         let with_selection = match unfiltered.is_none() && self.context.draw_text_context.borrow().runs.is_none() && !privacy_inline {
             true => self.context.dom.as_ref().inline_svg_with_selection(self.node.id, width / units, height / units),
             false => None,

@@ -453,15 +453,22 @@ fn no_svg_filter_reaches_an_unreadable_frame_by_use_symbol_marker_or_important()
                 style='display:block;border:0;width:100px;height:100px'></iframe></div></foreignObject>"
         )
     };
-    let page = |style: &str, body: String| {
+    let page_with = |root: &str, style: &str, body: String| {
         render(&format!(
-            "<svg width='200' height='120' style='display:block'>{style}\
+            "<svg width='200' height='120' style='display:block' {root}>{style}\
                <filter id='f'><feGaussianBlur stdDeviation='5'/></filter>{body}</svg>"
         ))
     };
+    let page = |style: &str, body: String| page_with("", style, body);
     // A point on the black square's right edge: black when sharp, mid grey when blurred.
     let (x, y) = (19, 10);
-    let cases: [(&str, Box<dyn Fn(&str) -> RgbaImage>); 4] = [
+    let cases: [(&str, Box<dyn Fn(&str) -> RgbaImage>); 5] = [
+        // The root's own `filter` ATTRIBUTE (stylo maps no CSS box filter for it, so it would reach
+        // usvg's root group).
+        (
+            "root attribute",
+            Box::new(|a| page_with("filter='url(#f)'", "", format!("<g>{}</g>", frame(a)))),
+        ),
         ("use", Box::new(|a| page("", format!("<defs><g id='gg'>{}</g></defs><use href='#gg' filter='url(#f)'/>", frame(a))))),
         ("symbol", Box::new(|a| page("", format!("<symbol id='ss'>{}</symbol><use href='#ss' filter='url(#f)'/>", frame(a))))),
         (
@@ -483,12 +490,12 @@ fn no_svg_filter_reaches_an_unreadable_frame_by_use_symbol_marker_or_important()
         ),
     ];
     for (name, draw) in &cases {
+        // The frame is drawn (its black square) and not filtered: black, not white and not grey.
         let sharp = pixel(&draw("sandbox"), x, y);
-        assert!(sharp == [0, 0, 0] || sharp == [255, 255, 255], "{name}: the sandboxed frame is not filtered: {sharp:?}");
+        assert_eq!(sharp, [0, 0, 0], "{name}: the sandboxed frame is drawn, not filtered");
         let control = draw("");
         let seen = pixel(&control, x, y);
-        // (A same-origin frame is blurred where it is drawn at all: a shape the renderer does not
-        // draw a foreignObject for gives white, which the sandboxed case then shares.)
-        assert!(seen != [0, 0, 0], "{name}: a readable frame keeps the filter: {seen:?}");
+        // A same-origin frame keeps the filter: blurred, a grey (neither the black square nor white).
+        assert!(seen[0] == seen[1] && seen[1] == seen[2] && seen[0] > 10 && seen[0] < 245, "{name}: a readable frame keeps the filter: {seen:?}");
     }
 }

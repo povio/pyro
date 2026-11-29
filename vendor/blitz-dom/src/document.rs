@@ -4287,7 +4287,11 @@ impl BaseDocument {
             }
             Arc::new(svg)
         });
-        self.unfiltered_svgs.borrow_mut().insert(node_id, (key, svg.clone()));
+        // (Only a success is kept: a failure, e.g. an exhausted raster budget, is tried again at
+        // the next paint, and the caller draws nothing for it.)
+        if svg.is_some() {
+            self.unfiltered_svgs.borrow_mut().insert(node_id, (key, svg.clone()));
+        }
         svg
     }
 

@@ -1410,6 +1410,12 @@ impl<'a> Writer<'a> {
         // written without its stops (patterns: content) it is no paint server to usvg, which
         // takes the fallback then.
         let mut invalid_server = false;
+        // pyro (SECURITY): nor a `filter` ATTRIBUTE on the root, which stylo does not map to its CSS
+        // box (its `filter` property is the box's, painted and dropped by blitz-paint
+        // `applicable_filters`): it would reach usvg's root group.
+        if is_svg && is_root && NO_FILTERS.with(|flag| flag.get()) {
+            rewrites.push(Rewrite { name: "filter", value: None, in_style: false });
+        }
         if is_svg && !is_root {
             // pyro (SECURITY): no filter below the root (`svg_source_without_filters`); `filter: none`
             // in the style wins over the attribute, as the other filter rewrites do.
