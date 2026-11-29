@@ -1467,6 +1467,8 @@
       a.startTime = a.rate >= 0 ? range[0] : range[1];
       a.holdTime = null;
       a.autoAlign = false;
+      // (Its start time stays the range's until script sets one: a new range moves it, `rangeChanged`.)
+      a.alignedStart = a.startTime;
       a.pending = null;
       settle(a.ready, a.self, false);
       // (The aligned start time places it as a seek would: past its end it holds the time the
@@ -1912,6 +1914,7 @@
       const a = brand(animations, this, 'an Animation');
       a.scripted = true;
       a.autoAlign = false;
+      a.alignedStart = false;
       const start = v === null ? null : timeArg(a, v, 'startTime');
       const tt = timelineTime(a.timeline);
       if (tt === null && start !== null) a.holdTime = null;
@@ -1936,6 +1939,7 @@
       const a = brand(animations, this, 'an Animation');
       a.scripted = true;
       a.autoAlign = false;
+      a.alignedStart = false;
       seekTo(a, v === null ? null : timeArg(a, v, 'currentTime'));
     }
     get rangeStart() { return rangeValue(brand(animations, this, 'an Animation').rangeStart || 'normal'); }
@@ -2858,6 +2862,7 @@
       }
     } else if (progress !== null) {
       a.autoAlign = false;
+      a.alignedStart = false;
       if (a.startTime !== null) a.holdTime = null;
       silentlySetCurrentTime(a, progress * endOf(a));
     }
@@ -2886,9 +2891,11 @@
 
   // A new range on a progress-based timeline: an auto-aligned start time follows it.
   function rangeChanged(a) {
-    if (progressBased(a) && a.startTime !== null && a.holdTime === null && !a.scripted) {
+    // (A script animation's start time that is still the one the range gave it follows the range.)
+    if (progressBased(a) && a.startTime !== null && a.holdTime === null && (!a.scripted || a.alignedStart === a.startTime)) {
       const range = rangeOffsets(a) || [0, 100];
       a.startTime = a.rate >= 0 ? range[0] : range[1];
+      if (a.alignedStart !== undefined) a.alignedStart = a.startTime;
     }
     updateFinished(a, false, false);
   }
