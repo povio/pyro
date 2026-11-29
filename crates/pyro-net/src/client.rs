@@ -438,6 +438,9 @@ struct Shared {
     /// `Security.setIgnoreCertificateErrors`: HTTPS requests skip certificate
     /// verification (handshake signatures are still checked).
     ignore_certificate_errors: std::sync::atomic::AtomicBool,
+    /// Woken when `settings` or the interceptor change: WebTransport sessions, which the interceptor cannot see, close
+    /// when the context goes offline or gets an interceptor.
+    network_changed: tokio::sync::Notify,
     proxy: Option<Arc<ProxyState>>,
     /// The configured `User-Agent` and `Accept-Language` as header values,
     /// built once (a request without overrides sends them as they are).
@@ -933,6 +936,7 @@ impl NetClient {
             dbsc_active: std::sync::atomic::AtomicBool::new(false),
             epoch: Instant::now(),
             ignore_certificate_errors: std::sync::atomic::AtomicBool::new(false),
+            network_changed: tokio::sync::Notify::new(),
             proxy,
             nel: Default::default(),
             orb_media: Default::default(),
@@ -1032,6 +1036,7 @@ impl NetClient {
     }
     pub fn update_settings(&self, f: impl FnOnce(&mut NetSettings)) {
         f(&mut self.inner.shared.settings.lock().unwrap());
+        self.inner.shared.network_changed.notify_waiters();
     }
     /// Accepts any server certificate on later HTTPS connections (CDP
     /// `Security.setIgnoreCertificateErrors`). Connections opened while it
@@ -1065,6 +1070,7 @@ impl NetClient {
     }
     pub fn set_interceptor(&self, i: Option<Arc<dyn Interceptor>>) {
         *self.inner.shared.interceptor.lock().unwrap() = i;
+        self.inner.shared.network_changed.notify_waiters();
     }
     /// Where `Report-To` headers and Network Error Logging reports of this client go
     /// ([`crate::nel::ReportingSink`]); `None`: neither is looked at.

@@ -21,6 +21,8 @@ pub const WT_BIDI: u64 = 0x41;
 pub const FRAME_DATA: u64 = 0x00;
 pub const FRAME_HEADERS: u64 = 0x01;
 pub const FRAME_SETTINGS: u64 = 0x04;
+const FRAME_PUSH_PROMISE: u64 = 0x05;
+const FRAME_MAX_PUSH_ID: u64 = 0x0d;
 
 const SETTING_QPACK_MAX_TABLE_CAPACITY: u64 = 0x01;
 const SETTING_QPACK_BLOCKED_STREAMS: u64 = 0x07;
@@ -53,6 +55,7 @@ pub const CONTROL_FRAME_MAX: u64 = 4096;
 pub const MAX_CAPSULE: u64 = 64 * 1024;
 /// RFC 9114 8.1 connection error codes used for protocol violations on the control stream.
 pub const H3_STREAM_CREATION_ERROR: u32 = 0x103;
+pub const H3_CLOSED_CRITICAL_STREAM: u32 = 0x104;
 pub const H3_FRAME_UNEXPECTED: u32 = 0x105;
 pub const H3_EXCESSIVE_LOAD: u32 = 0x107;
 pub const H3_SETTINGS_ERROR: u32 = 0x109;
@@ -547,10 +550,39 @@ impl ControlStream {
                 PeerSettings::parse(&payload).map(|s| Some(ControlEvent::Settings(s))).ok_or(H3_SETTINGS_ERROR)
             }
             _ if !self.got_settings => Err(H3_MISSING_SETTINGS),
-            // DATA and HEADERS belong to request streams (RFC 9114 7.2.1, 7.2.2).
-            FRAME_DATA | FRAME_HEADERS => Err(H3_FRAME_UNEXPECTED),
+            // DATA and HEADERS belong to request streams (RFC 9114 7.2.1, 7.2.2); PUSH_PROMISE (7.2.5) is sent on a
+            // request stream and MAX_PUSH_ID (7.2.7) by a client; the frame types of HTTP/2 that HTTP/3 does not have
+            // are reserved (7.2.8).
+            FRAME_DATA | FRAME_HEADERS | FRAME_PUSH_PROMISE | FRAME_MAX_PUSH_ID | 0x02 | 0x06 | 0x08 | 0x09 => {
+                Err(H3_FRAME_UNEXPECTED)
+            }
             _ => Ok(Some(ControlEvent::Other)),
         }
+    }
+}
+
+/// Which of the peer's unidirectional streams of a fixed kind it has opened: each of the control stream and the two QPACK
+/// streams may be opened once (RFC 9114 6.2.1, RFC 9204 4.2).
+#[derive(Default)]
+pub struct PeerStreams {
+    control: bool,
+    encoder: bool,
+    decoder: bool,
+}
+
+impl PeerStreams {
+    /// Notes a stream of type `kind`; the connection error code when it is a second one of its kind.
+    pub fn register(&mut self, kind: u64) -> Result<(), u32> {
+        let seen = match kind {
+            STREAM_CONTROL => &mut self.control,
+            STREAM_QPACK_ENCODER => &mut self.encoder,
+            STREAM_QPACK_DECODER => &mut self.decoder,
+            _ => return Ok(()),
+        };
+        if std::mem::replace(seen, true) {
+            return Err(H3_STREAM_CREATION_ERROR);
+        }
+        Ok(())
     }
 }
 
@@ -1065,6 +1097,73 @@ mod tests {
     }
 
     #[test]
+    fn each_peer_stream_of_a_fixed_kind_is_accepted_once() {
+        let mut streams = PeerStreams::default();
+        for kind in [STREAM_CONTROL, STREAM_QPACK_ENCODER, STREAM_QPACK_DECODER] {
+            assert_eq!(streams.register(kind), Ok(()));
+        }
+        for kind in [STREAM_CONTROL, STREAM_QPACK_ENCODER, STREAM_QPACK_DECODER] {
+            assert_eq!(streams.register(kind), Err(H3_STREAM_CREATION_ERROR), "{kind}");
+        }
+        // Streams of other types are not limited here (WT_UNI streams, push streams and grease are handled by the caller).
+        for _ in 0..3 {
+            assert_eq!(streams.register(WT_UNI), Ok(()));
+            assert_eq!(streams.register(0x21), Ok(()));
+        }
+    }
+
+    #[test]
+    fn control_stream_frames_that_rfc_9114_forbids_are_connection_errors() {
+        // After SETTINGS: PUSH_PROMISE, MAX_PUSH_ID (a client's frame), and the reserved HTTP/2 types.
+        for typ in [0x05u64, 0x0d, 0x02, 0x06, 0x08, 0x09] {
+            let mut control = ControlStream::new();
+            control.push(&settings_frame(&[(0x33, 1)]));
+            assert!(control.next().is_ok());
+            let mut frame = Vec::new();
+            put_frame(&mut frame, typ, b"x");
+            control.push(&frame);
+            assert_eq!(control.next(), Err(H3_FRAME_UNEXPECTED), "frame type {typ:#x}");
+        }
+        // GOAWAY (7), CANCEL_PUSH (3) and grease stay legal.
+        for typ in [0x07u64, 0x03, 0x21, 0x1f * 3 + 0x21] {
+            let mut control = ControlStream::new();
+            control.push(&settings_frame(&[(0x33, 1)]));
+            assert!(control.next().is_ok());
+            let mut frame = Vec::new();
+            put_frame(&mut frame, typ, b"x");
+            control.push(&frame);
+            assert_eq!(control.next(), Ok(Some(ControlEvent::Other)), "frame type {typ:#x}");
+        }
+        assert_eq!(H3_CLOSED_CRITICAL_STREAM, 0x104);
+    }
+
+    #[test]
+    fn the_control_frame_limit_is_exact() {
+        // A SETTINGS payload of exactly CONTROL_FRAME_MAX bytes parses; one byte more is refused at its header.
+        // 3-byte entries (2-byte id, 1-byte value) and 5-byte entries (4-byte id, 1-byte value) give any size >= 8.
+        fn payload_of(len: usize) -> Vec<(u64, u64)> {
+            let (mut small, mut big) = (0usize, 0usize);
+            for b in 0..=len / 5 {
+                let rest = len - 5 * b;
+                if rest % 3 == 0 {
+                    (small, big) = (rest / 3, b);
+                }
+            }
+            let mut entries: Vec<(u64, u64)> = (0..small as u64).map(|i| (0x1000 + i, 0)).collect();
+            entries.extend((0..big as u64).map(|i| (0x10_0000 + i, 0)));
+            entries
+        }
+        let ok = settings_frame(&payload_of(CONTROL_FRAME_MAX as usize));
+        let mut control = ControlStream::new();
+        control.push(&ok);
+        assert!(matches!(control.next(), Ok(Some(ControlEvent::Settings(_)))));
+        let over = settings_frame(&payload_of(CONTROL_FRAME_MAX as usize + 1));
+        let mut control = ControlStream::new();
+        control.push(&over);
+        assert_eq!(control.next(), Err(H3_EXCESSIVE_LOAD));
+    }
+
+    #[test]
     fn the_control_stream_refuses_what_rfc_9114_forbids() {
         // Anything but SETTINGS first.
         let mut control = ControlStream::new();
@@ -1237,6 +1336,32 @@ mod tests {
         unread.clear();
         assert_eq!(unread.len(), 0);
         assert!(unread.admit(1));
+    }
+
+    #[test]
+    fn peer_streams_taken_by_the_page_free_their_place_whether_or_not_they_were_reset() {
+        // 300 cycles of: the peer opens a stream and resets it, the page takes it from its queue (`accepted`). The
+        // 300th is admitted like the first: no place is kept by a stream that left the queue.
+        let mut unread = UnreadStreams::new(256);
+        for id in 0..300u64 {
+            assert!(unread.admit(id), "stream {id} was refused");
+            unread.touch(id);
+        }
+        assert_eq!(unread.len(), 0);
+        // 300 opened and reset, none taken: at most 256 are queued (the JS queue is as long as this count).
+        let mut queued = 0;
+        for id in 1000..1300u64 {
+            if unread.admit(id) {
+                queued += 1;
+            }
+        }
+        assert_eq!((queued, unread.len()), (256, 256));
+        // The page takes the oldest 50: 50 more are admitted, in any order of taking.
+        for id in (1000..1050u64).rev() {
+            unread.touch(id);
+        }
+        let more = (2000..2300u64).filter(|id| unread.admit(*id)).count();
+        assert_eq!((more, unread.len()), (50, 256));
     }
 
     #[test]

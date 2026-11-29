@@ -33,7 +33,7 @@ use tokio::sync::mpsc;
 use url::Url;
 
 use super::{Io, NetClient};
-use crate::h3wt::{self, ControlEvent, ControlStream, FrameReader, Gauge, InFlight, PeerSettings, SessionCapsules, SessionEvent, UnreadStreams};
+use crate::h3wt::{self, ControlEvent, ControlStream, FrameReader, Gauge, InFlight, PeerSettings, PeerStreams, SessionCapsules, SessionEvent, UnreadStreams};
 use crate::request::RequestDefaults;
 
 /// How long the QUIC and HTTP/3 setup may take before the session fails.
@@ -153,6 +153,8 @@ enum Command {
     StopRecv(u64, u32),
     Pull(u64, usize),
     Priority(u64, i32),
+    /// The owner took a peer-opened stream out of its incoming-streams queue.
+    Accepted(u64),
     Close(u32, String),
 }
 
@@ -213,6 +215,11 @@ impl WebTransportHandle {
     /// Asks for the next bytes of a receive stream, at most `max`.
     pub fn pull(&self, id: u64, max: usize) {
         self.send(Command::Pull(id, max));
+    }
+    /// The owner handed the peer-opened stream `id` to script (it left the incoming-streams queue): the stream no longer
+    /// counts against the limit of streams nobody has taken, whether or not it has since been reset by the peer.
+    pub fn accepted(&self, id: u64) {
+        self.send(Command::Accepted(id));
     }
     pub fn set_priority(&self, id: u64, order: i32) {
         self.send(Command::Priority(id, order));
@@ -338,8 +345,8 @@ struct Shared {
     /// owner first uses it (reads, writes, resets or cancels it), also after the stream itself has ended, because the
     /// owner's object for it is still queued then.
     unread: RefCell<UnreadStreams>,
-    /// The peer's control stream was accepted (RFC 9114 6.2.1: a second one is an error).
-    control_seen: Cell<bool>,
+    /// Which of the peer's control and QPACK streams were accepted (RFC 9114 6.2.1: a second one is an error).
+    peer_streams: RefCell<PeerStreams>,
     settings: RefCell<Option<tokio::sync::oneshot::Sender<PeerSettings>>>,
     /// Uni streams that are not ours to read (the peer's QPACK streams): kept so they are never reset.
     parked: RefCell<Vec<quinn::RecvStream>>,
@@ -383,7 +390,7 @@ impl Io {
             pending_opens: Cell::new(0),
             datagrams: Gauge::new(MAX_DATAGRAMS_IN_FLIGHT),
             unread: RefCell::new(UnreadStreams::new(MAX_UNREAD_STREAMS)),
-            control_seen: Cell::new(false),
+            peer_streams: RefCell::default(),
             settings: RefCell::new(None),
             parked: RefCell::default(),
             parked_send: RefCell::default(),
@@ -415,7 +422,7 @@ impl Io {
         };
         *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(conn.clone());
         emit.send(WtEvent::Ready { protocol: response.0, headers: response.1 });
-        let outcome = serve(&conn, session, &shared, &mut rx, &mut capsules).await;
+        let outcome = serve(&conn, session, &shared, &self.shared, &mut rx, &mut capsules).await;
         match outcome {
             Outcome::Closed { clean, code, reason } => emit.send(WtEvent::Closed { clean, code, reason }),
             Outcome::OwnerLeft => {}
@@ -441,9 +448,10 @@ impl Io {
         if super::websocket::is_bad_port(port) {
             return Err("net::ERR_UNSAFE_PORT".into());
         }
-        // Network.emulateNetworkConditions({offline}) applies to every connection the context makes.
-        if self.shared.settings.lock().unwrap_or_else(|e| e.into_inner()).offline {
-            return Err("net::ERR_INTERNET_DISCONNECTED".into());
+        // The context's network controls (offline emulation, and an interceptor, which cannot see a QUIC session and
+        // would be a way round itself) apply to every session, at its start and while it lasts (see `serve`).
+        if let Some(refusal) = self.shared.webtransport_refusal() {
+            return Err(refusal.into());
         }
         // No WebTransport through an HTTP proxy: QUIC is UDP. The embedder's host rules say the host is reachable.
         let mapped = host_rules().and_then(|rules| rules.map(&host));
@@ -637,6 +645,21 @@ fn transport_config() -> quinn::TransportConfig {
     t
 }
 
+impl super::Shared {
+    /// Why a WebTransport session may not run in this context now: offline emulation, or an interceptor (CDP `Fetch`),
+    /// which sees fetch, XHR and the like but not a QUIC session, so a page it confines would otherwise reach the hosts
+    /// it blocks. The sessions fail closed instead; WebSockets are not affected by this (they ignore interception).
+    pub(super) fn webtransport_refusal(&self) -> Option<&'static str> {
+        if self.settings.lock().unwrap_or_else(|e| e.into_inner()).offline {
+            return Some("net::ERR_INTERNET_DISCONNECTED");
+        }
+        if self.interceptor.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+            return Some("net::ERR_BLOCKED_BY_CLIENT");
+        }
+        None
+    }
+}
+
 /// Resolves when the owner dropped the session's handle, or asked to close before the session was established
 /// (nothing is left to tell the peer then).
 async fn owner_left(rx: &mut mpsc::UnboundedReceiver<Command>) {
@@ -771,15 +794,25 @@ async fn serve(
     conn: &quinn::Connection,
     mut session: SessionStream,
     shared: &Rc<Shared>,
+    net: &super::Shared,
     rx: &mut mpsc::UnboundedReceiver<Command>,
     capsules: &mut mpsc::UnboundedReceiver<CapsuleEvent>,
 ) -> Outcome {
     let quarter = session.session_id / 4;
     debug_assert_eq!(quarter, u64::from(SESSION_QUARTER_ID));
     loop {
+        // The context went offline or got an interceptor since the last turn: the session ends as a lost connection.
+        // The wait for the change is registered before the check, so a change in between is not missed.
+        let changed = net.network_changed.notified();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
+        if net.webtransport_refusal().is_some() {
+            return Outcome::Closed { clean: false, code: 0, reason: String::new() };
+        }
         // Biased: a CLOSE capsule that arrived with the end of the connection is read before the connection's end.
         tokio::select! {
             biased;
+            () = changed.as_mut() => {}
             event = capsules.recv() => match event {
                 Some(CapsuleEvent::Close { code, reason }) => return Outcome::Closed { clean: true, code, reason },
                 Some(CapsuleEvent::Drain) => shared.emit.send(WtEvent::Drain),
@@ -871,6 +904,7 @@ fn handle(conn: &quinn::Connection, shared: &Rc<Shared>, cmd: Command) {
                 let _ = tx.send(RecvCmd::Pull(max));
             }
         }
+        Command::Accepted(id) => touched(shared, id),
         Command::Close(..) => {}
     }
 }
@@ -962,15 +996,13 @@ async fn accept_uni(conn: quinn::Connection, shared: Rc<Shared>) {
         let shared = shared.clone();
         tokio::task::spawn_local(async move {
             let Some((kind, rest)) = read_type(&mut recv).await else { return };
+            // One control stream and one QPACK encoder and decoder stream per peer (RFC 9114 6.2.1, RFC 9204 4.2).
+            if let Err(code) = shared.peer_streams.borrow_mut().register(kind) {
+                close_connection(&shared, code);
+                return;
+            }
             match kind {
-                h3wt::STREAM_CONTROL => {
-                    // One control stream per peer (RFC 9114 6.2.1).
-                    if shared.control_seen.replace(true) {
-                        close_connection(&shared, h3wt::H3_STREAM_CREATION_ERROR);
-                        return;
-                    }
-                    control_stream(recv, rest, shared).await
-                }
+                h3wt::STREAM_CONTROL => control_stream(recv, rest, shared).await,
                 h3wt::WT_UNI => {
                     let Some((session, rest)) = read_session_id(&mut recv, rest).await else { return };
                     if Some(session) != shared.session_id.get() {
@@ -1034,7 +1066,12 @@ async fn control_stream(mut recv: quinn::RecvStream, rest: Vec<u8>, shared: Rc<S
         }
         match recv.read_chunk(4096, true).await {
             Ok(Some(chunk)) => control.push(&chunk.bytes),
-            _ => return,
+            // The control stream must stay open as long as the connection does (RFC 9114 6.2.1). When the connection
+            // is already closed this does nothing.
+            _ => {
+                close_connection(&shared, h3wt::H3_CLOSED_CRITICAL_STREAM);
+                return;
+            }
         }
     }
 }
@@ -1439,6 +1476,49 @@ mod tests {
         assert!(LiveSession::enter().is_none());
         drop(held);
         assert!(LiveSession::enter().is_some());
+    }
+
+    /// An interceptor that never answers: only its presence matters here.
+    struct Silent;
+    impl super::super::Interceptor for Silent {
+        fn paused(&self, _req: super::super::PausedRequest, _reply: tokio::sync::oneshot::Sender<super::super::InterceptDecision>) {}
+    }
+
+    #[test]
+    fn offline_and_interception_refuse_sessions() {
+        let client = NetClient::new(Default::default()).unwrap();
+        let net = &client.inner.shared;
+        assert_eq!(net.webtransport_refusal(), None);
+        client.update_settings(|s| s.offline = true);
+        assert_eq!(net.webtransport_refusal(), Some("net::ERR_INTERNET_DISCONNECTED"));
+        client.update_settings(|s| s.offline = false);
+        assert_eq!(net.webtransport_refusal(), None);
+        // An interceptor cannot see a QUIC session: the context fails closed (the same as fetch, which it can block).
+        client.set_interceptor(Some(Arc::new(Silent)));
+        assert_eq!(net.webtransport_refusal(), Some("net::ERR_BLOCKED_BY_CLIENT"));
+        client.set_interceptor(None);
+        assert_eq!(net.webtransport_refusal(), None);
+    }
+
+    #[test]
+    fn a_change_of_the_network_controls_wakes_the_open_sessions() {
+        // `serve` registers its wait before it looks at the controls; a change after that must complete the wait.
+        let client = NetClient::new(Default::default()).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        rt.block_on(async {
+            for change in 0..2 {
+                let changed = client.inner.shared.network_changed.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                if change == 0 {
+                    client.update_settings(|s| s.offline = true);
+                } else {
+                    client.set_interceptor(Some(Arc::new(Silent)));
+                }
+                // The upper bound is only a guard against a hang; the wake-up is already there.
+                tokio::time::timeout(Duration::from_secs(30), changed).await.expect("the change woke the waiter");
+            }
+        });
     }
 
     #[test]
