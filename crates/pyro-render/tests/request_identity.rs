@@ -462,6 +462,46 @@ fn an_external_sheets_requests_have_its_own_policy_or_the_default() {
     );
 }
 
+/// An image button's image and a video's poster are each requested ONCE, under the element's own
+/// `referrerpolicy` (Chrome: one request, no referrer for `no-referrer`); the document's policy
+/// applies to the same elements without the attribute.
+#[test]
+fn an_image_button_and_a_poster_are_requested_once_under_their_policy() {
+    #[derive(Default)]
+    struct Seen(Mutex<Vec<(String, Option<String>)>>);
+    struct Serving(Arc<Seen>);
+    impl Fetcher for Serving {
+        fn fetch(&self, url: String, done: Box<dyn FnOnce(Result<Vec<u8>, String>) + Send>) {
+            self.0 .0.lock().unwrap().push((url, None));
+            done(Err("404".into()));
+        }
+        fn fetch_with(&self, url: String, options: &FetchOptions, done: Box<dyn FnOnce(Result<Vec<u8>, String>) + Send>) {
+            self.0 .0.lock().unwrap().push((url, options.referrer_policy.clone()));
+            done(Err("404".into()));
+        }
+    }
+    let snapshot = Snapshot {
+        html: "<!doctype html><input type=image src='http://test/button.png' referrerpolicy=no-referrer>\
+               <video poster='http://test/poster.png' referrerpolicy=origin></video>\
+               <input type=image src='http://test/plain-button.png'><video poster='http://test/plain-poster.png'></video>"
+            .into(),
+        base_url: "http://test/doc.html".into(),
+        width: 100,
+        height: 50,
+        device_scale_factor: 1.0,
+        ..Default::default()
+    };
+    let seen = Arc::new(Seen::default());
+    let fetcher: Arc<dyn Fetcher> = Arc::new(Serving(seen.clone()));
+    Renderer::new().render(&snapshot, Area::Viewport, Backend::Cpu, &fetcher).unwrap();
+    let seen = seen.0.lock().unwrap().clone();
+    let of = |name: &str| seen.iter().filter(|(url, _)| url.ends_with(name)).map(|(_, p)| p.clone()).collect::<Vec<_>>();
+    assert_eq!(of("/button.png"), [Some("no-referrer".to_owned())], "one request: {seen:?}");
+    assert_eq!(of("/poster.png"), [Some("origin".to_owned())], "one request: {seen:?}");
+    assert_eq!(of("/plain-button.png"), [None], "the document's policy: {seen:?}");
+    assert_eq!(of("/plain-poster.png"), [None], "the document's policy: {seen:?}");
+}
+
 /// Serves `a.css` as redirected to `http://elsewhere.test/dir/a.css`, whose body imports
 /// `b.css`; records every URL asked for.
 #[derive(Default)]

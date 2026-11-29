@@ -638,18 +638,22 @@ impl DocumentMutator<'_> {
             set_input_checked_state(element, value.to_string());
         } else if &**tag == "img" && matches!(&**attr, "src" | "crossorigin" | "referrerpolicy") {
             self.eager_op_queue.push(SpecialOp::LoadImage(node_id));
-        } else if (tag, attr) == tag_and_attr!("embed", "src")
-            // pyro: an image button fetches its `src` like `<img>`;
-            // `type` becoming "image" starts the load (HTML "image button
-            // state": the type changing to Image Button updates the image data).
-            || (*tag == local_name!("input")
-                && (*attr == local_name!("src") || *attr == local_name!("type"))
-                && crate::layout::replaced::is_image_input(element))
+        } else if *tag == local_name!("input")
+            && matches!(&**attr, "src" | "type" | "referrerpolicy")
+            && crate::layout::replaced::is_image_input(element)
         {
+            // pyro: an image button fetches its `src` like `<img>`; `type` becoming "image" starts the
+            // load (HTML "image button state": the type changing to Image Button updates the image
+            // data). Queued like an `<img>`'s, so the attributes a batch sets (`src`, `referrerpolicy`
+            // in either order) make ONE request, with all of them.
+            self.eager_op_queue.push(SpecialOp::LoadImage(node_id));
+        } else if (tag, attr) == tag_and_attr!("embed", "src") {
             self.load_image(node_id);
-        } else if (tag, attr) == tag_and_attr!("video", "poster")
+        } else if matches!((&**tag, &**attr), ("video", "poster" | "referrerpolicy")) {
+            // pyro: a poster is requested under the `referrerpolicy` of the batch that set it (queued: see above).
+            self.eager_op_queue.push(SpecialOp::LoadImage(node_id));
+        } else if (tag, attr) == tag_and_attr!("object", "data")
             // pyro: an `<object>`'s image (`load_image`).
-            || (tag, attr) == tag_and_attr!("object", "data")
             || (tag, attr) == tag_and_attr!("object", "type")
         {
             self.load_image(node_id);
