@@ -395,6 +395,42 @@ impl ModuleRequest {
         self.resolve_source(scope, module, sys::modules::MODULE_TYPE_JAVASCRIPT)
     }
 
+    /// Provides the bytes of a WebAssembly module (a response of MIME type `application/wasm`) for a request
+    /// without a `type` attribute (WebAssembly ESM integration; patch 0049, see
+    /// [`ModuleRequest::wasm_modules_available`]): the module joins the graph, is compiled when it is
+    /// instantiated (a `CompileError` rejects the import) and takes its imports from the graph's modules.
+    pub fn resolve_wasm(mut self, scope: &Scope<'_>, bytes: &[u8]) -> JsResult<()> {
+        self.done = true;
+        let mut err: sys::JSStringRef = ptr::null();
+        let script = unsafe {
+            sys::modules::pyro_jsc_module_script_create_wasm(
+                scope.realm.global_ctx()?,
+                bytes.as_ptr(),
+                bytes.len(),
+                self.source_url.as_ptr().cast(),
+                self.source_url.len(),
+                &mut err,
+            )
+        };
+        if script.is_null() {
+            let msg = if err.is_null() {
+                "module creation failed".to_string()
+            } else {
+                unsafe { JsString::from_raw_owned(err) }.to_string()
+            };
+            let e = JsError::Type(msg.into()).to_value(scope);
+            return self.reject.get(scope).as_object().expect("reject fn").call(None, &[e]).map(|_| ());
+        }
+        let script = unsafe { Value::from_raw(scope.ctx, script) };
+        self.resolve.get(scope).as_object().expect("resolve fn").call(None, &[script]).map(|_| ())
+    }
+
+    /// Whether the engine can load WebAssembly module scripts ([`ModuleRequest::resolve_wasm`]).
+    pub fn wasm_modules_available() -> bool {
+        // SAFETY: a plain capability probe without arguments.
+        unsafe { sys::modules::pyro_jsc_wasm_modules_available() == 1 }
+    }
+
     /// Provides the `default` export of a [`ModuleType::Css`] request (the
     /// module's `CSSStyleSheet`).
     pub fn resolve_object(mut self, scope: &Scope<'_>, value: Object<'_>) -> JsResult<()> {

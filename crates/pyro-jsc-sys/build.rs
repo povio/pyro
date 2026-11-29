@@ -131,6 +131,10 @@ fn source_shim(lib: &Path) {
     if lib.parent().is_some_and(|dir| dir.join("inputs/patches/0039-module-fetch-referrer.patch").is_file()) {
         build.define("PYRO_JSC_MODULE_FETCH_REFERRER", None);
     }
+    // Patch 0049: a WebAssembly module source for a module request.
+    if lib.parent().is_some_and(|dir| dir.join("inputs/patches/0049-webassembly-module-source.patch").is_file()) {
+        build.define("PYRO_JSC_WASM_MODULES", None);
+    }
     build.compile("pyro_jsc_shim");
 }
 

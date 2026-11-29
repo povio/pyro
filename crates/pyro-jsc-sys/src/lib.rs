@@ -1461,6 +1461,19 @@ pub mod modules {
             module_type: c_int,
             error: *mut JSStringRef,
         ) -> JSValueRef;
+        /// The module source of a WebAssembly module (patch 0049): the bytes of an `application/wasm`
+        /// response, to resolve a module request of any type but JSON and CSS with. Null with an owned
+        /// error without the patch.
+        pub fn pyro_jsc_module_script_create_wasm(
+            ctx: JSGlobalContextRef,
+            bytes: *const u8,
+            length: usize,
+            url: *const c_char,
+            url_len: usize,
+            error: *mut JSStringRef,
+        ) -> JSValueRef;
+        /// 1 when WebAssembly module scripts can load (source-built JavaScriptCore with patch 0049).
+        pub fn pyro_jsc_wasm_modules_available() -> c_int;
         pub fn pyro_jsc_module_evaluate(
             ctx: JSGlobalContextRef,
             src: *const c_char,

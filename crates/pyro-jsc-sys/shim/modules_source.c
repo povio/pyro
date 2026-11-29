@@ -6,6 +6,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <stdlib.h>
 
 typedef const struct OpaqueJSContext *JSContextRef;
@@ -36,6 +37,11 @@ bool JSGlobalContextAddImportMap(JSGlobalContextRef ctx, JSStringRef source, JSS
 #ifdef PYRO_JSC_INLINE_MODULE_BASES
 // Patch 0038-inline-module-bases (build.rs defines this when the archive has it).
 bool JSGlobalContextSetInlineModuleBase(JSGlobalContextRef ctx, JSStringRef identifier, JSStringRef baseURL);
+#endif
+#ifdef PYRO_JSC_WASM_MODULES
+// Patch 0049-webassembly-module-source (build.rs defines this when the archive has it).
+JSValueRef JSModuleSourceCreateWebAssembly(JSContextRef ctx, const uint8_t *bytes, size_t length, JSStringRef url,
+                                           JSValueRef *exception);
 #endif
 #ifdef PYRO_JSC_MODULE_FETCH_REFERRER
 // Patch 0039-module-fetch-referrer (build.rs defines this when the archive has it).
@@ -167,6 +173,37 @@ JSValueRef pyro_jsc_module_script_create(JSGlobalContextRef ctx, const char *src
     JSStringRelease(sourceURL);
     if (!script) *error = pyro_error(ctx, exception, "module creation failed");
     return script;
+}
+
+// The module source of a WebAssembly module (patch 0049): the bytes of an application/wasm response.
+// NULL, with an owned error in *error, without the patch or for an invalid URL.
+JSValueRef pyro_jsc_module_script_create_wasm(JSGlobalContextRef ctx, const uint8_t *bytes, size_t length,
+                                              const char *url, size_t url_len, JSStringRef *error) {
+#ifdef PYRO_JSC_WASM_MODULES
+    JSStringRef sourceURL = pyro_string(url, url_len);
+    JSValueRef exception = NULL;
+    JSValueRef script = JSModuleSourceCreateWebAssembly(ctx, bytes, length, sourceURL, &exception);
+    JSStringRelease(sourceURL);
+    if (!script) *error = pyro_error(ctx, exception, "module creation failed");
+    return script;
+#else
+    (void)ctx;
+    (void)bytes;
+    (void)length;
+    (void)url;
+    (void)url_len;
+    *error = JSStringCreateWithUTF8CString("WebAssembly module scripts need the source-built JavaScriptCore");
+    return NULL;
+#endif
+}
+
+// 1 when WebAssembly module scripts can load (patch 0049).
+int pyro_jsc_wasm_modules_available(void) {
+#ifdef PYRO_JSC_WASM_MODULES
+    return 1;
+#else
+    return 0;
+#endif
 }
 
 // Module sources can be parsed and compiled ahead of their first load.

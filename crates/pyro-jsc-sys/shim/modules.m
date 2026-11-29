@@ -224,6 +224,20 @@ JSStringRef pyro_jsc_module_fetch_referrer(JSContextRef ctx) {
 // The module script phases are the source-built JavaScriptCore's (patch 0037).
 int pyro_jsc_module_phases_available(void) { return 0; }
 
+// WebAssembly module scripts are the source-built JavaScriptCore's (patch 0049).
+int pyro_jsc_wasm_modules_available(void) { return 0; }
+
+JSValueRef pyro_jsc_module_script_create_wasm(JSGlobalContextRef ctx, const unsigned char *bytes, size_t length,
+                                              const char *url, size_t url_len, JSStringRef *error) {
+    (void)ctx;
+    (void)bytes;
+    (void)length;
+    (void)url;
+    (void)url_len;
+    *error = JSStringCreateWithUTF8CString("WebAssembly module scripts need the source-built JavaScriptCore");
+    return NULL;
+}
+
 JSValueRef pyro_jsc_module_load(JSGlobalContextRef ctx, const char *url, size_t url_len, JSStringRef *error) {
     (void)ctx;
     (void)url;
