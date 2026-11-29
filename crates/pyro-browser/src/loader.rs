@@ -3401,11 +3401,10 @@ impl Browser {
             if !matches!(load.phase, ParsePhase::AwaitBody) {
                 false
             } else if end.is_err() {
-                load.phase = ParsePhase::Done;
-                if let Some(mut parser) = load.parser.take() {
-                    parser.stop();
-                }
-                false
+                // What the parser holds back for the encoding's decision is parsed first, as an input
+                // that was not held would have been; then it stops (the arm of `continue_parsing`).
+                load.phase = ParsePhase::Resume;
+                load.parser.is_some()
             } else {
                 load.phase = ParsePhase::Finish;
                 true
@@ -4836,6 +4835,10 @@ impl Browser {
                         }
                         // The body failed: the parser has what came before the error, and stops.
                         ParsePhase::Resume if load.stream.as_ref().is_some_and(|s| s.failed) => {
+                            // What the parser held back for the encoding's decision comes first.
+                            if load.parser.as_mut().is_some_and(|p| p.release_held()) {
+                                continue;
+                            }
                             load.phase = ParsePhase::Done;
                             if let Some(mut p) = load.parser.take() {
                                 p.stop();

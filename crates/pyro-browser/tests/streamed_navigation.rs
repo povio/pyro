@@ -56,6 +56,16 @@ fn chunk(stream: &mut TcpStream, text: &str) -> std::io::Result<()> {
     stream.flush()
 }
 
+fn chunk_bytes(stream: &mut TcpStream, bytes: &[u8]) -> std::io::Result<()> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    write!(stream, "{:x}\r\n", bytes.len())?;
+    stream.write_all(bytes)?;
+    stream.write_all(b"\r\n")?;
+    stream.flush()
+}
+
 /// The head of a chunked response.
 fn head(stream: &mut TcpStream, status: &str, headers: &str) -> std::io::Result<()> {
     write!(
@@ -94,6 +104,19 @@ fn respond(mut stream: TcpStream, path: String, gate: Arc<Gate>, log: Log) {
             let _ = chunk(&mut stream, "<!doctype html><body><p id=a>before the end</p><script>window.ran = 1</script>");
             gate.wait(1);
             // (No terminating chunk: the response is cut short.)
+        }
+        // No encoding declared, bytes that are not ASCII in the last piece, then the connection goes away
+        // before the end: what the parser held back for the encoding's decision is parsed.
+        "/cut-held" => {
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+            );
+            let first = format!("<!doctype html><!-- {} --><body><p id=a>one</p><script>window.s1 = 1</script>", "x".repeat(1200));
+            let _ = chunk(&mut stream, &first);
+            thread::sleep(Duration::from_millis(300));
+            let _ = chunk_bytes(&mut stream, b"<p id=b>caf\xe9</p><script>window.s2 = 1</script><p id=c>end</p>");
+            gate.wait(1);
         }
         // A blocking script whose fetch is slow, then more markup that names images.
         "/preload" => {
@@ -554,4 +577,22 @@ fn window_stop_with_the_body_still_arriving_ends_the_document_and_cancels_the_tr
     assert_eq!(eval(&t, page, "String(window.late)"), "undefined");
     assert!(!server.requests().contains(&"GET /late-after-end.png".to_string()), "{:?}", server.requests());
     assert!(server.requests().iter().any(|r| r == "cut /stream-stop"), "not cancelled: {:?}", server.requests());
+}
+
+/// A body that fails while the parser holds bytes back for the encoding's decision: the held bytes are
+/// parsed (their script runs) as those of a document with only ASCII are, and the document stays loading.
+#[test]
+fn a_body_that_fails_with_bytes_held_for_the_encoding_is_parsed_up_to_the_failure() {
+    let server = Server::new();
+    let (mut t, page) = start(&server, "/cut-held");
+    let outcome = t.run_until(within(10), |b| probe(b, page, "String(window.s1)") == Some("1".into()));
+    assert_eq!(outcome, pyro_runtime::RunOutcome::Done);
+    // The last piece is held: nothing of it is parsed while the body may go on.
+    t.run_until(within(1), |_| false);
+    assert_eq!(eval(&t, page, "String(window.s2)"), "undefined");
+    server.gate.release();
+    let outcome = t.run_until(within(10), |b| probe(b, page, "String(window.s2)") == Some("1".into()));
+    assert_eq!(outcome, pyro_runtime::RunOutcome::Done);
+    assert_eq!(eval(&t, page, "String(!!document.getElementById('c'))"), "true");
+    assert_eq!(eval(&t, page, "document.readyState"), "loading");
 }

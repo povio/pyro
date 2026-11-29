@@ -1090,14 +1090,16 @@ const RAW_TEXT_TAGS: [&[u8]; 9] =
     [b"script", b"style", b"title", b"textarea", b"xmp", b"iframe", b"noembed", b"noframes", b"noscript"];
 /// The most bytes the scan waits for.
 const MAX_META_SCAN: usize = 64 * 1024;
-/// The bytes the encoding detector reads from the first byte that is not ASCII on, and
-/// waits for (the end of the input ends the wait). A document that declares no encoding is ASCII for
-/// as long as it is, in every encoding the detector may pick, so it is parsed as it arrives; the piece
-/// that holds that first byte is held from its start (a script in it reads the detected encoding),
-/// with what follows, until `DETECT_WINDOW` bytes from the byte are there (or the input ends), and it
-/// reads only those (and the two ASCII bytes before them, which the detector looks back at): the same
-/// bytes however the network cut the input.
-const DETECT_WINDOW: usize = 1024;
+/// The bytes the encoding detector reads from the first byte that is not ASCII on, and waits for (the end
+/// of the input ends the wait). A document that declares no encoding is ASCII for as long as it is, in
+/// every encoding the detector may pick, so it is parsed as it arrives; the piece that holds that first
+/// byte is held from its start (a script in it reads the detected encoding), with what follows, until
+/// `DETECT_WINDOW` bytes from the byte are there (or the input ends). The detector reads those (and the
+/// two ASCII bytes before them, which it looks back at): the same bytes however the network cut the
+/// input. The window is long, so that the bytes whoever supplies the first non-ASCII byte controls do not
+/// decide the encoding of a page that has much more text after them; a body that is not streamed is read
+/// whole, as the detector always read it.
+const DETECT_WINDOW: usize = 64 * 1024;
 
 /// A document without a declared encoding while its encoding is detected: see [`DETECT_WINDOW`].
 #[derive(Default)]
@@ -1683,8 +1685,8 @@ impl DocumentParser {
                 None => {
                     // ASCII only: parsed at once, as the document's default encoding, which is what
                     // every encoding makes of it.
-                    let kept: Vec<u8> = st.tail.iter().chain(bytes).copied().collect();
-                    st.tail = kept[kept.len().saturating_sub(2)..].to_vec();
+                    st.tail.extend_from_slice(&bytes[bytes.len().saturating_sub(2)..]);
+                    st.tail.drain(..st.tail.len().saturating_sub(2));
                     if !bytes.is_empty() && !st.shown {
                         st.shown = true;
                         self.set_charset(self.fallback_charset.unwrap_or(encoding_rs::UTF_8));
@@ -1693,8 +1695,11 @@ impl DocumentParser {
                     if bytes.is_empty() {
                         return ParseStep::NeedInput;
                     }
-                    let text = String::from_utf8_lossy(bytes).into_owned();
-                    return self.push_decoded(&text, run);
+                    // (ASCII: valid UTF-8.)
+                    return match std::str::from_utf8(bytes) {
+                        Ok(text) => self.push_decoded(text, run),
+                        Err(_) => ParseStep::NeedInput,
+                    };
                 }
                 Some(at) => st.trigger = Some(at),
             }
@@ -1719,7 +1724,9 @@ impl DocumentParser {
     fn detect_guess(&self, st: &Detect) -> &'static encoding_rs::Encoding {
         let mut det = chardetng::EncodingDetector::new(chardetng::Iso2022JpDetection::Allow);
         let trigger = st.trigger.unwrap_or(0);
-        let window = &st.hold[trigger..st.hold.len().min(trigger + DETECT_WINDOW)];
+        // (A body that is not streamed: all of it, as the detector read it before.)
+        let end = if self.whole { st.hold.len() } else { st.hold.len().min(trigger + DETECT_WINDOW) };
+        let window = &st.hold[trigger..end];
         // The two ASCII bytes before it, which the detector looks back at.
         let before: Vec<u8> = st.tail.iter().chain(&st.hold[..trigger]).copied().collect();
         det.feed(&before[before.len().saturating_sub(2)..], false);
@@ -1749,19 +1756,24 @@ impl DocumentParser {
         self.set_charset(enc);
     }
 
-    /// Flushes buffered bytes and the decoder at end of input (call before
-    /// `end`; resume on `Script` as usual).
-    pub fn finish_bytes(&mut self) -> ParseStep {
-        if let Some(xml) = &mut self.xml {
-            if xml.load.is_none() && !self.ended {
-                let bytes = std::mem::take(&mut xml.bytes);
-                let charset = self.transport_charset.map(|e| e.name());
-                let load =
-                    crate::xml::Load::new(&mut self.dom.borrow_mut(), self.doc, &bytes, charset, &xml.content_type);
-                xml.load = Some(load);
-            }
-            return self.resume();
+    /// The input ended in an error: what is held for the encoding's decision (the `<meta>` scan's bytes,
+    /// the detector's window) is decoded with what there is and queued, so the document has what an
+    /// input that was not held would have left. `true` when there was something.
+    pub fn release_held(&mut self) -> bool {
+        if self.xml.is_some() || self.ended {
+            return false;
         }
+        let before = self.appended;
+        self.resolve_encoding();
+        let sniff = std::mem::take(&mut self.sniff);
+        let text = self.decode_text(&sniff, false);
+        self.queue_text(&text);
+        self.appended != before
+    }
+
+    /// The end of the input is known: what the encoding was waiting for is decided on what there is.
+    /// What the detector held is decoded and queued; the rest (`sniff`) is the caller's.
+    fn resolve_encoding(&mut self) {
         if self.decoder.is_none() && self.detect.is_none() && self.detect_charset && !self.plaintext {
             // The input ended while the `<meta>` scan waited: nothing declares an encoding if the
             // scan finds none in what there is (the detector decides, below).
@@ -1791,6 +1803,22 @@ impl DocumentParser {
         if self.decoder.is_none() {
             self.start_decoder();
         }
+    }
+
+    /// Flushes buffered bytes and the decoder at end of input (call before
+    /// `end`; resume on `Script` as usual).
+    pub fn finish_bytes(&mut self) -> ParseStep {
+        if let Some(xml) = &mut self.xml {
+            if xml.load.is_none() && !self.ended {
+                let bytes = std::mem::take(&mut xml.bytes);
+                let charset = self.transport_charset.map(|e| e.name());
+                let load =
+                    crate::xml::Load::new(&mut self.dom.borrow_mut(), self.doc, &bytes, charset, &xml.content_type);
+                xml.load = Some(load);
+            }
+            return self.resume();
+        }
+        self.resolve_encoding();
         let buf = std::mem::take(&mut self.sniff);
         self.decode(&buf, true)
     }
