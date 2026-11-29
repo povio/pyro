@@ -142,9 +142,28 @@ struct State<'a> {
     /// Computed white-space of the element whose text is being written.
     white_space: WhiteSpace,
     transform: TextTransform,
+    /// `Selection.toString`: the part of each Text node a range selects. Text nodes in no entry
+    /// are outside the range (see [`Dom::rendered_range_text`]).
+    clip: Option<&'a rustc_hash::FxHashMap<NodeId, String>>,
+    /// `clip`: a node of the range has been met (a node outside it after that is after the range).
+    range_started: bool,
+    /// `clip`: the collapsible space `pre_w` owes belongs to a run that was written (not discarded).
+    pending_selected: bool,
+    /// `clip`: how many nodes of the range are still to be met; at 0 the range is over and
+    /// nothing after it writes (not even the line break an element after it would flush).
+    left: usize,
+    /// Run the white space collapsing of a text without writing it (text that is laid out but not
+    /// selectable keeps its effect on the spaces around it).
+    discard: bool,
 }
 
 impl State<'_> {
+    /// Whether what is written now is outside what the output may hold: text that is not
+    /// selected (`discard`), or anything before the range starts or after it ended.
+    fn muted(&self) -> bool {
+        self.discard || (self.clip.is_some() && (!self.range_started || self.left == 0))
+    }
+
     fn require_breaks(&mut self, n: u8) {
         if n > self.pending_breaks {
             self.pending_breaks = n;
@@ -155,7 +174,7 @@ impl State<'_> {
         if self.pending_breaks == 0 {
             return;
         }
-        if self.wrote_any {
+        if self.wrote_any && !self.muted() {
             for _ in 0..self.pending_breaks {
                 self.out.push('\n');
             }
@@ -371,9 +390,125 @@ impl Dom {
             trim_left: true,
             white_space: style.computed(self, el).map_or(WhiteSpace::Collapse, |c| c.white_space),
             transform: style.text_transform(self, el),
+            clip: None,
+            range_started: false,
+            pending_selected: false,
+            left: 0,
+            discard: false,
         };
         self.collect_inner_text(idx, &mut state);
         Ok(state.out)
+    }
+
+    /// `Selection.toString()`: the rendered text of the range whose Text nodes, with the part of each
+    /// the range selects, are `pieces` (all of them, whatever their rendering), as the text
+    /// iterator Chrome uses gives it: white space collapsed as laid out, a line break between
+    /// blocks, nothing for what is not rendered (`display: none`, `visibility: hidden`, the
+    /// contents `content-visibility` skips), for inert nodes, and for text `user-select: none`
+    /// makes unselectable. Text that is laid out but not selectable still collapses the white space
+    /// around it (`a <span user-select:none>b</span> c` reads "a  c", as Chrome's). `document` is the
+    /// range's root.
+    pub fn rendered_range_text(
+        &self, style: &StyleEngine, document: NodeId, pieces: &rustc_hash::FxHashMap<NodeId, String>,
+    ) -> DomResult<String> {
+        let Some(root) = self.document_element(document)? else { return Ok(String::new()) };
+        let idx = self.check(root)?;
+        let mut state = State {
+            detached: false,
+            hidden_text: false,
+            out: String::new(),
+            style,
+            pending_breaks: 0,
+            wrote_any: false,
+            pre_w: false,
+            trim_left: true,
+            white_space: style.computed(self, root).map_or(WhiteSpace::Collapse, |c| c.white_space),
+            transform: style.text_transform(self, root),
+            clip: Some(pieces),
+            range_started: false,
+            pending_selected: false,
+            left: pieces.len(),
+            discard: false,
+        };
+        self.collect_inner_text(idx, &mut state);
+        Ok(state.out)
+    }
+
+    /// A Text node met while collecting the text of a range (`State::clip`): `whole` is its data,
+    /// `clip` holds what the range selects of each node it touches.
+    fn write_range_text(&self, text: u32, whole: &str, state: &mut State<'_>, clip: &rustc_hash::FxHashMap<NodeId, String>) {
+        self.write_range_text_now(text, whole, state, clip);
+        // (Counted after it is written: its own leading line breaks are still the range's.)
+        if clip.contains_key(&self.id_of(text)) {
+            state.left = state.left.saturating_sub(1);
+        }
+    }
+
+    fn write_range_text_now(&self, text: u32, whole: &str, state: &mut State<'_>, clip: &rustc_hash::FxHashMap<NodeId, String>) {
+        let part = clip.get(&self.id_of(text));
+        if part.is_none() && state.range_started {
+            // After the range: nothing more is written.
+            return;
+        }
+        if part.is_some() {
+            state.range_started = true;
+        }
+        let parent = self.n(text).parent;
+        let selectable = part.is_some()
+            && !(parent != NIL && state.style.is_inert(self, self.id_of(parent)))
+            && !self.text_unselectable(state.style, text);
+        if let (Some(part), true) = (part, selectable) {
+            // The space an unselected run left pending is not this selection's.
+            if state.pre_w && !state.pending_selected {
+                state.pre_w = false;
+                state.trim_left = true;
+            }
+            // `text-transform: math-auto` maps a text node that is one character: a range that
+            // selects part of a longer node reads its characters as they are.
+            let math_partial = state.transform == TextTransform::MathAuto && part.len() != whole.len();
+            let transform = state.transform;
+            if math_partial {
+                state.transform = TextTransform::None;
+            }
+            write_text(part, state);
+            state.transform = transform;
+            state.pending_selected = true;
+            return;
+        }
+        // Laid out but not selected (before the range, inert, `user-select: none`): the space
+        // the previous selected run left pending renders before it, and it then collapses the
+        // white space of what follows as it does in the layout, but nothing of it is written.
+        if state.pre_w && state.pending_selected {
+            if state.pending_breaks == 0 {
+                state.out.push(' ');
+            }
+            state.pre_w = false;
+            state.trim_left = true;
+        }
+        let (wrote_any, breaks) = (state.wrote_any, state.pending_breaks);
+        state.discard = true;
+        write_text(whole, state);
+        state.discard = false;
+        state.wrote_any = wrote_any;
+        state.pending_breaks = breaks;
+        state.pending_selected = false;
+    }
+
+    /// Whether the text node `text` cannot be selected: the nearest element up the tree with a
+    /// `user-select` other than `auto` says `none` (`text`, `all` and `contain` select again).
+    fn text_unselectable(&self, style: &StyleEngine, text: u32) -> bool {
+        let mut cur = self.n(text).parent;
+        while cur != NIL && self.n(cur).is_element() {
+            match style.computed(self, self.id_of(cur)).map(|c| c.user_select) {
+                Some(crate::style::UserSelect::None) => return true,
+                Some(crate::style::UserSelect::Text | crate::style::UserSelect::All | crate::style::UserSelect::Contain) => {
+                    return false;
+                }
+                _ => {}
+            }
+            cur = self.n(cur).parent;
+        }
+        false
     }
 
     /// collectInnerText (Html.zig:746-810).
@@ -409,6 +544,9 @@ impl Dom {
 
         let mut c = self.n(idx).first_child;
         while c != NIL {
+            if state.clip.is_some() && state.range_started && state.left == 0 {
+                return;
+            }
             match &self.n(c).kind {
                 NodeKind::Element(ce) if closed_details => {
                     if !summary_seen && ce.is_html() && &*ce.name.local == "summary" {
@@ -418,7 +556,8 @@ impl Dom {
                 }
                 NodeKind::Text(_) if closed_details => {}
                 NodeKind::Element(ce) => {
-                    if ce.name.ns != ns!(svg) {
+                    // (Selected text in SVG, `<text>` and the like, is text of the range.)
+                    if ce.name.ns != ns!(svg) || state.clip.is_some() {
                         let tag: &str = &ce.name.local;
                         let keep = match child_filter {
                             ChildFilter::None => true,
@@ -430,13 +569,16 @@ impl Dom {
                         }
                     }
                 }
-                NodeKind::Text(s) => {
+                NodeKind::Text(s) | NodeKind::CData(s) if state.clip.is_some() || matches!(self.n(c).kind, NodeKind::Text(_)) => {
                     // Text directly inside <select>/<optgroup> is skipped, as
                     // is visibility:hidden text.
                     let skip =
                         child_filter != ChildFilter::None || text_hidden || (table_ctx && is_all_ascii_whitespace(s));
                     if !skip {
-                        write_text(s, state);
+                        match state.clip {
+                            Some(clip) => self.write_range_text(c, s, state, clip),
+                            None => write_text(s, state),
+                        }
                     }
                 }
                 _ => {}
@@ -472,12 +614,22 @@ impl Dom {
         let parent = self.n(idx).parent;
         let in_select = matches!(tag, "option" | "optgroup")
             && self.n(parent).element().is_some_and(|p| matches!(&*p.name.local, "select" | "optgroup"));
+        if let Some(clip) = state.clip {
+            // A `<br>` outside the range writes no line break.
+            if tag == "br" {
+                if !clip.contains_key(&id) {
+                    return;
+                }
+                state.range_started = true;
+            }
+        }
         if tag == "br" {
             state.flush_breaks();
             state.out.push('\n');
             state.wrote_any = true;
             state.pre_w = false;
             state.trim_left = true;
+            state.left = state.left.saturating_sub(usize::from(state.clip.is_some()));
             return;
         }
         let computed = if state.detached { None } else { state.style.computed(self, id) };
@@ -516,7 +668,11 @@ impl Dom {
                 state.flush_breaks();
             }
             if state.pre_w {
-                state.out.push(' ');
+                // (Selection text:) a space after a block boundary that is still pending (a replaced
+                // element does not flush the break) is at a line start, where it collapses away.
+                if !state.muted() && (state.clip.is_none() || state.pending_breaks == 0) {
+                    state.out.push(' ');
+                }
                 state.pre_w = false;
             }
             state.trim_left = true;
@@ -701,7 +857,9 @@ fn write_rendered_text(s: &str, state: &mut State<'_>) {
         for (i, line) in normalized.split('\n').enumerate() {
             if i > 0 {
                 state.flush_breaks();
-                state.out.push('\n');
+                if !state.discard {
+                    state.out.push('\n');
+                }
                 state.wrote_any = true;
                 state.pre_w = false;
                 state.trim_left = true;
@@ -718,12 +876,15 @@ fn write_rendered_text(s: &str, state: &mut State<'_>) {
         }
         state.flush_breaks();
         // A collapsible space from a previous run still renders before this one.
-        if state.pre_w {
+        if state.pre_w && !state.discard {
             state.out.push(' ');
         }
         // Preserve whitespace verbatim, normalising CR / CRLF to LF.
         let mut chars = s.chars().peekable();
         while let Some(ch) = chars.next() {
+            if state.discard {
+                continue;
+            }
             if ch == '\r' {
                 state.out.push('\n');
                 if chars.peek() == Some(&'\n') {
@@ -750,10 +911,14 @@ fn write_collapsed(s: &str, state: &mut State<'_>) {
     state.flush_breaks();
     // The pending space and this run's leading whitespace collapse into one.
     let trim_left = state.trim_left || state.pre_w;
-    if state.pre_w {
+    if state.pre_w && !state.discard {
         state.out.push(' ');
     }
-    state.pre_w = render_collapsed(s, trim_left, &mut state.out);
+    state.pre_w = if state.discard {
+        render_collapsed(s, trim_left, &mut String::new())
+    } else {
+        render_collapsed(s, trim_left, &mut state.out)
+    };
     state.wrote_any = true;
     state.trim_left = state.pre_w;
 }

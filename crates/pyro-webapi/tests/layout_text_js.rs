@@ -371,3 +371,28 @@ fn css_register_property_validates_and_supplies_initial_values() {
     );
     e.page.dispose();
 }
+
+#[test]
+fn selection_to_string_is_the_rendered_text_and_range_to_string_the_raw_one() {
+    let env = env("<body><div id=a>a<span style='user-select:none'>b</span>c</div>\
+        <div id=b>x<span style='display:none'>H</span>y<script>1</script>z</div>\
+        <div id=c><p>one</p><p>two</p></div><div id=d>a<br>b</div><div id=e>a   b\n  c</div></body>");
+    let read = |id: &str| eval(&env.main, &format!(r#"(() => {{
+        const root = document.getElementById({id:?});
+        const selection = getSelection();
+        selection.removeAllRanges();
+        const range = document.createRange();
+        range.selectNodeContents(root);
+        selection.addRange(range);
+        return JSON.stringify([selection.toString(), range.toString()]);
+    }})()"#));
+    // `user-select: none` text is not selected, but it is laid out.
+    assert_eq!(read("a"), r#"["ac","abc"]"#);
+    // Hidden elements and script source are not rendered text.
+    assert_eq!(read("b"), r#"["xyz","xHy1z"]"#);
+    // A paragraph ends in a blank line, a `<br>` in a line break.
+    assert_eq!(read("c"), r#"["one\n\ntwo","onetwo"]"#);
+    assert_eq!(read("d"), r#"["a\nb","ab"]"#);
+    // White space collapses in the rendered text only.
+    assert_eq!(read("e"), r#"["a b c","a   b\n  c"]"#);
+}
