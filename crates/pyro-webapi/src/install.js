@@ -674,6 +674,13 @@
       weakMapHas: (map, key) => apply(wmHas, map, [key]),
       symbolIterator, symbolToStringTag: toStringTag,
       mathTrunc: Math.trunc,
+      // The realm's global object (`globalThis` is a property the page can replace), its timer and Event, and EventTarget's
+      // dispatch, for a module that fires an event of its own in a task of the page's event loop (a function is undefined
+      // when the global had none at install: the module then falls back to the live one).
+      global: globalThis,
+      setTimeout: typeof setTimeout === 'function' ? setTimeout : undefined,
+      Event: typeof Event === 'function' ? Event : undefined,
+      dispatchEvent: typeof EventTarget === 'function' ? EventTarget.prototype.dispatchEvent : undefined,
     });
   })();
 

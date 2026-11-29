@@ -41,9 +41,15 @@ pub(crate) fn register(engine: &pyro_js::Engine) {
     engine.register::<TrustedValue>();
 }
 
+// What a Trusted* value is, and what a policy is, lives in hidden slots of the host object `makeValue` made (not in a
+// script collection the page can reach through `WeakMap.prototype.get`): a value of a kind has its text under the
+// kind's key, a policy its parser-options callback, its prototype for the options it makes and its `{name, options}`.
 const HTML_DATA: &str = "lpTrustedHTMLData";
+const SCRIPT_DATA: &str = "lpTrustedScriptData";
+const SCRIPT_URL_DATA: &str = "lpTrustedScriptURLData";
 const POLICY_CALLBACK: &str = "lpTrustedParserPolicy";
 const OPTIONS_PROTOTYPE: &str = "lpTrustedParserPrototype";
+const POLICY_DATA: &str = "lpTrustedPolicyData";
 
 fn wrap_value<'s>(s: &Scope<'s>, prototype: Value<'_>, slot: &'static str, value: Value<'_>) -> JsResult<Object<'s>> {
     let object = s.wrap::<TrustedValue>(None, None)?;
@@ -92,16 +98,47 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     let make_value = s.function("makeValue", |s, _this, a| {
         let key = match crate::util::dom_string(a.get(0))?.as_str() {
             "html" => HTML_DATA,
+            "script" => SCRIPT_DATA,
+            "scriptURL" => SCRIPT_URL_DATA,
             "policy" => POLICY_CALLBACK,
             _ => return Err(JsError::Type("Invalid Trusted Types value".into())),
         };
         let object = wrap_value(s, a.get(1), key, a.get(2))?;
         if key == POLICY_CALLBACK {
             s.set_hidden(object, OPTIONS_PROTOTYPE, a.get(3))?;
+            s.set_hidden(object, POLICY_DATA, a.get(4))?;
         }
         Ok(object.value())
     })?;
     natives.set_atom("makeValue", make_value.value())?;
+    // trustedText(kind, value) -> the text of a Trusted* value of that kind ("html", "script", "scriptURL"), else null.
+    let text_of = s.function("trustedText", |s, _this, a| {
+        let kind = match crate::util::dom_string(a.get(0))?.as_str() {
+            "html" => Kind::Html,
+            "script" => Kind::Script,
+            "scriptURL" => Kind::ScriptUrl,
+            _ => return Ok(s.null()),
+        };
+        Ok(match trusted_text(s, kind, a.get(1))? {
+            Some(text) => s.string(&text),
+            None => s.null(),
+        })
+    })?;
+    natives.set_atom("trustedText", text_of.value())?;
+    // policyData(policy) -> the `{name, options}` a policy was made with, undefined for anything else.
+    let policy_data = s.function("policyData", |s, _this, a| {
+        let Some(object) = a.get(0).as_object() else { return Ok(s.undefined()) };
+        Ok(s.get_hidden(object, POLICY_DATA)?.unwrap_or_else(|| s.undefined()))
+    })?;
+    natives.set_atom("policyData", policy_data.value())?;
+    // policyCreationBlocked(name, duplicate): CSP's "Should Trusted Type policy creation be blocked", with the
+    // violations it reports.
+    let creation = s.function("policyCreationBlocked", |s, _this, a| {
+        let name = crate::util::dom_string(a.get(0))?;
+        let Ok(page) = crate::target::page_of(s) else { return Ok(s.boolean(false)) };
+        Ok(s.boolean(policy_creation_blocked(s, &page, &name, a.get(1).to_bool())?))
+    })?;
+    natives.set_atom("policyCreationBlocked", creation.value())?;
     let create_options = s.function("createParserOptions", |s, _this, a| {
         let invalid_receiver = || JsError::Type("Expected a TrustedTypePolicy receiver".into());
         let policy = a.get(0).as_object().ok_or_else(invalid_receiver)?;
@@ -126,24 +163,9 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         wrap_parser_options(s, proto, options)
     })?;
     natives.set_atom("createParserOptions", create_options.value())?;
-    // The policies of the realm's document that have Trusted Types directives:
-    // [text, report-only, from a `<meta>`].
-    let policies = s.function("policies", |s, _this, _a| {
-        let mut entries = Vec::new();
-        if let Ok(page) = crate::target::page_of(s) {
-            let policies: Vec<pyro_dom::CspPolicy> = page.dom.borrow().trusted_types_policies(page.document()).to_vec();
-            for policy in policies {
-                entries.push(
-                    s.array(&[s.string(&policy.text), s.boolean(policy.report_only), s.boolean(policy.meta)])?.value(),
-                );
-            }
-        }
-        Ok(s.array(&entries)?.value())
-    })?;
-    natives.set_atom("policies", policies.value())?;
     // A violation's report delivery (csp_report), after its event: the violated policy's
     // `report-uri` (not a `<meta>` policy's) or `report-to`. Args: policy text, report-only,
-    // from a `<meta>`, directive, blocked, sample, document URL, referrer. Workers send none yet
+    // from a `<meta>`, directive, blocked, sample. Workers send none yet
     // (their report delivery belongs with the worker CSP hooks).
     let deliver = s.function("deliverReport", |s, _this, a| {
         if crate::worker_scope::is_worker(s) {
@@ -157,8 +179,8 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
                 effective_directive: text(3)?,
                 blocked: text(4)?,
                 sample: text(5)?,
-                url: text(6)?,
-                referrer: text(7)?,
+                // The document's own URL and referrer (left empty: `report_violation` takes them from the page), not
+                // what script reads from a document it can edit.
                 ..Default::default()
             };
             let targets = crate::csp_report::ReportTargets::from_policy(&violation.policy, a.get(2).to_bool());
@@ -167,16 +189,27 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         Ok(s.undefined())
     })?;
     natives.set_atom("deliverReport", deliver.value())?;
-    // eval and Function through the module's hooks (patched JSC 0035), and the document's
-    // enforcement for them.
-    let install = s.function("installCompileHooks", |s, _this, a| {
-        if let (Some(code_for_eval), Some(can_compile)) = (a.get(0).as_object(), a.get(1).as_object()) {
-            s.set_compile_strings_hooks(code_for_eval, can_compile);
-            if let Ok(page) = crate::target::page_of(s) {
-                let level = eval_level(&page);
-                page.tt_eval_level.set(level);
-                s.set_trusted_types_enforcement(level as i32);
-            }
+    // eval and Function through hooks made here (patched JSC 0035), and the document's enforcement for them: the
+    // verdict is computed natively ([`can_compile`]), the engine calls these functions, no script is involved.
+    let install = s.function("installCompileHooks", |s, _this, _a| {
+        let code_for_eval = s.function("codeForEval", |s, _this, a| {
+            Ok(match trusted_text(s, Kind::Script, a.get(0))? {
+                Some(text) => s.string(&text),
+                None => s.null(),
+            })
+        })?;
+        let can_compile_fn = s.function("canCompile", |s, _this, a| {
+            let kind = crate::util::dom_string(a.get(0))?;
+            let code = crate::util::dom_string(a.get(1))?;
+            let rest: Vec<Value<'_>> = a.iter().skip(2).collect();
+            let Ok(page) = crate::target::page_of(s) else { return Ok(s.boolean(true)) };
+            Ok(s.boolean(can_compile(s, &page, &kind, &code, &rest)?))
+        })?;
+        s.set_compile_strings_hooks(code_for_eval, can_compile_fn);
+        if let Ok(page) = crate::target::page_of(s) {
+            let level = eval_level(&page);
+            page.tt_eval_level.set(level);
+            s.set_trusted_types_enforcement(level as i32);
         }
         Ok(s.undefined())
     })?;
@@ -189,28 +222,6 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         Ok(s.boolean(is_event_handler_name(&name)))
     })?;
     natives.set_atom("isEventHandler", is_handler.value())?;
-    // ttLevel() -> Trusted Types' own eval level (the hooks also run for CSP's).
-    let tt = s.function("ttLevel", |s, _this, _a| {
-        let level = crate::target::page_of(s).map_or(0, |page| tt_level(&page));
-        Ok(s.number(f64::from(level)))
-    })?;
-    natives.set_atom("ttLevel", tt.value())?;
-    // cspEval(code) -> whether the realm's CSP lets `code` compile (`'unsafe-eval'`); a
-    // violation is reported otherwise, located at the script that called eval or Function.
-    // Asked after Trusted Types passed `code` (canCompile): with them enforced, CSP3
-    // `'trusted-types-eval'` lets it compile, as for a timer's string handler.
-    let csp_eval = s.function("cspEval", |s, _this, a| {
-        let code = crate::util::dom_string(a.get(0))?;
-        let allowed = crate::target::page_of(s).map_or(true, |page| {
-            if tt_level(&page) == 2 && crate::csp::trusted_types_eval_allows(&page) {
-                return true;
-            }
-            let location = if crate::csp::has_policies(&page) { crate::csp::SourceLocation::running(s) } else { None };
-            crate::csp::eval_allowed_at(&page, &code, location.as_ref())
-        });
-        Ok(s.boolean(allowed))
-    })?;
-    natives.set_atom("cspEval", csp_eval.value())?;
     // sourceLocation() -> [sourceFile, lineNumber, columnNumber] of the page script on the
     // stack (the file stripped for reports), or null when there is none: a Trusted Types
     // violation's location, read when it happens.
@@ -236,12 +247,7 @@ fn tt_level(page: &PageDom) -> u8 {
     let dom = page.dom.borrow();
     let mut level = 0;
     for policy in dom.trusted_types_policies(page.document()) {
-        let requires = policy.text.split(';').any(|directive| {
-            let mut tokens = directive.split_ascii_whitespace();
-            tokens.next().is_some_and(|d| d.eq_ignore_ascii_case("require-trusted-types-for"))
-                && tokens.any(|v| v == "'script'")
-        });
-        if requires {
+        if requires_script(&policy.text) {
             level = level.max(if policy.report_only { 1 } else { 2 });
         }
     }
@@ -298,13 +304,26 @@ pub(crate) fn requires_for_script(page: &PageDom) -> bool {
 /// adopted element changed).
 pub(crate) fn requires_for_script_in(page: &PageDom, doc: pyro_dom::NodeId) -> bool {
     let dom = page.dom.borrow();
-    dom.trusted_types_policies(doc).iter().any(|policy| {
-        policy.text.split(';').any(|directive| {
-            let mut tokens = directive.split_ascii_whitespace();
-            tokens.next().is_some_and(|d| d.eq_ignore_ascii_case("require-trusted-types-for"))
-                && tokens.any(|v| v == "'script'")
-        })
-    })
+    dom.trusted_types_policies(doc).iter().any(|policy| requires_script(&policy.text))
+}
+
+/// The directives of one serialized policy, as the engine's CSP parser reads them (the first of a name wins).
+fn directives_of(text: &str) -> Vec<pyro_net::csp::Directive> {
+    use pyro_net::csp::{Disposition, Policy, PolicySource};
+    Policy::parse(text, PolicySource::Header, Disposition::Enforce).directives
+}
+
+/// Whether the policy `text` has `require-trusted-types-for 'script'` (the first directive of the name decides, as
+/// CSP parses a policy). No allocation: sinks ask this on every use.
+fn requires_script(text: &str) -> bool {
+    for directive in text.split(';') {
+        let mut tokens = directive.split(|c| matches!(c, '\t' | '\n' | '\x0c' | '\r' | ' ')).filter(|t| !t.is_empty());
+        let Some(name) = tokens.next() else { continue };
+        if name.eq_ignore_ascii_case("require-trusted-types-for") {
+            return tokens.any(|v| v == "'script'");
+        }
+    }
+    false
 }
 
 /// The script a `javascript:` URL runs (`source`: its percent-decoded script), through the
@@ -619,22 +638,18 @@ pub(crate) fn compliant_string_in(
     if !requires_for_script_in(page, doc) {
         return plain(value);
     }
-    let module = MODULE.module(s, page)?;
-    let (tag, method, name) = match kind {
-        Kind::Html => ("html", "createHTML", "TrustedHTML"),
-        Kind::Script => ("script", "createScript", "TrustedScript"),
-        Kind::ScriptUrl => ("scriptURL", "createScriptURL", "TrustedScriptURL"),
-    };
-    let call = |name: &str, args: &[Value<'_>]| -> JsResult<Value<'_>> {
-        let f = module.get(name)?.as_object().ok_or_else(|| JsError::Type("Trusted Types are unavailable".into()))?;
-        f.call(None, args)
-    };
-    let data = call("trustedData", &[s.string(tag), value])?;
-    if !data.is_null() {
-        return crate::util::dom_string(data);
+    // A Trusted* value of the kind is read natively from its host object's hidden slot.
+    if let Some(text) = trusted_text(s, kind, value)? {
+        return Ok(text);
     }
+    let (method, name) = match kind {
+        Kind::Html => ("createHTML", "TrustedHTML"),
+        Kind::Script => ("createScript", "TrustedScript"),
+        Kind::ScriptUrl => ("createScriptURL", "TrustedScriptURL"),
+    };
     let input = plain(value)?;
-    let result = call("defaultPolicyValue", &[s.string(method), s.string(&input), s.string(name), s.string(sink)])?;
+    // The default policy's callback is page code by design; whether its answer is one is decided here.
+    let result = call_default_policy(s, page, method, &input, name, sink)?;
     if result.is_null() || result.is_undefined() {
         // A violation, reported to every policy that requires Trusted Types; blocked when one
         // of them is enforced (report-only ones let the string through).
@@ -647,10 +662,163 @@ pub(crate) fn compliant_string_in(
     crate::util::dom_string(result)
 }
 
-/// Report an unvetted value to applicable CSP policies and return whether any blocks it.
-pub(crate) fn sink_violation(s: &Scope<'_>, page: &Rc<PageDom>, sink: &str, input: &str) -> JsResult<bool> {
+fn unavailable() -> JsError {
+    JsError::Type("Trusted Types are unavailable".into())
+}
+
+/// The text of the Trusted* value `value` of `kind`: what its host object's hidden slot holds, `None` for
+/// anything that is not one (a string, an object the page made, a value of another kind).
+pub(crate) fn trusted_text(s: &Scope<'_>, kind: Kind, value: Value<'_>) -> JsResult<Option<String>> {
+    let Some(object) = value.as_object() else { return Ok(None) };
+    let key = match kind {
+        Kind::Html => HTML_DATA,
+        Kind::Script => SCRIPT_DATA,
+        Kind::ScriptUrl => SCRIPT_URL_DATA,
+    };
+    match s.get_hidden(object, key)? {
+        Some(text) if text.as_string().is_some() => Ok(Some(crate::util::dom_string(text)?)),
+        _ => Ok(None),
+    }
+}
+
+/// The default policy's value for a sink ("get Trusted Type compliant string"): undefined without a default
+/// policy, null when it has no such callback, else what the callback returned.
+fn call_default_policy<'s>(
+    s: &Scope<'s>,
+    page: &Rc<PageDom>,
+    method: &str,
+    input: &str,
+    name: &str,
+    sink: &str,
+) -> JsResult<Value<'s>> {
     let module = MODULE.module(s, page)?;
-    let report = module.get("sinkViolation")?.as_object()
-        .ok_or_else(|| JsError::Type("Trusted Types are unavailable".into()))?;
-    Ok(report.call(None, &[s.string(sink), s.string(input)])?.to_bool())
+    let call = module.get("callDefaultPolicy")?.as_object().ok_or_else(unavailable)?;
+    call.call(None, &[s.string(method), s.string(input), s.string(name), s.string(sink)])
+}
+
+/// The policies of the realm's document that have Trusted Types directives (cloned: script may run while they are used).
+fn policies_of(page: &PageDom) -> Vec<pyro_dom::CspPolicy> {
+    page.dom.borrow().trusted_types_policies(page.document()).to_vec()
+}
+
+/// The first 40 UTF-16 code units of `text`, as a violation's sample is clipped.
+fn clipped(text: &str) -> String {
+    let units: Vec<u16> = text.encode_utf16().take(40).collect();
+    String::from_utf16_lossy(&units)
+}
+
+/// Fires and delivers one violation of `policy` (trusted_types.js `report`: the event and the report in a task).
+fn report(
+    s: &Scope<'_>,
+    page: &Rc<PageDom>,
+    policy: &pyro_dom::CspPolicy,
+    directive: &str,
+    blocked: &str,
+    sample: &str,
+) -> JsResult<()> {
+    let module = MODULE.module(s, page)?;
+    let report = module.get("reportViolation")?.as_object().ok_or_else(unavailable)?;
+    // The verdict never depends on the report: an exception from it (a listener, a patched getter) is the page's own
+    // to see as an error report, not a way to turn a block into an allow.
+    if let Err(e) = report.call(
+        None,
+        &[
+            s.string(&policy.text),
+            s.boolean(policy.report_only),
+            s.boolean(policy.meta),
+            s.string(directive),
+            s.string(blocked),
+            s.string(sample),
+        ],
+    ) {
+        if matches!(e, JsError::Terminated | JsError::ContextDestroyed) {
+            return Err(e);
+        }
+        s.report_exception(&e);
+    }
+    Ok(())
+}
+
+/// CSP "Should Trusted Type policy creation be blocked by Content Security Policy?": each policy's `trusted-types`
+/// directive must list `name` (or `*`) and, for a name already created, `'allow-duplicates'`. A violation is
+/// reported to every policy it violates; whether an enforced one blocks.
+fn policy_creation_blocked(s: &Scope<'_>, page: &Rc<PageDom>, name: &str, duplicate: bool) -> JsResult<bool> {
+    let mut blocked = false;
+    for policy in policies_of(page) {
+        let directives = directives_of(&policy.text);
+        let Some(directive) = directives.iter().find(|d| d.name == "trusted-types") else { continue };
+        let allows_duplicates = directive.value.iter().any(|v| v.eq_ignore_ascii_case("'allow-duplicates'"));
+        let names_it = directive.value.iter().any(|v| v == "*" || v == name);
+        if (duplicate && !allows_duplicates) || !names_it {
+            report(s, page, &policy, "trusted-types", "trusted-types-policy", &clipped(name))?;
+            if !policy.report_only {
+                blocked = true;
+            }
+        }
+    }
+    Ok(blocked)
+}
+
+/// HostEnsureCanCompileStrings, as the engine's hooks call it for `kind` "Function" (with the constructor's
+/// arguments `rest`), "eval" or "indirect-eval": Trusted Types first (when its policies ask for it), then CSP's
+/// `'unsafe-eval'` (which reports its violation).
+fn can_compile(s: &Scope<'_>, page: &Rc<PageDom>, kind: &str, code: &str, rest: &[Value<'_>]) -> JsResult<bool> {
+    if tt_level(page) > 0 && !trusted_types_can_compile(s, page, kind, code, rest)? {
+        return Ok(false);
+    }
+    // A violation is reported otherwise, located at the script that called eval or Function. Asked after Trusted
+    // Types passed `code`: with them enforced, CSP3 `'trusted-types-eval'` lets it compile, as for a timer's string handler.
+    if tt_level(page) == 2 && crate::csp::trusted_types_eval_allows(page) {
+        return Ok(true);
+    }
+    let location = if crate::csp::has_policies(page) { crate::csp::SourceLocation::running(s) } else { None };
+    Ok(crate::csp::eval_allowed_at(page, code, location.as_ref()))
+}
+
+/// Trusted Types' HostEnsureCanCompileStrings: a Function made of TrustedScripts only passes; else the default
+/// policy's createScript must give the code back unchanged, or the violation is reported (and blocks under an
+/// enforced policy).
+fn trusted_types_can_compile(
+    s: &Scope<'_>,
+    page: &Rc<PageDom>,
+    kind: &str,
+    code: &str,
+    rest: &[Value<'_>],
+) -> JsResult<bool> {
+    let sink = if kind == "Function" { "Function" } else { "eval" };
+    if kind == "Function" && !rest.is_empty() {
+        let mut all_trusted = true;
+        for argument in rest {
+            if trusted_text(s, Kind::Script, *argument)?.is_none() {
+                all_trusted = false;
+                break;
+            }
+        }
+        if all_trusted {
+            return Ok(true);
+        }
+    }
+    let value = call_default_policy(s, page, "createScript", code, "TrustedScript", sink)?;
+    if value.is_null() || value.is_undefined() {
+        return Ok(!sink_violation(s, page, sink, code)?);
+    }
+    Ok(crate::util::dom_string(value)? == code)
+}
+
+/// Report an unvetted value to applicable CSP policies and return whether any blocks it ("Should sink type
+/// mismatch violation be blocked by Content Security Policy?"): every policy with `require-trusted-types-for
+/// 'script'` gets the violation; an enforced one blocks.
+pub(crate) fn sink_violation(s: &Scope<'_>, page: &Rc<PageDom>, sink: &str, input: &str) -> JsResult<bool> {
+    let mut enforced = false;
+    for policy in policies_of(page) {
+        if !requires_script(&policy.text) {
+            continue;
+        }
+        let sample = format!("{sink}|{}", clipped(input));
+        report(s, page, &policy, "require-trusted-types-for", "trusted-types-sink", &sample)?;
+        if !policy.report_only {
+            enforced = true;
+        }
+    }
+    Ok(enforced)
 }
