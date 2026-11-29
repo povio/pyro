@@ -717,9 +717,11 @@
           if (m) {
             // Indexed by payload type ('*' for all) so that attaching them to codecs is one pass.
             if (!cur.fbBy) cur.fbBy = new Map();
+            // At most MAX_PER_SECTION feedback types per payload type, like every other per-section list; the
+            // rest is ignored (an SDP with more is not an error, nothing real lists that many).
             const l = cur.fbBy.get(m[1]);
-            if (l) l.push(m[2]);
-            else cur.fbBy.set(m[1], [m[2]]);
+            if (!l) cur.fbBy.set(m[1], [m[2]]);
+            else if (l.length < MAX_PER_SECTION) l.push(m[2]);
           }
           break;
         }
@@ -757,9 +759,11 @@
       const all = m.fbBy && m.fbBy.get('*');
       for (const c of m.codecs) {
         if (m.fmtps && m.fmtps.has(String(c.pt))) c.fmtp = m.fmtps.get(String(c.pt));
-        if (all) c.fb.push(...all);
+        // `*` applies to every codec: the per-codec total stays under the cap too, or 128 codecs x the `*` lines
+        // would multiply (the work is bounded by codecs x MAX_PER_SECTION).
+        if (all) for (const x of all) { if (c.fb.length < MAX_PER_SECTION) c.fb.push(x); }
         const own = m.fbBy && m.fbBy.get(String(c.pt));
-        if (own) c.fb.push(...own);
+        if (own) for (const x of own) { if (c.fb.length < MAX_PER_SECTION) c.fb.push(x); }
       }
     }
     return { session, sections, type };
