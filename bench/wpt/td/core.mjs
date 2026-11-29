@@ -396,6 +396,8 @@ export const commands = {
   async set_permission(ctx, c) {
     await ctx.off();
     // Browser.setPermission on the page's session applies to the page's browser context.
-    await (await ctx.session()).send('Browser.setPermission', { permission: c.descriptor, setting: c.state, origin: c.origin });
+    // `topLevel`: the command's context is the page's top-level document, not the calling frame (td vendor `set_test_context`).
+    const origin = c.topLevel ? new URL(ctx.page.url()).origin : c.origin;
+    await (await ctx.session()).send('Browser.setPermission', { permission: c.descriptor, setting: c.state, origin });
   },
 };
