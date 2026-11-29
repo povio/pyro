@@ -49,3 +49,15 @@ fn other_instructions_and_places_are_not_stylesheet_owners() {
     assert!(html.take_resource_events().is_empty());
     assert!(html.pi_stylesheet(pi).is_none());
 }
+
+#[test]
+fn inert_documents_make_no_stylesheet_requests() {
+    // DOMParser and XHR `responseXML` documents are parsed without insertion steps: the PI in them
+    // reports nothing for a loader to fetch (and the loader drops the events of a document that
+    // has no frame, which a script-inserted PI in one would raise).
+    let mut dom = Dom::new();
+    dom.set_resource_tracking(true);
+    let doc = pyro_dom::xml::parse_document(&mut dom, "http://t/x", "<?xml-stylesheet href=\"a.css\"?><r/>", "text/xml");
+    assert!(dom.take_resource_events().is_empty(), "parsed");
+    assert!(dom.pi_stylesheet(dom.first_child(doc).unwrap().unwrap()).is_some(), "it is an owner when the loader looks");
+}

@@ -1269,6 +1269,9 @@ pub fn parse_document(dom: &mut Dom, url: &str, source: &str, content_type: &str
     document
 }
 
+/// The longest `xml-stylesheet` instruction data that links a sheet.
+pub const MAX_PI_STYLESHEET_BYTES: usize = 4096;
+
 /// What an `<?xml-stylesheet ...?>` processing instruction says about its style sheet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PiStylesheet {
@@ -1294,6 +1297,11 @@ impl Dom {
             return None;
         }
         let NodeKind::ProcessingInstruction(pi) = &self.n(i).kind else { return None };
+        // Page data, parsed on every sheet check and render snapshot: a real link is a few
+        // hundred bytes, so a longer one is no link (and costs nothing to look at).
+        if pi.data.len() > MAX_PI_STYLESHEET_BYTES {
+            return None;
+        }
         let attributes = crate::node::parse_pi_attributes(&pi.data)?;
         let get = |name: &str| attributes.iter().find(|(key, _)| key == name).map(|(_, value)| value.as_str());
         let href = get("href").filter(|href| !href.is_empty() && !href.starts_with('#'))?;
@@ -1521,6 +1529,28 @@ mod fragment_tests {
         assert!(!kind(r#"href="a" type="text/xsl""#));
         assert!(!kind(r##"href="#embedded""##));
         assert!(!kind(r#"type="text/css""#));
+    }
+
+    #[test]
+    fn xml_stylesheet_data_is_bounded_before_it_is_parsed() {
+        // A page's data: 1 MiB of `&` must not be looked at (it was quadratic: each `&` searched
+        // the rest for a `;`), and a link is a few hundred bytes.
+        let mut dom = Dom::new();
+        let doc = parse_document(&mut dom, "about:blank", "<r/>", "text/xml");
+        let root = dom.document_element(doc).unwrap().unwrap();
+        let pi = dom.create_processing_instruction(doc, "xml-stylesheet", &format!("href=\"a\" x=\"{}\"", "&".repeat(1 << 20))).unwrap();
+        dom.insert_before(doc, pi, Some(root)).unwrap();
+        assert!(dom.pi_stylesheet(pi).is_none());
+        let at_limit = format!("href=\"a\" x=\"{}\"", "y".repeat(MAX_PI_STYLESHEET_BYTES - 20));
+        assert!(at_limit.len() <= MAX_PI_STYLESHEET_BYTES);
+        dom.set_char_data(pi, &at_limit).unwrap();
+        assert!(dom.pi_stylesheet(pi).is_some());
+        // Under the limit: references decode as before, the first of a duplicate name wins, and
+        // many distinct names are all kept.
+        let attrs: String = (0..400).map(|i| format!(" n{i}=\"&&&&&\"")).collect();
+        assert_eq!(crate::node::parse_pi_attributes(&attrs).unwrap().len(), 400);
+        let parsed = crate::node::parse_pi_attributes("href=\"a\" b=\"&amp;&#65;&#x42;&;&bogus;\" b=\"dup\"").unwrap();
+        assert_eq!(parsed, [("href".to_owned(), "a".to_owned()), ("b".to_owned(), "&AB&;&bogus;".to_owned())]);
     }
 }
 

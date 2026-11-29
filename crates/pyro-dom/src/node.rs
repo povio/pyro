@@ -197,6 +197,8 @@ pub struct PiData {
 /// Parse ProcessingInstruction pseudo-attributes for both DOM access and HTML content patching.
 pub fn parse_pi_attributes(data: &str) -> Option<Vec<(String, String)>> {
     let mut out: Vec<(String, String)> = Vec::new();
+    // Names seen, for the duplicate check: a scan of `out` is quadratic in their number.
+    let mut seen: rustc_hash::FxHashSet<&str> = rustc_hash::FxHashSet::default();
     let mut rest = data.trim_start_matches(|c: char| c.is_ascii_whitespace());
     while !rest.is_empty() {
         let end = rest.find(|c: char| c.is_ascii_whitespace() || matches!(c, '=' | '>' | '/'))?;
@@ -209,7 +211,7 @@ pub fn parse_pi_attributes(data: &str) -> Option<Vec<(String, String)>> {
         let quote = tail.chars().next().filter(|c| matches!(c, '"' | '\''))?;
         let close = tail[1..].find(quote)? + 1;
         let value = decode_char_refs(&tail[1..close]);
-        if !out.iter().any(|(k, _)| k == name) {
+        if seen.insert(name) {
             out.push((name.to_owned(), value));
         }
         rest = &tail[close + 1..];
@@ -229,7 +231,9 @@ fn decode_char_refs(s: &str) -> String {
     while let Some(i) = rest.find('&') {
         out.push_str(&rest[..i]);
         rest = &rest[i..];
-        let Some(semi) = rest.find(';').filter(|&j| j <= 10) else {
+        // The longest reference this decodes is 11 bytes (`&#x10FFFF;` is 10): searching the whole
+        // remainder for each `&` made a run of them quadratic (a page can hand this 8 MiB).
+        let Some(semi) = rest.as_bytes().iter().take(11).position(|&b| b == b';') else {
             out.push('&');
             rest = &rest[1..];
             continue;
