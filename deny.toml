@@ -21,6 +21,13 @@ ignore = [
     # RUSTSEC-2024-0436: `paste` 1.0.15 is unmaintained (archived, no vulnerability). Pulled in by rav1d 1.1.0 (the AV1
     # decoder of pyro-media); a macro-only crate with no runtime code. Tolerated until rav1d drops it.
     { id = "RUSTSEC-2024-0436", reason = "paste unmaintained, macro-only, via rav1d (pyro-media AV1 decoder)" },
+    # RUSTSEC-2026-0620: AVX-512 backend bug in curve25519-dalek (x86_64). 4.1.3 compiles that backend only under
+    # cfg(nightly) (its build.rs:40-44, src/backend/vector/mod.rs:19), which build.rs sets only for a nightly rustc;
+    # every Pyro build uses stable (scripts/ci/check-stable-toolchain.sh fails this workflow if that changes). The
+    # advisory itself lists "compile on stable" as the workaround for 4.0.0-4.1.3. Fix is curve25519-dalek >= 5.1.0,
+    # which needs ed25519-dalek 3 / x25519-dalek 3 (both ^4 today).
+    # Review: when pyro-webapi moves to ed25519-dalek/x25519-dalek 3.x, or on 2027-03-01, or if any build uses nightly.
+    { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend is cfg(nightly)-only in curve25519-dalek 4.1.3; all Pyro builds use stable; fix needs ed25519-dalek/x25519-dalek 3.x" },
 ]
 
 [licenses]
