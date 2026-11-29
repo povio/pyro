@@ -189,6 +189,11 @@ const NAVIGATION_API_SKIP = [
   ['navigation-api/per-entry-events/dispose-for-navigation-in-sibling-detach-frame.html', NAV_DETACH],
 ].map(([path, why]) => ({ path, why }));
 TESTHARNESS_SKIP.push(...NAVIGATION_API_SKIP);
+//   html/semantics/embedded-content/the-img-element/: not stable on the Linux runners. Its subtest "invalid URL"
+//     (`img.src = "http://"`, then onerror) failed in one of the two CI runs of the pull request that added the
+//     directory (46320742768 failed, 46322202778 passed; the page takes the whole 10 s there, 3 s on macOS where it
+//     passed 20 of 20), so the row is left out rather than recorded either way. Remove with the cause.
+TESTHARNESS_SKIP.push({ path: 'html/semantics/embedded-content/the-img-element/img.complete.html', why: 'img.complete.html: "invalid URL" is flaky on the Linux runners (1 of 2 runs)' });
 //   html/semantics/embedded-content/the-iframe-element/: waits for a sandboxed frame's video to fire `play` (autoplay).
 TESTHARNESS_SKIP.push({ path: 'html/semantics/embedded-content/the-iframe-element/sandbox_002.htm', why: 'needs media playback (autoplay play event)' });
 //   html/semantics/links/, html/semantics/document-metadata/ (lane F3a): downloads (each waits out its subtest

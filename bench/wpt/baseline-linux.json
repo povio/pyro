@@ -5095,7 +5095,6 @@
   "html/semantics/embedded-content/the-img-element/img-src-encoding-parse.html": {"status":"complete","ms":10,"n":1,"fail":[],"h":"275b6f8c"},
   "html/semantics/embedded-content/the-img-element/img-src-in-synthetic-document.html": {"status":"complete","ms":10,"n":1,"fail":[],"h":"848db844"},
   "html/semantics/embedded-content/the-img-element/img.complete-2.html": {"status":"complete","ms":10,"n":2,"fail":[],"h":"42f78122"},
-  "html/semantics/embedded-content/the-img-element/img.complete.html": {"status":"complete","ms":10000,"n":19,"fail":["invalid URL"],"h":"98129e85"},
   "html/semantics/embedded-content/the-img-element/invalid-src.html": {"status":"complete","ms":10,"n":2,"fail":[],"h":"c83a3b7c"},
   "html/semantics/embedded-content/the-img-element/invisible-image.html": {"status":"complete","ms":10,"n":1,"fail":[],"h":"e3a30e25"},
   "html/semantics/embedded-content/the-img-element/move-element-and-scroll.html": {"status":"complete","ms":1000,"n":1,"fail":[],"h":"c814cf4c"},
