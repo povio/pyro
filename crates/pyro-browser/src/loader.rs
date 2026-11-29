@@ -3813,7 +3813,7 @@ impl Browser {
             // expose its cross-origin redirects, whatever they opted in to: the timing would cross
             // the group (WPT navigation-timing/response-start-after-coop-bcg-switch).
             if page.child.is_none() && !resource.coop.is_empty() {
-                let switched = self.page(page.page).is_some_and(|p| p.frames.coop_requires_switch(&resource.coop));
+                let switched = self.page(page.page).is_some_and(|p| p.frames.coop_requires_switch(&resource.coop, p.frames.coop_initial_blank_now()));
                 if let Some(response) = incoming.as_mut().filter(|_| switched).and_then(|f| f.response.as_mut()) {
                     response.redirects_exposed = false;
                 }
