@@ -2043,3 +2043,31 @@ fn the_frames_origin_string_and_a_targets_origin_compare_as_parsed_tuples() {
     assert!(!crate::nav::realm_origin_is("null", &url::Url::parse("http://a.test/").unwrap()));
     assert!(!crate::nav::realm_origin_is("", &url::Url::parse("http://a.test/").unwrap()));
 }
+
+/// What a traversal inside the document may show: the URLs a same-document change may take, and
+/// either side of the about:blank rename `document.open()` and iframe attribute processing make.
+#[test]
+fn a_traversal_only_shows_urls_the_document_could_have_taken() {
+    let mut t = BrowserThread::new().unwrap();
+    let loader = Rc::new(StaticLoader::default());
+    loader.insert("http://site.test/app", "text/html", "<p>app</p>", Duration::ZERO);
+    t.browser.set_loader(Some(loader));
+    let page = t.browser.create_page().unwrap();
+    goto(&mut t, page, "http://site.test/app");
+    let nav = t.browser.page(page).unwrap().nav.clone();
+    for url in ["http://site.test/app", "http://site.test/a?q=1#f", "http://site.test:80/b", "about:blank", "about:blank#x"] {
+        assert!(nav.traversal_url_allowed(url), "{url}");
+    }
+    for url in [
+        "http://victim.test/forged",
+        "https://site.test/app",
+        "http://site.test:81/app",
+        "http://user@site.test/app",
+        "data:text/html,x",
+        "blob:http://site.test/uuid",
+        "not a url",
+        "",
+    ] {
+        assert!(!nav.traversal_url_allowed(url), "{url}");
+    }
+}

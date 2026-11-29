@@ -1028,6 +1028,20 @@ impl PageNav {
         }
     }
 
+    /// Whether a traversal inside the document may show `entry_url`: the URL passes the same
+    /// predicate as any same-document URL change ([`same_document_url_allowed`] against the
+    /// document's URL now, with the origin the document was created with). `document.open()` and the
+    /// initial about:blank rename change the URL between about:blank and the opener's URL, so an
+    /// entry on either side of such a rename (an about:blank one, or the document's current URL
+    /// being one) needs the origin only.
+    pub(crate) fn traversal_url_allowed(&self, entry_url: &str) -> bool {
+        let (Ok(document), Ok(entry)) = (Url::parse(&self.url()), Url::parse(entry_url)) else { return false };
+        self.origin_allows(&entry)
+            && (same_document_url_allowed(&document, &entry)
+                || crate::matches_about_blank(entry_url)
+                || crate::matches_about_blank(document.as_str()))
+    }
+
     /// An http(s) URL is only ever the URL of a document whose origin it is: compared with the
     /// origin the document was created with (`Frame::origin`, kept by the realm), which no
     /// same-document navigation changes. A document with an opaque origin (a sandbox, a `data:`
@@ -2148,10 +2162,10 @@ fn apply_traversal(
             _ => {}
         }
     }
-    // A traversal inside the document only ever shows URLs of the document's own origin: the
+    // A traversal inside the document only ever shows URLs the document could have taken: the
     // entries were made by same-document navigations that checked it; checked again here, and
-    // refused (an entry can predate a `document.open()` rename of the document's URL).
-    if entry.doc == current_doc && !Url::parse(&entry.url).is_ok_and(|url| nav.origin_allows(&url)) {
+    // refused.
+    if entry.doc == current_doc && !nav.traversal_url_allowed(&entry.url) {
         return false;
     }
     nav.persist_scroll();

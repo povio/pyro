@@ -24,6 +24,16 @@ fn load_html(html: &str) -> (BrowserThread, PageId, Rc<StaticLoader>) {
     let loader = Rc::new(StaticLoader::default());
     loader.insert("http://site.test/app", "text/html", html, Duration::ZERO);
     loader.insert("http://site.test/x", "text/plain", "same-origin", Duration::ZERO);
+    loader.insert("http://site.test/inner", "text/html", "<p>inner</p>", Duration::ZERO);
+    loader.insert(
+        "http://site.test/sb",
+        "text/html",
+        "<script>const r = []; \
+         for (const u of ['/p', 'http://victim.test/p', 'http://u@site.test/p', 'http://site.test:9/p', 'https://site.test/p']) { \
+           try { history.pushState(null, '', u); r.push(location.pathname); } catch (e) { r.push(e.name); } } \
+         parent.postMessage(r.join(), '*');</script>",
+        Duration::ZERO,
+    );
     loader.insert("http://victim.test/x", "text/plain", "victim", Duration::ZERO);
     loader.insert("http://victim.test/forged", "text/html", "<p>victim</p>", Duration::ZERO);
     t.browser.set_loader(Some(loader.clone()));
@@ -359,4 +369,52 @@ fn a_child_that_inherited_the_parents_origin_keeps_it_through_history_changes() 
         for (const u of ['/p', 'http://victim.test/p']) { try { w2.history.pushState(null, '', u); r2.push(w2.location.href); } catch (e) { r2.push(e.name); } } \
         r2.join()";
     assert_eq!(eval(&t, page, opened), "http://site.test/app,http://site.test/p,SecurityError");
+}
+
+#[test]
+fn a_sandboxed_document_keeps_to_its_own_url_components() {
+    // A sandboxed document without allow-same-origin has an opaque origin, so only the document's
+    // own URL pins what it may take: its own origin's paths, nothing with another host, port,
+    // scheme or credentials.
+    let (mut t, page, _loader) = load_html(
+        "<body><script>window.seen = []; addEventListener('message', (e) => seen.push(e.data));</script>\
+         <iframe id=s sandbox=allow-scripts src='http://site.test/sb'></iframe></body>",
+    );
+    settle(&mut t);
+    assert_eq!(eval(&t, page, "seen.join('|')"), "/p,SecurityError,SecurityError,SecurityError,SecurityError");
+}
+
+#[test]
+fn a_parent_that_replaced_the_childs_url_getters_cannot_make_the_child_intercept_cross_origin() {
+    // The attack runs from the other realm: the parent rewrites the child's `URL` and drives its
+    // `navigation`, with listeners of its own.
+    let (mut t, page, loader) = load_html("<body><iframe id=c src='http://site.test/inner'></iframe><script>window.seen = [];</script></body>");
+    settle(&mut t);
+    eval(
+        &t,
+        page,
+        "const w = c.contentWindow; \
+         for (const k of ['origin', 'protocol']) Object.defineProperty(w.URL.prototype, k, { get() { return k === 'origin' ? 'http://x' : 'http:'; }, configurable: true }); \
+         w.navigation.addEventListener('navigate', (e) => { seen.push('ci:' + e.canIntercept); \
+           try { e.intercept({ handler() {} }); seen.push('intercepted'); } catch (x) { seen.push(x.name); } e.preventDefault(); }, { once: true }); \
+         w.navigation.navigate('http://victim.test/forged').finished.catch(() => {});",
+    );
+    settle(&mut t);
+    assert_eq!(eval(&t, page, "seen.join()"), "ci:false,SecurityError");
+    assert_eq!(eval(&t, page, "c.contentWindow.location.href"), "http://site.test/inner");
+    // And with the child's own record of the event forged, the commit is refused natively.
+    eval(
+        &t,
+        page,
+        "seen = []; const w2 = c.contentWindow; const realGet = w2.WeakMap.prototype.get; \
+         w2.WeakMap.prototype.get = function (k) { const v = realGet.call(this, k); \
+           return (v && typeof v === 'object' && 'canIntercept' in v && 'trusted' in v) \
+             ? new w2.Proxy(v, { get(t, p) { return p === 'canIntercept' ? true : t[p]; } }) : v; }; \
+         w2.navigation.addEventListener('navigate', (e) => { try { e.intercept({ handler() {} }); seen.push('intercepted'); } catch (x) { seen.push(x.name); } }, { once: true }); \
+         w2.navigation.navigate('http://victim.test/forged').committed.catch((x) => seen.push(x.name));",
+    );
+    settle(&mut t);
+    assert_eq!(eval(&t, page, "seen.join()"), "intercepted,SecurityError");
+    assert_eq!(eval(&t, page, "c.contentWindow.location.href"), "http://site.test/inner");
+    assert!(loader.log.borrow().is_empty(), "nothing was fetched: {:?}", loader.log.borrow());
 }
