@@ -192,6 +192,15 @@ fn start_server() -> Server {
                             &[("Content-Type", "application/json".into())],
                             b"{\"error\": {\"code\": 404}}",
                         ),
+                        // A media resource: its start sniffs as audio; a range into it is a 206 that does
+                        // not start at byte 0 and is not media by its own bytes.
+                        (_, "/orb-media") => {
+                            if hv("range").strip_prefix("bytes=").is_some_and(|r| !r.starts_with("0-")) {
+                                respond(&mut stream, "206 Partial Content", &[("Content-Range", "bytes 6-11/12".into())], b"middle")
+                            } else {
+                                respond(&mut stream, "200 OK", &[], b"ID3\x04\0\0middle")
+                            }
+                        }
                         (_, "/orb-js") => respond(
                             &mut stream,
                             "200 OK",
@@ -811,6 +820,45 @@ fn opaque_response_blocking() {
     assert!(head.is_none());
     let hits = s.log.lock().unwrap().iter().filter(|l| l.contains("/orb-html-cached")).count();
     assert_eq!(hits, 1, "the script request was answered from the cache, not the network");
+}
+/// The record of URLs that sniffed as media belongs to one client (one browser context): a
+/// media element's range request into a URL is let through as "subsequent" only where that same
+/// client saw the URL's start sniff as media. Another client's range request for the URL is an
+/// initial one, and a 206 that does not start at byte 0 is blocked.
+#[test]
+fn opaque_response_blocking_media_record_is_per_client() {
+    let s = start_server();
+    let media = |c: &NetClient, range: Option<&str>| {
+        let mut r = Request::get(url(&s, "/orb-media"), Destination::Video);
+        r.origin = Some("http://localhost:1".into());
+        r.mode = RequestMode::NoCors;
+        if let Some(range) = range {
+            r.headers.insert(header::RANGE, HeaderValue::from_str(range).unwrap());
+        }
+        collect(c, r)
+    };
+    let a = NetClient::new(NetConfig::default()).unwrap();
+    let b = NetClient::new(NetConfig::default()).unwrap();
+    // Before A saw the start, its own range request is an initial one too.
+    let (_, _, _, e) = media(&a, Some("bytes=6-"));
+    assert_eq!(e, Some(NetError::Blocked(pyro_net::orb::BLOCKED.into())));
+    let (_, head, body, e) = media(&a, None);
+    assert_eq!(e, None);
+    assert_eq!(head.expect("a response").status.as_u16(), 200);
+    assert_eq!(body, b"ID3\x04\0\0middle");
+    let (_, head, body, e) = media(&a, Some("bytes=6-"));
+    assert_eq!(e, None, "A's range request into the media it started");
+    assert_eq!(head.expect("a response").status.as_u16(), 206);
+    assert_eq!(body, b"middle");
+    // B never saw the start: what A played does not vouch for B's request.
+    let (_, head, body, e) = media(&b, Some("bytes=6-"));
+    assert_eq!(e, Some(NetError::Blocked(pyro_net::orb::BLOCKED.into())));
+    assert!(head.is_none() && body.is_empty());
+    // And still so with A gone and a new client made.
+    drop(a);
+    let c = NetClient::new(NetConfig::default()).unwrap();
+    let (_, _, _, e) = media(&c, Some("bytes=6-"));
+    assert_eq!(e, Some(NetError::Blocked(pyro_net::orb::BLOCKED.into())));
 }
 /// A no-cors `fetch()` of a trickled `text/plain` body gets its (opaque) response before the body
 /// ends, as in Chrome (it resolved after 10 ms where holding the head for a whole-body check took

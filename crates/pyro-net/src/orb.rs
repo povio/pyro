@@ -42,7 +42,7 @@
 //!
 //! A media element's later range request (`Range: bytes=N-`, N > 0) is not sniffed again (the
 //! bytes at an offset are not a container header) when the element's first request for that URL
-//! was let through as media ([`remember_media`]); a range request for a URL not known as media
+//! was let through as media ([`MediaSeen::remember`]); a range request for a URL not known as media
 //! is checked like a first one, which a seek in a response the server serves whole passes.
 
 use http::HeaderMap;
@@ -204,7 +204,7 @@ fn content_range_starts_at_zero(headers: &HeaderMap) -> bool {
 pub enum Decision {
     Allow,
     /// Allowed as a media element's first response, because it sniffed as audio or video: the
-    /// caller remembers the URL ([`remember_media`]) for the element's range requests.
+    /// caller remembers the URL ([`MediaSeen::remember`]) for the element's range requests.
     AllowMedia,
     Block,
 }
@@ -272,24 +272,29 @@ impl Gate {
 
 /// URLs whose first response sniffed as media, newest last: a media element's later range
 /// requests to one of them are "subsequent" (the draft asks for this to be verified by a
-/// trustworthy process; here by this process's own record, never by a request header alone).
-static MEDIA: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+/// trustworthy process; here by the network client's own record, never by a request header alone).
+/// One per network client, so per browser context, like its HTTP cache and cookie jar: what one
+/// context played says nothing about another context's request for the same URL.
+#[derive(Default)]
+pub struct MediaSeen(std::sync::Mutex<Vec<String>>);
 
-/// The most URLs kept by [`remember_media`].
+/// The most URLs kept by [`MediaSeen::remember`].
 const MEDIA_KEPT: usize = 64;
 
-pub fn remember_media(url: &str) {
-    let mut kept = MEDIA.lock().unwrap_or_else(|e| e.into_inner());
-    if !kept.iter().any(|u| u == url) {
-        if kept.len() >= MEDIA_KEPT {
-            kept.remove(0);
+impl MediaSeen {
+    pub fn remember(&self, url: &str) {
+        let mut kept = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !kept.iter().any(|u| u == url) {
+            if kept.len() >= MEDIA_KEPT {
+                kept.remove(0);
+            }
+            kept.push(url.to_owned());
         }
-        kept.push(url.to_owned());
     }
-}
 
-pub fn media_verified(url: &str) -> bool {
-    MEDIA.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|u| u == url)
+    pub fn verified(&self, url: &str) -> bool {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|u| u == url)
+    }
 }
 
 /// Leading whitespace and a UTF-8 byte order mark dropped.
