@@ -119,7 +119,13 @@ impl crate::document::BaseDocument {
             .as_element()
             .unwrap();
 
+        let rebuilds = self.stylist.num_rebuilds();
         let invalidations = self.stylist.flush(&guards);
+        // pyro: a rule `counter()` reads may have come, gone or moved between layers
+        // (`layout::counters::Lookup`): the walk's texts are made again.
+        if self.generated_counters && self.stylist.num_rebuilds() != rebuilds {
+            self.counters_dirty = true;
+        }
         invalidations.process_style(root, Some(&self.snapshots));
         let changed_rules = invalidations.cascade_data_difference.changed_position_try_names;
 

@@ -1441,7 +1441,7 @@ fn pe_content(
 ) -> Option<Vec<Piece>> {
     match doc.generated_text.get(&owner).and_then(|texts| texts[idx].as_ref()) {
         Some(pieces) => Some(pieces.clone()),
-        None => super::counters::plain_content(style, owner),
+        None => super::counters::plain_content(doc, style, owner),
     }
 }
 
@@ -1545,7 +1545,7 @@ pub(crate) fn flush_pseudo_elements(doc: &mut BaseDocument, node_id: NodeId) {
             if let Some(style) = doc.nodes[node_id].primary_styles().map(|style| style::servo_arc::Arc::clone(&*style)) {
                 let pieces = match doc.generated_text.get(&node_id).and_then(|texts| texts[1].as_ref()) {
                     Some(pieces) => Some(pieces.clone()),
-                    None => super::counters::plain_content(&style, origin),
+                    None => super::counters::plain_content(doc, &style, origin),
                 };
                 if sync_generated_children(doc, node_id, &style, pieces.as_deref().unwrap_or(&[])) {
                     doc.nodes[node_id].insert_damage(ALL_DAMAGE);
