@@ -3487,6 +3487,11 @@ impl PageDom {
             dom.watch_iframes(self.document()).expect("page document");
             self.connected_iframes.borrow_mut().clear();
         }
+        if seed && !self.is_disposed() && self.context_services.borrow().service_workers.has_registrations() {
+            if let Some(this) = self.this.upgrade() {
+                crate::service_worker::frame_hooked(&this);
+            }
+        }
     }
     pub fn hooks_secure_context(&self) -> Option<bool> {
         self.hooks().and_then(|h| h.is_secure_context())

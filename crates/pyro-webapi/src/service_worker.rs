@@ -70,7 +70,7 @@ use pyro_runtime::LoopHandle;
 use rustc_hash::FxHashMap;
 
 use crate::navigator_extras::{quote, ContextServices};
-use crate::page::PageDom;
+use crate::page::{FrameContainer, PageDom};
 use crate::service_worker_scope::{FetchJob, ServiceStart};
 use crate::structured_clone::WireMessage;
 use crate::window::WindowHost;
@@ -767,7 +767,17 @@ fn client_made(page: &Rc<PageDom>, reserved: Option<String>, created: Option<&py
         Some(url) => url.clone(),
         None => page.document_url_parsed()?,
     };
-    let origin = tuple_origin(&url)?;
+    // An about:srcdoc document has its creator's origin, and (HTML "initialize the Document's service
+    // worker client") its creator's active worker: its client is the parent's with the URL it has.
+    let mut inherited = None;
+    let origin = if is_srcdoc(&url) {
+        let FrameContainer::Frame(parent, _) = page.container() else { return None };
+        let creator = client_made(&parent, None, None)?;
+        inherited = creator.controller.borrow().clone().filter(|v| v.state.get() != State::Redundant);
+        creator.origin.clone()
+    } else {
+        tuple_origin(&url)?
+    };
     let client = Rc::new(ClientInner {
         id: reserved.unwrap_or_else(random_id),
         page: Rc::downgrade(page),
@@ -779,11 +789,42 @@ fn client_made(page: &Rc<PageDom>, reserved: Option<String>, created: Option<&py
         controller: RefCell::new(None),
     });
     *page.sw_client.borrow_mut() = Some(client.clone());
-    let context = page.context_services();
-    let mut clients = context.service_workers.clients.borrow_mut();
-    clients.retain(|c| c.strong_count() > 0);
-    clients.push(Rc::downgrade(&client));
+    {
+        let context = page.context_services();
+        let mut clients = context.service_workers.clients.borrow_mut();
+        clients.retain(|c| c.strong_count() > 0);
+        clients.push(Rc::downgrade(&client));
+    }
+    if inherited.is_some() {
+        set_controller(&client, inherited);
+    }
     Some(client)
+}
+
+fn is_srcdoc(url: &pyro_net::Url) -> bool {
+    url.scheme() == "about" && url.path() == "srcdoc"
+}
+
+/// The URL whose scheme and trustworthiness decide whether the document has a service worker
+/// container: its own, an about:srcdoc document's being its creator's.
+fn effective_url(page: &PageDom) -> Option<pyro_net::Url> {
+    let url = page.document_url_parsed()?;
+    if !is_srcdoc(&url) {
+        return Some(url);
+    }
+    match page.container() {
+        FrameContainer::Frame(parent, _) => effective_url(&parent),
+        _ => None,
+    }
+}
+
+/// A document whose frame is known (its hooks were just set): an about:srcdoc one becomes its
+/// creator's client at once, controlled by the creator's worker, so its first request already goes
+/// through it. One scheme test for any other document.
+pub(crate) fn frame_hooked(page: &Rc<PageDom>) {
+    if page.document_url_parsed().is_some_and(|url| is_srcdoc(&url)) {
+        let _ = client_of(page);
+    }
 }
 
 fn set_controller(client: &ClientInner, version: Option<Rc<Version>>) {
@@ -2406,9 +2447,9 @@ fn module<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Object<'s>> {
 /// `navigator.serviceWorker`: the realm's container in a secure context,
 /// undefined elsewhere (as the interface is `[SecureContext]`).
 pub(crate) fn container<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Value<'s>> {
-    let secure = page.document_url_parsed().is_some_and(|u| pyro_net::is_potentially_trustworthy_url(&u));
-    if !secure
-        || !matches!(page.document_url_parsed().map(|u| u.scheme().to_owned()).as_deref(), Some("http" | "https"))
+    let url = effective_url(page);
+    if !url.as_ref().is_some_and(pyro_net::is_potentially_trustworthy_url)
+        || !matches!(url.as_ref().map(|u| u.scheme()), Some("http" | "https"))
     {
         return Ok(s.undefined());
     }
