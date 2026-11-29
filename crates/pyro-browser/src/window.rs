@@ -486,15 +486,19 @@ impl JsClass for Window {
         def.accessor(
             "name",
             |s, w| {
+                // HTML: the name of the window's navigable; none once the document is not the frame's.
                 let name = match (w.frames.upgrade(), w.frame) {
-                    (Some(host), Some(key)) => host.with_frame(key, |f| f.name.clone()),
+                    (Some(host), Some(key)) if host.owns_realm(key, s.realm().id()) => host.with_frame(key, |f| f.name.clone()),
                     _ => None,
                 };
                 Ok(s.string(&name.unwrap_or_default()))
             },
-            |_s, w, v| {
+            |s, w, v| {
                 let name = v.to_string()?;
                 let (Some(host), Some(key)) = (w.frames.upgrade(), w.frame) else { return Ok(()) };
+                if !host.owns_realm(key, s.realm().id()) {
+                    return Ok(());
+                }
                 match key.child {
                     Some(id) => {
                         if let Some(child) = host.children.borrow_mut().get_mut(&id) {
@@ -532,7 +536,7 @@ impl JsClass for Window {
             |s, w| {
                 pyro_webapi::note_window_access(&w.target.page, "length");
                 Ok(s.number(match (w.frames.upgrade(), w.frame) {
-                    (Some(host), Some(key)) => host.child_keys(key).len() as f64,
+                    (Some(host), Some(key)) if host.owns_realm(key, s.realm().id()) => host.child_keys(key).len() as f64,
                     _ => 0.0,
                 }))
             },
