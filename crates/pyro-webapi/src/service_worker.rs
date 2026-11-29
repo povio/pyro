@@ -492,7 +492,15 @@ pub(crate) struct Registration {
     /// header. They belong to the registration, not to a version.
     preload_enabled: Cell<bool>,
     preload_header: RefCell<String>,
+    /// When the last update job a WORKER started began (`QueryKind::Update`): another one inside
+    /// [`WORKER_UPDATE_COOLDOWN`] fetches nothing. A script that changes on every fetch and calls
+    /// `update()` from `activate` would otherwise install a new version as fast as the network
+    /// answers (Chrome limits it too: 4 fetches in 4 s where this made 398).
+    last_worker_update: Cell<Option<std::time::Instant>>,
 }
+
+/// The least time between two update jobs the workers of one registration start.
+const WORKER_UPDATE_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(1);
 
 pub(crate) struct Version {
     id: u64,
@@ -1192,6 +1200,10 @@ fn client_json(client: &ClientInner) -> String {
 
 fn query(version: &Rc<Version>, kind: QueryKind) -> Result<String, (String, String)> {
     let Some(registration) = version.registration.upgrade() else {
+        // An unregistered registration nobody else holds (a worker's own update(): Chrome's TypeError).
+        if matches!(kind, QueryKind::Update) {
+            return reply_error("TypeError", "Failed to update a ServiceWorker: The registration is gone.");
+        }
         return reply_error("InvalidStateError", "The service worker is gone.");
     };
     let Some(context) = registration.context.upgrade() else {
@@ -1318,16 +1330,25 @@ fn query(version: &Rc<Version>, kind: QueryKind) -> Result<String, (String, Stri
         // The Update algorithm for the registration, started by one of its workers. Ignored while a
         // job is under way (the registering job's own script evaluation, an earlier update). The job
         // fetches on the network of the document that registered the worker, which a worker has no
-        // other way to reach; with that document gone nothing is fetched.
+        // other way to reach; with that document gone nothing is fetched. The promise settles when
+        // this answer arrives, not when the job ends (Chrome settles it after the job, and rejects
+        // with a TypeError when the script fails): the worker has no settle path for a job that
+        // outlives the query. A call inside the cooldown fetches nothing and resolves.
         QueryKind::Update => {
+            // The registration was unregistered: Chrome rejects with a TypeError and fetches nothing.
+            if registration.uninstalling.get() {
+                return reply_error("TypeError", "Failed to update a ServiceWorker: The registration is uninstalling.");
+            }
             // Update step 5: the installing worker itself may not.
             if version.state.get() == State::Installing {
                 return reply_error("InvalidStateError", "Failed to update a ServiceWorker: The installing worker cannot update.");
             }
-            if !registration.updating.get() {
+            let cooled = registration.last_worker_update.get().is_none_or(|t| t.elapsed() >= WORKER_UPDATE_COOLDOWN);
+            if !registration.updating.get() && cooled {
                 let page = version.owner.upgrade().filter(|p| !p.is_disposed());
                 let newest = registration.newest().and_then(|v| pyro_net::Url::parse(&v.script_url).ok());
                 if let (Some(page), Some(url)) = (page, newest) {
+                    registration.last_worker_update.set(Some(std::time::Instant::now()));
                     update(&page, &registration, url, Settle { page: Weak::new(), id: 0, realm: None });
                 }
             }
@@ -1799,6 +1820,7 @@ fn register(
                 evaluating: RefCell::new(None),
                 preload_enabled: Cell::new(false),
                 preload_header: RefCell::new("true".to_owned()),
+                last_worker_update: Cell::new(None),
             });
             registry.registrations.borrow_mut().push(registration.clone());
             registration
