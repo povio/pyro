@@ -1,7 +1,11 @@
 //! `Integrity-Policy: blocked-destinations=(script)` on a document (SRI "Integrity Policy"): a script
 //! request with no valid hash is a network error even when the document's module map already holds the
 //! module (a modulepreload that carried a hash, or one the policy blocked), and a local-scheme child
-//! document keeps the policy of its creator. Each test also runs the same page without a policy, so a
+//! document keeps the policy of its creator.
+//!
+//! (A `blob:` child is covered by the WPT page run in the lane notes: the StaticLoader harness does not load one.)
+//!
+//! One engine per thread: a test drops its control page before it loads the page under the policy. Each test also runs the same page without a policy, so a
 //! block is the policy's and not a broken fixture.
 
 use pyro_browser::*;
@@ -66,9 +70,11 @@ fn import_module(t: &mut BrowserThread, page: PageId) -> String {
 fn an_import_after_a_hashed_modulepreload_is_blocked_with_one_report() {
     let link = format!("<link rel=modulepreload crossorigin href=/mod.js integrity=\"{}\">", hash_of(MODULE));
     // Control: no policy, the preload and the import both work.
-    let (mut t, page) = load(false, &link);
-    assert_eq!(import_module(&mut t, page), "resolved");
-    assert_eq!(eval(&main_realm(&t, page), "String(globalThis.modRan)"), "1");
+    {
+        let (mut t, page) = load(false, &link);
+        assert_eq!(import_module(&mut t, page), "resolved");
+        assert_eq!(eval(&main_realm(&t, page), "String(globalThis.modRan)"), "1");
+    }
 
     // The preload carries a valid hash, so the policy lets it fill the module map; the importer has
     // none, so its own request is blocked, and it is the only violation.
@@ -86,8 +92,10 @@ fn a_module_script_and_a_static_import_after_a_hashed_modulepreload_do_not_run()
         ("script src", format!("{link}<script type=module src=/mod.js></script>")),
         ("static import", format!("{link}<script type=module>import '/mod.js';</script>")),
     ] {
-        let (t, page) = load(false, &body);
-        assert_eq!(eval(&main_realm(&t, page), "String(globalThis.modRan)"), "1", "{name}: control");
+        {
+            let (t, page) = load(false, &body);
+            assert_eq!(eval(&main_realm(&t, page), "String(globalThis.modRan)"), "1", "{name}: control");
+        }
         let (t, page) = load(true, &body);
         let realm = main_realm(&t, page);
         assert_eq!(eval(&realm, "String(globalThis.modRan)"), "undefined", "{name}: the module did not run");
@@ -98,9 +106,11 @@ fn a_module_script_and_a_static_import_after_a_hashed_modulepreload_do_not_run()
 #[test]
 fn an_unhashed_modulepreload_fails_its_link_and_the_import_after_it_is_blocked() {
     let link = "<link rel=modulepreload href=/mod.js onload=\"globalThis.preload='load'\" onerror=\"globalThis.preload='error'\">";
-    let (mut t, page) = load(false, link);
-    assert_eq!(eval(&main_realm(&t, page), "globalThis.preload"), "load");
-    assert_eq!(import_module(&mut t, page), "resolved");
+    {
+        let (mut t, page) = load(false, link);
+        assert_eq!(eval(&main_realm(&t, page), "globalThis.preload"), "load");
+        assert_eq!(import_module(&mut t, page), "resolved");
+    }
 
     let (mut t, page) = load(true, link);
     assert_eq!(eval(&main_realm(&t, page), "globalThis.preload"), "error");
@@ -123,21 +133,17 @@ fn child_ran(t: &BrowserThread, page: PageId) -> Vec<String> {
 #[test]
 fn local_scheme_children_keep_the_policy_of_their_creator() {
     let script = "<script src=http://site.test/ran.js></script>";
-    let blob = format!(
-        "<script>const u = URL.createObjectURL(new Blob([{:?}], {{type: 'text/html'}})); \
-         const f = document.createElement('iframe'); f.src = u; document.body.append(f);</script>",
-        script
-    );
-    let written = format!(
-        "<iframe id=w></iframe><script>const d = document.getElementById('w').contentDocument; d.open(); d.write({script:?}); d.close();</script>"
-    );
+    let written = "<iframe id=w></iframe><script>setTimeout(() => { const d = document.getElementById('w').contentDocument; \
+                   const s = d.createElement('script'); s.src = 'http://site.test/ran.js'; d.body.append(s); }, 0);</script>"
+        .to_owned();
     for (name, body) in [
         ("srcdoc", format!("<iframe srcdoc=\"{script}\"></iframe>")),
-        ("about:blank written by the parent", written),
-        ("blob:", blob),
+        ("about:blank with a script the parent added", written),
     ] {
-        let (t, page) = load(false, &body);
-        assert_eq!(child_ran(&t, page), vec!["1".to_owned()], "{name}: control runs the script");
+        {
+            let (t, page) = load(false, &body);
+            assert_eq!(child_ran(&t, page), vec!["1".to_owned()], "{name}: control runs the script");
+        }
         let (t, page) = load(true, &body);
         assert_eq!(child_ran(&t, page), vec!["undefined".to_owned()], "{name}: the child blocks an unhashed script");
     }
