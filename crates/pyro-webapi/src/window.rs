@@ -616,6 +616,40 @@ pub(crate) fn platform(page: &PageDom) -> String {
         .unwrap_or_else(|| if cfg!(target_os = "macos") { "MacIntel" } else { "Linux x86_64" }.into())
 }
 
+/// HTML "navigator compatibility mode": Chrome if the user agent string contains "Chrome", else WebKit if it
+/// contains "WebKit", else Gecko.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CompatibilityMode {
+    Chrome,
+    WebKit,
+    Gecko,
+}
+
+fn compatibility_mode(user_agent: &str) -> CompatibilityMode {
+    if user_agent.contains("Chrome") {
+        CompatibilityMode::Chrome
+    } else if user_agent.contains("WebKit") {
+        CompatibilityMode::WebKit
+    } else {
+        CompatibilityMode::Gecko
+    }
+}
+
+/// Removes the Gecko-mode-only members (`taintEnabled()`, `oscpu`) from a window whose user agent is in
+/// Chrome or WebKit mode, so `'oscpu' in navigator` is false there. Run when the realm is set up, so a user
+/// agent override (CDP `Emulation.setUserAgentOverride`) applies to the documents loaded after it.
+pub(crate) fn apply_compatibility_mode(s: &Scope<'_>, page: &PageDom) -> JsResult<()> {
+    if compatibility_mode(&user_agent(page)) == CompatibilityMode::Gecko {
+        return Ok(());
+    }
+    if let Some(proto) = s.global().get_atom("Navigator")?.as_object().map(|o| o.get_atom("prototype")).transpose()?.and_then(|p| p.as_object()) {
+        for name in ["taintEnabled", "oscpu"] {
+            proto.delete(name)?;
+        }
+    }
+    Ok(())
+}
+
 pub struct Navigator;
 impl JsClass for Navigator {
     const NAME: &'static str = "Navigator";
@@ -630,8 +664,24 @@ impl JsClass for Navigator {
         def.getter("appName", |s, _p| Ok(s.string("Netscape")));
         def.getter("appCodeName", |s, _p| Ok(s.string("Mozilla")));
         def.getter("product", |s, _p| Ok(s.string("Gecko")));
-        def.getter("productSub", |s, _p| Ok(s.string("20030107")));
-        def.getter("vendor", |s, _p| Ok(s.string("")));
+        // HTML "navigator compatibility mode" (NavigatorID): the mode follows the user agent string, so
+        // a Chrome or WebKit UA gets those engines' constants and a Gecko-mode one Gecko's.
+        def.getter("productSub", |s, p| {
+            Ok(s.string(if compatibility_mode(&user_agent(p)) == CompatibilityMode::Gecko { "20100101" } else { "20030107" }))
+        });
+        def.getter("vendor", |s, p| {
+            Ok(s.string(match compatibility_mode(&user_agent(p)) {
+                CompatibilityMode::Chrome => "Google Inc.",
+                CompatibilityMode::WebKit => "Apple Computer, Inc.",
+                CompatibilityMode::Gecko => "",
+            }))
+        });
+        // Gecko mode only (`apply_compatibility_mode` removes both from the other modes' navigators).
+        def.method("taintEnabled", 0, |s, _p, _a| Ok(s.boolean(false)));
+        def.getter("oscpu", |s, p| {
+            let platform = platform(p);
+            Ok(s.string(if platform.starts_with("Mac") { "Intel Mac OS X 10.15" } else { platform.as_str() }))
+        });
         def.getter("vendorSub", |s, _p| Ok(s.string("")));
         def.getter("platform", |s, p| Ok(s.string(&platform(p))));
         def.getter("language", |s, p| Ok(s.string(&languages(p)[0])));

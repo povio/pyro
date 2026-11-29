@@ -357,3 +357,28 @@ fn structured_clone_called_on_another_realms_window_deserializes_in_that_realm()
         "true,false,true,false,true,false,true,false,true,true,1,2,,TypeError,DataCloneError"
     );
 }
+
+#[test]
+fn navigator_constants_follow_the_navigator_compatibility_mode_of_the_user_agent() {
+    let env = env();
+    let read = "[navigator.productSub, JSON.stringify(navigator.vendor), navigator.taintEnabled(), typeof navigator.oscpu].join()";
+    // Neither "Chrome" nor "WebKit" in the user agent: Gecko mode.
+    assert_eq!(env.eval(read), "20100101,\"\",false,string");
+    let set = |ua: &str| {
+        env.page
+            .set_user_agent_override(Some(pyro_webapi::UserAgentOverride {
+                user_agent: ua.into(),
+                accept_language: None,
+                platform: None,
+                metadata: None,
+            }))
+            .unwrap()
+    };
+    let chrome_read = "[navigator.productSub, navigator.vendor].join()";
+    set("Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36");
+    assert_eq!(env.eval(chrome_read), "20030107,Google Inc.");
+    set("Mozilla/5.0 (Macintosh) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15");
+    assert_eq!(env.eval(chrome_read), "20030107,Apple Computer, Inc.");
+    set("Mozilla/5.0 (X11; Linux) Gecko/20100101 Firefox/120.0");
+    assert_eq!(env.eval(chrome_read), "20100101,");
+}
