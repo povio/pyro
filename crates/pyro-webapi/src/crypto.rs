@@ -270,7 +270,10 @@ fn subtle_module<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Object<'s>> 
     }
     let natives = Persistent::new(s, crate::crypto_subtle::natives(s)?.value());
     let factory = s.eval(include_str!("subtle.js"), Some("pyro://internal/subtle.js"), 1)?;
-    let module = factory.as_object().ok_or_else(unavailable)?.call(None, &[natives.get(s)])?;
+    let module = factory
+        .as_object()
+        .ok_or_else(unavailable)?
+        .call(None, &[natives.get(s), crate::lazy_module::intrinsics(s)])?;
     s.set_hidden(holder, SUBTLE_KEY, module)?;
     module.as_object().ok_or_else(unavailable)
 }

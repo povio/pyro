@@ -635,7 +635,50 @@
     });
   })();
 
+  // The realm's pristine intrinsics for every lazily made module (lazy_module.rs hands this object to a module's
+  // factory as its second argument). A lazy module is made on the page's first use of one of its interfaces, which is
+  // after page script ran: a module that took `Uint8Array`, `JSON.parse`, `WeakMap.prototype.get` or `Array.prototype.includes`
+  // from the live realm then ran the page's replacement on whatever it handled. Everything here was captured before any page
+  // script and the bundle is frozen with a null prototype; methods are the functions themselves, called with the realm's
+  // `Reflect.apply` (`apply(arrayPush, list, [x])`), so a module never looks a method up on an object the page can reach.
+  // Anything a module must keep from the page (key bytes, trust verdicts) is held natively instead; this bundle is for the
+  // glue around it.
+  const intrinsics = (() => {
+    const getter = (proto, key) => getOwnPropertyDescriptor(proto, key).get;
+    const AP = Array.prototype, SP = String.prototype, U8P = Uint8Array_.prototype, TAP = getPrototypeOf(U8P);
+    const ABP = ArrayBuffer.prototype, DVP = DataView.prototype;
+    const Promise_ = Promise, promiseResolve = Promise.resolve, promiseReject = Promise.reject, DOMException_ = DOMException;
+    const wmGet = WeakMap.prototype.get, wmSet = WeakMap.prototype.set, wmHas = WeakMap.prototype.has, WeakMap_ = WeakMap;
+    return freeze({
+      __proto__: null,
+      apply, construct: reflectConstruct,
+      Uint8Array: Uint8Array_, ArrayBuffer, Promise: Promise_, TypeError: TypeError_, RangeError: RangeError_, String: String_,
+      domException: (name, message) => new DOMException_(message, name),
+      defineProperty, getOwnPropertyDescriptor, getOwnPropertyNames: Object.getOwnPropertyNames, keys: Object.keys, freeze,
+      isFrozen: Object.isFrozen, getPrototypeOf, create, isArray: Array.isArray,
+      append, arrayPush, arraySlice: AP.slice, arrayJoin: AP.join,
+      strReplace: SP.replace, strSplit: SP.split, strTrim: SP.trim, strSlice: SP.slice,
+      strToLowerCase: SP.toLowerCase, strCharCodeAt: SP.charCodeAt, fromCharCode: String.fromCharCode,
+      isView: ArrayBuffer.isView, abLength: getter(ABP, 'byteLength'), abSlice: ABP.slice,
+      viewBuffer: getter(TAP, 'buffer'), viewOffset: getter(TAP, 'byteOffset'), viewLength: getter(TAP, 'byteLength'),
+      typedTag: getter(TAP, toStringTag),
+      dvBuffer: getter(DVP, 'buffer'), dvOffset: getter(DVP, 'byteOffset'), dvLength: getter(DVP, 'byteLength'),
+      u8Slice: U8P.slice,
+      jsonParse: JSON.parse, jsonStringify: JSON.stringify,
+      promiseResolve: (value) => apply(promiseResolve, Promise_, [value]),
+      promiseReject: (value) => apply(promiseReject, Promise_, [value]),
+      promiseThen: Promise_.prototype.then,
+      newWeakMap: () => new WeakMap_(),
+      weakMapGet: (map, key) => apply(wmGet, map, [key]),
+      weakMapSet: (map, key, value) => { apply(wmSet, map, [key, value]); },
+      weakMapHas: (map, key) => apply(wmHas, map, [key]),
+      symbolIterator, symbolToStringTag: toStringTag,
+      mathTrunc: Math.trunc,
+    });
+  })();
+
   return {
+    intrinsics,
     highlightPrimitives,
     rtcPrimitives,
     blobParts,

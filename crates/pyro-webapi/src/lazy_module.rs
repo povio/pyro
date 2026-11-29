@@ -9,8 +9,20 @@ use pyro_js::{JsError, JsResult, Object, Scope, Value};
 
 use crate::page::PageDom;
 
+/// The name the realm's pristine intrinsics are kept under (`Scope::keep_value`, set by `install_page` and
+/// the worker install from install.js's `intrinsics`, before any page script). A module is made on first use,
+/// after page script ran, so what it needs from the language it takes from this object, never from the live
+/// global or from a prototype the page can reach.
+pub(crate) const INTRINSICS: &str = "pristine intrinsics";
+
+/// This realm's pristine intrinsics (`undefined` in a lingering realm, which keeps none).
+pub(crate) fn intrinsics<'s>(s: &Scope<'s>) -> Value<'s> {
+    s.kept_value(INTRINSICS).unwrap_or_else(|| s.undefined())
+}
+
 /// One JS module: a factory script returning an object whose properties are
-/// the interface objects and the helpers native code calls.
+/// the interface objects and the helpers native code calls. The factory is
+/// called with `(natives, intrinsics)`.
 pub(crate) struct LazyModule {
     /// Hidden key on the realm's `navigator`, itself kept per realm.
     pub key: &'static str,
@@ -52,7 +64,7 @@ impl LazyModule {
             Some(make) => make(s)?.value(),
             None => s.undefined(),
         };
-        let module = factory.as_object().ok_or_else(unavailable)?.call(None, &[natives])?;
+        let module = factory.as_object().ok_or_else(unavailable)?.call(None, &[natives, intrinsics(s)])?;
         s.set_hidden(navigator, self.key, module)?;
         module.as_object().ok_or_else(unavailable)
     }
