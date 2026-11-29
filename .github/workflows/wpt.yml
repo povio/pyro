@@ -401,7 +401,7 @@ jobs:
   # The macOS standard archives and the npm package's Intel browser link the system JavaScriptCore.framework, without
   # the patches in crates/pyro-jsc-sys/webkit/patches; every other job here runs the patched one. Code that needs a
   # patch has a fallback for the system framework (build.rs cfg gates, the shims' *_available()), and round 7 broke
-  # some of those fallbacks with no job noticing (dynamic import nonces and event handler imports, 2026-11-23). This
+  # some of those fallbacks with no job noticing (2026-11-23); several pages of the set below still fail on it. This
   # job builds the browser against the system framework and gates the pages where the two differ most: script
   # elements and modules, event handlers and iframes (about 620 pages, about 2 minutes at --jobs 4), against
   # bench/wpt/baseline-system-jsc.json, which does not exist yet: until it does the job only reports (see the step
