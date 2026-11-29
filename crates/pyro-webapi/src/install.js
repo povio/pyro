@@ -654,7 +654,7 @@
     return freeze({
       __proto__: null,
       apply, construct: reflectConstruct,
-      Uint8Array: Uint8Array_, ArrayBuffer, Promise: Promise_, TypeError: TypeError_, RangeError: RangeError_, String: String_,
+      Uint8Array: Uint8Array_, ArrayBuffer, Promise: Promise_, TypeError: TypeError_, RangeError: RangeError_, EvalError, String: String_,
       domException: (name, message) => new DOMException_(message, name),
       defineProperty, getOwnPropertyDescriptor, getOwnPropertyNames: Object.getOwnPropertyNames, keys: Object.keys, freeze,
       isFrozen: Object.isFrozen, getPrototypeOf, create, isArray: Array.isArray,

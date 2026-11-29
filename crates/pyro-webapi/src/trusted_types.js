@@ -12,7 +12,7 @@
   // computed from the document's CSP text in Rust. This script is the WebIDL surface and the policies' callbacks (page
   // code by design), the violation event and its report.
   const {
-    apply, construct, TypeError: TypeError_, String: String_, defineProperty, freeze, isFrozen, isArray, keys, append,
+    apply, construct, TypeError: TypeError_, EvalError: EvalError_, String: String_, defineProperty, getOwnPropertyDescriptor, freeze, isFrozen, isArray, keys, append,
     strToLowerCase, symbolToStringTag, newWeakMap, weakMapGet, weakMapSet, global, setTimeout: pristineSetTimeout,
   } = I;
   const EventBase = I.Event ?? global.Event;
@@ -228,30 +228,36 @@
     'originalPolicy', 'sourceFile', 'sample', 'disposition', 'statusCode', 'lineNumber', 'columnNumber'];
   const violationData = newWeakMap();
   class SecurityPolicyViolationEvent extends EventBase {
-    constructor(type, init) {
+    // IDL `constructor(DOMString type, optional SecurityPolicyViolationEventInit eventInitDict = {})`: length 1.
+    constructor(type, init = {}) {
       if (arguments.length < 1) throw new TypeError_("Failed to construct 'SecurityPolicyViolationEvent': 1 argument required, but only 0 present.");
       super(type, init);
       const i = init ?? {};
       const d = {};
       for (let n = 0; n < violationFields.length; n++) {
         const f = violationFields[n];
-        if (f === 'statusCode' || f === 'lineNumber' || f === 'columnNumber') d[f] = +(i[f] ?? 0) >>> 0;
+        // `unsigned short statusCode`, `unsigned long lineNumber` and `columnNumber`.
+        if (f === 'statusCode') d[f] = (+(i[f] ?? 0) >>> 0) & 0xffff;
+        else if (f === 'lineNumber' || f === 'columnNumber') d[f] = +(i[f] ?? 0) >>> 0;
         else if (f === 'disposition') d[f] = i[f] === 'report' ? 'report' : 'enforce';
         else d[f] = i[f] === undefined ? '' : String_(i[f]);
       }
-      if (i.violatedDirective === undefined && i.effectiveDirective !== undefined) d.violatedDirective = d.effectiveDirective;
       weakMapSet(violationData, this, d);
     }
   }
   for (let n = 0; n < violationFields.length; n++) {
     const f = violationFields[n];
+    // A computed-key accessor is named `get <f>` (the WebIDL attribute getter name), as a plain `get() {}` is not;
+    // taken with the pristine getOwnPropertyDescriptor.
     defineProperty(SecurityPolicyViolationEvent.prototype, f, {
       __proto__: null,
-      get() {
-        const d = weakMapGet(violationData, this);
-        if (d === undefined) throw new TypeError_(`Illegal invocation: SecurityPolicyViolationEvent.${f}`);
-        return d[f];
-      },
+      get: getOwnPropertyDescriptor({
+        get [f]() {
+          const d = weakMapGet(violationData, this);
+          if (d === undefined) throw new TypeError_(`Illegal invocation: SecurityPolicyViolationEvent.${f}`);
+          return d[f];
+        },
+      }, f).get,
       enumerable: true, configurable: true,
     });
   }
@@ -265,7 +271,9 @@
     const read = (f) => { try { return String_(f() ?? ''); } catch (_) { return ''; } };
     const init = {
       bubbles: true, composed: true,
-      documentURI: target === global ? read(() => global.location?.href) : read(() => target.URL),
+      // CSP3 "strip URL for use in reports", natively: a document's own URL (no fragment, no credentials); a worker's
+      // global location, which only the script can name, goes through the same strip.
+      documentURI: native.documentURI(target === global ? read(() => global.location?.href) : ''),
       referrer: target === global ? '' : read(() => target.referrer),
       blockedURI, effectiveDirective: directive, violatedDirective: directive,
       originalPolicy: text, sample: String_(sample),
@@ -298,7 +306,7 @@
       const at = target ?? doc ?? global;
       const full = {
         bubbles: true, composed: true,
-        documentURI: doc === null ? String_(global.location?.href ?? '') : String_(doc.URL ?? ''),
+        documentURI: native.documentURI(doc === null ? String_(global.location?.href ?? '') : ''),
         referrer: doc === null ? '' : String_(doc.referrer ?? ''),
       };
       const names = keys(init);
@@ -325,6 +333,6 @@
     },
   };
   // eval and Function go through hooks the natives make (JSC patch 0035; a no-op without it).
-  native.installCompileHooks();
+  native.installCompileHooks(EvalError_);
   return exports;
 })

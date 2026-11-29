@@ -189,12 +189,40 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         Ok(s.undefined())
     })?;
     natives.set_atom("deliverReport", deliver.value())?;
+    // documentURI(fallback) -> the `documentURI` of a violation event: the page's own URL stripped for reports (CSP3
+    // "strip URL for use in reports": no fragment, no credentials), natively, never read back from script; in a worker,
+    // whose URL the module can only read from its global, `fallback` through the same strip.
+    let document_uri = s.function("documentURI", |s, _this, a| {
+        let url = match crate::target::page_of(s) {
+            Ok(page) if !crate::worker_scope::is_worker(s) => page.document_url(),
+            _ => crate::util::dom_string(a.get(0))?,
+        };
+        Ok(s.string(&crate::csp_report::strip_url_for_report(&url)))
+    })?;
+    natives.set_atom("documentURI", document_uri.value())?;
     // eval and Function through hooks made here (patched JSC 0035), and the document's enforcement for them: the
     // verdict is computed natively ([`can_compile`]), the engine calls these functions, no script is involved.
-    let install = s.function("installCompileHooks", |s, _this, _a| {
-        let code_for_eval = s.function("codeForEval", |s, _this, a| {
+    let install = s.function("installCompileHooks", |s, _this, a| {
+        // The realm's own EvalError, taken from the intrinsics captured before page script ran (install.js).
+        let eval_error = a.get(0).as_object().map(|ctor| pyro_js::Persistent::new(s, ctor.value()));
+        let code_for_eval = s.function("codeForEval", move |s, _this, a| {
             Ok(match trusted_text(s, Kind::Script, a.get(0))? {
-                Some(text) => s.string(&text),
+                Some(text) => {
+                    // The engine does not ask `canCompile` for an eval of a TrustedScript (it is trusted), but CSP3
+                    // HostEnsureCanCompileStrings still applies to it: `script-src` without 'unsafe-eval' refuses it
+                    // (reported, located at the caller), unless Trusted Types are enforced and the policy has
+                    // 'trusted-types-eval'. A refusal throws: returning null would make `eval(obj)` return `obj`.
+                    if let Ok(page) = crate::target::page_of(s) {
+                        if !(tt_level(&page) == 2 && crate::csp::trusted_types_eval_allows(&page)) {
+                            let location =
+                                if crate::csp::has_policies(&page) { crate::csp::SourceLocation::running(s) } else { None };
+                            if !crate::csp::eval_allowed_at(&page, &text, location.as_ref()) {
+                                return Err(eval_refused(s, eval_error.as_ref()));
+                            }
+                        }
+                    }
+                    s.string(&text)
+                }
                 None => s.null(),
             })
         })?;
@@ -233,6 +261,16 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     })?;
     natives.set_atom("sourceLocation", location.value())?;
     Ok(natives)
+}
+
+/// The `EvalError` an eval refused by CSP throws: made by the realm's pristine constructor (`eval_error`), a
+/// TypeError if the module was not given one.
+fn eval_refused(s: &Scope<'_>, eval_error: Option<&pyro_js::Persistent>) -> JsError {
+    const MESSAGE: &str = "Refused to evaluate a string as JavaScript because 'unsafe-eval' is not an allowed source of script in the Content Security Policy of this document.";
+    match eval_error.and_then(|ctor| ctor.get(s).as_object()).and_then(|ctor| ctor.construct(&[s.string(MESSAGE)]).ok()) {
+        Some(error) => JsError::thrown(pyro_js::Persistent::new(s, error.value())),
+        None => JsError::Type(MESSAGE.into()),
+    }
 }
 
 /// The eval/Function enforcement the document's policies ask for: Trusted Types' level
@@ -832,7 +870,17 @@ fn trusted_types_can_compile(
     }
     let value = call_default_policy(s, page, "createScript", code, "TrustedScript", sink)?;
     if value.is_null() || value.is_undefined() {
-        return Ok(!sink_violation(s, page, sink, code)?);
+        // A Function violation's sample is its source without the synthesized `function anonymous` header
+        // (Chrome: `(a,b\n) {\nbody\n}`); the default policy and the comparison below see all of `code`.
+        let sample = if kind == "Function" {
+            ["async function* anonymous", "async function anonymous", "function* anonymous", "function anonymous"]
+                .iter()
+                .find_map(|header| code.strip_prefix(header))
+                .unwrap_or(code)
+        } else {
+            code
+        };
+        return Ok(!sink_violation(s, page, sink, sample)?);
     }
     Ok(crate::util::dom_string(value)? == code)
 }
