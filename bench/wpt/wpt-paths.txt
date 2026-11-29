@@ -170,6 +170,7 @@ notifications/resources/helpers.js
 webmcp/resources/helpers.js
 webtransport/handlers/echo-request-headers.py
 webtransport/resources/webtransport-test-helpers.sub.js
+webtransport/handlers/
 # The page wptserve.test.mjs requests over the h2 port (a .sub. page that carries {{ports[h2][0]}}).
 infrastructure/server/wpt-server-wpt-flags.sub.html
 # WPT's own server (wptserve.mjs: reftests and crashtests run under it, with testdriver): the `wpt` entry point, the
@@ -189,6 +190,8 @@ tools/serve/
 tools/wptserve/
 tools/wpt/
 tools/certs/
+# WebTransport over HTTP/3 server of wptserve (needs aioquic: tools/webtransport/requirements.txt, installed by fetch-wpt.sh --venv).
+tools/webtransport/
 tools/manifest/
 tools/metadata/
 tools/gitignore/

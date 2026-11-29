@@ -12,6 +12,7 @@
 // fetch-wpt.sh --venv made in the checkout, else python3).
 import { spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
+import dgram from 'node:dgram';
 import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
@@ -29,6 +30,19 @@ const freePort = () => new Promise((resolve, reject) => {
   s.once('error', reject);
   s.listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => resolve(port)); });
 });
+
+// A free UDP port (WebTransport over HTTP/3 is QUIC).
+const freeUdpPort = () => new Promise((resolve, reject) => {
+  const s = dgram.createSocket('udp4');
+  s.once('error', reject);
+  s.bind(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => resolve(port)); });
+});
+
+// Whether this interpreter has aioquic (tools/webtransport/requirements.txt), which wptserve's WebTransport server
+// needs. Without it the server is not started (wptserve would only log that it failed) and the pages that connect fail.
+function hasAioquic(py) {
+  return spawnSync(py, ['-c', 'import aioquic'], { stdio: 'ignore' }).status === 0;
+}
 
 export function pythonFor(wpt) {
   if (process.env.WPT_PYTHON) return process.env.WPT_PYTHON;
@@ -49,6 +63,12 @@ export function listeningPorts(lsofOutput) {
 function ownedPorts(pgid) {
   const r = spawnSync('lsof', ['-nP', '-a', '-g', String(pgid), '-iTCP', '-sTCP:LISTEN', '-F', 'pn'], { encoding: 'utf8' });
   // No lsof: unknown (null); the token check still proves the http and https servers are this run's.
+  return r.error ? null : listeningPorts(r.stdout ?? '');
+}
+
+// The UDP ports processes of the process group `pgid` hold (the WebTransport server).
+function ownedUdpPorts(pgid) {
+  const r = spawnSync('lsof', ['-nP', '-a', '-g', String(pgid), '-iUDP', '-F', 'pn'], { encoding: 'utf8' });
   return r.error ? null : listeningPorts(r.stdout ?? '');
 }
 
@@ -82,6 +102,7 @@ export async function startWptserve(wpt, { log = process.stderr, ports: first = 
   for (let attempt = 0; attempt < 3; attempt++) {
     const ports = attempt === 0 && first ? { ...first } : {};
     for (const k of PORT_NAMES) ports[k] ??= await freePort();
+    ports.wt ??= await freeUdpPort();
     try { return await startOnce(wpt, ports, log); } catch (e) {
       lastError = e;
       log.write?.(`wptserve: ${e.message}; starting again on new ports\n`);
@@ -96,6 +117,9 @@ async function startOnce(wpt, ports, log) {
   const tokenPath = `/pyro-run-${token}/token.txt`;
   fs.mkdirSync(path.join(dir, 'token'));
   fs.writeFileSync(path.join(dir, 'token', 'token.txt'), token);
+  const py = pythonFor(wpt);
+  // WebTransport over HTTP/3 (`webtransport-h3`): one UDP port, and the server only with its flag.
+  const webtransport = hasAioquic(py);
   const config = {
     browser_host: BROWSER_HOST,
     server_host: '127.0.0.1',
@@ -106,7 +130,7 @@ async function startOnce(wpt, ports, log) {
       'https-local': [ports.httpsLocal], 'https-public': [ports.httpsPublic],
       // Exactly one h2 port: wptserve starts its HTTP/2 server (TLS, ALPN h2, RFC 8441 websockets) for it, and
       // `{{ports[h2][0]}}` (websockets/constants.sub.js) substitutes to it.
-      ws: [ports.ws], wss: [ports.wss], h2: [ports.h2], 'webtransport-h3': [], dns: [],
+      ws: [ports.ws], wss: [ports.wss], h2: [ports.h2], 'webtransport-h3': webtransport ? [ports.wt] : [], dns: [],
     },
     aliases: [
       { 'url-path': '/resources/testharnessreport.js', 'local-dir': HERE },
@@ -118,12 +142,11 @@ async function startOnce(wpt, ports, log) {
   };
   const cfg = path.join(dir, 'config.json');
   fs.writeFileSync(cfg, JSON.stringify(config));
-  const py = pythonFor(wpt);
   // Without the venv wptserve still starts on python3, but a handler that imports its requirements fails.
   if (py === 'python3') log.write?.(`wptserve: no venv in ${wpt} and no WPT_PYTHON; using python3 (handlers that need tools/serve/requirements.txt fail: bench/wpt/fetch-wpt.sh --venv ${wpt})\n`);
   // `wpt serve` would make its own venv; the server needs only its requirements, so run serve.py's entry directly.
   const child = spawn(py, [path.join(wpt, 'wpt'), '--venv', path.dirname(path.dirname(py)), '--skip-venv-setup',
-    'serve', '--config', cfg], { cwd: wpt, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
+    'serve', '--config', cfg, ...(webtransport ? ['--webtransport-h3'] : [])], { cwd: wpt, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
   const out = fs.createWriteStream(path.join(dir, 'serve.log'));
   child.stdout.pipe(out); child.stderr.pipe(out);
   let exited = null, stopped = false;
@@ -148,9 +171,12 @@ async function startOnce(wpt, ports, log) {
     if (ok) {
       const owned = ownedPorts(child.pid);
       const foreign = owned ? PORT_NAMES.filter((k) => !owned.has(ports[k])) : [];
+      // The WebTransport server starts after the others: its UDP port is held once it listens.
+      const udp = webtransport ? ownedUdpPorts(child.pid) : null;
+      if (udp && !udp.has(ports.wt)) foreign.push(`webtransport ${ports.wt}`);
       if (!foreign.length) break;
       // Each server is a process of its own and some start later; a port another process holds stays foreign.
-      if (Date.now() > deadline - 50000) { stop(); throw new Error(`ports not held by this wptserve: ${foreign.map((k) => `${k} ${ports[k]}`).join(', ')}; log: ${logFile}`); }
+      if (Date.now() > deadline - 50000) { stop(); throw new Error(`ports not held by this wptserve: ${foreign.map((k) => (ports[k] ? `${k} ${ports[k]}` : k)).join(', ')}; log: ${logFile}`); }
     }
     if (Date.now() > deadline) { stop(); throw new Error(`wptserve did not answer this run's token in 60 s; log: ${logFile}`); }
     await new Promise((r) => setTimeout(r, 250));

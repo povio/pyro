@@ -207,7 +207,7 @@ async function startBrowser() {
   child = spawn(BIN, ['serve', '--host', '127.0.0.1', '--port', String(port), '--log-level', 'error', '--load-resources', 'stylesheet', '--load-resources', 'iframe', '--cdp-max-connections', '64'],
     // PYRO_PARENT_PID: the browser exits with this runner however it ends. It runs in a process group of its own, so a
     // runner killed with its CI job (a cancelled or superseded run) left it serving on the self-hosted machine.
-    { stdio: KIND === 'crashtest' ? ['ignore', 'ignore', 'pipe'] : 'ignore', detached: true, env: { ...process.env, LIGHTPANDA_DISABLE_TELEMETRY: 'true', PYRO_PARENT_PID: String(process.pid), PYRO_FAKE_MEDIA_DEVICES: '1' /* Chrome's WPT runs use --use-fake-device-for-media-stream */, PYRO_TEST_APIS: '1' /* the spec test APIs (navigator.usb.test): the stand-in for Chrome's --enable-blink-features=MojoJS,MojoJSTest */, ...(RENDERS ? reftestEnv(WPT) : testharnessEnv(WPT)), ...(KIND === 'crashtest' ? { RUST_BACKTRACE: process.env.RUST_BACKTRACE ?? '0' } : {}) } });
+    { stdio: KIND === 'crashtest' ? ['ignore', 'ignore', 'pipe'] : 'ignore', detached: true, env: { ...process.env, LIGHTPANDA_DISABLE_TELEMETRY: 'true', PYRO_PARENT_PID: String(process.pid), PYRO_FAKE_MEDIA_DEVICES: '1' /* Chrome's WPT runs use --use-fake-device-for-media-stream */, PYRO_TEST_APIS: '1' /* the spec test APIs (navigator.usb.test): the stand-in for Chrome's --enable-blink-features=MojoJS,MojoJSTest */, ...(wptserve ? { PYRO_HOST_RESOLVER_RULES: 'MAP * 127.0.0.1' /* UDP cannot use the proxy: WebTransport reaches the test hosts like wptrunner's --host-resolver-rules */ } : {}), ...(RENDERS ? reftestEnv(WPT) : testharnessEnv(WPT)), ...(KIND === 'crashtest' ? { RUST_BACKTRACE: process.env.RUST_BACKTRACE ?? '0' } : {}) } });
   if (child.stderr) watchStderr(child.stderr);
   for (let i = 0; i < 1000; i++) {
     try { const r = await fetch(`http://127.0.0.1:${port}/json/version`); if (r.ok) { endpoint = `http://127.0.0.1:${port}`; return; } } catch {}
@@ -321,7 +321,7 @@ async function resetSlot(slot) {
 // server's origin, whose port differs from run to run: named by wptserve's origin instead, so the name is the same
 // in every run (the baseline keys passes by name).
 // Under wptserve every port is free-picked: each is named by wptserve's default for it.
-const PORT_NAMES = wptserve ? [[wptserve.ports.http, 8000], [wptserve.ports.http2, 8001], [wptserve.ports.https, 8443], [wptserve.ports.https2, 8444], [wptserve.ports.ws, 8888], [wptserve.ports.wss, 8889], [wptserve.ports.h2, 9000]] : [];
+const PORT_NAMES = wptserve ? [[wptserve.ports.http, 8000], [wptserve.ports.http2, 8001], [wptserve.ports.https, 8443], [wptserve.ports.https2, 8444], [wptserve.ports.ws, 8888], [wptserve.ports.wss, 8889], [wptserve.ports.h2, 9000], [wptserve.ports.wt, 11000]] : [];
 const stableName = (s) => PORT_NAMES.reduce((x, [from, to]) => x.replaceAll(`:${from}`, `:${to}`), s.replaceAll(BASE, 'http://web-platform.test:8000'));
 const LINE = /^(.*?)\|(Pass|Fail|Timeout|Not Run|Optional Feature Unsupported)(?:\|(.*))?$/s;
 function parse(log) {
