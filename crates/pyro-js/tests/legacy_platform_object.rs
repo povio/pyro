@@ -39,6 +39,28 @@ impl JsClass for Coll {
     }
 }
 
+/// A `DOMStringMap`-like class: named getter and setter, no indexed properties.
+struct Dict;
+impl JsClass for Dict {
+    const NAME: &'static str = "Dict";
+    type Data = Items;
+    type Parent = NoParent;
+    fn define(def: &mut ClassDef<Self>) {
+        def.named(false, |s, d, name| Ok(d.names.borrow().iter().find(|(n, _)| n == name).map(|(_, v)| s.number(*v))));
+        def.named_setter(|_s, d, name, v| {
+            let v = v.to_number()?;
+            let mut names = d.names.borrow_mut();
+            match names.iter_mut().find(|(n, _)| n == name) {
+                Some(entry) => entry.1 = v,
+                None => names.push((name.to_owned(), v)),
+            }
+            Ok(true)
+        });
+        def.property_names(|_s, d| Ok(d.names.borrow().iter().map(|(n, _)| n.clone()).collect()));
+        def.legacy_platform_object();
+    }
+}
+
 /// The same getters without the opt-in.
 struct Plain;
 impl JsClass for Plain {
@@ -61,6 +83,7 @@ fn setup() -> (Engine, Realm) {
     let e = Engine::new().expect("engine");
     e.register::<Coll>();
     e.register::<Plain>();
+    e.register::<Dict>();
     let r = e.create_realm(RealmOptions::default()).unwrap();
     {
         let s = r.scope().unwrap();
@@ -69,6 +92,8 @@ fn setup() -> (Engine, Realm) {
         s.global().set("coll", o.value()).unwrap();
         let o = s.wrap::<Plain>(items(), None).unwrap();
         s.global().set("plain", o.value()).unwrap();
+        let o = s.wrap::<Dict>(Items::default(), None).unwrap();
+        s.global().set("dict", o.value()).unwrap();
         s.eval(
             "function kind(f) { try { f(); return 'no throw'; } catch (e) { return e.constructor.name; } }
              function own(o) { return Object.getOwnPropertyNames(o).join(','); }",
@@ -241,6 +266,57 @@ fn indexed_iterator_installs_only_symbol_iterator() {
             ("Object.getPrototypeOf(coll)[Symbol.iterator] === Array.prototype.values", "true"),
             ("['entries', 'keys', 'values', 'forEach'].filter(k => k in coll).join(',')", ""),
             ("['entries', 'keys', 'values', 'forEach'].filter(k => k in plain).join(',')", "entries,keys,values,forEach"),
+        ],
+    );
+}
+
+#[test]
+fn define_own_property_follows_webidl() {
+    let (_e, r) = setup();
+    check(
+        &r,
+        &[
+            // No indexed setter: an index is never defined, supported or not, and neither is an accessor.
+            ("kind(() => Object.defineProperty(coll, '0', { value: 1, writable: true }))", "TypeError"),
+            ("kind(() => Object.defineProperty(coll, '7', { value: 1 }))", "TypeError"),
+            ("kind(() => Object.defineProperty(coll, 0, { get() {} }))", "TypeError"),
+            ("Reflect.defineProperty(coll, 1, { value: 1 }) + '|' + coll[1] + '|' + own(coll)", "false|20|0,1,id"),
+            // A visible name without a named setter: refused. An unsupported name, or a prototype member's: ordinary.
+            ("kind(() => Object.defineProperty(coll, 'id', { value: 1 }))", "TypeError"),
+            ("kind(() => Object.defineProperty(coll, 'id', { set() {} }))", "TypeError"),
+            ("Object.defineProperty(coll, 'free', { value: 3, writable: true }); coll.free", "3"),
+            ("Object.defineProperty(coll, 'item', { value: 4 }); coll.item", "4"),
+            // Nothing changed for the supported properties.
+            ("[coll[0], coll.id, coll.length].join('|')", "10|7|2"),
+            // [[GetOwnProperty]]: an index is enumerable and read-only, a name of this interface is neither enumerable nor writable.
+            ("JSON.stringify(Object.getOwnPropertyDescriptor(coll, 0))", r#"{"value":10,"writable":false,"enumerable":true,"configurable":true}"#),
+            ("JSON.stringify(Object.getOwnPropertyDescriptor(coll, 'id'))", r#"{"value":7,"writable":false,"enumerable":false,"configurable":true}"#),
+            // A generic descriptor (no value, no accessor) is not an accessor: on an index without a setter it is refused like any
+            // definition there (Chrome: classList).
+            ("kind(() => Object.defineProperty(coll, 0, { enumerable: true }))", "TypeError"),
+            // Without the opt-in the definition is ordinary.
+            ("Object.defineProperty(plain, 'later', { value: 1 }); plain.later", "1"),
+        ],
+    );
+}
+
+#[test]
+fn define_own_property_runs_the_named_setter() {
+    let (_e, r) = setup();
+    check(
+        &r,
+        &[
+            // A generic descriptor runs the setter with undefined, as Chrome does (dataset.foo = undefined).
+            ("Object.defineProperty(dict, 'g', { enumerable: true }); String(dict.g)", "NaN"),
+            // An accessor descriptor is refused, whether or not the name is supported.
+            ("kind(() => Object.defineProperty(dict, 'a', { get() {} }))", "TypeError"),
+            // A data descriptor runs the setter with its value, ignoring writable, enumerable and configurable.
+            ("Object.defineProperty(dict, 'a', { value: 5, writable: false, enumerable: false, configurable: false }); dict.a", "5"),
+            ("Object.defineProperty(dict, 'a', { value: 6 }); dict.a", "6"),
+            ("kind(() => Object.defineProperty(dict, 'a', { set() {} }))", "TypeError"),
+            // The property is writable and enumerable now, and no own property was made.
+            ("JSON.stringify(Object.getOwnPropertyDescriptor(dict, 'a'))", r#"{"value":6,"writable":true,"enumerable":true,"configurable":true}"#),
+            ("Object.keys(dict).join(',') + '|' + Object.assign({}, dict).a", "g,a|6"),
         ],
     );
 }

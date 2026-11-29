@@ -3017,6 +3017,16 @@ simple_class!(HtmlSelectElement, "HTMLSelectElement", HtmlElement, |def| {
             None => Ok(None),
         }
     });
+    // An indexed property setter (HTML: `select[i] = option`, null removes, past the end pads with empty options),
+    // as HTMLOptionsCollection's: it also makes the indices writable in [[GetOwnProperty]] and
+    // [[DefineOwnProperty]] of a legacy platform object (WebIDL), which refuses accessors and runs the setter.
+    def.legacy_platform_object();
+    def.indexed_setter(|s, n, name, v| {
+        let Some(index) = name.parse::<u32>().ok().filter(|i| *i != u32::MAX && i.to_string() == name) else {
+            return Ok(false);
+        };
+        collections::set_option_at(s, n.page(), n.id, index as usize, v, "HTMLSelectElement")
+    });
     def.pure_method("namedItem", 1, |s, n, a| {
         let name = dom_string(a.get(0))?;
         // HTMLCollection's namedItem: the empty string names nothing.

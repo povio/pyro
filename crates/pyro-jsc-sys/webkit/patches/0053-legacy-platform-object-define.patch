@@ -1,0 +1,158 @@
+Pyro patch 0053: WebIDL [[DefineOwnProperty]] and [[GetOwnProperty]] attributes of legacy platform objects.
+
+A legacy platform object (HTMLCollection, DOMTokenList, DOMStringMap, a <select>) is a JSCallbackObject, whose
+defineOwnProperty ran the ordinary definition: Object.defineProperty(domTokenList, "0", {value: 1}) created an own
+property where WebIDL's [[DefineOwnProperty]] returns false for an index without an indexed property setter (and
+for an accessor descriptor), runs the setter with the descriptor's value for one with a setter, and the same for a
+visible named property. JSClassSetLegacyPlatformObjectBehavior gives a class a defineProperty callback, consulted
+before the ordinary definition (0: ordinary, 1: handled, 2: refused, a TypeError for Object.defineProperty). Only an accessor descriptor is refused by the
+indexed and named setters (a generic descriptor runs the setter with undefined, as Chrome does), and the callback's name string is
+checked for allocation failure.
+The same call carries what [[GetOwnProperty]] reports: an indexed property is writable when the class has an
+indexed property setter and a named one when it has a named property setter, and a named property is enumerable
+only when the embedder says so (the flags of JSClassSetLegacyPlatformObjectBehavior; Pyro: a named setter and no indexed
+properties, as DOMStringMap; HTMLCollection, NamedNodeMap and HTMLFormElement are [LegacyUnenumerableNamedProperties]) (the callbacks' fixed attributes were
+{writable: false, enumerable: false} for every named property, and writable false for every index).
+WPT webidl/ecmascript-binding/legacy-platform-object/DefineOwnProperty.html and GetOwnProperty.html,
+dom/collections/HTMLCollection-supported-property-indices.html and -names.html.
+
+diff --git a/Source/JavaScriptCore/API/JSCallbackObjectFunctions.h b/Source/JavaScriptCore/API/JSCallbackObjectFunctions.h
+index d3d2b2f8d2..377ad04104 100644
+--- a/Source/JavaScriptCore/API/JSCallbackObjectFunctions.h
++++ b/Source/JavaScriptCore/API/JSCallbackObjectFunctions.h
+@@ -164,8 +164,11 @@ bool JSCallbackObject<Parent>::tryIndexedGetter(JSGlobalObject* globalObject, un
+             value = getPropertyByIndex(toRef(globalObject), toRef(static_cast<JSObject*>(this)), index, &exception);
+         }
+         // Enumerable, as WebIDL's indexed properties are (Chrome: writable false, enumerable and
+-        // configurable true), so spread and Object.assign copy them.
++        // configurable true), so spread and Object.assign copy them. Writable when the class has an
++        // indexed property setter (patch 0053; WebIDL [[GetOwnProperty]] step 1.2.3).
+         unsigned attributes = static_cast<unsigned>(PropertyAttribute::ReadOnly);
++        if (jsClass->legacyPlatformObjectFlags & kJSLegacyIndexedWritable)
++            attributes = 0;
+         if (exception) {
+             throwException(globalObject, scope, toJS(globalObject, exception));
+             slot.setValue(this, attributes, jsUndefined());
+@@ -216,6 +219,15 @@ bool JSCallbackObject<Parent>::getOwnPropertySlot(JSObject* object, JSGlobalObje
+     if (StringImpl* name = propertyName.uid()) {
+         unsigned attributes = PropertyAttribute::ReadOnly | PropertyAttribute::DontEnum;
+         for (JSClassRef jsClass = thisObject->classRef(); jsClass; jsClass = jsClass->parentClass) {
++            // Pyro patch 0053: a legacy platform object's named properties are writable with a named
++            // property setter and enumerable unless [LegacyUnenumerableNamedProperties].
++            if (unsigned flags = jsClass->legacyPlatformObjectFlags) {
++                attributes = 0;
++                if (!(flags & kJSLegacyNamedWritable))
++                    attributes |= static_cast<unsigned>(PropertyAttribute::ReadOnly);
++                if (flags & kJSLegacyNamedUnenumerable)
++                    attributes |= static_cast<unsigned>(PropertyAttribute::DontEnum);
++            }
+             // optional optimization to bypass getProperty in cases when we only need to know if the property exists
+             if (JSObjectHasPropertyCallback hasProperty = jsClass->hasProperty) {
+                 if (!propertyNameRef)
+@@ -453,6 +465,35 @@ bool JSCallbackObject<Parent>::defineOwnProperty(JSObject* object, JSGlobalObjec
+     VM& vm = getVM(globalObject);
+     auto scope = DECLARE_THROW_SCOPE(vm);
+     JSCallbackObject* thisObject = uncheckedDowncast<JSCallbackObject>(object);
++    // Pyro patch 0053: WebIDL [[DefineOwnProperty]] of a legacy platform object.
++    if (StringImpl* name = propertyName.uid(); name && !propertyName.isSymbol()) {
++        for (JSClassRef jsClass = thisObject->classRef(); jsClass; jsClass = jsClass->parentClass) {
++            JSObjectDefinePropertyCallback defineProperty = jsClass->defineProperty;
++            if (!defineProperty)
++                continue;
++            RefPtr<OpaqueJSString> propertyNameRef = OpaqueJSString::tryCreate(name);
++            if (!propertyNameRef) [[unlikely]] {
++                throwOutOfMemoryError(globalObject, scope);
++                return false;
++            }
++            JSValueRef exception = nullptr;
++            int outcome;
++            {
++                JSLock::APICallbackScope callbackScope(globalObject);
++                JSValue value = descriptor.value();
++                outcome = defineProperty(toRef(globalObject), toRef(static_cast<JSObject*>(thisObject)), propertyNameRef.get(), toRef(globalObject, value ? value : jsUndefined()), !descriptor.isAccessorDescriptor(), &exception);
++            }
++            if (exception) {
++                throwException(globalObject, scope, toJS(globalObject, exception));
++                return false;
++            }
++            if (outcome == kJSDefinePropertyHandled)
++                return true;
++            if (outcome == kJSDefinePropertyRefused)
++                return typeError(globalObject, scope, shouldThrow, "Cannot define a property on a legacy platform object that does not support it"_s);
++            break;
++        }
++    }
+     Structure* before = thisObject->structure();
+     bool result = Parent::defineOwnProperty(object, globalObject, propertyName, descriptor, shouldThrow);
+     RETURN_IF_EXCEPTION(scope, false);
+diff --git a/Source/JavaScriptCore/API/JSClassRef.h b/Source/JavaScriptCore/API/JSClassRef.h
+index 67d2a34ba8..5607513d02 100644
+--- a/Source/JavaScriptCore/API/JSClassRef.h
++++ b/Source/JavaScriptCore/API/JSClassRef.h
+@@ -139,6 +139,10 @@ struct OpaqueJSClass : public ThreadSafeRefCounted<OpaqueJSClass> {
+     // method table for index keys only, so they leave named lookups cacheable.
+     JSObjectGetPropertyByIndexCallback OPAQUE_JSCLASS_METHOD(getPropertyByIndex) { nullptr };
+     JSObjectSetPropertyByIndexCallback OPAQUE_JSCLASS_METHOD(setPropertyByIndex) { nullptr };
++    // Pyro patch 0053 (JSClassSetLegacyPlatformObjectBehavior): WebIDL [[DefineOwnProperty]] of a legacy
++    // platform object, and what its indexed and named properties report as attributes.
++    JSObjectDefinePropertyCallback OPAQUE_JSCLASS_METHOD(defineProperty) { nullptr };
++    unsigned legacyPlatformObjectFlags { 0 };
+ 
+     // No class in the chain can answer for a named property or be called, so a wrapper's
+     // named lookups are ordinary object lookups, which inline caches may remember.
+diff --git a/Source/JavaScriptCore/API/JSFork.cpp b/Source/JavaScriptCore/API/JSFork.cpp
+index 2e783906da..994533a523 100644
+--- a/Source/JavaScriptCore/API/JSFork.cpp
++++ b/Source/JavaScriptCore/API/JSFork.cpp
+@@ -604,6 +604,14 @@ void JSClassSetIndexedCallbacks(JSClassRef jsClass, JSObjectGetPropertyByIndexCa
+     jsClass->setPropertyByIndex = setPropertyByIndex;
+ }
+ 
++void JSClassSetLegacyPlatformObjectBehavior(JSClassRef jsClass, JSObjectDefinePropertyCallback defineProperty, unsigned flags)
++{
++    if (!jsClass)
++        return;
++    jsClass->defineProperty = defineProperty;
++    jsClass->legacyPlatformObjectFlags = flags;
++}
++
+ JSObjectRef JSObjectMakeFunctionWithCallbackAndData(JSContextRef ctx, JSStringRef name, unsigned length, JSObjectCallAsFunctionWithDataCallback callback, void* data)
+ {
+     if (!ctx || !callback)
+diff --git a/Source/JavaScriptCore/API/JSForkPrivate.h b/Source/JavaScriptCore/API/JSForkPrivate.h
+index 43034ae6da..96e0a3d9f5 100644
+--- a/Source/JavaScriptCore/API/JSForkPrivate.h
++++ b/Source/JavaScriptCore/API/JSForkPrivate.h
+@@ -233,6 +233,32 @@ typedef JSValueRef (*JSObjectGetPropertyByIndexCallback)(JSContextRef ctx, JSObj
+ typedef bool (*JSObjectSetPropertyByIndexCallback)(JSContextRef ctx, JSObjectRef object, unsigned index, JSValueRef value, JSValueRef* exception);
+ JS_EXPORT void JSClassSetIndexedCallbacks(JSClassRef jsClass, JSObjectGetPropertyByIndexCallback getPropertyByIndex, JSObjectSetPropertyByIndexCallback setPropertyByIndex);
+ 
++/* WebIDL [[DefineOwnProperty]] of a legacy platform object (patch 0053), consulted by Object.defineProperty,
++   Reflect.defineProperty and the like for every string key (an index key as its decimal string) of an
++   object of the class, before the ordinary definition. `value` is the descriptor's [[Value]] (undefined when
++   it has none); `isDataDescriptor` whether it is not an accessor descriptor (a generic one counts: the setter runs
++   with undefined, as Chrome does). Returns
++     kJSDefinePropertyOrdinary (0): not handled, the ordinary [[DefineOwnProperty]] runs;
++     kJSDefinePropertyHandled (1): handled (the callback stored the value), the definition succeeded;
++     kJSDefinePropertyRefused (2): the definition fails (false; a TypeError for Object.defineProperty).
++   A thrown exception propagates. */
++typedef int (*JSObjectDefinePropertyCallback)(JSContextRef ctx, JSObjectRef object, JSStringRef propertyName, JSValueRef value, bool isDataDescriptor, JSValueRef* exception);
++enum {
++    kJSDefinePropertyOrdinary = 0,
++    kJSDefinePropertyHandled = 1,
++    kJSDefinePropertyRefused = 2,
++};
++/* What the class's own-property descriptors report. Without a call to JSClassSetLegacyPlatformObjectBehavior
++   an indexed property is {writable: false, enumerable: true, configurable: true} and a named property
++   {writable: false, enumerable: false, configurable: true}. With it: */
++enum {
++    kJSLegacyIndexedWritable = 1 << 0, /* the class has an indexed property setter: writable true */
++    kJSLegacyNamedWritable = 1 << 1, /* a named property setter: writable true */
++    kJSLegacyNamedUnenumerable = 1 << 2, /* [LegacyUnenumerableNamedProperties]: enumerable false (else true) */
++    kJSLegacyBehavior = 1 << 3, /* always set: the class has this behavior (named properties enumerable by default) */
++};
++JS_EXPORT void JSClassSetLegacyPlatformObjectBehavior(JSClassRef jsClass, JSObjectDefinePropertyCallback defineProperty, unsigned flags);
++
+ /* Names a class's wrappers have as own properties although their values come from accessors
+    of the prototype: CSSOM's computed style, whose properties Chrome has as named properties
+    of the object itself. Per name, `flags` holds:

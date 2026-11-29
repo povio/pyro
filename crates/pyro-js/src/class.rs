@@ -164,6 +164,9 @@ pub(crate) struct PropertyHooks {
     pub names: Option<NamesFn>,
     /// [`ClassDef::unenumerable_property_names`].
     pub unenumerable_names: Option<NamesFn>,
+    /// The setter is [`ClassDef::indexed_setter`]'s: it takes only index names, which the indexed
+    /// callbacks of the patched JavaScriptCore reach, so it needs no named hooks (and keeps wrappers cacheable).
+    pub indexed_setter_only: bool,
     /// [`ClassDef::legacy_platform_object`].
     pub legacy: bool,
 }
@@ -185,6 +188,7 @@ impl PropertyHooks {
             named_delete: self.named_delete.or(parent.named_delete),
             names: self.names.or(parent.names),
             unenumerable_names: self.unenumerable_names.or(parent.unenumerable_names),
+            indexed_setter_only: if self.named_set.is_some() { self.indexed_setter_only } else { parent.indexed_setter_only },
             legacy: self.legacy || parent.legacy,
         }
     }
@@ -824,6 +828,19 @@ impl<C: JsClass> ClassDef<C> {
         self
     }
 
+    /// The indexed property setter of a class with indexed properties and no named ones (HTML's
+    /// `HTMLSelectElement`): [`ClassDef::named_setter`] for the names that are array indices, `false`
+    /// (an ordinary own property) for any other. With the patched JavaScriptCore the class needs no named
+    /// property hooks for it, so its wrappers stay cacheable.
+    pub fn indexed_setter<F>(&mut self, f: F) -> &mut Self
+    where
+        F: for<'s> Fn(&Scope<'s>, &C::Data, &str, Value<'s>) -> JsResult<bool> + Copy + 'static,
+    {
+        self.named_setter(f);
+        self.hooks.indexed_setter_only = true;
+        self
+    }
+
     /// [`ClassDef::named_setter`] with the name in UTF-16 code units.
     pub fn named_setter_utf16<F>(&mut self, _f: F) -> &mut Self
     where
@@ -1256,8 +1273,9 @@ fn shared_class<C: JsClass>(parent: Option<&'static ClassDefErased>) -> &'static
         }
     }
     let has_hooks = def.hooks.any();
-    let has_named_hooks =
-        def.hooks.named.is_some() || def.hooks.named_set.is_some() || def.hooks.named_delete.is_some();
+    let has_named_hooks = def.hooks.named.is_some()
+        || (def.hooks.named_set.is_some() && !def.hooks.indexed_setter_only)
+        || def.hooks.named_delete.is_some();
     // The patched JSC takes indexed properties through their own callbacks,
     // which leaves a class with only those (NodeList) cacheable: its named
     // lookups never run a hook. Without it, the named hooks parse index names.
@@ -1286,6 +1304,26 @@ fn shared_class<C: JsClass>(parent: Option<&'static ClassDefErased>) -> &'static
     if let Some(set) = indexed_callbacks {
         // SAFETY: the class was just created and has no objects yet.
         unsafe { set(instance_class, Some(get_by_index_hook), Some(set_by_index_hook)) };
+    }
+    if let (true, Some(set)) = (def.hooks.legacy, sys::spi::get().class_set_legacy_platform_object_behavior) {
+        // WebIDL [[DefineOwnProperty]], and what [[GetOwnProperty]] reports of the properties the hooks answer
+        // (patch 0053): writable with the matching setter, named properties unenumerable except with a named
+        // setter. The one setter serves indexed and named (see `set_by_index_hook`).
+        let mut flags = sys::spi::kJSLegacyBehavior;
+        if def.hooks.indexed.is_some() && def.hooks.named_set.is_some() {
+            flags |= sys::spi::kJSLegacyIndexedWritable;
+        }
+        if def.hooks.named_set.is_some() && def.hooks.indexed.is_none() {
+            flags |= sys::spi::kJSLegacyNamedWritable;
+        }
+        // Named properties are enumerable only on an interface with a named property setter and no indexed
+        // properties (`DOMStringMap`, `Storage`); the others that have named getters (`HTMLCollection`,
+        // `NamedNodeMap`, `HTMLFormElement`) are [LegacyUnenumerableNamedProperties].
+        if !(def.hooks.named_set.is_some() && def.hooks.indexed.is_none()) {
+            flags |= sys::spi::kJSLegacyNamedUnenumerable;
+        }
+        // SAFETY: the class was just created and has no objects yet.
+        unsafe { set(instance_class, Some(define_property_hook), flags) };
     }
     if let (false, Some(set)) = (def.own_names.is_empty(), sys::spi::get().class_set_own_property_names) {
         let names: Vec<CString> =
@@ -1615,6 +1653,7 @@ pub(crate) trait CallbackResult {
     }
 }
 impl CallbackResult for bool {}
+impl CallbackResult for i32 {}
 impl CallbackResult for () {}
 impl CallbackResult for sys::JSValueRef {
     fn root(&self, scope: &Scope<'_>) -> Option<crate::Persistent> {
@@ -2868,6 +2907,85 @@ unsafe extern "C" fn set_by_index_hook(
                 return in_receiver_realm(realm, set);
             }
             set(scope)
+        })
+    }
+}
+
+/// WebIDL [[DefineOwnProperty]] of a legacy platform object (patch 0053,
+/// `JSClassSetLegacyPlatformObjectBehavior`):
+/// - an array index of an object with indexed properties: false (a TypeError) for an accessor descriptor and
+///   for a class without a setter, whether or not the index is supported; else the setter runs with the
+///   descriptor's value, and `writable`, `enumerable` and `configurable` are ignored;
+/// - a visible named property (supported, not shadowed by an own property or a prototype member unless
+///   `[LegacyOverrideBuiltIns]`): false without a named setter;
+/// - a class with a named setter (`DOMStringMap`): the setter runs for any visible-or-new name, an accessor
+///   descriptor refused;
+/// - anything else is the ordinary definition (an expando).
+unsafe extern "C" fn define_property_hook(
+    ctx: sys::JSContextRef,
+    object: sys::JSObjectRef,
+    name: sys::JSStringRef,
+    value: sys::JSValueRef,
+    is_data_descriptor: bool,
+    exc: *mut sys::JSValueRef,
+) -> std::os::raw::c_int {
+    if unsafe { ordinary_only_on(object) } {
+        return sys::spi::kJSDefinePropertyOrdinary;
+    }
+    unsafe {
+        guard_in(ctx, wrapper_realm(object), exc, sys::spi::kJSDefinePropertyOrdinary, |scope| {
+            let Some(hc) = hook_ctx(scope, object) else { return Ok(sys::spi::kJSDefinePropertyOrdinary) };
+            if !hc.legacy {
+                return Ok(sys::spi::kJSDefinePropertyOrdinary);
+            }
+            let units = utf16_of(name);
+            let run = |scope: &Scope<'_>, f: NamedSetFn| -> JsResult<bool> {
+                if let Some(realm) = hc.foreign_realm(scope) {
+                    return in_receiver_realm(realm, |s| f(s, hc.header, units, value));
+                }
+                f(scope, hc.header, units, value)
+            };
+            if hc.indexed.is_some() && array_index(units).is_some() {
+                let Some(set) = hc.named_set.filter(|_| is_data_descriptor) else {
+                    return Ok(sys::spi::kJSDefinePropertyRefused);
+                };
+                run(scope, set)?;
+                return Ok(sys::spi::kJSDefinePropertyHandled);
+            }
+            let Some(get) = hc.named else { return Ok(sys::spi::kJSDefinePropertyOrdinary) };
+            let on_chain = !hc.override_builtins && on_prototype_chain(ctx, object, name);
+            if on_chain {
+                return Ok(sys::spi::kJSDefinePropertyOrdinary);
+            }
+            // An own property (an expando) shadows the named property: it is defined as any property.
+            if !hc.override_builtins && has_ordinary_property(scope, object, name) {
+                return Ok(sys::spi::kJSDefinePropertyOrdinary);
+            }
+            let supported = |scope: &Scope<'_>| -> JsResult<bool> {
+                if let Some(realm) = hc.foreign_realm(scope) {
+                    return in_receiver_realm(realm, |s| Ok(get(s, hc.header, units)?.is_some()));
+                }
+                Ok(get(scope, hc.header, units)?.is_some())
+            };
+            let supported = match supported(scope) {
+                // A closed realm's collection has nothing to protect.
+                Err(JsError::ContextDestroyed) => return Ok(sys::spi::kJSDefinePropertyOrdinary),
+                result => result?,
+            };
+            // A class with indexed properties has the one setter for them (`set_by_index_hook`): its names have
+            // none, so a supported name is read-only and any other is an expando.
+            let named_setter = hc.named_set.filter(|_| hc.indexed.is_none());
+            match named_setter {
+                Some(set) => {
+                    if !is_data_descriptor {
+                        return Ok(sys::spi::kJSDefinePropertyRefused);
+                    }
+                    run(scope, set)?;
+                    Ok(sys::spi::kJSDefinePropertyHandled)
+                }
+                None if supported => Ok(sys::spi::kJSDefinePropertyRefused),
+                None => Ok(sys::spi::kJSDefinePropertyOrdinary),
+            }
         })
     }
 }

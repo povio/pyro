@@ -52,6 +52,7 @@ fn main() {
     println!("cargo::rustc-check-cfg=cfg(pyro_jsc_refuse_delete)");
     println!("cargo::rustc-check-cfg=cfg(pyro_jsc_immutable_prototype_wrappers)");
     println!("cargo::rustc-check-cfg=cfg(pyro_jsc_parser_work_counter)");
+    println!("cargo::rustc-check-cfg=cfg(pyro_jsc_legacy_define)");
 
     if target_os == "linux" {
         let Some(dir) = source_jsc(&inputs, &["libJavaScriptCore.a"], &linux_cache, false) else {
@@ -186,6 +187,10 @@ fn link_static(lib: &Path) {
     // Patch 0050 (JSParserWorkTotal, for tests), the same way.
     if lib.parent().is_some_and(|dir| dir.join("inputs/patches/0050-parser-retry-failure-memo.patch").is_file()) {
         println!("cargo:rustc-cfg=pyro_jsc_parser_work_counter");
+    }
+    // Patch 0053 (JSClassSetLegacyPlatformObjectBehavior), the same way.
+    if lib.parent().is_some_and(|dir| dir.join("inputs/patches/0053-legacy-platform-object-define.patch").is_file()) {
+        println!("cargo:rustc-cfg=pyro_jsc_legacy_define");
     }
 }
 

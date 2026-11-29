@@ -782,50 +782,61 @@ impl JsClass for HtmlOptionsCollection {
             let Some(index) = name.parse::<u32>().ok().filter(|i| *i != u32::MAX && i.to_string() == name) else {
                 return Ok(c.named(name).is_some());
             };
-            let index = index as usize;
-            // Browsers refuse to grow a select past this many options.
-            const MAX_OPTIONS: usize = 100_000;
-            let mut dom = c.root.page.dom.borrow_mut();
-            let options = dom.select_options(c.root.id).js()?;
-            if index >= MAX_OPTIONS && index >= options.len() {
-                return Ok(true);
-            }
-            if v.is_nullish() {
-                if let Some(&option) = options.get(index) {
-                    dom.remove_node(option).js()?;
-                }
-                return Ok(true);
-            }
-            let option = s
-                .unwrap::<crate::node::Node>(v)
-                .map(|n| n.id)
-                .filter(|&id| dom.element(id).is_ok_and(|e| e.is_html() && &*e.name.local == "option"))
-                .ok_or_else(|| {
-                    JsError::Type(
-                        "Failed to set an indexed property on 'HTMLOptionsCollection': not an HTMLOptionElement."
-                            .into(),
-                    )
-                })?;
-            match options.get(index) {
-                Some(&old) => {
-                    if old != option {
-                        let parent = dom.parent(old).js()?.unwrap_or(c.root.id);
-                        dom.replace_child(parent, option, old).js()?;
-                    }
-                }
-                None => {
-                    // Options without attributes or children fill the gap.
-                    let doc = dom.node_document(c.root.id).js()?;
-                    for _ in options.len()..index {
-                        let filler = dom.create_element_ns(doc, Some("http://www.w3.org/1999/xhtml"), "option").js()?;
-                        dom.insert_before(c.root.id, filler, None).js()?;
-                    }
-                    dom.insert_before(c.root.id, option, None).js()?;
-                }
-            }
-            Ok(true)
+            set_option_at(s, &c.root.page, c.root.id, index as usize, v, "HTMLOptionsCollection")
         });
     }
+}
+
+/// HTML "set the value of a new indexed property" / "set the value of an existing indexed property" of a
+/// `select`'s options (`HTMLOptionsCollection` and `HTMLSelectElement` have the one indexed property setter):
+/// null or undefined removes the option at `index`, an `HTMLOptionElement` replaces it or is appended after
+/// as many empty options as the gap needs.
+pub(crate) fn set_option_at(
+    s: &Scope<'_>,
+    page: &PageDom,
+    select: NodeId,
+    index: usize,
+    v: Value<'_>,
+    interface: &str,
+) -> JsResult<bool> {
+    // Browsers refuse to grow a select past this many options.
+    const MAX_OPTIONS: usize = 100_000;
+    let mut dom = page.dom.borrow_mut();
+    let options = dom.select_options(select).js()?;
+    if index >= MAX_OPTIONS && index >= options.len() {
+        return Ok(true);
+    }
+    if v.is_nullish() {
+        if let Some(&option) = options.get(index) {
+            dom.remove_node(option).js()?;
+        }
+        return Ok(true);
+    }
+    let option = s
+        .unwrap::<crate::node::Node>(v)
+        .map(|n| n.id)
+        .filter(|&id| dom.element(id).is_ok_and(|e| e.is_html() && &*e.name.local == "option"))
+        .ok_or_else(|| {
+            JsError::Type(format!("Failed to set an indexed property on '{interface}': not an HTMLOptionElement.").into())
+        })?;
+    match options.get(index) {
+        Some(&old) => {
+            if old != option {
+                let parent = dom.parent(old).js()?.unwrap_or(select);
+                dom.replace_child(parent, option, old).js()?;
+            }
+        }
+        None => {
+            // Options without attributes or children fill the gap.
+            let doc = dom.node_document(select).js()?;
+            for _ in options.len()..index {
+                let filler = dom.create_element_ns(doc, Some("http://www.w3.org/1999/xhtml"), "option").js()?;
+                dom.insert_before(select, filler, None).js()?;
+            }
+            dom.insert_before(select, option, None).js()?;
+        }
+    }
+    Ok(true)
 }
 
 fn kind_slot(kind: &CollectionKind) -> Option<u64> {
@@ -1604,6 +1615,9 @@ impl JsClass for DomStringMap {
     type Data = StringMapData;
     type Parent = NoParent;
     fn define(def: &mut ClassDef<Self>) {
+        // WebIDL [[DefineOwnProperty]] and [[GetOwnProperty]] of a legacy platform object with a named setter:
+        // a data descriptor runs the setter, an accessor one is refused, names are writable and enumerable.
+        def.legacy_platform_object();
         def.named(true, |s, m, name| {
             let Some(attr) = camel_to_data_attr(name) else { return Ok(None) };
             let dom = m.el.page.dom.borrow();

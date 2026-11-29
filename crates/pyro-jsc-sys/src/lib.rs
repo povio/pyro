@@ -669,6 +669,25 @@ pub mod spi {
     /// returns `false`, makes the delete fail (`false`, a `TypeError` in strict
     /// mode code) instead of running the ordinary `[[Delete]]`.
     pub type JSObjectRefuseDeletePropertyFn = unsafe extern "C" fn(ctx: JSContextRef);
+    /// A class's `[[DefineOwnProperty]]` callback (patch 0053): 0 ordinary, 1 handled, 2 refused.
+    pub type JSObjectDefinePropertyCallback = unsafe extern "C" fn(
+        ctx: JSContextRef,
+        object: JSObjectRef,
+        name: JSStringRef,
+        value: JSValueRef,
+        is_data_descriptor: bool,
+        exception: *mut JSValueRef,
+    ) -> c_int;
+    pub const kJSDefinePropertyOrdinary: c_int = 0;
+    pub const kJSDefinePropertyHandled: c_int = 1;
+    pub const kJSDefinePropertyRefused: c_int = 2;
+    /// The attributes a legacy platform object class's own properties report (patch 0053).
+    pub const kJSLegacyIndexedWritable: u32 = 1 << 0;
+    pub const kJSLegacyNamedWritable: u32 = 1 << 1;
+    pub const kJSLegacyNamedUnenumerable: u32 = 1 << 2;
+    pub const kJSLegacyBehavior: u32 = 1 << 3;
+    pub type JSClassSetLegacyPlatformObjectBehaviorFn =
+        unsafe extern "C" fn(class: JSClassRef, define: Option<JSObjectDefinePropertyCallback>, flags: u32);
 
     /// Patch 0040: called whenever a VM's deferred work (the settling of WebAssembly.compile,
     /// instantiate and their streaming forms) is scheduled, from any thread and with JavaScriptCore
@@ -1069,6 +1088,8 @@ pub mod spi {
         pub run_deferred_work: Option<JSContextGroupRunDeferredWorkFn>,
         /// Patch 0042: a `deleteProperty` callback refuses the delete.
         pub refuse_delete_property: Option<JSObjectRefuseDeletePropertyFn>,
+        /// Patch 0053: WebIDL `[[DefineOwnProperty]]` and own-property attributes of legacy platform objects.
+        pub class_set_legacy_platform_object_behavior: Option<JSClassSetLegacyPlatformObjectBehaviorFn>,
         pub set_fast_getter: Option<JSObjectSetFastGetterFn>,
         pub set_constant_accessor: Option<JSObjectSetConstantAccessorFn>,
         pub set_lazy_constant_accessor: Option<JSObjectSetLazyConstantAccessorFn>,
@@ -1299,6 +1320,10 @@ pub mod spi {
             refuse_delete_property: resolve!("JSObjectRefuseDeleteProperty"),
             #[cfg(not(any(pyro_jsc_refuse_delete, not(pyro_jsc_static))))]
             refuse_delete_property: None,
+            #[cfg(any(pyro_jsc_legacy_define, not(pyro_jsc_static)))]
+            class_set_legacy_platform_object_behavior: resolve!("JSClassSetLegacyPlatformObjectBehavior"),
+            #[cfg(not(any(pyro_jsc_legacy_define, not(pyro_jsc_static))))]
+            class_set_legacy_platform_object_behavior: None,
             set_fast_getter: resolve!("JSObjectSetFastGetter"),
             set_constant_accessor: resolve!("JSObjectSetConstantAccessor"),
             set_lazy_constant_accessor: resolve!("JSObjectSetLazyConstantAccessor"),
