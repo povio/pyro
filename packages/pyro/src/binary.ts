@@ -73,13 +73,15 @@ export function resolveBinary({
     }
     return packaged;
   }
+  // The first sentence is what the package has always said; the rest is for the platform layout, where the
+  // browser is an optional dependency that an install can have skipped.
   throw new Error([
-    `Pyro's browser for ${platform}-${arch} was not found: ${bundled} does not exist, and the package ${name} is not installed.`,
-    `A @povio/pyro that has no browser of its own depends on that package as an optional dependency, and npm, pnpm, yarn and bun install only the one that matches the machine they run on. Usual causes:`,
+    `Missing bundled browser: ${bundled}. Reinstall @povio/pyro or set PYRO_BIN to a built browser.`,
+    `The platform package ${name} is not installed either. In the platform layout @povio/pyro has no browser of its own: it is an optional dependency, and npm, pnpm, yarn and bun install only the one that matches the machine they run on. Usual causes:`,
     `  - the install used --omit=optional, --no-optional or --ignore-optional (or NPM_CONFIG_OPTIONAL=false);`,
     `  - the lockfile or node_modules was created on another platform (a macOS lockfile used on Linux, or node_modules copied between Docker stages or machines);`,
     `  - the platform is unsupported: the browser needs macOS 14+ or Linux with glibc 2.39+ (not musl/Alpine) on arm64 or x64;`,
-    `  - the package is incomplete or was installed from a checkout, which has no browser.`,
+    `  - the package was installed from a checkout, which has no browser.`,
     `Fix: reinstall on the machine that runs Pyro without omitting optional dependencies (e.g. delete node_modules and run npm install), or install for the target explicitly (npm install --os=${platform} --cpu=${arch}${platform === 'linux' ? ' --libc=glibc' : ''}), or set PYRO_BIN to a built browser, or use Pyro.connect() for a remote one.`,
   ].join('\n'));
 }

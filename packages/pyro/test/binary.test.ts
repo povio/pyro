@@ -98,11 +98,12 @@ test('a platform package of another version than @povio/pyro is refused, one wit
   } finally { mismatch.clean(); empty.clean(); }
 });
 
-test('with neither, the error names both places, the usual causes and the fix', () => {
+test('with neither, the error starts as it always has, then names the platform package, the usual causes and the fix', () => {
   const p = project();
   try {
     const text = message(() => p.resolve('linux', 'arm64'));
-    expect(text).toContain(join(p.root, 'native', 'linux-arm64', 'pyro'));
+    // The sentence the package has always said, then the platform layout's.
+    expect(text.split('\n')[0]).toBe(`Missing bundled browser: ${join(p.root, 'native', 'linux-arm64', 'pyro')}. Reinstall @povio/pyro or set PYRO_BIN to a built browser.`);
     expect(text).toContain('@povio/pyro-linux-arm64');
     expect(text).toContain('optional dependency');
     expect(text).toContain('--omit=optional');
