@@ -2836,6 +2836,10 @@ fn holder_read<'s>(
     let denied = || JsError::dom("SecurityError", "Blocked cross-origin frame access");
     let host = w.host.upgrade().ok_or(JsError::ContextDestroyed)?;
     let source = w.source_of(&host).ok().flatten().ok_or_else(denied)?;
+    // HTML CrossOriginGetOwnPropertyHelper: a child window named `then` is what `then` reads.
+    if let (Key::Name("then"), Some(child)) = (&key, host.named_child(w.target, "then")) {
+        return answer_in_reader(s, |reader| host.window_value(reader, source, child).map(Some));
+    }
     answer_in_reader(s, |reader| {
         let data = CrossWindowData {
             host: Rc::downgrade(&host),
