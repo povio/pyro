@@ -116,6 +116,82 @@ fn import_maps_map_bare_specifiers() {
     assert!(errors[0].contains("Invalid import map"), "{log:?}");
 }
 
+const IMPORT_MAP_CSP_PAGE: &str = r#"<!doctype html><html><head>
+<meta http-equiv="Content-Security-Policy" content="script-src 'nonce-abc'">
+<script type="importmap">{"imports":{"blocked":"/blocked.js"}}</script>
+<script type="importmap" nonce="wrong">{"imports":{"wrong":"/wrong.js"}}</script>
+<script type="importmap" nonce="abc">{"imports":{"allowed":"/allowed.js"}}</script>
+<script type="module" nonce="abc">
+const r = n => { try { return import.meta.resolve(n); } catch (e) { return 'unmapped'; } };
+console.log('csp', r('blocked'), r('wrong'), r('allowed'));
+document.head.append(Object.assign(document.createElement('script'), { type: 'importmap', nonce: 'wrong', textContent: '{"imports":{"later":"/later.js"}}' }));
+document.head.append(Object.assign(document.createElement('script'), { type: 'importmap', nonce: 'abc', textContent: '{"imports":{"later2":"/later2.js"}}' }));
+console.log('inserted', r('later'), r('later2'));
+</script>
+</head><body></body></html>"#;
+
+/// CSP3 "Should element's inline type behavior be blocked": an inline import map is an inline script, so
+/// a policy without its nonce, hash or 'unsafe-inline' keeps it from registering (WPT import-maps/csp/).
+#[test]
+fn import_maps_obey_the_inline_script_policy() {
+    if unsafe { pyro_js::sys::modules::pyro_jsc_import_maps_available() } != 1 {
+        eprintln!("import maps need the patched JavaScriptCore; skipping");
+        return;
+    }
+    let mut thread = crate::browser_thread().unwrap();
+    let rec = Rc::new(Recorder::default());
+    thread.browser.set_observer(Some(rec.clone()));
+    thread.browser.set_engine_hooks(Some(rec.clone()));
+    let loader = Rc::new(StaticLoader::default());
+    loader.insert("http://site.test/", "text/html", IMPORT_MAP_CSP_PAGE, Duration::ZERO);
+    thread.browser.set_loader(Some(loader.clone()));
+    let page = thread.browser.create_page().unwrap();
+    rec.log.borrow_mut().clear();
+    thread.browser.navigate(page, NavigateOpts::address_bar("http://site.test/")).unwrap();
+    run(&mut thread, &rec);
+    let log = rec.log.borrow();
+    assert!(log.iter().any(|l| l == "csp unmapped unmapped http://site.test/allowed.js"), "{log:?}");
+    assert!(log.iter().any(|l| l == "inserted unmapped http://site.test/later2.js"), "{log:?}");
+}
+
+const EXTERNAL_IMPORT_MAP_PAGE: &str = r#"<!doctype html><html><head>
+<script>globalThis.seen = [];</script>
+<script type="importmap" src="/map.json" onload="seen.push('markup load')" onerror="seen.push('markup error')"></script>
+<script>
+const a = document.createElement('script');
+a.type = 'importmap'; a.src = '/map.json';
+a.onload = () => seen.push('inserted load'); a.onerror = () => seen.push('inserted error');
+document.head.append(a);
+const b = document.createElement('script');
+b.src = '/map.json'; b.type = 'importmap';
+b.onload = () => seen.push('inserted2 load'); b.onerror = () => seen.push('inserted2 error');
+document.head.append(b);
+</script>
+</head><body></body></html>"#;
+
+/// HTML "prepare the script element": an import map with a `src` fires `error` at the element (in markup, and
+/// inserted with either attribute order) and registers nothing (WPT import-maps/external-import-map-errors.html).
+#[test]
+fn an_external_import_map_fires_error() {
+    let mut thread = crate::browser_thread().unwrap();
+    let rec = Rc::new(Recorder::default());
+    thread.browser.set_observer(Some(rec.clone()));
+    thread.browser.set_engine_hooks(Some(rec.clone()));
+    let loader = Rc::new(StaticLoader::default());
+    loader.insert("http://site.test/", "text/html", EXTERNAL_IMPORT_MAP_PAGE, Duration::ZERO);
+    loader.insert("http://site.test/map.json", "application/json", "{\"imports\":{\"a\":\"/a.js\"}}", Duration::ZERO);
+    thread.browser.set_loader(Some(loader.clone()));
+    let page = thread.browser.create_page().unwrap();
+    thread.browser.navigate(page, NavigateOpts::address_bar("http://site.test/")).unwrap();
+    run(&mut thread, &rec);
+    let realm = thread.browser.page(page).unwrap().main_frame.main_realm().unwrap().clone();
+    let scope = realm.scope().unwrap();
+    let mut seen: Vec<String> =
+        scope.eval("seen.join('|')", Some("t.js"), 1).unwrap().to_string().unwrap().split('|').map(str::to_owned).collect();
+    seen.sort();
+    assert_eq!(seen, ["inserted error", "inserted2 error", "markup error"]);
+}
+
 const INLINE_MODULE_BASE_PAGE: &str = r#"<!doctype html><html><head>
 <base href="/one/#auth">
 <script type="importmap">{"imports":{"x":"/x-top.js"},"scopes":{"/one/#auth":{"x":"/x-frag.js"},"/marked.js#inline-module-authored":{"x":"/x-ext.js"}}}</script>

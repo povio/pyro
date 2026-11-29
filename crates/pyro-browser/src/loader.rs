@@ -4776,6 +4776,16 @@ impl Browser {
             return;
         }
         if info.kind == ScriptKind::ImportMap {
+            // HTML "prepare the script element": an import map with a `src` fires `error` and is never
+            // fetched; one without is an inline script to CSP3 ("Should element's inline type behavior be
+            // blocked"): without a matching nonce, hash or 'unsafe-inline' it is not registered.
+            if info.src.is_some() {
+                self.external_import_map_error(page, &dom, node);
+                return;
+            }
+            if !self.inline_script_allowed(page, &info, nonce.as_deref()) {
+                return;
+            }
             let map_base = {
                 let d = dom.borrow();
                 d.node_document(node).ok().and_then(|doc| d.document_base_url(doc).ok().map(str::to_owned))
@@ -5438,6 +5448,21 @@ impl Browser {
         }
     }
 
+    /// HTML "prepare the script element": a `<script type=importmap src>` queues an element task that
+    /// fires `error` at it, and nothing is fetched or registered (external import maps are not supported).
+    fn external_import_map_error(&mut self, page: FrameKey, dom: &DomRef, node: NodeId) {
+        if dom.borrow_mut().add_ref(node).is_err() {
+            return;
+        }
+        let element = Rc::new(ResourceNode { dom: dom.clone(), node });
+        let loader_id = self.frame_loader(page);
+        self.scheduler().post(TaskSource::DomManipulation, move |b| {
+            if b.frame_loader(page) == loader_id && !b.script_moved(page, &element) {
+                b.script_loaded(page, &element, false);
+            }
+        });
+    }
+
     /// HTML "execute the script element" step 2: a script whose node document
     /// is no longer its preparation-time document (the document of the frame
     /// that prepared it, `page`) was moved to another document since it was
@@ -5550,6 +5575,15 @@ impl Browser {
             return;
         }
         if info.kind == ScriptKind::ImportMap {
+            // As in `prepare_script_with`: `error` for a `src`, CSP's inline check otherwise (a script the
+            // parser did not insert: 'strict-dynamic' trusts it).
+            if info.src.is_some() {
+                self.external_import_map_error(page, &dom, node);
+                return;
+            }
+            if !self.inserted_inline_script_allowed(page, &info) {
+                return;
+            }
             let map_base = {
                 let d = dom.borrow();
                 d.node_document(node).ok().and_then(|doc| d.document_base_url(doc).ok().map(str::to_owned))
@@ -6661,11 +6695,7 @@ fn graph_loaded(
 /// Registers the import map of the script `info` in `scope`'s realm (HTML "register an import
 /// map"); its problems go to the console or `error` reporting.
 fn register_import_map(scope: &pyro_js::Scope<'_>, info: &pyro_dom::script::ScriptInfo, base: &str) {
-    // Spec: an external import map is an error event; there is no fetch.
-    if info.src.is_some() {
-        scope.console_warn("External import maps are not supported: <script type=\"importmap\"> ignored its src.");
-        return;
-    }
+    // (An import map with a `src` never gets here: `external_import_map_error` fires its `error`.)
     match scope.add_import_map(&info.inline_text, base) {
         Ok(warnings) => warnings.iter().for_each(|w| scope.console_warn(&format!("Import map: {w}"))),
         Err(JsError::Unsupported(what)) => scope.console_warn(&format!("Ignored <script type=\"importmap\">: {what}")),
