@@ -3108,65 +3108,101 @@ impl BaseDocument {
         Some(merge(ranges))
     }
 
-    /// pyro: the cells of table `id` (its border box at strip position `top`), through its internal
-    /// boxes, as `(cell, border box top, whole)`: `whole` for a cell the columns do not look into
-    /// (see `collect_breaks`).
-    fn table_cell_cuts(&self, id: crate::NodeId, top: f32) -> Vec<(crate::NodeId, f32, bool)> {
-        fn walk(doc: &BaseDocument, id: crate::NodeId, top: f32, depth: usize, avoid: bool, out: &mut Vec<(crate::NodeId, f32, bool)>) {
-            let children = doc.nodes[id].layout_children.borrow();
-            let Some(children) = children.as_deref() else { return };
-            for &child_id in children {
-                let child = &doc.nodes[child_id];
-                let Some(style) = child.primary_styles() else { continue };
-                if child.is_out_of_flow() {
-                    continue;
-                }
-                let child_top = top + child.unrounded_layout().location.y;
-                if style.clone_display().inside() == DisplayInside::TableCell {
-                    let whole = avoid
-                        || avoids_column_break_inside(&style)
-                        || is_multicol_style(&style)
-                        || style.writing_mode.is_vertical()
-                        || child.element_data().is_none()
-                        || held_whole(child, &style);
-                    out.push((child_id, child_top, whole));
-                } else if depth < 3 {
-                    walk(doc, child_id, child_top, depth + 1, avoid || avoids_column_break_inside(&style), out);
-                }
+    /// pyro: the cells of table `id` (its border box at strip position `top`) as `(cell, border box
+    /// top, whole)`: `whole` for a cell the columns do not look into (see `collect_breaks`), as one
+    /// in a row or row group that avoids breaks inside is. (A table's row groups and rows are no
+    /// boxes: its layout children are its cells, `layout::table`.)
+    fn table_cell_cuts(&self, id: crate::NodeId, top: f32) -> Vec<(crate::NodeId, f32, bool, bool)> {
+        let mut out = Vec::new();
+        let children = self.nodes[id].layout_children.borrow();
+        let Some(children) = children.as_deref() else { return out };
+        for &child_id in children {
+            let child = &self.nodes[child_id];
+            let Some(style) = child.primary_styles() else { continue };
+            if child.is_out_of_flow() || style.clone_display().inside() != DisplayInside::TableCell {
+                continue;
+            }
+            let parts = self.table_cell_parts(child_id).unwrap_or([None, None]);
+            let in_avoiding_part = parts
+                .iter()
+                .flatten()
+                .any(|&part| self.nodes[part].primary_styles().is_some_and(|part_style| avoids_column_break_inside(&part_style)));
+            let whole = in_avoiding_part
+                || avoids_column_break_inside(&style)
+                || is_multicol_style(&style)
+                || style.writing_mode.is_vertical()
+                || child.element_data().is_none()
+                || held_whole(child, &style);
+            out.push((child_id, top + child.unrounded_layout().location.y, whole, !whole && self.holds_monolithic_box(child_id)));
+        }
+        out
+    }
+
+    /// pyro: whether a box among `id`'s descendants (a bounded search) is one a column holds whole:
+    /// replaced content, a form control, a scroll container, size containment (`held_whole`). A
+    /// row with such a cell is not split through the cells of its row: the box's strict range
+    /// cannot sit in parallel with the other cells' content in the strip, which the row's one
+    /// range keeps from breaking (WPT css-break `table/monolithic-overflow-005`).
+    fn holds_monolithic_box(&self, id: crate::NodeId) -> bool {
+        let mut stack = vec![id];
+        let mut seen = 0;
+        while let Some(at) = stack.pop() {
+            seen += 1;
+            if seen > 256 {
+                return true;
+            }
+            let node = &self.nodes[at];
+            if at != id && node.primary_styles().is_some_and(|style| held_whole(node, &style)) {
+                return true;
+            }
+            if let Some(children) = node.layout_children.borrow().as_deref() {
+                stack.extend(children.iter().copied());
             }
         }
-        let mut out = Vec::new();
-        walk(self, id, top, 0, false, &mut out);
-        out
+        false
     }
 
     /// pyro: the header and footer row groups of table `id` (its border box at strip position
     /// `top`) that repeat in each fragment it is split in: the first of each kind, when it has
     /// `break-inside: avoid` (a section that may break is not repeated: Chromium, measured on Chrome
-    /// 158; the CSS Tables 3 draft leaves repeating to the UA). `None` when it has neither.
+    /// 158; the CSS Tables 3 draft leaves repeating to the UA). Its rows' block range is that of
+    /// their cells. `None` when it has neither.
     fn table_repeated_sections(&self, id: crate::NodeId, top: f32) -> Option<Repeat> {
         let node = &self.nodes[id];
         let children = node.layout_children.borrow();
         let children = children.as_deref()?;
-        let (mut header, mut footer) = (None, None);
-        let (mut seen_header, mut seen_footer) = (false, false);
+        // (The first group of a kind and the range of the cells in it.)
+        let mut header: Option<(crate::NodeId, f32, f32)> = None;
+        let mut footer: Option<(crate::NodeId, f32, f32)> = None;
         for &child_id in children {
             let child = &self.nodes[child_id];
-            let Some(style) = child.primary_styles() else { continue };
-            let (seen, slot) = match style.clone_display().inside() {
-                DisplayInside::TableHeaderGroup => (&mut seen_header, &mut header),
-                DisplayInside::TableFooterGroup => (&mut seen_footer, &mut footer),
+            if child.is_out_of_flow() {
+                continue;
+            }
+            let Some(group_id) = self.table_cell_parts(child_id).and_then(|parts| parts[0]) else { continue };
+            let Some(group_style) = self.nodes[group_id].primary_styles() else { continue };
+            let slot = match group_style.clone_display().inside() {
+                DisplayInside::TableHeaderGroup => &mut header,
+                DisplayInside::TableFooterGroup => &mut footer,
                 _ => continue,
             };
-            // (Only the first group of a kind is a header or footer; the others are row groups.)
-            if std::mem::replace(seen, true) || !avoids_column_break_inside(&style) {
+            if !avoids_column_break_inside(&group_style) {
                 continue;
             }
             let layout = child.unrounded_layout();
-            if layout.size.height > EPSILON {
-                *slot = Some((top + layout.location.y, top + layout.location.y + layout.size.height));
+            let (cell_top, cell_bottom) = (top + layout.location.y, top + layout.location.y + layout.size.height);
+            match slot.as_mut() {
+                // (A later group of the same kind is a row group.)
+                Some(entry) if entry.0 == group_id => {
+                    entry.1 = entry.1.min(cell_top);
+                    entry.2 = entry.2.max(cell_bottom);
+                }
+                Some(_) => {}
+                None => *slot = Some((group_id, cell_top, cell_bottom)),
             }
         }
+        let range = |section: Option<(crate::NodeId, f32, f32)>| section.map(|(_, from, to)| (from, to)).filter(|&(from, to)| to - from > EPSILON);
+        let (header, footer) = (range(header), range(footer));
         let own = node.unrounded_layout();
         (header.is_some() || footer.is_some()).then_some(Repeat { top, bottom: top + own.size.height, header, footer })
     }
@@ -3661,7 +3697,19 @@ impl BaseDocument {
                 // A cell that must stay whole (`break-inside: avoid` on it or an internal box
                 // above it, a scroll container, a multi-column cell, a vertical writing mode) holds
                 // its row's range for it, as every cell did.
-                let parts = if style.writing_mode.is_vertical() { Vec::new() } else { self.table_cell_cuts(child_id, child_top) };
+                let mut parts = if style.writing_mode.is_vertical() { Vec::new() } else { self.table_cell_cuts(child_id, child_top) };
+                // (A row with a monolithic box in a cell, or whose cell must stay whole, is whole in
+                // every cell.)
+                let band_of = |top: f32| bands.iter().position(|b| top >= b.0 - EPSILON && top < b.1 + EPSILON);
+                let mut whole_bands = vec![false; bands.len()];
+                for &(_, cell_top, whole, mono) in &parts {
+                    if let (true, Some(band)) = (whole || mono, band_of(cell_top)) {
+                        whole_bands[band] = true;
+                    }
+                }
+                for part in parts.iter_mut() {
+                    part.2 |= band_of(part.1).is_some_and(|band| whole_bands[band]);
+                }
                 if parts.is_empty() {
                     for &band in &bands {
                         found.strict.push(band);
@@ -3670,7 +3718,7 @@ impl BaseDocument {
                     found.strict.push((child_top, bands[0].1));
                     found.strict.push((bands[bands.len() - 1].0, child_bottom));
                 } else {
-                    for &(cell_id, cell_top, whole) in &parts {
+                    for &(cell_id, cell_top, whole, _) in &parts {
                         let cell_layout = self.nodes[cell_id].unrounded_layout();
                         let cell_bottom = cell_top + cell_layout.size.height;
                         if whole {
@@ -3691,9 +3739,11 @@ impl BaseDocument {
                         }
                         crate::util::ensure_stack(|| self.collect_breaks(cell_id, cell_top, found, None, trims));
                     }
-                    // (The table's own edges stay with its first and last rows' ends.)
-                    found.strict.push((child_top, bands[0].0 + 2.0 * EPSILON));
-                    found.strict.push((bands[bands.len() - 1].1 - 2.0 * EPSILON, child_bottom));
+                    // (The table's own edges stay with its first and last rows when those are whole;
+                    // else with their ends only.)
+                    let last = bands.len() - 1;
+                    found.strict.push((child_top, if whole_bands[0] { bands[0].1 } else { bands[0].0 + 2.0 * EPSILON }));
+                    found.strict.push((if whole_bands[last] { bands[last].0 } else { bands[last].1 - 2.0 * EPSILON }, child_bottom));
                 }
                 // pyro: its header and footer groups that avoid breaks inside repeat in each
                 // fragment (`Breaks::repeats`).
