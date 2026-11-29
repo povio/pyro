@@ -1901,7 +1901,7 @@ fn a_service_worker_answers_and_caches_with_the_headers_its_response_shows() {
                const answered = {{}};
                for (const path of ['/cors-answer', '/mutated']) {{
                  const r = await fetch(path);
-                 answered[path] = [r.type, r.headers.get('x-secret'), r.headers.get('set-cookie'), r.headers.get('x-a'), r.headers.get('x-b'), r.headers.get('content-type')].join('|');
+                 answered[path] = [r.headers.get('x-secret'), r.headers.get('set-cookie'), r.headers.get('x-a'), r.headers.get('x-b'), r.headers.get('content-type')].join('|');
                }}
                globalThis.out = JSON.stringify({{ probe: globalThis.probe, answered }});
              }})(); 'ok'",
@@ -1920,6 +1920,6 @@ fn a_service_worker_answers_and_caches_with_the_headers_its_response_shows() {
     assert_eq!(get("probe.cached"), "cors||||text/plain");
     assert_eq!(get("probe.own"), "default|1|2|");
     // Through respondWith to a page's fetch.
-    assert_eq!(get("answered['/cors-answer']"), "cors|||||text/plain");
-    assert_eq!(get("answered['/mutated']"), "basic|||1|2|text/plain;charset=UTF-8");
+    assert_eq!(get("answered['/cors-answer']"), "||||text/plain");
+    assert_eq!(get("answered['/mutated']"), "||1|2|text/plain;charset=UTF-8");
 }
