@@ -730,6 +730,57 @@ impl BaseDocument {
         (!starting.get_box().display.is_none()).then_some(starting)
     }
 
+    /// pyro: the style changes of an element styled for the first time: from its starting style to
+    /// its style, and from each of its `::before`'s and `::after`'s (css-transitions-2 §3.2).
+    pub(crate) fn starting_style_changes(&self, id: crate::NodeId) -> Vec<crate::StyleChange> {
+        let Some(node) = self.nodes.get(id) else { return Vec::new() };
+        let mut out = Vec::new();
+        if let (Some(after), Some(before)) = (node.primary_styles().map(|s| (*s).clone()), self.starting_style(id)) {
+            out.push(crate::StyleChange { node: id, pseudo: 0, before, after });
+        }
+        for pseudo in 1u8..=2 {
+            let after = node.borrow_data().and_then(|data| data.styles.pseudos.get(&PSEUDOS[usize::from(pseudo - 1)]).cloned());
+            if let (Some(after), Some(before)) = (after, self.pseudo_starting_style(id, pseudo)) {
+                out.push(crate::StyleChange { node: id, pseudo, before, after });
+            }
+        }
+        out
+    }
+
+    /// pyro: the starting style of `id`'s `::before` (`pseudo` 1) or `::after` (2): that pseudo-element's
+    /// style with its `@starting-style` rules (css-transitions-2 §3.2), inheriting from its element's
+    /// style now: the before-change style of a pseudo-element that had no box. `None`: no
+    /// `@starting-style` rule applies to it, or it has no style.
+    pub fn pseudo_starting_style(&self, id: crate::NodeId, pseudo: u8) -> Option<ServoArc<ComputedValues>> {
+        let which = PSEUDOS.get(usize::from(pseudo.checked_sub(1)?))?;
+        let node = self.nodes.get(id)?;
+        let primary = node.primary_styles().map(|s| (*s).clone())?;
+        let style = node.borrow_data()?.styles.pseudos.get(which).cloned()?;
+        if !style::rule_tree::RuleTree::has_starting_style(style.rules()) {
+            return None;
+        }
+        let _layout_thread_scope = crate::stylo::LayoutThreadScope::enter();
+        let guard = &self.guard;
+        let guards = StylesheetGuards { author: &guard.read(), ua_or_user: &guard.read() };
+        let shared = SharedStyleContext {
+            traversal_flags: TraversalFlags::empty(),
+            stylist: &self.stylist,
+            options: GLOBAL_STYLE_DATA.options.clone(),
+            guards,
+            visited_styles_enabled: true,
+            animations: self.animations.clone(),
+            current_time_for_animations: 0.0,
+            snapshot_map: &self.snapshots,
+            registered_speculative_painters: &crate::stylo::RegisteredPaintersImpl,
+        };
+        let mut thread_local = ThreadLocalStyleContext::new();
+        let mut context = StyleContext { shared: &shared, thread_local: &mut thread_local };
+        let starting = cascade_pseudo_with(
+            node, &mut context, style.rules().clone(), &style, which, &primary, RuleCascadeFlags::STARTING_STYLE,
+        );
+        (!starting.get_box().display.is_none()).then_some(starting)
+    }
+
     /// After a style traversal: resolves the keyframes of the elements whose
     /// base style changed (or that had none before), samples them again and
     /// marks those whose values changed for restyle. `true`: another
@@ -1747,11 +1798,24 @@ fn cascade_pseudo<'a>(
     pseudo: &style::selector_parser::PseudoElement,
     primary: &ServoArc<ComputedValues>,
 ) -> ServoArc<ComputedValues> {
+    cascade_pseudo_with(node, context, rules, style, pseudo, primary, RuleCascadeFlags::empty())
+}
+
+/// [`cascade_pseudo`] including the rules carrying `included` (`STARTING_STYLE`: the starting style).
+fn cascade_pseudo_with<'a>(
+    node: &'a Node,
+    context: &mut StyleContext<'_, &'a Node>,
+    rules: StrongRuleNode,
+    style: &ComputedValues,
+    pseudo: &style::selector_parser::PseudoElement,
+    primary: &ServoArc<ComputedValues>,
+    included: RuleCascadeFlags,
+) -> ServoArc<ComputedValues> {
     let inputs = CascadeInputs {
         rules: Some(rules),
         visited_rules: None,
         flags: style.flags.for_cascade_inputs(),
-        included_cascade_flags: RuleCascadeFlags::empty(),
+        included_cascade_flags: included,
     };
     if !pseudo.is_eager() {
         return context.shared.stylist.compute_pseudo_element_style_with_inputs(

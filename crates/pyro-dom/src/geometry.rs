@@ -979,6 +979,12 @@ pub trait GeometrySource {
     fn element_starting_style(&self, _key: u64) -> Option<style::servo_arc::Arc<style::properties::ComputedValues>> {
         None
     }
+    /// The starting style of one element's `::before` (`pseudo` 1) or `::after` (2).
+    fn element_pseudo_starting_style(
+        &self, _key: u64, _pseudo: u8,
+    ) -> Option<style::servo_arc::Arc<style::properties::ComputedValues>> {
+        None
+    }
     /// Whether the element is outside every `display: none` subtree of the
     /// rendered tree, from the styles the engine keeps as of the last style
     /// sync (`None`: the engine cannot tell, and the derived

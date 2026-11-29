@@ -1351,6 +1351,24 @@ impl StyleEngine {
         external.as_ref()?.0.element_starting_style(crate::snapshot::render_key(el))
     }
 
+    /// [`Self::starting_style`] of `el`'s `::before` / `::after` (`None` for any other pseudo-element).
+    pub fn pseudo_starting_style(
+        &self,
+        dom: &Dom,
+        el: NodeId,
+        pseudo: PseudoElement,
+    ) -> Option<style::servo_arc::Arc<style::properties::ComputedValues>> {
+        let which = match pseudo {
+            PseudoElement::Before => 1,
+            PseudoElement::After => 2,
+            PseudoElement::Marker => return None,
+        };
+        self.owns(dom, el)?;
+        self.engine_styled(dom)?;
+        let external = self.external.borrow();
+        external.as_ref()?.0.element_pseudo_starting_style(crate::snapshot::render_key(el), which)
+    }
+
     /// Makes `source` (the document's layout engine) the source of computed
     /// styles; `None`: elements have none.
     pub fn set_style_engine(&self, source: Option<std::rc::Rc<dyn crate::geometry::GeometrySource>>) {

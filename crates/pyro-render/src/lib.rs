@@ -2554,6 +2554,17 @@ impl Renderer {
         m.doc.starting_style(m.node(key)?)
     }
 
+    /// [`Self::element_starting_style`] of the element's `::before` (`pseudo` 1) or `::after` (2).
+    pub fn element_pseudo_starting_style(
+        &self,
+        page: u64,
+        key: u64,
+        pseudo: u8,
+    ) -> Option<style::servo_arc::Arc<style::properties::ComputedValues>> {
+        let m = self.mirrors.get(&page)?;
+        m.doc.pseudo_starting_style(m.node(key)?, pseudo)
+    }
+
     /// Whether the element keyed `key` in `page`'s persistent document is
     /// outside every `display: none` subtree of the rendered (flat) tree, as
     /// of the last style sync, read from the styles Stylo keeps on the nodes

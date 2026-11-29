@@ -1314,6 +1314,19 @@ fn transitions_from_changes(
             if let Some(start) = style.starting_style(dom, el) {
                 start_transitions(state, dom, style, &rules, el, &start, &now, now_ms, &mut starting);
             }
+            // (Its `::before` and `::after` too: their own starting styles, as they come to
+            // generate a box with it.)
+            if !is_none {
+                for pseudo in [PseudoElement::Before, PseudoElement::After] {
+                    let (Some(start), Some(now)) = (style.pseudo_starting_style(dom, el, pseudo), style.pseudo_style(dom, el, pseudo, false)) else {
+                        continue;
+                    };
+                    let generates = pyro_dom::timing::generates_pseudo_box;
+                    if generates(&start) && generates(&now) && !displays_none_or_hidden(dom, style, el) {
+                        start_transitions_of(state, dom, style, &rules, el, Some(pseudo), &start, &now, now_ms, &mut starting);
+                    }
+                }
+            }
         }
     }
     // An element whose `anchor()`/`anchor-size()` px changed with no style change (its anchor

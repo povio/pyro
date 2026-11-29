@@ -2896,13 +2896,9 @@ impl BaseDocument {
                 if self.style_change_index.contains_key(&(id, 0)) {
                     continue;
                 }
-                let Some(after) = self.nodes.get(id).and_then(|node| node.primary_styles().map(|s| (*s).clone())) else { continue };
-                if let Some(before) = self.starting_style(id) {
-                    note_style_changes(
-                        &mut self.style_changes,
-                        &mut self.style_change_index,
-                        vec![StyleChange { node: id, pseudo: 0, before, after }],
-                    );
+                let changes = self.starting_style_changes(id);
+                if !changes.is_empty() {
+                    note_style_changes(&mut self.style_changes, &mut self.style_change_index, changes);
                 }
             }
         }

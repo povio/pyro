@@ -278,13 +278,9 @@ impl crate::document::BaseDocument {
                 }
                 continue;
             }
-            let Some(after) = self.nodes.get(id).and_then(|node| node.primary_styles().map(|s| (*s).clone())) else { continue };
-            if let Some(before) = self.starting_style(id) {
-                crate::document::note_style_changes(
-                    &mut self.style_changes,
-                    &mut self.style_change_index,
-                    vec![crate::StyleChange { node: id, pseudo: 0, before, after }],
-                );
+            let changes = self.starting_style_changes(id);
+            if !changes.is_empty() {
+                crate::document::note_style_changes(&mut self.style_changes, &mut self.style_change_index, changes);
             }
         }
 
@@ -3344,6 +3340,13 @@ impl<'dom> DomTraversal<BlitzNode<'dom>> for RecalcStyle<'_> {
                 (None, None) => false,
                 _ => true,
             };
+            // pyro: whether a `::before`/`::after` of an element styled for the first time has an
+            // `@starting-style` rule (its own transitions start from it, css-transitions-2 §3.2).
+            let pseudo_starting = old_primary.is_none()
+                && !data.styles.pseudos.is_empty()
+                && [style::selector_parser::PseudoElement::Before, style::selector_parser::PseudoElement::After]
+                    .iter()
+                    .any(|pseudo| data.styles.pseudos.get(pseudo).is_some_and(|s| style::rule_tree::RuleTree::has_starting_style(s.rules())));
             // pyro: the embedder's transitions want the style before and after a
             // replacement; a first style, or styles dropped, is no change.
             if self.track_style_changes && replaced {
@@ -3355,13 +3358,13 @@ impl<'dom> DomTraversal<BlitzNode<'dom>> for RecalcStyle<'_> {
                         after: new.clone(),
                     });
                 } else if let (None, Some(new)) = (&old_primary, new_primary)
-                    && style::rule_tree::RuleTree::has_starting_style(new.rules())
+                    && (pseudo_starting || style::rule_tree::RuleTree::has_starting_style(new.rules()))
                 {
                     self.first_styled.lock().unwrap().push(el.id);
                 }
             } else if replaced
                 && old_primary.is_none()
-                && new_primary.is_some_and(|new| style::rule_tree::RuleTree::has_starting_style(new.rules()))
+                && new_primary.is_some_and(|new| pseudo_starting || style::rule_tree::RuleTree::has_starting_style(new.rules()))
             {
                 // Not tracked yet: kept for the first style change event (`first_styled_untracked`).
                 self.first_styled.lock().unwrap().push(el.id);
