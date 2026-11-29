@@ -2475,6 +2475,11 @@ impl PageDom {
                         hooks.script_connected(event.node);
                         self.flushing_iframes.set(true);
                     }
+                    IframeChange::Policy if connected => {
+                        if let Some(page) = self.this.upgrade() {
+                            crate::trusted_types::policy_added(&page);
+                        }
+                    }
                     IframeChange::PermissionElement if connected => {
                         if let Some(page) = self.this.upgrade() {
                             crate::html::permission_element_connected(&page, event.node);

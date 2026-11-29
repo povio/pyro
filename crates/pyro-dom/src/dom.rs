@@ -1357,6 +1357,7 @@ impl Dom {
             if let (true, Some(content)) = (in_head, e.attr_local(&local_name!("content")).map(str::to_owned)) {
                 let doc = self.id_of(doc);
                 self.add_csp_policies(doc, &content, false, true);
+                self.policy_meta_added(idx);
             }
             return;
         }

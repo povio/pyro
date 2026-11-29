@@ -25,6 +25,10 @@ pub enum IframeChange {
     /// `<microphone>`: WICG PEPC, tentative) became connected: it registers and checks its
     /// validity (`validationstatuschange`). A post-connection step like the others.
     PermissionElement,
+    /// A `<meta http-equiv="Content-Security-Policy">` joined the document's policies: what
+    /// the realm derives from them (the compile-strings level of eval and Function) is read
+    /// again before the inserting call returns, as a script that runs next would see it.
+    Policy,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IframeEvent {
@@ -239,6 +243,13 @@ impl Dom {
                 true
             }
             None => false,
+        }
+    }
+    /// Queues [`IframeChange::Policy`] for the CSP `<meta>` `idx` that just joined its document's
+    /// policies.
+    pub(crate) fn policy_meta_added(&mut self, idx: u32) {
+        if let Some(document) = self.iframe_document(idx) {
+            self.iframe_event(document, idx, IframeChange::Policy);
         }
     }
     pub(crate) fn iframes_before_remove(&mut self, idx: u32) {

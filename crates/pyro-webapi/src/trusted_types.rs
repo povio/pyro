@@ -276,6 +276,15 @@ pub fn sync_compile_strings(s: &Scope<'_>, page: &Rc<PageDom>) {
     s.set_trusted_types_enforcement(level as i32);
 }
 
+/// A CSP `<meta>` joined `page`'s document (a post-connection step, before the inserting DOM call
+/// returns): eval and Function follow its policies from now on, in a realm no classic script of
+/// the document runs in next (`win.eval(...)` from another window; [`sync_compile_strings`]).
+pub fn policy_added(page: &Rc<PageDom>) {
+    let Some(realm) = page.main_world_realm() else { return };
+    let Ok(scope) = realm.scope() else { return };
+    sync_compile_strings(&scope, page);
+}
+
 /// HTML "timer initialization steps" for the string handler `handler` of `setTimeout` /
 /// `setInterval` (`sink`: "Window setTimeout", "WorkerGlobalScope setInterval", ...), checked
 /// when the timer is set, as Chrome: Trusted Types first (a TrustedScript, else what the default
