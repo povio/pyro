@@ -162,6 +162,28 @@ fn the_attribute_overrides_the_documents_policy_and_its_empty_state_does_not() {
     );
 }
 
+/// HTML defines `referrerpolicy` on `a`, `area`, `img`, `iframe`, `link` and `script` only: an
+/// `<object>` or `<embed>` carrying it is requested under the document's policy, as the `<iframe>`
+/// beside them is not (WPT referrer-policy/generic/unsupported-elements; Chrome and Firefox).
+#[test]
+fn referrerpolicy_is_ignored_on_object_and_embed() {
+    let (mut thread, page, loader) = setup();
+    loader.insert(
+        PAGE,
+        "text/html",
+        "<!doctype html><meta name=referrer content=unsafe-url>\
+         <object data=\"https://other.test/f.html\" referrerpolicy=no-referrer></object>\
+         <embed src=\"https://other.test/n.html\" type=text/html referrerpolicy=no-referrer>\
+         <iframe src=\"https://site.test/f.html\" referrerpolicy=no-referrer></iframe>",
+        Duration::ZERO,
+    );
+    thread.browser.navigate(page, NavigateOpts::address_bar(PAGE)).unwrap();
+    settle(&mut thread);
+    assert_eq!(loader.referer_of("https://other.test/f.html"), Some(FULL.map(str::to_owned)), "<object>");
+    assert_eq!(loader.referer_of("https://other.test/n.html"), Some(FULL.map(str::to_owned)), "<embed>");
+    assert_eq!(loader.referer_of("https://site.test/f.html"), Some(None), "<iframe> keeps its attribute");
+}
+
 /// A `<meta name=referrer>` sets the document's policy when it is inserted
 /// or its `content` changes, wherever it is; an unknown value or the
 /// element's removal leaves the policy as it was; legacy keywords map.

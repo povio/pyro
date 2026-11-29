@@ -2138,8 +2138,18 @@ pub(crate) fn request_referrer(browser: &Browser, request: &FetchRequest) -> pyr
 
 /// The state of `node`'s `referrerpolicy` attribute: the policy its request
 /// is sent with (`None`: its document's).
+///
+/// HTML defines the attribute on `a`, `area`, `img`, `iframe`, `link` and `script` only; on any
+/// other element (`object`, `embed`, `frame`, `video`, ...) it is no referrer policy attribute and
+/// the request keeps the document's policy (WPT referrer-policy/generic/unsupported-elements;
+/// Chrome and Firefox ignore it there). Read only when the attribute is present, so the usual
+/// element costs one attribute lookup.
 pub(crate) fn element_referrer_policy(dom: &pyro_dom::Dom, node: NodeId) -> Option<pyro_net::ReferrerPolicy> {
-    pyro_net::ReferrerPolicy::from_attribute(dom.get_attribute(node, "referrerpolicy").ok().flatten())
+    let value = dom.get_attribute(node, "referrerpolicy").ok().flatten()?;
+    let name = dom.tag_name(node).ok()?;
+    matches!(name.to_ascii_lowercase().as_str(), "a" | "area" | "img" | "iframe" | "link" | "script")
+        .then(|| pyro_net::ReferrerPolicy::from_attribute(Some(value)))
+        .flatten()
 }
 
 /// The policy a frame's container (`<iframe referrerpolicy>`) navigates it
