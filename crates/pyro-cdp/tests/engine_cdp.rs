@@ -11596,6 +11596,26 @@ fn an_interrupted_smooth_scroll_back_to_the_first_snap_area_fires_no_scrollsnapc
 }
 
 #[test]
+fn scroll_into_view_to_where_a_smooth_scroll_is_going_lets_it_go_on() {
+    // Script that repeats `scrollIntoView({behavior: "smooth"})` every task must not restart the
+    // ease each time: the scroll to where the running one is going joins it, so the box gets there
+    // (WPT cssom-view `smooth-scroll-nonstop`, the `scrollIntoView` case; `scrollTo` already did).
+    let mut h = Harness::new();
+    load_html(
+        &mut h,
+        r#"<!doctype html><style>#sc{overflow-y:scroll;height:200px;width:200px;position:relative}#space{position:absolute;height:2000px;width:10px}#box{height:50px;margin-top:400px}</style><div id=sc><div id=space></div><div id=box></div></div>"#,
+    );
+    let r = h.page(
+        "Pyro.run",
+        json!({"steps": [
+            {"eval": {"expression": "new Promise(r => { const t0 = performance.now(); const id = setInterval(() => { box.scrollIntoView({block: 'start', behavior: 'smooth'}); if (sc.scrollTop === box.offsetTop || performance.now() - t0 > 5000) { clearInterval(id); r([sc.scrollTop, box.offsetTop]); } }); })", "as": "end"}}
+        ]}),
+    );
+    assert!(r.get("error").is_none(), "{r}");
+    assert_eq!(r["result"]["reads"]["end"], json!([400, 400]), "{r}");
+}
+
+#[test]
 fn nothing_scrolls_into_view_in_content_visibility_hidden_contents() {
     // A geometry query lays out the contents `content-visibility: hidden` skips, but they stay
     // unreachable by scrollIntoView and fragment scrolls (Chromium; WPT css-contain
