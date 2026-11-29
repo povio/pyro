@@ -1165,7 +1165,7 @@ impl Writer<'_> {
                 {
                     rewrites.push(Rewrite { name: "transform-origin", value: None, in_style: false });
                 }
-                self.geometry_rewrites(tag, style, &author, &mut rewrites);
+                self.geometry_rewrites(tag, data, style, &author, &mut rewrites);
                 // A shape of no geometry renders nothing, its filter included (SVG 2, as
                 // Chromium paints it); usvg keeps the group the filter makes, where a flood
                 // would show.
@@ -1617,7 +1617,14 @@ impl Writer<'_> {
 
     /// CSS geometry properties (`x`, `cx`, `r`, `width`, `d`, ...) as the
     /// attributes of the elements they apply to.
-    fn geometry_rewrites(&self, tag: &str, style: &ComputedValues, author: &[LonghandId], rewrites: &mut Vec<Rewrite>) {
+    fn geometry_rewrites(
+        &self,
+        tag: &str,
+        data: &ElementData,
+        style: &ComputedValues,
+        author: &[LonghandId],
+        rewrites: &mut Vec<Rewrite>,
+    ) {
         let applies: &[(LonghandId, &'static str)] = match tag {
             "rect" => &[
                 (LonghandId::X, "x"),
@@ -1645,10 +1652,22 @@ impl Writer<'_> {
             _ => &[],
         };
         for &(id, name) in applies {
-            if !author.contains(&id) {
+            // An attribute with a function (`calc(...)`, `var(--l)`, `env()`) is no length to
+            // usvg, which draws nothing for it: its computed value is written, where the hints
+            // (stylo.rs) map the attribute to the property.
+            let function = id != LonghandId::D
+                && !matches!(tag, "svg" | "use")
+                && data.attr(markup5ever::LocalName::from(name)).is_some_and(|v| v.contains('('));
+            if !author.contains(&id) && !function {
                 continue;
             }
             let value = computed_value(style, id);
+            // A `calc()` that mixes a percentage with a length is the viewport's share and the
+            // length, which usvg cannot add (SVG 2: percentages are of the nearest viewport).
+            let value = match self.resolve_calc(id, &value) {
+                Some(px) => format!("{}px", num(px)),
+                None => value,
+            };
             let value = match id {
                 LonghandId::D => match value.strip_prefix("path(") {
                     Some(inner) => {
@@ -1662,6 +1681,37 @@ impl Writer<'_> {
             };
             rewrites.push(Rewrite { name, value: Some(value), in_style: false });
         }
+    }
+
+    /// A computed `calc()` of a geometry property (`calc(25% + 25px)`) in user units: the
+    /// percentage is of the nearest viewport's width (`x`, `width`, `cx`, `rx`), height (`y`,
+    /// `height`, `cy`, `ry`) or normalized diagonal (`r`).
+    fn resolve_calc(&self, id: LonghandId, value: &str) -> Option<f64> {
+        let inner = value.trim().strip_prefix("calc(")?.strip_suffix(')')?;
+        let (w, h) = self.view_box_size();
+        let basis = match id {
+            LonghandId::X | LonghandId::Width | LonghandId::Cx | LonghandId::Rx => w,
+            LonghandId::Y | LonghandId::Height | LonghandId::Cy | LonghandId::Ry => h,
+            LonghandId::R => ((w * w + h * h) / 2.0).sqrt(),
+            _ => return None,
+        };
+        let mut total = 0.0;
+        let mut sign = 1.0;
+        for token in inner.split_whitespace() {
+            match token {
+                "+" => sign = 1.0,
+                "-" => sign = -1.0,
+                _ => {
+                    let term = match token.strip_suffix('%') {
+                        Some(percent) => percent.parse::<f64>().ok()? * basis / 100.0,
+                        None => token.strip_suffix("px")?.parse::<f64>().ok()?,
+                    };
+                    total += sign * term;
+                    sign = 1.0;
+                }
+            }
+        }
+        total.is_finite().then_some(total)
     }
 
     /// The element's transform (CSS `transform`, `translate`, `rotate` and
