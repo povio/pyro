@@ -2493,13 +2493,19 @@
   const FinReg = typeof FinalizationRegistry === 'function' ? FinalizationRegistry : null;
   const finRegister = FinReg && FinReg.prototype.register;
   const finUnregister = FinReg && FinReg.prototype.unregister;
+  // Only a state this module made releases a slot: a page that replaced `FinalizationRegistry` before this module
+  // loaded is handed the registry's callback and could otherwise call it with objects of its own.
+  const WeakSetC = WeakSet;
+  const issuedStates = new WeakSetC();
+  const issuedAdd = WeakSetC.prototype.add;
+  const issuedHas = WeakSetC.prototype.has;
   const releasePc = (state) => {
-    if (state.counted) {
+    if (isObj(state) && ReflectApply(issuedHas, issuedStates, [state]) && state.counted === true) {
       state.counted = false;
       if (livePcs > 0) livePcs--;
     }
   };
-  const pcGone = FinReg ? new FinReg(releasePc) : null;
+  const pcGone = FinReg ? new FinReg((state) => releasePc(state)) : null;
   const descObj = (d) => (d ? d.obj || (d.obj = makeDesc(d.type, d.sdp)) : null);
   const pendingOrCurrent = (a, b) => descObj(a || b);
   // ---- Statistics: what exists without a transport (WebRTC Statistics 8) ---------------------------
@@ -2572,6 +2578,7 @@
       if (livePcs >= MAX_PEER_CONNECTIONS) throw dom("Failed to construct 'RTCPeerConnection': too many peer connections in this page.", 'OperationError');
       livePcs++;
       const gcState = { counted: true };
+      ReflectApply(issuedAdd, issuedStates, [gcState]);
       if (pcGone) ReflectApply(finRegister, pcGone, [this, gcState, gcState]);
       const P = {
         obj: this, config, closed: false, signalingState: 'stable', iceConnectionState: 'new', connectionState: 'new', gathering: 'new',
