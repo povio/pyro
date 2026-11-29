@@ -257,7 +257,14 @@
     return b.length >= 33 && magic.every((v, i) => b[i] === v);
   };
   const isText = (type) => type.startsWith('text/') || type === 'image/svg+xml';
-  const denied = (method, what) => new DOMExceptionC(`Failed to execute '${method}' on 'Clipboard': ${what} permission denied.`, 'NotAllowedError');
+  // A refusal the natives made (navigator_extras.rs `clipboardRead`/`clipboardWritable`): the permissions policy of the
+  // document (Chrome's message), else the permission.
+  const denied = (method, what) => {
+    if (!native.policy(what === 'Read' ? 'clipboard-read' : 'clipboard-write')) {
+      return new DOMExceptionC('The Clipboard API has been blocked because of a permissions policy applied to the current document. See https://goo.gl/EuHzyv for more details.', 'NotAllowedError');
+    }
+    return new DOMExceptionC(`Failed to execute '${method}' on 'Clipboard': ${what} permission denied.`, 'NotAllowedError');
+  };
   const store = (method, entries) => {
     if (!native.clipboardWritable()) return rejected(denied(method, 'Write'));
     native.clipboardWrite(stringify(entries));

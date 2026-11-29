@@ -521,9 +521,14 @@ fn make<'s>(s: &Scope<'s>) -> JsResult<pyro_js::Object<'s>> {
         Ok(s.undefined())
     })?;
     native.set_atom("watchPermissions", watch.value())?;
+    // The clipboard is one per browser context, shared by every origin of it: a document reads or writes it only when
+    // its permissions policy lets it (`clipboard-read` and `clipboard-write` default to `self`, so a cross-origin frame
+    // needs `allow`) and, for reading, the permission is granted. Decided here, not by the script that asks.
     let read = s.function("clipboardRead", |s, _, _| {
         let page = crate::target::page_of(s)?;
-        if permission_state(&page, "clipboard-read") != PermissionSetting::Granted {
+        if !crate::permissions_policy::feature_allowed(&page, "clipboard-read")
+            || permission_state(&page, "clipboard-read") != PermissionSetting::Granted
+        {
             return Ok(s.null());
         }
         let services = page.context_services();
@@ -539,11 +544,14 @@ fn make<'s>(s: &Scope<'s>) -> JsResult<pyro_js::Object<'s>> {
     native.set_atom("clipboardRead", read.value())?;
     let writable = s.function("clipboardWritable", |s, _, _| {
         let page = crate::target::page_of(s)?;
-        Ok(s.boolean(permission_state(&page, "clipboard-write") != PermissionSetting::Denied))
+        Ok(s.boolean(clipboard_writable(&page)))
     })?;
     native.set_atom("clipboardWritable", writable.value())?;
     let write = s.function("clipboardWrite", |s, _, args| {
         let page = crate::target::page_of(s)?;
+        if !clipboard_writable(&page) {
+            return Err(JsError::dom("NotAllowedError", "Write permission denied."));
+        }
         let parsed = s.parse_json(&args.get(0).to_string()?).and_then(|v| v.as_object());
         let parsed = parsed.ok_or_else(|| JsError::Type("invalid clipboard data".into()))?;
         let mut entries = Vec::new();
@@ -597,6 +605,13 @@ fn make<'s>(s: &Scope<'s>) -> JsResult<pyro_js::Object<'s>> {
     let factory = factory.as_object().ok_or_else(|| JsError::Type("navigator extras factory".into()))?;
     let extras = factory.call(None, &[root.get(s)])?;
     extras.as_object().ok_or_else(|| JsError::Type("navigator extras".into()))
+}
+
+/// Whether the document may write the context's clipboard: its permissions policy allows `clipboard-write` and the
+/// permission is not denied.
+fn clipboard_writable(page: &PageDom) -> bool {
+    crate::permissions_policy::feature_allowed(page, "clipboard-write")
+        && permission_state(page, "clipboard-write") != PermissionSetting::Denied
 }
 
 pub(crate) fn permission_state(page: &PageDom, name: &str) -> PermissionSetting {
