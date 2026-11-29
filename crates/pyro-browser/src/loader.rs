@@ -4698,7 +4698,8 @@ impl Browser {
                 // `<base href>` aware; the inline-script URL stays `base`. HTML prepare step 31.3: a `src` that is
                 // the empty string is no URL at all (it would resolve to the document's own): `error` in a
                 // task, nothing fetched and no inline text run (as `prepare_inserted_script`'s path).
-                let resolved = if s.is_empty() {
+                let empty = s.is_empty();
+                let resolved = if empty {
                     None
                 } else {
                     let dom = element.dom.borrow();
@@ -4712,6 +4713,12 @@ impl Browser {
                         let loader_id = self.frame_loader(page);
                         self.scheduler().post(TaskSource::DomManipulation, move |b| {
                             if b.frame_loader(page) == loader_id {
+                                // A script moved to another document since it was prepared gets no event
+                                // (HTML "execute the script element" step 2; it used to be the fetch of
+                                // the document that found it moved): WPT moving-between-documents/*empty-src*.
+                                if empty && b.script_moved(page, &element) {
+                                    return;
+                                }
                                 b.script_loaded(page, &element, false);
                             }
                         });
