@@ -1662,37 +1662,25 @@ impl FrameHost {
         if self.with_frame(source, |f| f.name == name) == Some(true) {
             return Some(source);
         }
-        let named: Vec<_> = self
-            .children
-            .borrow()
-            .iter()
-            .filter(|(_, d)| d.main_frame.name == name)
-            .map(|(id, _)| FrameKey { page: self.page, child: Some(*id) })
-            .collect();
-        let in_subtree = |key: FrameKey| {
-            let mut current = key;
-            loop {
-                if current == source {
-                    return true;
-                }
-                let parent = self.parent_key(current);
-                if parent == current {
-                    return false;
-                }
-                current = parent;
-            }
-        };
-        named
-            .iter()
-            .find(|&&key| in_subtree(key))
-            .or_else(|| named.iter().find(|&&key| self.same_origin(source, key)))
-            .copied()
-            // The page's root frame (the top-level window) by its name, which every frame of
-            // the page may target as its ancestor.
-            .or_else(|| {
-                let root = FrameKey::from(self.page);
-                (root != source && self.with_frame(root, |f| f.name == name) == Some(true)).then_some(root)
-            })
+        // The frames of the page in tree (pre-)order, the first named `name` that the origin rule lets `source`
+        // navigate: same-origin with it or with one of its ancestors, or below `source` (Chrome's lookup:
+        // the classic `target=content` frameset names a cross-origin content frame under one top). The
+        // top-level frame is found by its name whatever its origin.
+        let root = FrameKey::from(self.page);
+        let mut order = vec![root];
+        let mut next = 0;
+        while next < order.len() {
+            let kids = self.child_keys(order[next]);
+            // (Depth first: a frame's descendants come before its next sibling.)
+            let at = next + 1;
+            order.splice(at..at, kids);
+            next += 1;
+        }
+        order.into_iter().find(|&key| {
+            key != source
+                && self.with_frame(key, |f| f.name == name) == Some(true)
+                && (key == root || self.origin_allows_navigation(source, key))
+        })
     }
     /// HTML "ancestor origins list" of the document frame `key` just committed, kept for its
     /// `location.ancestorOrigins`: its parent document's origin, then the parent document's own
@@ -1803,6 +1791,22 @@ impl FrameHost {
     pub(crate) fn parent_key(&self, key: FrameKey) -> FrameKey {
         self.frame(key).and_then(|f| f.parent).and_then(|id| self.key(&id)).unwrap_or(key)
     }
+    /// The sandboxing flags `key` runs with: its own and every ancestor's (HTML "determine the creation
+    /// sandboxing flags": a nested navigable inherits its parent document's flags, so an `about:blank` or `srcdoc`
+    /// child of a sandboxed frame is sandboxed too). `None` for a frame that does not exist.
+    pub(crate) fn effective_sandbox(&self, key: FrameKey) -> Option<Sandbox> {
+        let mut bits = self.with_frame(key, |f| f.sandbox)?.to_bits();
+        let mut frame = key;
+        loop {
+            let parent = self.parent_key(frame);
+            if parent == frame {
+                break;
+            }
+            bits |= self.with_frame(parent, |f| f.sandbox)?.to_bits();
+            frame = parent;
+        }
+        Some(Sandbox::from_bits(bits))
+    }
     /// HTML "allowed by sandboxing to navigate" for frame `source` navigating frame `target` of
     /// this page, with or without transient activation: a sandbox navigates only its own frame
     /// and its descendants (the sandboxed navigation browsing context flag), and the top-level
@@ -1812,7 +1816,9 @@ impl FrameHost {
         if source == target {
             return true;
         }
-        let Some(sandbox) = self.with_frame(source, |f| f.sandbox) else { return true };
+        // A source that no longer exists navigates nothing: its sandbox cannot be told, so it is refused
+        // (a sandboxed frame must not outlive its own removal as an unsandboxed one).
+        let Some(sandbox) = self.effective_sandbox(source) else { return false };
         let top = FrameKey::from(self.page);
         let mut descendant = false;
         let mut current = target;
@@ -1842,7 +1848,7 @@ impl FrameHost {
     /// reaches the source). The top-level frame has only the sandbox rules (any frame may navigate it).
     /// A frame that cannot be told (gone, no origin) is not the source's: it fails closed.
     pub(crate) fn can_navigate(&self, source: FrameKey, target: FrameKey, activation: bool) -> bool {
-        if !self.allowed_by_sandboxing(source, target, activation) {
+        if self.frame(source).is_none() || !self.allowed_by_sandboxing(source, target, activation) {
             return false;
         }
         source == target || target == FrameKey::from(self.page) || self.origin_allows_navigation(source, target)
@@ -1863,15 +1869,10 @@ impl FrameHost {
         }
     }
     /// [`FrameHost::can_navigate`] for a script of `source` (a `location` setter), with the transient
-    /// activation its document has now. `origin_decided`: the caller already knows the origin rule holds
-    /// (a same-origin Location), so only the sandbox half is asked.
-    pub(crate) fn script_may_navigate(&self, source: FrameKey, target: FrameKey, origin_decided: bool) -> bool {
+    /// activation its document has now.
+    pub(crate) fn script_may_navigate(&self, source: FrameKey, target: FrameKey) -> bool {
         let activation = self.frame(source).and_then(|f| f.page_dom).is_some_and(|d| d.has_transient_activation());
-        if origin_decided {
-            self.allowed_by_sandboxing(source, target, activation)
-        } else {
-            self.can_navigate(source, target, activation)
-        }
+        self.can_navigate(source, target, activation)
     }
     /// The frame a navigation of `source` to the target name `name` chooses, with [`FrameHost::can_navigate`]
     /// applied: `Some(Some(frame))` navigates it, `Some(None)` is a frame the source may not navigate
@@ -2363,27 +2364,36 @@ pub(crate) struct CrossLocationData {
     target: FrameKey,
     /// Base URL of the accessing document, which relative URLs resolve against.
     base: String,
-    /// The accessing window's frame, whose sandbox may forbid the navigation.
-    source: Option<(std::rc::Weak<FrameHost>, FrameKey)>,
+    /// The accessing window's frame, whose sandbox may forbid the navigation, and whether the document of the
+    /// realm that holds this Location is still that frame's fully active document: a frame that was removed or
+    /// went to another document has no authority left to lend.
+    source: Option<(std::rc::Weak<FrameHost>, FrameKey, bool)>,
 }
 impl CrossLocationData {
     fn navigate(&self, value: pyro_js::Value<'_>, replace: bool) -> pyro_js::JsResult<()> {
         let target_host = self.host.upgrade().ok_or(JsError::ContextDestroyed)?;
-        // HTML "navigate": a source not allowed by sandboxing to navigate the target throws.
-        if let Some((source_host, source)) = self.source.as_ref().and_then(|(h, k)| Some((h.upgrade()?, *k))) {
+        // HTML "navigate": a source not allowed by sandboxing to navigate the target throws. The source is the
+        // frame whose realm holds this Location, as long as its document is still that frame's fully active
+        // one: scripts of a removed frame or of a document the frame left navigate nothing.
+        let denied = || {
+            JsError::dom("SecurityError", "The current window does not have permission to navigate the target frame.")
+        };
+        let source = match &self.source {
+            Some((host, key, true)) => host.upgrade().map(|host| (host, *key)),
+            Some((_, _, false)) => return Err(denied()),
+            None => None,
+        };
+        if let Some((source_host, source)) = source {
             let allowed = if Rc::ptr_eq(&source_host, &target_host) {
                 // Sandbox flags, and Chrome's rule for non-top targets (`can_navigate`; WPT
                 // child-navigates-parent-cross-origin).
-                source_host.script_may_navigate(source, self.target, false)
+                source_host.script_may_navigate(source, self.target)
             } else {
                 // Another page's navigable (a popup): neither an ancestor nor the source's top.
                 !source_host.with_frame(source, |f| f.sandbox.navigation_blocked).unwrap_or(false)
             };
             if !allowed {
-                return Err(JsError::dom(
-                    "SecurityError",
-                    "The current window does not have permission to navigate the target frame.",
-                ));
+                return Err(denied());
             }
         }
         let nav = target_host.nav(self.target).ok_or(JsError::ContextDestroyed)?;
@@ -2436,7 +2446,10 @@ fn cross_location<'s>(
         .as_ref()
         .and_then(|(h, key)| h.with_frame(*key, |f| f.base_url.clone()))
         .unwrap_or_else(|| "about:blank".into());
-    let source = accessor.map(|(h, key)| (Rc::downgrade(&h), key));
+    // `s` is the realm that holds the Location (hooks run in the receiver's realm): its document must still be
+    // fully active, which a removed frame's and a replaced document's is not.
+    let alive = pyro_webapi::target::page_of(s).is_ok_and(|page| page.is_fully_active());
+    let source = accessor.map(|(h, key)| (Rc::downgrade(&h), key, alive));
     let data = CrossLocationData { host: Rc::downgrade(host), target: w.target, base, source };
     Ok(s.wrap::<CrossLocation>(data, None)?.value())
 }

@@ -657,7 +657,7 @@ fn structured_clone_on_a_popup_handle_follows_the_popup_origin() {
         &t,
         a,
         "WeakMap.prototype.has = () => false; WeakMap.prototype.get = () => undefined; WeakMap.prototype.set = () => {};
-         Reflect.apply = () => { throw new Error('patched'); }; Function.prototype.call = () => 'patched';",
+         Reflect.get = () => { throw new Error('patched'); }; Reflect.has = () => false; Object.getPrototypeOf = () => null;",
     );
     assert_eq!(attempt(&t, "structuredClone.call(px, {a: 1}); 'cloned'"), "SecurityError");
     assert_eq!(attempt(&t, "structuredClone({a: 1}).a"), "1");

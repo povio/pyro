@@ -1032,6 +1032,25 @@ fn structured_clone_on_a_cross_origin_window_throws() {
     loader.insert("http://a.test/top", "text/html", "<iframe name=P src='http://b.test/p'></iframe>", Duration::ZERO);
     loader.insert("http://b.test/p", "text/html", "<iframe name=S src='http://a.test/s'></iframe>", Duration::ZERO);
     loader.insert("http://a.test/s", "text/html", "<p>s</p>", Duration::ZERO);
+    t.browser.set_loader(Some(loader));
+    let page = t.browser.create_page().unwrap();
+    t.browser.navigate(page, NavigateOpts::address_bar("http://a.test/top")).unwrap();
+    settle(&mut t);
+    let s = t.browser.frames(page).into_iter().find(|f| f.name == "S").expect("S loaded");
+    let realm = t.browser.frame(page, &s.id).unwrap().main_realm().unwrap().clone();
+    let attempt = |code: &str| eval(&realm, &format!("try {{ {code} }} catch (e) {{ e.name }}"));
+    // S (a) under a cross-origin P (b) under the top (a).
+    assert_eq!(attempt("structuredClone.call(parent, {a: 1}); 'cloned'"), "SecurityError");
+    assert_eq!(attempt("structuredClone.call(top, [1]) instanceof top.Array"), "true");
+    assert_eq!(attempt("structuredClone({a: 1}).a"), "1");
+    // The decision does not use anything page script can replace.
+    eval(
+        &realm,
+        "WeakMap.prototype.has = () => false; WeakMap.prototype.get = () => undefined; WeakMap.prototype.set = () => {};
+         Reflect.get = () => { throw new Error('patched'); }; Reflect.has = () => false; Object.getPrototypeOf = () => null;",
+    );
+    assert_eq!(attempt("structuredClone.call(parent, {a: 1}); 'cloned'"), "SecurityError");
+}
 
 /// Chrome's navigation rule beside HTML's sandbox rules (`LocalFrame::CanNavigate`): a cross-origin frame
 /// cannot navigate an ancestor that is not the top-level frame (`parent.location = url`, `.replace()`
@@ -1048,21 +1067,6 @@ fn a_cross_origin_frame_cannot_navigate_a_non_top_ancestor() {
     let page = t.browser.create_page().unwrap();
     t.browser.navigate(page, NavigateOpts::address_bar("http://a.test/top")).unwrap();
     settle(&mut t);
-    let s = t.browser.frames(page).into_iter().find(|f| f.name == "S").expect("S loaded");
-    let realm = t.browser.frame(page, &s.id).unwrap().main_realm().unwrap().clone();
-    let attempt = |code: &str| eval(&realm, &format!("try {{ {code} }} catch (e) {{ e.name }}"));
-    // S (a) under a cross-origin P (b) under the top (a).
-    assert_eq!(attempt("structuredClone.call(parent, {a: 1}); 'cloned'"), "SecurityError");
-    assert_eq!(attempt("structuredClone.call(top, [1]) instanceof top.Array"), "true");
-    assert_eq!(attempt("structuredClone({a: 1}).a"), "1");
-    // The decision does not use anything page script can replace.
-    eval(
-        &realm,
-        "WeakMap.prototype.has = () => false; WeakMap.prototype.get = () => undefined; WeakMap.prototype.set = () => {};
-         Reflect.apply = () => { throw new Error('patched'); }; Function.prototype.call = () => 'patched';",
-    );
-    assert_eq!(attempt("structuredClone.call(parent, {a: 1}); 'cloned'"), "SecurityError");
-=======
     let leaf = t.browser.frames(page).into_iter().find(|f| f.url == "http://b.test/leaf").expect("the leaf loaded");
     let realm = t.browser.frame(page, &leaf.id).unwrap().main_realm().unwrap().clone();
     let attempt = |code: &str| eval(&realm, &format!("try {{ {code}; 'allowed' }} catch (e) {{ e.name }}"));
@@ -1076,13 +1080,18 @@ fn a_cross_origin_frame_cannot_navigate_a_non_top_ancestor() {
 /// One frame tree TOP -> [G -> [P -> [S -> [D], Sib]], U -> [Cz]] over the origins `o` (top, g, p, s, sib, u,
 /// cz: `a`, `b` or `c`, `<origin>.test`); the iframe of S carries `sandbox`. `tag` keeps each tree's URLs apart.
 fn nav_tree(t: &mut BrowserThread, tag: &str, o: [&str; 7], sandbox: Option<&str>) -> (PageId, Realm) {
+    nav_tree_with(t, tag, o, sandbox, "")
+}
+
+/// [`nav_tree`] with an inline `<script>` in P's document (`p_script`).
+fn nav_tree_with(t: &mut BrowserThread, tag: &str, o: [&str; 7], sandbox: Option<&str>, p_script: &str) -> (PageId, Realm) {
     let loader = Rc::new(StaticLoader::default());
     let url = |origin: &str, name: &str| format!("http://{origin}.test/{name}-{tag}");
     let sb = sandbox.map(|f| format!(" sandbox='{f}'")).unwrap_or_default();
     let page_html = |body: String| format!("<!doctype html><body>{body}");
     loader.insert(&url(o[0], "top"), "text/html", &page_html(format!("<iframe name=G src='{}'></iframe><iframe name=U src='{}'></iframe>", url(o[1], "g"), url(o[5], "u"))), Duration::ZERO);
     loader.insert(&url(o[1], "g"), "text/html", &page_html(format!("<iframe name=P src='{}'></iframe>", url(o[2], "p"))), Duration::ZERO);
-    loader.insert(&url(o[2], "p"), "text/html", &page_html(format!("<iframe name=S{sb} src='{}'></iframe><iframe name=Sib src='{}'></iframe>", url(o[3], "s"), url(o[4], "sib"))), Duration::ZERO);
+    loader.insert(&url(o[2], "p"), "text/html", &page_html(format!("<iframe name=S{sb} src='{}'></iframe><iframe name=Sib src='{}'></iframe><script>{p_script}</script>", url(o[3], "s"), url(o[4], "sib"))), Duration::ZERO);
     loader.insert(&url(o[3], "s"), "text/html", &page_html(format!("<iframe name=D src='{}'></iframe>", url(o[3], "d"))), Duration::ZERO);
     loader.insert(&url(o[5], "u"), "text/html", &page_html(format!("<iframe name=Cz src='{}'></iframe>", url(o[6], "cz"))), Duration::ZERO);
     for (origin, name) in [(o[3], "d"), (o[4], "sib"), (o[6], "cz")] {
@@ -1098,6 +1107,18 @@ fn nav_tree(t: &mut BrowserThread, tag: &str, o: [&str; 7], sandbox: Option<&str
     (page, realm)
 }
 
+/// Runs `source` as an inline script of the realm's own document: the engine names it by that document's URL, which
+/// is how the running script's window is told (a script file of another name is attributed to the caller).
+fn eval_inline(realm: &Realm, source: &str) -> String {
+    let scope = realm.scope().unwrap();
+    let url = scope.eval("location.href", Some("probe.js"), 1).unwrap().to_string().unwrap();
+    scope
+        .eval(source, Some(&url), 1)
+        .unwrap_or_else(|e| panic!("{source}: {}", e.details(&scope).text()))
+        .to_string()
+        .unwrap()
+}
+
 /// What `code`, run by S, did: the error name it threw (or `ok`), and the frames that navigated to /dest.
 fn nav_outcome(t: &mut BrowserThread, page: PageId, realm: &Realm, code: &str) -> String {
     let at_dest = |t: &BrowserThread| -> Vec<String> {
@@ -1109,7 +1130,7 @@ fn nav_outcome(t: &mut BrowserThread, page: PageId, realm: &Realm, code: &str) -
             .collect()
     };
     let before = at_dest(t);
-    let threw = eval(realm, &format!("try {{ {code}; 'ok' }} catch (e) {{ e.name }}"));
+    let threw = eval_inline(realm, &format!("try {{ {code}; 'ok' }} catch (e) {{ e.name }}"));
     settle(t);
     let mut moved: Vec<String> = at_dest(t).into_iter().filter(|n| !before.contains(n)).collect();
     moved.sort();
@@ -1180,9 +1201,11 @@ fn parent_and_named_targets_follow_the_same_navigation_rule() {
     assert_eq!(nav_outcome(&mut t, page, &realm, &click("Sib")), "ok:Sib");
 }
 
-/// A frame sandboxed without `allow-top-navigation` navigates only itself and its descendants, whatever
-/// route and even when `allow-same-origin` keeps its origin (the same-origin Location path); the top-level
-/// frame needs `allow-top-navigation` (Chrome 158).
+/// A frame sandboxed without `allow-top-navigation` navigates only itself and its descendants through a link, a form
+/// or `window.open` with a target name (`_parent`, `_top` and a name), and through a cross-origin `location` (HTML's
+/// sandboxed navigation flag). The same-origin `location` setters of such a frame are NOT judged (A-5 stays a
+/// follow-up: the running script's window cannot be told reliably enough there); `allow-top-navigation` opens
+/// the top-level frame and nothing else (Chrome 158).
 #[test]
 fn a_sandboxed_frame_navigates_only_itself_and_its_descendants() {
     let mut t = crate::browser_thread().unwrap();
@@ -1193,23 +1216,190 @@ fn a_sandboxed_frame_navigates_only_itself_and_its_descendants() {
         )
     };
     let (page, realm) = nav_tree(&mut t, "sbx1", all_a, Some("allow-scripts allow-same-origin"));
-    for target in ["parent", "top", "parent.frames[1]", "top.frames[1]", "top.frames[1].frames[0]"] {
-        assert_eq!(nav_outcome(&mut t, page, &realm, &format!("{target}.location = {DEST}")), "SecurityError:", "{target}");
-    }
-    assert_eq!(nav_outcome(&mut t, page, &realm, &format!("parent.location.href = {DEST}")), "SecurityError:");
-    assert_eq!(nav_outcome(&mut t, page, &realm, &format!("parent.location.replace({DEST})")), "SecurityError:");
     assert_eq!(nav_outcome(&mut t, page, &realm, &click("Sib")), "ok:", "a named sibling is not navigated, nor a window opened");
     assert_eq!(nav_outcome(&mut t, page, &realm, &click("_parent")), "ok:");
     assert_eq!(nav_outcome(&mut t, page, &realm, &click("_top")), "ok:");
     // Itself and its descendants stay allowed.
-    assert_eq!(nav_outcome(&mut t, page, &realm, &format!("frames[0].location = {DEST}")), "ok:D");
-    // `allow-top-navigation` opens the top-level frame and nothing else.
+    assert_eq!(nav_outcome(&mut t, page, &realm, &click("D")), "ok:D");
+    // `allow-top-navigation` opens the top-level frame by name too, and nothing else.
     let (page, realm) = nav_tree(&mut t, "sbx2", all_a, Some("allow-scripts allow-same-origin allow-top-navigation"));
-    assert_eq!(nav_outcome(&mut t, page, &realm, &format!("parent.location = {DEST}")), "SecurityError:");
-    assert_eq!(nav_outcome(&mut t, page, &realm, &format!("top.location = {DEST}")), "ok:TOP");
-    // An opaque origin (no allow-same-origin) cannot touch the same-origin routes at all.
+    assert_eq!(nav_outcome(&mut t, page, &realm, &click("_parent")), "ok:");
+    assert_eq!(nav_outcome(&mut t, page, &realm, &click("_top")), "ok:TOP");
+    // An opaque origin (no allow-same-origin) cannot touch the cross-origin routes at all.
     let (page, realm) = nav_tree(&mut t, "sbx3", all_a, Some("allow-scripts"));
     assert_eq!(nav_outcome(&mut t, page, &realm, &format!("top.location = {DEST}")), "SecurityError:");
+    assert_eq!(nav_outcome(&mut t, page, &realm, &format!("parent.location = {DEST}")), "SecurityError:");
+}
+
+/// A sandboxed same-origin frame is judged by the script that RUNS, not by the one that started the call stack:
+/// a function of its (unsandboxed) parent that navigates is the parent's act, whether the parent defined it in
+/// a script or the child made it with the parent's `eval`. What the engine cannot tell is not refused.
+#[test]
+fn a_sandboxed_frame_calling_its_parents_function_is_not_refused() {
+    let mut t = crate::browser_thread().unwrap();
+    let go = "window.go = function (u) { top.location = u; }; window.goHere = function (u) { location = u; };";
+    let (page, realm) = nav_tree_with(&mut t, "sbxfn1", ["a"; 7], Some("allow-scripts allow-same-origin"), go);
+    // The parent's function runs with the parent's authority (the same-origin `location` is not judged at all).
+    assert_eq!(nav_outcome(&mut t, page, &realm, &format!("parent.eval('(function (u) {{ top.location = u; }})')({DEST})")), "ok:TOP");
+    let (page, realm) = nav_tree_with(&mut t, "sbxfn2", ["a"; 7], Some("allow-scripts allow-same-origin"), go);
+    assert_eq!(nav_outcome(&mut t, page, &realm, &format!("parent.go({DEST})")), "ok:TOP");
+    let (page, realm) = nav_tree_with(&mut t, "sbxfn3", ["a"; 7], Some("allow-scripts allow-same-origin"), go);
+    assert_eq!(nav_outcome(&mut t, page, &realm, &format!("parent.goHere({DEST})")), "ok:P");
+}
+
+/// A source that no longer exists navigates nothing: a sandboxed frame reads `top.location` through a child, removes
+/// the child and sets it, and a Location read by one frame is not the authority of another that sets it later.
+#[test]
+fn a_removed_or_replaced_source_frame_has_no_authority() {
+    let mut t = crate::browser_thread().unwrap();
+    // S (b, sandboxed without allow-top-navigation) under P (a) under the top (a).
+    let (page, realm) = nav_tree(&mut t, "gone1", ["a", "a", "a", "b", "a", "a", "a"], Some("allow-scripts allow-same-origin"));
+    assert_eq!(
+        nav_outcome(
+            &mut t,
+            page,
+            &realm,
+            &format!(
+                "const c = document.createElement('iframe'); document.body.append(c); \
+                 const L = c.contentWindow.eval('top.location'); c.remove(); L.href = {DEST}"
+            )
+        ),
+        "SecurityError:"
+    );
+    assert_eq!(
+        nav_outcome(
+            &mut t,
+            page,
+            &realm,
+            &format!(
+                "const c = document.createElement('iframe'); document.body.append(c); \
+                 const L = c.contentWindow.eval('top.location'); c.remove(); L.replace({DEST})"
+            )
+        ),
+        "SecurityError:"
+    );
+    // A Location read by P, which then went to another document, does not carry P's old authority to the frame
+    // that sets it (TOP a, G b, P b -> a-origin page, U a: G sets what P read).
+    let (page, g_realm) = {
+        let (page, _) = nav_tree(&mut t, "gone2", ["a", "b", "b", "b", "b", "a", "a"], None);
+        let g = t.browser.frames(page).into_iter().find(|f| f.name == "G").expect("G");
+        let realm = t.browser.frame(page, &g.id).unwrap().main_realm().unwrap().clone();
+        (page, realm)
+    };
+    assert_eq!(
+        nav_outcome(
+            &mut t,
+            page,
+            &g_realm,
+            &format!(
+                "const P = frames[0]; globalThis.L = P.eval('top.frames[1].location'); P.location = {DEST}"
+            )
+        ),
+        "ok:P"
+    );
+    assert_eq!(nav_outcome(&mut t, page, &g_realm, &format!("L.href = {DEST}")), "SecurityError:");
+}
+
+/// Names: a frame is found when the source is same-origin with it OR WITH ONE OF ITS ANCESTORS (the classic
+/// `target=content` frameset: a cross-origin content frame under one top), by tree pre-order among equal names;
+/// one the source may not navigate names nothing (the link opens a window, which these tests do not count).
+#[test]
+fn a_target_name_finds_the_frames_the_source_may_navigate_in_tree_order() {
+    let mut t = crate::browser_thread().unwrap();
+    let click = |target: &str| {
+        format!("const a = document.createElement('a'); a.href = {DEST}; a.target = '{target}'; document.body.append(a); a.click()")
+    };
+    // Sib is cross-origin to S (a) but under ancestors S shares an origin with: found, navigated.
+    let (page, realm) = nav_tree(&mut t, "nm1", ["a", "a", "a", "a", "b", "a", "a"], None);
+    assert_eq!(nav_outcome(&mut t, page, &realm, &click("Sib")), "ok:Sib");
+    // Two frames named `dup`: the one first in tree order wins (under G, before the top's second child).
+    let loader = Rc::new(StaticLoader::default());
+    loader.insert("http://a.test/dtop", "text/html", "<iframe name=G src='http://a.test/dg'></iframe><iframe name=dup src='http://a.test/d2'></iframe>", Duration::ZERO);
+    loader.insert("http://a.test/dg", "text/html", "<iframe name=S src='http://a.test/ds'></iframe><iframe name=dup src='http://a.test/d1'></iframe>", Duration::ZERO);
+    for path in ["ds", "d1", "d2"] {
+        loader.insert(&format!("http://a.test/{path}"), "text/html", "<p>x</p>", Duration::ZERO);
+    }
+    loader.insert("http://a.test/dest", "text/html", "<p>dest</p>", Duration::ZERO);
+    t.browser.set_loader(Some(loader));
+    let page = t.browser.create_page().unwrap();
+    t.browser.navigate(page, NavigateOpts::address_bar("http://a.test/dtop")).unwrap();
+    settle(&mut t);
+    let s = t.browser.frames(page).into_iter().find(|f| f.name == "S").expect("S");
+    let realm = t.browser.frame(page, &s.id).unwrap().main_realm().unwrap().clone();
+    eval(&realm, &click("dup"));
+    settle(&mut t);
+    let frames = t.browser.frames(page);
+    let parent_name = |f: &FrameInfo| frames.iter().find(|p| Some(&p.id) == f.parent.as_ref()).map(|p| p.name.clone()).unwrap_or_default();
+    let moved: Vec<String> = frames.iter().filter(|f| f.url == "http://a.test/dest").map(|f| format!("{}<{}", f.name, parent_name(f))).collect();
+    assert_eq!(moved, ["dup<G"], "the dup under G comes first in tree order");
+}
+
+/// `document.location` of a document that is not the active document of its frame (an old document of a frame that
+/// navigated or was removed) is null: the getter returns null and the setter throws, as in Chrome, and neither
+/// navigates anything.
+#[test]
+fn document_location_of_a_stale_document_is_null() {
+    let mut t = crate::browser_thread().unwrap();
+    let loader = Rc::new(StaticLoader::default());
+    loader.insert("http://a.test/main", "text/html", "<iframe name=F src='http://a.test/one'></iframe>", Duration::ZERO);
+    for path in ["one", "two", "dest"] {
+        loader.insert(&format!("http://a.test/{path}"), "text/html", "<p>x</p>", Duration::ZERO);
+    }
+    t.browser.set_loader(Some(loader));
+    let page = t.browser.create_page().unwrap();
+    t.browser.navigate(page, NavigateOpts::address_bar("http://a.test/main")).unwrap();
+    settle(&mut t);
+    let main = t.browser.page(page).unwrap().main_frame.main_realm().unwrap().clone();
+    eval(&main, "globalThis.f = document.querySelector('iframe'); globalThis.old = f.contentDocument; globalThis.d = Object.getOwnPropertyDescriptor(document, 'location'); f.src = '/two'; 'x'");
+    settle(&mut t);
+    let probe = "[d.get.call(old), (() => { try { d.set.call(old, 'http://a.test/dest'); return 'no throw'; } catch (e) { return e.name; } })()].join()";
+    assert_eq!(eval(&main, probe), ",TypeError", "the document the frame left has no location");
+    settle(&mut t);
+    assert_eq!(eval(&main, "f.contentWindow.location.href"), "http://a.test/two", "and navigated nothing");
+    // The frame's current document still has one; removed with its frame it does not.
+    assert_eq!(eval(&main, "d.get.call(f.contentDocument) === f.contentWindow.location"), "true");
+    eval(&main, "globalThis.cur = f.contentDocument; f.remove(); 'x'");
+    assert_eq!(eval(&main, "[d.get.call(cur), (() => { try { d.set.call(cur, 'http://a.test/dest'); return 'no throw'; } catch (e) { return e.name; } })()].join()"), ",TypeError");
+}
+
+/// An isolated world has its own `Location`: `document.location` there is that world's `window.location`, never the
+/// page's (which page script can patch and whose `Function` reaches page globals); the main world is unchanged, and
+/// a document with no realm of the caller's world has a null location.
+#[test]
+fn document_location_in_an_isolated_world_is_that_worlds_own() {
+    let mut t = crate::browser_thread().unwrap();
+    let loader = Rc::new(StaticLoader::default());
+    loader.insert("http://a.test/main", "text/html", "<iframe name=K src='http://a.test/kid'></iframe>", Duration::ZERO);
+    loader.insert("http://a.test/kid", "text/html", "<p>kid</p>", Duration::ZERO);
+    t.browser.set_loader(Some(loader));
+    let page = t.browser.create_page().unwrap();
+    t.browser.navigate(page, NavigateOpts::address_bar("http://a.test/main")).unwrap();
+    settle(&mut t);
+    let main = t.browser.page(page).unwrap().main_frame.main_realm().unwrap().clone();
+    eval(&main, "Location.prototype.zzz = 'page-proto'; window.mainMarker = 1; frames[0].Location.prototype.zzz = 'page-proto'; frames[0].mainMarker = 1; 'x'");
+    let kid = t.browser.frames(page).into_iter().find(|f| f.name == "K").expect("K");
+    let kid_main = t.browser.frame(page, &kid.id).unwrap().main_realm().unwrap().clone();
+    let iso_top = t.browser.isolated_world(page, "iso").unwrap();
+    let read = "[document.location === window.location, String(document.location.zzz), \
+                Object.getPrototypeOf(document.location) === Location.prototype].join()";
+    // Isolated: the world's own Location, none of the page's marks, and the page's Function out of reach.
+    assert_eq!(eval(&iso_top, read), "true,undefined,true");
+    assert_eq!(eval(&iso_top, "(0, document.location.constructor.constructor)('return typeof mainMarker')()"), "undefined");
+    // The main world is unchanged: its own Location, the page's marks.
+    assert_eq!(eval(&main, "[document.location === window.location, document.location.zzz].join()"), "true,page-proto");
+    assert_eq!(eval(&kid_main, "[document.location === window.location, document.location.zzz].join()"), "true,page-proto");
+    // Another same-origin document keeps the Location of its own window...
+    assert_eq!(eval(&iso_top, "frames[0].document.location === frames[0].location"), "true");
+    // ... and the accessor of the isolated world, applied to that other document, gives that window's Location of
+    // the same world (or null where it has none): never the main world's object, which carries the page's marks.
+    assert_eq!(
+        eval(&iso_top, "const g = Object.getOwnPropertyDescriptor(document, 'location').get.call(frames[0].document); String(g === null || (g === frames[0].location && String(g.zzz) === 'undefined'))"),
+        "true"
+    );
+    // The child frame's own isolated world: its own Location too.
+    let iso_kid = t.browser.isolated_world_in_frame(page, &kid.id, "iso").unwrap();
+    assert_eq!(eval(&iso_kid, read), "true,undefined,true");
+    assert_eq!(eval(&iso_kid, "(0, document.location.constructor.constructor)('return typeof mainMarker')()"), "undefined");
 }
 
 /// An `<object>` is fetched first even when its `type` says text/html: a failed fetch fires

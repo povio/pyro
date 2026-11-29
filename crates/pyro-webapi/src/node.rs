@@ -1169,17 +1169,26 @@ fn document_location<'s>(s: &Scope<'s>, this: Value<'s>) -> JsResult<Option<Obje
     if !matches!(page.dom.borrow().node(id).js()?.kind, NodeKind::Document(_)) {
         return Err(JsError::Type("Illegal invocation".into()));
     }
-    if page.document() != id {
+    // A document that is not the active, fully active document of its browsing context (an old document
+    // of a frame that navigated or was removed, a document of no frame) has a null `location`.
+    if page.document() != id || !page.is_fully_active() {
         return Ok(None);
     }
-    // The receiver document's own window, not the realm the accessor's functions were made in
-    // (`descA.get.call(docB)` is B's location, as in Chrome).
-    match page.main_world_realm().filter(|realm| realm.id() != s.realm_id()) {
+    // The receiver document's window of the CALLER's world: the accessor's functions are one pair per realm,
+    // but `descA.get.call(docB)` is B's location, and an isolated world sees its own `Location`, never the
+    // page's. A world the receiver document has no realm of yet has nothing to show: null, never another
+    // world's object.
+    let own = crate::target::page_of(s)?;
+    if Rc::ptr_eq(&own, &page) {
+        return Ok(s.global().get_atom("location")?.as_object());
+    }
+    let world = s.realm().name().to_owned();
+    match page.realm_of_world(&world) {
         Some(realm) => {
             let window = realm.scope()?;
             Ok(window.global().get_atom("location")?.as_object().map(|location| s.rehome_object(location)))
         }
-        None => Ok(s.global().get_atom("location")?.as_object()),
+        None => Ok(None),
     }
 }
 

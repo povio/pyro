@@ -3532,6 +3532,21 @@ impl PageDom {
         found
     }
 
+    /// The page's earliest live realm of the world called `world` (empty: the main world, as
+    /// [`PageDom::main_world_realm`]); `None` when this document has none of that world (yet).
+    pub fn realm_of_world(&self, world: &str) -> Option<pyro_js::Realm> {
+        if world.is_empty() {
+            return self.main_world_realm();
+        }
+        self.realms
+            .borrow()
+            .iter()
+            .filter_map(|(id, r)| Some((id.0, r.upgrade()?)))
+            .filter(|(_, r)| r.name() == world && !r.is_disposed())
+            .min_by_key(|(id, _)| *id)
+            .map(|(_, r)| r)
+    }
+
     /// Records `realm` as one of this page's (bindings installed, or a
     /// listener registered from it).
     pub(crate) fn register_realm(&self, realm: &pyro_js::Realm) {

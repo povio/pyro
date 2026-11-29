@@ -2372,30 +2372,11 @@ fn incumbent_page(s: &Scope<'_>) -> Option<Rc<pyro_webapi::PageDom>> {
     Some(entry)
 }
 
-/// Whether the script now running (the incumbent window, as [`crate::frames::incumbent_window`]
-/// approximates it) may navigate the frame of `nav` when both are frames of one page.
-fn script_may_navigate(nav: &PageNav) -> bool {
-    let Some((host, source)) = crate::frames::incumbent_window() else { return true };
-    if host.page != nav.page {
-        return true;
-    }
-    // The script reached this Location object directly, so the origin rule holds (same origin); the
-    // incumbent is only approximated, and only the sandbox half is asked of it.
-    host.key(&nav.frame_id).is_none_or(|target| host.script_may_navigate(source, target, true))
-}
-
 fn assign(s: &Scope<'_>, nav: &PageNav, input: Value<'_>, replace: bool) -> JsResult<()> {
     // HTML: a Location whose relevant Document is gone (its browsing context removed) does
     // nothing, before the URL is even parsed.
     if !nav.fully_active() {
         return Ok(());
-    }
-    // Chrome's rule beside HTML's sandbox flags (`FrameHost::can_navigate`), as for a cross-origin Location:
-    // a sandboxed frame that kept its origin cannot navigate its parent, the top-level frame or a sibling
-    // through their same-origin `location` either. A source in another page (a popup's frames) is not
-    // judged here.
-    if !script_may_navigate(nav) {
-        return Err(JsError::dom("SecurityError", "The current window does not have permission to navigate the target frame."));
     }
     let target = parse_location(nav, input)?;
     // HTML "navigate": a navigable whose active document's unload counter is above 0 (its
