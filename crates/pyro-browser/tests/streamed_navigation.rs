@@ -210,6 +210,14 @@ fn eval(t: &BrowserThread, page: PageId, script: &str) -> String {
     probe(&t.browser, page, script).unwrap_or_else(|| panic!("{script} does not evaluate"))
 }
 
+/// `script` in the realm of the page's first child frame.
+fn child_eval(t: &BrowserThread, page: PageId, script: &str) -> String {
+    let child = t.browser.frames(page).into_iter().find(|f| f.parent.is_some()).expect("a child frame");
+    let frame = t.browser.frame(page, &child.id).expect("the frame");
+    let scope = frame.main_realm().expect("a realm").scope().unwrap();
+    scope.eval(script, None, 1).unwrap_or_else(|e| panic!("{}", e.details(&scope).text())).to_string().unwrap()
+}
+
 fn start(server: &Server, path: &str) -> (BrowserThread, PageId) {
     let mut t = crate::browser_thread().unwrap();
     t.enable_network(Default::default()).unwrap();
@@ -270,7 +278,9 @@ fn refused_at_its_head(target: &str, parent: &str) {
     // Time for the server to send what it has and for a parser to take it, if one would.
     t.run_until(within(1), |_| false);
     assert_eq!(eval(&t, page, "String(top.leaked)"), "undefined", "{target}: its script ran");
-    assert_eq!(eval(&t, page, "String(document.getElementById('f').contentDocument.getElementById('marker'))"), "null", "{target}");
+    // (The refused frame shows an error document of its own.)
+    assert_eq!(child_eval(&t, page, "String(document.getElementById('marker'))"), "null", "{target}");
+    assert_eq!(child_eval(&t, page, "String(document.documentElement.outerHTML.includes('parsed'))"), "false", "{target}");
     // The transfer was cancelled: the server's later writes failed.
     assert!(server.requests().iter().any(|r| r == &format!("cut {target}")), "{target}: not cancelled: {:?}", server.requests());
 }
