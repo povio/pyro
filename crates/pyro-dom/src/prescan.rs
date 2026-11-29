@@ -83,14 +83,15 @@ pub struct Prescan {
     /// been read: the next input continues there (state and element), in the state of the script data
     /// (its escaped `<!--` states) the last input ended in.
     raw: Option<(&'static str, ScriptState)>,
-    /// The input ended inside a construct longer than [`MAX_OPEN`] (a comment, a tag, a quoted attribute
-    /// value, a CDATA section): what lies inside it is skipped, never scanned as markup, up to its
-    /// terminator, behind which scanning goes on.
+    /// The input ended inside a comment, a CDATA section or a bogus comment longer than [`MAX_OPEN`]:
+    /// what lies inside it is skipped, never scanned as markup, up to its terminator, behind which
+    /// scanning goes on. (These carry no tree or tokenizer state. A tag longer than that stops the
+    /// scan: its effects on the tree, `<base>` and `<meta>` cannot be had without the tokenizer.)
     skip: Option<Skip>,
 }
 
-/// The longest unfinished construct a scan asks its caller to keep and give again; a longer one is
-/// skipped to its terminator instead ([`Skip`]).
+/// The longest unfinished construct a scan asks its caller to keep and give again; a longer comment is
+/// skipped to its terminator instead ([`Skip`]), a longer tag ends the scan.
 pub const MAX_OPEN: usize = 8 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -101,19 +102,11 @@ enum SkipKind {
     Cdata,
     /// A bogus comment, a processing instruction or a bogus end tag: to `>`.
     Bogus,
-    /// A tag: to the `>` outside a quoted attribute value.
-    Tag,
 }
 
 /// Where a skipped construct stands between two inputs.
 struct Skip {
     kind: SkipKind,
-    /// The quote of the attribute value being skipped (a tag), 0 outside one.
-    quote: u8,
-    /// The last byte of the tag that was not white space or inside a value (`=` opens a value).
-    last: u8,
-    /// The raw text element a skipped start tag opens: its text follows the terminator.
-    raw_after: Option<&'static str>,
     /// The last bytes of the input (a terminator is up to four bytes long), for a terminator
     /// that the next input completes.
     tail: Vec<u8>,
@@ -378,15 +371,7 @@ impl Prescan {
                 },
                 Some(b'/') => {
                     if b.get(i + 2).is_some_and(u8::is_ascii_alphabetic) {
-                        let Some((name, _, _, end)) = parse_tag(input, i + 2) else {
-                            match self.open(b, i, SkipKind::Tag) {
-                                Ok(end) => {
-                                    pos = end;
-                                    continue;
-                                }
-                                Err(carry) => return carry,
-                            }
-                        };
+                        let Some((name, _, _, end)) = parse_tag(input, i + 2) else { return self.open_tag(b, i) };
                         pos = end;
                         self.end_tag(name);
                     } else {
@@ -400,15 +385,7 @@ impl Prescan {
                     }
                 }
                 Some(c) if c.is_ascii_alphabetic() => {
-                    let Some((name, attrs, self_closing, end)) = parse_tag(input, i + 1) else {
-                        match self.open(b, i, SkipKind::Tag) {
-                            Ok(end) => {
-                                pos = end;
-                                continue;
-                            }
-                            Err(carry) => return carry,
-                        }
-                    };
+                    let Some((name, attrs, self_closing, end)) = parse_tag(input, i + 1) else { return self.open_tag(b, i) };
                     pos = end;
                     if let Some(skip_to) = self.start_tag(name, &attrs, self_closing, &mut emit) {
                         // Raw text: continue after the element's end tag; the input may end inside
@@ -430,58 +407,41 @@ impl Prescan {
         b.len()
     }
 
-    /// The input ends inside the construct of `kind` that starts at `at`. A short one is given again
-    /// with the next input (`Err(at)`). A longer one is skipped from here on, to its terminator, without
-    /// keeping it: `Ok(end)` when this input holds the terminator (the scan goes on at `end`),
-    /// `Err(len)` when it does not.
+    /// The input ends inside the comment, CDATA section or bogus comment of `kind` that starts at
+    /// `at`. A short one is given again with the next input (`Err(at)`). A longer one is skipped from
+    /// here on, to its terminator, without keeping it: `Ok(end)` when this input holds the
+    /// terminator (the scan goes on at `end`), `Err(len)` when it does not.
     fn open(&mut self, b: &[u8], at: usize, kind: SkipKind) -> Result<usize, usize> {
         if b.len() - at <= MAX_OPEN {
             return Err(at);
         }
-        let start_tag = kind == SkipKind::Tag && b.get(at + 1).is_some_and(u8::is_ascii_alphabetic);
-        let raw_after = start_tag
-            .then(|| {
-                let name: Vec<u8> =
-                    b[at + 1..].iter().take_while(|c| c.is_ascii_alphanumeric()).map(u8::to_ascii_lowercase).collect();
-                RAW_TEXT.iter().copied().find(|raw| raw.as_bytes() == name.as_slice())
-            })
-            .flatten()
-            .filter(|_| !self.in_foreign_element());
-        self.skip = Some(Skip { kind, quote: 0, last: 0, raw_after, tail: Vec::new() });
+        self.skip = Some(Skip { kind, tail: Vec::new() });
         let from = match kind {
             SkipKind::Comment => at + 4,
             SkipKind::Cdata => at + 9,
-            SkipKind::Bogus | SkipKind::Tag => at + 1,
+            SkipKind::Bogus => at + 1,
         };
         self.skip_on(b, from)
     }
 
+    /// The input ends inside the start or end tag that starts at `at`: given again with the next
+    /// input when short. A longer one ends the scan (the tag's effects, a `<template>`'s or `<svg>`'s
+    /// content rules, a `<meta>`'s policy, a `<base>`, depend on a tokenizer's reading of it), so
+    /// nothing more is requested ahead of the parser for this document. The offset to read again from.
+    fn open_tag(&mut self, b: &[u8], at: usize) -> usize {
+        if b.len() - at <= MAX_OPEN {
+            return at;
+        }
+        self.stopped = true;
+        b.len()
+    }
+
     /// Goes on skipping the construct the last input ended in, from `from` in `b`: where it ends in
-    /// `b` (then what follows is scanned, after the text of the raw text element it opens), or the
-    /// end of `b`.
+    /// `b` (what follows is scanned), or the end of `b`.
     fn skip_on(&mut self, b: &[u8], from: usize) -> Result<usize, usize> {
         let Some(mut skip) = self.skip.take() else { return Ok(from) };
         let end = match skip.kind {
             SkipKind::Bogus => b[from..].iter().position(|&c| c == b'>').map(|e| from + e + 1),
-            SkipKind::Tag => {
-                let mut found = None;
-                for (i, &c) in b.iter().enumerate().skip(from) {
-                    if skip.quote != 0 {
-                        if c == skip.quote {
-                            skip.quote = 0;
-                            skip.last = c;
-                        }
-                    } else if c == b'>' {
-                        found = Some(i + 1);
-                        break;
-                    } else if (c == b'"' || c == b'\'') && skip.last == b'=' {
-                        skip.quote = c;
-                    } else if !is_space(c) {
-                        skip.last = c;
-                    }
-                }
-                found
-            }
             SkipKind::Comment | SkipKind::Cdata => {
                 // A terminator the last bytes of the previous input began.
                 let mut joined = std::mem::take(&mut skip.tail);
@@ -506,16 +466,7 @@ impl Prescan {
             self.skip = Some(skip);
             return Err(b.len());
         };
-        // The text of a raw text element the skipped start tag opened.
-        let Some(name) = skip.raw_after else { return Ok(end) };
-        let mut state = ScriptState::Data;
-        match raw_text_end(b, end, name, &mut state) {
-            Ok(e) => Ok(e),
-            Err(carry) => {
-                self.raw = Some((name, state));
-                Err(carry)
-            }
-        }
+        Ok(end)
     }
 
     /// Handles a start tag; returns the raw-text element name whose
@@ -1409,21 +1360,15 @@ mod tests {
     }
 
     #[test]
-    fn a_construct_longer_than_the_most_kept_is_skipped_to_its_end_not_read_as_markup() {
+    fn a_comment_longer_than_the_most_kept_is_skipped_to_its_end_not_read_as_markup() {
         let filler = "x".repeat(3 * MAX_OPEN + 123);
         let docs = [
             // A comment, with `--` and `-` runs and a fake `<!--` in it.
             format!("<script src=/hold.js></script><!-- {filler} <img src=/in-comment> -- <!-- <script src=/in-comment.js></script> -->"),
-            // A quoted attribute value (with a `>` in it) of a tag.
-            format!("<div title=\"{filler} > <img src=/in-attr>\" data-x='<img src=/in-single>'>"),
-            format!("<div title='{filler} <img src=/in-attr>'>"),
-            // A tag with many attributes, an end tag with a long tail, a bogus comment, a CDATA section.
-            format!("<div {} >", "a=b ".repeat(2 * MAX_OPEN / 4)),
-            format!("</div {} >", "a=b c=\"<img src=/in-end-tag>\" ".repeat(MAX_OPEN / 8)),
+            // A bogus comment, a processing instruction, a CDATA section.
             format!("<?php {filler} <img src=/in-pi ?>"),
+            format!("<!x {filler} <img src=/in-bogus >"),
             format!("<svg><![CDATA[ {filler} <img src=/in-cdata> ]]></svg>"),
-            // A long start tag of a raw text element: its text is skipped too.
-            format!("<script data-x=\"{filler}\"> var s = '<img src=/in-script>' </script>"),
         ];
         for (n, doc) in docs.iter().enumerate() {
             let doc = format!("{doc}<img src=/after.png>");
@@ -1435,6 +1380,54 @@ mod tests {
                         || matches!(item, Prescanned::Script { src, .. } if src.starts_with("/in-"));
                     assert!(!leaked, "document {n}, pieces of {piece}: {item:?} was read inside a construct");
                 }
+            }
+        }
+    }
+
+    /// A start or end tag longer than the scan keeps ends the scan: its effects on the tree and the
+    /// requests after it (a `<template>`'s inert content, a `<svg>`'s script, a `<picture>`'s fallback,
+    /// a `<meta>` policy, a `<base>`, a tag name that is no raw text element's, where a quote opens) are
+    /// the tokenizer's, and nothing the scan would request after it is a request the parser makes.
+    #[test]
+    fn a_tag_longer_than_the_most_kept_ends_the_scan() {
+        let f = "x".repeat(3 * MAX_OPEN);
+        let docs = [
+            format!("<template a=\"{f}\"> <img src=/in> </template><img src=/after>"),
+            format!("<svg a=\"{f}\"><script> <!-- </script> <img src=/in> --> </script></svg><img src=/after>"),
+            format!("<picture a=\"{f}\"><source srcset=/src media=\"(min-width:1px)\"><img src=/in></picture><img src=/after>"),
+            format!("<meta http-equiv=content-security-policy content=\"img-src 'none'\" data-x=\"{f}\"><img src=/in><img src=/after>"),
+            format!("<meta name=referrer content=no-referrer data-x=\"{f}\"><img src=/in><img src=/after>"),
+            format!("<base href=/basedir/ data-x=\"{f}\"><img src=/in><img src=/after>"),
+            format!("<template><div></template  data-x=\"{f}\"><img src=/in><img src=/after>"),
+            format!("<script-x a=\"{f}\"> <!-- </script> <img src=/in> --> </script-x><img src=/after>"),
+            format!("<style:x a=\"{f}\"> <!-- </style> <img src=/in> --> </style:x><img src=/after>"),
+            // Where the tokenizer opens a quote, and where this scan would have.
+            format!("<div =\" {f} > <!-- x=\" > <img src=/in> --> <img src=/after>"),
+            format!("<script>x=\" {f} > <img src=/in> </script>"),
+            format!("<p title=\" > <img src=/in> \" a=b=\" {f} \"><img src=/after>"),
+            format!("</div {f} ><img src=/in><img src=/after>"),
+        ];
+        for (n, doc) in docs.iter().enumerate() {
+            // (Pieces that cut the tag: one that holds it whole is read as the parser reads it.)
+            for piece in [1000, 7919] {
+                let mut p = Prescan::default();
+                let mut out = Vec::new();
+                let mut carry = String::new();
+                let mut at = 0;
+                while at < doc.len() {
+                    let end = (at + piece).min(doc.len());
+                    let text = format!("{carry}{}", &doc[at..end]);
+                    let done = p.scan(&text, |item| out.push(item));
+                    carry = text[done..].to_owned();
+                    at = end;
+                }
+                // Nothing at or behind the tag is reported, and nothing more will be.
+                assert!(
+                    out.iter().all(|item| !matches!(item, Prescanned::Image { src, .. } if src == "/in" || src == "/after")),
+                    "document {n}, pieces of {piece}: {out:?}"
+                );
+                // (A document whose long thing is the text of a script: its start tag is whole.)
+                assert_eq!(p.stopped(), n != 10, "document {n}, pieces of {piece}");
             }
         }
     }

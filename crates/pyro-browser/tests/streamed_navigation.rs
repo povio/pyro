@@ -129,6 +129,26 @@ fn respond(mut stream: TcpStream, path: String, gate: Arc<Gate>, log: Log) {
             gate.wait(2);
             let _ = stream.write_all(b"0\r\n\r\n");
         }
+        // A long `<meta>` that changes what the requests behind it are (a policy the scan cannot read
+        // in pieces), then an image. The image is the parser's to request, with that policy.
+        "/meta-ref" | "/meta-csp" => {
+            let _ = head(&mut stream, "200 OK", "");
+            let _ = chunk(&mut stream, "<!doctype html><head><script src=/blocker.js></script>");
+            thread::sleep(Duration::from_millis(200));
+            let meta = if route == "/meta-ref" {
+                "<meta name=referrer content=no-referrer data-x=\""
+            } else {
+                "<meta http-equiv=content-security-policy content=\"img-src 'none'\" data-x=\""
+            };
+            let _ = chunk(&mut stream, meta);
+            for _ in 0..3 {
+                let _ = chunk(&mut stream, &"x".repeat(8000));
+                thread::sleep(Duration::from_millis(15));
+            }
+            let _ = chunk(&mut stream, "\"></head><body><img src=/policy-image.png>");
+            gate.wait(2);
+            let _ = stream.write_all(b"0\r\n\r\n");
+        }
         // A document a newer navigation supersedes, and one `window.stop()` ends, while their body
         // is still arriving: what comes later is not parsed and the transfer is cancelled.
         "/stream-a" | "/stream-stop" => {
@@ -200,7 +220,7 @@ fn respond(mut stream: TcpStream, path: String, gate: Arc<Gate>, log: Log) {
             gate.wait(1);
             let _ = stream.write_all(b"0\r\n\r\n");
         }
-        "/image.png" | "/late-a.png" | "/split.png" => {
+        "/image.png" | "/late-a.png" | "/split.png" | "/policy-image.png" => {
             let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         }
         _ => {
@@ -227,16 +247,22 @@ impl Server {
                     continue;
                 }
                 let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
+                let mut referer = String::from("none");
                 loop {
                     let mut line = String::new();
                     if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
                         break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("referer:") {
+                        referer = value.trim().to_string();
                     }
                 }
                 if path == "/stop" {
                     break;
                 }
                 seen.lock().unwrap().push(format!("GET {}", path.split('?').next().unwrap_or("/")));
+                // The `Referer` a request carried, for the ones a test asks about.
+                seen.lock().unwrap().push(format!("REFERER {} {}", path.split('?').next().unwrap_or("/"), referer));
                 let (gate, log) = (released.clone(), seen.clone());
                 handlers.push(thread::spawn(move || respond(stream, path, gate, log)));
             }
@@ -441,27 +467,62 @@ fn a_body_that_fails_leaves_the_document_it_committed_loading() {
     assert_eq!(eval(&t, page, &format!("String({entry}.responseEnd)")), "0");
 }
 
-/// A comment, and a quoted attribute value, longer than the scan keeps (64 KiB and more, in pieces)
-/// arrive behind a blocking script: what is inside is no markup and requests nothing, and the
-/// markup behind the terminator is still scanned.
+/// A comment longer than the scan keeps (64 KiB and more, in pieces) arrives behind a blocking script:
+/// what is inside is no markup and requests nothing, and the markup behind the terminator is still
+/// scanned. A tag (a quoted attribute value) that long ends the scan: it too requests nothing it
+/// should not, and the parser still loads everything.
 #[test]
-fn an_overlong_comment_or_attribute_value_is_skipped_by_the_preload_scan() {
+fn an_overlong_comment_is_skipped_and_an_overlong_tag_stops_the_preload_scan() {
     for route in ["/cmt", "/attr"] {
         let server = Server::new();
         let (mut t, page) = start(&server, route);
-        let outcome = t.run_until(within(10), |_| server.requests().contains(&"GET /after-construct.png".to_string()));
-        assert_eq!(outcome, pyro_runtime::RunOutcome::Done, "{route}: {:?}", server.requests());
+        if route == "/cmt" {
+            let outcome = t.run_until(within(10), |_| server.requests().contains(&"GET /after-construct.png".to_string()));
+            assert_eq!(outcome, pyro_runtime::RunOutcome::Done, "{route}: {:?}", server.requests());
+        }
         // A while longer: whatever the scan would have asked for it has asked for by now.
-        t.run_until(within(1), |_| false);
+        t.run_until(within(2), |_| false);
         let seen = server.requests();
         assert!(seen.contains(&"GET /blocker.js".to_string()), "{route}: {seen:?}");
         assert!(!seen.iter().any(|r| r.contains("leak_")), "{route}: a request from inside the construct: {seen:?}");
+        if route == "/attr" {
+            assert!(!seen.contains(&"GET /after-construct.png".to_string()), "{route}: the scan went on: {seen:?}");
+        }
         server.gate.release();
         server.gate.release();
         let outcome = t.run_until(within(10), |b| loaded(b, page));
         assert_eq!(outcome, pyro_runtime::RunOutcome::Done, "{route}");
-        // The parser read the construct as what it is: no `img` of it, nothing requested by it.
-        assert!(!server.requests().iter().any(|r| r.contains("leak_")), "{route}: {:?}", server.requests());
+        let seen = server.requests();
+        assert!(!seen.iter().any(|r| r.contains("leak_")), "{route}: {seen:?}");
+        // The parser read everything: the image behind the construct is requested in the end.
+        assert!(seen.contains(&"GET /after-construct.png".to_string()), "{route}: {seen:?}");
+    }
+}
+
+/// A `<meta>` of more than the scan keeps changes the policy of the requests behind it: the scan
+/// cannot read it in pieces, so it asks for nothing behind it, and the parser's request is the one
+/// that happens, with the policy (no `Referer`; no image at all under `img-src 'none'`).
+#[test]
+fn a_long_meta_policy_is_the_parsers_not_the_preload_scans() {
+    for route in ["/meta-ref", "/meta-csp"] {
+        let server = Server::new();
+        let (mut t, page) = start(&server, route);
+        let outcome = t.run_until(within(10), |_| server.requests().contains(&"GET /blocker.js".to_string()));
+        assert_eq!(outcome, pyro_runtime::RunOutcome::Done, "{route}");
+        // Everything of the body has arrived behind the held script; nothing was asked ahead of it.
+        t.run_until(within(2), |_| false);
+        assert!(!server.requests().contains(&"GET /policy-image.png".to_string()), "{route}: {:?}", server.requests());
+        server.gate.release();
+        server.gate.release();
+        let outcome = t.run_until(within(10), |b| loaded(b, page));
+        assert_eq!(outcome, pyro_runtime::RunOutcome::Done, "{route}");
+        t.run_until(within(1), |_| false);
+        let seen = server.requests();
+        if route == "/meta-ref" {
+            assert!(seen.contains(&"REFERER /policy-image.png none".to_string()), "{seen:?}");
+        } else {
+            assert!(!seen.contains(&"GET /policy-image.png".to_string()), "{seen:?}");
+        }
     }
 }
 
