@@ -159,10 +159,20 @@ fn retarget(page: &PageDom, (mut node, mut offset): (NodeId, u32), allowed: &[No
 /// position, or null outside the viewport's content.
 pub(crate) fn caret_range_from_point<'s>(s: &Scope<'s>, n: &NodeData, a: Args<'s>) -> JsResult<Value<'s>> {
     let page = n.page();
-    if n.id != page.document() || a.len() < 2 {
+    if n.id != page.document() {
         return Ok(s.null());
     }
-    let (x, y) = (a.get(0).to_number()?, a.get(1).to_number()?);
+    // (The legacy WebKit method's arguments are `optional long x = 0, optional long y = 0`: a
+    // missing or undefined one, or NaN, is 0; WPT css-contain `content-visibility-080` calls it with none.)
+    let coordinate = |i: usize| -> JsResult<f64> {
+        let v = a.get(i);
+        if v.is_undefined() {
+            return Ok(0.0);
+        }
+        let n = v.to_number()?;
+        Ok(if n.is_nan() { 0.0 } else { n })
+    };
+    let (x, y) = (coordinate(0)?, coordinate(1)?);
     let Some(p) = caret_at(page, x, y) else { return Ok(s.null()) };
     let p = retarget(page, p, &[]);
     crate::range::range_value(s, page, p, p)
