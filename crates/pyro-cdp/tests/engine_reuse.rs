@@ -529,3 +529,47 @@ async fn reuse_turned_off_keeps_no_engine() {
     assert_eq!(park.stats(), EngineReuseStats::default());
     assert!(!park.occupied());
 }
+
+/// A client that disconnects while its page holds a frame's window across cross-origin hops (a kept proxy per
+/// origin and a shield realm behind each of those that no longer reach the frame) leaves its engine as clean as
+/// any other: it is proven clean and the next connection gets it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_that_holds_shielded_frame_windows_leaves_a_clean_engine() {
+    let (url, _) = site();
+    let (other, _) = site();
+    let (third, _) = site();
+    let (addr, park) = serve(ThreadPerConnection::default().reuse(EngineReuse::Always)).await;
+
+    let mut a = Client::new(addr).await;
+    a.page(&url).await;
+    let held = a
+        .eval(&format!(
+            "(async () => {{
+               const f = document.createElement('iframe'); document.body.append(f);
+               const go = src => new Promise(r => {{ f.addEventListener('load', r, {{once: true}}); f.src = src; }});
+               globalThis.windows = [f.contentWindow];
+               for (const src of ['{url}?a', '{other}', '{url}?b', '{third}', '{other}', '{url}?c']) await go(src);
+               globalThis.windows.push(f.contentWindow);
+               await go('{other}'); globalThis.windows.push(f.contentWindow);
+               return JSON.stringify(windows.map(w => w === f.contentWindow));
+             }})()"
+        ))
+        .await;
+    // (No property of a cross-origin window is read here: a read of one, shielded or not, leaves a protected
+    // value of its stand-in in the engine, so that it is not reused; on main as well.)
+    assert_eq!(held, json!("[true,true,true]"));
+    a.close().await;
+
+    let stats = decided(&park, 1).await;
+    assert_eq!(park.last_refusal(), None, "the engine was refused for reuse");
+    assert_eq!(stats, EngineReuseStats { parked: 1, reused: 0, dropped: 0, expired: 0 });
+    let mut b = Client::new(addr).await;
+    b.call("Browser.getVersion", json!({})).await;
+    assert_eq!(park.stats().reused, 1);
+    b.page(&url).await;
+    assert_eq!(b.eval("typeof windows").await, "undefined");
+    b.close().await;
+    let stats = decided(&park, 2).await;
+    assert_eq!(park.last_refusal(), None);
+    assert_eq!(stats.dropped, 0);
+}
