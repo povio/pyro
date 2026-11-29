@@ -141,6 +141,16 @@ impl Timeline {
     pub(crate) fn is_live(&self) -> bool {
         self.live.get()
     }
+    /// Whether it is over at `now_ms` and holds no value (past its active end, no forwards fill,
+    /// not held): what it animated may transition again (css-transitions-1 § 3: the after-change
+    /// style is computed without the animations that no longer apply).
+    pub(crate) fn is_over_without_fill(&self, now_ms: f64) -> bool {
+        if self.driven || self.paused_at.is_some() || !self.iterations.is_finite() {
+            return false;
+        }
+        let fills = self.timing.as_ref().is_some_and(|t| matches!(t.style.fill.as_str(), "forwards" | "both"));
+        !fills && now_ms >= self.start_ms + self.delay_ms + self.duration_ms * self.iterations
+    }
     /// Its `end` event fired.
     pub(crate) fn has_ended(&self) -> bool {
         self.ended.get()
@@ -1879,7 +1889,7 @@ fn start_transitions_of(
             started.push(longhand.to_owned());
             // A property a CSS or script animation drives does not
             // transition: its value changes with the animation's.
-            if crate::animation_frame::animates(state, rules, el, pseudo, longhand) {
+            if crate::animation_frame::animates(state, rules, el, pseudo, longhand, now_ms) {
                 continue;
             }
             // Interrupting a running transition of the property: the new one starts from its

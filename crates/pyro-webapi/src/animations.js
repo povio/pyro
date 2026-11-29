@@ -172,7 +172,8 @@
   // An easing's canonical text and function; a TypeError for anything else.
   function parseEasing(value) {
     // CSS escapes in the keyword/function name ('Ease\2d in-out').
-    const text = String(value).trim().replace(/\\([0-9a-f]{1,6})[ \t\n\r\f]?|\\([^0-9a-f\n])/gi, (_, hex, ch) => {
+    // (A comment is a token separator, and one left open runs to the end: CSS Syntax 3 § 4.)
+    const text = String(value).replace(/\/\*[\s\S]*?(?:\*\/|$)/g, ' ').trim().replace(/\\([0-9a-f]{1,6})[ \t\n\r\f]?|\\([^0-9a-f\n])/gi, (_, hex, ch) => {
       if (ch !== undefined) return ch;
       const cp = parseInt(hex, 16);
       return cp === 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff) ? '\ufffd' : String.fromCodePoint(cp);
@@ -964,7 +965,10 @@
   class AnimationEffect {
     constructor() { throw illegal(); }
     getTiming() {
-      const t = brand(effects, this, 'an AnimationEffect').timing;
+      const st = brand(effects, this, 'an AnimationEffect');
+      // (A CSS animation's timing follows its style: a style change since is applied first.)
+      if (st.animation && st.animation.cssOwner) native.flushPlayback();
+      const t = st.timing;
       const p = t.pct || {};
       return {
         delay: p.delay ? percent(t.delay) : t.delay, endDelay: p.endDelay ? percent(t.endDelay) : t.endDelay, fill: t.fill,
@@ -973,6 +977,7 @@
     }
     getComputedTiming() {
       const st = brand(effects, this, 'an AnimationEffect');
+      if (st.animation && st.animation.cssOwner) native.flushPlayback();
       const t = timingOn(st);
       const c = computedTimingOf(st);
       const onProgress = st.animation && progressBased(st.animation);
@@ -1781,8 +1786,10 @@
   function removeReplaced(trigger) {
     const target = trigger.effect && trigger.effect.target;
     if (!target) return;
+    // (Of the same pseudo-element too: an effect on `::before` does not replace one on `::after`.)
+    const pseudo = trigger.effect.pseudo ?? null;
     const list = [...live].map(o => animations.get(o)).filter(a =>
-      a.effect && a.effect.target === target && a.replaceState === 'active' && playStateOf(a) === 'finished' &&
+      a.effect && a.effect.target === target && (a.effect.pseudo ?? null) === pseudo && a.replaceState === 'active' && playStateOf(a) === 'finished' &&
       computedTimingOf(a.effect).activeTime !== null).sort((x, y) => x.seq - y.seq);
     const propsOf = a => new Set(a.effect.frames.flatMap(f => [...f.values.values()].map(v => v.prop)));
     const covered = new Set();
@@ -1886,10 +1893,14 @@
       const ct = currentTimeOf(a);
       a.timeline = v;
       if (a.startTime !== null) a.holdTime = null;
-      if (previous === 'finished' || previous === 'running') {
+      // (A timeline cleared keeps the start time: the animation runs on with no current time until
+      // a timeline gives it one; Chrome, WPT web-animations `setting-the-timeline-of-an-animation`.)
+      if ((previous === 'finished' || previous === 'running') && v !== null) {
         if (ct !== null) silentlySetCurrentTime(a, ct);
       }
       updateFinished(a, false, false);
+      // (A timeline that finishes it: replacement waits for the next update, as a seek's does.)
+      if (a.effect && playStateOf(a) === 'finished') replaceAtNextFrame(a);
     }
     get startTime() {
       const a = brand(animations, this, 'an Animation');
@@ -2004,8 +2015,12 @@
     }
     cancel() { cancel(scripted(brand(animations, this, 'an Animation'))); }
     reverse() {
-      const a = override(scripted(brand(animations, this, 'an Animation')), 'playState');
+      const a = scripted(brand(animations, this, 'an Animation'));
       if (timelineTime(a.timeline) === null) throw invalidState('Cannot reverse an animation with no active timeline');
+      // (It overrides `animation-play-state` when it starts playing the animation, not when it only
+      // turns one that runs around: CSS Animations 2 § 4.2; WPT css-animations `CSSAnimation-pausing`.)
+      const wasRunning = playStateOf(a) === 'running';
+      override(a, 'playState');
       const original = a.pendingRate;
       a.pendingRate = effectiveRate(a) === 0 ? 0 : -effectiveRate(a);
       try {
@@ -2014,6 +2029,7 @@
         a.pendingRate = original;
         throw e;
       }
+      if (wasRunning && a.overrides) a.overrides.delete('playState');
     }
     updatePlaybackRate(v) {
       const a = scripted(brand(animations, this, 'an Animation'));
@@ -2111,6 +2127,9 @@
     a.effect = effect;
     if (effect) effect.animation = a;
     updateFinished(a, false, false);
+    // A new effect that is finished and fills replaces what it covers, at the next "update
+    // animations and send events" (and may itself be replaced by what already covers it).
+    if (effect && playStateOf(a) === 'finished') replaceAtNextFrame(a);
   }
 
   // CSSAnimation and CSSTransition: the CSS animations and transitions the
