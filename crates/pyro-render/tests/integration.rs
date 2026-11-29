@@ -35,6 +35,8 @@ mod flex_collapse;
 mod font_coverage_hidden;
 mod inline_negative_margin_order;
 mod link_media;
+mod hr_attributes;
+mod mathml_table_spans;
 mod object_document;
 mod quirky_body_and_ratio_keywords;
 mod grid_flex_round4;
