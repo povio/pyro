@@ -22,8 +22,25 @@ impl Drop for Server {
     }
 }
 
+/// A port for a server to listen on: one nothing answers on, given to no
+/// other test of this process, below the range the system takes port 0 and
+/// outgoing connections from.
+///
+/// Never a listener bound here to find one: a socket is not close-on-exec
+/// at once on macOS, and a server another test spawned in between
+/// inherited the listener. It kept the port for that server's life, so this
+/// test's server ended with "Address already in use" and this test's
+/// connection sat in a backlog nobody accepts from until that server ended
+/// ("Connection reset by peer").
 fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    loop {
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let port = 20_000 + (std::process::id().wrapping_mul(64).wrapping_add(n) % 25_000) as u16;
+        if TcpStream::connect(("127.0.0.1", port)).is_err() {
+            return port;
+        }
+    }
 }
 
 fn connect(port: u16) -> TcpStream {
