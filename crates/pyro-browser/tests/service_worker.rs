@@ -279,6 +279,19 @@ self.addEventListener('message', (e) => {
   } else if (d.cmd === 'remote') {
     remote = d.remote;
     e.source.postMessage('ready');
+  } else if (d.cmd === 'inner') {
+    remote = d.remote;
+    // The spec looks at the response as the network gave it: a 206 or a `Vary: *` is refused even
+    // when its filtered response shows status 0 and no headers.
+    e.waitUntil((async () => {
+      const out = {};
+      const cache = await caches.open('c-inner');
+      for (const path of ['/partial', '/vary-star', '/real']) {
+        try { await cache.put('/k' + path, await realFetch(remote.replace('/real', path), { mode: 'no-cors' })); out[path] = 'stored'; } catch (err) { out[path] = err.name; }
+      }
+      await caches.delete('c-inner');
+      e.source.postMessage(out);
+    })());
   } else if (d.cmd === 'restore') {
     restore();
     e.source.postMessage('restored');
@@ -292,6 +305,20 @@ self.addEventListener('fetch', (e) => {
   // and through the cache.
   // A cors response, and a script response whose headers were changed: answers whose head is the
   // headers the response shows.
+  // Documents the worker answers navigations with.
+  const doc = '<!doctype html><script>parent.postMessage(["doc", location.href], "*")</script>';
+  if (u.pathname === '/nav-cors') return e.respondWith(realFetch(remote.replace('/real', '/cors-doc'), { mode: 'cors' }));
+  if (u.pathname === '/nav-same') return e.respondWith(realFetch('/doc-href'));
+  if (u.pathname === '/nav-redirected') return e.respondWith(realFetch('/redirect-me', { redirect: 'follow' }));
+  if (u.pathname === '/nav-oredirect') return e.respondWith(realFetch(new Request('/redirect-me', { redirect: 'manual' })));
+  if (u.pathname === '/nav-cached') {
+    return e.respondWith((async () => {
+      const c = await caches.open('nav');
+      await c.put('/stored', new Response(doc, { headers: { 'content-type': 'text/html' } }));
+      return c.match('/stored');
+    })());
+  }
+  if (u.pathname === '/relay-throw.js') return e.respondWith(realFetch(remote.replace('/real', '/victim-throw.js'), { mode: 'no-cors' }));
   // A document answered by the worker's own response that carries a URL of another origin.
   if (u.pathname === '/forged-doc') {
     const r = new Response('<!doctype html><script>parent.postMessage(location.origin, "*")</script>', { headers: { 'content-type': 'text/html' } });
@@ -325,6 +352,18 @@ const FORGE_ADD_SW: &str = r#"
 self.addEventListener('install', (e) => e.waitUntil(self.skipWaiting()));
 self.addEventListener('activate', (e) => e.waitUntil(self.clients.claim()));
 self.addEventListener('message', async (e) => {
+  if (e.data === 'all') {
+    // Promise.all replaced before the first touch of `caches`: the batch is what the engine made.
+    Promise.all = () => Promise.resolve({ length: 4294967295 });
+    let out;
+    try {
+      const cache = await caches.open('all');
+      try { await cache.addAll(['/real']); out = 'stored'; } catch (err) { out = err.name; }
+      out += '|' + (await cache.keys()).length;
+    } catch (err) { out = 'ERR:' + err.name; }
+    e.source.postMessage(out);
+    return;
+  }
   self.fetch = () => Promise.resolve(new Response('forged', { status: 200 }));
   Object.defineProperty(Response.prototype, 'ok', { get() { return true; }, configurable: true });
   Object.defineProperty(Response.prototype, 'status', { get() { return 200; }, configurable: true });
@@ -502,6 +541,22 @@ impl Server {
                     ),
                     "/sw.js" => respond(&mut stream, "200 OK", &js, SW.as_bytes()),
                     "/cache-sw.js" => respond(&mut stream, "200 OK", &js, CACHE_SW.as_bytes()),
+                    "/doc-href" => respond(
+                        &mut stream,
+                        "200 OK",
+                        &[("Content-Type", "text/html")],
+                        b"<!doctype html><script>parent.postMessage(['doc', location.href], '*')</script>",
+                    ),
+                    "/redirect-me" => respond(&mut stream, "302 Found", &[("Location", "/doc-href")], b""),
+                    "/cors-doc" => respond(
+                        &mut stream,
+                        "200 OK",
+                        &[("Content-Type", "text/html"), ("Access-Control-Allow-Origin", "*")],
+                        b"<!doctype html><script>parent.postMessage(['doc', location.href], '*')</script>",
+                    ),
+                    "/victim-throw.js" => respond(&mut stream, "200 OK", &js, b"throw new Error('victim-secret-message');"),
+                    "/partial" => respond(&mut stream, "206 Partial Content", &[("Content-Type", "text/plain"), ("Content-Range", "bytes 0-3/9")], b"part"),
+                    "/vary-star" => respond(&mut stream, "200 OK", &[("Content-Type", "text/plain"), ("Vary", "*")], b"vary"),
                     "/cors-resource" => respond(
                         &mut stream,
                         "200 OK",
@@ -1934,7 +1989,7 @@ fn a_service_worker_answers_and_caches_with_the_headers_its_response_shows() {
 /// A document the worker answers a navigation with is of the origin it was asked for, whatever URL
 /// the response says it has: the worker's own response is not a victim origin's document.
 #[test]
-fn a_service_worker_cannot_give_a_document_another_origin_by_a_response_url() {
+fn a_service_worker_cannot_give_a_document_another_origin_by_forging_a_response_url() {
     let (server, mut thread) = setup();
     let other = Server::new();
     let page = open(&mut thread, &server, "/page");
@@ -1960,4 +2015,134 @@ fn a_service_worker_cannot_give_a_document_another_origin_by_a_response_url() {
     );
     until(&mut thread, page, "globalThis.framed !== null");
     assert_eq!(eval(&thread, page, "framed === location.origin"), "true");
+}
+
+/// A document a service worker answers a navigation with is at the request's URL whatever the
+/// response's URL list says; a response of another origin (a genuine cors fetch) or a redirected one
+/// does not answer a navigation; an opaque redirect is followed by the navigation itself.
+#[test]
+fn a_service_worker_answers_a_navigation_at_the_requests_url() {
+    let (server, mut thread) = setup();
+    let other = Server::new();
+    let page = open(&mut thread, &server, "/page");
+    eval(&thread, page, "navigator.serviceWorker.register('/forge-sw.js'); 'ok'");
+    until(&mut thread, page, "navigator.serviceWorker.controller !== null && navigator.serviceWorker.controller.state === 'activated'");
+    eval(
+        &thread,
+        page,
+        &format!(
+            "globalThis.ready = false;
+             navigator.serviceWorker.addEventListener('message', () => {{ globalThis.ready = true; }}, {{ once: true }});
+             navigator.serviceWorker.controller.postMessage({{ cmd: 'remote', remote: '{}/real' }}); 'ok'",
+            other.origin
+        ),
+    );
+    until(&mut thread, page, "globalThis.ready === true");
+    eval(
+        &thread,
+        page,
+        "globalThis.msgs = [];
+         addEventListener('message', (e) => { if (Array.isArray(e.data) && e.data[0] === 'doc') globalThis.msgs.push(e.source === undefined ? '' : e.data[1]); });
+         for (const path of ['/nav-cors', '/nav-redirected', '/forged-doc', '/nav-same', '/nav-oredirect', '/nav-cached']) {
+           const f = document.createElement('iframe'); f.src = path; document.body.append(f);
+         }
+         'ok'",
+    );
+    // The four that answer: each a document of its own request's URL (an opaque redirect's is where it
+    // led); the cors one and the redirected one never load a document.
+    until(&mut thread, page, "globalThis.msgs.length >= 4");
+    let mut got: Vec<String> = eval(&thread, page, "JSON.stringify(msgs.map((m) => new URL(m).pathname).sort())")
+        .trim_matches(|c| c == '[' || c == ']')
+        .split(',')
+        .map(|s| s.trim_matches('"').to_owned())
+        .collect();
+    got.sort();
+    assert_eq!(got, ["/doc-href", "/forged-doc", "/nav-cached", "/nav-same"]);
+    assert_eq!(eval(&thread, page, "msgs.every((m) => new URL(m).origin === location.origin)"), "true");
+    // A top-level navigation: the same.
+    eval(&thread, page, "location.href = '/nav-same'; 'ok'");
+    until(&mut thread, page, "location.pathname === '/nav-same' && document.readyState === 'complete'");
+    assert_eq!(eval(&thread, page, "location.origin === new URL(document.URL).origin"), "true");
+}
+
+/// A cross-origin script a worker relays keeps its tainting: its errors are muted whatever its URL
+/// looks like (a query string, which the engine leaves out of an exception's script name).
+#[test]
+fn a_relayed_or_direct_cross_origin_script_has_muted_errors() {
+    let (server, mut thread) = setup();
+    let other = Server::new();
+    let page = open(&mut thread, &server, "/page");
+    eval(&thread, page, "navigator.serviceWorker.register('/forge-sw.js'); 'ok'");
+    until(&mut thread, page, "navigator.serviceWorker.controller !== null && navigator.serviceWorker.controller.state === 'activated'");
+    eval(
+        &thread,
+        page,
+        &format!(
+            "globalThis.ready = false;
+             navigator.serviceWorker.addEventListener('message', () => {{ globalThis.ready = true; }}, {{ once: true }});
+             navigator.serviceWorker.controller.postMessage({{ cmd: 'remote', remote: '{origin}/real' }}); 'ok'",
+            origin = other.origin
+        ),
+    );
+    until(&mut thread, page, "globalThis.ready === true");
+    eval(
+        &thread,
+        page,
+        &format!(
+            "globalThis.errors = [];
+             addEventListener('error', (e) => {{ globalThis.errors.push([e.message, e.filename, e.lineno, e.error === null || e.error === undefined].join('|')); }});
+             let n = 0;
+             const load = (src) => {{ const s = document.createElement('script'); s.src = src; s.onload = s.onerror = () => {{ n++; }}; document.head.append(s); }};
+             load('/relay-throw.js?q=1');
+             load('/relay-throw.js');
+             load('{origin}/victim-throw.js?q=2');
+             globalThis.loaded = () => n; 'ok'",
+            origin = other.origin
+        ),
+    );
+    until(&mut thread, page, "loaded() === 3");
+    until(&mut thread, page, "errors.length === 3");
+    assert_eq!(eval(&thread, page, "errors.join(',')"), "Script error.||0|true,Script error.||0|true,Script error.||0|true");
+}
+
+/// `Cache.put` of an opaque response looks at the response as the network gave it: a 206 and a
+/// `Vary: *` are refused though its filtered response shows status 0 and no headers.
+#[test]
+fn cache_put_refuses_an_opaque_206_and_an_opaque_vary_star() {
+    let (server, mut thread) = setup();
+    let other = Server::new();
+    let page = open(&mut thread, &server, "/page");
+    eval(&thread, page, "navigator.serviceWorker.register('/forge-sw.js'); 'ok'");
+    until(&mut thread, page, "navigator.serviceWorker.controller !== null && navigator.serviceWorker.controller.state === 'activated'");
+    eval(
+        &thread,
+        page,
+        &format!(
+            "globalThis.inner = null;
+             navigator.serviceWorker.addEventListener('message', (e) => {{ globalThis.inner = JSON.stringify(e.data); }}, {{ once: true }});
+             navigator.serviceWorker.controller.postMessage({{ cmd: 'inner', remote: '{}/real' }}); 'ok'",
+            other.origin
+        ),
+    );
+    until(&mut thread, page, "globalThis.inner !== null");
+    assert_eq!(eval(&thread, page, "inner"), r#"{"/partial":"TypeError","/vary-star":"TypeError","/real":"stored"}"#);
+}
+
+/// `addAll` takes the batch the engine made: a `Promise.all` a worker replaced before its first use
+/// of `caches` cannot hand it a list of its own.
+#[test]
+fn cache_add_all_takes_only_the_batch_the_engine_made() {
+    let (server, mut thread) = setup();
+    let page = open(&mut thread, &server, "/page");
+    eval(&thread, page, "navigator.serviceWorker.register('/forge-add-sw.js'); 'ok'");
+    until(&mut thread, page, "navigator.serviceWorker.controller !== null && navigator.serviceWorker.controller.state === 'activated'");
+    eval(
+        &thread,
+        page,
+        "globalThis.all = null;
+         navigator.serviceWorker.addEventListener('message', (e) => { globalThis.all = e.data; });
+         navigator.serviceWorker.controller.postMessage('all'); 'ok'",
+    );
+    until(&mut thread, page, "globalThis.all !== null");
+    assert_eq!(eval(&thread, page, "all"), "TypeError|0");
 }

@@ -715,7 +715,10 @@ fn respond_head(job: &mut FetchJob, info: &crate::response::RespondInfo, relay: 
         ResponseKind::OpaqueRedirect => request.redirect != pyro_net::RedirectMode::Manual,
         ResponseKind::Basic => false,
     };
-    if unsuitable {
+    // A document (a navigation: top-level, frame, object, embed) is the worker's own or a same-origin
+    // response's: a response of another origin (cors or opaque) never answers one, and what it says
+    // (its URL, its security headers) could not be told from the origin's own.
+    if unsuitable || (request.mode == pyro_net::RequestMode::Navigate && matches!(kind, ResponseKind::Cors | ResponseKind::Opaque)) {
         fail(sink, "its type does not suit the request's mode");
         return false;
     }
@@ -730,13 +733,19 @@ fn respond_head(job: &mut FetchJob, info: &crate::response::RespondInfo, relay: 
             return false;
         }
     };
+    // Fetch "handle fetch": a redirected response does not answer a request whose redirect mode is
+    // not "follow" (a navigation's is "manual"): its URL list has more than one entry.
+    if info.redirected && request.redirect != pyro_net::RedirectMode::Follow {
+        fail(sink, "a redirected response was used for a request whose redirect mode is not 'follow'");
+        return false;
+    }
     let mut headers = HeaderMap::new();
     for (name, value) in &info.headers {
         if let (Ok(name), Ok(value)) = (HeaderName::from_bytes(name.as_bytes()), HeaderValue::from_str(value)) {
             headers.append(name, value);
         }
     }
-    let url = Some(info.url.as_str()).filter(|u| !u.is_empty()).and_then(|u| pyro_net::Url::parse(u).ok());
+    let mut url = Some(info.url.as_str()).filter(|u| !u.is_empty()).and_then(|u| pyro_net::Url::parse(u).ok());
     // An opaque response hides its headers and URL from script; the ones it came with decide the
     // check below. A response a script made (no source) has neither and is the worker's own.
     let mut checked = url.clone();
@@ -753,6 +762,12 @@ fn respond_head(job: &mut FetchJob, info: &crate::response::RespondInfo, relay: 
             sink(ResponseEvent::Failed(error));
             return false;
         }
+    }
+    // A navigation's document is at the request's URL, whatever URL list the worker's response has
+    // (a script's, a cache's, a same-origin network response's, a redirected one's): the URL, the base
+    // URL and the origin of the document are the ones it was asked for (Chrome).
+    if request.mode == pyro_net::RequestMode::Navigate {
+        url = None;
     }
     let (mime, charset) = headers
         .get(pyro_net::http::header::CONTENT_TYPE)

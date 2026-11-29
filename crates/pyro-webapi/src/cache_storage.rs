@@ -25,6 +25,9 @@ use rustc_hash::FxHashMap;
 use crate::page::PageDom;
 use crate::storage_buckets::catalog::{Bucket, Endpoint, Error as BucketError, Lease};
 
+/// The most operations one batch takes (`addAll` of that many requests).
+const MAX_BATCH: u32 = 100_000;
+
 /// Hidden key of the realm's module on its navigator.
 const KEY: &str = "lpCacheStorage";
 
@@ -323,20 +326,20 @@ fn begin_put<'s>(
         if scheme != "http" && scheme != "https" {
             return Err(fail(format!("Request scheme '{scheme}' is unsupported")));
         }
-        if snap.status == 206 {
+        if snap.inner_status == 206 {
             return Err(fail("Partial response (status code 206) is unsupported".into()));
         }
-        if snap.vary_all() {
+        if snap.inner_vary_all {
             return Err(fail("Vary header contains *".into()));
         }
         if snap.body_used {
             return Err(fail("Response body is already used".into()));
         }
     } else {
-        if snap.kind == "error" || !snap.ok() || snap.status == 206 {
+        if snap.kind == "error" || !snap.ok() || snap.inner_status == 206 {
             return Err(fail("Request failed".into()));
         }
-        if snap.vary_all() {
+        if snap.inner_vary_all {
             return Err(fail("Vary header contains *".into()));
         }
     }
@@ -711,9 +714,19 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     // Returns whether each delete removed something.
     let f = s.function("batch", |s, _, a| {
         let cache = cache_of(s, a.get(0))?;
+        // A batch is a real Array (the engine's own `[op, ...]` or what `addAll` collected), of a
+        // length that is its own: never an object with a length script made up.
+        if !a.get(1).is_array() {
+            return Err(JsError::Type("operations".into()));
+        }
         let list = a.get(1).as_object().ok_or_else(|| JsError::Type("operations".into()))?;
         let count = list.get_atom("length")?.to_number()? as u32;
-        let mut ops = Vec::with_capacity(count as usize);
+        // A batch is what the engine made of a script's own list of requests: a length a script
+        // made up is not one to allocate for.
+        if count > MAX_BATCH {
+            return Err(JsError::Type("operations".into()));
+        }
+        let mut ops = Vec::with_capacity(count.min(1024) as usize);
         for i in 0..count {
             let item = list.get_index(i)?;
             if let Some(op) = s.unwrap::<PutOp>(item) {
@@ -723,6 +736,9 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
                 let entry = op.entry.borrow_mut().take();
                 ops.push(Op::Put(entry.ok_or_else(|| JsError::Type("The cache operation was already used".into()))?));
                 continue;
+            }
+            if !item.is_array() {
+                return Err(JsError::Type("operation".into()));
             }
             let op = item.as_object().ok_or_else(|| JsError::Type("operation".into()))?;
             let at = |n: u32| op.get_index(n);

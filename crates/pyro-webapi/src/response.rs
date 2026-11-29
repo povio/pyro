@@ -501,25 +501,42 @@ pub(crate) struct Snapshot {
     pub redirected: bool,
     pub corp: Option<String>,
     pub body_used: bool,
+    /// The status and `Vary` of the response as the network gave it ("Cache.put" looks at the
+    /// inner response: a filtered opaque response shows status 0 and no headers).
+    pub inner_status: u16,
+    pub inner_vary_all: bool,
 }
 impl Snapshot {
     pub(crate) fn ok(&self) -> bool {
         (200..300).contains(&self.status)
     }
-    /// Whether a `Vary` header names `*`.
-    pub(crate) fn vary_all(&self) -> bool {
-        let values: Vec<&str> =
-            self.headers.iter().filter(|(n, _)| n.eq_ignore_ascii_case("vary")).map(|(_, v)| v.as_str()).collect();
-        values.iter().flat_map(|v| v.split(',')).any(|v| v.trim() == "*")
-    }
+}
+
+/// Whether a `Vary` header among `values` names `*`.
+fn vary_names_all<'a>(values: impl Iterator<Item = &'a str>) -> bool {
+    values.flat_map(|v| v.split(',')).any(|v| v.trim() == "*")
 }
 
 /// A genuine Response's [`Snapshot`]; `None` for anything else (a Proxy, a plain object, a value
 /// with a forged prototype).
 pub(crate) fn snapshot(s: &Scope<'_>, response: Value<'_>) -> Option<Snapshot> {
     let d = s.unwrap::<Response>(response)?;
-    let headers = hidden(s, &d, HEADERS).ok().and_then(|v| s.unwrap::<Headers>(v).map(|h| h.pairs())).unwrap_or_default();
+    // A header list that cannot be read is not an empty one: no Snapshot.
+    let headers = hidden(s, &d, HEADERS).ok().and_then(|v| s.unwrap::<Headers>(v).map(|h| h.pairs()))?;
+    let (inner_status, inner_vary_all) = if d.origin == Origin::Network {
+        (
+            d.head.status.as_u16(),
+            vary_names_all(d.head.headers.get_all("vary").iter().filter_map(|v| v.to_str().ok())),
+        )
+    } else {
+        (
+            status_of(&d),
+            vary_names_all(headers.iter().filter(|(n, _)| n.eq_ignore_ascii_case("vary")).map(|(_, v)| v.as_str())),
+        )
+    };
     Some(Snapshot {
+        inner_status,
+        inner_vary_all,
         kind: type_of(&d),
         url: url_of(&d).to_owned(),
         status: status_of(&d),
@@ -543,6 +560,8 @@ pub(crate) struct RespondInfo {
     /// An opaque response whose bytes the worker's fetch kept: only [`read_opaque_for_relay`]
     /// answers with it, never a body script streams.
     pub opaque_with_bytes: bool,
+    /// A network response that followed a redirect (its URL list has more than one entry).
+    pub redirected: bool,
 }
 
 /// "ok", "not-response", "error" (a network error) or "used" (its body was used): Service Worker
@@ -562,7 +581,7 @@ pub(crate) fn respond_check(s: &Scope<'_>, value: Value<'_>) -> &'static str {
 /// opaque-redirect response's own redirect status and headers stand in for what script sees.
 pub(crate) fn respond_info(s: &Scope<'_>, response: Value<'_>) -> Option<RespondInfo> {
     let d = s.unwrap::<Response>(response)?;
-    let headers = hidden(s, &d, HEADERS).ok().and_then(|v| s.unwrap::<Headers>(v).map(|h| h.pairs())).unwrap_or_default();
+    let headers = hidden(s, &d, HEADERS).ok().and_then(|v| s.unwrap::<Headers>(v).map(|h| h.pairs()))?;
     let mut info = RespondInfo {
         kind: d.head.kind,
         status: status_of(&d),
@@ -571,6 +590,7 @@ pub(crate) fn respond_info(s: &Scope<'_>, response: Value<'_>) -> Option<Respond
         url: url_of(&d).to_owned(),
         source: network_source(response, s),
         opaque_with_bytes: d.origin == Origin::Network && d.head.kind == ResponseKind::Opaque && !d.body.no_bytes(),
+        redirected: redirected_of(&d),
     };
     if let Some((status, headers)) = internal_head(s, response) {
         info.status = status;
