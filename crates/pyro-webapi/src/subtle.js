@@ -180,9 +180,10 @@
   const CHACHA = 'ChaCha20-Poly1305';
   const AES = ['AES-CTR', 'AES-CBC', 'AES-GCM', 'AES-KW', 'AES-OCB'];
   const RSA = ['RSASSA-PKCS1-v1_5', 'RSA-PSS', 'RSA-OAEP'];
-  // Key encapsulation mechanisms: ML-KEM (FIPS 203). Their keys are "AKP" JWKs and import/export raw-public and raw-seed.
+  // Key encapsulation mechanisms: ML-KEM (FIPS 203) and the concrete hybrid KEMs. Their keys are "AKP" JWKs and
+  // import/export raw-public and raw-seed; only ML-KEM also has spki and pkcs8.
   const MLKEM = ['ML-KEM-512', 'ML-KEM-768', 'ML-KEM-1024'];
-  const KEMS = [...MLKEM];
+  const KEMS = [...MLKEM, 'MLKEM768-P256', 'MLKEM768-X25519', 'MLKEM1024-P384'];
   const isKem = (name) => has(KEMS, name);
   const ASYMMETRIC = [...RSA, 'ECDSA', 'ECDH', 'Ed25519', 'X25519', 'Ed448', 'X448', ...KEMS];
   const isEdDSA = (name) => name === 'Ed25519' || name === 'Ed448';
@@ -400,7 +401,7 @@
   const asymKind = (name) => {
     if (name === 'ECDSA' || name === 'ECDH') return 'EC';
     if (name === 'Ed25519' || name === 'X25519' || name === 'Ed448' || name === 'X448') return name;
-    if (has(MLKEM, name)) return 'ML-KEM';
+    if (isKem(name)) return 'KEM';
     return 'RSA';
   };
   // The `curve` argument of the natives: the named curve of an EC key, the full name of a KEM key.
@@ -593,7 +594,8 @@
     return makeKey(type, extractable, alg, usages, view(result[1]));
   }
 
-  const KEM_FORMATS = { 'ML-KEM': ['spki', 'pkcs8', 'raw-public', 'raw-seed', 'jwk'] };
+  const KEM_FORMATS = ['raw-public', 'raw-seed', 'jwk'];
+  const kemFormats = (name) => (has(MLKEM, name) ? ['spki', 'pkcs8', ...KEM_FORMATS] : KEM_FORMATS);
   function importKem(format, keyData, normalized, extractable, usages) {
     const name = normalized.name;
     const kind = asymKind(name);
@@ -601,7 +603,7 @@
     if (format === 'jwk') {
       input = asymJwk(keyData.jwk, normalized, extractable, usages);
     } else {
-      if (!has(KEM_FORMATS[kind], format)) throw notSupported(`${name} keys cannot be imported as '${format}'`);
+      if (!has(kemFormats(name), format)) throw notSupported(`${name} keys cannot be imported as '${format}'`);
       const priv = format === 'pkcs8' || format === 'raw-seed';
       checkUsages(usages, priv ? KEM_KEY.private : KEM_KEY.public);
       input = copy(keyData.buffer);
@@ -612,7 +614,7 @@
   function exportKem(format, k) {
     const name = k.alg.name;
     const kind = asymKind(name);
-    if (!has(KEM_FORMATS[kind], format)) throw notSupported(`${name} keys cannot be exported as '${format}'`);
+    if (!has(kemFormats(name), format)) throw notSupported(`${name} keys cannot be exported as '${format}'`);
     if ((format === 'spki' || format === 'raw-public') && k.type !== 'public') throw access(`Only public keys can be exported as '${format}'`);
     if ((format === 'pkcs8' || format === 'raw-seed') && k.type !== 'private') throw access(`Only private keys can be exported as '${format}'`);
     const out = N.exportAsym(kind, name, k.type, format, k.material);
@@ -916,6 +918,8 @@
     }
     return true;
   }
+  const SUPPORT_OPS = ['encrypt', 'decrypt', 'sign', 'verify', 'digest', 'generateKey', 'deriveKey', 'deriveBits', 'importKey',
+    'exportKey', 'wrapKey', 'unwrapKey', 'encapsulateKey', 'encapsulateBits', 'decapsulateKey', 'decapsulateBits', 'getPublicKey'];
   function sharedKeySupported(algorithm) {
     const normalized = normalize(algorithm, 'importKey');
     const usages = SECRET_USAGES[normalized.name];
@@ -933,6 +937,8 @@
     const hasAlgorithm = lengthOrAlgorithm != null && typeof lengthOrAlgorithm !== 'number';
     const other = hasAlgorithm ? asAlgorithm(lengthOrAlgorithm) : null;
     let length = hasAlgorithm ? null : optionalLength(lengthOrAlgorithm);
+    // Only the public operation names (the registry also keys the internal "encapsulate" and "decapsulate").
+    if (!has(SUPPORT_OPS, op)) return false;
     try {
       if (op === 'deriveKey' && hasAlgorithm) {
         if (!checkSupport('importKey', other, null) || !checkSupport('get key length', other, null)) return false;

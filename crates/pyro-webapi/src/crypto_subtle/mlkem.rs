@@ -115,6 +115,9 @@ pub(super) fn encapsulate_with(name: &str, public: &[u8], m: &[u8; 32]) -> JsRes
 /// OperationError (the decapsulation input check); a wrong-but-well-formed one decapsulates to the
 /// implicit-rejection key, as the algorithm defines.
 pub(super) fn decapsulate(name: &str, seed: &[u8], ciphertext: &[u8]) -> JsResult<Zeroizing<Vec<u8>>> {
+    if ciphertext.len() != params(name)?.ciphertext {
+        return Err(operation_error("Invalid ML-KEM ciphertext length"));
+    }
     with_set!(name, P, {
         let key = DecapsulationKey::<P>::from_seed(seed_of(seed)?);
         let ciphertext = ml_kem::Ciphertext::<P>::try_from(ciphertext)

@@ -3,7 +3,7 @@
 //! on a realm's first SubtleCrypto call or `CryptoKey` read) calls through a
 //! `natives` object. Nothing here keeps state: key material lives in the
 //! script's CryptoKey objects as bytes (raw secret bytes; PKCS #8 / SPKI DER
-//! for EC and RSA keys; the raw bytes for Ed25519, X25519, Ed448 and X448; the seed or encapsulation key for ML-KEM), so a key is
+//! for EC and RSA keys; the raw bytes for Ed25519, X25519, Ed448 and X448; the seed or encapsulation key for the KEMs), so a key is
 //! structured-cloned by copying those bytes.
 //!
 //! Errors carry the Web Crypto exception names: DataError for key data that
@@ -20,6 +20,9 @@ use sha2::{Digest, Sha256, Sha384, Sha512};
 use crypto_bigint::zeroize::Zeroizing;
 
 pub(crate) mod dbsc;
+mod hybrid;
+#[cfg(test)]
+mod hybrid_vectors;
 mod keccak;
 mod mlkem;
 #[cfg(test)]
@@ -655,9 +658,9 @@ fn required(part: &Option<Vec<u8>>, name: &str) -> JsResult<Vec<u8>> {
 }
 
 /// `importAsym(kind, curve, format, data)`: kind is "EC", "RSA", "Ed25519",
-/// "X25519", "Ed448", "X448" or "ML-KEM" (whose `curve` is the algorithm name);
+/// "X25519", "Ed448", "X448" or "KEM" (ML-KEM and the hybrid KEMs; `curve` is the algorithm name);
 /// for "jwk", `data` is the member strings ([d, x, y] for EC, [d, x] for OKP,
-/// [pub, priv] for ML-KEM, [n, e, d, p, q, dp, dq, qi] for RSA).
+/// [pub, priv] for the KEMs, [n, e, d, p, q, dp, dq, qi] for RSA).
 fn import_asym<'s>(s: &Scope<'s>, kind: &str, curve: &str, format: &str, data: Value<'s>) -> JsResult<Value<'s>> {
     match (kind, format) {
         ("EC", "pkcs8") => imported(s, true, &on_curve!(curve, import_pkcs8(&bytes_arg(s, data)?))?, None),
@@ -700,25 +703,25 @@ fn import_asym<'s>(s: &Scope<'s>, kind: &str, curve: &str, format: &str, data: V
             }
         }
         // The AKP JWK: `data` is `[pub, priv]`. A private key's `pub` must be the one its seed generates.
-        ("ML-KEM", "jwk") => {
+        ("KEM", "jwk") => {
             let parts = jwk_parts(data, 2)?;
             let public = required(&parts[0], "pub")?;
             match &parts[1] {
                 Some(seed) => {
-                    let seed = mlkem::import_seed(seed)?;
-                    if mlkem::public_of(curve, &seed)? != public {
+                    let seed = kem_import_seed(curve, seed)?;
+                    if kem_public_of(curve, &seed)? != public {
                         return Err(data_error("The JWK pub member does not match priv"));
                     }
                     imported(s, true, &seed, None)
                 }
                 None => {
-                    mlkem::check_public(curve, &public)?;
+                    kem_check_public(curve, &public)?;
                     imported(s, false, &public, None)
                 }
             }
         }
-        ("ML-KEM", _) => {
-            let (private, material) = mlkem_import(curve, format, &bytes_arg(s, data)?)?;
+        ("KEM", _) => {
+            let (private, material) = kem_import(curve, format, &bytes_arg(s, data)?)?;
             imported(s, private, &material, None)
         }
         ("RSA", "pkcs8") => {
@@ -780,11 +783,11 @@ fn export_asym<'s>(
             strings(s, &[material, &okp_public_of(kind, material)?])
         }
         // The AKP JWK members `[pub, priv]` (`priv`, the seed, only for a private key).
-        ("ML-KEM", "jwk", false) => strings(s, &[material]),
-        ("ML-KEM", "jwk", true) => strings(s, &[&mlkem::public_of(curve, material)?, material]),
-        ("ML-KEM", "spki", false) => buffer(s, &mlkem::spki(curve, material)?),
-        ("ML-KEM", "pkcs8", true) => buffer(s, &mlkem::pkcs8(curve, material)?),
-        ("ML-KEM", "raw-public", false) | ("ML-KEM", "raw-seed", true) => buffer(s, material),
+        ("KEM", "jwk", false) => strings(s, &[material]),
+        ("KEM", "jwk", true) => strings(s, &[&kem_public_of(curve, material)?, material]),
+        ("KEM", "spki", false) if mlkem::is_ml_kem(curve) => buffer(s, &mlkem::spki(curve, material)?),
+        ("KEM", "pkcs8", true) if mlkem::is_ml_kem(curve) => buffer(s, &mlkem::pkcs8(curve, material)?),
+        ("KEM", "raw-public", false) | ("KEM", "raw-seed", true) => buffer(s, material),
         ("RSA", "jwk", false) => {
             let key = rsa_public(material)?;
             strings(s, &[&key.n_bytes(), &key.e_bytes()])
@@ -810,9 +813,9 @@ fn generate_asym<'s>(s: &Scope<'s>, kind: &str, curve: &str, bits: u32, exponent
             let public = okp_public_of(kind, &seed)?;
             (seed, public)
         }
-        "ML-KEM" => {
-            let seed = mlkem::random_seed()?;
-            let public = mlkem::public_of(curve, &seed)?;
+        "KEM" => {
+            let seed = if hybrid::is_hybrid(curve) { hybrid::random_seed()? } else { mlkem::random_seed()? };
+            let public = kem_public_of(curve, &seed)?;
             (seed.to_vec(), public)
         }
         "RSA" => {
@@ -930,16 +933,48 @@ fn optional_bytes(s: &Scope<'_>, v: Value<'_>) -> JsResult<Vec<u8>> {
     }
 }
 
-/// The material of an ML-KEM key from import data: `(is private, bytes)`.
-fn mlkem_import(name: &str, format: &str, data: &[u8]) -> JsResult<(bool, Zeroizing<Vec<u8>>)> {
+// ----- KEMs: ML-KEM (mlkem.rs) and the hybrid KEMs (hybrid.rs), told apart by algorithm name -------------
+
+/// The encapsulation key of a private key's seed.
+fn kem_public_of(name: &str, seed: &[u8]) -> JsResult<Vec<u8>> {
+    if hybrid::is_hybrid(name) {
+        hybrid::public_of(name, seed)
+    } else {
+        mlkem::public_of(name, seed)
+    }
+}
+
+/// The import checks on an encapsulation key (its length; ML-KEM also its coefficient range).
+fn kem_check_public(name: &str, public: &[u8]) -> JsResult<()> {
+    if hybrid::is_hybrid(name) {
+        hybrid::check_public(name, public)
+    } else {
+        mlkem::check_public(name, public)
+    }
+}
+
+fn kem_import_seed(name: &str, seed: &[u8]) -> JsResult<Zeroizing<Vec<u8>>> {
+    if hybrid::is_hybrid(name) {
+        let seed = hybrid::import_seed(seed)?;
+        // DeriveKeyPair can fail (rejection sampling): an OperationError at import, as the spec says.
+        hybrid::public_of(name, &seed)?;
+        Ok(seed)
+    } else {
+        mlkem::import_seed(seed)
+    }
+}
+
+/// The material of a KEM key from non-JWK import data: `(is private, bytes)`. The hybrid KEMs have
+/// only the raw formats (subtle.js refuses the others first).
+fn kem_import(name: &str, format: &str, data: &[u8]) -> JsResult<(bool, Zeroizing<Vec<u8>>)> {
     Ok(match format {
         "raw-public" => {
-            mlkem::check_public(name, data)?;
+            kem_check_public(name, data)?;
             (false, Zeroizing::new(data.to_vec()))
         }
-        "spki" => (false, Zeroizing::new(mlkem::import_spki(name, data)?)),
-        "raw-seed" => (true, mlkem::import_seed(data)?),
-        "pkcs8" => (true, mlkem::import_pkcs8(name, data)?),
+        "raw-seed" => (true, kem_import_seed(name, data)?),
+        "spki" if mlkem::is_ml_kem(name) => (false, Zeroizing::new(mlkem::import_spki(name, data)?)),
+        "pkcs8" if mlkem::is_ml_kem(name) => (true, mlkem::import_pkcs8(name, data)?),
         _ => return Err(JsError::dom("NotSupportedError", format!("Unsupported key format '{format}'"))),
     })
 }
@@ -953,7 +988,7 @@ fn public_material(kind: &str, curve: &str, material: &[u8]) -> JsResult<Vec<u8>
     match kind {
         "EC" => on_curve!(curve, public_of(material)),
         "RSA" => rsa_private(material)?.public().to_spki(),
-        "ML-KEM" => mlkem::public_of(curve, material),
+        "KEM" => kem_public_of(curve, material),
         "Ed25519" | "X25519" | "Ed448" | "X448" => okp_public_of(kind, material),
         _ => Err(operation_error("Unsupported public key type")),
     }
@@ -1151,12 +1186,22 @@ pub(crate) fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     });
     // kemEncapsulate(name, public) -> [ciphertext, shared key]; kemDecapsulate(name, private, ciphertext) -> shared key.
     native!("kemEncapsulate", |s, a| {
-        let (shared, ciphertext) = mlkem::encapsulate(&str_arg(a.get(0))?, &bytes_arg(s, a.get(1))?)?;
+        let name = str_arg(a.get(0))?;
+        let public = bytes_arg(s, a.get(1))?;
+        let (shared, ciphertext) =
+            if hybrid::is_hybrid(&name) { hybrid::encapsulate(&name, &public)? } else { mlkem::encapsulate(&name, &public)? };
         Ok(s.array(&[buffer(s, &ciphertext)?, buffer(s, &shared)?])?.value())
     });
     native!("kemDecapsulate", |s, a| {
         let private = Zeroizing::new(bytes_arg(s, a.get(1))?);
-        buffer(s, &mlkem::decapsulate(&str_arg(a.get(0))?, &private, &bytes_arg(s, a.get(2))?)?)
+        let name = str_arg(a.get(0))?;
+        let ciphertext = bytes_arg(s, a.get(2))?;
+        let shared = if hybrid::is_hybrid(&name) {
+            hybrid::decapsulate(&name, &private, &ciphertext)?
+        } else {
+            mlkem::decapsulate(&name, &private, &ciphertext)?
+        };
+        buffer(s, &shared)
     });
     native!("deriveAsym", |s, a| {
         let private = Zeroizing::new(bytes_arg(s, a.get(2))?);
