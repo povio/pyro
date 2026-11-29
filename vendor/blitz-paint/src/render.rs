@@ -306,6 +306,8 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         custom_widget_scenes: &'a CustomWidgetSceneMap,
         extras: bool,
     ) -> Self {
+        // pyro (SECURITY): the frames' readability is asked again in each pass.
+        crate::filters::begin_pass(dom);
         let selection_ranges: HashMap<NodeId, (usize, usize)> = if extras {
             dom.get_text_selection_ranges()
                 .into_iter()
@@ -7541,7 +7543,21 @@ impl ElementCx<'_, '_> {
         // `inline_svg_at_viewport`; WPT css-transforms `transform-percent-010`)
         // pyro: and one with selected text, serialized again with its `::selection` paint
         // (`inline_svg_with_selection`; WPT css-pseudo `svg-text-selection-*`).
-        let with_selection = match self.context.draw_text_context.borrow().runs.is_none() && !privacy_inline {
+        // pyro (SECURITY): a `<foreignObject>` holding a frame the embedder may not read is drawn
+        // from a source without SVG filters: a filter on an ancestor of it is a usvg group filter
+        // (not a CSS box's: `filters::applicable_filters`) that would read the frame's pixels.
+        // Chromium draws such a frame sharp. Serialized again at each paint of such an `<svg>`
+        // (the frame may navigate), which only an `<svg>` with a `<foreignObject>` over a foreign
+        // frame pays.
+        let unfiltered = if privacy_inline {
+            None
+        } else {
+            let nodes = crate::filters::unfiltered_svg_nodes(self.context.dom, self.node.id);
+            (!nodes.is_empty())
+                .then(|| self.context.dom.as_ref().inline_svg_unfiltered(self.node.id, width / units, height / units, &nodes))
+                .flatten()
+        };
+        let with_selection = match unfiltered.is_none() && self.context.draw_text_context.borrow().runs.is_none() && !privacy_inline {
             true => self.context.dom.as_ref().inline_svg_with_selection(self.node.id, width / units, height / units),
             false => None,
         };
@@ -7551,6 +7567,8 @@ impl ElementCx<'_, '_> {
                 Some(svg) => Some(svg),
                 None => return,
             }
+        } else if unfiltered.is_some() {
+            unfiltered
         } else if with_selection.is_some() {
             with_selection
         } else if svg.viewport_dependent {

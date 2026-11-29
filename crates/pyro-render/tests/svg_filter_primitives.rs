@@ -413,3 +413,28 @@ fn an_svg_filter_does_not_apply_to_a_sandboxed_frame() {
     assert_ne!(pixel(&frame("sandbox", "blur(5px)"), x, y), [0, 0, 0]);
     assert_ne!(pixel(&frame("", "url(#f)"), x, y), [0, 0, 0]);
 }
+
+/// The same inside an SVG: a `filter` on a `<g>` (or on the `<foreignObject>`) over a
+/// `<foreignObject>` holding a sandboxed frame is a usvg group filter, not a CSS box's: it is left
+/// out for the frame too, which is drawn sharp as Chromium draws it (SECURITY: a filter graph must
+/// not read the pixels of a frame the embedder may not).
+#[test]
+fn an_svg_filter_does_not_apply_to_a_frame_in_a_foreign_object() {
+    let frame = |attrs: &str, group: &str, object: &str| {
+        render(&format!(
+            "<svg width='200' height='120' style='display:block'>\
+               <filter id='f'><feGaussianBlur stdDeviation='5'/></filter>\
+               <g {group}><foreignObject width='100' height='100' {object}>\
+                 <div xmlns='http://www.w3.org/1999/xhtml'>\
+                   <iframe {attrs} srcdoc=\"&lt;body style='margin:0'&gt;&lt;div style='width:20px;height:20px;background:#000'&gt;&lt;/div&gt;\" \
+                    style='display:block;border:0;width:100px;height:100px'></iframe>\
+                 </div></foreignObject></g></svg>"
+        ))
+    };
+    let (x, y) = (19, 10);
+    assert_eq!(pixel(&frame("sandbox", "filter='url(#f)'", ""), x, y), [0, 0, 0], "filter on the group");
+    assert_eq!(pixel(&frame("sandbox", "style='filter:url(#f)'", ""), x, y), [0, 0, 0], "style on the group");
+    assert_eq!(pixel(&frame("sandbox", "", "filter='url(#f)'"), x, y), [0, 0, 0], "filter on the object");
+    // A frame of the page's origin is filtered, as before.
+    assert_ne!(pixel(&frame("", "filter='url(#f)'", ""), x, y), [0, 0, 0], "a readable frame is filtered");
+}

@@ -4256,6 +4256,35 @@ impl BaseDocument {
         svg
     }
 
+    /// pyro (SECURITY): the `<foreignObject>`s of the inline `<svg>` `svg` (box construction's list).
+    pub fn svg_foreign_object_nodes(&self, svg: NodeId) -> &[NodeId] {
+        self.svg_foreign_objects.get(&svg).map_or(&[], |objects| &objects[..])
+    }
+
+    /// pyro (SECURITY): the inline `<svg>` `node_id` serialized again for a content box of `width` x
+    /// `height` CSS px without the `filter` of the elements `unfiltered` (a `<foreignObject>` that
+    /// holds a frame the embedder may not read, and its ancestors: blitz-paint
+    /// `filters::unfiltered_svg_nodes`). Not kept (the frame may navigate): `None` when the source
+    /// does not parse.
+    #[cfg(feature = "svg")]
+    pub fn inline_svg_unfiltered(
+        &self,
+        node_id: NodeId,
+        width: f32,
+        height: f32,
+        unfiltered: &std::collections::HashSet<NodeId>,
+    ) -> Option<Arc<crate::node::SvgImageData>> {
+        let node = self.get_node(node_id)?;
+        let (source, _) = node.svg_source_without_filters(Some((width as f64, height as f64)), unfiltered);
+        let source = self.with_cross_svg_references(self.with_svg_sprites(source));
+        crate::util::parse_svg_resources(source.as_bytes(), Some(&self.svg_images_for_paint()), &self.raster_budget).ok().map(|mut svg| {
+            if svg.intrinsic_dimensions.view_box.is_none() {
+                svg.inline_source = crate::util::SvgSource::copy(&source, &self.raster_budget);
+            }
+            Arc::new(svg)
+        })
+    }
+
     /// pyro: HTML-in-Canvas privacy: an inline `<svg>` painted for a canvas a page can read back
     /// (`UnvisitedPaint` is active), serialised and parsed again for a content box of `width` x
     /// `height` CSS px: with the colours of its elements as unvisited (the serialisation reads their

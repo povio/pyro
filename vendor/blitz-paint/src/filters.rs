@@ -16,8 +16,7 @@ use anyrender::filters::{Filter, FilterEffect, color_transformation::ColorMatrix
 /// map or a lighting map, and reshape them as the embedder chooses (Chromium's SVG filter
 /// security change; WPT svg/styling `svg-filter-render-*-frame`, which render the frame as if the
 /// element had no filter: checked in Chrome, `blur(5px) url(#f)` on a sandboxed frame draws it
-/// sharp). Nothing is asked of a page without a frame (`sub_document_node_ids` is empty) or of a
-/// filter list without a `url()`.
+/// sharp). Nothing is asked of a page without a frame or of a filter list without a `url()`.
 pub(crate) fn applicable_filters<'a>(dom: &BaseDocument, node_id: blitz_dom::NodeId, filters: &'a [StyloFilter]) -> &'a [StyloFilter] {
     if filters.iter().any(|f| matches!(f, StyloFilter::Url(_))) && holds_unreadable_frame(dom, node_id) {
         &[]
@@ -26,26 +25,75 @@ pub(crate) fn applicable_filters<'a>(dom: &BaseDocument, node_id: blitz_dom::Nod
     }
 }
 
+thread_local! {
+    /// The nodes of a document with an unreadable frame in their subtree (the frame's ancestors,
+    /// along both the DOM and the box tree), by document address; made on the first question of a
+    /// paint pass ([`begin_pass`] forgets it): one walk of the frames per pass, a lookup per
+    /// filtered element.
+    static UNREADABLE: std::cell::RefCell<std::collections::HashMap<usize, std::collections::HashSet<blitz_dom::NodeId>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// A paint pass over `dom` starts (`BlitzDomPainter::new`): the frames may have changed since the
+/// last one (a navigation, a new `sandbox`), so the answer of [`holds_unreadable_frame`] is made
+/// again. The painter borrows the document, so nothing changes during a pass.
+pub(crate) fn begin_pass(dom: &BaseDocument) {
+    UNREADABLE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        cache.remove(&(dom as *const BaseDocument as usize));
+        // (Entries of documents that were dropped are not pointed at again: a bounded map.)
+        if cache.len() > 32 {
+            cache.clear();
+        }
+    });
+}
+
 /// Whether the subtree of `node_id` (inclusive; the DOM children and the box tree's, which differ
 /// for slotted content) has a frame element that [`frame_exposes_foreign_document`].
-fn holds_unreadable_frame(dom: &BaseDocument, node_id: blitz_dom::NodeId) -> bool {
-    let frames = dom.sub_document_node_ids();
-    if frames.is_empty() {
-        return false;
-    }
-    let within = |mut id: blitz_dom::NodeId, up: &dyn Fn(&Node) -> Option<blitz_dom::NodeId>| loop {
-        if id == node_id {
-            return true;
-        }
-        match dom.get_node(id).and_then(up) {
-            Some(parent) => id = parent,
-            None => return false,
-        }
-    };
-    frames.into_iter().any(|frame| {
-        (within(frame, &|node| node.parent) || within(frame, &|node| node.layout_parent.get()))
-            && frame_exposes_foreign_document(dom, frame)
+pub(crate) fn holds_unreadable_frame(dom: &BaseDocument, node_id: blitz_dom::NodeId) -> bool {
+    let key = dom as *const BaseDocument as usize;
+    UNREADABLE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let marked = cache.entry(key).or_insert_with(|| {
+            let mut marked = std::collections::HashSet::new();
+            for frame in dom.sub_document_node_ids() {
+                if !frame_exposes_foreign_document(dom, frame) {
+                    continue;
+                }
+                for up in [(|node: &Node| node.parent) as fn(&Node) -> Option<blitz_dom::NodeId>, |node: &Node| node.layout_parent.get()] {
+                    let mut id = Some(frame);
+                    while let Some(current) = id {
+                        marked.insert(current);
+                        id = dom.get_node(current).and_then(up);
+                    }
+                }
+            }
+            marked
+        });
+        marked.contains(&node_id)
     })
+}
+
+/// The SVG elements of the inline `<svg>` `svg_id` (its `<foreignObject>`s holding an unreadable
+/// frame and their ancestors below the `<svg>`) that an SVG `filter` must not apply to: a filter on
+/// one of them is a usvg group filter (not a CSS box's: [`applicable_filters`]) that would read the
+/// frame's pixels. The `<svg>` is then drawn from a source without those filters
+/// (`BaseDocument::inline_svg_unfiltered`), as Chromium draws such a frame sharp. Empty without
+/// such a `<foreignObject>`.
+#[cfg(feature = "svg")]
+pub(crate) fn unfiltered_svg_nodes(dom: &BaseDocument, svg_id: blitz_dom::NodeId) -> std::collections::HashSet<blitz_dom::NodeId> {
+    let mut nodes = std::collections::HashSet::new();
+    for &object in dom.svg_foreign_object_nodes(svg_id) {
+        if !holds_unreadable_frame(dom, object) {
+            continue;
+        }
+        let mut id = Some(object);
+        while let Some(current) = id.filter(|&current| current != svg_id) {
+            nodes.insert(current);
+            id = dom.get_node(current).and_then(|node| node.parent);
+        }
+    }
+    nodes
 }
 
 /// Whether the frame element `frame_id` of `dom` shows a document that is not the origin of `dom`
@@ -54,8 +102,9 @@ fn frame_exposes_foreign_document(dom: &BaseDocument, frame_id: blitz_dom::NodeI
     let Some(element) = dom.get_node(frame_id).and_then(|node| node.element_data()) else { return false };
     let Some(document) = element.sub_doc_data() else { return false };
     let document = document.inner();
+    let nested: Vec<blitz_dom::NodeId> = document.sub_document_node_ids();
     !crate::render::Privacy::same_origin_frame(dom, &document, element)
-        || document.sub_document_node_ids().into_iter().any(|inner| frame_exposes_foreign_document(&document, inner))
+        || nested.into_iter().any(|inner| frame_exposes_foreign_document(&document, inner))
 }
 
 /// pyro: the filter in device pixels: lengths are CSS px, and the layers the filter is applied

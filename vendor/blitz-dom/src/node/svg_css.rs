@@ -273,6 +273,26 @@ pub(crate) fn svg_source(root: &Node) -> String {
     svg_source_at(root, 0)
 }
 
+thread_local! {
+    /// pyro (SECURITY): the elements whose SVG `filter` is left out of the source being written
+    /// ([`svg_source_without_filters`]).
+    static UNFILTERED: std::cell::RefCell<std::collections::HashSet<NodeId>> = std::cell::RefCell::new(std::collections::HashSet::new());
+}
+
+/// pyro (SECURITY): [`svg_source_for_viewport`] with the `filter` (attribute, style and sheet) of
+/// the elements `unfiltered` written as `none`: a `<foreignObject>` holding a frame the embedder
+/// may not read, and its ancestors, which a filter graph would otherwise read the frame through.
+pub(crate) fn svg_source_without_filters(
+    root: &Node,
+    viewport: Option<(f64, f64)>,
+    unfiltered: &std::collections::HashSet<NodeId>,
+) -> (String, bool) {
+    let old = UNFILTERED.with(|set| set.replace(unfiltered.clone()));
+    let source = svg_source_for_viewport(root, viewport);
+    let _ = UNFILTERED.with(|set| set.replace(old));
+    source
+}
+
 /// pyro: the source of `node`, an element of another `<svg>` of the page that a `<use>` references
 /// (`BaseDocument::with_cross_svg_references`), to stand inside a `<defs>` of the referencing
 /// `<svg>`: written as a descendant (nesting 1, as [`Writer::clip_in_user_space`] writes a
@@ -1381,6 +1401,13 @@ impl<'a> Writer<'a> {
         // takes the fallback then.
         let mut invalid_server = false;
         if is_svg && !is_root {
+            // pyro (SECURITY): no filter on a `<foreignObject>` holding an unreadable frame or on its
+            // ancestors (`svg_source_without_filters`); `filter: none` in the style wins over the
+            // attribute and the sheets, as the other filter rewrites do.
+            if UNFILTERED.with(|set| set.borrow().contains(&node.id)) {
+                rewrites.retain(|r| r.name != "filter");
+                rewrites.push(Rewrite { name: "filter", value: None, in_style: true });
+            }
             self.external_reference_rewrites(data, &mut rewrites);
             self.invalid_reference_rewrites(data, &mut rewrites);
             // The transform of a paint server is the attribute when it is a (non-blank)

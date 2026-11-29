@@ -135,6 +135,17 @@ impl Node {
         super::svg_css::svg_fragment_source(self)
     }
 
+    /// pyro (SECURITY): [`Self::svg_source_for_viewport`] without the `filter` of the elements
+    /// `unfiltered` (`svg_css::svg_source_without_filters`).
+    #[cfg(feature = "svg")]
+    pub(crate) fn svg_source_without_filters(
+        &self,
+        viewport: Option<(f64, f64)>,
+        unfiltered: &std::collections::HashSet<crate::NodeId>,
+    ) -> (String, bool) {
+        super::svg_css::svg_source_without_filters(self, viewport, unfiltered)
+    }
+
     /// pyro: [`Self::svg_source`] with the root's viewport `viewport` (its laid-out content box size), and
     /// whether the source depends on that size (`svg_css::svg_source_for_viewport`).
     #[cfg(feature = "svg")]

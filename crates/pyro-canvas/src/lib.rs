@@ -375,8 +375,17 @@ impl Surface {
     /// Makes the surface opaque: its context was created with `alpha: false`. Called before
     /// anything is drawn; the bitmap is opaque black from now on.
     pub fn set_opaque(&mut self) {
+        // (Lazy, as any canvas: no bitmap until something is drawn or read; none reads as opaque
+        // black, `materialize_opaque`.)
         self.opaque = true;
-        let _ = self.reserve();
+    }
+
+    /// An opaque canvas that has no bitmap yet shows opaque black: made now for a reader that needs
+    /// the pixels (`snapshot`, `straight_rgba`, `get_image_data`, `beginLayer`).
+    fn materialize_opaque(&mut self) {
+        if self.opaque && self.layers.is_empty() && self.pixmap.is_none() {
+            let _ = self.pixmap_mut();
+        }
     }
 
     /// Whether the context was created with `alpha: false`.
@@ -396,12 +405,27 @@ impl Surface {
     /// (the premultiplied colour), as Chromium's opaque surfaces keep it. Nothing for other canvases
     /// and for a layer (transparent until `endLayer` draws it).
     fn force_opaque(&mut self) {
+        self.force_opaque_in(None);
+    }
+
+    /// [`Surface::force_opaque`] for the pixels of `area` (x0, y0, x1, y1: what the operation
+    /// touched) only; `None` for the whole bitmap. The bitmap is made unique first (one a snapshot
+    /// shares is copied), so the invariant holds on it.
+    fn force_opaque_in(&mut self, area: Option<(usize, usize, usize, usize)>) {
         if !self.opaque || !self.layers.is_empty() {
             return;
         }
-        if let Some(pixmap) = self.pixmap.as_mut().and_then(|b| Arc::get_mut(&mut b.pixmap)) {
-            for pixel in pixmap.data_as_u8_slice_mut().chunks_exact_mut(4) {
-                pixel[3] = 255;
+        let Some(pixmap) = self.pixmap_mut() else { return };
+        let width = usize::from(pixmap.width());
+        let data = pixmap.data_as_u8_slice_mut();
+        match area {
+            None => data.chunks_exact_mut(4).for_each(|pixel| pixel[3] = 255),
+            Some((x0, y0, x1, y1)) => {
+                let height = data.len() / 4 / width.max(1);
+                for y in y0.min(height)..y1.min(height) {
+                    let row = &mut data[(y * width + x0.min(width)) * 4..(y * width + x1.min(width)) * 4];
+                    row.chunks_exact_mut(4).for_each(|pixel| pixel[3] = 255);
+                }
             }
         }
     }
@@ -426,6 +450,7 @@ impl Surface {
     /// HTML `beginLayer()`: later draws go to a new transparent layer, which `end_layer`
     /// composites onto what is drawn now.
     pub fn begin_layer(&mut self) {
+        self.materialize_opaque();
         self.flush();
         let parent = (self.pixmap.take(), self.batch.take());
         self.layers.push(parent);
@@ -466,10 +491,7 @@ impl Surface {
         self.straight = None;
         self.layers.clear();
         self.generation += 1;
-        // An opaque canvas is opaque black again.
-        if self.opaque {
-            let _ = self.reserve();
-        }
+        // (An opaque canvas is opaque black again: no bitmap reads as that.)
     }
 
     fn drawable(&self) -> Option<(u16, u16)> {
@@ -520,8 +542,8 @@ impl Surface {
             }
             batch.ctx.reset();
             batch.ops = 0;
-            // (Source-over onto opaque black stays opaque, but for the rounding of the blend.)
-            self.force_opaque();
+            // (Batched draws are all source-over: onto an opaque bitmap that leaves every alpha at
+            // 255, with no pass over the bitmap here; `an_opaque_surface_stays_opaque_under_antialiasing`.)
         }
         self.batch = Some(batch);
     }
@@ -537,6 +559,7 @@ impl Surface {
     /// drawn (transparent black).
     pub fn snapshot(&mut self) -> Option<Bitmap> {
         self.flush();
+        self.materialize_opaque();
         // pyro: with layers open the canvas shows what was drawn before the first one (a layer
         // is part of the drawing only once `endLayer` composites it).
         match self.layers.first() {
@@ -549,6 +572,7 @@ impl Surface {
     /// was drawn. Made once per change of the pixels.
     pub fn straight_rgba(&mut self) -> Option<Arc<Vec<u8>>> {
         self.flush();
+        self.materialize_opaque();
         if let Some((base, _)) = self.layers.first() {
             // Open layers: the base as snapshot() gives it, not cached (the pixels it counts do
             // not change until the layers close).
@@ -737,13 +761,8 @@ impl Surface {
                 Some(pixmap) if opaque => Self::opaque_black(pixmap),
                 Some(pixmap) => pixmap.data_as_u8_slice_mut().fill(0),
                 // Shared with a snapshot: no bitmap reads as transparent
-                // black, and the next draw allocates a new one (an opaque canvas's, at once).
-                None => {
-                    self.pixmap = None;
-                    if opaque {
-                        let _ = self.reserve();
-                    }
-                }
+                // black (opaque black for an opaque canvas), and the next draw allocates a new one.
+                None => self.pixmap = None,
             }
             self.changed();
             return;
@@ -756,8 +775,15 @@ impl Surface {
         let mask = self.clip_mask(clip);
         let Some(pixmap) = self.pixmap_mut() else { return };
         composite::clear(pixmap.data_as_u8_slice_mut(), &coverage, mask.as_deref());
-        // (An opaque canvas clears to opaque black: the premultiplied colour is 0 there.)
-        self.force_opaque();
+        // (An opaque canvas clears to opaque black: the premultiplied colour is 0 there. Only the
+        // rectangle's pixels were touched, with a pixel to spare for its antialiased edge.)
+        let edge = |v: f64, limit: u16| (v.clamp(0.0, f64::from(limit)) as usize);
+        self.force_opaque_in(Some((
+            edge(device.x0.floor() - 1.0, w),
+            edge(device.y0.floor() - 1.0, h),
+            edge(device.x1.ceil() + 1.0, w),
+            edge(device.y1.ceil() + 1.0, h),
+        )));
         self.changed();
     }
 
@@ -766,6 +792,7 @@ impl Surface {
     pub fn get_image_data(&mut self, x: i64, y: i64, w: u32, h: u32) -> Vec<u8> {
         let mut out = vec![0u8; w as usize * h as usize * 4];
         self.flush();
+        self.materialize_opaque();
         let Some(pixmap) = self.pixmap.as_ref() else { return out };
         let (pw, ph) = (i64::from(pixmap.width()), i64::from(pixmap.height()));
         let data = pixmap.data_as_u8_slice();
@@ -830,7 +857,7 @@ impl Surface {
             dst.copy_from_slice(src);
             premultiply(dst);
         }
-        self.force_opaque();
+        self.force_opaque_in(Some((x0 as usize, y0 as usize, x1 as usize, y1 as usize)));
         self.changed();
     }
 
