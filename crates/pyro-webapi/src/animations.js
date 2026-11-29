@@ -1072,7 +1072,11 @@
         // (Keyframes of one range position, easing and composite are one: the later declarations
         // win, in the later one's place.)
         const same = ranged.findIndex(r => r.rangeName === rangeName && r.pct === pct && r.frame.easing === frameEasing && r.frame.composite === composite);
-        entry = same < 0 ? { rangeName, pct, frame: { offset: `${rangeName} ${pct}%`, easing: frameEasing, composite }, at: rangeFrameOffset(st, rangeName, pct) } : ranged.splice(same, 1)[0];
+        entry = same < 0 ? { rangeName, pct, frame: { offset: `${rangeName} ${pct}%`, easing: frameEasing, composite }, at: rangeFrameOffset(st, rangeName, pct), reach: null } : ranged.splice(same, 1)[0];
+        // Where the keyframe stands for the neutral ones: its offset if the timeline places it; on a
+        // progress timeline that cannot (inactive, a zero-length range) its percentage, as Chromium
+        // does; on a document timeline nowhere (its properties are not the effect's).
+        entry.reach = entry.at !== null && !Number.isNaN(entry.at) ? entry.at : (st.animation && progressBased(st.animation) ? pct / 100 : null);
         ranged.push(entry);
         frame = entry.frame;
       } else {
@@ -1083,7 +1087,7 @@
         }
       }
       // (A keyframe the timeline places nowhere has no say in which properties are animated.)
-      const counts = !entry || (entry.at !== null && !Number.isNaN(entry.at));
+      const counts = !entry || entry.reach !== null;
       for (const [property, value, base] of properties) {
         const member = keyframeMember(property);
         frame[member] = value;
@@ -1093,11 +1097,11 @@
     if (!underlying.size && !ranged.length) return st.cssFrames = [];
     // A property no keyframe at or beyond the start (the end) gives gets a neutral keyframe there:
     // one at a negative (past-1) range offset covers it, as in Chromium.
-    const placed = ranged.filter(r => r.at !== null && !Number.isNaN(r.at));
+    const placed = ranged.filter(r => r.reach !== null);
     for (const offset of [0, 1]) {
       const reaches = at => (offset === 0 ? at <= 0 : at >= 1);
       const missing = [...underlying].filter(([key]) => !frames.some(f => reaches(f.offset) && Object.hasOwn(f, key)) &&
-        !placed.some(r => reaches(r.at) && Object.hasOwn(r.frame, key)));
+        !placed.some(r => reaches(r.reach) && Object.hasOwn(r.frame, key)));
       if (missing.length) {
         const endpoint = frames.find(f => f.offset === offset && f.easing === easing &&
           (f.composite === 'auto' || f.composite === 'replace'));
