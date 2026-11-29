@@ -773,7 +773,7 @@ diff -ruN a/context.rs b/context.rs
              element_context.opaque_parent(),
 diff -ruN a/counter_style/mod.rs b/counter_style/mod.rs
 --- a/counter_style/mod.rs	2026-11-11 19:55:57
-+++ b/counter_style/mod.rs	2026-11-23 06:58:46
++++ b/counter_style/mod.rs	2026-11-29 09:52:22
 @@ -260,22 +260,7 @@
      location: SourceLocation,
  ) -> Result<CounterStyleRule, ParseError> {
@@ -867,7 +867,38 @@ diff -ruN a/counter_style/mod.rs b/counter_style/mod.rs
          match *input.next()? {
              Token::QuotedString(ref s) => Ok(Symbol::String(s.as_ref().to_owned().into())),
              Token::Ident(ref s) => Ok(Symbol::Ident(CustomIdent::from_ident(s, &[])?)),
-@@ -721,15 +741,14 @@
+@@ -593,8 +613,10 @@
+             if let (CounterBound::Integer(s), CounterBound::Integer(e)) = (&start, &end) {
+                 // Rejects calc expressions that cannot be resolved at parse time,
+                 // since @counter-style descriptors require concrete values.
+-                let s = s.resolve();
+-                let e = e.resolve();
++                // pyro: font-relative lengths in a `calc()` are taken against the initial font
++                // (a descriptor has no element; WPT css-counter-styles `descriptor-calc`).
++                let s = s.resolve_with_font_size(16.0);
++                let e = e.resolve_with_font_size(16.0);
+                 if s.is_none() || e.is_none() || s.unwrap() > e.unwrap() {
+                     return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
+                 }
+@@ -624,7 +646,7 @@
+         let min_length = Integer::parse_non_negative(context, input)?;
+         // Rejects calc expressions that cannot be resolved at parse time,
+         // since @counter-style descriptors require concrete values.
+-        if min_length.resolve().is_none() {
++        if min_length.resolve_with_font_size(16.0).is_none() {
+             return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
+         }
+         let pad_with = pad_with.or_else(|_| Symbol::parse(context, input))?;
+@@ -674,7 +696,7 @@
+ impl Parse for AdditiveSymbols {
+     fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
+         let tuples = Vec::<AdditiveTuple>::parse(context, input)?;
+-        if tuples.iter().any(|t| t.weight.resolve().is_none()) {
++        if tuples.iter().any(|t| t.weight.resolve_with_font_size(16.0).is_none()) {
+             return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
+         }
+         // FIXME maybe? https://github.com/w3c/csswg-drafts/issues/1220
+@@ -721,15 +743,14 @@
      Numbers,
      /// words
      Words,
@@ -885,7 +916,7 @@ diff -ruN a/counter_style/mod.rs b/counter_style/mod.rs
          let result = input.try_parse(|input| {
              let ident = input.expect_ident().map_err(|_| ())?;
              match_ignore_ascii_case! { ident,
-@@ -737,18 +756,10 @@
+@@ -737,18 +758,10 @@
                  "bullets" => Ok(SpeakAs::Bullets),
                  "numbers" => Ok(SpeakAs::Numbers),
                  "words" => Ok(SpeakAs::Words),
@@ -18551,8 +18582,23 @@ diff -ruN a/values/specified/column.rs b/values/specified/column.rs
  #[derive(
 diff -ruN a/values/specified/counters.rs b/values/specified/counters.rs
 --- a/values/specified/counters.rs	2026-11-11 19:55:57
-+++ b/values/specified/counters.rs	2026-11-28 20:05:29
-@@ -165,7 +165,7 @@
++++ b/values/specified/counters.rs	2026-11-29 09:51:27
+@@ -96,10 +96,13 @@
+ 
+         let value = match input.try_parse(|input| Integer::parse(context, input)) {
+             Ok(start) => {
+-                if start.get() == Some(i32::MIN) {
++                if is_reversed && start.get() == Some(i32::MIN) {
+                     // The spec says that values must be clamped to the valid range,
+                     // and we reserve i32::MIN as an internal magic value.
+                     // https://drafts.csswg.org/css-lists/#auto-numbering
++                    // pyro: only for `reversed()`, which has the magic value as its initial
++                    // value; a plain counter keeps -2147483648 (WPT css-counter-styles
++                    // `*-extended-range.optional`, which writes it in every numeral style).
+                     Integer::new(i32::MIN + 1)
+                 } else {
+                     start
+@@ -165,7 +168,7 @@
          let mut alt_start = None;
          loop {
              if alt_start.is_none()
@@ -18561,7 +18607,7 @@ diff -ruN a/values/specified/counters.rs b/values/specified/counters.rs
              {
                  items.push(generics::ContentItem::Image(image));
                  continue;
-@@ -178,16 +178,16 @@
+@@ -178,16 +181,16 @@
                      ));
                  },
                  Token::Function(ref name) => {

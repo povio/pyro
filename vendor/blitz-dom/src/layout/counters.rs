@@ -959,6 +959,9 @@ fn symbol_text(symbol: &Symbol) -> String {
 /// The most symbols a representation repeats or adds up: a larger one (`symbolic` with one symbol
 /// at a value of two billion) has no representation, so its style's fallback prints instead.
 const MAX_REPEAT: i64 = 1 << 20;
+/// The font size (px) the font-relative lengths in a descriptor's `calc()` are taken against: a
+/// descriptor has no element, so the initial font (CSS Values 4 § 6.1.1; WPT `descriptor-calc`).
+const MEDIUM: f32 = 16.0;
 /// The longest `pad` minimum length honoured (a page cannot ask for gigabytes of padding).
 const MAX_PAD: usize = 1 << 12;
 
@@ -1181,6 +1184,39 @@ impl<'a> Lookup<'a> {
         Some(format!("{prefix}{text}{suffix}"))
     }
 
+    /// The `@counter-style` rule `name` and the shadow host of the tree it is in (`None`: the
+    /// document's). The item's shadow trees come first, inside out, then the document's origins.
+    fn find_rule(
+        &self,
+        name: &Atom,
+    ) -> Option<(style::servo_arc::Arc<style::shared_lock::Locked<style::counter_style::CounterStyleRule>>, Option<NodeId>)>
+    {
+        let doc = self.doc;
+        let mut host = self.from;
+        while let Some(id) = host {
+            let node = &doc.nodes[id];
+            if let Some(rule) = node.shadow_cascade_data().and_then(|data| data.counter_style(name)) {
+                return Some((rule.clone(), Some(id)));
+            }
+            host = node.containing_shadow_host_id();
+        }
+        doc.stylist
+            .iter_extra_data_origins_rev()
+            .find_map(|(data, _)| data.counter_styles.get(name).cloned())
+            .map(|rule| (rule, None))
+    }
+
+    /// The style the `@counter-style` rule `name` extends, if it does.
+    fn extends_of(&self, name: &Atom) -> Option<Atom> {
+        use style::counter_style::System;
+        let (rule, _) = self.find_rule(name)?;
+        let guard = self.doc.guard.read();
+        match rule.read_with(&guard).resolved_system() {
+            System::Extends(base) => Some(base.0.clone()),
+            _ => None,
+        }
+    }
+
     /// The definition of the `@counter-style` rule `name` (`depth`: how many `extends` led here).
     fn rule_def(&self, name: &Atom, depth: u8) -> Option<Def> {
         use style::counter_style::{CounterBound, System};
@@ -1189,25 +1225,7 @@ impl<'a> Lookup<'a> {
             return None;
         }
         let doc = self.doc;
-        // pyro: the item's shadow trees first, inside out, then the document's origins; `scope`
-        // is the tree the rule is in.
-        let scoped = || {
-            let mut host = self.from;
-            while let Some(id) = host {
-                let node = &doc.nodes[id];
-                if let Some(rule) = node.shadow_cascade_data().and_then(|data| data.counter_style(name)) {
-                    return Some((rule.clone(), Some(id)));
-                }
-                host = node.containing_shadow_host_id();
-            }
-            None
-        };
-        let (rule, scope) = scoped().or_else(|| {
-            doc.stylist
-                .iter_extra_data_origins_rev()
-                .find_map(|(data, _)| data.counter_styles.get(name).cloned())
-                .map(|rule| (rule, None))
-        })?;
+        let (rule, scope) = self.find_rule(name)?;
         // (Read out of the rule first: the guard is not held while the extended style is found.)
         let (extends, mut own) = {
             let guard = doc.guard.read();
@@ -1227,7 +1245,7 @@ impl<'a> Lookup<'a> {
                 System::Alphabetic => Algo::Alphabetic(symbols()),
                 System::Symbolic => Algo::Symbolic(symbols()),
                 System::Fixed { first_symbol_value } => {
-                    let first = first_symbol_value.as_ref().and_then(|value| value.resolve()).map_or(1, i64::from);
+                    let first = first_symbol_value.as_ref().and_then(|value| value.resolve_with_font_size(MEDIUM)).map_or(1, i64::from);
                     Algo::Fixed(first, symbols())
                 }
                 System::Additive => {
@@ -1235,7 +1253,7 @@ impl<'a> Lookup<'a> {
                         list.0
                             .iter()
                             .filter_map(|tuple| {
-                                Some((u32::try_from(tuple.weight.resolve()?).ok()?, symbol_text(&tuple.symbol)))
+                                Some((u32::try_from(tuple.weight.resolve_with_font_size(MEDIUM)?).ok()?, symbol_text(&tuple.symbol)))
                             })
                             .collect()
                     });
@@ -1247,14 +1265,14 @@ impl<'a> Lookup<'a> {
                 own.negative = Some((symbol_text(&negative.0), negative.1.as_ref().map(symbol_text).unwrap_or_default()));
             }
             if let Some(pad) = &descriptors.pad {
-                if let Some(minimum) = pad.0.resolve().and_then(|minimum| usize::try_from(minimum).ok()) {
+                if let Some(minimum) = pad.0.resolve_with_font_size(MEDIUM).and_then(|minimum| usize::try_from(minimum).ok()) {
                     own.pad = Some((minimum, symbol_text(&pad.1)));
                 }
             }
             if let Some(ranges) = &descriptors.range {
                 // (An empty list is `auto`.)
                 let bound = |bound: &CounterBound, end: bool| match bound {
-                    CounterBound::Integer(integer) => integer.resolve().map_or(0, i64::from),
+                    CounterBound::Integer(integer) => integer.resolve_with_font_size(MEDIUM).map_or(0, i64::from),
                     CounterBound::Infinite if end => i64::MAX,
                     CounterBound::Infinite => i64::MIN,
                 };
@@ -1272,7 +1290,21 @@ impl<'a> Lookup<'a> {
         };
         // The rule's own descriptors replace the extended style's. A chain of `extends` that is
         // too long, or loops, ends in `decimal`.
-        let mut def = if depth >= 16 {
+        // A style in a cycle of `extends` extends `decimal` (each member on its own: it keeps its
+        // descriptors and the others' are not inherited; WPT `system-extends-invalid`).
+        let mut cycle = base == *name;
+        let mut walk = base.clone();
+        for _ in 0..16 {
+            if cycle {
+                break;
+            }
+            match self.extends_of(&walk) {
+                Some(next) if next == *name => cycle = true,
+                Some(next) => walk = next,
+                None => break,
+            }
+        }
+        let mut def = if depth >= 16 || cycle {
             Def::with(Algo::Pre(Atom::from("decimal")))
         } else {
             self.in_scope(scope).def(&base, depth + 1)
@@ -1415,6 +1447,8 @@ struct Cjk {
 enum DropOnes {
     /// Every 1 before 10, 100 and 1000 (informal Japanese and Korean).
     Always,
+    /// And the 1 of a lone 10^4 (`萬`, `萬 一`, but `一億`): informal Korean hanja.
+    AlwaysAndMan,
     /// A 1 before the 10 that starts a group (informal Chinese: `十一`, `一百一十`).
     LeadingTen,
     Never,
@@ -1445,7 +1479,7 @@ fn cjk_style(name: &str) -> Option<Cjk> {
         "japanese-formal" => style("零壱弐参四伍六七八九", "拾百阡", "萬億", Never, false, ""),
         "korean-hangul-formal" => style("영일이삼사오육칠팔구", "십백천", "만억", Never, false, " "),
         "korean-hanja-formal" => style("零壹貳參四五六七八九", "拾百仟", "萬億", Never, false, " "),
-        "korean-hanja-informal" => style("零一二三四五六七八九", "十百千", "萬億", Always, false, " "),
+        "korean-hanja-informal" => style("零一二三四五六七八九", "十百千", "萬億", AlwaysAndMan, false, " "),
         _ => return None,
     })
 }
@@ -1488,9 +1522,9 @@ fn cjk_numeral(style: &Cjk, value: i64) -> Option<String> {
             zero_pending = false;
             let leading = digits[..i].iter().all(|&earlier| earlier == 0);
             let drop = digit == 1
-                && position >= 1
                 && match style.drop_ones {
-                    DropOnes::Always => true,
+                    DropOnes::Always => position >= 1,
+                    DropOnes::AlwaysAndMan => position >= 1 || (k == 1 && block == 1),
                     DropOnes::LeadingTen => position == 1 && leading,
                     DropOnes::Never => false,
                 };
@@ -1637,10 +1671,11 @@ fn predef_negative(name: &str) -> (&'static str, &'static str) {
 }
 
 /// The `fallback` of a predefined style: `decimal`, but the earthly branches and heavenly stems
-/// count past their symbols in `cjk-decimal`.
+/// and the numerals count past their range in `cjk-decimal` (WPT `dependent-builtin`).
 fn predef_fallback(name: &str) -> &'static str {
     match name {
         "cjk-earthly-branch" | "cjk-heavenly-stem" => "cjk-decimal",
+        other if cjk_style(other).is_some() => "cjk-decimal",
         _ => "decimal",
     }
 }
@@ -1660,15 +1695,11 @@ pub(super) fn predef_suffix(name: &str) -> &'static str {
     }
 }
 
-/// The representation of `value` in a predefined style, which has it in its range (a negative
-/// one only for the styles that write a sign: `value` is then its magnitude); none for a style
-/// this is not, or whose algorithm cannot write it.
+/// The representation of `value` in a predefined style, whatever its `auto` range (a rule that
+/// extends the style may widen it: Chrome writes `MMMM` for 4000 in `extends upper-roman` with
+/// `range: 1 infinite`); `value` is a magnitude for the styles that write a sign. None when the
+/// algorithm cannot write it.
 fn predef_repr(name: &str, value: i64) -> Option<String> {
-    // pyro: also the limit of the algorithm when a rule's `range` extends it past the style's own.
-    let (low, high) = predef_range(name);
-    if value > high || (value >= 0 && value < low) {
-        return None;
-    }
     let by_weight = |table: &[(u32, u32)], lower: bool| {
         let symbols: Vec<(u32, String)> = table
             .iter()
