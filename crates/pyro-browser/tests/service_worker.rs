@@ -289,6 +289,7 @@ self.addEventListener('message', (e) => {
       for (const path of ['/partial', '/vary-star', '/real']) {
         try { await cache.put('/k' + path, await realFetch(remote.replace('/real', path), { mode: 'no-cors' })); out[path] = 'stored'; } catch (err) { out[path] = err.name; }
       }
+      try { await cache.put('/k/cors-vary', await realFetch(remote.replace('/real', '/cors-vary-star'), { mode: 'cors' })); out['cors-vary'] = 'stored'; } catch (err) { out['cors-vary'] = err.name; }
       await caches.delete('c-inner');
       e.source.postMessage(out);
     })());
@@ -580,6 +581,12 @@ impl Server {
                         respond(&mut stream, "200 OK", &js, b"throw new Error('victim-secret-message');")
                     }
                     "/partial" => respond(&mut stream, "206 Partial Content", &[("Content-Type", "text/plain"), ("Content-Range", "bytes 0-3/9")], b"part"),
+                    "/cors-vary-star" => respond(
+                        &mut stream,
+                        "200 OK",
+                        &[("Content-Type", "text/plain"), ("Access-Control-Allow-Origin", "*"), ("Vary", "*")],
+                        b"vary",
+                    ),
                     "/vary-star" => respond(&mut stream, "200 OK", &[("Content-Type", "text/plain"), ("Vary", "*")], b"vary"),
                     "/cors-resource" => respond(
                         &mut stream,
@@ -2167,10 +2174,11 @@ fn a_relayed_or_direct_cross_origin_script_has_muted_errors() {
     assert_eq!(eval(&thread, page, "how.join()"), "load,load,load");
 }
 
-/// `Cache.put` of an opaque response looks at the response as the network gave it: a 206 and a
-/// `Vary: *` are refused though its filtered response shows status 0 and no headers.
+/// `Cache.put` of a cors response looks at its `Vary` as the network gave it (its filtered headers
+/// hide it): `Vary: *` is refused. An opaque response shows status 0 and no headers, so a 206 and a
+/// `Vary: *` are stored (WPT cache-put, which Chrome passes).
 #[test]
-fn cache_put_refuses_an_opaque_206_and_an_opaque_vary_star() {
+fn cache_put_looks_at_a_cors_responses_vary_and_stores_an_opaque_206_and_vary_star() {
     let (server, mut thread) = setup();
     let other = Server::new();
     let page = open(&mut thread, &server, "/page");
@@ -2187,7 +2195,10 @@ fn cache_put_refuses_an_opaque_206_and_an_opaque_vary_star() {
         ),
     );
     until(&mut thread, page, "globalThis.inner !== null");
-    assert_eq!(eval(&thread, page, "inner"), r#"{"/partial":"TypeError","/vary-star":"TypeError","/real":"stored"}"#);
+    assert_eq!(
+        eval(&thread, page, "inner"),
+        r#"{"/partial":"stored","/vary-star":"stored","/real":"stored","cors-vary":"TypeError"}"#
+    );
 }
 
 /// `addAll` takes the batch the engine made: a `Promise.all` a worker replaced before its first use

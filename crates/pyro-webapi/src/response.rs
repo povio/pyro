@@ -505,8 +505,11 @@ pub(crate) struct Snapshot {
     pub redirected: bool,
     pub corp: Option<String>,
     pub body_used: bool,
-    /// The status and `Vary` of the response as the network gave it ("Cache.put" looks at the
-    /// inner response: a filtered opaque response shows status 0 and no headers).
+    /// What "Cache.put" looks at: the status and `Vary` of the response as the network gave it, for a
+    /// cors response (whose filtered headers hide a `Vary: *`); an opaque response's are the status 0
+    /// and no headers it shows, so one with `Vary: *` or a 206 is stored (WPT cache-put, which Chrome
+    /// passes: "Cache.put with a VARY:* opaque response should not reject", "... opaque-filtered HTTP
+    /// 206 response").
     pub inner_status: u16,
     pub inner_vary_all: bool,
 }
@@ -527,7 +530,7 @@ pub(crate) fn snapshot(s: &Scope<'_>, response: Value<'_>) -> Option<Snapshot> {
     let d = s.unwrap::<Response>(response)?;
     // A header list that cannot be read is not an empty one: no Snapshot.
     let headers = hidden(s, &d, HEADERS).ok().and_then(|v| s.unwrap::<Headers>(v).map(|h| h.pairs()))?;
-    let (inner_status, inner_vary_all) = if d.origin == Origin::Network {
+    let (inner_status, inner_vary_all) = if d.origin == Origin::Network && !opaque(d.head.kind) {
         (
             d.head.status.as_u16(),
             vary_names_all(d.head.headers.get_all("vary").iter().filter_map(|v| v.to_str().ok())),
