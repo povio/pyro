@@ -652,9 +652,13 @@ pub(crate) fn parse_request<'s>(
     // (even `{referrer}`) refills the headers through the guard and drops it, as Chrome does.
     // (An init that is an empty object counts as non-empty here: the stricter answer.)
     let inherited = request_input.is_some() && (init.is_undefined() || init.is_null());
-    let header_pairs = match (&request_input, headers_init.is_undefined()) {
-        (Some(r), true) => r.header_pairs(s),
-        _ => headers::from_init(s, headers_init)?.pairs(),
+    // The names go out as the author spelled them on HTTP/1 (Chrome; the first spelling of a name wins).
+    let (header_pairs, spellings) = match (&request_input, headers_init.is_undefined()) {
+        (Some(r), true) => (r.header_pairs(s), r.header_spellings(s)),
+        _ => {
+            let list = headers::from_init(s, headers_init)?;
+            (list.pairs(), list.spellings())
+        }
     };
     for (name, value) in header_pairs {
         if forbidden_header(&name) && !(inherited && name == "sec-purpose") {
@@ -668,6 +672,9 @@ pub(crate) fn parse_request<'s>(
         let bytes: Vec<u8> = value.chars().map(|c| c as u8).collect();
         let key = HeaderName::from_bytes(name.as_bytes()).map_err(|_| JsError::Type("Invalid header".into()))?;
         let value = headers::request_header_value(bytes).ok_or_else(|| JsError::Type("Invalid header value".into()))?;
+        if let Some((_, spelling)) = spellings.iter().find(|(lower, _)| *lower == name) {
+            request.header_case.push((key.clone(), Bytes::from(spelling.clone().into_bytes())));
+        }
         request.headers.append(key, value);
     }
     let body = option(s, init, "body")?;

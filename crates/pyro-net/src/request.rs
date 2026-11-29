@@ -285,6 +285,11 @@ pub struct Request {
     pub method: Method,
     pub url: Url,
     pub headers: HeaderMap,
+    /// The spelling the author gave a header name in (`THIS-is-A-test`; the first one wins when the
+    /// name is set again), for HTTP/1 where Chrome writes a name as it was given. `HeaderMap`
+    /// lowercases every name. A name without an entry goes out Title-Case. The client uses an entry
+    /// only when it is the name in other ASCII letter case, so it cannot add bytes to a head.
+    pub header_case: Vec<(http::HeaderName, Bytes)>,
     pub defaults: RequestDefaults,
     pub body: Option<Bytes>,
     pub destination: Destination,
@@ -489,6 +494,7 @@ impl Request {
             method: Method::GET,
             url,
             headers: HeaderMap::new(),
+            header_case: Vec::new(),
             defaults: RequestDefaults::default(),
             body: None,
             destination,

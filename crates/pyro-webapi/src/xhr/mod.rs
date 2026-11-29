@@ -286,6 +286,7 @@ fn define_members<C: JsClass<Data = XhrData, Parent = XMLHttpRequestEventTarget>
         let name = crate::headers::byte_string(args.get(0))?;
         let value = crate::headers::byte_string(args.get(1))?;
         d.state.can_send()?;
+        let spelling = name.clone();
         let name =
             crate::headers::validate_name(name).map_err(|_| JsError::dom("SyntaxError", "Invalid header name"))?;
         let value =
@@ -301,6 +302,11 @@ fn define_members<C: JsClass<Data = XhrData, Parent = XMLHttpRequestEventTarget>
         let key = HeaderName::from_bytes(name.as_bytes()).map_err(|_| JsError::dom("SyntaxError", "Invalid header"))?;
         let mut request = d.state.request.borrow_mut();
         let request = request.as_mut().expect("opened request");
+        // XHR "combine" keeps the name of the first setRequestHeader() of it, as written; the request
+        // goes out with that spelling on HTTP/1 (xhr/setrequestheader-case-insensitive).
+        if !request.header_case.iter().any(|(k, _)| *k == key) {
+            request.header_case.push((key.clone(), Bytes::from(spelling.into_bytes())));
+        }
         let mut bytes = request
             .headers
             .get(&key)

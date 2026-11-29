@@ -1588,6 +1588,20 @@ fn http_client(
         .build(connector)
 }
 
+/// The map hyper's HTTP/1 writer reads (`vendor/hyper`, `hyper::ext::HeaderCaseMap`) to write a header
+/// name as the author spelled it. A spelling is taken only for a name that is in `headers` and only when
+/// it is that name in other ASCII letter case: a request head can then never gain a byte (no CR, LF, NUL,
+/// colon or space) from it, whatever the caller passes. A name hyper has no entry for is written Title-Case.
+fn header_case_map(headers: &HeaderMap, spelled: &[(http::HeaderName, Bytes)]) -> Option<hyper::ext::HeaderCaseMap> {
+    let mut map = None;
+    for (name, spelling) in spelled {
+        if headers.contains_key(name) && spelling.eq_ignore_ascii_case(name.as_str().as_bytes()) {
+            map.get_or_insert_with(hyper::ext::HeaderCaseMap::new).append(name.clone(), spelling.clone());
+        }
+    }
+    map
+}
+
 /// Every client of the process, for [`suspend_for_fork`].
 static CLIENTS: Mutex<Vec<std::sync::Weak<Inner>>> = Mutex::new(Vec::new());
 
@@ -2554,6 +2568,9 @@ impl Io {
         method: Method,
         url: &Url,
         mut headers: HeaderMap,
+        // The author's spelling of some header names (`Request::header_case`); `&[]` for requests the
+        // browser builds itself, whose names go out Title-Case.
+        spelled: &[(http::HeaderName, Bytes)],
         body: Option<Bytes>,
     ) -> Result<http::Response<hyper::body::Incoming>, SendError> {
         // On a tunnel the proxy sees this header at CONNECT, and it must not
@@ -2573,9 +2590,13 @@ impl Io {
             stripped = plain;
             &stripped
         };
+        let case = header_case_map(&headers, spelled);
         let mut b = http::Request::builder().method(method).uri(url.as_str());
         if let Some(h) = b.headers_mut() {
             *h = headers;
+        }
+        if let Some(case) = case {
+            b = b.extension(case);
         }
         let r = b.body(Full::new(body.unwrap_or_default())).map_err(|_| SendError::Net(NetError::InvalidUrl))?;
         self.pooled().0.request(r).await.map_err(|e| classify(&e))
@@ -2885,7 +2906,7 @@ impl Io {
                         }
                     }
                     let _permit = self.origin_semaphore(&url).acquire_owned().await;
-                    let resp = self.send(Method::OPTIONS, &url, ph, None).await?;
+                    let resp = self.send(Method::OPTIONS, &url, ph, &[], None).await?;
                     let status = resp.status().as_u16();
                     let rh = resp.headers().clone();
                     // Only the head counts: a preflight body is not waited for (one that never
@@ -3092,9 +3113,9 @@ impl Io {
             let resp = loop {
                 // Ordinary traffic does not need retry copies of the header map.
                 let sent = if auth_interceptor.is_some() || basic_retry {
-                    self.send(method.clone(), &url, headers.clone(), body.clone()).await
+                    self.send(method.clone(), &url, headers.clone(), &req.header_case, body.clone()).await
                 } else {
-                    self.send(method.clone(), &url, std::mem::take(&mut headers), body.take()).await
+                    self.send(method.clone(), &url, std::mem::take(&mut headers), &req.header_case, body.take()).await
                 };
                 // `resp` is None for a 407 to CONNECT: no response to fall back on.
                 let (resp, proxy, scheme, realm) = match sent {
@@ -3832,7 +3853,7 @@ impl Io {
             let revalidation = async {
                 let request_time = wall_time();
                 let Ok(_permit) = io.origin_semaphore(&url).acquire_owned().await else { return };
-                let Ok(resp) = io.send(Method::GET, &url, conditional, None).await else { return };
+                let Ok(resp) = io.send(Method::GET, &url, conditional, &req.header_case, None).await else { return };
                 let status = resp.status();
                 let protocol = resp.version();
                 let resp_headers = own_headers(resp.headers());

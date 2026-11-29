@@ -8,6 +8,7 @@ mod client;
 mod client_hints;
 mod dbsc;
 mod h2;
+mod header_case;
 mod idle_release;
 mod proxy;
 mod static_files;

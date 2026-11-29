@@ -1171,3 +1171,34 @@ fn xhr_sends_the_document_referrer() {
     assert_eq!(header(&recorded(&server, "?xhr").1, "referer"), Some(server.url.as_str()));
     let _ = server.release.send(());
 }
+
+/// The names of a script's request headers go out as it spelled them, the first spelling of a name winning
+/// (fetch/api/basic/request-headers-case, xhr/setrequestheader-case-insensitive); the client's own stay Title-Case.
+#[test]
+fn request_header_names_keep_the_authors_spelling() {
+    let server = Server::new();
+    let env = Env::new(&server.url);
+    let wire = |path: &str| -> Vec<String> { recorded(&server, path).1.lines().map(str::to_owned).collect() };
+    env.eval("globalThis.result='pending'; fetch('/json?a',{headers:[['THIS-is-A-test',1],['THIS-IS-A-TEST',2],['x-lower','l']]}).then(()=>result='done')");
+    env.until("result==='done'");
+    let lines = wire("?a");
+    assert!(lines.contains(&"THIS-is-A-test: 1, 2".to_owned()), "{lines:?}");
+    assert!(lines.contains(&"x-lower: l".to_owned()), "{lines:?}");
+    assert!(lines.iter().any(|l| l.starts_with("User-Agent: ")), "{lines:?}");
+    // Through a Headers object and a Request: set() keeps the spelling the name had, delete() forgets it.
+    env.eval(
+        "result='pending'; const h=new Headers([['X-Kept','1']]); h.set('x-kept','2'); h.append('X-Gone','1'); h.delete('x-gone'); h.append('x-GONE','3');
+         fetch(new Request('/json?b',{headers:h})).then(()=>result='done')",
+    );
+    env.until("result==='done'");
+    let lines = wire("?b");
+    assert!(lines.contains(&"X-Kept: 2".to_owned()), "{lines:?}");
+    assert!(lines.contains(&"x-GONE: 3".to_owned()), "{lines:?}");
+    // XHR: the first setRequestHeader() of a name gives its spelling.
+    env.eval("result='pending'; const x=new XMLHttpRequest(); x.open('GET','/json?c'); x.setRequestHeader('x-test','t1'); x.setRequestHeader('X-TEST','t2'); x.setRequestHeader('content-TYPE','x/x'); x.onloadend=()=>result='done'; x.send()");
+    env.until("result==='done'");
+    let lines = wire("?c");
+    assert!(lines.contains(&"x-test: t1, t2".to_owned()), "{lines:?}");
+    assert!(lines.contains(&"content-TYPE: x/x".to_owned()), "{lines:?}");
+    let _ = server.release.send(());
+}
