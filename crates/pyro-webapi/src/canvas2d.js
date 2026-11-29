@@ -302,6 +302,12 @@
       (a31 * b01 - a30 * b03 - a32 * b00) * k, (a20 * b03 - a21 * b01 + a22 * b00) * k,
     ];
   }
+  function invert2D(m) {
+    const a = m[0], b = m[1], c = m[4], d = m[5], e = m[12], f = m[13];
+    const det = a * d - b * c;
+    if (det === 0 || !isFinite(det)) return null;
+    return from2D(d / det, -b / det, -c / det, a / det, (c * f - d * e) / det, (b * e - a * f) / det);
+  }
   const NAMES_3D = ['m13', 'm14', 'm23', 'm24', 'm31', 'm32', 'm34', 'm43'];
   // DOMMatrixInit "validate and fixup", then the matrix it describes.
   function fixup(init, only2D) {
@@ -400,6 +406,7 @@
     toFloat32Array() { return new Float32ArrayC(st(this).m); }
     toFloat64Array() { return new Float64ArrayC(st(this).m); }
     toJSON() {
+      st(this);
       const json = {};
       for (const name of MATRIX_ATTRIBUTES) json[name] = this[name];
       return json;
@@ -502,7 +509,9 @@
     }
     invertSelf() {
       const s = st(this);
-      const inverse = invert(s.m);
+      // A 2D matrix is inverted as a 2D matrix (geometry-1 "invert a 2D matrix"), so m33 and m44 stay exactly 1:
+      // the general 4x4 elimination leaves rounding error there.
+      const inverse = s.is2D ? invert2D(s.m) : invert(s.m);
       if (inverse) s.m = inverse;
       else { s.m = s.m.map(() => NaN); s.is2D = false; }
       return this;

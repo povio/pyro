@@ -185,6 +185,10 @@ pub(crate) fn caret_position_from_point<'s>(s: &Scope<'s>, n: &NodeData, a: Args
     a.require(2, "Document.caretPositionFromPoint")?;
     let page = n.page();
     let (x, y) = (a.get(0).to_number()?, a.get(1).to_number()?);
+    // `double` (not `unrestricted double`) arguments: NaN and the infinities are a TypeError (WebIDL).
+    if !x.is_finite() || !y.is_finite() {
+        return Err(JsError::type_error("Failed to execute 'caretPositionFromPoint' on 'Document': The provided double value is non-finite."));
+    }
     let mut allowed = Vec::new();
     if let Some(options) = a.get(2).as_object() {
         let roots = options.get_atom("shadowRoots")?;
