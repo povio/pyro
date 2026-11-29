@@ -736,7 +736,7 @@ fn respond_head(job: &mut FetchJob, info: &crate::response::RespondInfo, relay: 
             headers.append(name, value);
         }
     }
-    let mut url = Some(info.url.as_str()).filter(|u| !u.is_empty()).and_then(|u| pyro_net::Url::parse(u).ok());
+    let url = Some(info.url.as_str()).filter(|u| !u.is_empty()).and_then(|u| pyro_net::Url::parse(u).ok());
     // An opaque response hides its headers and URL from script; the ones it came with decide the
     // check below. A response a script made (no source) has neither and is the worker's own.
     let mut checked = url.clone();
@@ -753,11 +753,6 @@ fn respond_head(job: &mut FetchJob, info: &crate::response::RespondInfo, relay: 
             sink(ResponseEvent::Failed(error));
             return false;
         }
-    }
-    // A navigation's document never moves to another origin because of the URL the worker's
-    // response carries (a cross-origin fetch's): it stays where it was asked for, with that origin.
-    if request.mode == pyro_net::RequestMode::Navigate && url.as_ref().is_some_and(|u| u.origin() != request.url.origin()) {
-        url = None;
     }
     let (mime, charset) = headers
         .get(pyro_net::http::header::CONTENT_TYPE)
