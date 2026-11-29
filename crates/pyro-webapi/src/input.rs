@@ -840,6 +840,26 @@ fn first_live_link(page: &Rc<PageDom>, nodes: &[NodeId]) -> Option<NodeId> {
     link
 }
 
+/// The link a control that did not handle its click lets be followed: the first live link of
+/// `nodes` (the event path after that control), unless an element with activation behavior of its
+/// own is in between. That one is the activation target of the click's path from there up (DOM
+/// "dispatch": one activation target, the nearest), so the link beyond it is not followed: a
+/// `<label>` around a `<button type=button>` in a link (WPT dom/events
+/// Event-dispatch-single-activation-behavior). Only the control itself, being plain, steps aside
+/// for the link around it (Chrome follows `<a><button type=button>`).
+fn first_live_link_beyond_control(page: &Rc<PageDom>, nodes: &[NodeId]) -> Option<NodeId> {
+    let dom = page.dom.borrow();
+    for &n in nodes {
+        if is_live_link(&dom, n) {
+            return Some(n);
+        }
+        if has_activation_behavior(&dom, n) {
+            return None;
+        }
+    }
+    None
+}
+
 /// A followed link's activation behavior; an editable link does not navigate (as Chrome's
 /// `IsLiveLink`).
 fn follow_link(page: &Rc<PageDom>, link: NodeId) {
@@ -1025,7 +1045,7 @@ fn dispatch_click(page: &Rc<PageDom>, target: NodeId, ev: &EventData, handled: b
     match el {
         Some(el) if !link_from_start => {
             if !run_activation_behavior(page, el, legacy, target, ev, &rest) {
-                if let Some(link) = first_live_link(page, &rest) {
+                if let Some(link) = first_live_link_beyond_control(page, &rest) {
                     follow_link(page, link);
                 }
             }
