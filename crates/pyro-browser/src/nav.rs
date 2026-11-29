@@ -2430,13 +2430,6 @@ pub(crate) fn navigate_cross_origin(nav: &PageNav, base: &str, input: Value<'_>,
     Ok(())
 }
 
-/// HTML "navigate" from script (Location, `navigation.navigate`): a
-/// fragment change is same-document, anything else loads. Returns whether
-/// it stayed in the document.
-fn navigate_to(nav: &PageNav, target: Url, replace: bool) -> bool {
-    navigate_to_from(nav, target, replace, NavSource::default(), true)
-}
-
 /// The document a script navigation is started by: its URL (the request's referrer) and serialized
 /// origin (its initiator). A field left `None` is the navigated document's own.
 #[derive(Default)]
@@ -3418,7 +3411,17 @@ pub(crate) fn navigation_module<'s>(s: &Scope<'s>, nav: &Rc<PageNav>) -> JsResul
             nav.keep_push_to_same_url();
         }
         let outer = nav.navigation_api_call.replace(true);
-        let same = navigate_to(&nav, target, replace);
+        // The caller's document starts it, as for `location.assign` (`assign`): a same-origin frame
+        // that reaches another window's `navigation.navigate()` is not that window's own document
+        // (a prerender is claimed by the document that asked for it only).
+        let incumbent = incumbent_page(s);
+        let source = NavSource {
+            // (The referrer stays the navigated document's own, as it was.)
+            referrer: None,
+            document: incumbent.as_ref().map(|page| page.id()),
+            initiator: incumbent.map(|page| page.navigation_initiator_origin()),
+        };
+        let same = navigate_to_from(&nav, target, replace, source, true);
         nav.navigation_api_call.set(outer);
         if same && explicit_push {
             nav.push_same_url.set(false);
