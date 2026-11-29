@@ -315,7 +315,13 @@ export function startProxy({ defaultHttps } = {}) {
   });
   server.on('connect', (req, sock, head) => {
     const asked = Number(req.url.split(':').pop()) || 443;
-    const port = asked === 443 && defaultHttps ? defaultHttps : asked;
+    // The default https port reaches wptserve only for the test server's own host names, which is what wptrunner's
+    // FedCM PAC is for (the well-known file of web-platform.test). Any other host at 443 stays unreachable, as it is
+    // for a page without that PAC: a page that points a script or frame at https://example.test/ must get a network
+    // error, not wptserve's 404 body (WPT trusted-types/HTMLElement-generic).
+    const host = req.url.slice(0, req.url.lastIndexOf(':')).toLowerCase();
+    const ours = /(^|\.)(not-)?web-platform\.test$/.test(host);
+    const port = asked === 443 && defaultHttps && ours ? defaultHttps : asked;
     let open = false;
     const up = net.connect(port, '127.0.0.1', () => {
       open = true;
