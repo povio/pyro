@@ -250,8 +250,9 @@ impl LayoutBodyKey {
         let mut options = options.clone();
         // pyro: a font is one body per document and URL, whichever style sheet's `@font-face`
         // asked for it: its request carries that sheet as referrer under its policy, which the
-        // request makes and the key leaves out (the page's font lookups, `font_load` and
-        // `font_bytes`, name the font by its URL), as Chrome's font cache is by URL.
+        // request makes and the key leaves out; its crossorigin and integrity stay (they are
+        // other requests with other outcomes), and the page's font lookups, `font_load` and
+        // `font_bytes`, name them.
         if destination == SubresourceKind::Font {
             options.referrer = None;
             options.referrer_policy = None;
@@ -948,13 +949,14 @@ pub trait GeometrySource {
     }
     /// pyro: what the engine's layout did with this document's request for the font at `url`
     /// (by its request key, never by URL alone), `None` when the engine loads no fonts.
-    fn font_load(&self, _url: &str) -> Option<FontLoad> {
+    /// pyro: `crossorigin` and `integrity` are the face's `url()` modifiers: the request is theirs.
+    fn font_load(&self, _url: &str, _crossorigin: Option<&str>, _integrity: Option<&str>) -> Option<FontLoad> {
         None
     }
     /// pyro: the bytes of this document's font at `url` once its layout loaded them (the same
     /// request as [`Self::font_load`]'s), `None` before, on failure, for an opaque response, or
     /// when the engine loads no fonts. Canvas text draws with the document's web fonts.
-    fn font_bytes(&self, _url: &str) -> Option<std::sync::Arc<Vec<u8>>> {
+    fn font_bytes(&self, _url: &str, _crossorigin: Option<&str>, _integrity: Option<&str>) -> Option<std::sync::Arc<Vec<u8>>> {
         None
     }
     /// One element's computed style as of the last sync (`None`: the engine

@@ -106,11 +106,23 @@ impl DescriptorBlock {
     }
 }
 
+/// The request URL modifiers of a `src` `url()` that make its request another one (CSS Values 5
+/// § 4.5.4): two faces naming one URL with different ones are two requests, each with its own
+/// outcome (`FontFace.status`, canvas text).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FontRequestModifiers {
+    /// `anonymous` or `use-credentials`.
+    pub crossorigin: Option<String>,
+    /// The integrity metadata.
+    pub integrity: Option<String>,
+}
+
 /// One source of a face, in the order to try.
 #[derive(Clone, Debug, PartialEq)]
 pub enum FontSource {
-    /// `url()`, resolved; the `format()` hint, if any.
-    Url(String, Option<String>),
+    /// `url()`, resolved; the `format()` hint, if any; the request URL modifiers that are part of
+    /// its request (`cross-origin()`, `integrity()`).
+    Url(String, Option<String>, FontRequestModifiers),
     /// `local()`: a font installed on the system.
     Local(String),
 }
@@ -135,7 +147,14 @@ fn convert_sources(list: &style::font_face::SourceList) -> Vec<FontSource> {
                 if !supported { return None; }
                 let url = u.url.url()?.to_string();
                 let format = u.format_hint.as_ref().map(|f| f.to_css_string());
-                Some(FontSource::Url(url, format))
+                let modifiers = u.url.modifiers().map_or_else(FontRequestModifiers::default, |m| FontRequestModifiers {
+                    crossorigin: m.cross_origin.map(|mode| match mode {
+                        style::url::CrossOriginModifier::Anonymous => "anonymous".to_owned(),
+                        style::url::CrossOriginModifier::UseCredentials => "use-credentials".to_owned(),
+                    }),
+                    integrity: m.integrity.clone(),
+                });
+                Some(FontSource::Url(url, format, modifiers))
             }
             Source::Local(name) => Some(FontSource::Local(name.name.to_string())),
         })
@@ -307,13 +326,13 @@ mod tests {
     fn sources_resolve_and_reject() {
         let s = sources("url(a.woff2) format('woff2'), local(Foo)", "https://e.test/css/x.css").unwrap();
         assert_eq!(s.len(), 2);
-        assert!(matches!(&s[0], FontSource::Url(u, Some(_)) if u == "https://e.test/css/a.woff2"));
+        assert!(matches!(&s[0], FontSource::Url(u, Some(_), _) if u == "https://e.test/css/a.woff2"));
         assert_eq!(s[1], FontSource::Local("Foo".into()));
         assert!(sources("x", "https://e.test/").is_none());
         let fallback = sources("url(bad) format('xyzwoff'), url(svg) tech(color-svg), local(Foo), url(ok) format('WOFF2-variations')", "https://e.test/").unwrap();
         assert_eq!(fallback.len(), 2);
         assert_eq!(fallback[0], FontSource::Local("Foo".into()));
-        assert!(matches!(&fallback[1], FontSource::Url(url, _) if url == "https://e.test/ok"));
+        assert!(matches!(&fallback[1], FontSource::Url(url, _, _) if url == "https://e.test/ok"));
     }
 
     #[test]
@@ -327,7 +346,7 @@ mod tests {
         );
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].family, "Lato");
-        assert_eq!(out[0].sources, vec![FontSource::Url("https://e.test/l.ttf".into(), None)]);
+        assert_eq!(out[0].sources, vec![FontSource::Url("https://e.test/l.ttf".into(), None, Default::default())]);
         assert!(out[0].descriptors.contains(&("font-weight", "bold".into())));
     }
 

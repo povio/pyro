@@ -1848,7 +1848,7 @@ pub(crate) fn canvas_web_faces(page: &PageDom, family: &str) -> (u64, Rc<Vec<pyr
     let mut css = Vec::new();
     for face in page.css_font_faces().iter().filter(|f| named(&f.family)) {
         let loaded = face.sources.iter().find_map(|source| match source {
-            pyro_dom::font_face::FontSource::Url(url, _) => page.font_url_bytes(url).map(|bytes| (url.clone(), bytes)),
+            pyro_dom::font_face::FontSource::Url(url, _, modifiers) => page.font_url_bytes(url, modifiers).map(|bytes| (url.clone(), bytes)),
             pyro_dom::font_face::FontSource::Local(_) => None,
         });
         if let Some((url, bytes)) = loaded {

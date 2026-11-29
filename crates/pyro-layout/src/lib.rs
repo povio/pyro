@@ -953,21 +953,21 @@ impl GeometrySource for BlitzGeometry {
         asked.iter().any(|key| loader.bodies().pending(key) && requested(key))
     }
 
-    /// pyro: by the request key of this document's font request (a font's request carries no
-    /// options of its own), and whether its layout asked for it.
-    fn font_load(&self, url: &str) -> Option<pyro_dom::geometry::FontLoad> {
+    /// pyro: by the request key of this document's font request (its URL, `cross-origin()` and
+    /// `integrity()`: two faces naming one URL with other modifiers are other requests), and
+    /// whether its layout asked for it.
+    fn font_load(&self, url: &str, crossorigin: Option<&str>, integrity: Option<&str>) -> Option<pyro_dom::geometry::FontLoad> {
         let loader = self.loader.borrow();
         let loader = loader.as_ref()?;
-        let asked = loader.asked_fonts();
-        let key = font_request_key(&loader.document(), url, asked.as_deref());
-        Some(loader.bodies().font_load(&key, asked.as_deref()))
+        let key = font_request_key(&loader.document(), url, crossorigin, integrity);
+        Some(loader.bodies().font_load(&key, loader.asked_fonts().as_deref()))
     }
 
     /// pyro: by the same request key as [`Self::font_load`].
-    fn font_bytes(&self, url: &str) -> Option<Arc<Vec<u8>>> {
+    fn font_bytes(&self, url: &str, crossorigin: Option<&str>, integrity: Option<&str>) -> Option<Arc<Vec<u8>>> {
         let loader = self.loader.borrow();
         let loader = loader.as_ref()?;
-        let key = font_request_key(&loader.document(), url, loader.asked_fonts().as_deref());
+        let key = font_request_key(&loader.document(), url, crossorigin, integrity);
         let body = loader.bodies().get(&key)?;
         (!body.opaque).then(|| body.bytes.clone())
     }
@@ -1578,25 +1578,20 @@ pub fn paint_pdf(
     })
 }
 
-/// pyro: the request key of `document`'s font at `url`: the request its layout asked with (a
-/// `@font-face` `url()` may carry `cross-origin()` or `integrity()`, which are part of the request
-/// and of its key), else the plain one. Of several asked for one URL, the same one every time.
+/// pyro: the request key of `document`'s font at `url` with the `cross-origin()` and `integrity()`
+/// of the `url()` that names it (what `Layout` asked with: `LayoutBodyKey::new`).
 fn font_request_key(
     document: &str,
     url: &str,
-    asked: Option<&[pyro_dom::layout::LayoutBodyKey]>,
+    crossorigin: Option<&str>,
+    integrity: Option<&str>,
 ) -> pyro_dom::layout::LayoutBodyKey {
-    asked
-        .and_then(|asked| {
-            asked
-                .iter()
-                .filter(|key| key.url() == url && key.document() == document)
-                .min_by_key(|key| (key.options().crossorigin.clone(), key.options().integrity.clone()))
-                .cloned()
-        })
-        .unwrap_or_else(|| {
-            pyro_dom::layout::LayoutBodyKey::new(document, url, &Default::default(), pyro_dom::layout::SubresourceKind::Font)
-        })
+    let options = pyro_dom::layout::SubresourceOptions {
+        crossorigin: crossorigin.map(str::to_owned),
+        integrity: integrity.map(str::to_owned),
+        ..Default::default()
+    };
+    pyro_dom::layout::LayoutBodyKey::new(document, url, &options, pyro_dom::layout::SubresourceKind::Font)
 }
 
 #[cfg(test)]
@@ -1748,6 +1743,55 @@ mod tests {
         assert_eq!(sync_both(), [(id(&one), "http://one.test/a.png".to_owned())]);
         two.arrived();
         assert_eq!(sync_both(), [(id(&two), "http://two.test/b.png".to_owned())]);
+    }
+
+    /// Two `@font-face` rules naming one URL with other `integrity()` or `cross-origin()` are two
+    /// requests with their own outcomes: `FontFace.status` and canvas text read the request of the
+    /// face asked about, never the plainest of the URL (the integrity-checked face failed where
+    /// the plain one loaded: Chrome says `error` for it, and draws it with the fallback).
+    #[test]
+    fn fonts_of_one_url_are_looked_up_by_their_own_request() {
+        use pyro_dom::geometry::FontLoad;
+        use pyro_dom::layout::{LayoutBody, LayoutBodyKey, SubresourceBodies, SubresourceKind, SubresourceLoader, SubresourceOptions};
+        use std::sync::Arc;
+
+        struct Network(Arc<SubresourceBodies>);
+        impl SubresourceLoader for Network {
+            fn load(&self, _: &str, _: String, _: SubresourceKind, _: &SubresourceOptions, _: Box<dyn FnOnce(Result<LayoutBody, String>) + Send>) {}
+            fn bodies(&self) -> &Arc<SubresourceBodies> { &self.0 }
+            fn document(&self) -> String { "doc".into() }
+        }
+        let (dom, doc, mut layout) = page("<!doctype html><body></body>");
+        let bodies = Arc::new(SubresourceBodies::default());
+        layout.set_subresource_loader(Arc::new(Network(bodies.clone())));
+        assert!(layout.synced_geometry_source(&dom.borrow()).is_some());
+        let _ = doc;
+        let url = "http://f.test/a.ttf";
+        let key = |crossorigin: Option<&str>, integrity: Option<&str>| {
+            let options = SubresourceOptions {
+                crossorigin: crossorigin.map(str::to_owned),
+                integrity: integrity.map(str::to_owned),
+                ..Default::default()
+            };
+            LayoutBodyKey::new("doc", url, &options, SubresourceKind::Font)
+        };
+        // The plain request loaded; the integrity-checked one failed its check; the credentialed
+        // one is still in flight.
+        let plain = key(None, None);
+        let generation = bodies.start_request(&plain).unwrap();
+        bodies.finish_request(plain, LayoutBody::local(url, b"font bytes".to_vec()), Some(generation));
+        let checked = key(None, Some("sha256-AAAA"));
+        let generation = bodies.start_request(&checked).unwrap();
+        bodies.fail_request(&checked, Some(generation));
+        bodies.start_request(&key(Some("use-credentials"), None)).unwrap();
+        assert_eq!(layout.font_load(url, None, None), Some(FontLoad::Loaded));
+        assert_eq!(layout.font_load(url, None, Some("sha256-AAAA")), Some(FontLoad::Failed));
+        assert_eq!(layout.font_load(url, Some("use-credentials"), None), Some(FontLoad::Loading));
+        assert!(layout.font_bytes(url, None, None).is_some());
+        assert!(layout.font_bytes(url, None, Some("sha256-AAAA")).is_none(), "the failed request has no bytes to draw with");
+        assert!(layout.font_bytes(url, Some("use-credentials"), None).is_none(), "still loading");
+        // A request nobody made is not the plain one's.
+        assert_eq!(layout.font_load(url, Some("anonymous"), None), Some(FontLoad::NotAsked));
     }
 
     #[test]

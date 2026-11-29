@@ -2551,11 +2551,25 @@ impl PageDom {
 
     /// pyro: the layout engine's state of the document's request for the font at `url`
     /// (`FontFace.status`): `Some(true)` loaded, `Some(false)` loading (asked for, answer not in).
-    pub fn font_url_state(&self, url: &str) -> Option<bool> {
-        match self.try_layout()?.font_load(url)? {
-            pyro_dom::geometry::FontLoad::Loaded => Some(true),
-            pyro_dom::geometry::FontLoad::Loading => Some(false),
-            pyro_dom::geometry::FontLoad::NotAsked | pyro_dom::geometry::FontLoad::Failed => None,
+    /// pyro: `modifiers` are those of the `url()` naming it: another request for the URL has
+    /// another outcome.
+    pub fn font_url_state(&self, url: &str, modifiers: &pyro_dom::font_face::FontRequestModifiers) -> Option<bool> {
+        match self.font_url_status(url, modifiers)? {
+            "loaded" => Some(true),
+            "loading" => Some(false),
+            _ => None,
+        }
+    }
+
+    /// pyro: [`Self::font_url_state`] as `FontFace.status` says it: `"loaded"`, `"loading"`, or
+    /// `"error"` for a font its layout asked for and could not get (a failed fetch or integrity
+    /// check, a CORS refusal), as Chrome reports a face it tried to load; `None` when not asked.
+    pub fn font_url_status(&self, url: &str, modifiers: &pyro_dom::font_face::FontRequestModifiers) -> Option<&'static str> {
+        match self.try_layout()?.font_load(url, modifiers.crossorigin.as_deref(), modifiers.integrity.as_deref())? {
+            pyro_dom::geometry::FontLoad::Loaded => Some("loaded"),
+            pyro_dom::geometry::FontLoad::Loading => Some("loading"),
+            pyro_dom::geometry::FontLoad::Failed => Some("error"),
+            pyro_dom::geometry::FontLoad::NotAsked => None,
         }
     }
 
@@ -2590,8 +2604,12 @@ impl PageDom {
 
     /// pyro: the bytes of the document's font at `url` once the layout engine loaded them (canvas
     /// text draws with the document's web fonts).
-    pub fn font_url_bytes(&self, url: &str) -> Option<std::sync::Arc<Vec<u8>>> {
-        self.try_layout()?.font_bytes(url)
+    pub fn font_url_bytes(
+        &self,
+        url: &str,
+        modifiers: &pyro_dom::font_face::FontRequestModifiers,
+    ) -> Option<std::sync::Arc<Vec<u8>>> {
+        self.try_layout()?.font_bytes(url, modifiers.crossorigin.as_deref(), modifiers.integrity.as_deref())
     }
 
     /// The `@font-face` rules of the document's sheets: its CSS-connected `FontFace`s, in order
@@ -2689,7 +2707,7 @@ impl PageDom {
             .iter()
             .filter(|face| {
                 face.sources.iter().any(|source| match source {
-                    pyro_dom::font_face::FontSource::Url(url, _) => self.font_url_state(url) == Some(false),
+                    pyro_dom::font_face::FontSource::Url(url, _, modifiers) => self.font_url_state(url, modifiers) == Some(false),
                     pyro_dom::font_face::FontSource::Local(_) => false,
                 })
             })

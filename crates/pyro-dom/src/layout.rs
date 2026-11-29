@@ -878,14 +878,14 @@ impl Layout {
 
     /// pyro: the geometry engine's state of this document's font request for `url`
     /// ([`GeometrySource::font_load`]).
-    pub fn font_load(&self, url: &str) -> Option<crate::geometry::FontLoad> {
-        self.external.as_ref().and_then(|s| s.font_load(url))
+    pub fn font_load(&self, url: &str, crossorigin: Option<&str>, integrity: Option<&str>) -> Option<crate::geometry::FontLoad> {
+        self.external.as_ref().and_then(|s| s.font_load(url, crossorigin, integrity))
     }
 
     /// pyro: the bytes of this document's font at `url` once the geometry engine loaded them
     /// ([`GeometrySource::font_bytes`]).
-    pub fn font_bytes(&self, url: &str) -> Option<std::sync::Arc<Vec<u8>>> {
-        self.external.as_ref().and_then(|s| s.font_bytes(url))
+    pub fn font_bytes(&self, url: &str, crossorigin: Option<&str>, integrity: Option<&str>) -> Option<std::sync::Arc<Vec<u8>>> {
+        self.external.as_ref().and_then(|s| s.font_bytes(url, crossorigin, integrity))
     }
 
     /// pyro: whether web fonts the geometry engine uses are still loading (it starts them
