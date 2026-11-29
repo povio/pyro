@@ -888,15 +888,6 @@ impl Browser {
 
     pub(crate) fn drain_dom_resources(&mut self, page: FrameKey) {
         let Some(host) = self.page(page.page).map(|p| p.frames.clone()) else { return };
-        self.apply_same_document_url(page);
-        host.connect_rendered_objects(|parent| self.apply_same_document_url(parent));
-        self.fetch_rendered_objects(&host);
-        self.resume_lazy_frames(&host);
-        host.refresh_media_visibility();
-        self.fetch_rendered_images(page);
-        for key in host.keys() {
-            self.reselect_responsive_images(key);
-        }
         // CSP3 §6.3.2: a `<base>` the parser or a script made is checked against `base-uri` before the
         // requests it retargets (one `RefCell` read without one waiting).
         if host.dom.borrow().has_pending_base_checks() {
@@ -905,6 +896,15 @@ impl Browser {
                     pyro_webapi::csp::resolve_base_uri(&bindings);
                 }
             }
+        }
+        self.apply_same_document_url(page);
+        host.connect_rendered_objects(|parent| self.apply_same_document_url(parent));
+        self.fetch_rendered_objects(&host);
+        self.resume_lazy_frames(&host);
+        host.refresh_media_visibility();
+        self.fetch_rendered_images(page);
+        for key in host.keys() {
+            self.reselect_responsive_images(key);
         }
         // Runs at every checkpoint: leave early when nothing is queued.
         let (iframe_events, resource_events) = {

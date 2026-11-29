@@ -236,8 +236,15 @@ impl Dom {
             return;
         }
         let id = self.id_of(doc);
-        if self.has_base_uri_policy(id) && !self.nonces.pending_base.contains(&id) {
-            self.nonces.pending_base.push(id);
+        if self.has_base_uri_policy(id) {
+            if !self.nonces.pending_base.contains(&id) {
+                self.nonces.pending_base.push(id);
+            }
+            // A script that inserted or edited the `<base>` reads URLs right after: the embedder
+            // checks it in the post-connection steps of that very call.
+            if let Some((el, _)) = self.base_candidate(id) {
+                self.base_uri_check_due(el);
+            }
         }
     }
 

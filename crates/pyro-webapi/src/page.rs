@@ -2475,6 +2475,11 @@ impl PageDom {
                         hooks.script_connected(event.node);
                         self.flushing_iframes.set(true);
                     }
+                    IframeChange::BaseUri if connected => {
+                        if let Some(page) = self.this.upgrade() {
+                            crate::csp::resolve_base_uri(&page);
+                        }
+                    }
                     IframeChange::Policy if connected => {
                         if let Some(page) = self.this.upgrade() {
                             crate::trusted_types::policy_added(&page);

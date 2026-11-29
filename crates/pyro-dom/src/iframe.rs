@@ -29,6 +29,10 @@ pub enum IframeChange {
     /// the realm derives from them (the compile-strings level of eval and Function) is read
     /// again before the inserting call returns, as a script that runs next would see it.
     Policy,
+    /// The first `<base href>` of a document with a `base-uri` policy came, moved or changed
+    /// ([`Dom::take_pending_base_checks`]): its CSP check runs before the inserting call returns,
+    /// so no URL a script resolves next uses a `<base>` the policies refuse (or ignores one they allow).
+    BaseUri,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IframeEvent {
@@ -250,6 +254,13 @@ impl Dom {
     pub(crate) fn policy_meta_added(&mut self, idx: u32) {
         if let Some(document) = self.iframe_document(idx) {
             self.iframe_event(document, idx, IframeChange::Policy);
+        }
+    }
+    /// Queues [`IframeChange::BaseUri`] at the `<base>` `el` that is its document's candidate.
+    pub(crate) fn base_uri_check_due(&mut self, el: NodeId) {
+        let Ok(idx) = self.check(el) else { return };
+        if let Some(document) = self.iframe_document(idx) {
+            self.iframe_event(document, idx, IframeChange::BaseUri);
         }
     }
     pub(crate) fn iframes_before_remove(&mut self, idx: u32) {
