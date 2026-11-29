@@ -247,6 +247,22 @@ fn respond(mut stream: TcpStream, path: String, gate: Arc<Gate>, log: Log) {
                 body.len()
             );
         }
+        // The initiator page of a speculation-rules prerender of `/pr-slow`.
+        "/pr-init" => {
+            let body = "<!doctype html><title>init</title><script type=speculationrules>{\"prerender\":[{\"source\":\"list\",\"urls\":[\"/pr-slow\"]}]}</script>";
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+        "/pr-slow" => {
+            let _ = head(&mut stream, "200 OK", "");
+            let _ = chunk(&mut stream, "<!doctype html><body><script>fetch('/leak_prerender_ran')</script><p id=a>first</p>");
+            gate.wait(1);
+            let _ = chunk(&mut stream, "<p id=late>late</p>");
+            let _ = stream.write_all(b"0\r\n\r\n");
+        }
         "/blocker.js" => {
             gate.wait(2);
             let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\nContent-Length: 18\r\nConnection: close\r\n\r\nwindow.blocked = 1");
@@ -726,4 +742,22 @@ fn a_navigation_a_service_worker_handles_is_not_streamed() {
     server.gate.release();
     let outcome = t.run_until(within(10), |b| probe(b, page, "String(window.late)") == Some("true".into()));
     assert_eq!(outcome, pyro_runtime::RunOutcome::Done);
+}
+
+/// A prerender's navigation takes the whole-body path (an activation takes the document it fetched whole,
+/// or discards it, `Browser::prerender_response`): nothing of its body is parsed while the body is held.
+#[test]
+fn a_prerender_navigation_is_not_streamed() {
+    let server = Server::new();
+    let (mut t, page) = start(&server, "/pr-init");
+    let outcome = t.run_until(within(10), |_| server.requests().contains(&"GET /pr-slow".to_string()));
+    assert_eq!(outcome, pyro_runtime::RunOutcome::Done, "{:?}", server.requests());
+    // Its first piece is there and nothing of it ran.
+    t.run_until(within(2), |_| false);
+    assert!(!server.requests().contains(&"GET /leak_prerender_ran".to_string()), "{:?}", server.requests());
+    server.gate.release();
+    // The whole body is parsed when it ends.
+    let outcome = t.run_until(within(10), |_| server.requests().contains(&"GET /leak_prerender_ran".to_string()));
+    assert_eq!(outcome, pyro_runtime::RunOutcome::Done, "{:?}", server.requests());
+    let _ = page;
 }
