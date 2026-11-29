@@ -142,7 +142,10 @@ fn doctype(text: &str) -> Result<DoctypeData> {
     let (public_id, system_id) = if let Some(after) = rest.strip_prefix("PUBLIC") {
         rest = after.trim_start();
         let public = literal(&mut rest)?;
-        let system = if rest.starts_with(['"', '\'']) { literal(&mut rest)? } else { String::new() };
+        // XML 1.0 [75] `'PUBLIC' S PubidLiteral S SystemLiteral`: the system literal is required
+        // (the empty one is fine); the HTML doctype's lone public identifier is a fatal error here
+        // (Chrome, WPT domparsing/DOMParser-parseFromString-xml-doctype.html).
+        let system = literal(&mut rest).map_err(|_| "XML doctype public identifier without a system literal")?;
         (public, system)
     } else if let Some(after) = rest.strip_prefix("SYSTEM") {
         rest = after.trim_start();
@@ -397,7 +400,7 @@ pub fn parse_bytes(
     let nodes = prepare(&source).ok()?;
     let document = new_document(dom, url, content_type);
     let registry = dom.registry_idx(document.index());
-    attach(dom, document, nodes, registry);
+    attach(dom, document, nodes, registry, false);
     Some(document)
 }
 
@@ -665,12 +668,21 @@ fn create(dom: &mut Dom, kind: NodeKind, owner: u32) -> (u32, u32) {
     (id, frag)
 }
 
-/// XML fragment parsing inherits the context element's in-scope bindings.
+/// XML fragment parsing inherits the context element's in-scope bindings. `registry_source` is the
+/// node whose custom element registry the new elements get (the context, or a shadow root whose
+/// host is the context). `strip_document_elements` is `Range.createContextualFragment`: the XML
+/// parser returns `<html>`, `<head>` and `<body>` as any other elements, so (as Chrome does, WPT
+/// domparsing/createContextualFragment-xhtml.xhtml) those of the XHTML namespace at the top of the
+/// fragment, or directly inside one that was replaced, are replaced by their children:
+/// `<html><head><title/></head><body><p/></body></html>` yields `<title/><p/>`. One deeper inside
+/// another element (`<p><body/></p>`) stays, as does one of another namespace.
 pub(crate) fn parse_fragment(
     dom: &mut Dom,
     context: NodeId,
+    registry_source: NodeId,
     source: &str,
     body_context: bool,
+    strip_document_elements: bool,
 ) -> crate::DomResult<NodeId> {
     use crate::{DomError, DomErrorKind};
 
@@ -714,13 +726,19 @@ pub(crate) fn parse_fragment(
     }
     let nodes = read_nodes(source, false, Some(namespaces)).map_err(syntax)?;
     let fragment = dom.create_fragment(dom.node_document(context)?)?;
-    let registry = dom.registry_association(context)?;
-    attach(dom, fragment, nodes, registry);
+    let registry = dom.registry_association(registry_source)?;
+    attach(dom, fragment, nodes, registry, strip_document_elements);
     dom.upgrades_after_fragment_parse(fragment.index());
     Ok(fragment)
 }
 
-fn attach(dom: &mut Dom, root: NodeId, nodes: Vec<Prepared>, registry: crate::RegistryAssociation) {
+fn attach(
+    dom: &mut Dom,
+    root: NodeId,
+    nodes: Vec<Prepared>,
+    registry: crate::RegistryAssociation,
+    strip_document_elements: bool,
+) {
     let root = root.index();
     let owner = dom.n(root).owner_doc;
     // Per prepared node: where its children are linked and which document
@@ -728,6 +746,14 @@ fn attach(dom: &mut Dom, root: NodeId, nodes: Vec<Prepared>, registry: crate::Re
     let mut targets: Vec<(u32, u32)> = Vec::with_capacity(nodes.len());
     for node in nodes {
         let (parent, child_owner) = node.parent.map_or((root, owner), |index| targets[index]);
+        // A top-level XHTML html/head/body element is not made: its children go where it would be.
+        if strip_document_elements
+            && parent == root
+            && matches!(&node.kind, NodeKind::Element(e) if e.is_html() && matches!(&*e.name.local, "html" | "head" | "body"))
+        {
+            targets.push((root, owner));
+            continue;
+        }
         let (id, target) = create(dom, node.kind, child_owner);
         if dom.n(id).element().is_some() {
             // A `customelementregistry` attribute leaves the element without a registry.
@@ -763,7 +789,7 @@ pub fn parse_document(dom: &mut Dom, url: &str, source: &str, content_type: &str
     match prepared {
         Ok(()) => {
             let registry = dom.registry_idx(document.index());
-            attach(dom, document, nodes, registry);
+            attach(dom, document, nodes, registry, false);
         }
         Err(message) => {
             // A resource with a prolog but no root element keeps its prolog (processing
@@ -771,7 +797,7 @@ pub fn parse_document(dom: &mut Dom, url: &str, source: &str, content_type: &str
             // had already inserted them; any other failure keeps no partial tree.
             if message == NO_ROOT && nodes.iter().all(|n| n.parent.is_none() && !matches!(n.kind, NodeKind::Element(_))) {
                 let registry = dom.registry_idx(document.index());
-                attach(dom, document, nodes, registry);
+                attach(dom, document, nodes, registry, false);
             }
             parser_error(dom, document, message)
         }
@@ -893,5 +919,61 @@ mod fragment_tests {
         let html = dom.first_child(frag).unwrap().unwrap();
         assert_eq!(&*dom.element(html).unwrap().name.ns, "urn:foreign");
         assert_eq!(dom.tag_name(dom.first_child(html).unwrap().unwrap()).unwrap(), "Body");
+    }
+
+    #[test]
+    fn setters_in_xml_documents_use_the_xml_parser() {
+        let mut dom = Dom::new();
+        let doc = parse_document(&mut dom, "about:blank", r#"<r xmlns="urn:a" xmlns:p="urn:p"><c/></r>"#, "text/xml");
+        let root = dom.document_element(doc).unwrap().unwrap();
+        let context = dom.first_child(root).unwrap().unwrap();
+        crate::parse::set_inner_html_with(&mut dom, context, "<x/><p:y/>t", false, None).unwrap();
+        let children: Vec<_> = dom.children(context).unwrap().collect();
+        assert_eq!(children.len(), 3);
+        assert_eq!(&*dom.element(children[0]).unwrap().name.ns, "urn:a");
+        assert_eq!(&*dom.element(children[1]).unwrap().name.ns, "urn:p");
+        // HTML's lenient parsing is not available: an unclosed tag is a SyntaxError and leaves the children.
+        for source in ["<x>", "a<b", "&nbsp;"] {
+            let err = crate::parse::set_inner_html_with(&mut dom, context, source, false, None).unwrap_err();
+            assert_eq!(err.kind(), Some(DomErrorKind::Syntax));
+            assert_eq!(dom.children(context).unwrap().count(), 3);
+        }
+        // The serialization starts with no default namespace in scope.
+        assert!(dom.xml_inner(context).unwrap().starts_with(r#"<x xmlns="urn:a"/>"#));
+    }
+
+    #[test]
+    fn contextual_fragment_strips_top_level_document_elements() {
+        let mut dom = Dom::new();
+        let doc = parse_document(&mut dom, "about:blank", r#"<html xmlns="http://www.w3.org/1999/xhtml"/>"#, "text/xml");
+        let root = dom.document_element(doc).unwrap().unwrap();
+        let xhtml = r#"xmlns="http://www.w3.org/1999/xhtml""#;
+        let source = format!("<html {xhtml}><html><head><title>t</title></head>a<body><p>b<body/></p></body></html></html>");
+        let frag = parse_contextual_fragment(&mut dom, root, &source).unwrap();
+        let names: Vec<String> = dom
+            .children(frag)
+            .unwrap()
+            .map(|n| dom.element(n).map_or("#text".to_owned(), |e| e.name.local.to_string()))
+            .collect();
+        assert_eq!(names, ["title", "#text", "p"]);
+        // A nested body is not at the top and stays; so does an html element of another namespace.
+        let p = dom.last_child(frag).unwrap().unwrap();
+        assert_eq!(dom.element(dom.last_child(p).unwrap().unwrap()).unwrap().name.local.to_string(), "body");
+        let frag = parse_contextual_fragment(&mut dom, root, r#"<html xmlns="urn:other"><head/></html>"#).unwrap();
+        assert_eq!(&*dom.element(dom.first_child(frag).unwrap().unwrap()).unwrap().name.ns, "urn:other");
+    }
+
+    #[test]
+    fn public_doctype_needs_a_system_literal() {
+        let bad = |source: &str| {
+            let mut dom = Dom::new();
+            let doc = parse_document(&mut dom, "about:blank", source, "text/xml");
+            let root = dom.document_element(doc).unwrap().unwrap();
+            &*dom.element(root).unwrap().name.local == "parsererror"
+        };
+        assert!(bad(r#"<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN"><html/>"#));
+        assert!(!bad(r#"<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" ""><html/>"#));
+        assert!(!bad(r#"<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "x"><html/>"#));
+        assert!(!bad(r#"<!DOCTYPE html SYSTEM "x"><html/>"#));
     }
 }
