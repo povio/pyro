@@ -822,3 +822,38 @@ pub(crate) fn sink_violation(s: &Scope<'_>, page: &Rc<PageDom>, sink: &str, inpu
     }
     Ok(enforced)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_first_require_trusted_types_for_directive_decides() {
+        assert!(requires_script("require-trusted-types-for 'script'"));
+        assert!(requires_script("script-src 'self'; require-trusted-types-for 'script'"));
+        assert!(requires_script("Require-Trusted-Types-For\t'script'"));
+        assert!(requires_script("require-trusted-types-for 'foo' 'script'"));
+        // CSP keeps the first directive of a name: a later one is ignored.
+        assert!(!requires_script("require-trusted-types-for 'foo'; require-trusted-types-for 'script'"));
+        assert!(!requires_script("require-trusted-types-for"));
+        assert!(!requires_script("trusted-types default; script-src 'self'"));
+        assert!(!requires_script(""));
+    }
+
+    #[test]
+    fn directives_are_read_as_the_engines_csp_parser_reads_them() {
+        let ds = directives_of("Trusted-Types a  b\t*; trusted-types c; script-src 'none'");
+        assert_eq!(ds.len(), 2);
+        assert_eq!(ds[0].name, "trusted-types");
+        assert_eq!(ds[0].value, ["a", "b", "*"]);
+        assert_eq!(ds[1].name, "script-src");
+    }
+
+    #[test]
+    fn samples_are_clipped_to_forty_utf16_units() {
+        assert_eq!(clipped(&"a".repeat(50)).len(), 40);
+        assert_eq!(clipped("short"), "short");
+        // An astral character is two units: twenty of them fill forty.
+        assert_eq!(clipped(&"\u{1F600}".repeat(30)).chars().count(), 20);
+    }
+}
