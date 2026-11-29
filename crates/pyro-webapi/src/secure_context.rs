@@ -58,6 +58,8 @@ const GLOBALS: &[&str] = &[
     // reading undefined, so a page's own `var caches = ...` (fetch/api/request/request-init-001)
     // gets a plain global variable, as in Chrome.
     "caches",
+    // `[SecureContext]` WebTransport (webtransport.js).
+    "WebTransport", "WebTransportError", "WebTransportBidirectionalStream", "WebTransportDatagramDuplexStream", "WebTransportSendStream", "WebTransportReceiveStream", "WebTransportSendGroup", "WebTransportDatagramsWritable",
 ];
 /// `Navigator` members that exist only in a secure context.
 const NAVIGATOR: &[&str] = &["serviceWorker", "locks", "storageBuckets", "mediaDevices", "credentials", "wakeLock", "devicePosture", "getBattery", "ml", "registerProtocolHandler", "unregisterProtocolHandler", "requestMediaKeySystemAccess", "keyboard", "virtualKeyboard", "deviceMemory", "presentation"];
