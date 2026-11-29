@@ -1086,8 +1086,9 @@ const RAW_TEXT_TAGS: [&[u8]; 9] =
 const MAX_META_SCAN: usize = 64 * 1024;
 /// The bytes the encoding detector reads, and waits for (the end of the input ends the wait): a
 /// document without a declared encoding is detected on its first `DETECT_WINDOW` bytes, so the
-/// result does not depend on how the network cut the input.
-const DETECT_WINDOW: usize = 4096;
+/// result does not depend on how the network cut the input. (HTML "prescan a byte stream": wait
+/// for 1024 bytes or the end of the input.)
+const DETECT_WINDOW: usize = 1024;
 
 /// The `<meta>` part of the prescan, as Chromium scans so that a `<meta>` the tree builder would
 /// act on ("change the encoding") is found before decoding starts: the contents of raw text

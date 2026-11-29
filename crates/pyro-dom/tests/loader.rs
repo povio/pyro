@@ -332,7 +332,7 @@ fn parsed_in_pieces(
 
 /// The encoding of a document depends on its first bytes, never on where the network cut them:
 /// BOM, transport label, the `<meta>` prescan (1024 bytes and on while the head lasts), then detection
-/// of the first 4096 bytes.
+/// of the first 1024 bytes.
 #[test]
 fn encoding_is_the_same_wherever_the_input_is_cut() {
     let pad = |n: usize| "<!-- ".to_string() + &"x".repeat(n) + " -->";
