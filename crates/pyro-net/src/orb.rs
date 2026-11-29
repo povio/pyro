@@ -9,19 +9,20 @@
 //! XML document. This check turns such a response into a network error. It only ever turns an
 //! opaque response into an error, never the reverse.
 //!
-//! The last step of the draft (the whole body parses as JavaScript and not as JSON) is only half
-//! implemented: a body that is JSON is blocked (a hand-written, bounded ECMA-404 check, [`is_json`])
-//! and a body that is not is let through without asking whether it is JavaScript. Chrome's
-//! shipped "ORB v0.1" is CORB's confirmation sniff of the first [`SNIFF_LEN`] bytes instead: a
-//! response declared HTML, XML, JSON or `text/plain` is blocked when those bytes are an HTML or XML
-//! document or start a JSON value, anything else is allowed; both are done here. What is lost: a
-//! response of another type (or of none) that is neither JavaScript nor an image nor media nor JSON
-//! (a font, a `text/plain` list of words) reaches a `<script>` as before, where the draft would block
-//! it (`fetch/orb/tentative/known-mime-type`, which Chrome fails too). The draft's step needs a
-//! JavaScript parser, and JavaScriptCore's has inputs it takes exponential time and memory on
-//! (`(a=[` x16 takes seconds, 28 nested `[` ran to 15 GB), which no size or nesting bound covers and
-//! no thread can be stopped from: a parser on the network side is a denial of service for the
-//! whole process (Chrome parses in a sandboxed utility process it can kill).
+//! The last step of the draft (the whole body parses as JavaScript and not as JSON) is not
+//! implemented. Chrome's shipped "ORB v0.1" does CORB's confirmation sniff of the first
+//! [`SNIFF_LEN`] bytes instead, and so does this: a response declared HTML, XML, JSON or
+//! `text/plain` is blocked when those bytes are an HTML or XML document or start a JSON value,
+//! anything else is allowed (Chrome 158 loads `"secret"`, `12345` and `[1,2,3]` under `text/plain`,
+//! and so does this). What is lost against the draft: a response of another type (or of none) that
+//! is neither JavaScript nor an image nor media (a font, a `text/plain` list of words, a JSON
+//! scalar) reaches a `<script>` as before (`fetch/orb/tentative/known-mime-type`, which Chrome
+//! fails too). The draft's step needs a JavaScript parser, and JavaScriptCore's has inputs it takes
+//! exponential time and memory on (`(a=[` x16 takes seconds, 28 nested `[` ran to 15 GB), which no
+//! size or nesting bound covers and no thread can be stopped from: a parser on the network side
+//! is a denial of service for the whole process (Chrome parses in a sandboxed utility process it
+//! can kill). It also needs the whole body, which holds the response head: Chrome resolves a
+//! trickled no-cors `fetch()` at once, and so does this.
 //!
 //! "Cross-origin" is Fetch's: a request whose origin is opaque (serialises to "null": a sandboxed
 //! document without `allow-same-origin`, a `file:` or `data:` page) has no origin a response can
@@ -35,10 +36,9 @@
 //! A response whose first bytes are a JSON parser breaker (`)]}'`, `{}&&`, `{} &&`: syntax errors
 //! as a script) is blocked whatever its type except `text/css`, as CORB did.
 //!
-//! The check is staged so the client buffers only until it can decide: [`start`] needs no body,
-//! [`Gate::finish`] the first [`SNIFF_LEN`] decoded bytes, and only the responses left over (not
-//! JavaScript, CSS, an image, media or protected by type) the whole body ([`Gate::finish_body`], the
-//! JSON check).
+//! The check is staged so the client buffers only until it can decide: [`start`] needs no body and
+//! [`Gate::finish`] the first [`SNIFF_LEN`] decoded bytes (a `fetch()` head is delivered before
+//! that: only its body waits).
 //!
 //! A media element's later range request (`Range: bytes=N-`, N > 0) is not sniffed again (the
 //! bytes at an offset are not a container header) when the element's first request for that URL
@@ -54,13 +54,6 @@ pub const SNIFF_LEN: usize = 1024;
 
 /// The CDP/Chrome error text of a blocked response.
 pub const BLOCKED: &str = "net::ERR_BLOCKED_BY_ORB";
-
-/// The longest body the last step (is it JSON) looks at. A response reaches that step only when it
-/// is declared as something other than a script (HTML, JSON, `text/plain`, an unknown type) and
-/// nothing earlier decided it. The client stops buffering at this size, instead of holding a whole
-/// large download. A longer body is judged by its first [`SNIFF_LEN`] bytes alone, as CORB's
-/// confirmation sniff does: blocked when plainly HTML, XML or JSON, else allowed.
-pub const WHOLE_BODY_MAX: usize = 1024 * 1024;
 
 /// Fetch "no-cors media request state" (the "N/A" one is the absence of a media element).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -214,8 +207,6 @@ pub enum Decision {
     /// caller remembers the URL ([`remember_media`]) for the element's range requests.
     AllowMedia,
     Block,
-    /// Not decided by the first bytes: [`Gate::finish_body`] decides on the whole body.
-    Body,
 }
 
 impl Gate {
@@ -271,158 +262,11 @@ impl Gate {
             };
         }
         // Plainly HTML, XML or JSON under a protected type or `text/plain`: blocked from the first
-        // bytes. Anything else is JSON or not only the whole body says; see the module comment.
+        // bytes; anything else is let through (see the module comment).
         if (blocklisted(essence) || essence == "text/plain") && confirms_protected(essence, bytes) {
             return Decision::Block;
         }
-        Decision::Body
-    }
-
-    /// The last step over the whole decoded body (at most [`WHOLE_BODY_MAX`] bytes are held): true
-    /// lets the response through. JSON is blocked; a longer body is let through on the first
-    /// bytes' sniff alone, which [`Gate::finish`] already did.
-    pub fn finish_body(&self, body: &[u8]) -> bool {
-        body.len() > WHOLE_BODY_MAX || !is_json(body)
-    }
-}
-
-/// "Parse JSON bytes to a JavaScript value" does not throw: UTF-8 decode (a byte order mark
-/// dropped, invalid sequences replaced) and ECMA-404 syntax. A value nested deeper than 512
-/// levels is not counted as JSON.
-pub fn is_json(body: &[u8]) -> bool {
-    let text = String::from_utf8_lossy(body.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(body));
-    let mut p = Json { s: text.as_bytes(), i: 0 };
-    p.ws();
-    p.value(0) && {
-        p.ws();
-        p.i == p.s.len()
-    }
-}
-
-struct Json<'a> {
-    s: &'a [u8],
-    i: usize,
-}
-
-impl Json<'_> {
-    fn ws(&mut self) {
-        while matches!(self.s.get(self.i).copied(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
-            self.i += 1;
-        }
-    }
-    fn eat(&mut self, lit: &[u8]) -> bool {
-        let ok = self.s[self.i..].starts_with(lit);
-        if ok {
-            self.i += lit.len();
-        }
-        ok
-    }
-    fn value(&mut self, depth: u32) -> bool {
-        if depth > 512 {
-            return false;
-        }
-        match self.s.get(self.i).copied() {
-            Some(b'{') => {
-                self.i += 1;
-                self.ws();
-                if self.eat(b"}") {
-                    return true;
-                }
-                loop {
-                    self.ws();
-                    if !self.string() {
-                        return false;
-                    }
-                    self.ws();
-                    if !self.eat(b":") {
-                        return false;
-                    }
-                    self.ws();
-                    if !self.value(depth + 1) {
-                        return false;
-                    }
-                    self.ws();
-                    if self.eat(b",") {
-                        continue;
-                    }
-                    return self.eat(b"}");
-                }
-            }
-            Some(b'[') => {
-                self.i += 1;
-                self.ws();
-                if self.eat(b"]") {
-                    return true;
-                }
-                loop {
-                    self.ws();
-                    if !self.value(depth + 1) {
-                        return false;
-                    }
-                    self.ws();
-                    if self.eat(b",") {
-                        continue;
-                    }
-                    return self.eat(b"]");
-                }
-            }
-            Some(b'"') => self.string(),
-            Some(b't') => self.eat(b"true"),
-            Some(b'f') => self.eat(b"false"),
-            Some(b'n') => self.eat(b"null"),
-            Some(b'-' | b'0'..=b'9') => self.number(),
-            _ => false,
-        }
-    }
-    fn string(&mut self) -> bool {
-        if !self.eat(b"\"") {
-            return false;
-        }
-        while let Some(c) = self.s.get(self.i).copied() {
-            self.i += 1;
-            match c {
-                b'"' => return true,
-                0..=0x1f => return false,
-                b'\\' => match self.s.get(self.i).copied() {
-                    Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') => self.i += 1,
-                    Some(b'u') => {
-                        if !self.s.get(self.i + 1..self.i + 5).is_some_and(|h| h.iter().all(u8::is_ascii_hexdigit)) {
-                            return false;
-                        }
-                        self.i += 5;
-                    }
-                    _ => return false,
-                },
-                _ => {}
-            }
-        }
-        false
-    }
-    fn digits(&mut self) -> bool {
-        let start = self.i;
-        while self.s.get(self.i).is_some_and(u8::is_ascii_digit) {
-            self.i += 1;
-        }
-        self.i > start
-    }
-    fn number(&mut self) -> bool {
-        self.eat(b"-");
-        if !self.eat(b"0") && !self.digits() {
-            return false;
-        }
-        if self.eat(b".") && !self.digits() {
-            return false;
-        }
-        if matches!(self.s.get(self.i).copied(), Some(b'e' | b'E')) {
-            self.i += 1;
-            if matches!(self.s.get(self.i).copied(), Some(b'+' | b'-')) {
-                self.i += 1;
-            }
-            if !self.digits() {
-                return false;
-            }
-        }
-        true
+        Decision::Allow
     }
 }
 
@@ -461,21 +305,40 @@ fn starts_with_parser_breaker(bytes: &[u8]) -> bool {
     t.starts_with(b")]}'") || t.starts_with(b"{}&&") || t.starts_with(b"{} &&")
 }
 
+/// Skips the leading HTML comments of `t` the way Chrome's HTML sniff does (measured, 158): a
+/// complete `<!-- ... -->` is skipped together with the rest of the line its `-->` ends on (a
+/// script reads the line after `<!--` as a one-line comment, so what follows `-->` on that line is
+/// not a document's start: `<!--/*--><html>` is valid JavaScript), then again for the next one. An
+/// unterminated `<!--` is not skipped (`None`: the document is not shown to be HTML).
+fn skip_html_comments(mut t: &[u8]) -> Option<&[u8]> {
+    loop {
+        t = trimmed(t);
+        if !t.starts_with(b"<!--") {
+            return Some(t);
+        }
+        let end = t[4..].windows(3).position(|w| w == b"-->")? + 4 + 3;
+        let rest = &t[end..];
+        t = rest.iter().position(|&b| b == b'\n' || b == b'\r').map_or(&[][..], |i| &rest[i..]);
+    }
+}
+
 /// CORB's confirmation sniff: do the first bytes of a response declared `essence` show it is
-/// the HTML, XML or JSON the type says?
+/// the HTML, XML or JSON the type says? As Chrome's (measured, 158): an HTML signature is looked
+/// for after the leading comments ([`skip_html_comments`]); a `<?xml` is looked for at the start
+/// only.
 fn confirms_protected(essence: &str, bytes: &[u8]) -> bool {
-    let mut t = trimmed(bytes);
-    // `<!--` also starts a one-line comment of a script, and a few scripts are valid HTML too
-    // (`<!--/*--><html>...<script>...//--></script>`): skip just that line, then look again.
-    if t.starts_with(b"<!--") {
-        t = trimmed(t.iter().position(|&b| b == b'\n' || b == b'\r').map_or(&[][..], |i| &t[i..]));
+    let t = trimmed(bytes);
+    if skip_html_comments(t).is_some_and(starts_like_html) {
+        return true;
     }
     match t.first() {
+        // A document declared XML starts with any element, a declaration or a doctype (pyro: Chrome
+        // lets an arbitrary root element through; this is the stricter reading), `<?xml` of any
+        // case starts one whatever its type. A comment is no element (`<!--` is not `<!x>`).
         Some(b'<') => {
-            // A document declared XML starts with any element; one declared HTML or text only
-            // when it starts like HTML or an XML declaration.
-            (is_xml(essence) && t.len() > 1 && (t[1].is_ascii_alphabetic() || matches!(t[1], b'?' | b'!')))
-                || starts_like_html_or_xml(t)
+            t.len() > 1
+                && ((is_xml(essence) && !t.starts_with(b"<!--") && (t[1].is_ascii_alphabetic() || matches!(t[1], b'?' | b'!')))
+                    || t[1..].len() >= 4 && t[1..5].eq_ignore_ascii_case(b"?xml"))
         }
         Some(b'{') => is_json_mime(essence) || starts_json_object(t),
         Some(b'[') => is_json_mime(essence),
@@ -483,21 +346,19 @@ fn confirms_protected(essence: &str, bytes: &[u8]) -> bool {
     }
 }
 
-/// `<?xml`, `<!doctype html` or an HTML tag (MIME Sniffing's "text/html" patterns), ASCII
-/// case-insensitively, followed by a space, `/` or `>`.
-fn starts_like_html_or_xml(t: &[u8]) -> bool {
-    let rest = &t[1..];
-    let lower: Vec<u8> = rest.iter().take(16).map(u8::to_ascii_lowercase).collect();
-    if lower.starts_with(b"?xml") || lower.starts_with(b"!doctype html") {
-        return true;
+/// An HTML signature (MIME Sniffing's "text/html" patterns, which Chrome matches as plain prefixes:
+/// `<abc>` is an `<a`, `<bxx>` a `<b`, `<html5>` an `<html`; measured, 158), ASCII
+/// case-insensitively, or `<!doctype html`.
+fn starts_like_html(t: &[u8]) -> bool {
+    if t.first() != Some(&b'<') {
+        return false;
     }
+    let lower: Vec<u8> = t[1..].iter().take(16).map(u8::to_ascii_lowercase).collect();
     const TAGS: &[&[u8]] = &[
-        b"html", b"head", b"script", b"iframe", b"h1", b"div", b"font", b"table", b"a", b"style", b"title", b"b", b"body",
-        b"br", b"p",
+        b"!doctype html", b"html", b"head", b"script", b"iframe", b"h1", b"div", b"font", b"table", b"a", b"style", b"title",
+        b"b", b"body", b"br", b"p",
     ];
-    TAGS.iter().any(|tag| {
-        lower.starts_with(tag) && matches!(lower.get(tag.len()).copied(), Some(b' ' | b'\t' | b'\n' | b'\r' | 0x0c | b'>' | b'/'))
-    })
+    TAGS.iter().any(|tag| lower.starts_with(tag))
 }
 
 /// `{`, whitespace, a string, whitespace, `:` (an object the sniff is sure about).
@@ -625,9 +486,9 @@ mod tests {
         match start(status, essence, &HeaderMap::new(), nosniff, media) {
             Start::Allow => true,
             Start::Block => false,
-            Start::Sniff(gate) => match gate.finish(body) {
+            // The client hands the check the first window only.
+            Start::Sniff(gate) => match gate.finish(&body[..body.len().min(SNIFF_LEN)]) {
                 Decision::Block => false,
-                Decision::Body => gate.finish_body(body),
                 _ => true,
             },
         }
@@ -718,22 +579,84 @@ mod tests {
     /// The last step is the bounded JSON check: JSON is blocked, anything else passes (the draft
     /// would parse it as JavaScript; see the module comment), and a body past the bound is
     /// judged by the first bytes alone.
+    /// Chrome 158's confirmation sniff for HTML after leading comments, as measured by loading each
+    /// body as a cross-origin `<script>` of the given type: `false` loads (not blocked), `true` is
+    /// blocked.
     #[test]
-    fn the_last_step_is_json() {
-        let gate = Gate { status: 200, essence: "application/octet-stream".into(), nosniff: false, media: Media::No };
-        assert!(!gate.finish_body(b"{}\n"));
-        assert!(!gate.finish_body(b"{\"a\": [1, 2]}"));
-        assert!(!gate.finish_body(b"[1, 2, 3]"));
-        assert!(!gate.finish_body(b"\"just a string\""));
-        assert!(gate.finish_body(b"var x = {};"));
-        assert!(gate.finish_body(b"hello, world!"));
-        let mut long = b"[1, 2]".to_vec();
-        long.resize(WHOLE_BODY_MAX + 1, b' ');
-        assert!(gate.finish_body(&long), "too long to look at: the first bytes' sniff already ran");
-        // Hostile nesting is a bounded check, whatever its shape: these are the texts that take
-        // JavaScriptCore's parser exponential time and memory.
+    fn comments_before_a_document_match_chrome() {
+        let html = |body: &str| confirms_protected("text/html", body.as_bytes());
+        // The nine cases of the review.
+        assert!(html("<!--x-->\n<html>s"));
+        assert!(html("<!--/*-->\n<html>s"));
+        assert!(html("<!-- a\n b -->\n<html>s"));
+        assert!(html("<!-- a\n b\n c -->\n<html>s"));
+        assert!(html("<!-- a --> <!-- b -->\n<html>s"));
+        assert!(html("<!-- a -->x\n<html>s"));
+        assert!(!html("<!--/*--><html>s"));
+        assert!(!html("<!--\n--><html>s"));
+        assert!(!html("<!-- never closed\n<html>s"));
+        // The one-line comment is not skipped as a line: Chrome loads it (pyro blocked it).
+        assert!(!html("<!-- one line\n<html>s"));
+        // `-->` ends the comment and the line it is on.
+        assert!(!html("<!-- a --><html>s"));
+        assert!(html("<!-- a -->\n<html>s"));
+        assert!(html("<!-- a --> \n<html>s"));
+        assert!(html("<!--\n-->\n<html>s"));
+        assert!(!html("<!--\n--> <html>s"));
+        assert!(!html("<!-- a\n--> <html>s"));
+        assert!(html("<!-- a\n -->\n<html>s"));
+        assert!(html("<!-- a\nb\n-->\n<html>s"));
+        assert!(!html("<!-- a --> x <html>s"));
+        assert!(!html("<!-- a --> <!-- b --><html>s"));
+        assert!(html("<!-- a -->\n<!-- b -->\n<html>s"));
+        assert!(!html("<!--"));
+        assert!(!html("<!-- a -->"));
+        assert!(!html("<!-- a --> var x=1;"));
+        assert!(!html("<!--\n--> var x = 1;"));
+        assert!(!html("<!-- a\n b -->\nwindow.x=1;"));
+        // XML: `<?xml` is looked for at the start only, an HTML tag after the comments.
+        let xml = |essence: &str, body: &str| confirms_protected(essence, body.as_bytes());
+        assert!(!xml("text/xml", "<!--x-->\n<?xml version='1.0'?><a/>"));
+        assert!(!xml("text/plain", "<!--x-->\n<?xml version=\"1.0\"?><a/>"));
+        assert!(xml("text/xml", "<!--\n-->\n<a>s</a>"));
+        assert!(!xml("text/xml", "<!--\n--><a>s</a>"));
+        assert!(xml("text/xml", "<?xml version=\"1.0\"?><a/>"));
+        assert!(xml("text/plain", "<?xml version=\"1.0\"?><a/>"));
+        assert!(xml("application/json", "<!--x-->\n<html>s"));
+        // JSON after a comment is no JSON start.
+        assert!(!xml("text/plain", "<!-- a -->\n{\"a\":1}"));
+        assert!(!xml("text/plain", "<!-- a\n b -->\n{\"a\":1}"));
+    }
+
+    /// Chrome's HTML signatures are prefixes, case-insensitive, with no terminator (measured, 158).
+    #[test]
+    fn html_signatures_are_prefixes() {
+        let html = |body: &str| confirms_protected("text/html", body.as_bytes());
+        for blocked in ["<abc>", "<pre>", "<bxx>", "<divx>", "<h1x>", "<scriptx>", "<html5>", "<a-b>", "<p-x>", "<a", "<A>", "<DIV>", "<!DOCTYPE HTML>", "<!DOCTYPE html", "<html", "<htmlx>", "<br/>", "<P>s"] {
+            assert!(html(blocked), "{blocked}");
+        }
+        for loads in ["<h2>", "<!doctypehtml>", "<foo>s", "< a>", "<root/>"] {
+            assert!(!html(loads), "{loads}");
+        }
+        // `<?xml` is case-sensitive in Chrome (`<?XML ` loads there); pyro blocks both (stricter).
+        assert!(confirms_protected("text/html", b"<?xml?>"));
+    }
+
+    /// Anything not plainly HTML, XML or JSON under a protected type is let through to a script, as
+    /// in Chrome 158 (it loads these): the draft's JavaScript-and-not-JSON step is not implemented.
+    #[test]
+    fn json_scalars_and_arrays_under_text_plain_load() {
+        for body in [&b"\"secret\""[..], b"12345", b"[1,2,3]", b"true"] {
+            assert!(script("text/plain", body), "{}", String::from_utf8_lossy(body));
+        }
+        let mut late = " ".repeat(1100).into_bytes();
+        late.extend_from_slice(b"{\"a\":1}");
+        assert!(script("text/plain", &late), "past the sniff window");
+        // Hostile nesting is not parsed by anything: the texts that take JavaScriptCore's parser
+        // exponential time and memory are decided on their first bytes.
         for hostile in ["[".repeat(60_000), "(a=[".repeat(5_000), format!("{}1{}=>0", "(a=".repeat(60_000), ")".repeat(60_000))] {
-            assert!(gate.finish_body(hostile.as_bytes()));
+            assert!(script("text/plain", hostile.as_bytes()));
+            assert!(script("application/octet-stream", hostile.as_bytes()));
         }
     }
 

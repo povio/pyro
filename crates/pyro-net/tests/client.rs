@@ -297,6 +297,25 @@ fn start_server() -> Server {
                             drop(open);
                             respond(&mut stream, "200 OK", &[], b"released");
                         }
+                        // A `text/plain` body whose first bytes are sent at once and whose rest waits for
+                        // `open_gate()` (a trickled response): ORB must not hold a no-cors fetch()'s head.
+                        (_, "/orb-trickle") => {
+                            let body = b"words, just words and nothing else";
+                            let head = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(head.as_bytes());
+                            let _ = stream.write_all(&body[..5]);
+                            let _ = stream.flush();
+                            let (open, cv) = &*gate;
+                            let mut open = open.lock().unwrap();
+                            while !*open {
+                                open = cv.wait(open).unwrap();
+                            }
+                            drop(open);
+                            let _ = stream.write_all(&body[5..]);
+                        }
                         (_, "/slow") => {
                             std::thread::sleep(Duration::from_secs(5));
                             respond(&mut stream, "200 OK", &[], b"late");
@@ -774,6 +793,37 @@ fn opaque_response_blocking() {
     let hits = s.log.lock().unwrap().iter().filter(|l| l.contains("/orb-html-cached")).count();
     assert_eq!(hits, 1, "the script request was answered from the cache, not the network");
 }
+/// A no-cors `fetch()` of a trickled `text/plain` body gets its (opaque) response before the body
+/// ends, as in Chrome (it resolved after 10 ms where holding the head for a whole-body check took
+/// the whole trickle): asserted by ordering, the server releases the rest only after the head
+/// arrived. A `<script>` of the same response waits for its sniff window, as it must.
+#[test]
+fn opaque_fetch_head_is_not_held_for_the_body() {
+    let s = start_server();
+    let c = NetClient::new(NetConfig::default()).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let mut r = Request::get(url(&s, "/orb-trickle"), Destination::Fetch);
+    r.origin = Some("http://localhost:1".into());
+    r.mode = RequestMode::NoCors;
+    c.fetch(r, Box::new(move |ev| tx.send(ev).unwrap()));
+    match rx.recv_timeout(Duration::from_secs(10)).expect("the head, before the body ends") {
+        ResponseEvent::Response(head) => assert_eq!(head.kind, ResponseKind::Opaque),
+        other => panic!("unexpected {other:?}"),
+    }
+    // The body's rest has not been sent yet: nothing else can have arrived.
+    assert!(rx.try_recv().is_err());
+    s.open_gate();
+    let mut body = Vec::new();
+    loop {
+        match rx.recv_timeout(Duration::from_secs(10)).expect("event") {
+            ResponseEvent::Data(d) => body.extend_from_slice(&d),
+            ResponseEvent::Finished { .. } => break,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert_eq!(body, b"words, just words and nothing else");
+}
+
 /// A cross-origin `text/plain` body that stalls a JavaScript parser (the 180 KB `(a=(a=...=>0` and
 /// the `[` and `(a=[` runs) is decided at once and neither wedges the network thread nor the
 /// decisions after it: an ordinary script and an unrelated request on the same client still
