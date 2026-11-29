@@ -3356,11 +3356,12 @@ impl Browser {
                 (false, false)
             } else if matches!(load.phase, ParsePhase::Done) {
                 (false, false)
-            } else if let Some(parser) = load.parser.as_mut() {
+            } else if let (true, Some(parser)) = (stream.deferred.is_empty(), load.parser.as_mut()) {
                 parser.queue_bytes(&chunk);
                 (false, true)
             } else {
-                // The parser is out running a step (a task ran inside it): it takes the piece back.
+                // The parser is out running a step (a task ran inside it), or pieces that arrived
+                // then are not queued yet: this one follows them, in order.
                 stream.deferred.extend_from_slice(&chunk);
                 (false, false)
             }
@@ -6329,7 +6330,16 @@ impl Browser {
         let parser = bindings.reclaim_network_parser();
         // The script may have started another document's load.
         match self.load_mut(page) {
-            Some(mut load) if load.loader_id == loader_id => load.parser = parser,
+            Some(mut load) if load.loader_id == loader_id => {
+                let load = &mut *load;
+                load.parser = parser;
+                // Pieces of the body that arrived while the script ran follow what the parser holds.
+                if let (Some(stream), Some(parser)) = (load.stream.as_mut(), load.parser.as_mut()) {
+                    if !stream.deferred.is_empty() {
+                        parser.queue_bytes(&std::mem::take(&mut stream.deferred));
+                    }
+                }
+            }
             _ => return,
         }
         for node in bindings.take_written_scripts() {

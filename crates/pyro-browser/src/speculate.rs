@@ -58,8 +58,6 @@ use crate::{Browser, LoaderId};
 const MAX_IN_FLIGHT: usize = 16;
 /// Speculative fetches per document at most.
 const MAX_SPECULATED: usize = 1024;
-/// The most markup a scan keeps to read again with the next piece of the body.
-const MAX_CARRY: usize = 64 * 1024;
 
 #[derive(Default)]
 pub(crate) struct Speculation {
@@ -312,11 +310,12 @@ impl Browser {
             if !back.is_empty() {
                 let done = spec.scanner.scan(&back, |item| items.push(item));
                 if more_to_come && done < back.len() {
-                    if back.len() - done <= MAX_CARRY {
+                    if back.len() - done <= pyro_dom::prescan::MAX_OPEN {
                         spec.carry = back[done..].to_owned();
                     } else {
-                        // A construct that long is not a tag a request comes of: skip it.
-                        spec.scanner.restart();
+                        // (The scan skips what is longer itself: it never asks for this.) Fail
+                        // closed: nothing more is requested ahead of the parser for this document.
+                        spec.scanner.stop();
                     }
                 }
             }

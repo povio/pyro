@@ -102,6 +102,56 @@ fn respond(mut stream: TcpStream, path: String, gate: Arc<Gate>, log: Log) {
             gate.wait(2);
             let _ = stream.write_all(b"0\r\n\r\n");
         }
+        // An overlong comment / attribute value, in pieces, behind a blocking script, with requests
+        // inside it that nothing may make, and one behind it that the scan makes.
+        "/cmt" | "/attr" => {
+            let _ = head(&mut stream, "200 OK", "");
+            let _ = chunk(&mut stream, "<!doctype html><body><script src=/blocker.js></script>");
+            thread::sleep(Duration::from_millis(200));
+            let opening = if route == "/cmt" { "<!-- " } else { "<div title=\"" };
+            let _ = chunk(&mut stream, opening);
+            // More than 64 KiB, in pieces of 8000 bytes (and a lone dash and quote at the ends).
+            for _ in 0..9 {
+                let _ = chunk(&mut stream, &"x".repeat(8000));
+                thread::sleep(Duration::from_millis(15));
+            }
+            let inside = "<img src=/leak_in_construct> <script src=/leak_script_in_construct.js></script> ";
+            let _ = chunk(&mut stream, inside);
+            thread::sleep(Duration::from_millis(15));
+            let _ = chunk(&mut stream, if route == "/cmt" { "-" } else { "" });
+            thread::sleep(Duration::from_millis(15));
+            let _ = chunk(&mut stream, if route == "/cmt" { "->" } else { "\"></div>" });
+            let _ = chunk(&mut stream, "<img src=/after-construct.png>");
+            gate.wait(2);
+            let _ = stream.write_all(b"0\r\n\r\n");
+        }
+        // A document a newer navigation supersedes, and one `window.stop()` ends, while their body
+        // is still arriving: what comes later is not parsed and the transfer is cancelled.
+        "/stream-a" | "/stream-stop" => {
+            let _ = head(&mut stream, "200 OK", "");
+            let first = if route == "/stream-a" {
+                "<!doctype html><body><script>window.a = 1</script>"
+            } else {
+                "<!doctype html><body><script>window.s = 1; window.stop()</script><p id=after-stop>x</p>"
+            };
+            let _ = chunk(&mut stream, first);
+            gate.wait(1);
+            for i in 0..5 {
+                let late = if i == 0 { "<script>window.late = 1</script><img src=/late-after-end.png>" } else { "<p>more</p>" };
+                let result = chunk(&mut stream, late);
+                write(&log, result);
+                thread::sleep(Duration::from_millis(40));
+            }
+            let _ = stream.write_all(b"0\r\n\r\n");
+        }
+        "/b" => {
+            let body = "<!doctype html><p id=b>b</p>";
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
         "/blocker.js" => {
             gate.wait(2);
             let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\nContent-Length: 18\r\nConnection: close\r\n\r\nwindow.blocked = 1");
@@ -385,4 +435,58 @@ fn a_body_that_fails_leaves_the_document_it_committed_loading() {
     assert_eq!(eval(&t, page, "document.readyState"), "loading");
     let entry = "performance.getEntriesByType('navigation')[0]";
     assert_eq!(eval(&t, page, &format!("String({entry}.responseEnd)")), "0");
+}
+
+/// A comment, and a quoted attribute value, longer than the scan keeps (64 KiB and more, in pieces)
+/// arrive behind a blocking script: what is inside is no markup and requests nothing, and the
+/// markup behind the terminator is still scanned.
+#[test]
+fn an_overlong_comment_or_attribute_value_is_skipped_by_the_preload_scan() {
+    for route in ["/cmt", "/attr"] {
+        let server = Server::new();
+        let (mut t, page) = start(&server, route);
+        let outcome = t.run_until(within(10), |_| server.requests().contains(&"GET /after-construct.png".to_string()));
+        assert_eq!(outcome, pyro_runtime::RunOutcome::Done, "{route}: {:?}", server.requests());
+        // A while longer: whatever the scan would have asked for it has asked for by now.
+        t.run_until(within(1), |_| false);
+        let seen = server.requests();
+        assert!(seen.contains(&"GET /blocker.js".to_string()), "{route}: {seen:?}");
+        assert!(!seen.iter().any(|r| r.contains("leak_")), "{route}: a request from inside the construct: {seen:?}");
+        server.gate.release();
+        server.gate.release();
+        let outcome = t.run_until(within(10), |b| loaded(b, page));
+        assert_eq!(outcome, pyro_runtime::RunOutcome::Done, "{route}");
+        // The parser read the construct as what it is: no `img` of it, nothing requested by it.
+        assert!(!server.requests().iter().any(|r| r.contains("leak_")), "{route}: {:?}", server.requests());
+    }
+}
+
+#[test]
+fn a_navigation_that_supersedes_a_streaming_document_cancels_it() {
+    let server = Server::new();
+    let (mut t, page) = start(&server, "/stream-a");
+    let outcome = t.run_until(within(10), |b| probe(b, page, "String(window.a)") == Some("1".into()));
+    assert_eq!(outcome, pyro_runtime::RunOutcome::Done);
+    t.browser.navigate(page, NavigateOpts::address_bar(format!("{}/b", server.origin))).unwrap();
+    let outcome = t.run_until(within(10), |b| probe(b, page, "String(!!document.getElementById('b'))") == Some("true".into()) && loaded(b, page));
+    assert_eq!(outcome, pyro_runtime::RunOutcome::Done);
+    server.gate.release();
+    t.run_until(within(1), |_| false);
+    assert!(!server.requests().contains(&"GET /late-after-end.png".to_string()), "{:?}", server.requests());
+    assert!(server.requests().iter().any(|r| r == "cut /stream-a"), "not cancelled: {:?}", server.requests());
+    assert_eq!(eval(&t, page, "String(window.late)"), "undefined");
+}
+
+#[test]
+fn window_stop_with_the_body_still_arriving_ends_the_document_and_cancels_the_transfer() {
+    let server = Server::new();
+    let (mut t, page) = start(&server, "/stream-stop");
+    let outcome = t.run_until(within(10), |b| probe(b, page, "String(window.s)") == Some("1".into()));
+    assert_eq!(outcome, pyro_runtime::RunOutcome::Done);
+    server.gate.release();
+    t.run_until(within(1), |_| false);
+    assert_eq!(eval(&t, page, "document.readyState"), "complete");
+    assert_eq!(eval(&t, page, "String(window.late)"), "undefined");
+    assert!(!server.requests().contains(&"GET /late-after-end.png".to_string()), "{:?}", server.requests());
+    assert!(server.requests().iter().any(|r| r == "cut /stream-stop"), "not cancelled: {:?}", server.requests());
 }
