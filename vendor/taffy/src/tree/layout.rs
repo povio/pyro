@@ -899,7 +899,7 @@ pub struct FlexLinesInfo {
     pub main_gap: f32,
     /// The used `gap` between lines (the cross axis' gap)
     pub cross_gap: f32,
-    /// The lines, in the order they are laid out in the cross axis (wrap-reverse: last line first)
+    /// The lines, in flex order (a wrap-reverse container has its first line last on the screen)
     pub lines: crate::util::sys::Vec<FlexLineInfo>,
 }
 

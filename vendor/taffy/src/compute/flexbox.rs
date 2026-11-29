@@ -708,6 +708,8 @@ fn compute_preliminary(tree: &mut impl LayoutFlexboxContainer, node: NodeId, inp
         };
         if constants.is_wrap_reverse {
             flex_lines.iter().rev().for_each(&mut place);
+            // (Back in flex order: the first line is the last one placed.)
+            lines.reverse();
         } else {
             flex_lines.iter().for_each(&mut place);
         }
