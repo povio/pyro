@@ -1835,6 +1835,27 @@ impl FrameHost {
         }
         descendant || !sandbox.navigation_blocked
     }
+    /// Chrome's rule beside HTML "allowed by sandboxing to navigate" (`LocalFrame::CanNavigate`: "The frame
+    /// attempting navigation is neither same-origin with the target, nor is it the target's parent or
+    /// opener"): a frame may not navigate an ancestor that is not the top-level frame and is not
+    /// same-origin with it. The top-level frame keeps its own sandbox and activation rules, and a
+    /// sibling or a descendant is not an ancestor.
+    pub(crate) fn cross_origin_ancestor_navigation(&self, source: FrameKey, target: FrameKey) -> bool {
+        if source == target || target == FrameKey::from(self.page) || self.same_origin(source, target) {
+            return false;
+        }
+        let mut current = source;
+        loop {
+            let parent = self.parent_key(current);
+            if parent == current {
+                return false;
+            }
+            if parent == target {
+                return true;
+            }
+            current = parent;
+        }
+    }
     pub fn child_keys(&self, key: FrameKey) -> FrameKeys {
         if !self.has_children() {
             return FrameKeys::new();
@@ -2322,7 +2343,9 @@ impl CrossLocationData {
             let allowed = if Rc::ptr_eq(&source_host, &target_host) {
                 let activation =
                     source_host.frame(source).and_then(|f| f.page_dom).is_some_and(|d| d.has_transient_activation());
+                // A cross-origin frame cannot navigate a non-top ancestor (WPT child-navigates-parent-cross-origin).
                 source_host.allowed_by_sandboxing(source, self.target, activation)
+                    && !source_host.cross_origin_ancestor_navigation(source, self.target)
             } else {
                 // Another page's navigable (a popup): neither an ancestor nor the source's top.
                 !source_host.with_frame(source, |f| f.sandbox.navigation_blocked).unwrap_or(false)
@@ -2330,7 +2353,7 @@ impl CrossLocationData {
             if !allowed {
                 return Err(JsError::dom(
                     "SecurityError",
-                    "The frame attempting navigation is sandboxed and is not allowed to navigate this frame.",
+                    "The frame attempting navigation is sandboxed, or is neither same-origin with the target nor its parent or opener, and is not allowed to navigate this frame.",
                 ));
             }
         }

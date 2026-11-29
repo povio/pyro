@@ -1032,6 +1032,18 @@ fn structured_clone_on_a_cross_origin_window_throws() {
     loader.insert("http://a.test/top", "text/html", "<iframe name=P src='http://b.test/p'></iframe>", Duration::ZERO);
     loader.insert("http://b.test/p", "text/html", "<iframe name=S src='http://a.test/s'></iframe>", Duration::ZERO);
     loader.insert("http://a.test/s", "text/html", "<p>s</p>", Duration::ZERO);
+
+/// Chrome's navigation rule beside HTML's sandbox rules (`LocalFrame::CanNavigate`): a cross-origin frame
+/// cannot navigate an ancestor that is not the top-level frame (`parent.location = url`, `.replace()`
+/// throw a SecurityError); it can still navigate its own descendants and, as before, the top-level frame
+/// is decided by the sandbox rules alone. (WPT navigating-across-documents/child-navigates-parent-cross-origin.)
+#[test]
+fn a_cross_origin_frame_cannot_navigate_a_non_top_ancestor() {
+    let mut t = crate::browser_thread().unwrap();
+    let loader = Rc::new(StaticLoader::default());
+    loader.insert("http://a.test/top", "text/html", "<iframe src='http://a.test/mid'></iframe>", Duration::ZERO);
+    loader.insert("http://a.test/mid", "text/html", "<iframe src='http://b.test/leaf'></iframe>", Duration::ZERO);
+    loader.insert("http://b.test/leaf", "text/html", "<p>leaf</p>", Duration::ZERO);
     t.browser.set_loader(Some(loader));
     let page = t.browser.create_page().unwrap();
     t.browser.navigate(page, NavigateOpts::address_bar("http://a.test/top")).unwrap();
@@ -1050,6 +1062,15 @@ fn structured_clone_on_a_cross_origin_window_throws() {
          Reflect.apply = () => { throw new Error('patched'); }; Function.prototype.call = () => 'patched';",
     );
     assert_eq!(attempt("structuredClone.call(parent, {a: 1}); 'cloned'"), "SecurityError");
+=======
+    let leaf = t.browser.frames(page).into_iter().find(|f| f.url == "http://b.test/leaf").expect("the leaf loaded");
+    let realm = t.browser.frame(page, &leaf.id).unwrap().main_realm().unwrap().clone();
+    let attempt = |code: &str| eval(&realm, &format!("try {{ {code}; 'allowed' }} catch (e) {{ e.name }}"));
+    assert_eq!(attempt("parent.location = '/x'"), "SecurityError", "the leaf's parent is cross-origin and not the top");
+    assert_eq!(attempt("parent.location.replace('/x')"), "SecurityError");
+    assert_eq!(attempt("parent.location.href = '/x'"), "SecurityError");
+    // The top-level frame keeps the sandbox rules only (no sandbox here: allowed).
+    assert_eq!(attempt("top.location = 'http://a.test/elsewhere'"), "allowed");
 }
 
 /// An `<object>` is fetched first even when its `type` says text/html: a failed fetch fires
