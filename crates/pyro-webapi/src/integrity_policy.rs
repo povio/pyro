@@ -107,6 +107,17 @@ pub fn blocks_script(page: &Rc<PageDom>, url: &str, integrity: &str, cors: bool)
     blocked
 }
 
+/// [`blocks_script`] for an import. Under a report-only policy an import the document's module map
+/// already holds (a modulepreload fetched and reported the URL) is no request of its own and reports
+/// nothing, as Chrome; under an enforced policy it is always decided, since the map's entry may have been
+/// preloaded with a hash the importer does not have.
+pub fn blocks_import(page: &Rc<PageDom>, url: &str, integrity: &str, in_map: bool) -> bool {
+    if in_map && page.integrity_policy().is_some_and(|policy| policy.enforce.is_none()) {
+        return false;
+    }
+    blocks_script(page, url, integrity, true)
+}
+
 /// The `integrity-violation` report of one violation: to the document's observers with the first
 /// endpoint (or none), and to each further endpoint on its own.
 fn report(page: &Rc<PageDom>, directive: &Directive, blocked_url: &str, report_only: bool) {

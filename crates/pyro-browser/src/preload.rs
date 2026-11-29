@@ -477,7 +477,8 @@ impl Browser {
         let document = self.doc(page).and_then(|p| p.main_frame.page_dom.clone());
         if let Some(bindings) = document {
             let metadata = opts.integrity.as_deref().unwrap_or_default();
-            if pyro_webapi::integrity_policy::blocks_script(&bindings, &url, metadata, true) {
+            let in_map = self.doc(page).is_some_and(|d| d.preloads.modules.contains_key(&url));
+            if pyro_webapi::integrity_policy::blocks_import(&bindings, &url, metadata, in_map) {
                 let error = format!(
                     "Integrity Policy: the module '{url}' has no valid integrity metadata and was blocked."
                 );
@@ -678,7 +679,9 @@ impl Browser {
         let module = kind == ResourceKind::ModuleScript;
         // Integrity Policy: a modulepreload is a script request too (CORS), with the link's own metadata:
         // an unhashed one fails the link (`error`) and fills no module map entry.
-        if module && pyro_webapi::integrity_policy::blocks_script(&bindings, &url, integrity.as_deref().unwrap_or_default(), true) {
+        // (`as=json` and `as=style` modulepreloads have other destinations: not governed.)
+        let script_module = module && matches!(module_type, Some(pyro_js::ModuleType::JavaScript));
+        if script_module && pyro_webapi::integrity_policy::blocks_script(&bindings, &url, integrity.as_deref().unwrap_or_default(), true) {
             let (hold, bindings) = (hold.clone(), bindings.clone());
             self.scheduler().post(TaskSource::Networking, move |_| {
                 let _hold = hold;

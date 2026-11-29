@@ -43,12 +43,22 @@ fn hash_of(source: &str) -> String {
 
 /// `http://site.test/` with `body`, under the policy header when `policy`, loaded and settled.
 fn load(policy: bool, body: &str) -> (BrowserThread, PageId) {
+    load_with(policy.then_some(POLICY), None, body)
+}
+
+/// [`load`] with the `Integrity-Policy` and `Integrity-Policy-Report-Only` headers given.
+fn load_with(enforce: Option<&str>, report_only: Option<&str>, body: &str) -> (BrowserThread, PageId) {
     let loader = Rc::new(StaticLoader::default());
     loader.insert("http://site.test/mod.js", "text/javascript", MODULE, Duration::ZERO);
     loader.insert("http://site.test/ran.js", "text/javascript", CLASSIC, Duration::ZERO);
+    loader.insert("http://site.test/data.json", "application/json", "{\"a\": 1}", Duration::ZERO);
+    loader.insert("http://site.test/sheet.css", "text/css", "p { color: green }", Duration::ZERO);
     loader.insert("http://site.test/", "text/html", &format!("{OBSERVE}{body}"), Duration::ZERO);
-    if policy {
-        loader.set_integrity_policy("http://site.test/", POLICY);
+    if let Some(value) = enforce {
+        loader.set_integrity_policy("http://site.test/", value);
+    }
+    if let Some(value) = report_only {
+        loader.set_integrity_policy_report_only("http://site.test/", value);
     }
     let mut t = crate::browser_thread().unwrap();
     t.browser.set_loader(Some(loader));
@@ -147,4 +157,35 @@ fn local_scheme_children_keep_the_policy_of_their_creator() {
         let (t, page) = load(true, &body);
         assert_eq!(child_ran(&t, page), vec!["undefined".to_owned()], "{name}: the child blocks an unhashed script");
     }
+}
+
+#[test]
+fn json_and_css_modules_are_not_script_destinations() {
+    // Their destinations are `json` and `style`: an enforced `blocked-destinations=(script)` leaves them
+    // alone and reports nothing, as Chrome; the same page's JavaScript module is blocked.
+    let (mut t, page) = load(true, "");
+    let realm = main_realm(&t, page);
+    eval(
+        &realm,
+        "globalThis.out = []; const note = (name) => (v) => out.push(name + ':' + (typeof v === 'string' ? v : 'ok')); \
+         import('/data.json', {with: {type: 'json'}}).then(note('json'), (e) => out.push('json:' + e.name)); \
+         import('/sheet.css', {with: {type: 'css'}}).then(note('css'), (e) => out.push('css:' + e.name)); \
+         import('/mod.js').then(note('js'), (e) => out.push('js:' + e.name)); 'started'",
+    );
+    settle(&mut t);
+    let mut out: Vec<String> = eval(&realm, "out.join()").split(',').map(str::to_owned).collect();
+    out.sort();
+    assert_eq!(out, vec!["css:ok", "js:TypeError", "json:ok"]);
+    assert_eq!(eval(&realm, "reports.join()"), "http://site.test/mod.js", "only the JavaScript module is reported");
+}
+
+#[test]
+fn report_only_reports_a_preloaded_module_once_and_blocks_nothing() {
+    let link = "<link rel=modulepreload href=/mod.js>";
+    let (mut t, page) = load_with(None, Some(POLICY), link);
+    // The preload is the request that violates; the import is answered from the module map.
+    assert_eq!(import_module(&mut t, page), "resolved");
+    let realm = main_realm(&t, page);
+    assert_eq!(eval(&realm, "String(globalThis.modRan)"), "1");
+    assert_eq!(eval(&realm, "reports.join()"), "http://site.test/mod.js");
 }

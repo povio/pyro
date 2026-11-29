@@ -2193,6 +2193,8 @@ pub struct StaticLoader {
     coop: RefCell<std::collections::HashMap<String, String>>,
     /// The `Integrity-Policy` header value served with a URL.
     integrity_policy: RefCell<std::collections::HashMap<String, String>>,
+    /// The `Integrity-Policy-Report-Only` header value served with a URL.
+    integrity_policy_report_only: RefCell<std::collections::HashMap<String, String>>,
     /// Each request's URL and the `Sec-Required-CSP` the network loader would send with it.
     pub required_csp: RefCell<Vec<(String, Option<String>)>>,
     pub log: RefCell<Vec<String>>,
@@ -2223,6 +2225,9 @@ impl StaticLoader {
     }
     pub fn set_integrity_policy(&self, url: &str, value: &str) {
         self.integrity_policy.borrow_mut().insert(url.to_string(), value.to_string());
+    }
+    pub fn set_integrity_policy_report_only(&self, url: &str, value: &str) {
+        self.integrity_policy_report_only.borrow_mut().insert(url.to_string(), value.to_string());
     }
     pub fn set_allow_csp_from(&self, url: &str, value: &str) {
         self.allow_csp_from.borrow_mut().insert(url.to_string(), value.to_string());
@@ -2284,6 +2289,8 @@ impl ResourceLoader for StaticLoader {
             Some(coop_response(&headers, &pyro_net::Url::parse(&request.url).ok()?, false))
         });
         let integrity_policy = self.integrity_policy.borrow().get(&request.url).cloned().filter(|_| document);
+        let integrity_policy_report_only =
+            self.integrity_policy_report_only.borrow().get(&request.url).cloned().filter(|_| document);
         let url = request.url;
         let part = request.part;
         let delay = entry.as_ref().map_or(Duration::ZERO, |e| e.2);
@@ -2330,10 +2337,11 @@ impl ResourceLoader for StaticLoader {
                         connection_allowlist: None,
                         link_fetches: Vec::new(),
                         integrity_headers: None,
-                        integrity_policy: integrity_policy
-                            .clone()
-                            .and_then(|v| pyro_webapi::integrity_policy::IntegrityPolicy::from_headers(Some(v.as_str()), None))
-                            .map(std::sync::Arc::new),
+                        integrity_policy: pyro_webapi::integrity_policy::IntegrityPolicy::from_headers(
+                            integrity_policy.as_deref(),
+                            integrity_policy_report_only.as_deref(),
+                        )
+                        .map(std::sync::Arc::new),
                         x_frame_options: None,
                         allow_connection_allowlist_from: None,
                         dictionary_links: Vec::new(),
@@ -4989,7 +4997,10 @@ impl Browser {
         // Integrity Policy (`Integrity-Policy` header of the document): a script request with no valid
         // hash, or in `no-cors` mode, is a network error under the enforced header (reported under
         // both). Decided here, natively, from the document's own policy container.
-        if let Some(bindings) = page_dom.as_ref().filter(|_| !integrity_policy_checked) {
+        // JSON and CSS modules have the destinations `json` and `style`, which the policy does not block
+        // (Chrome loads both under an enforced `blocked-destinations=(script)` with no report).
+        let script_destination = !matches!(module, Some(ModuleType::Json | ModuleType::Css));
+        if let Some(bindings) = page_dom.as_ref().filter(|_| !integrity_policy_checked && script_destination) {
             let metadata = integrity.as_deref().unwrap_or_default();
             if pyro_webapi::integrity_policy::blocks_script(bindings, &url, metadata, cors) {
                 let error = format!(
