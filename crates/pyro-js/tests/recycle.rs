@@ -112,6 +112,57 @@ fn a_used_engine_is_accepted_once_its_realms_are_gone_and_starts_over() {
     assert_eq!(realm.id(), first.join().unwrap());
 }
 
+/// Nothing the closed page's calls left in the stack below the caller may keep its realm: the
+/// collector scans this thread's stack conservatively, and the frames of the proof are made over
+/// what the page's frames left (here no `clear_stack()` runs between them, as none does between a
+/// connection's end and the proof in `pyro-cdp`'s `scrub`). Measured before `Engine::recycle`
+/// cleared the dead stack itself: "a global object survived" in every round, with any number of
+/// registered classes (0 to 1,100 were tried): what decides is the stack, not the registry.
+#[test]
+fn recycle_does_not_depend_on_what_the_last_page_left_on_the_stack() {
+    let (engine, Some(clean)) = engine() else { return };
+    for round in 0..4 {
+        use_and_leave(&engine);
+        assert_eq!(engine.recycle(Some(clean)), Ok(()), "round {round}");
+    }
+}
+
+const PROBE_NAMES: [&str; 32] = ["RecycleProbe0", "RecycleProbe1", "RecycleProbe2", "RecycleProbe3", "RecycleProbe4", "RecycleProbe5", "RecycleProbe6", "RecycleProbe7", "RecycleProbe8", "RecycleProbe9", "RecycleProbe10", "RecycleProbe11", "RecycleProbe12", "RecycleProbe13", "RecycleProbe14", "RecycleProbe15", "RecycleProbe16", "RecycleProbe17", "RecycleProbe18", "RecycleProbe19", "RecycleProbe20", "RecycleProbe21", "RecycleProbe22", "RecycleProbe23", "RecycleProbe24", "RecycleProbe25", "RecycleProbe26", "RecycleProbe27", "RecycleProbe28", "RecycleProbe29", "RecycleProbe30", "RecycleProbe31"];
+
+struct Registered<const N: usize>;
+
+impl<const N: usize> JsClass for Registered<N> {
+    // Round 9 bisected two "global survived" failures of pyro-cdp's engine_reuse tests to the
+    // registration of a host class (a getter on PerformanceEntry, IdleDeadline) and worked
+    // around both. The registry holds nothing of a realm: a class registered in any number
+    // (never made, exposed or not, with attributes and a lazily made interface object) leaves
+    // the proof as it was.
+    const NAME: &'static str = PROBE_NAMES[N];
+    type Data = ();
+    type Parent = NoParent;
+    fn define(def: &mut ClassDef<Self>) {
+        def.getter("probe", |s, _| Ok(s.number(N as f64)));
+                def.method("m", 0, |s, _, _| Ok(s.undefined()));
+        if N % 2 == 1 {
+            def.not_exposed();
+        }
+    }
+}
+
+#[test]
+fn registered_host_classes_do_not_keep_an_engine_from_being_recycled() {
+    let (engine, Some(clean)) = engine() else { return };
+    macro_rules! register {
+        ($($n:literal)*) => { $( engine.register::<Registered<$n>>(); )* };
+    }
+    register!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31);
+    for round in 0..3 {
+        use_and_leave(&engine);
+        clear_stack();
+        assert_eq!(engine.recycle(Some(clean)), Ok(()), "round {round}");
+    }
+}
+
 #[test]
 fn a_used_engine_is_refused_without_a_baseline() {
     let (engine, _) = engine();

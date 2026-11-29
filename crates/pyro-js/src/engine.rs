@@ -1012,6 +1012,18 @@ pub fn terminations() -> u64 {
     TERMINATIONS.with(Cell::get)
 }
 
+/// How much of the stack below the caller [`clear_dead_stack`] overwrites: more than the proof's
+/// frames use (browser threads have 8 MiB, test threads 2 MiB).
+const DEAD_STACK_BYTES: usize = 128 * 1024;
+
+/// Overwrites the dead part of this thread's stack, the part the next calls' frames are made
+/// over (see [`Engine::recycle`]).
+#[inline(never)]
+fn clear_dead_stack() {
+    let mut zeroes = [0u8; DEAD_STACK_BYTES];
+    std::hint::black_box(&mut zeroes);
+}
+
 /// The thread's callback state, as a reference that outlives the call. The
 /// cells have no destructor and live as long as the thread, which the caller
 /// is on.
@@ -1725,6 +1737,18 @@ impl Engine {
     /// does not come soon finds no code either
     /// ([`Engine::settle_idle`]).
     pub fn recycle(&self, clean: Option<HeapCounts>) -> Result<(), &'static str> {
+        // The collector scans this thread's stack conservatively, and the frames of the proof
+        // (this function's callees down to the collector's entry) are made over the memory the
+        // closed pages' calls left words in: a pointer into a dead realm in a slot no frame has
+        // written since keeps its global alive ("a global object survived"). JavaScriptCore
+        // sanitizes the stack below its own entry only, so the memory the proof's Rust frames
+        // use is overwritten first, and `recycle_proof` is called after it.
+        clear_dead_stack();
+        self.recycle_proof(clean)
+    }
+
+    #[inline(never)]
+    fn recycle_proof(&self, clean: Option<HeapCounts>) -> Result<(), &'static str> {
         let inner = &self.inner;
         let tls = callback_tls();
         if inner.is_shut_down() || !inner.is_current() {
