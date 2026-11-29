@@ -218,35 +218,67 @@ fn referrerpolicy_is_ignored_on_frame_and_honoured_where_html_defines_it() {
     }
 }
 
-/// A sheet that came without a `Referrer-Policy` has the default policy for the sheets it imports
-/// (and its own `url()`s, in the renderer), never the document's: an `unsafe-url` document does not
-/// make the sheet's import carry the sheet's full URL across origins (Chrome sends the origin).
+/// The request of an `@import` is made under the policy of the importing sheet's response when it
+/// has one, else the DOCUMENT's (its referrer is the importing sheet): the default policy that its
+/// `url()` requests have when the sheet came without a header is not the import's. Chrome 158 by
+/// document policy and parent, for a parent at other.test importing a child at other.test (same
+/// origin) or at third.test (cross-origin); P is the parent's URL with its query:
+///
+/// | document policy | parent header | same-origin child | cross-origin child |
+/// |---|---|---|---|
+/// | no-referrer | none | none | none |
+/// | same-origin | none | P | none |
+/// | origin | none | its origin | its origin |
+/// | unsafe-url | none | P | P |
+/// | no-referrer | unsafe-url | P | P |
+/// | unsafe-url | origin | its origin | its origin |
 #[test]
-fn an_external_sheets_import_has_the_default_policy_not_the_documents() {
-    let (mut thread, page, loader) = setup();
-    loader.insert(
-        PAGE,
-        "text/html",
-        "<!doctype html><meta name=referrer content=unsafe-url>\
-         <link rel=stylesheet href=\"https://other.test/p.css?token=1\">\
-         <style>@import url(\"https://other.test/inline-child.css\");</style>",
-        Duration::ZERO,
-    );
-    loader.insert("https://other.test/p.css?token=1", "text/css", "@import url(\"https://third.test/c.css\"); p { color: green }", Duration::ZERO);
-    loader.insert("https://third.test/c.css", "text/css", "p { margin: 0 }", Duration::ZERO);
-    loader.insert("https://other.test/inline-child.css", "text/css", "p { margin: 0 }", Duration::ZERO);
-    thread.browser.navigate(page, NavigateOpts::address_bar(PAGE)).unwrap();
-    settle(&mut thread);
-    assert_eq!(
-        loader.referer_of("https://third.test/c.css"),
-        Some(Some("https://other.test/".to_owned())),
-        "the import of a sheet without a header: its origin across origins, not its URL with the token"
-    );
-    assert_eq!(
-        loader.referer_of("https://other.test/inline-child.css"),
-        Some(FULL.map(str::to_owned)),
-        "the import of the document's own <style>: the document's policy"
-    );
+fn an_imports_request_follows_the_parents_header_else_the_documents_policy() {
+    const P: &str = "https://other.test/p.css?token=1";
+    const O: &str = "https://other.test/";
+    // (document policy, the parent's header, the same-origin child's Referer, the cross-origin child's)
+    let cells: [(&str, Option<&str>, Option<&str>, Option<&str>); 6] = [
+        ("no-referrer", None, None, None),
+        ("same-origin", None, Some(P), None),
+        ("origin", None, Some(O), Some(O)),
+        ("unsafe-url", None, Some(P), Some(P)),
+        ("no-referrer", Some("unsafe-url"), Some(P), Some(P)),
+        ("unsafe-url", Some("origin"), Some(O), Some(O)),
+    ];
+    for (document, header, same, cross) in cells {
+        let (mut thread, page, loader) = setup();
+        loader.insert(
+            PAGE,
+            "text/html",
+            &format!(
+                "<!doctype html><meta name=referrer content=\"{document}\">\
+                 <link rel=stylesheet href=\"{P}\">\
+                 <style>@import url(\"https://other.test/inline-child.css\");</style>"
+            ),
+            Duration::ZERO,
+        );
+        loader.insert(P, "text/css", "@import url(\"https://other.test/same.css\"); @import url(\"https://third.test/cross.css\");", Duration::ZERO);
+        if let Some(header) = header {
+            loader.set_referrer_policy(P, header);
+        }
+        for child in ["https://other.test/same.css", "https://third.test/cross.css", "https://other.test/inline-child.css"] {
+            loader.insert(child, "text/css", "p { margin: 0 }", Duration::ZERO);
+        }
+        thread.browser.navigate(page, NavigateOpts::address_bar(PAGE)).unwrap();
+        settle(&mut thread);
+        let want = |r: Option<&str>| Some(r.map(str::to_owned));
+        let cell = format!("document {document}, parent header {header:?}");
+        assert_eq!(loader.referer_of("https://other.test/same.css"), want(same), "same-origin import, {cell}");
+        assert_eq!(loader.referer_of("https://third.test/cross.css"), want(cross), "cross-origin import, {cell}");
+        // The import of the document's own <style>: the document's policy, its own URL (never the sheet's).
+        let own = match document {
+            "origin" => Some("https://site.test/"),
+            "unsafe-url" => Some(PAGE),
+            // (no-referrer, and same-origin across origins)
+            _ => None,
+        };
+        assert_eq!(loader.referer_of("https://other.test/inline-child.css"), want(own), "inline import, {cell}");
+    }
 }
 
 /// A `<meta name=referrer>` sets the document's policy when it is inserted

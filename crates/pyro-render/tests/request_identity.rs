@@ -387,6 +387,14 @@ fn an_external_sheets_requests_have_its_own_policy_or_the_default() {
                     opaque: false,
                     referrer_policy: None,
                 }));
+            } else if url.ends_with("/impc.css") {
+                // (Its own `Referrer-Policy`, which its `url()`s follow; its request followed its parent's.)
+                done(Ok(Fetched {
+                    body: b"#cc { width: 10px; height: 10px; background-image: url(http://test/cc.png) }".to_vec().into(),
+                    url,
+                    opaque: false,
+                    referrer_policy: Some("no-referrer".into()),
+                }));
             } else {
                 done(Err("404".into()));
             }
@@ -407,11 +415,14 @@ fn an_external_sheets_requests_have_its_own_policy_or_the_default() {
          @font-face { font-family: G; src: url(http://test/shared.woff) }"
             .to_owned(),
     );
+    // (Its own header, `origin`, and an import.)
+    sheets.insert("C".to_owned(), "@import url(http://test/impc.css); p { color: green }".to_owned());
     let snapshot = Snapshot {
         html: "<!doctype html><link rel=stylesheet href='http://sheets.test/a.css' data-pyro-n-sheet=A>\
                <link rel=stylesheet href='http://other.test/b.css' data-pyro-n-sheet=B data-pyro-n-sheet-referrer-policy='no-referrer'>\
+               <link rel=stylesheet href='http://third.test/c.css' data-pyro-n-sheet=C data-pyro-n-sheet-referrer-policy='origin'>\
                <style>#i { width: 10px; height: 10px; background-image: url(http://test/i.png) } #i::before { content: url(http://test/ic.png) }</style>\
-               <div id=a></div><div id=b></div><div id=m></div><div id=i></div>"
+               <div id=a></div><div id=b></div><div id=m></div><div id=cc></div><div id=i></div>"
             .into(),
         sheets,
         frames: Arc::new(FrameTableData { nonce: "n".into(), entries: Default::default() }),
@@ -430,7 +441,12 @@ fn an_external_sheets_requests_have_its_own_policy_or_the_default() {
     let none = Some(Some("no-referrer".to_owned()));
     assert_eq!(policy("/a.png"), default, "background-image of a sheet without a header: {seen:?}");
     assert_eq!(policy("/ac.png"), default, "content: url() of a sheet without a header: {seen:?}");
-    assert_eq!(policy("/imp.css"), default, "the import, sent under its parent's policy: {seen:?}");
+    // (The import REQUEST is the importing sheet's, under its own response policy, else the document's: none named
+    // here. Chrome sends an `@import` of a headerless sheet under the document's policy; the default
+    // is for the sheet's `url()`s only.)
+    assert_eq!(policy("/imp.css"), Some(None), "the import of a sheet without a header: the document's policy: {seen:?}");
+    assert_eq!(policy("/impc.css"), Some(Some("origin".to_owned())), "the import of a sheet with a header: its policy: {seen:?}");
+    assert_eq!(policy("/cc.png"), none, "the url() of that import, which has its own header: {seen:?}");
     assert_eq!(policy("/m.png"), default, "an imported sheet without a header: {seen:?}");
     assert_eq!(policy("/b.png"), none, "a sheet with a Referrer-Policy: {seen:?}");
     assert_eq!(policy("/bc.png"), none, "its content: url(): {seen:?}");

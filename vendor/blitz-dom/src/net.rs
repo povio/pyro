@@ -58,26 +58,30 @@ pub fn is_cors_request(request: &Request) -> bool {
 /// pyro: each parsed style sheet's `Referrer-Policy` (its response's), by the identity of the URL
 /// data it was parsed with (the object, held here, never its URL): a `url()` written in that sheet
 /// names it as its referrer, which finds its policy ([`url_fetch_options`]).
-pub type SheetPolicies = Arc<std::sync::Mutex<std::collections::HashMap<usize, (ServoArc<Url>, String)>>>;
+///
+/// pyro: an entry is an EXTERNAL sheet (inline CSS has none); its value is the response's own
+/// `Referrer-Policy` (`None`: it came without one).
+pub type SheetPolicies = Arc<std::sync::Mutex<std::collections::HashMap<usize, (ServoArc<Url>, Option<String>)>>>;
 
-/// pyro: the policy of an external style sheet whose response has no `Referrer-Policy`: the
-/// default, never the embedding document's (the sheet's own policy container, CSS Values 5
-/// § 4.5.4; Chrome sends a `url()` of such a sheet its origin only across origins whatever
-/// the document's policy says).
+/// pyro: the policy of an external style sheet's own `url()` requests (background, content,
+/// `@font-face`) when its response has no `Referrer-Policy`: the default, never the embedding
+/// document's (the sheet's own policy container; Chrome sends such a `url()` the sheet's origin
+/// across origins whatever the document's policy says). NOT the policy of the sheet's `@import`
+/// requests: an import is a request of the importing sheet's client and goes under its
+/// response's policy if it has one, else the document's (Chrome, measured).
 const SHEET_DEFAULT_POLICY: &str = "strict-origin-when-cross-origin";
 
-/// pyro: records `policy` as the policy of the external sheet parsed with `url_data`: its
-/// response's, else the default ([`SHEET_DEFAULT_POLICY`]). Inline CSS is recorded nowhere: its
-/// `url()`s keep the document's policy.
+/// pyro: records the external sheet parsed with `url_data` and its response's own `policy`
+/// (`None`: none). Inline CSS is recorded nowhere: its `url()`s keep the document's policy.
 pub(crate) fn record_sheet_policy(policies: &SheetPolicies, url_data: &ServoArc<Url>, policy: Option<String>) {
-    let policy = policy.unwrap_or_else(|| SHEET_DEFAULT_POLICY.to_owned());
     if let Ok(mut map) = policies.lock() {
         map.insert((&**url_data as *const Url) as usize, (url_data.clone(), policy));
     }
 }
 
-/// pyro: the policy of the sheet whose URL data is `url_data` (by identity).
-fn sheet_policy(policies: &SheetPolicies, url_data: &ServoArc<Url>) -> Option<String> {
+/// pyro: the record of the sheet whose URL data is `url_data` (by identity): `None` for a sheet
+/// that is not a recorded external one, else its response's own policy (`Some(None)`: none).
+fn sheet_policy(policies: &SheetPolicies, url_data: &ServoArc<Url>) -> Option<Option<String>> {
     let map = policies.lock().ok()?;
     map.get(&((&**url_data as *const Url) as usize))
         .filter(|(held, _)| ServoArc::ptr_eq(held, url_data))
@@ -111,6 +115,25 @@ pub fn url_fetch_options(
     inline: Option<&InlineUrls>,
     policies: Option<&SheetPolicies>,
 ) -> blitz_traits::net::FetchOptions {
+    fetch_options(modifiers, inline, policies, false)
+}
+
+/// pyro: [`url_fetch_options`] for an `@import` request: under the importing sheet's own
+/// response policy, else the document's (never the default that applies to the sheet's `url()`s).
+pub(crate) fn import_fetch_options(
+    modifiers: Option<&style::url::RequestUrlModifiers>,
+    inline: Option<&InlineUrls>,
+    policies: Option<&SheetPolicies>,
+) -> blitz_traits::net::FetchOptions {
+    fetch_options(modifiers, inline, policies, true)
+}
+
+fn fetch_options(
+    modifiers: Option<&style::url::RequestUrlModifiers>,
+    inline: Option<&InlineUrls>,
+    policies: Option<&SheetPolicies>,
+    import: bool,
+) -> blitz_traits::net::FetchOptions {
     use blitz_traits::net::{CorsCredentials, FetchOptions};
     use style::url::CrossOriginModifier;
     let Some(modifiers) = modifiers else { return FetchOptions::default() };
@@ -123,7 +146,10 @@ pub fn url_fetch_options(
         integrity: modifiers.integrity.clone(),
         referrer_policy: modifiers.referrer_policy.map(|policy| policy.as_str().to_owned()).or_else(|| {
             let sheet = modifiers.referrer.as_ref()?;
-            sheet_policy(policies?, sheet)
+            match sheet_policy(policies?, sheet)? {
+                Some(header) => Some(header),
+                None => (!import).then(|| SHEET_DEFAULT_POLICY.to_owned()),
+            }
         }),
         referrer: modifiers
             .referrer
@@ -437,7 +463,7 @@ impl ServoStylesheetLoader for StylesheetLoader {
         // pyro: as the page sends it (its parent sheet as referrer, unless the document's own CSS),
         // so it is the same request, with the same key, as the page's own fetch of it.
         let modifiers = import.url.modifiers().map(|m| &**m);
-        request.options = url_fetch_options(modifiers, self.inline.as_ref(), Some(&self.policies))
+        request.options = import_fetch_options(modifiers, self.inline.as_ref(), Some(&self.policies))
             .for_destination(blitz_traits::net::Destination::Style);
         // pyro: a frame document's import (nested ones too) is its frame's request.
         if !request.options.is_default() {
