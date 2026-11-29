@@ -549,6 +549,7 @@ pub(crate) fn shift_from_parent(
         (AlignmentBaseline::TextTop, _) | (AlignmentBaseline::TextOver, None) => parent.ascent - over,
         (AlignmentBaseline::TextBottom, _) | (AlignmentBaseline::TextUnder, None) => under - parent.descent,
         (AlignmentBaseline::Middle, _) => parent.x_height / 2. - (over - under) / 2.,
+        (AlignmentBaseline::BaselineMiddle, _) => -(over - under) / 2.,
         // pyro: the x-middle baseline is halfway between the alphabetic baseline and the
         // x-height (the font's `BASE` alphabetic baseline need not be its glyph origin); a box's
         // is synthesized at its middle (WPT css-inline `alignment-baseline-horizontal-002/003`).

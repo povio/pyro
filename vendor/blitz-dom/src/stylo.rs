@@ -2614,9 +2614,12 @@ impl Node {
                 }
             }
 
-            // pyro: `align` on embedded content and images (HTML § 15.4.3) maps "top",
-            // "absmiddle", "abscenter" and "absbottom", ASCII case-insensitively, to
-            // `vertical-align` (top, middle, bottom), pushed as its three longhands.
+            // pyro: `align` on embedded content and images (HTML § 15.4.3) maps "left" and "right"
+            // to `float`, and "top", "absmiddle", "abscenter", "absbottom", "texttop", "middle" and
+            // "center" (ASCII case-insensitively) to `vertical-align` (top, middle, bottom,
+            // text-top, and the box's middle on the baseline), pushed as its three longhands;
+            // "baseline" and "bottom" are the initial `baseline` (Chromium's computed style for
+            // each, read on a headless Chrome).
             if *name == local_name!("align")
                 && elem.name.ns == ns!(html)
                 && (matches!(
@@ -2632,9 +2635,18 @@ impl Node {
                     Some((AlignmentBaseline::VerticalAlignMiddle, BaselineShift::zero()))
                 } else if value.eq_ignore_ascii_case("absbottom") {
                     Some((AlignmentBaseline::Baseline, BaselineShift::Keyword(BaselineShiftKeyword::Bottom)))
+                } else if value.eq_ignore_ascii_case("texttop") {
+                    Some((AlignmentBaseline::VerticalAlignTextTop, BaselineShift::zero()))
+                } else if value.eq_ignore_ascii_case("middle") || value.eq_ignore_ascii_case("center") {
+                    Some((AlignmentBaseline::WebkitBaselineMiddle, BaselineShift::zero()))
                 } else {
                     None
                 };
+                if value.eq_ignore_ascii_case("left") {
+                    push_style(PropertyDeclaration::Float(style::values::specified::box_::Float::Left));
+                } else if value.eq_ignore_ascii_case("right") {
+                    push_style(PropertyDeclaration::Float(style::values::specified::box_::Float::Right));
+                }
                 if let Some((alignment_baseline, baseline_shift)) = longhands {
                     push_style(PropertyDeclaration::BaselineSource(BaselineSource::Auto));
                     push_style(PropertyDeclaration::AlignmentBaseline(alignment_baseline));
