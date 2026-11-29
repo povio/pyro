@@ -350,6 +350,8 @@
   // Only proxies issued by windowProxy have a native, access-checked target.
   // The weak keys do not retain closed windows.
   let popupWindowTargets;
+  // The WindowProxies of other origins this realm made (`crossOriginWindow`), for `isCrossOriginWindow`.
+  let crossOriginWindows;
   // Values module scripts' evaluations threw (their [[EvaluationError]]), as
   // the embedder reported them (realm.rs `note_module_evaluation_error`).
   let moduleEvaluationErrors;
@@ -1071,7 +1073,13 @@
         isExtensible() { return true; },
         preventExtensions() { return false; },
       });
+      if (!crossOriginWindows) crossOriginWindows = new WeakMapC();
+      apply(wmSet, crossOriginWindows, [proxy, true]);
       return proxy;
+    },
+    // Whether `value` is a cross-origin WindowProxy made by `crossOriginWindow` in this realm.
+    isCrossOriginWindow(value) {
+      return !!crossOriginWindows && apply(wmHas, crossOriginWindows, [value]);
     },
     // The SyntaxError `JSON.parse(text)` throws for a JSON module's text, located at the module
     // (`sourceURL`: where HTML "report an exception" takes the filename from), or undefined.

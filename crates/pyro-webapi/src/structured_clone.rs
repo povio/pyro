@@ -229,8 +229,20 @@ fn clone_in_receiver_realm<'s>(
     options: pyro_js::Value<'s>,
 ) -> JsResult<pyro_js::Value<'s>> {
     let Some(object) = receiver.as_object() else { return Ok(s.undefined()) };
-    let Some(realm) = s.object_realm(object).filter(|r| r.id() != s.realm_id()) else { return Ok(s.undefined()) };
+    // The common call, on the function's own window: no work.
+    if receiver.strict_equals(s.global().value()) {
+        return Ok(s.undefined());
+    }
+    let Some(realm) = s.object_realm(object) else { return Ok(s.undefined()) };
     let target = realm.scope()?;
+    // A WindowProxy of another origin is no window this one may clone for (the proxy lives in the caller's
+    // realm, so the checks below would not see another realm in it): SecurityError before any work.
+    if target.is_cross_origin_window(object) {
+        return Err(JsError::dom("SecurityError", "Blocked a frame from accessing a cross-origin frame."));
+    }
+    if realm.id() == s.realm_id() {
+        return Ok(s.undefined());
+    }
     if !receiver.strict_equals(target.global().value()) {
         return Ok(s.undefined());
     }

@@ -1788,6 +1788,13 @@ impl<'s> Scope<'s> {
         Ok(get.call(None, &[self.rehome_object(object).value()])?.as_object())
     }
 
+    /// Whether `object` is a cross-origin WindowProxy made by [`Scope::cross_origin_window`] in this
+    /// realm. Runs no author script (a Proxy of the helpers' own is only looked up in a WeakMap).
+    pub fn is_cross_origin_window(&self, object: Object<'_>) -> bool {
+        let Ok(is) = self.realm.cached_helper(self, "isCrossOriginWindow") else { return false };
+        is.call(None, &[self.rehome_object(object).value()]).ok().is_some_and(|v| v.to_bool())
+    }
+
     /// Whether this JavaScriptCore runs a module script in HTML's two steps
     /// ([`Scope::load_module_graph`], [`Scope::link_and_evaluate_module`];
     /// patch 0037).
