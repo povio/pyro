@@ -376,6 +376,13 @@ thread_local! {
     static LIVE_OUTBOUND: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// For a browser thread about to serve another client ([`crate::thread_state::reset_thread`]): every old state
+/// handed over by a document of the pages that are gone must be gone too (each is dropped with the document it was
+/// for, or after its 4 s expiry). Names the static while one is still alive.
+pub(crate) fn thread_leftover() -> Option<&'static str> {
+    (LIVE_OUTBOUND.with(std::cell::Cell::get) != 0).then_some("view_transition::LIVE_OUTBOUND")
+}
+
 struct LiveOutbound;
 
 impl LiveOutbound {
