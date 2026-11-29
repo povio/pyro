@@ -1900,6 +1900,15 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             None,
             None,
         );
+        // pyro: a clipping box (`overflow: clip`) of a container's run of columns, painted whole in
+        // each column it is in, clips its content to that column's range too: what lies above
+        // the column's start belongs to the box's earlier fragment and is not shown (css-break-3
+        // § 5: each fragment of the box clips its own overflow; Chromium; WPT css-break
+        // `overflow-clip-000`).
+        let wrapper_content_clip = wrapper_clip.filter(|_| should_clip);
+        if let Some((_, _, _, transform, rect)) = wrapper_content_clip {
+            scene.push_clip_layer(Fill::NonZero, transform, &rect);
+        }
         if shared_background {
             if content_layer {
                 cx.draw_background_inside_overflow(scene, &own_clip);
@@ -2023,6 +2032,9 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         }
         if !node.is_root_element() && let Some(root) = self.dom.transition_paint.as_deref().and_then(|state| state.roots.get(&node.id)) {
             self.render_element(scene, *root, cx.transform, child_clip_rect);
+        }
+        if wrapper_content_clip.is_some() {
+            scene.pop_layer();
         }
         self.layer_manager.maybe_pop_layer(scene, content_layer);
         self.clip_escapes_of.set(outer_escapes);
