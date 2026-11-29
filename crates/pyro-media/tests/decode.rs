@@ -276,3 +276,27 @@ fn packet_av1_capability_matches_supported_sdr_colorimetry() {
         assert!(PacketConfig::parse(codec, None).is_none(), "{codec}");
     }
 }
+
+/// WebCodecs (and Chrome) treat a picture that follows a recovery point SEI as a random access point: decoding
+/// may start there although it is no IDR picture (WPT webcodecs/videoDecoder-h264-sei; the fixture is that file's
+/// sixth access unit: SPS, PPS, the recovery point SEI, three non-IDR slices, 320x240). OpenH264 alone refuses it
+/// (dsRefLost); the same picture without the SEI is still an error, so real reference loss is reported as before.
+#[cfg(feature = "h264")]
+#[test]
+fn packet_h264_starts_at_a_recovery_point_but_not_at_a_plain_non_idr_picture() {
+    let unit = fixture("h264-recovery-point.annexb");
+    let packets = video::PacketConfig::parse("avc1.64000b", None).unwrap();
+    assert!(packets.is_key(&unit));
+    let mut decoder = packets.decoder().unwrap();
+    let mut frames = decoder.decode(&unit, 7).expect("a recovery point starts decoding");
+    frames.extend(decoder.flush().expect("flush"));
+    assert_eq!(frames.iter().map(|f| f.tag).collect::<Vec<_>>(), vec![7]);
+    assert_eq!((frames[0].width, frames[0].height), (320, 240));
+
+    // The same access unit with its SEI NAL unit (06 06 01 c4 80) cut out is no random access point.
+    let at = unit.windows(8).position(|w| w == [0, 0, 1, 0x06, 0x06, 0x01, 0xc4, 0x80]).expect("the SEI NAL unit");
+    let mut plain = unit[..at].to_vec();
+    plain.extend_from_slice(&unit[at + 8..]);
+    assert!(!packets.is_key(&plain));
+    assert!(packets.decoder().unwrap().decode(&plain, 8).is_err(), "no recovery point: nothing to start from");
+}
