@@ -1034,36 +1034,83 @@ impl FrameHost {
             if !shield.set_global_chain(face, object_proto)? {
                 return Err(JsError::Unsupported(&"a shielded WindowProxy (JSGlobalContextSetNamedPropertiesChain)"));
             }
-            // An assignment never reaches the stand-in (the global takes it as an own property), so what a
-            // cross-origin window lets script set is an own accessor of the global: `location`, which
-            // navigates the frame. Nothing else can be added to the global, then: it takes no new property.
-            let (host_get, host_set) = (Rc::downgrade(self), Rc::downgrade(self));
-            let (key_get, key_set) = (kept.key.clone(), kept.key.clone());
-            let getter = scope.function("location", move |s, _, _| {
-                let host = host_get.upgrade().ok_or(JsError::ContextDestroyed)?;
-                let data = shield_data(&host, child, &key_get);
-                data.source_of(&host).map_err(|()| JsError::dom("SecurityError", "Blocked cross-origin frame access"))?;
-                cross_location(s, &data, &host)
-            })?;
-            let setter = scope.function("location", move |s, _, a| {
-                let host = host_set.upgrade().ok_or(JsError::ContextDestroyed)?;
-                let data = shield_data(&host, child, &key_set);
-                data.source_of(&host).map_err(|()| JsError::dom("SecurityError", "Blocked cross-origin frame write"))?;
-                let location = cross_location(s, &data, &host)?;
-                let location = s.unwrap::<CrossLocation>(location).ok_or(JsError::ContextDestroyed)?;
-                location.navigate(a.get(0), false)?;
-                Ok(s.undefined())
-            })?;
-            let descriptor = scope.object();
-            descriptor.set("get", getter.value())?;
-            descriptor.set("set", setter.value())?;
-            descriptor.set("enumerable", scope.boolean(false))?;
-            descriptor.set("configurable", scope.boolean(false))?;
+            // HTML CrossOriginProperties as own properties of the global: what [[GetOwnProperty]] and
+            // [[OwnPropertyKeys]] report of a cross-origin Window, the same functions on every read. (An
+            // assignment never reaches the stand-in, the global takes it as an own property: `location` is
+            // what a cross-origin window lets script set, as an own accessor that navigates the frame.)
             let object = scope.global().get("Object")?.as_object().ok_or(JsError::ContextDestroyed)?;
             let define = object.get("defineProperty")?.as_object().ok_or(JsError::ContextDestroyed)?;
-            define.call(None, &[scope.global().value(), scope.string("location"), descriptor.value()])?;
-            let prevent = object.get("preventExtensions")?.as_object().ok_or(JsError::ContextDestroyed)?;
-            prevent.call(None, &[scope.global().value()])?;
+            let weak = Rc::downgrade(self);
+            let read = |name: &'static str| {
+                let (weak, key) = (weak.clone(), kept.key.clone());
+                scope.function(name, move |s, _, _| {
+                    let host = weak.upgrade().ok_or(JsError::ContextDestroyed)?;
+                    let data = shield_data(&host, child, &key);
+                    Ok(answer_in_reader(s, |reader| cross_window_named(reader, &data, name))?.unwrap_or_else(|| s.undefined()))
+                })
+            };
+            for (name, length) in [("close", 0.0), ("focus", 0.0), ("blur", 0.0), ("postMessage", 1.0)] {
+                let (weak, key) = (weak.clone(), kept.key.clone());
+                let method = scope.function(name, move |s, _, args| {
+                    let host = weak.upgrade().ok_or(JsError::ContextDestroyed)?;
+                    let data = shield_data(&host, child, &key);
+                    let args: Vec<_> = args.iter().collect();
+                    // The reader's own function, called in the reader's realm (so that it is the reader that
+                    // sends, whatever realm the call came through).
+                    let result = answer_in_reader(s, |reader| {
+                        let function =
+                            cross_window_named(reader, &data, name)?.and_then(|f| f.as_object()).ok_or(JsError::ContextDestroyed)?;
+                        function.call(None, &args).map(Some)
+                    })?;
+                    Ok(result.unwrap_or_else(|| s.undefined()))
+                })?;
+                let length_descriptor = scope.object();
+                length_descriptor.set("value", scope.number(length))?;
+                length_descriptor.set("configurable", scope.boolean(true))?;
+                define.call(None, &[method.value(), scope.string("length"), length_descriptor.value()])?;
+                let descriptor = scope.object();
+                descriptor.set("value", method.value())?;
+                descriptor.set("writable", scope.boolean(false))?;
+                descriptor.set("enumerable", scope.boolean(false))?;
+                descriptor.set("configurable", scope.boolean(true))?;
+                define.call(None, &[scope.global().value(), scope.string(name), descriptor.value()])?;
+            }
+            for name in ["window", "self", "frames", "length", "top", "opener", "parent", "closed", "location"] {
+                let descriptor = scope.object();
+                descriptor.set("get", read(name)?.value())?;
+                if name == "location" {
+                    let (weak, key) = (weak.clone(), kept.key.clone());
+                    let setter = scope.function("location", move |s, _, a| {
+                        let host = weak.upgrade().ok_or(JsError::ContextDestroyed)?;
+                        let data = shield_data(&host, child, &key);
+                        data.source_of(&host).map_err(|()| JsError::dom("SecurityError", "Blocked cross-origin frame write"))?;
+                        let location = cross_location(s, &data, &host)?;
+                        let location = s.unwrap::<CrossLocation>(location).ok_or(JsError::ContextDestroyed)?;
+                        location.navigate(a.get(0), false)?;
+                        Ok(s.undefined())
+                    })?;
+                    descriptor.set("set", setter.value())?;
+                }
+                descriptor.set("enumerable", scope.boolean(false))?;
+                descriptor.set("configurable", scope.boolean(true))?;
+                define.call(None, &[scope.global().value(), scope.string(name), descriptor.value()])?;
+            }
+            // Nothing else of the realm's own builtins is the window's to show: they go, so that a name the
+            // global does not have is the stand-in's to refuse (the three that cannot be deleted are values).
+            let keep: Vec<_> = [
+                "window", "self", "frames", "length", "top", "opener", "parent", "closed", "location", "close", "focus", "blur",
+                "postMessage",
+            ]
+            .iter()
+            .map(|name| scope.string(name))
+            .collect();
+            let keep = scope.array(&keep)?;
+            let sweep = scope.eval(
+                "(function (keep) { for (const k of Object.getOwnPropertyNames(globalThis)) { if (!keep.includes(k)) { try { delete globalThis[k]; } catch (e) {} } } })",
+                Some("shield.js"),
+                1,
+            )?;
+            sweep.as_object().ok_or(JsError::ContextDestroyed)?.call(None, &[keep.value()])?;
         }
         if !shield.adopt_global_proxy(&kept.proxy)? {
             return Err(JsError::ContextDestroyed);
@@ -2327,6 +2374,11 @@ impl FrameHost {
 
     /// The child window of frame `parent` with index `key` (`"0"`) or with
     /// the target name `key`, as `foreign_window` gives it; `None` for none.
+    /// The child window of `parent` whose target name is `name`, if there is one.
+    fn named_child(&self, parent: FrameKey, name: &str) -> Option<FrameKey> {
+        self.child_keys(parent).into_iter().find(|c| self.frame(*c).is_some_and(|f| f.name == name))
+    }
+
     pub(crate) fn foreign_child<'s>(
         self: &Rc<Self>,
         s: &pyro_js::Scope<'s>,
@@ -2608,7 +2660,13 @@ impl pyro_js::JsClass for CrossLocation {
     fn define(def: &mut pyro_js::ClassDef<Self>) {
         def.not_exposed();
         // Every name goes through here (no prototype reads cross-origin).
+        // HTML: a cross-origin Location keeps its prototype and takes no new property (patch 0043).
+        def.immutable_prototype();
         def.named(true, |s, d, name| {
+            // `then` reads undefined, so that a cross-origin location can resolve a promise.
+            if name == "then" {
+                return Ok(Some(s.undefined()));
+            }
             if name != "replace" {
                 return Err(JsError::dom(
                     "SecurityError",
@@ -2701,7 +2759,11 @@ fn cross_window_named<'s>(s: &pyro_js::Scope<'s>, w: &CrossWindowData, name: &st
         };
         let value = match (name, source) {
             // `then` reads undefined, so that a cross-origin window can resolve a promise.
-            ("then", _) if w.holder.is_some() => s.undefined(),
+            // (HTML CrossOriginGetOwnPropertyHelper: unless a child window is named `then`.)
+            ("then", _) if w.holder.is_some() => match host.named_child(w.target, "then") {
+                Some(child) => host.window_value(s, source.ok_or(JsError::ContextDestroyed)?, child)?,
+                None => s.undefined(),
+            },
             ("window" | "self" | "frames", None) if w.foreign => {
                 let Some((from, key)) = w.from.as_ref().and_then(|(h, k)| Some((h.upgrade()?, *k))) else {
                     return Err(JsError::ContextDestroyed);
