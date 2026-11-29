@@ -223,6 +223,18 @@ pub fn timeline_ranges(
     }
 }
 
+/// [`timeline_ranges`] of a CSS `scroll(nearest <axis>)` timeline of `target` (an element, or the
+/// box of its `::before`/`::after`) as script reads it: the scroll container it resolves to now
+/// (`block` and `inline` in the writing mode of the nearest scroll container; one that does not
+/// scroll along the axis is passed over), so that a style change moves the timeline's source as it
+/// moves the animation's.
+pub fn nearest_timeline_ranges(doc: &BaseDocument, target: NodeId, axis: ScrollAxis) -> Option<TimelineRanges> {
+    let n = doc.get_node(target)?;
+    let (source, vertical) = scroller_on_axis(doc, n, axis);
+    let scroll = scroll_of(doc, source, vertical)?;
+    Some(TimelineRanges { offset: scroll.offset, start: 0.0, end: scroll.max, source, contain: (0.0, scroll.max), subject_size: 0.0 })
+}
+
 /// Whether the animation at `index` of `style` is driven by a scroll or view progress timeline.
 pub fn timeline_driven(style: &ComputedValues, index: usize) -> bool {
     let ui = style.get_ui();
@@ -803,7 +815,12 @@ fn scroll_of(doc: &BaseDocument, source: Option<NodeId>, vertical: bool) -> Opti
             let offset = if reversed { -offset } else { offset };
             // (The document's scroll size, leftward overflow counted where it scrolls from the
             // right: as `scrollWidth`.)
-            let (dw, dh) = doc.document_scroll_size((w as f64 / scale, h as f64 / scale));
+            // (At least the scrollport, less its classic scrollbars: with the gutters counted in the
+            // viewport a document that fits would have a scroll range of the gutter's size.)
+            let (dw, dh) = doc.document_scroll_size((
+                (w as f64 / scale - (g.left + g.right) as f64).max(0.0),
+                (h as f64 / scale - (g.top + g.bottom) as f64).max(0.0),
+            ));
             let size = if vertical { dh } else { dw }.max(if vertical { root.scroll_height() } else { root.scroll_width() } as f64);
             Some(Scroll { offset, max: (size - port).max(0.0), port })
         }

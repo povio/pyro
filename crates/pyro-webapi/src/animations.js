@@ -792,7 +792,7 @@
   function stateOf(st) {
     const [[sk, sv], [ek, ev]] = st.inset;
     if (st.subject === null && st.source === null) return null;
-    return timelineState(st.subject === null ? st.source : null, st.subject, AXES.indexOf(st.engineAxis || st.axis), sk, sv, ek, ev, st.subjectPseudo || 0);
+    return timelineState(st.subject === null ? st.source : null, st.subject, AXES.indexOf(st.axis) + (st.nearest ? 4 : 0), sk, sv, ek, ev, st.subjectPseudo || 0);
   }
   // ----- animation ranges (rangeStart / rangeEnd) -------------------------
 
@@ -902,9 +902,10 @@
     }
     get source() {
       const st = brand(timelines, this, 'a ScrollTimeline');
-      if (st.subject !== null) {
+      if (st.subject !== null || st.nearest) {
         const state = stateOf(st);
-        return state ? (state[3] === null ? scrollingElement() : state[3]) : null;
+        // (A CSS `scroll(nearest)` timeline without a layout yet: the viewport's.)
+        return state ? (state[3] === null ? scrollingElement() : state[3]) : (st.nearest ? scrollingElement() : null);
       }
       return st.source;
     }
@@ -1646,7 +1647,7 @@
     const t = timingOn(e);
     const tst = a.timeline !== null ? timelines.get(a.timeline) : null;
     const scrollRef = tst && tst.scroll
-      ? [tst.subject === null ? tst.source : null, tst.subject, AXES.indexOf(tst.engineAxis || tst.axis), tst.inset[0][0], tst.inset[0][1], tst.inset[1][0], tst.inset[1][1], tst.subject === null && tst.source === null ? 1 : 0, tst.subjectPseudo || 0]
+      ? [tst.subject === null ? tst.source : null, tst.subject, AXES.indexOf(tst.axis) + (tst.nearest ? 4 : 0), tst.inset[0][0], tst.inset[0][1], tst.inset[1][0], tst.inset[1][1], tst.subject === null && tst.source === null ? 1 : 0, tst.subjectPseudo || 0]
       : null;
     // A CSS animation's or transition's own effect has no keyframes (the
     // engine's are the CSS ones); one script gave it has.
@@ -2146,52 +2147,6 @@
     return cs.transform !== 'none' || cs.perspective !== 'none' || cs.filter !== 'none' || /layout|paint|strict|content/.test(cs.contain) ||
       /transform|perspective|filter/.test(cs.willChange);
   };
-  // (A pseudo-element's nearest scroll container may be its originating element: `self`.)
-  // The nearest scroll container above `el` (any axis), or null for the viewport.
-  function nextScroller(el, includeSelf) {
-    // An absolutely positioned box moves with its containing block's scroll containers, not with
-    // the ones it sits inside in the tree.
-    const position = computedStyle(el).position;
-    if (!includeSelf && (position === 'absolute' || position === 'fixed')) {
-      let cb = el.parentElement;
-      while (cb !== null && cb !== document.documentElement && !containsPositioned(computedStyle(cb), position)) cb = cb.parentElement;
-      el = cb;
-      includeSelf = true;
-      if (el === null || el === document.documentElement) return null;
-    }
-    for (let p = includeSelf ? el : el.parentElement; p !== null; p = p.parentElement) {
-      if (p === document.documentElement || p === document.body) break;
-      if (isScrollContainer(p)) return p;
-    }
-    return null;
-  }
-  // Whether the viewport's writing mode is horizontal: the root's, or its `<body>`'s where that
-  // propagates (not when either has containment: the engine's `root_layout_wm`).
-  function viewportHorizontal() {
-    const root = document.documentElement;
-    const rootStyle = computedStyle(root);
-    let mode = rootStyle.writingMode;
-    const body = document.body;
-    if (rootStyle.contain === 'none' && body && body.parentElement === root) {
-      const bodyStyle = computedStyle(body);
-      if (bodyStyle.contain === 'none') mode = bodyStyle.writingMode;
-    }
-    return /^horizontal/.test(mode);
-  }
-  const scrollsAlong = (el, vertical) => /^(auto|scroll|hidden)$/.test(vertical ? computedStyle(el).overflowY : computedStyle(el).overflowX);
-  const physicalAxis = (axis, horizontal) => axis === 'x' || axis === 'y' ? axis : ((axis === 'block') === horizontal ? 'y' : 'x');
-  // `scroll(nearest <axis>)`: `block` and `inline` are in the writing mode of the nearest scroll
-  // container (the viewport's when none), and a container that does not scroll along that axis is
-  // passed over (Scroll-driven Animations 1 § 2.1.1; the engine's `scroller_on_axis`). Gives the
-  // source and the physical axis (`x` or `y`).
-  function nearestScroller(el, includeSelf, axis) {
-    const first = nextScroller(el, includeSelf);
-    const physical = physicalAxis(axis, first ? /^horizontal/.test(computedStyle(first).writingMode) : viewportHorizontal());
-    for (let p = first; p !== null; p = nextScroller(p, false)) {
-      if (scrollsAlong(p, physical === 'y')) return { source: p, axis: physical };
-    }
-    return { source: scrollingElement(), axis: physical };
-  }
   function cssTimeline(text, target, pseudo) {
     const t = String(text).trim();
     const axisIn = s => (/\b(inline|x|y)\b/.exec(s) || ['block'])[0];
@@ -2199,13 +2154,15 @@
     if (m) {
       const args = m[1];
       const axis = axisIn(args);
-      let found;
-      if (/\bself\b/.test(args)) found = { source: target, axis: physicalAxis(axis, /^horizontal/.test(computedStyle(target).writingMode)) };
-      else if (/\broot\b/.test(args)) found = { source: scrollingElement(), axis: physicalAxis(axis, viewportHorizontal()) };
-      else found = nearestScroller(target, pseudo !== null && pseudo !== undefined, axis);
-      const timeline = new ScrollTimeline({ source: found.source, axis });
-      // (The engine reads the axis the nearest scroll container's writing mode resolved.)
-      timelines.get(timeline).engineAxis = found.axis;
+      if (/\bself\b/.test(args)) return new ScrollTimeline({ source: target, axis });
+      if (/\broot\b/.test(args)) return new ScrollTimeline({ source: scrollingElement(), axis });
+      // `nearest`: the engine finds the scroll container (and so does again after a style change).
+      const timeline = new ScrollTimeline({ source: target, axis });
+      const st = timelines.get(timeline);
+      st.nearest = true;
+      // (A pseudo-element's: its box, 2 `::before`, 3 `::after`.)
+      const code = ({ '::before': 2, ':before': 2, '::after': 3, ':after': 3 })[pseudo];
+      if (code) st.subjectPseudo = code;
       return timeline;
     }
     m = /^view\((.*)\)$/.exec(t);

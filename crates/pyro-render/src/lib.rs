@@ -2704,7 +2704,10 @@ impl Renderer {
             (Some(id), 3) => Some(m.doc.get_node(id)?.after()?),
             (subject, _) => subject,
         };
-        let axis = match axis {
+        // (4 and up: the axis 0 to 3 of a CSS `scroll(nearest)` timeline, whose `source` is the element
+        // it belongs to and which finds its scroll container itself.)
+        let nearest = axis >= 4;
+        let axis = match axis % 4 {
             1 => ScrollAxis::Inline,
             2 => ScrollAxis::X,
             3 => ScrollAxis::Y,
@@ -2715,7 +2718,16 @@ impl Renderer {
             2 => InsetValue::Fraction(v),
             _ => InsetValue::Auto,
         });
-        let r = blitz_dom::scroll_timeline::timeline_ranges(&m.doc, source, subject, axis, inset)?;
+        let r = if nearest {
+            let target = match (source?, pseudo) {
+                (id, 2) => m.doc.get_node(id)?.before()?,
+                (id, 3) => m.doc.get_node(id)?.after()?,
+                (id, _) => id,
+            };
+            blitz_dom::scroll_timeline::nearest_timeline_ranges(&m.doc, target, axis)?
+        } else {
+            blitz_dom::scroll_timeline::timeline_ranges(&m.doc, source, subject, axis, inset)?
+        };
         let src = match r.source {
             Some(id) => Some(m.key_of(id)?),
             None => None,

@@ -8,7 +8,7 @@
 //! asked for. This module
 //! reads it from the same sheets: the `animation*` and `transition*`
 //! declarations of style rules (inside `@media` that matches, and inside
-//! `@supports`/`@layer`/`@container`/`@scope` as if they applied) and of
+//! `@layer`/`@container`/`@scope` as if they applied, `@supports` when its condition holds) and of
 //! `style` attributes, shorthands expanded, in cascade order (`!important`
 //! first, then inline, specificity, source order), plus the names of the
 //! `@keyframes` rules. None of these properties inherit.
@@ -1621,7 +1621,10 @@ fn rule_list(p: &mut Parser<'_>, src: &str, viewport: &Viewport, out: &mut Timin
         let _: Result<(), ParseError<()>> = p.parse_nested_block(|n| {
             match at.as_deref() {
                 Some("media") if crate::media::matches(prelude, viewport) => rule_list(n, src, viewport, out),
-                Some("supports" | "layer" | "container" | "scope") => rule_list(n, src, viewport, out),
+                // (`@supports` only when its condition holds: a `not (animation-timeline: --x)` block
+                // is not a rule of the page; the other conditional rules still count as applying.)
+                Some("supports") if crate::stylo::supports_condition(prelude) => rule_list(n, src, viewport, out),
+                Some("layer" | "container" | "scope") => rule_list(n, src, viewport, out),
                 // pyro: only the names `@starting-style` defines count here (`@keyframes` inside it are
                 // the document's, css-transitions-2 § 3.2); its style rules are the starting style's
                 // alone, not the element's own rules.
