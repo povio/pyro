@@ -308,6 +308,7 @@ self.addEventListener('fetch', (e) => {
   // Documents the worker answers navigations with.
   const doc = '<!doctype html><script>parent.postMessage(["doc", location.href], "*")</script>';
   if (u.pathname === '/nav-cors') return e.respondWith(realFetch(remote.replace('/real', '/cors-doc'), { mode: 'cors' }));
+  if (u.pathname === '/nav-cors-ancestors') return e.respondWith(realFetch(remote.replace('/real', '/cors-doc-ancestors'), { mode: 'cors' }));
   if (u.pathname === '/nav-cors-denied') return e.respondWith(realFetch(remote.replace('/real', '/cors-doc-denied'), { mode: 'cors' }));
   if (u.pathname === '/nav-same') return e.respondWith(realFetch('/doc-href'));
   if (u.pathname === '/nav-redirected') return e.respondWith(realFetch('/redirect-me', { redirect: 'follow' }));
@@ -557,13 +558,23 @@ impl Server {
                             ("Access-Control-Allow-Origin", "*"),
                             ("X-Frame-Options", "DENY"),
                         ],
-                        b"<!doctype html><script>parent.postMessage(['doc', location.href], '*')</script>",
+                        b"<!doctype html><title>cors doc</title><script>parent.postMessage(['doc', location.href], '*')</script>",
+                    ),
+                    "/cors-doc-ancestors" => respond(
+                        &mut stream,
+                        "200 OK",
+                        &[
+                            ("Content-Type", "text/html"),
+                            ("Access-Control-Allow-Origin", "*"),
+                            ("Content-Security-Policy", "frame-ancestors 'none'"),
+                        ],
+                        b"<!doctype html><title>cors doc</title><script>parent.postMessage(['doc', location.href], '*')</script>",
                     ),
                     "/cors-doc" => respond(
                         &mut stream,
                         "200 OK",
                         &[("Content-Type", "text/html"), ("Access-Control-Allow-Origin", "*")],
-                        b"<!doctype html><script>parent.postMessage(['doc', location.href], '*')</script>",
+                        b"<!doctype html><title>cors doc</title><script>parent.postMessage(['doc', location.href], '*')</script>",
                     ),
                     "/victim-throw.js" => respond(&mut stream, "200 OK", &js, b"throw new Error('victim-secret-message');"),
                     "/partial" => respond(&mut stream, "206 Partial Content", &[("Content-Type", "text/plain"), ("Content-Range", "bytes 0-3/9")], b"part"),
@@ -2029,9 +2040,11 @@ fn a_service_worker_cannot_give_a_document_another_origin_by_forging_a_response_
 }
 
 /// A document a service worker answers a navigation with is at the request's URL whatever the
-/// response's URL list says (a genuine cors response of another origin included, as in Chrome; its
-/// framing policy is its internal response's: `X-Frame-Options: DENY` blocks the frame); a redirected
-/// response does not answer a navigation; an opaque redirect is followed by the navigation itself.
+/// response's URL list says (a genuine cors response of another origin included, as in Chrome); the
+/// framing policy it is judged by is its internal response's (`X-Frame-Options: DENY` and
+/// `frame-ancestors 'none'` stop the frame, as the victim sent them, though a cors response shows
+/// script neither); a redirected response does not answer a navigation; an opaque redirect is
+/// followed by the navigation itself. A top-level navigation so answered loads at the request's URL.
 #[test]
 fn a_service_worker_answers_a_navigation_at_the_requests_url() {
     let (server, mut thread) = setup();
@@ -2050,31 +2063,46 @@ fn a_service_worker_answers_a_navigation_at_the_requests_url() {
         ),
     );
     until(&mut thread, page, "globalThis.ready === true");
+    // Every frame is loaded (a blocked one commits an error document: its `load` fires too) and a
+    // message posted after them has come back: the documents' own messages were queued before it.
     eval(
         &thread,
         page,
-        "globalThis.msgs = [];
-         addEventListener('message', (e) => { if (Array.isArray(e.data) && e.data[0] === 'doc') globalThis.msgs.push(e.data[1]); });
-         for (const path of ['/nav-cors', '/nav-cors-denied', '/nav-redirected', '/forged-doc', '/nav-same', '/nav-oredirect', '/nav-cached']) {
-           const f = document.createElement('iframe'); f.src = path; document.body.append(f);
-         }
-         'ok'",
+        "globalThis.msgs = []; globalThis.settled = false;
+         addEventListener('message', (e) => {
+           if (e.data === 'sentinel') globalThis.settled = true;
+           else if (Array.isArray(e.data) && e.data[0] === 'doc') globalThis.msgs.push(e.data[1]);
+         });
+         const paths = ['/nav-cors', '/nav-cors-denied', '/nav-cors-ancestors', '/nav-redirected', '/forged-doc', '/nav-same', '/nav-oredirect', '/nav-cached'];
+         Promise.all(paths.map((path) => new Promise((resolve) => {
+           const f = document.createElement('iframe');
+           f.onload = resolve;
+           setTimeout(resolve, 4000); // a frame whose load never reports ends the wait, not the test
+           f.src = path;
+           document.body.append(f);
+         }))).then(() => postMessage('sentinel', '*')); 'ok'",
     );
-    // The five that answer: each a document of its own request's URL (an opaque redirect's is where it
-    // led), the cors one included (at the request's URL, so of this origin); the redirected one never
-    // loads a document.
-    until(&mut thread, page, "globalThis.msgs.length >= 5");
-    let mut got: Vec<String> = eval(&thread, page, "JSON.stringify(msgs.map((m) => new URL(m).pathname).sort())")
-        .trim_matches(|c| c == '[' || c == ']')
-        .split(',')
-        .map(|s| s.trim_matches('"').to_owned())
-        .collect();
-    got.sort();
-    assert_eq!(got, ["/doc-href", "/forged-doc", "/nav-cached", "/nav-cors", "/nav-same"]);
-    assert_eq!(eval(&thread, page, "msgs.every((m) => new URL(m).origin === location.origin)"), "true");
-    // A top-level navigation: the same.
-    eval(&thread, page, "location.href = '/nav-same'; 'ok'");
-    until(&mut thread, page, "location.pathname === '/nav-same' && document.readyState === 'complete'");
+    until(&mut thread, page, "globalThis.settled === true");
+    // Exactly these loaded a document, each at its own request's URL of this origin (an opaque
+    // redirect's where its `Location` led); the frames the internal response's framing policy
+    // denies and the redirected response's did not.
+    assert_eq!(
+        eval(&thread, page, "JSON.stringify(msgs.map((m) => { const u = new URL(m); return u.origin === location.origin ? u.pathname : u.href; }).sort())"),
+        r#"["/doc-href","/forged-doc","/nav-cached","/nav-cors","/nav-same"]"#
+    );
+    // A top-level navigation answered with a genuine cors response of another origin is the
+    // request's URL, of this origin: not the victim's (the document tells its title and origin).
+    eval(&thread, page, "location.href = '/nav-cors'; 'ok'");
+    until(&mut thread, page, "location.pathname === '/nav-cors' && document.readyState === 'complete'");
+    assert_eq!(
+        eval(&thread, page, &format!("document.title + '|' + (location.origin === '{}')", server.origin)),
+        "cors doc|true"
+    );
+    assert_eq!(eval(&thread, page, "document.URL.endsWith('/nav-cors')"), "true");
+    // The framing headers do not stop a top-level navigation.
+    eval(&thread, page, "location.href = '/nav-cors-denied'; 'ok'");
+    until(&mut thread, page, "location.pathname === '/nav-cors-denied' && document.readyState === 'complete'");
+    assert_eq!(eval(&thread, page, "document.title"), "cors doc");
 }
 
 /// A cross-origin script a worker relays keeps its tainting: its errors are muted whatever its URL
