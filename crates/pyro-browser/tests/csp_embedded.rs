@@ -498,3 +498,49 @@ fn every_redirect_hop_sends_the_required_policy_and_the_final_response_is_judged
     let blocked = children.iter().find(|f| f.url == ERROR_DOCUMENT_URL).expect("blocked frame");
     assert_eq!(blocked.origin, "null");
 }
+
+/// Whether an inline script written into frame `index` of the page in `realm` ran (the frame's document is
+/// same-origin with the page): its CSP list has no policy that blocks an un-nonced inline script when it did.
+fn inline_script_runs_in_frame(realm: &Realm, index: usize, marker: &str) -> bool {
+    eval(
+        realm,
+        &format!(
+            "(function(c){{var s=c.document.createElement('script');s.textContent='window.{marker}=1';\
+             c.document.body.appendChild(s);return typeof c.{marker}}})(frames[{index}])"
+        ),
+    ) == "number"
+}
+
+#[test]
+fn a_reloaded_about_blank_document_keeps_the_policies_it_had() {
+    let loader = Rc::new(StaticLoader::default());
+    loader.set_csp("http://site.test/", "script-src 'nonce-abc'");
+    let (mut t, page) = load(&loader, "<iframe></iframe>");
+    let realm = main_realm(&t, page);
+    // The initial about:blank document has its parent's policies.
+    assert!(!inline_script_runs_in_frame(&realm, 0, "before"));
+    // HTML "reload" navigates it to about:blank again: the new empty document has its policy container
+    // (WPT content-security-policy/inheritance/location-reload), not none.
+    eval(&realm, "frames[0].location.reload()");
+    settle(&mut t);
+    assert!(!inline_script_runs_in_frame(&realm, 0, "after"));
+}
+
+#[test]
+fn about_blank_has_the_policies_of_the_document_that_navigated_it() {
+    let loader = Rc::new(StaticLoader::default());
+    loader.set_csp("http://site.test/", "script-src 'nonce-abc'");
+    // A policy-free sibling document, which will navigate the empty frame.
+    loader.insert("http://site.test/b", "text/html", "<p>b</p>", Duration::ZERO);
+    let (mut t, page) = load(&loader, "<iframe src='http://site.test/b'></iframe><iframe></iframe>");
+    settle(&mut t);
+    let realm = main_realm(&t, page);
+    assert!(!inline_script_runs_in_frame(&realm, 1, "first"), "the empty frame starts with its parent's policy");
+    let b = child_frames(&t, page).into_iter().find(|f| f.url == "http://site.test/b").expect("the sibling frame");
+    let b_realm = t.browser.frame(page, &b.id).unwrap().main_realm().unwrap().clone();
+    // CSP3 § 4.2.1: a local-scheme document inherits the policies of its navigation INITIATOR (here the
+    // sibling, which has none), not of its parent.
+    eval(&b_realm, "parent.frames[1].location = 'about:blank'");
+    settle(&mut t);
+    assert!(inline_script_runs_in_frame(&realm, 1, "second"), "about:blank took the initiator's (empty) list");
+}

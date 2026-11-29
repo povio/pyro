@@ -3912,6 +3912,65 @@ impl Browser {
         creator
     }
 
+    /// The policies of frame `page`'s document, for the reload of it (`history`) that is about to replace
+    /// it, when it is a local-scheme document at `url` itself: its policy container is kept (HTML "determining
+    /// navigation params policy container": the history policy container, WPT inheritance/location-reload).
+    /// Read BEFORE the commit, which makes the new, empty document the frame's. `about:srcdoc` is reloaded
+    /// from its parent's.
+    pub(crate) fn reload_csp(&self, page: FrameKey, history: HistoryHandling, url: &str) -> Option<pyro_webapi::csp::InheritedCsp> {
+        if history != HistoryHandling::Reload || !is_local_scheme(url) || url.starts_with("about:srcdoc") {
+            return None;
+        }
+        let own = self.doc(page).filter(|d| d.main_frame.url == url).and_then(|d| d.main_frame.page_dom.clone());
+        own.map(|dom| pyro_webapi::csp::InheritedCsp::of(&dom))
+    }
+
+    /// The policies of the document that made the object a `blob:` `url` names (Chrome: "blob: always inherits
+    /// from creator", WPT inheritance-from-initiator?scheme=blob), which a document of that URL has: the
+    /// creator of any frame of the context, not the navigation's initiator or the new frame's parent.
+    /// `None` for another URL, a worker's blob or a revoked one (its navigation fails before it commits).
+    pub(crate) fn blob_creator_csp(&self, page: PageId, url: &str) -> Option<pyro_webapi::csp::InheritedCsp> {
+        if !url.starts_with("blob:") {
+            return None;
+        }
+        let creator = blob_creator(self, page, url).and_then(|(host, key)| host.page_dom(key))?;
+        Some(pyro_webapi::csp::InheritedCsp::of(&creator))
+    }
+
+    /// The policy container a local-scheme document gets when `opts` navigates frame `page` to `url`
+    /// (HTML "determining navigation params policy container", CSP3 § 4.2.1), in this order:
+    /// 1. a `javascript:` result's, set aside ([`Browser::local_scheme_csp`]);
+    /// 2. (a reload's own, [`Browser::reload_csp`], and a blob's creator's, [`Browser::blob_creator_csp`]:
+    ///    both taken before the commit by its callers);
+    /// 3. the navigation INITIATOR's (`NavigateOpts::initiator_csp`), not the parent's or the popup
+    ///    creator's: a window another one navigates to about:blank takes the navigator's policies
+    ///    (WPT window-open-local-after-network-scheme), a cross-origin frame navigated to about:blank
+    ///    never keeps its own policies;
+    /// 4. otherwise the parent's, or a popup's creator's ([`Browser::local_scheme_csp`]).
+    /// `None` for any other URL. A document that does not know its initiator falls to 4, which can
+    /// only be what it had before (never fewer policies than the embedder gives).
+    pub(crate) fn navigation_csp(&mut self, page: FrameKey, opts: &NavigateOpts, url: &str) -> Option<pyro_webapi::csp::InheritedCsp> {
+        if self.csp_inherit_next.as_ref().is_some_and(|(k, _)| *k == page) || !is_local_scheme(url) {
+            return self.local_scheme_csp(page, url);
+        }
+        // 3. The initiator's, for about:blank, a blob whose creator is gone and data:. A document
+        // starting a navigation of its own frame is its own initiator: the same as the fallback.
+        if !url.starts_with("about:srcdoc") {
+            if let Some(initiator) = &opts.initiator_csp {
+                return Some((**initiator).clone());
+            }
+            // A popup its opener (or another window) navigates by name: the embedder starts that
+            // navigation, the popup's ticket carries the navigator's container.
+            if page.child.is_none() {
+                let ticket = self.page(page.page).and_then(|p| p.frames.popup.borrow().clone());
+                if let Some(navigator) = ticket.and_then(|t| t.take_navigator_csp(url)) {
+                    return Some((*navigator).clone());
+                }
+            }
+        }
+        self.local_scheme_csp(page, url)
+    }
+
     /// The Document-Isolation-Policy of the document that creates a local-scheme document in frame `page`: its
     /// parent's, or in a popup's top-level frame its opener's (`None`: no creator).
     pub(crate) fn creator_isolation(&self, page: FrameKey) -> Option<u8> {
@@ -4063,6 +4122,12 @@ impl Browser {
                 inherited_sandbox = Some(flags);
                 kept_csp = Some(pyro_webapi::csp::InheritedCsp::of(&dom));
             }
+        }
+        // A reload of a local-scheme document keeps the policies it has (`Browser::reload_csp`), and a
+        // `blob:` document has its creator's (`Browser::blob_creator_csp`): both read now, while the
+        // documents are what they were (the commit below replaces the frame's, which may be the creator).
+        if kept_csp.is_none() && !bypass && unreachable.is_none() {
+            kept_csp = self.reload_csp(page, history, &resource.url).or_else(|| self.blob_creator_csp(page.page, &resource.url));
         }
         // A popup's top-level local-scheme document (its first about:blank navigation, `blob:`,
         // `data:`) has its creator's policy container, CSP `sandbox` included (WPT
@@ -4248,7 +4313,7 @@ impl Browser {
         // of its own adds to them ([`Browser::local_scheme_csp`]).
         let inherited = match kept_csp {
             Some(kept) => Some(kept),
-            None => self.local_scheme_csp(page, &resource.url),
+            None => self.navigation_csp(page, opts, &resource.url),
         };
         // The embedder policy of the document (HTML § 7.1.4): its response's, or for a local-scheme
         // document (`about:blank`, `srcdoc`, `blob:`, `data:`, a `javascript:` result) its
@@ -7017,7 +7082,7 @@ mod disposition_tests {
 }
 
 /// A local-scheme URL for CSP inheritance (CSP3 § 4.2.1): `blob:`, `data:`, about:blank, about:srcdoc.
-fn is_local_scheme(url: &str) -> bool {
+pub(crate) fn is_local_scheme(url: &str) -> bool {
     let bare = url.split(['?', '#']).next().unwrap_or(url);
     let scheme = bare.split(':').next().unwrap_or("").to_ascii_lowercase();
     matches!(scheme.as_str(), "blob" | "data") || bare.eq_ignore_ascii_case("about:blank") || bare.eq_ignore_ascii_case("about:srcdoc")
