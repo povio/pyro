@@ -2782,8 +2782,8 @@ impl Browser {
     /// A same-origin push, replace or traversal (no reload) away from a revealed document that opts
     /// in with `@view-transition` also starts the outbound view transition (css-view-transitions-2):
     /// the event carries it, and the old state it captured is returned for the new document.
-    /// (Merge note: the prerender lane's activation path, which lands separately, calls this too: it
-    /// passes `false, false` and drops the returned state.)
+    /// (The prerender activation path calls this too: it passes `false, true` (no transition) and
+    /// drops the returned state.)
     fn fire_page_swap(
         &mut self, frame: FrameKey, url: &str, history: HistoryHandling, origin: &str, cross_redirect: bool,
         vt_blocked: bool,

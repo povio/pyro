@@ -722,7 +722,9 @@ impl Browser {
         // navigation an ordinary one.
         let (id, p) = (self.prerenders.entries[at].id, self.prerenders.entries[at].page);
         let origin = self.page(p)?.main_frame.origin.clone();
-        self.fire_page_swap(page, &opts.url, history, &origin);
+        // (A prerender activation hands over no view transition state in this round: no cross-document
+        // transition for it, so the returned state is dropped.)
+        let _ = self.fire_page_swap(page, &opts.url, history, &origin, false, true);
         // (A script a listener removed takes its rule set, and so its prerender, away now.)
         self.drain_dom_resources(page);
         let at = self.prerenders.entries.iter().position(|e| e.id == id);
