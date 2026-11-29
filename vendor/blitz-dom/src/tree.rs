@@ -76,6 +76,9 @@ pub struct NodeTree {
     /// stamp of 0 is never current.
     geometry_generation: AtomicU64,
     pub(crate) anchor_clip_steps: AtomicU64,
+    /// pyro: a box of this tree has been hidden by `position-visibility` (or `anchors-valid`) or
+    /// queried a visibility anchor: until then `Node::hidden_by_anchor` has no ancestor to look at.
+    pub(crate) anchor_hiding: std::sync::atomic::AtomicBool,
     pub(crate) anchor_visibility: Mutex<(u64, HashMap<NodeId,bool>)>,
     pub(crate) anchor_offsets: Mutex<(u64, HashMap<NodeId,crate::Point<f64>>)>,
     /// Scroll offset of the viewport (the root element scrolls the viewport,
@@ -113,6 +116,7 @@ impl NodeTree {
             anchor_query_samples: Default::default(),
             geometry_generation: AtomicU64::new(1),
             anchor_clip_steps: AtomicU64::new(0),
+            anchor_hiding: std::sync::atomic::AtomicBool::new(false),
             anchor_visibility: Default::default(),
             anchor_offsets: Default::default(),
             viewport_scroll: crate::Point::ZERO,

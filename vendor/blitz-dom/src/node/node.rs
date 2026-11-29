@@ -2879,7 +2879,7 @@ impl Node {
             return None;
         }
         // pyro: nor is a box a line clamp discarded (`layout::line_clamp`): it is not painted.
-        if self.flags.contains(NodeFlags::HIDDEN_BY_CLAMP) || self.hidden_by_anchor() {
+        if self.flags.contains(NodeFlags::HIDDEN_BY_CLAMP) || self.hidden_by_anchor_in_ancestry() {
             return None;
         }
 

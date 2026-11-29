@@ -7159,6 +7159,10 @@ impl ElementCx<'_, '_> {
             if self.multicol_skips(hoisted_child.node_id) {
                 continue;
             }
+            // pyro: a box hoisted out of one that `position-visibility` hides is hidden with it.
+            if self.node.tree()[hoisted_child.node_id].hidden_by_anchor_in_ancestry() {
+                continue;
+            }
             let position = hoisted_child.position(self.node.tree(), self.node.id);
             // pyro: moved with a sticky inline containing block (not memoised: it changes on scroll).
             let sticky = self.node.tree()[hoisted_child.node_id].inline_sticky_containing_block_offset();

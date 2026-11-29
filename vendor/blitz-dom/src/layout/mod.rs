@@ -3006,7 +3006,10 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
 
     fn set_position_overflow(&mut self, id: NodeId, overflow: bool) {
         let node = self.node_from_id(id);
-        if node.flags.contains(NodeFlags::POSITION_VISIBILITY_CHECK) {node.anchor_hidden.set(overflow);}
+        if node.flags.contains(NodeFlags::POSITION_VISIBILITY_CHECK) {
+            if overflow { node.tree().anchor_hiding.store(true, std::sync::atomic::Ordering::Relaxed); }
+            node.anchor_hidden.set(overflow);
+        }
     }
 
     fn set_position_try_option(&mut self, id: NodeId, index: Option<usize>) -> bool {
@@ -3182,7 +3185,10 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
         let visible = pos.position_visibility.contains(style::values::computed::PositionVisibility::ANCHOR_VISIBLE);
         if pos.position_area.is_none() && !valid && !visible {return None;}
         let default = self.default_anchor_rect(node,container,style);
-        if visible { node.anchor_visibility_target.set(default.map(|(id,_,_)|id)); }
+        if visible {
+            node.anchor_visibility_target.set(default.map(|(id,_,_)|id));
+            node.tree().anchor_hiding.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         if valid && default.is_none() {
             use style::values::computed::{position::Inset,length::{Size,MaxSize,Margin}};
             use style::values::specified::align::AlignFlags;
@@ -3192,6 +3198,7 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
                 || [&pos.width,&pos.height,&pos.min_width,&pos.min_height].iter().any(|v|matches!(v,Size::AnchorSizeFunction(f) if f.target_element.value.0.is_empty()))
                 || [&pos.max_width,&pos.max_height].iter().any(|v|matches!(v,MaxSize::AnchorSizeFunction(f) if f.target_element.value.0.is_empty()))
                 || [&margin.margin_left,&margin.margin_top,&margin.margin_bottom,&margin.margin_right].iter().any(|v|matches!(v,Margin::AnchorSizeFunction(f) if f.target_element.value.0.is_empty()));
+            if referenced { node.tree().anchor_hiding.store(true, std::sync::atomic::Ordering::Relaxed); }
             node.anchor_invalid.set(referenced);
         }
         if pos.position_area.is_none() || default.is_none() {
