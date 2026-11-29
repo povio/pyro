@@ -32,7 +32,7 @@ use url::Url;
 /// A history entry's serialized state (StructuredSerializeForStorage).
 /// Entries compare by identity of their state, never by its content.
 #[derive(Clone)]
-struct HistoryState(Rc<pyro_webapi::WireMessage>);
+pub(crate) struct HistoryState(Rc<pyro_webapi::WireMessage>);
 
 impl PartialEq for HistoryState {
     fn eq(&self, other: &Self) -> bool {
