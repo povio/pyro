@@ -276,8 +276,14 @@ impl State {
     /// rest of the task, so that the CSS animations and transitions a task starts start at the
     /// time the frame samples them (their time is 0 until the clock moves, as a browser's pending
     /// start time; a later reading in the task would put them before their start).
+    ///
+    /// Outside a task (the driver's hit tests and input, a CDP evaluation) it is the document
+    /// timeline's time, which script reads there too: with the clock itself a style change event
+    /// found a transition over that script's `CSSTransition` still ran by the timeline's time
+    /// (an earlier reading outside a task, up to a task checkpoint away), and dropping it
+    /// canceled that object (its `finished` rejected; react-aria's closed menu never unmounted).
     pub(crate) fn task_now(&self, page: &PageDom) -> f64 {
-        let Some(seq) = pyro_runtime::task_seq() else { return crate::event::page_now_ms(page) };
+        let Some(seq) = pyro_runtime::task_seq() else { return page.timeline_now_ms() };
         match self.task_clock.get() {
             Some((at, now)) if at == seq => now,
             _ => {

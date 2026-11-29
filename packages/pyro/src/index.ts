@@ -487,7 +487,9 @@ export class Pyro {
       : !!entry.profile.setup?.length || entry.profile.base !== undefined;
     if (state !== 'failed' && !(state === 'booting' && fallible)) return;
     const current = () => this.profiles.get(name) === entry;
-    for (let pause = 5; state === 'booting'; pause = Math.min(pause * 2, 50)) {
+    // The server sends no event when a profile is set up, and its answer
+    // takes about 0.2 ms: `profile()` resolves at most 5 ms after the setup ends.
+    for (let pause = 1; state === 'booting'; pause = Math.min(pause * 2, 5)) {
       await new Promise((r) => setTimeout(r, pause));
       if (!current()) return;
       try {

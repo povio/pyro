@@ -619,6 +619,12 @@ impl UserTiming {
         Ok(object)
     }
 
+    /// Drops every mark and measure: their objects are `Persistent`s of the realm's, which a
+    /// removed frame's realm must not keep for itself (`PerformanceData::release_user_timing`).
+    pub fn release(&self) {
+        drop(std::mem::take(&mut *self.entries.borrow_mut()));
+    }
+
     /// `clearMarks(name)` / `clearMeasures(name)` (`a.get(0)`).
     pub fn clear(&self, marks: bool, a: &pyro_js::Args<'_>) -> JsResult<()> {
         let name = a.opt(0).filter(|v| !v.is_undefined()).map(|v| v.to_string()).transpose()?;

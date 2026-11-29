@@ -193,13 +193,21 @@ mod wake {
                     (if w.read.get() { libc::POLLIN } else { 0 }) | (if w.write.get() { libc::POLLOUT } else { 0 });
                 (events != 0).then(|| libc::pollfd { fd: w.fd, events, revents: 0 })
             });
-            let mut fds = [libc::pollfd { fd: self.0.as_raw_fd(), events: libc::POLLIN, revents: 0 }; 2];
+            let mut fds = [libc::pollfd { fd: self.0.as_raw_fd(), events: libc::POLLIN, revents: 0 }; 4];
             let mut nfds = 0;
             if !self.1.get() {
                 nfds += 1;
             }
+            let first_watched = nfds;
             if let Some(w) = watched {
                 fds[nfds] = w;
+                nfds += 1;
+            }
+            // Not while the owner has yet to hear of the last wake: one that
+            // is closed at the other end stays ready.
+            let also = watch.filter(|w| !w.ready.get()).map_or([-1; 2], |w| w.also.get());
+            for fd in also.into_iter().filter(|fd| *fd >= 0) {
+                fds[nfds] = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
                 nfds += 1;
             }
             let pipe_watched = !self.1.get();
@@ -219,8 +227,8 @@ mod wake {
                 debug_assert!(err.raw_os_error() == Some(libc::EINTR), "event loop wake pipe poll failed: {err}");
                 return pipe_watched;
             }
-            if let (Some(w), true) = (watch, watched.is_some()) {
-                if fds[nfds - 1].revents != 0 {
+            if let Some(w) = watch {
+                if fds[first_watched..nfds].iter().any(|fd| fd.revents != 0) {
                     w.ready.set(true);
                 }
             }
@@ -745,11 +753,31 @@ pub struct FdWatch {
     read: Cell<bool>,
     write: Cell<bool>,
     ready: Cell<bool>,
+    /// Descriptors the loop wakes for as well once they are readable or
+    /// closed at the other end (-1: none).
+    #[cfg_attr(not(unix), allow(dead_code))]
+    also: Cell<[i32; 2]>,
 }
 
 impl FdWatch {
     pub fn new(fd: i32) -> Rc<FdWatch> {
-        Rc::new(FdWatch { fd, read: Cell::new(false), write: Cell::new(false), ready: Cell::new(false) })
+        Rc::new(FdWatch {
+            fd,
+            read: Cell::new(false),
+            write: Cell::new(false),
+            ready: Cell::new(false),
+            also: Cell::new([-1; 2]),
+        })
+    }
+
+    /// Wakes the loop for up to two more descriptors too, whatever the
+    /// interest in the first: when one is readable or its other end is
+    /// closed (a pipe whose writer is the process this one lives for). A
+    /// negative descriptor is none. One wake until the owner has asked
+    /// ([`FdWatch::take_ready`]), which must then read it or stop watching:
+    /// a descriptor that stays readable wakes the loop again.
+    pub fn also_wake_for(&self, fds: [i32; 2]) {
+        self.also.set(fds);
     }
 
     pub fn set_interest(&self, read: bool, write: bool) {
@@ -1477,6 +1505,39 @@ mod tests {
         let r = lp.run_until(&mut st, Some(Instant::now() + Duration::from_millis(100)), false, |_| watch.take_ready());
         assert_eq!(r, RunOutcome::TimedOut);
         assert!(thread_cpu() - cpu < Duration::from_millis(30), "spun while the descriptor stayed ready");
+    }
+
+    /// A descriptor watched beside the first wakes the loop when its other
+    /// end closes, once: it stays ready, and the loop still sleeps until the
+    /// owner has taken the wake.
+    #[cfg(unix)]
+    #[test]
+    fn a_descriptor_watched_as_well_wakes_the_loop_when_its_other_end_closes() {
+        use std::os::fd::AsRawFd;
+        let (_idle_tx, idle_rx) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (owner, ours) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut lp = EventLoop::<St>::new();
+        let _handle = lp.handle();
+        let mut st = St::default();
+        let watch = FdWatch::new(idle_rx.as_raw_fd());
+        watch.set_interest(true, false);
+        watch.also_wake_for([-1, ours.as_raw_fd()]);
+        lp.watch_fd(Some(watch.clone()));
+        let closer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            drop(owner);
+        });
+        let start = Instant::now();
+        let r = lp.run_until(&mut st, Some(Instant::now() + Duration::from_secs(5)), false, |_| watch.ready.get());
+        assert_eq!(r, RunOutcome::Done);
+        assert!(start.elapsed() < Duration::from_secs(1), "woke after {:?}", start.elapsed());
+        closer.join().unwrap();
+        // Not taken yet: no second wake for the same end.
+        let cpu = thread_cpu();
+        let r = lp.run_until(&mut st, Some(Instant::now() + Duration::from_millis(100)), false, |_| false);
+        assert_eq!(r, RunOutcome::TimedOut);
+        assert!(thread_cpu() - cpu < Duration::from_millis(30), "spun while the descriptor stayed ready");
+        assert!(watch.take_ready());
     }
 
     /// Many posts without the loop running fill the wake pipe; every task still

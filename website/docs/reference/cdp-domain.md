@@ -75,7 +75,7 @@ Reports what the server supports. The SDK calls it once after connecting. An old
 Declares a profile and starts booting its pages.
 
 - **Without `--fork`:** the profile belongs to this connection. Its `pool` pages start booting on the connection's browser thread right away.
-- **With `--fork`:** the template process boots the profile once (`pool` and `refillAfterClose` are ignored). Connections opened **after** the call start with its page already booted and share its memory copy-on-write. The registering connection is a fork made earlier, so it does not get the page itself: open a new connection (see [Connecting to a profile's fork](#connecting-to-a-profile-s-fork)). Registering a definition identical to an active profile returns that profile's id; nothing boots again.
+- **With `--fork`:** a template process of the profile's own boots it once (`pool` and `refillAfterClose` are ignored). Connections opened to `?profile=<id>` **after** the call start with its page already booted and share its memory copy-on-write. The registering connection is a fork made earlier, so it does not get the page itself: open a new connection (see [Connecting to a profile's fork](#connecting-to-a-profile-s-fork)). Registering a definition identical to an active profile returns that profile's id; nothing boots again.
 
 **Params:** the [profile object](#the-profile-object).
 
@@ -85,7 +85,7 @@ Declares a profile and starts booting its pages.
 
 - `profile <name> is registered with a different definition (release it first)`
 - `no profile <id> to start from` (`base` is not an active profile)
-- `cannot boot a page at <url>`
+- `cannot boot a page at <url>` (up to 0.0.49; newer servers report it as the profile's `failed` state)
 - `the connection's lease has ended`
 
 ```json
@@ -246,13 +246,13 @@ With [`--fork`](/reference/serve#fork), several clients can share one server, fo
 
 ## Connecting to a profile's fork
 
-In fork mode, each WebSocket connection is a `fork()` of a template that already booted every profile. Add `?profile=<id>` to the WebSocket URL to get a fork of that profile's snapshot:
+In fork mode, each WebSocket connection is a `fork()` of a template process that already booted a profile's page. Add `?profile=<id>` to the WebSocket URL to get a fork of that profile's snapshot:
 
 ```text
 ws://127.0.0.1:9222/?profile=3
 ```
 
-This matters for derived profiles (`base`), which live in a template forked off their base. On the new connection, `acquirePreparedPage {profileId: 3, attach: true}` returns the booted page at once. The SDK opens one such connection per `pyro.page({ as })`.
+Every profile registered at run time lives in a template process of its own (newer than 0.0.49; up to then only derived profiles, `base`, did, and a connection without `?profile` had the page of every other profile). On the new connection, `acquirePreparedPage {profileId: 3, attach: true}` returns the booted page at once. The SDK opens one such connection per `pyro.page({ as })`. A connection without `?profile` is a fork of the first template: it has the `--prepare` pages, and asking it for another profile's page fails with `-32602 No prepared page of profile <id> on this connection: connect to ?profile=<id> for a fork of its snapshot`.
 
 ## Example: raw CDP
 

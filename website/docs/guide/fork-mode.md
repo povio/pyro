@@ -25,14 +25,14 @@ pyro serve --fork --prepare http://localhost:3000/
 What happens:
 
 1. At startup the server forks a **template process**. The server listens for connections while the template starts.
-2. The template boots one page per profile: every `--prepare` URL and every profile a client registers with `Pyro.registerPreparedPage` (which `pyro.profile()` sends). It lets each page settle.
-3. When a connection arrives, the server passes its socket to the template. Once the booted pages are loaded and quiet, the template calls `fork()`. The child process serves that one connection, with every profile's page already booted.
+2. The template boots one page per `--prepare` URL. Every profile a client registers with `Pyro.registerPreparedPage` (which `pyro.profile()` sends) boots in a template process of its own, forked from the first one. Profiles therefore boot side by side, and a profile that is still booting does not delay pages of the others (newer than 0.0.49; up to then all of them booted in the one template, one after the other). Each template lets its page settle.
+3. When a connection arrives, the server passes its socket to the template of the profile it asked for (`?profile=<id>` in the WebSocket URL, which `pyro.page({ as })` sends). Once that profile's page is loaded and quiet, the template calls `fork()`. The child process serves that one connection, with the profile's page already booted. A connection without `?profile` is a fork of the first template and has the `--prepare` pages.
 4. The child shares memory with the template copy-on-write: pages are copied only when the child writes to them.
 5. When the connection closes, the child process exits. Nothing it did survives.
 
 ### Spares
 
-Forking takes a few milliseconds, so the template keeps forked children waiting, with their pages running. A new connection is accepted directly by a waiting spare, and the template forks a replacement. The default is 2 spares per template; set `PYRO_FORK_SPARES` to change it. Registering a new profile discards the spares, since their pages are out of date.
+Forking takes a few milliseconds, so the template keeps forked children waiting, with their pages running. A new connection is accepted directly by a waiting spare, and the template forks a replacement. The default is 2 spares per template; set `PYRO_FORK_SPARES` to change it. A template discards its spares when its own page changes (its profile's setup ran); registering another profile does not touch them.
 
 ### What a forked page costs
 

@@ -1371,7 +1371,12 @@ impl FrameHost {
     fn drain_retired_with(&self, linger: bool) {
         let retired = std::mem::take(&mut *self.retired.borrow_mut());
         for state in retired {
+            state.nav.release_realm_hooks();
             let frame = state.main_frame;
+            // (The `perf/` entry types' observers are the document's, `TimelineBuffers::watch`.)
+            if let Some(dom) = &frame.page_dom {
+                dom.timeline().release_watchers();
+            }
             // pyro: what its layout loaded or waits for goes with it (`forget_document`).
             self.layout_bodies.forget_document(&crate::document_client(&frame));
             let linger = linger && frame.page_dom.is_some();

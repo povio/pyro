@@ -30,6 +30,9 @@
    "subtests": [
     "animation-timeline: view(inline) changes to view(inline 50px), withouttimeline range name"
    ]
+  },
+  "scroll-animations/scroll-timelines/play-state-unresolved-timeline.tentative.html": {
+   "reason": "Linux-CI timing flake of one subtest. baseline-linux.json records this page 0/4 (status complete, pass: []); that 0/4 is the steady Linux state (main push runs 591be1b51 and b438b993a pass the Linux gate against it). One of the 4 subtests intermittently passes on GitHub Linux runners, seen as a stale +1 on PR run 46245898943 (fix/navigation-intercept-url, which does not touch scroll-animations). macOS passes all 4, so this is Linux-specific. The tentative scroll-timeline play-state races the activation frame. Added so crate-touching PRs do not fail the Linux gate on this non-deterministic +1."
   }
  }
 }

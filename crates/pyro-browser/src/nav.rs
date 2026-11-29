@@ -1995,6 +1995,19 @@ impl PageNav {
         }
     }
 
+    /// The frame was removed: its realms' PerformanceObserver queues and Navigation API hooks
+    /// go, as a new document's commit drops the previous one's (`commit_document_at`). Each is
+    /// a `Persistent` of a function of its realm, and the realm reaches this `PageNav` again
+    /// (its `History`, its `performance`): held here, it kept the removed frame's realm, and
+    /// everything its script made, alive for the page's life (a test runner's iframe per test
+    /// file whose app reads `navigation`, as React DOM 19's transition tracking does, or
+    /// observes the performance timeline).
+    pub(crate) fn release_realm_hooks(&self) {
+        self.timeline_watchers.borrow_mut().clear();
+        self.navigation_hooks.borrow_mut().clear();
+        self.navigation_modules.borrow_mut().clear();
+    }
+
     /// `natives.watch(queue)` of performance_observer.js: `queue` (or null
     /// to stop) gets the entries of `s`'s realm.
     fn watch_timeline(self: &Rc<Self>, s: &Scope<'_>, queue: Value<'_>) {
@@ -2889,6 +2902,13 @@ impl PerformanceData {
         let target = pyro_webapi::EventTargetData::new(page);
         page.resource_timings().add_target(target.key);
         PerformanceData { nav, origin_wall_ms, target, user: UserTiming::default() }
+    }
+    /// The realm's frame was removed: its marks and measures go. Each is a `Persistent` of an
+    /// object of the realm, and once the realm made `PerformanceObserver` its global reaches this
+    /// `performance` again (the interface's module holds it): kept, they held the removed frame's
+    /// realm, and everything its script made, alive for the page's life.
+    pub(crate) fn release_user_timing(&self) {
+        self.user.release();
     }
     /// The identity its wrapper is made with (event dispatch looks it up).
     pub(crate) fn wrapper_identity(&self) -> Option<pyro_js::IdentityKey> {

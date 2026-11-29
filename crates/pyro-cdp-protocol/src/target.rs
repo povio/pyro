@@ -783,6 +783,21 @@ impl<H: Host> Browser<H> {
         self.prepared_profiles.len() - 1
     }
 
+    /// Adds a profile without booting a page for it; its id. The root
+    /// `serve --fork` template keeps every profile's definition, and each
+    /// page boots in a template process of its own (see
+    /// [`Self::boot_prepared_profile`]).
+    pub fn add_unbooted_profile(&mut self, profile: PreparedProfile) -> usize {
+        self.prepared_profiles.push(profile);
+        self.prepared_profiles.len() - 1
+    }
+
+    /// Starts booting profile `id`'s page here, and no other profile's;
+    /// whether it started (the `serve --fork` template of that profile).
+    pub fn boot_prepared_profile(&mut self, id: usize) -> bool {
+        self.profile_wants_page(id) && self.boot_page(id)
+    }
+
     /// Sets profile `id`, adding never-booted placeholders before it if
     /// needed (a derived `serve --fork` template learns profiles by id).
     pub fn set_prepared_profile(&mut self, id: usize, profile: PreparedProfile) {
@@ -905,44 +920,46 @@ impl<H: Host> Browser<H> {
     fn fill_prepared(&mut self) -> bool {
         let mut started = false;
         for index in 0..self.prepared_profiles.len() {
-            loop {
-                let profile = self.prepared_profiles[index].clone();
-                if !self.profile_wants_page(index) {
-                    break;
-                }
-                if self.contexts.len() >= MAX_CONTEXTS || self.targets.len() + self.prepared.len() >= MAX_TARGETS {
-                    break;
-                }
-                let options = ContextOptions::of(&profile);
-                let Ok(context_id) = self.new_context_from(|host| host.create_context_with(options), false, true)
-                else {
-                    break;
-                };
-                let key = self.contexts.iter().find(|c| c.id == context_id).expect("just created").key;
-                let Ok((page, target_id)) = self.host.create_page(key) else {
-                    self.dispose_context(&context_id, &mut Discard);
-                    break;
-                };
-                for script in &profile.init_scripts {
-                    self.host.add_init_script(page, script);
-                }
-                if let Some(v) = profile.viewport {
-                    self.host.set_viewport(page, v.width, v.height);
-                }
-                if let Some(locale) = &profile.locale {
-                    self.host.set_locale(page, locale);
-                }
-                let zoned = profile.timezone_id.as_deref().is_none_or(|z| self.host.set_timezone(page, z).is_ok());
-                if !zoned || self.host.navigate(page, &profile.url).is_err() {
-                    self.host.close_page(page);
-                    self.dispose_context(&context_id, &mut Discard);
-                    break;
-                }
-                self.prepared.push(PreparedEntry { profile: index, context_id, page, target_id, settled: false });
+            while self.profile_wants_page(index) && self.boot_page(index) {
                 started = true;
             }
         }
         started
+    }
+
+    /// Starts booting one page of profile `index` in a context of its own;
+    /// whether it started.
+    fn boot_page(&mut self, index: usize) -> bool {
+        let profile = self.prepared_profiles[index].clone();
+        if self.contexts.len() >= MAX_CONTEXTS || self.targets.len() + self.prepared.len() >= MAX_TARGETS {
+            return false;
+        }
+        let options = ContextOptions::of(&profile);
+        let Ok(context_id) = self.new_context_from(|host| host.create_context_with(options), false, true) else {
+            return false;
+        };
+        let key = self.contexts.iter().find(|c| c.id == context_id).expect("just created").key;
+        let Ok((page, target_id)) = self.host.create_page(key) else {
+            self.dispose_context(&context_id, &mut Discard);
+            return false;
+        };
+        for script in &profile.init_scripts {
+            self.host.add_init_script(page, script);
+        }
+        if let Some(v) = profile.viewport {
+            self.host.set_viewport(page, v.width, v.height);
+        }
+        if let Some(locale) = &profile.locale {
+            self.host.set_locale(page, locale);
+        }
+        let zoned = profile.timezone_id.as_deref().is_none_or(|z| self.host.set_timezone(page, z).is_ok());
+        if !zoned || self.host.navigate(page, &profile.url).is_err() {
+            self.host.close_page(page);
+            self.dispose_context(&context_id, &mut Discard);
+            return false;
+        }
+        self.prepared.push(PreparedEntry { profile: index, context_id, page, target_id, settled: false });
+        true
     }
 
     /// `Pyro.*`: the prepared-page extension.
@@ -1095,6 +1112,21 @@ impl<H: Host> Browser<H> {
                     .position(|e| matches(self, e) && self.host.page_loaded(e.page))
                     .or_else(|| self.prepared.iter().position(|e| matches(self, e)));
                 let Some(pos) = pos else {
+                    // `serve --fork`: the profile's page is in its own snapshot.
+                    let elsewhere = self.fork.as_ref().and_then(|_| {
+                        (0..self.prepared_profiles.len()).find(|&i| {
+                            self.prepared_profile_active(i)
+                                && p.profile_id.is_none_or(|id| id == i)
+                                && p.url.as_deref().is_none_or(|u| self.prepared_profiles[i].url == u)
+                                && (p.profile_id.is_some() || p.url.is_some())
+                        })
+                    });
+                    if let Some(profile) = elsewhere {
+                        return Err(CdpError::invalid_params(format!(
+                            "No prepared page of profile {profile} on this connection: connect to ?profile={profile} \
+                             for a fork of its snapshot"
+                        )));
+                    }
                     return Err(CdpError::invalid_params(
                         "No prepared page for that url: register one with Pyro.registerPreparedPage or serve --prepare",
                     ));
