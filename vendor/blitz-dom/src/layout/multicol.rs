@@ -180,6 +180,12 @@ pub struct ColumnFragments {
     /// In order: the first shows the strip from its start, the last to its end. Columns of one
     /// row share their `top`; a column spanner is a row of its own.
     pub fragments: Vec<ColumnFragment>,
+    /// pyro: the repeated table headers and footers (CSS Tables 3 § 4.1 fragmentation; Chromium
+    /// repeats a header or footer group that has `break-inside: avoid`): each a piece of the strip
+    /// (the section's rows) shown again in a column the table goes on in, at the top for a header
+    /// and the bottom for a footer. Painted like columns, but no column of the container: not
+    /// among `fragments` (geometry and the column rules go by those).
+    pub repeated: Vec<ColumnFragment>,
     /// pyro: the outer fragmentation this container was laid out in, as a multi-column container
     /// nested in another's columns (`LayoutPassState::nested_fragmentation`): the outer column
     /// height and how far down its column the box starts.
@@ -303,6 +309,11 @@ impl ColumnFragments {
         let last = self.fragments.len() - 1;
         match nearest {
             Some((i, f)) if (i == 0 || point.y >= f.top) && (i == last || point.y < f.top + f.height) => {
+                // pyro: a point in a header or footer group shown again in this column is in that
+                // group (not in the rows the column's strip shows at that place).
+                if let Some(r) = self.repeated.iter().find(|r| r.x == f.x && point.y >= r.top && point.y < r.top + r.height) {
+                    return Point { x: point.x - r.offset.x, y: point.y - r.offset.y };
+                }
                 Point { x: point.x - f.offset.x, y: point.y - f.offset.y }
             }
             _ => Point { x: point.x, y: f32::MAX },
@@ -404,6 +415,29 @@ struct Breaks {
     /// (css-break-3 § 5.3.1: each fragment of the box has its own borders and padding;
     /// [`Breaks::clone_room`]).
     clones: Vec<(f32, f32, f32, f32)>,
+    /// pyro: the tables with a header or footer group to repeat in each column they go on in
+    /// ([`Repeat`]).
+    repeats: Vec<Repeat>,
+}
+
+/// pyro: a table whose header and footer row groups repeat when it is fragmented: its border
+/// box's block range, and the block range of the rows of its header group and of its footer group
+/// (those that have `break-inside: avoid`; Chromium repeats no other, measured on Chrome 158).
+#[derive(Debug, Clone, Copy)]
+struct Repeat {
+    top: f32,
+    bottom: f32,
+    header: Option<(f32, f32)>,
+    footer: Option<(f32, f32)>,
+}
+
+impl Repeat {
+    /// Whether a column `height` tall has room left for rows once both sections are in it: with
+    /// none it repeats nothing (a section that would fill the column is not repeated).
+    fn fits(&self, height: f32) -> bool {
+        let size = |s: Option<(f32, f32)>| s.map_or(0.0, |(a, b)| b - a);
+        size(self.header) + size(self.footer) + 1.0 <= height
+    }
 }
 
 /// pyro: the rows of a multi-column container with an explicit `column-height` and wrapping
@@ -607,20 +641,44 @@ impl Breaks {
         self.fill_range(self.start, self.end, height, max_columns)
     }
 
-    /// pyro: what a column of `box-decoration-break: clone` boxes gives up of its height: the
-    /// block-start border and padding of the boxes it starts inside (repeated first), and the
-    /// block-end ones of the boxes it ends inside, those whose end lies past `start + height`
-    /// less the first (a box that ends in the column keeps its own end; Chromium; WPT css-break
-    /// `box-decoration-break-clone-001`). Nothing, and no scan, when the strip has no such box.
+    /// pyro: what a column gives up of its height to what is repeated in each fragment: the
+    /// block-start border and padding of the `box-decoration-break: clone` boxes it starts inside
+    /// (repeated first), and the block-end ones of the boxes it ends inside (those whose end lies
+    /// past `start + height` less the first: a box that ends in the column keeps its own end;
+    /// Chromium; WPT css-break `box-decoration-break-clone-001`); the header group of a table it
+    /// starts inside, and the footer group of one it ends inside ([`Self::header_repeated`],
+    /// [`Self::footer_repeated`]; WPT css-break `table/repeated-section/header-footer`). Nothing,
+    /// and no scan, when the strip has no such box.
     fn clone_room(&self, start: f32, height: f32) -> f32 {
-        if self.clones.is_empty() {
+        if self.clones.is_empty() && self.repeats.is_empty() {
             return 0.0;
         }
-        let top: f32 = self.clones.iter().filter(|c| start > c.0 + EPSILON && start < c.1 - EPSILON).map(|c| c.2).sum();
+        let size = |s: Option<(f32, f32)>| s.map_or(0.0, |(a, b)| b - a);
+        let top: f32 = self.clones.iter().filter(|c| start > c.0 + EPSILON && start < c.1 - EPSILON).map(|c| c.2).sum::<f32>()
+            + size(self.header_repeated(start, height));
         let limit = start + height - top;
-        let bottom: f32 = self.clones.iter().filter(|c| c.0 < limit - EPSILON && c.1 > limit + EPSILON).map(|c| c.3).sum();
+        let bottom: f32 = self.clones.iter().filter(|c| c.0 < limit - EPSILON && c.1 > limit + EPSILON).map(|c| c.3).sum::<f32>()
+            + size(self.footer_repeated(limit, height));
         // (Never so much that the column has no room left: it makes progress.)
         (top + bottom).min((height - 1.0).max(0.0))
+    }
+
+    /// pyro: the rows of the header group a column `height` tall that starts at `start` shows
+    /// again above its content: that of a table the column starts inside, past its header.
+    fn header_repeated(&self, start: f32, height: f32) -> Option<(f32, f32)> {
+        self.repeats
+            .iter()
+            .filter(|r| r.fits(height))
+            .find_map(|r| r.header.filter(|h| start > h.0 + EPSILON && start < r.bottom - EPSILON))
+    }
+
+    /// pyro: the rows of the footer group a column `height` tall that ends in a break at `end`
+    /// shows again below its content: that of a table the break goes through.
+    fn footer_repeated(&self, end: f32, height: f32) -> Option<(f32, f32)> {
+        self.repeats
+            .iter()
+            .filter(|r| r.fits(height))
+            .find_map(|r| r.footer.filter(|_| end > r.top + EPSILON && end < r.bottom - EPSILON))
     }
 
     /// pyro: [`Self::fill`] for the part `from..to` of the strip (no copy of the breaks per
@@ -1928,17 +1986,20 @@ impl LayoutPassState<'_> {
                 fragment.height = height;
             }
         }
+        let mut repeated: Vec<ColumnFragment> = Vec::new();
         // pyro: a column that starts inside a box of `box-decoration-break: clone` shows the box's
         // block-start border and padding again first (`Breaks::clones`).
-        if !breaks.clones.is_empty() {
+        if !breaks.clones.is_empty() || !breaks.repeats.is_empty() {
             for fragment in fragments.iter_mut().filter(|f| !f.spanner) {
-                let repeated: f32 = breaks
+                // (And the header group of a table it starts inside, which `repeated` below shows.)
+                let header = if vertical { None } else { breaks.header_repeated(fragment.start, fragment.height - fragment.extended) };
+                let lead: f32 = header.map_or(0.0, |(a, b)| b - a) + breaks
                     .clones
                     .iter()
                     .filter(|&&(top, bottom, _, _)| fragment.start > top + EPSILON && fragment.start < bottom - EPSILON)
                     .map(|&(_, _, inset, _)| inset)
                     .sum();
-                fragment.offset.y += repeated;
+                fragment.offset.y += lead;
             }
         }
         // pyro: the columns' unsnapped left edges (`ColumnFragment::exact_x`).
@@ -1952,6 +2013,30 @@ impl LayoutPassState<'_> {
             } else {
                 pb.left + ((fragment.x - pb.left) / pitch).round() * pitch
             };
+        }
+        // pyro: the header and footer groups of a table a column goes on in or breaks in, shown
+        // again at the column's top and bottom (`Breaks::repeats`, `ColumnFragments::repeated`).
+        if !breaks.repeats.is_empty() && !vertical {
+            for fragment in fragments.iter().filter(|f| !f.spanner) {
+                let own_height = fragment.height - fragment.extended;
+                let section = |(a, b): (f32, f32), top: f32| ColumnFragment {
+                    start: a,
+                    end: b,
+                    strip_end: b,
+                    height: b - a,
+                    top,
+                    offset: Point { x: fragment.offset.x, y: snap(top - a) },
+                    extended: 0.0,
+                    ..*fragment
+                };
+                if let Some(header) = breaks.header_repeated(fragment.start, own_height) {
+                    // (Just above the content the column starts with, under any clone box's edge.)
+                    repeated.push(section(header, fragment.start + fragment.offset.y - (header.1 - header.0)));
+                }
+                if let Some(footer) = breaks.footer_repeated(fragment.end, own_height) {
+                    repeated.push(section(footer, fragment.top + own_height - (footer.1 - footer.0)));
+                }
+            }
         }
         // The first shows what lies above the strip, the last what lies below.
         if let Some(first) = fragments.first_mut() {
@@ -2118,7 +2203,7 @@ impl LayoutPassState<'_> {
                 *earliest = earliest.min(start);
             }
         }
-        let columns = ColumnFragments { fragments, first_after_spanner, run_wrappers, wrapper_initial_consumption, continuation_ends, consumed_by_owner, nested: nested_ctx.or(nested_rows_ctx).or(nested_span_ctx), pushed, strip_end: breaks.end };
+        let columns = ColumnFragments { fragments, repeated, first_after_spanner, run_wrappers, wrapper_initial_consumption, continuation_ends, consumed_by_owner, nested: nested_ctx.or(nested_rows_ctx).or(nested_span_ctx), pushed, strip_end: breaks.end };
         if columns.fragments.len() > 1 && !vertical {
             for candidate in oof_candidates.as_mut_slice() {
                 if candidate.containing_block.is_some() {
@@ -2941,6 +3026,7 @@ impl BaseDocument {
             nested: found.nested,
             baselines: found.baselines,
             clones: found.clones,
+            repeats: found.repeats,
         }
     }
 
@@ -3020,6 +3106,37 @@ impl BaseDocument {
             ranges.push((child_top, child_top + layout.size.height));
         }
         Some(merge(ranges))
+    }
+
+    /// pyro: the header and footer row groups of table `id` (its border box at strip position
+    /// `top`) that repeat in each fragment it is split in: the first of each kind, when it has
+    /// `break-inside: avoid` (a section that may break is not repeated: Chromium, measured on Chrome
+    /// 158; the CSS Tables 3 draft leaves repeating to the UA). `None` when it has neither.
+    fn table_repeated_sections(&self, id: crate::NodeId, top: f32) -> Option<Repeat> {
+        let node = &self.nodes[id];
+        let children = node.layout_children.borrow();
+        let children = children.as_deref()?;
+        let (mut header, mut footer) = (None, None);
+        let (mut seen_header, mut seen_footer) = (false, false);
+        for &child_id in children {
+            let child = &self.nodes[child_id];
+            let Some(style) = child.primary_styles() else { continue };
+            let (seen, slot) = match style.clone_display().inside() {
+                DisplayInside::TableHeaderGroup => (&mut seen_header, &mut header),
+                DisplayInside::TableFooterGroup => (&mut seen_footer, &mut footer),
+                _ => continue,
+            };
+            // (Only the first group of a kind is a header or footer; the others are row groups.)
+            if std::mem::replace(seen, true) || !avoids_column_break_inside(&style) {
+                continue;
+            }
+            let layout = child.unrounded_layout();
+            if layout.size.height > EPSILON {
+                *slot = Some((top + layout.location.y, top + layout.location.y + layout.size.height));
+            }
+        }
+        let own = node.unrounded_layout();
+        (header.is_some() || footer.is_some()).then_some(Repeat { top, bottom: top + own.size.height, header, footer })
     }
 
     /// pyro: the block ranges of table `id`'s rows (its border box at strip position `top`): its
@@ -3512,6 +3629,11 @@ impl BaseDocument {
                 }
                 found.strict.push((child_top, bands[0].1));
                 found.strict.push((bands[bands.len() - 1].0, child_bottom));
+                // pyro: its header and footer groups that avoid breaks inside repeat in each
+                // fragment (`Breaks::repeats`).
+                if let Some(repeat) = self.table_repeated_sections(child_id, child_top) {
+                    found.repeats.push(repeat);
+                }
             } else {
                 found.strict.push((child_top, child_bottom));
                 found.loose.push((child_top, child_bottom));
@@ -3560,6 +3682,8 @@ struct Found {
     baselines: Vec<(f32, f32)>,
     /// pyro: see [`Breaks::clones`].
     clones: Vec<(f32, f32, f32, f32)>,
+    /// pyro: see [`Breaks::repeats`].
+    repeats: Vec<Repeat>,
     /// The furthest bottom of a box or line.
     bottom: f32,
     /// The furthest bottom margin edge of the container's children.
@@ -4016,6 +4140,7 @@ mod tests {
             nested: Vec::new(),
             baselines: Vec::new(),
             clones: Vec::new(),
+            repeats: Vec::new(),
         }
     }
 
@@ -4044,6 +4169,20 @@ mod tests {
         // No clone box in the strip: columns of the full height, as before.
         let plain = breaks(vec![], vec![], 170.0).fill(100.0, MAX_COLUMNS);
         assert_eq!(plain.columns, vec![(0.0, 100.0), (100.0, 170.0)]);
+    }
+
+    #[test]
+    fn repeated_header_and_footer_take_room_in_each_column() {
+        // A table over 0..280 with a header at 0..20 and a footer at 260..280 (both repeating), in
+        // 100px columns: each column but the first starts under the header, each but the last ends
+        // above the footer, which the real one is in the last (WPT css-break
+        // `table/repeated-section/header-footer`).
+        let mut b = breaks(vec![], vec![], 280.0);
+        b.repeats.push(Repeat { top: 0.0, bottom: 280.0, header: Some((0.0, 20.0)), footer: Some((260.0, 280.0)) });
+        let run = b.fill(100.0, MAX_COLUMNS);
+        assert_eq!(run.columns, vec![(0.0, 80.0), (80.0, 140.0), (140.0, 200.0), (200.0, 280.0)]);
+        // A column with no room for a row beside them repeats neither.
+        assert_eq!(b.clone_room(100.0, 30.0), 0.0);
     }
 
     #[test]
@@ -4124,6 +4263,7 @@ mod tests {
             strip_end: f32::INFINITY,
             nested: None,
             pushed: false,
+            repeated: Vec::new(),
             fragments: vec![
                 column(f32::NEG_INFINITY, 100.0, 0.0, 0.0, (0.0, 0.0)),
                 column(100.0, f32::INFINITY, 120.0, 0.0, (120.0, -100.0)),
@@ -4153,6 +4293,7 @@ mod tests {
             strip_end: f32::INFINITY,
             nested: None,
             pushed: false,
+            repeated: Vec::new(),
             fragments: vec![
                 column(f32::NEG_INFINITY, 100.0, 0.0, 0.0, (0.0, 0.0)),
                 column(120.0, 220.0, 120.0, 0.0, (120.0, -120.0)),
@@ -4193,6 +4334,7 @@ mod tests {
             strip_end: f32::INFINITY,
             nested: None,
             pushed: false,
+            repeated: Vec::new(),
             fragments: vec![
                 column(f32::NEG_INFINITY, 100.0, 0.0, 0.0, (0.0, 0.0)),
                 column(100.0, 200.0, 120.0, 0.0, (120.0, -100.0)),

@@ -41,7 +41,9 @@ impl ElementCx<'_, '_> {
         let outer_pass = self.context.multicol_pass.replace(Some((self.node.id, false)));
         let row_spanners = self.context.dom.as_ref().column_spanners_in_order(self.node.id);
         let mut spanner_row = 0usize;
-        for fragment in &columns.fragments {
+        // pyro: and after them the table header and footer groups repeated in some of them
+        // (`ColumnFragments::repeated`): each a piece of the strip painted as a column of its own.
+        for fragment in columns.fragments.iter().chain(columns.repeated.iter()) {
             let (start, end) = (fragment.start as f64, fragment.end as f64);
             let offset = (axes * Point::new(fragment.offset.x as f64, fragment.offset.y as f64) - axes * Point::ORIGIN) * scale;
             let block_range = |low: f64, high: f64| (Affine::scale(scale) * axes).transform_rect_bbox(Rect::new(-UNBOUNDED / scale, low.max(-UNBOUNDED / scale), UNBOUNDED / scale, high.min(UNBOUNDED / scale)));
