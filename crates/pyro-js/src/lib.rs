@@ -19,7 +19,6 @@ mod persistent;
 mod realm;
 mod rejections;
 mod sampling;
-mod script_parse;
 mod string;
 mod value;
 
@@ -43,7 +42,6 @@ pub use realm::{
     WrapperRef,
 };
 pub use sampling::{monotonic_seconds, sampling_profiler_disable_on_thread, sampling_profiler_enabled};
-pub use script_parse::script_parses;
 pub use string::{atom, JsString};
 pub use value::{Args, JsType, Object, StringUnits, Value};
 

@@ -1999,7 +1999,7 @@ fn orb_begin(req: &Request, head: &ResponseHead) -> Result<OrbBegin, NetError> {
         _ => Media::No,
     };
     let (status, nosniff) = (head.status.as_u16(), is_nosniff(&head.headers));
-    match orb::start(status, &head.mime, head.charset.as_deref(), &head.headers, nosniff, media) {
+    match orb::start(status, &head.mime, &head.headers, nosniff, media) {
         Start::Allow => Ok(OrbBegin::Pass),
         Start::Block if orb_neuters(req) => Ok(OrbBegin::Empty),
         Start::Block => Err(NetError::Blocked(orb::BLOCKED.into())),

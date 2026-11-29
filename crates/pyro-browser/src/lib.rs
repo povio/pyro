@@ -1662,8 +1662,6 @@ impl Browser {
             config.shared_asset_cache = None;
         }
         let layout_bodies = self.layout_bodies_for(own_identity, &config);
-        // Opaque Response Blocking's last step (is a cross-origin response a script?) parses.
-        pyro_net::orb::set_js_parser(pyro_js::script_parses);
         let client = pyro_net::NetClient::new(config)?;
         client.set_ignore_certificate_errors(self.ignore_certificate_errors);
         client.set_reporting_sink(Some(std::sync::Arc::new(ContextReporting { handle: self.loop_handle(), context: id })));

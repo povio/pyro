@@ -555,7 +555,10 @@ impl ResourceLoader for NetLoader {
             ResourceKind::Track => pyro_net::Destination::Track,
             ResourceKind::Object => pyro_net::Destination::Object,
             ResourceKind::Embed => pyro_net::Destination::Embed,
-            ResourceKind::Download | ResourceKind::SvgImage => pyro_net::Destination::Other,
+            ResourceKind::Download => pyro_net::Destination::Other,
+            // An SVG `<image href>` is an image request (Chrome: `Sec-Fetch-Dest: image`, `no-cors`), so
+            // Opaque Response Blocking judges what its decoder would be given.
+            ResourceKind::SvgImage => pyro_net::Destination::Image,
             ResourceKind::Fetch => pyro_net::Destination::Fetch,
             // Destination "": `Other` sends `Sec-Fetch-Dest: empty` in no-cors mode.
             ResourceKind::Prefetch => pyro_net::Destination::Other,

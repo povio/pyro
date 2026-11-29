@@ -9,15 +9,19 @@
 //! XML document. This check turns such a response into a network error. It only ever turns an
 //! opaque response into an error, never the reverse.
 //!
-//! The last step of the draft (the whole body is JavaScript and not JSON) needs a JavaScript
-//! parser: the embedder installs one ([`set_js_parser`]; Pyro's is JavaScriptCore's parse-only
-//! syntax check) and a response that reaches that step is held until its whole body is in.
-//! The draft decodes the body with the requesting `<script charset>` as the fallback encoding,
-//! which the net layer does not see: a body that is ASCII text in UTF-16, with no byte order mark
-//! and no charset, counts as allowed. Without a parser installed the step is CORB's confirmation
-//! sniff of the first [`SNIFF_LEN`] bytes instead (Chrome's "ORB v0.1"): a response declared HTML,
-//! XML, JSON or `text/plain` is blocked when those bytes are an HTML or XML document or start a
-//! JSON value, anything else is allowed.
+//! The last step of the draft (the whole body parses as JavaScript and not as JSON) is only half
+//! implemented: a body that is JSON is blocked (a hand-written, bounded ECMA-404 check, [`is_json`])
+//! and a body that is not is let through without asking whether it is JavaScript. Chrome's
+//! shipped "ORB v0.1" is CORB's confirmation sniff of the first [`SNIFF_LEN`] bytes instead: a
+//! response declared HTML, XML, JSON or `text/plain` is blocked when those bytes are an HTML or XML
+//! document or start a JSON value, anything else is allowed; both are done here. What is lost: a
+//! response of another type (or of none) that is neither JavaScript nor an image nor media nor JSON
+//! (a font, a `text/plain` list of words) reaches a `<script>` as before, where the draft would block
+//! it (`fetch/orb/tentative/known-mime-type`, which Chrome fails too). The draft's step needs a
+//! JavaScript parser, and JavaScriptCore's has inputs it takes exponential time and memory on
+//! (`(a=[` x16 takes seconds, 28 nested `[` ran to 15 GB), which no size or nesting bound covers and
+//! no thread can be stopped from: a parser on the network side is a denial of service for the
+//! whole process (Chrome parses in a sandboxed utility process it can kill).
 //!
 //! "Cross-origin" is Fetch's: a request whose origin is opaque (serialises to "null": a sandboxed
 //! document without `allow-same-origin`, a `file:` or `data:` page) has no origin a response can
@@ -33,7 +37,8 @@
 //!
 //! The check is staged so the client buffers only until it can decide: [`start`] needs no body,
 //! [`Gate::finish`] the first [`SNIFF_LEN`] decoded bytes, and only the responses left over (not
-//! JavaScript, CSS, an image, media or protected by type) the whole body ([`Gate::finish_body`]).
+//! JavaScript, CSS, an image, media or protected by type) the whole body ([`Gate::finish_body`], the
+//! JSON check).
 //!
 //! A media element's later range request (`Range: bytes=N-`, N > 0) is not sniffed again (the
 //! bytes at an offset are not a container header) when the element's first request for that URL
@@ -50,13 +55,11 @@ pub const SNIFF_LEN: usize = 1024;
 /// The CDP/Chrome error text of a blocked response.
 pub const BLOCKED: &str = "net::ERR_BLOCKED_BY_ORB";
 
-/// The longest body the last step ("parses as JavaScript and not as JSON") parses. A response
-/// reaches that step only when it is declared as something other than a script (HTML, JSON,
-/// `text/plain`, an unknown type) and nothing earlier decided it, so a script that long under
-/// such a label is not worth a parse the requesting network thread waits for. The client also
-/// stops buffering at this size, instead of holding a whole large download. A longer body is
-/// judged by its first [`SNIFF_LEN`] bytes alone, as CORB's confirmation sniff does: blocked when
-/// plainly HTML, XML or JSON, else allowed.
+/// The longest body the last step (is it JSON) looks at. A response reaches that step only when it
+/// is declared as something other than a script (HTML, JSON, `text/plain`, an unknown type) and
+/// nothing earlier decided it. The client stops buffering at this size, instead of holding a whole
+/// large download. A longer body is judged by its first [`SNIFF_LEN`] bytes alone, as CORB's
+/// confirmation sniff does: blocked when plainly HTML, XML or JSON, else allowed.
 pub const WHOLE_BODY_MAX: usize = 1024 * 1024;
 
 /// Fetch "no-cors media request state" (the "N/A" one is the absence of a media element).
@@ -85,7 +88,6 @@ pub enum Start {
 pub struct Gate {
     status: u16,
     essence: String,
-    charset: Option<String>,
     nosniff: bool,
     media: Media,
 }
@@ -158,12 +160,10 @@ const NEVER_SNIFFED: &[&str] = &[
 ];
 
 /// Steps 1-6 of the opaque-response-safelist check: the response head alone. `essence` is the
-/// lowercased essence of the extracted MIME type, empty when extracting it failed; `charset` its
-/// `charset` parameter.
+/// lowercased essence of the extracted MIME type, empty when extracting it failed.
 pub fn start(
     status: u16,
     essence: &str,
-    charset: Option<&str>,
     headers: &HeaderMap,
     nosniff: bool,
     media: Media,
@@ -193,7 +193,7 @@ pub fn start(
     if status == 206 && !content_range_starts_at_zero(headers) {
         return Start::Block;
     }
-    Start::Sniff(Gate { status, essence: essence.to_owned(), charset: charset.map(str::to_owned), nosniff, media })
+    Start::Sniff(Gate { status, essence: essence.to_owned(), nosniff, media })
 }
 
 /// `Content-Range: bytes 0-N/total` (total a number or `*`).
@@ -270,61 +270,20 @@ impl Gate {
                 Decision::Allow
             };
         }
-        // The draft parses the whole body as JavaScript from here on.
-        if JS_PARSER.get().is_some() {
-            return Decision::Body;
-        }
+        // Plainly HTML, XML or JSON under a protected type or `text/plain`: blocked from the first
+        // bytes. Anything else is JSON or not only the whole body says; see the module comment.
         if (blocklisted(essence) || essence == "text/plain") && confirms_protected(essence, bytes) {
             return Decision::Block;
         }
-        Decision::Allow
+        Decision::Body
     }
 
-    /// "Determine if response is JavaScript and not JSON" over the whole decoded body: true lets
-    /// the response through.
+    /// The last step over the whole decoded body (at most [`WHOLE_BODY_MAX`] bytes are held): true
+    /// lets the response through. JSON is blocked; a longer body is let through on the first
+    /// bytes' sniff alone, which [`Gate::finish`] already did.
     pub fn finish_body(&self, body: &[u8]) -> bool {
-        self.body_allowed(body, JS_PARSER.get().copied())
+        body.len() > WHOLE_BODY_MAX || !is_json(body)
     }
-
-    fn body_allowed(&self, body: &[u8], parse: Option<fn(&str) -> bool>) -> bool {
-        if body.len() > WHOLE_BODY_MAX {
-            let first = &body[..SNIFF_LEN.min(body.len())];
-            let protected = blocklisted(&self.essence) || self.essence == "text/plain";
-            return !(protected && confirms_protected(&self.essence, first));
-        }
-        if is_json(body) {
-            return false;
-        }
-        let Some(parse) = parse else { return true };
-        let byte_order_mark = body.starts_with(&[0xff, 0xfe]) || body.starts_with(&[0xfe, 0xff]) || body.starts_with(&[0xef, 0xbb, 0xbf]);
-        // UTF-16 text without a byte order mark or a charset: the element's `charset` would say,
-        // and it is not known here (see the module comment).
-        if self.charset.is_none() && !byte_order_mark && looks_like_utf16(body) {
-            return true;
-        }
-        parse(&crate::request::decode_text_first(body, &[self.charset.as_deref()]))
-    }
-}
-
-/// The start of `body` is ASCII text in UTF-16 with no byte order mark (every other byte NUL, the
-/// rest printable ASCII or white space), as a script or style sheet whose encoding only the
-/// element that loads it names looks.
-fn looks_like_utf16(body: &[u8]) -> bool {
-    let head = &body[..body.len().min(64) & !1];
-    let text = |b: &u8| matches!(*b, b'\t' | b'\n' | b'\r' | 0x20..=0x7e);
-    head.len() >= 4
-        && ((head.iter().skip(1).step_by(2).all(|&b| b == 0) && head.iter().step_by(2).all(text))
-            || (head.iter().step_by(2).all(|&b| b == 0) && head.iter().skip(1).step_by(2).all(text)))
-}
-
-static JS_PARSER: std::sync::OnceLock<fn(&str) -> bool> = std::sync::OnceLock::new();
-
-/// Installs the embedder's JavaScript parser: true when the text parses as a classic Script
-/// (ParseText with the Script goal; nothing runs). It is called on the network thread, from the
-/// last step of the check, and only for responses the earlier steps could not decide. Set once;
-/// later calls are ignored.
-pub fn set_js_parser(parse: fn(&str) -> bool) {
-    let _ = JS_PARSER.set(parse);
 }
 
 /// "Parse JSON bytes to a JavaScript value" does not throw: UTF-8 decode (a byte order mark
@@ -663,7 +622,7 @@ mod tests {
 
     /// Whether a no-cors response of `status` and `essence` with `body` gets through.
     fn run(status: u16, essence: &str, nosniff: bool, media: Media, body: &[u8]) -> bool {
-        match start(status, essence, None, &HeaderMap::new(), nosniff, media) {
+        match start(status, essence, &HeaderMap::new(), nosniff, media) {
             Start::Allow => true,
             Start::Block => false,
             Start::Sniff(gate) => match gate.finish(body) {
@@ -748,43 +707,34 @@ mod tests {
     #[test]
     fn partial_responses_start_at_zero() {
         let mut h = HeaderMap::new();
-        assert!(matches!(start(206, "image/png", None, &h, false, Media::No), Start::Block));
+        assert!(matches!(start(206, "image/png", &h, false, Media::No), Start::Block));
         h.insert(http::header::CONTENT_RANGE, "bytes 10-99/1010".parse().unwrap());
-        assert!(matches!(start(206, "image/png", None, &h, false, Media::No, false), Start::Block));
+        assert!(matches!(start(206, "image/png", &h, false, Media::No), Start::Block));
         h.insert(http::header::CONTENT_RANGE, "bytes 0-99/1010".parse().unwrap());
-        assert!(matches!(start(206, "image/png", None, &h, false, Media::No, false), Start::Sniff(_)));
-        assert!(matches!(start(206, "image/png", None, &HeaderMap::new(), false, Media::Subsequent), Start::Allow));
+        assert!(matches!(start(206, "image/png", &h, false, Media::No), Start::Sniff(_)));
+        assert!(matches!(start(206, "image/png", &HeaderMap::new(), false, Media::Subsequent), Start::Allow));
     }
 
+    /// The last step is the bounded JSON check: JSON is blocked, anything else passes (the draft
+    /// would parse it as JavaScript; see the module comment), and a body past the bound is
+    /// judged by the first bytes alone.
     #[test]
-    fn the_javascript_step() {
-        let gate = |charset: Option<&str>| Gate { status: 200, essence: "text/plain".into(), charset: charset.map(str::to_owned), nosniff: false, media: Media::No };
-        let braces = |s: &str| s.matches('{').count() == s.matches('}').count() && !s.contains("hello");
-        // JSON is never JavaScript here; a parser decides the rest.
-        assert!(!gate(None).body_allowed(b"{}\n", Some(braces)));
-        assert!(!gate(None).body_allowed(b"{\"a\": [1, 2]}", Some(braces)));
-        assert!(gate(None).body_allowed(b"var x = {};", Some(braces)));
-        assert!(!gate(None).body_allowed(b"hello, world!", Some(braces)));
-        // UTF-16 behind a byte order mark, or named by the charset, is decoded first.
-        let utf16: Vec<u8> = [0xff, 0xfe].into_iter().chain("var x;".encode_utf16().flat_map(u16::to_le_bytes)).collect();
-        assert!(gate(None).body_allowed(&utf16, Some(braces)));
-        assert!(gate(Some("utf-16")).body_allowed(&utf16[2..], Some(braces)));
-        // No charset and no byte order mark but ASCII in UTF-16: the element's charset is not
-        // known: allowed. Binary data with NULs (a font) is not that.
-        assert!(gate(None).body_allowed(&utf16[2..], Some(|_| false)));
-        assert!(!gate(None).body_allowed(&[0, 1, 0, 0, 0, 0x0e, 0, 0x80, 0, 3, 0, 0x60], Some(|_| false)));
-        assert!(gate(None).body_allowed("x = 1;".encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<_>>().as_slice(), Some(|_| false)));
-        // Without a parser everything that is not JSON passes this step.
-        assert!(gate(None).body_allowed(b"hello, world!", None));
-        // Too long to parse: the first bytes decide, as CORB's confirmation sniff does.
-        let long = |head: &str| {
-            let mut body = head.as_bytes().to_vec();
-            body.resize(body.len() + WHOLE_BODY_MAX, b' ');
-            body
-        };
-        assert!(!gate(None).body_allowed(&long("{\"a\": 1}"), Some(|_| true)));
-        assert!(!gate(None).body_allowed(&long("<!DOCTYPE html><title>"), Some(|_| true)));
-        assert!(gate(None).body_allowed(&long("var x = 1;"), Some(|_| false)));
+    fn the_last_step_is_json() {
+        let gate = Gate { status: 200, essence: "application/octet-stream".into(), nosniff: false, media: Media::No };
+        assert!(!gate.finish_body(b"{}\n"));
+        assert!(!gate.finish_body(b"{\"a\": [1, 2]}"));
+        assert!(!gate.finish_body(b"[1, 2, 3]"));
+        assert!(!gate.finish_body(b"\"just a string\""));
+        assert!(gate.finish_body(b"var x = {};"));
+        assert!(gate.finish_body(b"hello, world!"));
+        let mut long = b"[1, 2]".to_vec();
+        long.resize(WHOLE_BODY_MAX + 1, b' ');
+        assert!(gate.finish_body(&long), "too long to look at: the first bytes' sniff already ran");
+        // Hostile nesting is a bounded check, whatever its shape: these are the texts that take
+        // JavaScriptCore's parser exponential time and memory.
+        for hostile in ["[".repeat(60_000), "(a=[".repeat(5_000), format!("{}1{}=>0", "(a=".repeat(60_000), ")".repeat(60_000))] {
+            assert!(gate.finish_body(hostile.as_bytes()));
+        }
     }
 
     #[test]
