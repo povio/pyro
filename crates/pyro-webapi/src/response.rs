@@ -413,7 +413,7 @@ fn stream_state(s: &Scope<'_>, data: &ResponseData) -> JsResult<(bool, bool)> {
 }
 fn consume<'s>(s: &Scope<'s>, data: &ResponseData, kind: ReadKind) -> JsResult<Value<'s>> {
     // Every read here gives script a value; the cache's and `respondWith`'s hand-off does not come
-    // through it (`take_body_native`).
+    // through it (`read_for_cache`, `read_opaque_for_relay`).
     hide_opaque_body(data);
     let (locked, disturbed) = stream_state(s, data)?;
     if locked || disturbed {
@@ -488,12 +488,6 @@ pub(crate) fn wrap<'s>(
 /// What a native consumer is told of a Response's body: its pieces as the network delivered them
 /// (`None`: a null body), or why it cannot be had.
 pub(crate) type ChunksDone = Box<dyn for<'a> FnOnce(&Scope<'a>, JsResult<Option<Vec<Bytes>>>)>;
-
-/// Whether `value` is a genuine Response (it has the native slots), whatever its prototype chain,
-/// own properties or Proxy wrapping say.
-pub(crate) fn is_response(s: &Scope<'_>, value: Value<'_>) -> bool {
-    s.unwrap::<Response>(value).is_some()
-}
 
 /// What `cache.put()` / `add()` keep of a Response, all of it from the Response's native state:
 /// type, URL, status, status text, header list, redirected flag, the `Cross-Origin-Resource-Policy`
