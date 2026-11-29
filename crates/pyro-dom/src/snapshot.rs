@@ -1376,9 +1376,11 @@ impl Dom {
         let undefined = !e.is_defined();
         // pyro: the scope of an active element-scoped view transition (`Dom::set_view_transition_scope`).
         let scope = self.view_transition_scope_idx(n);
+        // pyro: a root whose view transition is active, and its types (`Dom::set_view_transition_active`).
+        let vt_active = self.view_transition_active_idx(n);
         let fullscreen = self.is_fullscreen_idx(n);
         let picture_in_picture = self.is_picture_in_picture_idx(n);
-        if !kind && !editable && natural.is_none() && auto_dir.is_none() && !undefined && scope.is_none() && !fullscreen && !picture_in_picture {
+        if !kind && !editable && natural.is_none() && auto_dir.is_none() && !undefined && scope.is_none() && vt_active.is_none() && !fullscreen && !picture_in_picture {
             return None;
         }
         let mut out = String::new();
@@ -1457,6 +1459,26 @@ impl Dom {
                 out.push(' ');
             }
             out.push_str(if contained { "view-transition-scope view-transition-contain" } else { "view-transition-scope" });
+        }
+        if let Some(types) = vt_active {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            // `vt-types=` lists the types percent-encoded (a type may hold whitespace or a comma),
+            // comma-separated; blitz-dom's `:active-view-transition-type()` compares the encoded form.
+            out.push_str("view-transition-active vt-types=");
+            for (k, ty) in types.iter().enumerate() {
+                if k != 0 {
+                    out.push(',');
+                }
+                for b in ty.bytes() {
+                    if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' {
+                        out.push(b as char);
+                    } else {
+                        let _ = std::fmt::Write::write_fmt(&mut out, format_args!("%{b:02X}"));
+                    }
+                }
+            }
         }
         // The top layer's paint order: renderers paint these elements above
         // the document by rank (one empty check without a top layer).

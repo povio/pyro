@@ -67,6 +67,7 @@ pub(crate) const PYRO_STATES: ElementState = ElementState::VALID
     .union(ElementState::USER_INVALID)
     .union(ElementState::DEFINED)
     .union(ElementState::ACTIVE_VIEW_TRANSITION)
+    .union(style::selector_parser::ACTIVE_VIEW_TRANSITION_ROOT)
     .union(style::selector_parser::INTEREST_SOURCE)
     .union(style::selector_parser::INTEREST_TARGET)
     .union(style::selector_parser::GRANTED)
@@ -108,6 +109,9 @@ pub(crate) fn pyro_state_bits(value: Option<&str>) -> ElementState {
             // pyro: the scope of an active element-scoped view transition
             // (`:-pyro-active-view-transition-scope` in the UA sheet).
             "view-transition-scope" => ElementState::ACTIVE_VIEW_TRANSITION,
+            // pyro: a root whose view transition is active (`:active-view-transition`; its types:
+            // the `vt-types=` token, `has_active_view_transition_type`).
+            "view-transition-active" => style::selector_parser::ACTIVE_VIEW_TRANSITION_ROOT,
             "in-range" => ElementState::INRANGE,
             "out-of-range" => ElementState::OUTOFRANGE,
             "user-valid" => ElementState::USER_VALID,
@@ -129,6 +133,33 @@ pub(crate) fn pyro_state_bits(value: Option<&str>) -> ElementState {
         state |= ElementState::DEFINED;
     }
     state
+}
+
+/// pyro: the `vt-types=` token of a [`PYRO_STATE_NS`] `state` attribute value: the types of the
+/// active view transition, comma-separated, each percent-encoded (bytes other than ASCII
+/// alphanumerics, `-` and `_` as `%XX`).
+pub(crate) fn pyro_view_transition_types(value: Option<&str>) -> Option<&str> {
+    value?.split_ascii_whitespace().find_map(|token| token.strip_prefix("vt-types="))
+}
+
+/// pyro: whether one of `wanted` (identifiers) is among the types a `vt-types=` token lists
+/// (`:active-view-transition-type()`: ASCII case-sensitive).
+pub(crate) fn has_active_view_transition_type<'a>(
+    value: Option<&str>,
+    wanted: impl IntoIterator<Item = &'a str>,
+) -> bool {
+    let Some(types) = pyro_view_transition_types(value).filter(|types| !types.is_empty()) else { return false };
+    wanted.into_iter().any(|wanted| {
+        let mut encoded = String::with_capacity(wanted.len());
+        for b in wanted.bytes() {
+            if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' {
+                encoded.push(b as char);
+            } else {
+                encoded.push_str(&format!("%{b:02X}"));
+            }
+        }
+        types.split(',').any(|ty| ty == encoded)
+    })
 }
 
 /// The custom states (`:state()`) a [`PYRO_STATE_NS`] `custom-states`

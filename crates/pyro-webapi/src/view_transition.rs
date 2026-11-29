@@ -285,6 +285,32 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<pyro_js::Object<'s>> {
         Ok(s.undefined())
     })?;
     out.set_atom("scopeState", scope_state.value())?;
+    // The root of an active view transition (`:active-view-transition`, and the types
+    // `:active-view-transition-type()` matches: `Dom::set_view_transition_active`); no list: no
+    // longer active.
+    let active_state = s.function("activeState", |s, _, args| {
+        let Some(root) = s.unwrap::<crate::node::Node>(args.get(0)) else { return Ok(s.undefined()) };
+        let types = match args.get(1).as_object() {
+            Some(list) => {
+                let len = (list.get("length")?.to_number()? as u32).min(4096);
+                let mut types = Vec::with_capacity(len as usize);
+                for index in 0..len {
+                    let ty = list.get_index(index)?.to_string()?;
+                    // The reserved types never match (css-view-transitions-2 `:active-view-transition-type()`).
+                    if !ty.eq_ignore_ascii_case("none") && !ty.to_ascii_lowercase().starts_with("-ua-") { types.push(ty); }
+                }
+                Some(types)
+            }
+            None => None,
+        };
+        let page = root.page();
+        let mut dom = page.dom.borrow_mut();
+        if dom.node(root.id).ok().is_some_and(|node| node.element().is_some()) {
+            dom.set_view_transition_active(root.id, types);
+        }
+        Ok(s.undefined())
+    })?;
+    out.set_atom("activeState", active_state.value())?;
     Ok(out)
 }
 

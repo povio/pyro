@@ -2,7 +2,7 @@
 // `Element.startViewTransition`): per-scope lifecycle and native capture.
 (function (native) {
   'use strict';
-  const {captureValid, transitionAnimations, callbackGone, scopeState, sizeChanged, suppressRendering} = native;
+  const {captureValid, transitionAnimations, callbackGone, scopeState, activeState, sizeChanged, suppressRendering} = native;
   const global = globalThis;
   const rafFn = global.requestAnimationFrame, setTimeoutFn = global.setTimeout;
   const clearTimeoutFn = global.clearTimeout;
@@ -33,10 +33,27 @@
   // done (`scopeState`: the UA sheet names it `root` and scopes its names), and keeps its size
   // until its update callback is done (css-view-transitions-2, as in Chrome).
   function unmark(st) {
+    unmarkActive(st);
     if (!st.marked) return;
     st.marked = false;
     scopeState(st.scope, 0);
   }
+  // The root of an active transition matches `:active-view-transition`, and
+  // `:active-view-transition-type()` for the transition's types (css-view-transitions-2), from the
+  // start of the transition (before the old state is captured) until it is done. (Native drops the
+  // reserved types: `none`, and `-ua-` prefixed ones, ASCII case-insensitively.)
+  function markActive(st) {
+    const types = [];
+    setForEach.call(typeSets.get(st.types), (type) => { types[types.length] = type; });
+    st.activeMarked = true;
+    activeState(st.root, types);
+  }
+  function unmarkActive(st) {
+    if (!st.activeMarked) return;
+    st.activeMarked = false;
+    activeState(st.root, null);
+  }
+
   // A document's transition suppresses its rendering while its update callback runs.
   function suppress(st, on) {
     if (st.suppressing === on || st.scope === st.root) return;
@@ -71,6 +88,13 @@
   // `ViewTransitionTypeSet` (setlike<DOMString>): an interface object whose
   // instances keep their members in a backing Set.
   const typeSets = new WeakMap();
+  // The transition state of each type set: a change of the set while the transition is active
+  // updates what `:active-view-transition-type()` matches.
+  const typeSetOwners = new WeakMap();
+  const typesChanged = (set) => {
+    const st = typeSetOwners.get(set);
+    if (st !== undefined && st.activeMarked) markActive(st);
+  };
   const SetCtor = Set;
   const setProto = Set.prototype;
   const setAdd = setProto.add, setDelete = setProto.delete, setHas = setProto.has, setClear = setProto.clear;
@@ -104,14 +128,17 @@
       const set = members(this, 'add');
       requireArgument(arguments.length, 'ViewTransitionTypeSet', 'add');
       setAdd.call(set, String(value));
+      typesChanged(this);
       return this;
     },
     delete(value) {
       const set = members(this, 'delete');
       requireArgument(arguments.length, 'ViewTransitionTypeSet', 'delete');
-      return setDelete.call(set, String(value));
+      const result = setDelete.call(set, String(value));
+      typesChanged(this);
+      return result;
     },
-    clear() { setClear.call(members(this, 'clear')); },
+    clear() { setClear.call(members(this, 'clear')); typesChanged(this); },
   };
   Object.defineProperties(ViewTransitionTypeSet.prototype, {
     entries: method(typeSetMethods.entries),
@@ -304,6 +331,8 @@
     }
     st.marked = true;
     scopeState(scope, 2);
+    typeSetOwners.set(st.types, st);
+    markActive(st);
     pending.set(scope, st);
     if (!pumpQueued) {
       pumpQueued = true;
@@ -362,6 +391,8 @@
   function startInbound(scope, root, types) {
     const st = crossDocument(scope, root, types);
     st.admitted = true;
+    typeSetOwners.set(st.types, st);
+    markActive(st);
     active.set(scope, st.self);
     return st.self;
   }

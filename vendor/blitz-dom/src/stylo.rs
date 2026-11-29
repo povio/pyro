@@ -1367,6 +1367,18 @@ impl selectors::Element for BlitzNode<'_> {
             NonTSPseudoClass::PyroActiveViewTransitionScope => {
                 self.element_state().contains(ElementState::ACTIVE_VIEW_TRANSITION)
             }
+            // pyro: a root whose view transition is active (pyro-dom's `view-transition-active`
+            // token), and one of whose types is listed (`vt-types=`).
+            NonTSPseudoClass::ActiveViewTransition => {
+                self.element_state().contains(style::selector_parser::ACTIVE_VIEW_TRANSITION_ROOT)
+            }
+            NonTSPseudoClass::ActiveViewTransitionType(ref wanted) => {
+                self.element_state().contains(style::selector_parser::ACTIVE_VIEW_TRANSITION_ROOT)
+                    && crate::has_invalidation::has_active_view_transition_type(
+                        self.element_data().and_then(|e| e.attrs.state("state")),
+                        wanted.iter().map(|w| &*w.0),
+                    )
+            }
         }
     }
 

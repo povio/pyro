@@ -1093,6 +1093,18 @@ impl DocumentMutator<'_> {
                 }
                 node.mark_ancestors_dirty();
             }
+            // pyro: the types of an active view transition changed (`transition.types.add()`
+            // while it runs): the bit `:active-view-transition-type()` depends on stays set, so
+            // the element's subtree is restyled here (a root, once per change of the types).
+            let vt_types = crate::has_invalidation::pyro_view_transition_types;
+            let was = self.doc.nodes[node_id]
+                .element_data()
+                .and_then(|e| vt_types(e.attrs.state(&name.local)))
+                .map(str::to_owned);
+            let now = value.and_then(|v| vt_types(Some(v)));
+            if was.is_some() && now.is_some() && was.as_deref() != now {
+                self.doc.nodes[node_id].set_restyle_hint(RestyleHint::restyle_subtree());
+            }
             // pyro: the `view-transition-contain` token (the scope of an element-scoped view
             // transition until its update callback is done): the element keeps the border-box size
             // of its last layout, from before the token came, until the token goes

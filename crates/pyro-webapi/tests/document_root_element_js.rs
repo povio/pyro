@@ -307,6 +307,20 @@ fn view_transition_document_element_shares_document_scope() {
 }
 
 #[test]
+fn view_transition_active_pseudo_classes_follow_the_transition_and_its_types() {
+    let environment = env("<!doctype html><html><body></body></html>");
+    eval(&environment.main, "globalThis.requestAnimationFrame = () => 1; globalThis.setTimeout = () => 1; globalThis.r = document.documentElement;");
+    let probe = "[r.matches(':active-view-transition'), r.matches(':active-view-transition-type(foo)'), r.matches(':active-view-transition-type(none, Foo)'), r.matches(':active-view-transition-type(bar, foo)'), document.body.matches(':active-view-transition')].join()";
+    assert_eq!(eval(&environment.main, probe), "false,false,false,false,false");
+    eval(&environment.main, "globalThis.transition = document.startViewTransition({types: ['foo', 'none', '-UA-x']});");
+    // Reserved types are dropped; the match is case-sensitive; only the root matches.
+    assert_eq!(eval(&environment.main, probe), "true,true,false,true,false");
+    assert_eq!(eval(&environment.main, "transition.types.delete('foo'); transition.types.add('Foo'); [r.matches(':active-view-transition-type(foo)'), r.matches(':active-view-transition-type(Foo)')].join()"), "false,true");
+    assert_eq!(eval(&environment.main, "const bad = (s) => { try { r.matches(s); return 'ok'; } catch (e) { return e.name; } }; [':active-view-transition-type(a, b)', ':active-view-transition-type()', ':active-view-transition-type(a,)', ':active-view-transition(a)'].map(bad).join()"), "ok,SyntaxError,SyntaxError,SyntaxError");
+    assert_eq!(eval(&environment.main, "transition.skipTransition(); r.matches(':active-view-transition')"), "false");
+}
+
+#[test]
 fn view_transition_active_scope_and_interface_identity() {
     let environment = env("<!doctype html><html><body></body></html>");
     eval(&environment.main, "globalThis.requestAnimationFrame = () => 1; globalThis.setTimeout = () => 1;");

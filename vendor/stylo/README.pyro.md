@@ -345,6 +345,10 @@ slotted rules of a pseudo-element. blitz-dom keeps shadow trees' styles (its REA
   absolutely and fixed positioned descendants, as in Chromium (round 6 lane paint).
 - `servo/selector_parser.rs`: `:has-slotted` and `:has-slotted(<selector-list>)` (CSS Scoping 1 § 3.2.5),
   `NonTSPseudoClass::HasSlotted`, matched by blitz-dom on a slot's flattened slottables (round 6 lane paint).
+- `servo/selector_parser.rs`: `:active-view-transition` and `:active-view-transition-type(<custom-ident>#)`
+  (css-view-transitions-2), `NonTSPseudoClass::ActiveViewTransition`/`ActiveViewTransitionType`; the state is the
+  Servo-unused `DRAGOVER` bit (`ACTIVE_VIEW_TRANSITION_ROOT`), the types a `vt-types=` token pyro-dom writes
+  (WPT `css/css-view-transitions` `view-transition-types-*`, `active-view-transition-pseudo-class-match`).
 - `servo/selector_parser.rs`: `:lang()` and `:dir()` may follow `::part()` (upstream rejected them after a
   part-like pseudo-element); they are not tree-structural, and Chrome accepts and matches them on the part
   (WPT `css/selectors/invalidation/part-dir`, `part-lang`, `parsing/parse-part`).
