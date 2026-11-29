@@ -14,7 +14,8 @@ use std::time::{Duration, Instant};
 /// The requests of the `/rec` paths the servers got: (path, header lines).
 static SEEN: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
 
-/// The header `name` of the request that reached path `path` (lowercase compare), or "-".
+/// The header `name` of the request that reached path `path` (lowercase compare), or "-". (The recorder is shared
+/// by the tests that run at once: each of them records on paths of its own and none clears it.)
 fn seen_header(path: &str, name: &str) -> String {
     let seen = SEEN.lock().unwrap();
     let Some((_, headers)) = seen.iter().rev().find(|(p, _)| p == path) else { return "NOT-SEEN".into() };
@@ -596,27 +597,27 @@ fn requests_of_a_document_the_frame_left_carry_that_documents_identity() {
     frame_with_window(&mut rig, Some(&format!("{a}/s")));
     let tag = format!("{a}");
     rig.eval(&format!(
-        "f.contentWindow.eval(`window.doFetch = () => fetch('/rec-fetch', {{method: 'POST', body: 'x'}}); \
-           window.doXhr = () => {{ const x = new XMLHttpRequest(); x.open('POST', '/rec-xhr'); x.send('x'); }}; \
-           window.doBeacon = () => navigator.sendBeacon('/rec-beacon', 'x'); \
-           window.doImg = () => {{ const i = new Image(); i.src = '/rec-img'; }}; \
-           window.doScript = () => {{ const e = document.createElement('script'); e.src = '/rec-script'; document.head.append(e); }}; \
-           window.doCors = () => fetch('{b}/rec-cors', {{mode: 'no-cors', method: 'POST', body: 'x'}}); \
-           window.doOpen = () => open('/rec-open'); \
-           window.doWs = () => {{ new WebSocket('ws://' + location.host + '/rec-ws'); }}; \
-           window.doEs = () => {{ new EventSource('/rec-es'); }}; \
-           window.doWorker = () => {{ new Worker('/rec-worker'); }}; \
+        "f.contentWindow.eval(`let phase = ''; window.setPhase = p => {{ phase = p; }}; window.doFetch = () => fetch('/rec-fetch' + phase, {{method: 'POST', body: 'x'}}); \
+           window.doXhr = () => {{ const x = new XMLHttpRequest(); x.open('POST', '/rec-xhr' + phase); x.send('x'); }}; \
+           window.doBeacon = () => navigator.sendBeacon('/rec-beacon' + phase, 'x'); \
+           window.doImg = () => {{ const i = new Image(); i.src = '/rec-img' + phase; }}; \
+           window.doScript = () => {{ const e = document.createElement('script'); e.src = '/rec-script' + phase; document.head.append(e); }}; \
+           window.doCors = () => fetch('{b}/rec-cors' + phase, {{mode: 'no-cors', method: 'POST', body: 'x'}}); \
+           window.doOpen = () => open('/rec-open' + phase); \
+           window.doWs = () => {{ new WebSocket('ws://' + location.host + '/rec-ws' + phase); }}; \
+           window.doEs = () => {{ new EventSource('/rec-es' + phase); }}; \
+           window.doWorker = () => {{ new Worker('/rec-worker' + phase); }}; \
            window.doLocation = () => {{ location.href = '/rec-location'; }}`); \
          globalThis.old = f.contentWindow; 0"
     ));
     let _ = tag;
     rig.eval("globalThis.fns = ['doFetch', 'doXhr', 'doBeacon', 'doImg', 'doScript', 'doCors', 'doOpen', 'doWs', 'doEs', 'doWorker'].map(k => old[k]); 0");
-    let table = |rig: &mut Rig| -> String {
+    let table = |rig: &mut Rig, suffix: &str| -> String {
         rig.t.run_until_idle(Some(Instant::now() + Duration::from_millis(1500)));
         ["fetch", "xhr", "beacon", "img", "script", "open", "cors", "ws", "es", "worker"]
             .iter()
             .map(|k| {
-                let path = format!("/rec-{k}");
+                let path = format!("/rec-{k}{suffix}");
                 format!(
                     "{k}: origin={} referer={} site={} dest={}",
                     seen_header(&path, "origin"),
@@ -630,11 +631,12 @@ fn requests_of_a_document_the_frame_left_carry_that_documents_identity() {
     };
     // Control: the same calls while the frame still shows the document.
     rig.eval("globalThis.res = fns.map(f => T(() => { f(); return 'called' })); 0");
-    let before = table(&mut rig);
-    SEEN.lock().unwrap().clear();
+    let before = table(&mut rig, "");
+    // (Requests of the control still in flight carry the other path.)
+    rig.eval("old.setPhase('-after'); 0");
     rig.frame_goes(&format!("f.src = '{b}/x'; 0"), &format!("{b}/x"));
     rig.eval("globalThis.res = fns.map(f => T(() => { f(); return 'called' })); 0");
-    let after = table(&mut rig);
+    let after = table(&mut rig, "-after");
     // While the frame shows the document, its requests say what the document is.
     for line in before.lines().filter(|l| l.starts_with("fetch") || l.starts_with("xhr") || l.starts_with("beacon")) {
         assert!(line.contains(&format!("origin={a} ")) && line.contains("site=same-origin"), "{line}");
@@ -659,10 +661,10 @@ fn a_document_the_frame_left_navigates_nothing_and_reaches_no_channel_of_the_new
     rig.eval(
         "globalThis.heard = []; addEventListener('message', e => { if (String(e.data).startsWith('BC-HEARD')) heard.push(e.data); }); \
          f.contentWindow.eval(`window.bc = new BroadcastChannel('bc'); window.doBc = () => bc.postMessage('from-old'); \
-           window.doForm = () => { const form = document.createElement('form'); form.action = '/rec-form'; document.body.append(form); form.submit(); }; \
-           window.doAnchor = () => { const link = document.createElement('a'); link.href = '/rec-anchor'; document.body.append(link); link.click(); }; \
-           window.doAssign = () => { location.assign('/rec-assign'); }; \
-           window.doOpen = () => { window.open('/rec-open', '_self'); }`); \
+           window.doForm = () => { const form = document.createElement('form'); form.action = '/rec-nv-form'; document.body.append(form); form.submit(); }; \
+           window.doAnchor = () => { const link = document.createElement('a'); link.href = '/rec-nv-anchor'; document.body.append(link); link.click(); }; \
+           window.doAssign = () => { location.assign('/rec-nv-assign'); }; \
+           window.doOpen = () => { window.open('/rec-nv-open', '_self'); }`); \
          globalThis.old = f.contentWindow; globalThis.fns = ['doBc', 'doForm', 'doAnchor', 'doAssign', 'doOpen'].map(k => old[k]); 0",
     );
     rig.frame_goes(&format!("f.src = '{b}/bc'; 0"), &format!("{b}/bc"));
@@ -672,7 +674,7 @@ fn a_document_the_frame_left_navigates_nothing_and_reaches_no_channel_of_the_new
     assert_eq!(rig.t.browser.frames(rig.page).iter().find(|f| f.parent.is_some()).map(|f| f.url.clone()).unwrap(), format!("{b}/bc"));
     assert_eq!(rig.eval("heard.join()"), "", "the new document heard the old one's channel: {}", rig.eval("res.join()"));
     for k in ["form", "anchor", "assign", "open"] {
-        assert_eq!(seen_header(&format!("/rec-{k}"), "origin"), "NOT-SEEN", "{k}");
+        assert_eq!(seen_header(&format!("/rec-nv-{k}"), "origin"), "NOT-SEEN", "{k}");
     }
 }
 
