@@ -890,11 +890,29 @@ impl LoadRoute {
     pub fn dispatch(self, net: &NetClient, id: RequestId, request: Request, sink: ResponseSink) {
         // Resource and Navigation Timing: the response's `workerStart` is when the worker was asked.
         let worker_start = std::time::Instant::now();
+        // The origin the Timing-Allow-Origin check is made for (as `pyro-net`'s own hops: an iframe's is its
+        // parent's, i.e. the referrer's).
+        let timing_origin = if request.destination == pyro_net::Destination::Iframe {
+            Some(request.timing_origin.clone().unwrap_or_else(|| {
+                request.referrer.as_ref().map_or_else(|| "null".into(), |r| r.origin().ascii_serialization())
+            }))
+        } else {
+            request.timing_origin.clone().or_else(|| request.origin.clone())
+        };
         let sink: ResponseSink = {
             let mut inner = sink;
             Box::new(move |event| match event {
                 ResponseEvent::Response(mut head) => {
                     head.timing.worker_start = Some(worker_start);
+                    // SECURITY (cross-origin timing): a response the worker made or fetched did not pass through
+                    // the network client's TAO check of this hop, so `workerStart` (the worker's activity) would
+                    // reach a cross-origin page without `Timing-Allow-Origin` (Resource Timing hides it, as Chrome).
+                    // Only ever sets the failure flag: a response the network client already checked keeps its result.
+                    if let Some(origin) = &timing_origin {
+                        if !head.timing.timing_allow_checked && !pyro_net::timing_allowed(&head.url, &head.headers, origin) {
+                            head.timing.timing_allow_failed = true;
+                        }
+                    }
                     inner(ResponseEvent::Response(head));
                 }
                 other => inner(other),
