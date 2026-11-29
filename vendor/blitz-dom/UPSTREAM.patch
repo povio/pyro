@@ -1105,7 +1105,7 @@ diff --git a/packages/blitz-dom/src/animation.rs b/packages/blitz-dom/src/animat
 new file mode 100644
 --- /dev/null
 +++ b/packages/blitz-dom/src/animation.rs
-@@ -0,0 +1,1858 @@
+@@ -0,0 +1,1864 @@
 +//! pyro: animated values the embedder samples into the cascade.
 +//!
 +//! pyro keeps the timing of every animation (CSS animations, CSS transitions
@@ -1269,7 +1269,13 @@ new file mode 100644
 +        let forwards = self.fill & 1 != 0;
 +        // The start delay and the iteration duration as shares of the timeline: an `auto` duration
 +        // fills it (no delay); times are proportions of delay + duration x iterations.
++        // pyro: an infinite iteration count divides the timeline into iterations of no length (the
++        // intrinsic iteration duration is the timeline's over the count; Web Animations 2): the
++        // active duration is zero, so the effect applies at the end of its first iteration, and
++        // only with a forwards fill (as Chrome: WPT scroll-animations
++        // `css/progress-based-animation-animation-longhand-properties`).
 +        let (delay, iteration) = match self.duration_ms {
++            _ if !self.iterations.is_finite() => (0.0, 0.0),
 +            None => (0.0, if n > 0.0 { 1.0 / n } else { 0.0 }),
 +            Some(duration) => {
 +                let total = self.delay_ms + duration * n;
@@ -7288,7 +7294,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
      pub fn clear_hover(&mut self) -> bool {
          // The pointer is no longer over the document, so stop re-resolving
          // hover state against it.
-@@ -2147,12 +4216,316 @@
+@@ -2147,10 +4216,321 @@
          self.mousedown_node_id
      }
  
@@ -7307,10 +7313,17 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
 +
      pub fn set_viewport(&mut self, viewport: Viewport) {
          let changes = DeviceChanges::from_viewports(&self.viewport, &viewport);
++        // pyro: sampled animations hold their keyframes resolved against the viewport (`vw`, `vh`):
++        // a finished one that fills forwards stays at its end value, which a new size moves (CSS
++        // Animations 1 § fill; WPT css-animations/responsive `fill-forwards-viewport-units`).
++        let resized = self.viewport.window_size != viewport.window_size || self.viewport.zoom() != viewport.zoom();
          self.viewport = viewport;
          self.queue_device_changes(changes);
-     }
- 
++        if resized {
++            self.sampled_animations.invalidate_bases();
++        }
++    }
++
 +    /// pyro: an inline `<svg>` whose source depends on its laid-out size (`SvgImageData::viewport_dependent`),
 +    /// serialized and parsed again for a content box of `width` x `height` CSS px (kept until the size
 +    /// changes); `None` when that fails.
@@ -7600,12 +7613,10 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
 +            svg.insert_str(end + 1, &format!("<defs>{defs}</defs>"));
 +        }
 +        svg
-+    }
-+
+     }
+ 
      /// Returns the current CSS media type used to evaluate `@media` rules.
-     pub fn media_type(&self) -> &MediaType {
-         &self.media_type
-@@ -2168,6 +4541,13 @@
+@@ -2168,6 +4548,13 @@
          self.queue_device_changes(DeviceChanges::MEDIA_TYPE);
      }
  
@@ -7619,7 +7630,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
      pub fn viewport(&self) -> &Viewport {
          &self.viewport
      }
-@@ -2188,6 +4568,12 @@
+@@ -2188,6 +4575,12 @@
          self.viewport.clone()
      }
  
@@ -7632,7 +7643,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
      /// Returns whether incremental layout is currently enabled for this document.
      ///
      /// Both modes run the same style → damage → box construction → layout
-@@ -2248,6 +4634,111 @@
+@@ -2248,6 +4641,111 @@
  
      /// Record pending [`DeviceChanges`] and request a redraw so that they are
      /// flushed (via [`Self::flush_pending_device_changes`]) on the next resolve.
@@ -7744,7 +7755,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
      pub(crate) fn queue_device_changes(&mut self, changes: DeviceChanges) {
          if changes.is_empty() {
              return;
-@@ -2264,12 +4755,14 @@
+@@ -2264,12 +4762,14 @@
              return;
          }
  
@@ -7764,7 +7775,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
  
          // Text is shaped at a specific scale factor, so cached inline layouts
          // must be invalidated when the scale changes, as must every node's
-@@ -2314,9 +4807,26 @@
+@@ -2314,9 +4814,26 @@
          drop(root_styles);
  
          let old_device = self.stylist.device();
@@ -7792,7 +7803,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
          let origins = {
              let guard = &self.guard;
              let guards = StylesheetGuards {
-@@ -2338,7 +4848,9 @@
+@@ -2338,7 +4855,9 @@
          // when the viewport size changes, even if no media query results
          // changed. Invalidate just the elements whose styles use viewport
          // units (tracked via per-element computed value flags).
@@ -7803,7 +7814,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
              if self
                  .stylist
                  .get_custom_property_initial_values_flags()
-@@ -2460,10 +4972,19 @@
+@@ -2460,10 +4979,19 @@
              pos.x += node.unrounded_layout().location.x - node.scroll_offset().x as f32;
              pos.y += node.unrounded_layout().location.y - node.scroll_offset().y as f32;
              current = node.containing_block();
@@ -7823,7 +7834,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
      /// Computes the size and position of the `Node` relative to the viewport
      pub fn get_client_bounding_rect(&self, node_id: NodeId) -> Option<BoundingRect> {
          // Non-atomic inline elements have no layout box of their own: return
-@@ -2620,6 +5141,35 @@
+@@ -2620,6 +5148,35 @@
          self.find_element_by_tag_name(&local_name!("title"))
      }
  
@@ -7859,7 +7870,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
      pub fn with_text_input(
          &mut self,
          node_id: NodeId,
-@@ -2643,12 +5193,22 @@
+@@ -2643,12 +5200,22 @@
      /// Recompute the scroll offset of the text input at `node_id` (if any) so that its caret
      /// remains visible within the input's content box.
      pub(crate) fn clamp_text_input_scroll(&mut self, node_id: NodeId) {
@@ -7887,7 +7898,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
  
          if let Some(text_input) = node
              .element_data_mut()
-@@ -2677,7 +5237,7 @@
+@@ -2677,7 +5244,7 @@
      /// Find the text position (inline_root_id, byte_offset) at a given point.
      /// Uses hit() for proper coordinate transformation, then finds the inline root
      /// and byte offset.
@@ -7896,7 +7907,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
          let hit = self.hit(x, y)?;
          let hit_node = self.get_node(hit.node_id)?;
          let inline_root = hit_node.inline_root_ancestor()?;
-@@ -2835,6 +5395,10 @@
+@@ -2835,6 +5402,10 @@
      /// Get all selection ranges as Vec<(node_id, start_offset, end_offset)>.
      /// Returns empty vec if no selection.
      pub fn get_text_selection_ranges(&self) -> Vec<(NodeId, usize, usize)> {
@@ -7907,7 +7918,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
          let lookup = |parent_id, idx| self.find_anonymous_block_by_index(parent_id, idx);
  
          let anchor_node = match self.text_selection.anchor.resolve_node_id(lookup) {
-@@ -3782,6 +6346,7 @@
+@@ -3782,6 +6353,7 @@
                      family_name: Some(String::from(ALIAS)),
                      weight: Some(800.0),
                      style: Some(parley::fontique::FontStyle::Italic),
@@ -7915,7 +7926,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
                  },
              )),
          };
-@@ -3804,6 +6369,52 @@
+@@ -3804,6 +6376,52 @@
               not the font file's internal `name` table entry",
          );
      }
@@ -7968,7 +7979,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
  }
  
  #[cfg(test)]
-@@ -3846,3 +6457,154 @@
+@@ -3846,3 +6464,154 @@
          assert!(doc.has_changes());
      }
  }
@@ -13040,7 +13051,7 @@ diff --git a/packages/blitz-dom/src/layout/counters.rs b/packages/blitz-dom/src/
 new file mode 100644
 --- /dev/null
 +++ b/packages/blitz-dom/src/layout/counters.rs
-@@ -0,0 +1,2038 @@
+@@ -0,0 +1,2045 @@
 +//! pyro: CSS counters and quotes in generated content (CSS Lists 3 4, CSS 2.1 12.3-12.4).
 +//!
 +//! Before construction, a walk over the document in tree order applies each box's
@@ -13099,8 +13110,7 @@ new file mode 100644
 +            false => inputs(styles.pseudos.get(&pseudo)),
 +        };
 +        let style_contained = styles.primary.as_ref().is_some_and(|style| {
-+            style.get_box().used_containment().contains(style::values::specified::box_::Contain::STYLE)
-+                || style.get_box().container_type.contains(style::values::specified::ContainerType::ANCHORED)
++            contains_style_of(style.get_box())
 +        });
 +        Self([inputs(styles.primary.as_ref()), pseudo(PseudoElement::Before), pseudo(PseudoElement::After)], style_contained)
 +    }
@@ -13132,6 +13142,16 @@ new file mode 100644
 +/// The generated content of an element's `::after` (0) and `::before` (1), the pseudo-element
 +/// indices of `Node::pe_by_index`.
 +pub(crate) type GeneratedText = [Option<Vec<Piece>>; 2];
++
++/// Whether `contain`, `content-visibility` or `container-type` give this box style containment, which
++/// scopes the counters and quotes of its subtree (CSS Contain 2 § 3.3). A size or inline-size query
++/// container has it too (CSS Conditional 5 § 3.1 `container-type`: layout, style and size containment;
++/// WPT css-conditional `container-queries/container-type-containment`), as an anchored one does.
++pub(crate) fn contains_style_of(b: &style_structs::Box) -> bool {
++    use style::values::specified::{box_::Contain, ContainerType};
++    b.used_containment().contains(Contain::STYLE)
++        || b.container_type.intersects(ContainerType::SIZE | ContainerType::INLINE_SIZE | ContainerType::ANCHORED)
++}
 +
 +/// Whether `content` in this style reads a counter or a quote.
 +pub(crate) fn reads_counters(style: &ComputedValues) -> bool {
@@ -13619,8 +13639,7 @@ new file mode 100644
 +    // its `::before` and `::after` included (CSS Contain 2 § 3.3); the element's own counter
 +    // properties (above) are outside it.
 +    let contains_style = !display.is_contents()
-+        && (style.get_box().used_containment().contains(style::values::specified::box_::Contain::STYLE)
-+            || style.get_box().container_type.contains(style::values::specified::ContainerType::ANCHORED));
++        && contains_style_of(style.get_box());
 +    let saved_quote_depth = walk.quote_depth;
 +    if contains_style {
 +        let base = walk.counters.iter().map(|(name, stack)| (name.clone(), stack.len())).collect();
@@ -13837,8 +13856,7 @@ new file mode 100644
 +        // pyro: style containment keeps its descendants' counter changes in its subtree
 +        // (CSS Contain 2 § 3.3; WPT css-contain `contain-style-ol-ordinal-reversed`).
 +        let contains_style = !display.is_contents()
-+            && (style.get_box().used_containment().contains(style::values::specified::box_::Contain::STYLE)
-+                || style.get_box().container_type.contains(style::values::specified::ContainerType::ANCHORED));
++            && contains_style_of(style.get_box());
 +        if contains_style {
 +            return false;
 +        }
@@ -17683,7 +17701,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
  };
  use style::{
      computed_values::position::T as PositionProperty,
-@@ -12,15 +12,401 @@
+@@ -12,15 +12,403 @@
  };
  use stylo_taffy::CopyStyleGetters;
  
@@ -17884,6 +17902,8 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
 +    block_edges: bool,
 +    /// The `<br>`s with `clear`, each with the offset of its newline (`TextLayout::br_clears`).
 +    br_clears: Vec<(usize, NodeId)>,
++    /// Every `<br>` with the offset of its newline (`TextLayout::br_offsets`).
++    br_offsets: Vec<(usize, NodeId)>,
 +    /// How many in-flow atomic inline boxes were pushed.
 +    atomic_boxes: usize,
 +    /// Some inline box held nothing and pushed an empty-box strut.
@@ -18087,7 +18107,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
  pub(crate) fn build_inline_layout_into(
      nodes: &crate::NodeTree,
      layout_ctx: &mut LayoutContext<TextBrush>,
-@@ -29,6 +415,101 @@
+@@ -29,6 +417,101 @@
      scale: f32,
      inline_context_root_node_id: NodeId,
  ) {
@@ -18189,7 +18209,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
      // Get the inline context's root node's text styles
      let root_node = &nodes[inline_context_root_node_id];
      let root_node_style = root_node.primary_styles().or_else(|| {
-@@ -36,8 +517,12 @@
+@@ -36,8 +519,12 @@
              .parent
              .and_then(|parent_id| nodes[parent_id].primary_styles())
      });
@@ -18203,7 +18223,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
          .as_ref()
          .map(|s| stylo_to_parley::style(inline_context_root_node_id, s))
          .unwrap_or_else(|| parley::TextStyle {
-@@ -45,12 +530,45 @@
+@@ -45,12 +532,45 @@
              ..Default::default()
          });
  
@@ -18251,7 +18271,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
          ));
      }
  
-@@ -59,16 +577,94 @@
+@@ -59,16 +579,94 @@
          .map(|s| CaseTransform::from_style(s))
          .unwrap_or(CaseTransform::NONE);
  
@@ -18346,7 +18366,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
              // Bullet glyphs live in the bundled bullet font. The position-outside
              // path already asks for it; without the same span here a marker like
              // disclosure-closed (U+25B8) falls back to the element's own font and
-@@ -76,54 +672,512 @@
+@@ -76,54 +674,513 @@
              Marker::Char(char) => {
                  let mut marker_style = parley_style.clone();
                  marker_style.font_family = BULLET_FONT_FAMILY.into();
@@ -18563,6 +18583,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
 +    }
 +    text_layout.split_pieces = std::mem::take(&mut bidi_scan.split_pieces);
 +    text_layout.br_clears = std::mem::take(&mut bidi_scan.br_clears);
++    text_layout.br_offsets = std::mem::take(&mut bidi_scan.br_offsets);
 +
 +    // pyro: the bidi formatting characters change the levels only when some are needed and the
 +    // paragraph has right-to-left content (see `build_inline_layout_with`).
@@ -18865,7 +18886,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
      ) {
          let node = &nodes[node_id];
  
-@@ -143,6 +1197,51 @@
+@@ -143,6 +1200,52 @@
                      }
                  }
  
@@ -18905,6 +18926,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
 +                    }) {
 +                        bidi_scan.br_clears.push((builder.text().len(), node_id));
 +                    }
++                    bidi_scan.br_offsets.push((builder.text().len(), node_id));
 +                    builder.push_text("\n");
 +                    builder.pop_style_span();
 +                    if bidi {
@@ -18917,7 +18939,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
                  let display = node.display_style().unwrap_or(Display::inline());
                  let position = style
                      .map(|s| s.clone_position())
-@@ -161,41 +1260,44 @@
+@@ -161,41 +1264,44 @@
                          // node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
                      }
                      (DisplayOutside::None, DisplayInside::Contents) => {
@@ -18984,7 +19006,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
                              }
                              builder.push_inline_box(InlineBox {
                                  id: node_id.as_u64(),
-@@ -210,66 +1312,264 @@
+@@ -210,66 +1316,264 @@
                                      .primary_styles()
                                      .map(|s| stylo_to_parley::vertical_align(&s))
                                      .unwrap_or_default(),
@@ -19270,7 +19292,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
                          }
                          builder.push_inline_box(InlineBox {
                              id: node_id.as_u64(),
-@@ -284,17 +1584,139 @@
+@@ -284,17 +1588,139 @@
                                  .primary_styles()
                                  .map(|s| stylo_to_parley::vertical_align(&s))
                                  .unwrap_or_default(),
@@ -19413,7 +19435,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
              }
              NodeData::Comment { .. } => {
                  // node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
-@@ -303,3 +1725,314 @@
+@@ -303,3 +1729,314 @@
          }
      }
  }
@@ -61607,7 +61629,7 @@ diff --git a/packages/blitz-dom/src/node/text.rs b/packages/blitz-dom/src/node/t
      pub layout: parley::layout::Layout<TextBrush>,
      /// Block-axis offset (in CSS px) of the line boxes from the top of the container's content
      /// box, as applied by `align-content`.
-@@ -33,10 +51,202 @@
+@@ -33,10 +51,205 @@
      /// containing block (as `SPAN_*_CB` flags). The inline root claims those boxes in its place.
      /// Set by each `RunMode::PerformLayout` run of inline layout.
      pub span_cb_flags: stylo_taffy::StyleFlags,
@@ -61699,6 +61721,9 @@ diff --git a/packages/blitz-dom/src/node/text.rs b/packages/blitz-dom/src/node/t
 +    /// pyro: the `<br>`s with `clear`, each with the offset in `text` of its newline: the line
 +    /// after it starts below the floats it clears (CSS 2.1 § 9.5.2). Set by each build.
 +    pub br_clears: Vec<(usize, NodeId)>,
++    /// pyro: every `<br>` of the root, each with the offset in `text` of its newline: CSSOM View
++    /// reports a `<br>`'s rect where its line ends (`Geometry::root_inline_items`). Set by each build.
++    pub br_offsets: Vec<(usize, NodeId)>,
 +}
 +
 +/// pyro: where an inline layout run left the lines of its root (see [`TextLayout::final_lines`]).
@@ -61810,7 +61835,7 @@ diff --git a/packages/blitz-dom/src/node/text.rs b/packages/blitz-dom/src/node/t
  }
  
  impl TextLayout {
-@@ -44,10 +254,73 @@
+@@ -44,10 +257,73 @@
          Default::default()
      }
  
@@ -61888,7 +61913,7 @@ diff --git a/packages/blitz-dom/src/node/text.rs b/packages/blitz-dom/src/node/t
      }
  }
  
-@@ -80,6 +353,76 @@
+@@ -80,6 +356,76 @@
      /// `final_layout`. Paint draws text from the unrounded origin so that it keeps its sub-pixel
      /// position while box edges stay snapped. Set by the `writing-mode` layout pass; zero otherwise.
      pub content_box_subpixel_offset: taffy::Point<f32>,
@@ -61965,7 +61990,7 @@ diff --git a/packages/blitz-dom/src/node/text.rs b/packages/blitz-dom/src/node/t
  }
  
  // FIXME: Implement Clone for PlainEditor
-@@ -97,9 +440,18 @@
+@@ -97,9 +443,18 @@
              is_multiline,
              scroll_offset: 0.0,
              content_box_subpixel_offset: taffy::Point::ZERO,
@@ -61984,7 +62009,7 @@ diff --git a/packages/blitz-dom/src/node/text.rs b/packages/blitz-dom/src/node/t
      pub fn set_text(
          &mut self,
          font_ctx: &mut FontContext,
-@@ -157,10 +509,10 @@
+@@ -157,10 +512,10 @@
              offset = caret_start;
          }
  
@@ -62230,7 +62255,7 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
              #[cfg(feature = "tracing")]
              tracing::warn!("No DOM - not resolving");
              return;
-@@ -63,74 +159,202 @@
+@@ -63,74 +159,212 @@
              return;
          }
  
@@ -62265,7 +62290,13 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
 +        // only when an actually queried size changes; bound cyclic feedback.
 +        self.container_float_floors.clear();
 +        let mut checked_query_scrollbars = false;
-+        for pass in 0..32 {
++        // pyro: each pass settles one level of nested size containers whose sizes depend on the
++        // query above (a chain of 50 `inline-size` containers, each one 1px narrower than its
++        // parent by an `@container` rule: WPT css-conditional `container-queries/
++        // deep-nested-inline-size-containers`; Chrome iterates style and layout per container,
++        // with no pass count). A cycle that never settles stops here.
++        const MAX_CONTAINER_PASSES: usize = 64;
++        for pass in 0..MAX_CONTAINER_PASSES {
 +            // we need to resolve stylist first since it will need to drive our layout bits
 +            self.resolve_stylist(current_time_for_animations);
 +            // pyro: a new `content-visibility: auto` element is skipped until its relevance is
@@ -62372,7 +62403,7 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
 +            // relevant to the user at this layout; a change lays out again.
 +            let visibility_changed = !container_sizes_changed && pass < 8 && self.update_content_visibility();
 +            if (!choices_changed && !scrollable_changed && !container_sizes_changed && !scroll_states_changed && !marker_counters && !timelines_changed && !visibility_changed)
-+                || pass == 31
++                || pass == MAX_CONTAINER_PASSES - 1
 +            {
 +                break;
 +            }
@@ -62384,6 +62415,10 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
 +            // against an ancestor. They restyle and lay out again; the rest of the document keeps
 +            // its styles and layout caches (a whole-document pass per change made each layout
 +            // read after a React commit on a page of container-query cards cost a full restyle).
++            // pyro: sampled animations hold their keyframes resolved against the container sizes
++            // (`cqw` and the like): a changed size resolves them again (WPT css-conditional
++            // `container-queries/container-units-animation`).
++            self.sampled_animations.invalidate_bases();
 +            self.restyle_container_subtrees(&changed_containers);
          }
 -
@@ -62471,7 +62506,7 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
  
          // Re-resolve the hover node from the pointer position against the fresh
          // layout. This must run *after* the damage/dirty flags are cleared
-@@ -144,249 +368,2441 @@
+@@ -144,249 +378,2441 @@
          let mut subdoc_is_animating = false;
          for &node_id in &self.sub_document_nodes {
              let node = &mut self.nodes[node_id];
@@ -65089,7 +65124,7 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
                      build_inline_layout_into(
                          &self.nodes,
                          layout_ctx_mut,
-@@ -395,18 +2811,13 @@
+@@ -395,18 +2821,13 @@
                          self.viewport.scale(),
                          task.node_id,
                      );
@@ -65109,7 +65144,7 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
                      ConstructionTaskResult {
                          node_id: task.node_id,
                          data: ConstructionTaskResultData::InlineLayout(layout),
-@@ -419,10 +2830,7 @@
+@@ -419,10 +2840,7 @@
              match result.data {
                  ConstructionTaskResultData::InlineLayout(layout) => {
                      self.nodes[result.node_id].clear_layout_cache();
@@ -65121,7 +65156,7 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
                  }
              }
          }
-@@ -430,39 +2838,1243 @@
+@@ -430,39 +2848,1243 @@
          self.deferred_construction_nodes.clear();
      }
  
@@ -66790,7 +66825,7 @@ diff --git a/packages/blitz-dom/src/scroll_timeline.rs b/packages/blitz-dom/src/
 new file mode 100644
 --- /dev/null
 +++ b/packages/blitz-dom/src/scroll_timeline.rs
-@@ -0,0 +1,777 @@
+@@ -0,0 +1,844 @@
 +//! pyro: scroll-driven animations (CSS Scroll-driven Animations 1). An animation whose
 +//! `animation-timeline` is `scroll()`, `view()` or a timeline name takes its progress from a scroll
 +//! position, not from time: this module resolves the timeline (its scroll container, axis and, for a
@@ -66964,7 +66999,9 @@ new file mode 100644
 +                }
 +                None => doc.root_element(),
 +            };
-+            let scroll = scroll_of(doc, source, vertical(axis_node, axis))?;
++            // (The viewport's `block` and `inline` are in its principal writing mode.)
++            let vertical = if source.is_some() { vertical(axis_node, axis) } else { axis_is_vertical(axis, viewport_horizontal(doc)) };
++            let scroll = scroll_of(doc, source, vertical)?;
 +            Some(TimelineRanges {
 +                offset: scroll.offset,
 +                start: 0.0,
@@ -66983,8 +67020,7 @@ new file mode 100644
 +            if !n.has_boxes() {
 +                return None;
 +            }
-+            let source = nearest_scroll_container(doc, n);
-+            let vertical = vertical(n, axis);
++            let (source, vertical) = scroller_on_axis(doc, n, axis);
 +            let lp = |v: InsetValue| match v {
 +                InsetValue::Auto => LengthPercentageOrAuto::Auto,
 +                InsetValue::Px(px) => LengthPercentageOrAuto::LengthPercentage(LengthPercentage::new_length(
@@ -67015,6 +67051,18 @@ new file mode 100644
 +    }
 +}
 +
++/// [`timeline_ranges`] of a CSS `scroll(nearest <axis>)` timeline of `target` (an element, or the
++/// box of its `::before`/`::after`) as script reads it: the scroll container it resolves to now
++/// (`block` and `inline` in the writing mode of the nearest scroll container; one that does not
++/// scroll along the axis is passed over), so that a style change moves the timeline's source as it
++/// moves the animation's.
++pub fn nearest_timeline_ranges(doc: &BaseDocument, target: NodeId, axis: ScrollAxis) -> Option<TimelineRanges> {
++    let n = doc.get_node(target)?;
++    let (source, vertical) = scroller_on_axis(doc, n, axis);
++    let scroll = scroll_of(doc, source, vertical)?;
++    Some(TimelineRanges { offset: scroll.offset, start: 0.0, end: scroll.max, source, contain: (0.0, scroll.max), subject_size: 0.0 })
++}
++
 +/// Whether the animation at `index` of `style` is driven by a scroll or view progress timeline.
 +pub fn timeline_driven(style: &ComputedValues, index: usize) -> bool {
 +    let ui = style.get_ui();
@@ -67042,12 +67090,15 @@ new file mode 100644
 +    exit: (f64, f64),
 +    entry_crossing: (f64, f64),
 +    exit_crossing: (f64, f64),
++    /// The whole scroll range of the scroll container (`scroll`).
++    scroll: (f64, f64),
 +}
 +
 +impl ViewRanges {
 +    /// The scroll offsets of the named range (`cover` for any other name).
 +    fn named(&self, name: &TimelineRangeName) -> (f64, f64) {
 +        match name {
++            TimelineRangeName::Scroll => self.scroll,
 +            TimelineRangeName::Contain => self.contain,
 +            TimelineRangeName::Entry => self.entry,
 +            TimelineRangeName::Exit => self.exit,
@@ -67100,7 +67151,9 @@ new file mode 100644
 +                let sides = if resolved.vertical { [&padding.scroll_padding_top, &padding.scroll_padding_bottom] } else { [&padding.scroll_padding_left, &padding.scroll_padding_right] };
 +                sides.map(|value| value.to_used_value(basis).map_or(0.0, app_units::Au::to_f64_px))
 +            });
-+            let [auto_start, auto_end] = padding.unwrap_or([0.0, 0.0]);
++            // (Measured from the scroll origin: where that is the right edge, its padding is the start's.)
++            let [first, second] = padding.unwrap_or([0.0, 0.0]);
++            let [auto_start, auto_end] = if from_right { [second, first] } else { [first, second] };
 +            (inset_px(&inset.start, scroll.port, auto_start), inset_px(&inset.end, scroll.port, auto_end))
 +        }
 +        None => (0.0, 0.0),
@@ -67126,6 +67179,7 @@ new file mode 100644
 +                exit: (contain.1, cover.1),
 +                entry_crossing: (a, b),
 +                exit_crossing: (c, d),
++                scroll: (0.0, scroll.max),
 +            });
 +        }
 +    }
@@ -67142,6 +67196,7 @@ new file mode 100644
 +        exit: (contain.1, cover.1),
 +        entry_crossing: (cover.0, cover.0 + subject_size),
 +        exit_crossing: (cover.1 - subject_size, cover.1),
++        scroll: (0.0, scroll.max),
 +    })
 +}
 +
@@ -67318,23 +67373,24 @@ new file mode 100644
 +    match timeline {
 +        AnimationTimeline::Auto => None,
 +        AnimationTimeline::Scroll(f) => {
-+            let source = match f.scroller {
-+                Scroller::Root => None,
-+                Scroller::SelfElement => Some(node).filter(|_| is_scroll_container(n)),
-+                Scroller::Nearest => nearest_scroll_container(doc, n),
++            // pyro: `block`/`inline` are the writing mode of the nearest scroll container's (the
++            // viewport's for `root`), and `nearest` skips the containers that do not scroll along
++            // that axis (Scroll-driven Animations 1 § 2.1.1, `scroll()`; Chrome).
++            let (source, vertical) = match f.scroller {
++                Scroller::Root => (None, axis_is_vertical(f.axis, viewport_horizontal(doc))),
++                Scroller::SelfElement => (Some(node).filter(|_| is_scroll_container(n)), vertical(n, f.axis)),
++                Scroller::Nearest => scroller_on_axis(doc, n, f.axis),
 +            };
 +            // A `self` that is not a scroll container: inactive.
 +            if f.scroller == Scroller::SelfElement && source.is_none() {
 +                return None;
 +            }
-+            Some(Resolved { kind: Kind::Scroll, source, vertical: vertical(n, f.axis), inset: None })
++            Some(Resolved { kind: Kind::Scroll, source, vertical, inset: None })
 +        }
-+        AnimationTimeline::View(v) => Some(Resolved {
-+            kind: Kind::View { subject: node },
-+            source: nearest_scroll_container(doc, n),
-+            vertical: vertical(n, v.axis),
-+            inset: Some(v.inset.clone()),
-+        }),
++        AnimationTimeline::View(v) => {
++            let (source, vertical) = scroller_on_axis(doc, n, v.axis);
++            Some(Resolved { kind: Kind::View { subject: node }, source, vertical, inset: Some(v.inset.clone()) })
++        }
 +        AnimationTimeline::Timeline(name) => {
 +            let name = name.to_css_string();
 +            if name == "none" || name.is_empty() {
@@ -67409,10 +67465,11 @@ new file mode 100644
 +    let insets = ui.view_timeline_inset_count().max(1);
 +    for i in (0..ui.view_timeline_name_count()).rev() {
 +        if ui.view_timeline_name_at(i).to_css_string() == name {
++            let (source, vertical) = scroller_on_axis(doc, el, ui.view_timeline_axis_at(i % axes));
 +            return Some(Some(Resolved {
 +                kind: Kind::View { subject: el.id },
-+                source: nearest_scroll_container(doc, el),
-+                vertical: vertical(el, ui.view_timeline_axis_at(i % axes)),
++                source,
++                vertical,
 +                inset: Some(ui.view_timeline_inset_at(i % insets)),
 +            }));
 +        }
@@ -67433,13 +67490,53 @@ new file mode 100644
 +
 +/// Whether the axis is vertical for `node`'s writing mode.
 +fn vertical(node: &Node, axis: ScrollAxis) -> bool {
-+    let horizontal_writing = node.primary_styles().is_none_or(|s| s.writing_mode.is_horizontal());
++    axis_is_vertical(axis, node.primary_styles().is_none_or(|s| s.writing_mode.is_horizontal()))
++}
++
++fn axis_is_vertical(axis: ScrollAxis, horizontal_writing: bool) -> bool {
 +    match axis {
 +        ScrollAxis::Y => true,
 +        ScrollAxis::X => false,
 +        ScrollAxis::Block => horizontal_writing,
 +        ScrollAxis::Inline => !horizontal_writing,
 +    }
++}
++
++/// Whether the viewport's writing mode is horizontal: the root's, or its `<body>`'s where that
++/// propagates (CSS Writing Modes 3 § 8; unless `contain` blocks it: `root_layout_wm`).
++fn viewport_horizontal(doc: &BaseDocument) -> bool {
++    doc.try_root_element().is_none_or(|root| !doc.root_layout_wm(root.id).is_vertical())
++}
++
++/// pyro: the scroll container a `scroll(nearest <axis>)` or `view(<axis>)` timeline of `node` takes
++/// its progress from, and whether its axis is vertical. `block` and `inline` are in the writing mode
++/// of the nearest scroll container (the viewport's when there is none), and a container that does
++/// not scroll along that axis (`overflow-y: clip` for a vertical one) is passed over, up to the
++/// viewport (`None`) (Scroll-driven Animations 1 § 2.1.1; Chrome: WPT `scroll-timeline-source-single-axis-*`).
++fn scroller_on_axis(doc: &BaseDocument, node: &Node, axis: ScrollAxis) -> (Option<NodeId>, bool) {
++    let first = nearest_scroll_container(doc, node);
++    let horizontal = match first.and_then(|id| doc.get_node(id)) {
++        Some(n) => n.primary_styles().is_none_or(|s| s.writing_mode.is_horizontal()),
++        None => viewport_horizontal(doc),
++    };
++    let vertical = axis_is_vertical(axis, horizontal);
++    let mut current = first;
++    while let Some(n) = current.and_then(|id| doc.get_node(id)) {
++        if scrolls_along(n, vertical) {
++            return (Some(n.id), vertical);
++        }
++        current = nearest_scroll_container(doc, n);
++    }
++    (None, vertical)
++}
++
++/// Whether `node` is a scroll container along the (vertical or horizontal) axis: its overflow in
++/// that axis is `auto`, `scroll` or `hidden` (not `visible` or `clip`).
++fn scrolls_along(node: &Node, vertical: bool) -> bool {
++    use style::values::computed::Overflow;
++    let Some(style) = node.primary_styles() else { return false };
++    let b = style.get_box();
++    matches!(if vertical { b.overflow_y } else { b.overflow_x }, Overflow::Auto | Overflow::Scroll | Overflow::Hidden)
 +}
 +
 +fn is_scroll_container(node: &Node) -> bool {
@@ -67546,7 +67643,12 @@ new file mode 100644
 +            let offset = if reversed { -offset } else { offset };
 +            // (The document's scroll size, leftward overflow counted where it scrolls from the
 +            // right: as `scrollWidth`.)
-+            let (dw, dh) = doc.document_scroll_size((w as f64 / scale, h as f64 / scale));
++            // (At least the scrollport, less its classic scrollbars: with the gutters counted in the
++            // viewport a document that fits would have a scroll range of the gutter's size.)
++            let (dw, dh) = doc.document_scroll_size((
++                (w as f64 / scale - (g.left + g.right) as f64).max(0.0),
++                (h as f64 / scale - (g.top + g.bottom) as f64).max(0.0),
++            ));
 +            let size = if vertical { dh } else { dw }.max(if vertical { root.scroll_height() } else { root.scroll_width() } as f64);
 +            Some(Scroll { offset, max: (size - port).max(0.0), port })
 +        }
