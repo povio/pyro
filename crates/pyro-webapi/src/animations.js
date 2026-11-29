@@ -784,12 +784,15 @@
       const start = insetPart(inset[0]);
       return [start, inset.length > 1 ? insetPart(inset[1]) : start];
     }
-    throw new TypeError('Invalid inset');
+    // A single numeric or keyword value (`inset: CSS.px(10)`, `new CSSMathNegate(CSS.px(144))`) is
+    // both insets (`insetPart` rejects anything else).
+    const both = insetPart(inset);
+    return [both, both];
   }
   function stateOf(st) {
     const [[sk, sv], [ek, ev]] = st.inset;
     if (st.subject === null && st.source === null) return null;
-    return timelineState(st.subject === null ? st.source : null, st.subject, AXES.indexOf(st.axis), sk, sv, ek, ev, st.subjectPseudo || 0);
+    return timelineState(st.subject === null ? st.source : null, st.subject, AXES.indexOf(st.engineAxis || st.axis), sk, sv, ek, ev, st.subjectPseudo || 0);
   }
   // ----- animation ranges (rangeStart / rangeEnd) -------------------------
 
@@ -1373,7 +1376,11 @@
   let progressListening = false;
   let progressQueued = false;
   function watchProgress(a) {
+    const fresh = !progressWatched.has(a);
     progressWatched.add(a);
+    // A scroll-driven CSS animation's first phase is known at the frame after it started (its
+    // events follow its phases).
+    if (fresh && a.css === CSS_ANIMATION) queueProgressPass();
     if (progressListening) return;
     progressListening = true;
     apply(addListener, globalThis, ['scroll', progressChanged, { capture: true, passive: true }]);
@@ -1384,17 +1391,45 @@
     // ("update animations and send events"; a frame callback sees a finished animation running
     // again after scrolling back, WPT scroll-animations `scroll-timelines/scroll-animation`).
     progressPass();
-    if (progressQueued) return;
-    progressQueued = true;
     // And again after the next frame: a view timeline's ranges and a scroll timeline's offset
     // are laid out by then, so an animation that reached its end or left it only now (WPT
     // scroll-animations `view-timelines/animation-events`, `scroll-timelines/
     // play-state-unresolved-timeline`) finishes, and its events fire, then.
+    queueProgressPass();
+  }
+  function queueProgressPass() {
+    if (progressQueued) return;
+    progressQueued = true;
     const later = fn => (requestFrame !== null ? apply(requestFrame, globalThis, [() => schedule(0, fn)]) : schedule(16, fn));
     later(() => {
       progressQueued = false;
       progressPass();
     });
+  }
+  // pyro: the animation events of a scroll-driven CSS animation follow its phases as the page
+  // scrolls (CSS Animations 2 "animation events"): `animationstart` going from before or after
+  // (or idle: not looked at yet) to active, `animationend` going from active to before or after,
+  // both going across the active phase, `animationiteration` at a new iteration while active. The
+  // engine has no time to plan them by (`animation_events.rs` `fire_driven_event`).
+  function sendCssEvents(a) {
+    if (a.css !== CSS_ANIMATION || !a.scrollDriven || a.cssId == null || !a.effect || playStateOf(a) === 'idle') return;
+    const timing = computedTimingOf(a.effect);
+    const phase = timing.phase;
+    // (An inactive timeline: no phase to compare.)
+    if (phase === 'none') return;
+    const was = a.eventPhase === undefined ? 'idle' : a.eventPhase;
+    const iteration = timing.currentIteration;
+    a.eventPhase = phase;
+    const sent = [];
+    if (was !== phase) {
+      const start = phase === 'active' ? was !== 'active' : (was === 'idle' ? phase === 'after' : was === 'before' || was === 'after');
+      if (start && !(was === 'active')) sent.push('animationstart');
+      if (phase !== 'active' && (was === 'active' || start)) sent.push('animationend');
+    } else if (phase === 'active' && a.eventIteration !== undefined && iteration !== a.eventIteration) {
+      sent.push('animationiteration');
+    }
+    a.eventIteration = phase === 'active' ? iteration : undefined;
+    for (const type of sent) native.fireCssEvent(a.cssId, type);
   }
   function progressPass() {
     pushScroll();
@@ -1402,12 +1437,14 @@
       if (a.pending !== null) {
         if (timelineTime(a.timeline) !== null) {
           if (a.pending === 'play') runPendingPlay(a); else runPendingPause(a);
+          sendCssEvents(a);
         }
         continue;
       }
       // (Its finished state first: one that left its range finishes now.) An idle one stops
       // being watched; a finished one stays (scrolling back plays it again).
       updateFinished(a, false, false);
+      sendCssEvents(a);
       if (playStateOf(a) === 'idle' || !a.effect) progressWatched.delete(a);
     }
   }
@@ -1568,7 +1605,9 @@
   // none to come without script.
   function report(a) {
     if (a.viewRun) return;
-    if (a.css !== undefined && !a.scripted) return;
+    // (A scroll-driven CSS animation `animation-play-state` holds is reported too: the engine would
+    // follow the scroll position.)
+    if (a.css !== undefined && !a.scripted && !a.cssHeld) return;
     const e = a.effect;
     if (a.key === undefined) {
       if (!e && a.css === undefined) return;
@@ -1607,7 +1646,7 @@
     const t = timingOn(e);
     const tst = a.timeline !== null ? timelines.get(a.timeline) : null;
     const scrollRef = tst && tst.scroll
-      ? [tst.subject === null ? tst.source : null, tst.subject, AXES.indexOf(tst.axis), tst.inset[0][0], tst.inset[0][1], tst.inset[1][0], tst.inset[1][1], tst.subject === null && tst.source === null ? 1 : 0, tst.subjectPseudo || 0]
+      ? [tst.subject === null ? tst.source : null, tst.subject, AXES.indexOf(tst.engineAxis || tst.axis), tst.inset[0][0], tst.inset[0][1], tst.inset[1][0], tst.inset[1][1], tst.subject === null && tst.source === null ? 1 : 0, tst.subjectPseudo || 0]
       : null;
     // A CSS animation's or transition's own effect has no keyframes (the
     // engine's are the CSS ones); one script gave it has.
@@ -2108,7 +2147,8 @@
       /transform|perspective|filter/.test(cs.willChange);
   };
   // (A pseudo-element's nearest scroll container may be its originating element: `self`.)
-  function nearestScroller(el, includeSelf) {
+  // The nearest scroll container above `el` (any axis), or null for the viewport.
+  function nextScroller(el, includeSelf) {
     // An absolutely positioned box moves with its containing block's scroll containers, not with
     // the ones it sits inside in the tree.
     const position = computedStyle(el).position;
@@ -2117,13 +2157,40 @@
       while (cb !== null && cb !== document.documentElement && !containsPositioned(computedStyle(cb), position)) cb = cb.parentElement;
       el = cb;
       includeSelf = true;
-      if (el === null || el === document.documentElement) return scrollingElement();
+      if (el === null || el === document.documentElement) return null;
     }
     for (let p = includeSelf ? el : el.parentElement; p !== null; p = p.parentElement) {
       if (p === document.documentElement || p === document.body) break;
       if (isScrollContainer(p)) return p;
     }
-    return scrollingElement();
+    return null;
+  }
+  // Whether the viewport's writing mode is horizontal: the root's, or its `<body>`'s where that
+  // propagates (not when either has containment: the engine's `root_layout_wm`).
+  function viewportHorizontal() {
+    const root = document.documentElement;
+    const rootStyle = computedStyle(root);
+    let mode = rootStyle.writingMode;
+    const body = document.body;
+    if (rootStyle.contain === 'none' && body && body.parentElement === root) {
+      const bodyStyle = computedStyle(body);
+      if (bodyStyle.contain === 'none') mode = bodyStyle.writingMode;
+    }
+    return /^horizontal/.test(mode);
+  }
+  const scrollsAlong = (el, vertical) => /^(auto|scroll|hidden)$/.test(vertical ? computedStyle(el).overflowY : computedStyle(el).overflowX);
+  const physicalAxis = (axis, horizontal) => axis === 'x' || axis === 'y' ? axis : ((axis === 'block') === horizontal ? 'y' : 'x');
+  // `scroll(nearest <axis>)`: `block` and `inline` are in the writing mode of the nearest scroll
+  // container (the viewport's when none), and a container that does not scroll along that axis is
+  // passed over (Scroll-driven Animations 1 § 2.1.1; the engine's `scroller_on_axis`). Gives the
+  // source and the physical axis (`x` or `y`).
+  function nearestScroller(el, includeSelf, axis) {
+    const first = nextScroller(el, includeSelf);
+    const physical = physicalAxis(axis, first ? /^horizontal/.test(computedStyle(first).writingMode) : viewportHorizontal());
+    for (let p = first; p !== null; p = nextScroller(p, false)) {
+      if (scrollsAlong(p, physical === 'y')) return { source: p, axis: physical };
+    }
+    return { source: scrollingElement(), axis: physical };
   }
   function cssTimeline(text, target, pseudo) {
     const t = String(text).trim();
@@ -2131,8 +2198,15 @@
     let m = /^scroll\((.*)\)$/.exec(t);
     if (m) {
       const args = m[1];
-      const source = /\bself\b/.test(args) ? target : /\broot\b/.test(args) ? scrollingElement() : nearestScroller(target, pseudo !== null && pseudo !== undefined);
-      return new ScrollTimeline({ source, axis: axisIn(args) });
+      const axis = axisIn(args);
+      let found;
+      if (/\bself\b/.test(args)) found = { source: target, axis: physicalAxis(axis, /^horizontal/.test(computedStyle(target).writingMode)) };
+      else if (/\broot\b/.test(args)) found = { source: scrollingElement(), axis: physicalAxis(axis, viewportHorizontal()) };
+      else found = nearestScroller(target, pseudo !== null && pseudo !== undefined, axis);
+      const timeline = new ScrollTimeline({ source: found.source, axis });
+      // (The engine reads the axis the nearest scroll container's writing mode resolved.)
+      timelines.get(timeline).engineAxis = found.axis;
+      return timeline;
     }
     m = /^view\((.*)\)$/.exec(t);
     if (m) {
@@ -2257,10 +2331,19 @@
       // (Its `animation-range`, as the engine places it.)
       try { a.rangeStart = parseRange(rangeStartText, false, 'rangeStart'); } catch { a.rangeStart = 'normal'; }
       try { a.rangeEnd = parseRange(rangeEndText, true, 'rangeEnd'); } catch { a.rangeEnd = 'normal'; }
-      a.startTime = timeline !== null && timelineTime(timeline) !== null ? (rangeOffsets(a) || [0, 100])[0] : null;
+      const timelineNow = timeline !== null ? timelineTime(timeline) : null;
+      a.startTime = timelineNow !== null ? (rangeOffsets(a) || [0, 100])[0] : null;
       a.holdTime = held !== null && a.startTime !== null ? null : (a.startTime === null ? 0 : null);
       a.ready = deferred();
-      if (a.startTime !== null) settle(a.ready, object, false); else { a.pending = null; schedulePending(a, 'play'); a.autoAlign = true; }
+      if (held !== null) {
+        // `animation-play-state: paused` from the start (CSS Animations 2 § 4.2): paused at the
+        // time the timeline is at now, with no start time, so that scrolling does not move it.
+        a.holdTime = timelineNow !== null ? timelineNow - a.startTime : 0;
+        a.startTime = null;
+        a.pending = null;
+        a.cssHeld = true;
+        settle(a.ready, object, false);
+      } else if (a.startTime !== null) settle(a.ready, object, false); else { a.pending = null; schedulePending(a, 'play'); a.autoAlign = true; }
       track(a);
       updateFinished(a, true, false);
       return object;
@@ -2766,7 +2849,10 @@
     if (!a.scripted && !a.scrollDriven) return cssFollowPlayState(a, run);
     const state = playStateOf(a);
     if (held !== null) {
-      if (state !== 'paused' && state !== 'idle' && a.pending !== 'pause') pause(a);
+      if (state !== 'paused' && state !== 'idle' && a.pending !== 'pause') {
+        if (a.scrollDriven) a.cssHeld = true;
+        pause(a);
+      }
     } else if (state === 'paused' && a.pending !== 'play') {
       play(a, false);
     }

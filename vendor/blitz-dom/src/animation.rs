@@ -161,7 +161,13 @@ impl TimelineDriven {
         let forwards = self.fill & 1 != 0;
         // The start delay and the iteration duration as shares of the timeline: an `auto` duration
         // fills it (no delay); times are proportions of delay + duration x iterations.
+        // pyro: an infinite iteration count divides the timeline into iterations of no length (the
+        // intrinsic iteration duration is the timeline's over the count; Web Animations 2): the
+        // active duration is zero, so the effect applies at the end of its first iteration, and
+        // only with a forwards fill (as Chrome: WPT scroll-animations
+        // `css/progress-based-animation-animation-longhand-properties`).
         let (delay, iteration) = match self.duration_ms {
+            _ if !self.iterations.is_finite() => (0.0, 0.0),
             None => (0.0, if n > 0.0 { 1.0 / n } else { 0.0 }),
             Some(duration) => {
                 let total = self.delay_ms + duration * n;

@@ -724,6 +724,15 @@ fn walk_motion(page: &PageDom, clock: Clock, transitions: bool, visit: &mut dyn 
         // Driven by a scroll or view progress timeline: the layout engine places it at the scroll
         // position (`TimelineDriven`); its time does not matter.
         if t.driven && !overrides.contains_key(&t.id()) {
+            // A scroll-driven animation shows nothing before the first frame after it started:
+            // its timeline has no current time until a frame took the scroll position (Web
+            // Animations 2: the start time is auto-aligned when the animation is ready; WPT
+            // scroll-animations `css/view-timeline-used-values`, `css/scroll-timeline-inactive`).
+            // (The task that started it: the page clock is one reading for the task.)
+            if !settled && now - t.start_ms() < 1.0 {
+                moving = true;
+                continue;
+            }
             let pseudo = Pseudo::of(t.pseudo());
             let index = t.timing().map_or(0, |timing| timing.index);
             let effect = Effect {

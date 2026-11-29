@@ -922,6 +922,10 @@ pub(crate) fn scripted_state(
         }
         let Ok(mut animations) = page.animation_events.animations.try_borrow_mut() else { return };
         let Some(t) = animations.iter_mut().find(|t| t.id == id) else { return };
+        // A scroll-driven one has no time to plan by: its events follow its phases (`fire_driven_event`).
+        if t.driven {
+            return;
+        }
         match local {
             Some(local) => plan_animation(t, local, rate, hold.is_some(), &mut planned),
             None => {
@@ -947,6 +951,35 @@ pub(crate) fn scripted_state(
         }
     }
     schedule(page, planned, true);
+}
+
+/// pyro: the `ty` event (`animationstart`, `animationiteration`, `animationend`) of scroll-driven CSS
+/// animation `id`, in a task of its own. Its phases follow the scroll position, which its object
+/// tracks (animations.js `sendCssEvents`; CSS Animations 2 § animation events), so the object says
+/// when the phase changed.
+pub(crate) fn fire_driven_event(page: &Rc<PageDom>, id: u64, ty: &'static str) {
+    if page.is_disposed() || page.scripting_disabled() {
+        return;
+    }
+    let planned = {
+        let Ok(animations) = page.animation_events.animations.try_borrow() else { return };
+        let Some(t) = animations.iter().find(|t| t.id == id && t.driven) else { return };
+        Planned {
+            el: t.el,
+            pseudo: pseudo_name(t.pseudo),
+            ty,
+            transition: false,
+            name: t.name.clone(),
+            elapsed_s: 0.0,
+            after: Duration::ZERO,
+            live: t.live.clone(),
+            ends: None,
+            epoch: None,
+            step: None,
+            run: Some(t.id),
+        }
+    };
+    schedule(page, vec![planned], true);
 }
 
 /// A rendering opportunity (a screenshot or screencast frame): the style

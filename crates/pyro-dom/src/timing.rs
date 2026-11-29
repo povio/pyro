@@ -1161,6 +1161,8 @@ impl TimingRules {
         let lists = self.lists_for(dom, el, pseudo, style_of);
         Some(match name {
             "transition" => transition_shorthand(&lists),
+            // (A timeline or range the shorthand resets but cannot write: no shorthand value.)
+            "animation" if !self.shorthand_represents(el, pseudo, style_of) => String::new(),
             "animation" => animation_shorthand(&lists),
             longhand => {
                 let longhand = Longhand::by_name(longhand)?;
@@ -1182,20 +1184,43 @@ impl TimingRules {
     /// Whether `el`'s (`pseudo`'s) computed `animation-timeline` is its initial value, one
     /// `auto` (`true` when its style is unknown).
     fn timeline_initial(&self, el: NodeId, pseudo: Option<PseudoElement>, style_of: StyleOf<'_>) -> bool {
-        let style = match pseudo {
+        let Some(style) = self.timing_style(el, pseudo, style_of) else { return true };
+        timeline_is_initial(&style)
+    }
+
+    /// `el`'s (`pseudo`'s) computed style as the animation properties read it.
+    fn timing_style(&self, el: NodeId, pseudo: Option<PseudoElement>, style_of: StyleOf<'_>) -> Option<StyleSnapshot> {
+        match pseudo {
             None => style_of(el),
             Some(p) => self.geometry.as_ref().and_then(|g| g.upgrade()).and_then(|geometry| {
                 style_of(el)?;
                 geometry.element_timing_style(crate::snapshot::render_key(el), Some(&stylo_pseudo(p)))
             }),
-        };
-        let Some(style) = style else { return true };
-        let ui = style.get_ui();
-        match ui.animation_timeline_count() {
-            0 => true,
-            1 => ui.animation_timeline_at(0).is_auto(),
-            _ => false,
         }
+    }
+
+    /// Whether the `animation` shorthand can represent the computed style: its `animation-timeline`,
+    /// `animation-range-start` and `animation-range-end` (which it resets) are their initial values
+    /// (css-animations-2 § `animation`; a list of several `normal`s is not the initial value; as
+    /// Chromium: WPT scroll-animations `css/animation-shorthand`).
+    fn shorthand_represents(&self, el: NodeId, pseudo: Option<PseudoElement>, style_of: StyleOf<'_>) -> bool {
+        use style_traits::ToCss;
+        let Some(style) = self.timing_style(el, pseudo, style_of) else { return true };
+        let ui = style.get_ui();
+        let normal = |count: usize, text: &dyn Fn() -> String| count == 0 || (count == 1 && text() == "normal");
+        timeline_is_initial(&style)
+            && normal(ui.animation_range_start_count(), &|| ui.animation_range_start_at(0).to_css_string())
+            && normal(ui.animation_range_end_count(), &|| ui.animation_range_end_at(0).to_css_string())
+    }
+}
+
+/// Whether `style`'s `animation-timeline` is its initial value, a single `auto`.
+fn timeline_is_initial(style: &StyleSnapshot) -> bool {
+    let ui = style.get_ui();
+    match ui.animation_timeline_count() {
+        0 => true,
+        1 => ui.animation_timeline_at(0).is_auto(),
+        _ => false,
     }
 }
 
