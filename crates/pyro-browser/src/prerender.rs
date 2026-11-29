@@ -648,7 +648,7 @@ impl Browser {
             || old.popup_creator.is_some()
             || old.frames.dom_peers.borrow().iter().any(|w| w.strong_count() > 0);
         // (The whole redirect chain, each hop against the one before it, as navigation does.)
-        let switch = old.frames.coop_requires_switch(chain);
+        let switch = old.frames.coop_requires_switch(chain, old.frames.coop.borrow().initial_blank);
         // The left document's reporting endpoints would see the group change too.
         switch || (related && any_policy) || old.frames.coop.borrow().has_reporting() && any_policy || entered.has_reporting()
     }
