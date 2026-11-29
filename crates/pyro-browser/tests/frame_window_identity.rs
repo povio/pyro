@@ -742,12 +742,16 @@ fn the_referrer_policy_of_a_navigation_through_a_cross_origin_window_is_the_star
         rig.eval("globalThis.w0 = f.contentWindow; 0");
         rig.frame_goes(&format!("f.src = '{b}/x?p{i}'; 0"), &format!("{b}/x"));
         rig.eval(&format!("w0.location = '{c}/rec-pol-{i}'; 0"));
-        rig.t.run_until_idle(Some(Instant::now() + Duration::from_millis(1200)));
+        // The request arrives when the machine lets it: wait for it, not for a fixed time.
+        let give_up = Instant::now() + Duration::from_secs(20);
+        while seen_header(&format!("/rec-pol-{i}"), "referer") == "NOT-SEEN" && Instant::now() < give_up {
+            rig.t.run_until_idle(Some(Instant::now() + Duration::from_millis(100)));
+        }
         let referer = seen_header(&format!("/rec-pol-{i}"), "referer");
         if *expect_full {
             assert!(referer.starts_with(&a) && referer.contains("/top"), "starter's policy unsafe-url: {referer}");
         } else {
-            assert!(referer == "-" || referer == "NOT-SEEN", "starter's policy no-referrer: {referer}");
+            assert_eq!(referer, "-", "starter's policy no-referrer");
         }
         assert!(!referer.contains(&b), "{referer}");
     }
