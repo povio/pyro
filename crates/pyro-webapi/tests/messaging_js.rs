@@ -390,3 +390,23 @@ fn wasm_module_wire_message_is_deliverable_only_within_its_agent_cluster() {
     rs.global().set_atom("receivedGraph", received).unwrap();
     assert_eq!(same.eval("[receivedGraph.m instanceof WebAssembly.Module, receivedGraph.m !== globalThis.module].join('|')"), "true|true");
 }
+
+/// HTML "message port post message steps": a port whose document is no longer fully active (its frame navigated away,
+/// or was removed) receives nothing, and posting to it neither throws nor fires `message`/`messageerror`.
+#[test]
+fn a_port_of_a_document_that_is_not_fully_active_gets_no_event_and_no_exception() {
+    let env = env();
+    env.eval(
+        r#"globalThis.log = [];
+          const {port1, port2} = new MessageChannel();
+          port1.onmessage = (e) => log.push('m:' + e.data);
+          port1.onmessageerror = () => log.push('err');
+          globalThis.sender = port2;
+          port2.postMessage('first');"#,
+    );
+    env.until("log.length >= 1");
+    env.page.detach();
+    assert_eq!(env.eval("(() => { try { sender.postMessage('second'); return 'ok'; } catch (e) { return e.name; } })()"), "ok");
+    env.drain_for(std::time::Duration::from_millis(200));
+    assert_eq!(env.eval("log.join()"), "m:first");
+}

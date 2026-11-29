@@ -920,6 +920,11 @@ pub trait PageHooks {
     fn frame_detached(&self) -> bool {
         false
     }
+    /// A dedicated or shared worker's global whose "closing" flag is set (`close()` ran in it, or the owner
+    /// terminated it): the document-less counterpart of `frame_detached` for what must stop once it is set.
+    fn worker_closing(&self) -> bool {
+        false
+    }
     /// HTML "activation notification": the documents an activation of this one activates too,
     /// besides itself: its ancestors' and its same-origin descendants' (in the frame tree).
     fn activation_peers(&self) -> Vec<Rc<PageDom>> {
@@ -1792,6 +1797,11 @@ impl PageDom {
     /// ("check if we can run script").
     pub fn is_fully_active(&self) -> bool {
         !self.disposed.get() && !self.detached.get() && !self.hooks.borrow().as_ref().is_some_and(|h| h.frame_detached())
+    }
+
+    /// Whether this is a worker global whose closing flag is set (HTML "close a worker").
+    pub fn worker_closing(&self) -> bool {
+        self.hooks.borrow().as_ref().is_some_and(|h| h.worker_closing())
     }
 
     /// Release document-owned binding state before disposing its realms.

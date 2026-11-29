@@ -636,9 +636,14 @@ impl WorkerLoop {
 struct ScopeHooks {
     sched: Scheduler<WorkerLoop>,
     handle: LoopHandle<WorkerLoop>,
+    shared: Arc<Shared>,
 }
 
 impl PageHooks for ScopeHooks {
+    fn worker_closing(&self) -> bool {
+        self.shared.closing.load(Ordering::Acquire)
+    }
+
     fn post_task(&self, task: Box<dyn FnOnce()>) {
         self.sched.post(TaskSource::DomManipulation, move |_| task());
     }
@@ -946,7 +951,7 @@ fn set_up(event_loop: &EventLoop<WorkerLoop>, start: WorkerStart) -> JsResult<(W
     page.set_request_context(crate::RequestContext { frame_id: start.frame_id.clone(), loader_id: None });
     let window = page.create_window_target(document);
     *page.net.borrow_mut() = Some(start.net.clone());
-    page.set_hooks(Some(Rc::new(ScopeHooks { sched: event_loop.scheduler(), handle: event_loop.handle() })));
+    page.set_hooks(Some(Rc::new(ScopeHooks { sched: event_loop.scheduler(), handle: event_loop.handle(), shared: start.shared.clone() })));
     // A synchronous request parks this thread: `terminate()` must still end it.
     let closing = start.shared.clone();
     crate::xhr::set_sync_watch(&page, Box::new(move || closing.closing.load(Ordering::Acquire)));

@@ -182,7 +182,7 @@ impl PortInner {
     }
 
     fn deliver_next(&self) {
-        if self.closed.get() || self.page().is_disposed() {
+        if self.closed.get() || not_active(self.page()) {
             return;
         }
         let local = self.queue.borrow_mut().pop_front();
@@ -367,7 +367,10 @@ impl JsClass for MessagePort {
                 Some(p) => lists_port(s, options, p)?,
                 None => false,
             };
-            let receiver = peer.as_ref().and_then(|p| p.realm.upgrade());
+            // HTML "message port post message steps": the message is serialized in the sender's realm either way
+            // (errors are reported); a receiver whose document is not fully active (its frame navigated away or was
+            // removed) gets nothing, and its realm is not asked to deserialize it: no event, no exception.
+            let receiver = peer.as_ref().filter(|p| !not_active(p.page())).and_then(|p| p.realm.upgrade());
             match receiver.as_ref().map(|r| r.scope()).transpose()? {
                 Some(rs) => {
                     let payload = crate::structured_clone::clone_into(s, &rs, a.get(0), options)?;
@@ -775,6 +778,13 @@ thread_local! {
     static CHANNELS: RefCell<Vec<Weak<ChannelInner>>> = const { RefCell::new(Vec::new()) };
 }
 
+/// HTML "post a message" (BroadcastChannel, MessagePort): a document that is not fully active (replaced, or its iframe was
+/// removed: `is_detached` alone is only set when the removed frame is drained, after the script that removed it) or a
+/// worker whose closing flag is set neither sends nor receives.
+fn not_active(page: &PageDom) -> bool {
+    page.is_disposed() || !page.is_fully_active() || page.worker_closing()
+}
+
 /// What other threads know of an open channel.
 struct Endpoint {
     id: u64,
@@ -837,7 +847,7 @@ impl ChannelInner {
 
     /// Delivers `message` (already queued as a task on this page).
     fn deliver(&self, message: &crate::structured_clone::WireMessage, origin: &str) {
-        if self.closed.get() || self.page().is_disposed() || self.page().is_detached() {
+        if self.closed.get() || not_active(self.page()) {
             return;
         }
         let Some(realm) = self.realm.upgrade() else { return };
@@ -964,7 +974,7 @@ impl JsClass for BroadcastChannel {
             )?));
             // A detached document's channel sends nothing (its message is still serialized: errors
             // are reported regardless).
-            if d.0.page().is_detached() {
+            if not_active(d.0.page()) {
                 return Ok(s.undefined());
             }
             let origin = d.0.event_origin.clone();
@@ -981,7 +991,7 @@ impl JsClass for BroadcastChannel {
                 let (message, origin) = (message.clone(), origin.clone());
                 if peer.thread == here {
                     let Some(receiver) = local_channel(peer.id) else { continue };
-                    if receiver.page().is_disposed() || receiver.page().is_detached() {
+                    if not_active(receiver.page()) {
                         continue;
                     }
                     let weak = Rc::downgrade(&receiver);
