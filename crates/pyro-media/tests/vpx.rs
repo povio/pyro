@@ -483,3 +483,23 @@ fn the_player_converts_every_vp9_chroma_format_and_depth_alike() {
     assert_eq!((w, h, rgba.len()), (352, 288, 352 * 288 * 4));
     assert!(rgba.chunks(4).any(|p| p[..3] != rgba[..3]));
 }
+
+// ---- found by the fuzz target `webm_demux` ----------------------------------------------------------------------
+
+#[test]
+fn a_block_header_that_runs_past_its_element_is_not_a_block() {
+    // A SimpleBlock whose track number, timestamp and flags need more bytes than its element has: the sample size
+    // `end - data` underflowed (a panic with overflow checks on, the test and fuzz profiles).
+    let data = fixture("fuzz-matroska-block-underflow.bin");
+    let track = demux::video_track(&data);
+    assert!(track.is_none_or(|t| t.samples.iter().all(|s| s.offset + s.size <= data.len())));
+}
+
+#[test]
+fn a_composition_offset_run_longer_than_the_samples_is_cut_short() {
+    // `ctts` says one entry of 4 billion samples for a track of a few: the loop counted all of them, 20 seconds for a
+    // 1.9 KB file. The track lists the samples it has.
+    let data = fixture("fuzz-mp4-ctts-run.bin");
+    let track = demux::video_track(&data);
+    assert!(track.is_none_or(|t| t.samples.iter().all(|s| s.offset + s.size <= data.len())));
+}
