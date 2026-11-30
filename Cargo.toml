@@ -4,6 +4,8 @@
 [workspace]
 resolver = "2"
 members = ["crates/*"]
+# cargo-fuzz targets: their own workspace, never built with the browser.
+exclude = ["fuzz"]
 # Every crate (pyro-render's Blitz lays pages out, so it is no longer optional).
 default-members = [
     "crates/pyro",
