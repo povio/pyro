@@ -370,6 +370,6 @@ fn can_play_type_follows_the_decoders() {
              ['video/mp4; codecs=\"avc1.42E01E\"', 'video/mp4; codecs=\"av01.0.04M.08\"', 'video/webm; codecs=\"av01.0.04M.08, opus\"',
               'video/webm; codecs=\"vp9, opus\"', 'video/webm; codecs=vp8', 'video/mp4; codecs=\"hvc1.1.6.L93.B0\"', 'audio/ogg; codecs=opus'].map(t => v.canPlayType(t)).join()"
         ),
-        "probably,probably,probably,,,,probably"
+        "probably,probably,probably,probably,probably,,probably"
     );
 }
