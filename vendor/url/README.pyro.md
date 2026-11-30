@@ -1,4 +1,4 @@
-# url 2.5.8, patched
+# url 2.5.9, patched
 
 The published `url` 2.5.8 crate (crates.io; [servo/rust-url](https://github.com/servo/rust-url)), the latest
 release, used through `[patch.crates-io]` in the workspace `Cargo.toml`. License: MIT OR Apache-2.0, as
