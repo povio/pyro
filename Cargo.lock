@@ -3046,6 +3046,7 @@ dependencies = [
  "openh264",
  "openh264-sys2",
  "opus-pure",
+ "pyro-vpx-sys",
  "rav1d",
  "rustfft",
  "symphonia",
@@ -3152,6 +3153,13 @@ name = "pyro-runtime"
 version = "0.0.17"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "pyro-vpx-sys"
+version = "0.0.17"
+dependencies = [
+ "cc",
 ]
 
 [[package]]

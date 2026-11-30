@@ -1454,7 +1454,7 @@ fn fetched(
         Ok(info) => {
             // A video track a decoder of this build may read: its bytes
             // stay for the frames (decoded on first use).
-            let decoders = pyro_media::video::AV1 || pyro_media::video::H264;
+            let decoders = pyro_media::video::AV1 || pyro_media::video::H264 || pyro_media::video::VPX;
             if let Some((bytes, clean)) = body.filter(|_| decoders && info.video.is_some() && is_video(page, node)) {
                 with(page, node, |st| {
                     st.frames = Some(Box::new(VideoFrames { bytes: Some(Bytes::from(bytes)), player: None, clean }))
