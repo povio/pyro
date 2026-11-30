@@ -1756,9 +1756,16 @@ impl Node {
     /// The invariant is: if a node carries damage (or needs damage-phase
     /// processing such as pseudo-element style syncing), then it and all of
     /// its ancestors have `damaged_descendants` set.
+    ///
+    /// pyro: an anonymous box's flag is not maintained (`mark_layout_changed`, the invariant's
+    /// exception): a transition tree's boxes are created flagged and no clearing pass reaches
+    /// them, so one with the flag set says nothing about its ancestors. The walk goes on past
+    /// such a box, as `mark_layout_changed` does, or the damage of a box of the tree (its
+    /// containing block lost a hoisted box) would stop there and never reach the scope's
+    /// element or the root.
     pub fn mark_damaged(&self) {
         if let Some(flag) = self.damaged_descendants_flag() {
-            if flag.swap(true, Ordering::Relaxed) {
+            if flag.swap(true, Ordering::Relaxed) && !self.is_anonymous() {
                 #[cfg(debug_assertions)]
                 self.debug_assert_ancestors_flagged(self);
                 return;
@@ -1770,7 +1777,7 @@ impl Node {
             // If this ancestor already has damaged_descendants set, we can stop
             // because all further ancestors must also have it set
             if let Some(flag) = parent.damaged_descendants_flag() {
-                if flag.swap(true, Ordering::Relaxed) {
+                if flag.swap(true, Ordering::Relaxed) && !parent.is_anonymous() {
                     #[cfg(debug_assertions)]
                     self.debug_assert_ancestors_flagged(parent);
                     break;

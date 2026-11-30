@@ -4687,6 +4687,33 @@ mod settle_resolution_tests {
         )
     }
 
+    /// A transition tree's boxes are anonymous nodes created flagged (`damaged_descendants`) that no clearing pass
+    /// reaches, so their flag stays set after the scope and the root were cleaned. Damage on one of them (a containing
+    /// block that lost a hoisted box, the tree's teardown) must still flag its ancestors: `mark_damaged` used to stop at
+    /// the box's own set flag, leaving the damage out of reach of every walk that skips a clean subtree (and, with
+    /// debug assertions, tripping the "a flagged node's ancestors are flagged" assertion).
+    #[test]
+    fn damage_in_a_transition_tree_flags_the_scope_and_the_root() {
+        let (snap, key) = fixture("<!doctype html><style>body{margin:0}#box{width:50px;height:20px;view-transition-name:t}</style><div id=box></div>");
+        let fetcher: Arc<dyn Fetcher> = Arc::new(NoFetch);
+        let mut renderer = Renderer::new();
+        renderer.sync_layout(&snap, &fetcher).unwrap();
+        let tile = TransitionBox { key, name: "t".into(), size: (50.0, 20.0), transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], ink: [0.0; 4], image: None };
+        assert!(renderer.set_transition_boxes(1, key, &[tile.clone()], &[tile]).is_some());
+        renderer.sync_layout(&snap, &fetcher).unwrap();
+        let doc = &renderer.mirrors[&1].doc;
+        let scope = renderer.mirrors[&1].node(key).unwrap();
+        let boxes: Vec<_> = doc.tree().iter().filter(|(_, n)| n.is_anonymous() && n.parent == Some(scope)).map(|(id, _)| id).collect();
+        assert!(!boxes.is_empty(), "the tree's root box hangs off the scope");
+        assert!(!doc.get_node(scope).unwrap().has_damaged_descendants(), "the resolve cleaned the scope");
+        assert!(!doc.root_element().has_damaged_descendants(), "and the root");
+        let tree_box = doc.get_node(boxes[0]).unwrap();
+        assert!(tree_box.has_damaged_descendants(), "a tree box keeps the flag it was created with");
+        tree_box.mark_damaged();
+        assert!(doc.get_node(scope).unwrap().has_damaged_descendants(), "damage in the tree reaches the scope");
+        assert!(doc.root_element().has_damaged_descendants(), "and the root");
+    }
+
     #[test]
     fn settled_clean_prepare_resolves_once_with_identical_geometry_and_paint() {
         let (snap, key) = fixture("<!doctype html><style>body{margin:0}#box{width:50px;height:20px;background:blue}</style><div id=box></div>");
