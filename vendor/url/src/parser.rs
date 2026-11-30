@@ -19,9 +19,12 @@ use percent_encoding::{percent_encode, utf8_percent_encode, AsciiSet, CONTROLS};
 /// https://url.spec.whatwg.org/#fragment-percent-encode-set
 const FRAGMENT: &AsciiSet = &CONTROLS.add(b' ').add(b'"').add(b'<').add(b'>').add(b'`');
 
+/// https://url.spec.whatwg.org/#query-percent-encode-set
+const QUERY: &AsciiSet = &CONTROLS.add(b' ').add(b'"').add(b'#').add(b'<').add(b'>');
+const SPECIAL_QUERY: &AsciiSet = &QUERY.add(b'\'');
+
 /// https://url.spec.whatwg.org/#path-percent-encode-set
-/// pyro: the standard added U+005E (^).
-const PATH: &AsciiSet = &FRAGMENT.add(b'#').add(b'?').add(b'^').add(b'{').add(b'}');
+const PATH: &AsciiSet = &QUERY.add(b'?').add(b'^').add(b'`').add(b'{').add(b'}');
 
 /// https://url.spec.whatwg.org/#userinfo-percent-encode-set
 pub(crate) const USERINFO: &AsciiSet = &PATH
@@ -33,7 +36,6 @@ pub(crate) const USERINFO: &AsciiSet = &PATH
     .add(b'[')
     .add(b'\\')
     .add(b']')
-    .add(b'^')
     .add(b'|');
 
 pub(crate) const PATH_SEGMENT: &AsciiSet = &PATH.add(b'/').add(b'%');
@@ -41,10 +43,6 @@ pub(crate) const PATH_SEGMENT: &AsciiSet = &PATH.add(b'/').add(b'%');
 // The backslash (\) character is treated as a path separator in special URLs
 // so it needs to be additionally escaped in that case.
 pub(crate) const SPECIAL_PATH_SEGMENT: &AsciiSet = &PATH_SEGMENT.add(b'\\');
-
-// https://url.spec.whatwg.org/#query-state
-const QUERY: &AsciiSet = &CONTROLS.add(b' ').add(b'"').add(b'#').add(b'<').add(b'>');
-const SPECIAL_QUERY: &AsciiSet = &QUERY.add(b'\'');
 
 pub type ParseResult<T> = Result<T, ParseError>;
 
@@ -286,13 +284,9 @@ impl<'i> Input<'i> {
     fn next_utf8(&mut self) -> Option<(char, &'i str)> {
         loop {
             let utf8 = self.chars.as_str();
-            match self.chars.next() {
-                Some(c) => {
-                    if !ascii_tab_or_new_line(c) {
-                        return Some((c, &utf8[..c.len_utf8()]));
-                    }
-                }
-                None => return None,
+            let c = self.chars.next()?;
+            if !ascii_tab_or_new_line(c) {
+                return Some((c, &utf8[..c.len_utf8()]));
             }
         }
     }
@@ -436,13 +430,7 @@ impl Parser<'_> {
         match scheme_type {
             SchemeType::File => {
                 self.log_violation_if(ExpectedFileDoubleSlash, || !input.starts_with("//"));
-                let base_file_url = self.base_url.and_then(|base| {
-                    if base.scheme() == "file" {
-                        Some(base)
-                    } else {
-                        None
-                    }
-                });
+                let base_file_url = self.base_url.filter(|base| base.scheme() == "file");
                 self.serialization.clear();
                 self.parse_file(input, scheme_type, base_file_url)
             }
@@ -1048,7 +1036,10 @@ impl Parser<'_> {
                     return Err(ParseError::InvalidPort);
                 }
                 has_any_digit = true;
-            } else if context == Context::UrlParser && !matches!(c, '/' | '\\' | '?' | '#') {
+            } else if context == Context::UrlParser
+                && !matches!(c, '/' | '?' | '#')
+                && !(c == '\\' && default_port().is_some())
+            {
                 return Err(ParseError::InvalidPort);
             } else {
                 break;
@@ -1613,7 +1604,7 @@ fn is_url_code_point(c: char) -> bool {
         '\u{F0000}'..='\u{FFFFD}' | '\u{100000}'..='\u{10FFFD}')
 }
 
-/// https://url.spec.whatwg.org/#c0-controls-and-space
+/// https://infra.spec.whatwg.org/#c0-control-or-space
 #[inline]
 fn c0_control_or_space(ch: char) -> bool {
     ch <= ' ' // U+0000 to U+0020

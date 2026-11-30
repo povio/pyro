@@ -1,5 +1,5 @@
 diff --git a/Cargo.toml b/Cargo.toml
-index 27665e7..26c5a08 100644
+index a361d67..0f343e8 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
 @@ -11,7 +11,7 @@
@@ -9,7 +9,7 @@ index 27665e7..26c5a08 100644
 -rust-version = "1.63"
 +rust-version = "1.65"
  name = "url"
- version = "2.5.8"
+ version = "2.5.9"
  authors = ["The rust-url developers"]
 @@ -20,7 +20,6 @@ include = [
      "src/**/*",
@@ -33,7 +33,7 @@ index 27665e7..26c5a08 100644
 -harness = false
 -
  [dependencies.form_urlencoded]
- version = "1.2.2"
+ version = "1.2.3"
  features = ["alloc"]
 @@ -105,18 +95,3 @@ default-features = false
  version = "1.0"
@@ -55,10 +55,10 @@ index 27665e7..26c5a08 100644
 -[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dev-dependencies.wasm-bindgen-test]
 -version = "0.3"
 diff --git a/src/lib.rs b/src/lib.rs
-index f155868..1531197 100644
+index 3f990eb..1a9dd31 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -384,32 +384,6 @@ impl Url {
+@@ -383,32 +383,6 @@ impl Url {
          url
      }
  
@@ -91,7 +91,7 @@ index f155868..1531197 100644
      /// Parse a string as an URL, with this URL as the base URL.
      ///
      /// The inverse of this is [`make_relative`].
-@@ -1591,8 +1565,9 @@ impl Url {
+@@ -1590,8 +1564,9 @@ impl Url {
              self.serialization.push('#');
              self.mutate(|parser| parser.parse_fragment(parser::Input::new_no_trim(input)))
          } else {
@@ -102,7 +102,7 @@ index f155868..1531197 100644
          }
      }
  
-@@ -1657,10 +1632,8 @@ impl Url {
+@@ -1656,10 +1631,8 @@ impl Url {
                  )
              });
          } else {
@@ -114,7 +114,7 @@ index f155868..1531197 100644
          }
  
          self.restore_already_parsed_fragment(fragment);
-@@ -1769,6 +1742,7 @@ impl Url {
+@@ -1768,6 +1741,7 @@ impl Url {
          let old_after_path_pos = to_u32(self.serialization.len()).unwrap();
          let cannot_be_a_base = self.cannot_be_a_base();
          let scheme_type = SchemeType::from(self.scheme());
@@ -122,7 +122,7 @@ index f155868..1531197 100644
          self.serialization.truncate(self.path_start as usize);
          self.mutate(|parser| {
              if cannot_be_a_base {
-@@ -1786,6 +1760,20 @@ impl Url {
+@@ -1785,6 +1759,20 @@ impl Url {
                  );
              }
          });
@@ -143,7 +143,7 @@ index f155868..1531197 100644
          self.restore_after_path(old_after_path_pos, &after_path);
      }
  
-@@ -2084,7 +2072,10 @@ impl Url {
+@@ -2083,7 +2071,10 @@ impl Url {
  
      /// opt_new_port: None means leave unchanged, Some(None) means remove any port number.
      fn set_host_internal(&mut self, host: Host<Cow<'_, str>>, opt_new_port: Option<Option<u16>>) {
@@ -155,40 +155,11 @@ index f155868..1531197 100644
              self.path_start
          } else {
              self.host_end
-diff --git a/src/origin.rs b/src/origin.rs
-index 52e41cb..18aec60 100644
---- a/src/origin.rs
-+++ b/src/origin.rs
-@@ -18,10 +18,12 @@ pub fn url_origin(url: &Url) -> Origin {
-     let scheme = url.scheme();
-     match scheme {
-         "blob" => {
-+            // pyro: only an http(s) inner URL gives a tuple origin, as the
-+            // standard says (`blob:ws://h/`, `blob:blob:https://h/` are opaque).
-             let result = Url::parse(url.path());
-             match result {
--                Ok(ref url) => url_origin(url),
--                Err(_) => Origin::new_opaque(),
-+                Ok(ref url) if matches!(url.scheme(), "http" | "https") => url_origin(url),
-+                _ => Origin::new_opaque(),
-             }
-         }
-         "ftp" | "http" | "https" | "ws" | "wss" => Origin::Tuple(
 diff --git a/src/parser.rs b/src/parser.rs
-index dbdf9b9..0bd4763 100644
+index 3a12d90..5fe8ff5 100644
 --- a/src/parser.rs
 +++ b/src/parser.rs
-@@ -20,7 +20,8 @@ use percent_encoding::{percent_encode, utf8_percent_encode, AsciiSet, CONTROLS};
- const FRAGMENT: &AsciiSet = &CONTROLS.add(b' ').add(b'"').add(b'<').add(b'>').add(b'`');
- 
- /// https://url.spec.whatwg.org/#path-percent-encode-set
--const PATH: &AsciiSet = &FRAGMENT.add(b'#').add(b'?').add(b'{').add(b'}');
-+/// pyro: the standard added U+005E (^).
-+const PATH: &AsciiSet = &FRAGMENT.add(b'#').add(b'?').add(b'^').add(b'{').add(b'}');
- 
- /// https://url.spec.whatwg.org/#userinfo-percent-encode-set
- pub(crate) const USERINFO: &AsciiSet = &PATH
-@@ -509,6 +510,11 @@ impl Parser<'_> {
+@@ -498,6 +498,11 @@ impl Parser<'_> {
          )
      }
  
@@ -200,7 +171,7 @@ index dbdf9b9..0bd4763 100644
      fn parse_file(
          mut self,
          input: Input<'_>,
-@@ -520,101 +526,54 @@ impl Parser<'_> {
+@@ -509,92 +514,54 @@ impl Parser<'_> {
          debug_assert!(self.serialization.is_empty());
          let (first_char, input_after_first_char) = input.split_first();
          if matches!(first_char, Some('/') | Some('\\')) {
@@ -215,9 +186,8 @@ index dbdf9b9..0bd4763 100644
 -                self.serialization.push_str("file://");
 -                let scheme_end = "file".len() as u32;
 -                let host_start = "file://".len() as u32;
--                let (path_start, mut host, remaining) =
--                    self.parse_file_host(input_after_next_char)?;
--                let mut host_end = to_u32(self.serialization.len())?;
+-                let (path_start, host, remaining) = self.parse_file_host(input_after_next_char)?;
+-                let host_end = to_u32(self.serialization.len())?;
 -                let mut has_host = !matches!(host, HostInternal::None);
 -                let remaining = if path_start {
 -                    self.parse_path_start(SchemeType::File, &mut has_host, remaining)
@@ -227,14 +197,6 @@ index dbdf9b9..0bd4763 100644
 -                    self.parse_path(SchemeType::File, &mut has_host, path_start, remaining)
 -                };
 -
--                // For file URLs that have a host and whose path starts
--                // with the windows drive letter we just remove the host.
--                if !has_host {
--                    self.serialization
--                        .drain(host_start as usize..host_end as usize);
--                    host_end = host_start;
--                    host = HostInternal::None;
--                }
 -                let (query_start, fragment_start) =
 -                    self.parse_query_and_fragment(scheme_type, scheme_end, remaining)?;
 -                return Ok(Url {
@@ -338,7 +300,7 @@ index dbdf9b9..0bd4763 100644
          }
          if let Some(base_url) = base_file_url {
              match first_char {
-@@ -649,77 +608,57 @@ impl Parser<'_> {
+@@ -629,77 +596,57 @@ impl Parser<'_> {
                  }
                  Some('#') => self.fragment_only(base_url, input),
                  _ => {
@@ -459,7 +421,7 @@ index dbdf9b9..0bd4763 100644
      fn parse_relative(
          mut self,
          input: Input<'_>,
-@@ -760,9 +699,18 @@ impl Parser<'_> {
+@@ -740,9 +687,18 @@ impl Parser<'_> {
                  })
              }
              Some('#') => self.fragment_only(base_url, input),
@@ -481,7 +443,7 @@ index dbdf9b9..0bd4763 100644
                      self.log_violation_if(SyntaxViolation::ExpectedDoubleSlash, || {
                          input
                              .clone()
-@@ -774,9 +722,6 @@ impl Parser<'_> {
+@@ -754,9 +710,6 @@ impl Parser<'_> {
                      debug_assert!(base_url.byte_at(scheme_end) == b':');
                      self.serialization
                          .push_str(base_url.slice(..scheme_end + 1));
@@ -491,7 +453,7 @@ index dbdf9b9..0bd4763 100644
                      return self.after_double_slash(remaining, scheme_type, scheme_end);
                  }
                  let path_start = base_url.path_start;
-@@ -1054,31 +999,6 @@ impl Parser<'_> {
+@@ -1034,31 +987,6 @@ impl Parser<'_> {
          Ok((host, remaining))
      }
  
@@ -523,7 +485,7 @@ index dbdf9b9..0bd4763 100644
      pub fn file_host(input: Input<'_>) -> ParseResult<(bool, Cow<'_, str>, Input<'_>)> {
          // Undo the Input abstraction here to avoid allocating in the common case
          // where the host part of the input does not contain any tab or newline
-@@ -1161,13 +1081,12 @@ impl Parser<'_> {
+@@ -1144,13 +1072,12 @@ impl Parser<'_> {
                  // If c is U+005C (\), validation error.
                  self.log_violation(SyntaxViolation::Backslash);
              }
@@ -543,7 +505,7 @@ index dbdf9b9..0bd4763 100644
              }
              return self.parse_path(scheme_type, has_host, path_start, input);
          } else if maybe_c == Some('?') || maybe_c == Some('#') {
-@@ -1218,7 +1137,7 @@ impl Parser<'_> {
+@@ -1201,7 +1128,7 @@ impl Parser<'_> {
  
          // Relative path state
          loop {
@@ -552,7 +514,7 @@ index dbdf9b9..0bd4763 100644
              let mut ends_with_slash = false;
              let mut start_str = input.chars.as_str();
              loop {
-@@ -1286,26 +1205,7 @@ impl Parser<'_> {
+@@ -1269,26 +1196,7 @@ impl Parser<'_> {
                          input = input_before_c;
                          break;
                      }
@@ -580,7 +542,7 @@ index dbdf9b9..0bd4763 100644
                  }
              }
  
-@@ -1318,27 +1218,18 @@ impl Parser<'_> {
+@@ -1301,27 +1209,18 @@ impl Parser<'_> {
                  // If buffer is a double-dot path segment, shorten url’s path,
                  ".." | "%2e%2e" | "%2e%2E" | "%2E%2e" | "%2E%2E" | "%2e." | "%2E." | ".%2e"
                  | ".%2E" => {
@@ -613,7 +575,7 @@ index dbdf9b9..0bd4763 100644
                  }
                  _ => {
                      // If url’s scheme is "file", url’s path is empty, and buffer is a Windows drive letter, then
-@@ -1355,11 +1246,9 @@ impl Parser<'_> {
+@@ -1338,11 +1237,9 @@ impl Parser<'_> {
                                  self.serialization.push('/');
                              }
                          }
@@ -626,7 +588,7 @@ index dbdf9b9..0bd4763 100644
                          }
                      }
                  }
-@@ -1368,45 +1257,21 @@ impl Parser<'_> {
+@@ -1351,52 +1248,21 @@ impl Parser<'_> {
                  break;
              }
          }
@@ -645,14 +607,21 @@ index dbdf9b9..0bd4763 100644
      }
  
 -    fn last_slash_can_be_removed(serialization: &str, path_start: usize) -> bool {
--        let url_before_segment = &serialization[..serialization.len() - 1];
--        if let Some(segment_before_start) = url_before_segment.rfind('/') {
--            // Do not remove the root slash
--            segment_before_start >= path_start
--                // Or a windows drive letter slash
--                && !path_starts_with_windows_drive_letter(&serialization[segment_before_start..])
--        } else {
--            false
+-        let last_slash = serialization.len() - 1;
+-        // Do not remove the root slash, or the slash that ends `file://`.
+-        // The path is still empty there when a setter parses into it.
+-        if last_slash <= path_start {
+-            return false;
+-        }
+-        // The slash before the last one is searched for in the path only.
+-        // Parsing is quadratic when every double-dot segment at the root
+-        // searches the scheme and the authority too.
+-        match serialization[path_start..last_slash].rfind('/') {
+-            // Do not remove a windows drive letter slash
+-            Some(slash) => {
+-                !path_starts_with_windows_drive_letter(&serialization[path_start + slash..])
+-            }
+-            None => false,
 -        }
 -    }
 -
@@ -680,7 +649,7 @@ index dbdf9b9..0bd4763 100644
      }
  
      /// https://url.spec.whatwg.org/#pop-a-urls-path
-@@ -1431,6 +1296,14 @@ impl Parser<'_> {
+@@ -1421,6 +1287,14 @@ impl Parser<'_> {
                  Some(('?', _)) | Some(('#', _)) if self.context == Context::UrlParser => {
                      return input_before_c
                  }
@@ -695,7 +664,7 @@ index dbdf9b9..0bd4763 100644
                  Some((c, utf8_c)) => {
                      self.check_url_code_point(c, &input);
                      self.serialization
-@@ -1778,16 +1651,6 @@ pub fn is_windows_drive_letter(segment: &str) -> bool {
+@@ -1768,16 +1642,6 @@ pub fn is_windows_drive_letter(segment: &str) -> bool {
      segment.len() == 2 && starts_with_windows_drive_letter(segment)
  }
  
