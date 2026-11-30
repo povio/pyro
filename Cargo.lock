@@ -3046,6 +3046,7 @@ dependencies = [
  "openh264",
  "openh264-sys2",
  "opus-pure",
+ "pyro-vpx-sys",
  "rav1d",
  "rustfft",
  "symphonia",
