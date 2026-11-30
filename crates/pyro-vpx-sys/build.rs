@@ -175,6 +175,11 @@ fn build(
         // The compiler for the cargo target (cross builds: its -arch/--target flags come in --extra-cflags).
         configure.env("CC", compiler.path());
         configure.env("AR", archiver.get_program());
+        // Coverage instrumentation (PYRO_VPX_CFLAGS, fuzz builds) calls into the fuzzer's runtime, which only the final
+        // link has: let configure's test executables link without it.
+        if env::var("PYRO_VPX_CFLAGS").is_ok_and(|f| f.contains("-fsanitize")) {
+            configure.env("LDFLAGS", "-Wl,-undefined,dynamic_lookup");
+        }
         run(&mut configure, dir, "configure")?;
     }
     let jobs = env::var("NUM_JOBS").unwrap_or_else(|_| "4".into());

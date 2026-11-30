@@ -12,16 +12,23 @@ workspace: nothing in it is built by `cargo build` at the repository root or lin
 
 ## Running
 
-Needs a nightly toolchain and `cargo install cargo-fuzz`. From this directory, with libvpx built with AddressSanitizer
-and coverage (the C code is where the memory errors would be):
+Needs a nightly toolchain (`rustup toolchain install nightly --profile minimal`) and `cargo install cargo-fuzz --locked`. From
+this directory, with libvpx built with AddressSanitizer and coverage (the C code is where the memory errors would be):
 
 ```sh
-export PYRO_VPX_CFLAGS="-fsanitize=address,fuzzer-no-link -fno-omit-frame-pointer -g"
-cargo +nightly fuzz run vp9_packet -- -max_total_time=1800 -rss_limit_mb=4096
+# macOS: Apple's clang instruments libvpx; its AddressSanitizer runtime is linked by hand because Rust's own does not
+# provide the symbols Apple's instrumentation calls. On Linux with clang, `-fsanitize=address` as the link argument is enough.
+ASAN=$(clang --print-resource-dir)/lib/darwin/libclang_rt.asan_osx_dynamic.dylib
+export RUSTFLAGS="-C link-arg=$ASAN -C link-arg=-Wl,-rpath,$(dirname $ASAN)"
+export PYRO_VPX_CFLAGS="-fsanitize=address -fsanitize-coverage=inline-8bit-counters,pc-table,trace-cmp -fno-omit-frame-pointer -g"
+export ASAN_OPTIONS=detect_leaks=0
+nice -n 19 cargo +nightly fuzz run --sanitizer none vp9_packet -- -max_total_time=1800 -rss_limit_mb=4096
 ```
 
-`PYRO_VPX_CFLAGS` is read by `crates/pyro-vpx-sys/build.rs` (extra C flags for libvpx; unset in every other build).
-Without it only the Rust code is instrumented. Run at low priority on a shared machine: `nice -n 19 cargo ...`.
+`--sanitizer none`: cargo-fuzz's own Rust AddressSanitizer is off (the Rust side is safe code around the C library; the
+instrumented library catches the memory errors, and the Rust allocator is the system malloc that the runtime watches).
+`PYRO_VPX_CFLAGS` is read by `crates/pyro-vpx-sys/build.rs` (extra C flags for libvpx alone; unset in every other build).
+Run at low priority on a shared machine.
 
 ### Seeds
 
