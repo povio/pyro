@@ -177,12 +177,7 @@ fn mp4_track(file: &[u8], trak: &[u8], mdia: &[u8], movie_scale: Option<u32>) ->
         for i in 0..be32(ctts, 4)? as usize {
             let (n, off) = (be32(ctts, 8 + i * 8)?, be32(ctts, 12 + i * 8)?);
             let off = i64::from(off as i32);
-            for _ in 0..n {
-                if let Some(c) = cts.get_mut(at) {
-                    *c = off;
-                }
-                at += 1;
-            }
+            at = fill_run(&mut cts, at, n, off).0;
         }
     }
     let stsz = child(stbl, b"stsz")?;
@@ -484,5 +479,40 @@ fn block(b: &[u8], start: usize, end: usize) -> Option<(u64, i64, u8, (usize, us
         return None;
     }
     let data = start + len + 3;
-    (data <= end).then_some((track, rel, flags, (data, end - data)))
+    // Lazily: `end - data` underflows when the block header runs past its element.
+    (data <= end).then(|| (track, rel, flags, (data, end - data)))
+}
+
+/// One `ctts` run: `n` samples from index `at` get the offset `off`. A run longer than the samples left (a corrupt
+/// box can claim billions) ends at the last sample. Returns where the next run starts and how many samples it wrote:
+/// the work is the samples written, never the claimed length.
+fn fill_run(cts: &mut [i64], at: usize, n: u32, off: i64) -> (usize, usize) {
+    let next = at.saturating_add(n as usize);
+    let end = next.min(cts.len());
+    let written = match cts.get_mut(at..end) {
+        Some(run) => {
+            run.fill(off);
+            run.len()
+        }
+        None => 0,
+    };
+    (next, written)
+}
+
+#[cfg(test)]
+mod run_tests {
+    use super::fill_run;
+
+    #[test]
+    fn a_run_writes_only_the_samples_there_are() {
+        let mut cts = [0i64; 5];
+        assert_eq!(fill_run(&mut cts, 0, 2, 7), (2, 2));
+        // A run of four billion from sample 2 writes the three samples left, not four billion slots.
+        assert_eq!(fill_run(&mut cts, 2, u32::MAX, -3), (2 + u32::MAX as usize, 3));
+        assert_eq!(cts, [7, 7, -3, -3, -3]);
+        // A run that starts past the end writes nothing.
+        assert_eq!(fill_run(&mut cts, 9, 10, 1), (19, 0));
+        assert_eq!(fill_run(&mut cts, usize::MAX, 10, 1), (usize::MAX, 0));
+        assert_eq!(cts, [7, 7, -3, -3, -3]);
+    }
 }
