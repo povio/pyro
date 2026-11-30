@@ -113,3 +113,19 @@ fn only_mathml_mspace_is_sized() {
     // An HTML element of that name keeps its inline box.
     assert_eq!(rects("<div><mspace id=s width='20px'></mspace></div>", &["s"])[0][2], 0.0);
 }
+
+#[test]
+fn a_later_child_of_maction_and_semantics_is_hidden_even_when_an_mspace() {
+    // MathML Core's user agent rules hide every child of `maction` and `semantics` but the first
+    // (`display: none`). An `mspace`'s `inline-block` is a user agent rule too, below that one: as a
+    // presentational hint it would beat the hiding and the second child would take room in the row
+    // (WPT mathml `mrow/legacy-mrow-like-elements-001`).
+    for tag in ["maction", "semantics"] {
+        let r = rects(
+            &format!("<div><math><{tag} id=e><mspace width='10px' height='20px'></mspace><mspace id=h width='30px' height='20px'></mspace></{tag}></math></div>"),
+            &["e", "h"],
+        );
+        assert_eq!(r[0][2], 10.0, "{tag}: {r:?}");
+        assert_eq!(r[1][2], 0.0, "{tag}: the second child is not rendered: {r:?}");
+    }
+}

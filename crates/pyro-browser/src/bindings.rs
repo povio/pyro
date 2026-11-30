@@ -893,7 +893,10 @@ impl Browser {
         self.fetch_rendered_objects(&host);
         self.resume_lazy_frames(&host);
         host.refresh_media_visibility();
-        self.fetch_rendered_images(page);
+        // Every frame's lazy images: the checkpoint drains a page once, with its top-level key.
+        for key in host.keys() {
+            self.fetch_rendered_images(key);
+        }
         for key in host.keys() {
             self.reselect_responsive_images(key);
         }

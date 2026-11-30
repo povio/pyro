@@ -304,7 +304,11 @@ pub(crate) fn perform_scroll(
             to
         };
         let w = waiter.get_or_insert_with(crate::smooth_scroll::Waiter::new);
-        if running.contains(&target) && crate::smooth_scroll::running_to(page, target) == Some(to) && crate::smooth_scroll::join(page, target, w) {
+        // A box the write picked itself (`scrollIntoView` names no box beforehand, so `running`
+        // lacks it and nothing stopped its smooth scroll) asks the same: scrolling to where the
+        // running one is going lets it go on, as in Chrome (WPT cssom-view `smooth-scroll-nonstop`,
+        // the `scrollIntoView` case). `start` takes any other running scroll of the box off.
+        if crate::smooth_scroll::running_to(page, target) == Some(to) && crate::smooth_scroll::join(page, target, w) {
             continue;
         }
         crate::smooth_scroll::start(page, target, from, to, w);
@@ -1619,7 +1623,7 @@ fn computed_property_names() -> &'static [&'static str] {
 }
 
 /// Whether `name` (lowercase) is one of Chrome's computed properties.
-fn chrome_computed_property(name: &str) -> bool {
+pub(crate) fn chrome_computed_property(name: &str) -> bool {
     crate::computed_properties::COMPUTED_PROPERTIES.binary_search(&name).is_ok()
 }
 
