@@ -629,6 +629,21 @@ fn a_superframe_is_counted_frame_by_frame() {
     let mut decoder = config.decoder().unwrap();
     assert!(decoder.decode(&superframe(&alternating(8)), 0).is_err());
     assert_eq!(counters(&decoder).packets_to_codec, 0);
+    // Five frames that go back and forth between two sizes stay under the per-packet limit and end on the size they
+    // began with, so the packet's last size never changes: 150 such packets made 750 changes. Each step back counts in
+    // the window now, and the third packet is refused.
+    let frames: Vec<Vec<u8>> = (0..5).map(|i| if i % 2 == 0 { vp9_key_sized(&key, 4096, 2304) } else { vp9_key_sized(&key, 2304, 4096) }).collect();
+    let packet = superframe(&frames);
+    let mut decoder = config.decoder().unwrap();
+    let mut refused_at = None;
+    for tag in 0..150 {
+        if decoder.decode(&packet, tag).is_err() && counters(&decoder).refused_before_codec == 1 {
+            refused_at = Some(tag);
+            break;
+        }
+    }
+    assert_eq!(refused_at, Some(2));
+    assert_eq!(counters(&decoder).packets_to_codec, 2);
 }
 
 #[test]

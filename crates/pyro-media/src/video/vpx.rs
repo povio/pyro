@@ -314,7 +314,7 @@ pub(super) fn vp9_is_key(data: &[u8]) -> Option<bool> {
 
 // ---- what the decoder knows about the stream so far --------------------------------------------------------------
 
-/// Sizes changes, counted in packets.
+/// Size changes, each stamped with the packet it came in.
 #[derive(Clone, Default)]
 struct Resizes {
     packets: u64,
@@ -322,18 +322,19 @@ struct Resizes {
 }
 
 impl Resizes {
-    fn note(&mut self, changed: bool) -> Result<(), String> {
+    /// One packet with `changes` size changes in it.
+    fn note(&mut self, changes: usize) -> Result<(), String> {
         self.packets += 1;
-        if !changed {
+        if changes == 0 {
             return Ok(());
         }
         while self.recent.front().is_some_and(|&p| p + RESIZE_WINDOW <= self.packets) {
             self.recent.pop_front();
         }
-        if self.recent.len() >= MAX_RESIZES {
+        if self.recent.len() + changes > MAX_RESIZES {
             return Err(format!("video changes size more than {MAX_RESIZES} times in {RESIZE_WINDOW} packets"));
         }
-        self.recent.push_back(self.packets);
+        self.recent.extend(std::iter::repeat_n(self.packets, changes));
         Ok(())
     }
 }
@@ -387,7 +388,7 @@ impl Track {
         };
         let mut next = self.clone();
         next.started = true;
-        next.resizes.note(self.last.is_some_and(|last| last != size))?;
+        next.resizes.note(usize::from(self.last.is_some_and(|last| last != size)))?;
         next.last = Some(size);
         let frames = Frames { ranges: [(0, data.len()); 8], count: 1, indexed: false };
         Ok(Plan { track: next, frames, picture: tag.show.then_some(size), area: u64::from(size.0) * u64::from(size.1), size })
@@ -397,7 +398,7 @@ impl Track {
         let frames = vp9_split(data)?;
         let mut next = self.clone();
         let mut last = (self.last.unwrap_or((0, 0)), false);
-        let (mut area, mut steps) = (0u64, 0usize);
+        let (mut area, mut steps, mut back) = (0u64, 0usize, 0usize);
         for (n, &(start, len)) in frames.ranges.iter().take(frames.count).enumerate() {
             let frame = vp9_frame(&data[start..start + len], &next.refs)?;
             if n == 0 && !self.started && !frame.key {
@@ -407,6 +408,12 @@ impl Track {
             // Every frame counts, not only the packet's last: a superframe can carry several sizes.
             if self.last.is_some() || n > 0 {
                 steps += usize::from(last.0 != frame.size);
+            }
+            // A step to a size that is not larger on both sides is not the next spatial layer. Those count in the window
+            // too: packets of `[A, B, A, B, A]` kept the packet's last size steady and so made 750 changes in 150 packets
+            // unseen. Layers, which only grow inside a packet, are left to the per-packet limit.
+            if n > 0 && last.0 != frame.size && !(frame.size.0 >= last.0.0 && frame.size.1 >= last.0.1) {
+                back += 1;
             }
             if steps > MAX_RESIZES_PER_PACKET {
                 return Err(format!("video packet changes size more than {MAX_RESIZES_PER_PACKET} times"));
@@ -421,7 +428,7 @@ impl Track {
             last = (frame.size, frame.show);
         }
         let (size, show) = last;
-        next.resizes.note(self.last.is_some_and(|previous| previous != size))?;
+        next.resizes.note(usize::from(self.last.is_some_and(|previous| previous != size)) + back)?;
         next.last = Some(size);
         Ok(Plan { track: next, frames, picture: show.then_some(size), area, size })
     }
@@ -748,6 +755,8 @@ impl Vpx {
         // SAFETY: `data` is `len` readable bytes; libvpx does not keep the pointer past the call.
         let result = unsafe { sys::vpx_codec_decode(&mut *self.ctx, data.as_ptr(), len, ptr::null_mut(), 0) };
         if result != sys::VPX_CODEC_OK {
+            // libvpx saw the packet's sizes whether or not it liked the rest: its size changes count.
+            self.track.resizes = plan.track.resizes;
             return Err(format!("{} decode error {result}: {}", if self.vp9 { "VP9" } else { "VP8" }, self.error_text()));
         }
         self.track = plan.track;
@@ -1018,18 +1027,24 @@ mod tests {
     fn resizes_are_counted_over_a_window_of_packets() {
         let mut r = Resizes::default();
         for _ in 0..MAX_RESIZES {
-            r.note(true).unwrap();
+            r.note(1).unwrap();
         }
-        assert!(r.note(true).is_err());
+        assert!(r.note(1).is_err());
+        // Several changes in one packet count one each.
+        let mut r = Resizes::default();
+        r.note(MAX_RESIZES / 2).unwrap();
+        r.note(MAX_RESIZES / 2).unwrap();
+        assert!(r.note(1).is_err());
+        assert!(Resizes::default().note(MAX_RESIZES + 1).is_err());
         // Packets without a change age the old ones out.
         let mut r = Resizes::default();
         for _ in 0..MAX_RESIZES {
-            r.note(true).unwrap();
+            r.note(1).unwrap();
         }
         for _ in 0..RESIZE_WINDOW {
-            r.note(false).unwrap();
+            r.note(0).unwrap();
         }
-        r.note(true).unwrap();
+        r.note(1).unwrap();
     }
 
     #[test]
