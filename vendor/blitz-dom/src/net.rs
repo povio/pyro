@@ -1362,7 +1362,7 @@ mod tests {
                 CssRule::FontFace(font_face) => font_face.read_with(&guard).descriptors.src.clone(),
                 _ => None,
             })
-            .map(|src| preferred_font_source(&src).map(|(url, format)| (url.to_string(), format)))
+            .map(|src| preferred_font_source(&src).map(|(url, format, _)| (url.to_string(), format)))
             .collect()
     }
 
