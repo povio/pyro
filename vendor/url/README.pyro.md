@@ -54,3 +54,10 @@ absolute and relative http(s) URLs measured the same ~290 ns per parse before an
 calls the bindings make and through the JavaScript bindings. Two of upstream's own unit tests no longer
 hold and were not copied: `test_strip_trailing_spaces_from_opaque_path` (the stripping is gone) and the
 `FileWithHostAndWindowsDrive` syntax violation (the standard no longer reports it).
+
+## UPSTREAM.patch
+
+`UPSTREAM.patch` is the whole diff between the published `url` 2.5.8 crate (crates.io, as its `.crate` file has it) and this
+directory, as `git apply` takes it on a copy of that crate: the files this directory has (`Cargo.toml` included, where the
+copy cut the `[dev-dependencies]`, `[[test]]`, `[[bench]]`/`[[example]]` and `[profile.*]` sections of the published manifest). The manifest's `rust-version` is 1.65 (upstream's 1.63) and its `include` list lost `tests/**`. The crate's own metadata and the directories left out of the copy are not in it. `scripts/vendor/regen-patch url` rewrites it
+and `--check` verifies it (`.github/workflows/vendor-patches.yml`).
