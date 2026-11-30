@@ -128,8 +128,12 @@ change, insertion and removal.
   Vorbis, FLAC, PCM in the containers Chrome allows them in), `""` for
   anything else: HEVC (no decoder, see "Choosing the codecs"), Theora,
   MPEG-4 Part 2, unknown types or codecs, a video codec in an `audio/`
-  type. A `vp09.PP.LL.DD...` string is `probably` only for profile 0 (8-bit
-  4:2:0), the profile whose conversion to RGBA is tested. A `<source>`
+  type. A `vp09.PP.LL.DD...` string is `probably` when `VideoDecoder.isConfigSupported`
+  accepts it: profiles 0 to 3 (8, 10 and 12-bit; 4:2:0, 4:2:2, 4:4:0, 4:4:4)
+  with the profile, bit depth and chroma the VP Codec ISO binding pairs
+  (Chrome says yes to `vp09.00.10.10` and the like; WPT's
+  `vp9-codec-string-profile-constraints` page, which passes, says no), and no
+  HDR or wide-gamut colour description. A `<source>`
   whose `type` gets `""` is skipped. A resource without a `type` is still
   read whatever its codec: a HEVC MP4 loads its metadata and plays on the
   clock, it only paints no frame. Media Source Extensions still take ISO
@@ -166,10 +170,23 @@ kept per element.
   decoder only, one thread, one picture per packet (VP9 superframes and
   hidden frames decode; a hidden frame makes no picture). Frame sizes are
   read from the frame headers before libvpx sees a packet and refused above
-  8192 per side or the area cap, and a stream that resizes more than 8
-  times in 30 packets ends (`crates/pyro-media/src/video/vpx.rs`, "SECURITY"
-  in its header). WebM (`V_VP8`, `V_VP9`) and MP4 (`vp08`, `vp09`)
-  `<video src>` files and WebCodecs `VideoDecoder` (`vp8`, `vp09.00.LL.08`).
+  8192 per side or the area cap, a VP8 frame with a reserved version (4 to
+  7) is not a frame, a stream that resizes more than 8 times in 30 packets
+  ends, and so does a packet that changes size more than 5 times between its
+  frames (WebRTC's spatial layers are 3). Every VP8 and VP9 decoder of the
+  process draws on one 2 GiB budget (frame buffers, plus an estimate of
+  libvpx's own allocations for the sizes it was given): a decoder that cannot
+  get its share fails the packet with a decode error (`vpx_memory_in_use()`).
+  The H.264 and AV1 decoders have no such budget (only OpenH264's and
+  rav1d's own per-decoder limits): the same amplification applies to them
+  and is not fixed here. Colour: a stream that says nothing is BT.709 limited
+  range in WebCodecs (no transfer curve, as Chrome 158 draws it) and, in a
+  `<video>`, BT.601 below 720 lines and BT.709 from there (what Chrome does,
+  and what H.264 and AV1 media elements do). WebM (`V_VP8`, `V_VP9`) and
+  MP4 (`vp08`, `vp09`) `<video src>` files and WebCodecs `VideoDecoder`
+  (`vp8`, `vp09.PP.LL.DD...`, profiles 0 to 3). A build for x86 or x86_64
+  needs NASM or YASM, or fails (see `crates/pyro-vpx-sys/build.rs`:
+  `PYRO_VPX_ALLOW_PLAIN_C=1` builds the 3.3 times slower plain C on purpose).
 - H.264: OpenH264's decoder, Annex B units made from the `avcC` samples.
   Each sample's index rides on OpenH264's input timestamp, so B-frames come
   back in presentation order. Constrained Baseline, Main and High
@@ -208,15 +225,15 @@ often pages use it.
 | --- | --- | --- | --- | --- |
 | AV1 | `rav1d` 1.1 (Rust port of dav1d) | BSD-2-Clause | Pure Rust. Its assembly needs nasm on x86_64 and the published crate lacks a header its arm64 assembly includes, so it is built without (`default-features = false`). | In: cargo feature `av1`, on by default. |
 | H.264 | `openh264` 0.9 (Cisco's C++ decoder, compiled from source by `openh264-sys2`) | BSD-2-Clause (see the patent note) | A C++ compiler (`cc`); nasm is optional and skipped when absent. | In: cargo feature `h264`, on by default. |
-| VP8, VP9 | libvpx 1.17.0, decoder only, vendored in `vendor/libvpx` (tag and commit pinned, no source diff: `vendor/libvpx/README.pyro.md`) and built by `crates/pyro-vpx-sys` with libvpx's own configure/make | BSD-3-Clause and the WebM patent grant | A C compiler, `make`, `perl`; NASM or YASM on x86 and x86_64 for the SIMD (without them it builds as plain C and says so). | In: cargo feature `vpx`, on by default. The project owner chose libvpx over the pure-Rust decoders that exist since mid-2026 (`rusty_vp9`, `vp8-decoder`: bit-exact on the fixtures we tried, but weeks to months old with no field history) for its maturity and its continuous upstream fuzzing (OSS-Fuzz), at the price of a C decoder in the process: the frame size checks, our own VP9 buffer pool and the fuzz targets in `fuzz/` are what answer that. This replaces an earlier "no pure-Rust decoder exists" finding, which only held for the first survey (`oxideav-vp9` is still an empty scaffold; `image-webp`'s VP8 decodes key frames only and is private). |
+| VP8, VP9 | libvpx 1.17.0, decoder only, vendored in `vendor/libvpx` (tag and commit pinned, plus three upstream commits made after the tag and one local change: `vendor/libvpx/README.pyro.md`, `UPSTREAM.patch`) and built by `crates/pyro-vpx-sys` with libvpx's own configure/make | BSD-3-Clause and the WebM patent grant | A C compiler, `make`, `perl`; NASM or YASM on x86 and x86_64 for the SIMD (without them it builds as plain C and says so). | In: cargo feature `vpx`, on by default. The project owner chose libvpx over the pure-Rust decoders that exist since mid-2026 (`rusty_vp9`, `vp8-decoder`: bit-exact on the fixtures we tried, but weeks to months old with no field history) for its maturity and its continuous upstream fuzzing (OSS-Fuzz), at the price of a C decoder in the process: the frame size checks, our own VP9 buffer pool and the fuzz targets in `fuzz/` are what answer that. This replaces an earlier "no pure-Rust decoder exists" finding, which only held for the first survey (`oxideav-vp9` is still an empty scaffold; `image-webp`'s VP8 decodes key frames only and is private). |
 | HEVC | none usable (`libde265` bindings need the C library) | LGPL-3.0, plus patent pools | C library | Out. |
 | Audio | `symphonia` 0.6: MP3, AAC-LC, Vorbis, FLAC, PCM, ALAC, ADPCM in WAV, MP4, Ogg, Matroska/WebM, AIFF, CAF | MPL-2.0 | Pure Rust | In. |
 | Opus | `opus-pure` 0.2 (Symphonia has no Opus decoder; `opus-decoder` 0.1 overflowed a shift on our fixtures) | BSD-3-Clause | Pure Rust, no dependencies | In. |
 
 libvpx is vendored C, so `cargo deny` and `cargo audit` (RustSec) cannot see its advisories. Watch it with
-`scripts/vendor/libvpx.sh latest` (the pinned tag against upstream's newest release; exit 1 when upstream moved on) and
-libvpx's CHANGELOG before each release; `scripts/vendor/libvpx.sh check` proves `vendor/libvpx` is still the pinned
-upstream. The pin, the CVE evidence and the build flags are in `vendor/libvpx/README.pyro.md`; `fuzz/` has the fuzz
+`scripts/vendor/libvpx.sh latest` (the pinned tag against upstream's newest release, exit 1 when upstream moved on, and
+the number of commits `main` has past the pin in the decoder's directories: fixes land on `main` long before a release) and libvpx's CHANGELOG before each release; `scripts/vendor/libvpx.sh check`
+and `scripts/vendor/regen-patch libvpx --check` prove `vendor/libvpx` is the pinned upstream plus `UPSTREAM.patch`. The pin, the CVE evidence and the build flags are in `vendor/libvpx/README.pyro.md`; `fuzz/` has the fuzz
 targets (VP8 and VP9 packets, the WebM/MP4 demuxer).
 
 H.264 patents: OpenH264's code is BSD-licensed, but Cisco's royalty-free
@@ -335,7 +352,7 @@ first use of any of `BaseAudioContext`, `AudioContext`,
 - No HEVC frames (see "Choosing the codecs"). VP8/VP9 are not in Media
   Source Extensions (the MSE parser reads ISO BMFF only: WebM and `vp09` in
   fragmented MP4 are not accepted), have no alpha (WebM BlockAdditions), and
-  decode to 8-bit sRGB RGBA, profile 0 only for WebCodecs. Fragmented MP4
+  decode to 8-bit sRGB RGBA (10 and 12-bit streams included). Fragmented MP4
   (`moof`) has no frames; in a body longer than 16 MB, frames past the
   prefix are not decoded (the last one held shows), and an MP4 whose
   `moov` follows the prefix has none.

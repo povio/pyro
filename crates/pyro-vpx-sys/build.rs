@@ -2,9 +2,13 @@
 //! tag, the commit and the reasons for each configure flag), for the cargo target. libvpx has its own configure + make
 //! build, so this runs those out of tree in OUT_DIR, with the compiler `cc` would use for the target.
 //!
-//! x86 and x86_64: libvpx's SIMD is NASM or YASM assembly. With neither installed the library is built as plain C
-//! (no SIMD at all, several times slower) and a `cargo:warning` says so: the build never fails for want of an assembler.
-//! A failed build with the assembler (an old NASM) is retried the same way. `PYRO_VPX_ASM=none|nasm|yasm` chooses.
+//! x86 and x86_64: libvpx's SIMD is NASM or YASM assembly; plain C has no SIMD at all and decodes about 3.3 times slower
+//! (measured, VP9 720p, one thread). So:
+//!   * a **release** build (cargo's `PROFILE=release`, which includes the CI and test profiles that inherit it) FAILS with
+//!     no assembler, or when the assembler cannot build libvpx, unless plain C is asked for: `PYRO_VPX_ASM=none` or
+//!     `PYRO_VPX_ALLOW_PLAIN_C=1`. A shipped binary is never silently slow.
+//!   * a debug build falls back to plain C with a `cargo:warning` (a developer machine without NASM can still build).
+//!   * `PYRO_VPX_ASM=nasm` or `yasm` is strict: that tool is used and nothing falls back.
 //! arm64 SIMD is C intrinsics and needs nothing extra.
 //!
 //! Nothing is rebuilt while the source, this script and the toolchain are unchanged: cargo does not rerun the script,
@@ -65,6 +69,7 @@ fn main() {
     println!("cargo:rerun-if-changed=layout.c");
     println!("cargo:rerun-if-changed={}", src.display());
     println!("cargo:rerun-if-env-changed=PYRO_VPX_ASM");
+    println!("cargo:rerun-if-env-changed=PYRO_VPX_ALLOW_PLAIN_C");
     println!("cargo:rerun-if-env-changed=PYRO_VPX_CFLAGS");
     println!("cargo:rerun-if-env-changed=MAKE");
 
@@ -82,12 +87,26 @@ fn main() {
     let pin = fs::read_to_string(src.join("PIN")).unwrap_or_default();
 
     let x86 = matches!(arch.as_str(), "x86" | "x86_64");
+    let release = env::var("PROFILE").is_ok_and(|p| p == "release");
+    let requested = env::var("PYRO_VPX_ASM").ok();
+    let strict = matches!(requested.as_deref(), Some("nasm" | "yasm"));
+    let plain_c_ok = requested.as_deref() == Some("none") || env::var("PYRO_VPX_ALLOW_PLAIN_C").is_ok_and(|v| v == "1") || !release;
     let assembler = if x86 { find_assembler() } else { None };
     let mut attempts: Vec<Option<&str>> = Vec::new();
     if x86 && assembler.is_some() {
         attempts.push(assembler);
     }
-    attempts.push(None);
+    // Plain C is the last attempt where it is allowed (and the only one when it was asked for).
+    if !x86 || plain_c_ok && !strict || assembler.is_none() && plain_c_ok {
+        attempts.push(None);
+    }
+    if x86 && attempts.is_empty() {
+        panic!(
+            "pyro-vpx-sys: no NASM or YASM for {arch} and this is a release build. libvpx without its assembly decodes video \
+             about 3.3 times slower: install nasm (or yasm), or set PYRO_VPX_ALLOW_PLAIN_C=1 (or PYRO_VPX_ASM=none) to build \
+             it as plain C on purpose"
+        );
+    }
 
     let mut last_error = String::new();
     let mut built = None;
@@ -124,6 +143,9 @@ fn main() {
             Err(e) => {
                 println!("cargo:warning=pyro-vpx-sys: libvpx build failed ({e})");
                 last_error = e;
+                if assembler.is_some() && x86 && !plain_c_ok {
+                    panic!("pyro-vpx-sys: libvpx did not build with {assembler:?} ({last_error}); not falling back to plain C in a release build (PYRO_VPX_ALLOW_PLAIN_C=1 allows it)");
+                }
             }
         }
     }
