@@ -53923,6 +53923,15 @@ diff --git a/packages/blitz-dom/src/net.rs b/packages/blitz-dom/src/net.rs
      /// The source picked from the `src` list of each `@font-face` rule in `css`
      fn preferred_sources(css: &str) -> Vec<Option<(String, FontFaceSourceFormatKeyword)>> {
          let lock = SharedRwLock::new();
+@@ -673,7 +1362,7 @@
+                 CssRule::FontFace(font_face) => font_face.read_with(&guard).descriptors.src.clone(),
+                 _ => None,
+             })
+-            .map(|src| preferred_font_source(&src).map(|(url, format)| (url.to_string(), format)))
++            .map(|src| preferred_font_source(&src).map(|(url, format, _)| (url.to_string(), format)))
+             .collect()
+     }
+ 
 @@ -800,3 +1489,11 @@
          );
      }
