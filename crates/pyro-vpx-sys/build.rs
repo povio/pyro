@@ -65,6 +65,7 @@ fn main() {
     println!("cargo:rerun-if-changed=layout.c");
     println!("cargo:rerun-if-changed={}", src.display());
     println!("cargo:rerun-if-env-changed=PYRO_VPX_ASM");
+    println!("cargo:rerun-if-env-changed=PYRO_VPX_CFLAGS");
     println!("cargo:rerun-if-env-changed=MAKE");
 
     let compiler = cc::Build::new().get_compiler();
@@ -108,8 +109,11 @@ fn main() {
                 }
             }
         }
-        if !extra.is_empty() {
-            args.push(format!("--extra-cflags={}", extra.join(" ")));
+        let mut cflags = extra.clone();
+        // Extra C flags for libvpx alone (the fuzz targets build it with AddressSanitizer and coverage: fuzz/README.md).
+        cflags.extend(env::var("PYRO_VPX_CFLAGS").unwrap_or_default().split_whitespace().map(str::to_owned));
+        if !cflags.is_empty() {
+            args.push(format!("--extra-cflags={}", cflags.join(" ")));
         }
         let stamp = format!("{pin}\n{args:?}\n{}\n{}", compiler.path().display(), archiver.get_program().to_string_lossy());
         match build(&src, &dir, &args, &stamp, &compiler, &archiver) {
