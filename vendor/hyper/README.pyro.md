@@ -1,10 +1,11 @@
-# hyper 1.12.0, patched
+# hyper 1.13.0, patched
 
-The published `hyper` 1.12.0 crate (crates.io; MIT, `LICENSE`), used through `[patch.crates-io]` in the workspace
-`Cargo.toml`. It is the version `Cargo.lock` already had, with the same features (`pyro-net` asks for `client`,
-`http1`, `http2`; `hyper-util` and `hyper-rustls` use it unchanged), so nothing else in the lockfile moved: the
-`hyper` entry only lost its `source` and `checksum` lines, as `httparse`'s has. `src/` is copied as published.
-`Cargo.lock` and `Cargo.toml.orig` were left out of the copy; in `Cargo.toml` the `[dev-dependencies.*]` and `[profile.*]` sections were removed (the checkout is not built
+The published `hyper` 1.13.0 crate (crates.io, 2026-11-23, git `5524776`; MIT, `LICENSE`), used through
+`[patch.crates-io]` in the workspace `Cargo.toml`. It is the version `Cargo.lock` has, with the same features
+(`pyro-net` asks for `client`, `http1`, `http2`; `hyper-util` and `hyper-rustls` use it unchanged), so nothing else
+in the lockfile moved: the `hyper` entry has no `source` and `checksum` lines (as `httparse`'s has) and its
+[dependencies] are 1.12.0's (the only manifest changes: a `__deny_warnings` feature and lint tables). `src/` is copied as published.
+`Cargo.lock`, `Cargo.toml.orig` and `.cargo_vcs_info.json` were left out of the copy; in `Cargo.toml` the `[dev-dependencies.*]` and `[profile.*]` sections were removed (the checkout is not built
 for its tests or benches, and a path crate's profiles are ignored). No dependency was added.
 
 ## The change
@@ -19,7 +20,7 @@ Title-Case when `http1_title_case_headers(true)` is on, which is exactly what a 
 The whole diff against the published crate (nothing else differs in `src/`):
 
 ```diff
---- hyper-1.12.0/src/ext/mod.rs
+--- hyper-1.13.0/src/ext/mod.rs
 +++ vendor/hyper/src/ext/mod.rs
 @@ -158,10 +158,16 @@
  /// [`preserve_header_case`]: /client/struct.Client.html#method.preserve_header_case
@@ -71,7 +72,7 @@ are lowercase on the wire).
 
 ## UPSTREAM.patch
 
-`UPSTREAM.patch` is the whole diff between the published `hyper` 1.12.0 crate (crates.io, as its `.crate` file has it) and this
+`UPSTREAM.patch` is the whole diff between the published `hyper` 1.13.0 crate (crates.io, as its `.crate` file has it) and this
 directory, as `git apply` takes it on a copy of that crate: the files this directory has (`Cargo.toml` included, where the
 copy cut the `[dev-dependencies]`, `[[test]]`, `[[bench]]`/`[[example]]` and `[profile.*]` sections of the published manifest). The crate's own metadata and the directories left out of the copy are not in it. `scripts/vendor/regen-patch hyper` rewrites it
 and `--check` verifies it (`.github/workflows/vendor-patches.yml`).

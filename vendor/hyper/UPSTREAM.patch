@@ -1,8 +1,8 @@
 diff --git a/Cargo.toml b/Cargo.toml
-index 9824fe4..6720001 100644
+index ce9c769..403961d 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
-@@ -181,67 +181,6 @@ default-features = false
+@@ -182,67 +182,6 @@ default-features = false
  version = "0.3.2"
  optional = true
  
@@ -28,7 +28,7 @@ index 9824fe4..6720001 100644
 -version = "0.2.4"
 -
 -[dev-dependencies.pretty_env_logger]
--version = "0.5"
+-version = "0.6"
 -
 -[dev-dependencies.serde]
 -version = "1.0"
@@ -70,7 +70,7 @@ index 9824fe4..6720001 100644
  [lints.clippy]
  absolute_paths = "allow"
  arbitrary_source_item_ordering = "allow"
-@@ -336,11 +275,3 @@ check-cfg = [
+@@ -333,11 +272,3 @@ check-cfg = [
      "cfg(hyper_unstable_tracing)",
      "cfg(hyper_unstable_ffi)",
  ]
