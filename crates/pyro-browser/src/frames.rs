@@ -1041,7 +1041,11 @@ impl FrameHost {
             }
             // The shield holds no code of its own: nothing in it compiles a string, whatever page reaches one of its
             // functions (`Function`, the generator and async constructors, `eval`).
-            if !shield.deny_string_compilation() {
+            // (A JavaScriptCore without the switch, patch 0035, has none to set: the shield is made all the same, as what
+            // keeps a cross-origin holder from the frame's document is the shield, and only this refusal is skipped. It
+            // must never fail the navigation that makes the shield. With the switch, a refusal to set it is an error: the
+            // shield would compile.)
+            if Realm::can_deny_string_compilation() && !shield.deny_string_compilation() {
                 return Err(JsError::Unsupported(&"a shielded WindowProxy (string compilation switch)"));
             }
             let object_proto = scope

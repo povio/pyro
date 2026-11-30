@@ -344,7 +344,10 @@ fn what_the_old_document_left_behind_reads_nothing_of_the_new_one() {
     assert_eq!(rig.eval("T(() => { h0.pushState(null, '', '?pushed'); return 'pushed' })"), "!SecurityError");
     assert_eq!(rig.eval("T(() => h0.length)"), "!SecurityError");
     assert_eq!(rig.eval("T(() => { l0.hash = '#x'; l0.replace('/s?navigated'); return 'called' })"), "called");
-    rig.t.run_until_idle(Some(Instant::now() + Duration::from_millis(200)));
+    // The marker, after the old document's navigation: a request of the embedder to the same server (a navigation
+    // the old document started would be queued ahead of it), and the frame's own load of what the embedder asks.
+    rig.eval(&format!("globalThis.m = document.createElement('iframe'); m.src = '{a}/s?marker'; document.body.append(m); 0"));
+    rig.run_until(|br, page| br.frames(page).iter().any(|f| f.parent.is_some() && f.loaded && f.url.ends_with("/s?marker")));
     assert_eq!(rig.t.browser.frames(rig.page).iter().find(|f| f.parent.is_some()).map(|f| f.url.clone()).unwrap(), format!("{b}/x"));
     // The window that the old document hands out is the frame's proxy: it reads nothing of the new one.
     assert_eq!(rig.eval("leaks(probe(fn0()))"), "");
@@ -856,7 +859,9 @@ fn an_isolated_world_does_not_get_the_main_worlds_kept_window() {
     assert_eq!(rig.eval("String(w0.__mark2) + ' ' + String(w0.postMessage.length)"), "MAIN2 1");
     assert_eq!(in_world("(() => { const w = document.querySelector('iframe').contentWindow; try { return String(w.__mark) + String(w.__mark2) } catch (e) { return '!' + e.name } })()"), "!SecurityError");
     in_world("try { document.querySelector('iframe').contentWindow.postMessage('ISOLATED-WORLD-SECRET', '*') } catch (e) {} 0");
-    rig.t.run_until_idle(Some(Instant::now() + Duration::from_millis(300)));
+    // The marker: a message the embedder sends afterwards, which arrives.
+    rig.eval("globalThis.arrived = []; addEventListener('message', e => arrived.push(e.data)); postMessage('MARK', '*'); 0");
+    rig.wait_for("arrived.includes('MARK')");
     assert_eq!(rig.eval("stolen.join()"), "", "the page's function received what the world sent");
     // And the page's window is not the world's, either way round.
     in_world("globalThis.cw = document.querySelector('iframe').contentWindow; 0");
@@ -1039,8 +1044,8 @@ fn nothing_reachable_from_a_kept_window_compiles_a_string() {
     }
     // Spelled out for the ones the sweep found before: a stand-in function, a getter, and a builtin object.
     assert_eq!(
-        rig.eval("[() => w0.close.constructor('return 3')(), () => Object.getOwnPropertyDescriptor(w0, 'top').get.constructor('return 3')(), () => w0.Object.constructor('return 3')(), () => new (Object.getPrototypeOf(async function () {}).constructor)('return 3')].slice(0, 3).map(f => T(f)).join()"),
-        "!EvalError,!EvalError,!EvalError"
+        rig.eval("[() => w0.close.constructor('return 3')(), () => Object.getOwnPropertyDescriptor(w0, 'top').get.constructor('return 3')(), () => w0.Object.constructor('return 3')(), () => new (Object.getPrototypeOf(async function () {}).constructor)('return 3')].map(f => T(f)).join()"),
+        "!EvalError,!EvalError,!EvalError,!EvalError"
     );
 }
 
@@ -1060,7 +1065,18 @@ fn the_kept_window_lists_no_internal_property() {
         ""
     );
     assert_eq!(rig.eval("Object.getOwnPropertySymbols(w0).map(String).filter(k => k !== 'Symbol(Symbol.toStringTag)').join()"), "");
-    // And none of the values the symbols that are there give is an array of the realm's objects.
+    // No key of any kind, own, listed, or reached by a walk of what the window gives, names the realm's roots.
+    assert_eq!(rig.eval("Reflect.ownKeys(w0).map(String).filter(k => /pyro|linger/i.test(k)).join()"), "");
+    assert_eq!(rig.eval("Object.getOwnPropertyNames(w0).filter(k => /pyro|linger/i.test(k)).join()"), "");
+    assert_eq!(rig.eval("Object.keys(Object.getOwnPropertyDescriptors(w0)).filter(k => /pyro|linger/i.test(k)).join()"), "");
+    assert_eq!(rig.eval("(() => { const names = []; for (const k in w0) names.push(k); return names.filter(k => /pyro|linger/i.test(k)).join() })()"), "");
+    // The own keys are what the shield is made of: the language's builtins, the cross-origin set and the three
+    // values that cannot be deleted.
+    let keys: usize = rig.eval("String(Reflect.ownKeys(w0).length)").parse().unwrap();
+    assert!((60..=90).contains(&keys), "the window's own keys: {keys}");
+    // And none of the values the symbols that are there give is an array of the realm's objects (there is one symbol,
+    // the well-known one the cross-origin set needs: the assertion looks at something).
+    assert_eq!(rig.eval("String(Object.getOwnPropertySymbols(w0).length)"), "1");
     assert_eq!(rig.eval("Object.getOwnPropertySymbols(w0).map(k => T(() => Array.isArray(w0[k]))).filter(r => r === 'true').join()"), "");
 }
 

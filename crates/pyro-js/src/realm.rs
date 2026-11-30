@@ -969,10 +969,18 @@ impl Realm {
         Ok(true)
     }
 
+    /// Whether this JavaScriptCore has the per-global switch for string compilation
+    /// ([`Realm::deny_string_compilation`], patch 0035). Without it nothing can be refused per global.
+    pub fn can_deny_string_compilation() -> bool {
+        let spi = sys::spi::get();
+        spi.set_compile_strings_callbacks.is_some() && spi.set_trusted_types_enforcement.is_some()
+    }
+
     /// The realm's `eval`, `Function` and the other constructors that compile a string throw an `EvalError`
     /// whatever any page policy says: the engine's per-global switch for string compilation (patched JSC 0035,
     /// enforcement on, with a callback that refuses everything), for a realm that holds no code of its own. No
-    /// function is rooted for it, so the realm stays collectable. False without patch 0035.
+    /// function is rooted for it, so the realm stays collectable. False without the patch
+    /// ([`Realm::can_deny_string_compilation`]).
     pub fn deny_string_compilation(&self) -> bool {
         let spi = sys::spi::get();
         let (Some(set), Some(enforce)) = (spi.set_compile_strings_callbacks, spi.set_trusted_types_enforcement) else {
