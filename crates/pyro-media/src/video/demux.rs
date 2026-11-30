@@ -234,9 +234,10 @@ fn mp4_track(file: &[u8], trak: &[u8], mdia: &[u8], movie_scale: Option<u32>) ->
 
     let mut samples = Vec::with_capacity(count);
     let mut index = 0usize;
+    let mut run_of = ChunkRuns::new(&runs);
     for (c, &chunk_offset) in chunks.iter().enumerate() {
         let chunk_no = c as u32 + 1;
-        let per_chunk = runs.iter().rev().find(|(first, _)| *first <= chunk_no).map_or(0, |r| r.1);
+        let per_chunk = run_of.samples_per_chunk(&runs, chunk_no);
         let mut offset = chunk_offset;
         for _ in 0..per_chunk {
             let (Some(&size), Some(&d)) = (sizes.get(index), dts.get(index)) else { break };
@@ -253,6 +254,42 @@ fn mp4_track(file: &[u8], trak: &[u8], mdia: &[u8], movie_scale: Option<u32>) ->
         }
     }
     Some(Track { codec, width, height, samples })
+}
+
+/// The `stsc` runs (first chunk, samples per chunk) answered for chunk numbers in ascending order. A chunk takes the LAST run, in
+/// file order, whose first chunk is at or before it: that is what a scan of the runs from the end gave, for every chunk, in
+/// time proportional to runs times chunks (120,000 of each took 2.7 seconds on a 1.9 MB file, and both counts are only bounded
+/// by the file's size). Here the runs are visited once, ordered by first chunk, keeping the largest index seen, so the work is
+/// the runs plus the chunks. Files whose runs are not in order get the same answers as before.
+struct ChunkRuns {
+    /// Run indices by first chunk (stable: equal first chunks stay in file order).
+    order: Vec<usize>,
+    next: usize,
+    best: Option<usize>,
+    /// Runs and chunks looked at, for the tests: the work, not the time.
+    visited: usize,
+}
+
+impl ChunkRuns {
+    fn new(runs: &[(u32, u32)]) -> ChunkRuns {
+        let mut order: Vec<usize> = (0..runs.len()).collect();
+        order.sort_by_key(|&i| runs[i].0);
+        ChunkRuns { order, next: 0, best: None, visited: 0 }
+    }
+
+    /// `chunk_no` must not be smaller than the previous call's.
+    fn samples_per_chunk(&mut self, runs: &[(u32, u32)], chunk_no: u32) -> u32 {
+        self.visited += 1;
+        while let Some(&i) = self.order.get(self.next) {
+            if runs[i].0 > chunk_no {
+                break;
+            }
+            self.best = Some(self.best.map_or(i, |b| b.max(i)));
+            self.next += 1;
+            self.visited += 1;
+        }
+        self.best.map_or(0, |i| runs[i].1)
+    }
 }
 
 /// Most samples a track may list.
@@ -514,5 +551,51 @@ mod run_tests {
         assert_eq!(fill_run(&mut cts, 9, 10, 1), (19, 0));
         assert_eq!(fill_run(&mut cts, usize::MAX, 10, 1), (usize::MAX, 0));
         assert_eq!(cts, [7, 7, -3, -3, -3]);
+    }
+}
+
+#[cfg(test)]
+mod stsc_tests {
+    use super::ChunkRuns;
+
+    /// What the code did before: the last run in file order whose first chunk is at or before the chunk.
+    fn scanned(runs: &[(u32, u32)], chunk_no: u32) -> u32 {
+        runs.iter().rev().find(|(first, _)| *first <= chunk_no).map_or(0, |r| r.1)
+    }
+
+    #[test]
+    fn the_answers_are_the_old_scans_for_any_order_of_runs() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..500 {
+            let runs: Vec<(u32, u32)> = (0..next() % 12).map(|_| ((next() % 20) as u32, (next() % 9) as u32)).collect();
+            let mut cursor = ChunkRuns::new(&runs);
+            for chunk in 1..=25u32 {
+                assert_eq!(cursor.samples_per_chunk(&runs, chunk), scanned(&runs, chunk), "{runs:?} chunk {chunk}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_work_is_runs_plus_chunks_not_their_product() {
+        // 120,000 runs and 120,000 chunks: the old scan compared up to 14,400,000,000 pairs for them.
+        let n = 120_000u32;
+        let runs: Vec<(u32, u32)> = (1..=n).map(|c| (c, 1 + c % 3)).collect();
+        let mut cursor = ChunkRuns::new(&runs);
+        let total: u64 = (1..=n).map(|c| u64::from(cursor.samples_per_chunk(&runs, c))).sum();
+        assert_eq!(total, (1..=n).map(|c| u64::from(1 + c % 3)).sum::<u64>());
+        assert!(cursor.visited <= 2 * n as usize + 1, "visited {} entries", cursor.visited);
+        // The same with the runs in the opposite order in the file.
+        let backwards: Vec<(u32, u32)> = runs.iter().rev().copied().collect();
+        let mut cursor = ChunkRuns::new(&backwards);
+        for c in 1..=n {
+            cursor.samples_per_chunk(&backwards, c);
+        }
+        assert!(cursor.visited <= 2 * n as usize + 1, "visited {} entries", cursor.visited);
     }
 }
