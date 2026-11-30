@@ -467,6 +467,20 @@ jobs:
           CARGO_PROFILE_WPTITER_CODEGEN_UNITS: '16'
           CARGO_PROFILE_WPTITER_INCREMENTAL: 'false'
         run: cargo +stable build --locked --profile wptiter --package pyro
+      # What the frame-window fix guarantees on this engine, which has no kept-window stand-in: the tests of
+      # crates/pyro-browser/tests/frame_window_identity.rs that are compiled for PYRO_JSC=system (the ones that need
+      # the stand-in report as ignored). With the browser build above, so only when the browser key changed.
+      - name: Frame-window tests against the system JavaScriptCore
+        if: steps.cache.outputs.cache-hit != 'true'
+        env:
+          SCCACHE_GHA_ENABLED: 'true'
+          RUSTC_WRAPPER: sccache
+          CARGO_PROFILE_WPTITER_DEBUG: 'false'
+          CARGO_PROFILE_WPTITER_INHERITS: release-fast
+          CARGO_PROFILE_WPTITER_LTO: 'false'
+          CARGO_PROFILE_WPTITER_CODEGEN_UNITS: '16'
+          CARGO_PROFILE_WPTITER_INCREMENTAL: 'false'
+        run: cargo +stable test --locked --profile wptiter --package pyro-browser --test integration frame_window_identity
       - name: Compiler-cache stats and shutdown
         if: always() && steps.sccache.outcome == 'success'
         run: |
