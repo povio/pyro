@@ -405,15 +405,15 @@ fn damaged_and_garbage_packets_are_errors_not_crashes() {
 // ---- codec strings ---------------------------------------------------------------------------------------------
 
 #[test]
-fn codec_strings_are_answered_as_chrome_158_does() {
+fn codec_strings_are_answered_as_chrome_158_does_but_for_the_profile_pairing() {
     // Each answer measured with Chrome 158's VideoDecoder.isConfigSupported.
     for codec in [
         "vp8", "vp8.0", "vp09.00.10.08", "vp09.00.41.08", "vp09.00.62.08", "vp09.0.10.08", "vp09.000.10.08", "vp09.00.10.8",
-        "vp09.00.10.08.00", "vp09.00.10.08.01", "vp09.00.10.08.02", "vp09.00.10.08.03", "vp09.00.10.08.01.01",
+        "vp09.00.10.08.00", "vp09.00.10.08.01", "vp09.00.10.08.01.01",
         "vp09.00.10.08.01.01.01", "vp09.00.10.08.01.01.01.01", "vp09.00.10.08.01.01.01.01.00", "vp09.00.10.08.01.01.01.01.01",
         "vp09.00.10.08.01.02.02.02.00", "vp09.00.10.08.01.01.13.01.00", "vp09.00.10.08.01.01.01.05.00",
-        "vp09.00.10.10", "vp09.00.10.12", "vp09.01.10.08", "vp09.01.10.08.03", "vp09.01.10.10", "vp09.02.10.08", "vp09.02.10.10",
-        "vp09.02.10.12", "vp09.02.10.10.02", "vp09.03.10.10", "vp09.03.10.12.03", "vp09.03.10.08.03",
+        "vp09.01.10.08", "vp09.01.10.08.03", "vp09.01.10.08.02", "vp09.02.10.10", "vp09.02.10.12", "vp09.02.10.10.01",
+        "vp09.03.10.10.02", "vp09.03.10.12.03", "vp09.03.10.10",
     ] {
         assert!(PacketConfig::parse(codec, None).is_some(), "{codec}");
     }
@@ -423,7 +423,10 @@ fn codec_strings_are_answered_as_chrome_158_does() {
         "vp09.00.10.09", "vp09.00.10.0a", "vp09.00.1.08", "vp09.00.09.08", "vp09.00.00.08", "vp09.00.63.08", "vp09.00.12.08",
         "vp09.00.15.08", "vp09.00.99.08", "vp09.02.10.11", "vp09.04.10.08", "vp09.-1.10.08", "vp09.ab.10.08", "vp08.00.10.08",
         "vp8.00.10.08", "VP9",
-        // Chrome says yes to these: HDR and wide-gamut colour, which nothing here converts.
+        // Chrome says yes to these: inconsistent profile, depth and chroma (WPT's vp9-codec-string-profile-constraints
+        // says no, and passed here before), then HDR and wide-gamut colour, which nothing here converts.
+        "vp09.00.10.10", "vp09.00.10.12", "vp09.00.10.08.02", "vp09.00.10.08.03", "vp09.01.10.10", "vp09.01.10.10.03",
+        "vp09.02.10.08", "vp09.02.10.10.02", "vp09.02.10.10.03", "vp09.03.10.08.03", "vp09.03.10.10.00",
         "vp09.00.10.08.01.01.16.09.00", "vp09.00.10.08.01.09.16.09.00", "vp09.00.10.08.01.01.01.09.00",
         "vp09.00.10.08.01.09.01.01.00",
     ] {

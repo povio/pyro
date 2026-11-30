@@ -102,9 +102,11 @@ fn av1_codec(codec: &str) -> Option<Format> {
 // VP9 codec parameter syntax (VP Codec ISO Media File Format Binding): vp09.PP.LL.DD[.CC[.cp.tc.mc.FF]]. Chrome 158's
 // WebCodecs (measured with isConfigSupported over about 100 strings) takes decimal fields of one to three digits, the
 // first three required and every later one optional from the end, a profile 0 to 3, a level of the VP9 level table, a bit
-// depth of 8, 10 or 12 whatever the profile (the binding's profile/depth/chroma pairing is not checked: WPT's
-// vp9-codec-string-profile-constraints expects it to be, and Chrome fails that test), chroma 0 to 3 and a full-range flag
-// of 0 or 1. No whitespace, no case folding, no trailing field after the ninth.
+// depth of 8, 10 or 12, chroma 0 to 3 and a full-range flag of 0 or 1. No whitespace, no case folding, no trailing field
+// after the ninth. One departure from Chrome: the binding's profile pairing is enforced (profiles 0 and 1 are 8-bit, 2 and
+// 3 are 10 or 12-bit, profiles 0 and 2 have chroma 0 or 1, profiles 1 and 3 chroma 2 or 3 when it is given), as WPT's
+// webcodecs/vp9-codec-string-profile-constraints expects: Chrome answers "supported" for those inconsistent strings and
+// fails that page, which passed here before VP9 was supported at all.
 fn vp09_codec(rest: &str) -> Option<Format> {
     let number = |field: Option<&str>| -> Option<Option<u32>> {
         match field {
@@ -117,7 +119,10 @@ fn vp09_codec(rest: &str) -> Option<Format> {
     let profile = number(fields.next())??;
     let level = number(fields.next())??;
     let depth = number(fields.next())??;
-    if profile > 3 || !matches!(level, 10 | 11 | 20 | 21 | 30 | 31 | 40 | 41 | 50 | 51 | 52 | 60 | 61 | 62) || !matches!(depth, 8 | 10 | 12) {
+    if profile > 3 || !matches!(level, 10 | 11 | 20 | 21 | 30 | 31 | 40 | 41 | 50 | 51 | 52 | 60 | 61 | 62) {
+        return None;
+    }
+    if !(if profile < 2 { depth == 8 } else { matches!(depth, 10 | 12) }) {
         return None;
     }
     let chroma = number(fields.next())?;
@@ -126,6 +131,9 @@ fn vp09_codec(rest: &str) -> Option<Format> {
     let matrix = number(fields.next())?;
     let range = number(fields.next())?;
     if fields.next().is_some() || chroma.is_some_and(|c| c > 3) || range.is_some_and(|r| r > 1) {
+        return None;
+    }
+    if chroma.is_some_and(|c| if profile % 2 == 0 { c > 1 } else { c < 2 }) {
         return None;
     }
     // The output is SDR RGB, so a string that declares HDR or wide-gamut colour is not supported (as for AV1, where Chrome

@@ -1432,6 +1432,7 @@ pub(crate) mod tests {
         // Profiles 2 and 3 (10 and 12-bit) decode; HDR colour descriptions and incomplete strings do not.
         assert_eq!(t("video/webm; codecs=\"vp09.02.10.10\""), "probably");
         assert_eq!(t("video/webm; codecs=\"vp09.00.10.09\""), "");
+        assert_eq!(t("video/webm; codecs=\"vp09.00.10.10\""), "");
         assert_eq!(t("video/webm; codecs=\"vp09.00.10.08.01.01.16.09.00\""), "");
         assert_eq!(t("video/webm; codecs=\"vp09.00.10\""), "");
         assert_eq!(t("video/mp4; codecs=\"hvc1.1.6.L93.B0\""), "");
