@@ -1297,7 +1297,7 @@ impl PageNav {
                 cdp_request_id: None,
                 // The document that navigates (`location`, `window.open`).
                 referrer: source.referrer.or_else(|| b.doc(page).map(|p| p.main_frame.url.clone())),
-                referrer_policy: None,
+                referrer_policy: source.policy,
                 // Who started it: the source document the caller named (the incumbent's), else the
                 // navigated document itself (its own script: a reload, `navigation.navigate()`).
                 initiator_origin: Some(
@@ -2374,8 +2374,8 @@ fn incumbent_page(s: &Scope<'_>) -> Option<Rc<pyro_webapi::PageDom>> {
 
 fn assign(s: &Scope<'_>, nav: &PageNav, input: Value<'_>, replace: bool) -> JsResult<()> {
     // HTML: a Location whose relevant Document is gone (its browsing context removed) does
-    // nothing, before the URL is even parsed.
-    if !nav.fully_active() {
+    // nothing, before the URL is even parsed; nor does one of a document the frame has left.
+    if !nav.fully_active() || !is_current_document(s, nav) {
         return Ok(());
     }
     let target = parse_location(nav, input)?;
@@ -2399,14 +2399,7 @@ fn assign(s: &Scope<'_>, nav: &PageNav, input: Value<'_>, replace: bool) -> JsRe
     // HTML "Location-object navigate": the source document is the incumbent's (the calling
     // script's document), whose URL is the request's referrer: a parent navigating its child
     // frame sends the parent's URL, not the child's (initial about:blank) one.
-    let incumbent = incumbent_page(s);
-    let source = NavSource {
-        referrer: incumbent.as_ref().and_then(|page| {
-            let dom = page.dom.borrow();
-            dom.document_data(page.document()).ok().map(|d| d.url.to_string())
-        }),
-        initiator: Some(incumbent.map_or_else(|| "null".into(), |page| page.navigation_initiator_origin())),
-    };
+    let source = NavSource::of_incumbent(incumbent_page(s));
     if nav.rate_limit_allows() {
         navigate_to_from(nav, target, replace || loading, source, true);
     }
@@ -2428,10 +2421,11 @@ pub(crate) fn navigate_cross_origin(nav: &PageNav, base: &str, input: Value<'_>,
         // A text directive of a cross-origin navigation needs a user activation. The navigation is the
         // calling script's: its document, not the navigated window's, is the initiator (a page holding a
         // handle to a window that shows another site must not look like that site).
+        // Its URL is the request's referrer and its policy the request's policy: the navigated document's
+        // own (the other site's) would send its URL to the script that started this.
         let initiator = pyro_js::entry_realm()
-            .and_then(|realm| realm.scope().ok().and_then(|scope| pyro_webapi::target::page_of(&scope).ok()))
-            .map_or_else(|| "null".into(), |page| page.navigation_initiator_origin());
-        navigate_to_from(nav, target, replace, NavSource { referrer: None, initiator: Some(initiator) }, false);
+            .and_then(|realm| realm.scope().ok().and_then(|scope| pyro_webapi::target::page_of(&scope).ok()));
+        navigate_to_from(nav, target, replace, NavSource::of_incumbent(initiator), false);
     }
     Ok(())
 }
@@ -2449,6 +2443,25 @@ fn navigate_to(nav: &PageNav, target: Url, replace: bool) -> bool {
 pub(crate) struct NavSource {
     referrer: Option<String>,
     initiator: Option<String>,
+    /// The source document's referrer policy: the request's (`None`: the navigated document's, for a
+    /// navigation it starts itself).
+    policy: Option<pyro_net::ReferrerPolicy>,
+}
+
+impl NavSource {
+    /// The navigation started by the script now running (HTML: the incumbent's document), whichever
+    /// document is navigated: its URL is the request's referrer, its policy the request's policy, its
+    /// origin the initiator. Nothing of the navigated document goes into them.
+    fn of_incumbent(page: Option<Rc<pyro_webapi::PageDom>>) -> NavSource {
+        NavSource {
+            referrer: page.as_ref().and_then(|page| {
+                let dom = page.dom.borrow();
+                dom.document_data(page.document()).ok().map(|d| d.url.to_string())
+            }),
+            initiator: Some(page.as_ref().map_or_else(|| "null".into(), |page| page.navigation_initiator_origin())),
+            policy: page.as_ref().map(|page| page.referrer_policy()),
+        }
+    }
 }
 
 /// Whether the script now running, the initiator of the navigation it asks for, has a user
@@ -2505,14 +2518,39 @@ fn navigate_to_from(nav: &PageNav, mut target: Url, replace: bool, source: NavSo
     }
 }
 
-fn url_part(nav: &PageNav, f: impl Fn(&Url) -> String) -> String {
-    Url::parse(&nav.url()).map(|u| f(&u)).unwrap_or_default()
+/// Whether the document whose Window `s` runs in is the document its frame shows: a Location, History or
+/// Performance that an earlier document made (a script of another document may still hold it) reads and
+/// changes nothing of the frame's present document, which can be of another origin (HTML: its relevant
+/// Document is not fully active). `nav` never bound to a document counts as current, as in `fully_active`.
+pub(crate) fn is_current_document(s: &Scope<'_>, nav: &PageNav) -> bool {
+    let Some(window) = s.global_data::<crate::Window>() else { return false };
+    let current = nav.page_dom.borrow();
+    match current.upgrade() {
+        Some(page) => Rc::ptr_eq(&page, pyro_webapi::WindowHost::page(window)),
+        None => current.ptr_eq(&std::rc::Weak::new()),
+    }
+}
+
+/// The URL a Location of the realm `s` runs in reports: the frame's while this realm's document is the one it
+/// shows, else that document's own (what `document.URL` still says).
+fn location_url(s: &Scope<'_>, nav: &PageNav) -> String {
+    if is_current_document(s, nav) {
+        return nav.url();
+    }
+    let Some(window) = s.global_data::<crate::Window>() else { return "about:blank".into() };
+    let page = pyro_webapi::WindowHost::page(window);
+    let dom = page.dom.borrow();
+    dom.document_data(page.document()).ok().map_or_else(|| "about:blank".into(), |d| d.url.to_string())
+}
+
+fn url_part(s: &Scope<'_>, nav: &PageNav, f: impl Fn(&Url) -> String) -> String {
+    Url::parse(&location_url(s, nav)).map(|u| f(&u)).unwrap_or_default()
 }
 
 /// A Location setter: `change` edits a copy of the URL and says whether to
 /// navigate to it (HTML "Location-object navigate").
 fn set_url_part(s: &Scope<'_>, nav: &PageNav, change: impl FnOnce(&mut Url) -> JsResult<bool>) -> JsResult<()> {
-    if !nav.fully_active() {
+    if !nav.fully_active() || !is_current_document(s, nav) {
         return Ok(());
     }
     let mut url = Url::parse(&nav.url()).map_err(|_| JsError::Type("invalid current URL".into()))?;
@@ -2570,8 +2608,8 @@ impl JsClass for Location {
         // HTML: Location's [[SetPrototypeOf]] is SetImmutablePrototype and its [[PreventExtensions]]
         // fails (WPT the-location-interface/location-prototype-setting-same-origin.html).
         def.immutable_prototype();
-        def.accessor("href", |s, n| Ok(s.string(&n.url())), |s, n, v| assign(s, n, v, false));
-        def.pure_method("toString", 0, |s, n, _a| Ok(s.string(&n.url())));
+        def.accessor("href", |s, n| Ok(s.string(&location_url(s, n))), |s, n, v| assign(s, n, v, false));
+        def.pure_method("toString", 0, |s, n, _a| Ok(s.string(&location_url(s, n))));
         def.method("assign", 1, |s, n, a| {
             a.require(1, "assign")?;
             assign(s, n, a.get(0), false)?;
@@ -2583,7 +2621,7 @@ impl JsClass for Location {
             Ok(s.undefined())
         });
         def.method("reload", 0, |s, n, _a| {
-            if !n.fully_active() {
+            if !n.fully_active() || !is_current_document(s, n) {
                 return Ok(s.undefined());
             }
             let url = n.url();
@@ -2596,14 +2634,14 @@ impl JsClass for Location {
         });
         def.getter_this("ancestorOrigins", ancestor_origins);
         def.getter("origin", |s, n| {
-            Ok(s.string(&url_part(n, |u| match u.origin() {
+            Ok(s.string(&url_part(s, n, |u| match u.origin() {
                 o @ url::Origin::Tuple(..) => o.ascii_serialization(),
                 url::Origin::Opaque(_) => "null".into(),
             })))
         });
         def.accessor(
             "protocol",
-            |s, n| Ok(s.string(&url_part(n, |u| format!("{}:", u.scheme())))),
+            |s, n| Ok(s.string(&url_part(s, n, |u| format!("{}:", u.scheme())))),
             |s, n, v| {
                 let value = v.to_string()?;
                 set_url_part(s, n, |u| {
@@ -2629,7 +2667,7 @@ impl JsClass for Location {
         def.accessor(
             "host",
             |s, n| {
-                Ok(s.string(&url_part(n, |u| match (u.host_str(), u.port()) {
+                Ok(s.string(&url_part(s, n, |u| match (u.host_str(), u.port()) {
                     (Some(h), Some(p)) => format!("{h}:{p}"),
                     (Some(h), None) => h.to_string(),
                     _ => String::new(),
@@ -2642,7 +2680,7 @@ impl JsClass for Location {
         );
         def.accessor(
             "hostname",
-            |s, n| Ok(s.string(&url_part(n, |u| u.host_str().unwrap_or("").to_string()))),
+            |s, n| Ok(s.string(&url_part(s, n, |u| u.host_str().unwrap_or("").to_string()))),
             |s, n, v| {
                 let value = v.to_string()?;
                 set_url_part(s, n, |u| Ok(!u.cannot_be_a_base() && url::quirks::set_hostname(u, &value).is_ok()))
@@ -2650,7 +2688,7 @@ impl JsClass for Location {
         );
         def.accessor(
             "port",
-            |s, n| Ok(s.string(&url_part(n, |u| u.port().map(|p| p.to_string()).unwrap_or_default()))),
+            |s, n| Ok(s.string(&url_part(s, n, |u| u.port().map(|p| p.to_string()).unwrap_or_default()))),
             |s, n, v| {
                 let value = v.to_string()?;
                 set_url_part(s, n, |u| {
@@ -2664,7 +2702,7 @@ impl JsClass for Location {
         );
         def.accessor(
             "pathname",
-            |s, n| Ok(s.string(&url_part(n, |u| u.path().to_string()))),
+            |s, n| Ok(s.string(&url_part(s, n, |u| u.path().to_string()))),
             |s, n, v| {
                 let value = v.to_string()?;
                 set_url_part(s, n, |u| {
@@ -2679,7 +2717,7 @@ impl JsClass for Location {
         def.accessor(
             "search",
             |s, n| {
-                Ok(s.string(&url_part(n, |u| match u.query() {
+                Ok(s.string(&url_part(s, n, |u| match u.query() {
                     Some(q) if !q.is_empty() => format!("?{q}"),
                     _ => String::new(),
                 })))
@@ -2695,14 +2733,14 @@ impl JsClass for Location {
         def.accessor(
             "hash",
             |s, n| {
-                Ok(s.string(&url_part(n, |u| match u.fragment() {
+                Ok(s.string(&url_part(s, n, |u| match u.fragment() {
                     Some(f) if !f.is_empty() => format!("#{f}"),
                     _ => String::new(),
                 })))
             },
             |s, n, v| {
                 let h = v.to_string()?;
-                if !n.fully_active() {
+                if !n.fully_active() || !is_current_document(s, n) {
                     return Ok(());
                 }
                 let mut u = Url::parse(&n.url()).map_err(|_| JsError::Type("invalid current URL".into()))?;
@@ -2731,23 +2769,23 @@ impl JsClass for History {
         // `(push ? history.pushState : history.replaceState)(state, "", url)`.
         def.global_receiver(|s| s.global_data::<crate::Window>().map(|w| w.nav()));
         def.getter("length", |s, n| {
-            require_fully_active(n, "length")?;
+            require_fully_active(s, n, "length")?;
             Ok(s.number(n.history_length() as f64))
         });
         def.getter("state", |s, n| {
-            require_fully_active(n, "state")?;
+            require_fully_active(s, n, "state")?;
             PageNav::state_value(n, s)
         });
         def.accessor(
             "scrollRestoration",
             |s, n| {
-                require_fully_active(n, "scrollRestoration")?;
+                require_fully_active(s, n, "scrollRestoration")?;
                 let st = n.state.borrow();
                 let manual = st.entries.get(st.index).is_some_and(|e| e.scroll_manual);
                 Ok(s.string(if manual { "manual" } else { "auto" }))
             },
-            |_s, n, v| {
-                require_fully_active(n, "scrollRestoration")?;
+            |s, n, v| {
+                require_fully_active(s, n, "scrollRestoration")?;
                 match v.to_string()?.as_str() {
                     "manual" => n.set_scroll_manual(true),
                     "auto" => n.set_scroll_manual(false),
@@ -2759,14 +2797,14 @@ impl JsClass for History {
         def.method("pushState", 2, |s, n, a| change_state(s, n, a, SameDocumentKind::Push));
         def.method("replaceState", 2, |s, n, a| change_state(s, n, a, SameDocumentKind::Replace));
         def.method("back", 0, |s, n, _a| {
-            require_fully_active(n, "back")?;
+            require_fully_active(s, n, "back")?;
             if !in_unload(s) && n.rate_limit_allows() {
                 n.traverse_joint(-1);
             }
             Ok(s.undefined())
         });
         def.method("forward", 0, |s, n, _a| {
-            require_fully_active(n, "forward")?;
+            require_fully_active(s, n, "forward")?;
             if !in_unload(s) && n.rate_limit_allows() {
                 n.traverse_joint(1);
             }
@@ -2774,7 +2812,7 @@ impl JsClass for History {
         });
         def.method("go", 0, |s, n, a| {
             let d = a.get(0).to_number()?;
-            require_fully_active(n, "go")?;
+            require_fully_active(s, n, "go")?;
             if !in_unload(s) && n.rate_limit_allows() {
                 n.traverse_joint(if d.is_finite() { d.trunc() as i64 } else { 0 });
             }
@@ -2802,8 +2840,10 @@ fn in_unload(s: &Scope<'_>) -> bool {
 
 /// HTML: History's methods throw a SecurityError for a document that is not
 /// fully active (checked before the rate limit).
-fn require_fully_active(n: &PageNav, method: &str) -> JsResult<()> {
-    if n.fully_active() {
+fn require_fully_active(s: &Scope<'_>, n: &PageNav, method: &str) -> JsResult<()> {
+    // The History of a document the frame has left is not fully active either: it must not act on, or tell
+    // anything of, the document that replaced it (which can be of another origin).
+    if n.fully_active() && is_current_document(s, n) {
         return Ok(());
     }
     Err(JsError::dom(
@@ -2817,7 +2857,7 @@ fn require_fully_active(n: &PageNav, method: &str) -> JsResult<()> {
 fn change_state<'s>(s: &Scope<'s>, n: &PageNav, a: pyro_js::Args<'s>, kind: SameDocumentKind) -> JsResult<Value<'s>> {
     let method = if kind == SameDocumentKind::Push { "pushState" } else { "replaceState" };
     a.require(2, method)?;
-    require_fully_active(n, method)?;
+    require_fully_active(s, n, method)?;
     // StructuredSerializeForStorage: functions, DOM nodes and ports throw
     // DataCloneError; Date, Map, Set, typed arrays, cycles, Blob, ... survive.
     let state = match a.get(0) {
@@ -2976,7 +3016,19 @@ fn timeline_entries<'s>(
     perf::sorted_entries(s, entries)
 }
 
+/// Whether `page` is the document `nav` (the frame's navigation state, shared by its documents in turn) shows now.
+fn shows_page(nav: &PageNav, page: &pyro_webapi::PageDom) -> bool {
+    let current = nav.page_dom.borrow();
+    match current.upgrade() {
+        Some(shown) => std::ptr::eq(Rc::as_ptr(&shown), page),
+        None => current.ptr_eq(&std::rc::Weak::new()),
+    }
+}
+
 fn navigation_values(page: &pyro_webapi::PageDom, nav: &PageNav) -> NavigationValues {
+    // What the frame's state records of its fetch, its navigation type and its unload is the present document's: a
+    // document the frame left reports none of it (its own timings are the page's).
+    let own = shows_page(nav, page);
     let t = page.timing();
     NavigationValues {
         dom_interactive: t.dom_interactive.unwrap_or(0.0),
@@ -2985,11 +3037,11 @@ fn navigation_values(page: &pyro_webapi::PageDom, nav: &PageNav) -> NavigationVa
         dom_complete: t.dom_complete.unwrap_or(0.0),
         load_start: t.load_start.unwrap_or(0.0),
         load_end: t.load_end.unwrap_or(0.0),
-        nav_type: nav.nav_type.get(),
-        unload_start: nav.unload_times.get().0,
-        unload_end: nav.unload_times.get().1,
+        nav_type: if own { nav.nav_type.get() } else { "navigate" },
+        unload_start: if own { nav.unload_times.get().0 } else { 0.0 },
+        unload_end: if own { nav.unload_times.get().1 } else { 0.0 },
         activation_start: page.activation_start(),
-        fetch: nav.fetch_timing.borrow().clone(),
+        fetch: if own { nav.fetch_timing.borrow().clone() } else { None },
     }
 }
 
@@ -2997,6 +3049,11 @@ fn navigation_values(page: &pyro_webapi::PageDom, nav: &PageNav) -> NavigationVa
 /// document starts loading and fills it in as it goes; an `about:` document
 /// (the initial one, `setContent`) has none.
 fn navigation_entry(p: &PerformanceData) -> Option<PerformanceEntryData> {
+    // The entry is the frame's present document's (its URL, its fetch): a Performance of a document the frame
+    // has left has none, and says nothing of the document that replaced it.
+    if p.nav.page_dom.borrow().upgrade().is_some_and(|page| !Rc::ptr_eq(&page, &p.target.page)) {
+        return None;
+    }
     let created = p.nav.creation_url.borrow().clone();
     let url = if created.is_empty() { p.nav.url() } else { created };
     if !(url.starts_with("http:") || url.starts_with("https:") || url.starts_with("file:")) {
@@ -3122,12 +3179,13 @@ impl JsClass for PerformanceNavigation {
         def.constant("TYPE_RELOAD", 1.0);
         def.constant("TYPE_BACK_FORWARD", 2.0);
         def.constant("TYPE_RESERVED", 255.0);
-        def.getter("type", |s, n| Ok(s.number(legacy_navigation_type(n))));
-        def.getter("redirectCount", |s, n| Ok(s.number(legacy_redirect_count(n))));
+        def.getter("type", |s, n| Ok(s.number(if is_current_document(s, n) { legacy_navigation_type(n) } else { 0.0 })));
+        def.getter("redirectCount", |s, n| Ok(s.number(if is_current_document(s, n) { legacy_redirect_count(n) } else { 0.0 })));
         def.method("toJSON", 0, |s, n, _a| {
             let o = s.object();
-            o.set("type", s.number(legacy_navigation_type(n)))?;
-            o.set("redirectCount", s.number(legacy_redirect_count(n)))?;
+            let own = is_current_document(s, n);
+            o.set("type", s.number(if own { legacy_navigation_type(n) } else { 0.0 }))?;
+            o.set("redirectCount", s.number(if own { legacy_redirect_count(n) } else { 0.0 }))?;
             Ok(o.value())
         });
     }

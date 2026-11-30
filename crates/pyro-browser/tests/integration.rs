@@ -23,6 +23,7 @@ mod events_gc_review;
 mod extra_headers;
 mod fedcm_isolation;
 mod fetch;
+mod frame_window_identity;
 mod file_urls;
 mod frame_focus;
 mod geometry_utils_frames;

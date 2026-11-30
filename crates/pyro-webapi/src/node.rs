@@ -2321,14 +2321,15 @@ impl JsClass for Document {
                 Ok(())
             },
         );
+        // (A document its frame left has no browsing context: `location` is null, as for a detached one.)
         // HTML `Document.location` is `[PutForwards=href]`: `document.location = url` is
         // `document.location.href = url`, a navigation. A document without a browsing context has
         // a null `location`, which has no `href` to forward to.
         def.accessor(
             "location",
-            |s, n| Ok(if n.page().document() == n.id { s.global().get_atom("location")? } else { s.null() }),
+            |s, n| Ok(if document_has_context(n) { s.global().get_atom("location")? } else { s.null() }),
             |s, n, v| {
-                let location = if n.page().document() == n.id { s.global().get_atom("location")?.as_object() } else { None };
+                let location = if document_has_context(n) { s.global().get_atom("location")?.as_object() } else { None };
                 match location {
                     Some(location) => location.set("href", v),
                     None => Err(JsError::Type("Cannot set properties of null (setting 'href')".into())),
@@ -2677,4 +2678,10 @@ fn document_title_element(dom: &pyro_dom::Dom, doc: NodeId) -> Option<NodeId> {
         stack.extend(kids.into_iter().rev());
     }
     None
+}
+
+/// Whether the document `n` is the document of a browsing context that shows it now: not detached (a frame's
+/// previous document, which other documents' script may still hold, is) and not disposed.
+fn document_has_context(n: &NodeData) -> bool {
+    n.page().document() == n.id && !n.page().is_detached() && !n.page().is_disposed()
 }

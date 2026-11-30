@@ -183,6 +183,57 @@ pub(crate) fn drop_spare_realm() {
     });
 }
 
+/// The WindowProxies of one child frame (HTML: one WindowProxy per browsing context). JavaScriptCore's
+/// global proxy has one target and does not ask who is reading, so a frame has one proxy for each
+/// origin its documents had (`proxy_key`), and exactly one of them reaches the frame's current document:
+/// the one of that document's own origin. The others are shielded: retargeted onto a realm whose global
+/// answers like a cross-origin Window (`FrameHost::shield_proxy`). A proxy is only ever handed to
+/// scripts of the origin it is keyed by (`window_value`: same-origin accessors get the current
+/// document's, cross-origin ones their own origin's shielded one), so a holder reaches the document
+/// its origin may reach and nothing else, whichever document the frame shows later.
+#[derive(Default)]
+struct FrameProxies {
+    entries: Vec<KeptProxy>,
+}
+
+struct KeptProxy {
+    /// `proxy_key` of the documents it serves.
+    key: String,
+    proxy: pyro_js::Persistent,
+    /// Targets a shield realm (the frame's current document has another key).
+    shielded: bool,
+    /// Whether a script other than the document's own was handed it while it reached the frame's document
+    /// (`FrameHost::window_value`'s same-origin answer). Only a script that holds it gets it back, shielded,
+    /// once the frame is cross-origin to it (`shielded_proxy`): any other reads the stand-in made for it, which
+    /// answers every internal method of a cross-origin window (property descriptors, keys, function names)
+    /// where the shield's stand-in, the global's prototype, cannot.
+    handed: std::cell::Cell<bool>,
+}
+
+/// How many origins' proxies one frame keeps; the oldest shielded one is dropped past it (what still holds
+/// it stays shielded for good, it is only not handed out again).
+const MAX_KEPT_PROXIES: usize = 8;
+
+/// The origin of a frame's document as its WindowProxy is keyed: its origin (a unique one for an opaque
+/// origin) and its Document-Isolation-Policy, which makes same-origin documents unable to script each
+/// other (`frames_same_origin`).
+fn proxy_key(f: &Frame) -> String {
+    format!("{}|{}", frame_origin_key(f), isolation_of(f))
+}
+
+/// The global of a realm that stands behind a frame's shielded WindowProxy. It has nothing of the frame:
+/// the proxy reaches it, and what it does not have it takes from its prototype, the cross-origin stand-in
+/// (`CrossWindow`).
+pub(crate) struct WindowShield;
+impl pyro_js::JsClass for WindowShield {
+    const NAME: &'static str = "WindowShield";
+    type Data = ();
+    type Parent = pyro_js::NoParent;
+    fn define(def: &mut pyro_js::ClassDef<Self>) {
+        def.not_exposed();
+    }
+}
+
 /// The child key a child frame's id spells (`{key:032X}`), if it is one.
 fn child_of_frame_id(id: &str) -> Option<u64> {
     let hex = id.as_bytes();
@@ -277,10 +328,12 @@ pub(crate) struct FrameHost {
     /// Containers whose frame was removed while that frame's document was dispatching its window
     /// `load` (Chrome: re-inserted during that dispatch, the iframe gets a frame that does not navigate).
     pub(crate) quiet_reinserts: RefCell<Vec<(NodeId, std::rc::Weak<pyro_webapi::PageDom>)>>,
-    /// Each child frame's WindowProxy: its first main-world realm's global
-    /// proxy, which every later document's realm adopts (`make_realm`), so
-    /// that `iframe.contentWindow` stays one object that follows the frame.
-    window_proxies: RefCell<BTreeMap<u64, pyro_js::Persistent>>,
+    /// Each child frame's WindowProxies (`FrameProxies`): the one of the current document's origin follows the
+    /// frame to each next document of that origin (`make_realm`), so that `iframe.contentWindow` stays one
+    /// object that follows the frame; those of other origins are shielded.
+    window_proxies: RefCell<BTreeMap<u64, FrameProxies>>,
+    /// The class of the global of a shield realm (`WindowShield`).
+    shield_class: Cell<pyro_js::ClassId>,
     /// `<object>`/`<embed>` elements showing a document that were not being rendered when they
     /// would have got their child navigable (`display: none`): they get it once rendered
     /// ([`FrameHost::connect_rendered_objects`]).
@@ -558,6 +611,7 @@ impl FrameHost {
             started: self.started,
             retired: RefCell::new(Vec::new()),
             class: Cell::new(self.class.get()),
+            shield_class: Cell::new(self.shield_class.get()),
             // Its `window.opener` from the start (`Browser::adopt_popup` sets it again).
             opener: RefCell::new(Some(Rc::downgrade(self))),
             opener_frame: Cell::new(Some(opener)),
@@ -667,6 +721,7 @@ impl FrameHost {
             started: browser.started,
             retired: RefCell::new(Vec::new()),
             class: Cell::new(browser.engine.register::<Window>()),
+            shield_class: Cell::new(browser.engine.register::<WindowShield>()),
             opener: RefCell::new(None),
             opener_frame: Cell::new(None),
             popup: RefCell::new(None),
@@ -772,6 +827,7 @@ impl FrameHost {
         world: Option<String>,
     ) -> Result<Realm, JsError> {
         let frame = self.frame(key).ok_or(JsError::ContextDestroyed)?;
+        let proxy_key = proxy_key(&frame);
         let dom = frame.page_dom.ok_or(JsError::ContextDestroyed)?;
         let class = self.window_class();
         let (scripts, bindings) = {
@@ -823,7 +879,7 @@ impl FrameHost {
         };
         if world.is_none() {
             if let Some(child) = key.child {
-                self.keep_window_proxy(child, &realm)?;
+                self.keep_window_proxy(child, &realm, proxy_key)?;
                 // An iframe's initial about:blank Window: its first
                 // same-origin document reuses it (`reuse_realm`).
                 if nav.is_initial_blank() {
@@ -880,25 +936,213 @@ impl FrameHost {
         }
         Ok(())
     }
-    /// The frame's WindowProxy for its new main-world `realm`: the proxy of
-    /// the frame's first document, which `realm` adopts, as browsers keep one
-    /// WindowProxy per browsing context (HTML "WindowProxy"). The first
-    /// realm's own proxy becomes the frame's.
-    fn keep_window_proxy(&self, child: u64, realm: &Realm) -> Result<(), JsError> {
+    /// WindowProxy per browsing context (HTML "WindowProxy"): the main-world realm `realm` of child frame
+    /// `child`, a document of origin `key` (`proxy_key`), becomes what the frame's proxy of that origin reaches.
+    /// The frame's proxy of that origin, if it had one (the frame was of this origin before), is adopted by
+    /// the realm, so `iframe.contentWindow` stays one object for the scripts of that origin and reaches the
+    /// new document again; the realm's own proxy is the origin's otherwise. The proxy of the origin the
+    /// frame came from is shielded (`shield_proxy`): the new document must not be reachable through it, and
+    /// scripts of the old origin keep one object that now answers as a cross-origin window.
+    fn keep_window_proxy(self: &Rc<Self>, child: u64, realm: &Realm, key: String) -> Result<(), JsError> {
         if !Realm::can_adopt_global_proxy() {
             return Ok(());
         }
-        let kept = self.window_proxies.borrow().get(&child).map(|p| realm.adopt_global_proxy(p));
-        match kept {
-            Some(Ok(true)) => Ok(()),
-            Some(Err(e)) => Err(e),
-            None | Some(Ok(false)) => {
-                let scope = realm.scope()?;
-                let proxy = pyro_js::Persistent::new(&scope, scope.global().value());
-                self.window_proxies.borrow_mut().insert(child, proxy);
-                Ok(())
+        // Out of the map while JavaScript runs (creating a shield realm runs script).
+        let mut kept = self.window_proxies.borrow_mut().remove(&child).unwrap_or_default();
+        let result = self.keep_window_proxy_in(&mut kept, child, realm, key);
+        self.window_proxies.borrow_mut().insert(child, kept);
+        result
+    }
+    fn keep_window_proxy_in(
+        self: &Rc<Self>,
+        kept: &mut FrameProxies,
+        child: u64,
+        realm: &Realm,
+        key: String,
+    ) -> Result<(), JsError> {
+        let own = || -> Result<pyro_js::Persistent, JsError> {
+            let scope = realm.scope()?;
+            Ok(pyro_js::Persistent::new(&scope, scope.global().value()))
+        };
+        // The proxy of the new document's origin: adopted when the frame had one, else the realm's own. Entries
+        // stay in order of use (the last is the present one's), so that what is dropped past the cap is the shield
+        // whose origin the frame visited least recently.
+        match kept.entries.iter().position(|e| e.key == key) {
+            Some(at) => match realm.adopt_global_proxy(&kept.entries[at].proxy) {
+                Ok(true) => {
+                    kept.entries[at].shielded = false;
+                    let used = kept.entries.remove(at);
+                    kept.entries.push(used);
+                }
+                // Not adoptable (not a proxy of this engine): the holders keep what they have, which no
+                // longer reaches the frame, and the realm's own proxy serves the origin from now on.
+                Ok(false) | Err(_) => {
+                    let proxy = own()?;
+                    kept.entries[at] = KeptProxy { key: key.clone(), proxy, shielded: false, handed: Default::default() };
+                }
+            },
+            None => kept.entries.push(KeptProxy { key: key.clone(), proxy: own()?, shielded: false, handed: Default::default() }),
+        }
+        // Without the chain call (patch 0041) nothing can stand behind a proxy: the proxies of other origins are let
+        // go still reaching the document they last reached (a holder of one reads the old document it was
+        // entitled to, never this one), and the frame has the proxy of this origin only.
+        if !Realm::can_set_global_chain() {
+            kept.entries.retain(|e| e.key == key);
+            return Ok(());
+        }
+        // Every other proxy that still reaches a document of this frame is retargeted before the new
+        // document runs anything: a proxy of the origin the frame left now reaches the shield.
+        let mut at = 0;
+        while at < kept.entries.len() {
+            if kept.entries[at].key == key || kept.entries[at].shielded {
+                at += 1;
+                continue;
+            }
+            self.shield_proxy(child, &kept.entries[at])?;
+            // An opaque origin is its document's alone and no later document has it: nothing can adopt
+            // that proxy again, and no script of another origin is its holder.
+            if kept.entries[at].key.starts_with("opaque:") {
+                kept.entries.remove(at);
+                continue;
+            }
+            kept.entries[at].shielded = true;
+            at += 1;
+        }
+        while kept.entries.len() > MAX_KEPT_PROXIES {
+            match kept.entries.iter().position(|e| e.shielded) {
+                Some(oldest) => {
+                    kept.entries.remove(oldest);
+                }
+                None => break,
             }
         }
+        Ok(())
+    }
+    /// Retargets the frame's proxy `kept` onto a new shield realm: a realm whose global has nothing of the
+    /// frame and inherits from a cross-origin stand-in (`CrossWindow`) of the frame's window for the origin of
+    /// `kept`, so a holder reads what a cross-origin window shows and gets a SecurityError for the rest.
+    fn shield_proxy(self: &Rc<Self>, child: u64, kept: &KeptProxy) -> Result<(), JsError> {
+        let shield = Engine::create_realm_in_current_thread(RealmOptions {
+            name: "shield".into(),
+            global_class: Some(self.shield_class.get()),
+            origin: None,
+        })?;
+        shield.set_global_data::<WindowShield>(())?;
+        // The shield lives as long as the proxy that reaches it: it lingers, its global holds the realm's
+        // roots, and the engine disposes it after a collection finds both dead. (First: once the stand-in is
+        // its global's prototype every name is refused, the lingering realm's own bookkeeping included.)
+        if !shield.linger() {
+            return Err(JsError::ContextDestroyed);
+        }
+        {
+            let scope = shield.scope()?;
+            let face = scope.wrap::<CrossWindow>(shield_data(self, child, &kept.key), None)?;
+            let object_proto = scope
+                .global()
+                .get("Object")?
+                .as_object()
+                .and_then(|o| o.get("prototype").ok())
+                .and_then(|p| p.as_object())
+                .ok_or(JsError::ContextDestroyed)?;
+            if !shield.set_global_chain(face, object_proto)? {
+                return Err(JsError::Unsupported(&"a shielded WindowProxy (JSGlobalContextSetNamedPropertiesChain)"));
+            }
+            // HTML CrossOriginProperties as own properties of the global: what [[GetOwnProperty]] and
+            // [[OwnPropertyKeys]] report of a cross-origin Window, the same functions on every read. (An
+            // assignment never reaches the stand-in, the global takes it as an own property: `location` is
+            // what a cross-origin window lets script set, as an own accessor that navigates the frame.)
+            let object = scope.global().get("Object")?.as_object().ok_or(JsError::ContextDestroyed)?;
+            let define = object.get("defineProperty")?.as_object().ok_or(JsError::ContextDestroyed)?;
+            let weak = Rc::downgrade(self);
+            let read = |name: &'static str| {
+                let (weak, key) = (weak.clone(), kept.key.clone());
+                scope.function(name, move |s, _, _| {
+                    let host = weak.upgrade().ok_or(JsError::ContextDestroyed)?;
+                    let data = shield_data(&host, child, &key);
+                    Ok(holder_read(s, &data, Key::Name(name))?.unwrap_or_else(|| s.undefined()))
+                })
+            };
+            for (name, length) in [("close", 0.0), ("focus", 0.0), ("blur", 0.0), ("postMessage", 1.0)] {
+                let (weak, key) = (weak.clone(), kept.key.clone());
+                let method = scope.function(name, move |s, _, args| {
+                    let host = weak.upgrade().ok_or(JsError::ContextDestroyed)?;
+                    let data = shield_data(&host, child, &key);
+                    let args: Vec<_> = args.iter().collect();
+                    // The reader's own function, called in the reader's realm (so that it is the reader that
+                    // sends, whatever realm the call came through).
+                    let function = holder_read(s, &data, Key::Name(name))?.and_then(|f| f.as_object()).ok_or(JsError::ContextDestroyed)?;
+                    // Called with the reader's realm entered, so that it is the reader that sends.
+                    Ok(function.call(None, &args)?)
+                })?;
+                let length_descriptor = scope.object();
+                length_descriptor.set("value", scope.number(length))?;
+                length_descriptor.set("configurable", scope.boolean(true))?;
+                define.call(None, &[method.value(), scope.string("length"), length_descriptor.value()])?;
+                let descriptor = scope.object();
+                descriptor.set("value", method.value())?;
+                descriptor.set("writable", scope.boolean(false))?;
+                descriptor.set("enumerable", scope.boolean(false))?;
+                descriptor.set("configurable", scope.boolean(true))?;
+                define.call(None, &[scope.global().value(), scope.string(name), descriptor.value()])?;
+            }
+            for name in ["window", "self", "frames", "length", "top", "opener", "parent", "closed", "location"] {
+                let descriptor = scope.object();
+                descriptor.set("get", read(name)?.value())?;
+                if name == "location" {
+                    let (weak, key) = (weak.clone(), kept.key.clone());
+                    let setter = scope.function("location", move |s, _, a| {
+                        let host = weak.upgrade().ok_or(JsError::ContextDestroyed)?;
+                        let data = shield_data(&host, child, &key);
+                        data.source_of(&host).map_err(|()| JsError::dom("SecurityError", "Blocked cross-origin frame write"))?;
+                        let location = cross_location(s, &data, &host)?;
+                        let location = s.unwrap::<CrossLocation>(location).ok_or(JsError::ContextDestroyed)?;
+                        location.navigate(a.get(0), false)?;
+                        Ok(s.undefined())
+                    })?;
+                    descriptor.set("set", setter.value())?;
+                }
+                descriptor.set("enumerable", scope.boolean(false))?;
+                descriptor.set("configurable", scope.boolean(true))?;
+                define.call(None, &[scope.global().value(), scope.string(name), descriptor.value()])?;
+            }
+            // Nothing of the host's own interfaces is the window's to show: they go, so that a name the global does
+            // not have is the stand-in's to refuse. What stays is what the realm's old scripts and natives look up by
+            // name through the same proxy (the ECMAScript builtins, and `DOMException`, which errors made by natives
+            // are made from), minus the ones that run code (`eval`, `Function`, `WebAssembly`). `undefined`, `NaN`,
+            // `Infinity` and `globalThis` cannot be deleted at all.
+            let keep: Vec<_> = [
+                "window", "self", "frames", "length", "top", "opener", "parent", "closed", "location", "close", "focus", "blur",
+                "postMessage", "DOMException", "Object", "Array", "RegExp", "Iterator", "SuppressedError", "DisposableStack",
+                "AsyncDisposableStack", "String", "Promise", "BigInt", "Symbol", "Intl", "Temporal", "Reflect", "Proxy",
+                "WeakMap", "Set", "Error", "Date", "Map", "WeakSet", "ArrayBuffer", "SharedArrayBuffer", "DataView", "JSON",
+                "Number", "Boolean", "Math", "Atomics", "WeakRef", "FinalizationRegistry", "AggregateError", "EvalError",
+                "RangeError", "ReferenceError", "SyntaxError", "TypeError", "URIError", "Int8Array", "Uint8Array",
+                "Uint8ClampedArray", "Int16Array", "Uint16Array", "Int32Array", "Uint32Array", "Float16Array",
+                "Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array", "isFinite", "isNaN", "parseFloat",
+                "parseInt", "decodeURI", "decodeURIComponent", "encodeURI", "encodeURIComponent", "escape", "unescape",
+            ]
+            .iter()
+            .map(|name| scope.string(name))
+            .collect();
+            let keep = scope.array(&keep)?;
+            // (The global is passed in: the sweep deletes `globalThis` and `Object` too, and must not look either up
+            // by name once they are gone.)
+            let sweep = scope.eval(
+                "(function (keep, g, names, del) { for (const k of names(g)) { if (!keep.includes(k)) { try { del(g, k); } catch (e) {} } } })",
+                Some("shield.js"),
+                1,
+            )?;
+            let names = object.get("getOwnPropertyNames")?;
+            let del = scope.eval("(function (g, k) { return delete g[k]; })", Some("shield.js"), 1)?;
+            sweep.as_object().ok_or(JsError::ContextDestroyed)?.call(
+                None,
+                &[keep.value(), scope.global().value(), names, del],
+            )?;
+        }
+        if !shield.adopt_global_proxy(&kept.proxy)? {
+            return Err(JsError::ContextDestroyed);
+        }
+        Ok(())
     }
     /// A made realm's frame state and bindings: the Window's data, the
     /// page's bindings (pyro-webapi), the module fetcher.
@@ -1332,6 +1576,8 @@ impl FrameHost {
             self.detach(child);
         }
         if let Some(id) = key.child {
+            // The proxies stay valid for whoever holds them (they reach the removed frame's last
+            // document or a shield); only the frame's list of them goes.
             self.window_proxies.borrow_mut().remove(&id);
             let removed = self.children.borrow_mut().remove(&id);
             if let Some(state) = removed {
@@ -1861,6 +2107,11 @@ impl FrameHost {
         };
         self.make_realm(key, nav, world.map(str::to_owned))
     }
+    /// Whether `realm` is one of the frame's present realms: a document the frame has left has no realm of
+    /// it listed (its Window is not the frame's any more, and answers nothing of the frame's state).
+    pub(crate) fn owns_realm(&self, key: FrameKey, realm: pyro_js::RealmId) -> bool {
+        self.with_frame(key, |f| f.realms.iter().any(|r| r.realm.id() == realm)).unwrap_or(false)
+    }
     fn world_of(&self, source: FrameKey, realm: pyro_js::RealmId) -> Result<Option<String>, JsError> {
         self.frame(source)
             .and_then(|f| f.realms.into_iter().find(|r| r.realm.id() == realm))
@@ -1952,15 +2203,58 @@ impl FrameHost {
         if source == target {
             return Ok(s.global().value());
         }
+        // A realm that is not one of the frame's present realms (its document was left) has no window
+        // relations: what it reaches through `parent`, `top` or `frames` would be reached as the document the
+        // frame shows now, which can be of another origin.
+        let name = self.world_of(source, s.realm().id())?;
         if self.same_origin(source, target) {
-            let name = self.world_of(source, s.realm().id())?;
             let realm = self.realm(target, name.as_deref())?;
             let scope = realm.scope()?;
             let value = pyro_js::Persistent::new(&scope, scope.global().value());
+            if name.is_none() {
+                self.note_handed(target);
+            }
             return Ok(value.get(s));
         }
-        let data = CrossWindowData { host: Rc::downgrade(self), source: Some(source), from: None, target, foreign: false };
+        // The accessor's own origin has a proxy of this frame that now shields the frame's current
+        // document: that proxy is what it holds as the frame's window (one object across the frame's
+        // navigations, as `iframe.contentWindow` is in a browser). Only the main world has it: the proxies
+        // are the page's, and an isolated world's script has a window of its own.
+        if name.is_none() {
+            if let Some(key) = self.with_frame(source, proxy_key) {
+                if let Some(proxy) = self.shielded_proxy(s, &key, target) {
+                    return Ok(proxy);
+                }
+            }
+        }
+        let data = CrossWindowData {
+            host: Rc::downgrade(self),
+            source: Some(source),
+            from: None,
+            target,
+            foreign: false,
+            holder: None,
+        };
         cross_window(s, data, pyro_js::IdentityKey(0x4652414d45505258, target.child.unwrap_or(0)))
+    }
+    /// The proxy of child frame `target` for the origin of `source`'s document, when it was handed to scripts
+    /// of that origin (the frame was of that origin once) and now shields the frame's current document.
+    fn shielded_proxy<'s>(&self, s: &pyro_js::Scope<'s>, key: &str, target: FrameKey) -> Option<pyro_js::Value<'s>> {
+        let id = target.child?;
+        let proxies = self.window_proxies.borrow();
+        let kept = proxies.get(&id)?.entries.iter().find(|e| e.shielded && e.handed.get() && e.key == key)?;
+        Some(kept.proxy.get(s))
+    }
+    /// Notes that the proxy of child frame `target` that reaches its document now (the one that is not
+    /// shielded) was handed to a script other than the document's own: `window_value` and its likes hand
+    /// out that proxy to a same-origin accessor.
+    fn note_handed(&self, target: FrameKey) {
+        let Some(id) = target.child else { return };
+        if let Some(kept) = self.window_proxies.borrow().get(&id).and_then(|p| p.entries.iter().find(|e| !e.shielded)) {
+            if !kept.handed.get() {
+                kept.handed.set(true);
+            }
+        }
     }
     /// `window.opener` of frame `key`: the window of the opener page's frame that opened it (its
     /// top-level window unless `window.open` ran in a child frame) for the top-level frame of a
@@ -1998,12 +2292,20 @@ impl FrameHost {
             .unwrap_or_else(|| FrameKey::from(opener.page));
         let (Some(mine_frame), Some(theirs)) = (self.frame(mine), opener.frame(target)) else { return Ok(s.null()) };
         let same_origin = frames_same_origin(&mine_frame, &theirs);
+        let world = self.world_of(mine, s.realm().id())?;
         if same_origin {
-            let world = self.world_of(mine, s.realm().id())?;
             let realm = opener.realm(target, world.as_deref())?;
             let scope = realm.scope()?;
             let value = pyro_js::Persistent::new(&scope, scope.global().value());
+            if world.is_none() {
+                opener.note_handed(target);
+            }
             return Ok(value.get(s));
+        }
+        if world.is_none() {
+            if let Some(proxy) = opener.shielded_proxy(s, &proxy_key(&mine_frame), target) {
+                return Ok(proxy);
+            }
         }
         opener_proxy(s, &opener, target, Some((Rc::downgrade(self), mine)))
     }
@@ -2086,11 +2388,21 @@ impl FrameHost {
         let (Some(theirs), Some(mine)) = (self.frame(target), accessor.0.frame(accessor.1)) else {
             return Err(JsError::ContextDestroyed);
         };
+        // The accessor's realm must be one of its frame's present realms, and a world's script has its own window.
+        let world = accessor.0.world_of(accessor.1, s.realm().id())?;
         if frames_same_origin(&theirs, &mine) {
-            let realm = self.realm(target, None)?;
+            let realm = self.realm(target, world.as_deref())?;
             let scope = realm.scope()?;
             let value = pyro_js::Persistent::new(&scope, scope.global().value());
+            if world.is_none() {
+                self.note_handed(target);
+            }
             return Ok(value.get(s));
+        }
+        if world.is_none() {
+            if let Some(proxy) = self.shielded_proxy(s, &proxy_key(&mine), target) {
+                return Ok(proxy);
+            }
         }
         let key = pyro_js::IdentityKey(
             0x464f_5245_4947_4e00 ^ u64::from(self.page.0),
@@ -2102,12 +2414,18 @@ impl FrameHost {
             from: Some((Rc::downgrade(accessor.0), accessor.1)),
             target,
             foreign: true,
+            holder: None,
         };
         cross_window(s, data, key)
     }
 
     /// The child window of frame `parent` with index `key` (`"0"`) or with
     /// the target name `key`, as `foreign_window` gives it; `None` for none.
+    /// The child window of `parent` whose target name is `name`, if there is one.
+    fn named_child(&self, parent: FrameKey, name: &str) -> Option<FrameKey> {
+        self.child_keys(parent).into_iter().find(|c| self.frame(*c).is_some_and(|f| f.name == name))
+    }
+
     pub(crate) fn foreign_child<'s>(
         self: &Rc<Self>,
         s: &pyro_js::Scope<'s>,
@@ -2161,7 +2479,7 @@ fn opener_proxy<'s>(
         None => pyro_js::IdentityKey(0x4f50454e45525758, u64::from(opener.page.0)),
         Some(child) => pyro_js::IdentityKey(0x4f50454e45524658, child),
     };
-    let data = CrossWindowData { host: Rc::downgrade(opener), source: None, from, target, foreign: false };
+    let data = CrossWindowData { host: Rc::downgrade(opener), source: None, from, target, foreign: false, holder: None };
     cross_window(s, data, key)
 }
 
@@ -2241,8 +2559,11 @@ pub(crate) fn post_message<'s>(
     target: FrameKey,
 ) -> pyro_js::JsResult<()> {
     let (source_host, source) = source.unwrap_or_else(|| (host.clone(), target));
-    // Origins compared by key: an opaque origin ("null" serialized) equals only itself.
-    let incumbent_key = source_host.with_frame(source, frame_origin_key);
+    // Origins compared by key: an opaque origin ("null" serialized) equals only itself. The sender's origin is
+    // the one of the document whose script runs (HTML: the incumbent settings object's), not the one the
+    // frame shows now: a script of a document the frame left sends as that document.
+    let sender = pyro_js::entry_realm().unwrap_or_else(|| s.realm());
+    let incumbent_key = realm_origin_key(&sender).or_else(|| source_host.with_frame(source, frame_origin_key));
     let (message, target_origin, options) = pyro_webapi::window_message::post_message_args(s, a, incumbent_key.as_deref().unwrap_or("opaque:gone"))?;
     let found = host.with_frame(target, |f| Some((f.page_dom.clone()?, f.main_realm()?.clone(), frame_origin_key(f))));
     // A window whose document is gone receives nothing.
@@ -2251,6 +2572,22 @@ pub(crate) fn post_message<'s>(
     let window = (!Rc::ptr_eq(&source_host, host) || source != target)
         .then(|| message_source(host, target, &source_host, source));
     pyro_webapi::window_message::send_window_message(s, message, options, &page, &realm, incumbent_key, window, deliver)
+}
+
+/// The origin key of the document whose script runs in `realm`: its frame's present one while the realm is
+/// one of the frame's present realms; else (the document was left) the origin the realm was made with, or a
+/// key that equals no origin when that was opaque. `None` for a realm of no frame.
+pub(crate) fn realm_origin_key(realm: &pyro_js::Realm) -> Option<String> {
+    let scope = realm.scope().ok()?;
+    let window = scope.global_data::<Window>()?;
+    let (host, key) = (window.frame_host()?, window.frame_key()?);
+    if host.owns_realm(key, realm.id()) {
+        return host.with_frame(key, frame_origin_key);
+    }
+    Some(match realm.origin() {
+        Some(origin) if origin != "null" => origin,
+        _ => "opaque:gone".to_owned(),
+    })
 }
 
 /// The Document-Isolation-Policy of the document a frame shows (0 when it shows none yet).
@@ -2283,6 +2620,10 @@ pub(crate) struct CrossWindowData {
     /// A child window of a popup as its opener (`from`, another page) sees
     /// it (`FrameHost::foreign_window`), rather than the popup's opener.
     foreign: bool,
+    /// For the stand-in a shielded WindowProxy reaches (`FrameHost::shield_proxy`): the `proxy_key` of the
+    /// origin whose scripts hold that proxy. It has no accessor of its own: whichever script of that
+    /// origin reads through the proxy is the accessor (`holder_get`).
+    holder: Option<String>,
 }
 
 impl CrossWindowData {
@@ -2297,14 +2638,74 @@ impl CrossWindowData {
         }
     }
 
+    /// The accessing frame of a read of this stand-in: the fixed one of an ordinary stand-in; for the one a
+    /// shielded proxy reaches, the script running now (`holder_incumbent`), which fails when it is not of
+    /// the origin that holds that proxy (`Err`: everything is refused).
+    fn source_of(&self, host: &Rc<FrameHost>) -> Result<Option<FrameKey>, ()> {
+        match &self.holder {
+            Some(holder) => holder_incumbent(host, holder).map(Some).ok_or(()),
+            None => Ok(self.source),
+        }
+    }
+
     /// The accessing window: its frame host and frame.
     fn accessor(&self, host: &Rc<FrameHost>) -> Option<(Rc<FrameHost>, FrameKey)> {
+        if let Some(holder) = &self.holder {
+            return holder_incumbent(host, holder).map(|key| (host.clone(), key));
+        }
         match (self.source, &self.from) {
             (Some(source), _) => Some((host.clone(), source)),
             (None, Some((from, key))) => Some((from.upgrade()?, *key)),
             (None, None) => None,
         }
     }
+}
+
+/// The stand-in a shielded proxy of child frame `child`, held by the scripts of origin `holder`, reaches.
+fn shield_data(host: &Rc<FrameHost>, child: u64, holder: &str) -> CrossWindowData {
+    CrossWindowData {
+        host: Rc::downgrade(host),
+        source: None,
+        from: None,
+        target: FrameKey { page: host.page, child: Some(child) },
+        foreign: false,
+        holder: Some(holder.to_owned()),
+    }
+}
+
+/// The script reading through a shielded WindowProxy, which has no accessor of its own: the incumbent window,
+/// when it is a frame of `host`'s page whose document has the origin (`proxy_key`) `holder` that holds the
+/// proxy. A script of any other origin that came to hold it is nobody (`None`): the stand-in refuses it
+/// everything.
+fn holder_incumbent(host: &Rc<FrameHost>, holder: &str) -> Option<FrameKey> {
+    let Some((incumbent_host, key)) = incumbent_window() else {
+        // No script entry at all (a promise job after an await, a native task): nobody is known to be
+        // running, and the one who reads is a holder, of the proxy's origin (no script of another origin has
+        // the proxy). It is that origin's frame that sends and navigates.
+        return if pyro_js::entry_realm().is_none() { ambient_holder(host, holder) } else { None };
+    };
+    if !Rc::ptr_eq(&incumbent_host, host) {
+        return None;
+    }
+    host.with_frame(key, |f| proxy_key(f) == holder).filter(|same| *same).map(|_| key)
+}
+
+/// A frame of `host`'s page whose document has the origin `holder`, for a read nobody can be said to make: the
+/// top-level one first. None when the frames of that origin do not agree on navigating (one of them is
+/// sandboxed from navigating), as a navigation the reader may not make must not be made for it.
+fn ambient_holder(host: &Rc<FrameHost>, holder: &str) -> Option<FrameKey> {
+    let mut keys: Vec<FrameKey> = vec![FrameKey::from(host.page)];
+    keys.extend(host.children.borrow().keys().map(|id| FrameKey { page: host.page, child: Some(*id) }));
+    let mut found = None;
+    for key in keys {
+        if host.with_frame(key, |f| proxy_key(f) == holder) == Some(true) {
+            if host.with_frame(key, |f| f.sandbox.navigation_blocked) == Some(true) {
+                return None;
+            }
+            found.get_or_insert(key);
+        }
+    }
+    found
 }
 
 /// `location` of a cross-origin window: only `href` (set) and `replace()`.
@@ -2348,7 +2749,13 @@ impl pyro_js::JsClass for CrossLocation {
     fn define(def: &mut pyro_js::ClassDef<Self>) {
         def.not_exposed();
         // Every name goes through here (no prototype reads cross-origin).
+        // HTML: a cross-origin Location keeps its prototype and takes no new property (patch 0043).
+        def.immutable_prototype();
         def.named(true, |s, d, name| {
+            // `then` reads undefined, so that a cross-origin location can resolve a promise.
+            if name == "then" {
+                return Ok(Some(s.undefined()));
+            }
             if name != "replace" {
                 return Err(JsError::dom(
                     "SecurityError",
@@ -2391,6 +2798,185 @@ fn cross_location<'s>(
     let data = CrossLocationData { host: Rc::downgrade(host), target: w.target, base, source };
     Ok(s.wrap::<CrossLocation>(data, None)?.value())
 }
+/// `w[index]` of a cross-origin window: its child windows, as the accessing frame sees them.
+fn cross_window_indexed<'s>(
+    s: &pyro_js::Scope<'s>,
+    w: &CrossWindowData,
+    index: u32,
+) -> pyro_js::JsResult<Option<pyro_js::Value<'s>>> {
+    let Some(host) = w.host.upgrade() else { return Ok(None) };
+    let child = host.child_keys(w.target).get(index as usize).copied();
+    let Ok(source) = w.source_of(&host) else {
+        return if w.holder.is_some() { Err(JsError::dom("SecurityError", "Blocked cross-origin frame access")) } else { Ok(None) };
+    };
+    // An index past the child windows is no cross-origin property (HTML CrossOriginPropertyFallback): the
+    // stand-in behind a shielded proxy refuses it itself (an ordinary one is behind a Proxy that does).
+    if child.is_none() && w.holder.is_some() {
+        return Err(JsError::dom("SecurityError", "Blocked cross-origin frame access"));
+    }
+    match (source, &w.from) {
+        (Some(source), _) => child.map(|child| host.window_value(s, source, child)).transpose(),
+        (None, Some((from, key))) if w.foreign => {
+            let Some(from) = from.upgrade() else { return Ok(None) };
+            child.map(|child| host.foreign_window(s, child, (&from, *key))).transpose()
+        }
+        _ => Ok(None),
+    }
+}
+
+/// What a cross-origin window answers for the property `name` to the script whose realm `s` is: the stand-in's
+/// `named` hook.
+fn cross_window_named<'s>(s: &pyro_js::Scope<'s>, w: &CrossWindowData, name: &str) -> pyro_js::JsResult<Option<pyro_js::Value<'s>>> {
+        // helpers.js tells which CrossOriginProperty a script reached (COOP access reporting).
+        if let Some(property) = name.strip_prefix(pyro_webapi::ACCESS_NOTE) {
+            w.note_access(property);
+            return Ok(None);
+        }
+        let Some(host) = w.host.upgrade() else {
+            return if name == "closed" { Ok(Some(s.boolean(true))) } else { Err(JsError::ContextDestroyed) };
+        };
+        // A shielded proxy's stand-in answers its holder origin's scripts only (`holder_incumbent`).
+        let source = match w.source_of(&host) {
+            Ok(source) => source,
+            Err(()) => {
+                return match name {
+                    "then" => Ok(Some(s.undefined())),
+                    "closed" => Ok(Some(s.boolean(host.frame(w.target).is_none() || host.container_removed(w.target)))),
+                    _ => Err(JsError::dom("SecurityError", "Blocked cross-origin frame access")),
+                }
+            }
+        };
+        let value = match (name, source) {
+            // `then` reads undefined, so that a cross-origin window can resolve a promise.
+            // (HTML CrossOriginGetOwnPropertyHelper: unless a child window is named `then`.)
+            ("then", _) if w.holder.is_some() => match host.named_child(w.target, "then") {
+                Some(child) => host.window_value(s, source.ok_or(JsError::ContextDestroyed)?, child)?,
+                None => s.undefined(),
+            },
+            ("window" | "self" | "frames", None) if w.foreign => {
+                let Some((from, key)) = w.from.as_ref().and_then(|(h, k)| Some((h.upgrade()?, *k))) else {
+                    return Err(JsError::ContextDestroyed);
+                };
+                host.foreign_window(s, w.target, (&from, key))?
+            }
+            ("parent", None) if w.foreign => host.foreign_ancestor(s, w, host.parent_key(w.target))?,
+            ("top", None) if w.foreign => host.foreign_ancestor(s, w, host.page.into())?,
+            ("window" | "self" | "frames", None) => opener_proxy(s, &host, w.target, w.from.clone())?,
+            ("parent", None) => opener_proxy(s, &host, host.parent_key(w.target), w.from.clone())?,
+            ("top", None) => opener_proxy(s, &host, host.page.into(), w.from.clone())?,
+            ("window" | "self" | "frames", Some(source)) => host.window_value(s, source, w.target)?,
+            ("parent", Some(source)) => host.window_value(s, source, host.parent_key(w.target))?,
+            ("top", Some(source)) => host.window_value(s, source, host.page.into())?,
+            ("length", _) => s.number(host.child_keys(w.target).len() as f64),
+            ("closed", _) => s.boolean(host.frame(w.target).is_none() || host.container_removed(w.target)),
+            // A top-level window's opener, as a frame of its page (the popup's iframe reading
+            // `parent.opener`) sees it; a frame's own window has none, and a window of another
+            // page is not tracked.
+            ("opener", Some(source)) if w.target.child.is_none() => host.opener_window_as(s, source)?,
+            ("opener", _) => s.null(),
+            ("focus", _) => {
+                let weak = w.host.clone();
+                let target = w.target;
+                s.function(name, move |s, _, _| {
+                    if let Some(page) = weak.upgrade().and_then(|h| h.frame(target)).and_then(|f| f.page_dom) {
+                        pyro_webapi::input::focus_window(&page);
+                    }
+                    Ok(s.undefined())
+                })?
+                .value()
+            }
+            ("close" | "blur", _) => s.function(name, |s, _, _| Ok(s.undefined()))?.value(),
+            ("postMessage", _) => {
+                let (weak, target) = (w.host.clone(), w.target);
+                let source = w.accessor(&host).map(|(h, key)| (Rc::downgrade(&h), key));
+                // A shielded proxy's function is the holder's whoever calls it: the caller is the sender.
+                let holder = w.holder.clone();
+                s.function(name, move |s, _, a| {
+                    let Some(host) = weak.upgrade() else { return Ok(s.undefined()) };
+                    let source = match &holder {
+                        Some(holder) => match holder_incumbent(&host, holder) {
+                            Some(key) => Some((host.clone(), key)),
+                            None => return Err(JsError::dom("SecurityError", "Blocked cross-origin frame access")),
+                        },
+                        None => source.as_ref().and_then(|(h, key)| Some((h.upgrade()?, *key))),
+                    };
+                    post_message(s, &a, source, &host, target)?;
+                    Ok(s.undefined())
+                })?
+                .value()
+            }
+            ("location", _) => cross_location(s, w, &host)?,
+            _ => return Err(JsError::dom("SecurityError", "Blocked cross-origin frame access")),
+        };
+        Ok(Some(value))
+}
+
+enum Key<'a> {
+    Name(&'a str),
+    Index(u32),
+}
+
+/// What a script of the origin that holds a shielded WindowProxy reads from it: what the same script reads
+/// from the cross-origin window it would be handed for the frame (the stand-in made for its realm, behind the
+/// Proxy that gives it every internal method of a cross-origin Window), read in its own realm. Fails for a
+/// script that is not of that origin (`holder_incumbent`).
+fn holder_read<'s>(
+    s: &pyro_js::Scope<'s>,
+    w: &CrossWindowData,
+    key: Key<'_>,
+) -> pyro_js::JsResult<Option<pyro_js::Value<'s>>> {
+    let denied = || JsError::dom("SecurityError", "Blocked cross-origin frame access");
+    let host = w.host.upgrade().ok_or(JsError::ContextDestroyed)?;
+    let source = w.source_of(&host).ok().flatten().ok_or_else(denied)?;
+    // HTML CrossOriginGetOwnPropertyHelper: a child window named `then` is what `then` reads.
+    if let (Key::Name("then"), Some(child)) = (&key, host.named_child(w.target, "then")) {
+        return answer_in_reader(s, source, &host, |reader| host.window_value(reader, source, child).map(Some));
+    }
+    answer_in_reader(s, source, &host, |reader| {
+        let data = CrossWindowData {
+            host: Rc::downgrade(&host),
+            source: Some(source),
+            from: None,
+            target: w.target,
+            foreign: false,
+            holder: None,
+        };
+        let window = cross_window(reader, data, pyro_js::IdentityKey(0x4652414d45505258, w.target.child.unwrap_or(0)))?;
+        let window = window.as_object().ok_or(JsError::ContextDestroyed)?;
+        match key {
+            Key::Name(name) => window.get(name),
+            Key::Index(index) => window.get_index(index),
+        }
+        .map(Some)
+    })
+}
+
+/// Runs `answer` for a stand-in a shielded WindowProxy reaches in the realm of the script that reads through
+/// the proxy, not in the shield realm that the stand-in lives in: the functions, errors and windows it makes
+/// are the reader's own, and nothing of the shield realm reaches the reader through them. The script that
+/// reads is the incumbent (`holder_incumbent` checks that it is of the origin that holds the proxy); the
+/// shield realm running its own code is nobody.
+fn answer_in_reader<'s>(
+    s: &pyro_js::Scope<'s>,
+    ambient: FrameKey,
+    host: &Rc<FrameHost>,
+    answer: impl for<'r> FnOnce(&pyro_js::Scope<'r>) -> pyro_js::JsResult<Option<pyro_js::Value<'r>>>,
+) -> pyro_js::JsResult<Option<pyro_js::Value<'s>>> {
+    let reader = match pyro_js::entry_realm() {
+        Some(realm) if realm.id() != s.realm().id() => realm,
+        Some(_) => return Err(JsError::dom("SecurityError", "Blocked cross-origin frame access")),
+        // No script entry (see `holder_incumbent`): the realm of the frame that stands for the reader.
+        None => host.realm(ambient, None)?,
+    };
+    let reader = reader.scope()?;
+    match answer(&reader) {
+        Ok(Some(value)) => Ok(Some(pyro_js::Persistent::new(&reader, value).get(s))),
+        Ok(None) => Ok(None),
+        // The error is made in the reader's realm too.
+        Err(e) => Err(JsError::Thrown(Box::new(pyro_js::Persistent::new(&reader, e.to_value(&reader))))),
+    }
+}
+
 impl pyro_js::JsClass for CrossWindow {
     const NAME: &'static str = "CrossOriginWindow";
     type Data = CrossWindowData;
@@ -2398,77 +2984,22 @@ impl pyro_js::JsClass for CrossWindow {
     fn define(def: &mut pyro_js::ClassDef<Self>) {
         def.not_exposed();
         def.named(true, |s, w, name| {
-            // helpers.js tells which CrossOriginProperty a script reached (COOP access reporting).
             if let Some(property) = name.strip_prefix(pyro_webapi::ACCESS_NOTE) {
                 w.note_access(property);
                 return Ok(None);
             }
-            let Some(host) = w.host.upgrade() else {
-                return if name == "closed" { Ok(Some(s.boolean(true))) } else { Err(JsError::ContextDestroyed) };
-            };
-            let value = match (name, w.source) {
-                ("window" | "self" | "frames", None) if w.foreign => {
-                    let Some((from, key)) = w.from.as_ref().and_then(|(h, k)| Some((h.upgrade()?, *k))) else {
-                        return Err(JsError::ContextDestroyed);
-                    };
-                    host.foreign_window(s, w.target, (&from, key))?
-                }
-                ("parent", None) if w.foreign => host.foreign_ancestor(s, w, host.parent_key(w.target))?,
-                ("top", None) if w.foreign => host.foreign_ancestor(s, w, host.page.into())?,
-                ("window" | "self" | "frames", None) => opener_proxy(s, &host, w.target, w.from.clone())?,
-                ("parent", None) => opener_proxy(s, &host, host.parent_key(w.target), w.from.clone())?,
-                ("top", None) => opener_proxy(s, &host, host.page.into(), w.from.clone())?,
-                ("window" | "self" | "frames", Some(source)) => host.window_value(s, source, w.target)?,
-                ("parent", Some(source)) => host.window_value(s, source, host.parent_key(w.target))?,
-                ("top", Some(source)) => host.window_value(s, source, host.page.into())?,
-                ("length", _) => s.number(host.child_keys(w.target).len() as f64),
-                ("closed", _) => s.boolean(host.frame(w.target).is_none() || host.container_removed(w.target)),
-                // A top-level window's opener, as a frame of its page (the popup's iframe reading
-                // `parent.opener`) sees it; a frame's own window has none, and a window of another
-                // page is not tracked.
-                ("opener", Some(source)) if w.target.child.is_none() => host.opener_window_as(s, source)?,
-                ("opener", _) => s.null(),
-                ("focus", _) => {
-                    let weak = w.host.clone();
-                    let target = w.target;
-                    s.function(name, move |s, _, _| {
-                        if let Some(page) = weak.upgrade().and_then(|h| h.frame(target)).and_then(|f| f.page_dom) {
-                            pyro_webapi::input::focus_window(&page);
-                        }
-                        Ok(s.undefined())
-                    })?
-                    .value()
-                }
-                ("close" | "blur", _) => s.function(name, |s, _, _| Ok(s.undefined()))?.value(),
-                ("postMessage", _) => {
-                    let (weak, target) = (w.host.clone(), w.target);
-                    let source = w.accessor(&host).map(|(h, key)| (Rc::downgrade(&h), key));
-                    s.function(name, move |s, _, a| {
-                        let Some(host) = weak.upgrade() else { return Ok(s.undefined()) };
-                        let source = source.as_ref().and_then(|(h, key)| Some((h.upgrade()?, *key)));
-                        post_message(s, &a, source, &host, target)?;
-                        Ok(s.undefined())
-                    })?
-                    .value()
-                }
-                ("location", _) => cross_location(s, w, &host)?,
-                _ => return Err(JsError::dom("SecurityError", "Blocked cross-origin frame access")),
-            };
-            Ok(Some(value))
+            if w.holder.is_some() {
+                return holder_read(s, w, Key::Name(name));
+            }
+            cross_window_named(s, w, name)
         });
         // `frames[i]` of a cross-origin window: its child windows, as the
         // accessing frame sees them.
         def.indexed(|s, w, index| {
-            let Some(host) = w.host.upgrade() else { return Ok(None) };
-            let child = host.child_keys(w.target).get(index as usize).copied();
-            match (w.source, &w.from) {
-                (Some(source), _) => child.map(|child| host.window_value(s, source, child)).transpose(),
-                (None, Some((from, key))) if w.foreign => {
-                    let Some(from) = from.upgrade() else { return Ok(None) };
-                    child.map(|child| host.foreign_window(s, child, (&from, *key))).transpose()
-                }
-                _ => Ok(None),
+            if w.holder.is_some() {
+                return holder_read(s, w, Key::Index(index));
             }
+            cross_window_indexed(s, w, index)
         });
         def.named_setter(|s, w, name, value| {
             // `w.location = url` navigates it, as `w.location.href = url` does.
