@@ -6,7 +6,7 @@ workspace: nothing in it is built by `cargo build` at the repository root or lin
 
 | Target | Input | What it exercises |
 | --- | --- | --- |
-| `vp8_packet` | packets: u16 LE length + bytes, repeated | `PacketConfig::parse("vp8")`, `is_key`, `PacketDecoder::decode` and `flush` with libvpx's VP8 decoder |
+| `vp8_packet` | packets: u32 LE length + bytes, repeated (at most 64 packets of 4 MiB) | `PacketConfig::parse("vp8")`, `is_key`, `PacketDecoder::decode` and `flush` with libvpx's VP8 decoder |
 | `vp9_packet` | the same | `vp09.00.10.08`: superframes, hidden and show-existing frames, intra-only frames, size changes, our frame-buffer pool |
 | `webm_demux` | a whole file | `video::demux::video_track` (Matroska and MP4) and `Player::open` / `frame_at` |
 
@@ -21,8 +21,11 @@ this directory, with libvpx built with AddressSanitizer and coverage (the C code
 ASAN=$(clang --print-resource-dir)/lib/darwin/libclang_rt.asan_osx_dynamic.dylib
 export RUSTFLAGS="-C link-arg=$ASAN -C link-arg=-Wl,-rpath,$(dirname $ASAN)"
 export PYRO_VPX_CFLAGS="-fsanitize=address -fsanitize-coverage=inline-8bit-counters,pc-table,trace-cmp -fno-omit-frame-pointer -g"
-export ASAN_OPTIONS=detect_leaks=0
-nice -n 19 cargo +nightly fuzz run --sanitizer none vp9_packet -- -max_total_time=1800 -rss_limit_mb=4096
+# detect_leaks=0: libFuzzer reports leaks of its own. quarantine_size_mb=0 and max_malloc_fill_size=0: freed memory is reused and new
+# blocks are not pre-filled, so that a read of memory nobody wrote shows up as different output (see below).
+export ASAN_OPTIONS=detect_leaks=0:quarantine_size_mb=0:max_malloc_fill_size=0
+# -max_len: libFuzzer's default is 4096 bytes, too small for a frame of real size.
+nice -n 19 cargo +nightly fuzz run --sanitizer none vp9_packet -- -max_len=2097152 -max_total_time=1800 -rss_limit_mb=4096
 ```
 
 `--sanitizer none`: cargo-fuzz's own Rust AddressSanitizer is off (the Rust side is safe code around the C library; the
@@ -42,3 +45,8 @@ cargo run --release --bin seed -- copy corpus/webm_demux ../crates/pyro-media/te
 `test/test_vectors.cc` and downloadable from `https://storage.googleapis.com/downloads.webmproject.org/test_data/libvpx/`.
 
 A crash is saved in `artifacts/<target>/`; reproduce with `cargo +nightly fuzz run <target> artifacts/<target>/crash-...`.
+
+### What the packet targets assert
+
+Each input is decoded twice with other allocations made in between (`scribble` in `src/lib.rs`), and the two results must be
+equal: a decoder's output may depend on nothing but its input.

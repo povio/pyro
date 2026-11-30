@@ -1,5 +1,5 @@
 //! Writes fuzz seeds from video files: `seed packets <out_dir> <file>...` turns each IVF, WebM, Matroska or MP4 file into
-//! the packet sequence `vp8_packet` and `vp9_packet` read (u16 length, bytes; packets over 64 KiB are left out) and
+//! the packet sequence `vp8_packet` and `vp9_packet` read (u32 length, bytes; packets over 4 MiB are left out) and
 //! `seed copy <out_dir> <file>...` copies whole files for `webm_demux`.
 use std::fs;
 use std::path::Path;
@@ -38,8 +38,8 @@ fn main() {
             track.samples.iter().filter_map(|s| data.get(s.offset..s.offset + s.size)).collect()
         };
         let mut seed = Vec::new();
-        for frame in frames.iter().filter(|f| f.len() <= 65535) {
-            seed.extend_from_slice(&(frame.len() as u16).to_le_bytes());
+        for frame in frames.iter().filter(|f| f.len() <= 4 << 20) {
+            seed.extend_from_slice(&(frame.len() as u32).to_le_bytes());
             seed.extend_from_slice(frame);
         }
         fs::write(out.join(&name), seed).unwrap();
