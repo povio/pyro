@@ -4,6 +4,15 @@
 //! sibling's or the old document's own `window`) must keep reaching what its origin may reach, and nothing
 //! else, whichever document the frame shows next; and it must stay the same object as `iframe.contentWindow`
 //! (HTML: one WindowProxy per browsing context).
+//!
+//! That needs the kept-window stand-in (JavaScriptCore patch 0033, `Realm::can_adopt_global_proxy`), which a build
+//! against the system JavaScriptCore (`PYRO_JSC=system`: the macOS release archives and the Intel npm browser) does
+//! not have. On such a build every test of this file that needs it is ignored (the build script of this crate sets
+//! `pyro_system_jsc`), and the `system_jsc` module's tests run instead: they assert what the fix guarantees without
+//! the stand-in (a window kept from before the frame left a document does not read the document the frame shows
+//! now, nor report its URL; what the old document posts does not arrive in the new one's name; a navigation
+//! started through the window sends the starter's origin as its referrer; the same with a Document-Isolation-Policy
+//! document as the target).
 use pyro_browser::{BrowserThread, NavigateOpts, PageId};
 use pyro_js::Realm;
 use std::io::{BufRead, BufReader, Write};
@@ -168,6 +177,8 @@ impl Rig {
                 p if p.starts_with("/csptop") => "<body>TOP<script>window.cspReady = 1</script>".to_string(),
                 p if p.starts_with("/top") => "<body>TOP".to_string(),
                 p if p.starts_with("/gc") => "<body>GC<iframe id=inner></iframe>".to_string(),
+                // The isolated document the system-JSC tests navigate to (its text and names are its own).
+                p if p.starts_with("/dip-new") => "<body>DIP-NEW-SECRET<script>window.dipExpando=7;window.name='DIP-NAME'</script>".to_string(),
                 _ => "<body>S-OLD-TEXT<script>window.sExpando=1;window.name='S-NAME'</script>".to_string(),
             }),
         ];
@@ -233,16 +244,27 @@ fn frame_with_window(rig: &mut Rig, before: Option<&str>) {
     };
 }
 
+/// The tests that use this need the kept-window stand-in. A build against the system JavaScriptCore has none: with
+/// `PYRO_JSC=system` they are ignored (see the file's comment) and `system_jsc` runs. A build that lacks the support
+/// without that setting (no patched JavaScriptCore was found, so the system framework was linked) fails here, where
+/// it used to pass by returning at once without testing anything.
+fn needs_stand_in() {
+    assert!(
+        Realm::can_adopt_global_proxy(),
+        "this JavaScriptCore lacks the kept-window support (patch 0033): build with PYRO_JSC=system, which ignores this test \
+         and runs the system_jsc tests instead, or against the patched JavaScriptCore (scripts/jsc/build.sh)"
+    );
+}
+
 fn assert_nothing_leaks(rig: &Rig, what: &str) {
     let probed = rig.eval("probe(w0)");
     assert_eq!(rig.eval("leaks(probe(w0))"), "", "{what}: w0 read {probed}");
 }
 
 #[test]
+#[cfg_attr(pyro_system_jsc, ignore = "needs the kept-window stand-in (patch 0033), which PYRO_JSC=system lacks: see system_jsc")]
 fn a_window_kept_at_about_blank_reaches_nothing_of_a_document_of_another_origin() {
-    if !Realm::can_adopt_global_proxy() {
-        return;
-    }
+    needs_stand_in();
     let mut rig = Rig::new();
     frame_with_window(&mut rig, None);
     let b = rig.b.clone();
@@ -257,10 +279,9 @@ fn a_window_kept_at_about_blank_reaches_nothing_of_a_document_of_another_origin(
 }
 
 #[test]
+#[cfg_attr(pyro_system_jsc, ignore = "needs the kept-window stand-in (patch 0033), which PYRO_JSC=system lacks: see system_jsc")]
 fn a_window_kept_on_a_same_origin_document_reaches_nothing_of_the_next_origin_and_follows_the_frame_back() {
-    if !Realm::can_adopt_global_proxy() {
-        return;
-    }
+    needs_stand_in();
     let mut rig = Rig::new();
     let a = rig.a.clone();
     let b = rig.b.clone();
@@ -275,10 +296,9 @@ fn a_window_kept_on_a_same_origin_document_reaches_nothing_of_the_next_origin_an
 }
 
 #[test]
+#[cfg_attr(pyro_system_jsc, ignore = "needs the kept-window stand-in (patch 0033), which PYRO_JSC=system lacks: see system_jsc")]
 fn the_frame_navigating_itself_changes_nothing_for_a_holder() {
-    if !Realm::can_adopt_global_proxy() {
-        return;
-    }
+    needs_stand_in();
     let mut rig = Rig::new();
     let a = rig.a.clone();
     let b = rig.b.clone();
@@ -295,10 +315,9 @@ fn the_frame_navigating_itself_changes_nothing_for_a_holder() {
 }
 
 #[test]
+#[cfg_attr(pyro_system_jsc, ignore = "needs the kept-window stand-in (patch 0033), which PYRO_JSC=system lacks: see system_jsc")]
 fn every_way_to_hold_the_window_is_the_same_object_and_reads_nothing_after_the_hop() {
-    if !Realm::can_adopt_global_proxy() {
-        return;
-    }
+    needs_stand_in();
     let mut rig = Rig::new();
     let a = rig.a.clone();
     let b = rig.b.clone();
@@ -321,10 +340,9 @@ fn every_way_to_hold_the_window_is_the_same_object_and_reads_nothing_after_the_h
 }
 
 #[test]
+#[cfg_attr(pyro_system_jsc, ignore = "needs the kept-window stand-in (patch 0033), which PYRO_JSC=system lacks: see system_jsc")]
 fn what_the_old_document_left_behind_reads_nothing_of_the_new_one() {
-    if !Realm::can_adopt_global_proxy() {
-        return;
-    }
+    needs_stand_in();
     let mut rig = Rig::new();
     let a = rig.a.clone();
     let b = rig.b.clone();
@@ -362,10 +380,9 @@ fn what_the_old_document_left_behind_reads_nothing_of_the_new_one() {
 }
 
 #[test]
+#[cfg_attr(pyro_system_jsc, ignore = "needs the kept-window stand-in (patch 0033), which PYRO_JSC=system lacks: see system_jsc")]
 fn a_window_kept_before_a_data_url_and_before_a_sandbox_never_reads_the_opaque_document() {
-    if !Realm::can_adopt_global_proxy() {
-        return;
-    }
+    needs_stand_in();
     let mut rig = Rig::new();
     let a = rig.a.clone();
     frame_with_window(&mut rig, None);
@@ -381,10 +398,9 @@ fn a_window_kept_before_a_data_url_and_before_a_sandbox_never_reads_the_opaque_d
 }
 
 #[test]
+#[cfg_attr(pyro_system_jsc, ignore = "needs the kept-window stand-in (patch 0033), which PYRO_JSC=system lacks: see system_jsc")]
 fn a_window_of_a_third_origin_is_not_the_one_of_the_old_origin() {
-    if !Realm::can_adopt_global_proxy() {
-        return;
-    }
+    needs_stand_in();
     let mut rig = Rig::new();
     let a = rig.a.clone();
     let b = rig.b.clone();
@@ -407,10 +423,9 @@ fn a_window_of_a_third_origin_is_not_the_one_of_the_old_origin() {
 }
 
 #[test]
+#[cfg_attr(pyro_system_jsc, ignore = "needs the kept-window stand-in (patch 0033), which PYRO_JSC=system lacks: see system_jsc")]
 fn a_hot_loop_on_the_kept_window_does_not_cache_the_old_target() {
-    if !Realm::can_adopt_global_proxy() {
-        return;
-    }
+    needs_stand_in();
     let mut rig = Rig::new();
     let a = rig.a.clone();
     let b = rig.b.clone();
@@ -427,10 +442,9 @@ fn a_hot_loop_on_the_kept_window_does_not_cache_the_old_target() {
 }
 
 #[test]
+#[cfg_attr(pyro_system_jsc, ignore = "needs the kept-window stand-in (patch 0033), which PYRO_JSC=system lacks: see system_jsc")]
 fn a_removed_frame_s_window_is_closed_and_a_sibling_frame_keeps_its_own() {
-    if !Realm::can_adopt_global_proxy() {
-        return;
-    }
+    needs_stand_in();
     let mut rig = Rig::new();
     let a = rig.a.clone();
     let b = rig.b.clone();
@@ -443,10 +457,9 @@ fn a_removed_frame_s_window_is_closed_and_a_sibling_frame_keeps_its_own() {
 }
 
 #[test]
+#[cfg_attr(pyro_system_jsc, ignore = "needs the kept-window stand-in (patch 0033), which PYRO_JSC=system lacks: see system_jsc")]
 fn the_kept_window_posts_to_the_current_document_and_is_the_source_of_its_replies() {
-    if !Realm::can_adopt_global_proxy() {
-        return;
-    }
+    needs_stand_in();
     let mut rig = Rig::new();
     let a = rig.a.clone();
     let b = rig.b.clone();
@@ -463,10 +476,9 @@ fn the_kept_window_posts_to_the_current_document_and_is_the_source_of_its_replie
 }
 
 #[test]
+#[cfg_attr(pyro_system_jsc, ignore = "needs the kept-window stand-in (patch 0033), which PYRO_JSC=system lacks: see system_jsc")]
 fn a_window_taken_from_a_message_before_the_hop_is_the_frames_window_after_it() {
-    if !Realm::can_adopt_global_proxy() {
-        return;
-    }
+    needs_stand_in();
     let mut rig = Rig::new();
     let a = rig.a.clone();
     let b = rig.b.clone();
@@ -486,10 +498,9 @@ fn a_window_taken_from_a_message_before_the_hop_is_the_frames_window_after_it() 
 }
 
 #[test]
+#[cfg_attr(pyro_system_jsc, ignore = "needs the kept-window stand-in (patch 0033), which PYRO_JSC=system lacks: see system_jsc")]
 fn a_grandparent_s_window_of_a_grandchild_reads_nothing_after_the_grandchild_goes_to_another_origin() {
-    if !Realm::can_adopt_global_proxy() {
-        return;
-    }
+    needs_stand_in();
     let mut rig = Rig::new();
     let a = rig.a.clone();
     let b = rig.b.clone();
@@ -505,10 +516,9 @@ fn a_grandparent_s_window_of_a_grandchild_reads_nothing_after_the_grandchild_goe
 }
 
 #[test]
+#[cfg_attr(pyro_system_jsc, ignore = "needs the kept-window stand-in (patch 0033), which PYRO_JSC=system lacks: see system_jsc")]
 fn a_form_submission_and_history_traversal_follow_the_same_window() {
-    if !Realm::can_adopt_global_proxy() {
-        return;
-    }
+    needs_stand_in();
     let mut rig = Rig::new();
     let a = rig.a.clone();
     let b = rig.b.clone();
@@ -530,10 +540,9 @@ fn a_form_submission_and_history_traversal_follow_the_same_window() {
 }
 
 #[test]
+#[cfg_attr(pyro_system_jsc, ignore = "needs the kept-window stand-in (patch 0033), which PYRO_JSC=system lacks: see system_jsc")]
 fn a_shielded_window_has_the_cross_origin_properties_and_does_nothing_of_its_realm() {
-    if !Realm::can_adopt_global_proxy() {
-        return;
-    }
+    needs_stand_in();
     let mut rig = Rig::new();
     let b = rig.b.clone();
     frame_with_window(&mut rig, None);
@@ -565,10 +574,9 @@ fn a_shielded_window_has_the_cross_origin_properties_and_does_nothing_of_its_rea
 }
 
 #[test]
+#[cfg_attr(pyro_system_jsc, ignore = "needs the kept-window stand-in (patch 0033), which PYRO_JSC=system lacks: see system_jsc")]
 fn a_window_read_after_an_await_is_read_by_the_page_that_awaited() {
-    if !Realm::can_adopt_global_proxy() {
-        return;
-    }
+    needs_stand_in();
     let mut rig = Rig::new();
     let a = rig.a.clone();
     let b = rig.b.clone();
@@ -593,10 +601,9 @@ fn a_window_read_after_an_await_is_read_by_the_page_that_awaited() {
 /// sent after the old document's, arrives and says the embedder's origin, which marks that the old ones had their
 /// turn.
 #[test]
+#[cfg_attr(pyro_system_jsc, ignore = "needs the kept-window stand-in (patch 0033), which PYRO_JSC=system lacks: see system_jsc")]
 fn what_a_document_the_frame_left_posts_never_carries_the_new_documents_origin() {
-    if !Realm::can_adopt_global_proxy() {
-        return;
-    }
+    needs_stand_in();
     let mut rig = Rig::new();
     let a = rig.a.clone();
     let b = rig.b.clone();
@@ -633,10 +640,9 @@ fn what_a_document_the_frame_left_posts_never_carries_the_new_documents_origin()
 /// What the requests a document the frame left makes say of their sender (Origin, Referer, Fetch Metadata):
 /// the old document's, whatever the frame shows now.
 #[test]
+#[cfg_attr(pyro_system_jsc, ignore = "needs the kept-window stand-in (patch 0033), which PYRO_JSC=system lacks: see system_jsc")]
 fn requests_of_a_document_the_frame_left_carry_that_documents_identity() {
-    if !Realm::can_adopt_global_proxy() {
-        return;
-    }
+    needs_stand_in();
     let mut rig = Rig::new();
     let a = rig.a.clone();
     let b = rig.b.clone();
@@ -701,10 +707,9 @@ fn requests_of_a_document_the_frame_left_carry_that_documents_identity() {
 
 /// A document the frame left starts no navigation of the frame and shares no channel with the document it shows now.
 #[test]
+#[cfg_attr(pyro_system_jsc, ignore = "needs the kept-window stand-in (patch 0033), which PYRO_JSC=system lacks: see system_jsc")]
 fn a_document_the_frame_left_navigates_nothing_and_reaches_no_channel_of_the_new_one() {
-    if !Realm::can_adopt_global_proxy() {
-        return;
-    }
+    needs_stand_in();
     let mut rig = Rig::new();
     let a = rig.a.clone();
     let b = rig.b.clone();
@@ -737,10 +742,9 @@ fn a_document_the_frame_left_navigates_nothing_and_reaches_no_channel_of_the_new
 /// same-origin document served with one (another agent cluster), and is the frame's window again once the frame
 /// shows a document without the policy.
 #[test]
+#[cfg_attr(pyro_system_jsc, ignore = "needs the kept-window stand-in (patch 0033), which PYRO_JSC=system lacks: see system_jsc")]
 fn a_window_kept_before_a_document_isolation_policy_reads_nothing_of_the_isolated_document() {
-    if !Realm::can_adopt_global_proxy() {
-        return;
-    }
+    needs_stand_in();
     let mut rig = Rig::new();
     let a = rig.a.clone();
     frame_with_window(&mut rig, Some(&format!("{a}/s")));
@@ -758,10 +762,9 @@ fn a_window_kept_before_a_document_isolation_policy_reads_nothing_of_the_isolate
 /// script's document as its referrer, under that document's policy, never the navigated document's URL
 /// (which a victim's `Referrer-Policy: unsafe-url` would send in full to whoever starts it).
 #[test]
+#[cfg_attr(pyro_system_jsc, ignore = "needs the kept-window stand-in (patch 0033), which PYRO_JSC=system lacks: see system_jsc")]
 fn a_navigation_started_through_a_cross_origin_window_sends_the_starters_referrer() {
-    if !Realm::can_adopt_global_proxy() {
-        return;
-    }
+    needs_stand_in();
     let mut rig = Rig::new();
     let a = rig.a.clone();
     let b = rig.b.clone();
@@ -799,10 +802,9 @@ fn a_navigation_started_through_a_cross_origin_window_sends_the_starters_referre
 }
 
 #[test]
+#[cfg_attr(pyro_system_jsc, ignore = "needs the kept-window stand-in (patch 0033), which PYRO_JSC=system lacks: see system_jsc")]
 fn the_referrer_policy_of_a_navigation_through_a_cross_origin_window_is_the_starters() {
-    if !Realm::can_adopt_global_proxy() {
-        return;
-    }
+    needs_stand_in();
     let mut rig = Rig::new();
     let a = rig.a.clone();
     let b = rig.b.clone();
@@ -836,10 +838,9 @@ fn the_referrer_policy_of_a_navigation_through_a_cross_origin_window_is_the_star
 /// world's, so what the page defined on it is invisible to the world and what the world sends through the
 /// frame's window does not reach the page's stand-in.
 #[test]
+#[cfg_attr(pyro_system_jsc, ignore = "needs the kept-window stand-in (patch 0033), which PYRO_JSC=system lacks: see system_jsc")]
 fn an_isolated_world_does_not_get_the_main_worlds_kept_window() {
-    if !Realm::can_adopt_global_proxy() {
-        return;
-    }
+    needs_stand_in();
     let mut rig = Rig::new();
     let a = rig.a.clone();
     let b = rig.b.clone();
@@ -869,10 +870,9 @@ fn an_isolated_world_does_not_get_the_main_worlds_kept_window() {
 }
 
 #[test]
+#[cfg_attr(pyro_system_jsc, ignore = "needs the kept-window stand-in (patch 0033), which PYRO_JSC=system lacks: see system_jsc")]
 fn the_timing_of_a_document_the_frame_left_is_not_the_new_documents() {
-    if !Realm::can_adopt_global_proxy() {
-        return;
-    }
+    needs_stand_in();
     let mut rig = Rig::new();
     let a = rig.a.clone();
     let b = rig.b.clone();
@@ -887,10 +887,9 @@ fn the_timing_of_a_document_the_frame_left_is_not_the_new_documents() {
 }
 
 #[test]
+#[cfg_attr(pyro_system_jsc, ignore = "needs the kept-window stand-in (patch 0033), which PYRO_JSC=system lacks: see system_jsc")]
 fn many_origins_keep_the_windows_of_the_ones_visited_last_and_never_leak() {
-    if !Realm::can_adopt_global_proxy() {
-        return;
-    }
+    needs_stand_in();
     let mut rig = Rig::new();
     let a = rig.a.clone();
     // Ten more origins, each its own server.
@@ -939,10 +938,9 @@ fn settled_counts(rig: &mut Rig) -> (usize, u64) {
 /// A frame removed while a script still holds its window: the window reads as closed and reaches nothing, and what the
 /// frame kept for it is released with the last reference to that window.
 #[test]
+#[cfg_attr(pyro_system_jsc, ignore = "needs the kept-window stand-in (patch 0033), which PYRO_JSC=system lacks: see system_jsc")]
 fn a_frame_removed_while_a_script_holds_its_window_leaves_nothing_behind() {
-    if !Realm::can_adopt_global_proxy() {
-        return;
-    }
+    needs_stand_in();
     let mut rig = Rig::new();
     let a = rig.a.clone();
     let b = rig.b.clone();
@@ -966,10 +964,9 @@ fn a_frame_removed_while_a_script_holds_its_window_leaves_nothing_behind() {
 /// Hops between two origins, many times, with a script holding the window of each: the realms the frame keeps and the
 /// memory they take stay bounded by what the frame keeps, not by the number of hops. `WINID_HOPS` sets the count.
 #[test]
+#[cfg_attr(pyro_system_jsc, ignore = "needs the kept-window stand-in (patch 0033), which PYRO_JSC=system lacks: see system_jsc")]
 fn many_hops_between_two_origins_keep_the_realms_bounded() {
-    if !Realm::can_adopt_global_proxy() {
-        return;
-    }
+    needs_stand_in();
     let hops: usize = std::env::var("WINID_HOPS").ok().and_then(|v| v.parse().ok()).unwrap_or(60);
     let mut rig = Rig::new();
     let a = rig.a.clone();
@@ -1002,10 +999,9 @@ fn many_hops_between_two_origins_keep_the_realms_bounded() {
 /// objects it hands out, whatever the page's own policy (here: eval and `Function` refused, Trusted Types
 /// required).
 #[test]
+#[cfg_attr(pyro_system_jsc, ignore = "needs the kept-window stand-in (patch 0033), which PYRO_JSC=system lacks: see system_jsc")]
 fn nothing_reachable_from_a_kept_window_compiles_a_string() {
-    if !Realm::can_adopt_global_proxy() {
-        return;
-    }
+    needs_stand_in();
     let mut rig = Rig::with_top("/csptop");
     let a = rig.a.clone();
     let b = rig.b.clone();
@@ -1051,10 +1047,9 @@ fn nothing_reachable_from_a_kept_window_compiles_a_string() {
 
 /// The roots a lingering shield keeps are not a property a page can list or read through the kept window.
 #[test]
+#[cfg_attr(pyro_system_jsc, ignore = "needs the kept-window stand-in (patch 0033), which PYRO_JSC=system lacks: see system_jsc")]
 fn the_kept_window_lists_no_internal_property() {
-    if !Realm::can_adopt_global_proxy() {
-        return;
-    }
+    needs_stand_in();
     let mut rig = Rig::new();
     let a = rig.a.clone();
     let b = rig.b.clone();
@@ -1083,10 +1078,9 @@ fn the_kept_window_lists_no_internal_property() {
 /// A document the frame left still resolves the language's builtins and makes errors of the right names, though its
 /// `window` now answers for the shield: what the shield keeps for it is what its natives look up.
 #[test]
+#[cfg_attr(pyro_system_jsc, ignore = "needs the kept-window stand-in (patch 0033), which PYRO_JSC=system lacks: see system_jsc")]
 fn a_document_the_frame_left_still_resolves_its_builtins_and_makes_its_errors() {
-    if !Realm::can_adopt_global_proxy() {
-        return;
-    }
+    needs_stand_in();
     let mut rig = Rig::new();
     let a = rig.a.clone();
     let b = rig.b.clone();
@@ -1116,10 +1110,9 @@ fn a_document_the_frame_left_still_resolves_its_builtins_and_makes_its_errors() 
 /// the widget that held it then reads nothing of any document (never another origin's, never a stale one), and
 /// while the frame is at another origin it reads nothing either.
 #[test]
+#[cfg_attr(pyro_system_jsc, ignore = "needs the kept-window stand-in (patch 0033), which PYRO_JSC=system lacks: see system_jsc")]
 fn the_eviction_of_another_origins_kept_window_fails_closed() {
-    if !Realm::can_adopt_global_proxy() {
-        return;
-    }
+    needs_stand_in();
     let mut rig = Rig::new();
     let c = rig.c.clone();
     let more: Vec<Server> = (0..9)
@@ -1167,10 +1160,9 @@ fn the_eviction_of_another_origins_kept_window_fails_closed() {
 /// document that is still there and keeps posting, and what it posts is not heard, while a port the embedder owns
 /// hears it. (The control: it heard it before.)
 #[test]
+#[cfg_attr(pyro_system_jsc, ignore = "needs the kept-window stand-in (patch 0033), which PYRO_JSC=system lacks: see system_jsc")]
 fn a_message_port_of_a_document_the_frame_left_hears_nothing_after_the_hop() {
-    if !Realm::can_adopt_global_proxy() {
-        return;
-    }
+    needs_stand_in();
     let mut rig = Rig::new();
     let a = rig.a.clone();
     let b = rig.b.clone();
@@ -1204,10 +1196,9 @@ fn a_message_port_of_a_document_the_frame_left_hears_nothing_after_the_hop() {
 /// An isolated world of a child frame has windows of its own too: what a script of the page defines on a window it
 /// kept is not seen from the world, and what the world sends through a sibling's window does not reach it.
 #[test]
+#[cfg_attr(pyro_system_jsc, ignore = "needs the kept-window stand-in (patch 0033), which PYRO_JSC=system lacks: see system_jsc")]
 fn an_isolated_world_of_a_child_frame_does_not_get_the_main_worlds_kept_window() {
-    if !Realm::can_adopt_global_proxy() {
-        return;
-    }
+    needs_stand_in();
     let mut rig = Rig::new();
     let a = rig.a.clone();
     let b = rig.b.clone();
@@ -1242,4 +1233,188 @@ fn an_isolated_world_of_a_child_frame_does_not_get_the_main_worlds_kept_window()
     rig.eval("globalThis.arrived = []; addEventListener('message', e => arrived.push(e.data)); postMessage('MARK', '*'); 0");
     rig.wait_for("arrived.includes('MARK')");
     assert_eq!(rig.eval("stolen.join()"), "", "the page's function received what the world sent");
+}
+
+/// What the fix guarantees on a JavaScriptCore without the kept-window stand-in (`PYRO_JSC=system`). There a window
+/// kept from before the frame left a document is that document's own window, and stays what it was: it still shows
+/// the old document (its text, its URL, no name, no child windows, `closed`) and is never the new document's. What
+/// the tests assert is what that build was measured to do.
+#[cfg(pyro_system_jsc)]
+mod system_jsc {
+    use super::*;
+
+    fn without_stand_in() {
+        assert!(!Realm::can_adopt_global_proxy(), "the system_jsc tests are for a JavaScriptCore without the kept-window support");
+    }
+
+    /// What the kept window `w0` gives for `field`, as the page reads it: the value or `!` and the error's name.
+    fn read(rig: &Rig, field: &str) -> String {
+        let expr = match field {
+            "text" => "w0.document.body.textContent.trim().slice(0, 9)",
+            "href" => "w0.location.href",
+            "name" => "w0.name",
+            "secret" => "w0.secretExpando",
+            "dip" => "w0.dipExpando",
+            "eval" => "w0.eval('typeof secretExpando + typeof dipExpando')",
+            "length" => "w0.length",
+            "closed" => "w0.closed",
+            other => panic!("no such reading {other}"),
+        };
+        rig.eval(&format!("T(() => {expr})"))
+    }
+
+    /// (i) and (ii): through `w0`, after the frame went to another document, nothing of that document is read: the
+    /// window is still the old document's (its text, its own URL, the empty name, no child windows, closed), and the
+    /// new document's own expandos are not found.
+    fn assert_old_document(rig: &Rig, old_url: &str, old_text: &str, what: &str) {
+        let got: Vec<String> = ["text", "href", "name", "secret", "dip", "eval", "length", "closed"].iter().map(|field| read(rig, field)).collect();
+        let want = [old_text, old_url, "", "undefined", "undefined", "undefinedundefined", "0", "true"];
+        assert_eq!(got, want, "{what}: w0 reads [text, href, name, secretExpando, dipExpando, eval, length, closed]");
+    }
+
+    /// (i), (ii): a window kept from the same-origin document the frame showed, after the frame went to another origin.
+    #[test]
+    fn a_kept_window_reads_nothing_of_the_document_of_another_origin_the_frame_shows_now() {
+        without_stand_in();
+        let mut rig = Rig::new();
+        let a = rig.a.clone();
+        let b = rig.b.clone();
+        frame_with_window(&mut rig, Some(&format!("{a}/s")));
+        // Control: while the frame still shows the document, the window reads it.
+        assert_eq!((read(&rig, "text"), read(&rig, "href")), ("S-OLD-TEX".to_string(), format!("{a}/s")));
+        rig.frame_goes(&format!("f.src = '{b}/x'; 0"), &format!("{b}/x"));
+        // (The new document is there: the embedder's own view of the frame.)
+        assert_eq!(rig.t.browser.frames(rig.page).iter().find(|f| f.parent.is_some()).map(|f| f.url.clone()).unwrap(), format!("{b}/x"));
+        assert_old_document(&rig, &format!("{a}/s"), "S-OLD-TEX", "same origin -> other origin");
+        // Read again: whatever it says, it never names the new document's URL.
+        assert!(!read(&rig, "href").contains(&b), "{}", read(&rig, "href"));
+    }
+
+    /// (i), (ii): the window of the frame's initial about:blank document, kept, after the frame went to another origin.
+    #[test]
+    fn a_window_kept_at_about_blank_reads_nothing_of_the_document_of_another_origin() {
+        without_stand_in();
+        let mut rig = Rig::new();
+        let b = rig.b.clone();
+        frame_with_window(&mut rig, None);
+        rig.frame_goes(&format!("f.src = '{b}/x'; 0"), &format!("{b}/x"));
+        assert_old_document(&rig, "about:blank", "", "blank -> other origin");
+    }
+
+    /// (iii): a script of the document the frame left posts nothing in the name of the document the frame shows now.
+    /// What it posts does not arrive; the embedder's own messages, sent after, arrive and carry its own origin (which
+    /// marks that the old document's calls had their turn).
+    #[test]
+    fn a_message_a_document_the_frame_left_posts_is_not_delivered_in_the_new_documents_name() {
+        without_stand_in();
+        let mut rig = Rig::new();
+        let a = rig.a.clone();
+        let b = rig.b.clone();
+        let c = rig.c.clone();
+        rig.eval(&format!(
+            "globalThis.got = []; addEventListener('message', e => {{ if (typeof e.data === 'string' && e.data !== 'X-LOADED') got.push(e.data + '@' + e.origin); }}); \
+             globalThis.f = document.createElement('iframe'); f.src = '{a}/s'; document.body.append(f); \
+             globalThis.g = document.createElement('iframe'); g.src = '{c}/g'; document.body.append(g); 0"
+        ));
+        rig.run_until(|br, page| br.frames(page).iter().filter(|f| f.parent.is_some() && f.loaded).count() == 2);
+        rig.eval(
+            "f.contentWindow.eval(\"window.send = () => parent.frames[1].postMessage('x', '*'); window.sendViaParent = () => parent.postMessage('GOT-VIA-PARENT', '*'); window.sendOwn = () => postMessage('own', '*')\"); \
+             globalThis.send = f.contentWindow.send; globalThis.sendViaParent = f.contentWindow.sendViaParent; globalThis.sendOwn = f.contentWindow.sendOwn; 0",
+        );
+        rig.frame_goes(&format!("f.src = '{b}/x'; 0"), &format!("{b}/x"));
+        let results = rig.eval("[T(() => send()), T(() => sendViaParent()), T(() => sendOwn())].join('|')");
+        // The embedder's turn, after the old document's: to the third frame (which says the origin it saw) and to itself.
+        rig.eval("frames[1].postMessage('MARK', '*'); postMessage('MARK-SELF', '*'); 0");
+        rig.wait_for(&format!("got.includes('GOT:{a}:MARK@{c}') && got.includes('MARK-SELF@{a}')"));
+        let heard = rig.eval("got.join('|')");
+        assert!(!heard.contains(&b), "a message of the old document carries the new document's origin: {heard} (the calls gave {results})");
+        // Posting through the old document's window to a sibling or to the parent throws; to itself it returns
+        // nothing. And nothing of what it posted arrived, in anyone's name.
+        assert_eq!(results, "!Error|!Error|undefined");
+        for sent in [":x@", "GOT-VIA-PARENT", "own@"] {
+            assert!(!heard.contains(sent), "the old document's post {sent:?} arrived: {heard} (the calls gave {results})");
+        }
+    }
+
+    /// (iv): a navigation started through a frame's window carries the starter's origin as its referrer, never the
+    /// URL of the document the frame shows (which says `Referrer-Policy: unsafe-url` and has a secret in its query).
+    #[test]
+    fn a_navigation_started_through_a_frames_window_sends_the_starters_origin_as_its_referrer() {
+        without_stand_in();
+        let mut rig = Rig::new();
+        let a = rig.a.clone();
+        let b = rig.b.clone();
+        let c = rig.c.clone();
+        let routes = [
+            ("kept", "w0.location = '{u}'"),
+            ("href", "w0.location.href = '{u}'"),
+            ("replace", "w0.location.replace('{u}')"),
+            ("fresh", "f.contentWindow.location = '{u}'"),
+            ("olddoc", "d0.location = '{u}'"),
+        ];
+        for (i, (name, script)) in routes.iter().enumerate() {
+            rig.eval(&format!("document.querySelectorAll('iframe').forEach(x => x.remove()); globalThis.f = document.createElement('iframe'); f.src = '{a}/s?{i}'; document.body.append(f); 0"));
+            rig.run_until(|br, page| br.frames(page).iter().any(|f| f.parent.is_some() && f.loaded && f.url.contains("/s?")));
+            rig.eval("globalThis.w0 = f.contentWindow; globalThis.d0 = f.contentDocument; 0");
+            let victim = format!("{b}/unsafe-x?token{i}=SECRET");
+            rig.frame_goes(&format!("f.src = '{victim}'; 0"), &format!("{b}/unsafe-x"));
+            let u = format!("{c}/rec-ref-{name}");
+            let started = rig.eval(&format!("T(() => {{ {}; return 'started' }})", script.replace("{u}", &u)));
+            // A request the embedder makes after the navigation was started: when it has arrived, the navigation's own
+            // request has had its turn (and a navigation that is refused or goes nowhere leaves nothing to see).
+            rig.eval(&format!("fetch('{c}/rec-ref-marker-{name}'); 0"));
+            wait_seen(&mut rig, &format!("/rec-ref-marker-{name}"));
+            let referer = seen_header(&format!("/rec-ref-{name}"), "referer");
+            let shown = rig.t.browser.frames(rig.page).iter().find(|f| f.parent.is_some()).map(|f| f.url.clone()).unwrap();
+            match *name {
+                // The window kept from before the navigation is the old document's: assigning its location starts
+                // nothing, and the frame stays on the document it shows.
+                "kept" | "href" | "replace" => {
+                    assert_eq!((started.as_str(), referer.as_str(), shown.as_str()), ("started", "NOT-SEEN", victim.as_str()), "{name}");
+                }
+                // The `location` of a document the frame left is refused.
+                "olddoc" => {
+                    assert_eq!((started.as_str(), referer.as_str(), shown.as_str()), ("!TypeError", "NOT-SEEN", victim.as_str()), "{name}");
+                }
+                // The window the embedder reads afresh navigates the frame: the request carries the starter's origin,
+                // never the URL of the document the frame showed (its `unsafe-url` policy and its secret).
+                "fresh" => {
+                    assert_eq!((started.as_str(), shown.as_str()), ("started", u.as_str()), "{name}");
+                    assert!(!referer.contains("SECRET") && !referer.contains(&b), "{name}: the victim's URL went to the starter's server: {referer}");
+                    assert_eq!(referer, format!("{a}/"), "{name}: the starter's origin is the referrer");
+                }
+                other => unreachable!("{other}"),
+            }
+        }
+    }
+
+    /// (i), (ii) with a Document-Isolation-Policy document as the target: the frame goes to a document of the
+    /// embedder's own origin that is served with the policy (another agent cluster, so cross-origin to the old one).
+    #[test]
+    fn a_kept_window_reads_nothing_of_an_isolated_document_the_frame_shows_now() {
+        without_stand_in();
+        let mut rig = Rig::new();
+        let a = rig.a.clone();
+        frame_with_window(&mut rig, Some(&format!("{a}/s")));
+        assert_eq!(read(&rig, "text"), "S-OLD-TEX");
+        rig.frame_goes(&format!("f.src = '{a}/dip-new'; 0"), &format!("{a}/dip-new"));
+        assert_eq!(rig.t.browser.frames(rig.page).iter().find(|f| f.parent.is_some()).map(|f| f.url.clone()).unwrap(), format!("{a}/dip-new"));
+        assert_old_document(&rig, &format!("{a}/s"), "S-OLD-TEX", "same origin -> Document-Isolation-Policy document");
+        let text = read(&rig, "text");
+        assert!(!text.contains("DIP-NEW"), "{text}");
+    }
+
+    /// (v), the location half: the URL of the isolated document the frame shows is not reported through the kept window.
+    #[test]
+    fn a_kept_window_does_not_report_the_url_of_an_isolated_document_the_frame_shows_now() {
+        without_stand_in();
+        let mut rig = Rig::new();
+        let a = rig.a.clone();
+        frame_with_window(&mut rig, Some(&format!("{a}/s")));
+        rig.frame_goes(&format!("f.src = '{a}/dip-new'; 0"), &format!("{a}/dip-new"));
+        assert_eq!(read(&rig, "href"), format!("{a}/s"), "the old document's own URL");
+        // The same through a script of the embedder that reads the frame's location through the kept window's own.
+        let via = rig.eval("T(() => String(w0.location))");
+        assert!(!via.contains("dip-new"), "{via}");
+    }
 }
