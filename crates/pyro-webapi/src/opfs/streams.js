@@ -160,6 +160,8 @@
         if (typeof data === 'string') bytes = apply(encode, encoder, [data]);
         else {
           const buffer = backingBuffer(data, false);
+          // A File from getFile() of an entry that was removed since: NotFoundError.
+          if (buffer === undefined) ops.checkBacking(data);
           bytes = buffer === undefined
             ? new Uint8(await apply(blobArrayBuffer, data, []))
             : new Uint8(byteView(data, buffer));

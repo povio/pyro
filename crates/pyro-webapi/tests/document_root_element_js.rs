@@ -143,7 +143,7 @@ fn xhtml_template_contents_are_reachable_through_content() {
              [t instanceof HTMLTemplateElement, t.childElementCount, t.content.firstChild.localName, t.content.ownerDocument !== x, \
               t.innerHTML, t.outerHTML].join('|')"
         ),
-        "true|0|test|true|<test></test>|<template xmlns=\"http://www.w3.org/1999/xhtml\"><test></test></template>"
+        "true|0|test|true|<test xmlns=\"http://www.w3.org/1999/xhtml\"></test>|<template xmlns=\"http://www.w3.org/1999/xhtml\"><test></test></template>"
     );
     assert_eq!(
         eval(
@@ -304,6 +304,20 @@ fn view_transition_document_element_shares_document_scope() {
         const root = document.documentElement, second = root.startViewTransition();
         [document.activeViewTransition === second, root.activeViewTransition === second, second.transitionRoot === root].join()"#), "true,true,true");
     assert_eq!(eval(&environment.main, "error"), "AbortError");
+}
+
+#[test]
+fn view_transition_active_pseudo_classes_follow_the_transition_and_its_types() {
+    let environment = env("<!doctype html><html><body></body></html>");
+    eval(&environment.main, "globalThis.requestAnimationFrame = () => 1; globalThis.setTimeout = () => 1; globalThis.r = document.documentElement;");
+    let probe = "[r.matches(':active-view-transition'), r.matches(':active-view-transition-type(foo)'), r.matches(':active-view-transition-type(none, Foo)'), r.matches(':active-view-transition-type(bar, foo)'), document.body.matches(':active-view-transition')].join()";
+    assert_eq!(eval(&environment.main, probe), "false,false,false,false,false");
+    eval(&environment.main, "globalThis.transition = document.startViewTransition({types: ['foo', 'none', '-UA-x']});");
+    // Reserved types are dropped; the match is case-sensitive; only the root matches.
+    assert_eq!(eval(&environment.main, probe), "true,true,false,true,false");
+    assert_eq!(eval(&environment.main, "transition.types.delete('foo'); transition.types.add('Foo'); [r.matches(':active-view-transition-type(foo)'), r.matches(':active-view-transition-type(Foo)')].join()"), "false,true");
+    assert_eq!(eval(&environment.main, "const bad = (s) => { try { r.matches(s); return 'ok'; } catch (e) { return e.name; } }; [':active-view-transition-type(a, b)', ':active-view-transition-type()', ':active-view-transition-type(a,)', ':active-view-transition(a)'].map(bad).join()"), "ok,SyntaxError,SyntaxError,SyntaxError");
+    assert_eq!(eval(&environment.main, "transition.skipTransition(); r.matches(':active-view-transition')"), "false");
 }
 
 #[test]

@@ -502,6 +502,15 @@ impl Handle {
         Ok((file.bytes.clone(), file.mtime))
     }
 
+    /// Whether the file this handle names is still in the tree: a `File` from `getFile()` is a view of
+    /// that entry (Chrome fails reading one whose entry was removed), so the reader asks before using
+    /// the bytes it copied.
+    pub(crate) fn file_exists(&self) -> Result<()> {
+        let mut tree = lock(&self.tree);
+        tree.active()?;
+        tree.file_mut(&lock(&self.path)).map(|_| ())
+    }
+
     pub(crate) fn writable(&self, keep: bool, exclusive: bool) -> Result<Lease> {
         let mode = if exclusive { LockMode::Exclusive } else { LockMode::Siloed };
         self.open(mode, Some(keep))

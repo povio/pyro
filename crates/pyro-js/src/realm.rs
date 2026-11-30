@@ -1805,6 +1805,25 @@ impl<'s> Scope<'s> {
         Ok(get.call(None, &[self.rehome_object(object).value()])?.as_object())
     }
 
+    /// Whether `object` is a cross-origin WindowProxy made by [`Scope::cross_origin_window`] in this
+    /// realm. Runs no author script (a Proxy of the helpers' own is only looked up in a WeakMap). When
+    /// the helper cannot answer it says yes: callers use this to REFUSE, so they fail closed.
+    pub fn is_cross_origin_window(&self, object: Object<'_>) -> bool {
+        self.helper_says("isCrossOriginWindow", object)
+    }
+
+    /// Whether `object` is a popup handle the helpers made in this realm (`window.open`'s result),
+    /// whether the popup is still accessible or not: [`Scope::accessible_popup_window`] tells. Fails
+    /// closed like [`Scope::is_cross_origin_window`].
+    pub fn is_popup_window_proxy(&self, object: Object<'_>) -> bool {
+        self.helper_says("isPopupWindowProxy", object)
+    }
+
+    fn helper_says(&self, name: &'static str, object: Object<'_>) -> bool {
+        let Ok(is) = self.realm.cached_helper(self, name) else { return true };
+        is.call(None, &[self.rehome_object(object).value()]).map_or(true, |v| v.to_bool())
+    }
+
     /// Whether this JavaScriptCore runs a module script in HTML's two steps
     /// ([`Scope::load_module_graph`], [`Scope::link_and_evaluate_module`];
     /// patch 0037).
@@ -2237,6 +2256,14 @@ impl<'s> Scope<'s> {
         };
         let proto = unsafe { Value::from_raw(self.ctx, proto.raw) };
         self.make_wrapper::<C>(id, data, key, WrapperProto::Value(proto))
+    }
+
+    /// The intrinsic prototype object of class `C` in this realm (what `C.prototype` was when the
+    /// realm was made; page script cannot change it).
+    pub fn class_prototype<C: JsClass>(&self) -> JsResult<Value<'s>> {
+        let id = self.class_id::<C>()?;
+        populate_class(self, id)?;
+        self.proto(id)
     }
 
     /// Whether [`IdentityKey::OWNED`] wrappers can be made (patched
@@ -3171,6 +3198,7 @@ fn make_context(realm: &Realm) -> JsResult<()> {
         inner.global_target.set(t as sys::JSObjectRef);
     }
     engine.realms.borrow_mut().insert(ctx as usize, Rc::downgrade(inner));
+    engine.note_realm_addresses([ctx as usize, inner.global_object.get() as usize, inner.global_target.get() as usize]);
     // SAFETY: an alias of `inner` that is never dropped (no count of its
     // own); `RealmCore::live` hands it out only until `dispose`.
     let alias = std::mem::ManuallyDrop::new(unsafe { Rc::from_raw(Rc::as_ptr(inner)) });

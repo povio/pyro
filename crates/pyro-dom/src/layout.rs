@@ -878,14 +878,14 @@ impl Layout {
 
     /// pyro: the geometry engine's state of this document's font request for `url`
     /// ([`GeometrySource::font_load`]).
-    pub fn font_load(&self, url: &str) -> Option<crate::geometry::FontLoad> {
-        self.external.as_ref().and_then(|s| s.font_load(url))
+    pub fn font_load(&self, url: &str, crossorigin: Option<&str>, integrity: Option<&str>) -> Option<crate::geometry::FontLoad> {
+        self.external.as_ref().and_then(|s| s.font_load(url, crossorigin, integrity))
     }
 
     /// pyro: the bytes of this document's font at `url` once the geometry engine loaded them
     /// ([`GeometrySource::font_bytes`]).
-    pub fn font_bytes(&self, url: &str) -> Option<std::sync::Arc<Vec<u8>>> {
-        self.external.as_ref().and_then(|s| s.font_bytes(url))
+    pub fn font_bytes(&self, url: &str, crossorigin: Option<&str>, integrity: Option<&str>) -> Option<std::sync::Arc<Vec<u8>>> {
+        self.external.as_ref().and_then(|s| s.font_bytes(url, crossorigin, integrity))
     }
 
     /// pyro: whether web fonts the geometry engine uses are still loading (it starts them
@@ -2417,15 +2417,34 @@ impl Layout {
         }
         let Ok(mut cur) = dom.check(el) else { return (0.0, 0.0) };
         let (mut dx, mut dy) = (0.0, 0.0);
+        // pyro: an absolutely (fixed) positioned box is scrolled only by the scroll containers from
+        // its containing block up: one between them does not move it (CSSOM View
+        // `getBoundingClientRect`; WPT cssom-view `getBoundingClientRect-scroll`, where a fixed
+        // box in a will-change: transform stage is moved by that stage alone).
+        let mut escaping = Some(self.position_of(dom, el)).filter(|p| matches!(p, Position::Absolute | Position::Fixed));
         loop {
             let parent = dom.n(cur).parent;
             if parent == NIL {
                 return (dx, dy);
             }
-            if let Some(&(x, y)) = self.element_scroll.get(&dom.id_of(parent)) {
-                let (kx, ky) = self.scroller_scale(dom, dom.id_of(parent), (x, y));
-                dx += x as f64 * kx;
-                dy += y as f64 * ky;
+            let parent_id = dom.id_of(parent);
+            let held = match escaping {
+                None => true,
+                Some(out_of_flow) => {
+                    let c = self.computed(dom, parent_id);
+                    if out_of_flow == Position::Fixed { c.contains_fixed } else { c.contains_absolute }
+                }
+            };
+            if held {
+                if let Some(&(x, y)) = self.element_scroll.get(&parent_id) {
+                    let (kx, ky) = self.scroller_scale(dom, parent_id, (x, y));
+                    dx += x as f64 * kx;
+                    dy += y as f64 * ky;
+                }
+                if escaping.is_some() {
+                    // (The containing block, itself out of flow: its own is looked for next.)
+                    escaping = Some(self.position_of(dom, parent_id)).filter(|p| matches!(p, Position::Absolute | Position::Fixed));
+                }
             }
             cur = parent;
         }
@@ -2645,10 +2664,16 @@ impl Layout {
             (b.client_width - b.padding[LEFT] - b.padding[RIGHT]).max(0.0),
             (b.client_height - b.padding[TOP] - b.padding[BOTTOM]).max(0.0),
         );
-        let inner = if clip {
-            crate::svg_geometry::clip_client_bounds(dom, &self.style, el, svg, viewport)?
-        } else {
-            crate::svg_geometry::client_bounds(dom, &self.style, el, svg, viewport)?
+        // A `<text>` or `<tspan>` is the union of its characters' glyph cells from the text layout
+        // (the shaped advances: what `getBBox()` reports), not the estimate of the bounds of its string
+        // (CSSOM View; WPT cssom-view `cssom-getBoundingClientRect-003`).
+        let text_box = (!clip && dom.element(el).ok().is_some_and(|e| matches!(&*e.name.local, "text" | "tspan")))
+            .then(|| self.text_cells.as_deref().and_then(|cells| cells.bbox(dom, self, el)))
+            .flatten();
+        let inner = match text_box {
+            Some(rect) => crate::svg_geometry::client_rect_of(dom, &self.style, rect, el, svg, viewport),
+            None if clip => crate::svg_geometry::clip_client_bounds(dom, &self.style, el, svg, viewport)?,
+            None => crate::svg_geometry::client_bounds(dom, &self.style, el, svg, viewport)?,
         };
         Some(Rect {
             x: origin.x + left + inner.x,
@@ -3754,9 +3779,9 @@ impl Layout {
                 out_x || out_y
             });
             if !clipped {
-                let target = if svg_viewport {
-                    // SVG graphics are painted inside the viewport's CSS box and
-                    // have no CSS boxes of their own. Hit them in local user space.
+                // SVG graphics are painted inside the viewport's CSS box and have no CSS boxes of
+                // their own. Hit them in local user space: the viewport's size and the point in it.
+                let svg_probe = svg_viewport.then(|| {
                     let left = b.border[LEFT] + b.padding[LEFT];
                     let top = b.border[TOP] + b.padding[TOP];
                     let viewport = (
@@ -3764,20 +3789,21 @@ impl Layout {
                         b.client_height - b.padding[TOP] - b.padding[BOTTOM],
                     );
                     let text = self.text_cells.as_deref().map(|source| crate::svg_geometry::TextHit { source, layout: self });
-                    crate::svg_geometry::hit_test(dom, &self.style, el, viewport, x - r.x - left, y - r.y - top, text.as_ref())
-                } else {
-                    None
-                };
+                    (viewport, x - r.x - left, y - r.y - top, text)
+                });
+                let target = svg_probe.as_ref().and_then(|(viewport, px, py, text)| {
+                    crate::svg_geometry::hit_test(dom, &self.style, el, *viewport, *px, *py, text.as_ref())
+                });
                 if let Some(list) = all.as_deref_mut() {
-                    // The graphic, its SVG ancestors inside the viewport, then the viewport.
+                    // Every SVG element the point hits, topmost first (a shape under another is listed;
+                    // an SVG ancestor only where its own `pointer-events: bounding-box` hits), then the viewport.
                     let mut chain = Vec::new();
-                    if let Some(graphic) = target {
-                        let mut cur = Some(graphic);
-                        while let Some(n) = cur.filter(|&n| n != el) {
-                            if n == graphic || self.style.is_hit_testable(dom, n) {
+                    if let Some((viewport, px, py, text)) = svg_probe.as_ref().filter(|_| target.is_some()) {
+                        let graphics = crate::svg_geometry::hit_test_all(dom, &self.style, el, *viewport, *px, *py, text.as_ref());
+                        for (i, n) in graphics.into_iter().enumerate() {
+                            if (i == 0 || self.style.is_hit_testable(dom, n)) && !chain.contains(&n) {
                                 chain.push(n);
                             }
-                            cur = dom.parent_element(n).ok().flatten();
                         }
                     }
                     if self_hit || target == Some(el) {
@@ -4561,9 +4587,22 @@ impl Layout {
                 )
             }
         };
+        // pyro: `getComputedStyle` gives a length unzoomed, the layout (the boxes' rects) is in
+        // zoomed px: a `scroll-padding` / `scroll-margin` length scales by the element's zoom
+        // (CSS Viewport `zoom`; Chrome scrolls a `zoom: 2` target to twice the margin; WPT
+        // css-viewport `zoom/scroll-padding`, `zoom/scroll-margin`). A percentage already is a
+        // share of the zoomed scrollport.
+        let zoom_of = |el: NodeId| self.style.stylo_style(dom, el).map_or(1.0, |style| f64::from(style.effective_zoom.value()));
+        let padding_zoom = zoom_of(styled);
         let pad = |side: &str, basis: f64| {
             let v = value(styled, &format!("scroll-padding-{side}"));
-            if v == "auto" { 0.0 } else { px(&v, basis) }
+            if v == "auto" {
+                0.0
+            } else if v.trim().ends_with('%') {
+                px(&v, basis)
+            } else {
+                px(&v, basis) * padding_zoom
+            }
         };
         let (pt, pr, pb, pl) = (pad("top", height), pad("right", width), pad("bottom", height), pad("left", width));
         let mut best: [Option<(f64, SnapBox)>; 2] = [None, None];
@@ -4696,7 +4735,8 @@ impl Layout {
             }
             if element_area {
                 let r = self.bounding_client_rect(dom, id);
-                let margin = |side: &str| px(&value(id, &format!("scroll-margin-{side}")), 0.0);
+                let zoom = zoom_of(id);
+                let margin = |side: &str| px(&value(id, &format!("scroll-margin-{side}")), 0.0) * zoom;
                 let always = dir.is_some() && value(id, "scroll-snap-stop") == "always";
                 push_area((id, None), r, [margin("top"), margin("right"), margin("bottom"), margin("left")], &align, always, own);
             }
@@ -4706,7 +4746,8 @@ impl Layout {
                 let (dx, dy) = if is_scroller { (dx + current.0 as f64, dy + current.1 as f64) } else { (dx, dy) };
                 let (sx, sy) = if b.fixed { (0.0, 0.0) } else { (self.window_scroll.0 as f64, self.window_scroll.1 as f64) };
                 let r = Rect { x: b.x - sx - dx, y: b.y - sy - dy, width: b.width, height: b.height };
-                let margin = |side: &str| px(&self.computed_pseudo_style_value(dom, id, &pseudo, &format!("scroll-margin-{side}")), 0.0);
+                let zoom = zoom_of(id);
+                let margin = |side: &str| px(&self.computed_pseudo_style_value(dom, id, &pseudo, &format!("scroll-margin-{side}")), 0.0) * zoom;
                 let always = dir.is_some() && self.computed_pseudo_style_value(dom, id, &pseudo, "scroll-snap-stop") == "always";
                 push_area((id, Some(if matches!(pseudo, style::selector_parser::PseudoElement::Before) { SNAP_BEFORE } else { SNAP_AFTER })), r, [margin("top"), margin("right"), margin("bottom"), margin("left")], &align, always, own);
             }
@@ -6483,9 +6524,11 @@ impl Layout {
     /// "scroll an element into view" aligns).
     fn scroll_margin_rect(&self, dom: &Dom, el: NodeId) -> Rect {
         let r = self.bounding_client_rect(dom, el);
+        // (`getComputedStyle` gives the length unzoomed; the rect is in zoomed px.)
+        let zoom = self.style.stylo_style(dom, el).map_or(1.0, |style| f64::from(style.effective_zoom.value()));
         let margin = |side: &str| {
             let v = self.style.computed_value(dom, el, &format!("scroll-margin-{side}")).unwrap_or_default();
-            v.trim().trim_end_matches("px").parse::<f64>().unwrap_or(0.0)
+            v.trim().trim_end_matches("px").parse::<f64>().unwrap_or(0.0) * zoom
         };
         let (top, right, bottom, left) = (margin("top"), margin("right"), margin("bottom"), margin("left"));
         if top == 0.0 && right == 0.0 && bottom == 0.0 && left == 0.0 {
@@ -6773,6 +6816,39 @@ impl Layout {
         if name == "content" && pseudo.is_before_or_after() && value == "normal" {
             return "none".into();
         }
+        // pyro: the width and height of a `::before` / `::after` that has a box (a block or inline-block
+        // one) are its used size, as an element's are (CSSOM resolved value: Chromium `50px` for an
+        // `auto`-sized `display: inline-block` pseudo-element; WPT css-conditional
+        // `container-queries/counters-flex-circular` reads it). One that generates no box, or an
+        // inline one, keeps its computed value, where the engine reports no used size.
+        if matches!(&*name, "width" | "height") && !value.ends_with("px") && !self.style.style_overridden() && {
+            use style::values::specified::box_::{DisplayInside, DisplayOutside};
+            let display = style.get_box().display;
+            // (A box of its own: not `display: none` or `contents`, nor a plain inline; and on an element
+            // whose pseudo-elements the engine makes no box for, a replaced element or form control:
+            // WPT css-pseudo `pseudo-replaced-elements`, cssom `getComputedStyle-pseudo`.)
+            !display.is_none()
+                && !display.is_contents()
+                && !(display.outside() == DisplayOutside::Inline && display.inside() == DisplayInside::Flow)
+                && dom.element(el).is_ok_and(|e| {
+                    e.is_html()
+                        && !matches!(
+                            &*e.name.local,
+                            "input" | "textarea" | "select" | "button" | "video" | "audio" | "canvas" | "img" | "object" | "embed"
+                                | "iframe" | "progress" | "meter" | "br" | "hr" | "wbr"
+                        )
+                })
+        } {
+            let key = match pseudo {
+                style::selector_parser::PseudoElement::Before => Some(crate::snapshot::pseudo_render_key(el, 1)),
+                style::selector_parser::PseudoElement::After => Some(crate::snapshot::pseudo_render_key(el, 2)),
+                _ => None,
+            };
+            let used = key.zip(self.synced_geometry_source(dom)).and_then(|(key, source)| source.resolved_style_value(key, &name));
+            if let Some(used) = used.filter(|used| used.ends_with("px")) {
+                return used;
+            }
+        }
         // A view-transition pseudo-element whose size is `auto` (`::view-transition` fills the
         // viewport by its insets) resolves to the used size of its box, like an element's
         // (cssom § resolved value; WPT css-view-transitions `finished-promise-defers-cleanup`).
@@ -7010,7 +7086,9 @@ impl Layout {
                     self.style.computed_value(dom, el, min).is_some_and(|v| !matches!(v.as_str(), "0px" | "auto"))
                         || self.style.computed_value(dom, el, max).is_some_and(|v| v != "none")
                 };
-                if !self.style.style_overridden() && (self.is_flex_item(dom, el) || constrained()) {
+                // (a fallback option may swap or resize it: the renderer's used size)
+                let try_fallbacks = || matches!(self.position_of(dom, el), Position::Absolute | Position::Fixed) && self.has_position_try_fallbacks(dom, el);
+                if !self.style.style_overridden() && (self.is_flex_item(dom, el) || constrained() || try_fallbacks()) {
                     if let Some(used) = self.synced_geometry_source(dom)
                         .and_then(|source| source.resolved_style_value(crate::snapshot::render_key(el), name))
                         .filter(|value| value.ends_with("px"))
@@ -7019,6 +7097,21 @@ impl Layout {
                     }
                 }
                 return px;
+            }
+            // pyro: a box a multi-column container shows in columns has the size of its one box in
+            // the strip (a column wide, its whole block size tall), not the union of its fragments
+            // that the box queries report (Chromium: `getComputedStyle` 300px x 240px, `offsetWidth`
+            // 900 and `getBoundingClientRect` 900x100 for a box of four 60px blocks in three 300px
+            // columns; WPT css-conditional `container-queries/column-spanner-in-container`).
+            if !self.style.style_overridden() {
+                let key = crate::snapshot::render_key(el);
+                if let Some(used) = self.synced_geometry_source(dom)
+                    .filter(|source| source.has_fragmented_boxes() && source.element_fragments(key).is_some_and(|pieces| pieces.len() > 1))
+                    .and_then(|source| source.resolved_style_value(key, name))
+                    .filter(|value| value.ends_with("px"))
+                {
+                    return used;
+                }
             }
             // The used size: content box, or border box under `box-sizing: border-box`.
             let Some(b) = self.layout_box(dom, el) else { return "auto".into() };
@@ -7032,7 +7125,10 @@ impl Layout {
         // pyro: an `auto` or percentage margin of a rendered box resolves to its used value (Blink
         // reports the used margin then; WPT css-flexbox `auto-margins-001`)
         if let (Some(side), Some(value)) = (margin_side(name), declared.as_deref()) {
-            if value == "auto" || value.contains('%') || value.contains('(') {
+            // (and a margin of a box with `position-try-fallbacks`: the option in use may have changed it, WPT
+            // `position-try-004`)
+            if value == "auto" || value.contains('%') || value.contains('(')
+                || (matches!(self.position_of(dom, el), Position::Absolute | Position::Fixed) && self.has_position_try_fallbacks(dom, el)) {
                 // An `auto` margin of a position-area / anchor-center box with a valid anchor is 0.
                 if value == "auto" && matches!(self.position_of(dom, el), Position::Absolute | Position::Fixed) {
                     let zero = self.synced_geometry_source(dom)
@@ -7195,8 +7291,12 @@ impl Layout {
     fn resolved_value(&self, dom: &Dom, el: NodeId, name: &str, value: &str, zoom: f32) -> Option<String> {
         let position = || self.position_of(dom, el);
         match name {
-            "min-width" | "min-height" | "max-width" | "max-height" if value.contains("anchor-size(") => {
-                self.synced_geometry_source(dom)?.resolved_style_value(crate::snapshot::render_key(el),name)
+            // (a box with `position-try-fallbacks` reports the sizes of the option in use: `flip-start` swaps the
+            // `min-*`/`max-*` pairs and an `@position-try` rule may set them)
+            "min-width" | "min-height" | "max-width" | "max-height"
+                if value.contains("anchor-size(")
+                    || (matches!(position(), Position::Absolute | Position::Fixed) && self.has_position_try_fallbacks(dom, el)) => {
+                self.synced_geometry_source(dom)?.resolved_style_value(crate::snapshot::render_key(el),name).filter(|used| !used.is_empty())
             }
             "min-width" | "min-height" if value == "auto" => {
                 // The box's parent: display:contents ancestors generate none.

@@ -5,6 +5,7 @@ mod border_shape;
 mod box_shadow;
 mod clip_path;
 mod form_controls;
+mod gap_decorations;
 mod mask;
 mod multicol;
 mod three_d;
@@ -305,6 +306,8 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         custom_widget_scenes: &'a CustomWidgetSceneMap,
         extras: bool,
     ) -> Self {
+        // pyro (SECURITY): the frames' readability is asked again in each pass.
+        crate::filters::begin_pass(dom);
         let selection_ranges: HashMap<NodeId, (usize, usize)> = if extras {
             dom.get_text_selection_ranges()
                 .into_iter()
@@ -1197,6 +1200,8 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             Some(style) => &style.get_effects().filter.0,
             None => &effects.filter.0,
         };
+        // pyro (SECURITY): no SVG filter reaches a frame the embedder may not read.
+        let filter_list = crate::filters::applicable_filters(self.dom, node.id, filter_list);
 
         // pyro (lane H2): a plane of a 3D rendering context, or a plane drawn through a
         // perspective, is recorded and drawn sorted by depth (`render/three_d.rs`).
@@ -1899,6 +1904,15 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             None,
             None,
         );
+        // pyro: a clipping box (`overflow: clip`) of a container's run of columns, painted whole in
+        // each column it is in, clips its content to that column's range too: what lies above
+        // the column's start belongs to the box's earlier fragment and is not shown (css-break-3
+        // § 5: each fragment of the box clips its own overflow; Chromium; WPT css-break
+        // `overflow-clip-000`).
+        let wrapper_content_clip = wrapper_clip.filter(|_| should_clip);
+        if let Some((_, _, _, transform, rect)) = wrapper_content_clip {
+            scene.push_clip_layer(Fill::NonZero, transform, &rect);
+        }
         if shared_background {
             if content_layer {
                 cx.draw_background_inside_overflow(scene, &own_clip);
@@ -1978,6 +1992,11 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                 // (`render/multicol.rs`).
                 if paints_own_box {
                     cx.draw_column_rules(scene, child_clip_rect);
+                    // pyro: and a flex or grid container its gap decorations, the same way
+                    // (`render/gap_decorations.rs`).
+                    if !hidden {
+                        cx.draw_gap_rules(scene, child_clip_rect);
+                    }
                 }
                 if !cx.draw_columns(scene, content_position, child_clip_rect) {
                     // pyro: floats among the paint children: in the phases of CSS 2.1 Appendix E.
@@ -2017,6 +2036,9 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         }
         if !node.is_root_element() && let Some(root) = self.dom.transition_paint.as_deref().and_then(|state| state.roots.get(&node.id)) {
             self.render_element(scene, *root, cx.transform, child_clip_rect);
+        }
+        if wrapper_content_clip.is_some() {
+            scene.pop_layer();
         }
         self.layer_manager.maybe_pop_layer(scene, content_layer);
         self.clip_escapes_of.set(outer_escapes);
@@ -2321,7 +2343,8 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                 return None;
             }
             let opacity = style.get_effects().opacity;
-            let filter = convert_filters(&style.get_effects().filter.0, self.scale, &style.clone_color(), self.dom).map(Arc::new);
+            let filters = crate::filters::applicable_filters(self.dom, span_id, &style.get_effects().filter.0);
+            let filter = convert_filters(filters, self.scale, &style.clone_color(), self.dom).map(Arc::new);
             Some((opacity, filter))
         });
         if let Some((opacity, filter)) = effect.clone() {
@@ -6554,8 +6577,8 @@ impl ElementCx<'_, '_> {
             let owned = clip_path::owned_hoisted(self.context.dom.as_ref(), child_id);
             let style = child.primary_styles().unwrap();
             let opacity = style.get_effects().opacity;
-            let filter = convert_filters(&style.get_effects().filter.0, self.scale, &style.clone_color(), self.context.dom)
-                .map(Arc::new);
+            let filters = crate::filters::applicable_filters(self.context.dom, child_id, &style.get_effects().filter.0);
+            let filter = convert_filters(filters, self.scale, &style.clone_color(), self.context.dom).map(Arc::new);
             drop(style);
             let viewport = Rect::new(0.0, 0.0, self.context.width as f64, self.context.height as f64);
             let grouped = opacity < 1.0 || filter.is_some();
@@ -7159,6 +7182,10 @@ impl ElementCx<'_, '_> {
             if self.multicol_skips(hoisted_child.node_id) {
                 continue;
             }
+            // pyro: a box hoisted out of one that `position-visibility` hides is hidden with it.
+            if self.node.tree()[hoisted_child.node_id].hidden_by_anchor_in_ancestry() {
+                continue;
+            }
             let position = hoisted_child.position(self.node.tree(), self.node.id);
             // pyro: moved with a sticky inline containing block (not memoised: it changes on scroll).
             let sticky = self.node.tree()[hoisted_child.node_id].inline_sticky_containing_block_offset();
@@ -7516,7 +7543,23 @@ impl ElementCx<'_, '_> {
         // `inline_svg_at_viewport`; WPT css-transforms `transform-percent-010`)
         // pyro: and one with selected text, serialized again with its `::selection` paint
         // (`inline_svg_with_selection`; WPT css-pseudo `svg-text-selection-*`).
-        let with_selection = match self.context.draw_text_context.borrow().runs.is_none() && !privacy_inline {
+        // pyro (SECURITY): a `<foreignObject>` holding a frame the embedder may not read is drawn
+        // from a source without any SVG filter (a usvg group filter, not a CSS box's: see
+        // `filters::svg_holds_unreadable_frame`) that would read the frame's pixels. Chromium draws
+        // such a frame sharp. Asked at each paint (the frame may navigate); the source is kept
+        // like the viewport one, until the `<svg>` is built again.
+        let holds_frame = !privacy_inline && crate::filters::svg_holds_unreadable_frame(self.context.dom, self.node.id);
+        let unfiltered = if holds_frame {
+            self.context.dom.as_ref().inline_svg_unfiltered(self.node.id, width / units, height / units)
+        } else {
+            None
+        };
+        // Fail closed: when the source without filters cannot be made (it does not parse, the raster
+        // budget has no room), the filtered one is not drawn in its place.
+        if holds_frame && unfiltered.is_none() {
+            return;
+        }
+        let with_selection = match unfiltered.is_none() && self.context.draw_text_context.borrow().runs.is_none() && !privacy_inline {
             true => self.context.dom.as_ref().inline_svg_with_selection(self.node.id, width / units, height / units),
             false => None,
         };
@@ -7526,6 +7569,8 @@ impl ElementCx<'_, '_> {
                 Some(svg) => Some(svg),
                 None => return,
             }
+        } else if unfiltered.is_some() {
+            unfiltered
         } else if with_selection.is_some() {
             with_selection
         } else if svg.viewport_dependent {
@@ -7534,6 +7579,13 @@ impl ElementCx<'_, '_> {
             None
         };
         let svg = at_viewport.as_deref().unwrap_or(svg);
+        // pyro: a zero-size `viewBox` disables the rendering of an SVG image, as it does in a
+        // background or a border image (SVG 2 coords.html#ViewBoxAttribute; WPT svg
+        // `viewBox-zero-disables-rendering-contexts`, linking `svgview-viewbox-zero`). An inline
+        // `<svg>` is written without its content by blitz-dom's writer.
+        if self.element.name.local != local_name!("svg") && svg.intrinsic_dimensions.degenerate_view_box {
+            return;
+        }
         let sized = svg.sized(width / units, height / units);
         let svg = sized.as_ref().unwrap_or(svg);
         let svg_size = svg.tree.size();

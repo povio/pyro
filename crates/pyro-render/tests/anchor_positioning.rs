@@ -628,3 +628,58 @@ fn anchor_positioning_fallback_nesting_is_bounded() {
     assert_eq!(parsed.matches("anchor(").count(), 12);
     assert!(DeclarationBlock::parse(&value(100)).is_empty());
 }
+
+/// An anchor of the root's own positioning pass sits below an in-flow `body` with a margin: the first layout
+/// measured it through `body`'s offset, so `anchor()` insets came out a body margin too far (WPT
+/// `at-position-try-cssom`, `anchor-position-top-layer-007`).
+#[test]
+fn root_pass_anchor_ignores_body_margin() {
+    let html = "<!doctype html><style>b,i,u{position:absolute;width:100px;height:100px}i{top:100px;left:0;anchor-name:--a}u{position-anchor:--a;top:anchor(top);left:anchor(right)}</style><body><i></i><u></u></body>";
+    let mut doc = blitz_html::HtmlDocument::from_html(html, blitz_dom::DocumentConfig::default());
+    doc.viewport_mut().window_size = (400, 300);
+    doc.resolve(0.);
+    let target = doc.get_node(doc.query_selector("u").unwrap().unwrap()).unwrap().final_layout();
+    assert_eq!((target.location.x, target.location.y), (100., 100.));
+}
+
+/// `position-area` in a one-track cell aligns the box toward the anchor in physical terms whichever way the
+/// containing block's inline axis runs (WPT `position-area-align-justify-wm-dir`): rtl and sideways-lr/ltr
+/// were mirrored.
+#[test]
+fn position_area_alignment_follows_physical_sides_in_rtl_containers() {
+    for (mode, area, expected) in [
+        ("horizontal-tb;direction:rtl", "start start", (225., 70.)),
+        ("horizontal-tb;direction:rtl", "self-start self-start", (75., 70.)),
+        ("horizontal-tb;direction:ltr", "start start", (75., 70.)),
+        // (vertical containers lay a box out in their own axes: the WPT page covers those)
+        ("horizontal-tb;direction:rtl", "x-start y-start", (225., 70.)),
+    ] {
+        let html = format!("<!doctype html><style>body{{margin:0}}main{{position:relative;width:300px;height:300px;writing-mode:{mode}}}i,b{{position:absolute}}i{{top:100px;left:100px;width:100px;height:100px;anchor-name:--a}}b{{width:10px;height:10px;inset:10px 15px 20px 25px;position-anchor:--a;position-area:{area};writing-mode:horizontal-tb;direction:ltr}}</style><main><i></i><b></b></main>");
+        let mut doc = blitz_html::HtmlDocument::from_html(&html, blitz_dom::DocumentConfig::default());
+        doc.viewport_mut().window_size = (400, 400);
+        doc.resolve(0.);
+        let main = doc.query_selector("main").unwrap().unwrap();
+        let target = doc.query_selector("b").unwrap().unwrap();
+        let _ = main;
+        let layout = doc.get_node(target).unwrap().final_layout();
+        assert_eq!((layout.location.x, layout.location.y), expected, "{mode} {area}");
+    }
+}
+
+/// `getComputedStyle` of a box with `position-try-fallbacks` reports the sizes of the option in use:
+/// `flip-start` swaps width/height and the min/max pairs, `flip-block` leaves them (WPT `try-tactic-sizing`).
+#[test]
+fn try_tactic_sizes_are_those_of_the_option_in_use() {
+    for (tactic, expected) in [
+        ("--pf flip-block", ["30px", "40px", "1px", "2px", "100px", "200px"]),
+        ("--pf flip-start", ["40px", "30px", "2px", "1px", "200px", "100px"]),
+    ] {
+        let html = format!("<!doctype html><style>@position-try --pf{{left:50px;top:50px;min-width:1px;min-height:2px;max-width:100px;max-height:200px}}#cb{{position:absolute;width:400px;height:400px;border:1px solid black}}#t{{position:absolute;left:99999px;width:30px;height:40px;position-try-fallbacks:{tactic}}}</style><div id=cb><div id=t></div></div>");
+        let mut doc = blitz_html::HtmlDocument::from_html(&html, blitz_dom::DocumentConfig::default());
+        doc.viewport_mut().window_size = (800, 600);
+        doc.resolve(0.);
+        let target = doc.query_selector("#t").unwrap().unwrap();
+        let used: Vec<String> = ["width", "height", "min-width", "min-height", "max-width", "max-height"].iter().map(|name| doc.resolved_style_value(target, name)).collect();
+        assert_eq!(used, expected, "{tactic}");
+    }
+}

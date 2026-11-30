@@ -139,6 +139,9 @@ pub struct TextLayout {
     /// pyro: the `<br>`s with `clear`, each with the offset in `text` of its newline: the line
     /// after it starts below the floats it clears (CSS 2.1 § 9.5.2). Set by each build.
     pub br_clears: Vec<(usize, NodeId)>,
+    /// pyro: every `<br>` of the root, each with the offset in `text` of its newline: CSSOM View
+    /// reports a `<br>`'s rect where its line ends (`Geometry::root_inline_items`). Set by each build.
+    pub br_offsets: Vec<(usize, NodeId)>,
 }
 
 /// pyro: where an inline layout run left the lines of its root (see [`TextLayout::final_lines`]).

@@ -697,6 +697,7 @@ initial = "computed::BorderStyle::None.into()"
 struct = "column"
 animation_type = "discrete"
 spec = "https://drafts.csswg.org/css-multicol/#propdef-column-rule-style"
+servo_restyle_damage = "rebuild_box" # pyro: a flex container keeps its lines for its rules (`Node::paints_gap_rules`)
 affects = "paint"
 
 [column-rule-width]
@@ -768,6 +769,7 @@ struct = "column"
 engine = "servo"
 animation_type = "discrete"
 spec = "https://drafts.csswg.org/css-gaps-1/#column-row-rule-style"
+servo_restyle_damage = "rebuild_box" # pyro: a flex container keeps its lines for its rules (`Node::paints_gap_rules`)
 affects = "paint"
 
 [row-rule-width]

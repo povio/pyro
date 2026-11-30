@@ -1099,7 +1099,7 @@ impl ElementCx<'_, '_> {
                         || (!recording
                             && (style.get_effects().opacity < 1.0
                                 || !style.get_effects().backdrop_filter.0.is_empty()
-                                || inline_filter(dom, &style, self.scale).is_some()
+                                || inline_filter(dom, id, &style, self.scale).is_some()
                                 || dom.get_node(id).is_some_and(|node| has_layered_filter(dom, node, &style)))
                             && paints_alone(dom, root, id))
                 })
@@ -1482,7 +1482,7 @@ impl ElementCx<'_, '_> {
             // `t32-opacity-offscreen-multiple-boxes-*`), when nothing else paints in its areas.
             // pyro: and its filter, over its fragments as one group too (WPT filter-effects
             // `effect-reference-on-span`).
-            let filter = alone.then(|| node.primary_styles()).flatten().and_then(|style| inline_filter(dom, &style, self.scale));
+            let filter = alone.then(|| node.primary_styles()).flatten().and_then(|style| inline_filter(dom, node.id, &style, self.scale));
             let areas = path_of(&mut pieces.iter().flatten());
             // pyro: a filter that moves or spreads what it filters, or an SVG filter graph
             // ([`layered_filter`]), as `render_element` paints one (`paint_filter_steps`): its
@@ -1678,10 +1678,12 @@ pub(crate) fn owned_hoisted(dom: &blitz_dom::BaseDocument, id: blitz_dom::NodeId
 /// `None` (left unpainted, as before).
 fn inline_filter(
     dom: &blitz_dom::BaseDocument,
+    id: blitz_dom::NodeId,
     style: &style::properties::ComputedValues,
     scale: f64,
 ) -> Option<std::sync::Arc<anyrender::filters::Filter>> {
-    let list = &style.get_effects().filter.0;
+    // (SECURITY: no SVG filter over a frame the embedder may not read, `filters::applicable_filters`.)
+    let list = crate::filters::applicable_filters(dom, id, &style.get_effects().filter.0);
     if list.is_empty() {
         return None;
     }
@@ -1702,7 +1704,8 @@ fn layered_filter(
     scale: f64,
     size: (f32, f32),
 ) -> Option<Vec<crate::filters::FilterStep>> {
-    let list = &style.get_effects().filter.0;
+    // (SECURITY: no SVG filter over a frame the embedder may not read, `filters::applicable_filters`.)
+    let list = crate::filters::applicable_filters(dom, node.id, &style.get_effects().filter.0);
     if list.is_empty() {
         return None;
     }

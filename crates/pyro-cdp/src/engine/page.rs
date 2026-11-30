@@ -513,6 +513,8 @@ impl EngineHost {
             referrer_policy: None,
             // `Page.navigate`: the client's, nobody's document.
             initiator_origin: None,
+            initiator_document: None,
+            initiator_csp: None,
         };
         let result = if native.parent.is_some() {
             self.thread.browser.navigate_frame(page_id, &frame, opts)

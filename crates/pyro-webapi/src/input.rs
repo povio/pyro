@@ -291,6 +291,10 @@ pub fn focus_element_with_transition(page: &Rc<PageDom>, el: NodeId, token: &Foc
             .unwrap_or_else(|| !page.pointer_modality.get() || takes_typed_text(&dom, el));
         let _ = dom.set_focus_visible(doc, visible);
         let _ = dom.set_focused(doc, Some(el));
+        // `focusVisible: false` also keeps a text field from matching.
+        if FOCUS_VISIBLE_OPTION.with(std::cell::Cell::get) == Some(false) {
+            let _ = dom.set_focus_visible_off(doc, el);
+        }
         // The focusgroup's memory follows focus onto its items.
         if let Some((owner, flags)) = dom.focusgroup_owner_of(el) {
             if flags.memory {
@@ -452,7 +456,10 @@ pub(crate) fn schedule_focus_fixup(page: &Rc<PageDom>) {
 /// Elements that take typed text (text controls, editable content): mouse
 /// focus on them still matches `:focus-visible`, as in Chrome.
 fn takes_typed_text(dom: &Dom, el: NodeId) -> bool {
-    is_text_control(dom, el) || crate::editing::editing_host(dom, el).is_some()
+    // (A range or color input is no text field: a press on it leaves no `:focus-visible` ring, as in
+    // Chrome; WPT css/selectors `focus-visible-003`, `-004`.)
+    (is_text_control(dom, el) && !matches!(dom.input_type(el), Ok(InputType::Range | InputType::Color)))
+        || crate::editing::editing_host(dom, el).is_some()
 }
 
 /// Whether `select` is a listbox (display size above 1) of base appearance (`appearance:
@@ -479,6 +486,9 @@ fn option_base_listbox(layout: &pyro_dom::layout::Layout, dom: &Dom, option: Nod
 /// focusable areas (an enabled one in an enabled select) and the select itself is not (Chromium's
 /// customizable listbox: focus lives on the options).
 fn node_focusable(layout: &pyro_dom::layout::Layout, dom: &Dom, el: NodeId) -> bool {
+    if in_unrendered_svg_container(dom, el) {
+        return false;
+    }
     if dom.is_focusable(el).unwrap_or(false) {
         let select = dom.element(el).is_ok_and(|e| e.is_html() && &*e.name.local == "select");
         return !(select && !dom.has_attribute(el, "tabindex").unwrap_or(false) && is_base_listbox(layout, dom, el));
@@ -486,6 +496,32 @@ fn node_focusable(layout: &pyro_dom::layout::Layout, dom: &Dom, el: NodeId) -> b
     dom.is_connected(el).unwrap_or(false)
         && !dom.is_disabled(el).unwrap_or(true)
         && option_base_listbox(layout, dom, el).is_some_and(|s| !dom.is_disabled(s).unwrap_or(true))
+}
+
+/// Whether `el` is an SVG element that is never rendered where it stands: a `<defs>`, `<symbol>`,
+/// `<clipPath>`, `<mask>`, `<marker>`, `<pattern>`, gradient or `<filter>`, or inside one (their
+/// content only paints through a reference, as a `<use>`'s instance or a paint server). Such an
+/// element has no box, so it is no focusable area whatever its `tabindex` (SVG 2 "Focus"; Chrome).
+/// One namespace test for every element but an SVG one.
+fn in_unrendered_svg_container(dom: &Dom, el: NodeId) -> bool {
+    let svg = |n: NodeId| dom.element(n).is_ok_and(|e| e.name.ns == markup5ever::ns!(svg));
+    if !svg(el) {
+        return false;
+    }
+    let mut cur = Some(el);
+    while let Some(n) = cur {
+        if dom.element(n).is_ok_and(|e| {
+            e.name.ns == markup5ever::ns!(svg)
+                && matches!(
+                    &*e.name.local,
+                    "defs" | "symbol" | "clipPath" | "mask" | "marker" | "pattern" | "linearGradient" | "radialGradient" | "filter"
+                )
+        }) {
+            return true;
+        }
+        cur = dom.parent_element(n).ok().flatten();
+    }
+    false
 }
 
 /// HTML "focusable area": focusable, not inert, and being rendered (not in
@@ -555,8 +591,12 @@ pub fn run_rendering_focus_fixup(page: &Rc<PageDom>) {
         let dom = page.dom.borrow();
         let Some(f) = dom.focused(page.document()).ok().flatten() else { return };
         let area = dom.element(f).is_ok_and(|e| e.is_html() && &*e.name.local == "area");
-        // Not rendered, or inert (`inert` on it or an ancestor, a modal dialog elsewhere): no longer a focusable area.
-        (!area && !page.popover.forced_focus(f) && (!layout.is_visible(&dom, f) || layout.style().is_inert(&dom, f))).then_some(f)
+        // Not rendered, `visibility: hidden` (Chromium's focusable-style check: a style change or a
+        // container query that hides the focused element blurs it; WPT css-conditional
+        // `container-queries/layout-dependent-focus`), or inert (`inert` on it or an ancestor, a
+        // modal dialog elsewhere): no longer a focusable area.
+        let rendered = layout.check_visibility(&dom, f, pyro_dom::style::CheckVisibilityOptions { check_visibility: true, check_opacity: false });
+        (!area && !page.popover.forced_focus(f) && (!rendered || layout.style().is_inert(&dom, f))).then_some(f)
     };
     if let Some(f) = lost {
         blur_element(page, f);
@@ -568,15 +608,28 @@ pub fn blur_element(page: &Rc<PageDom>, el: NodeId) {
     if let Some(owner) = sibling_page_of(page, el) {
         return blur_element(&owner, el);
     }
-    if page.dom.borrow().focused(page.document()).ok().flatten() != Some(el) {
+    if !is_adjusted_focused_element(page, el) {
         return;
     }
     if let Some(token) = request_focus(page, FocusTarget::Blur(el), false) {
         // Owner callbacks may already have changed the active element.
-        if page.dom.borrow().focused(page.document()).ok().flatten() == Some(el) {
+        if is_adjusted_focused_element(page, el) {
             blur_document_with_transition(page, &token);
         }
     }
+}
+
+/// Whether `el` is the document's focused element retargeted against `el`'s own tree: the
+/// focused element itself, or the shadow host whose shadow tree holds it (an element with
+/// `delegatesFocus` is focused through its delegate). HTML "unfocusing steps" run for such a host,
+/// as for the element itself (Chrome `Element::blur`: `AdjustedFocusedElementInTreeScope() == this`).
+fn is_adjusted_focused_element(page: &PageDom, el: NodeId) -> bool {
+    let dom = page.dom.borrow();
+    let Some(focused) = dom.focused(page.document()).ok().flatten() else { return false };
+    if focused == el {
+        return true;
+    }
+    dom.root_node(el, false).ok().is_some_and(|root| dom.retarget_node(focused, root) == Some(el))
 }
 
 /// Runs `f` the way a DOM method called by page script runs: inside a native
@@ -3070,7 +3123,7 @@ fn move_caret_vertically(page: &Rc<PageDom>, el: NodeId, up: bool, extend: bool)
 fn move_caret(page: &Rc<PageDom>, el: NodeId, key: &str, extend: bool) {
     let mut dom = page.dom.borrow_mut();
     let Ok((s, e)) = dom.selection(el) else { return };
-    let len = dom.value(el).map(|v| pyro_dom::dom::utf16_len(&v)).unwrap_or(0);
+    let len = dom.edit_value(el).map(|v| pyro_dom::dom::utf16_len(&v)).unwrap_or(0);
     let caret = match key {
         "ArrowLeft" => {
             if s != e && !extend {
@@ -3538,6 +3591,18 @@ pub(crate) fn mouse_event(
         f.client_y = m.y;
         f.screen_x = m.x;
         f.screen_y = m.y;
+        // Chrome: a click, auxclick, dblclick or contextmenu has whole-number coordinates (the
+        // frame's own space, truncated) though the pointer events before it kept their fractions
+        // (WPT pointerevents/pointerevent_fractional_coordinates.html). Other mouse events stay.
+        if matches!(ty, "click" | "auxclick" | "dblclick" | "contextmenu") {
+            // Snapped to 1/64 px first (Chrome's layout unit): a point mapped back through a
+            // frame's transform lands a rounding error below the whole pixel it came from.
+            let whole = |v: f64| ((v * 64.0).round() / 64.0).floor();
+            f.client_x = whole(f.client_x);
+            f.client_y = whole(f.client_y);
+            f.screen_x = whole(f.screen_x);
+            f.screen_y = whole(f.screen_y);
+        }
         // A physical mouse move or a boundary crossing changes no button.
         // MouseEvent uses 0 here; PointerEvent reserves -1 for this case.
         f.button = match ty {
@@ -4083,7 +4148,7 @@ fn control_selection_drag(page: &Rc<PageDom>, target: NodeId, m: &MouseInput) ->
     // A point past the end of the text resolves to the end of the value (Blink asks whether the
     // selection contains the position under the point): when the selection runs to the end, the
     // blank space after the last line's text, up to the control's edge, is on it.
-    let at_end = end == pyro_dom::dom::utf16_len(&dom.value(target).ok()?);
+    let at_end = end == pyro_dom::dom::utf16_len(&dom.edit_value(target).ok()?);
     let right = layout.client_rect(&dom, target).map_or(f64::MIN, |r| r.x + r.width);
     let rects = layout.value_range_rects(&dom, target, start, end);
     let last = rects.len().saturating_sub(1);

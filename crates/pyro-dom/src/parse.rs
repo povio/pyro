@@ -313,7 +313,13 @@ impl<A: DomAccess> TreeSink for Sink<A> {
                 && d.parser_may_construct(self.doc_owner(d), &name, is) {
                 return Err((name, attrs));
             }
-            Ok(self.new_element(d, name, attrs, template))
+            let created = self.new_element(d, name, attrs, template);
+            if flags.had_duplicate_attributes {
+                if let Some(e) = d.n_mut(created).element_mut() {
+                    e.had_duplicate_attributes = true;
+                }
+            }
+            Ok(created)
         });
         match created {
             Ok(created) => created,
@@ -2010,8 +2016,16 @@ fn parse_fragment_with(
     let body_context = insertion_context && dom.n(ctx).element().is_none_or(|el| {
         el.is_html() && el.name.local == local_name!("html") && !dom.is_xml_document(owner_id)
     });
-    if insertion_context && dom.is_xml_document(owner_id) {
-        return crate::xml::parse_fragment(dom, context, html, body_context);
+    // HTML "fragment parsing algorithm": the XML parser parses the string whenever the CONTEXT
+    // ELEMENT's document is an XML document, for the legacy setters too (`innerHTML`, `outerHTML`,
+    // a shadow root's `innerHTML` with its host as context): an ill-formed string throws
+    // SyntaxError and a prefix resolves through the context's ancestors (Chrome does the same).
+    // The XML path has no sanitizer and leaves every script "already started", so a setter with a
+    // Trusted Types `createParserOptions` filter or `run_scripts` keeps the HTML parser.
+    let xml_context = dom.is_xml_document(owner_id);
+    let xml_setter = mode == FragmentMode::Setter && !scripts && filter.is_none() && dom.n(ctx).element().is_some();
+    if xml_context && (insertion_context || xml_setter) {
+        return crate::xml::parse_fragment(dom, context, registry_source, html, body_context, mode == FragmentMode::Range);
     }
     if !body_context && dom.n(ctx).element().is_none() {
         return Err(DomError::Type("fragment context must be an element"));
@@ -2125,7 +2139,9 @@ pub fn set_inner_html_with(dom: &mut Dom, element: NodeId, html: &str, run_scrip
     };
     let ctx = match &dom.n(i).kind {
         NodeKind::Element(e) => {
-            if parses_as_text(e, html) {
+            // In an XML document the XML parser decides (a string with markup characters or
+            // invalid XML characters is a SyntaxError there), so the HTML shortcut is not taken.
+            if parses_as_text(e, html) && !dom.is_xml_document(dom.id_of(dom.n(i).owner_doc)) {
                 // What the fragment parser would build: one text node with
                 // the string (none for ""), replacing all children.
                 let text = if html.is_empty() {

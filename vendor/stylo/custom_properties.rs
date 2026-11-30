@@ -540,11 +540,14 @@ impl VariableValue {
         if !context.missing_closing_characters.is_empty() {
             // Unescaped backslash at EOF in a quoted string is ignored.
             if css.ends_with("\\")
-                && matches!(
+                && (matches!(
                     context.missing_closing_characters.as_bytes()[0],
                     b'"' | b'\''
-                )
+                ) || context.missing_closing_characters.starts_with('\u{FFFD}'))
             {
+                // (A quoted string ignores the backslash at EOF; in an ident, dimension or url it escapes
+                // nothing and is U+FFFD, which the closing characters hold: css-syntax "consume an escaped
+                // code point".)
                 css.pop();
             }
             css.push_str(&context.missing_closing_characters);

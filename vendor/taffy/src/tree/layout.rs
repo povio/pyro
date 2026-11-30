@@ -878,6 +878,31 @@ impl Layout {
     }
 }
 
+/// pyro: where one flex line lies, for gap decorations (css-gaps-1 §3): its cross-axis extent and its items
+/// in flex order. The extent is in physical coordinates of the cross axis, from the container's border box edge.
+#[cfg(feature = "flexbox")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct FlexLineInfo {
+    /// Where the line starts in the cross axis, in the container's border box
+    pub cross_start: f32,
+    /// The line's cross size
+    pub cross_size: f32,
+    /// The in-flow items of the line
+    pub items: crate::util::sys::Vec<NodeId>,
+}
+
+/// pyro: the lines of a laid-out flex container, for gap decorations (css-gaps-1 §3).
+#[cfg(feature = "flexbox")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct FlexLinesInfo {
+    /// The used `gap` between items in a line (the main axis' gap)
+    pub main_gap: f32,
+    /// The used `gap` between lines (the cross axis' gap)
+    pub cross_gap: f32,
+    /// The lines, in flex order (a wrap-reverse container has its first line last on the screen)
+    pub lines: crate::util::sys::Vec<FlexLineInfo>,
+}
+
 /// The additional information from layout algorithm
 #[derive(Debug, Clone, PartialEq)]
 pub enum DetailedLayoutInfo<S: CheapCloneStr = DefaultCheapStr> {

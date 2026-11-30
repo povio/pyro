@@ -47,6 +47,33 @@ fn parse_color(raw: &str, hashless: bool) -> Option<AbsoluteColor> {
     Some(computed.resolve_to_absolute(&AbsoluteColor::BLACK))
 }
 
+/// [`parse`], and for a system color (`ActiveBorder`, `Canvas`, ...) or `light-dark()`, which
+/// compute only against a device, the default (light) one: the color state's value sanitization
+/// parses them as CSS colors (WPT html/semantics/forms/the-input-element/color.html "System colors
+/// are parsed"). The editing commands keep [`parse`]: they never accepted them.
+fn parse_with_device(raw: &str) -> Option<AbsoluteColor> {
+    if let Some(color) = parse(raw) {
+        return Some(color);
+    }
+    crate::stylo::enable_features();
+    let url = UrlExtraData(Arc::new(url::Url::parse("about:blank").ok()?));
+    let context = style::parser::ParserContext::new(
+        Origin::Author,
+        &url,
+        Some(CssRuleType::Style),
+        style_traits::ParsingMode::DEFAULT,
+        QuirksMode::NoQuirks,
+        Default::default(),
+        None,
+        None,
+        Default::default(),
+    );
+    let device = crate::picture::sizes_device(&crate::media::Viewport::default());
+    let mut parser = cssparser::Parser::new(raw.trim_matches(|c: char| c.is_ascii_whitespace()));
+    let computed = style::values::specified::Color::parse_and_compute(&context, &mut parser, Some(&device)).ok()?;
+    Some(computed.resolve_to_absolute(&AbsoluteColor::BLACK))
+}
+
 pub fn is_fully_transparent(raw: &str) -> bool {
     raw == "rgba(0, 0, 0, 0)" || raw == "transparent" || parse(raw).is_some_and(|color| color.alpha() == Some(0.0))
 }
@@ -99,7 +126,7 @@ fn num(v: f32) -> String {
 /// its gamut and stored in 8 bits per channel. Without `alpha` the color is
 /// opaque and sRGB serializes as `#rrggbb`; otherwise as `color(...)`.
 pub fn sanitize(raw: &str, alpha: bool, p3: bool) -> String {
-    let color = parse(raw).unwrap_or(AbsoluteColor::BLACK);
+    let color = parse_with_device(raw).unwrap_or(AbsoluteColor::BLACK);
     let a = if alpha { (color.alpha().unwrap_or(0.0).clamp(0.0, 1.0) * 255.0).round() / 255.0 } else { 1.0 };
     let suffix = if a < 1.0 { format!(" / {}", num(a)) } else { String::new() };
     if p3 {
@@ -128,6 +155,7 @@ mod tests {
         assert_eq!(sanitize("inherit", false, false), "#000000");
         assert_eq!(sanitize("currentColor", true, false), "color(srgb 0 0 0)");
         assert_eq!(sanitize("crimson", false, false), "#dc143c");
+        assert_ne!(sanitize("ActiveBorder", false, false), "#000000");
         assert_eq!(sanitize("hsl(150deg 100 53.5)", false, false), "#12ff88");
         assert_eq!(sanitize("color(display-p3 .5 0 0)", false, false), "#8c0000");
         assert_eq!(sanitize("transparent", true, false), "color(srgb 0 0 0 / 0)");

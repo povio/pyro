@@ -89,7 +89,7 @@ fn selected(page: &Rc<PageDom>, source: &Source) -> Option<(String, Option<Strin
         if dom.input_type(*c).ok() == Some(pyro_dom::forms::InputType::Password) {
             return None;
         }
-        let units: Vec<u16> = dom.value(*c).ok()?.encode_utf16().collect();
+        let units: Vec<u16> = dom.edit_value(*c).ok()?.encode_utf16().collect();
         let slice = units.get(s as usize..(e as usize).min(units.len()))?;
         return Some((String::from_utf16_lossy(slice), None));
     }

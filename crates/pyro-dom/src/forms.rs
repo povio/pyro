@@ -396,6 +396,24 @@ fn sanitize(ty: InputType, v: &str) -> String {
     }
 }
 
+/// The value of a number input whose raw text is `v`. What is typed is parsed
+/// the way Chrome's number field does, more leniently than the value
+/// sanitization algorithm: a number ending in a lone `.` (`1.`) is the number
+/// before the dot, so it has the value `1` and is not bad input (WPT
+/// html/semantics/forms/the-input-element/number-constraint-validation.html).
+/// `1.e` and other unparsable text still sanitize to the empty string.
+fn typed_number_value(v: &str) -> String {
+    if parse_float(v).is_some() {
+        return v.to_owned();
+    }
+    match v.strip_suffix('.') {
+        Some(whole) if whole.bytes().last().is_some_and(|b| b.is_ascii_digit()) && parse_float(whole).is_some() => {
+            whole.to_owned()
+        }
+        _ => String::new(),
+    }
+}
+
 /// Whether a sign typed into a number input fits where it goes (as Chrome,
 /// which rejects the key otherwise): a `-` at the start, or a sign right
 /// after the exponent's `e`, and never before another sign. Other text is
@@ -980,12 +998,17 @@ impl Dom {
 
     /// HTML radio button state: when `i` is a radio whose checkedness is true
     /// after it joined a group, the other radios of that group are unchecked.
-    fn radio_joined_group(&mut self, i: u32) {
+    ///
+    /// `pending` are radios of the same insertion that have not joined yet:
+    /// they are not in the group as far as this radio is concerned, so the
+    /// later radio of a fragment wins (Chrome inserts and joins them one at a
+    /// time in tree order) instead of the first one unchecking its siblings.
+    fn radio_joined_group(&mut self, i: u32, pending: &[u32]) {
         if !self.is_input(i) || self.input_type_idx(i) != InputType::Radio || !self.checkedness_idx(i) {
             return;
         }
         for other in self.radio_group(i) {
-            if other != i && self.checkedness_idx(other) {
+            if other != i && !pending.contains(&other) && self.checkedness_idx(other) {
                 let oid = self.id_of(other);
                 if let Ok(c) = self.control_state_mut(oid) {
                     c.checked = Some(false);
@@ -1010,9 +1033,9 @@ impl Dom {
                 cur = self.following_in(cur, k);
             }
         }
-        for r in radios {
+        for (k, &r) in radios.iter().enumerate() {
             if connected || self.form_owner_idx(r) != NIL {
-                self.radio_joined_group(r);
+                self.radio_joined_group(r, &radios[k + 1..]);
             }
         }
     }
@@ -1048,7 +1071,7 @@ impl Dom {
             _ => false,
         };
         if join {
-            self.radio_joined_group(i);
+            self.radio_joined_group(i, &[]);
         }
     }
 
@@ -1157,6 +1180,24 @@ impl Dom {
             return self.selected_options_idx(select).contains(&idx);
         }
         self.option_explicit(idx)
+    }
+    /// [`Self::option_selected_idx`] for a walk over many options: the selected options of each
+    /// select are worked out once into `cache`, not once per option (that made rendering a select
+    /// with 100,000 options quadratic: WPT html/select/options-length-too-large.html). The DOM must
+    /// not change while the cache is in use.
+    pub(crate) fn option_selected_cached(
+        &self,
+        idx: u32,
+        cache: &mut rustc_hash::FxHashMap<u32, rustc_hash::FxHashSet<u32>>,
+    ) -> bool {
+        if self.html_local(idx) != Some(&local_name!("option")) {
+            return false;
+        }
+        let select = self.option_select(idx);
+        if select == NIL {
+            return self.option_explicit(idx);
+        }
+        cache.entry(select).or_insert_with(|| self.selected_options_idx(select).into_iter().collect()).contains(&idx)
     }
     fn option_explicit(&self, idx: u32) -> bool {
         let e = self.n(idx).element().unwrap();
@@ -1661,6 +1702,7 @@ impl Dom {
                         Some(v) if ty.has_length_limits() => v.clone(),
                         Some(v) if ty == InputType::Range => self.range_value(i, v),
                         Some(v) if ty == InputType::Color => self.color_value(i, v),
+                        Some(v) if ty == InputType::Number => typed_number_value(v),
                         Some(v) => sanitize(ty, v),
                         None if ty == InputType::Range => {
                             self.range_value(i, e.attr_local(&local_name!("value")).unwrap_or(""))
@@ -1951,14 +1993,22 @@ impl Dom {
 
     /// The text the user edits in a control: its value, except that a
     /// number input keeps what was typed (unparsable text makes its value
-    /// empty: it suffers from bad input).
+    /// empty: it suffers from bad input), and an email or URL field keeps
+    /// the spaces typed around the address (its value is sanitized, what it
+    /// shows is not: WPT the-input-element/email-set-value.html).
     fn edit_text(&self, i: u32) -> DomResult<String> {
-        if self.is_input(i) && self.input_type_idx(i) == InputType::Number {
+        if self.is_input(i) && matches!(self.input_type_idx(i), InputType::Number | InputType::Email | InputType::Url) {
             if let Some(v) = self.n(i).element().and_then(|e| e.control.as_ref()).and_then(|c| c.value.as_ref()) {
                 return Ok(v.clone());
             }
         }
         self.value(self.id_of(i))
+    }
+
+    /// The text a control shows and its selection runs over (see `edit_text`), for the bindings'
+    /// `select()`, copy and caret movement; unlike `value`, not sanitized.
+    pub fn edit_value(&self, id: NodeId) -> DomResult<String> {
+        self.edit_text(self.check(id)?)
     }
 
     fn selection_for_length(&self, id: NodeId, len: u32) -> DomResult<ControlSelection> {
@@ -2223,6 +2273,7 @@ impl Dom {
         }
         let f = self.focused_idx(doc);
         f != NIL
+            && !matches!(&self.n(doc).kind, NodeKind::Document(d) if d.focus_visible_off == f)
             && match self.html_local(f).map(|l| &**l) {
                 Some("textarea") => true,
                 Some("input") => matches!(
@@ -2310,9 +2361,26 @@ impl Dom {
         Ok(())
     }
 
+    /// `focus({focusVisible: false})` focused `el`: it does not match `:focus-visible`, even a
+    /// text field (whose heuristic otherwise says yes). Call after [`Self::set_focused`].
+    pub fn set_focus_visible_off(&mut self, doc: NodeId, el: NodeId) -> DomResult<()> {
+        let d = self.check(doc)?;
+        let e = self.check(el)?;
+        if let NodeKind::Document(dd) = &mut self.n_mut(d).kind {
+            dd.focus_visible_off = e;
+        }
+        self.bump();
+        self.note(crate::dom::Change::Pseudo);
+        Ok(())
+    }
+
     /// Sets whether the focused element matches `:focus-visible`.
     pub fn set_focus_visible(&mut self, doc: NodeId, visible: bool) -> DomResult<()> {
         let d = self.check(doc)?;
+        // A new focusing decision ends an earlier `focusVisible: false`.
+        if let NodeKind::Document(dd) = &mut self.n_mut(d).kind {
+            dd.focus_visible_off = NIL;
+        }
         if self.focus_visible_flag(d) == visible {
             return Ok(());
         }
@@ -2444,6 +2512,8 @@ impl Dom {
         if let NodeKind::Document(dd) = &mut self.n_mut(d).kind {
             dd.focused = new;
             dd.marker_focus = None;
+            // `focusVisible: false` holds for the focus it was given with only.
+            dd.focus_visible_off = NIL;
         }
         // An explicit focus update (focus(), blur(), a click) cancels the `focusreset` the removal
         // of a focused element queued, in every document: the focus was set deliberately since.

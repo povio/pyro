@@ -955,6 +955,12 @@ pub enum AlignmentBaseline {
     #[cfg(feature = "servo")]
     #[css(skip)]
     VerticalAlignTextTop,
+    /// pyro: the deprecated `align=middle | center` of HTML's embedded content and images (HTML
+    /// § 15.4.3, Gecko's `-moz-middle-with-baseline`, Blink's `-webkit-baseline-middle`): the
+    /// box's vertical midpoint on the parent's baseline.
+    #[cfg(feature = "servo")]
+    #[css(skip)]
+    WebkitBaselineMiddle,
 }
 
 #[cfg(feature = "servo")]
@@ -1004,6 +1010,9 @@ impl ToCss for AlignmentBaseline {
             Self::MozMiddleWithBaseline => "-moz-middle-with-baseline",
             #[cfg(feature = "servo")]
             Self::VerticalAlignTextBottom | Self::VerticalAlignMiddle | Self::VerticalAlignTextTop => unreachable!(),
+            // (What Blink's computed style says for it.)
+            #[cfg(feature = "servo")]
+            Self::WebkitBaselineMiddle => "-webkit-baseline-middle",
         })
     }
 }

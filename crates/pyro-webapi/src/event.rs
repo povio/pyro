@@ -63,6 +63,8 @@ pub enum EventInterface {
     /// Made in JS on first use (`crate::editing_globals`): natively an
     /// Event wrapper with ClipboardEvent.prototype.
     ClipboardEvent,
+    /// Gamepad API `GamepadEvent` (constructible only: this browser has no gamepads).
+    GamepadEvent,
 }
 
 /// One touch point (`Touch`): its target and viewport/screen position.
@@ -518,6 +520,7 @@ pub fn wrap_event<'s>(s: &Scope<'s>, core: &EventData) -> JsResult<Object<'s>> {
             s.wrap::<ContentVisibilityAutoStateChangeEvent>(d, Some(key))
         }
         EventInterface::ClipboardEvent => crate::editing_globals::wrap_clipboard_event(s, d, key),
+        EventInterface::GamepadEvent => s.wrap::<GamepadEvent>(d, Some(key)),
     }?;
     define_unforgeables(s, &core.page, wrapper)?;
     if !core.page.realms.borrow().contains_key(&s.realm_id()) {
@@ -839,7 +842,8 @@ fn spherical_to_tilt(altitude: f64, azimuth: f64) -> (f64, f64) {
         x = (azimuth.cos() / tan_altitude).atan();
         y = (azimuth.sin() / tan_altitude).atan();
     }
-    (x.to_degrees().round(), y.to_degrees().round())
+    // `+ 0.0` turns a rounded -0 into +0 (`tiltX` reads 0, not -0).
+    (x.to_degrees().round() + 0.0, y.to_degrees().round() + 0.0)
 }
 
 /// Tilt (degrees) to (altitudeAngle, azimuthAngle) in radians.
@@ -1611,8 +1615,51 @@ fn mouse_offset(e: &EventData) -> (f64, f64) {
     if !layout.is_visible(&dom, el) {
         return (x, y);
     }
+    // CSSOM View: inside an `<svg>`, the position is relative to the outermost `<svg>` (a shape or
+    // text has no CSS box of its own; a `<foreignObject>`'s HTML content begins again; WPT cssom-view
+    // `mouseEvent-offsetXY-svg`).
+    let is_svg = |node| dom.element(node).is_ok_and(|e| e.name.ns == markup5ever::ns!(svg));
+    let mut el = el;
+    if is_svg(el) {
+        while let Some(parent) = dom.parent_element(el).ok().flatten() {
+            if !is_svg(parent) || dom.element(el).is_ok_and(|e| &*e.name.local == "foreignObject") {
+                break;
+            }
+            el = parent;
+        }
+    }
     let rect = layout.bounding_client_rect(&dom, el);
     (x - rect.left() - layout.client_left(&dom, el), y - rect.top() - layout.client_top(&dom, el))
+}
+
+/// Legacy `layerX`/`layerY` (Chrome, Firefox and Safari; UI Events issue 398): the event's position
+/// relative to the top-left corner of the border box of the nearest layer of its target, as that
+/// corner is laid out on the page (after every transform: a scaled or rotated layer's corner is
+/// where it is drawn, and the point is not mapped back into the layer's own space), cut to an
+/// integer. A target in no layer (the root layer: the page, with static, unclipped boxes) reads the
+/// page position. A layer is what paints on its own in Blink: a positioned element, one with a
+/// transform, filter, `contain: paint`, `will-change` of those, `opacity` below 1 or `isolation:
+/// isolate`; measured against headless Chrome (an `overflow` box or a static flex item with a
+/// `z-index` is not one).
+fn mouse_layer(e: &EventData) -> (f64, f64) {
+    let (x, y) = {
+        let f = e.fields.borrow();
+        (f.client_x, f.client_y)
+    };
+    let target = e.state.borrow().target;
+    let layout = e.page.layout();
+    let dom = e.page.dom.borrow();
+    let mut node = target.and_then(|key| dom.key_node(key)).filter(|&node| dom.element(node).is_ok());
+    while let Some(el) = node {
+        let layer = layout.style().computed(&dom, el).is_some_and(|c| c.contains_absolute || c.translucent || c.isolated);
+        if layer {
+            if let Some(quad) = layout.box_quads(&dom, el) {
+                return ((x - quad.border[0]).trunc(), (y - quad.border[1]).trunc());
+            }
+        }
+        node = dom.parent_element(el).ok().flatten();
+    }
+    (x, y)
 }
 
 pub struct MouseEvent;
@@ -1631,6 +1678,8 @@ impl JsClass for MouseEvent {
         // No scrolling offset model beyond the viewport origin: page == client.
         def.getter("pageX", |s, e| Ok(s.number(e.fields.borrow().client_x)));
         def.getter("pageY", |s, e| Ok(s.number(e.fields.borrow().client_y)));
+        def.getter("layerX", |s, e| Ok(s.number(mouse_layer(e).0)));
+        def.getter("layerY", |s, e| Ok(s.number(mouse_layer(e).1)));
         def.getter("offsetX", |s, e| Ok(s.number(mouse_offset(e).0)));
         def.getter("offsetY", |s, e| Ok(s.number(mouse_offset(e).1)));
         def.getter("movementX", |s, e| Ok(s.number(e.fields.borrow().movement_x)));
@@ -1646,7 +1695,7 @@ impl JsClass for MouseEvent {
             target_value(s, &e.page, k)
         });
         def.pure_method("getModifierState", 1, |s, e, a| {
-            let k = dom_string(a.get(0))?;
+            let k = arg_string(&a, 0, "getModifierState")?;
             Ok(s.boolean(modifier_state(&e.fields.borrow(), &k)))
         });
         // https://w3c.github.io/uievents/#idl-mouseevent-initializers
@@ -1853,7 +1902,7 @@ impl JsClass for KeyboardEvent {
         def.getter("altKey", |s, e| Ok(s.boolean(e.fields.borrow().alt_key)));
         def.getter("metaKey", |s, e| Ok(s.boolean(e.fields.borrow().meta_key)));
         def.pure_method("getModifierState", 1, |s, e, a| {
-            let k = dom_string(a.get(0))?;
+            let k = arg_string(&a, 0, "getModifierState")?;
             Ok(s.boolean(modifier_state(&e.fields.borrow(), &k)))
         });
         // https://w3c.github.io/uievents/#idl-keyboardevent-initializers
@@ -1918,6 +1967,35 @@ impl JsClass for InputEvent {
     }
 }
 
+/// Gamepad API `GamepadEvent`: `new GamepadEvent(type, {gamepad})`. Nothing here can make a
+/// `Gamepad` (no device is ever connected and `navigator.getGamepads` does not exist), so the only
+/// `gamepad` a page can supply is null, as `GamepadEventInit.gamepad` is a nullable `Gamepad`; any
+/// other value fails the conversion as Chrome's does ("Failed to convert value to 'Gamepad'").
+pub struct GamepadEvent;
+impl JsClass for GamepadEvent {
+    const NAME: &'static str = "GamepadEvent";
+    type Data = EventData;
+    type Parent = Event;
+    fn define(def: &mut ClassDef<Self>) {
+        def.constructor(1, |s, nt, a| {
+            construct::<GamepadEvent>(s, nt, a, EventInterface::GamepadEvent, fill_gamepad)
+        });
+        def.getter("gamepad", |s, _e| Ok(s.null()));
+    }
+}
+
+fn fill_gamepad<'s>(_: &Scope<'s>, _: &mut EventFields, init: Option<Object<'s>>) -> JsResult<()> {
+    if let Some(o) = init {
+        if !o.get_atom("gamepad")?.is_nullish() {
+            return Err(JsError::Type(
+                "Failed to construct 'GamepadEvent': Failed to read the 'gamepad' property from 'GamepadEventInit': Failed to convert value to 'Gamepad'."
+                    .into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub struct CompositionEvent;
 impl JsClass for CompositionEvent {
     const NAME: &'static str = "CompositionEvent";
@@ -1928,6 +2006,23 @@ impl JsClass for CompositionEvent {
             construct::<CompositionEvent>(s, nt, a, EventInterface::CompositionEvent, fill_input)
         });
         def.getter("data", |s, e| Ok(s.string(e.fields.borrow().data.as_deref().unwrap_or(""))));
+        // https://w3c.github.io/uievents/#idl-compositionevent-initializers
+        def.method("initCompositionEvent", 1, |s, e, a| {
+            let ty = arg_string(&a, 0, "CompositionEvent.initCompositionEvent")?;
+            if e.state.borrow().dispatching {
+                return Ok(s.undefined());
+            }
+            init_event_state(e, &ty, a.get(1).to_bool(), a.get(2).to_bool());
+            let view = view_value(s, a.get(3))?;
+            let data = if a.get(4).is_undefined() { String::new() } else { dom_string(a.get(4))? };
+            let mut f = e.fields.borrow_mut();
+            f.view = view;
+            f.detail = 0.0;
+            f.data = Some(data);
+            drop(f);
+            e.refresh_wrappers();
+            Ok(s.undefined())
+        });
     }
 }
 
@@ -2666,6 +2761,7 @@ pub(crate) fn register(engine: &pyro_js::Engine) {
     engine.register::<KeyboardEvent>();
     engine.register::<InputEvent>();
     engine.register::<CompositionEvent>();
+    engine.register::<GamepadEvent>();
     engine.register::<TextEvent>();
     engine.register::<BeforeUnloadEvent>();
     engine.register::<DeviceMotionEvent>();

@@ -59,12 +59,14 @@ fn a_self_closing_svg_script_yields_at_once() {
 }
 
 #[test]
-fn an_svg_script_source_is_href_then_xlink_href_and_it_is_never_async() {
+fn an_svg_script_source_is_href_then_xlink_href_and_it_honours_only_async() {
     let src = |html: &str| {
         let (dom, _, mut p) = parser();
         let ParseStep::Script(script) = p.feed(html) else { panic!("no script: {html}") };
         let info = dom.borrow().script_info(script).unwrap();
-        assert!(!info.async_ && !info.defer && !info.nomodule, "{html}");
+        // `async` is honoured (SVG 2 uses HTML's prepare steps); `defer` and `nomodule` are not.
+        assert_eq!(info.async_, html.contains("async"), "{html}");
+        assert!(!info.defer && !info.nomodule, "{html}");
         info.src
     };
     assert_eq!(src("<svg><script href=a.js xlink:href=b.js async defer></script>").as_deref(), Some("a.js"));

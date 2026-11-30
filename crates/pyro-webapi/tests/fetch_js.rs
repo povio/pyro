@@ -1171,3 +1171,62 @@ fn xhr_sends_the_document_referrer() {
     assert_eq!(header(&recorded(&server, "?xhr").1, "referer"), Some(server.url.as_str()));
     let _ = server.release.send(());
 }
+
+/// The names of a script's request headers go out as it spelled them, the first spelling of a name winning
+/// (fetch/api/basic/request-headers-case, xhr/setrequestheader-case-insensitive); the client's own stay Title-Case.
+#[test]
+fn request_header_names_keep_the_authors_spelling() {
+    let server = Server::new();
+    let env = Env::new(&server.url);
+    let wire = |path: &str| -> Vec<String> { recorded(&server, path).1.lines().map(str::to_owned).collect() };
+    env.eval("globalThis.result='pending'; fetch('/json?a',{headers:[['THIS-is-A-test',1],['THIS-IS-A-TEST',2],['x-lower','l']]}).then(()=>result='done')");
+    env.until("result==='done'");
+    let lines = wire("?a");
+    assert!(lines.contains(&"THIS-is-A-test: 1, 2".to_owned()), "{lines:?}");
+    assert!(lines.contains(&"x-lower: l".to_owned()), "{lines:?}");
+    assert!(lines.iter().any(|l| l.starts_with("User-Agent: ")), "{lines:?}");
+    // A Request keeps what its record init and its own headers were given: `Request.headers` appends, set()
+    // keeping the first spelling of a name, delete() forgetting it; clone() and new Request(request) copy it.
+    env.eval(
+        "result='pending'; const q=new Request('/json?b',{headers:{'X-Req':'1'}}); q.headers.append('X-Late','2'); q.headers.set('x-late','3');
+         q.headers.append('X-Gone','1'); q.headers.delete('x-gone'); q.headers.append('x-GONE','4');
+         fetch(new Request(q.clone())).then(()=>result='done')",
+    );
+    env.until("result==='done'");
+    let lines = wire("?b");
+    for expected in ["X-Req: 1", "X-Late: 3", "x-GONE: 4"] {
+        assert!(lines.contains(&expected.to_owned()), "{expected}: {lines:?}");
+    }
+    // A Headers object read as an init (iteration gives lowercase names) loses the spelling, as in Chrome 158:
+    // new Headers(...), a Headers given to fetch() or to Request, and a Request used as the init of fetch().
+    // PRODUCT at fault before: the first version of this test pinned `X-Kept: 2` for these.
+    env.eval(
+        "result='pending'; const h=new Headers([['X-Kept','1']]); h.set('x-kept','2'); h.append('X-App','3');
+         const r2=new Request('/json?x',{headers:{'X-RI':'1'}});
+         Promise.all([fetch('/json?c1',{headers:h}), fetch('/json?c2',{headers:new Headers({'X-Obj':'1'})}),
+           fetch(new Request('/json?c3',{headers:h})), fetch('/json?c4',r2), fetch('/json?c5',{headers:r2.headers})]).then(()=>result='done')",
+    );
+    env.until("result==='done'");
+    let (c1, c2, c3, c4, c5) = (wire("?c1"), wire("?c2"), wire("?c3"), wire("?c4"), wire("?c5"));
+    assert!(c1.contains(&"x-kept: 2".to_owned()) && c1.contains(&"x-app: 3".to_owned()), "{c1:?}");
+    assert!(c2.contains(&"x-obj: 1".to_owned()), "{c2:?}");
+    assert!(c3.contains(&"x-kept: 2".to_owned()) && c3.contains(&"x-app: 3".to_owned()), "{c3:?}");
+    assert!(c4.contains(&"x-ri: 1".to_owned()), "{c4:?}");
+    assert!(c5.contains(&"x-ri: 1".to_owned()), "{c5:?}");
+    // XHR: the first setRequestHeader() of a name gives its spelling.
+    env.eval("result='pending'; const x=new XMLHttpRequest(); x.open('GET','/json?xhrcase'); x.setRequestHeader('x-test','t1'); x.setRequestHeader('X-TEST','t2'); x.setRequestHeader('content-TYPE','x/x'); x.onloadend=()=>result='done'; x.send()");
+    env.until("result==='done'");
+    let lines = wire("?xhrcase");
+    assert!(lines.contains(&"x-test: t1, t2".to_owned()), "{lines:?}");
+    assert!(lines.contains(&"content-TYPE: x/x".to_owned()), "{lines:?}");
+    // Values with NUL, CR and LF still throw at the API, before anything is sent.
+    assert_eq!(
+        env.eval("const bad=[]; for (const v of ['a\\0b','a\\nb','a\\rb']) { try { const q=new XMLHttpRequest(); q.open('GET','/x'); q.setRequestHeader('x-v',v); bad.push('sent') } catch(e) { bad.push(e.name) } } bad.join()"),
+        "SyntaxError,SyntaxError,SyntaxError"
+    );
+    env.eval("result='pending'; Promise.all(['a\\0b','a\\nb','a\\rb'].map(v => fetch('/json?bad',{headers:{'x-v':v}}).then(()=>'sent',e=>e.name))).then(r=>result=r.join())");
+    env.until("result!=='pending'");
+    assert_eq!(env.eval("result"), "TypeError,TypeError,TypeError");
+    assert!(!server.requests.lock().unwrap().iter().any(|(first, _, _)| first.contains("?bad")));
+    let _ = server.release.send(());
+}

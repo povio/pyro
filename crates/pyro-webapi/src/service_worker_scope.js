@@ -19,7 +19,9 @@
 //   value) starts; preloadDone(id, response) / preloadFailed(id, message) are called back
 //   hasFetchHandler(): whether the global has a `fetch` listener (addRoutes needs one for some sources)
 //   done(kind, ok): the install or activate event's lifetime promises settled.
-// `info`: {scope, scriptURL, registrationId, versionId, updateViaCache}.
+// `info`: {scope, scriptURL, registrationId, versionId, updateViaCache, registration (the registration's
+// snapshot JSON when the version started)}. postToVersion(versionId, message, options): another version
+// of the registration, through the browser thread.
 (function (native, info) {
   'use strict';
   const token = Symbol('pyro');
@@ -395,13 +397,16 @@
     get scriptURL() { return workerData.get(this).scriptURL; }
     get state() { return workerData.get(this).state; }
     postMessage(message, options) {
-      if (!workerData.has(this)) throw new TypeErrorC('Illegal invocation');
+      const d = workerData.get(this);
+      if (d === undefined) throw new TypeErrorC('Illegal invocation');
       if (arguments.length === 0) throw new TypeErrorC("ServiceWorker.postMessage requires a message.");
-      native.postToSelf(message, options);
+      if (d.id === info.versionId) native.postToSelf(message, options);
+      // Another version of this registration, through the browser thread; a redundant one is gone.
+      else if (d.state !== 'redundant') native.postToVersion(d.id, message, options);
     }
   }
   tag(ServiceWorker, 'ServiceWorker');
-  const me = new ServiceWorker(token, { scriptURL: info.scriptURL, state: 'parsed' });
+  const me = new ServiceWorker(token, { id: info.versionId, scriptURL: info.scriptURL, state: 'parsed' });
 
   const managers = new WeakMap();
   class ServiceWorkerRegistration extends EventTargetC {
@@ -428,6 +433,58 @@
   tag(ServiceWorkerRegistration, 'ServiceWorkerRegistration');
   const registration = new ServiceWorkerRegistration(token);
   const slots = { installing: null, waiting: null, active: null };
+  const dispatchEventC = EventTargetC.prototype.dispatchEvent;
+  // The ServiceWorker objects of this realm by version id (this worker's own is `me`): the slots of
+  // `registration` and the `source` of a message from another version.
+  const versions = new Map([[info.versionId, me]]);
+  const versionOf = (v) => {
+    if (v === null || v === undefined) return null;
+    let worker = versions.get(v.id);
+    if (worker === undefined) {
+      worker = new ServiceWorker(token, { id: v.id, scriptURL: v.scriptURL, state: v.state });
+      versions.set(v.id, worker);
+    }
+    return worker;
+  };
+  // The browser thread's snapshot of the registration (Registration::json): installing, waiting and
+  // active are what `registration` shows, the workers whose state moved fire `statechange` (after
+  // every slot is in place), and `updatefound` follows when a worker started installing. The
+  // worker's own first state change (parsed -> installing) is silent: nothing can listen yet, as
+  // a page's new ServiceWorker object has none.
+  let snapshotSeq = -1;
+  function registrationState(json, updateFound) {
+    const r = parse(json);
+    if (r.seq < snapshotSeq) return;
+    snapshotSeq = r.seq;
+    const moved = [];
+    const present = new Set();
+    for (const slot of ['installing', 'waiting', 'active']) {
+      const v = r[slot];
+      const worker = versionOf(v);
+      slots[slot] = worker;
+      if (worker === null) continue;
+      present.add(worker);
+      const d = workerData.get(worker);
+      if (d.state !== v.state) {
+        const was = d.state;
+        d.state = v.state;
+        if (was !== 'parsed') moved.push(worker);
+      }
+    }
+    // A version no slot holds any more (replaced, or failed to install) is redundant.
+    for (const [id, worker] of versions) {
+      if (worker === me || present.has(worker)) continue;
+      const d = workerData.get(worker);
+      if (d.state !== 'redundant') {
+        d.state = 'redundant';
+        moved.push(worker);
+      }
+      versions.delete(id);
+    }
+    for (const worker of moved) dispatchEventC.call(worker, new EventC('statechange'));
+    if (updateFound) dispatchEventC.call(registration, new EventC('updatefound'));
+  }
+  registrationState(info.registration, false);
   // `registration.navigationPreload`: the registration's state lives on the browser thread
   // (queries), as the page's manager reaches it.
   const preloadOp = (manager, op, value) => {
@@ -458,15 +515,6 @@
   }
   tag(NavigationPreloadManager, 'NavigationPreloadManager');
   const navigationPreload = new NavigationPreloadManager(token);
-
-  // This worker's state, as the browser thread moves it.
-  function state(value) {
-    workerData.get(me).state = value;
-    slots.installing = value === 'installing' ? me : null;
-    slots.waiting = value === 'installed' ? me : null;
-    slots.active = value === 'activating' || value === 'activated' ? me : slots.active === me ? null : slots.active;
-    if (value === 'redundant') slots.active = null;
-  }
 
   // -- Dispatch -------------------------------------------------------------------
   // An event's dispatch flag stays set until the microtask checkpoint after its listeners ran
@@ -501,7 +549,6 @@
   };
 
   function lifecycle(kind) {
-    state(kind === 'install' ? 'installing' : 'activating');
     const d = dispatch(kind === 'install' ? new InstallEvent(kind) : new ExtendableEvent(kind));
     settled(d).then(() => native.done(kind, true), () => native.done(kind, kind === 'activate'));
   }
@@ -709,18 +756,21 @@
     extendData.get(d.event).after = () => decide(job, d);
   }
 
+  // null: this worker itself; {worker}: another version of the registration; else a client.
+  const sourceOf = (source) => (source === null ? me : source.worker !== undefined ? versionOf(source.worker) : client(source));
+
   function dispatchMessage(data, ports, source, origin, originKey) {
     const event = new ExtendableMessageEvent('message', {
       data,
       origin,
       ports: ports || [],
-      source: source === null ? me : client(source),
+      source: sourceOf(source),
     });
     dispatch(event, true, originKey);
   }
 
   function dispatchMessageError(source, origin, originKey) {
-    const event = new ExtendableMessageEvent('messageerror', { origin, source: source === null ? me : client(source) });
+    const event = new ExtendableMessageEvent('messageerror', { origin, source: sourceOf(source) });
     dispatch(event, true, originKey);
   }
 
@@ -743,7 +793,7 @@
     registration,
     serviceWorker: me,
     skipWaiting: () => query('skipWaiting').then(() => undefined),
-    state,
+    registrationState,
     install: () => lifecycle('install'),
     activate: () => lifecycle('activate'),
     dispatchFetch,

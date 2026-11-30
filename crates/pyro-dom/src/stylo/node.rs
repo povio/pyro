@@ -508,6 +508,13 @@ impl<'a, C: CxSource<'a>> selectors::Element for SNode<'a, C> {
             N::Modal => self.matches(PseudoClass::Modal) || self.cx().dom.is_fullscreen_idx(self.i()),
             N::MozTopmostModal => self.cx().dom.is_dialog_in_top_layer_idx(self.i()),
             N::PyroActiveViewTransitionScope => self.cx().dom.view_transition_scope_idx(self.i()).is_some(),
+            N::ActiveViewTransition => self.cx().dom.view_transition_active_idx(self.i()).is_some(),
+            // Case-sensitive, as the types are (WPT view-transition-types-matches-case-sensitive).
+            N::ActiveViewTransitionType(wanted) => self
+                .cx()
+                .dom
+                .view_transition_active_idx(self.i())
+                .is_some_and(|types| wanted.iter().any(|w| types.iter().any(|t| **t == *w.0))),
             N::PopoverOpen => self.cx().popovers.contains(&self.i()) || self.matches(PseudoClass::PopoverOpen),
             N::InterestSource => self.matches(PseudoClass::InterestSource),
             N::InterestTarget => self.matches(PseudoClass::InterestTarget),
@@ -703,6 +710,9 @@ impl<'a, C: CxSource<'a>> TElement for SNode<'a, C> {
         }
         if self.cx().dom.view_transition_scope_idx(self.i()).is_some() {
             s |= ElementState::ACTIVE_VIEW_TRANSITION;
+        }
+        if self.cx().dom.view_transition_active_idx(self.i()).is_some() {
+            s |= style::selector_parser::ACTIVE_VIEW_TRANSITION_ROOT;
         }
         // Fullscreen: `:fullscreen`, and `:modal` too.
         if self.cx().dom.is_fullscreen_idx(self.i()) {

@@ -704,6 +704,9 @@ impl Io {
             .uri(path)
             .body(Empty::new())
             .map_err(|_| "Invalid URL".to_owned())?;
+        if crate::client::has_line_break(&headers) {
+            return Err("Error during WebSocket handshake: Invalid header value".into());
+        }
         *request.headers_mut() = headers.clone();
         let response = sender.send_request(request).await.map_err(|e| {
             if e.is_incomplete_message() || e.is_closed() {

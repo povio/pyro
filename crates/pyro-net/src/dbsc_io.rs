@@ -352,7 +352,7 @@ impl Io {
         headers.insert(header::ACCEPT, HeaderValue::from_static("application/json"));
         headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("identity"));
         let work = async {
-            let resp = self.send(Method::GET, &url, headers, None).await.ok()?;
+            let resp = self.send(Method::GET, &url, headers, &[], None).await.ok()?;
             if resp.status() != StatusCode::OK {
                 return None;
             }
@@ -475,7 +475,7 @@ impl Io {
             headers.insert(dbsc::SECURE_SESSION_RESPONSE, HeaderValue::from_str(proof).ok()?);
         }
         let work = async {
-            let resp = self.send(Method::POST, url, headers, None).await.ok()?;
+            let resp = self.send(Method::POST, url, headers, &[], None).await.ok()?;
             let status = resp.status();
             let resp_headers = own_headers(resp.headers());
             // The answer's cookies count whatever its status: a 403 can set cookies too.

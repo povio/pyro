@@ -138,6 +138,9 @@ pub struct PageDom {
     /// The `Connection-Allowlist` headers of the document shown, with the document they belong
     /// to (another document has none: [`PageDom::connection_allowlist`]).
     connection_allowlist: RefCell<Option<(NodeId, std::sync::Arc<pyro_net::connection_allowlist::ConnectionPolicy>)>>,
+    /// The `Integrity-Policy` headers of the document shown, with the document they belong to
+    /// ([`PageDom::integrity_policy`]).
+    integrity_policy: RefCell<Option<(NodeId, std::sync::Arc<crate::integrity_policy::IntegrityPolicy>)>>,
     /// Schemeful site of this environment's top-level document at creation.
     cookie_partition_key: RefCell<Option<String>>,
     cookie_site_context: Cell<pyro_net::cookies::SiteContext>,
@@ -178,6 +181,9 @@ pub struct PageDom {
     /// outbound view transition: the document's `pagereveal` takes it
     /// (`view_transition::start_inbound`).
     pub(crate) inbound_transition: Cell<Option<crate::view_transition::Outbound>>,
+    /// How many windows that keep their opener this document's script has opened (`window.open` with
+    /// a popup ticket): a prerender activation compares it before and after `pageswap`'s listeners.
+    kept_opener_popups: Cell<u32>,
     pub(crate) selectors: RefCell<SelectorCache>,
     /// Attribute and tag names by JavaScript string identity (see `names`).
     pub(crate) names: crate::names::NameTable,
@@ -287,6 +293,10 @@ pub struct PageDom {
     /// Each realm's installer of `isTrusted`, a [LegacyUnforgeable] accessor:
     /// an own property of every event (`event::define_unforgeables`).
     pub(crate) event_unforgeables: RefCell<FxHashMap<RealmId, Persistent>>,
+    /// Each realm's property descriptor of `Document.location`, a
+    /// [LegacyUnforgeable] accessor: one getter and setter per realm, an own
+    /// property of every document (`node::define_document_unforgeables`).
+    pub(crate) document_unforgeables: RefCell<FxHashMap<RealmId, Persistent>>,
     /// CSS animation and transition event timelines.
     pub(crate) animation_events: crate::animation_events::State,
     pub net: RefCell<Option<pyro_net::NetClient>>,
@@ -914,6 +924,11 @@ pub trait PageHooks {
     fn frame_detached(&self) -> bool {
         false
     }
+    /// A dedicated or shared worker's global whose "closing" flag is set (`close()` ran in it, or the owner
+    /// terminated it): the document-less counterpart of `frame_detached` for what must stop once it is set.
+    fn worker_closing(&self) -> bool {
+        false
+    }
     /// HTML "activation notification": the documents an activation of this one activates too,
     /// besides itself: its ancestors' and its same-origin descendants' (in the frame tree).
     fn activation_peers(&self) -> Vec<Rc<PageDom>> {
@@ -1264,6 +1279,7 @@ impl PageDom {
             opaque_origin: Cell::new(false),
             csp_precursor_origin: RefCell::new(None),
             connection_allowlist: RefCell::new(None),
+            integrity_policy: RefCell::new(None),
             cookie_site_context: Cell::new(if cookie_partition_key.is_some() {
                 pyro_net::cookies::SiteContext::SameSite
             } else {
@@ -1285,6 +1301,7 @@ impl PageDom {
             js_profiling: Cell::new(false),
             revealed: Cell::new(false),
             inbound_transition: Cell::new(None),
+            kept_opener_popups: Cell::new(0),
             selectors: RefCell::new(SelectorCache::default()),
             names: Default::default(),
             collection_members: RefCell::default(),
@@ -1320,6 +1337,7 @@ impl PageDom {
             reported_errors: Cell::new(0),
             event_clock: RefCell::new(None),
             event_unforgeables: RefCell::new(FxHashMap::default()),
+            document_unforgeables: RefCell::new(FxHashMap::default()),
             animation_events: Default::default(),
             net: RefCell::new(None),
             cookie_observers: Default::default(),
@@ -1740,6 +1758,16 @@ impl PageDom {
         self.inbound_transition.set(Some(from));
     }
 
+    /// `window.open` made a window that keeps its opener (the count only grows).
+    pub(crate) fn note_kept_opener_popup(&self) {
+        self.kept_opener_popups.set(self.kept_opener_popups.get().wrapping_add(1));
+    }
+
+    /// How many windows with an opener this document has opened so far.
+    pub fn kept_opener_popups(&self) -> u32 {
+        self.kept_opener_popups.get()
+    }
+
     /// Frees the old state still waiting for `pagereveal` (it expired: the document never revealed).
     pub fn drop_inbound_transition(&self) {
         self.inbound_transition.set(None);
@@ -1774,6 +1802,11 @@ impl PageDom {
     /// ("check if we can run script").
     pub fn is_fully_active(&self) -> bool {
         !self.disposed.get() && !self.detached.get() && !self.hooks.borrow().as_ref().is_some_and(|h| h.frame_detached())
+    }
+
+    /// Whether this is a worker global whose closing flag is set (HTML "close a worker").
+    pub fn worker_closing(&self) -> bool {
+        self.hooks.borrow().as_ref().is_some_and(|h| h.worker_closing())
     }
 
     /// Release document-owned binding state before disposing its realms.
@@ -1900,6 +1933,7 @@ impl PageDom {
         drop(self.worker_wire.take());
         drop(self.define_properties.take());
         drop(self.event_unforgeables.take());
+        drop(self.document_unforgeables.take());
         drop(self.event_clock.take());
         self.animation_events.clear();
         drop(self.pending_port_reconcile.take());
@@ -2038,6 +2072,17 @@ impl PageDom {
     /// The `Connection-Allowlist` of the document shown, if it has one.
     pub fn connection_allowlist(&self) -> Option<std::sync::Arc<pyro_net::connection_allowlist::ConnectionPolicy>> {
         let held = self.connection_allowlist.borrow();
+        let (doc, policy) = held.as_ref()?;
+        (*doc == self.document()).then(|| policy.clone())
+    }
+    /// The document shown has this Integrity Policy (`None`: none): its own response's, or a
+    /// local-scheme document's inherited from its creator.
+    pub fn set_integrity_policy(&self, policy: Option<std::sync::Arc<crate::integrity_policy::IntegrityPolicy>>) {
+        *self.integrity_policy.borrow_mut() = policy.map(|p| (self.document(), p));
+    }
+    /// The Integrity Policy of the document shown, if it has one.
+    pub fn integrity_policy(&self) -> Option<std::sync::Arc<crate::integrity_policy::IntegrityPolicy>> {
+        let held = self.integrity_policy.borrow();
         let (doc, policy) = held.as_ref()?;
         (*doc == self.document()).then(|| policy.clone())
     }
@@ -2446,6 +2491,16 @@ impl PageDom {
                         hooks.script_connected(event.node);
                         self.flushing_iframes.set(true);
                     }
+                    IframeChange::BaseUri if connected => {
+                        if let Some(page) = self.this.upgrade() {
+                            crate::csp::resolve_base_uri(&page);
+                        }
+                    }
+                    IframeChange::Policy if connected => {
+                        if let Some(page) = self.this.upgrade() {
+                            crate::trusted_types::policy_added(&page);
+                        }
+                    }
                     IframeChange::PermissionElement if connected => {
                         if let Some(page) = self.this.upgrade() {
                             crate::html::permission_element_connected(&page, event.node);
@@ -2496,11 +2551,25 @@ impl PageDom {
 
     /// pyro: the layout engine's state of the document's request for the font at `url`
     /// (`FontFace.status`): `Some(true)` loaded, `Some(false)` loading (asked for, answer not in).
-    pub fn font_url_state(&self, url: &str) -> Option<bool> {
-        match self.try_layout()?.font_load(url)? {
-            pyro_dom::geometry::FontLoad::Loaded => Some(true),
-            pyro_dom::geometry::FontLoad::Loading => Some(false),
-            pyro_dom::geometry::FontLoad::NotAsked | pyro_dom::geometry::FontLoad::Failed => None,
+    /// pyro: `modifiers` are those of the `url()` naming it: another request for the URL has
+    /// another outcome.
+    pub fn font_url_state(&self, url: &str, modifiers: &pyro_dom::font_face::FontRequestModifiers) -> Option<bool> {
+        match self.font_url_status(url, modifiers)? {
+            "loaded" => Some(true),
+            "loading" => Some(false),
+            _ => None,
+        }
+    }
+
+    /// pyro: [`Self::font_url_state`] as `FontFace.status` says it: `"loaded"`, `"loading"`, or
+    /// `"error"` for a font its layout asked for and could not get (a failed fetch or integrity
+    /// check, a CORS refusal), as Chrome reports a face it tried to load; `None` when not asked.
+    pub fn font_url_status(&self, url: &str, modifiers: &pyro_dom::font_face::FontRequestModifiers) -> Option<&'static str> {
+        match self.try_layout()?.font_load(url, modifiers.crossorigin.as_deref(), modifiers.integrity.as_deref())? {
+            pyro_dom::geometry::FontLoad::Loaded => Some("loaded"),
+            pyro_dom::geometry::FontLoad::Loading => Some("loading"),
+            pyro_dom::geometry::FontLoad::Failed => Some("error"),
+            pyro_dom::geometry::FontLoad::NotAsked => None,
         }
     }
 
@@ -2535,8 +2604,12 @@ impl PageDom {
 
     /// pyro: the bytes of the document's font at `url` once the layout engine loaded them (canvas
     /// text draws with the document's web fonts).
-    pub fn font_url_bytes(&self, url: &str) -> Option<std::sync::Arc<Vec<u8>>> {
-        self.try_layout()?.font_bytes(url)
+    pub fn font_url_bytes(
+        &self,
+        url: &str,
+        modifiers: &pyro_dom::font_face::FontRequestModifiers,
+    ) -> Option<std::sync::Arc<Vec<u8>>> {
+        self.try_layout()?.font_bytes(url, modifiers.crossorigin.as_deref(), modifiers.integrity.as_deref())
     }
 
     /// The `@font-face` rules of the document's sheets: its CSS-connected `FontFace`s, in order
@@ -2634,7 +2707,7 @@ impl PageDom {
             .iter()
             .filter(|face| {
                 face.sources.iter().any(|source| match source {
-                    pyro_dom::font_face::FontSource::Url(url, _) => self.font_url_state(url) == Some(false),
+                    pyro_dom::font_face::FontSource::Url(url, _, modifiers) => self.font_url_state(url, modifiers) == Some(false),
                     pyro_dom::font_face::FontSource::Local(_) => false,
                 })
             })
@@ -2860,7 +2933,7 @@ impl PageDom {
     /// pyro: runs the inline style CSP checks that wait ([`crate::csp::resolve_inline_styles`])
     /// before styles are read; one `RefCell` check when none waits (any page without a policy).
     pub(crate) fn resolve_inline_styles(&self) {
-        if !self.dom.try_borrow().is_ok_and(|d| d.has_pending_style_checks()) {
+        if !self.dom.try_borrow().is_ok_and(|d| d.has_pending_style_checks() || d.has_pending_base_checks()) {
             return;
         }
         if let Some(page) = self.this.upgrade() {
@@ -3447,6 +3520,11 @@ impl PageDom {
             dom.unwatch_iframes(self.document());
             dom.watch_iframes(self.document()).expect("page document");
             self.connected_iframes.borrow_mut().clear();
+        }
+        if seed && !self.is_disposed() && self.context_services.borrow().service_workers.has_registrations() {
+            if let Some(this) = self.this.upgrade() {
+                crate::service_worker::frame_hooked(&this);
+            }
         }
     }
     pub fn hooks_secure_context(&self) -> Option<bool> {

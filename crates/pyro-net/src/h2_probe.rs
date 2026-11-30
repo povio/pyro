@@ -15,7 +15,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll};
 
@@ -122,7 +122,7 @@ where
                 }
                 _ => None,
             };
-            Ok(ProbeStream { inner, probe })
+            Ok(ProbeStream { inner, probe, state: Arc::default() })
         })
     }
 }
@@ -168,15 +168,59 @@ impl Probe {
     }
 }
 
+/// What a connection has carried, for the one resend `Io::send` makes (Chrome's
+/// HttpNetworkTransaction::ShouldResendRequest: the connection was reused and not one response byte came).
+/// `responses` counts the response heads that arrived on it, so a connection with none is fresh. `since_write`
+/// counts the bytes read since the request now in flight began to be written, so it is 0 when no byte of its
+/// answer came, however far a server got (half a status line, a head without its blank line) before it closed.
+/// The count starts again at the first write after a response head arrived (`served`: `Io::send` saw the head),
+/// not at a write that only continues a request body while the answer has begun but its head is not complete.
+#[derive(Debug, Default)]
+pub(crate) struct ConnState {
+    since_write: AtomicU64,
+    responses: AtomicU64,
+    served: AtomicBool,
+}
+
+impl ConnState {
+    pub(crate) fn since_write(&self) -> u64 {
+        self.since_write.load(Ordering::Acquire)
+    }
+    pub(crate) fn responses(&self) -> u64 {
+        self.responses.load(Ordering::Acquire)
+    }
+    /// A response head arrived on this connection.
+    pub(crate) fn note_response(&self) {
+        self.responses.fetch_add(1, Ordering::AcqRel);
+        self.served.store(true, Ordering::Release);
+    }
+    fn note_read(&self, bytes: usize) {
+        if bytes > 0 {
+            self.since_write.fetch_add(bytes as u64, Ordering::AcqRel);
+        }
+    }
+    fn note_write(&self, bytes: usize) {
+        if bytes > 0 && self.served.swap(false, Ordering::AcqRel) {
+            self.since_write.store(0, Ordering::Release);
+        }
+    }
+}
+
+/// The response extension (and, on a failed request, the captured connection's extra) naming a connection's
+/// [`ConnState`]: hyper-util copies a connection's `Connected::extra` into every response.
+#[derive(Clone, Debug)]
+pub(crate) struct ConnTag(pub(crate) Arc<ConnState>);
+
 /// A connection's stream; it keeps its [`H2Session`] alive while open.
 pub(crate) struct ProbeStream<T> {
     inner: T,
     probe: Option<Box<Probe>>,
+    state: Arc<ConnState>,
 }
 
 impl<T: Connection> Connection for ProbeStream<T> {
     fn connected(&self) -> Connected {
-        let connected = self.inner.connected();
+        let connected = self.inner.connected().extra(ConnTag(self.state.clone()));
         match &self.probe {
             Some(probe) => connected.extra(SessionTag(probe.session.clone())),
             None => connected,
@@ -201,7 +245,21 @@ impl<T: Read + Unpin> Read for ProbeStream<T> {
         let this = self.get_mut();
         let probe = match &mut this.probe {
             Some(probe) if !probe.done => probe,
-            _ => return eof_is_end(Pin::new(&mut this.inner).poll_read(cx, buf)),
+            _ => {
+                // Read into the caller's buffer through a ReadBuf of its own over the same memory, which shows
+                // how many bytes this read produced (a cursor handed over by value does not).
+                // SAFETY: `as_mut` is the caller's unfilled region; `advance` below is told exactly how many of
+                // its bytes the inner stream filled, and the inner stream initialised them.
+                let raw = unsafe { buf.as_mut() };
+                let mut view = ReadBuf::uninit(raw);
+                let polled = Pin::new(&mut this.inner).poll_read(cx, view.unfilled());
+                let n = view.filled().len();
+                if n > 0 {
+                    unsafe { buf.advance(n) };
+                    this.state.note_read(n);
+                }
+                return eof_is_end(polled);
+            }
         };
         // Until the preface frame is complete, read into a scratch buffer to
         // see the bytes (a cursor does not show what was written to it).
@@ -210,6 +268,7 @@ impl<T: Read + Unpin> Read for ProbeStream<T> {
         match Pin::new(&mut this.inner).poll_read(cx, tmp.unfilled()) {
             Poll::Ready(Ok(())) => {
                 let filled = tmp.filled();
+                this.state.note_read(filled.len());
                 probe.feed(filled);
                 buf.put_slice(filled);
                 Poll::Ready(Ok(()))
@@ -221,7 +280,12 @@ impl<T: Read + Unpin> Read for ProbeStream<T> {
 
 impl<T: Write + Unpin> Write for ProbeStream<T> {
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
-        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+        let this = self.get_mut();
+        let written = Pin::new(&mut this.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = &written {
+            this.state.note_write(*n);
+        }
+        written
     }
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         Pin::new(&mut self.get_mut().inner).poll_flush(cx)
@@ -237,7 +301,12 @@ impl<T: Write + Unpin> Write for ProbeStream<T> {
         cx: &mut Context<'_>,
         bufs: &[std::io::IoSlice<'_>],
     ) -> Poll<std::io::Result<usize>> {
-        Pin::new(&mut self.get_mut().inner).poll_write_vectored(cx, bufs)
+        let this = self.get_mut();
+        let written = Pin::new(&mut this.inner).poll_write_vectored(cx, bufs);
+        if let Poll::Ready(Ok(n)) = &written {
+            this.state.note_write(*n);
+        }
+        written
     }
 }
 

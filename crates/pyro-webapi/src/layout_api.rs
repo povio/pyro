@@ -1639,7 +1639,8 @@ fn listed_longhands() -> &'static [&'static str] {
             .map(|&name| CHROME_NAMES.iter().find(|&&(engine, _)| engine == name).map_or(name, |&(_, chrome)| chrome))
             .filter(|name| chrome_computed_property(name))
             .collect();
-        names.sort_unstable();
+        // CSSOM "getComputedStyle": lexicographic order, vendor-prefixed (`-webkit-*`) names after the standard ones.
+        names.sort_unstable_by_key(|&name| (name.starts_with('-'), name));
         names.dedup();
         names
     })
@@ -1828,7 +1829,10 @@ impl JsClass for ComputedStyle {
         });
         def.indexed(|s, c, i| Ok(computed_item(s, c, i as usize)));
         def.indexed_iterator();
-        def.getter("cssText", |s, _c| Ok(s.string("")));
+        // CSSOM: setting `cssText` of a read-only declaration block throws NoModificationAllowedError.
+        def.accessor("cssText", |s, _c| Ok(s.string("")), |_s, _c, _v| {
+            Err(pyro_js::JsError::dom("NoModificationAllowedError", "These styles are computed, and therefore read-only."))
+        });
         def.getter("parentRule", |s, _c| Ok(s.null()));
         def.method("setProperty", 2, |_s, _c, _a| {
             Err::<Value, _>(pyro_js::JsError::dom(

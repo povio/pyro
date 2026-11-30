@@ -142,6 +142,9 @@ pub struct DocumentData {
     /// The focused element matches `:focus-visible` (Chrome's heuristics,
     /// decided by the bindings when focus moves).
     pub(crate) focus_visible: bool,
+    /// The element `focus({focusVisible: false})` focused: it does not match `:focus-visible`
+    /// even when it takes typed text (HTML focusing steps, `FocusOptions.focusVisible`).
+    pub(crate) focus_visible_off: u32,
     /// The focused element holds the focus for its `::scroll-marker-group` (a marker of it in tabs
     /// mode was pressed or tabbed to), whether that focus shows its ring: the active marker has
     /// `:focus`. Ends when the focused element changes.
@@ -197,6 +200,8 @@ pub struct PiData {
 /// Parse ProcessingInstruction pseudo-attributes for both DOM access and HTML content patching.
 pub fn parse_pi_attributes(data: &str) -> Option<Vec<(String, String)>> {
     let mut out: Vec<(String, String)> = Vec::new();
+    // Names seen, for the duplicate check: a scan of `out` is quadratic in their number.
+    let mut seen: rustc_hash::FxHashSet<&str> = rustc_hash::FxHashSet::default();
     let mut rest = data.trim_start_matches(|c: char| c.is_ascii_whitespace());
     while !rest.is_empty() {
         let end = rest.find(|c: char| c.is_ascii_whitespace() || matches!(c, '=' | '>' | '/'))?;
@@ -209,7 +214,7 @@ pub fn parse_pi_attributes(data: &str) -> Option<Vec<(String, String)>> {
         let quote = tail.chars().next().filter(|c| matches!(c, '"' | '\''))?;
         let close = tail[1..].find(quote)? + 1;
         let value = decode_char_refs(&tail[1..close]);
-        if !out.iter().any(|(k, _)| k == name) {
+        if seen.insert(name) {
             out.push((name.to_owned(), value));
         }
         rest = &tail[close + 1..];
@@ -229,7 +234,9 @@ fn decode_char_refs(s: &str) -> String {
     while let Some(i) = rest.find('&') {
         out.push_str(&rest[..i]);
         rest = &rest[i..];
-        let Some(semi) = rest.find(';').filter(|&j| j <= 10) else {
+        // The longest reference this decodes is 11 bytes (`&#x10FFFF;` is 10): searching the whole
+        // remainder for each `&` made a run of them quadratic (a page can hand this 8 MiB).
+        let Some(semi) = rest.as_bytes().iter().take(11).position(|&b| b == b';') else {
             out.push('&');
             rest = &rest[1..];
             continue;
@@ -415,6 +422,9 @@ pub struct ElementData {
     /// HTML tree builder learns the intended parent after allocating a token.
     pub(crate) parser_needs_registry: bool,
     pub(crate) link_explicitly_enabled: bool,
+    /// The parser dropped a duplicate attribute of this element's start tag (a parse error):
+    /// CSP3 "is element nonceable" does not trust its nonce.
+    pub(crate) had_duplicate_attributes: bool,
     /// HTML script "force async": true for a script element created by
     /// script (`createElement`, cloning), false for one a parser created.
     /// Meaningless for other elements.
@@ -485,6 +495,7 @@ impl ElementData {
         ElementData {
             parser_needs_registry: false,
             link_explicitly_enabled: false,
+            had_duplicate_attributes: false,
             script_force_async: true,
             script_start_line: 0,
             name,

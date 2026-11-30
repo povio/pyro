@@ -69,19 +69,63 @@ pub fn resolve_transform(
     box_styles: &BoxStyleStruct,
     reference_box: Rect<CSSPixelLength>,
 ) -> ResolvedTransform {
+    resolve_transform_zoomed(box_styles, reference_box, 1.0)
+}
+
+/// pyro: the `transform` list with the translation numbers of its `matrix()` and `matrix3d()`
+/// scaled by the element's effective `zoom` (CSS Viewport `zoom`: Chrome and Firefox zoom those
+/// plain numbers as they zoom the lengths of `translate()`; WPT css-viewport `zoom/matrix-zoom`,
+/// `zoom/transform-matrix-2d`). Stylo's computed lengths are zoomed when computed but a
+/// matrix's numbers are not lengths, so they stay as written (`getComputedStyle` and
+/// interpolation read them so) and are scaled here, where the matrix is resolved. Borrowed
+/// unless there is a matrix to scale.
+fn zoomed_transform_list(box_styles: &BoxStyleStruct, zoom: f32) -> std::borrow::Cow<'_, style::values::computed::Transform> {
+    use style::values::generics::transform::{GenericTransform, GenericTransformOperation as Op};
+    let list = &box_styles.transform;
+    if zoom == 1.0 || !list.0.iter().any(|op| matches!(op, Op::Matrix(_) | Op::Matrix3D(_))) {
+        return std::borrow::Cow::Borrowed(list);
+    }
+    let ops: Vec<_> = list
+        .0
+        .iter()
+        .cloned()
+        .map(|op| match op {
+            Op::Matrix(mut m) => {
+                m.e *= zoom;
+                m.f *= zoom;
+                Op::Matrix(m)
+            }
+            Op::Matrix3D(mut m) => {
+                m.m41 *= zoom;
+                m.m42 *= zoom;
+                m.m43 *= zoom;
+                Op::Matrix3D(m)
+            }
+            other => other,
+        })
+        .collect();
+    std::borrow::Cow::Owned(GenericTransform(ops.into()))
+}
+
+/// pyro: [`resolve_transform`] for an element whose effective `zoom` is `zoom`.
+pub fn resolve_transform_zoomed(
+    box_styles: &BoxStyleStruct,
+    reference_box: Rect<CSSPixelLength>,
+    zoom: f32,
+) -> ResolvedTransform {
+    let transform_list = zoomed_transform_list(box_styles, zoom);
     // The transform list's matrix, which `is_3d` and the 2D path both read.
-    let list = if box_styles.transform.0.is_empty() {
+    let list = if transform_list.0.is_empty() {
         None
     } else {
-        box_styles
-            .transform
+        transform_list
             .to_transform_3d_matrix(Some(&reference_box))
             .ok()
             .map(|(t, _has_3d)| t)
     };
 
     if is_3d(box_styles, list.as_ref()) {
-        return ResolvedTransform::Spatial(resolve_transform_3d(box_styles, reference_box));
+        return ResolvedTransform::Spatial(resolve_transform_3d(box_styles, &transform_list, reference_box));
     }
 
     let translate = match &box_styles.translate {
@@ -438,7 +482,13 @@ impl MotionFrame {
         });
         let anchor = match &box_styles.offset_anchor {
             GenericPositionOrAuto::Auto => origin,
-            GenericPositionOrAuto::Position(p) => kurbo::Point::new(lp(&p.horizontal, width), lp(&p.vertical, height)),
+            // (In the reference box, as the transform origin is: a `fill-box` of an SVG element
+            // is where the element is, not at the user space's origin; Chrome, measured: WPT css
+            // motion `offset-anchor-transform-box-fill-box-002`.)
+            GenericPositionOrAuto::Position(p) => kurbo::Point::new(
+                reference_box.origin.x.px() as f64 + lp(&p.horizontal, width),
+                reference_box.origin.y.px() as f64 + lp(&p.vertical, height),
+            ),
         };
         MotionFrame { area, origin, anchor }
     }
@@ -749,13 +799,13 @@ fn is_3d(box_styles: &BoxStyleStruct, list: Option<&Transform3D<f32>>) -> bool {
 /// `p * M`, so `a.then(&b)` applies `a` first).
 fn resolve_transform_3d(
     box_styles: &BoxStyleStruct,
+    transform_list: &style::values::computed::Transform,
     reference_box: Rect<CSSPixelLength>,
 ) -> Transform3D<f64> {
     let mut resolved = Transform3D::identity();
 
-    if !box_styles.transform.0.is_empty() {
-        if let Ok((t, _)) = box_styles
-            .transform
+    if !transform_list.0.is_empty() {
+        if let Ok((t, _)) = transform_list
             .to_transform_3d_matrix_f64(Some(&reference_box))
         {
             resolved = t;

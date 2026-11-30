@@ -394,7 +394,10 @@ fn upgrade_with<'s>(
             .map(|a| (a.name.local.clone(), a.name.ns.to_string(), a.value.to_string()))
             .collect();
         let connected = dom.is_connected(el).js()?;
-        dom.prepare_custom_element(el, !observed.is_empty(), face).js()?;
+        // HTML "upgrade an element": the element is not yet custom while its constructor runs, so
+        // its own attribute changes there enqueue no `attributeChangedCallback` (observing starts
+        // after it returns, below).
+        dom.prepare_custom_element(el, false, face).js()?;
         if face {
             // `setFormValue()` and the like work in the constructor.
             dom.begin_form_associated(el).js()?;
@@ -419,6 +422,7 @@ fn upgrade_with<'s>(
         let _ = page.dom.borrow_mut().set_custom_failed(el);
         return Err(e);
     }
+    page.dom.borrow_mut().prepare_custom_element(el, !observed.is_empty(), false).js()?;
     page.dom.borrow_mut().set_custom_defined(el).js()?;
     let callbacks: (Option<Value<'s>>, Option<Value<'s>>) = {
         let pick = |p: Option<&RegistryValue>| p.map(|p| p.get(s));
@@ -487,6 +491,28 @@ pub(crate) fn run_reactions(page: &Rc<PageDom>) {
     }
 }
 
+/// HTML keeps one reaction queue per element and processes the element queue in order of the
+/// elements' first reaction: all of an element's reactions (an insertion's `adoptedCallback` and
+/// `connectedCallback`) run before the next element's. The DOM queues them in the order they were
+/// enqueued (all adoptions, then all insertions), so a batch with several reactions for some
+/// element is regrouped by element, each element's reactions in their order.
+fn by_element_queue(mut batch: Vec<(NodeId, CustomReaction)>) -> Vec<(NodeId, CustomReaction)> {
+    if batch.len() < 3 {
+        return batch;
+    }
+    let mut first: FxHashMap<NodeId, usize> = FxHashMap::default();
+    for (el, _) in &batch {
+        let next = first.len();
+        first.entry(*el).or_insert(next);
+    }
+    if first.len() == batch.len() {
+        return batch;
+    }
+    // Stable: an element's reactions keep their order.
+    batch.sort_by_key(|(el, _)| first[el]);
+    batch
+}
+
 /// The batch a running reaction loop still has to run, innermost last: a callback's own DOM calls
 /// run their reactions nested in it ([CEReactions]), and an element they touch must first run what
 /// the outer batches still hold for it (the element's own reaction queue is in order).
@@ -536,6 +562,7 @@ fn run_document_reactions(page: &Rc<PageDom>) {
         if batch.is_empty() {
             return;
         }
+        let batch = by_element_queue(batch);
         let below = FRAMES.with(|f| f.borrow().len());
         let marker = 0u8;
         let here = std::ptr::addr_of!(marker) as usize;
@@ -693,14 +720,26 @@ pub(crate) fn run_upgrades(page: &Rc<PageDom>) {
     if page.is_disposed() {
         return;
     }
+    let mut upgraded = false;
     loop {
         let batch = {
             let Ok(mut dom) = page.dom.try_borrow_mut() else { return };
             dom.take_upgrade_reactions()
         };
         if batch.is_empty() {
+            // The callbacks an upgrade queued (`formDisabledCallback`, `attributeChangedCallback`
+            // for its own attributes...) are in the same element queue as the upgrade: they run
+            // before the call that caused it returns, not at the next native call.
+            if upgraded {
+                upgraded = false;
+                run_reactions(page);
+                if page.dom.try_borrow().is_ok_and(|dom| dom.has_upgrade_candidates()) {
+                    continue;
+                }
+            }
             return;
         }
+        upgraded = true;
         // A child window's realm runs this too, while the frame inserting
         // its iframe is still creating it: that window cannot resolve the
         // windows of other documents yet, so candidates of another displayed
@@ -824,6 +863,11 @@ pub(crate) fn document_page(page: &Rc<PageDom>, doc: NodeId) -> Option<Rc<PageDo
     if page.document() == doc {
         return Some(page.clone());
     }
+    sibling_document_page(page, doc)
+}
+
+/// The bindings of the window that displays `doc`, another document of `page`'s frame tree.
+pub(crate) fn sibling_document_page(page: &PageDom, doc: NodeId) -> Option<Rc<PageDom>> {
     let realm = page.main_world_realm()?;
     let scope = realm.scope().ok()?;
     page.sibling_realms(&scope).iter().find_map(|sibling| {
@@ -943,6 +987,18 @@ struct ParserHooks {
     page: Weak<PageDom>,
 }
 
+/// The parser's element after a failed synchronous construction (see
+/// `Dom::reset_failed_parser_element`): an `HTMLUnknownElement`. `super()` may already have given
+/// the node a wrapper with the constructor's prototype; that wrapper becomes the unknown element's.
+fn fail_parser_element(s: &Scope<'_>, page: &Rc<PageDom>, el: NodeId) {
+    let _ = page.dom.borrow_mut().reset_failed_parser_element(el);
+    if let Some(wrapper) = page.node_wrapper(s, el) {
+        if let Ok(proto) = s.class_prototype::<crate::html::HtmlUnknownElement>() {
+            wrapper.set_prototype(proto);
+        }
+    }
+}
+
 impl ParserHooks {
     /// Runs `f` with the document's throw-on-dynamic-markup-insertion
     /// counter raised.
@@ -973,6 +1029,7 @@ impl ParserCustomElements for ParserHooks {
             let Ok(e) = dom.element(el) else { return ParserConstruct::NotDefined };
             (e.local_name().clone(), e.is_value.clone())
         };
+        let name_is = name.1.clone();
         let Some(main) = page.main_world_realm() else { return ParserConstruct::NotDefined };
         let Some((owner, key)) = registry_for_node_realm(&page, el, main.id()) else { return ParserConstruct::NotDefined };
         let realm = owner.realms.borrow().get(&key.realm).and_then(|w| w.upgrade());
@@ -982,18 +1039,45 @@ impl ParserCustomElements for ParserHooks {
             return ParserConstruct::NotDefined;
         };
         let Some(definition) = UpgradeDefinition::lookup(owner, key, name) else { return ParserConstruct::NotDefined };
-        // "Perform a microtask checkpoint" (no script runs here).
+        // "Perform a microtask checkpoint" (no script is on the stack here, so the delivery the
+        // checkpoint queues runs at once).
         crate::mutation_observer::checkpoint(&page);
+        // An autonomous element is made by the constructor (HTML "create an element for a token",
+        // synchronous custom elements flag); a customized built-in one is upgraded instead.
+        let autonomous = name_is.is_none();
         Self::counted(&page, || {
             let outcome = match construct_for_parser(&s, &page, el, definition) {
                 Ok(()) => {
-                    if let Err(e) = page.dom.borrow_mut().append_parser_attributes(el, attrs) {
-                        s.report_exception(&dom_err(e));
+                    // DOM "create an element", synchronous custom elements flag: the result must be
+                    // a fresh element. The constructor has returned and the microtasks it queued
+                    // have run (the parser is the outermost script entry), so what either added
+                    // is checked here.
+                    let fresh = {
+                        let dom = page.dom.borrow();
+                        let no_attrs = dom.element(el).is_ok_and(|e| e.attrs.is_empty());
+                        let no_children = dom.first_child(el).ok().flatten().is_none();
+                        let no_parent = dom.parent(el).ok().flatten().is_none();
+                        no_attrs && no_children && no_parent
+                    };
+                    if autonomous && !fresh {
+                        s.report_exception(&JsError::dom(
+                            "NotSupportedError",
+                            "The result of constructing a custom element must not have attributes, children or a parent.",
+                        ));
+                        fail_parser_element(&s, &page, el);
+                        ParserConstruct::Failed
+                    } else {
+                        if let Err(e) = page.dom.borrow_mut().append_parser_attributes(el, attrs) {
+                            s.report_exception(&dom_err(e));
+                        }
+                        ParserConstruct::Constructed
                     }
-                    ParserConstruct::Constructed
                 }
                 Err(e) => {
                     s.report_exception(&e);
+                    if autonomous {
+                        fail_parser_element(&s, &page, el);
+                    }
                     ParserConstruct::Failed
                 }
             };

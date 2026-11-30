@@ -400,7 +400,8 @@ fn measure_geometry(_page: &PageDom, options: &options::Options, target_page: &P
     let layout = target_page.layout();
     let connected = dom.is_connected(target).unwrap_or(false);
     let target_rect = if connected { painted_rect(&dom, &layout, target) } else { Rect::default() };
-    let visible = connected && layout.is_visible(&dom, target);
+    // (Contents an ancestor's `content-visibility` skips are not rendered: not intersecting.)
+    let visible = connected && layout.is_visible(&dom, target) && !layout.style().in_ancestors_skipped_contents(&dom, target);
     if let Some(root_lease) = options.root.as_ref() {
         let root = root_lease.id;
         // The root's own document (an explicit root may belong to another document than the observer).

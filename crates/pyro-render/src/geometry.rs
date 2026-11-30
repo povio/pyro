@@ -808,8 +808,19 @@ impl Geometry {
     /// caller sets as [`StickyBox::cb`]).
     pub(crate) fn sticky_box(&self, doc: &BaseDocument, id: NodeId) -> (StickyBox, Option<NodeId>) {
         let Some(style) = doc.get_node(id).and_then(|n| n.primary_styles()) else { return (StickyBox::default(), None) };
+        use style::values::generics::position::GenericInset;
         let inset = |v: &style::values::computed::Inset| {
-            let style::values::generics::position::GenericInset::LengthPercentage(lp) = v else { return None };
+            let mut v = v;
+            // An `anchor()` is valid only in an absolutely positioned box (css-anchor-position-1
+            // § valid-anchor-function): in a sticky one it is its fallback, `auto` without one (WPT
+            // `sticky-anchor-position-invalid`).
+            for _ in 0..64 {
+                match v {
+                    GenericInset::AnchorFunction(func) => v = func.fallback.as_ref()?,
+                    _ => break,
+                }
+            }
+            let GenericInset::LengthPercentage(lp) = v else { return None };
             let px = lp.resolve(style::values::computed::Length::new(0.0)).px() as f64;
             let hundred = lp.resolve(style::values::computed::Length::new(100.0)).px() as f64;
             Some((px, (hundred - px) / 100.0))
@@ -954,7 +965,7 @@ impl Geometry {
             }
             return Some(b);
         }
-        if doc.get_node(id).is_some_and(|node| node.is_non_atomic_inline()) {
+        if doc.get_node(id).is_some_and(|node| node.is_non_atomic_inline() || node.is_line_break()) {
             if let Some(r) = self.inline_union(doc, id) {
                 return Some(LayoutBox {
                     client_width: 0.0,
@@ -1312,6 +1323,8 @@ impl Geometry {
             }
             return Some(indexed.lines);
         }
+        // The offset in the text of the newline of `id`, when it is a `<br>` of this root.
+        let br_offset = text.br_offsets.iter().find(|&&(_, n)| n == id).map(|&(offset, _)| offset);
         // Whether `start` is `id` or inside it (below the root).
         let within = |start: Option<NodeId>| {
             let mut cur = start;
@@ -1339,6 +1352,40 @@ impl Geometry {
                     if start == Some(id) {
                         r = span_edge_box(doc, &item, r, scale);
                     }
+                    f(origin, first_line + index, Rect::new(r.x0 / scale, r.y0 / scale, r.x1 / scale, r.y1 / scale));
+                }
+            }
+            // pyro: a `<br>` has the rect of its line's end: no inline size, the content area's block
+            // size, where the line's content ends in the paragraph's direction (CSSOM View
+            // `getClientRects`; Chromium: `200,100,0x19` for a `<br>` alone in a 200px `direction:
+            // rtl` block, `181,200,19x0` in `vertical-rl`; WPT cssom-view `getClientRects-br-*`).
+            if let Some(offset) = br_offset {
+                let range = line.text_range();
+                if range.start <= offset && offset < range.end.max(range.start + 1) {
+                    let mut rect = None;
+                    for item in line.items() {
+                        let parley::PositionedLayoutItem::GlyphRun(run) = &item else { continue };
+                        if !run.run().text_range().contains(&offset) {
+                            continue;
+                        }
+                        let (start, r) = inline_item_rect(&line, &item, scale, text.layout.is_rtl());
+                        // (Visual order: the newline, last in the text, is first in a right-to-left run.)
+                        let mut x = run.offset() as f64;
+                        for cluster in run.run().visual_clusters() {
+                            if cluster.text_range().contains(&offset) {
+                                break;
+                            }
+                            x += cluster.advance() as f64;
+                        }
+                        rect = Some((inline_item_origin(doc, root_id, start, text, t, origin), Rect::new(x, r.y0, x, r.y1)));
+                        break;
+                    }
+                    let (origin, r) = rect.unwrap_or_else(|| {
+                        // (A line with no glyph run: its content's end from the line's metrics.)
+                        let m = line.metrics();
+                        let x = if text.layout.is_rtl() { m.offset as f64 } else { (m.offset + m.advance) as f64 };
+                        (origin, Rect::new(x, m.block_min_coord as f64, x, m.block_max_coord as f64))
+                    });
                     f(origin, first_line + index, Rect::new(r.x0 / scale, r.y0 / scale, r.x1 / scale, r.y1 / scale));
                 }
             }

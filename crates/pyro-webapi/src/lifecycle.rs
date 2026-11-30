@@ -223,6 +223,7 @@ pub fn load(page: &Rc<PageDom>, doc: NodeId) {
 pub fn load_event(page: &Rc<PageDom>, doc: NodeId) {
     set_ready_state(page, doc, "complete");
     page.start_font_loads();
+    fire_svg_load_events(page, doc);
     if let Some(w) = window_key(page, doc) {
         page.note_timing(|t| &mut t.load_start);
         let ev = EventCore::trusted(page, EventInterface::Event, "load", false, false);
@@ -232,6 +233,49 @@ pub fn load_event(page: &Rc<PageDom>, doc: NodeId) {
         fire_for_document(page, w, doc, &ev);
         page.dispatching_load.set(outer);
         page.note_timing(|t| &mut t.load_end);
+    }
+}
+
+/// SVG 2 "svg element load event": the outermost `<svg>` element's `load` (non-bubbling, not
+/// cancelable) at the element once its document is complete, before the window's `load`. This is
+/// what runs `<svg onload>` of an inline `<svg>` and of the root of a standalone SVG document (the
+/// root's handler is the element's own, not the Window's). Chrome (checked in headless Chrome):
+/// every connected outermost `<svg>` (also one inside `<foreignObject>`) at that point gets it,
+/// after readyState "complete" and before the window's `load`; one inserted later gets nothing.
+/// Not done: a NESTED `<svg>` (and other SVG elements) fires its `load` when the parser reaches its
+/// end tag, before `DOMContentLoaded`; the parser has no hook for that.
+///
+/// Cost: one pre-order walk of the document per document load, and only when a `load` listener or
+/// handler exists anywhere (`unheard`).
+fn fire_svg_load_events(page: &Rc<PageDom>, doc: NodeId) {
+    if crate::target::unheard(page, "load") {
+        return;
+    }
+    let outermost: Vec<NodeId> = {
+        let Ok(dom) = page.dom.try_borrow() else { return };
+        let Ok(walk) = dom.descendants(doc) else { return };
+        let svg = markup5ever::ns!(svg);
+        let found: Vec<NodeId> = walk.filter(|&id| {
+            let Ok(e) = dom.element(id) else { return false };
+            if e.namespace() != &svg || &*e.name.local != "svg" {
+                return false;
+            }
+            // Outermost: the parent is no SVG element (a `<foreignObject>`'s content starts anew).
+            !dom.parent(id)
+                .ok()
+                .flatten()
+                .and_then(|p| dom.element(p).ok())
+                .is_some_and(|p| p.namespace() == &svg && &*p.name.local != "foreignObject")
+        })
+        .collect();
+        found
+    };
+    for id in outermost {
+        // A handler may have removed a later element or navigated away.
+        if page.is_disposed() || !page.dom.try_borrow().is_ok_and(|d| d.is_connected(id).unwrap_or(false)) {
+            continue;
+        }
+        crate::input::fire_simple(page, id, "load", false, false);
     }
 }
 
@@ -606,6 +650,10 @@ pub fn hashchange(page: &Rc<PageDom>, old_url: &str, new_url: &str) {
 /// `load` / `error` of a script, stylesheet, image or iframe element. Call
 /// from a separate task (the loader decides scheduling).
 pub fn resource_loaded(page: &Rc<PageDom>, el: NodeId, ok: bool) {
+    // An `xml-stylesheet` processing instruction's sheet has no load or error event (no element).
+    if page.dom.borrow().node_type(el).is_ok_and(|ty| ty == pyro_dom::NodeType::ProcessingInstruction) {
+        return;
+    }
     crate::input::fire_simple(page, el, if ok { "load" } else { "error" }, false, false);
 }
 
@@ -642,6 +690,7 @@ pub fn realm_detached(page: &PageDom, realm: RealmId) {
     drop(page.structured_clones.borrow_mut().remove(&realm));
     drop(page.define_properties.borrow_mut().remove(&realm));
     drop(page.event_unforgeables.borrow_mut().remove(&realm));
+    drop(page.document_unforgeables.borrow_mut().remove(&realm));
     page.pinned.borrow_mut().retain(|(r, _), _| *r != realm);
 }
 

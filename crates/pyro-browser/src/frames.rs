@@ -1837,7 +1837,9 @@ impl Sandbox {
     pub fn from_csp(csp: &str) -> Option<Self> {
         csp.split(',')
             .filter_map(|policy| {
-                policy.split(';').find_map(|directive| {
+                // CSP3 2.2.1: a directive with a code point outside the grammar is ignored whole (the
+                // next `sandbox` of the policy then counts, as Chrome's).
+                policy.split(';').filter(|d| pyro_net::csp::is_valid_directive_text(d)).find_map(|directive| {
                     let directive = directive.trim();
                     let (name, value) =
                         directive.split_once(|c: char| c.is_ascii_whitespace()).unwrap_or((directive, ""));
@@ -3366,6 +3368,9 @@ impl Browser {
                         referrer_policy,
                         // The embedding document starts a frame's `src` navigation.
                         initiator_origin: Some(parent.origin.clone()),
+                        initiator_document: None,
+                        // (Its policies are the parent's, which a local-scheme document takes by default.)
+                        initiator_csp: None,
                     },
                     handling,
                 )
@@ -3575,6 +3580,8 @@ impl Browser {
             referrer_policy: None,
             // `about:srcdoc` is no request.
             initiator_origin: None,
+            initiator_document: None,
+            initiator_csp: None,
         };
         self.emit(
             key.page,
@@ -3605,7 +3612,7 @@ impl Browser {
             reporting_endpoints: None, permissions_policy: None,
             connection_allowlist: None,
             link_fetches: Vec::new(),
-            integrity_headers: None,
+            integrity_headers: None, integrity_policy: None,
             x_frame_options: None,
             allow_connection_allowlist_from: None,
             dictionary_links: Vec::new(),
@@ -3661,6 +3668,8 @@ impl Browser {
             referrer,
             // The result of a `javascript:` URL replaces the document in place: no request.
             initiator_origin: None,
+            initiator_document: None,
+            initiator_csp: None,
         };
         self.emit(
             key.page,
@@ -3697,7 +3706,7 @@ impl Browser {
                 reporting_endpoints: None, permissions_policy: None,
                 connection_allowlist: None,
                 link_fetches: Vec::new(),
-                integrity_headers: None,
+                integrity_headers: None, integrity_policy: None,
                 x_frame_options: None,
                 allow_connection_allowlist_from: None,
                 dictionary_links: Vec::new(),
@@ -3800,6 +3809,16 @@ mod sandbox_tests {
         assert!(Sandbox::from_csp("default-src 'self'; sandbox").unwrap().presentation_blocked);
         assert!(!Sandbox::from_csp("sandbox allow-presentation").unwrap().presentation_blocked);
         assert!(Sandbox::from_csp("default-src 'self'").is_none());
+    }
+
+    #[test]
+    fn a_csp_sandbox_directive_with_an_out_of_grammar_code_point_is_ignored_whole() {
+        // Chrome ignores the first `sandbox` (U+00A1) and uses the second, which allows scripts.
+        let second = Sandbox::from_csp("sandbox\u{a1}; sandbox allow-scripts").unwrap();
+        assert!(!second.scripts_disabled);
+        // The same directive alone leaves no sandbox at all.
+        assert!(Sandbox::from_csp("sandbox allow-scripts\u{a1}").is_none());
+        assert!(Sandbox::from_csp("sandbox\u{b}").is_none());
     }
 }
 

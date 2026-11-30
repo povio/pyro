@@ -276,6 +276,34 @@ impl Dom {
         }
     }
 
+    /// pyro: makes `el` a root whose view transition is active (`Some(types)`: `:active-view-transition`
+    /// matches it from `startViewTransition()` until the transition is done, and
+    /// `:active-view-transition-type()` matches any of `types`), or no longer one (`None`)
+    /// (css-view-transitions-2 "active view transition"). The caller leaves out the reserved types.
+    pub fn set_view_transition_active(&mut self, el: NodeId, types: Option<Vec<String>>) {
+        let changed = match types {
+            Some(types) => {
+                let types: Box<[Box<str>]> = types.into_iter().map(String::into_boxed_str).collect();
+                self.view_transition_actives.insert(el, types.clone()).as_deref() != Some(&*types)
+            }
+            None => self.view_transition_actives.remove(&el).is_some(),
+        };
+        if changed {
+            self.bump();
+            if let Ok(i) = self.check(el) {
+                self.note(crate::dom::Change::State(i));
+            }
+        }
+    }
+
+    /// The types of the active view transition `idx` is the root of ([`Dom::set_view_transition_active`]).
+    pub(crate) fn view_transition_active_idx(&self, idx: u32) -> Option<&[Box<str>]> {
+        if self.view_transition_actives.is_empty() {
+            return None;
+        }
+        self.view_transition_actives.get(&self.id_of(idx)).map(|types| &**types)
+    }
+
     /// pyro: whether the element at `idx` is the scope of an active element-scoped view
     /// transition (`Some`), and whether it keeps its size ([`Dom::set_view_transition_scope`]).
     pub(crate) fn view_transition_scope_idx(&self, idx: u32) -> Option<bool> {

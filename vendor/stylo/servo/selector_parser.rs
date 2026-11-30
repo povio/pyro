@@ -744,6 +744,13 @@ pub const INTEREST_TARGET: ElementState = ElementState::STALLED;
 /// pyro: the element state `:granted` matches.
 pub const GRANTED: ElementState = ElementState::SEEKING;
 
+// pyro: `:active-view-transition` and `:active-view-transition-type()` (css-view-transitions-2): the
+// scope root (the document element, or the element of an element-scoped transition) while its view
+// transition is active. A Gecko-only bit Servo never sets stands for the state; the types the
+// transition has travel in a token of the render `state` attribute (`vt-types=`).
+/// pyro: the element state `:active-view-transition` matches.
+pub const ACTIVE_VIEW_TRANSITION_ROOT: ElementState = ElementState::DRAGOVER;
+
 /// The type used for storing `:lang` arguments.
 pub type Lang = Box<str>;
 
@@ -811,6 +818,12 @@ pub enum NonTSPseudoClass {
     /// pyro: `:-pyro-active-view-transition-scope` (UA sheets only): an element whose
     /// element-scoped view transition is active (css-view-transitions-2).
     PyroActiveViewTransitionScope,
+    /// pyro: `:active-view-transition` (css-view-transitions-2): the root of a document (or the
+    /// scope of an element-scoped transition) whose view transition is active.
+    ActiveViewTransition,
+    /// pyro: `:active-view-transition-type(<custom-ident>#)`: the same, when one of the identifiers
+    /// is a type of the transition (case-sensitive).
+    ActiveViewTransitionType(Box<[AtomIdent]>),
     /// pyro: `:interest-source`, the invoker of an interest invoker pair that has interest.
     InterestSource,
     /// pyro: `:interest-target`, the target of an invoker that has interest.
@@ -898,6 +911,16 @@ impl ToCss for NonTSPseudoClass {
             serialize_identifier(dir, dest)?;
             return dest.write_char(')');
         }
+        if let ActiveViewTransitionType(ref types) = *self {
+            dest.write_str(":active-view-transition-type(")?;
+            for (i, ty) in types.iter().enumerate() {
+                if i != 0 {
+                    dest.write_str(", ")?;
+                }
+                ty.to_css(dest)?;
+            }
+            return dest.write_char(')');
+        }
         if let HasSlotted(ref argument) = *self {
             dest.write_str(":has-slotted")?;
             if let Some(argument) = argument {
@@ -939,6 +962,7 @@ impl ToCss for NonTSPseudoClass {
             Self::MozMeterSubSubOptimum => ":-moz-meter-sub-sub-optimum",
             Self::MozTopmostModal => ":-moz-topmost-modal",
             Self::PyroActiveViewTransitionScope => ":-pyro-active-view-transition-scope",
+            Self::ActiveViewTransition => ":active-view-transition",
             Self::Open => ":open",
             Self::Optional => ":optional",
             Self::OutOfRange => ":out-of-range",
@@ -962,7 +986,7 @@ impl ToCss for NonTSPseudoClass {
             Self::UserValid => ":user-valid",
             Self::Valid => ":valid",
             Self::Visited => ":visited",
-            Self::Lang(_) | Self::Dir(_) | Self::HasSlotted(_) => unreachable!(),
+            Self::Lang(_) | Self::Dir(_) | Self::HasSlotted(_) | Self::ActiveViewTransitionType(_) => unreachable!(),
         })
     }
 }
@@ -996,6 +1020,7 @@ impl NonTSPseudoClass {
             Self::MozMeterSubSubOptimum => ElementState::SUB_SUB_OPTIMUM,
             Self::MozTopmostModal => ElementState::TOPMOST_MODAL,
             Self::PyroActiveViewTransitionScope => ElementState::ACTIVE_VIEW_TRANSITION,
+            Self::ActiveViewTransition | Self::ActiveViewTransitionType(_) => ACTIVE_VIEW_TRANSITION_ROOT,
             Self::Open => ElementState::OPEN,
             Self::Optional => ElementState::OPTIONAL_,
             Self::OutOfRange => ElementState::OUTOFRANGE,
@@ -1117,6 +1142,7 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
     fn parse_non_ts_pseudo_class(&self, name: &str) -> Result<NonTSPseudoClass, ParseError> {
         let pseudo_class = match_ignore_ascii_case! { &name,
             "active" => NonTSPseudoClass::Active,
+            "active-view-transition" => NonTSPseudoClass::ActiveViewTransition,
             "any-link" => NonTSPseudoClass::AnyLink,
             // pyro: the legacy alias Chromium and WebKit keep (WPT html/semantics/selectors
             // pseudo-classes/autofill.html); it serializes as `:autofill`.
@@ -1219,6 +1245,15 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
             },
             "dir" => {
                 NonTSPseudoClass::Dir(parser.expect_ident()?.to_ascii_lowercase().into())
+            },
+            // pyro: css-view-transitions-2 `:active-view-transition-type(<custom-ident>#)`. Reserved
+            // identifiers (`none`, `-ua-*`) and CSS-wide keywords parse (as in Chrome); the
+            // transition's types never include a reserved one, so they never match.
+            "active-view-transition-type" => {
+                let types = parser.parse_comma_separated(|p| -> Result<AtomIdent, ParseError> {
+                    Ok(AtomIdent::from(p.expect_ident()?.as_ref()))
+                })?;
+                NonTSPseudoClass::ActiveViewTransitionType(types.into_boxed_slice())
             },
             "has-slotted" => {
                 let list = selectors::parser::SelectorList::parse_disallow_pseudo(

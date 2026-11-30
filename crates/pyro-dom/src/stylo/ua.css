@@ -855,9 +855,8 @@ hr {
     display: block;
 }
 
-hr[size="1"] {
-    border-style: solid none none none;
-}
+/* pyro: no `hr[size="1"]` rule (Gecko's solid top line): `size` is a presentational hint (blitz-dom
+ * stylo.rs) that, for 1 or less, drops the bottom border and keeps the inset style, as Chromium. */
 
 /* Note that we only intend for the alt content to show up if the image is
  * broken. But non-broken images/inputs will have a replaced box, and thus we

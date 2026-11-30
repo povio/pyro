@@ -42,13 +42,41 @@ struct Scroll {
     port: f64,
 }
 
-/// The progress of the animation at `index` of `node`'s style (`style`: the node's, or its
-/// pseudo-element's) through its attachment range: 0 at the range's start, 1 at its end (outside
-/// it below 0 or above 1). `None` when its timeline is `auto` (time-based) or inactive.
-/// pyro: and whether the timeline is at its end (its scroll container scrolled to the end of its
-/// range), where an animation's active end is inclusive (Web Animations 2, the "at progress
-/// timeline boundary" of the after phase).
-pub(crate) fn progress(doc: &BaseDocument, node: NodeId, style: &ComputedValues, index: usize) -> Option<(f64, bool)> {
+/// pyro: an animation's attachment range on its timeline, as scroll offsets.
+pub(crate) struct Attachment {
+    scroll: Scroll,
+    start: f64,
+    end: f64,
+    /// The view timeline's named ranges (`None`: a scroll timeline, whose only range is the whole).
+    view: Option<ViewRanges>,
+}
+
+impl Attachment {
+    /// The place of `pct` percent of the range `name` (a keyframe selector's `entry 25%`) as a
+    /// fraction of the attachment range: below 0 or above 1 outside it (Scroll-driven Animations 1,
+    /// "named range keyframes"). A scroll timeline has the one range `cover`, its whole (NaN: none).
+    pub(crate) fn keyframe_offset(&self, name: &TimelineRangeName, pct: f64) -> f64 {
+        let (from, to) = match &self.view {
+            Some(ranges) => ranges.named(name),
+            None if matches!(name, TimelineRangeName::Cover) => (0.0, self.scroll.max),
+            None => return f64::NAN,
+        };
+        (from + (to - from) * pct / 100.0 - self.start) / (self.end - self.start)
+    }
+
+    /// The progress of the animation through its attachment range: 0 at the range's start, 1 at its
+    /// end (outside it below 0 or above 1), and whether the timeline is at its end (its scroll
+    /// container scrolled to the end of its range), where an animation's active end is inclusive
+    /// (Web Animations 2, the "at progress timeline boundary" of the after phase).
+    pub(crate) fn progress(&self) -> (f64, bool) {
+        ((self.scroll.offset - self.start) / (self.end - self.start), self.scroll.offset >= self.scroll.max)
+    }
+}
+
+/// The attachment range of the animation at `index` of `node`'s style (`style`: the node's, or its
+/// pseudo-element's): `None` when its timeline is `auto` (time-based) or inactive, or the range has
+/// no length.
+pub(crate) fn attachment(doc: &BaseDocument, node: NodeId, style: &ComputedValues, index: usize) -> Option<Attachment> {
     let ui = style.get_ui();
     let count = ui.animation_timeline_count();
     if count == 0 {
@@ -61,23 +89,23 @@ pub(crate) fn progress(doc: &BaseDocument, node: NodeId, style: &ComputedValues,
     let end_count = ui.animation_range_end_count().max(1);
     let range_start: AnimationRangeStart = ui.animation_range_start_at(index % start_count);
     let range_end: AnimationRangeEnd = ui.animation_range_end_at(index % end_count);
-    let (start, end) = match resolved.kind {
+    let (start, end, view) = match resolved.kind {
         Kind::Scroll => {
             if scroll.max <= 0.0 {
                 return None;
             }
             let whole = (0.0, scroll.max);
-            (offset_in(&range_start.0, whole, whole, 0.0), offset_in(&range_end.0, whole, whole, 1.0))
+            (offset_in(&range_start.0, whole, whole, 0.0), offset_in(&range_end.0, whole, whole, 1.0), None)
         }
         Kind::View { subject } => {
             let ranges = view_ranges(doc, subject, &resolved, &scroll)?;
-            (ranges.offset(&range_start.0, 0.0), ranges.offset(&range_end.0, 1.0))
+            (ranges.offset(&range_start.0, 0.0), ranges.offset(&range_end.0, 1.0), Some(ranges))
         }
     };
     if !(end - start).is_finite() || end - start <= 0.0 {
         return None;
     }
-    Some(((scroll.offset - start) / (end - start), scroll.offset >= scroll.max))
+    Some(Attachment { scroll, start, end, view })
 }
 
 /// One inset of a script-made view progress timeline (`ViewTimeline` `inset`): `auto`, a length
@@ -143,7 +171,9 @@ pub fn timeline_ranges(
                 }
                 None => doc.root_element(),
             };
-            let scroll = scroll_of(doc, source, vertical(axis_node, axis))?;
+            // (The viewport's `block` and `inline` are in its principal writing mode.)
+            let vertical = if source.is_some() { vertical(axis_node, axis) } else { axis_is_vertical(axis, viewport_horizontal(doc)) };
+            let scroll = scroll_of(doc, source, vertical)?;
             Some(TimelineRanges {
                 offset: scroll.offset,
                 start: 0.0,
@@ -162,8 +192,7 @@ pub fn timeline_ranges(
             if !n.has_boxes() {
                 return None;
             }
-            let source = nearest_scroll_container(doc, n);
-            let vertical = vertical(n, axis);
+            let (source, vertical) = scroller_on_axis(doc, n, axis);
             let lp = |v: InsetValue| match v {
                 InsetValue::Auto => LengthPercentageOrAuto::Auto,
                 InsetValue::Px(px) => LengthPercentageOrAuto::LengthPercentage(LengthPercentage::new_length(
@@ -194,6 +223,18 @@ pub fn timeline_ranges(
     }
 }
 
+/// [`timeline_ranges`] of a CSS `scroll(nearest <axis>)` timeline of `target` (an element, or the
+/// box of its `::before`/`::after`) as script reads it: the scroll container it resolves to now
+/// (`block` and `inline` in the writing mode of the nearest scroll container; one that does not
+/// scroll along the axis is passed over), so that a style change moves the timeline's source as it
+/// moves the animation's.
+pub fn nearest_timeline_ranges(doc: &BaseDocument, target: NodeId, axis: ScrollAxis) -> Option<TimelineRanges> {
+    let n = doc.get_node(target)?;
+    let (source, vertical) = scroller_on_axis(doc, n, axis);
+    let scroll = scroll_of(doc, source, vertical)?;
+    Some(TimelineRanges { offset: scroll.offset, start: 0.0, end: scroll.max, source, contain: (0.0, scroll.max), subject_size: 0.0 })
+}
+
 /// Whether the animation at `index` of `style` is driven by a scroll or view progress timeline.
 pub fn timeline_driven(style: &ComputedValues, index: usize) -> bool {
     let ui = style.get_ui();
@@ -221,19 +262,26 @@ struct ViewRanges {
     exit: (f64, f64),
     entry_crossing: (f64, f64),
     exit_crossing: (f64, f64),
+    /// The whole scroll range of the scroll container (`scroll`).
+    scroll: (f64, f64),
 }
 
 impl ViewRanges {
-    fn offset(&self, value: &AnimationRangeValue<LengthPercentage>, default: f64) -> f64 {
-        let range = match value.name {
+    /// The scroll offsets of the named range (`cover` for any other name).
+    fn named(&self, name: &TimelineRangeName) -> (f64, f64) {
+        match name {
+            TimelineRangeName::Scroll => self.scroll,
             TimelineRangeName::Contain => self.contain,
             TimelineRangeName::Entry => self.entry,
             TimelineRangeName::Exit => self.exit,
             TimelineRangeName::EntryCrossing => self.entry_crossing,
             TimelineRangeName::ExitCrossing => self.exit_crossing,
             _ => self.cover,
-        };
-        offset_in(value, range, self.cover, default)
+        }
+    }
+
+    fn offset(&self, value: &AnimationRangeValue<LengthPercentage>, default: f64) -> f64 {
+        offset_in(value, self.named(&value.name), self.cover, default)
     }
 }
 
@@ -275,7 +323,9 @@ fn view_ranges(doc: &BaseDocument, subject: NodeId, resolved: &Resolved, scroll:
                 let sides = if resolved.vertical { [&padding.scroll_padding_top, &padding.scroll_padding_bottom] } else { [&padding.scroll_padding_left, &padding.scroll_padding_right] };
                 sides.map(|value| value.to_used_value(basis).map_or(0.0, app_units::Au::to_f64_px))
             });
-            let [auto_start, auto_end] = padding.unwrap_or([0.0, 0.0]);
+            // (Measured from the scroll origin: where that is the right edge, its padding is the start's.)
+            let [first, second] = padding.unwrap_or([0.0, 0.0]);
+            let [auto_start, auto_end] = if from_right { [second, first] } else { [first, second] };
             (inset_px(&inset.start, scroll.port, auto_start), inset_px(&inset.end, scroll.port, auto_end))
         }
         None => (0.0, 0.0),
@@ -301,6 +351,7 @@ fn view_ranges(doc: &BaseDocument, subject: NodeId, resolved: &Resolved, scroll:
                 exit: (contain.1, cover.1),
                 entry_crossing: (a, b),
                 exit_crossing: (c, d),
+                scroll: (0.0, scroll.max),
             });
         }
     }
@@ -317,6 +368,7 @@ fn view_ranges(doc: &BaseDocument, subject: NodeId, resolved: &Resolved, scroll:
         exit: (contain.1, cover.1),
         entry_crossing: (cover.0, cover.0 + subject_size),
         exit_crossing: (cover.1 - subject_size, cover.1),
+        scroll: (0.0, scroll.max),
     })
 }
 
@@ -493,23 +545,24 @@ fn resolve(doc: &BaseDocument, node: NodeId, timeline: &AnimationTimeline) -> Op
     match timeline {
         AnimationTimeline::Auto => None,
         AnimationTimeline::Scroll(f) => {
-            let source = match f.scroller {
-                Scroller::Root => None,
-                Scroller::SelfElement => Some(node).filter(|_| is_scroll_container(n)),
-                Scroller::Nearest => nearest_scroll_container(doc, n),
+            // pyro: `block`/`inline` are the writing mode of the nearest scroll container's (the
+            // viewport's for `root`), and `nearest` skips the containers that do not scroll along
+            // that axis (Scroll-driven Animations 1 § 2.1.1, `scroll()`; Chrome).
+            let (source, vertical) = match f.scroller {
+                Scroller::Root => (None, axis_is_vertical(f.axis, viewport_horizontal(doc))),
+                Scroller::SelfElement => (Some(node).filter(|_| is_scroll_container(n)), vertical(n, f.axis)),
+                Scroller::Nearest => scroller_on_axis(doc, n, f.axis),
             };
             // A `self` that is not a scroll container: inactive.
             if f.scroller == Scroller::SelfElement && source.is_none() {
                 return None;
             }
-            Some(Resolved { kind: Kind::Scroll, source, vertical: vertical(n, f.axis), inset: None })
+            Some(Resolved { kind: Kind::Scroll, source, vertical, inset: None })
         }
-        AnimationTimeline::View(v) => Some(Resolved {
-            kind: Kind::View { subject: node },
-            source: nearest_scroll_container(doc, n),
-            vertical: vertical(n, v.axis),
-            inset: Some(v.inset.clone()),
-        }),
+        AnimationTimeline::View(v) => {
+            let (source, vertical) = scroller_on_axis(doc, n, v.axis);
+            Some(Resolved { kind: Kind::View { subject: node }, source, vertical, inset: Some(v.inset.clone()) })
+        }
         AnimationTimeline::Timeline(name) => {
             let name = name.to_css_string();
             if name == "none" || name.is_empty() {
@@ -584,10 +637,11 @@ fn declared(doc: &BaseDocument, el: &Node, name: &str) -> Option<Option<Resolved
     let insets = ui.view_timeline_inset_count().max(1);
     for i in (0..ui.view_timeline_name_count()).rev() {
         if ui.view_timeline_name_at(i).to_css_string() == name {
+            let (source, vertical) = scroller_on_axis(doc, el, ui.view_timeline_axis_at(i % axes));
             return Some(Some(Resolved {
                 kind: Kind::View { subject: el.id },
-                source: nearest_scroll_container(doc, el),
-                vertical: vertical(el, ui.view_timeline_axis_at(i % axes)),
+                source,
+                vertical,
                 inset: Some(ui.view_timeline_inset_at(i % insets)),
             }));
         }
@@ -608,13 +662,53 @@ fn origin_at_right(doc: &BaseDocument, scroller: Option<&Node>) -> bool {
 
 /// Whether the axis is vertical for `node`'s writing mode.
 fn vertical(node: &Node, axis: ScrollAxis) -> bool {
-    let horizontal_writing = node.primary_styles().is_none_or(|s| s.writing_mode.is_horizontal());
+    axis_is_vertical(axis, node.primary_styles().is_none_or(|s| s.writing_mode.is_horizontal()))
+}
+
+fn axis_is_vertical(axis: ScrollAxis, horizontal_writing: bool) -> bool {
     match axis {
         ScrollAxis::Y => true,
         ScrollAxis::X => false,
         ScrollAxis::Block => horizontal_writing,
         ScrollAxis::Inline => !horizontal_writing,
     }
+}
+
+/// Whether the viewport's writing mode is horizontal: the root's, or its `<body>`'s where that
+/// propagates (CSS Writing Modes 3 § 8; unless `contain` blocks it: `root_layout_wm`).
+fn viewport_horizontal(doc: &BaseDocument) -> bool {
+    doc.try_root_element().is_none_or(|root| !doc.root_layout_wm(root.id).is_vertical())
+}
+
+/// pyro: the scroll container a `scroll(nearest <axis>)` or `view(<axis>)` timeline of `node` takes
+/// its progress from, and whether its axis is vertical. `block` and `inline` are in the writing mode
+/// of the nearest scroll container (the viewport's when there is none), and a container that does
+/// not scroll along that axis (`overflow-y: clip` for a vertical one) is passed over, up to the
+/// viewport (`None`) (Scroll-driven Animations 1 § 2.1.1; Chrome: WPT `scroll-timeline-source-single-axis-*`).
+fn scroller_on_axis(doc: &BaseDocument, node: &Node, axis: ScrollAxis) -> (Option<NodeId>, bool) {
+    let first = nearest_scroll_container(doc, node);
+    let horizontal = match first.and_then(|id| doc.get_node(id)) {
+        Some(n) => n.primary_styles().is_none_or(|s| s.writing_mode.is_horizontal()),
+        None => viewport_horizontal(doc),
+    };
+    let vertical = axis_is_vertical(axis, horizontal);
+    let mut current = first;
+    while let Some(n) = current.and_then(|id| doc.get_node(id)) {
+        if scrolls_along(n, vertical) {
+            return (Some(n.id), vertical);
+        }
+        current = nearest_scroll_container(doc, n);
+    }
+    (None, vertical)
+}
+
+/// Whether `node` is a scroll container along the (vertical or horizontal) axis: its overflow in
+/// that axis is `auto`, `scroll` or `hidden` (not `visible` or `clip`).
+fn scrolls_along(node: &Node, vertical: bool) -> bool {
+    use style::values::computed::Overflow;
+    let Some(style) = node.primary_styles() else { return false };
+    let b = style.get_box();
+    matches!(if vertical { b.overflow_y } else { b.overflow_x }, Overflow::Auto | Overflow::Scroll | Overflow::Hidden)
 }
 
 fn is_scroll_container(node: &Node) -> bool {
@@ -721,7 +815,12 @@ fn scroll_of(doc: &BaseDocument, source: Option<NodeId>, vertical: bool) -> Opti
             let offset = if reversed { -offset } else { offset };
             // (The document's scroll size, leftward overflow counted where it scrolls from the
             // right: as `scrollWidth`.)
-            let (dw, dh) = doc.document_scroll_size((w as f64 / scale, h as f64 / scale));
+            // (At least the scrollport, less its classic scrollbars: with the gutters counted in the
+            // viewport a document that fits would have a scroll range of the gutter's size.)
+            let (dw, dh) = doc.document_scroll_size((
+                (w as f64 / scale - (g.left + g.right) as f64).max(0.0),
+                (h as f64 / scale - (g.top + g.bottom) as f64).max(0.0),
+            ));
             let size = if vertical { dh } else { dw }.max(if vertical { root.scroll_height() } else { root.scroll_width() } as f64);
             Some(Scroll { offset, max: (size - port).max(0.0), port })
         }

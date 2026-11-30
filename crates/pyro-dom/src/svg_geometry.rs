@@ -134,6 +134,13 @@ pub fn client_bounds(dom: &Dom, style: &StyleEngine, el: NodeId, svg: NodeId, vi
     Some(to_client(dom, style, b, el, svg, viewport))
 }
 
+/// `rect`, a box in `el`'s user space (a text's glyph cells), mapped as [`client_bounds`] maps `el`'s own.
+pub fn client_rect_of(dom: &Dom, style: &StyleEngine, rect: Rect, el: NodeId, svg: NodeId, viewport: (f64, f64)) -> Rect {
+    let mut b = Bounds::point(rect.x, rect.y);
+    b.add(rect.x + rect.width, rect.y + rect.height);
+    to_client(dom, style, b, el, svg, viewport)
+}
+
 /// The box of the `clipPath` that `el`'s `clip-path` names, mapped as [`client_bounds`] maps `el`'s
 /// own (its user space is the clip's). None without one.
 pub fn clip_client_bounds(dom: &Dom, style: &StyleEngine, el: NodeId, svg: NodeId, viewport: (f64, f64)) -> Option<Rect> {
@@ -713,6 +720,11 @@ pub struct TextCell {
 pub trait TextCells {
     /// The cells of `text`'s characters, in document order (none for a text that is not rendered).
     fn cells(&self, dom: &Dom, layout: &crate::layout::Layout, text: NodeId) -> Vec<TextCell>;
+    /// The union of the glyph cells of the `<text>` or `<tspan>` `el` (what `getBBox()` reports),
+    /// in its user space; `None` when it has none or the source cannot tell.
+    fn bbox(&self, _dom: &Dom, _layout: &crate::layout::Layout, _el: NodeId) -> Option<Rect> {
+        None
+    }
 }
 
 /// [`TextCells`] with the layout it is asked under.
@@ -737,7 +749,29 @@ pub(crate) fn hit_test(
         return None;
     }
     let transform = view_box_transform(dom, svg, viewport).map(Affine::new).unwrap_or(Affine::IDENTITY);
-    hit_children(dom, style, svg, Point::new(x, y), transform, 0, text)
+    hit_children(dom, style, svg, Point::new(x, y), transform, 0, text, None)
+}
+
+/// [`hit_test`] for the list of `elementsFromPoint`: every element of `svg`'s content the point hits,
+/// topmost first (Chrome lists each LayoutObject its list-based hit test reaches: a shape under
+/// another, a container only where its own `pointer-events: bounding-box` hits).
+pub(crate) fn hit_test_all(
+    dom: &Dom,
+    style: &StyleEngine,
+    svg: NodeId,
+    viewport: (f64, f64),
+    x: f64,
+    y: f64,
+    text: Option<&TextHit<'_>>,
+) -> Vec<NodeId> {
+    use kurbo::{Affine, Point};
+    let mut hits = Vec::new();
+    if x < 0. || y < 0. || x > viewport.0 || y > viewport.1 {
+        return hits;
+    }
+    let transform = view_box_transform(dom, svg, viewport).map(Affine::new).unwrap_or(Affine::IDENTITY);
+    hit_children(dom, style, svg, Point::new(x, y), transform, 0, text, Some(&mut hits));
+    hits
 }
 
 fn hit_children(
@@ -748,9 +782,23 @@ fn hit_children(
     parent_transform: kurbo::Affine,
     depth: u8,
     text: Option<&TextHit<'_>>,
+    mut all: Option<&mut Vec<NodeId>>,
 ) -> Option<NodeId> {
     if depth >= 64 {
         return None;
+    }
+    // A hit: the first one ends the search; with `all`, each is listed and the search goes on below it.
+    macro_rules! found {
+        ($hit:expr) => {{
+            let hit: NodeId = $hit;
+            match all.as_deref_mut() {
+                Some(list) => {
+                    list.push(hit);
+                    continue;
+                }
+                None => return Some(hit),
+            }
+        }};
     }
     let mut child = dom.last_child(parent).ok().flatten();
     while let Some(el) = child {
@@ -808,8 +856,19 @@ fn hit_children(
             }
             let map = size.and_then(|size| view_box_transform(dom, el, size)).map(kurbo::Affine::new);
             transform = transform * kurbo::Affine::translate((x0, y0)) * map.unwrap_or(kurbo::Affine::IDENTITY);
-            if let Some(hit) = hit_children(dom, style, el, point, transform, depth + 1, text) {
+            if let Some(hit) = hit_children(dom, style, el, point, transform, depth + 1, text, all.as_deref_mut()) {
                 return Some(hit);
+            }
+            // The viewport container itself, where its `pointer-events: bounding-box` holds the point: the box
+            // of its content (in its own user space), also what a clip of its viewport leaves out.
+            use style::computed_values::pointer_events::T as Pe;
+            if computed.get_inherited_ui().pointer_events == Pe::BoundingBox {
+                let inner = transform.inverse() * point;
+                if bounds(dom, style, &Still, el, 0)
+                    .is_some_and(|b| inner.x >= b.min_x && inner.x <= b.max_x && inner.y >= b.min_y && inner.y <= b.max_y)
+                {
+                    found!(el);
+                }
             }
             continue;
         }
@@ -818,7 +877,7 @@ fn hit_children(
         if tag == "text" {
             if let Some(text) = text {
                 if let Some(hit) = hit_text(dom, style, &computed, el, p, text) {
-                    return Some(hit);
+                    found!(hit);
                 }
                 continue;
             }
@@ -827,7 +886,7 @@ fn hit_children(
         // participate in the viewport's painting order.
         let container = matches!(tag, "g" | "a");
         if container {
-            if let Some(hit) = hit_children(dom, style, el, point, transform, depth + 1, text) {
+            if let Some(hit) = hit_children(dom, style, el, point, transform, depth + 1, text, all.as_deref_mut()) {
                 return Some(hit);
             }
         }
@@ -845,7 +904,7 @@ fn hit_children(
         };
         if pe == Pe::BoundingBox {
             if in_bounds() {
-                return Some(el);
+                found!(el);
             }
             continue;
         }
@@ -866,7 +925,7 @@ fn hit_children(
         if tag == "text" {
             // SVG text hits character cells for both fill and stroke.
             if in_bounds() {
-                return Some(el);
+                found!(el);
             }
             continue;
         }
@@ -875,7 +934,7 @@ fn hit_children(
                 && tag != "line"
                 && fill_hit(&path, p, crate::stylo::serialize(&computed, "fill-rule").as_deref() == Some("evenodd"))
             {
-                return Some(el);
+                found!(el);
             }
             if stroke {
                 let Some(outline) = stroke_style(&computed, 1.0) else { continue };
@@ -888,7 +947,7 @@ fn hit_children(
                         (path, p)
                     };
                 if path_hit_within(&kurbo::stroke(path.iter(), &outline, &Default::default(), 0.01), stroke_point, false, STROKE_SLACK) {
-                    return Some(el);
+                    found!(el);
                 }
             }
         }

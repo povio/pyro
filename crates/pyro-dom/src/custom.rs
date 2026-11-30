@@ -361,6 +361,27 @@ impl Dom {
         Ok(())
     }
 
+    /// HTML "create an element for the token" when the synchronous construction of an autonomous
+    /// custom element failed: the parser's element is an `HTMLUnknownElement` with the token's
+    /// attributes and nothing else. The parser's own node stays (its tree builder holds its
+    /// handle), so what the failed constructor left on it (attributes, children, the definition
+    /// that was recorded for the upgrade) is taken off again; the parser then appends the token's
+    /// attributes ([`Dom::set_parsed_attributes`]).
+    pub fn reset_failed_parser_element(&mut self, el: NodeId) -> DomResult<()> {
+        let i = self.check(el)?;
+        self.set_custom_failed(el)?;
+        self.clear_custom_definition_owner(i);
+        if let Some(e) = self.n_mut(i).element_mut() {
+            // A successful upgrade marked it defined; it is not a custom element after all.
+            e.flags &= !element_flags::CUSTOM_DEFINED;
+            e.set_attrs(Vec::new());
+        }
+        while let Some(child) = self.first_child(el)? {
+            self.remove_child(el, child)?;
+        }
+        Ok(())
+    }
+
     /// Whether the parser of `document` may construct an element named
     /// `name` with the is value `is` (a window defined that name, or the
     /// customized built-in `is` names, and gave its hooks).

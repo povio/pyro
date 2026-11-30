@@ -104,8 +104,36 @@ impl Page {
 /// document's encoding.
 fn link_environment(bindings: &PageDom, node: NodeId) -> Vec<String> {
     let dom = bindings.dom.borrow();
-    let charset = dom.get_attribute(node, "charset").ok().flatten().map(str::to_owned);
+    // An `xml-stylesheet` instruction's `charset` is a pseudo-attribute of its data.
+    let charset = match dom.pi_stylesheet(node) {
+        Some(pi) => Some(pi.charset).filter(|charset| !charset.is_empty()),
+        None => dom.get_attribute(node, "charset").ok().flatten().map(str::to_owned),
+    };
+    drop(dom);
     charset.into_iter().chain(document_encoding(bindings)).collect()
+}
+
+/// HTML "parser-inserted" for the sheet owner `node`: a link's flag. An `xml-stylesheet`
+/// instruction has none: the XML parser makes every one inserted while its document is loading
+/// (a script's `createProcessingInstruction` into a loaded document is not).
+fn owner_parser_inserted(bindings: &PageDom, node: NodeId) -> bool {
+    let instruction = {
+        let dom = bindings.dom.borrow();
+        match dom.element(node) {
+            Ok(e) => return e.flags & pyro_dom::node::element_flags::PARSER_INSERTED != 0,
+            Err(_) => dom.pi_stylesheet(node).is_some(),
+        }
+    };
+    instruction && bindings.ready_state(bindings.document()) == "loading"
+}
+
+/// The `media` of the sheet owner `node`: a link's attribute, or an `xml-stylesheet` instruction's
+/// pseudo-attribute.
+fn owner_media(dom: &pyro_dom::Dom, node: NodeId) -> String {
+    match dom.pi_stylesheet(node) {
+        Some(pi) => pi.media,
+        None => dom.get_attribute(node, "media").ok().flatten().unwrap_or("").to_owned(),
+    }
 }
 
 /// The encoding `bindings`' document was decoded with: the environment
@@ -129,7 +157,20 @@ impl Browser {
         let referrer = state.main_frame.base_url.clone();
         // Events describe mutations; inspect the final state so several href/rel
         // writes in one task do not launch intermediate requests.
-        let config = {
+        let is_pi = bindings.dom.borrow().node_type(node).is_ok_and(|ty| ty == pyro_dom::NodeType::ProcessingInstruction);
+        let config = if is_pi {
+            // `<?xml-stylesheet href="..." ?>`: a processing instruction has no CORS, integrity or
+            // referrer policy attribute (nor `disabled` or `blocking`).
+            let dom = bindings.dom.borrow();
+            dom.pi_stylesheet(node).filter(|_| dom.is_connected(node).unwrap_or(false)).and_then(|pi| {
+                // The request's query is UTF-8 (as a link's; WPT resolving-urls/query-encoding
+                // `?include=xml`), the sheet's `href` the document's resolution of it.
+                let base = crate::loader::node_base_url(&dom, node).unwrap_or_else(|| referrer.clone());
+                let url = url::Url::parse(&base).ok()?.join(&pi.href).ok()?.to_string();
+                let shown = pyro_webapi::html::resolve_url(&dom, node, &pi.href);
+                Some(((url, shown), None, None, None))
+            })
+        } else {
             let dom = bindings.dom.borrow();
             let attr = |name| dom.get_attribute(node, name).ok().flatten();
             let enabled = dom.is_connected(node).unwrap_or(false)
@@ -198,13 +239,7 @@ impl Browser {
                 crossorigin: crossorigin.clone(),
                 integrity: integrity.clone(),
                 generation,
-                parser_inserted: bindings
-                    .dom
-                    .borrow()
-                    .node(node)
-                    .ok()
-                    .and_then(|n| n.element())
-                    .is_some_and(|e| e.flags & pyro_dom::node::element_flags::PARSER_INSERTED != 0),
+                parser_inserted: owner_parser_inserted(&bindings, node),
                 pending: true,
                 bytes: 0,
                 cancel: None,
@@ -217,9 +252,9 @@ impl Browser {
         let blocker = {
             let dom = bindings.dom.borrow();
             let attr = |name| dom.get_attribute(node, name).ok().flatten();
-            let media = attr("media").unwrap_or("");
-            let parser_inserted =
-                dom.element(node).is_ok_and(|e| e.flags & pyro_dom::node::element_flags::PARSER_INSERTED != 0);
+            let media = owner_media(&dom, node);
+            let media = media.as_str();
+            let parser_inserted = owner_parser_inserted(&bindings, node);
             let explicit =
                 attr("blocking").is_some_and(|v| v.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case("render")));
             if !(media.is_empty() || pyro_dom::media::matches(media, &bindings.viewport())) {
@@ -360,8 +395,8 @@ impl Browser {
             // (WPT the-script-element/execution-timing/106-import.html, 150-import.html).
             let script_blocking = parser_inserted && {
                 let dom = bindings.dom.borrow();
-                let media = dom.get_attribute(node, "media").ok().flatten().unwrap_or("");
-                media.is_empty() || pyro_dom::media::matches(media, &bindings.viewport())
+                let media = owner_media(&dom, node);
+                media.is_empty() || pyro_dom::media::matches(&media, &bindings.viewport())
             };
             let generation = {
                 let Some(mut doc) = self.doc_mut(page) else { return };
@@ -387,6 +422,8 @@ impl Browser {
             for import in imports {
                 // pyro: under this sheet object (its node and generations), not the node alone.
                 let parent = pyro_webapi::css::current_sheet_parent_identity(bindings, node);
+                // (The import goes under the sheet's own response policy, else the document's: the same rule as
+                // the renderer's request for it, `blitz-dom` `import_fetch_options`, so the two are one request.)
                 self.fetch_style_import(page, loader, node, generation, import, 1, &sheet_url, sheet_policy, &parent, &environment);
             }
             self.style_imports_settled(page, loader, node);
@@ -435,8 +472,8 @@ impl Browser {
         let dom = bindings.dom.borrow();
         p.stylesheets.entries.values().any(|sheet| {
             (sheet.pending || p.stylesheets.style_imports.get(&sheet.node.node).is_some_and(|imports| imports.link)) && sheet.parser_inserted && {
-                let media = dom.get_attribute(sheet.node.node, "media").ok().flatten().unwrap_or("");
-                media.is_empty() || pyro_dom::media::matches(media, &bindings.viewport())
+                let media = owner_media(&dom, sheet.node.node);
+                media.is_empty() || pyro_dom::media::matches(&media, &bindings.viewport())
             }
         })
     }

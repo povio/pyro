@@ -8,7 +8,7 @@
 //! asked for. This module
 //! reads it from the same sheets: the `animation*` and `transition*`
 //! declarations of style rules (inside `@media` that matches, and inside
-//! `@supports`/`@layer`/`@container`/`@scope` as if they applied) and of
+//! `@layer`/`@container`/`@scope` as if they applied, `@supports` when its condition holds) and of
 //! `style` attributes, shorthands expanded, in cascade order (`!important`
 //! first, then inline, specificity, source order), plus the names of the
 //! `@keyframes` rules. None of these properties inherit.
@@ -222,6 +222,133 @@ struct Rule {
     /// The `::before`/`::after` the selectors ended with (stripped): the rule applies to that
     /// pseudo-element of the elements they match. `None`: to the elements.
     pseudo: Option<PseudoElement>,
+    /// Which elements of the shadow tree `scope` the selectors stand for ([`Shadow`]).
+    shadow: Shadow,
+}
+
+impl Rule {
+    /// The specificity with which this `:host` / `::slotted()` rule ([`Shadow`]) matches element
+    /// `idx` (`None`: it does not).
+    fn shadow_specificity(&self, dom: &Dom, idx: u32) -> Option<u32> {
+        let scope = self.scope?;
+        let host = dom.check(dom.fragment_host(scope).ok()??).ok()?;
+        let best = |matches: &dyn Fn(&List) -> bool| {
+            self.selectors.slice().iter().filter(|s| matches(&List::from_one((*s).clone()))).map(|s| s.specificity()).max()
+        };
+        match &self.shadow {
+            Shadow::Own => None,
+            Shadow::Host => {
+                if idx != host {
+                    return None;
+                }
+                best(&|one| crate::stylo::select::matches_in_host(dom, idx, one, host))
+            }
+            Shadow::Slotted(slot) => {
+                // A child of the host that one of the tree's slots takes (the slot compound
+                // matches that slot, if there is one).
+                if dom.n(idx).parent != host || !dom.n(idx).is_element() {
+                    return None;
+                }
+                let taken_by = dom.find_slot(idx, false)?;
+                if let Some(slot) = slot {
+                    if !crate::stylo::select::matches_in_host(dom, taken_by, slot, host) {
+                        return None;
+                    }
+                }
+                best(&|one| crate::stylo::select::matches(dom, idx, one))
+            }
+        }
+    }
+
+    /// The elements this `:host` / `::slotted()` rule matches ([`Rule::shadow_specificity`]).
+    fn shadow_targets(&self, dom: &Dom) -> Vec<u32> {
+        let Some(scope) = self.scope else { return Vec::new() };
+        let Some(host) = dom.fragment_host(scope).ok().flatten().and_then(|host| dom.check(host).ok()) else {
+            return Vec::new();
+        };
+        match self.shadow {
+            Shadow::Own => Vec::new(),
+            Shadow::Host => self.shadow_specificity(dom, host).map(|_| host).into_iter().collect(),
+            Shadow::Slotted(_) => dom.child_idx_iter(host).filter(|&child| self.shadow_specificity(dom, child).is_some()).collect(),
+        }
+    }
+}
+
+/// What the selectors of a [`Rule`] of a shadow tree's sheet are matched against.
+enum Shadow {
+    /// The elements of the rule's own tree (`selectors` as written).
+    Own,
+    /// `:host`, `:host(<compound>)`, `:host-context(<compound>)` alone: the shadow host, which
+    /// lives in the tree outside (CSS Scoping § 3.1).
+    Host,
+    /// `[<slot compound>]::slotted(<compound>)`: `selectors` is the `::slotted()` argument, matched
+    /// against the host's light children assigned to a slot of the tree (that match the slot
+    /// compound, when there is one) (CSS Scoping § 3.2).
+    Slotted(Option<List>),
+}
+
+/// The shadow-tree meaning of a selector (`None`: an ordinary one) and the text of its selectors
+/// to parse: the selector itself for a lone `:host…` compound, the `::slotted()` argument for
+/// `[<compound>]::slotted(<compound>)`.
+fn shadow_selector(selector: &str) -> Option<(Shadow, String)> {
+    let selector = selector.trim();
+    let lower = selector.to_ascii_lowercase();
+    if lower.starts_with(":host") {
+        // (A combinator after the compound makes it a rule for other elements of the tree.)
+        let mut depth = 0i32;
+        for c in selector.chars() {
+            match c {
+                '(' | '[' => depth += 1,
+                ')' | ']' => depth -= 1,
+                c if depth == 0 && (c.is_whitespace() || matches!(c, '>' | '+' | '~')) => return None,
+                _ => {}
+            }
+        }
+        return Some((Shadow::Host, selector.to_owned()));
+    }
+    let start = lower.rfind("::slotted(")?;
+    let argument = selector[start + "::slotted(".len()..].strip_suffix(')')?;
+    let (mut depth, prefix) = (0i32, selector[..start].trim());
+    for c in argument.chars() {
+        match c {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth -= 1,
+            _ => {}
+        }
+        // (The closing parenthesis ended the argument early: `::slotted(a) b::slotted(c)`.)
+        if depth < 0 {
+            return None;
+        }
+    }
+    if depth != 0 || argument.trim().is_empty() || prefix.contains("::") {
+        return None;
+    }
+    let slot = match prefix {
+        "" => None,
+        prefix => Some(crate::stylo::select::parse(prefix)?),
+    };
+    Some((Shadow::Slotted(slot), argument.trim().to_owned()))
+}
+
+/// Pushes the rules `selectors` (one rule's selector list, split) stand for: the `:host` and
+/// `::slotted()` ones each as a rule of their own ([`Shadow`]), the others together.
+fn push_selector_rules(out: &mut TimingRules, selectors: &[&str], declarations: &[Declared], pseudo: Option<PseudoElement>) {
+    let mut own: Vec<&str> = Vec::new();
+    for &selector in selectors {
+        match shadow_selector(selector) {
+            Some((shadow, text)) => {
+                if let Some(list) = crate::stylo::select::parse(&text) {
+                    out.rules.push(Rule { selectors: list, declarations: declarations.to_vec(), scope: None, part: Vec::new(), pseudo, shadow });
+                }
+            }
+            None => own.push(selector),
+        }
+    }
+    if !own.is_empty() {
+        if let Some(list) = crate::stylo::select::parse(&own.join(",")) {
+            out.rules.push(Rule { selectors: list, declarations: declarations.to_vec(), scope: None, part: Vec::new(), pseudo, shadow: Shadow::Own });
+        }
+    }
 }
 
 /// `selector` split at a trailing `::before`/`::after` (or the legacy one-colon forms): the
@@ -404,7 +531,13 @@ struct CandidateCache {
 /// The cascaded value of each longhand for one element ([`TimingRules::lists`]):
 /// `None` is the initial value.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct TimingLists([Option<Vec<String>>; 22]);
+pub struct TimingLists(
+    [Option<Vec<String>>; 22],
+    /// The tree whose `@keyframes` the `animation-name` list looks its names up in, when it is
+    /// not the element's own: the shadow tree of the `:host` / `::slotted()` rule that set it
+    /// (css-scoping-1 § 3.3: a name is looked up in the tree context of the declaration).
+    Option<NodeId>,
+);
 
 impl TimingLists {
     fn get(&self, longhand: Longhand) -> Option<&Vec<String>> {
@@ -476,13 +609,15 @@ impl TimingRules {
     /// Whether `@keyframes` `name` is visible to `el`: defined in the tree `el` is in or in a tree
     /// that tree is inside (a shadow tree's own names do not reach the document, the document's
     /// reach its shadow trees).
-    fn keyframes_visible(&self, dom: &Dom, el: NodeId, name: &str) -> bool {
+    fn keyframes_visible(&self, dom: &Dom, el: NodeId, name: &str, name_tree: Option<NodeId>) -> bool {
         if !self.keyframes.contains(name) {
             return false;
         }
         let Some(scopes) = self.keyframe_scopes.get(name) else { return true };
         let Ok(idx) = dom.check(el) else { return true };
-        let mut tree = dom.id_of(dom.root_idx(idx));
+        // (`name_tree`: the name came from a `:host` / `::slotted()` rule, so it is looked up from
+        // the shadow tree of that rule, not from the tree `el` itself is in.)
+        let mut tree = name_tree.unwrap_or_else(|| dom.id_of(dom.root_idx(idx)));
         loop {
             if scopes.contains(&tree) {
                 return true;
@@ -679,7 +814,13 @@ impl TimingRules {
                 Some(Err(_)) => continue,
                 None => document,
             };
-            for idx in crate::stylo::select::query(dom, root, &rule.selectors, false) {
+            // (`:host` and `::slotted()` rules match elements outside the tree they are in.)
+            let matched = if matches!(rule.shadow, Shadow::Own) {
+                crate::stylo::select::query(dom, root, &rule.selectors, false)
+            } else {
+                rule.shadow_targets(dom)
+            };
+            for idx in matched {
                 if !rule.part.is_empty() {
                     // The host's shadow tree's elements with the parts.
                     let Ok(Some(shadow)) = dom.shadow_root(dom.id_of(idx)) else { continue };
@@ -740,6 +881,10 @@ impl TimingRules {
                 if rule.pseudo != pseudo {
                     return None;
                 }
+                // `:host` and `::slotted()` rules of a shadow tree's sheet match elements outside it.
+                if !matches!(rule.shadow, Shadow::Own) {
+                    return rule.shadow_specificity(dom, idx).map(|specificity| (specificity, order, rule));
+                }
                 let (target, target_tree) = if rule.part.is_empty() {
                     (idx, tree)
                 } else {
@@ -796,6 +941,23 @@ impl TimingRules {
                 (None, None) => None,
             }
         };
+        // The tree an `animation-name` set by a `:host` / `::slotted()` rule is looked up in:
+        // the cascade's winner among the rules, as `cascaded` decides it.
+        if inline.iter().rev().find(|d| d.0 == Longhand::AnimationName).is_none_or(|d| !d.2) {
+            let winner = matching
+                .iter()
+                .filter_map(|(specificity, order, rule)| {
+                    let important = rule.declarations.iter().rev().find(|d| d.0 == Longhand::AnimationName)?.2;
+                    Some(((important, *specificity, *order), *rule))
+                })
+                .max_by_key(|(key, _)| *key);
+            let inline_wins = inline.iter().any(|d| d.0 == Longhand::AnimationName) && winner.is_none_or(|((important, ..), _)| !important);
+            if let Some((_, rule)) = winner.filter(|_| !inline_wins) {
+                if !matches!(rule.shadow, Shadow::Own) {
+                    out.1 = rule.scope;
+                }
+            }
+        }
         let mut style = None;
         let authored = std::cell::OnceCell::new();
         let element_list = |longhand: Longhand| -> Option<Vec<String>> {
@@ -918,7 +1080,7 @@ impl TimingRules {
                 }
                 let mut parser = Parser::new(name);
                 let Ok(name) = parser.expect_ident_or_string() else { continue };
-                if !self.keyframes_visible(dom, el, name) {
+                if !self.keyframes_visible(dom, el, name, lists.1) {
                     continue;
                 }
                 let easing = lists.item(Longhand::AnimationTimingFunction, i);
@@ -999,6 +1161,8 @@ impl TimingRules {
         let lists = self.lists_for(dom, el, pseudo, style_of);
         Some(match name {
             "transition" => transition_shorthand(&lists),
+            // (A timeline or range the shorthand resets but cannot write: no shorthand value.)
+            "animation" if !self.shorthand_represents(el, pseudo, style_of) => String::new(),
             "animation" => animation_shorthand(&lists),
             longhand => {
                 let longhand = Longhand::by_name(longhand)?;
@@ -1020,20 +1184,43 @@ impl TimingRules {
     /// Whether `el`'s (`pseudo`'s) computed `animation-timeline` is its initial value, one
     /// `auto` (`true` when its style is unknown).
     fn timeline_initial(&self, el: NodeId, pseudo: Option<PseudoElement>, style_of: StyleOf<'_>) -> bool {
-        let style = match pseudo {
+        let Some(style) = self.timing_style(el, pseudo, style_of) else { return true };
+        timeline_is_initial(&style)
+    }
+
+    /// `el`'s (`pseudo`'s) computed style as the animation properties read it.
+    fn timing_style(&self, el: NodeId, pseudo: Option<PseudoElement>, style_of: StyleOf<'_>) -> Option<StyleSnapshot> {
+        match pseudo {
             None => style_of(el),
             Some(p) => self.geometry.as_ref().and_then(|g| g.upgrade()).and_then(|geometry| {
                 style_of(el)?;
                 geometry.element_timing_style(crate::snapshot::render_key(el), Some(&stylo_pseudo(p)))
             }),
-        };
-        let Some(style) = style else { return true };
-        let ui = style.get_ui();
-        match ui.animation_timeline_count() {
-            0 => true,
-            1 => ui.animation_timeline_at(0).is_auto(),
-            _ => false,
         }
+    }
+
+    /// Whether the `animation` shorthand can represent the computed style: its `animation-timeline`,
+    /// `animation-range-start` and `animation-range-end` (which it resets) are their initial values
+    /// (css-animations-2 § `animation`; a list of several `normal`s is not the initial value; as
+    /// Chromium: WPT scroll-animations `css/animation-shorthand`).
+    fn shorthand_represents(&self, el: NodeId, pseudo: Option<PseudoElement>, style_of: StyleOf<'_>) -> bool {
+        use style_traits::ToCss;
+        let Some(style) = self.timing_style(el, pseudo, style_of) else { return true };
+        let ui = style.get_ui();
+        let normal = |count: usize, text: &dyn Fn() -> String| count == 0 || (count == 1 && text() == "normal");
+        timeline_is_initial(&style)
+            && normal(ui.animation_range_start_count(), &|| ui.animation_range_start_at(0).to_css_string())
+            && normal(ui.animation_range_end_count(), &|| ui.animation_range_end_at(0).to_css_string())
+    }
+}
+
+/// Whether `style`'s `animation-timeline` is its initial value, a single `auto`.
+fn timeline_is_initial(style: &StyleSnapshot) -> bool {
+    let ui = style.get_ui();
+    match ui.animation_timeline_count() {
+        0 => true,
+        1 => ui.animation_timeline_at(0).is_auto(),
+        _ => false,
     }
 }
 
@@ -1434,7 +1621,10 @@ fn rule_list(p: &mut Parser<'_>, src: &str, viewport: &Viewport, out: &mut Timin
         let _: Result<(), ParseError<()>> = p.parse_nested_block(|n| {
             match at.as_deref() {
                 Some("media") if crate::media::matches(prelude, viewport) => rule_list(n, src, viewport, out),
-                Some("supports" | "layer" | "container" | "scope") => rule_list(n, src, viewport, out),
+                // (`@supports` only when its condition holds: a `not (animation-timeline: --x)` block
+                // is not a rule of the page; the other conditional rules still count as applying.)
+                Some("supports") if crate::stylo::supports_condition(prelude) => rule_list(n, src, viewport, out),
+                Some("layer" | "container" | "scope") => rule_list(n, src, viewport, out),
                 // pyro: only the names `@starting-style` defines count here (`@keyframes` inside it are
                 // the document's, css-transitions-2 § 3.2); its style rules are the starting style's
                 // alone, not the element's own rules.
@@ -1483,6 +1673,7 @@ fn rule_list(p: &mut Parser<'_>, src: &str, viewport: &Viewport, out: &mut Timin
                                                 scope: None,
                                                 part,
                                                 pseudo: None,
+                                                shadow: Shadow::Own,
                                             });
                                         }
                                     }
@@ -1490,30 +1681,10 @@ fn rule_list(p: &mut Parser<'_>, src: &str, viewport: &Viewport, out: &mut Timin
                                 }
                             }
                             for (pseudo, hosts) in [PseudoElement::Before, PseudoElement::After, PseudoElement::Marker].into_iter().zip(&pseudos) {
-                                if hosts.is_empty() {
-                                    continue;
-                                }
-                                if let Some(selectors) = crate::stylo::select::parse(&hosts.join(",")) {
-                                    out.rules.push(Rule {
-                                        selectors,
-                                        declarations: declarations.clone(),
-                                        scope: None,
-                                        part: Vec::new(),
-                                        pseudo: Some(pseudo),
-                                    });
-                                }
+                                let hosts: Vec<&str> = hosts.iter().map(String::as_str).collect();
+                                push_selector_rules(out, &hosts, &declarations, Some(pseudo));
                             }
-                            if !plain.is_empty() {
-                                if let Some(selectors) = crate::stylo::select::parse(&plain.join(",")) {
-                                    out.rules.push(Rule {
-                                        selectors,
-                                        declarations,
-                                        scope: None,
-                                        part: Vec::new(),
-                                        pseudo: None,
-                                    });
-                                }
-                            }
+                            push_selector_rules(out, &plain, &declarations, None);
                         }
                     }
                 }

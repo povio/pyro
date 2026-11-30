@@ -518,6 +518,7 @@ impl BaseDocument {
 
         let guard = lock.read();
         if let CssRule::FontFace(_) = &new_rule {
+            let font_origin = self.font_origin();
             crate::net::fetch_font_face_rules(
                 std::iter::once(&new_rule),
                 self.tx.clone(),
@@ -529,6 +530,7 @@ impl BaseDocument {
                 self.abort_signal.as_ref(),
                 Some(self.stylist.device()),
                 Some(&mut self.pending_fonts),
+                &font_origin,
             );
         }
         let (change_kind, ancestors) = match &list {

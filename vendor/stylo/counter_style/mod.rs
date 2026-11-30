@@ -613,8 +613,10 @@ impl Parse for CounterRanges {
             if let (CounterBound::Integer(s), CounterBound::Integer(e)) = (&start, &end) {
                 // Rejects calc expressions that cannot be resolved at parse time,
                 // since @counter-style descriptors require concrete values.
-                let s = s.resolve();
-                let e = e.resolve();
+                // pyro: font-relative lengths in a `calc()` are taken against the initial font
+                // (a descriptor has no element; WPT css-counter-styles `descriptor-calc`).
+                let s = s.resolve_with_font_size(16.0);
+                let e = e.resolve_with_font_size(16.0);
                 if s.is_none() || e.is_none() || s.unwrap() > e.unwrap() {
                     return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
                 }
@@ -644,7 +646,7 @@ impl Parse for Pad {
         let min_length = Integer::parse_non_negative(context, input)?;
         // Rejects calc expressions that cannot be resolved at parse time,
         // since @counter-style descriptors require concrete values.
-        if min_length.resolve().is_none() {
+        if min_length.resolve_with_font_size(16.0).is_none() {
             return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
         }
         let pad_with = pad_with.or_else(|_| Symbol::parse(context, input))?;
@@ -694,13 +696,15 @@ pub struct AdditiveSymbols(#[css(iterable)] pub crate::OwnedSlice<AdditiveTuple>
 impl Parse for AdditiveSymbols {
     fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
         let tuples = Vec::<AdditiveTuple>::parse(context, input)?;
-        if tuples.iter().any(|t| t.weight.resolve().is_none()) {
+        if tuples.iter().any(|t| t.weight.resolve_with_font_size(16.0).is_none()) {
             return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
         }
         // FIXME maybe? https://github.com/w3c/csswg-drafts/issues/1220
         if tuples
             .windows(2)
-            .any(|window| window[0].weight.get() <= window[1].weight.get())
+            .any(|window| {
+                window[0].weight.resolve_with_font_size(16.0) <= window[1].weight.resolve_with_font_size(16.0)
+            })
         {
             return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
         }

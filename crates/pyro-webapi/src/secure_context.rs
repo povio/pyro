@@ -9,6 +9,7 @@ use crate::page::PageDom;
 /// Interface objects on the global that exist only in a secure context.
 const GLOBALS: &[&str] = &[
     "LockManager",
+    "GamepadEvent",
     "SubtleCrypto",
     "CryptoKey",
     "Lock",
@@ -86,6 +87,22 @@ pub(crate) fn secure_page(page: &PageDom) -> bool {
     })
 }
 
+/// `[SecureContext] readonly attribute SubtleCrypto subtle` on `Crypto`, and the `SubtleCrypto` and
+/// `CryptoKey` interfaces: WebIDL leaves a `[SecureContext]` member out of an insecure realm, so
+/// `"subtle" in crypto` is false there and an insecure page has no way to name the interfaces (WPT
+/// WebCryptoAPI/historical.any.js). Window and dedicated/shared worker globals both use this. The
+/// `subtle` getter's own realm check stays as a second guard, and the decision is the realm's
+/// secure flag, made natively by the callers, not anything page script can patch.
+pub(crate) fn hide_subtle_crypto(s: &Scope<'_>) -> JsResult<()> {
+    let global = s.global();
+    global.delete("SubtleCrypto")?;
+    global.delete("CryptoKey")?;
+    if let Some(proto) = global.get_atom("Crypto")?.as_object().map(|o| o.get_atom("prototype")).transpose()?.and_then(|p| p.as_object()) {
+        proto.delete("subtle")?;
+    }
+    Ok(())
+}
+
 /// Removes the `[SecureContext]` members above from a window that is not a secure context. Run
 /// when the realm is set up.
 pub(crate) fn hide_if_insecure(s: &Scope<'_>, page: &PageDom) -> JsResult<()> {
@@ -97,6 +114,7 @@ pub(crate) fn hide_if_insecure(s: &Scope<'_>, page: &PageDom) -> JsResult<()> {
     for name in GLOBALS {
         global.delete(name)?;
     }
+    hide_subtle_crypto(s)?;
     // `caches` is a Window attribute: also off the interface prototype, wherever it is installed. So are the
     // `[SecureContext]` device event handlers (`ondevicemotion`, ...) and `onpointerrawupdate`: the Window's
     // handlers are on the global object itself (WPT pointerevents/pointerevent_pointerrawupdate.html).

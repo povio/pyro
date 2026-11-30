@@ -17,16 +17,60 @@ fn projected_bounds(matrix: &Transform3D<f64>, origin: taffy::Point<f32>, size: 
 }
 
 impl Node {
+    /// Whether the box is hidden by `position-visibility` (a box whose anchor is clipped, or that
+    /// overflows its containing block, or has no valid anchor): it and what is painted inside it
+    /// are left out of paint and hit testing.
     pub fn hidden_by_anchor(&self) -> bool {
+        self.hidden_alone(0)
+    }
+
+    /// Whether the box, or a box it is in, is hidden by `position-visibility`. A box painted outside
+    /// its parent's paint (a positioned descendant with a `z-index`, hoisted to an ancestor
+    /// stacking context) is hidden with that parent (css-anchor-position-1 § position-visibility;
+    /// Chrome skips the hidden box's whole subtree: WPT
+    /// `position-visibility-anchors-visible-stacked-child`). One atomic load on a page that never
+    /// hid a box.
+    pub fn hidden_by_anchor_in_ancestry(&self) -> bool {
+        if !self.tree().anchor_hiding.load(std::sync::atomic::Ordering::Relaxed) { return false; }
+        self.hidden_in_ancestry(0)
+    }
+
+    /// Whether the box, or a box it is in, is hidden by `position-visibility`.
+    fn hidden_in_ancestry(&self, depth: u8) -> bool {
+        if self.hidden_alone(depth) { return true; }
+        let tree = self.tree();
+        let mut cursor = self.parent;
+        for _ in 0..tree.len() {
+            let Some(parent) = cursor.and_then(|id| tree.get(id)) else { break };
+            if parent.hides_by_position_visibility() && parent.hidden_alone(depth) { return true; }
+            cursor = parent.parent;
+        }
+        false
+    }
+
+    /// Whether `position-visibility` can hide this box (it has a check, or a visibility anchor).
+    fn hides_by_position_visibility(&self) -> bool {
+        self.flags.contains(crate::node::NodeFlags::POSITION_VISIBILITY_CHECK)
+            || self.anchor_visibility_target.get().is_some()
+            || self.anchor_invalid.get()
+    }
+
+    /// Whether the box itself is hidden by `position-visibility`, not counting the boxes it is in.
+    /// An `anchors-visible` box is hidden when its anchor is clipped by an ancestor's overflow, is
+    /// not visible, is inside a hidden box, or is itself hidden (a chain of anchors), solved once
+    /// per geometry generation. `depth` bounds the chains of anchors inside hidden boxes.
+    fn hidden_alone(&self, depth: u8) -> bool {
         if self.anchor_visibility_target.get().is_none() {return self.anchor_hidden.get() || self.anchor_invalid.get();}
         let mut target = self;
         let tree = self.tree();
         let generation = tree.geometry_generation();
-        let mut cache = tree.anchor_visibility.lock().unwrap();
-        if cache.0 != generation { cache.1.clear(); cache.0 = generation; }
+        {
+            let mut cache = tree.anchor_visibility.lock().unwrap();
+            if cache.0 != generation { cache.1.clear(); cache.0 = generation; }
+        }
         let mut path = Vec::new();
         let hidden = 'chain: loop {
-            if let Some(&cached) = cache.1.get(&target.id) { break cached; }
+            if let Some(&cached) = tree.anchor_visibility.lock().unwrap().1.get(&target.id) { break cached; }
             if path.len() >= tree.len() { break false; }
             path.push(target.id);
             tree.anchor_clip_steps.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
@@ -80,8 +124,14 @@ impl Node {
                 bottom += layout.location.y;
                 cursor = parent.containing_block();
             }
+            // An anchor inside a box that is hidden (a chained box's own child) is not shown
+            // either (WPT `position-visibility-anchors-visible-chained-001`).
+            if depth < 8 && anchor.hidden_in_ancestry(depth + 1) {
+                break true;
+            }
             target = anchor;
         };
+        let mut cache = tree.anchor_visibility.lock().unwrap();
         for id in path { cache.1.insert(id,hidden); }
         hidden
     }
@@ -379,8 +429,13 @@ impl BaseDocument {
     /// that sits in its layout subtree is laid out relative to `container` (css-position-3 §3).
     fn unhoisted_containing_block(&self, current: &Node, container: &Node) -> Option<crate::NodeId> {
         if current.oof_containing_block.get().is_some() { return None; }
+        // The root's own pass is the initial containing block's: it claims every absolute and fixed box left
+        // over, whatever the root element's own `position` (taffy `perform_oof_layout`, `ContainingBlockClaims::ALL`).
+        // Without this, an anchor of the root pass that sits below an in-flow `body` was measured through
+        // `body`'s offset (its margin) on the first layout: `left: anchor(right)` came out 8px too far (WPT
+        // `at-position-try-cssom`, `anchor-position-top-layer-007`).
         let claims = taffy::CoreStyle::is_containing_block(&container.layout_style());
-        if !claims.for_position(current.taffy_position()) { return None; }
+        if !claims.for_position(current.taffy_position()) && container.parent != Some(self.root_node().id) { return None; }
         let mut at = current.layout_parent.get();
         for _ in 0..self.nodes.len() {
             let id = at?;
@@ -438,11 +493,11 @@ impl BaseDocument {
                 self.anchor_transform_users.borrow_mut().entry(cursor).or_insert_with(|| (style.clone(), Default::default())).1.insert(container.id);
             }
             if current.has_transform_style() {
-                use crate::stylo_to_kurbo::{ResolvedTransform, resolve_transform};
+                use crate::stylo_to_kurbo::{ResolvedTransform, resolve_transform_zoomed};
                 let style = current.primary_styles()?;
                 let box_style = style.get_box();
                 let reference = Node::layout_transform_reference_box(layout, box_style.transform_box);
-                match resolve_transform(box_style, reference) {
+                match resolve_transform_zoomed(box_style, reference, style.effective_zoom.value()) {
                     ResolvedTransform::Spatial(own) => matrix = matrix.then(&own),
                     ResolvedTransform::Flat(Some(own)) => {
                         let [a, b, c, d, e, f] = own.as_coeffs();
