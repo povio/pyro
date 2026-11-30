@@ -1,0 +1,186 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 6b7abb2..13d2533 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -46,21 +46,6 @@ name = "httparse"
+ path = "src/lib.rs"
+ bench = false
+ 
+-[[test]]
+-name = "uri"
+-path = "tests/uri.rs"
+-
+-[[bench]]
+-name = "parse"
+-path = "benches/parse.rs"
+-harness = false
+-
+-[dev-dependencies.criterion]
+-version = "0.3.5"
+-
+-[dev-dependencies.rand]
+-version = "0.8.5"
+-
+ [lints.rust.unexpected_cfgs]
+ level = "warn"
+ priority = 0
+@@ -70,8 +55,3 @@ check-cfg = [
+     "cfg(httparse_simd_target_feature_sse42)",
+     "cfg(httparse_simd_neon_intrinsics)",
+ ]
+-
+-[profile.bench]
+-opt-level = 3
+-lto = true
+-codegen-units = 1
+diff --git a/src/lib.rs b/src/lib.rs
+index 06bc4df..c36f76f 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -97,6 +97,13 @@ pub(crate) fn is_header_value_token(b: u8) -> bool {
+     HEADER_VALUE_MAP[b as usize]
+ }
+ 
++// pyro: the bytes the strict table rejects that a response header value may still hold: C0 controls
++// and DEL. NUL (request smuggling and truncation), CR and LF (line delimiters) stay rejected.
++#[inline]
++pub(crate) fn is_control_value_byte(b: u8) -> bool {
++    (b < 0x20 && b != 0 && b != b'\t' && b != b'\r' && b != b'\n') || b == 0x7f
++}
++
+ /// An error in parsing.
+ #[derive(Copy, Clone, PartialEq, Eq, Debug)]
+ pub enum Error {
+@@ -507,7 +514,8 @@ impl<'h, 'b> Request<'h, 'b> {
+                 allow_spaces_after_header_name: false,
+                 allow_obsolete_multiline_headers: false,
+                 allow_space_before_first_header_name: config.allow_space_before_first_header_name,
+-                ignore_invalid_headers: config.ignore_invalid_headers_in_requests
++                ignore_invalid_headers: config.ignore_invalid_headers_in_requests,
++                allow_control_in_values: false,
+             },
+         ));
+         /* SAFETY: see `parse_headers_iter_uninit` guarantees */
+@@ -705,7 +713,10 @@ impl<'h, 'b> Response<'h, 'b> {
+                 allow_spaces_after_header_name: config.allow_spaces_after_header_name_in_responses,
+                 allow_obsolete_multiline_headers: config.allow_obsolete_multiline_headers_in_responses,
+                 allow_space_before_first_header_name: config.allow_space_before_first_header_name,
+-                ignore_invalid_headers: config.ignore_invalid_headers_in_responses
++                ignore_invalid_headers: config.ignore_invalid_headers_in_responses,
++                // Fetch "header value" (https://fetch.spec.whatwg.org/#header-value) forbids only
++                // 0x00, 0x0A and 0x0D, and Chrome accepts every other byte in a response.
++                allow_control_in_values: true,
+             }
+         ));
+         /* SAFETY: see `parse_headers_iter_uninit` guarantees */
+@@ -998,6 +1009,9 @@ struct HeaderParserConfig {
+     allow_obsolete_multiline_headers: bool,
+     allow_space_before_first_header_name: bool,
+     ignore_invalid_headers: bool,
++    // pyro: accept C0 control bytes (except NUL, CR, LF) and DEL inside a header value. Set for
++    // response parsing only; requests and trailers keep the strict table.
++    allow_control_in_values: bool,
+ }
+ 
+ /* Function which parsers headers into uninitialized buffer.
+@@ -1176,7 +1190,7 @@ fn parse_headers_iter_uninit<'a>(
+                     bytes.slice();
+                     continue 'whitespace_after_colon;
+                 }
+-                if is_header_value_token(b) {
++                if is_header_value_token(b) || (config.allow_control_in_values && is_control_value_byte(b)) {
+                     break 'whitespace_after_colon;
+                 }
+ 
+@@ -1201,6 +1215,13 @@ fn parse_headers_iter_uninit<'a>(
+                 simd::match_header_value_vectored(bytes);
+                 let b = next!(bytes);
+ 
++                // The vectored scan stops at every byte outside the strict value table. For a
++                // response (`allow_control_in_values`) a C0 control byte other than NUL, CR and LF
++                // is part of the value: resume the scan after it.
++                if config.allow_control_in_values && is_control_value_byte(b) {
++                    continue 'value_lines;
++                }
++
+                 //found_ctl
+                 let skip = if b == b'\r' {
+                     expect!(bytes.next() == b'\n' => Err(Error::HeaderValue));
+@@ -2795,4 +2816,77 @@ mod tests {
+ 
+         assert_eq!(result, Err(crate::Error::Token));
+     }
++
++    // pyro: a response header value may hold C0 controls and DEL (Fetch "header value"); NUL, CR and LF
++    // never, and a request keeps the strict table.
++    #[test]
++    fn pyro_response_value_accepts_controls_except_nul_cr_lf() {
++        // Long enough values to cross the vectored scanners' block sizes (8, 16, 32 bytes).
++        for pad in [0usize, 5, 9, 17, 33, 70] {
++            for ctl in (1u8..0x20).chain(core::iter::once(0x7f)) {
++                if ctl == b'\t' || ctl == b'\r' || ctl == b'\n' {
++                    continue;
++                }
++                for at in 0..3 {
++                    let mut value = vec![b'a'; pad];
++                    if at == 0 {
++                        value.insert(0, ctl);
++                    } else if at == 1 {
++                        value.insert(pad / 2, ctl);
++                    } else {
++                        value.push(b'x');
++                        value.push(ctl);
++                        value.push(b'y');
++                    }
++                    let mut buf = b"HTTP/1.1 200 OK\r\nX-A: ".to_vec();
++                    buf.extend_from_slice(&value);
++                    buf.extend_from_slice(b"\r\nX-B: ok\r\n\r\n");
++                    let mut headers = [EMPTY_HEADER; 4];
++                    let mut res = Response::new(&mut headers[..]);
++                    assert_eq!(res.parse(&buf), Ok(Status::Complete(buf.len())), "ctl {ctl:#x} pad {pad} at {at}");
++                    assert_eq!(res.headers.len(), 2);
++                    assert_eq!(res.headers[0].value, &value[..]);
++                    assert_eq!(res.headers[1].value, b"ok");
++                }
++            }
++        }
++    }
++
++    #[test]
++    fn pyro_response_value_rejects_nul_and_bare_cr() {
++        for value in [&b"a\0b"[..], b"\0", b"a\rb", b"\x01\0"] {
++            let mut buf = b"HTTP/1.1 200 OK\r\nX-A: ".to_vec();
++            buf.extend_from_slice(value);
++            buf.extend_from_slice(b"\r\n\r\n");
++            let mut headers = [EMPTY_HEADER; 2];
++            let mut res = Response::new(&mut headers[..]);
++            assert!(res.parse(&buf).is_err(), "{value:?}");
++        }
++    }
++
++    #[test]
++    fn pyro_request_value_and_response_name_stay_strict() {
++        for ctl in [0x01u8, 0x0b, 0x1f, 0x7f] {
++            let mut buf = b"GET / HTTP/1.1\r\nX-A: a".to_vec();
++            buf.push(ctl);
++            buf.extend_from_slice(b"b\r\n\r\n");
++            let mut headers = [EMPTY_HEADER; 2];
++            let mut req = Request::new(&mut headers[..]);
++            assert_eq!(req.parse(&buf), Err(crate::Error::HeaderValue), "request ctl {ctl:#x}");
++
++            let mut buf = b"GET / HTTP/1.1\r\nX-A: ".to_vec();
++            buf.push(ctl);
++            buf.extend_from_slice(b"\r\n\r\n");
++            let mut headers = [EMPTY_HEADER; 2];
++            let mut req = Request::new(&mut headers[..]);
++            assert_eq!(req.parse(&buf), Err(crate::Error::HeaderValue), "request leading ctl {ctl:#x}");
++
++            let mut buf = b"HTTP/1.1 200 OK\r\nX".to_vec();
++            buf.push(ctl);
++            buf.extend_from_slice(b"A: a\r\n\r\n");
++            let mut headers = [EMPTY_HEADER; 2];
++            let mut res = Response::new(&mut headers[..]);
++            assert_eq!(res.parse(&buf), Err(crate::Error::HeaderName), "response name ctl {ctl:#x}");
++        }
++    }
+ }

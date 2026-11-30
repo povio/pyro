@@ -1,0 +1,160 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 55613b2..2e757a4 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -47,10 +47,6 @@ resolver = "2"
+ name = "symphonia_codec_aac"
+ path = "src/lib.rs"
+ 
+-[[test]]
+-name = "tests"
+-path = "tests/tests.rs"
+-
+ [dependencies.lazy_static]
+ version = "1.4.0"
+ 
+diff --git a/src/aac/cpe.rs b/src/aac/cpe.rs
+index 95a44f8..2b40add 100644
+--- a/src/aac/cpe.rs
++++ b/src/aac/cpe.rs
+@@ -164,18 +164,20 @@ impl ChannelPair {
+         dsp: &mut dsp::Dsp,
+         abuf: &mut AudioBuffer<f32>,
+         rate_idx: usize,
++        planes: [usize; 2],
+     ) {
++        // `planes` holds the output plane of this element's first and (for a pair) second channel.
+         self.ics0.synth_channel(
+             dsp,
+             rate_idx,
+-            abuf.plane_mut(self.channel).expect("channel index is valid"),
++            abuf.plane_mut(planes[0]).expect("channel index is valid"),
+         );
+ 
+         if self.is_pair {
+             self.ics1.synth_channel(
+                 dsp,
+                 rate_idx,
+-                abuf.plane_mut(self.channel + 1).expect("channel+1 index is valid"),
++                abuf.plane_mut(planes[1]).expect("channel+1 index is valid"),
+             );
+         }
+     }
+diff --git a/src/aac/mod.rs b/src/aac/mod.rs
+index f005179..0baa710 100644
+--- a/src/aac/mod.rs
++++ b/src/aac/mod.rs
+@@ -12,7 +12,7 @@
+ // file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ 
+ use symphonia_core::audio::{
+-    AsGenericAudioBufferRef, AudioBuffer, AudioSpec, GenericAudioBufferRef,
++    AsGenericAudioBufferRef, AudioBuffer, AudioSpec, Channels, GenericAudioBufferRef, Position,
+ };
+ use symphonia_core::codecs::CodecInfo;
+ use symphonia_core::codecs::audio::well_known::CODEC_ID_AAC;
+@@ -47,6 +47,64 @@ pub struct AacDecoder {
+     sbinfo: GASubbandInfo,
+     params: AudioCodecParameters,
+     buf: AudioBuffer<f32>,
++    /// Output plane of each channel in the order the syntactic elements deliver them.
++    planes: [usize; MAX_OUTPUT_CHANNELS],
++}
++
++/// Channel configurations 1 to 6 of ISO/IEC 14496-3 Table 1.19 (mono to 5.1).
++const MAX_OUTPUT_CHANNELS: usize = 6;
++
++/// Maps the channel number a syntactic element decodes into (the order of the elements in
++/// ISO/IEC 14496-3 Table 1.19, which `decode_ga` counts with `cur_ch`) to the plane of the output
++/// buffer. Planes follow the canonical order of a positioned layout (left, right, centre, LFE,
++/// rear left, rear right), the order Web Audio and WebCodecs use. Elements arrive as:
++///
++/// * 3.0: SCE centre, CPE left/right.
++/// * 4.0: SCE centre, CPE left/right, SCE rear centre.
++/// * 5.0: SCE centre, CPE left/right, CPE rear left/right.
++/// * 5.1: as 5.0, then LFE.
++///
++/// Mono and stereo are already in order. No down-mix happens: every channel keeps its own plane.
++/// Returns `None` for any other layout (such as the 7.1 of configuration 7), which stays
++/// unsupported rather than being labelled wrongly.
++fn element_planes(channels: &Channels) -> Option<[usize; MAX_OUTPUT_CHANNELS]> {
++    let order: &[Position] = match channels.count() {
++        1 | 2 => return Some([0, 1, 2, 3, 4, 5]),
++        3 => &[Position::FRONT_CENTER, Position::FRONT_LEFT, Position::FRONT_RIGHT],
++        4 => &[
++            Position::FRONT_CENTER,
++            Position::FRONT_LEFT,
++            Position::FRONT_RIGHT,
++            Position::REAR_CENTER,
++        ],
++        5 => &[
++            Position::FRONT_CENTER,
++            Position::FRONT_LEFT,
++            Position::FRONT_RIGHT,
++            Position::REAR_LEFT,
++            Position::REAR_RIGHT,
++        ],
++        6 => &[
++            Position::FRONT_CENTER,
++            Position::FRONT_LEFT,
++            Position::FRONT_RIGHT,
++            Position::REAR_LEFT,
++            Position::REAR_RIGHT,
++            Position::LFE1,
++        ],
++        _ => return None,
++    };
++
++    // The layout must hold exactly the positions the elements decode into.
++    let Channels::Positioned(set) = channels else { return None };
++    let mut planes = [0; MAX_OUTPUT_CHANNELS];
++    for (slot, pos) in order.iter().enumerate() {
++        if !set.contains(*pos) {
++            return None;
++        }
++        planes[slot] = channels.get_canonical_index_for_positioned_channel(*pos)?;
++    }
++    Some(planes)
+ }
+ 
+ impl AacDecoder {
+@@ -87,14 +145,16 @@ impl AacDecoder {
+             _ => return unsupported_error("aac: channels or channel layout is required"),
+         };
+ 
+-        // Check complexity.
++        // Check complexity. Up to 5.1 is handled by the element-generic decoder below.
++        let planes = element_planes(&channels);
+         if asc.object_type != AudioObjectType::Lc
+             || asc.sbr_present
+-            || channels.count() > 2
++            || planes.is_none()
+             || asc.samples != 1024
+         {
+             return unsupported_error("aac: aac too complex");
+         }
++        let planes = planes.unwrap_or_default();
+ 
+         // Clone and amend the codec parameters with information from the extra data.
+         let mut params = params.clone();
+@@ -105,7 +165,7 @@ impl AacDecoder {
+ 
+         let buf = AudioBuffer::new(AudioSpec::new(asc.sample_rate, channels), asc.samples);
+ 
+-        Ok(AacDecoder { asc, pairs: Vec::new(), dsp: dsp::Dsp::new(), sbinfo, params, buf })
++        Ok(AacDecoder { asc, pairs: Vec::new(), dsp: dsp::Dsp::new(), sbinfo, params, buf, planes })
+     }
+ 
+     fn set_pair(&mut self, pair_no: usize, channel: usize, pair: bool) -> Result<()> {
+@@ -216,7 +276,10 @@ impl AacDecoder {
+         }
+         let rate_idx = GASubbandInfo::find_idx(self.asc.sample_rate);
+         for pair in 0..cur_pair {
+-            self.pairs[pair].synth_audio(&mut self.dsp, &mut self.buf, rate_idx);
++            // `set_pair` has checked that both channels are below the channel count (at most 6).
++            let channel = self.pairs[pair].channel;
++            let planes = [self.planes[channel], self.planes[(channel + 1).min(MAX_OUTPUT_CHANNELS - 1)]];
++            self.pairs[pair].synth_audio(&mut self.dsp, &mut self.buf, rate_idx, planes);
+         }
+         Ok(())
+     }

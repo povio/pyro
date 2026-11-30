@@ -68,3 +68,10 @@ Pyro uses the map only through `pyro-net`'s `header_case_map` (`client.rs`), whi
 request has and only when it is that name in other ASCII letter case, so the writer cannot be handed a byte that is not
 a token character: no CR, LF, NUL, colon or space gets into a request head through it. HTTP/2 ignores the map (names
 are lowercase on the wire).
+
+## UPSTREAM.patch
+
+`UPSTREAM.patch` is the whole diff between the published `hyper` 1.12.0 crate (crates.io, as its `.crate` file has it) and this
+directory, as `git apply` takes it on a copy of that crate: the files this directory has (`Cargo.toml` included, where the
+copy cut the `[dev-dependencies]`, `[[test]]`, `[[bench]]`/`[[example]]` and `[profile.*]` sections of the published manifest). The crate's own metadata and the directories left out of the copy are not in it. `scripts/vendor/regen-patch hyper` rewrites it
+and `--check` verifies it (`.github/workflows/vendor-patches.yml`).

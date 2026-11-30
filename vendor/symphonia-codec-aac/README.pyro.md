@@ -26,3 +26,10 @@ element stay unsupported, as do SBR, PS, coupling channels and non-LC object typ
   (Pyro's MSE presentation has no audio output device, WebCodecs `AudioData` reports the coded channel
   count like Chrome).
 * Mono and stereo take the same path as before (planes 0 and 1).
+
+## UPSTREAM.patch
+
+`UPSTREAM.patch` is the whole diff between the published `symphonia-codec-aac` 0.6.1 crate (crates.io, as its `.crate` file has it) and this
+directory, as `git apply` takes it on a copy of that crate: the files this directory has (`Cargo.toml` included, where the
+copy cut the `[dev-dependencies]`, `[[test]]`, `[[bench]]`/`[[example]]` and `[profile.*]` sections of the published manifest). The crate's own metadata and the directories left out of the copy are not in it. `scripts/vendor/regen-patch symphonia-codec-aac` rewrites it
+and `--check` verifies it (`.github/workflows/vendor-patches.yml`).
