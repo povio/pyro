@@ -969,6 +969,23 @@ impl Realm {
         Ok(true)
     }
 
+    /// Whether this JavaScriptCore can chain a global's prototype ([`Realm::set_global_chain`], patch 0041).
+    pub fn can_set_global_chain() -> bool {
+        sys::spi::get().set_named_properties_chain.is_some()
+    }
+
+    /// Makes `interface` the prototype of this realm's global, above its named properties object, which
+    /// inherits from `parent` (patch 0041's chain: global -> `interface` -> named properties object ->
+    /// `parent`), keeping the global proxy. Only a realm made with a host `global_class` has a named
+    /// properties object. A proxy adopted afterwards ([`Realm::adopt_global_proxy`]) takes the chain.
+    /// False, changing nothing, when this JavaScriptCore or the realm cannot.
+    pub fn set_global_chain(&self, interface: Object<'_>, parent: Object<'_>) -> JsResult<bool> {
+        let Some(set) = sys::spi::get().set_named_properties_chain else { return Ok(false) };
+        let ctx = self.inner.global_ctx()?;
+        // SAFETY: a live context and two objects of its VM.
+        Ok(unsafe { set(ctx, interface.raw, parent.raw) })
+    }
+
     pub fn set_origin(&self, origin: Option<String>) {
         *self.inner.origin.borrow_mut() = origin;
     }

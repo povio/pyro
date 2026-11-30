@@ -1380,6 +1380,7 @@ impl BrowserThread {
         let engine = Engine::new()?;
         pyro_webapi::register(&engine);
         engine.register::<frames::CrossWindow>();
+        engine.register::<frames::WindowShield>();
         engine.register::<frames::CrossLocation>();
         engine.register::<Window>();
         engine.register::<Location>();
@@ -3031,6 +3032,9 @@ impl Browser {
             Some((key, policy)) if key == page => policy,
             _ => self.creator_isolation(page).unwrap_or(0),
         };
+        // Known before the document's realm is made: a frame's WindowProxy is keyed by it (`frames::proxy_key`), and
+        // a realm made under another policy than the document's would take the proxy of the documents without one.
+        page_dom.set_document_isolation(new_isolation);
         // The old state of an outbound view transition goes to a document of the same origin only
         // (never an opaque one: a CSP-sandboxed response, a sandboxed frame's): its images are
         // script-readable there, and never across a Document-Isolation-Policy change (another agent cluster), through the transition pseudo-elements' computed style and
@@ -3114,7 +3118,13 @@ impl Browser {
         // the Window object.
         let reused = match &old_dom {
             // (A frame whose `credentialless` changed gets a new Window: another storage partition's.)
-            Some(dom) if initial_same_origin && dom.reusable_window() && dom.is_credentialless() == page_dom.is_credentialless() => {
+            // (Nor does a document of another Document-Isolation-Policy: another agent cluster.)
+            Some(dom)
+                if initial_same_origin
+                    && dom.reusable_window()
+                    && dom.is_credentialless() == page_dom.is_credentialless()
+                    && dom.document_isolation() == new_isolation =>
+            {
                 let at = old.iter().position(|r| {
                     r.world.is_none() && !r.realm.is_deferred() && !r.realm.is_disposed() && !r.realm.is_lingering()
                 });

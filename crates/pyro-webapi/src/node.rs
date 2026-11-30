@@ -1169,7 +1169,10 @@ fn document_location<'s>(s: &Scope<'s>, this: Value<'s>) -> JsResult<Option<Obje
     if !matches!(page.dom.borrow().node(id).js()?.kind, NodeKind::Document(_)) {
         return Err(JsError::Type("Illegal invocation".into()));
     }
-    Ok(if page.document() == id { s.global().get_atom("location")?.as_object() } else { None })
+    // (Not the document of a browsing context that shows it now: detached, a frame's previous document that
+    // other documents' script may still hold, or disposed.)
+    let has_context = page.document() == id && !page.is_detached() && !page.is_disposed();
+    Ok(if has_context { s.global().get_atom("location")?.as_object() } else { None })
 }
 
 /// HTML `Document.location` is `[LegacyUnforgeable]` and `[PutForwards=href]`: every document
@@ -2395,6 +2398,8 @@ impl JsClass for Document {
         );
         // `Document.location` is [LegacyUnforgeable]: an own accessor of every document, not a
         // member of Document.prototype (`define_document_unforgeables`).
+        // (A document its frame left has no browsing context: `location` is null, as for a detached one:
+        // `document_location`.)
         def.pure_method("getElementById", 1, |s, n, a| {
             let r = with_arg_str(&a, 0, "getElementById", |id| n.page().dom.borrow().get_element_by_id(n.id, id).js())?;
             node_value(s, n.page(), r)
@@ -2738,3 +2743,4 @@ fn document_title_element(dom: &pyro_dom::Dom, doc: NodeId) -> Option<NodeId> {
     }
     None
 }
+
