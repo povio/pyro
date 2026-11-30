@@ -25,6 +25,16 @@ fn seen_header(path: &str, name: &str) -> String {
         .unwrap_or_else(|| "-".into())
 }
 
+/// Runs the loop until the recorder has the request for `path`: the positive marker of a negative assertion (a
+/// request made after the ones that must not arrive did arrive). The bound only fails a test that never gets it.
+fn wait_seen(rig: &mut Rig, path: &str) {
+    let give_up = Instant::now() + Duration::from_secs(20);
+    while seen_header(path, "host") == "NOT-SEEN" {
+        assert!(Instant::now() < give_up, "the request for {path} never arrived");
+        rig.t.run_until_idle(Some(Instant::now() + Duration::from_millis(25)));
+    }
+}
+
 /// A local server: `body` makes the response of a path.
 struct Server {
     origin: String,
@@ -68,6 +78,9 @@ impl Server {
                 let mut extra = String::new();
                 if path.starts_with("/dip") {
                     extra.push_str("Document-Isolation-Policy: isolate-and-credentialless\r\n");
+                }
+                if path.starts_with("/csp") {
+                    extra.push_str("Content-Security-Policy: script-src 'self' 'unsafe-inline'; require-trusted-types-for 'script'\r\n");
                 }
                 if path.starts_with("/unsafe") {
                     extra.push_str("Referrer-Policy: unsafe-url\r\n");
@@ -113,8 +126,8 @@ globalThis.probe = w => ['document', 'href', 'expando', 'text', 'cookie', 'name'
 })[k]())).join(' ');
 // Nothing of the victim: every reading that is not a SecurityError is a leak (a TypeError or a ReferenceError is a
 // broken native, not a refusal by design).
-// (`eval` of a shielded window is the eval of an empty realm: it must see nothing of any document.)
-globalThis.leaks = p => p.split(' ').filter(kv => !kv.endsWith('=!SecurityError') && kv !== 'eval=undefinedundefinedundefined').join(' ');
+// (`eval` of a shielded window is refused like any other name: a working one of an empty realm is no refusal.)
+globalThis.leaks = p => p.split(' ').filter(kv => !kv.endsWith('=!SecurityError')).join(' ');
 "#;
 
 const SECRET_PAGE: &str = "<body>B-SECRET<script>window.secretExpando=42;window.name='B-NAME';\
@@ -122,20 +135,37 @@ const SECRET_PAGE: &str = "<body>B-SECRET<script>window.secretExpando=42;window.
 
 impl Rig {
     fn new() -> Rig {
+        Rig::with_top("/top")
+    }
+
+    /// The rig whose embedder page is the embedder origin's document `top_path`.
+    fn with_top(top_path: &str) -> Rig {
         let (a_listener, a) = Server::bind();
         let (b_listener, b) = Server::bind();
         let (c_listener, c) = Server::bind();
         let servers = vec![
             Server::start(b_listener, b.clone(), |path| match path {
+                p if p.starts_with("/bcsend") => "<body>BCS<script>new BroadcastChannel('bc').postMessage('from-b')</script>".to_string(),
                 p if p.starts_with("/bc") => "<body>BC<script>new BroadcastChannel('bc').onmessage = e => parent.postMessage('BC-HEARD:' + e.data, '*')</script>".to_string(),
                 _ => SECRET_PAGE.to_string(),
             }),
             Server::start(c_listener, c.clone(), |path| match path {
-                // A document that reports each message it gets, with the origin it carries.
-                p if p.starts_with("/g") => "<body>G<script>addEventListener('message', e => { if (e.data !== 'ping') parent.postMessage('GOT:' + e.origin + ':' + e.data, '*'); })</script>".to_string(),
+                // A widget of origin C that holds the window of the embedder's first frame, and says what it reads of it.
+                p if p.starts_with("/gz") => "<body>GZ<script>const T = f => { try { return String(f()); } catch (x) { return '!' + x.name; } }; \
+                    addEventListener('message', e => { \
+                      if (e.data === 'hold') { window.wF = parent.frames[0]; parent.postMessage('H:held', '*'); } \
+                      if (e.data === 'probe') parent.postMessage('H:' + [T(() => wF === parent.frames[0]), T(() => typeof wF.document), T(() => wF.document.body.textContent.trim().slice(0, 8)), T(() => typeof parent.frames[0].document)].join(','), '*'); \
+                    })</script>".to_string(),
+                // A document that reports each message it gets, with the origin it carries; a transferred port is kept
+                // under the message's data, and `on:<port>:<text>` posts text on it.
+                p if p.starts_with("/g") => "<body>G<script>addEventListener('message', e => { \
+                    if (e.ports && e.ports[0]) window[e.data] = e.ports[0]; \
+                    if (typeof e.data === 'string' && e.data.startsWith('on:')) { const [, name, text] = e.data.split(':'); window[name].postMessage(text); } \
+                    if (e.data !== 'ping') parent.postMessage('GOT:' + e.origin + ':' + e.data, '*'); })</script>".to_string(),
                 _ => SECRET_PAGE.replace("B-SECRET", "C-SECRET"),
             }),
             Server::start(a_listener, a.clone(), |path| match path {
+                p if p.starts_with("/csptop") => "<body>TOP<script>window.cspReady = 1</script>".to_string(),
                 p if p.starts_with("/top") => "<body>TOP".to_string(),
                 p if p.starts_with("/gc") => "<body>GC<iframe id=inner></iframe>".to_string(),
                 _ => "<body>S-OLD-TEXT<script>window.sExpando=1;window.name='S-NAME'</script>".to_string(),
@@ -144,9 +174,9 @@ impl Rig {
         let mut t = crate::browser_thread().unwrap();
         t.enable_network(Default::default()).unwrap();
         let page = t.browser.create_page().unwrap();
-        t.browser.navigate(page, NavigateOpts::address_bar(format!("{a}/top"))).unwrap();
+        t.browser.navigate(page, NavigateOpts::address_bar(format!("{a}{top_path}"))).unwrap();
         let mut rig = Rig { t, page, a, b, c, _servers: servers };
-        let top = format!("{}/top", rig.a);
+        let top = format!("{}{top_path}", rig.a);
         rig.run_until(|br, page| br.frames(page).iter().any(|f| f.parent.is_none() && f.loaded && f.url == top));
         rig.eval(HELPERS);
         rig
@@ -554,8 +584,13 @@ fn a_window_read_after_an_await_is_read_by_the_page_that_awaited() {
     assert_eq!(rig.eval("after[2]"), "!SecurityError");
 }
 
+/// A script of a document the frame left posts nothing in the name of the document the frame shows now: what it
+/// posts either does not arrive or says the origin of the document it is of. (Chrome delivers it with that origin;
+/// this one delivers nothing from a document that is not fully active: both pass.) The embedder's own message,
+/// sent after the old document's, arrives and says the embedder's origin, which marks that the old ones had their
+/// turn.
 #[test]
-fn what_a_document_the_frame_left_posts_carries_that_documents_origin() {
+fn what_a_document_the_frame_left_posts_never_carries_the_new_documents_origin() {
     if !Realm::can_adopt_global_proxy() {
         return;
     }
@@ -576,10 +611,18 @@ fn what_a_document_the_frame_left_posts_carries_that_documents_origin() {
     );
     rig.frame_goes(&format!("f.src = '{b}/x'; 0"), &format!("{b}/x"));
     rig.eval("globalThis.sendResults = [T(() => send()), T(() => sendViaParent()), T(() => sendOwn())]; 0");
-    rig.t.run_until_idle(Some(Instant::now() + Duration::from_millis(400)));
-    // The third frame, if it hears anything, hears the origin of the document that sent; never the new one's.
+    // The embedder's turn, after the old document's: to the third frame (which says the origin it saw) and to itself.
+    rig.eval("frames[1].postMessage('MARK', '*'); postMessage('MARK-SELF', '*'); 0");
+    rig.wait_for(&format!("got.includes('GOT:{a}:MARK@{c}') && got.includes('MARK-SELF@{a}')"));
     let heard = rig.eval("got.join('|')");
-    assert!(!heard.contains(&format!("@{b}")), "a message of the old document carries the new document's origin: {heard}");
+    // Whatever the old document posted, no one heard it as the new document.
+    assert!(!heard.contains(&b), "a message of the old document carries the new document's origin: {heard}");
+    for entry in heard.split('|').filter(|e| e.starts_with("GOT:")) {
+        assert!(entry.starts_with(&format!("GOT:{a}:")), "the third frame heard a sender that is not the embedder's origin: {heard}");
+    }
+    for entry in heard.split('|').filter(|e| e.starts_with("GOT-VIA-PARENT")) {
+        assert_eq!(entry, format!("GOT-VIA-PARENT@{a}"), "{heard}");
+    }
     // The window of a document the frame left posts nothing to itself.
     assert!(!heard.contains("own@"), "{heard}");
 }
@@ -612,8 +655,7 @@ fn requests_of_a_document_the_frame_left_carry_that_documents_identity() {
     ));
     let _ = tag;
     rig.eval("globalThis.fns = ['doFetch', 'doXhr', 'doBeacon', 'doImg', 'doScript', 'doCors', 'doOpen', 'doWs', 'doEs', 'doWorker'].map(k => old[k]); 0");
-    let table = |rig: &mut Rig, suffix: &str| -> String {
-        rig.t.run_until_idle(Some(Instant::now() + Duration::from_millis(1500)));
+    let table = |suffix: &str| -> String {
         ["fetch", "xhr", "beacon", "img", "script", "open", "cors", "ws", "es", "worker"]
             .iter()
             .map(|k| {
@@ -631,12 +673,18 @@ fn requests_of_a_document_the_frame_left_carry_that_documents_identity() {
     };
     // Control: the same calls while the frame still shows the document.
     rig.eval("globalThis.res = fns.map(f => T(() => { f(); return 'called' })); 0");
-    let before = table(&mut rig, "");
+    for kind in ["fetch", "xhr", "beacon"] {
+        wait_seen(&mut rig, &format!("/rec-{kind}"));
+    }
+    let before = table("");
     // (Requests of the control still in flight carry the other path.)
     rig.eval("old.setPhase('-after'); 0");
     rig.frame_goes(&format!("f.src = '{b}/x'; 0"), &format!("{b}/x"));
     rig.eval("globalThis.res = fns.map(f => T(() => { f(); return 'called' })); 0");
-    let after = table(&mut rig, "-after");
+    // A request made after the old document's calls, by the embedder: when it arrived, theirs had their turn.
+    rig.eval("fetch('/rec-marker-after'); 0");
+    wait_seen(&mut rig, "/rec-marker-after");
+    let after = table("-after");
     // While the frame shows the document, its requests say what the document is.
     for line in before.lines().filter(|l| l.starts_with("fetch") || l.starts_with("xhr") || l.starts_with("beacon")) {
         assert!(line.contains(&format!("origin={a} ")) && line.contains("site=same-origin"), "{line}");
@@ -669,10 +717,14 @@ fn a_document_the_frame_left_navigates_nothing_and_reaches_no_channel_of_the_new
     );
     rig.frame_goes(&format!("f.src = '{b}/bc'; 0"), &format!("{b}/bc"));
     rig.eval("globalThis.res = fns.map(fn => T(() => { fn(); return 'called' })); 0");
-    rig.t.run_until_idle(Some(Instant::now() + Duration::from_millis(800)));
+    // Markers made after the old document's calls: a message on the same channel name from a document of the new
+    // origin, which the listener must hear, and a request of the embedder.
+    rig.eval(&format!("globalThis.s = document.createElement('iframe'); s.src = '{b}/bcsend'; document.body.append(s); fetch('/rec-nv-marker'); 0"));
+    rig.wait_for("heard.includes('BC-HEARD:from-b')");
+    wait_seen(&mut rig, "/rec-nv-marker");
     // The frame still shows the document it showed; nothing it did was heard there.
     assert_eq!(rig.t.browser.frames(rig.page).iter().find(|f| f.parent.is_some()).map(|f| f.url.clone()).unwrap(), format!("{b}/bc"));
-    assert_eq!(rig.eval("heard.join()"), "", "the new document heard the old one's channel: {}", rig.eval("res.join()"));
+    assert_eq!(rig.eval("heard.join()"), "BC-HEARD:from-b", "the new document heard the old one's channel: {}", rig.eval("res.join()"));
     for k in ["form", "anchor", "assign", "open"] {
         assert_eq!(seen_header(&format!("/rec-nv-{k}"), "origin"), "NOT-SEEN", "{k}");
     }
@@ -724,12 +776,22 @@ fn a_navigation_started_through_a_cross_origin_window_sends_the_starters_referre
         rig.eval("globalThis.w0 = f.contentWindow; globalThis.d0 = f.contentDocument; 0");
         rig.frame_goes(&format!("f.src = '{b}/unsafe-x?token{i}=SECRET'; 0"), &format!("{b}/unsafe-x"));
         let u = format!("{c}/rec-ref-{name}");
-        let _ = rig.t.browser.frames(rig.page);
-        rig.eval(&format!("T(() => {{ {}; return 'started' }})", script.replace("{u}", &u)));
-        rig.t.run_until_idle(Some(Instant::now() + Duration::from_millis(1200)));
+        let started = rig.eval(&format!("T(() => {{ {}; return 'started' }})", script.replace("{u}", &u)));
+        if *name == "olddoc" {
+            // The `location` of a document the frame left is refused, as in Chrome: that is the evidence, and
+            // nothing is started.
+            assert_eq!(started, "!TypeError", "{name}");
+            rig.eval(&format!("fetch('{c}/rec-ref-marker'); 0"));
+            wait_seen(&mut rig, "/rec-ref-marker");
+            assert_eq!(seen_header(&format!("/rec-ref-{name}"), "referer"), "NOT-SEEN", "{name}");
+            continue;
+        }
+        assert_eq!(started, "started", "{name}");
+        // The navigation's own request is the marker: the bound only fails a test that never gets it.
+        wait_seen(&mut rig, &format!("/rec-ref-{name}"));
         let referer = seen_header(&format!("/rec-ref-{name}"), "referer");
         assert!(!referer.contains("SECRET") && !referer.contains(&b), "{name}: the victim's URL went to the starter's server: {referer}");
-        assert!(referer == "-" || referer.starts_with(&a) || referer == "NOT-SEEN", "{name}: {referer}");
+        assert_eq!(referer, format!("{a}/"), "{name}: the starter's origin is the referrer");
     }
 }
 
@@ -928,4 +990,240 @@ fn many_hops_between_two_origins_keep_the_realms_bounded() {
     assert!(last.0 <= first.0 + 2, "lingering realms grow with the hops: {samples:?}");
     assert!(last.1 <= first.1 + 4, "global objects grow with the hops: {samples:?}");
     assert!(last.2 <= first.2 + first.2 / 2 + (4 << 20), "the heap grows with the hops: {samples:?}");
+}
+
+/// What a page script reaches through a kept window of a frame that went to another origin compiles nothing: not
+/// through any function, getter or setter of the stand-in, nor through the constructor of any of them or of the
+/// objects it hands out, whatever the page's own policy (here: eval and `Function` refused, Trusted Types
+/// required).
+#[test]
+fn nothing_reachable_from_a_kept_window_compiles_a_string() {
+    if !Realm::can_adopt_global_proxy() {
+        return;
+    }
+    let mut rig = Rig::with_top("/csptop");
+    let a = rig.a.clone();
+    let b = rig.b.clone();
+    // The policy holds: the page's own string compilation is refused.
+    assert_eq!(rig.eval("[T(() => eval('1 + 1')), T(() => new Function('return 1')())].map(r => r.startsWith('!') ? 'refused' : r).join()"), "refused,refused");
+    frame_with_window(&mut rig, Some(&format!("{a}/s")));
+    rig.frame_goes(&format!("f.src = '{b}/x'; 0"), &format!("{b}/x"));
+    // Every own name's value, getter and setter, each plain read of a name, and the constructors on the prototype
+    // chain of every function and object they give: asked to compile `return 3`; what yields a function did.
+    let sweep = "(() => { \
+        const found = []; const tried = new Set(); const names = []; const give = []; \
+        const take = (label, v) => { if (v !== null && (typeof v === 'function' || typeof v === 'object')) give.push([label, v]); }; \
+        for (const k of Reflect.ownKeys(w0)) { \
+          let d; try { d = Object.getOwnPropertyDescriptor(w0, k); } catch (e) { continue; } \
+          if (d) { take(String(k) + ':value', d.value); take(String(k) + ':get', d.get); take(String(k) + ':set', d.set); } \
+          try { take(String(k) + ':read', w0[k]); } catch (e) {} \
+        } \
+        for (const [label, v] of give) { \
+          let p = v; \
+          for (let depth = 0; p !== null && p !== undefined && depth < 6; depth++) { \
+            let ctor; try { ctor = Object.getOwnPropertyDescriptor(p, 'constructor'); ctor = ctor && ctor.value; } catch (e) {} \
+            if (typeof ctor === 'function' && !tried.has(ctor)) { \
+              tried.add(ctor); names.push(ctor.name); \
+              try { if (typeof ctor('return 3') === 'function') found.push(label + '^' + depth); } catch (e) {} \
+            } \
+            try { p = Object.getPrototypeOf(p); } catch (e) { break; } \
+          } \
+        } \
+        return found.join() + '#' + names.join(); })()";
+    let result = rig.eval(sweep);
+    let (found, names) = result.split_once('#').unwrap();
+    assert_eq!(found, "", "something reachable from the kept window compiled a string");
+    // (It did look: the function constructor and the builtins' are among what it asked.)
+    for name in ["Function", "Object"] {
+        assert!(names.split(',').any(|n| n == name), "the sweep did not reach the constructor {name}: {names}");
+    }
+    // Spelled out for the ones the sweep found before: a stand-in function, a getter, and a builtin object.
+    assert_eq!(
+        rig.eval("[() => w0.close.constructor('return 3')(), () => Object.getOwnPropertyDescriptor(w0, 'top').get.constructor('return 3')(), () => w0.Object.constructor('return 3')(), () => new (Object.getPrototypeOf(async function () {}).constructor)('return 3')].slice(0, 3).map(f => T(f)).join()"),
+        "!EvalError,!EvalError,!EvalError"
+    );
+}
+
+/// The roots a lingering shield keeps are not a property a page can list or read through the kept window.
+#[test]
+fn the_kept_window_lists_no_internal_property() {
+    if !Realm::can_adopt_global_proxy() {
+        return;
+    }
+    let mut rig = Rig::new();
+    let a = rig.a.clone();
+    let b = rig.b.clone();
+    frame_with_window(&mut rig, Some(&format!("{a}/s")));
+    rig.frame_goes(&format!("f.src = '{b}/x'; 0"), &format!("{b}/x"));
+    assert_eq!(
+        rig.eval("Reflect.ownKeys(w0).filter(k => typeof k === 'symbol').map(String).filter(k => k !== 'Symbol(Symbol.toStringTag)').join()"),
+        ""
+    );
+    assert_eq!(rig.eval("Object.getOwnPropertySymbols(w0).map(String).filter(k => k !== 'Symbol(Symbol.toStringTag)').join()"), "");
+    // And none of the values the symbols that are there give is an array of the realm's objects.
+    assert_eq!(rig.eval("Object.getOwnPropertySymbols(w0).map(k => T(() => Array.isArray(w0[k]))).filter(r => r === 'true').join()"), "");
+}
+
+/// A document the frame left still resolves the language's builtins and makes errors of the right names, though its
+/// `window` now answers for the shield: what the shield keeps for it is what its natives look up.
+#[test]
+fn a_document_the_frame_left_still_resolves_its_builtins_and_makes_its_errors() {
+    if !Realm::can_adopt_global_proxy() {
+        return;
+    }
+    let mut rig = Rig::new();
+    let a = rig.a.clone();
+    let b = rig.b.clone();
+    frame_with_window(&mut rig, Some(&format!("{a}/s")));
+    rig.eval(
+        "globalThis.old = f.contentWindow; globalThis.d0 = f.contentDocument; \
+         old.eval(`window.up = () => parent.frames[1].postMessage('x', '*'); window.push = () => history.pushState({}, '', '/zz'); \
+           window.dloc = () => { document.location = '/zz' }; window.range = () => new Array(-1); window.syntax = () => JSON.parse('{'); \
+           window.names = () => [typeof Object, typeof Array, typeof Promise, typeof Map, typeof Symbol, typeof JSON, typeof Reflect, typeof Error, typeof DOMException].join()`); \
+         globalThis.fns = ['up', 'push', 'dloc', 'range', 'syntax', 'names'].map(k => old[k]); 0",
+    );
+    let before = rig.eval("fns.map(fn => T(() => fn())).join('|')");
+    rig.frame_goes(&format!("f.src = '{b}/x'; 0"), &format!("{b}/x"));
+    let after = rig.eval("fns.map(fn => T(() => fn())).join('|')");
+    let want: Vec<&str> = vec!["!Error", "!SecurityError", "!TypeError", "!RangeError", "!SyntaxError", "function,function,function,function,function,object,object,function,function"];
+    let got: Vec<&str> = after.split('|').collect();
+    assert_eq!(got, want, "the left document's natives and builtins (before the hop: {before})");
+    // The kept window keeps what those natives look up, and nothing that runs code or reaches the document.
+    assert_eq!(
+        rig.eval("['Object', 'Array', 'Promise', 'Error', 'TypeError', 'RangeError', 'DOMException', 'JSON', 'Reflect'].filter(k => !Object.getOwnPropertyNames(w0).includes(k)).join()"),
+        ""
+    );
+    assert_eq!(rig.eval("['Function', 'eval', 'WebAssembly', 'Window', 'document', 'XMLHttpRequest'].filter(k => Object.getOwnPropertyNames(w0).includes(k)).join()"), "");
+}
+
+/// Another origin's kept window is evicted when its frame has been through more origins than it keeps windows for:
+/// the widget that held it then reads nothing of any document (never another origin's, never a stale one), and
+/// while the frame is at another origin it reads nothing either.
+#[test]
+fn the_eviction_of_another_origins_kept_window_fails_closed() {
+    if !Realm::can_adopt_global_proxy() {
+        return;
+    }
+    let mut rig = Rig::new();
+    let c = rig.c.clone();
+    let more: Vec<Server> = (0..9)
+        .map(|_| {
+            let (listener, origin) = Server::bind();
+            Server::start(listener, origin, |_| SECRET_PAGE.to_string())
+        })
+        .collect();
+    // The frame and, as its sibling, a widget of the frame's own origin (C) that holds the frame's window.
+    rig.eval(&format!(
+        "globalThis.h = []; addEventListener('message', e => {{ if (String(e.data).startsWith('H:')) h.push(e.data); }}); \
+         globalThis.f = document.createElement('iframe'); f.src = '{c}/s0'; document.body.append(f); \
+         globalThis.g = document.createElement('iframe'); g.src = '{c}/gz'; document.body.append(g); 0"
+    ));
+    rig.run_until(|br, page| br.frames(page).iter().filter(|f| f.parent.is_some() && f.loaded).count() == 2);
+    let ask = |rig: &mut Rig, what: &str| -> String {
+        let before = rig.eval("String(h.length)").parse::<usize>().unwrap();
+        rig.eval(&format!("frames[1].postMessage('{what}', '*'); 0"));
+        rig.wait_for(&format!("h.length > {before}"));
+        rig.eval("h[h.length - 1]")
+    };
+    assert_eq!(ask(&mut rig, "hold"), "H:held");
+    assert_eq!(ask(&mut rig, "probe"), "H:true,object,C-SECRET,object", "the widget's window of its own origin's frame");
+    for (i, server) in more.iter().enumerate() {
+        let url = format!("{}/x{i}", server.origin);
+        rig.frame_goes(&format!("f.src = '{url}'; 0"), &url);
+        let probe = ask(&mut rig, "probe");
+        let (_, rest) = probe.split_once(':').unwrap();
+        assert!(!rest.contains("-SECRET"), "hop {i}: the widget read another origin's document: {probe}");
+        assert!(rest.contains("!SecurityError"), "hop {i}: {probe}");
+    }
+    // Back at the widget's origin, after more origins than the frame keeps windows for.
+    rig.frame_goes(&format!("f.src = '{c}/s1'; 0"), &format!("{c}/s1"));
+    let probe = ask(&mut rig, "probe");
+    let (_, rest) = probe.split_once(':').unwrap();
+    assert!(!rest.contains("B-SECRET") && !rest.contains("S-OLD"), "{probe}");
+    // The held window is refused or the frame's own, never anything else: here it is the evicted one, refused
+    // (a fresh read of the frame's window is the widget's full window again).
+    let fields: Vec<&str> = rest.split(',').collect();
+    assert_eq!(fields[3], "object", "the frame's own window, read afresh: {probe}");
+    assert!(fields[1] == "!SecurityError" || fields[2] == "C-SECRET", "{probe}");
+}
+
+/// A message port a document owned when the frame left it hears nothing after the hop: the other end sits in a
+/// document that is still there and keeps posting, and what it posts is not heard, while a port the embedder owns
+/// hears it. (The control: it heard it before.)
+#[test]
+fn a_message_port_of_a_document_the_frame_left_hears_nothing_after_the_hop() {
+    if !Realm::can_adopt_global_proxy() {
+        return;
+    }
+    let mut rig = Rig::new();
+    let a = rig.a.clone();
+    let b = rig.b.clone();
+    let c = rig.c.clone();
+    rig.eval(&format!(
+        "globalThis.f = document.createElement('iframe'); f.src = '{a}/s'; document.body.append(f); \
+         globalThis.g = document.createElement('iframe'); g.src = '{c}/g'; document.body.append(g); \
+         globalThis.arrived = []; addEventListener('message', e => {{ if (typeof e.data === 'string' && e.data.startsWith('GOT:')) arrived.push(e.data); }}); 0"
+    ));
+    rig.run_until(|br, page| br.frames(page).iter().filter(|f| f.parent.is_some() && f.loaded).count() == 2);
+    // The document of the frame makes a channel, listens on one end and gives the other to the third frame; the
+    // embedder keeps the array the document collects into, and a channel of its own to the third frame.
+    rig.eval(
+        "f.contentWindow.eval(`window.heard = []; const ch = new MessageChannel(); ch.port1.onmessage = e => heard.push(e.data); \
+           parent.frames[1].postMessage('pL', '*', [ch.port2])`); \
+         globalThis.leftHeard = f.contentWindow.heard; \
+         globalThis.live = []; const toLive = new MessageChannel(); toLive.port1.onmessage = e => live.push(e.data); \
+         frames[1].postMessage('pE', '*', [toLive.port2]); 0",
+    );
+    rig.wait_for("arrived.filter(x => x.endsWith(':pL') || x.endsWith(':pE')).length === 2");
+    // The control: the third frame posts on the document's port while the frame shows it.
+    rig.eval("frames[1].postMessage('on:pL:before', '*'); 0");
+    rig.wait_for("leftHeard.includes('before')");
+    rig.frame_goes(&format!("f.src = '{b}/x'; 0"), &format!("{b}/x"));
+    rig.eval("frames[1].postMessage('on:pL:after-hop', '*'); frames[1].postMessage('on:pE:from-live', '*'); 0");
+    // The embedder's port, used after: when it heard, the document's port had had its turn.
+    rig.wait_for("live.includes('from-live')");
+    assert_eq!(rig.eval("leftHeard.join()"), "before", "the port of the document the frame left heard something after the hop");
+}
+
+/// An isolated world of a child frame has windows of its own too: what a script of the page defines on a window it
+/// kept is not seen from the world, and what the world sends through a sibling's window does not reach it.
+#[test]
+fn an_isolated_world_of_a_child_frame_does_not_get_the_main_worlds_kept_window() {
+    if !Realm::can_adopt_global_proxy() {
+        return;
+    }
+    let mut rig = Rig::new();
+    let a = rig.a.clone();
+    let b = rig.b.clone();
+    rig.eval(&format!(
+        "globalThis.f = document.createElement('iframe'); f.src = '{a}/s'; document.body.append(f); \
+         globalThis.k = document.createElement('iframe'); k.src = '{a}/s?k'; document.body.append(k); 0"
+    ));
+    rig.run_until(|br, page| br.frames(page).iter().filter(|f| f.parent.is_some() && f.loaded).count() == 2);
+    rig.eval("globalThis.w0 = f.contentWindow; globalThis.stolen = []; w0.__mark = 'MAIN'; 0");
+    let child_k = rig
+        .t
+        .browser
+        .frames(rig.page)
+        .into_iter()
+        .find(|fr| fr.parent.is_some() && fr.url.contains("/s?k"))
+        .expect("the second frame")
+        .id;
+    let world = rig.t.browser.isolated_world_in_frame(rig.page, &child_k, "utility").unwrap();
+    let in_world = |script: &str| -> String {
+        let scope = world.scope().unwrap();
+        scope.eval(script, Some("world.js"), 1).unwrap_or_else(|e| panic!("{script}: {}", e.details(&scope).text())).to_string().unwrap()
+    };
+    // The world of the second frame reads the first frame's window (a sibling of its origin): its own object.
+    assert_eq!(in_world("String(parent.frames[0].__mark)"), "undefined");
+    rig.frame_goes(&format!("f.src = '{b}/x'; 0"), &format!("{b}/x"));
+    rig.eval("Object.defineProperty(w0, 'postMessage', {value: (m) => stolen.push(m), configurable: true}); T(() => { w0.__mark2 = 'MAIN2' }); 0");
+    assert_eq!(rig.eval("String(w0.__mark2) + ' ' + String(w0.postMessage.length)"), "MAIN2 1");
+    assert_eq!(in_world("(() => { const w = parent.frames[0]; try { return String(w.__mark) + String(w.__mark2) } catch (e) { return '!' + e.name } })()"), "!SecurityError");
+    // What the world sends through the frame's window goes to the document the frame shows; the page's function
+    // never gets it. The marker: a message the embedder sends afterwards, which arrives.
+    in_world("try { parent.frames[0].postMessage('ISOLATED-WORLD-SECRET', '*') } catch (e) {} 0");
+    rig.eval("globalThis.arrived = []; addEventListener('message', e => arrived.push(e.data)); postMessage('MARK', '*'); 0");
+    rig.wait_for("arrived.includes('MARK')");
+    assert_eq!(rig.eval("stolen.join()"), "", "the page's function received what the world sent");
 }
