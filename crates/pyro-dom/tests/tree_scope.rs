@@ -362,6 +362,27 @@ fn a_base_under_a_base_uri_policy_counts_once_its_check_allowed_it() {
     verify(&dom);
 }
 
+/// Removing the first `<base>` of a document with a `base-uri` policy makes the next one its candidate; the
+/// embedder is asked to check that one before the removing call returns (`IframeChange::BaseUri`, the post-connection
+/// step), not the element that is leaving. The notification used to run while the removed `<base>` was still linked
+/// (its connected bit already cleared), so it named the leaving element, which no check wants, and the new candidate got
+/// none; in a build with debug assertions it also tripped `is_connected_idx`'s walk check.
+#[test]
+fn removing_the_first_base_asks_for_the_check_of_the_next_one() {
+    use pyro_dom::iframe::IframeChange;
+    let (dom, d) = doc("http://test/dir/page", "<!doctype html><head><base href=/a/><base href=/b/></head><body></body>");
+    let mut dom = dom.borrow_mut();
+    dom.set_trusted_types_policies(d, "base-uri http://test/", "").unwrap();
+    dom.watch_iframes(d).unwrap();
+    let bases = all(&dom, d, "base");
+    let _ = dom.take_iframe_events(d);
+    let parent = dom.parent(bases[0]).unwrap().unwrap();
+    dom.remove_child(parent, bases[0]).unwrap();
+    let events: Vec<_> = dom.take_iframe_events(d).into_iter().filter(|e| e.change == IframeChange::BaseUri).collect();
+    assert_eq!(events.iter().map(|e| e.node).collect::<Vec<_>>(), vec![bases[1]], "{events:?}");
+    verify(&dom);
+}
+
 #[test]
 fn the_parser_notes_an_element_whose_start_tag_repeated_an_attribute() {
     let (dom, d) = doc("http://test/", "<!doctype html><body><script a a nonce=x></script><script a b nonce=x></script>");

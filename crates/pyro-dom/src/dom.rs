@@ -3387,7 +3387,7 @@ impl Dom {
     /// through `link`, which keep `tree_scope`'s flags and id maps.
     fn unlink(&mut self, node: u32) {
         let old_value = self.tracked_textarea_value(self.n(node).parent);
-        self.tree_unlinking(node);
+        let base_doc = self.tree_unlinking(node);
         let (parent, prev, next) = {
             let n = self.n(node);
             (n.parent, n.prev, n.next)
@@ -3412,6 +3412,10 @@ impl Dom {
         let w = &mut self.walk[node as usize];
         w.parent = NIL;
         w.next = NIL;
+        // The node is out now: what the document's `<base>` candidate is, and who is connected, are final.
+        if let Some(doc) = base_doc {
+            self.html_base_changed(doc);
+        }
         self.update_tracked_textarea(old_value);
     }
 

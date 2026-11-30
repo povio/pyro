@@ -71,7 +71,9 @@ impl Dom {
         let flags = self.n(parent).tree_flags();
         debug_assert_eq!(self.n(node).tree_flags(), 0, "a parentless node has no tree flags");
         if flags != 0 {
-            self.retag(node, flags);
+            if let Some(doc) = self.retag(node, flags) {
+                self.html_base_changed(doc);
+            }
         }
         if self.n(node).is_element() {
             self.document_roots_linked(node, parent);
@@ -79,15 +81,19 @@ impl Dom {
     }
 
     /// Before `node` is unlinked from its parent: it and its shadow-including
-    /// descendants become a detached tree.
+    /// descendants become a detached tree. The document whose `<base>` candidate
+    /// the unlink changes is returned: the caller tells it ([`Dom::html_base_changed`])
+    /// once the node is really unlinked, because the notification reads
+    /// connectedness (`is_connected_idx`) and the candidate, and a node that is still
+    /// linked under its parent has its connected bit cleared already.
     #[inline]
-    pub(crate) fn tree_unlinking(&mut self, node: u32) {
-        if self.n(node).tree_flags() != 0 {
-            self.retag(node, 0);
-        }
+    #[must_use]
+    pub(crate) fn tree_unlinking(&mut self, node: u32) -> Option<u32> {
+        let base_doc = if self.n(node).tree_flags() != 0 { self.retag(node, 0) } else { None };
         if self.n(node).is_element() {
             self.document_roots_unlinking(node);
         }
+        base_doc
     }
 
     /// Flags of a new shadow root of host `h`.
@@ -97,8 +103,11 @@ impl Dom {
 
     /// Gives `node`'s light subtree `flags` (the shadow trees in it follow
     /// its connectedness), moving its ids out of or into its tree scope:
-    /// out when `flags` is 0 (still linked), else in (just linked).
-    fn retag(&mut self, node: u32, flags: u32) {
+    /// out when `flags` is 0 (still linked), else in (just linked). Returns the
+    /// document whose `<base>` candidates the subtree changed (it held an HTML
+    /// `<base>` in a document tree), which the caller tells once the tree links
+    /// are final: `html_base_changed` is not called from in here.
+    fn retag(&mut self, node: u32, flags: u32) -> Option<u32> {
         let entering = flags != 0;
         let old = self.n(node).tree_flags();
         // Light nodes of a document tree (not of a shadow tree).
@@ -147,10 +156,7 @@ impl Dom {
             }
             cur = self.following_in(cur, node);
         }
-        if base_moved {
-            let doc = if scope != NIL { scope } else { self.root_idx(node) };
-            self.html_base_changed(doc);
-        }
+        let base_doc = base_moved.then(|| if scope != NIL { scope } else { self.root_idx(node) });
         // Shadow trees inside: only their connectedness changes (their ids
         // stay in their own scope).
         while let Some((root, f)) = shadows.pop() {
@@ -170,6 +176,7 @@ impl Dom {
                 cur = self.following_in(cur, root);
             }
         }
+        base_doc
     }
 
     // ----- scope indexes -------------------------------------------------
