@@ -64,17 +64,20 @@ fn a_shield_realm_answers_for_a_retargeted_global_proxy() {
     let shield = engine.create_realm(RealmOptions { global_class: Some(shield_class), ..Default::default() }).unwrap();
     shield.set_global_data::<Shield>(()).unwrap();
     // The chain's face has a setter for every name, which the lingering realm's hidden roots could not be set past:
-    // the realm lingers first.
-    assert!(shield.linger(), "a realm of a host global class lingers");
+    // the realm lingers first, its roots in a hidden property of the face (not of the global, whose properties a
+    // holder of the proxy lists).
     let linked = {
         let s = shield.scope().unwrap();
         let face = s.wrap::<Face>((), None).unwrap();
+        assert!(shield.linger_in(face), "a realm of a host global class lingers, holding its roots in the face");
         let object_proto = s.global().get("Object").unwrap().as_object().unwrap().get("prototype").unwrap().as_object().unwrap();
         shield.set_global_chain(face, object_proto).unwrap()
     };
     assert!(linked, "the chain call accepts a host-class object as the interface object");
     assert!(shield.adopt_global_proxy(&proxy).unwrap());
 
+    // Nothing of the realm's roots is a property of the global a holder of the proxy can list.
+    assert_eq!(eval_str(&other, "Object.getOwnPropertySymbols(held).map(String).filter(k => k.includes('pyro')).join()"), "");
     let checks = [
         ("(() => { try { return held.secret } catch (e) { return e.name + ':' + e.message } })()", "SecurityError:blocked secret"),
         ("(() => { try { return held.document } catch (e) { return e.message } })()", "blocked document"),
@@ -119,3 +122,29 @@ fn a_shield_realm_answers_for_a_retargeted_global_proxy() {
     assert_eq!(eval_str(&other, "held.secret"), "NEXT");
 }
 
+
+#[test]
+fn a_realm_can_refuse_to_compile_strings() {
+    if !Realm::can_adopt_global_proxy() {
+        return;
+    }
+    let engine = Engine::new().expect("engine");
+    let realm = engine.create_realm(RealmOptions::default()).unwrap();
+    assert_eq!(eval_str(&realm, "(0, eval)('1 + 1') + new Function('return 2')()"), "4");
+    assert!(realm.deny_string_compilation());
+    for src in [
+        "(0, eval)('1')",
+        "eval('1')",
+        "new Function('return 1')",
+        "Function('return 1')",
+        "(function () {}).constructor('return 1')",
+        "(async function () {}).constructor('return 1')",
+        "(function* () {}).constructor('return 1')",
+        "(async function* () {}).constructor('return 1')",
+    ] {
+        let got = eval_str(&realm, &format!("(() => {{ try {{ {src}; return 'compiled' }} catch (e) {{ return e.name }} }})()"));
+        assert_eq!(got, "EvalError", "{src}");
+    }
+    // Code the realm already has runs.
+    assert_eq!(eval_str(&realm, "(() => 1 + 1)()"), "2");
+}
