@@ -71,5 +71,5 @@ pub fn run_packets(codec: &str, data: &[u8]) {
     let first = decode_all(&config, &packets);
     scribble(data.len() as u8);
     let second = decode_all(&config, &packets);
-    assert_eq!(first, second, "the same packets decoded to different pictures");
+    assert_eq!(first, second, "the same packets decoded to different pictures ({} packets)", packets.len());
 }

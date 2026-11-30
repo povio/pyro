@@ -67,7 +67,9 @@ fn main() {
 
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=layout.c");
-    println!("cargo:rerun-if-changed={}", src.display());
+    // Every file of the vendored tree by name, not the directory: a patched file must rebuild the library (cargo's scan of a
+    // directory did not notice a restored or touched file in a fuzz build, which then linked the old objects).
+    watch(&src);
     println!("cargo:rerun-if-env-changed=PYRO_VPX_ASM");
     println!("cargo:rerun-if-env-changed=PYRO_VPX_ALLOW_PLAIN_C");
     println!("cargo:rerun-if-env-changed=PYRO_VPX_CFLAGS");
@@ -161,6 +163,18 @@ fn main() {
     cc::Build::new().file("layout.c").include(&src).warnings(false).compile("pyro_vpx_layout");
 }
 
+fn watch(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            watch(&path);
+        } else {
+            println!("cargo:rerun-if-changed={}", path.display());
+        }
+    }
+}
+
 /// The assembler configure would pick (it prefers YASM), or `None`. Apple's NASM 0.98 is no use to libvpx.
 fn find_assembler() -> Option<&'static str> {
     let usable = |tool: &str| {
@@ -206,7 +220,11 @@ fn build(
     }
     let jobs = env::var("NUM_JOBS").unwrap_or_else(|_| "4".into());
     let mut make = Command::new(env::var("MAKE").unwrap_or_else(|_| "make".into()));
-    make.current_dir(dir).arg(format!("-j{jobs}")).arg("libvpx.a");
+    // No target: the default goal runs libvpx's dependency-tracked sub-make, which rebuilds what changed. `make libvpx.a`
+    // names a file that exists after the first build and is "up to date" for ever, so a patched source was never compiled
+    // again in an existing build directory (found when a fuzz build kept linking the unpatched library). With the examples,
+    // tools and tests configured out, the default goal builds the library and nothing else.
+    make.current_dir(dir).arg(format!("-j{jobs}"));
     // A jobserver or flags of a make that is running this build would reach libvpx's make.
     make.env_remove("MAKEFLAGS").env_remove("MFLAGS").env_remove("MAKELEVEL");
     run(&mut make, dir, "make")?;
