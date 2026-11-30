@@ -46,6 +46,7 @@ These are excluded on purpose, because they would otherwise keep a page busy for
 - established `text/event-stream` responses (server-sent events);
 - open WebSockets;
 - animation loops: a frame callback requested from a frame callback that was itself requested from one. A single frame, or the double-frame "after paint" idiom, still counts;
+- CSS and script animations of properties that are only painted (`opacity`, `transform`, `translate`, `rotate`, `scale`, colors, shadows, filters), such as a toast's progress bar or a popover fading in. They change no size a ResizeObserver measures. An animation that can change a box's size (such as `width` or `height`) and ends within the settle limit is still waited for;
 - a paused fake clock (`page.clock` in the Playwright module).
 
 If your test needs something on that list to happen, assert its outcome with a check. The check waits for it.
