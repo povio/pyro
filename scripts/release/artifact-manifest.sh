@@ -29,9 +29,9 @@ die() {
 
 sha256_of() {
     if command -v shasum >/dev/null 2>&1; then
-        shasum -a 256 "$1" | cut -d' ' -f1
+        shasum -a 256 -- "$1" | cut -d' ' -f1
     elif command -v sha256sum >/dev/null 2>&1; then
-        sha256sum "$1" | cut -d' ' -f1
+        sha256sum -- "$1" | cut -d' ' -f1
     else
         die "neither shasum nor sha256sum is installed"
     fi

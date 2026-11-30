@@ -381,7 +381,7 @@ jobs:
           bun "$GITHUB_WORKSPACE/packages/pyro/node_modules/typescript/bin/tsc" types.mts --noEmit --strict --module NodeNext --moduleResolution NodeNext --target ES2022 --lib ES2022,DOM,ESNext.Disposable --typeRoots "$GITHUB_WORKSPACE/packages/pyro/node_modules/@types"
       - name: Write the artifact manifest
         working-directory: npm-package
-        run: ../scripts/release/artifact-manifest.sh write . *.tgz
+        run: ../scripts/release/artifact-manifest.sh write . ./*.tgz
       - uses: actions/upload-artifact@v4
         with:
           name: npm-package
