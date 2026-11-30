@@ -80,6 +80,11 @@ NASM or YASM on x86 and x86_64). Exact `configure` arguments:
 CC = the compiler `cc` picks for the target
 ```
 
+x86 and x86_64 need NASM or YASM for libvpx's SIMD: a **release build fails without one** (plain C decodes about 3.3 times slower)
+unless `PYRO_VPX_ALLOW_PLAIN_C=1` or `PYRO_VPX_ASM=none` says plain C is wanted; `PYRO_VPX_ASM=nasm|yasm` is strict (no fallback);
+debug builds fall back with a `cargo:warning`. The build script runs `make` with no target (libvpx's dependency-tracked sub-make)
+and names every vendored file in `rerun-if-changed`, so a patched source is compiled again in an existing build directory.
+
 `--size-limit=8192x8192`: libvpx itself refuses wider or taller frames (`DECODE_WIDTH_LIMIT`), behind our own check in pyro-media, which
 is 8192 per side and the existing area caps. Multithreading is compiled out (the decoder is single-threaded, and the library creates no
 threads). Post-processing and error concealment are off. The VP9 decoder gets its frame buffers from pyro-media through
