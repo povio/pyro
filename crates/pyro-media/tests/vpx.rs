@@ -436,23 +436,68 @@ fn codec_strings_are_answered_as_chrome_158_does_but_for_the_profile_pairing() {
 
 // ---- the media element's player --------------------------------------------------------------------------------
 
+/// The pixel of a frame at (x, y) as RGB.
+fn pixel(rgba: &[u8], width: u32, x: u32, y: u32) -> [u8; 3] {
+    let at = (y * width + x) as usize * 4;
+    [rgba[at], rgba[at + 1], rgba[at + 2]]
+}
+
+fn close(got: [u8; 3], want: [u8; 3], what: &str) {
+    within(got, want, 3, what);
+}
+
+fn within(got: [u8; 3], want: [u8; 3], levels: u8, what: &str) {
+    assert!(got.iter().zip(want).all(|(g, w)| g.abs_diff(w) <= levels), "{what}: got {got:?}, Chrome 158 has {want:?}");
+}
+
 #[test]
-fn the_player_decodes_vp8_webm_and_vp9_mp4_like_the_packet_path() {
-    for (codec, file) in [("vp8", "vp8.webm"), (VP9, "vp9.mp4")] {
-        let data = fixture(file);
-        let mut player = Player::open(Bytes::from(data)).unwrap();
+fn the_player_decodes_vp8_webm_and_vp9_mp4_with_chromes_colours() {
+    // Chrome 158, `<video>` drawn to a canvas, frame 0 (r10 notes: headless Chrome, drawImage, getImageData).
+    let spots = [
+        ((160, 120), [255, 255, 2], [255, 255, 2]),
+        ((300, 200), [228, 1, 254], [227, 0, 253]),
+        ((40, 200), [252, 168, 0], [253, 167, 0]),
+        ((250, 40), [254, 0, 0], [254, 0, 0]),
+        ((80, 60), [255, 0, 253], [255, 0, 253]),
+    ];
+    for (file, which) in [("vp8.webm", 0), ("vp9.mp4", 1)] {
+        let mut player = Player::open(Bytes::from(fixture(file))).unwrap();
         assert_eq!((player.size(), player.frame_count()), ((320, 240), 10), "{file}");
+        let frame = player.frame_at(0.).unwrap();
+        for ((x, y), vp8, vp9) in spots {
+            close(pixel(&frame.rgba, 320, x, y), if which == 0 { vp8 } else { vp9 }, &format!("{file} at {x},{y}"));
+        }
+        // Seeking backwards starts again at the key frame, and every frame is there.
+        for index in [9, 3, 0, 5] {
+            assert!(player.frame_at(player.frame_time(index)).is_some(), "{file} frame {index}");
+        }
+    }
+    // Eight bars of known studio-range YUV (tests/fixtures/vpx/bars-*.webm): Chrome takes the matrix by resolution when
+    // the stream says nothing, BT.601 below 720 lines and BT.709 from 720.
+    let sd = [[191, 191, 191], [192, 191, 2], [0, 191, 190], [0, 190, 0], [191, 0, 191], [191, 0, 1], [0, 1, 190], [0, 0, 0]];
+    let hd = [[191, 191, 191], [195, 181, 2], [0, 172, 190], [0, 161, 0], [205, 30, 191], [208, 19, 1], [0, 11, 190], [0, 0, 0]];
+    for (file, width, bars) in [("bars-sd.webm", 320, sd), ("bars-hd.webm", 1280, hd)] {
+        let mut player = Player::open(Bytes::from(fixture(file))).unwrap();
+        let frame = player.frame_at(0.).unwrap();
+        for (bar, want) in bars.into_iter().enumerate() {
+            // Saturated bars: Chrome's blue channel on the HD bars is up to 10 levels below the BT.709 arithmetic
+            // (bar 6: 190, the arithmetic says 200; its red channel agrees). The bars decide the matrix by resolution:
+            // the SD and HD answers for the same bar differ by up to 29 levels (bar 3 green: 190 and 161).
+            within(pixel(&frame.rgba, width, bar as u32 * width / 8 + width / 16, 10), want, 11, &format!("{file} bar {bar}"));
+        }
+    }
+}
+
+#[test]
+fn webcodecs_frames_have_chromes_colours() {
+    // Chrome 158, WebCodecs frame 0 of the WPT clips drawn to a canvas: BT.709 limited range, matrix only.
+    for (codec, file) in [("vp8", "vp8.webm"), (VP9, "vp9.mp4")] {
         let config = PacketConfig::parse(codec, None).unwrap();
         let samples: Vec<Vec<u8>> = packets(file).1.into_iter().map(|(p, _)| p).collect();
-        let pictures = decode_all(&config, &samples);
-        for index in [0, 3, 9] {
-            let frame = player.frame_at(player.frame_time(index)).unwrap_or_else(|| panic!("{file} frame {index}"));
-            assert_eq!((frame.width, frame.height), (320, 240));
-            let packet = pictures.iter().find(|p| p.tag as usize == index).unwrap();
-            assert_eq!(frame.rgba.as_slice(), rgba(packet), "{file} frame {index}: the player and the packet path convert alike");
+        let frames = decode_all(&config, &samples);
+        for ((x, y), want) in [((160, 120), [255, 241, 2]), ((40, 200), [255, 166, 0]), ((250, 40), [255, 24, 0]), ((80, 60), [255, 39, 253])] {
+            close(pixel(rgba(&frames[0]), 320, x, y), want, &format!("{file} at {x},{y}"));
         }
-        // Seeking backwards starts again at the key frame.
-        assert!(player.frame_at(player.frame_time(1)).is_some());
     }
 }
 
@@ -505,4 +550,107 @@ fn a_composition_offset_run_longer_than_the_samples_is_cut_short() {
     let data = fixture("fuzz-mp4-ctts-run.bin");
     let track = demux::video_track(&data);
     assert!(track.is_none_or(|t| t.samples.iter().all(|s| s.offset + s.size <= data.len())));
+}
+
+// ---- the security review of the first version of this branch -----------------------------------------------------
+
+/// Everything a stream decodes to, as one string: a hash of each picture, "E" for each packet that failed.
+fn run_stream(config: &PacketConfig, packets: &[Vec<u8>]) -> String {
+    let mut decoder = config.decoder().unwrap();
+    let mut out = Vec::new();
+    for (tag, packet) in packets.iter().enumerate() {
+        match decoder.decode(packet, tag as u64) {
+            Ok(frames) => out.extend(frames.iter().map(|f| format!("{:x}", fnv(rgba(f))))),
+            Err(_) => out.push("E".into()),
+        }
+    }
+    out.join(",")
+}
+
+#[test]
+fn vp8_frames_with_a_reserved_version_are_not_frames() {
+    let (_, samples) = packets("vp8.webm");
+    let config = PacketConfig::parse("vp8", None).unwrap();
+    for version in 4..8u8 {
+        let mut decoder = config.decoder().unwrap();
+        let mut key = samples[0].0.clone();
+        key[0] = (key[0] & !0x0e) | (version << 1);
+        assert!(decoder.decode(&key, 0).is_err(), "version {version}");
+        assert_eq!(counters(&decoder).packets_to_codec, 0, "version {version} reached libvpx");
+    }
+    // Versions 0 to 3 are frames.
+    for version in 0..4u8 {
+        let mut decoder = config.decoder().unwrap();
+        let mut key = samples[0].0.clone();
+        key[0] = (key[0] & !0x0e) | (version << 1);
+        let _ = decoder.decode(&key, 0);
+        assert_eq!(counters(&decoder).packets_to_codec, 1, "version {version}");
+    }
+}
+
+/// A VP9 superframe of the given frames, with an index of 4-byte sizes.
+fn superframe(frames: &[Vec<u8>]) -> Vec<u8> {
+    let marker = 0xc0 | (3 << 3) | (frames.len() as u8 - 1);
+    let mut out: Vec<u8> = frames.concat();
+    out.push(marker);
+    for f in frames {
+        out.extend_from_slice(&(f.len() as u32).to_le_bytes());
+    }
+    out.push(marker);
+    out
+}
+
+#[test]
+fn a_superframe_is_counted_frame_by_frame() {
+    // Eight key frames alternating between two sizes in one packet. Counted by packet it was
+    // one size change (or none); 120 such packets made 960 changes and held 1.5 GB for one decoder.
+    let key = packets("vp9.mp4").1[0].0.clone();
+    let config = PacketConfig::parse(VP9, None).unwrap();
+    let frames: Vec<Vec<u8>> = (0..8).map(|i| if i % 2 == 0 { vp9_key_sized(&key, 4096, 2304) } else { vp9_key_sized(&key, 2304, 4096) }).collect();
+    let mut decoder = config.decoder().unwrap();
+    assert!(decoder.decode(&superframe(&frames), 0).is_err());
+    assert_eq!(counters(&decoder).packets_to_codec, 0, "reached libvpx");
+    assert_eq!(counters(&decoder).refused_before_codec, 1);
+    // Layered video is not that: three sizes in every packet (what the libvpx SVC vectors and WebRTC send) pass the
+    // check, 40 packets in a row. These frames are cut from another stream, so libvpx rejects them, which is why the
+    // counters, not the output, say they were let through.
+    let layers: Vec<Vec<u8>> = [(320, 180), (640, 360), (1280, 720)].iter().map(|&(w, h)| vp9_key_sized(&key, w, h)).collect();
+    let packet = superframe(&layers);
+    let mut decoder = config.decoder().unwrap();
+    for tag in 0..40 {
+        let _ = decoder.decode(&packet, tag);
+    }
+    assert_eq!(counters(&decoder).refused_before_codec, 0);
+    assert_eq!(counters(&decoder).packets_to_codec, 40);
+    // Five changes in a packet are the most layers there are; six are not.
+    let alternating = |n: usize| -> Vec<Vec<u8>> { (0..n).map(|i| vp9_key_sized(&key, if i % 2 == 0 { 640 } else { 320 }, 240)).collect() };
+    let mut decoder = config.decoder().unwrap();
+    assert!(decoder.decode(&superframe(&alternating(6)), 0).is_ok() || counters(&decoder).packets_to_codec == 1);
+    let mut decoder = config.decoder().unwrap();
+    assert!(decoder.decode(&superframe(&alternating(8)), 0).is_err());
+    assert_eq!(counters(&decoder).packets_to_codec, 0);
+}
+
+#[test]
+fn decoders_made_on_many_threads_at_once_all_decode() {
+    // libvpx's one-time setup is not synchronised in this build (no threads): the first decoders of the process are
+    // made under a Once, here from several threads together. Results are compared, not timed.
+    let vp8: Vec<Vec<u8>> = packets("vp8.webm").1.into_iter().map(|(p, _)| p).collect();
+    let vp9: Vec<Vec<u8>> = packets("vp9.mp4").1.into_iter().map(|(p, _)| p).collect();
+    let (c8, c9) = (PacketConfig::parse("vp8", None).unwrap(), PacketConfig::parse(VP9, None).unwrap());
+    let expected = (run_stream(&c8, &vp8), run_stream(&c9, &vp9));
+    let start = std::sync::Barrier::new(8);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                scope.spawn(|| {
+                    start.wait();
+                    (run_stream(&c8, &vp8), run_stream(&c9, &vp9))
+                })
+            })
+            .collect();
+        for h in handles {
+            assert_eq!(h.join().unwrap(), expected);
+        }
+    });
 }

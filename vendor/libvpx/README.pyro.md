@@ -11,7 +11,41 @@ every browser, and continuously fuzzed upstream (OSS-Fuzz); see docs/webapi/MEDI
 | Tag | `v1.17.0` (annotated tag object `82615ff0733cd4063838c352bc2e2ab225f37ade`) |
 | Commit | `6df3ec34557879fff673706f4a1d9fbd0f3a6f0e` (`git rev-parse v1.17.0^{commit}`) |
 | Licence | BSD-3-Clause (`LICENSE`) and the WebM patent grant (`PATENTS`) |
-| Our diff | **none**. The files are the tag's, byte for byte, minus the paths `scripts/vendor/libvpx.sh` leaves out (tests and their data, third-party code only tests and tools use, examples, command line tools, documentation sources: not used by `--disable-examples --disable-tools --disable-unit-tests --disable-docs --disable-webm-io`). `scripts/vendor/libvpx.sh check` re-fetches the tag, verifies the commit and fails on any difference. `PIN` (tag and commit) is ours. |
+| Our diff | **`UPSTREAM.patch`: three upstream commits made after the tag, and one local change** (below). The files are otherwise the tag's, byte for byte, minus the paths `scripts/vendor/libvpx.sh` leaves out (tests and their data, third-party code only tests and tools use, examples, command line tools, documentation sources: not used by `--disable-examples --disable-tools --disable-unit-tests --disable-docs --disable-webm-io`). `scripts/vendor/libvpx.sh check` re-fetches the tag, verifies the commit, applies `UPSTREAM.patch` and fails on any difference; `scripts/vendor/regen-patch libvpx --check` (the check CI runs for every vendored tree) proves the patch is the whole diff from the upstream. `PIN` (tag and commit) is ours. |
+
+## What this tree is: v1.17.0 plus these (UPSTREAM.patch)
+
+| Upstream commit | Date | What it does | Why it is here |
+|---|---|---|---|
+| `d2413e2ca` "vp8: clamp 16x16 chroma MV instead of returning early" (bug 504638005) | 2026-08-31 | `vp8/common/reconinter.c` | Carried: a decoder fix made after the tag |
+| `7e000a41a` "vp9,setup_mi: clear full mi_grid_base & prev_mi_grid_base" | 2026-11-15 | `vp9/decoder/vp9_decoder.c` clears the whole mode-info grid, not `mi_rows + 1` rows (the commit's own encoder hunk is applied too; the encoder is not built) | Stale `MODE_INFO` pointers in the grid's bottom padding after a decode at a smaller size; the decoder hunk is the one that matters here |
+| `1c8f28a18` Revert "Add AVX2 for vpx_filter_block1d8_v8() function" (bug b/571157923) | 2026-11-16 | `vpx_dsp/x86/vpx_subpixel_8t_intrin_avx2.c` goes back to the SSE/generic path for that filter | The function (added in 2023 and in v1.17.0) is the 8-wide vertical 8-tap convolution of VP9 inter prediction on x86_64. Upstream reverted it for a bug whose report is not public; the revert restores the code that ran for the previous three years. Applies to x86_64 only, **compiled by cross build, not run here** |
+| *local*: `vpx_scale/generic/yv12config.c` | | VP8's frame buffers are zeroed when allocated (upstream zeroes them only under MemorySanitizer) | Defence in depth: the decoder never returns memory it did not write. Once per allocation (a key frame that changes the size), not per frame. VP9's buffers are ours and zeroed (`Pool` in `vpx.rs`) |
+
+The test files of these commits (`test/predict_test.cc`) are not in the tree.
+
+### Every upstream commit after the tag (118 on `main`, `f4bd649025e88a464fd94a9e22958860e822363a`, 2026-11-30)
+
+v1.17.0 is still the newest release tag; `main` has moved on and the CHANGELOG lists none of what follows. Each commit was read against the objects this build links (`ar t libvpx.a`, arm64 and x86_64): **23 touch a source file that is compiled into our library**, the other 95 touch encoder code, post-processing, multithreading, other CPUs (MIPS, PPC, LoongArch), build scripts for other compilers, tests or documentation, none of which is built here.
+
+| Commit | Touches (built) | Judgement |
+|---|---|---|
+| `d2413e2ca` "vp8: clamp 16x16 chroma MV instead of returning early" (bug 504638005) | 2026-08-31 | `vp8/common/reconinter.c` | Carried: a decoder fix made after the tag |
+| `7e000a41a` vp9 setup_mi | `vp9/decoder/vp9_decoder.c` | **security-relevant (hygiene): carried** |
+| `1c8f28a18` revert AVX2 filter | `vpx_dsp/x86/vpx_subpixel_8t_intrin_avx2.c` | **possibly relevant, x86_64: carried** |
+| `ac888d610` vp8 reject frames above the size limit early | `vp8/vp8_dx_iface.c` | relevant to libvpx's own callers; here `check_size` refuses first (`vpx.rs`), so not carried |
+| `572f663c8` vp8 clear decoded_key_frame on resolution change | `vp8/vp8_dx_iface.c` | the same change as `225a04c270`, which is in the tag |
+| `836a540f0` vp8 clear completed fragment input after errors | `vp8/vp8_dx_iface.c` | not relevant: fragments are not enabled (non-fragment mode overwrites the state each call) |
+| `ed2a5b572` vp8 clear cached resolution on thread restart failure | `vp8/vp8_dx_iface.c` | not relevant: threads are compiled out |
+| `63bcd588b` validate references in set/copy/get_reference | `vp8/vp8_dx_iface.c`, `vp9/vp9_dx_iface.c` | not relevant: those controls are never called |
+| `86c2002a5` vp8 dequantize short casts | `vp8/common/dequantize.c` | narrowing made explicit to match the assembly (sanitizer noise on corrupt streams); not security |
+| `37f48364a` clang-format-21 | `vp9/common/vp9_entropy.c`, `vp9/decoder/vp9_detokenize.c` | whitespace only (`git diff -w` is empty) |
+| `aa334b842` AArch64 8-bit `vpx_tm_predictor_*_neon` | `vpx_dsp/arm/intrapred_neon.c` | performance of the decoder's TM predictor, same output; not security, not carried |
+| `56f363c98` postproc allocation failures | `vp9/common/vp9_alloccommon.c`, `vp9/decoder/vp9_decoder.c` | the changed code is under `CONFIG_VP9_POSTPROC`/post-processing, compiled out |
+| `f662898c3`, `5b75082e2`, `50ede54a5` | `vp9/vp9_iface_common.c` | `image2yuvconfig` (reference controls, encoder input), not called by a decoder that only uses `yuvconfig2image` |
+| `e4fbbbf5c`, `9cc8e1c18`, `01a78fbc3`, `74bcf1124`, `ca46065bc`, `fcc9ba864`, `8771e70cb`, `427d3bfb6` | `vpx/src/vpx_image.c` | `vpx_img_flip`, `vpx_img_set_rect`, `vpx_img_alloc` and friends: compiled but not linked (nothing calls them; `nm` on the browser binary) |
+
+Of the 95 others, those that touch headers or generated-table sources of built code: `1659f4b32` (x86 CPU detection: AVX-512 only on modern CPUs; a performance choice), `251f0168c` (Windows assembly sections), `e0e24648d` (an ELF note in x86_64 assembly: CET), `368c5f89d` (`_FORTIFY_SOURCE`: the same change as `912ff9a`, in the tag), `6f4dbb1bc` (an attribute macro for the encoder). `scripts/vendor/libvpx.sh latest` now also prints how many commits `main` has beyond the pin, so the gap is not silent.
 
 ## Security status of the pin
 
@@ -61,4 +95,4 @@ before each release (a scheduled workflow for it is a follow-up; this change add
 ## Updating
 
 `scripts/vendor/libvpx.sh fetch vX.Y.Z <commit of the tag>`, update this file and `PIN`, `scripts/vendor/libvpx.sh check`,
-`cargo test -p pyro-vpx-sys -p pyro-media`, and run the fuzz targets (`fuzz/README.md`) before merging.
+`cargo test -p pyro-vpx-sys -p pyro-media`, and run the fuzz targets (`fuzz/README.md`) before merging. When the pin moves to a tag that contains `d2413e2ca`, `7e000a41a` and `1c8f28a18`, drop them from `UPSTREAM.patch` (`scripts/vendor/libvpx.sh patch` rewrites it from the tree). Keep the local `yv12config.c` change unless upstream zeroes the buffers.

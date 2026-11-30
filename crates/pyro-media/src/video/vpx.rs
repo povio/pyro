@@ -18,7 +18,10 @@
 use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::collections::VecDeque;
 use std::ffi::{c_int, c_void, CStr};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Once;
 
 use pyro_vpx_sys as sys;
 
@@ -33,6 +36,19 @@ pub(super) const MAX_SIDE: u32 = 8192;
 /// and a stream that wants more costs a frame buffer reallocation each time for nothing a viewer could see.
 const MAX_RESIZES: usize = 8;
 const RESIZE_WINDOW: u64 = 30;
+/// Size changes inside one packet, counting the step from the previous packet's last frame: a VP9 superframe of spatial
+/// layers (what WebRTC sends: 320, 640, 1280 and back) has one per layer, libvpx's SVC vectors have 3; more than 5 layers
+/// do not exist. A superframe of 8 frames that alternate between two large sizes made 960 changes in 120 packets before
+/// this limit counted frames.
+const MAX_RESIZES_PER_PACKET: usize = 5;
+/// What the decoders of one process may hold in frame buffers and mode information together (VP9's pool, an estimate of
+/// libvpx's own allocations for the sizes it was given, VP8's frame buffers). A decoder that cannot get its share fails
+/// the packet. 100 live decoders of a 4096x2304 4:4:4 12-bit frame took a process from 57 MB to 8 GB before this.
+const PROCESS_BUDGET_BYTES: usize = 2 << 30;
+/// libvpx's mode information, motion vector buffers, segmentation maps and loop filter masks outside the VP9 frame buffer
+/// pool: about 3.5 bytes a pixel at the WebCodecs cap (33 MB) and 3.4 at 8192x8192 (230 MB), measured from libvpx's own
+/// structure sizes.
+const VP9_BYTES_PER_PIXEL: u64 = 4;
 /// libvpx holds at most 12 VP9 frame buffers (8 references, the new frame and 3 in use by the next); a few more slots
 /// would be a bug.
 const MAX_SLOTS: usize = 16;
@@ -40,6 +56,41 @@ const MAX_SLOTS: usize = 16;
 /// than this (12 frames of 8K video) fails instead of exhausting memory.
 const MAX_LIVE_BYTES: usize = 1 << 30;
 const ALIGN: usize = 32;
+
+// ---- the process-wide memory budget -------------------------------------------------------------------------------
+
+/// A byte budget shared by every decoder of the process (`PROCESS_BUDGET`).
+pub(super) struct Budget {
+    limit: usize,
+    used: AtomicUsize,
+}
+
+impl Budget {
+    pub(super) const fn new(limit: usize) -> Budget {
+        Budget { limit, used: AtomicUsize::new(0) }
+    }
+
+    fn charge(&self, bytes: usize) -> bool {
+        let mut used = self.used.load(Ordering::Relaxed);
+        loop {
+            let Some(next) = used.checked_add(bytes).filter(|&n| n <= self.limit) else { return false };
+            match self.used.compare_exchange_weak(used, next, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => return true,
+                Err(now) => used = now,
+            }
+        }
+    }
+
+    fn release(&self, bytes: usize) {
+        self.used.fetch_sub(bytes, Ordering::Relaxed);
+    }
+
+    pub(super) fn used(&self) -> usize {
+        self.used.load(Ordering::Relaxed)
+    }
+}
+
+pub(super) static PROCESS_BUDGET: Budget = Budget::new(PROCESS_BUDGET_BYTES);
 
 // ---- bit reading -------------------------------------------------------------------------------------------------
 
@@ -79,6 +130,10 @@ struct Vp8Tag {
 fn vp8_tag(data: &[u8]) -> Result<Vp8Tag, Bad> {
     let tag = data.get(..3).ok_or("truncated VP8 frame")?;
     let show = tag[0] >> 4 & 1 == 1;
+    // Versions 4 to 7 are reserved (RFC 6386 section 9.1): they are not frames here.
+    if (tag[0] >> 1) & 7 > 3 {
+        return Err("VP8 frame with a reserved version");
+    }
     if tag[0] & 1 != 0 {
         return Ok(Vp8Tag { key: false, show, size: None });
     }
@@ -307,6 +362,10 @@ struct Plan {
     frames: Frames,
     /// The size of the picture libvpx returns for the packet; `None` when its last frame is not shown.
     picture: Option<(u32, u32)>,
+    /// The largest area of any frame in the packet.
+    area: u64,
+    /// The size of its last frame, shown or not.
+    size: (u32, u32),
 }
 
 impl Track {
@@ -331,19 +390,28 @@ impl Track {
         next.resizes.note(self.last.is_some_and(|last| last != size))?;
         next.last = Some(size);
         let frames = Frames { ranges: [(0, data.len()); 8], count: 1, indexed: false };
-        Ok(Plan { track: next, frames, picture: tag.show.then_some(size) })
+        Ok(Plan { track: next, frames, picture: tag.show.then_some(size), area: u64::from(size.0) * u64::from(size.1), size })
     }
 
     fn inspect_vp9(&self, data: &[u8], max_area: u64) -> Result<Plan, String> {
         let frames = vp9_split(data)?;
         let mut next = self.clone();
         let mut last = (self.last.unwrap_or((0, 0)), false);
+        let (mut area, mut steps) = (0u64, 0usize);
         for (n, &(start, len)) in frames.ranges.iter().take(frames.count).enumerate() {
             let frame = vp9_frame(&data[start..start + len], &next.refs)?;
             if n == 0 && !self.started && !frame.key {
                 return Err("video needs a key frame first".into());
             }
             check_size(frame.size, max_area)?;
+            // Every frame counts, not only the packet's last: a superframe can carry several sizes.
+            if self.last.is_some() || n > 0 {
+                steps += usize::from(last.0 != frame.size);
+            }
+            if steps > MAX_RESIZES_PER_PACKET {
+                return Err(format!("video packet changes size more than {MAX_RESIZES_PER_PACKET} times"));
+            }
+            area = area.max(u64::from(frame.size.0) * u64::from(frame.size.1));
             next.started = true;
             for slot in 0..8 {
                 if (frame.refresh >> slot) & 1 == 1 {
@@ -355,7 +423,7 @@ impl Track {
         let (size, show) = last;
         next.resizes.note(self.last.is_some_and(|previous| previous != size))?;
         next.last = Some(size);
-        Ok(Plan { track: next, frames, picture: show.then_some(size) })
+        Ok(Plan { track: next, frames, picture: show.then_some(size), area, size })
     }
 }
 
@@ -376,14 +444,15 @@ struct Pool {
     live_bytes: usize,
     allocated: u64,
     largest: usize,
+    budget: &'static Budget,
 }
 
 impl Pool {
-    fn new(max_area: u64) -> Pool {
+    fn new(max_area: u64, budget: &'static Budget) -> Pool {
         // 6 bytes a pixel is 4:4:4 at 16 bits; the slack covers the 160-pixel borders and alignment around the largest
         // sides: (w + 330) * (h + 330) - w * h is at most 5.5 million pixels for w, h <= 8192.
         let pixels = usize::try_from(max_area).unwrap_or(usize::MAX / 8).saturating_add(1 << 23);
-        Pool { slots: Vec::new(), max_request: pixels.saturating_mul(6), live_bytes: 0, allocated: 0, largest: 0 }
+        Pool { slots: Vec::new(), max_request: pixels.saturating_mul(6), live_bytes: 0, allocated: 0, largest: 0, budget }
     }
 
     fn free_slot(&mut self, index: usize) {
@@ -394,6 +463,7 @@ impl Pool {
                 unsafe { dealloc(slot.ptr, layout) };
             }
             self.live_bytes -= slot.size;
+            self.budget.release(slot.size);
             slot.ptr = ptr::null_mut();
             slot.size = 0;
         }
@@ -423,9 +493,14 @@ impl Pool {
                     return -1;
                 }
                 let Ok(layout) = Layout::from_size_align(min, ALIGN) else { return -1 };
+                // The process-wide budget: other decoders hold memory too.
+                if !self.budget.charge(min) {
+                    return -1;
+                }
                 // SAFETY: `min` is non-zero.
                 let ptr = unsafe { alloc_zeroed(layout) };
                 if ptr.is_null() {
+                    self.budget.release(min);
                     return -1;
                 }
                 let index = match self.slots.iter().position(|s| !s.in_use && s.ptr.is_null()) {
@@ -437,6 +512,7 @@ impl Pool {
                     None => {
                         // SAFETY: just allocated with this layout.
                         unsafe { dealloc(ptr, layout) };
+                        self.budget.release(min);
                         return -1;
                     }
                 };
@@ -481,20 +557,64 @@ impl Drop for Pool {
     }
 }
 
+// A panic must not unwind into libvpx's C frames (undefined behaviour): it is caught and answered as a failed allocation
+// or release. Nothing here is known to panic.
 unsafe extern "C" fn get_frame_buffer(priv_: *mut c_void, min_size: usize, fb: *mut sys::vpx_codec_frame_buffer_t) -> c_int {
-    // SAFETY: `priv_` is the pool this decoder registered and keeps alive until after `vpx_codec_destroy`; `fb` is not
-    // null by libvpx's contract (and checked). Nothing else touches the pool while libvpx runs.
-    match unsafe { (priv_.cast::<Pool>().as_mut(), fb.as_mut()) } {
-        (Some(pool), Some(fb)) => pool.get(min_size, fb),
-        _ => -1,
-    }
+    catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: `priv_` is the pool this decoder registered and keeps alive until after `vpx_codec_destroy`; `fb` is not
+        // null by libvpx's contract (and checked). Nothing else touches the pool while libvpx runs.
+        match unsafe { (priv_.cast::<Pool>().as_mut(), fb.as_mut()) } {
+            (Some(pool), Some(fb)) => pool.get(min_size, fb),
+            _ => -1,
+        }
+    }))
+    .unwrap_or(-1)
 }
 
 unsafe extern "C" fn release_frame_buffer(priv_: *mut c_void, fb: *mut sys::vpx_codec_frame_buffer_t) -> c_int {
-    // SAFETY: as in `get_frame_buffer`.
-    match unsafe { (priv_.cast::<Pool>().as_mut(), fb.as_ref()) } {
-        (Some(pool), Some(fb)) => pool.release(fb),
-        _ => -1,
+    catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: as in `get_frame_buffer`.
+        match unsafe { (priv_.cast::<Pool>().as_mut(), fb.as_ref()) } {
+            (Some(pool), Some(fb)) => pool.release(fb),
+            _ => -1,
+        }
+    }))
+    .unwrap_or(-1)
+}
+
+// ---- libvpx's one-time setup, on one thread --------------------------------------------------------------------------
+
+/// A VP8 and a VP9 key frame of 16x16 (made with vpxenc from libvpx v1.17.0).
+const VP8_WARM_UP: [u8; 30] = [
+    0x10, 0x02, 0x00, 0x9d, 0x01, 0x2a, 0x10, 0x00, 0x10, 0x00, 0x01, 0x07, 0x08, 0x85, 0x85, 0x88, 0x85, 0x84, 0x88, 0x06, 0x02,
+    0x00, 0x0c, 0x0d, 0x60, 0x00, 0xfe, 0xf3, 0x62, 0x00,
+];
+const VP9_WARM_UP: [u8; 26] = [
+    0x82, 0x49, 0x83, 0x42, 0x00, 0x00, 0xf0, 0x00, 0xf6, 0x00, 0x38, 0x24, 0x1c, 0x18, 0xa0, 0x00, 0x00, 0x20, 0x00, 0x00, 0x10, 0xbf,
+    0xe2, 0x40, 0x00, 0x00,
+];
+
+static WARM_UP: Once = Once::new();
+
+/// libvpx sets its run-time CPU dispatch tables and intra predictors up on the first decoder and key frame, behind a flag
+/// that is not synchronised in a build without threads (`vpx_ports/vpx_once.h`): two threads making their first decoder
+/// together could call a function pointer the other has not finished storing. Here the first decoders of the process,
+/// one for each codec, decode a key frame under `Once` before any caller gets one, so the flags are set and every table
+/// is written before another thread can see them.
+fn warm_up() {
+    for (vp9, frame) in [(false, &VP8_WARM_UP[..]), (true, &VP9_WARM_UP[..])] {
+        let mut ctx = sys::vpx_codec_ctx_t::zeroed();
+        let config = sys::vpx_codec_dec_cfg_t { threads: 1, w: 0, h: 0 };
+        // SAFETY: a decoder of libvpx's own allocation, fed a complete key frame, used on this thread and destroyed.
+        unsafe {
+            let iface = if vp9 { sys::vpx_codec_vp9_dx() } else { sys::vpx_codec_vp8_dx() };
+            if sys::vpx_codec_dec_init_ver(&mut ctx, iface, &config, 0, sys::VPX_DECODER_ABI_VERSION) == sys::VPX_CODEC_OK {
+                sys::vpx_codec_decode(&mut ctx, frame.as_ptr(), frame.len() as u32, ptr::null_mut(), 0);
+                let mut iter: sys::vpx_codec_iter_t = ptr::null();
+                sys::vpx_codec_get_frame(&mut ctx, &mut iter);
+                sys::vpx_codec_destroy(&mut ctx);
+            }
+        }
     }
 }
 
@@ -513,11 +633,29 @@ pub(super) struct Vpx {
     scratch: Vec<u8>,
     submitted: u64,
     refused: u64,
+    budget: &'static Budget,
+    /// What this decoder holds of `budget` besides the VP9 pool's frame buffers (the pool charges those itself): an
+    /// estimate of libvpx's own allocations for the sizes it has been given, and the pixels it was computed for (VP9
+    /// grows to the largest size seen; VP8 reallocates, so its charge follows the current size).
+    charged: usize,
+    charged_area: u64,
+}
+
+/// libvpx's VP8 allocations for a frame of `width` x `height`: four frame buffers with 32-pixel borders (4:2:0, 8-bit)
+/// and about a byte a pixel of mode information and loop filter state.
+fn vp8_bytes(width: u32, height: u32) -> usize {
+    let (w, h) = ((u64::from(width) + 15) & !15, (u64::from(height) + 15) & !15);
+    usize::try_from(4 * ((w + 64) * (h + 64) * 3 / 2) + w * h).unwrap_or(usize::MAX)
 }
 
 impl Vpx {
     /// `packet`: WebCodecs output rules, with the colour the codec string declared.
     pub(super) fn new(vp9: bool, max_area: u64, packet: Option<Option<Av1Color>>) -> Option<Vpx> {
+        Self::with_budget(vp9, max_area, packet, &PROCESS_BUDGET)
+    }
+
+    pub(super) fn with_budget(vp9: bool, max_area: u64, packet: Option<Option<Av1Color>>, budget: &'static Budget) -> Option<Vpx> {
+        WARM_UP.call_once(warm_up);
         if !sys::abi_matches() {
             return None;
         }
@@ -543,9 +681,12 @@ impl Vpx {
             scratch: Vec::new(),
             submitted: 0,
             refused: 0,
+            budget,
+            charged: 0,
+            charged_area: 0,
         };
         if vp9 {
-            decoder.pool = Box::into_raw(Box::new(Pool::new(max_area)));
+            decoder.pool = Box::into_raw(Box::new(Pool::new(max_area, budget)));
             // SAFETY: the pool outlives the context (see `Drop`); the callbacks only touch it.
             let result = unsafe {
                 sys::vpx_codec_set_frame_buffer_functions(
@@ -588,6 +729,7 @@ impl Vpx {
     fn decode(&mut self, sample: &[u8]) -> Result<Option<(u32, u32)>, String> {
         let plan = if self.vp9 { self.track.inspect_vp9(sample, self.max_area) } else { self.track.inspect_vp8(sample, self.max_area) };
         let plan = plan.inspect_err(|_| self.refused += 1)?;
+        self.charge(&plan).inspect_err(|_| self.refused += 1)?;
         let data: &[u8] = if self.vp9 && !plan.frames.indexed {
             // One frame, with an index that says so: libvpx decodes the range it names and nothing after it.
             let len = u32::try_from(sample.len()).map_err(|_| "video packet too large")?;
@@ -610,6 +752,29 @@ impl Vpx {
         }
         self.track = plan.track;
         Ok(plan.picture)
+    }
+
+    /// Takes from the process budget what libvpx will allocate outside the VP9 pool for the sizes in the packet, before it
+    /// sees them. A decoder that cannot is refused like any other decode error.
+    fn charge(&mut self, plan: &Plan) -> Result<(), String> {
+        let wanted = if self.vp9 {
+            let area = plan.area.max(self.charged_area);
+            (area, usize::try_from(area.saturating_mul(VP9_BYTES_PER_PIXEL)).unwrap_or(usize::MAX))
+        } else {
+            let (w, h) = plan.size;
+            (u64::from(w) * u64::from(h), vp8_bytes(w, h))
+        };
+        if wanted.1 > self.charged {
+            if !self.budget.charge(wanted.1 - self.charged) {
+                return Err("video decoders hold too much memory".into());
+            }
+        } else if self.vp9 {
+            return Ok(());
+        } else {
+            self.budget.release(self.charged - wanted.1);
+        }
+        (self.charged_area, self.charged) = wanted;
+        Ok(())
     }
 
     /// The picture libvpx has ready, if any. It stays valid until the next `vpx_codec_decode`.
@@ -678,7 +843,7 @@ impl Vpx {
             // touch until the next decode call, and `Plane` reads them as bytes.
             slices[i] = unsafe { std::slice::from_raw_parts(img.planes[i], need) };
         }
-        let Some((matrix, full_range, transfer)) = self.colour(img) else { return Ok(None) };
+        let Some((matrix, full_range, transfer)) = self.colour(img, height) else { return Ok(None) };
         let picture = Picture {
             width: w,
             height: h,
@@ -695,15 +860,17 @@ impl Vpx {
     /// The matrix, range and output transfer of a picture; `None` for a colour description that is not converted
     /// (SMPTE 240M, and for WebCodecs BT.2020, whose transfer curve a VP9 stream does not say).
     ///
-    /// Chrome 158 (measured on vp8.webm and vp9.mp4, `copyTo` planes against `drawImage` pixels): a VP8 or VP9 frame
-    /// whose stream says nothing is BT.709, limited range, and the canvas applies the matrix and nothing else: no
-    /// BT.709-to-sRGB transfer curve, unlike what this crate does for H.264 and AV1 packets.
-    fn colour(&self, img: &sys::vpx_image_t) -> Option<(Matrix, bool, OutputTransfer)> {
+    /// A stream that says nothing (every VP8 stream, and VP9 with colour space "unknown"), measured in Chrome 158 on
+    /// vp8.webm and vp9.mp4: WebCodecs frames are BT.709 limited range and the canvas applies the matrix only, no
+    /// BT.709-to-sRGB curve (unlike this crate's H.264 and AV1 packets); a `<video>` frame drawn to a canvas takes the
+    /// matrix by resolution, BT.601 below 720 lines, which is also what H.264 and AV1 media elements do here.
+    fn colour(&self, img: &sys::vpx_image_t, height: u32) -> Option<(Matrix, bool, OutputTransfer)> {
         let transfer = OutputTransfer::Preserve;
+        let unspecified = if self.packet_output { Matrix::Bt709 } else { Matrix::untagged(height) };
         if !self.vp9 {
             // A VP8 frame header carries no colour description (RFC 6386 section 9.2: a "color space" bit that
             // changes nothing in the decoder).
-            return Some((Matrix::Bt709, false, transfer));
+            return Some((unspecified, false, transfer));
         }
         let matrix = match img.cs {
             sys::VPX_CS_BT_601 | sys::VPX_CS_SMPTE_170 => Matrix::Bt601,
@@ -711,7 +878,8 @@ impl Vpx {
             sys::VPX_CS_BT_2020 if !self.packet_output => Matrix::Bt2020,
             sys::VPX_CS_UNKNOWN => match self.declared {
                 Some(c) if !c.bt709_matrix => Matrix::Bt601,
-                _ => Matrix::Bt709,
+                Some(_) => Matrix::Bt709,
+                None => unspecified,
             },
             _ => return None,
         };
@@ -793,6 +961,7 @@ impl Drop for Vpx {
         // SAFETY: the context was initialised; this is its one destroy. It releases the frame buffers through the pool,
         // which is therefore freed after it.
         unsafe { sys::vpx_codec_destroy(&mut *self.ctx) };
+        self.budget.release(self.charged);
         if !self.pool.is_null() {
             // SAFETY: from `Box::into_raw` in `new`, freed once.
             drop(unsafe { Box::from_raw(self.pool) });
@@ -982,6 +1151,8 @@ mod tests {
             ("vp80-00-comprehensive-001.ivf", false),
             ("vp90-2-02-size-08x08.webm", true),
             ("vp90-2-05-resize.ivf", true),
+            // Three spatial layers in every superframe (320x180, 640x360, 1280x720): size changes inside a packet.
+            ("vp90-2-22-svc_1280x720_3.ivf", true),
             ("vp90-2-21-resize_inter_320x180_5_1-2.webm", true),
             ("vp91-2-04-yuv444.webm", true),
             ("vp91-2-04-yuv422.webm", true),
@@ -997,8 +1168,72 @@ mod tests {
     }
 
     #[test]
+    fn decoders_share_a_process_wide_budget() {
+        // What one decoder of each codec holds after its key frame, measured against a budget nothing reaches.
+        static UNLIMITED: Budget = Budget::new(usize::MAX / 2);
+        for (name, vp9) in [("vp8.webm", false), ("vp9.mp4", true)] {
+            let key = packets(&fixture(name))[0].clone();
+            let mut one = Vpx::with_budget(vp9, 4096 * 2304, None, &UNLIMITED).unwrap();
+            one.decode(&key).unwrap();
+            let cost = UNLIMITED.used();
+            assert!(cost > 100_000, "{name}: a decoder holds {cost} bytes");
+            drop(one);
+            assert_eq!(UNLIMITED.used(), 0, "{name}: dropping a decoder gives its budget back");
+            // A budget for three of them: the fourth fails its first packet, the others are not touched, and when one
+            // is dropped its share goes to the next.
+            let limited: &'static Budget = Box::leak(Box::new(Budget::new(cost * 3 + cost / 2)));
+            let mut live: Vec<Vpx> = Vec::new();
+            for n in 0..3 {
+                let mut d = Vpx::with_budget(vp9, 4096 * 2304, None, limited).unwrap();
+                d.decode(&key).unwrap_or_else(|e| panic!("{name}: decoder {n}: {e}"));
+                live.push(d);
+            }
+            assert_eq!(limited.used(), 3 * cost, "{name}");
+            let mut fourth = Vpx::with_budget(vp9, 4096 * 2304, None, limited).unwrap();
+            assert!(fourth.decode(&key).is_err(), "{name}: a fourth decoder past the budget");
+            assert!(limited.used() <= 3 * cost + cost / 2, "{name}: the failed decoder holds {}", limited.used());
+            live[0].decode(&key).unwrap();
+            drop(live.remove(1));
+            fourth.decode(&key).unwrap_or_else(|e| panic!("{name}: after another decoder was dropped: {e}"));
+            drop(fourth);
+            drop(live);
+            assert_eq!(limited.used(), 0, "{name}: everything is given back");
+        }
+    }
+
+    #[test]
+    fn a_larger_frame_charges_the_difference_and_a_vp8_resize_gives_back() {
+        static B: Budget = Budget::new(usize::MAX / 2);
+        let small = packets(&fixture("vp90-2-02-size-08x08.webm"))[0].clone();
+        let big = packets(&fixture("vp9.mp4"))[0].clone();
+        let mut d = Vpx::with_budget(true, 4096 * 2304, None, &B).unwrap();
+        d.decode(&small).unwrap();
+        let after_small = B.used();
+        d.decode(&big).unwrap();
+        let after_big = B.used();
+        assert!(after_big > after_small);
+        // VP9 keeps what it grew to; going back to the small size gives nothing back (libvpx keeps its arrays).
+        d.decode(&small).unwrap();
+        assert_eq!(B.used(), after_big);
+        drop(d);
+        assert_eq!(B.used(), 0);
+        // VP8 reallocates on each key frame size: its charge follows the size.
+        let a = packets(&fixture("vp8.webm"))[0].clone();
+        let mut d = Vpx::with_budget(false, 4096 * 2304, None, &B).unwrap();
+        d.decode(&a).unwrap();
+        let at_320 = B.used();
+        let mut small_key = a.clone();
+        small_key[6..8].copy_from_slice(&64u16.to_le_bytes());
+        small_key[8..10].copy_from_slice(&48u16.to_le_bytes());
+        let _ = d.decode(&small_key);
+        assert!(B.used() < at_320, "a smaller VP8 key frame size lowers the charge");
+        drop(d);
+        assert_eq!(B.used(), 0);
+    }
+
+    #[test]
     fn pool_refuses_what_the_cap_cannot_need_and_checks_releases() {
-        let mut pool = Pool::new(64 * 64);
+        let mut pool = Pool::new(64 * 64, &PROCESS_BUDGET);
         let mut fb = sys::vpx_codec_frame_buffer_t { data: ptr::null_mut(), size: 0, priv_: ptr::null_mut() };
         assert_eq!(pool.get(usize::MAX / 2, &mut fb), -1);
         assert_eq!(pool.get(0, &mut fb), -1);

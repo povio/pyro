@@ -69,14 +69,9 @@ int vp8_yv12_realloc_frame_buffer(YV12_BUFFER_CONFIG *ybf, int width,
         ybf->buffer_alloc_sz = 0;
         return -1;
       }
-#if defined(__has_feature)
-#if __has_feature(memory_sanitizer)
-      // This memset is needed for fixing the issue of using uninitialized
-      // value in msan test. It will cause a perf loss, so only do this for
-      // msan test.
+      // Pyro: zeroed always, not only under MSan, so that the decoder never returns memory it did not write.
+      // This runs once per allocation (a key frame that changes the size), not per frame.
       memset(ybf->buffer_alloc, 0, frame_size);
-#endif
-#endif
       ybf->buffer_alloc_sz = frame_size;
     }
 

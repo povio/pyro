@@ -32,6 +32,13 @@ pub const H264: bool = cfg!(feature = "h264");
 /// Whether this build decodes VP8 and VP9 (cargo feature `vpx`: libvpx).
 pub const VPX: bool = cfg!(feature = "vpx");
 
+/// Bytes the VP8 and VP9 decoders of this process hold of their shared budget (frame buffers and an estimate of libvpx's
+/// own allocations); a decoder that would pass the limit fails its packet.
+#[cfg(feature = "vpx")]
+pub fn vpx_memory_in_use() -> usize {
+    vpx::PROCESS_BUDGET.used()
+}
+
 /// Whether this build has a decoder for `codec`.
 pub fn decodes(codec: &Codec) -> bool {
     match codec {
