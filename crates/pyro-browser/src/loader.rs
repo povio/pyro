@@ -648,6 +648,11 @@ impl ResourceLoader for NetLoader {
             req.mode = pyro_net::RequestMode::Cors;
         } else if request.kind == ResourceKind::Track {
             req.mode = pyro_net::RequestMode::SameOrigin;
+        } else if request.kind == ResourceKind::Fetch {
+            // `<link rel=preload as=fetch>` without `crossorigin`: HTML "create a potential-CORS
+            // request" makes it no-cors (destination "" alone would make it CORS, as for
+            // `fetch()`), so a service worker may answer it with an opaque response, as in Chrome.
+            req.mode = pyro_net::RequestMode::NoCors;
         }
         req.credentials = request.effective_credentials();
         if req.url.scheme() == "blob" {
@@ -4835,8 +4840,9 @@ impl Browser {
                 match resolved {
                     Some(u) => Some(u),
                     None => {
-                        // HTML prepare step 31.4: a URL that does not parse
-                        // gets `error` in a task (no insertion point then).
+                        // HTML prepare steps 31.3 and 31.4: an empty source (an
+                        // SVG script's, above) or a URL that does not parse gets
+                        // `error` in a task (no insertion point then).
                         let loader_id = self.frame_loader(page);
                         self.scheduler().post(TaskSource::DomManipulation, move |b| {
                             if b.frame_loader(page) == loader_id {
