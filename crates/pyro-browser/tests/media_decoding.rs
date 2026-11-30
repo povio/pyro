@@ -36,10 +36,14 @@ fn wait_for(thread: &mut BrowserThread, page: PageId, condition: &str) {
 }
 
 fn setup(html: &str, files: &[&str]) -> (BrowserThread, PageId) {
+    setup_at("http://site.test/", html, files)
+}
+
+fn setup_at(origin: &str, html: &str, files: &[&str]) -> (BrowserThread, PageId) {
     let mut thread = crate::browser_thread().unwrap();
     let page = thread.browser.create_page().unwrap();
     let loader = Rc::new(StaticLoader::default());
-    loader.insert("http://site.test/", "text/html", html, Duration::ZERO);
+    loader.insert(origin, "text/html", html, Duration::ZERO);
     for name in files {
         let mime = match name.rsplit('.').next() {
             Some("mp4") => "video/mp4",
@@ -48,10 +52,10 @@ fn setup(html: &str, files: &[&str]) -> (BrowserThread, PageId) {
             Some("mp3") => "audio/mpeg",
             _ => "application/octet-stream",
         };
-        loader.insert_bytes(&format!("http://site.test/{name}"), mime, &fixture(name), Duration::ZERO);
+        loader.insert_bytes(&format!("{origin}{name}"), mime, &fixture(name), Duration::ZERO);
     }
     thread.browser.set_loader(Some(loader));
-    thread.browser.navigate(page, NavigateOpts::address_bar("http://site.test/")).unwrap();
+    thread.browser.navigate(page, NavigateOpts::address_bar(origin)).unwrap();
     settle(&mut thread);
     (thread, page)
 }
@@ -305,6 +309,72 @@ fn av1_mp4_frames_draw_and_paint() {
 #[test]
 fn av1_webm_frames_draw_and_paint() {
     check_video_frames("frames-av1.webm");
+}
+
+#[test]
+fn vp8_webm_frames_draw_and_paint() {
+    check_video_frames("frames-vp8.webm");
+}
+
+#[test]
+fn vp9_webm_frames_draw_and_paint() {
+    check_video_frames("frames-vp9.webm");
+}
+
+/// WebCodecs `VideoDecoder` with VP8 and VP9: `isConfigSupported` as Chrome 158 answers, and the packets of the
+/// fixtures (demuxed here, handed over as hex) decoded to the ten frames.
+#[test]
+fn video_decoder_decodes_vp8_and_vp9() {
+    // WebCodecs is for secure contexts.
+    let (mut thread, page) = setup_at("https://site.test/", "<!doctype html>", &[]);
+    eval(&thread, page, FRAME_OF);
+    eval(
+        &thread,
+        page,
+        "globalThis.support = Promise.all(['vp8', 'vp09.00.10.08', 'vp09.02.10.10', 'vp9', 'VP8', 'vp09.00.10', 'vp09.00.10.08.01.01.16.09.00', 'vp09.00.63.08']
+             .map(codec => VideoDecoder.isConfigSupported({ codec }).then(r => r.supported))).then(r => globalThis.supported = r.join());",
+    );
+    wait_for(&mut thread, page, "globalThis.supported !== undefined");
+    assert_eq!(eval(&thread, page, "supported"), "true,true,true,false,false,false,false,false");
+    for (file, codec) in [("frames-vp8.webm", "vp8"), ("frames-vp9.webm", "vp09.00.10.08")] {
+        let data = fixture(file);
+        let track = pyro_media::video::demux::video_track(&data).unwrap();
+        let chunks: Vec<String> = track
+            .samples
+            .iter()
+            .map(|s| {
+                let hex: String = data[s.offset..s.offset + s.size].iter().map(|b| format!("{b:02x}")).collect();
+                format!("['{}', '{hex}']", if s.key { "key" } else { "delta" })
+            })
+            .collect();
+        eval(
+            &thread,
+            page,
+            &format!(
+                "globalThis.done = undefined; globalThis.out = [];
+                 (async () => {{
+                   const decoder = new VideoDecoder({{ output: async f => {{
+                     const bytes = new Uint8Array(f.allocationSize()); await f.copyTo(bytes);
+                     const at = (24 * f.codedWidth + 32) * 4;
+                     out.push([f.timestamp, f.codedWidth, f.codedHeight, f.format, frameOf(bytes.subarray(at, at + 4))]); f.close();
+                   }}, error: e => {{ globalThis.done = 'error ' + e.name + ' ' + e.message; }} }});
+                   decoder.configure({{ codec: '{codec}' }});
+                   [{}].forEach(([type, hex], i) => decoder.decode(new EncodedVideoChunk({{ type, timestamp: i * 100000,
+                     data: Uint8Array.from(hex.match(/../g), h => parseInt(h, 16)) }})));
+                   await decoder.flush();
+                   if (globalThis.done === undefined) globalThis.done = 'ok';
+                 }})();",
+                chunks.join(", ")
+            ),
+        );
+        wait_for(&mut thread, page, "globalThis.done !== undefined && out.length >= 10");
+        assert_eq!(eval(&thread, page, "done"), "ok", "{file}");
+        assert_eq!(
+            eval(&thread, page, "out.map(o => o[0] / 100000 + ':' + o[1] + 'x' + o[2] + ':' + o[4]).join()"),
+            "0:64x48:0,1:64x48:1,2:64x48:2,3:64x48:3,4:64x48:4,5:64x48:5,6:64x48:6,7:64x48:7,8:64x48:8,9:64x48:9",
+            "{file}"
+        );
+    }
 }
 
 #[test]
