@@ -8,6 +8,7 @@ mod attr_nodes;
 mod client_hint_metas;
 mod css_display;
 mod css_math;
+mod css_syntax_r10;
 mod custom_reactions;
 mod detached_changes;
 mod dispatch_targets;
@@ -40,6 +41,7 @@ mod html_processing_instructions;
 mod xml;
 mod xml_navigation;
 mod xml_serialize;
+mod xml_stylesheet_pi;
 mod xml_template;
 mod xpath;
 

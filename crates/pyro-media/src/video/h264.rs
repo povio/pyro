@@ -6,8 +6,9 @@ use std::ptr::null_mut;
 
 use openh264::decoder::Decoder as OpenH264;
 use openh264_sys2::{
-    DECODER_OPTION, DECODER_OPTION_END_OF_STREAM, DECODER_OPTION_NUM_OF_FRAMES_REMAINING_IN_BUFFER, SBufferInfo,
-    videoFormatI420,
+    DECODER_OPTION, DECODER_OPTION_END_OF_STREAM, DECODER_OPTION_ERROR_CON_IDC,
+    DECODER_OPTION_NUM_OF_FRAMES_REMAINING_IN_BUFFER, ERROR_CON_DISABLE, ERROR_CON_SLICE_COPY, SBufferInfo, videoFormatI420,
+    dsDataErrorConcealed, dsRefLost,
 };
 
 use super::yuv::{self, Matrix, Picture, Plane};
@@ -30,12 +31,16 @@ pub(super) struct H264 {
     parameter_sets: Vec<u8>,
     /// Annex B scratch.
     unit: Vec<u8>,
+    /// A first access unit went through the decoder already.
+    started: bool,
+    /// The stream was entered at a recovery point: slice-copy concealment is on until the next IDR picture.
+    concealing: bool,
 }
 
 impl H264 {
     pub(super) fn new(length_size: usize, parameter_sets: Vec<u8>) -> Option<H264> {
         let decoder = OpenH264::new().ok()?;
-        Some(H264 { decoder, length_size, packet_mode: false, native_planes: false, low_latency: false, no_reorder: false, follow_sps: false, vui_native: false, parameter_sets, unit: Vec::new() })
+        Some(H264 { decoder, length_size, packet_mode: false, native_planes: false, low_latency: false, no_reorder: false, follow_sps: false, vui_native: false, parameter_sets, unit: Vec::new(), started: false, concealing: false })
     }
 
     pub(super) fn packets(length_size: usize, parameter_sets: Vec<u8>, native_planes: bool, webcodecs: bool, low_latency: bool) -> Option<Self> {
@@ -82,6 +87,14 @@ impl H264 {
         }
     }
 
+    /// Sets OpenH264's error concealment level (`ERROR_CON_*`).
+    fn set_concealment(&mut self, mut idc: DECODER_OPTION) {
+        // SAFETY: the option is an int the decoder reads.
+        unsafe {
+            self.decoder.raw_api().set_option(DECODER_OPTION_ERROR_CON_IDC, (&raw mut idc).cast());
+        }
+    }
+
     fn remaining(&mut self) -> usize {
         let mut n: DECODER_OPTION = 0;
         // SAFETY: the option is an int the decoder writes.
@@ -90,6 +103,23 @@ impl H264 {
         }
         usize::try_from(n).unwrap_or(0)
     }
+}
+
+/// Whether an Annex B access unit has an IDR slice, and whether it has a recovery point SEI.
+fn annex_b_random_access(unit: &[u8]) -> (bool, bool) {
+    let (mut idr, mut recovery) = (false, false);
+    let mut at = 0;
+    while let Some(start) = unit[at..].windows(3).position(|w| w == [0, 0, 1]).map(|p| at + p + 3) {
+        let end = unit[start..].windows(3).position(|w| w == [0, 0, 1]).map_or(unit.len(), |p| start + p);
+        let nal = trim_zeros(&unit[start..end]);
+        match nal.first().map(|b| b & 0x1f) {
+            Some(5) => idr = true,
+            Some(6) if super::packet::sei_recovery_point(nal) => recovery = true,
+            _ => {}
+        }
+        at = end;
+    }
+    (idr, recovery)
 }
 
 fn trim_zeros(mut nal: &[u8]) -> &[u8] {
@@ -152,13 +182,13 @@ impl Decoder for H264 {
         out: &mut Vec<Decoded>,
     ) -> Result<(), String> {
         self.unit.clear();
+        let mut idr = false;
+        let mut recovery = false;
         if self.length_size != 0 {
             // Container samples use length-prefixed NAL units. Packet callers
             // validate framing before this step; Player retains its existing
             // tolerance for a partial final sample.
             let mut at = 0;
-            let mut idr = false;
-            let mut recovery = false;
             while at + self.length_size <= sample.len() {
                 let len = sample[at..at + self.length_size].iter().fold(0usize, |v, &b| (v << 8) | usize::from(b));
                 at += self.length_size;
@@ -172,6 +202,22 @@ impl Decoder for H264 {
             }
             if (idr || recovery) && !self.parameter_sets.is_empty() {
                 self.unit.splice(0..0, self.parameter_sets.iter().copied());
+            }
+        } else if self.packet_mode && (!self.started || self.concealing) {
+            (idr, recovery) = annex_b_random_access(sample);
+        }
+        // A recovery point is a random access point (H.264 7.4.1.2.4; Chrome treats it as a key frame, WPT
+        // videoDecoder-h264-sei), but OpenH264 refuses to start on a non-IDR picture while it conceals nothing
+        // (dsRefLost, UpdateAccessUnit) and holds output back until a complete IDR picture (`bFreezeOutput`).
+        // Slice-copy concealment lifts both; it stays on, like the pictures before the recovery completes, until
+        // the next IDR picture, so that later errors are errors again.
+        if self.packet_mode {
+            if self.concealing && idr {
+                self.set_concealment(ERROR_CON_DISABLE);
+                self.concealing = false;
+            } else if !self.started && recovery && !idr {
+                self.set_concealment(ERROR_CON_SLICE_COPY);
+                self.concealing = true;
             }
         }
         let mut dst = [null_mut::<u8>(); 3];
@@ -189,7 +235,9 @@ impl Decoder for H264 {
         };
         // Media elements may show a concealed picture. WebCodecs reports
         // a bitstream decoding error instead.
-        if self.packet_mode && state & !openh264_sys2::dsFramePending != 0 {
+        self.started = true;
+        let tolerated = if self.concealing { dsRefLost | dsDataErrorConcealed } else { 0 };
+        if self.packet_mode && state & !(openh264_sys2::dsFramePending | tolerated) != 0 {
             return Err(format!("H.264 decode error {state}"));
         }
         self.take(&info, &dst, want, out);

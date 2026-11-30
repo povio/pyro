@@ -337,12 +337,21 @@ impl BaseDocument {
                 continue;
             }
             let (mut start, mut end) = (usize::MAX, 0);
-            for (text_id, bytes) in &layout.text_nodes {
+            for (index, (text_id, bytes)) in layout.text_nodes.iter().enumerate() {
                 let Some(&(from, to)) = selected.get(text_id) else { continue };
                 let Some(NodeData::Text(data)) = self.nodes.get(*text_id).map(|node| &node.data) else { continue };
                 let Some(produced) = layout.text.get(bytes.clone()) else { continue };
                 let from = bytes.start + produced_offset(&data.content, produced, from);
-                let to = bytes.start + to.map_or(produced.len(), |to| produced_offset(&data.content, produced, to));
+                let mut to_len = to.map_or(produced.len(), |to| produced_offset(&data.content, produced, to));
+                // pyro: a selection that reaches the end of a node whose text ends in collapsible
+                // white space holds that space too (the DOM range includes it, and Chrome paints
+                // it), but the layout keeps the space as the start of the NEXT node's text
+                // (`TextLayout::text_nodes`): extend over it. CSS Text 3 § 4.1.1 collapses the
+                // space, it does not remove it from the node.
+                if let Some(next_start) = borrowed_space_end(self, layout, index, &data.content, produced, to) {
+                    to_len = to_len.max(next_start - bytes.start);
+                }
+                let to = bytes.start + to_len;
                 if from < to {
                     start = start.min(from);
                     end = end.max(to);
@@ -443,6 +452,42 @@ impl BaseDocument {
             std::sync::Arc::new(svg)
         })
     }
+}
+
+/// pyro: where (a byte of `TextLayout::text`) the white space ends that the node at `index` of
+/// `layout.text_nodes` leaves to the next node, when a selection of the node up to `to` (UTF-16
+/// units of its data; `None`: to its end) reaches the node's end. `None` when nothing is borrowed:
+/// the range ends inside the node, the node's text does not end in collapsed white space
+/// (`produced` keeps it, or `content` has none), or the next node does not start the borrowed space.
+fn borrowed_space_end(
+    doc: &BaseDocument,
+    layout: &crate::node::TextLayout,
+    index: usize,
+    content: &str,
+    produced: &str,
+    to: Option<usize>,
+) -> Option<usize> {
+    if to.is_some_and(|to| to < content.encode_utf16().count()) {
+        return None;
+    }
+    if !content.chars().next_back().is_some_and(|c| c.is_whitespace())
+        || produced.chars().next_back().is_some_and(|c| c.is_whitespace())
+    {
+        return None;
+    }
+    let this = &layout.text_nodes[index].1;
+    let (next_id, next) = layout.text_nodes.get(index + 1)?;
+    if next.start != this.end {
+        return None;
+    }
+    let Some(NodeData::Text(next_data)) = doc.nodes.get(*next_id).map(|node| &node.data) else { return None };
+    // (As in `produced_offset`: a next node that starts with white space of its own owns it.)
+    if next_data.content.chars().next().is_none_or(|c| c.is_whitespace()) {
+        return None;
+    }
+    let text = layout.text.get(next.clone())?;
+    let space = text.len() - text.trim_start_matches(char::is_whitespace).len();
+    (space > 0).then_some(next.start + space)
 }
 
 /// Where `utf16` (an offset in UTF-16 code units of a text node's data, `content`) is in the

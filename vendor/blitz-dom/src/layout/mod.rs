@@ -61,6 +61,18 @@ const DEFAULT_OBJECT_SIZE: taffy::Size<f32> = taffy::Size {
     height: 150.0,
 };
 
+thread_local! {
+    /// pyro: how many times `square_input_font` shaped its two probe glyphs on this thread (a miss of
+    /// the document's record, `BaseDocument::square_fonts`).
+    static SQUARE_FONT_SHAPINGS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// pyro: the probes `square_input_font` shaped on this thread so far; a font it knows is looked up,
+/// not shaped again (a counter for tests: it counts work, not time).
+pub fn square_font_shapings() -> u64 {
+    SQUARE_FONT_SHAPINGS.with(std::cell::Cell::get)
+}
+
 /// The intrinsic dimensions and default object size for a replaced element
 /// whose intrinsic dimensions are determined by its tag: an image (`<img>`,
 /// or an `<input type=image>` image button) with no loaded resource has no
@@ -898,6 +910,14 @@ impl LayoutPassState<'_> {
         {
             return None;
         }
+        // pyro: `field-sizing: content` makes a list box as tall as its options, whatever `size` or
+        // `multiple` say (CSS UI 4 § 6.2; WPT html/rendering/widgets `field-sizing-select`); but a
+        // `multiple` one of `size=1` stays a single row, as Chromium renders it (WPT
+        // html/semantics/forms/the-select-element `select-multiple-size-1`, a mismatch reftest
+        // against `size=4`).
+        if rows != 1 && style.get_ui().field_sizing == style::values::computed::FieldSizing::Content {
+            return None;
+        }
         let line = |s: &style::properties::ComputedValues| {
             use style::values::computed::font::LineHeight;
             let font_size = s.slow_clone_font_size().used_size().px();
@@ -1182,14 +1202,26 @@ impl LayoutPassState<'_> {
                 }) {
                     return (listbox, 0);
                 }
-                let longest = n
+                let options = n
                     .children
                     .iter()
                     .map(|&c| &self.nodes[c])
-                    .filter(|c| c.data.downcast_element().is_some_and(|e| e.name.local == local_name!("option")))
-                    .map(|c| c.text_content().trim().chars().count())
-                    .max()
-                    .unwrap_or(0);
+                    .filter(|c| c.data.downcast_element().is_some_and(|e| e.name.local == local_name!("option")));
+                // pyro: `field-sizing: content` sizes a drop-down by the label it shows, the
+                // selected option's (the first when none is), not by its longest (CSS UI 4 § 6.2).
+                if !listbox
+                    && n.primary_styles().is_some_and(|styles| {
+                        styles.get_ui().field_sizing == style::values::computed::FieldSizing::Content
+                    })
+                {
+                    let mut options = options.peekable();
+                    let first = options.peek().map(|c| c.text_content().trim().chars().count());
+                    let selected = options
+                        .find(|c| c.data.downcast_element().is_some_and(|e| e.element_state.contains(style_dom::ElementState::CHECKED)))
+                        .map(|c| c.text_content().trim().chars().count());
+                    return (listbox, selected.or(first).unwrap_or(0));
+                }
+                let longest = options.map(|c| c.text_content().trim().chars().count()).max().unwrap_or(0);
                 (listbox, longest)
             })
         };
@@ -1209,6 +1241,70 @@ impl LayoutPassState<'_> {
             })
         } else {
             None
+        };
+        // pyro: a text field set in a font whose every glyph is one em wide (an average character
+        // width equal to its widest, as Ahem's): Chromium's default width is then exactly `size`
+        // ems, rounded up (`size` x average character width, no allowance for a wider glyph:
+        // `LayoutTextControlSingleLine::PreferredContentLogicalWidth`), not the 0.5em average
+        // the estimate below assumes for text faces. Read on headless Chrome with Ahem at 13.333,
+        // 16 and 30px, `size` 1, 2, 10, 20 and 40 (`field-sizing-placeholder-stretch`).
+        //
+        // This is the one-em, fixed-pitch case of Chromium's general rule (`size` x the font's average
+        // character width, plus its allowance for a wider glyph); other fonts are unchanged here. The
+        // target for a later general rule, `getBoundingClientRect().width` of an `<input size=N>` with
+        // no padding or border on headless Chrome (macOS), at 16px / 30px:
+        //   N            1         10          20          40
+        //   Helvetica    9 / 17    89 / 167    178 / 334   356 / 668
+        //   Times        8 / 15    80 / 150    160 / 300   320 / 600
+        //   Courier New  13 / 25   103 / 188   203 / 368   403 / 728
+        //   Menlo        15 / 28   105 / 191   205 / 372   405 / 733
+        //   Verdana      16 / 30   102 / 192   196 / 372   386 / 732
+        //   Ahem         16 / 30   160 / 300   320 / 600   640 / 1200   (what this branch gives)
+        // (Arial and `system-ui` give 166 / 312 and 175 / 296 at N=20: the estimate below.)
+        let square_input_font = {
+            let n = &self.nodes[dom_node_id(node_id)];
+            let text_field = n.data.downcast_element().is_some_and(|e| {
+                e.name.local == local_name!("input")
+                    && e.attr(local_name!("type")).is_none_or(|t| {
+                        matches!(
+                            t.to_ascii_lowercase().as_str(),
+                            "text" | "search" | "tel" | "url" | "email" | "password" | "number" | ""
+                        )
+                    })
+            });
+            if text_field {
+                let doc = &mut *self.doc;
+                let styles = doc.nodes[dom_node_id(node_id)].primary_styles();
+                styles.map(|styles| {
+                    let parley_style = crate::stylo_to_parley::style(dom_node_id(node_id), &styles);
+                    let font_size = styles.slow_clone_font_size().used_size().px();
+                    let key = (format!("{:?}", styles.get_font().font_family), font_size.to_bits(), styles.get_font().font_weight.value().to_bits());
+                    // (The record is the document's own: a family name means the fonts THIS document
+                    // registered, and says nothing about another document's font of the same name.)
+                    if let Some(known) = doc.square_fonts.get(&key).copied() {
+                        return known;
+                    }
+                    SQUARE_FONT_SHAPINGS.with(|n| n.set(n.get() + 1));
+                    let mut font_ctx = doc.font_ctx.lock().unwrap();
+                    let mut advance = |text: &str| {
+                        let mut builder = doc.layout_ctx.tree_builder(&mut font_ctx, scale, true, &parley_style);
+                        builder.push_text(text);
+                        let mut layout = builder.build().0;
+                        layout.break_all_lines(None);
+                        layout.width() / scale
+                    };
+                    let (narrow, wide) = (advance("i"), advance("W"));
+                    drop(font_ctx);
+                    let square = font_size > 0.0 && (narrow - wide).abs() < 0.01 && (wide - font_size).abs() < 0.01;
+                    if doc.square_fonts.len() > 64 {
+                        doc.square_fonts.clear();
+                    }
+                    doc.square_fonts.insert(key, square);
+                    square
+                })
+            } else {
+                None
+            }
         };
         // pyro: an editing host with no content keeps one line (Chromium's `HasLineIfEmpty`):
         // the caret's.
@@ -1666,7 +1762,9 @@ impl LayoutPassState<'_> {
                                 .filter(|&size| size > 0)
                                 .unwrap_or(20) as f32;
                             let font_size = font_size.unwrap_or(13.333);
-                            let width = if system_ui && font_size < 20.0 {
+                            let width = if square_input_font == Some(true) {
+                                (size * font_size).ceil()
+                            } else if system_ui && font_size < 20.0 {
                                 (0.525 * font_size * size).ceil() + (0.4375 * font_size).round()
                             } else {
                                 (size * 0.5 + 0.4) * font_size
@@ -1676,8 +1774,39 @@ impl LayoutPassState<'_> {
                                 .and_then(|input| input.editor.try_layout())
                                 .and_then(|layout| layout.lines().next())
                                 .map(|line| *line.metrics());
+                            // pyro: `field-sizing: content` (CSS UI 4 § 6.2) sizes a text field to
+                            // its shaped content, the shown placeholder when the value is empty, at
+                            // least a caret wide; the `size` attribute no longer counts. (Only the
+                            // types that show their text as typed: not the date and time fields.)
+                            let content_text = content_sized
+                                && matches!(
+                                    kind,
+                                    None | Some("text" | "password" | "email" | "tel" | "url" | "search" | "number")
+                                );
+                            let shown = content_text
+                                .then(|| {
+                                    element_data.text_input_data().and_then(|input| match input.shown_placeholder() {
+                                        Some(placeholder) => {
+                                            // (A private copy broken at its own line breaks only: the
+                                            // placeholder the control paints keeps its wrapping.)
+                                            let mut layout = placeholder.layout.clone();
+                                            layout.break_all_lines(None);
+                                            let height = layout
+                                                .lines()
+                                                .next()
+                                                .map_or(layout.height(), |line| line.metrics().line_height);
+                                            Some((layout.width() / scale, height / scale))
+                                        }
+                                        None => input.editor.try_layout().map(|layout| (layout.full_width() / scale, 0.0)),
+                                    })
+                                })
+                                .flatten();
                             let style = node.layout_style();
-                            let contribution_width = compressible_min_content.unwrap_or(width);
+                            let contribution_width = if content_text {
+                                shown.map_or(1.0, |(text_width, _)| text_width.max(1.0))
+                            } else {
+                                compressible_min_content.unwrap_or(width)
+                            };
                             // pyro: as tall as its text's line, which is `normal`
                             // for a line height of no more than the font size.
                             let line_height = line
@@ -1689,6 +1818,15 @@ impl LayoutPassState<'_> {
                                 })
                                 .map(|line| line.line_height / scale)
                                 .or(resolved_line_height);
+                            // pyro: a content-sized field is as tall as the taller of its own line
+                            // and its shown placeholder's (a larger placeholder grows it, a smaller
+                            // one does not: WPT html/rendering/widgets `field-sizing-input-text`).
+                            let line_height = match shown {
+                                Some((_, placeholder_height)) if placeholder_height > 0.0 => {
+                                    Some(line_height.unwrap_or(16.0).max(placeholder_height))
+                                }
+                                _ => line_height,
+                            };
                             let mut output = compute_leaf_layout(
                                 inputs,
                                 &style,
@@ -2982,7 +3120,11 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
     fn oof_anchor_center(&self, id: NodeId, container: NodeId) -> taffy::Point<Option<f32>> {
         use style::values::specified::{align::AlignFlags,position::PositionAreaTrack};
         let none = taffy::Point { x:None,y:None };
-        if !self.has_anchor_sources() { return none; }
+        // pyro: a `::before` / `::after` has its originating element as implicit anchor (css-anchor-position-1
+        // § 2.3), which needs no `anchor-name` or popover invoker: `position-area` spanning an axis centres on it
+        // (WPT `position-anchor-auto-pseudo-element-implicit-001`, `pseudo-element-implicit-anchor-center`).
+        let implicit = { let node = self.node_from_id(id); node.parent.is_some_and(|host| self.nodes[host].before() == Some(node.id) || self.nodes[host].after() == Some(node.id)) };
+        if !self.has_anchor_sources() && !implicit { return none; }
         let item = self.get_oof_item_style(id);
         let pos = item.style.get_position();
         let container = self.node_from_id(container);
@@ -3006,7 +3148,10 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
 
     fn set_position_overflow(&mut self, id: NodeId, overflow: bool) {
         let node = self.node_from_id(id);
-        if node.flags.contains(NodeFlags::POSITION_VISIBILITY_CHECK) {node.anchor_hidden.set(overflow);}
+        if node.flags.contains(NodeFlags::POSITION_VISIBILITY_CHECK) {
+            if overflow { node.tree().anchor_hiding.store(true, std::sync::atomic::Ordering::Relaxed); }
+            node.anchor_hidden.set(overflow);
+        }
     }
 
     fn set_position_try_option(&mut self, id: NodeId, index: Option<usize>) -> bool {
@@ -3182,7 +3327,10 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
         let visible = pos.position_visibility.contains(style::values::computed::PositionVisibility::ANCHOR_VISIBLE);
         if pos.position_area.is_none() && !valid && !visible {return None;}
         let default = self.default_anchor_rect(node,container,style);
-        if visible { node.anchor_visibility_target.set(default.map(|(id,_,_)|id)); }
+        if visible {
+            node.anchor_visibility_target.set(default.map(|(id,_,_)|id));
+            node.tree().anchor_hiding.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         if valid && default.is_none() {
             use style::values::computed::{position::Inset,length::{Size,MaxSize,Margin}};
             use style::values::specified::align::AlignFlags;
@@ -3192,6 +3340,7 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
                 || [&pos.width,&pos.height,&pos.min_width,&pos.min_height].iter().any(|v|matches!(v,Size::AnchorSizeFunction(f) if f.target_element.value.0.is_empty()))
                 || [&pos.max_width,&pos.max_height].iter().any(|v|matches!(v,MaxSize::AnchorSizeFunction(f) if f.target_element.value.0.is_empty()))
                 || [&margin.margin_left,&margin.margin_top,&margin.margin_bottom,&margin.margin_right].iter().any(|v|matches!(v,Margin::AnchorSizeFunction(f) if f.target_element.value.0.is_empty()));
+            if referenced { node.tree().anchor_hiding.store(true, std::sync::atomic::Ordering::Relaxed); }
             node.anchor_invalid.set(referenced);
         }
         if pos.position_area.is_none() || default.is_none() {
@@ -3225,7 +3374,15 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
         let horizontal = if reverse { match horizontal { taffy::AlignSelf::START => taffy::AlignSelf::END, taffy::AlignSelf::END => taffy::AlignSelf::START, other => other } } else { horizontal };
         let dx = if !trial && axes.0 { shift.x } else { 0.0 };
         let dy = if !trial && axes.1 { shift.y } else { 0.0 };
-        Some((wm.logical_size(taffy::Size { width: right-left, height: bottom-top }), wm.logical_point(taffy::Point { x:if reverse {mirror-right-dx} else {left+dx}, y:top+dy }), wm.logical_point(taffy::Point { x:horizontal, y:vertical })))
+        // The alignments above are physical (start = left/top). Taffy resolves them against the container's inline
+        // axis, which runs the other way along `x` when the container's Taffy direction is `rtl` (`direction: rtl`,
+        // or `sideways-lr` with `ltr`): flip that axis, or a box with the default alignment in a one-track area lands
+        // on the cell's far edge (css-anchor-position-1 § position-area; WPT `position-area-align-justify-wm-dir`).
+        let alignment = wm.logical_point(taffy::Point { x:horizontal, y:vertical });
+        let alignment = if stylo_taffy::WritingModeExt::direction(wm) == taffy::Direction::Rtl {
+            taffy::Point { x: match alignment.x { taffy::AlignSelf::START => taffy::AlignSelf::END, taffy::AlignSelf::END => taffy::AlignSelf::START, other => other }, y: alignment.y }
+        } else { alignment };
+        Some((wm.logical_size(taffy::Size { width: right-left, height: bottom-top }), wm.logical_point(taffy::Point { x:if reverse {mirror-right-dx} else {left+dx}, y:top+dy }), alignment))
     }
 
     fn clear_anchor_geometry_dependencies(&mut self, node_id: NodeId) {
@@ -3780,6 +3937,16 @@ impl taffy::LayoutFlexboxContainer for LayoutPassState<'_> {
         = TaffyStyloStyle<ComputedStyleRef<'a>>
     where
         Self: 'a;
+
+    fn record_flex_lines(&mut self, owner: NodeId, lines: impl FnOnce() -> taffy::FlexLinesInfo) {
+        // pyro: only a container that paints gap decorations keeps its lines (css-gaps-1); the rest
+        // pay for nothing. The lines of an earlier layout go when it stops painting them.
+        let node = self.node_from_id_mut(owner);
+        let wanted = node.paints_gap_rules();
+        if let Some(el) = node.element_data_mut() {
+            el.flex_lines = if wanted { Some(Box::new(lines())) } else { None };
+        }
+    }
 
     fn record_flex_item_positions(&mut self, owner: NodeId, items: impl Iterator<Item = (NodeId, usize, usize)>) {
         let node = self.node_from_id_mut(owner);

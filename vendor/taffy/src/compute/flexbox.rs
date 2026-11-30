@@ -679,6 +679,43 @@ fn compute_preliminary(tree: &mut impl LayoutFlexboxContainer, node: NodeId, inp
     debug_log!("final_layout_pass");
     let inflow_overflow_rect = final_layout_pass(tree, &mut flex_lines, &constants);
 
+    // pyro: the lines' cross extents as `calculate_layout_line` placed them (css-gaps-1: a gap decoration
+    // runs along a line and between two lines). A wrap-reverse container places its lines last first; a
+    // column in a right-to-left direction stacks them from the right edge.
+    tree.record_flex_lines(node, || {
+        let dir = constants.dir;
+        let rtl_column = constants.is_column && constants.layout_direction.is_rtl();
+        let mut total = if rtl_column {
+            constants.container_size.width - constants.content_box_inset.cross_end(dir)
+        } else {
+            constants.content_box_inset.cross_start(dir)
+        };
+        let mut lines = new_vec_with_capacity(flex_lines.len());
+        let mut place = |line: &FlexLine| {
+            let cross_start = if rtl_column {
+                total -= line.offset_cross + line.cross_size;
+                total
+            } else {
+                let start = total + line.offset_cross;
+                total += line.offset_cross + line.cross_size;
+                start
+            };
+            lines.push(crate::tree::FlexLineInfo {
+                cross_start,
+                cross_size: line.cross_size,
+                items: line.items.iter().map(|item| item.node).collect(),
+            });
+        };
+        if constants.is_wrap_reverse {
+            flex_lines.iter().rev().for_each(&mut place);
+            // (Back in flex order: the first line is the last one placed.)
+            lines.reverse();
+        } else {
+            flex_lines.iter().for_each(&mut place);
+        }
+        crate::tree::FlexLinesInfo { main_gap: constants.gap.main(dir), cross_gap: constants.gap.cross(dir), lines }
+    });
+
     tree.record_flex_item_positions(node, flex_lines.iter().enumerate().flat_map(|(line_index, line)| {
         line.items.iter().enumerate().map(move |(index, item)| (item.node, line_index, index))
     }));

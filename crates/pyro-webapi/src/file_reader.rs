@@ -332,8 +332,13 @@ impl Pending {
                     self.schedule(&page, 1);
                 }
             }
+            // File API "read operation" step 9: `progress` is queued as each chunk is read, so an
+            // empty blob (no chunk) fires none; Chrome does the same. The turn is still taken, so
+            // readers started together finish in the order they started (as in Chrome).
             1 if self.bytes.borrow().is_some() => {
-                self.reader.fire(&page, "progress", self.total, self.total, true);
+                if self.total > 0 {
+                    self.reader.fire(&page, "progress", self.total, self.total, true);
+                }
                 if self.current(&page) {
                     self.schedule(&page, 2);
                 }

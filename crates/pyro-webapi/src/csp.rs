@@ -72,7 +72,8 @@ pub fn element_nonce(page: &PageDom, el: NodeId) -> String {
 fn nonceable(page: &PageDom, el: NodeId) -> bool {
     let dom = page.dom.borrow();
     let Ok(attrs) = dom.attributes(el) else { return false };
-    !attrs.iter().any(|a| holds_markup(&a.name.local) || holds_markup(&a.value))
+    // CSP3 "is element nonceable" step 2: the parser saw a duplicate attribute on its start tag.
+    !dom.had_duplicate_attributes(el) && !attrs.iter().any(|a| holds_markup(&a.name.local) || holds_markup(&a.value))
 }
 
 /// Whether an attribute name or value holds the start of a `<script`, `<style` or (Chrome's
@@ -173,6 +174,8 @@ pub struct InheritedCsp {
     /// or `blob:` document, or a popup's first document, cannot connect where its creator
     /// could not).
     pub connection_allowlist: Option<Arc<pyro_net::connection_allowlist::ConnectionPolicy>>,
+    /// The creator's Integrity Policy (also part of its policy container).
+    pub integrity_policy: Option<Arc<crate::integrity_policy::IntegrityPolicy>>,
 }
 
 impl InheritedCsp {
@@ -184,6 +187,7 @@ impl InheritedCsp {
             embedder_policy: page.embedder_policy(),
             embedder_reporting: page.embedder_reporting(),
             connection_allowlist: page.connection_allowlist(),
+            integrity_policy: page.integrity_policy(),
         }
     }
 
@@ -195,6 +199,9 @@ impl InheritedCsp {
         page.set_embedder_reporting(self.embedder_reporting.clone());
         if self.connection_allowlist.is_some() {
             page.set_connection_allowlist(self.connection_allowlist.clone());
+        }
+        if self.integrity_policy.is_some() {
+            page.set_integrity_policy(self.integrity_policy.clone());
         }
         if !self.policies.is_empty() {
             let _ = page.dom.borrow_mut().inherit_csp_policies(page.document(), &self.policies);
@@ -346,6 +353,7 @@ pub fn inserted_script_allowed(page: &Rc<PageDom>, nonce: &str, source: &str, ta
 /// violations at its element. Nothing to do (one `RefCell` check) without them; nothing either
 /// while the DOM is borrowed (the next read or task runs them).
 pub fn resolve_inline_styles(page: &Rc<PageDom>) {
+    resolve_base_uri(page);
     let pending = {
         let Ok(mut dom) = page.dom.try_borrow_mut() else { return };
         if !dom.has_pending_style_checks() {
@@ -369,6 +377,33 @@ pub fn resolve_inline_styles(page: &Rc<PageDom>) {
         let allowed = inline_allowed_in(page, list.as_deref(), InlineKind::StyleAttribute, "", &text, Some(el));
         page.dom.borrow_mut().set_style_attribute_blocked(el, (!allowed).then_some(text.as_str()));
     }
+}
+
+/// CSP3 §6.3.2 "Does a base-uri check pass": the first `<base href>` of `page`'s document, once per
+/// element and URL it resolves to. A violation is reported at the document (Chrome's
+/// `AllowBaseURI` names no element); a `<base>` the policies refuse is ignored (the document
+/// base URL stays the fallback: [`pyro_dom::Dom::document_base_url`] reads the verdict, and
+/// ignores one that is not in yet). Nothing to do (one `RefCell` check) without a pending check.
+pub fn resolve_base_uri(page: &Rc<PageDom>) {
+    let (el, url) = {
+        let Ok(mut dom) = page.dom.try_borrow_mut() else { return };
+        if !dom.has_pending_base_checks() {
+            return;
+        }
+        match dom.take_pending_base_checks(page.document()) {
+            Some(pending) => pending,
+            None => return,
+        }
+    };
+    let allowed = match policy_list(page) {
+        Some(list) => {
+            let outcome = list.base_uri_check(&url);
+            report(page, outcome.violations, None);
+            !outcome.blocked
+        }
+        None => true,
+    };
+    page.dom.borrow_mut().set_base_verdict(page.document(), el, url.as_str(), allowed);
 }
 
 /// CSP3 "Should element's inline type behavior be blocked?" for the HTML `<style>` `el` of
@@ -677,6 +712,11 @@ pub fn report(page: &Rc<PageDom>, violations: Vec<Violation>, target: Option<Nod
                 report_connection_allowlist(&page, &violation);
                 return;
             }
+            // CSP3 "strip URL for use in reports": the event and the reports name the blocked URL
+            // without credentials or fragment, a non-HTTP(S) one by its scheme, and (Chrome) a
+            // cross-origin frame or object by its origin alone.
+            let mut violation = violation;
+            violation.blocked_url = blocked_uri_for_report(&page, &violation);
             let Some(realm) = page.main_world_realm() else { return };
             let Ok(s) = realm.scope() else { return };
             if let Err(e) = dispatch(&s, &page, &violation, target) {
@@ -690,6 +730,29 @@ pub fn report(page: &Rc<PageDom>, violations: Vec<Violation>, target: Option<Nod
             crate::reporting::queue_csp_violation(&s, &page, &report);
         }));
     }
+}
+
+/// What the `securitypolicyviolation` event's `blockedURI` and the report bodies hold for `violation` in
+/// `page`: CSP3 "strip URL for use in reports" ([`crate::csp_report::strip_url_for_report`]), and for
+/// a `frame-src` or `object-src` violation of a URL of another origin than the document's the
+/// origin alone (headless Chrome 2026-11: `frame-src` and `object-src` give `http://other:port`,
+/// where `img-src`, `script-src`, `connect-src` keep the path and query). The document's own
+/// origin is its precursor's for a sandboxed one ([`self_origin`]); none (opaque) makes every
+/// URL another origin's.
+fn blocked_uri_for_report(page: &PageDom, violation: &Violation) -> String {
+    let stripped = crate::csp_report::strip_blocked_url_for_report(&violation.blocked_url);
+    if !matches!(violation.effective_directive.as_str(), "frame-src" | "object-src") {
+        return stripped;
+    }
+    let Ok(url) = url::Url::parse(&stripped) else { return stripped };
+    if !matches!(url.scheme(), "http" | "https") {
+        return stripped;
+    }
+    let origin = url.origin().ascii_serialization();
+    if self_origin(page).as_deref() == Some(origin.as_str()) {
+        return stripped;
+    }
+    origin
 }
 
 /// The `connection-allowlist` report of `violation` (`{connection, disposition}`): to the
@@ -853,6 +916,67 @@ mod tests {
         for (input, expected) in cases {
             assert_eq!(strip_source_file(input), expected, "{input}");
         }
+    }
+
+    #[test]
+    fn blocked_uri_is_stripped_and_a_cross_origin_frame_keeps_only_its_origin() {
+        let dom = Rc::new(std::cell::RefCell::new(pyro_dom::Dom::new()));
+        let doc = dom.borrow_mut().create_document(pyro_dom::DocumentKind::Html, "https://a.test/page");
+        let page = PageDom::new(dom, doc);
+        let mut v = violation(PolicySource::Header, &[], None);
+        let mut blocked = |directive: &str, url: &str| {
+            v.effective_directive = directive.into();
+            v.blocked_url = url.into();
+            blocked_uri_for_report(&page, &v)
+        };
+        assert_eq!(blocked("img-src", "https://u:p@b.test/i.png?q#f"), "https://b.test/i.png?q");
+        assert_eq!(blocked("media-src", "data:video/mp4;base64,AAAA"), "data");
+        assert_eq!(blocked("media-src", "blob:https://a.test/1234"), "blob");
+        assert_eq!(blocked("script-src", "inline"), "inline");
+        assert_eq!(blocked("frame-src", "https://b.test:8443/x/y?q#f"), "https://b.test:8443");
+        assert_eq!(blocked("object-src", "https://b.test/o"), "https://b.test");
+        assert_eq!(blocked("frame-src", "https://a.test/x/y?q#f"), "https://a.test/x/y?q");
+    }
+
+    fn page_of(url: &str, html: &str, header_policy: &str) -> Rc<PageDom> {
+        let dom: pyro_dom::parse::DomRef = Rc::new(std::cell::RefCell::new(pyro_dom::Dom::new()));
+        let doc = pyro_dom::parse::parse_document(&dom, url, html);
+        if !header_policy.is_empty() {
+            dom.borrow_mut().set_trusted_types_policies(doc, header_policy, "").unwrap();
+        }
+        PageDom::new(dom, doc)
+    }
+
+    #[test]
+    fn an_element_whose_start_tag_repeated_an_attribute_has_no_nonce() {
+        let page = page_of(
+            "https://a.test/page",
+            "<!doctype html><body><script id=dup a a nonce=x></script><script id=ok a b nonce=x></script>",
+            "script-src 'nonce-x'",
+        );
+        let (dup, ok) = {
+            let dom = page.dom.borrow();
+            (
+                dom.get_element_by_id(page.document(), "dup").unwrap().unwrap(),
+                dom.get_element_by_id(page.document(), "ok").unwrap().unwrap(),
+            )
+        };
+        assert_eq!(element_nonce(&page, ok), "x");
+        assert_eq!(element_nonce(&page, dup), "");
+    }
+
+    #[test]
+    fn media_src_blocks_a_blob_url() {
+        // The check `media.rs` `fetch_resource` runs for a blob: media resource.
+        let page = page_of("https://a.test/page", "<!doctype html><body>", "media-src https://example.com");
+        let media = |url: &str| {
+            check_request(&page, CspRequest::new(url::Url::parse(url).unwrap(), RequestDest::Media), None).is_err()
+        };
+        assert!(media("blob:https://a.test/0a1b2c"));
+        assert!(media("https://a.test/v.mp4"));
+        assert!(!media("https://example.com/v.mp4"));
+        let open = page_of("https://a.test/page", "<!doctype html><body>", "img-src 'none'");
+        assert!(check_request(&open, CspRequest::new(url::Url::parse("blob:https://a.test/1").unwrap(), RequestDest::Media), None).is_ok());
     }
 
     #[test]

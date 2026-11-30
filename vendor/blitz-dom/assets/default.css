@@ -1201,9 +1201,8 @@ hr {
     display: block;
 }
 
-hr[size="1"] {
-    border-style: solid none none none;
-}
+/* pyro: no `hr[size="1"]` rule (Gecko's solid top line): `size` is a presentational hint (blitz-dom
+ * stylo.rs) that, for 1 or less, drops the bottom border and keeps the inset style, as Chromium. */
 
 /* Note that we only intend for the alt content to show up if the image is
  * broken. But non-broken images/inputs will have a replaced box, and thus we
@@ -1218,6 +1217,15 @@ img::before {
 img[usemap],
 object[usemap] {
     color: blue;
+}
+
+/* pyro: HTML § 15.4.4 (Images): `sizes=auto` takes its size from the layout, so until then the image
+ * is a 300x150 box that no intrinsic size changes (WPT html/rendering/replaced-elements/images
+ * `img-sizes-auto`). `contain` is `!important` so the author cannot give the image back its
+ * intrinsic size. */
+img:is([sizes="auto" i], [sizes^="auto," i]) {
+    contain: size !important;
+    contain-intrinsic-size: 300px 150px;
 }
 
 frameset {
@@ -1515,8 +1523,10 @@ marquee {
     display: inline-block;
     vertical-align: text-bottom;
     text-align: start;
-    /* pyro: the HTML rendering section's marquee rule (WPT form-controls/resets). */
-    overflow: hidden;
+    /* pyro: the HTML rendering section's marquee rule (WPT form-controls/resets). `!important`: a
+     * marquee always clips, whatever the author's `overflow` (HTML § 15.5.7; WPT html/obsolete
+     * `marquee-overflow`). */
+    overflow: hidden !important;
 }
 
 marquee:is([direction="up"], [direction="down"]) {

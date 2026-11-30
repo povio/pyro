@@ -1012,6 +1012,7 @@ fn collect_layout_children_with_wrap(
             // (`SvgImageData::viewport_dependent`)
             let (source, viewport_dependent) = doc.get_node(container_node_id).unwrap().svg_source_for_viewport(None);
             doc.viewport_svgs.borrow_mut().remove(&container_node_id);
+            doc.unfiltered_svgs.borrow_mut().remove(&container_node_id);
             let outer_html = doc.with_svg_sprites(source);
             // pyro: with the resources it references in the page's other `<svg>`s.
             let outer_html = doc.with_cross_svg_references(outer_html);
@@ -1210,8 +1211,15 @@ fn collect_layout_children_with_wrap(
             let mut classification = FlowClassification::default();
             classify_flow_children(doc, container_node_id, &mut classification);
 
+            // pyro: HTML-in-Canvas: a drawable canvas is a replaced (atomic inline) box whose
+            // children are laid out inside it (`layout_drawable_canvas_children`): it is no inline
+            // box to split around a block child, nor one whose box is not its own. Split, it painted
+            // nothing (no background, and its children are not painted in place): WPT
+            // html/canvas/element/manual/draw-element-image.
+            let drawable_canvas = doc.nodes[container_node_id].element_data().is_some_and(|element| element.is_drawable_canvas());
             // pyro: an inline box with block-level content is split around it (CSS 2.1 § 9.2.1.1).
-            let split_inline = doc.nodes[container_node_id]
+            let split_inline = !drawable_canvas
+                && doc.nodes[container_node_id]
                 .display_style()
                 .is_some_and(|display| display.is_inline_flow())
                 && !classification.all_inline
@@ -1224,7 +1232,8 @@ fn collect_layout_children_with_wrap(
 
             // Inline box whose in-flow content is block-level only: it is laid out as block
             // boxes, so paint must not draw its own box over them.
-            if doc.nodes[container_node_id]
+            if !drawable_canvas
+                && doc.nodes[container_node_id]
                 .display_style()
                 .is_some_and(|display| display.is_inline_flow())
                 && !classification.all_inline
@@ -1441,7 +1450,7 @@ fn pe_content(
 ) -> Option<Vec<Piece>> {
     match doc.generated_text.get(&owner).and_then(|texts| texts[idx].as_ref()) {
         Some(pieces) => Some(pieces.clone()),
-        None => super::counters::plain_content(style, owner),
+        None => super::counters::plain_content(doc, style, owner),
     }
 }
 
@@ -1471,10 +1480,11 @@ fn sync_generated_children(
                 let child = &doc.nodes[child];
                 match piece {
                     Piece::Text(text) => child.text_data().is_some_and(|data| data.content == *text),
-                    Piece::Image(url, density) => child.element_data().is_some_and(|element| {
+                    Piece::Image(url, density, options) => child.element_data().is_some_and(|element| {
                         element.name.local == local_name!("img")
                             && element.attr(local_name!("src")) == Some(url.as_str())
                             && element.content_image.as_ref().is_some_and(|(_, d)| d.to_bits() == *density)
+                            && element.content_image_options == *options
                     }),
                 }
             })
@@ -1500,7 +1510,7 @@ fn sync_generated_children(
     for piece in pieces {
         let child = match piece {
             Piece::Text(text) => doc.create_text_node(text),
-            Piece::Image(url, density) => {
+            Piece::Image(url, density, options) => {
                 let src = crate::node::Attribute {
                     name: QualName::new(None, ns!(), local_name!("src")),
                     value: url.clone(),
@@ -1525,8 +1535,9 @@ fn sync_generated_children(
                 }
                 if let Some(element) = doc.nodes[child].element_data_mut() {
                     element.content_image = Some((url.clone(), f32::from_bits(*density)));
+                    element.content_image_options = options.clone();
                 }
-                doc.load_generated_image(child, url);
+                doc.load_generated_image(child, url, options);
                 child
             }
         };
@@ -1545,7 +1556,7 @@ pub(crate) fn flush_pseudo_elements(doc: &mut BaseDocument, node_id: NodeId) {
             if let Some(style) = doc.nodes[node_id].primary_styles().map(|style| style::servo_arc::Arc::clone(&*style)) {
                 let pieces = match doc.generated_text.get(&node_id).and_then(|texts| texts[1].as_ref()) {
                     Some(pieces) => Some(pieces.clone()),
-                    None => super::counters::plain_content(&style, origin),
+                    None => super::counters::plain_content(doc, &style, origin),
                 };
                 if sync_generated_children(doc, node_id, &style, pieces.as_deref().unwrap_or(&[])) {
                     doc.nodes[node_id].insert_damage(ALL_DAMAGE);

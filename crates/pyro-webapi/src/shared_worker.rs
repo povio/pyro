@@ -362,8 +362,10 @@ pub(crate) fn construct<'s>(
                 }
             }
         }
-    } else if !options.is_undefined() {
-        // `(USVString scriptURL, optional (DOMString or WorkerOptions) options)`.
+    } else if !options.is_undefined() && !options.is_null() {
+        // `(USVString scriptURL, optional (DOMString or WorkerOptions) options)`. WebIDL union
+        // conversion step 4.1: null and undefined become the dictionary member (empty options),
+        // not the DOMString "null"; so `new SharedWorker(url, null)` has the empty name.
         name = dom_string(options)?;
     }
     let resolved = crate::html::resolve_url(&page.dom.borrow(), page.document(), &input);

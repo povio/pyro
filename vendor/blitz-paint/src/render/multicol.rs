@@ -15,6 +15,7 @@ use blitz_dom::CopyStyleGetters;
 use kurbo::{Affine, Point, Rect, Vec2};
 use peniko::{BlendMode, Fill};
 use style::values::computed::BorderStyle;
+use style::values::generics::column::RuleEntry;
 
 /// Far enough in every direction to leave a column's content unclipped sideways (device px).
 const UNBOUNDED: f64 = 1e7;
@@ -41,7 +42,9 @@ impl ElementCx<'_, '_> {
         let outer_pass = self.context.multicol_pass.replace(Some((self.node.id, false)));
         let row_spanners = self.context.dom.as_ref().column_spanners_in_order(self.node.id);
         let mut spanner_row = 0usize;
-        for fragment in &columns.fragments {
+        // pyro: and after them the table header and footer groups repeated in some of them
+        // (`ColumnFragments::repeated`): each a piece of the strip painted as a column of its own.
+        for fragment in columns.fragments.iter().chain(columns.repeated.iter()) {
             let (start, end) = (fragment.start as f64, fragment.end as f64);
             let offset = (axes * Point::new(fragment.offset.x as f64, fragment.offset.y as f64) - axes * Point::ORIGIN) * scale;
             let block_range = |low: f64, high: f64| (Affine::scale(scale) * axes).transform_rect_bbox(Rect::new(-UNBOUNDED / scale, low.max(-UNBOUNDED / scale), UNBOUNDED / scale, high.min(UNBOUNDED / scale)));
@@ -239,12 +242,22 @@ impl ElementCx<'_, '_> {
                 continue;
             }
             let at_box = origin + Vec2::new(layout.location.x as f64, layout.location.y as f64);
-            let mut taller = layout;
-            taller.size.height += free;
-            let box_transform = transform.pre_translate(at_box * self.scale);
-            let cx = self.context.element_cx(node, taller, box_transform, None);
-            cx.draw_background(scene);
-            cx.draw_border(scene);
+            // pyro: a box of `box-decoration-break: clone` that holds its content ends its fragment
+            // with its own block-end border and padding, drawn by `draw_clone_fragment` (for the
+            // container's own children) over that room: a background drawn here would cover them.
+            let cloned = depth == 0
+                && style.get_border().box_decoration_break == style::values::computed::BoxDecorationBreak::Clone
+                && style.get_position().box_sizing != style::computed_values::box_sizing::T::BorderBox
+                && layout.scrollable_overflow_rect.bottom() <= layout.size.height + 0.01
+                && layout.border.bottom + layout.padding.bottom > 0.0;
+            if !cloned {
+                let mut taller = layout;
+                taller.size.height += free;
+                let box_transform = transform.pre_translate(at_box * self.scale);
+                let cx = self.context.element_cx(node, taller, box_transform, None);
+                cx.draw_background(scene);
+                cx.draw_border(scene);
+            }
             self.draw_broken_boxes(scene, transform, id, at_box, at, free, depth + 1);
         }
     }
@@ -364,17 +377,82 @@ impl ElementCx<'_, '_> {
                 continue;
             }
             let rect = Rect::new(x0, y0, x0 + thickness, y1);
-            self.draw_rule(scene, rect, style, color, (seen_from - rect.y0, seen_to - rect.y0));
+            self.draw_rule(scene, rect, false, style, color, (seen_from - rect.y0, seen_to - rect.y0));
+        }
+        if vertical.is_none() {
+            self.draw_row_rules(scene);
         }
     }
 
-    /// One column rule in `rect` (device px, the element's space), painted as Chromium paints
-    /// it: as the left side of a box (`BoxBorderPainter::DrawLineForBoxSide`), its style the one
-    /// a collapsed table border would have (`inset` as `ridge`, `outset` as `groove`).
-    fn draw_rule(&self, scene: &mut impl PaintScene, rect: Rect, style: BorderStyle, color: peniko::Color, visible: (f64, f64)) {
+    /// pyro: the row rules of a multi-column container (`row-rule`, css-gaps-1 § 3.2): one in the
+    /// middle of the gap between each two neighbouring rows of columns (`column-wrap: wrap`; a
+    /// column spanner's row has none beside it), across the columns' extent, snapped to whole
+    /// pixels. They paint after the column rules, over them where they cross (`rule-overlap:
+    /// row-over-column`, the initial value). Solid ones only: the other styles are not painted (a
+    /// dotted or double row rule needs the horizontal form of `draw_rule`), and neither are
+    /// `row-rule-break`, `*-visibility-items` or the insets, which stay at their initial values.
+    fn draw_row_rules(&self, scene: &mut impl PaintScene) {
+        let Some(columns) = self.context.dom.column_fragments(self.node.id) else { return };
+        let column = self.style.get_column();
+        // Without a row rule style nothing is painted: no scan of the fragments.
+        if column.row_rule_style.0.iter().all(rule_entry_is_none) {
+            return;
+        }
+        // (top, bottom, left, right) of each row of columns; `None`: a spanner's row.
+        let mut rows: Vec<Option<(f32, f32, f32, f32)>> = Vec::new();
+        for fragment in &columns.fragments {
+            if fragment.spanner {
+                rows.push(None);
+                continue;
+            }
+            let same_row = matches!(rows.last(), Some(Some(row)) if (row.0 - fragment.top).abs() <= 0.5);
+            if let (true, Some(Some(row))) = (same_row, rows.last_mut()) {
+                row.1 = row.1.max(fragment.top + fragment.height);
+                row.2 = row.2.min(fragment.x);
+                row.3 = row.3.max(fragment.x + fragment.width);
+            } else {
+                rows.push(Some((fragment.top, fragment.top + fragment.height, fragment.x, fragment.x + fragment.width)));
+            }
+        }
+        let gaps: Vec<(f32, f32, f32)> = rows
+            .windows(2)
+            .filter_map(|pair| match (pair[0], pair[1]) {
+                // (The rule's middle, and the columns' extent over the two rows.)
+                (Some(above), Some(below)) => Some(((above.1 + below.0) / 2.0, above.2.min(below.2), above.3.max(below.3))),
+                _ => None,
+            })
+            .collect();
+        let total = gaps.len();
+        let scale = self.scale;
+        for (index, &(middle, left, right)) in gaps.iter().enumerate() {
+            let style = *column.row_rule_style.for_gap(index, total);
+            if style != BorderStyle::Solid {
+                continue;
+            }
+            let width = column.row_rule_width.for_gap(index, total).0.to_f64_px();
+            let color = column.row_rule_color.for_gap(index, total).resolve_to_absolute(&self.style.clone_color()).as_srgb_color();
+            if width <= 0.0 || color.components[3] <= 0.0 {
+                continue;
+            }
+            let thickness = (width * scale).round().max(1.0);
+            let y0 = (middle as f64 * scale - thickness / 2.0).round();
+            let (x0, x1) = ((left as f64 * scale).round(), (right as f64 * scale).round());
+            if x1 <= x0 {
+                continue;
+            }
+            let paint = peniko::Color::from(color);
+            PaintScene::fill(scene, Fill::NonZero, self.transform, paint, None, &Rect::new(x0, y0, x1, y0 + thickness));
+        }
+    }
+
+    /// One rule in `rect` (device px, the element's space), painted as Chromium paints it: as the left
+    /// side of a box (`BoxBorderPainter::DrawLineForBoxSide`), or the top side of one when `horizontal`
+    /// (a row rule of a flex or grid container), its style the one a collapsed table border would have
+    /// (`inset` as `ridge`, `outset` as `groove`). `visible`: the part of the rule along it that shows.
+    pub(super) fn draw_rule(&self, scene: &mut impl PaintScene, rect: Rect, horizontal: bool, style: BorderStyle, color: peniko::Color, visible: (f64, f64)) {
         use super::border::{grooved_edge_colors, straight_side_marks};
         use crate::kurbo_css::Edge;
-        let t = rect.width();
+        let t = if horizontal { rect.height() } else { rect.width() };
         let style = match style {
             BorderStyle::Inset => BorderStyle::Ridge,
             BorderStyle::Outset => BorderStyle::Groove,
@@ -383,24 +461,40 @@ impl ElementCx<'_, '_> {
         let fill = |scene: &mut _, color, r: &Rect| PaintScene::fill(scene, Fill::NonZero, self.transform, color, None, r);
         match style {
             BorderStyle::Double if t >= 3.0 => {
-                fill(scene, color, &Rect::new(rect.x0, rect.y0, rect.x0 + t / 3.0, rect.y1));
-                fill(scene, color, &Rect::new(rect.x1 - t / 3.0, rect.y0, rect.x1, rect.y1));
+                if horizontal {
+                    fill(scene, color, &Rect::new(rect.x0, rect.y0, rect.x1, rect.y0 + t / 3.0));
+                    fill(scene, color, &Rect::new(rect.x0, rect.y1 - t / 3.0, rect.x1, rect.y1));
+                } else {
+                    fill(scene, color, &Rect::new(rect.x0, rect.y0, rect.x0 + t / 3.0, rect.y1));
+                    fill(scene, color, &Rect::new(rect.x1 - t / 3.0, rect.y0, rect.x1, rect.y1));
+                }
             }
             BorderStyle::Groove | BorderStyle::Ridge if t >= 2.0 => {
-                let (outer, inner) = grooved_edge_colors(color, Edge::Left, style == BorderStyle::Ridge);
-                let half = rect.x0 + t / 2.0;
-                fill(scene, outer, &Rect::new(rect.x0, rect.y0, half, rect.y1));
-                fill(scene, inner, &Rect::new(half, rect.y0, rect.x1, rect.y1));
+                let (outer, inner) = grooved_edge_colors(color, if horizontal { Edge::Top } else { Edge::Left }, style == BorderStyle::Ridge);
+                if horizontal {
+                    let half = rect.y0 + t / 2.0;
+                    fill(scene, outer, &Rect::new(rect.x0, rect.y0, rect.x1, half));
+                    fill(scene, inner, &Rect::new(rect.x0, half, rect.x1, rect.y1));
+                } else {
+                    let half = rect.x0 + t / 2.0;
+                    fill(scene, outer, &Rect::new(rect.x0, rect.y0, half, rect.y1));
+                    fill(scene, inner, &Rect::new(half, rect.y0, rect.x1, rect.y1));
+                }
             }
             BorderStyle::Dashed | BorderStyle::Dotted => {
                 let mut marks = kurbo::BezPath::new();
+                let (along, across, length) = if horizontal {
+                    (Vec2::new(1.0, 0.0), Vec2::new(0.0, 1.0), rect.width())
+                } else {
+                    (Vec2::new(0.0, 1.0), Vec2::new(1.0, 0.0), rect.height())
+                };
                 straight_side_marks(
                     &mut marks,
                     &mut Vec::new(),
                     style,
                     Point::new(rect.x0, rect.y0),
-                    (Vec2::new(0.0, 1.0), Vec2::new(1.0, 0.0)),
-                    (rect.height(), t),
+                    (along, across),
+                    (length, t),
                     self.scale,
                     Some(visible),
                 );
@@ -408,6 +502,14 @@ impl ElementCx<'_, '_> {
             }
             _ => fill(scene, color, &rect),
         }
+    }
+}
+
+/// pyro: whether a `row-rule-style` list entry paints nothing (`none`, `hidden`).
+fn rule_entry_is_none(entry: &RuleEntry<BorderStyle, i32>) -> bool {
+    match entry {
+        RuleEntry::Single(style) => style.none_or_hidden(),
+        RuleEntry::Repeat(_, styles) => styles.iter().all(|style| style.none_or_hidden()),
     }
 }
 

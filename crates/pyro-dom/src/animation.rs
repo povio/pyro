@@ -9,8 +9,10 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
-/// Offset, declared timing, composition and property values (name, computed, underlying).
-pub type CssKeyframeStep = (f64, Option<String>, Option<String>, Vec<(String, String, String)>);
+/// Offset, declared timing, composition, property values (name, computed, underlying) and, for a
+/// keyframe at a timeline range offset (`entry 25%`), its range name and percentage (the offset is
+/// then NaN).
+pub type CssKeyframeStep = (f64, Option<String>, Option<String>, Vec<(String, String, String)>, Option<(String, f64)>);
 
 /// How a keyframe's value combines with the value underneath it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -390,6 +392,15 @@ pub fn transition_value(
     };
     let mut style = (**after).clone();
     value.set_longhand_in_style(&mut style);
+    // pyro: an animated value is zoom-independent (`to_animated_value` unzooms its lengths and
+    // `from_animated_value`, with no style at hand, cannot zoom them again), so the length just set
+    // is the unzoomed one: serialized under the style's `zoom` it would be unzoomed once more (a
+    // `font-size` transition at `zoom: 2` read half of what it is; WPT css-fonts
+    // animations/font-size-interpolation-003). The sample is read for this longhand only, so it is
+    // read as the unzoomed style it holds. (`line-height: <number>` is a multiple of the zoomed font size.)
+    if longhand != "line-height" {
+        style.effective_zoom = style::values::computed::Zoom::ONE;
+    }
     // A computed `<opacity-value>` is clamped to [0, 1] (an easing can overshoot), as the
     // cascade clamps an animation's value.
     use style::properties::LonghandId as L;

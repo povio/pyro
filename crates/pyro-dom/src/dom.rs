@@ -368,6 +368,10 @@ pub struct Dom {
     /// pyro: the scopes of active element-scoped view transitions, and whether each keeps its
     /// size (`Dom::set_view_transition_scope`).
     pub(crate) view_transition_scopes: rustc_hash::FxHashMap<NodeId, bool>,
+    /// pyro: the roots (a document element, or the scope of an element-scoped transition) whose
+    /// view transition is active, with the transition's types that `:active-view-transition-type()`
+    /// can match (`Dom::set_view_transition_active`).
+    pub(crate) view_transition_actives: rustc_hash::FxHashMap<NodeId, Box<[Box<str>]>>,
     /// Queued `<details>` toggles and whether accordions are in use.
     pub(crate) details: crate::details::DetailsState,
     /// Nonces hidden from content attributes (`nonce`).
@@ -487,6 +491,7 @@ impl Dom {
             invoker_targets: Default::default(),
             top_layer: Default::default(),
             view_transition_scopes: Default::default(),
+            view_transition_actives: Default::default(),
             details: Default::default(),
             nonces: Default::default(),
             natural_sizes: Default::default(),
@@ -1096,6 +1101,7 @@ impl Dom {
             activated: NIL,
             activated_alone: false,
             focus_visible: false,
+            focus_visible_off: NIL,
             marker_focus: None,
             design_mode: false,
             style_with_css: false,
@@ -1235,6 +1241,7 @@ impl Dom {
         if let NodeKind::Document(d) = &mut self.n_mut(doc).kind {
             d.html_base.take();
         }
+        self.note_base_changed(doc);
     }
 
     /// Client Hints Infrastructure, "Accept-CH" / "Delegate-CH" `<meta http-equiv>`: one the HTML
@@ -1351,6 +1358,7 @@ impl Dom {
             if let (true, Some(content)) = (in_head, e.attr_local(&local_name!("content")).map(str::to_owned)) {
                 let doc = self.id_of(doc);
                 self.add_csp_policies(doc, &content, false, true);
+                self.policy_meta_added(idx);
             }
             return;
         }
@@ -1691,15 +1699,38 @@ impl Dom {
             (e.is_html() && *e.local_name() == *"base").then(|| self.get_attribute(id, "target").ok().flatten().map(str::to_owned))?
         })
     }
-    fn first_base_href(&self, doc: NodeId) -> Option<Box<str>> {
-        let href = self.descendants(doc).ok()?.find_map(|id| {
+    /// Whether `doc` has a `<base>` with an `href` (one the base URL looks at first, whatever it
+    /// resolves to or CSP says of it): the preload scanner leaves the base URL to it then.
+    pub fn has_base_href(&self, doc: NodeId) -> bool {
+        self.base_seen
+            && self.descendants(doc).is_ok_and(|mut it| {
+                it.any(|id| {
+                    self.element(id).is_ok_and(|e| e.is_html() && *e.local_name() == *"base")
+                        && self.get_attribute(id, "href").ok().flatten().is_some()
+                })
+            })
+    }
+    /// The first `<base>` of `doc` with an `href`, and the URL that `href` makes (HTML "set the frozen
+    /// base URL"): a `data:` or `javascript:` one is ignored.
+    pub(crate) fn base_candidate(&self, doc: NodeId) -> Option<(NodeId, url::Url)> {
+        let (el, href) = self.descendants(doc).ok()?.find_map(|id| {
             let e = self.element(id).ok()?;
-            (e.is_html() && *e.local_name() == *"base").then(|| self.get_attribute(id, "href").ok().flatten())?
+            (e.is_html() && *e.local_name() == *"base").then(|| self.get_attribute(id, "href").ok().flatten().map(|href| (id, href)))?
         })?;
         let fallback = url::Url::parse(self.document_fallback_base_url(doc).ok()?).ok();
         let url = url::Url::options().base_url(fallback.as_ref()).parse(href).ok()?;
-        // HTML: a data: or javascript: <base> is ignored.
-        (!matches!(url.scheme(), "data" | "javascript")).then(|| url.as_str().into())
+        (!matches!(url.scheme(), "data" | "javascript")).then_some((el, url))
+    }
+    fn first_base_href(&self, doc: NodeId) -> Option<Box<str>> {
+        let (el, url) = self.base_candidate(doc)?;
+        // CSP3 §6.3.2 / HTML "document base URL": a `<base>` the `base-uri` check refuses leaves the
+        // fallback base URL (not the next `<base>`: Chrome's `Document::UpdateBaseURL`). One not
+        // checked yet is ignored too (the embedder checks it before it reads a URL: stricter
+        // than trusting a URL no policy has seen).
+        if self.has_base_uri_policy(doc) && self.base_verdict(doc, el, url.as_str()) != Some(true) {
+            return None;
+        }
+        Some(url.as_str().into())
     }
     /// Makes `doc` an XML or HTML document of `content_type` (a navigation
     /// whose response decided it) decoded as `charset`.
@@ -1885,6 +1916,14 @@ impl Dom {
         let i = self.check(el)?;
         self.custom_definition_owners.insert(i, owner);
         Ok(())
+    }
+
+    /// Forgets which definition constructed `el` (an element whose parser construction failed
+    /// keeps none: it is an `HTMLUnknownElement`).
+    pub(crate) fn clear_custom_definition_owner(&mut self, el: u32) {
+        if !self.custom_definition_owners.is_empty() {
+            self.custom_definition_owners.remove(&el);
+        }
     }
 
     pub fn shadow_including_nodes(&self, root: NodeId) -> DomResult<Vec<NodeId>> {
@@ -3743,9 +3782,14 @@ impl Dom {
                 let name = e.name.clone();
                 let attrs = e.attr_state();
                 let control = e.control.as_ref().map(|c| {
-                    // Clone steps copy value/checkedness for input elements.
+                    // Clone steps copy value/checkedness for input elements. The selection is
+                    // not copied: the clone's selection is the default (0, 0) with no direction,
+                    // so setting its `selectionDirection` is a change that fires `select` (WPT
+                    // html/semantics/forms/textfieldselection/select-event.html).
                     Box::new(ControlState {
                         selection: (0, 0),
+                        selection_set: false,
+                        selection_direction: None,
                         selectedcontent_option: None,
                         // `<output>` has no cloning steps: a clone's default value is its text.
                         output_default_override: None,
@@ -4248,7 +4292,17 @@ impl Dom {
 
     pub(crate) fn sheet_outside_preferred_set(&self, owner: NodeId) -> bool {
         let Ok(node) = self.node(owner) else { return false };
-        let Some(element) = node.element() else { return false };
+        let Some(element) = node.element() else {
+            // An `xml-stylesheet` processing instruction: the same rules, from its pseudo-attributes.
+            let Some(sheet) = self.pi_stylesheet(owner) else { return false };
+            let title = Some(sheet.title.as_str()).filter(|title| !title.is_empty());
+            let preferred = self.doc_data(node.owner_doc).preferred_sheet_name.as_deref();
+            return if sheet.alternate {
+                title.is_none() || title != preferred
+            } else {
+                title.is_some() && preferred.is_some() && title != preferred
+            };
+        };
         if !element.is_html() || !matches!(&*element.name.local, "style" | "link")
             || !node.in_document_tree() || element.link_explicitly_enabled {
             return false;

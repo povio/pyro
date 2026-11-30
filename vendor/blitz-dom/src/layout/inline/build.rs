@@ -207,6 +207,8 @@ struct BidiScan {
     block_edges: bool,
     /// The `<br>`s with `clear`, each with the offset of its newline (`TextLayout::br_clears`).
     br_clears: Vec<(usize, NodeId)>,
+    /// Every `<br>` with the offset of its newline (`TextLayout::br_offsets`).
+    br_offsets: Vec<(usize, NodeId)>,
     /// How many in-flow atomic inline boxes were pushed.
     atomic_boxes: usize,
     /// Some inline box held nothing and pushed an empty-box strut.
@@ -879,6 +881,7 @@ fn build_inline_layout_with(
     }
     text_layout.split_pieces = std::mem::take(&mut bidi_scan.split_pieces);
     text_layout.br_clears = std::mem::take(&mut bidi_scan.br_clears);
+    text_layout.br_offsets = std::mem::take(&mut bidi_scan.br_offsets);
 
     // pyro: the bidi formatting characters change the levels only when some are needed and the
     // paragraph has right-to-left content (see `build_inline_layout_with`).
@@ -1233,6 +1236,7 @@ fn build_inline_layout_with(
                     }) {
                         bidi_scan.br_clears.push((builder.text().len(), node_id));
                     }
+                    bidi_scan.br_offsets.push((builder.text().len(), node_id));
                     builder.push_text("\n");
                     builder.pop_style_span();
                     if bidi {

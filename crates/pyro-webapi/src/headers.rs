@@ -19,11 +19,26 @@ pub struct HeaderList {
     /// Fetch's "response" guard: forbidden response-header names are
     /// silently not set or removed.
     response_guard: bool,
+    /// Fetch's header list keeps a name as the author wrote it and a later `append`/`set` of the same
+    /// name (any case) keeps the FIRST spelling; Chrome sends that spelling on an HTTP/1 request
+    /// (fetch/api/basic/request-headers-case). Every name script wrote has one, a lowercase one included
+    /// (`x-test` goes out as `x-test`, not `X-Test`: xhr/setrequestheader-case-insensitive). A Headers
+    /// object given as an init is read through its iterator, whose names are lowercase, so a request made
+    /// from one goes out lowercase, as in Chrome 158 (`new Headers([['X-A','1']])`, `fetch(url, request)`);
+    /// only a record or sequence given directly, or a Request's own headers, keep the author's case.
+    spelled: BTreeMap<String, String>,
 }
 impl HeaderList {
     fn append(&mut self, name: String, value: String) {
         self.values.entry(name).or_default().push(value);
         self.sorted = None;
+    }
+    /// Notes the author's `spelling` of `name` (lowercase) when this makes the name new; call before
+    /// the value goes in.
+    fn spell(&mut self, spelling: &str, name: &str) {
+        if !self.values.contains_key(name) {
+            self.spelled.insert(name.to_owned(), spelling.to_owned());
+        }
     }
     fn entries(&mut self) -> Entries {
         self.sorted
@@ -89,6 +104,23 @@ impl HeadersData {
     pub(crate) fn pairs(&self) -> Vec<(String, String)> {
         self.0.borrow().values.iter().map(|(n, values)| (n.clone(), values.join(", "))).collect()
     }
+    /// (lowercase name, the author's spelling) of the names script wrote.
+    pub(crate) fn spellings(&self) -> Vec<(String, String)> {
+        self.0.borrow().spelled.iter().map(|(n, spelling)| (n.clone(), spelling.clone())).collect()
+    }
+    /// The spellings of `spellings` (as [`Self::spellings`] gave them) for the names this list has;
+    /// a name keeps the spelling it already has.
+    pub(crate) fn with_spellings(self, spellings: Vec<(String, String)>) -> Self {
+        {
+            let mut list = self.0.borrow_mut();
+            for (name, spelling) in spellings {
+                if list.values.contains_key(&name) {
+                    list.spelled.entry(name).or_insert(spelling);
+                }
+            }
+        }
+        self
+    }
     pub(crate) fn mime_type(&self) -> Option<data_url::mime::Mime> {
         let list = self.0.borrow();
         let values = list.values.get("content-type")?;
@@ -117,6 +149,7 @@ impl HeadersData {
     /// Removes a (lowercase) header name.
     pub(crate) fn remove(&self, name: &str) {
         let mut list = self.0.borrow_mut();
+        list.spelled.remove(name);
         if list.values.remove(name).is_some() {
             list.sorted = None;
         }
@@ -142,9 +175,12 @@ pub(crate) fn from_init(s: &Scope<'_>, init: Value<'_>) -> JsResult<HeadersData>
             if entry.get_atom("length")?.to_number()? != 2.0 {
                 return Err(JsError::Type("Header entry must have two items".into()));
             }
-            let name = header_name(entry.get_index(0)?)?;
+            let spelling = byte_string(entry.get_index(0)?)?;
+            let name = validate_name(spelling.clone())?;
             let value = validate_value(byte_string(entry.get_index(1)?)?)?;
-            list.borrow_mut().append(name, value);
+            let mut list = list.borrow_mut();
+            list.spell(&spelling, &name);
+            list.append(name, value);
         }
     }
     Ok(HeadersData(list))
@@ -161,6 +197,7 @@ impl JsClass for Headers {
             args.require(2, "Headers.append")?;
             let name = byte_string(args.get(0))?;
             let value = byte_string(args.get(1))?;
+            let spelling = name.clone();
             let name = validate_name(name)?;
             let value = validate_value(value)?;
             data.check_mutable()?;
@@ -170,7 +207,9 @@ impl JsClass for Headers {
                 _ => value.clone(),
             };
             if data.guard_allows(&name, Some(&combined)) {
-                data.0.borrow_mut().append(name, value);
+                let mut list = data.0.borrow_mut();
+                list.spell(&spelling, &name);
+                list.append(name, value);
             }
             Ok(s.undefined())
         });
@@ -178,6 +217,7 @@ impl JsClass for Headers {
             args.require(2, "Headers.set")?;
             let name = byte_string(args.get(0))?;
             let value = byte_string(args.get(1))?;
+            let spelling = name.clone();
             let name = validate_name(name)?;
             let value = validate_value(value)?;
             data.check_mutable()?;
@@ -185,6 +225,7 @@ impl JsClass for Headers {
                 return Ok(s.undefined());
             }
             let mut list = data.0.borrow_mut();
+            list.spell(&spelling, &name);
             list.values.insert(name, vec![value]);
             list.sorted = None;
             Ok(s.undefined())
@@ -198,6 +239,7 @@ impl JsClass for Headers {
             }
             let mut list = data.0.borrow_mut();
             list.values.remove(&name);
+            list.spelled.remove(&name);
             list.sorted = None;
             Ok(s.undefined())
         });

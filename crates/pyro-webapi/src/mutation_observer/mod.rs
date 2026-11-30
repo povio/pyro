@@ -570,6 +570,22 @@ fn follows_version(page: &PageDom, dom: &pyro_dom::Dom, m: &BindingState) -> boo
         || (m.version.get() != Some(dom.version()) && (!m.observers.borrow().is_empty() || !m.pins.borrow().is_empty()))
 }
 
+/// Whether a document of another window holds queued custom element reactions this window's hook
+/// can run. HTML runs an element's [CEReactions] queue when the call returns, and a call can
+/// return from another window's realm than the one the element was created for (a top-window
+/// element appended to an iframe's document runs the iframe realm's `appendChild`): the queue is
+/// under the element's creation document, `crate::custom::run_reactions` runs it through that
+/// document's window, so this hook has to let it. A queue whose window is gone is not pending
+/// (no window can run it), so it cannot keep every native callback awake; the answer is cached
+/// with the rest of `hook_pending`'s (`BindingState::quiet`), and the test costs nothing while no
+/// reaction is queued (one flag).
+fn other_window_reactions(page: &PageDom, dom: &pyro_dom::Dom) -> bool {
+    dom.has_custom_reactions()
+        && dom.custom_reaction_documents().into_iter().any(|doc| {
+            doc != page.document() && crate::custom::sibling_document_page(page, doc).is_some()
+        })
+}
+
 fn hook_pending_slow(page: &PageDom, dom: &pyro_dom::Dom, m: &BindingState) -> bool {
     dom.has_iframe_events()
         || dom.has_changed_popovers()
@@ -578,6 +594,7 @@ fn hook_pending_slow(page: &PageDom, dom: &pyro_dom::Dom, m: &BindingState) -> b
         || dom.has_media_events()
         || page.render_blocking_pending(dom)
         || dom.has_custom_reactions_for(page.document())
+        || other_window_reactions(page, dom)
         || dom.has_upgrade_candidates()
         || ((dom.has_signaled_slots() || dom.has_selectedcontent_updates() || dom.has_focus_resets()) && m.queued.get().is_none())
         || !m.pending_drops.borrow().is_empty()

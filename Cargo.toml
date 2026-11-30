@@ -216,6 +216,8 @@ stylo_taffy = { path = "vendor/stylo_taffy" }
 taffy = { path = "vendor/taffy" }
 # Response header values may hold C0 control bytes (Fetch "header value"); see vendor/httparse/README.pyro.md.
 httparse = { path = "vendor/httparse" }
+# `hyper::ext::HeaderCaseMap` public, so a request keeps the header names as the author spelled them; see vendor/hyper/README.pyro.md.
+hyper = { path = "vendor/hyper" }
 # Chromium's ascent for Times/Helvetica/Courier; see vendor/parley_engine/README.pyro.md.
 parley_engine = { path = "vendor/parley_engine" }
 # Built layouts reused for identical text and styles; see vendor/parley/README.pyro.md.

@@ -294,6 +294,9 @@ pub struct Resource {
     /// for the element's integrity check (`pyro_webapi::signature_sri`); `None` for a response with
     /// neither header.
     pub integrity_headers: Option<Box<pyro_webapi::signature_sri::Facts>>,
+    /// A document's `Integrity-Policy` and `Integrity-Policy-Report-Only` response headers, parsed
+    /// (`pyro_webapi::integrity_policy`); `None` without one that has an effect.
+    pub integrity_policy: Option<std::sync::Arc<pyro_webapi::integrity_policy::IntegrityPolicy>>,
     /// A document navigation's `X-Frame-Options` response header lines joined by `, ` (HTML "get,
     /// decode, and split" reads them as one list; empty lines kept); `None`: no such header. Only the
     /// final response's (a redirect hop's is ignored). `Browser::x_frame_options_block` reads it.
@@ -555,7 +558,10 @@ impl ResourceLoader for NetLoader {
             ResourceKind::Track => pyro_net::Destination::Track,
             ResourceKind::Object => pyro_net::Destination::Object,
             ResourceKind::Embed => pyro_net::Destination::Embed,
-            ResourceKind::Download | ResourceKind::SvgImage => pyro_net::Destination::Other,
+            ResourceKind::Download => pyro_net::Destination::Other,
+            // An SVG `<image href>` is an image request (Chrome: `Sec-Fetch-Dest: image`, `no-cors`), so
+            // Opaque Response Blocking judges what its decoder would be given.
+            ResourceKind::SvgImage => pyro_net::Destination::Image,
             ResourceKind::Fetch => pyro_net::Destination::Fetch,
             // Destination "": `Other` sends `Sec-Fetch-Dest: empty` in no-cors mode.
             ResourceKind::Prefetch => pyro_net::Destination::Other,
@@ -891,7 +897,7 @@ impl ResourceLoader for NetLoader {
                 reporting_endpoints: None, permissions_policy: None,
                 connection_allowlist: None,
                 link_fetches: Vec::new(),
-                integrity_headers: None,
+                integrity_headers: None, integrity_policy: None,
                 x_frame_options: None,
                 allow_connection_allowlist_from: None,
                 dictionary_links: Vec::new(),
@@ -997,7 +1003,7 @@ impl ResourceLoader for NetLoader {
                         reporting_endpoints: None, permissions_policy: None,
                         connection_allowlist: None,
                         link_fetches: Vec::new(),
-                        integrity_headers: None,
+                        integrity_headers: None, integrity_policy: None,
                         x_frame_options: None,
                         allow_connection_allowlist_from: None,
                         dictionary_links: Vec::new(),
@@ -1048,7 +1054,7 @@ impl ResourceLoader for NetLoader {
                     reporting_endpoints: None, permissions_policy: None,
                     connection_allowlist: None,
                     link_fetches: Vec::new(),
-                    integrity_headers: None,
+                    integrity_headers: None, integrity_policy: None,
                     x_frame_options: None,
                     allow_connection_allowlist_from: None,
                     dictionary_links: Vec::new(),
@@ -1174,6 +1180,20 @@ impl ResourceLoader for NetLoader {
                             })
                             .flatten(),
                         integrity_headers: pyro_webapi::signature_sri::capture(&h.url, h.status.as_u16(), &h.headers),
+                        integrity_policy: document
+                            .then(|| {
+                                let joined = |name: &str| {
+                                    let values: Vec<&str> =
+                                        h.headers.get_all(name).iter().filter_map(|v| v.to_str().ok()).collect();
+                                    (!values.is_empty()).then(|| values.join(", "))
+                                };
+                                pyro_webapi::integrity_policy::IntegrityPolicy::from_headers(
+                                    joined("integrity-policy").as_deref(),
+                                    joined("integrity-policy-report-only").as_deref(),
+                                )
+                                .map(std::sync::Arc::new)
+                            })
+                            .flatten(),
                         x_frame_options: if document { x_frame_options_header(&h.headers) } else { None },
                         link_fetches: if document {
                             crate::preload::link_header_fetches(
@@ -2123,8 +2143,25 @@ pub(crate) fn request_referrer(browser: &Browser, request: &FetchRequest) -> pyr
 
 /// The state of `node`'s `referrerpolicy` attribute: the policy its request
 /// is sent with (`None`: its document's).
+///
+/// HTML defines the attribute on `a`, `area`, `img`, `iframe`, `link` and `script`; on `object`,
+/// `embed`, `frame`, `<video src>`, `<audio>`, `<source>` and `<link rel=icon>` it is no referrer
+/// policy attribute and the request keeps the document's policy (WPT
+/// referrer-policy/generic/unsupported-elements; Chrome ignores it there, measured). Chrome also
+/// honours it on `<video poster>` and `<input type=image>`, whose requests the renderer makes
+/// (`blitz-dom` `load_image`, not this function); an SVG `<image href>` honours it in Chrome too
+/// and does not here yet. Read only when the attribute is present, so the usual element costs one
+/// attribute lookup.
 pub(crate) fn element_referrer_policy(dom: &pyro_dom::Dom, node: NodeId) -> Option<pyro_net::ReferrerPolicy> {
-    pyro_net::ReferrerPolicy::from_attribute(dom.get_attribute(node, "referrerpolicy").ok().flatten())
+    let value = dom.get_attribute(node, "referrerpolicy").ok().flatten()?;
+    let name = dom.tag_name(node).ok()?;
+    let name = name.to_ascii_lowercase();
+    // (An image button is requested as an `<img>` is: `images.rs` makes its page-side request.)
+    let image_button = name == "input"
+        && dom.get_attribute(node, "type").ok().flatten().is_some_and(|t| t.eq_ignore_ascii_case("image"));
+    (image_button || matches!(name.as_str(), "a" | "area" | "img" | "iframe" | "link" | "script"))
+        .then(|| pyro_net::ReferrerPolicy::from_attribute(Some(value)))
+        .flatten()
 }
 
 /// The policy a frame's container (`<iframe referrerpolicy>`) navigates it
@@ -2176,6 +2213,10 @@ pub struct StaticLoader {
     allow_csp_from: RefCell<std::collections::HashMap<String, String>>,
     /// The `Cross-Origin-Opener-Policy` header value served with a URL.
     coop: RefCell<std::collections::HashMap<String, String>>,
+    /// The `Integrity-Policy` header value served with a URL.
+    integrity_policy: RefCell<std::collections::HashMap<String, String>>,
+    /// The `Integrity-Policy-Report-Only` header value served with a URL.
+    integrity_policy_report_only: RefCell<std::collections::HashMap<String, String>>,
     /// Each request's URL and the `Sec-Required-CSP` the network loader would send with it.
     pub required_csp: RefCell<Vec<(String, Option<String>)>>,
     pub log: RefCell<Vec<String>>,
@@ -2203,6 +2244,12 @@ impl StaticLoader {
     /// Serves `url` with an `Allow-CSP-From: {value}` header.
     pub fn set_coop(&self, url: &str, value: &str) {
         self.coop.borrow_mut().insert(url.to_owned(), value.to_owned());
+    }
+    pub fn set_integrity_policy(&self, url: &str, value: &str) {
+        self.integrity_policy.borrow_mut().insert(url.to_string(), value.to_string());
+    }
+    pub fn set_integrity_policy_report_only(&self, url: &str, value: &str) {
+        self.integrity_policy_report_only.borrow_mut().insert(url.to_string(), value.to_string());
     }
     pub fn set_allow_csp_from(&self, url: &str, value: &str) {
         self.allow_csp_from.borrow_mut().insert(url.to_string(), value.to_string());
@@ -2263,6 +2310,9 @@ impl ResourceLoader for StaticLoader {
             }
             Some(coop_response(&headers, &pyro_net::Url::parse(&request.url).ok()?, false))
         });
+        let integrity_policy = self.integrity_policy.borrow().get(&request.url).cloned().filter(|_| document);
+        let integrity_policy_report_only =
+            self.integrity_policy_report_only.borrow().get(&request.url).cloned().filter(|_| document);
         let url = request.url;
         let part = request.part;
         let delay = entry.as_ref().map_or(Duration::ZERO, |e| e.2);
@@ -2309,6 +2359,11 @@ impl ResourceLoader for StaticLoader {
                         connection_allowlist: None,
                         link_fetches: Vec::new(),
                         integrity_headers: None,
+                        integrity_policy: pyro_webapi::integrity_policy::IntegrityPolicy::from_headers(
+                            integrity_policy.as_deref(),
+                            integrity_policy_report_only.as_deref(),
+                        )
+                        .map(std::sync::Arc::new),
                         x_frame_options: None,
                         allow_connection_allowlist_from: None,
                         dictionary_links: Vec::new(),
@@ -2981,6 +3036,9 @@ pub(crate) struct ScriptFetch {
     /// that joins the document's module fetches): its guard, attached as is, with no second
     /// check of the request.
     pub csp_checked: Option<std::sync::Arc<pyro_net::csp::RequestCsp>>,
+    /// The request's Integrity Policy check already ran (a module import: [`Browser::fetch_imported_module`]
+    /// asks before it consults the document's module map), so `fetch_script` neither decides nor reports again.
+    pub integrity_policy_checked: bool,
 }
 
 impl ScriptFetch {
@@ -3002,6 +3060,7 @@ impl ScriptFetch {
             parser_inserted: info.parser_inserted,
             descendant_nonce: None,
             csp_checked: None,
+            integrity_policy_checked: false,
         }
     }
 
@@ -3783,7 +3842,7 @@ impl Browser {
             reporting_endpoints: None, permissions_policy: None,
             connection_allowlist: None,
             link_fetches: Vec::new(),
-            integrity_headers: None,
+            integrity_headers: None, integrity_policy: None,
             x_frame_options: None,
             allow_connection_allowlist_from: None,
             dictionary_links: Vec::new(),
@@ -3836,6 +3895,12 @@ impl Browser {
             state.nav.directive_gesture.set(None);
         }
         self.forget_network_activity(page, &loader_id);
+        // A popup's navigator note was for this navigation, which commits nothing.
+        if page.child.is_none() {
+            if let Some(ticket) = self.page(page.page).and_then(|p| p.frames.popup.borrow().clone()) {
+                ticket.clear_navigator_csp();
+            }
+        }
         self.emit(
             page.page,
             PageEvent::FrameNavigateFailed {
@@ -3873,6 +3938,95 @@ impl Browser {
         }
         let creator = host.creator_csp.borrow().clone();
         creator
+    }
+
+    /// The policies of frame `page`'s document, for the reload of it (`history`) that is about to replace
+    /// it, when it is a local-scheme document at `url` itself: its policy container is kept (HTML "determining
+    /// navigation params policy container": the history policy container, WPT inheritance/location-reload).
+    /// Read BEFORE the commit, which makes the new, empty document the frame's. `about:srcdoc` is reloaded
+    /// from its parent's.
+    pub(crate) fn reload_csp(&self, page: FrameKey, history: HistoryHandling, url: &str) -> Option<pyro_webapi::csp::InheritedCsp> {
+        if history != HistoryHandling::Reload || !is_local_scheme(url) || url.starts_with("about:srcdoc") {
+            return None;
+        }
+        let own = self.doc(page).filter(|d| d.main_frame.url == url).and_then(|d| d.main_frame.page_dom.clone());
+        own.map(|dom| pyro_webapi::csp::InheritedCsp::of(&dom))
+    }
+
+    /// The policy container a local-scheme document gets when `opts` navigates frame `page` to `url`
+    /// (HTML "determining navigation params policy container", CSP3 § 4.2.1), in this order:
+    /// 1. a `javascript:` result's, set aside ([`Browser::local_scheme_csp`]);
+    /// 2. (a reload's own, [`Browser::reload_csp`], taken before the commit by its callers);
+    /// 3. the navigation INITIATOR's (`NavigateOpts::initiator_csp`, or the note a popup's navigator left),
+    ///    for about:blank, `blob:` and `data:` alike, not the parent's, the popup creator's or the blob
+    ///    creator's: a window another one navigates to about:blank takes the navigator's policies (WPT
+    ///    window-open-local-after-network-scheme), and a strict page that navigates a frame to a blob a laxer
+    ///    document made imposes its own list. It is used only when the initiator owns the document's origin
+    ///    ([`Browser::initiator_owns_origin`]): origin and policy come from one document;
+    /// 4. otherwise the parent's, or a popup's creator's ([`Browser::local_scheme_csp`]).
+    /// `None` for any other URL. Whatever the popup's navigator note says, it is spent here: the note is for
+    /// the navigation that commits next, never a later one.
+    pub(crate) fn navigation_csp(&mut self, page: FrameKey, opts: &NavigateOpts, url: &str) -> Option<pyro_webapi::csp::InheritedCsp> {
+        let noted = if page.child.is_none() { self.take_navigator_note(page, url) } else { None };
+        if self.csp_inherit_next.as_ref().is_some_and(|(k, _)| *k == page) || !is_local_scheme(url) {
+            return self.local_scheme_csp(page, url);
+        }
+        if !url.starts_with("about:srcdoc") {
+            let from = opts
+                .initiator_csp
+                .as_ref()
+                .map(|csp| (opts.initiator_origin.clone(), (**csp).clone()))
+                .or_else(|| {
+                    // The note is for the navigation the opener asked for, which the embedder starts with
+                    // the opener's origin as its initiator: a later one (`Page.navigate`, a traversal) has none.
+                    noted
+                        .filter(|(origin, _)| opts.initiator_origin.as_deref() == Some(origin.as_str()))
+                        .map(|(origin, csp)| (Some(origin), (*csp).clone()))
+                });
+            if let Some((origin, csp)) = from {
+                if self.initiator_owns_origin(page, url, origin.as_deref()) {
+                    return Some(csp);
+                }
+            }
+        }
+        self.local_scheme_csp(page, url)
+    }
+
+    /// Whether a navigation of frame `page` to the local-scheme `url`, started by a document of origin
+    /// `initiator` (serialized; `None`: unknown), may give the new document that document's policy list: the
+    /// document's origin must be the initiator's, as the list and the origin of a document belong together
+    /// (an ancestor of another site that navigates a victim's child frame to about:blank gets a document of
+    /// the VICTIM's origin, whose policy it must not set). about:blank takes its parent's (or its opener's)
+    /// origin, a `blob:` document the URL's; `data:` and a window nobody opened get an origin of their own,
+    /// which nobody else's documents share, so any initiator may give those its list. An opaque origin
+    /// of the parent or opener ("null") belongs to no initiator that can be told from another: it is refused.
+    fn initiator_owns_origin(&self, page: FrameKey, url: &str, initiator: Option<&str>) -> bool {
+        let document = if url.starts_with("blob:") {
+            Some(origin_of(url))
+        } else if crate::matches_about_blank(url) {
+            let Some(host) = self.page(page.page).map(|p| p.frames.clone()) else { return false };
+            if page.child.is_some() {
+                host.frame(host.parent_key(page)).map(|f| f.origin)
+            } else {
+                self.page(page.page).and_then(|p| p.opener_origin.as_ref().map(|o| o.0.clone()))
+            }
+        } else {
+            None
+        };
+        match document {
+            None => true,
+            Some(origin) if origin == "null" => url.starts_with("blob:"),
+            Some(origin) => initiator == Some(origin.as_str()),
+        }
+    }
+
+    /// What a popup's navigator noted for the navigation to `url` that is committing in top-level frame
+    /// `page` (`PopupState::note_navigator`): its origin and policy container. The note is taken by every
+    /// commit of the popup, whether or not it is for this URL, and dropped when a navigation fails, so a
+    /// stale one is never applied to a later navigation.
+    fn take_navigator_note(&self, page: FrameKey, url: &str) -> Option<(String, std::sync::Arc<pyro_webapi::csp::InheritedCsp>)> {
+        let ticket = self.page(page.page).and_then(|p| p.frames.popup.borrow().clone())?;
+        ticket.take_navigator_csp(url)
     }
 
     /// The Document-Isolation-Policy of the document that creates a local-scheme document in frame `page`: its
@@ -4026,6 +4180,11 @@ impl Browser {
                 inherited_sandbox = Some(flags);
                 kept_csp = Some(pyro_webapi::csp::InheritedCsp::of(&dom));
             }
+        }
+        // A reload of a local-scheme document keeps the policies it has (`Browser::reload_csp`), read now,
+        // while the document is what it was (the commit below replaces it).
+        if kept_csp.is_none() && !bypass && unreachable.is_none() {
+            kept_csp = self.reload_csp(page, history, &resource.url);
         }
         // A popup's top-level local-scheme document (its first about:blank navigation, `blob:`,
         // `data:`) has its creator's policy container, CSP `sandbox` included (WPT
@@ -4211,7 +4370,7 @@ impl Browser {
         // of its own adds to them ([`Browser::local_scheme_csp`]).
         let inherited = match kept_csp {
             Some(kept) => Some(kept),
-            None => self.local_scheme_csp(page, &resource.url),
+            None => self.navigation_csp(page, opts, &resource.url),
         };
         // The embedder policy of the document (HTML § 7.1.4): its response's, or for a local-scheme
         // document (`about:blank`, `srcdoc`, `blob:`, `data:`, a `javascript:` result) its
@@ -4237,6 +4396,11 @@ impl Browser {
                 }
             }
         }
+        // `Page.setBypassCSP` is for CSP only: Chrome keeps enforcing a document's Integrity Policy under it,
+        // for its own header and for a local-scheme document's inherited one alike (checked in headless
+        // Chrome: a header document and a srcdoc child both still block an unhashed script with
+        // bypass on), so the inherited policy is taken below whatever `bypass_csp` and `header_csp` say.
+        let inherited_integrity = inherited.as_ref().and_then(|i| i.integrity_policy.clone());
         if let Some(inherited) = inherited.filter(|_| !bypass_csp && resource.header_csp.is_none()) {
             inherited.apply(&page_dom);
         }
@@ -4244,6 +4408,12 @@ impl Browser {
         // stands: its resource carries none).
         if resource.connection_allowlist.is_some() {
             page_dom.set_connection_allowlist(resource.connection_allowlist.clone());
+        }
+        // Likewise its own `Integrity-Policy` (a local-scheme document's inherited policy stands).
+        if resource.integrity_policy.is_some() {
+            page_dom.set_integrity_policy(resource.integrity_policy.clone());
+        } else if inherited_integrity.is_some() {
+            page_dom.set_integrity_policy(inherited_integrity);
         }
         if let Some(csp) = resource.header_csp.as_deref().filter(|_| !bypass_csp) {
             let (enforce, report_only) = csp.split_once('\n').unwrap_or((csp, ""));
@@ -4570,6 +4740,8 @@ impl Browser {
         // queued delivery runs at once).
         if let Some(bindings) = self.doc(page).and_then(|p| p.main_frame.page_dom.clone()) {
             pyro_webapi::mutation_observer::checkpoint(&bindings);
+            // CSP3 §6.3.2: the script's URLs resolve against a `<base>` the policies allow.
+            pyro_webapi::csp::resolve_base_uri(&bindings);
         }
         if self.doc(page).is_some_and(|d| d.main_frame.sandbox.scripts_disabled) {
             return;
@@ -4626,10 +4798,14 @@ impl Browser {
             return;
         }
         if info.kind == ScriptKind::ImportMap {
-            // CSP: an inline import map is a script element's inline behaviour (HTML "prepare the
-            // script element", "Should element's inline behavior be blocked"): one `script-src-elem`
-            // blocks (no nonce, a wrong one, no listed hash) is not registered.
-            if info.src.is_none() && !self.inline_script_allowed(page, &info, nonce.as_deref()) {
+            // HTML "prepare the script element": an import map with a `src` fires `error` and is never
+            // fetched; one without is an inline script to CSP3 ("Should element's inline type behavior be
+            // blocked"): without a matching nonce, hash or 'unsafe-inline' it is not registered.
+            if info.src.is_some() {
+                self.external_import_map_error(page, &dom, node);
+                return;
+            }
+            if !self.inline_script_allowed(page, &info, nonce.as_deref()) {
                 return;
             }
             let map_base = {
@@ -4651,25 +4827,16 @@ impl Browser {
         };
         let src_url = match info.src.as_deref() {
             Some(s) => {
-                // `<base href>` aware; the inline-script URL stays `base`.
-                // An SVG script with an empty `href` (its source since
-                // 99c9c0fb3; WPT execution-timing/137) is not fetched: the
-                // page itself would be fetched and run as script. (HTML
-                // prepare step 31.3 says the same of an HTML script's empty
-                // `src`. That one is still fetched: the parser creates a
-                // script with the parser's document as its node document
-                // even inside an element a script moved to another document,
-                // so step 15 does not see such a move, and the error event
-                // would fire where WPT moving-between-documents expects
-                // none.)
-                let svg_empty = s.is_empty()
-                    && element.dom.borrow().element(node).is_ok_and(|e| &*e.name.ns == "http://www.w3.org/2000/svg");
-                let resolved = (!svg_empty)
-                    .then(|| {
-                        let dom = element.dom.borrow();
-                        resolve_url(node_base_str(&dom, node).unwrap_or(&base), s)
-                    })
-                    .flatten();
+                // `<base href>` aware; the inline-script URL stays `base`. HTML prepare step 31.3: a `src` that is
+                // the empty string is no URL at all (it would resolve to the document's own): `error` in a
+                // task, nothing fetched and no inline text run (as `prepare_inserted_script`'s path).
+                let empty = s.is_empty();
+                let resolved = if empty {
+                    None
+                } else {
+                    let dom = element.dom.borrow();
+                    resolve_url(node_base_str(&dom, node).unwrap_or(&base), s)
+                };
                 match resolved {
                     Some(u) => Some(u),
                     None => {
@@ -4679,6 +4846,12 @@ impl Browser {
                         let loader_id = self.frame_loader(page);
                         self.scheduler().post(TaskSource::DomManipulation, move |b| {
                             if b.frame_loader(page) == loader_id {
+                                // A script moved to another document since it was prepared gets no event
+                                // (HTML "execute the script element" step 2; it used to be the fetch of
+                                // the document that found it moved): WPT moving-between-documents/*empty-src*.
+                                if empty && b.script_moved(page, &element) {
+                                    return;
+                                }
                                 b.script_loaded(page, &element, false);
                             }
                         });
@@ -4921,6 +5094,7 @@ impl Browser {
             parser_inserted,
             descendant_nonce,
             csp_checked,
+            integrity_policy_checked,
         } = opts;
         let referrer = referrer.or_else(|| self.doc(page).map(|p| p.main_frame.url.clone()));
         // A module response's `Referrer-Policy` is its imports' (by its request URL).
@@ -4966,6 +5140,22 @@ impl Browser {
                 }
             },
         };
+        // Integrity Policy (`Integrity-Policy` header of the document): a script request with no valid
+        // hash, or in `no-cors` mode, is a network error under the enforced header (reported under
+        // both). Decided here, natively, from the document's own policy container.
+        // JSON and CSS modules have the destinations `json` and `style`, which the policy does not block
+        // (Chrome loads both under an enforced `blocked-destinations=(script)` with no report).
+        let script_destination = !matches!(module, Some(ModuleType::Json | ModuleType::Css));
+        if let Some(bindings) = page_dom.as_ref().filter(|_| !integrity_policy_checked && script_destination) {
+            let metadata = integrity.as_deref().unwrap_or_default();
+            if pyro_webapi::integrity_policy::blocks_script(bindings, &url, metadata, cors) {
+                let error = format!(
+                    "Integrity Policy: the script '{url}' has no valid integrity metadata (or is not a CORS request) and was blocked."
+                );
+                self.scheduler().post(TaskSource::Networking, move |b| done(b, Err(error)));
+                return;
+            }
+        }
         if let Some(options) = element_options {
             self.note_script_fetch_options(page, &url, options);
         }
@@ -5281,6 +5471,21 @@ impl Browser {
         }
     }
 
+    /// HTML "prepare the script element": a `<script type=importmap src>` queues an element task that
+    /// fires `error` at it, and nothing is fetched or registered (external import maps are not supported).
+    fn external_import_map_error(&mut self, page: FrameKey, dom: &DomRef, node: NodeId) {
+        if dom.borrow_mut().add_ref(node).is_err() {
+            return;
+        }
+        let element = Rc::new(ResourceNode { dom: dom.clone(), node });
+        let loader_id = self.frame_loader(page);
+        self.scheduler().post(TaskSource::DomManipulation, move |b| {
+            if b.frame_loader(page) == loader_id && !b.script_moved(page, &element) {
+                b.script_loaded(page, &element, false);
+            }
+        });
+    }
+
     /// HTML "execute the script element" step 2: a script whose node document
     /// is no longer its preparation-time document (the document of the frame
     /// that prepared it, `page`) was moved to another document since it was
@@ -5393,9 +5598,13 @@ impl Browser {
             return;
         }
         if info.kind == ScriptKind::ImportMap {
-            // CSP, as for the parser's import maps; one the parser did not insert is checked as
-            // such (`inserted_inline_script_allowed`).
-            if info.src.is_none() && !self.inserted_inline_script_allowed(page, &info) {
+            // As in `prepare_script_with`: `error` for a `src`, CSP's inline check otherwise (a script the
+            // parser did not insert: 'strict-dynamic' trusts it).
+            if info.src.is_some() {
+                self.external_import_map_error(page, &dom, node);
+                return;
+            }
+            if !self.inserted_inline_script_allowed(page, &info) {
                 return;
             }
             let map_base = {
@@ -5715,6 +5924,10 @@ impl Browser {
         self.doc_mut(page).expect("frame").main_frame.dom_content_loaded = true;
         self.sync_root(page.page);
         if let Some(dom) = self.doc(page).and_then(|p| p.main_frame.page_dom.clone()) {
+            // HTML "the end": the parser's task is over, so its microtask checkpoint delivers the
+            // mutation records of the parser's insertions before the DOMContentLoaded task
+            // (nothing is on the script stack here: the delivery the checkpoint queues runs at once).
+            pyro_webapi::mutation_observer::checkpoint(&dom);
             pyro_webapi::lifecycle::dom_content_loaded(&dom, dom.document());
             // The document's content is parsed and its DOMContentLoaded handlers have run: the
             // load's fragment (text directive or element) can be scrolled to now.
@@ -6505,11 +6718,7 @@ fn graph_loaded(
 /// Registers the import map of the script `info` in `scope`'s realm (HTML "register an import
 /// map"); its problems go to the console or `error` reporting.
 fn register_import_map(scope: &pyro_js::Scope<'_>, info: &pyro_dom::script::ScriptInfo, base: &str) {
-    // Spec: an external import map is an error event; there is no fetch.
-    if info.src.is_some() {
-        scope.console_warn("External import maps are not supported: <script type=\"importmap\"> ignored its src.");
-        return;
-    }
+    // (An import map with a `src` never gets here: `external_import_map_error` fires its `error`.)
     match scope.add_import_map(&info.inline_text, base) {
         Ok(warnings) => warnings.iter().for_each(|w| scope.console_warn(&format!("Import map: {w}"))),
         Err(JsError::Unsupported(what)) => scope.console_warn(&format!("Ignored <script type=\"importmap\">: {what}")),
@@ -6893,7 +7102,7 @@ mod disposition_tests {
             reporting_endpoints: None, permissions_policy: None,
             connection_allowlist: None,
             link_fetches: Vec::new(),
-            integrity_headers: None,
+            integrity_headers: None, integrity_policy: None,
             x_frame_options: None,
             allow_connection_allowlist_from: None,
             dictionary_links: Vec::new(),
@@ -6961,7 +7170,7 @@ mod disposition_tests {
 }
 
 /// A local-scheme URL for CSP inheritance (CSP3 § 4.2.1): `blob:`, `data:`, about:blank, about:srcdoc.
-fn is_local_scheme(url: &str) -> bool {
+pub(crate) fn is_local_scheme(url: &str) -> bool {
     let bare = url.split(['?', '#']).next().unwrap_or(url);
     let scheme = bare.split(':').next().unwrap_or("").to_ascii_lowercase();
     matches!(scheme.as_str(), "blob" | "data") || bare.eq_ignore_ascii_case("about:blank") || bare.eq_ignore_ascii_case("about:srcdoc")

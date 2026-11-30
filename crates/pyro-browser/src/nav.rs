@@ -1306,6 +1306,13 @@ impl PageNav {
                         .or_else(|| b.doc(page).map(|p| p.main_frame.origin.clone()))
                         .unwrap_or_else(|| "null".into()),
                 ),
+                // The same document: the caller's, else the navigated one's own.
+                initiator_document: source
+                    .document
+                    .or_else(|| b.doc(page).and_then(|p| p.main_frame.page_dom.as_ref().map(|dom| dom.id()))),
+                // The policy container of the document that started it, as it began (a local-scheme
+                // target takes it).
+                initiator_csp: source.csp,
             };
             let nav = b.doc(page).map(|p| p.nav.clone());
             if let Some(nav) = &nav {
@@ -2231,6 +2238,8 @@ fn apply_traversal(
             // A traversal is the user agent's, not a document's: nobody initiates it (a frame's reload of
             // an earlier entry is attributed to its parent by the loader).
             initiator_origin: None,
+            initiator_document: None,
+            initiator_csp: None,
         };
         if let Err(e) = b.navigate_frame_with_handling(page, opts, HistoryHandling::Traverse) {
             nav.abandon_traversal();
@@ -2341,10 +2350,14 @@ fn incumbent_page(s: &Scope<'_>) -> Option<Rc<pyro_webapi::PageDom>> {
     }
     let document_url = |page: &pyro_webapi::PageDom| {
         let dom = page.dom.borrow();
-        dom.document_data(page.document()).ok().map(|d| d.url.split('#').next().unwrap_or_default().to_owned())
+        dom.document_data(page.document()).ok().map(|d| d.url.split(['#', '?']).next().unwrap_or_default().to_owned())
     };
+    // (Without query and fragment on both sides: the engine names an inline script by its document's
+    // URL without the query, so a page loaded as `page.html?x=1` did not recognise its own function
+    // and the caller's realm was taken for the navigation's initiator. Two documents that differ in
+    // their query only count as the same URL: the entry realm stays, as for equal URLs.)
     let script = pyro_webapi::csp::running_script_location(s).map(|(url, ..)| url);
-    let script = script.as_deref().map(|url| url.split('#').next().unwrap_or_default());
+    let script = script.as_deref().map(|url| url.split(['#', '?']).next().unwrap_or_default());
     let is_own = script.is_some_and(|url| {
         !url.starts_with("about:")
             && document_url(&own).as_deref() == Some(url)
@@ -2399,7 +2412,7 @@ fn assign(s: &Scope<'_>, nav: &PageNav, input: Value<'_>, replace: bool) -> JsRe
     // HTML "Location-object navigate": the source document is the incumbent's (the calling
     // script's document), whose URL is the request's referrer: a parent navigating its child
     // frame sends the parent's URL, not the child's (initial about:blank) one.
-    let source = NavSource::of_incumbent(incumbent_page(s));
+    let source = NavSource::of_incumbent(incumbent_page(s), target.as_str());
     if nav.rate_limit_allows() {
         navigate_to_from(nav, target, replace || loading, source, true);
     }
@@ -2422,19 +2435,13 @@ pub(crate) fn navigate_cross_origin(nav: &PageNav, base: &str, input: Value<'_>,
         // calling script's: its document, not the navigated window's, is the initiator (a page holding a
         // handle to a window that shows another site must not look like that site).
         // Its URL is the request's referrer and its policy the request's policy: the navigated document's
-        // own (the other site's) would send its URL to the script that started this.
+        // own (the other site's) would send its URL to the script that started this. Its document and its
+        // policy container are the navigation's source, for a local-scheme target (`NavSource::of_incumbent`).
         let initiator = pyro_js::entry_realm()
             .and_then(|realm| realm.scope().ok().and_then(|scope| pyro_webapi::target::page_of(&scope).ok()));
-        navigate_to_from(nav, target, replace, NavSource::of_incumbent(initiator), false);
+        navigate_to_from(nav, target.clone(), replace, NavSource::of_incumbent(initiator, target.as_str()), false);
     }
     Ok(())
-}
-
-/// HTML "navigate" from script (Location, `navigation.navigate`): a
-/// fragment change is same-document, anything else loads. Returns whether
-/// it stayed in the document.
-fn navigate_to(nav: &PageNav, target: Url, replace: bool) -> bool {
-    navigate_to_from(nav, target, replace, NavSource::default(), true)
 }
 
 /// The document a script navigation is started by: its URL (the request's referrer) and serialized
@@ -2443,21 +2450,28 @@ fn navigate_to(nav: &PageNav, target: Url, replace: bool) -> bool {
 pub(crate) struct NavSource {
     referrer: Option<String>,
     initiator: Option<String>,
+    /// `PageDom::id` of the source document (`NavigateOpts::initiator_document`).
+    document: Option<u64>,
+    /// Its policy container, for a navigation to a local-scheme URL (`NavigateOpts::initiator_csp`).
+    csp: Option<std::sync::Arc<pyro_webapi::csp::InheritedCsp>>,
     /// The source document's referrer policy: the request's (`None`: the navigated document's, for a
     /// navigation it starts itself).
     policy: Option<pyro_net::ReferrerPolicy>,
 }
 
 impl NavSource {
-    /// The navigation started by the script now running (HTML: the incumbent's document), whichever
-    /// document is navigated: its URL is the request's referrer, its policy the request's policy, its
-    /// origin the initiator. Nothing of the navigated document goes into them.
-    fn of_incumbent(page: Option<Rc<pyro_webapi::PageDom>>) -> NavSource {
+    /// The navigation to `target` started by the script now running (HTML: the incumbent's document),
+    /// whichever document is navigated: its URL is the request's referrer, its policy the request's policy,
+    /// its origin the initiator, its document and policy container the source's. Nothing of the navigated
+    /// document goes into them.
+    fn of_incumbent(page: Option<Rc<pyro_webapi::PageDom>>, target: &str) -> NavSource {
         NavSource {
             referrer: page.as_ref().and_then(|page| {
                 let dom = page.dom.borrow();
                 dom.document_data(page.document()).ok().map(|d| d.url.to_string())
             }),
+            document: page.as_ref().map(|page| page.id()),
+            csp: page.as_ref().and_then(|page| crate::initiator_csp(target, page)),
             initiator: Some(page.as_ref().map_or_else(|| "null".into(), |page| page.navigation_initiator_origin())),
             policy: page.as_ref().map(|page| page.referrer_policy()),
         }
@@ -3487,7 +3501,20 @@ pub(crate) fn navigation_module<'s>(s: &Scope<'s>, nav: &Rc<PageNav>) -> JsResul
             nav.keep_push_to_same_url();
         }
         let outer = nav.navigation_api_call.replace(true);
-        let same = navigate_to(&nav, target, replace);
+        // The caller's document starts it, as for `location.assign` (`assign`): a same-origin frame
+        // that reaches another window's `navigation.navigate()` is not that window's own document
+        // (a prerender is claimed by the document that asked for it only).
+        let incumbent = incumbent_page(s);
+        let source = NavSource {
+            // (The referrer stays the navigated document's own, as it was.)
+            referrer: None,
+            document: incumbent.as_ref().map(|page| page.id()),
+            csp: incumbent.as_ref().and_then(|page| crate::initiator_csp(target.as_str(), page)),
+            initiator: incumbent.map(|page| page.navigation_initiator_origin()),
+            // (And its policy with it.)
+            policy: None,
+        };
+        let same = navigate_to_from(&nav, target, replace, source, true);
         nav.navigation_api_call.set(outer);
         if same && explicit_push {
             nav.push_same_url.set(false);

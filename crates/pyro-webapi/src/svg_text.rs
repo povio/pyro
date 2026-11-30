@@ -225,8 +225,8 @@ fn cache_key(page: &PageDom, dom: &Dom, layout: &Layout) -> u64 {
     page.canvas_faces().0.hash(&mut h);
     for face in page.css_font_faces().iter() {
         for source in &face.sources {
-            if let pyro_dom::font_face::FontSource::Url(url, _) = source {
-                page.font_url_bytes(url).is_some().hash(&mut h);
+            if let pyro_dom::font_face::FontSource::Url(url, _, modifiers) = source {
+                page.font_url_bytes(url, modifiers).is_some().hash(&mut h);
             }
         }
     }
@@ -284,6 +284,13 @@ impl pyro_dom::svg_geometry::TextCells for PageTextCells {
             cells.push(pyro_dom::svg_geometry::TextCell { owner, rect: [r.x, r.y, r.width, r.height], origin: c.start, rotate: c.rotate });
         }
         cells
+    }
+
+    fn bbox(&self, dom: &Dom, layout: &Layout, el: NodeId) -> Option<pyro_dom::layout::Rect> {
+        let page = self.page.upgrade()?;
+        let laid = layout_of(&page, dom, layout, el);
+        let (from, to) = laid.range(el);
+        laid.bbox(from, to)
     }
 }
 

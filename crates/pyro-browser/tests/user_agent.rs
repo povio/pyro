@@ -54,6 +54,42 @@ fn identity_is_live_in_all_worlds_and_precedes_navigation_init_scripts() {
     assert!(t.browser.set_user_agent_override(PageId(u32::MAX), None).is_err());
 }
 
+/// HTML "navigator compatibility mode": the Gecko-only `taintEnabled()` and `oscpu` exist while the user agent is
+/// in Gecko mode (neither "Chrome" nor "WebKit"), and a document made after a Chrome or WebKit user agent
+/// override has neither (as Chrome has none), with that engine's `productSub` and `vendor`.
+#[test]
+fn chrome_and_webkit_modes_have_no_taint_enabled_or_oscpu() {
+    let mut t = crate::browser_thread().unwrap();
+    let loader = std::rc::Rc::new(pyro_browser::StaticLoader::default());
+    for path in ["one", "two"] {
+        loader.insert(&format!("http://site.test/{path}"), "text/html", "<p>x</p>", Duration::ZERO);
+    }
+    t.browser.set_loader(Some(loader));
+    let page = t.browser.create_page().unwrap();
+    // A document of its own: the first navigation may reuse the initial about:blank window, the second never.
+    let load = |t: &mut BrowserThread| {
+        for path in ["one", "two"] {
+            t.browser.navigate(page, NavigateOpts::address_bar(&format!("http://site.test/{path}"))).unwrap();
+            t.run_until_idle(Some(Instant::now() + Duration::from_secs(3)));
+        }
+    };
+    load(&mut t);
+    const READ: &str = "['taintEnabled' in navigator, 'oscpu' in navigator, navigator.productSub, navigator.vendor].join('|')";
+    assert_eq!(eval(&t, page, READ), "true|true|20100101|");
+    for (ua, vendor) in [
+        ("Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0 Safari/537.36", "Google Inc."),
+        ("Mozilla/5.0 (Macintosh) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15", "Apple Computer, Inc."),
+    ] {
+        t.browser.set_user_agent_override(page, Some(identity(ua, "en-US", "MacIntel"))).unwrap();
+        // The members are removed when a window is set up: the document that loads next has none.
+        load(&mut t);
+        assert_eq!(eval(&t, page, READ), format!("false|false|20030107|{vendor}"), "{ua}");
+    }
+    t.browser.set_user_agent_override(page, None).unwrap();
+    load(&mut t);
+    assert_eq!(eval(&t, page, READ), "true|true|20100101|");
+}
+
 #[derive(Clone, Debug)]
 struct Request {
     path: String,

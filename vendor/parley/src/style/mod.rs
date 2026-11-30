@@ -315,6 +315,9 @@ pub enum AlignmentBaseline {
     Mathematical,
     /// pyro: css-inline-3 `alignment-baseline: hanging`.
     Hanging,
+    /// pyro: the deprecated `align=middle` of an image (Blink's `-webkit-baseline-middle`): the
+    /// vertical midpoint of the box on the parent's baseline (no x-height as [`Self::Middle`] has).
+    BaselineMiddle,
 }
 
 /// pyro: CSS `font-variant-emoji`.

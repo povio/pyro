@@ -1351,6 +1351,24 @@ impl StyleEngine {
         external.as_ref()?.0.element_starting_style(crate::snapshot::render_key(el))
     }
 
+    /// [`Self::starting_style`] of `el`'s `::before` / `::after` (`None` for any other pseudo-element).
+    pub fn pseudo_starting_style(
+        &self,
+        dom: &Dom,
+        el: NodeId,
+        pseudo: PseudoElement,
+    ) -> Option<style::servo_arc::Arc<style::properties::ComputedValues>> {
+        let which = match pseudo {
+            PseudoElement::Before => 1,
+            PseudoElement::After => 2,
+            PseudoElement::Marker => return None,
+        };
+        self.owns(dom, el)?;
+        self.engine_styled(dom)?;
+        let external = self.external.borrow();
+        external.as_ref()?.0.element_pseudo_starting_style(crate::snapshot::render_key(el), which)
+    }
+
     /// Makes `source` (the document's layout engine) the source of computed
     /// styles; `None`: elements have none.
     pub fn set_style_engine(&self, source: Option<std::rc::Rc<dyn crate::geometry::GeometrySource>>) {
@@ -2078,6 +2096,33 @@ impl StyleEngine {
     /// on it, or `auto` while the layout engine finds it not relevant to the user.
     pub fn skips_own_contents(&self, dom: &Dom, el: NodeId) -> bool {
         self.computed(dom, el).is_some_and(|c| c.skips_contents) || self.engine_skips_contents(dom, el, false)
+    }
+
+    /// pyro: whether `el` is in contents an ancestor skips (`content-visibility: hidden`, or `auto`
+    /// while not relevant to the user), not counting its own: such an element is not rendered, so
+    /// an IntersectionObserver finds it not intersecting and a ResizeObserver does not observe it
+    /// (CSS Contain 2 § 4.1; WPT css-contain `content-visibility-030`, `-031`). The element that
+    /// skips its contents is rendered itself.
+    pub fn in_ancestors_skipped_contents(&self, dom: &Dom, el: NodeId) -> bool {
+        if self.computed(dom, el).is_some_and(|c| c.in_hidden_contents) {
+            return true;
+        }
+        // `auto`: without such an element in the document nothing is skipped (O(1): the walk up
+        // below is made for none of an observer's many targets); nothing skips `el` or its
+        // ancestors; or `el` is not the one skipping, so an ancestor is; or `el` skips its own
+        // contents and an ancestor skips it too.
+        if !self.external.borrow().as_ref().is_some_and(|(source, _)| source.has_content_visibility_auto()) {
+            return false;
+        }
+        if !self.engine_skips_contents(dom, el, true) {
+            return false;
+        }
+        if !self.engine_skips_contents(dom, el, false) {
+            return true;
+        }
+        self.owns(dom, el)
+            .and_then(|idx| flat_tree_parent_element(dom, idx))
+            .is_some_and(|parent| self.engine_skips_contents(dom, dom.id_of(parent), true))
     }
 
     /// pyro: whether `el` is in contents an ancestor skips, or skips its own

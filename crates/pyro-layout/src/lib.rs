@@ -336,6 +336,7 @@ pub fn animation_frame(frame: &pyro_dom::animation::AnimationFrame) -> pyro_rend
         easing: e.easing.clone(),
         composite: composite(e.composite),
         iteration_accumulate: e.iteration_accumulate,
+        range_offsets: None,
         timeline: e.timeline.map(|t| b::TimelineDriven {
             index: t.index,
             iterations: t.iterations,
@@ -952,30 +953,21 @@ impl GeometrySource for BlitzGeometry {
         asked.iter().any(|key| loader.bodies().pending(key) && requested(key))
     }
 
-    /// pyro: by the request key of this document's font request (a font's request carries no
-    /// options of its own), and whether its layout asked for it.
-    fn font_load(&self, url: &str) -> Option<pyro_dom::geometry::FontLoad> {
+    /// pyro: by the request key of this document's font request (its URL, `cross-origin()` and
+    /// `integrity()`: two faces naming one URL with other modifiers are other requests), and
+    /// whether its layout asked for it.
+    fn font_load(&self, url: &str, crossorigin: Option<&str>, integrity: Option<&str>) -> Option<pyro_dom::geometry::FontLoad> {
         let loader = self.loader.borrow();
         let loader = loader.as_ref()?;
-        let key = pyro_dom::layout::LayoutBodyKey::new(
-            &loader.document(),
-            url,
-            &Default::default(),
-            pyro_dom::layout::SubresourceKind::Font,
-        );
+        let key = font_request_key(&loader.document(), url, crossorigin, integrity);
         Some(loader.bodies().font_load(&key, loader.asked_fonts().as_deref()))
     }
 
     /// pyro: by the same request key as [`Self::font_load`].
-    fn font_bytes(&self, url: &str) -> Option<Arc<Vec<u8>>> {
+    fn font_bytes(&self, url: &str, crossorigin: Option<&str>, integrity: Option<&str>) -> Option<Arc<Vec<u8>>> {
         let loader = self.loader.borrow();
         let loader = loader.as_ref()?;
-        let key = pyro_dom::layout::LayoutBodyKey::new(
-            &loader.document(),
-            url,
-            &Default::default(),
-            pyro_dom::layout::SubresourceKind::Font,
-        );
+        let key = font_request_key(&loader.document(), url, crossorigin, integrity);
         let body = loader.bodies().get(&key)?;
         (!body.opaque).then(|| body.bytes.clone())
     }
@@ -1102,6 +1094,10 @@ impl GeometrySource for BlitzGeometry {
         RENDERER
             .with(|r| r.try_borrow().ok().and_then(|r| Some(r.as_ref()?.content_visibility_auto_states(self.page))))
             .unwrap_or_default()
+    }
+
+    fn has_content_visibility_auto(&self) -> bool {
+        RENDERER.with(|r| r.try_borrow().ok().is_some_and(|r| r.as_ref().is_some_and(|r| r.has_content_visibility_auto(self.page))))
     }
 
     fn content_visibility_skipped(&self, key: u64, ancestors: bool) -> bool {
@@ -1361,6 +1357,10 @@ impl GeometrySource for BlitzGeometry {
         RENDERER.with(|r| r.try_borrow().ok()?.as_ref()?.element_starting_style(self.page, key))
     }
 
+    fn element_pseudo_starting_style(&self, key: u64, pseudo: u8) -> Option<style::servo_arc::Arc<style::properties::ComputedValues>> {
+        RENDERER.with(|r| r.try_borrow().ok()?.as_ref()?.element_pseudo_starting_style(self.page, key, pseudo))
+    }
+
     fn view_transition_names_valid(&self, root: u64) -> bool {
         RENDERER.with(|renderer| renderer.try_borrow().ok().and_then(|renderer| renderer.as_ref().map(|renderer| renderer.view_transition_names(self.page, root).0)).unwrap_or(false))
     }
@@ -1578,6 +1578,22 @@ pub fn paint_pdf(
     })
 }
 
+/// pyro: the request key of `document`'s font at `url` with the `cross-origin()` and `integrity()`
+/// of the `url()` that names it (what `Layout` asked with: `LayoutBodyKey::new`).
+fn font_request_key(
+    document: &str,
+    url: &str,
+    crossorigin: Option<&str>,
+    integrity: Option<&str>,
+) -> pyro_dom::layout::LayoutBodyKey {
+    let options = pyro_dom::layout::SubresourceOptions {
+        crossorigin: crossorigin.map(str::to_owned),
+        integrity: integrity.map(str::to_owned),
+        ..Default::default()
+    };
+    pyro_dom::layout::LayoutBodyKey::new(document, url, &options, pyro_dom::layout::SubresourceKind::Font)
+}
+
 #[cfg(test)]
 mod tests {
     //! pyro-dom reads hot computed values typed (`StyleEngine::computed`) and
@@ -1727,6 +1743,55 @@ mod tests {
         assert_eq!(sync_both(), [(id(&one), "http://one.test/a.png".to_owned())]);
         two.arrived();
         assert_eq!(sync_both(), [(id(&two), "http://two.test/b.png".to_owned())]);
+    }
+
+    /// Two `@font-face` rules naming one URL with other `integrity()` or `cross-origin()` are two
+    /// requests with their own outcomes: `FontFace.status` and canvas text read the request of the
+    /// face asked about, never the plainest of the URL (the integrity-checked face failed where
+    /// the plain one loaded: Chrome says `error` for it, and draws it with the fallback).
+    #[test]
+    fn fonts_of_one_url_are_looked_up_by_their_own_request() {
+        use pyro_dom::geometry::FontLoad;
+        use pyro_dom::layout::{LayoutBody, LayoutBodyKey, SubresourceBodies, SubresourceKind, SubresourceLoader, SubresourceOptions};
+        use std::sync::Arc;
+
+        struct Network(Arc<SubresourceBodies>);
+        impl SubresourceLoader for Network {
+            fn load(&self, _: &str, _: String, _: SubresourceKind, _: &SubresourceOptions, _: Box<dyn FnOnce(Result<LayoutBody, String>) + Send>) {}
+            fn bodies(&self) -> &Arc<SubresourceBodies> { &self.0 }
+            fn document(&self) -> String { "doc".into() }
+        }
+        let (dom, doc, mut layout) = page("<!doctype html><body></body>");
+        let bodies = Arc::new(SubresourceBodies::default());
+        layout.set_subresource_loader(Arc::new(Network(bodies.clone())));
+        assert!(layout.synced_geometry_source(&dom.borrow()).is_some());
+        let _ = doc;
+        let url = "http://f.test/a.ttf";
+        let key = |crossorigin: Option<&str>, integrity: Option<&str>| {
+            let options = SubresourceOptions {
+                crossorigin: crossorigin.map(str::to_owned),
+                integrity: integrity.map(str::to_owned),
+                ..Default::default()
+            };
+            LayoutBodyKey::new("doc", url, &options, SubresourceKind::Font)
+        };
+        // The plain request loaded; the integrity-checked one failed its check; the credentialed
+        // one is still in flight.
+        let plain = key(None, None);
+        let generation = bodies.start_request(&plain).unwrap();
+        bodies.finish_request(plain, LayoutBody::local(url, b"font bytes".to_vec()), Some(generation));
+        let checked = key(None, Some("sha256-AAAA"));
+        let generation = bodies.start_request(&checked).unwrap();
+        bodies.fail_request(&checked, Some(generation));
+        bodies.start_request(&key(Some("use-credentials"), None)).unwrap();
+        assert_eq!(layout.font_load(url, None, None), Some(FontLoad::Loaded));
+        assert_eq!(layout.font_load(url, None, Some("sha256-AAAA")), Some(FontLoad::Failed));
+        assert_eq!(layout.font_load(url, Some("use-credentials"), None), Some(FontLoad::Loading));
+        assert!(layout.font_bytes(url, None, None).is_some());
+        assert!(layout.font_bytes(url, None, Some("sha256-AAAA")).is_none(), "the failed request has no bytes to draw with");
+        assert!(layout.font_bytes(url, Some("use-credentials"), None).is_none(), "still loading");
+        // A request nobody made is not the plain one's.
+        assert_eq!(layout.font_load(url, Some("anonymous"), None), Some(FontLoad::NotAsked));
     }
 
     #[test]

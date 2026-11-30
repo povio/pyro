@@ -410,6 +410,32 @@ fn field_text(headers: &HeaderMap, name: &str) -> Option<String> {
     (!values.is_empty()).then(|| values.join(", "))
 }
 
+/// The inner-list members of the structured dictionary `text`, each as its items (a token item as
+/// `Some(token)`, any other item as `None`); a member that is not an inner list as `None`. `None`
+/// when `text` is not a dictionary. Integrity Policy's `blocked-destinations`, `sources` and
+/// `endpoints` are read through this.
+pub(crate) fn dictionary_token_lists(text: &str) -> Option<Vec<(String, Option<Vec<Option<String>>>)>> {
+    let members = parse_dictionary(text)?;
+    Some(
+        members
+            .into_iter()
+            .map(|(key, member)| match member {
+                Member::List(items, _) => {
+                    let tokens: Vec<Option<String>> = items
+                        .into_iter()
+                        .map(|item| match item.bare {
+                            Bare::Token(token) => Some(token),
+                            _ => None,
+                        })
+                        .collect();
+                    (key, Some(tokens))
+                }
+                Member::Item(_) => (key, None),
+            })
+            .collect(),
+    )
+}
+
 fn header_dictionary(headers: &HeaderMap, name: &str) -> Option<Vec<(String, Member)>> {
     parse_dictionary(&field_text(headers, name)?)
 }

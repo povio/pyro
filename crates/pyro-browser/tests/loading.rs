@@ -116,6 +116,173 @@ fn import_maps_map_bare_specifiers() {
     assert!(errors[0].contains("Invalid import map"), "{log:?}");
 }
 
+/// Loads `html` at http://site.test/ (served with `csp`, a `Content-Security-Policy` header value, "\n" then a
+/// report-only one) and returns the console lines. These tests need the patched JavaScriptCore (import maps):
+/// without it they FAIL, they never pass silently.
+fn import_map_log(csp: Option<&str>, html: &str) -> Vec<String> {
+    assert_eq!(
+        unsafe { pyro_js::sys::modules::pyro_jsc_import_maps_available() },
+        1,
+        "import map CSP tests need the patched JavaScriptCore"
+    );
+    let mut thread = crate::browser_thread().unwrap();
+    let rec = Rc::new(Recorder::default());
+    thread.browser.set_observer(Some(rec.clone()));
+    thread.browser.set_engine_hooks(Some(rec.clone()));
+    let loader = Rc::new(StaticLoader::default());
+    loader.insert("http://site.test/", "text/html", html, Duration::ZERO);
+    if let Some(csp) = csp {
+        loader.set_csp("http://site.test/", csp);
+    }
+    thread.browser.set_loader(Some(loader.clone()));
+    let page = thread.browser.create_page().unwrap();
+    rec.log.borrow_mut().clear();
+    thread.browser.navigate(page, NavigateOpts::address_bar("http://site.test/")).unwrap();
+    run(&mut thread, &rec);
+    let log = rec.log.borrow().clone();
+    log
+}
+
+/// The reader module of the import map CSP pages: what each name resolves to (`unmapped` for none).
+const IMPORT_MAP_READER: &str = r#"const r = n => { try { return import.meta.resolve(n); } catch (e) { return 'unmapped'; } };"#;
+
+fn import_map_line(log: &[String], what: &str) -> String {
+    log.iter().find(|l| l.starts_with(&format!("{what} "))).cloned().unwrap_or_else(|| panic!("no {what:?} line in {log:?}"))
+}
+
+/// CSP3 "Should element's inline type behavior be blocked": an inline import map is an inline script, so a
+/// policy without its nonce, hash or 'unsafe-inline' keeps it from registering, on every route that registers
+/// one: the parser, a script that inserts it, and `document.write` (WPT import-maps/csp/).
+#[test]
+fn import_maps_obey_the_inline_script_policy() {
+    // A nonce policy: parser maps without or with a wrong nonce are blocked, the right one registers; so
+    // are the inserted ones.
+    let log = import_map_log(
+        Some("script-src 'nonce-abc'"),
+        &format!(
+            r#"<!doctype html><html><head>
+<script type="importmap">{{"imports":{{"blocked":"/blocked.js"}}}}</script>
+<script type="importmap" nonce="wrong">{{"imports":{{"wrong":"/wrong.js"}}}}</script>
+<script type="importmap" nonce="abc">{{"imports":{{"allowed":"/allowed.js"}}}}</script>
+<script type="module" nonce="abc">
+{IMPORT_MAP_READER}
+console.log('parser', r('blocked'), r('wrong'), r('allowed'));
+document.head.append(Object.assign(document.createElement('script'), {{ type: 'importmap', textContent: '{{"imports":{{"i0":"/i0.js"}}}}' }}));
+document.head.append(Object.assign(document.createElement('script'), {{ type: 'importmap', nonce: 'wrong', textContent: '{{"imports":{{"i1":"/i1.js"}}}}' }}));
+document.head.append(Object.assign(document.createElement('script'), {{ type: 'importmap', nonce: 'abc', textContent: '{{"imports":{{"i2":"/i2.js"}}}}' }}));
+console.log('inserted', r('i0'), r('i1'), r('i2'));
+</script></head><body></body></html>"#
+        ),
+    );
+    assert_eq!(import_map_line(&log, "parser"), "parser unmapped unmapped http://site.test/allowed.js");
+    assert_eq!(import_map_line(&log, "inserted"), "inserted unmapped unmapped http://site.test/i2.js");
+
+    // A hash: the map whose text hashes to a listed value registers, another does not.
+    let log = import_map_log(
+        Some("script-src 'nonce-abc' 'sha256-AAGgsh6v5v6K7oCd9Ap1caprKzkuRPwf3zvIN/cbJoA='"),
+        &format!(
+            r#"<!doctype html><html><head>
+<script type="importmap">{{"imports":{{"h":"/h.js"}}}}</script>
+<script type="importmap">{{"imports":{{"w":"/w.js"}}}}</script>
+<script type="module" nonce="abc">{IMPORT_MAP_READER} console.log('hash', r('h'), r('w'));</script></head></html>"#
+        ),
+    );
+    assert_eq!(import_map_line(&log, "hash"), "hash http://site.test/h.js unmapped");
+
+    // 'unsafe-inline' allows every inline import map.
+    let log = import_map_log(
+        Some("script-src 'unsafe-inline'"),
+        &format!(
+            r#"<!doctype html><html><head>
+<script type="importmap">{{"imports":{{"u":"/u.js"}}}}</script>
+<script type="module">{IMPORT_MAP_READER} console.log('inline', r('u'));</script></head></html>"#
+        ),
+    );
+    assert_eq!(import_map_line(&log, "inline"), "inline http://site.test/u.js");
+
+    // 'strict-dynamic': a parser map still needs its nonce; one a script inserted is trusted (Chrome 158).
+    let log = import_map_log(
+        Some("script-src 'strict-dynamic' 'nonce-abc'"),
+        &format!(
+            r#"<!doctype html><html><head>
+<script type="importmap">{{"imports":{{"nonce_less":"/nl.js"}}}}</script>
+<script type="importmap" nonce="abc">{{"imports":{{"nonced":"/n.js"}}}}</script>
+<script type="module" nonce="abc">
+{IMPORT_MAP_READER}
+document.head.append(Object.assign(document.createElement('script'), {{ type: 'importmap', textContent: '{{"imports":{{"ins":"/ins.js"}}}}' }}));
+console.log('dynamic', r('nonce_less'), r('nonced'), r('ins'));
+</script></head></html>"#
+        ),
+    );
+    assert_eq!(import_map_line(&log, "dynamic"), "dynamic unmapped http://site.test/n.js http://site.test/ins.js");
+
+    // A report-only policy never blocks, and it reports: the map is applied AND the violation of the map
+    // itself reached `securitypolicyviolation` (a policy that were ignored altogether reports nothing).
+    let log = import_map_log(
+        Some("\nscript-src 'nonce-abc' 'report-sample'"),
+        &format!(
+            r#"<!doctype html><html><head>
+<script>globalThis.reports = []; document.addEventListener('securitypolicyviolation', e => reports.push(e.disposition + '|' + e.effectiveDirective + '|' + e.sample));</script>
+<script type="importmap">{{"imports":{{"ro":"/ro.js"}}}}</script>
+<script type="module">{IMPORT_MAP_READER}
+await new Promise(resolve => setTimeout(resolve, 50));
+console.log('report', r('ro'), reports.some(x => x.startsWith('report|script-src-elem|') && x.includes('"ro"')));</script></head></html>"#
+        ),
+    );
+    assert_eq!(import_map_line(&log, "report"), "report http://site.test/ro.js true");
+
+    // document.write: a written map without the nonce is blocked, one with it registers.
+    let log = import_map_log(
+        Some("script-src 'nonce-abc'"),
+        &format!(
+            r#"<!doctype html><html><head>
+<script nonce="abc">document.write('<script type="importmap">{{"imports":{{"wn":"/wn.js"}}}}<\/script><script type="importmap" nonce="abc">{{"imports":{{"wy":"/wy.js"}}}}<\/script>');</script>
+<script type="module" nonce="abc">{IMPORT_MAP_READER} console.log('written', r('wn'), r('wy'));</script></head></html>"#
+        ),
+    );
+    assert_eq!(import_map_line(&log, "written"), "written unmapped http://site.test/wy.js");
+}
+
+const EXTERNAL_IMPORT_MAP_PAGE: &str = r#"<!doctype html><html><head>
+<script>globalThis.seen = [];</script>
+<script type="importmap" src="/map.json" onload="seen.push('markup load')" onerror="seen.push('markup error')"></script>
+<script>
+const a = document.createElement('script');
+a.type = 'importmap'; a.src = '/map.json';
+a.onload = () => seen.push('inserted load'); a.onerror = () => seen.push('inserted error');
+document.head.append(a);
+const b = document.createElement('script');
+b.src = '/map.json'; b.type = 'importmap';
+b.onload = () => seen.push('inserted2 load'); b.onerror = () => seen.push('inserted2 error');
+document.head.append(b);
+</script>
+</head><body></body></html>"#;
+
+/// HTML "prepare the script element": an import map with a `src` fires `error` at the element (in markup, and
+/// inserted with either attribute order) and registers nothing (WPT import-maps/external-import-map-errors.html).
+#[test]
+fn an_external_import_map_fires_error() {
+    let mut thread = crate::browser_thread().unwrap();
+    let rec = Rc::new(Recorder::default());
+    thread.browser.set_observer(Some(rec.clone()));
+    thread.browser.set_engine_hooks(Some(rec.clone()));
+    let loader = Rc::new(StaticLoader::default());
+    loader.insert("http://site.test/", "text/html", EXTERNAL_IMPORT_MAP_PAGE, Duration::ZERO);
+    loader.insert("http://site.test/map.json", "application/json", "{\"imports\":{\"a\":\"/a.js\"}}", Duration::ZERO);
+    thread.browser.set_loader(Some(loader.clone()));
+    let page = thread.browser.create_page().unwrap();
+    thread.browser.navigate(page, NavigateOpts::address_bar("http://site.test/")).unwrap();
+    run(&mut thread, &rec);
+    let realm = thread.browser.page(page).unwrap().main_frame.main_realm().unwrap().clone();
+    let scope = realm.scope().unwrap();
+    let mut seen: Vec<String> =
+        scope.eval("seen.join('|')", Some("t.js"), 1).unwrap().to_string().unwrap().split('|').map(str::to_owned).collect();
+    seen.sort();
+    assert_eq!(seen, ["inserted error", "inserted2 error", "markup error"]);
+    // Nothing was fetched: the map is never requested.
+    assert!(!loader.log.borrow().iter().any(|l| l.contains("map.json")), "fetched: {:?}", loader.log.borrow());
+}
+
 const INLINE_MODULE_BASE_PAGE: &str = r#"<!doctype html><html><head>
 <base href="/one/#auth">
 <script type="importmap">{"imports":{"x":"/x-top.js"},"scopes":{"/one/#auth":{"x":"/x-frag.js"},"/marked.js#inline-module-authored":{"x":"/x-ext.js"}}}</script>

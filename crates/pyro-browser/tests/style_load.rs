@@ -21,6 +21,9 @@ impl pyro_render::Fetcher for Provided {
     fn fetch_with(&self, url: String, options: &pyro_render::FetchOptions, done: Box<dyn FnOnce(Result<Vec<u8>, String>) + Send>) {
         let layout = pyro_dom::layout::SubresourceOptions {
             referrer: options.referrer.as_ref().map(|u| u.to_string()),
+            // (An imported sheet's request carries its parent's policy, the default for an external
+            // sheet without a `Referrer-Policy`; the renderer asks for it by the whole request.)
+            referrer_policy: options.referrer_policy.clone(),
             ..Default::default()
         };
         let body = self.0.as_ref().and_then(|(b, document)| {
@@ -502,7 +505,7 @@ fn a_redirected_sheets_fonts_resolve_against_its_final_url() {
         .iter()
         .flat_map(|face| face.sources.iter())
         .filter_map(|source| match source {
-            pyro_dom::font_face::FontSource::Url(url, _) => Some(url.clone()),
+            pyro_dom::font_face::FontSource::Url(url, _, _) => Some(url.clone()),
             _ => None,
         })
         .collect();
@@ -717,4 +720,31 @@ fn disabling_many_sheet_generations_keeps_bounded_bookkeeping() {
     assert!(pyro_webapi::css::sheet_flag_count(&page_dom) <= 1, "{}", pyro_webapi::css::sheet_flag_count(&page_dom));
     eval(&thread, page, "s.textContent = 'i { color: rgb(3, 3, 3) }'; ''");
     assert_eq!(eval(&thread, page, "[kept.disabled, s.disabled, getComputedStyle(i).color].join('|')"), "true|false|rgb(3, 3, 3)");
+}
+
+/// An `xml-stylesheet` instruction a script inserts into the document loads its sheet (Chrome does,
+/// HTML's parser making a comment of one), but only in the document of a browsing context: one in a
+/// `createHTMLDocument()` or `DOMParser` document, in `<template>` contents or parsed from
+/// `innerHTML` (a comment) makes no request.
+#[test]
+fn an_xml_stylesheet_instruction_loads_only_in_the_browsing_contexts_document() {
+    let (mut thread, page, loader) = setup(
+        "<body><script>\
+         const pi = (doc, name) => doc.insertBefore(doc.createProcessingInstruction('xml-stylesheet', 'href=\"http://site.test/' + name + '.css\"'), doc.firstChild);\
+         pi(document, 'main');\
+         pi(document.implementation.createHTMLDocument(''), 'created');\
+         pi(new DOMParser().parseFromString('<p>x</p>', 'text/html'), 'parsed');\
+         pi(document.createElement('template').content.ownerDocument, 'template');\
+         document.body.innerHTML = '<?xml-stylesheet href=\"http://site.test/inner.css\"?>';\
+         </script>",
+    );
+    for name in ["main", "created", "parsed", "template", "inner"] {
+        loader.insert(&format!("http://site.test/{name}.css"), "text/css", "p { color: green }", Duration::ZERO);
+    }
+    thread.browser.navigate(page, NavigateOpts::address_bar("http://site.test/")).unwrap();
+    settle(&mut thread);
+    assert!(loader.referer_of("http://site.test/main.css").is_some(), "the document's own instruction loads");
+    for name in ["created", "parsed", "template", "inner"] {
+        assert_eq!(loader.referer_of(&format!("http://site.test/{name}.css")), None, "{name}: no request");
+    }
 }

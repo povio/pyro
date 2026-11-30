@@ -597,6 +597,7 @@ pub(crate) fn vertical_align(style: &stylo::ComputedValues) -> parley::VerticalA
         stylo::AlignmentBaseline::VerticalAlignTextTop => parley::AlignmentBaseline::TextTop,
         stylo::AlignmentBaseline::VerticalAlignTextBottom => parley::AlignmentBaseline::TextBottom,
         stylo::AlignmentBaseline::VerticalAlignMiddle => parley::AlignmentBaseline::Middle,
+        stylo::AlignmentBaseline::WebkitBaselineMiddle => parley::AlignmentBaseline::BaselineMiddle,
         stylo::AlignmentBaseline::TextTop => parley::AlignmentBaseline::TextOver,
         stylo::AlignmentBaseline::TextBottom => parley::AlignmentBaseline::TextUnder,
         stylo::AlignmentBaseline::Middle => parley::AlignmentBaseline::XMiddle,

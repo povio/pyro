@@ -1844,7 +1844,25 @@ pub fn parse_property_declaration_list(
         state: &mut state,
     };
     let mut iter = RuleBodyParser::new(input, &mut parser);
-    while let Some(declaration) = iter.next() {
+    loop {
+        // css-syntax "consume a block's contents": a stray `}` (only a style attribute or a `cssText`
+        // value has one at this level; a nested block ends at its `}`) starts an item that is no
+        // declaration: it is dropped up to and including the next `;`. cssparser's iterator skips
+        // the `}` itself and goes on with the declaration after it.
+        iter.input.skip_whitespace();
+        let start = iter.input.state();
+        if matches!(
+            iter.input.next_including_whitespace_and_comments(),
+            Ok(cssparser::Token::CloseCurlyBracket)
+        ) {
+            let _ = iter.input.parse_until_after(Delimiter::Semicolon, |input| {
+                while input.next().is_ok() {}
+                Ok::<(), cssparser::ParseError<()>>(())
+            });
+            continue;
+        }
+        iter.input.reset(&start);
+        let Some(declaration) = iter.next() else { break };
         match declaration {
             Ok(()) => {},
             Err((error, slice, location)) => {

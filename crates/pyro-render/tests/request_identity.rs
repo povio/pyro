@@ -313,6 +313,195 @@ fn an_external_sheet_at_the_documents_url_is_still_the_referrer() {
     assert_eq!(of("s.png"), None, "a style attribute's plain url() is a default request: {referrers:?}");
 }
 
+/// The requests a style sheet makes other than by a `background-image`: the image of a `content:
+/// url()` and an `@font-face` font have the sheet as their referrer (WPT referrer-policy/
+/// css-integration/{image,font-face}/external-stylesheet); the same `content: url()` of the
+/// document's own CSS and `<body background>` (a presentation attribute, the document's own) leave
+/// the referrer to the document: they are default requests, which a `<body background>` was not
+/// (it had a placeholder `data:` URL as its sheet, which no referrer can come from).
+#[test]
+fn content_images_and_fonts_have_their_sheet_as_referrer_and_the_body_background_the_document() {
+    let recorder = Arc::new(Recorder::default());
+    let fetcher: Arc<dyn Fetcher> = Arc::new(Shared(recorder.clone()));
+    let mut sheets = std::collections::HashMap::new();
+    sheets.insert(
+        "S".to_owned(),
+        "#g::before { content: url(\"http://test/gen.png\") }\
+         @font-face { font-family: F; src: url(\"http://test/f.woff\") }"
+            .to_owned(),
+    );
+    let snapshot = Snapshot {
+        html: "<!doctype html><link rel=stylesheet href='http://sheets.test/dir/s.css' data-pyro-sheet=S>\
+               <style>#i::before { content: url(\"i.png\") }</style>\
+               <body background='http://test/body.png'><div id=g></div><div id=i></div>"
+            .into(),
+        base_url: "http://test/doc.html".into(),
+        sheets,
+        width: 100,
+        height: 50,
+        device_scale_factor: 1.0,
+        ..Default::default()
+    };
+    Renderer::new().render(&snapshot, Area::Viewport, Backend::Cpu, &fetcher).unwrap();
+    let referrers = recorder.2.lock().unwrap().clone();
+    let of = |name: &str| referrers.iter().find(|(url, _)| url.ends_with(name)).map(|(_, r)| r.clone());
+    let sheet = Some(Some("http://sheets.test/dir/s.css".to_owned()));
+    // (A default request reaches the plain `fetch`, which `of` does not see: it must have happened.)
+    let log = recorder.0.lock().unwrap().clone();
+    for name in ["i.png", "body.png"] {
+        assert!(log.iter().any(|(url, how)| url.ends_with(name) && *how == "no-cors"), "{name} was requested: {log:?}");
+    }
+    assert_eq!(of("gen.png"), sheet, "content: url() of an external sheet: the sheet: {referrers:?}");
+    assert_eq!(of("f.woff"), sheet, "@font-face of an external sheet: the sheet: {referrers:?}");
+    assert_eq!(of("i.png"), None, "content: url() of the document's own CSS: a default request: {referrers:?}");
+    assert_eq!(of("body.png"), None, "<body background>: a default request, the document's: {referrers:?}");
+}
+
+/// A style sheet's own policy is its response's `Referrer-Policy`, and without one the default
+/// (strict-origin-when-cross-origin), never the embedding document's (Chrome sends such a sheet's
+/// `url()`s its origin across origins whatever the document's policy says): for its `url()` images,
+/// `content: url()` images and `@font-face` fonts alike, and for the sheets it imports. Inline CSS
+/// has no policy of its own. Two sheets naming one font URL each request it with their own
+/// referrer.
+#[test]
+fn an_external_sheets_requests_have_its_own_policy_or_the_default() {
+    #[derive(Default)]
+    struct Seen(Mutex<Vec<(String, Option<String>, Option<String>)>>);
+    struct Serving(Arc<Seen>);
+    impl Fetcher for Serving {
+        fn fetch(&self, url: String, done: Box<dyn FnOnce(Result<Vec<u8>, String>) + Send>) {
+            self.0 .0.lock().unwrap().push((url, None, None));
+            done(Err("404".into()));
+        }
+        fn fetch_final(&self, url: String, options: &FetchOptions, done: Box<dyn FnOnce(Result<Fetched, String>) + Send>) {
+            self.0 .0.lock().unwrap().push((
+                url.clone(),
+                options.referrer_policy.clone(),
+                options.referrer.as_ref().map(|u| u.to_string()),
+            ));
+            if url.ends_with("/imp.css") {
+                // (No `Referrer-Policy` of its own.)
+                done(Ok(Fetched {
+                    body: b"#m { width: 10px; height: 10px; background-image: url(http://test/m.png) }".to_vec().into(),
+                    url,
+                    opaque: false,
+                    referrer_policy: None,
+                }));
+            } else if url.ends_with("/impc.css") {
+                // (Its own `Referrer-Policy`, which its `url()`s follow; its request followed its parent's.)
+                done(Ok(Fetched {
+                    body: b"#cc { width: 10px; height: 10px; background-image: url(http://test/cc.png) }".to_vec().into(),
+                    url,
+                    opaque: false,
+                    referrer_policy: Some("no-referrer".into()),
+                }));
+            } else {
+                done(Err("404".into()));
+            }
+        }
+    }
+    let mut sheets = std::collections::HashMap::new();
+    sheets.insert(
+        "A".to_owned(),
+        "@import url(http://test/imp.css); #a { width: 10px; height: 10px; background-image: url(http://test/a.png) }\
+         #a::before { content: url(http://test/ac.png) }\
+         @font-face { font-family: F; src: url(http://test/shared.woff) }"
+            .to_owned(),
+    );
+    sheets.insert(
+        "B".to_owned(),
+        "#b { width: 10px; height: 10px; background-image: url(http://test/b.png) }\
+         #b::before { content: url(http://test/bc.png) }\
+         @font-face { font-family: G; src: url(http://test/shared.woff) }"
+            .to_owned(),
+    );
+    // (Its own header, `origin`, and an import.)
+    sheets.insert("C".to_owned(), "@import url(http://test/impc.css); p { color: green }".to_owned());
+    let snapshot = Snapshot {
+        html: "<!doctype html><link rel=stylesheet href='http://sheets.test/a.css' data-pyro-n-sheet=A>\
+               <link rel=stylesheet href='http://other.test/b.css' data-pyro-n-sheet=B data-pyro-n-sheet-referrer-policy='no-referrer'>\
+               <link rel=stylesheet href='http://third.test/c.css' data-pyro-n-sheet=C data-pyro-n-sheet-referrer-policy='origin'>\
+               <style>#i { width: 10px; height: 10px; background-image: url(http://test/i.png) } #i::before { content: url(http://test/ic.png) }</style>\
+               <div id=a></div><div id=b></div><div id=m></div><div id=cc></div><div id=i></div>"
+            .into(),
+        sheets,
+        frames: Arc::new(FrameTableData { nonce: "n".into(), entries: Default::default() }),
+        base_url: "http://test/doc.html".into(),
+        width: 100,
+        height: 50,
+        device_scale_factor: 1.0,
+        ..Default::default()
+    };
+    let seen = Arc::new(Seen::default());
+    let fetcher: Arc<dyn Fetcher> = Arc::new(Serving(seen.clone()));
+    Renderer::new().render(&snapshot, Area::Viewport, Backend::Cpu, &fetcher).unwrap();
+    let seen = seen.0.lock().unwrap().clone();
+    let policy = |name: &str| seen.iter().find(|(url, _, _)| url.ends_with(name)).map(|(_, p, _)| p.clone());
+    let default = Some(Some("strict-origin-when-cross-origin".to_owned()));
+    let none = Some(Some("no-referrer".to_owned()));
+    assert_eq!(policy("/a.png"), default, "background-image of a sheet without a header: {seen:?}");
+    assert_eq!(policy("/ac.png"), default, "content: url() of a sheet without a header: {seen:?}");
+    // (The import REQUEST is the importing sheet's, under its own response policy, else the document's: none named
+    // here. Chrome sends an `@import` of a headerless sheet under the document's policy; the default
+    // is for the sheet's `url()`s only.)
+    assert_eq!(policy("/imp.css"), Some(None), "the import of a sheet without a header: the document's policy: {seen:?}");
+    assert_eq!(policy("/impc.css"), Some(Some("origin".to_owned())), "the import of a sheet with a header: its policy: {seen:?}");
+    assert_eq!(policy("/cc.png"), none, "the url() of that import, which has its own header: {seen:?}");
+    assert_eq!(policy("/m.png"), default, "an imported sheet without a header: {seen:?}");
+    assert_eq!(policy("/b.png"), none, "a sheet with a Referrer-Policy: {seen:?}");
+    assert_eq!(policy("/bc.png"), none, "its content: url(): {seen:?}");
+    // (Inline CSS is a default request: the document's policy and referrer, which no fetch option names.)
+    assert!(!seen.iter().any(|(url, p, _)| (url.ends_with("/i.png") || url.ends_with("/ic.png")) && p.is_some()), "{seen:?}");
+    let mut fonts: Vec<Option<String>> =
+        seen.iter().filter(|(url, _, _)| url.ends_with("/shared.woff")).map(|(_, _, referrer)| referrer.clone()).collect();
+    fonts.sort();
+    assert_eq!(
+        fonts,
+        [Some("http://other.test/b.css".to_owned()), Some("http://sheets.test/a.css".to_owned())],
+        "one font URL named by two sheets: a request for each, from its sheet: {seen:?}"
+    );
+}
+
+/// An image button's image and a video's poster are each requested ONCE, under the element's own
+/// `referrerpolicy` (Chrome: one request, no referrer for `no-referrer`); the document's policy
+/// applies to the same elements without the attribute.
+#[test]
+fn an_image_button_and_a_poster_are_requested_once_under_their_policy() {
+    #[derive(Default)]
+    struct Seen(Mutex<Vec<(String, Option<String>)>>);
+    struct Serving(Arc<Seen>);
+    impl Fetcher for Serving {
+        fn fetch(&self, url: String, done: Box<dyn FnOnce(Result<Vec<u8>, String>) + Send>) {
+            self.0 .0.lock().unwrap().push((url, None));
+            done(Err("404".into()));
+        }
+        fn fetch_with(&self, url: String, options: &FetchOptions, done: Box<dyn FnOnce(Result<Vec<u8>, String>) + Send>) {
+            self.0 .0.lock().unwrap().push((url, options.referrer_policy.clone()));
+            done(Err("404".into()));
+        }
+    }
+    let snapshot = Snapshot {
+        html: "<!doctype html><input type=image src='http://test/button.png' referrerpolicy=no-referrer>\
+               <video poster='http://test/poster.png' referrerpolicy=origin></video>\
+               <input type=image src='http://test/plain-button.png'><video poster='http://test/plain-poster.png'></video>"
+            .into(),
+        base_url: "http://test/doc.html".into(),
+        width: 100,
+        height: 50,
+        device_scale_factor: 1.0,
+        ..Default::default()
+    };
+    let seen = Arc::new(Seen::default());
+    let fetcher: Arc<dyn Fetcher> = Arc::new(Serving(seen.clone()));
+    Renderer::new().render(&snapshot, Area::Viewport, Backend::Cpu, &fetcher).unwrap();
+    let seen = seen.0.lock().unwrap().clone();
+    let of = |name: &str| seen.iter().filter(|(url, _)| url.ends_with(name)).map(|(_, p)| p.clone()).collect::<Vec<_>>();
+    assert_eq!(of("/button.png"), [Some("no-referrer".to_owned())], "one request: {seen:?}");
+    assert_eq!(of("/poster.png"), [Some("origin".to_owned())], "one request: {seen:?}");
+    assert_eq!(of("/plain-button.png"), [None], "the document's policy: {seen:?}");
+    assert_eq!(of("/plain-poster.png"), [None], "the document's policy: {seen:?}");
+}
+
 /// Serves `a.css` as redirected to `http://elsewhere.test/dir/a.css`, whose body imports
 /// `b.css`; records every URL asked for.
 #[derive(Default)]
@@ -491,7 +680,11 @@ fn a_urls_policy_is_its_sheet_objects() {
     assert_eq!(of("/a.png"), Some(Some("origin".to_owned())), "the link's sheet's: {seen:?}");
     assert_eq!(of("/imp.css"), Some(Some("origin".to_owned())), "its import, sent by it: {seen:?}");
     assert_eq!(of("/i.png"), Some(Some("no-referrer".to_owned())), "the imported sheet's own: {seen:?}");
-    assert_eq!(of("/b.png"), Some(None), "a frame's sheet at the same URL has its own (none): {seen:?}");
+    assert_eq!(
+        of("/b.png"),
+        Some(Some("strict-origin-when-cross-origin".to_owned())),
+        "a frame's sheet at the same URL has its own (no header: the default policy, never the document's): {seen:?}"
+    );
 }
 
 /// Two documents at one URL with the same inline sheet share its parsed form (one per thread);

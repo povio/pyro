@@ -485,12 +485,8 @@ fn inner_html_text_path_matches_the_parser_more() {
     let dom: DomRef = Rc::new(RefCell::new(Dom::new()));
     let d = parse_document(&dom, "http://test/", "<!doctype html><body>");
     let mut dom = dom.borrow_mut();
-    let x = pyro_dom::xml::parse_document(
-        &mut dom,
-        "http://test/x.xml",
-        "<root xmlns='http://www.w3.org/1999/xhtml'/>",
-        "application/xml",
-    );
+    // An XML document's setter runs the XML parser, not the HTML one this test compares the text
+    // path with (`xml.rs` tests cover that), so only the HTML document is listed.
     let long = "lorem ipsum ".repeat(20_000);
     let inputs: Vec<&str> =
         vec!["", "plain", "\x0c", "a\x0cb", "\u{1}\u{7f}\u{9f}", "\u{fffe}\u{ffff}", "  \n\t", "]]>", "\u{200b}x", &long];
@@ -498,7 +494,7 @@ fn inner_html_text_path_matches_the_parser_more() {
         "div", "option", "optgroup", "listing", "pre", "my-el", "x-Up", "br", "img", "input", "button", "a", "li", "dd",
         "body", "p", "form", "label", "math", "svg", "object", "ruby", "rt", "image", "menu", "applet", "marquee",
     ];
-    for doc in [d, x] {
+    for doc in [d] {
         for name in contexts {
             for &input in &inputs {
                 let el = dom.create_element_ns(doc, HTML, name).unwrap();

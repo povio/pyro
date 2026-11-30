@@ -96,10 +96,13 @@ fn parse_counters(
 
         let value = match input.try_parse(|input| Integer::parse(context, input)) {
             Ok(start) => {
-                if start.get() == Some(i32::MIN) {
+                if is_reversed && start.get() == Some(i32::MIN) {
                     // The spec says that values must be clamped to the valid range,
                     // and we reserve i32::MIN as an internal magic value.
                     // https://drafts.csswg.org/css-lists/#auto-numbering
+                    // pyro: only for `reversed()`, which has the magic value as its initial
+                    // value; a plain counter keeps -2147483648 (WPT css-counter-styles
+                    // `*-extended-range.optional`, which writes it in every numeral style).
                     Integer::new(i32::MIN + 1)
                 } else {
                     start

@@ -114,6 +114,9 @@ fn xml_document_setter_preserves_inline_template_markers() {
     let mut dom = Dom::new();
     let doc = dom.create_document(DocumentKind::Xml, "about:blank");
     let context = dom.create_element_ns(doc, Some("http://www.w3.org/1999/xhtml"), "div").unwrap();
-    set_inner_html(&mut dom, context, "<p><?marker name='a'></p><template for='a'>xml</template>").unwrap();
+    // The setter of an XML document's element runs the XML parser (HTML "fragment parsing algorithm"):
+    // `<?marker name='a'>` is not well-formed there, a processing instruction needs its `?>`.
+    set_inner_html(&mut dom, context, "<p><?marker name='a'?></p><template for='a'>xml</template>").unwrap();
     assert!(dom.query_selector(context, &parse_selectors("template[for]").unwrap()).unwrap().is_some());
+    assert!(set_inner_html(&mut dom, context, "<p><?marker name='a'></p>").is_err());
 }

@@ -189,12 +189,40 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         Ok(s.undefined())
     })?;
     natives.set_atom("deliverReport", deliver.value())?;
+    // documentURI(fallback) -> the `documentURI` of a violation event: the page's own URL stripped for reports (CSP3
+    // "strip URL for use in reports": no fragment, no credentials), natively, never read back from script; in a worker,
+    // whose URL the module can only read from its global, `fallback` through the same strip.
+    let document_uri = s.function("documentURI", |s, _this, a| {
+        let url = match crate::target::page_of(s) {
+            Ok(page) if !crate::worker_scope::is_worker(s) => page.document_url(),
+            _ => crate::util::dom_string(a.get(0))?,
+        };
+        Ok(s.string(&crate::csp_report::strip_url_for_report(&url)))
+    })?;
+    natives.set_atom("documentURI", document_uri.value())?;
     // eval and Function through hooks made here (patched JSC 0035), and the document's enforcement for them: the
     // verdict is computed natively ([`can_compile`]), the engine calls these functions, no script is involved.
-    let install = s.function("installCompileHooks", |s, _this, _a| {
-        let code_for_eval = s.function("codeForEval", |s, _this, a| {
+    let install = s.function("installCompileHooks", |s, _this, a| {
+        // The realm's own EvalError, taken from the intrinsics captured before page script ran (install.js).
+        let eval_error = a.get(0).as_object().map(|ctor| pyro_js::Persistent::new(s, ctor.value()));
+        let code_for_eval = s.function("codeForEval", move |s, _this, a| {
             Ok(match trusted_text(s, Kind::Script, a.get(0))? {
-                Some(text) => s.string(&text),
+                Some(text) => {
+                    // The engine does not ask `canCompile` for an eval of a TrustedScript (it is trusted), but CSP3
+                    // HostEnsureCanCompileStrings still applies to it: `script-src` without 'unsafe-eval' refuses it
+                    // (reported, located at the caller), unless Trusted Types are enforced and the policy has
+                    // 'trusted-types-eval'. A refusal throws: returning null would make `eval(obj)` return `obj`.
+                    if let Ok(page) = crate::target::page_of(s) {
+                        if !(tt_level(&page) == 2 && crate::csp::trusted_types_eval_allows(&page)) {
+                            let location =
+                                if crate::csp::has_policies(&page) { crate::csp::SourceLocation::running(s) } else { None };
+                            if !crate::csp::eval_allowed_at(&page, &text, location.as_ref()) {
+                                return Err(eval_refused(s, eval_error.as_ref()));
+                            }
+                        }
+                    }
+                    s.string(&text)
+                }
                 None => s.null(),
             })
         })?;
@@ -233,6 +261,16 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     })?;
     natives.set_atom("sourceLocation", location.value())?;
     Ok(natives)
+}
+
+/// The `EvalError` an eval refused by CSP throws: made by the realm's pristine constructor (`eval_error`), a
+/// TypeError if the module was not given one.
+fn eval_refused(s: &Scope<'_>, eval_error: Option<&pyro_js::Persistent>) -> JsError {
+    const MESSAGE: &str = "Refused to evaluate a string as JavaScript because 'unsafe-eval' is not an allowed source of script in the Content Security Policy of this document.";
+    match eval_error.and_then(|ctor| ctor.get(s).as_object()).and_then(|ctor| ctor.construct(&[s.string(MESSAGE)]).ok()) {
+        Some(error) => JsError::thrown(pyro_js::Persistent::new(s, error.value())),
+        None => JsError::Type(MESSAGE.into()),
+    }
 }
 
 /// The eval/Function enforcement the document's policies ask for: Trusted Types' level
@@ -276,6 +314,15 @@ pub fn sync_compile_strings(s: &Scope<'_>, page: &Rc<PageDom>) {
     s.set_trusted_types_enforcement(level as i32);
 }
 
+/// A CSP `<meta>` joined `page`'s document (a post-connection step, before the inserting DOM call
+/// returns): eval and Function follow its policies from now on, in a realm no classic script of
+/// the document runs in next (`win.eval(...)` from another window; [`sync_compile_strings`]).
+pub fn policy_added(page: &Rc<PageDom>) {
+    let Some(realm) = page.main_world_realm() else { return };
+    let Ok(scope) = realm.scope() else { return };
+    sync_compile_strings(&scope, page);
+}
+
 /// HTML "timer initialization steps" for the string handler `handler` of `setTimeout` /
 /// `setInterval` (`sink`: "Window setTimeout", "WorkerGlobalScope setInterval", ...), checked
 /// when the timer is set, as Chrome: Trusted Types first (a TrustedScript, else what the default
@@ -316,7 +363,8 @@ fn directives_of(text: &str) -> Vec<pyro_net::csp::Directive> {
 /// Whether the policy `text` has `require-trusted-types-for 'script'` (the first directive of the name decides, as
 /// CSP parses a policy). No allocation: sinks ask this on every use.
 fn requires_script(text: &str) -> bool {
-    for directive in text.split(';') {
+    // CSP3 2.2.1: a directive with a code point outside the grammar is ignored whole, so the next one of the name counts.
+    for directive in text.split(';').filter(|d| pyro_net::csp::is_valid_directive_text(d)) {
         let mut tokens = directive.split(|c| matches!(c, '\t' | '\n' | '\x0c' | '\r' | ' ')).filter(|t| !t.is_empty());
         let Some(name) = tokens.next() else { continue };
         if name.eq_ignore_ascii_case("require-trusted-types-for") {
@@ -324,6 +372,12 @@ fn requires_script(text: &str) -> bool {
         }
     }
     false
+}
+
+/// Whether `javascript:` + `script` parses as a URL (a string an authority-looking `//host:port`
+/// makes unparsable: `//make:invalid/` has an invalid port; any other string is an opaque path).
+fn parses_as_javascript_url(script: &str) -> bool {
+    url::Url::parse(&format!("javascript:{script}")).is_ok()
 }
 
 /// The script a `javascript:` URL runs (`source`: its percent-decoded script), through the
@@ -335,7 +389,23 @@ pub fn javascript_url_script(s: &Scope<'_>, page: &Rc<PageDom>, source: &str) ->
         return Some(source.to_owned());
     }
     match compliant_string(s, page, Kind::Script, s.string(source), "Location href", false) {
-        Ok(script) => Some(script),
+        Ok(script) => {
+            // Trusted Types "Should navigation request of type be blocked by Trusted Types?" step 7: what the
+            // default policy made must still be a javascript: URL ("javascript:" + the string parses);
+            // else the original script is the sample of a sink violation, and an enforced policy
+            // blocks the navigation without an exception.
+            if script != source && !parses_as_javascript_url(&script) {
+                match sink_violation(s, page, "Location href", source) {
+                    Ok(true) => return None,
+                    Ok(false) => {}
+                    Err(e) => {
+                        s.report_exception(&e);
+                        return None;
+                    }
+                }
+            }
+            Some(script)
+        }
         Err(e) => {
             // A policy that throws reports its exception; a missing one is a violation only.
             if !matches!(e, JsError::Type(_)) {
@@ -800,7 +870,17 @@ fn trusted_types_can_compile(
     }
     let value = call_default_policy(s, page, "createScript", code, "TrustedScript", sink)?;
     if value.is_null() || value.is_undefined() {
-        return Ok(!sink_violation(s, page, sink, code)?);
+        // A Function violation's sample is its source without the synthesized `function anonymous` header
+        // (Chrome: `(a,b\n) {\nbody\n}`); the default policy and the comparison below see all of `code`.
+        let sample = if kind == "Function" {
+            ["async function* anonymous", "async function anonymous", "function* anonymous", "function anonymous"]
+                .iter()
+                .find_map(|header| code.strip_prefix(header))
+                .unwrap_or(code)
+        } else {
+            code
+        };
+        return Ok(!sink_violation(s, page, sink, sample)?);
     }
     Ok(crate::util::dom_string(value)? == code)
 }
@@ -836,6 +916,9 @@ mod tests {
         // CSP keeps the first directive of a name: a later one is ignored.
         assert!(!requires_script("require-trusted-types-for 'foo'; require-trusted-types-for 'script'"));
         assert!(!requires_script("require-trusted-types-for"));
+        // A directive with a code point outside the CSP grammar is ignored whole: the next of the name counts.
+        assert!(!requires_script("require-trusted-types-for 'script'\u{a1}"));
+        assert!(requires_script("require-trusted-types-for 'foo'\u{a1}; require-trusted-types-for 'script'"));
         assert!(!requires_script("trusted-types default; script-src 'self'"));
         assert!(!requires_script(""));
     }
@@ -855,5 +938,13 @@ mod tests {
         assert_eq!(clipped("short"), "short");
         // An astral character is two units: twenty of them fill forty.
         assert_eq!(clipped(&"\u{1F600}".repeat(30)).chars().count(), 20);
+    }
+
+    #[test]
+    fn a_default_policy_result_with_an_invalid_authority_is_not_a_javascript_url() {
+        // WPT trusted-types/navigate-to-javascript-url-004's default policy returns this.
+        assert!(!parses_as_javascript_url("//make:invalid/"));
+        assert!(parses_as_javascript_url("executeJavaScript();"));
+        assert!(parses_as_javascript_url("//make/valid"));
     }
 }

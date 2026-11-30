@@ -636,9 +636,14 @@ impl WorkerLoop {
 struct ScopeHooks {
     sched: Scheduler<WorkerLoop>,
     handle: LoopHandle<WorkerLoop>,
+    shared: Arc<Shared>,
 }
 
 impl PageHooks for ScopeHooks {
+    fn worker_closing(&self) -> bool {
+        self.shared.closing.load(Ordering::Acquire)
+    }
+
     fn post_task(&self, task: Box<dyn FnOnce()>) {
         self.sched.post(TaskSource::DomManipulation, move |_| task());
     }
@@ -946,7 +951,7 @@ fn set_up(event_loop: &EventLoop<WorkerLoop>, start: WorkerStart) -> JsResult<(W
     page.set_request_context(crate::RequestContext { frame_id: start.frame_id.clone(), loader_id: None });
     let window = page.create_window_target(document);
     *page.net.borrow_mut() = Some(start.net.clone());
-    page.set_hooks(Some(Rc::new(ScopeHooks { sched: event_loop.scheduler(), handle: event_loop.handle() })));
+    page.set_hooks(Some(Rc::new(ScopeHooks { sched: event_loop.scheduler(), handle: event_loop.handle(), shared: start.shared.clone() })));
     // A synchronous request parks this thread: `terminate()` must still end it.
     let closing = start.shared.clone();
     crate::xhr::set_sync_watch(&page, Box::new(move || closing.closing.load(Ordering::Acquire)));
@@ -2153,8 +2158,9 @@ impl JsClass for WorkerLocation {
         def.getter("hostname", |s, u| Ok(s.string(u.host_str().unwrap_or(""))));
         def.getter("port", |s, u| Ok(s.string(&u.port().map_or(String::new(), |p| p.to_string()))));
         def.getter("pathname", |s, u| Ok(s.string(u.path())));
-        def.getter("search", |s, u| Ok(s.string(&u.query().map_or(String::new(), |q| format!("?{q}")))));
-        def.getter("hash", |s, u| Ok(s.string(&u.fragment().map_or(String::new(), |f| format!("#{f}")))));
+        // URL spec "search"/"hash" getters: a null OR EMPTY query/fragment reads "" (`x.js?` has no `?`).
+        def.getter("search", |s, u| Ok(s.string(&u.query().filter(|q| !q.is_empty()).map_or(String::new(), |q| format!("?{q}")))));
+        def.getter("hash", |s, u| Ok(s.string(&u.fragment().filter(|f| !f.is_empty()).map_or(String::new(), |f| format!("#{f}")))));
     }
 }
 
@@ -2267,6 +2273,7 @@ fn register(engine: &Engine, service: bool, shared_worker: bool) -> pyro_js::Cla
     engine.register::<crate::url_search_params::ParamsIterator>();
     engine.register::<crate::response::Response>();
     engine.register::<crate::response::BodySource>();
+    engine.register::<crate::xhr::XMLHttpRequestEventTarget>();
     engine.register::<crate::xhr::WorkerXMLHttpRequest>();
     engine.register::<crate::xhr::XMLHttpRequestUpload>();
     engine.register::<crate::indexeddb::IdbFactory>();
@@ -2399,6 +2406,8 @@ fn install(s: &Scope<'_>, page: &Rc<PageDom>, global: &str) -> JsResult<()> {
     if secure_worker(s) != Some(true) {
         s.global().delete("StorageBucketManager")?;
         s.global().delete("StorageBucket")?;
+        // `[SecureContext]` Web Crypto: an insecure worker has no `crypto.subtle`, `SubtleCrypto` or `CryptoKey`.
+        crate::secure_context::hide_subtle_crypto(s)?;
     }
     if s.global_data::<DedicatedWorkerGlobalScope>().is_some_and(|g| !g.secure) {
         s.global().delete("VideoDecoder")?;

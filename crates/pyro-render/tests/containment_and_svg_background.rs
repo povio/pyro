@@ -83,6 +83,16 @@ fn style_containment_scopes_counters_and_quotes() {
         "<div>1 1.2</div>",
         "<style>div{counter-increment:n} div::before,div::after{content:counters(n,'.') ' '} div::after{counter-increment:n 2}</style><div></div>",
     );
+    // A size or inline-size query container has style containment (CSS Conditional 5 § 3.1; WPT
+    // css-conditional container-queries `container-type-containment`): a counter changed inside it is
+    // the outer one's no more.
+    for kind in ["inline-size", "size"] {
+        matches(
+            &format!("<style>body{{counter-reset:n}} section{{container-type:{kind}}} b{{counter-increment:n 5}} p::before{{content:counter(n)}}</style><section><b></b></section><p></p>"),
+            "<style>body{counter-reset:n} p::before{content:counter(n)}</style><p></p>",
+            "<style>body{counter-reset:n} b{counter-increment:n 5} p::before{content:counter(n)}</style><section><b></b></section><p></p>",
+        );
+    }
     // quote-scoping-001: the depth inside starts at the outer one, and is restored after.
     matches(
         "<style>div{quotes:'A' 'Z' '1' '9'} div::before,span::before{content:open-quote} div::after{content:close-quote} span{contain:style}</style><div><span></span></div>",

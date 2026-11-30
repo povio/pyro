@@ -1016,6 +1016,42 @@ fn solve_oof_box<Tree: LayoutContainingBlock>(
                 SizingMode::ContentSize,
                 Line::FALSE,
             );
+            // pyro: an `anchor-size()` minimum or maximum of one axis of a replaced box with a natural ratio (an
+            // `<img>`) reaches the other axis through that ratio, so the box scales uniformly instead of being clamped
+            // on one axis alone: the measure above saw the box's own style, where `anchor-size()` resolves to nothing
+            // (CSS 2.1 § 10.4 with the resolved minimum/maximum; Chrome; WPT `anchor-size-replaced-001`). The measured
+            // size is the natural one here: no size was given in either axis.
+            let natural = measured_size.width > 0.0 && measured_size.height > 0.0
+                && is_replaced && aspect_ratio.is_none() && known_dimensions.width.is_none() && known_dimensions.height.is_none();
+            if let (true, Some(([_, min, max], _))) = (natural, sizes) {
+                let ratio = measured_size.width / measured_size.height;
+                let width_to_height = |width: f32| (width - box_sizing_adjustment.width).max(0.0) / ratio + box_sizing_adjustment.height;
+                let height_to_width = |height: f32| (height - box_sizing_adjustment.height).max(0.0) * ratio + box_sizing_adjustment.width;
+                if min.width.is_some() && min.height.is_none() {
+                    if let Some(width) = min_size.width {
+                        let height = width_to_height(width);
+                        min_size.height = Some(min_size.height.map_or(height, |own| own.max(height)));
+                    }
+                }
+                if min.height.is_some() && min.width.is_none() {
+                    if let Some(height) = min_size.height {
+                        let width = height_to_width(height);
+                        min_size.width = Some(min_size.width.map_or(width, |own| own.max(width)));
+                    }
+                }
+                if max.width.is_some() && max.height.is_none() {
+                    if let Some(width) = max_size.width {
+                        let height = width_to_height(width);
+                        max_size.height = Some(max_size.height.map_or(height, |own| own.min(height)));
+                    }
+                }
+                if max.height.is_some() && max.width.is_none() {
+                    if let Some(height) = max_size.height {
+                        let width = height_to_width(height);
+                        max_size.width = Some(max_size.width.map_or(width, |own| own.min(width)));
+                    }
+                }
+            }
             if is_table {
                 // pyro: a table's `height` is a minimum (its rows make it taller; grid.rs lays it out so)
                 Size {

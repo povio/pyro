@@ -5524,7 +5524,7 @@ index 4eccc6c..b7e49a5 100644
  
          gaps
 diff --git a/src/layout/style_metrics.rs b/src/layout/style_metrics.rs
-index 7b7b147..cca543c 100644
+index 7b7b147..10d8e7c 100644
 --- a/src/layout/style_metrics.rs
 +++ b/src/layout/style_metrics.rs
 @@ -56,7 +56,7 @@ use fontique::{Query, QueryFamily};
@@ -5930,7 +5930,7 @@ index 7b7b147..cca543c 100644
          }
      }
  }
-@@ -277,16 +521,49 @@ pub(crate) fn shift_from_parent(
+@@ -277,16 +521,50 @@ pub(crate) fn shift_from_parent(
      align: VerticalAlign,
      over: f32,
      under: f32,
@@ -5967,6 +5967,7 @@ index 7b7b147..cca543c 100644
 +        (AlignmentBaseline::TextTop, _) | (AlignmentBaseline::TextOver, None) => parent.ascent - over,
 +        (AlignmentBaseline::TextBottom, _) | (AlignmentBaseline::TextUnder, None) => under - parent.descent,
 +        (AlignmentBaseline::Middle, _) => parent.x_height / 2. - (over - under) / 2.,
++        (AlignmentBaseline::BaselineMiddle, _) => -(over - under) / 2.,
 +        // pyro: the x-middle baseline is halfway between the alphabetic baseline and the
 +        // x-height (the font's `BASE` alphabetic baseline need not be its glyph origin); a box's
 +        // is synthesized at its middle (WPT css-inline `alignment-baseline-horizontal-002/003`).
@@ -5986,7 +5987,7 @@ index 7b7b147..cca543c 100644
          // Constants as used by WebKit and Blink.
          BaselineShift::Sub => -(parent.font_size / 5.),
          BaselineShift::Super => parent.font_size / 3.,
-@@ -321,21 +598,39 @@ pub(crate) fn inline_box_placement(
+@@ -321,21 +599,39 @@ pub(crate) fn inline_box_placement(
      parent_style: u16,
      style_metrics: &[StyleMetrics],
      quantize: bool,
@@ -6030,7 +6031,7 @@ index 7b7b147..cca543c 100644
          },
          ascent,
          descent,
-@@ -366,3 +661,11 @@ fn first_available_font<B: Brush>(
+@@ -366,3 +662,11 @@ fn first_available_font<B: Brush>(
          synthesis: font.synthesis,
      })
  }
@@ -7850,7 +7851,7 @@ index 0000000..b316951
 +    }
 +}
 diff --git a/src/style/mod.rs b/src/style/mod.rs
-index d9977df..a8c5c9a 100644
+index d9977df..2d91d4b 100644
 --- a/src/style/mod.rs
 +++ b/src/style/mod.rs
 @@ -43,6 +43,157 @@ pub enum WhiteSpaceCollapse {
@@ -8062,7 +8063,7 @@ index d9977df..a8c5c9a 100644
  /// Which reference of a span (or [`InlineBox`]) is aligned with the same reference of its
  /// *parent* span (the enclosing style span, or the root style for top-level content). Mirrors the
  /// CSS `alignment-baseline` property.
-@@ -123,6 +296,39 @@ pub enum AlignmentBaseline {
+@@ -123,6 +296,42 @@ pub enum AlignmentBaseline {
      /// Align the vertical midpoint of the box with the parent span's baseline plus half the
      /// x-height of the parent.
      Middle,
@@ -8085,6 +8086,9 @@ index d9977df..a8c5c9a 100644
 +    Mathematical,
 +    /// pyro: css-inline-3 `alignment-baseline: hanging`.
 +    Hanging,
++    /// pyro: the deprecated `align=middle` of an image (Blink's `-webkit-baseline-middle`): the
++    /// vertical midpoint of the box on the parent's baseline (no x-height as [`Self::Middle`] has).
++    BaselineMiddle,
 +}
 +
 +/// pyro: CSS `font-variant-emoji`.
@@ -8102,7 +8106,7 @@ index d9977df..a8c5c9a 100644
  }
  
  /// A shift applied to a span (or [`InlineBox`]) after [`AlignmentBaseline`] alignment. Mirrors
-@@ -138,6 +344,10 @@ pub enum AlignmentBaseline {
+@@ -138,6 +347,10 @@ pub enum AlignmentBaseline {
  pub enum BaselineShift {
      /// Raise the box by the given distance (in layout units). Negative values lower it.
      Length(f32),
@@ -8113,7 +8117,7 @@ index d9977df..a8c5c9a 100644
      /// Lower the box to the proper position for subscripts of the parent span.
      Sub,
      /// Raise the box to the proper position for superscripts of the parent span.
-@@ -206,7 +416,8 @@ impl VerticalAlign {
+@@ -206,7 +419,8 @@ impl VerticalAlign {
      pub(crate) fn nearly_eq(self, other: Self) -> bool {
          self.alignment == other.alignment
              && match (self.shift, other.shift) {
@@ -8123,7 +8127,7 @@ index d9977df..a8c5c9a 100644
                  (a, b) => a == b,
              }
      }
-@@ -217,6 +428,10 @@ impl VerticalAlign {
+@@ -217,6 +431,10 @@ impl VerticalAlign {
                  shift: BaselineShift::Length(value * scale),
                  ..self
              },
@@ -8134,7 +8138,7 @@ index d9977df..a8c5c9a 100644
              _ => self,
          }
      }
-@@ -277,6 +492,43 @@ pub enum StyleProperty<'a, B: Brush> {
+@@ -277,6 +495,43 @@ pub enum StyleProperty<'a, B: Brush> {
      TextWrapMode(TextWrapMode),
      /// Whitespace collapsing and hanging behavior.
      WhiteSpaceCollapse(WhiteSpaceCollapse),
@@ -8178,7 +8182,7 @@ index d9977df..a8c5c9a 100644
  }
  
  /// Unresolved styles.
-@@ -334,6 +586,110 @@ pub struct TextStyle<'family, 'settings, B: Brush> {
+@@ -334,6 +589,110 @@ pub struct TextStyle<'family, 'settings, B: Brush> {
      pub text_wrap_mode: TextWrapMode,
      /// Whitespace collapsing and hanging behavior.
      pub white_space_collapse: WhiteSpaceCollapse,
@@ -8289,7 +8293,7 @@ index d9977df..a8c5c9a 100644
  }
  
  impl<B: Brush> Default for TextStyle<'static, 'static, B> {
-@@ -365,6 +721,26 @@ impl<B: Brush> Default for TextStyle<'static, 'static, B> {
+@@ -365,6 +724,26 @@ impl<B: Brush> Default for TextStyle<'static, 'static, B> {
              overflow_wrap: OverflowWrap::default(),
              text_wrap_mode: TextWrapMode::default(),
              white_space_collapse: WhiteSpaceCollapse::default(),

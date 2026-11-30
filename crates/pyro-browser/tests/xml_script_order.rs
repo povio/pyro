@@ -40,12 +40,20 @@ impl EngineHooks for Recorder {
 /// `load` handler), and returns what the console and uncaught exceptions
 /// logged, in order.
 fn load(mime: &str, page: &str, files: &[(&str, &str, &str, u64)]) -> Vec<String> {
+    load_with(mime, None, page, files)
+}
+
+/// [`load`] with a `Content-Security-Policy` header on the page.
+fn load_with(mime: &str, csp: Option<&str>, page: &str, files: &[(&str, &str, &str, u64)]) -> Vec<String> {
     let mut thread = crate::browser_thread().unwrap();
     let rec = Rc::new(Recorder::default());
     thread.browser.set_observer(Some(rec.clone()));
     thread.browser.set_engine_hooks(Some(rec.clone()));
     let loader = Rc::new(StaticLoader::default());
     loader.insert("http://site.test/", mime, page, Duration::ZERO);
+    if let Some(csp) = csp {
+        loader.set_csp("http://site.test/", csp);
+    }
     for (path, mime, body, delay) in files {
         loader.insert(&format!("http://site.test{path}"), mime, body, Duration::from_millis(*delay));
     }
@@ -191,4 +199,27 @@ fn a_malformed_document_runs_no_script() {
     assert_eq!(r, pyro_runtime::RunOutcome::Done, "log: {:?}", rec.log.borrow());
     thread.run_until_idle(Some(Instant::now() + Duration::from_millis(300)));
     assert_eq!(*rec.log.borrow(), ["event:load"]);
+}
+
+/// An `<?xml-stylesheet?>` sheet is a style sheet request like a link's: CSP `style-src-elem`
+/// stops it (its `.sheet` stays null, nothing applies), and without the policy it applies.
+#[test]
+fn an_xml_stylesheet_instruction_obeys_style_src_elem() {
+    const XML_PAGE: &str = r#"<?xml-stylesheet href="/s.css"?><html xmlns="http://www.w3.org/1999/xhtml"><head><title>t</title></head><body>
+<script>
+window.onload = () => {
+  note('sheet: ' + (document.firstChild.sheet ? 'yes' : 'no') + ' z: ' + getComputedStyle(document.documentElement).zIndex);
+  note('main-load');
+};
+</script>
+</body></html>"#;
+    let files = [
+        ("/harness.js", JS, "function note(s) { console.log(s); }", 0),
+        ("/s.css", "text/css", "html { position: relative; z-index: 7 }", 0),
+    ];
+    let page = XML_PAGE.replace("<script>", "<script src=\"/harness.js\"/><script>");
+    let allowed = load("application/xhtml+xml", &page, &files);
+    assert_eq!(allowed, ["sheet: yes z: 7", "main-load"]);
+    let blocked = load_with("application/xhtml+xml", Some("style-src-elem 'none'"), &page, &files);
+    assert_eq!(blocked, ["sheet: no z: auto", "main-load"]);
 }
