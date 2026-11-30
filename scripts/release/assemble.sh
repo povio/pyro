@@ -32,6 +32,11 @@ fail() {
 [[ -f "$client" ]] || fail "missing $client"
 [[ -f "$out/$source_asset" ]] || fail "missing $out/$source_asset"
 
+# The download manifests (scripts/release/artifact-manifest.sh) verify the inputs; none is release content.
+no_manifest() {
+    [[ -z "$(find "$1" -name MANIFEST.sha256)" ]] || fail "$1 holds a MANIFEST.sha256"
+}
+
 # Architecture, signature, JIT entitlement and dependencies of a binary.
 check_binary() {
     local file="$1" want_arch="$2" dep
@@ -116,6 +121,7 @@ with open(os.path.join(d, 'BUILD_INFO.json'), 'w') as f:
     json.dump(info, f, indent=2, sort_keys=True)
     f.write('\n')
 EOF
+    no_manifest "$dir"
     (cd "$out" && COPYFILE_DISABLE=1 tar czf "$base.tar.gz" "$base")
     echo "$out/$base.tar.gz"
 done
@@ -138,6 +144,7 @@ for arch in x64 arm64; do
     rm -rf "${dir:?}"
     mkdir -p "$dir/pyro-client" "$dir/third-party/JavaScriptCore" "$dir/third-party/ICU"
     cp -R "$in/$platform/." "$dir/"
+    rm -f "$dir/MANIFEST.sha256"
     chmod +x "$dir/pyro" "$dir/pyro-snapshot-compare"
     if [[ -f "$dir/lib/ICU-COPYRIGHT.txt" ]]; then
         mv "$dir/lib/ICU-COPYRIGHT.txt" "$dir/third-party/ICU/COPYRIGHT.txt"
@@ -161,6 +168,7 @@ for arch in x64 arm64; do
         fail "$base mentions a build-machine path"
     fi
     python3 "$root/scripts/release/linux-build-info.py" "$dir" "$platform" "$version" "$commit" "$in" "$client" "$source_asset" "$rev"
+    no_manifest "$dir"
     (cd "$out" && COPYFILE_DISABLE=1 tar czf "$base.tar.gz" "$base")
     echo "$out/$base.tar.gz"
 done

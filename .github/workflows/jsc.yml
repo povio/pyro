@@ -77,6 +77,10 @@ jobs:
           for symbol in _JSPrepareForFork __ZN3JSC3DFG4Plan11notifyReadyEv __ZN3WTF10initializeEv __ZN8Gigacage14ensureGigacageEv; do
             grep -q " T $symbol\$" symbols.txt || { echo "libJavaScriptCore.a does not define $symbol" >&2; exit 1; }
           done
+      - name: Write the artifact manifest
+        env:
+          DIR: ${{ steps.key.outputs.dir }}
+        run: scripts/release/artifact-manifest.sh write "jsc/$DIR"
       - uses: actions/upload-artifact@v4
         with:
           name: patched-jsc

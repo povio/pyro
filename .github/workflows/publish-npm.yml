@@ -51,6 +51,8 @@ jobs:
           echo "layout=$layout" >> "$GITHUB_OUTPUT"
       - name: Update workspace versions in the Rust lockfile
         run: cargo +stable update --workspace
+      - name: Write the artifact manifest
+        run: scripts/release/artifact-manifest.sh write . Cargo.toml Cargo.lock packages/pyro/package.json packages/pyro-platforms/*/package.json
       - uses: actions/upload-artifact@v4
         with:
           name: release-manifests
@@ -59,6 +61,7 @@ jobs:
             Cargo.lock
             packages/pyro/package.json
             packages/pyro-platforms/*/package.json
+            MANIFEST.sha256
           if-no-files-found: error
           retention-days: 7
 
@@ -171,6 +174,10 @@ jobs:
           if-no-files-found: error
           retention-days: 7
       # The GitHub release archive's binaries (the npm package takes only the browser).
+      - name: Write the artifact manifest
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: scripts/release/artifact-manifest.sh write "archive/$ARCH"
       - uses: actions/upload-artifact@v4
         with:
           name: archive-${{ matrix.arch }}
@@ -236,6 +243,8 @@ jobs:
           python3 scripts/release/same-code.py target/release/pyro native/darwin-arm64/pyro
           native/darwin-arm64/pyro version | grep -q 'fork: true'
           native/darwin-arm64/pyro eval -e 'console.log("npm-smoke-ok")' | grep -Fx npm-smoke-ok
+      - name: Write the artifact manifest
+        run: scripts/release/artifact-manifest.sh write archive/fork
       - uses: actions/upload-artifact@v4
         with:
           name: archive-fork
@@ -280,6 +289,8 @@ jobs:
         env:
           VERSION: ${{ needs.release.outputs.version }}
         run: scripts/release/jsc-source.sh "$VERSION" "$GITHUB_SHA" jsc-source
+      - name: Write the artifact manifest
+        run: scripts/release/artifact-manifest.sh write jsc-source
       - uses: actions/upload-artifact@v4
         with:
           name: jsc-source
@@ -368,10 +379,15 @@ jobs:
           node --input-type=module -e 'import { Pyro, button, check } from "@povio/pyro"; if (![Pyro, button, check].every(x => typeof x === "function")) process.exit(1);'
           cp "$GITHUB_WORKSPACE/scripts/npm/types.mts" .
           bun "$GITHUB_WORKSPACE/packages/pyro/node_modules/typescript/bin/tsc" types.mts --noEmit --strict --module NodeNext --moduleResolution NodeNext --target ES2022 --lib ES2022,DOM,ESNext.Disposable --typeRoots "$GITHUB_WORKSPACE/packages/pyro/node_modules/@types"
+      - name: Write the artifact manifest
+        working-directory: npm-package
+        run: ../scripts/release/artifact-manifest.sh write . *.tgz
       - uses: actions/upload-artifact@v4
         with:
           name: npm-package
-          path: npm-package/*.tgz
+          path: |
+            npm-package/*.tgz
+            npm-package/MANIFEST.sha256
           if-no-files-found: error
           retention-days: 7
       # platform layout only: the four platform packages, packed, compressed and checked (sizes, tarballs),
@@ -550,6 +566,21 @@ jobs:
         with:
           name: jsc-source
           path: jsc-source
+      # A download that ends early does not fail by itself: check each against the manifest its producing job wrote.
+      # npm-package shares release-in with the others and release-manifests is the checkout: extra files are not checked there.
+      - name: Verify the downloaded artifacts
+        run: |
+          scripts/release/artifact-manifest.sh verify \
+            archive-arm64=release-in/arm64 \
+            archive-x64=release-in/x64 \
+            archive-fork=release-in/fork \
+            archive-linux-x64=release-in/linux-x64 \
+            archive-linux-arm64=release-in/linux-arm64 \
+            patched-jsc=release-in/jsc \
+            jsc-source=jsc-source \
+            --shared \
+            npm-package=release-in \
+            release-manifests=.
       - name: Assemble and check the archives
         run: |
           chmod +x release-in/*/pyro release-in/*/pyro-snapshot-compare
