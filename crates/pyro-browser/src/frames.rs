@@ -1028,15 +1028,28 @@ impl FrameHost {
             origin: None,
         })?;
         shield.set_global_data::<WindowShield>(())?;
-        // The shield lives as long as the proxy that reaches it: it lingers, its global holds the realm's
-        // roots, and the engine disposes it after a collection finds both dead. (First: once the stand-in is
-        // its global's prototype every name is refused, the lingering realm's own bookkeeping included.)
-        if !shield.linger() {
-            return Err(JsError::ContextDestroyed);
-        }
+        // The shield lives as long as the proxy that reaches it: it lingers, and the stand-in in its global's chain
+        // holds the realm's roots (a hidden property of it: not a property of the global, which a holder of the
+        // proxy lists), so the engine disposes it after a collection finds both dead. (The realm lingers before the
+        // stand-in is its global's prototype: from then on every name is refused, the lingering realm's own
+        // bookkeeping included.)
         {
             let scope = shield.scope()?;
             let face = scope.wrap::<CrossWindow>(shield_data(self, child, &kept.key), None)?;
+            if !shield.linger_in(face) {
+                return Err(JsError::ContextDestroyed);
+            }
+            // The shield holds no code of its own: nothing in it compiles a string, whatever page reaches one of its
+            // functions (`Function`, the generator and async constructors, `eval`).
+            // (A JavaScriptCore without the switch, patch 0035, has none to set: the shield is made all the same, as what
+            // keeps a cross-origin holder from the frame's document is the shield, and only this refusal is skipped. It
+            // must never fail the navigation that makes the shield. On such a build a holder can still compile a string
+            // through one of the shield's functions, its own page policy notwithstanding: nothing of another document is
+            // reachable that way, the code sees the shield alone. With the switch, a refusal to set it is an error: the
+            // shield would compile.)
+            if Realm::can_deny_string_compilation() && !shield.deny_string_compilation() {
+                return Err(JsError::Unsupported(&"a shielded WindowProxy (string compilation switch)"));
+            }
             let object_proto = scope
                 .global()
                 .get("Object")?

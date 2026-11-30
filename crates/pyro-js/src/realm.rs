@@ -969,6 +969,37 @@ impl Realm {
         Ok(true)
     }
 
+    /// Whether this JavaScriptCore has the per-global switch for string compilation
+    /// ([`Realm::deny_string_compilation`], patch 0035). Without it nothing can be refused per global.
+    pub fn can_deny_string_compilation() -> bool {
+        let spi = sys::spi::get();
+        spi.set_compile_strings_callbacks.is_some() && spi.set_trusted_types_enforcement.is_some()
+    }
+
+    /// The realm's `eval`, `Function` and the other constructors that compile a string throw an `EvalError`
+    /// whatever any page policy says: the engine's per-global switch for string compilation (patched JSC 0035,
+    /// enforcement on, with a callback that refuses everything), for a realm that holds no code of its own. No
+    /// function is rooted for it, so the realm stays collectable. False without the patch
+    /// ([`Realm::can_deny_string_compilation`]).
+    pub fn deny_string_compilation(&self) -> bool {
+        let spi = sys::spi::get();
+        let (Some(set), Some(enforce)) = (spi.set_compile_strings_callbacks, spi.set_trusted_types_enforcement) else {
+            return false;
+        };
+        let ctx = self.inner.ctx.get();
+        if ctx.is_null() {
+            return false;
+        }
+        // SAFETY: the realm's live global context; both callbacks are plain functions.
+        unsafe {
+            if !set(ctx, Some(code_for_eval_deny), Some(can_compile_strings_deny)) {
+                return false;
+            }
+            enforce(ctx, 2);
+        }
+        true
+    }
+
     /// Whether this JavaScriptCore can chain a global's prototype ([`Realm::set_global_chain`], patch 0041).
     pub fn can_set_global_chain() -> bool {
         sys::spi::get().set_named_properties_chain.is_some()
@@ -1062,6 +1093,18 @@ impl Realm {
     /// or hidden properties in this JavaScriptCore, or a realm already gone):
     /// the caller then disposes it.
     pub fn linger(&self) -> bool {
+        self.linger_holding(None)
+    }
+
+    /// [`Realm::linger`], with the roots kept in a hidden property of `holder` instead of a property of the
+    /// global: for a realm whose global scripts can list the properties of (a shielded window), and so must not
+    /// hold them. `holder` must be an object of a host class (it takes hidden properties) that the global
+    /// reaches (its prototype chain), or the realm would not live as long as it is used. False when it cannot.
+    pub fn linger_in(&self, holder: Object<'_>) -> bool {
+        self.linger_holding(Some(holder.raw))
+    }
+
+    fn linger_holding(&self, holder: Option<sys::JSObjectRef>) -> bool {
         let inner = &self.inner;
         if inner.is_lingering() || inner.engine.is_shut_down() || inner.deferred.borrow().is_some() {
             return false;
@@ -1088,18 +1131,28 @@ impl Realm {
         if array.is_null() {
             return false;
         }
-        // Under a symbol no script has (the global is no host object that
-        // takes hidden properties): non-enumerable, fixed.
         // SAFETY: live context; `target` is its global.
         unsafe {
-            let key = sys::JSValueMakeSymbol(ctx, crate::string::atom_raw("pyro lingering roots"));
-            let attributes = sys::kJSPropertyAttributeReadOnly
-                | sys::kJSPropertyAttributeDontEnum
-                | sys::kJSPropertyAttributeDontDelete;
-            let mut exception = ptr::null();
-            sys::JSObjectSetPropertyForKey(ctx, target, key, array as sys::JSValueRef, attributes, &mut exception);
-            if !exception.is_null() {
-                return false;
+            if let Some(holder) = holder {
+                // A hidden property of the holder (GC-traced; no script can name or list it): the holder is an
+                // object of a host class the global's prototype chain reaches, so the realm lives as long as the
+                // global does and nothing is added to the global's own properties.
+                let set = spi.set_private_property;
+                if !set.is_some_and(|set| set(ctx, holder, crate::string::atom_raw("pyro lingering roots"), array as sys::JSValueRef)) {
+                    return false;
+                }
+            } else {
+                // Under a symbol no script has (the global is no host object that takes hidden properties):
+                // non-enumerable, fixed; listed by `getOwnPropertySymbols` of whoever holds the global.
+                let key = sys::JSValueMakeSymbol(ctx, crate::string::atom_raw("pyro lingering roots"));
+                let attributes = sys::kJSPropertyAttributeReadOnly
+                    | sys::kJSPropertyAttributeDontEnum
+                    | sys::kJSPropertyAttributeDontDelete;
+                let mut exception = ptr::null();
+                sys::JSObjectSetPropertyForKey(ctx, target, key, array as sys::JSValueRef, attributes, &mut exception);
+                if !exception.is_null() {
+                    return false;
+                }
             }
         }
         inner.for_each_root(&mut |p| p.unroot());
@@ -1376,6 +1429,25 @@ unsafe extern "C" fn code_for_eval_hook(
         }
         sys::JSValueToStringCopy(ctx, r, exception)
     }
+}
+
+unsafe extern "C" fn code_for_eval_deny(
+    _ctx: sys::JSContextRef,
+    _value: sys::JSObjectRef,
+    _exception: *mut sys::JSValueRef,
+) -> sys::JSStringRef {
+    std::ptr::null_mut()
+}
+
+unsafe extern "C" fn can_compile_strings_deny(
+    _ctx: sys::JSContextRef,
+    _compilation_type: std::os::raw::c_int,
+    _code: sys::JSStringRef,
+    _argument_count: usize,
+    _arguments: *const sys::JSValueRef,
+    _exception: *mut sys::JSValueRef,
+) -> bool {
+    false
 }
 
 unsafe extern "C" fn can_compile_strings_hook(
