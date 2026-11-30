@@ -782,6 +782,44 @@ fn review_the_spans_of_one_long_paragraph_are_indexed_once_per_layout() {
 }
 
 #[test]
+fn review_the_boxes_of_inline_elements_nested_deep_are_found_by_index_not_by_walking_the_root() {
+    // Count work, not time: measuring each of 400 inline elements nested in one another walked all
+    // of the root's fragments, and climbed each fragment's ancestors, for every element asked (and
+    // each is asked a few times a frame): the work grew with the cube of the depth. The root is
+    // walked for the first element asked about, and indexed for the next ones, once per layout.
+    let mut t = crate::browser_thread().unwrap();
+    let id = t.browser.create_page().unwrap();
+    let root = t.browser.page(id).unwrap().main_frame.main_realm().unwrap().clone();
+    let page_dom = t.browser.page(id).unwrap().main_frame.page_dom.clone().unwrap();
+    let (walks_before, built_before) = (pyro_render::inline_root_walks(), pyro_render::inline_index_builds());
+    eval(
+        &root,
+        "const style = document.head.appendChild(document.createElement('style')); style.textContent = 'span { padding-left: 1px }';
+         let cur = document.body;
+         for (let i = 0; i < 400; i++) cur = cur.appendChild(document.createElement('span'));
+         cur.textContent = 'deep';
+         globalThis.leaf = cur;
+         const a = document.body.appendChild(document.createElement('div')); a.style.cssText = 'width:10px;height:10px';
+         globalThis.frames = (n) => { globalThis.ticks = 0; const tick = () => { a.style.width = (10 + ticks) + 'px'; if (++ticks < n) requestAnimationFrame(tick); }; requestAnimationFrame(tick); };
+         frames(4); 0",
+    );
+    run_until(&mut t, &root, "globalThis.ticks >= 4");
+    t.run_until_idle(Some(Instant::now() + Duration::from_millis(60)));
+    let (frames, _) = pyro_webapi::perf::shift::work(&page_dom);
+    assert!(frames > 0, "the module walked {frames} times");
+    let walks = pyro_render::inline_root_walks() - walks_before;
+    let built = pyro_render::inline_index_builds() - built_before;
+    // (The elements' own boxes were measured, and not by a walk each: 400 elements, a few asks
+    // each, in `frames` frames; before the change this was over 1,000 walks per frame.)
+    assert!(walks > 0, "the root was walked {walks} times");
+    assert!(walks <= 8 * frames.max(1) + 8, "{walks} walks of the inline root in {frames} frames of 400 nested elements");
+    assert!(built > 0, "no inline root was indexed");
+    // The box of the innermost element is where the text is: one `padding-left` per level above it.
+    let x: f64 = eval(&root, "leaf.getBoundingClientRect().x").parse().unwrap();
+    assert_eq!(x, 407.0, "the innermost element starts after 399 left paddings and the body margin");
+}
+
+#[test]
 fn review_an_iframe_candidate_under_display_none_does_not_transition() {
     let (mut t, root) = transition_page(TRANSITION_CSS);
     eval(
