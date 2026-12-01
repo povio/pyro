@@ -2807,7 +2807,75 @@
         }
         return values;
       },
-      active() { for (const object of objects.values()) { const state = playStateOf(animations.get(object)); if (state !== 'finished' && state !== 'idle') return true; } return false; },
+      scripted() {
+        const out = [];
+        const list = [];
+        for (const o of live) {
+          const a = animations.get(o);
+          if (!a || a.viewRun || !a.effect || a.effect.target !== target) continue;
+          const pseudo = a.effect.pseudo;
+          if (typeof pseudo !== 'string' || !pseudo.startsWith('::view-transition')) continue;
+          if (playStateOf(a) === 'idle') continue;
+          list.push(a);
+        }
+        list.sort((x, y) => x.seq - y.seq);
+        for (const a of list) {
+          let progress = computedTimingOf(a.effect).directed;
+          if (progress === undefined && a.pending === 'play') {
+            const t = timingOn(a.effect);
+            if (t.delay <= 0 || t.fill === 'backwards' || t.fill === 'both') progress = 0;
+          }
+          if (progress === undefined) continue;
+          const frames = a.effect.object ? a.effect.object.getKeyframes() : [];
+          if (!frames || frames.length === 0) continue;
+          const props = new Set();
+          for (const f of frames) {
+            for (const k of Object.keys(f)) {
+              if (k !== 'offset' && k !== 'computedOffset' && k !== 'easing' && k !== 'composite') props.add(k);
+            }
+          }
+          let css = '';
+          for (const prop of props) {
+            const keyframes = frames.filter(f => f[prop] !== undefined);
+            if (keyframes.length === 0) continue;
+            let lo = keyframes[0], hi = keyframes[keyframes.length - 1];
+            for (let i = 0; i < keyframes.length; i++) {
+              const off = keyframes[i].computedOffset;
+              if (off <= progress) lo = keyframes[i];
+              if (off >= progress) { hi = keyframes[i]; break; }
+            }
+            const cssProp = prop.startsWith('--') ? prop : prop.replace(/[A-Z]/g, m => '-' + m.toLowerCase());
+            let val = lo[prop];
+            if (lo !== hi && hi.computedOffset > lo.computedOffset) {
+              const t = (progress - lo.computedOffset) / (hi.computedOffset - lo.computedOffset);
+              const n0 = Number(lo[prop]), n1 = Number(hi[prop]);
+              if (cssProp === 'opacity' && Number.isFinite(n0) && Number.isFinite(n1)) {
+                val = String(n0 + (n1 - n0) * t);
+              } else if (t >= 0.5) {
+                val = hi[prop];
+              }
+            }
+            css += `${cssProp}:${val};`;
+          }
+          if (css) out.push(a.effect.pseudo, css);
+        }
+        return out;
+      },
+      active() {
+        for (const object of objects.values()) {
+          const state = playStateOf(animations.get(object));
+          if (state !== 'finished' && state !== 'idle') return true;
+        }
+        for (const o of live) {
+          const a = animations.get(o);
+          if (!a || a.viewRun || !a.effect || a.effect.target !== target) continue;
+          const pseudo = a.effect.pseudo;
+          if (typeof pseudo !== 'string' || !pseudo.startsWith('::view-transition')) continue;
+          const state = playStateOf(a);
+          if (state !== 'finished' && state !== 'idle') return true;
+        }
+        return false;
+      },
       release() {
         for (const object of objects.values()) cancelRun(animations.get(object));
         objects.clear();

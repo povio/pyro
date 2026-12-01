@@ -208,6 +208,9 @@ bitflags! {
         /// pyro: the node is a MathML box with a layout of its own (a row, scripts, ...) whose
         /// element children are its layout children (`layout::math`). Set by its construction.
         const IS_MATH_BOX = 1 << 43;
+        /// pyro: the node is a live participant of an active view transition (remains grouping
+        /// even if `view-transition-name` is removed during the animation).
+        const IN_VIEW_TRANSITION = 1 << 44;
     }
 }
 
@@ -1074,8 +1077,10 @@ impl Node {
             // `backdrop-filter` and the CSS `clip` of a positioned box group too (css-transforms-2
             // "grouping property values"; WPT css-transforms `preserve-3d-flat-grouping-properties`)
             && s.get_effects().backdrop_filter.0.is_empty()
-            // pyro: `view-transition-name` other than `none` is a grouping property (CSS View Transitions 1 § 3.1).
+            // pyro: `view-transition-name` other than `none`, or an active view transition participant,
+            // is a grouping property (CSS View Transitions 1 § 3.1).
             && &**s.get_view_transition_name().value.as_atom() == "none"
+            && !self.flags.contains(NodeFlags::IN_VIEW_TRANSITION)
             && !(matches!(s.get_box().position, Position::Absolute | Position::Fixed)
                 && matches!(s.get_effects().clip, style::values::generics::ClipRectOrAuto::Rect(_)))
     }
@@ -2746,7 +2751,10 @@ impl Node {
         let position = style.clone_position();
         let has_z_index = !style.clone_z_index().is_auto();
 
-        if style.clone_opacity() != 1.0 || &**style.get_view_transition_name().value.as_atom() != "none" {
+        if style.clone_opacity() != 1.0
+            || &**style.get_view_transition_name().value.as_atom() != "none"
+            || self.flags.contains(NodeFlags::IN_VIEW_TRANSITION)
+        {
             return true;
         }
 

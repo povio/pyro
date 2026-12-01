@@ -107,7 +107,9 @@ impl Resolved {
             }
             if doc.create_transition_tree(origin, &groups).is_none() { return; }
             let images = groups.iter().zip(rasters).flat_map(|(group,(old,new))| [group.old.map(|_|old),group.new.map(|_|new)].into_iter().flatten()).collect();
-            self.installed = doc.set_transition_samples(origin,&frame.samples) && doc.activate_transition_paint(origin,images);
+            self.installed = doc.set_transition_samples(origin, &frame.samples)
+                && doc.set_transition_scripted(origin, &frame.scripted)
+                && doc.activate_transition_paint(origin, images);
             if !self.installed {doc.clear_transition_tree(origin);}
         });
     }

@@ -1922,7 +1922,9 @@ impl Browser {
             return;
         };
         let environment = self.frame_document_encoding(frame);
-        let completion: FetchDone = Box::new(move |_, result| {
+        let req_url = request.url.clone();
+        let loader_id = loader.clone();
+        let completion: FetchDone = Box::new(move |browser, result| {
                 done(result.and_then(|r| {
                     // pyro: a response that fails its integrity check (`integrity()`) is an error.
                     if let Some(message) = loader::integrity_error(&r, integrity.as_deref(), cors, &origin) {
@@ -1932,6 +1934,24 @@ impl Browser {
                         // pyro: the body with its URL after redirects (a sheet resolves its URLs
                         // against it), its tainting and its status, together, after the checks.
                         200..=299 => {
+                            if kind == ResourceKind::Image && r.body.len() <= 64 * 1024 * 1024 {
+                                if browser.doc(frame).is_some_and(|s| s.main_frame.loader_id == loader_id) {
+                                    if let Some(bindings) = browser.page(frame.page).and_then(|p| p.frames.page_dom(frame)) {
+                                        let clean = cors || (!r.opaque && browser.image_origin_clean(frame, &r.url));
+                                        let natural = pyro_dom::image::dimensions(&r.body).map(|(w, h)| (w as f64, h as f64));
+                                        bindings.remember_available_image(
+                                            &req_url,
+                                            0,
+                                            pyro_webapi::AvailableImage {
+                                                request_referrer: None,
+                                                natural,
+                                                reported: None,
+                                                bytes: bindings.retain_image_source(r.body.clone()).map(|bytes| (bytes, clean)),
+                                            },
+                                        );
+                                    }
+                                }
+                            }
                             let (final_url, opaque, status) = (r.url.clone(), loader::is_opaque(&r, cors, &origin), r.status);
                             let referrer_policy = r.referrer_policy.map(|p| p.as_str().to_owned());
                             let bytes = if kind == ResourceKind::Image { r.body } else { std::sync::Arc::new(r.render_body(environment.as_slice())) };

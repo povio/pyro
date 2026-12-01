@@ -796,6 +796,9 @@ pub struct BaseDocument {
     /// transition's old state, by transition root and participant name, for a group whose element is
     /// not in the new state (`view_transition::set_transition_old_styles`).
     pub(crate) transition_group_styles: Option<Box<style::FxHashMap<(NodeId, String), String>>>,
+    /// pyro: the `view-transition-class` list of the elements captured in a transition's old state,
+    /// by transition root and participant name, for an exit group whose element is not in the new state.
+    pub(crate) transition_group_classes: Option<Box<style::FxHashMap<(NodeId, String), Vec<style::Atom>>>>,
     pub transition_paint: Option<Box<crate::view_transition::PaintState>>,
     /// pyro: pre-rendered CSS Painting API (`paint()`) images, keyed by (node id, slot).
     pub paint_worklet_images: style::FxHashMap<(NodeId, PaintWorkletSlot), Arc<crate::node::RasterImageData>>,
@@ -1188,6 +1191,7 @@ impl BaseDocument {
             scroll_pseudo_owners: Default::default(),
             transition_trees: None,
             transition_group_styles: None,
+            transition_group_classes: None,
             transition_paint: None,
             paint_worklet_images: Default::default(),
             scroll_target_groups: Vec::new(),

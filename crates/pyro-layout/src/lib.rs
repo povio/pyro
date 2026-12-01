@@ -1394,6 +1394,10 @@ impl GeometrySource for BlitzGeometry {
         RENDERER.with(|renderer| Some(renderer.try_borrow_mut().ok()?.as_mut()?.set_transition_samples(self.page,root,values))).unwrap_or(false)
     }
 
+    fn set_transition_scripted(&self, root: u64, values: &[(String, String)]) -> bool {
+        RENDERER.with(|renderer| Some(renderer.try_borrow_mut().ok()?.as_mut()?.set_transition_scripted(self.page, root, values))).unwrap_or(false)
+    }
+
     fn transition_animation_styles(&self, root: u64) -> Option<Vec<(usize,String, style::servo_arc::Arc<style::properties::ComputedValues>)>> {
         RENDERER.with(|renderer| renderer.try_borrow().ok()?.as_ref()?.transition_animation_styles(self.page, root))
     }
