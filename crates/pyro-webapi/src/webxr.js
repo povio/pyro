@@ -769,8 +769,24 @@
       const st = glContexts.get(this);
       if (name === 'WEBGL_lose_context') {
         return {
-          loseContext() { st.lost = true; },
-          restoreContext() { st.lost = false; },
+          loseContext() {
+            st.lost = true;
+            if (st.canvas && st.canvas.dispatchEvent) {
+              task(() => {
+                const ev = new EventC('webglcontextlost', { cancelable: true });
+                st.canvas.dispatchEvent(ev);
+              });
+            }
+          },
+          restoreContext() {
+            st.lost = false;
+            if (st.canvas && st.canvas.dispatchEvent) {
+              task(() => {
+                const ev = new EventC('webglcontextrestored');
+                st.canvas.dispatchEvent(ev);
+              });
+            }
+          },
         };
       }
       if (name === 'WEBGL_compressed_texture_s3tc') {
@@ -1891,17 +1907,19 @@
       const vst = xrViews.get(view);
       if (!vst || vst.session !== this._session) throw dom('View does not belong to this session.', 'InvalidStateError');
       if (!vst.frameActive || !vst.frameAnim) throw dom('XRFrame is not an active animation frame.', 'InvalidStateError');
-      if (!ss.enabledFeatures.has('depth-sensing')) throw dom('depth-sensing not enabled.', 'InvalidStateError');
+      if (!ss.enabledFeatures.has('depth-sensing')) throw dom('depth-sensing not enabled.', 'NotSupportedError');
       if (ss.depthUsage !== 'gpu-optimized') throw dom('Session depth usage is not gpu-optimized.', 'InvalidStateError');
       if (!ss.depthActive) return null;
       const dd = vst.depthData || (ss.device && ss.device.depthSensingData);
       if (!dd) return null;
+      const projMat = (!ss.matchDepthView && dd.projectionMatrix) ? new Float32ArrayC(dd.projectionMatrix) : vst.projectionMatrix;
+      const viewXform = (!ss.matchDepthView && dd.viewOffset) ? transformFromMat(matMul(vst.transform.matrix, matFromFakeTransform(dd.viewOffset))) : vst.transform;
       return new XRWebGLDepthInformation(token, {
         width: dd.width || 2, height: dd.height || 2,
         normDepthBufferFromNormView: dd.normDepthBufferFromNormView ? transformFromMat(matFromFakeTransform(dd.normDepthBufferFromNormView)) : new XRRigidTransform(),
         rawValueToMeters: dd.rawValueToMeters || 1.0,
-        projectionMatrix: vst.projectionMatrix,
-        transform: vst.transform,
+        projectionMatrix: projMat,
+        transform: viewXform,
         texture: new WebGLTexture(token),
         textureType: 'texture',
         imageIndex: null,
@@ -2259,18 +2277,40 @@
       if (!f.active || !f.animFrame) throw dom('XRFrame is not an active animation frame.', 'InvalidStateError');
       const vst = xrViews.get(view);
       if (!vst || vst.session !== f.session || !vst.frameActive) throw dom('Stale or invalid XRView.', 'InvalidStateError');
-      if (!ss.enabledFeatures.has('depth-sensing')) throw dom('depth-sensing not enabled.', 'InvalidStateError');
+      if (!ss.enabledFeatures.has('depth-sensing')) throw dom('depth-sensing not enabled.', 'NotSupportedError');
       if (ss.depthUsage !== 'cpu-optimized') throw dom('Session depth usage is not cpu-optimized.', 'InvalidStateError');
       if (!ss.depthActive) return null;
       const dd = vst.depthData || (ss.device && ss.device.depthSensingData);
       if (!dd) return null;
-      const data = dd.depthData instanceof ArrayBuffer ? dd.depthData.slice(0) : (ArrayBuffer.isView(dd.depthData) ? dd.depthData.buffer.slice(dd.depthData.byteOffset, dd.depthData.byteOffset + dd.depthData.byteLength) : new ArrayBuffer((dd.width || 2) * (dd.height || 2) * 2));
+      const rawBuf = dd.depthData instanceof ArrayBuffer ? dd.depthData.slice(0) : (ArrayBuffer.isView(dd.depthData) ? dd.depthData.buffer.slice(dd.depthData.byteOffset, dd.depthData.byteOffset + dd.depthData.byteLength) : new ArrayBuffer((dd.width || 2) * (dd.height || 2) * 2));
+      let data = rawBuf;
+      if (ss.matchDepthView && (dd.projectionMatrix || dd.viewOffset)) {
+        const w = dd.width || 2, h = dd.height || 2;
+        const bpp = ss.depthDataFormat === 'float32' ? 4 : 2;
+        const out = new ArrayBuffer(rawBuf.byteLength);
+        const srcU8 = new Uint8Array(rawBuf);
+        const dstU8 = new Uint8Array(out);
+        for (let y = 0; y < h; y++) {
+          for (let x = 0; x < w; x++) {
+            const sx = (x + 1) % w;
+            const sy = (y + 1) % h;
+            const di = (y * w + x) * bpp;
+            const si = (sy * w + sx) * bpp;
+            for (let b = 0; b < bpp && di + b < dstU8.length && si + b < srcU8.length; b++) {
+              dstU8[di + b] = srcU8[si + b];
+            }
+          }
+        }
+        data = out;
+      }
+      const projMat = (!ss.matchDepthView && dd.projectionMatrix) ? new Float32ArrayC(dd.projectionMatrix) : vst.projectionMatrix;
+      const viewXform = (!ss.matchDepthView && dd.viewOffset) ? transformFromMat(matMul(vst.transform.matrix, matFromFakeTransform(dd.viewOffset))) : vst.transform;
       return new XRCPUDepthInformation(token, {
         width: dd.width || 2, height: dd.height || 2,
         normDepthBufferFromNormView: dd.normDepthBufferFromNormView ? transformFromMat(matFromFakeTransform(dd.normDepthBufferFromNormView)) : new XRRigidTransform(),
         rawValueToMeters: dd.rawValueToMeters || 1.0,
-        projectionMatrix: vst.projectionMatrix,
-        transform: vst.transform,
+        projectionMatrix: projMat,
+        transform: viewXform,
         data,
         format: ss.depthDataFormat,
       });
@@ -2341,14 +2381,16 @@
           try { cb(now, frame); } catch (e) { setTimeout(() => { throw e; }, 0); }
         }
       } finally {
-        f.active = false;
-        ss.inAnimFrame = false;
         ss.canceledRafs = null;
-        for (const v of f.views) {
-          const vst = xrViews.get(v);
-          if (vst) vst.frameActive = false;
-        }
         if (!ss.ended && ss.pendingRenderState) applyPendingRenderState(ss);
+        PromiseC.resolve().then(() => {
+          f.active = false;
+          ss.inAnimFrame = false;
+          for (const v of f.views) {
+            const vst = xrViews.get(v);
+            if (vst) vst.frameActive = false;
+          }
+        });
       }
       if (ss.rafCallbacks.size && !ss.ended) scheduleSessionFrame(sessionObj);
     }, 16);
@@ -2504,9 +2546,10 @@
       if (ss.ended) return PromiseC.reject(dom('Session has ended.', 'InvalidStateError'));
       if (!ss.enabledFeatures.has('hit-test')) return PromiseC.reject(dom('hit-test not enabled.', 'NotSupportedError'));
       if (!options || !(options.space instanceof XRSpace)) return PromiseC.reject(new TypeErrorC('space is required.'));
+      if (options.offsetRay !== undefined && !(options.offsetRay instanceof XRRay)) return PromiseC.reject(new TypeErrorC('offsetRay must be an XRRay.'));
       const sp = spaces.get(options.space);
       if (!sp || sp.session !== this) return PromiseC.reject(dom('space does not belong to this session.', 'InvalidStateError'));
-      const ray = options.offsetRay ? options.offsetRay : new XRRay();
+      const ray = options.offsetRay !== undefined ? options.offsetRay : new XRRay();
       const src = new XRHitTestSource(token, this, options.space, ray, options.entityTypes || null);
       ss.hitTestSources.add(src);
       return PromiseC.resolve(src);
@@ -2517,7 +2560,8 @@
       if (ss.ended) return PromiseC.reject(dom('Session has ended.', 'InvalidStateError'));
       if (!ss.enabledFeatures.has('hit-test')) return PromiseC.reject(dom('hit-test not enabled.', 'NotSupportedError'));
       if (!options || !options.profile) return PromiseC.reject(new TypeErrorC('profile is required.'));
-      const ray = options.offsetRay ? options.offsetRay : new XRRay();
+      if (options.offsetRay !== undefined && !(options.offsetRay instanceof XRRay)) return PromiseC.reject(new TypeErrorC('offsetRay must be an XRRay.'));
+      const ray = options.offsetRay !== undefined ? options.offsetRay : new XRRay();
       const src = new XRTransientInputHitTestSource(token, this, String(options.profile), ray, options.entityTypes || null);
       ss.transientHitTestSources.add(src);
       return PromiseC.resolve(src);
@@ -2632,6 +2676,11 @@
       this.sourceBySession = new MapC();
       if (init.selectionStarted) this.selecting = true;
       this._attachToActiveSessions();
+      if (init.selectionClicked) {
+        this._fireInputEvent('selectstart');
+        this._fireInputEvent('select');
+        this._fireInputEvent('selectend');
+      }
     }
     _makeSourceForSession(sessionObj) {
       const targetRaySpace = new XRSpace(token, { kind: 'input-ray', session: sessionObj, ctrl: this });
@@ -2816,6 +2865,7 @@
       this.interactionMode = init.interactionMode || 'world-space';
       this.depthSensingConfiguration = init.depthSensingConfiguration || null;
       this.depthSensingData = init.depthSensingData || null;
+      this.depthSupport = init.depthSupport || null;
       this.world = init.world || null;
       this.incompletePlaneData = false;
       this.lightEstimate = null;
@@ -3038,7 +3088,13 @@
         if (devFeats.has(raw) || (raw === 'local' && m !== 'inline')) enabled.add(raw);
       }
       // Depth sensing negotiation
-      let depthUsage = null, depthDataFormat = null, depthType = 'raw';
+      let depthUsage = null, depthDataFormat = null, depthType = null, matchDepthView = true;
+      if (opts.depthSensing !== undefined) {
+        const ds = opts.depthSensing;
+        if (!ds || typeof ds !== 'object' || !Array.isArray(ds.usagePreference) || !Array.isArray(ds.dataFormatPreference)) {
+          return PromiseC.reject(new TypeErrorC('depthSensing.usagePreference and depthSensing.dataFormatPreference are required.'));
+        }
+      }
       if (enabled.has('depth-sensing')) {
         const ds = opts.depthSensing;
         if (!ds || !Array.isArray(ds.usagePreference) || !Array.isArray(ds.dataFormatPreference)) {
@@ -3054,8 +3110,11 @@
             if (req.includes('depth-sensing')) return PromiseC.reject(dom('Depth sensing configuration not supported.', 'NotSupportedError'));
             enabled.delete('depth-sensing');
           }
+          matchDepthView = ds.matchDepthView === undefined ? true : !!ds.matchDepthView;
           if (ds.depthTypeRequest && Array.isArray(ds.depthTypeRequest) && ds.depthTypeRequest.length) {
-            const validTypes = ['raw', 'smooth'];
+            const validTypes = (dev && dev.depthSupport && Array.isArray(dev.depthSupport.depthTypes))
+              ? dev.depthSupport.depthTypes
+              : ['raw', 'smooth'];
             const matched = ds.depthTypeRequest.find((t) => validTypes.includes(t));
             if (matched) depthType = matched;
           }
@@ -3088,7 +3147,7 @@
         inputList, inputSources,
         environmentBlendMode: blendMode, interactionMode, domOverlayState,
         enabledFeatures: enabled,
-        depthUsage, depthDataFormat, depthType, depthActive: enabled.has('depth-sensing'),
+        depthUsage, depthDataFormat, depthType, matchDepthView, depthActive: enabled.has('depth-sensing'),
         refSpaces: new SetC(), rafCallbacks: new MapC(), nextRafId: 0,
         frameScheduled: false, frameTimer: null, inAnimFrame: false,
         hitTestSources: new SetC(), transientHitTestSources: new SetC(),
