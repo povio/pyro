@@ -47,6 +47,10 @@ const GLOBALS: &[&str] = &[
     "showOpenFilePicker",
     "showSaveFilePicker",
     "showDirectoryPicker",
+    "Serial",
+    "SerialPort",
+    "HID",
+    "NavigatorManagedData",
     "AudioPlaybackStats",
     "FetchLaterResult",
     "ML",
@@ -71,7 +75,7 @@ const GLOBALS: &[&str] = &[
     "caches",
 ];
 /// `Navigator` members that exist only in a secure context.
-const NAVIGATOR: &[&str] = &["serviceWorker", "locks", "storageBuckets", "mediaDevices", "credentials", "wakeLock", "devicePosture", "getBattery", "ml", "xr", "registerProtocolHandler", "unregisterProtocolHandler", "requestMediaKeySystemAccess", "keyboard", "virtualKeyboard", "deviceMemory", "presentation", "usb", "setAppBadge", "clearAppBadge", "cpuPerformance", "getInstalledRelatedApps"];
+const NAVIGATOR: &[&str] = &["serviceWorker", "locks", "storageBuckets", "mediaDevices", "credentials", "wakeLock", "devicePosture", "getBattery", "ml", "xr", "registerProtocolHandler", "unregisterProtocolHandler", "requestMediaKeySystemAccess", "keyboard", "virtualKeyboard", "deviceMemory", "presentation", "usb", "serial", "hid", "managed", "install", "setAppBadge", "clearAppBadge", "cpuPerformance", "getInstalledRelatedApps"];
 
 /// A secure context (HTML): the document and every ancestor document are potentially trustworthy,
 /// as the embedder reports it (`PageHooks::is_secure_context`); without one, the realm's origin or the

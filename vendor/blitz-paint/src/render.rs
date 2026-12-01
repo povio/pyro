@@ -215,6 +215,10 @@ pub struct BlitzDomPainter<'dom, 'a> {
     /// container, the column's strip range (CSS px), its transform and its clip rectangle (the
     /// container's space, device px) for the boxes a break goes through (`draw_paint_child`).
     pub(crate) column_range: std::cell::Cell<Option<(NodeId, f32, f32, Affine, Rect)>>,
+    /// pyro: deferred post-fragmentation column clip `(container, start, end, unclipped_top)` for
+    /// subtrees containing `position: relative` or CSS `transform` (CSS Break 3 § 5.4: relative
+    /// offsets and transforms apply after fragmentation).
+    pub(crate) post_frag_clip: std::cell::Cell<Option<(NodeId, f32, f32, bool)>>,
     /// pyro: `box-decoration-break: clone` boxes whose cloned fragment background & border were
     /// already painted by `draw_clone_fragment` for the current column, so `draw_paint_child`
     /// does not overwrite them with the uncloned slice.
@@ -398,6 +402,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             column_block_offset: std::cell::Cell::new(0.0),
             column_block_rounding_error: std::cell::Cell::new(0.0),
             column_range: std::cell::Cell::new(None),
+            post_frag_clip: std::cell::Cell::new(None),
             cloned_box_painted: RefCell::new(Vec::new()),
             spanner_row_container: std::cell::Cell::new(None),
             spanner_row_spanner: std::cell::Cell::new(None),
@@ -1493,6 +1498,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             // wherever their containing block puts them (a fixed box under a scroller scrolled out
             // of view; WPT css-position `position-sticky-escape-scroller-002`).
             && !has_clip_escapes(self.dom.as_ref().tree(), node)
+            && self.post_frag_clip.get().is_none()
         {
             return;
         }
@@ -6845,20 +6851,9 @@ impl ElementCx<'_, '_> {
         let vertical = tree[container].vertical_column_fragments().is_some();
         let layout = |id: NodeId| if vertical { tree[id].unrounded_layout() } else { tree[id].final_layout() };
         let size = layout(child_id).size;
-        let mut top = layout(child_id).location.y;
-        let mut at = child.layout_parent.get();
-        let mut steps = 0;
-        while let Some(parent) = at.filter(|&p| p != container) {
-            steps += 1;
-            if steps > 64 {
-                return ColumnShare::Cut;
-            }
-            top += layout(parent).location.y;
-            at = tree[parent].layout_parent.get();
-        }
-        if at.is_none() {
+        let Some(top) = static_top_in_container(tree, container, child_id, vertical) else {
             return ColumnShare::Cut;
-        }
+        };
         // (What overflows it below counts: it goes on in the columns after.)
         let overflow = layout(child_id).scrollable_overflow_rect.bottom().abs();
         // (A nested multi-column container may show content in any later column: its spanners'
@@ -7087,6 +7082,22 @@ impl ElementCx<'_, '_> {
                     // fragment's background and borders, all four, here (under its content).
                     let cloned_mark = self.context.cloned_box_painted.borrow().len();
                     self.draw_clone_fragment(scene, container, child_id, start, end, transform, false);
+                    let vertical = self.context.dom.as_ref().tree()[container].vertical_column_fragments().is_some();
+                    if !vertical && subtree_has_post_frag_offset(self.context.dom.as_ref().tree(), child_id, true) {
+                        let outer_post = self.context.post_frag_clip.replace(Some((
+                            container,
+                            start,
+                            end,
+                            matches!(share, ColumnShare::Inside),
+                        )));
+                        self.context.column_range.set(None);
+                        self.draw_paint_child(scene, child_id, parent_style_transform, clip_rect);
+                        self.context.column_range.set(Some((container, start, end, transform, outer_range)));
+                        self.context.post_frag_clip.set(outer_post);
+                        self.context.cloned_box_painted.borrow_mut().truncate(cloned_mark);
+                        self.draw_clone_fragment(scene, container, child_id, start, end, transform, true);
+                        return;
+                    }
                     let range = match share {
                         ColumnShare::Inside => {
                             let device_axes = Affine::scale(self.scale) * axes;
@@ -7114,6 +7125,44 @@ impl ElementCx<'_, '_> {
                     self.context.cloned_box_painted.borrow_mut().truncate(cloned_mark);
                     // (Repeated borders inside the slice go over its own painting.)
                     self.draw_clone_fragment(scene, container, child_id, start, end, transform, true);
+                    return;
+                }
+            }
+        }
+        if let Some((container, start, end, unclipped_top)) = self.context.post_frag_clip.get()
+            && self.context.column_range.get().is_none()
+        {
+            let tree = self.context.dom.as_ref().tree();
+            if !subtree_has_post_frag_offset(tree, child_id, false) {
+                if let Some(sy) = static_top_in_container(tree, container, child_id, false) {
+                    let y0 = if unclipped_top {
+                        -1e9
+                    } else if start.is_finite() {
+                        (start - sy) as f64 * self.scale
+                    } else {
+                        -1e9
+                    };
+                    let y1 = if end.is_finite() {
+                        (end - sy) as f64 * self.scale
+                    } else {
+                        1e9
+                    };
+                    let child_transform = self.context.node_transform(&tree[child_id], parent_style_transform);
+                    let local_clip = Rect::new(-1e9, y0, 1e9, y1);
+                    let pushed = self.context.layer_manager.maybe_push_layer(
+                        scene,
+                        true,
+                        peniko::BlendMode::default(),
+                        1.0,
+                        child_transform,
+                        &local_clip,
+                        None,
+                        None,
+                    );
+                    self.context.post_frag_clip.set(None);
+                    self.draw_paint_child(scene, child_id, parent_style_transform, clip_rect);
+                    self.context.post_frag_clip.set(Some((container, start, end, unclipped_top)));
+                    self.context.layer_manager.maybe_pop_layer(scene, pushed);
                     return;
                 }
             }
@@ -9198,4 +9247,74 @@ fn has_visible_outline(style: &ComputedValues) -> bool {
         OutlineStyle::Auto => true,
         OutlineStyle::BorderStyle(border) => !border.none_or_hidden() && outline.outline_width.0.to_f64_px() > 0.0,
     }
+}
+
+/// pyro: vertical relative positioning offset of `id` in CSS px (CSS 2.1 § 9.4.3).
+fn relative_offset_y(tree: &blitz_dom::NodeTree, id: NodeId) -> f32 {
+    let node = &tree[id];
+    let Some(style) = node.primary_styles() else { return 0.0 };
+    if style.get_box().position != style::computed_values::position::T::Relative {
+        return 0.0;
+    }
+    let cb_h = node
+        .layout_parent
+        .get()
+        .map_or(0.0, |p| tree[p].final_layout().size.height);
+    let pos = style.get_position();
+    let resolve = |inset: &style::values::computed::Inset| match inset {
+        style::values::computed::Inset::LengthPercentage(v) => Some(v.resolve(CSSPixelLength::new(cb_h)).px()),
+        _ => None,
+    };
+    resolve(&pos.top).or_else(|| resolve(&pos.bottom).map(|b| -b)).unwrap_or(0.0)
+}
+
+/// pyro: whether `id` has a post-fragmentation offset (`position: relative` or CSS `transform`).
+fn node_has_post_frag_offset(tree: &blitz_dom::NodeTree, id: NodeId) -> bool {
+    let node = &tree[id];
+    if node.transform().is_some() {
+        return true;
+    }
+    relative_offset_y(tree, id).abs() > 0.01
+}
+
+/// pyro: whether `root` (if `include_root`) or any paint descendant has a post-fragmentation offset.
+fn subtree_has_post_frag_offset(tree: &blitz_dom::NodeTree, root: NodeId, include_root: bool) -> bool {
+    if include_root && node_has_post_frag_offset(tree, root) {
+        return true;
+    }
+    let mut stack = Vec::new();
+    if let Some(children) = tree[root].paint_children.borrow().as_ref() {
+        stack.extend(children.iter().copied());
+    }
+    let mut visited = 0usize;
+    while let Some(id) = stack.pop() {
+        visited += 1;
+        if visited > 256 {
+            break;
+        }
+        if node_has_post_frag_offset(tree, id) {
+            return true;
+        }
+        if let Some(children) = tree[id].paint_children.borrow().as_ref() {
+            stack.extend(children.iter().copied());
+        }
+    }
+    false
+}
+
+/// pyro: static (pre-relative-offset) block position of `id` relative to `container`.
+fn static_top_in_container(tree: &blitz_dom::NodeTree, container: NodeId, id: NodeId, vertical: bool) -> Option<f32> {
+    let layout = |nid: NodeId| if vertical { tree[nid].unrounded_layout() } else { tree[nid].final_layout() };
+    let mut top = layout(id).location.y - if vertical { 0.0 } else { relative_offset_y(tree, id) };
+    let mut at = tree[id].layout_parent.get();
+    let mut steps = 0;
+    while let Some(parent) = at.filter(|&p| p != container) {
+        steps += 1;
+        if steps > 64 {
+            return None;
+        }
+        top += layout(parent).location.y - if vertical { 0.0 } else { relative_offset_y(tree, parent) };
+        at = tree[parent].layout_parent.get();
+    }
+    at.map(|_| top)
 }

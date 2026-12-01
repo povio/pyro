@@ -182,7 +182,7 @@ impl ElementCx<'_, '_> {
                 if self.join_active(join) {
                     -(gap / 2.0 + crossing_width / 2.0)
                 } else {
-                    0.0
+                    -gap / 2.0
                 }
             }
         }
@@ -331,6 +331,7 @@ impl ElementCx<'_, '_> {
             None
         };
         // css-gaps-1 §3.5 `rule-overlap`: the decorations of one direction are painted above the other's.
+        let is_multicol = !matches!(self.style.clone_display().inside(), DisplayInside::Flex | DisplayInside::Grid);
         let rows_over = column.rule_overlap == RuleOverlap::RowOverColumn;
         for pass in 0..2 {
             let row_pass = (pass == 1) == rows_over;
@@ -365,9 +366,15 @@ impl ElementCx<'_, '_> {
                         if rule_from <= frag_lo + 0.5 {
                             rule_from = rule_from.max(frag_lo);
                             rule_start = None;
+                        } else if !is_multicol && rule_start.is_some_and(|j| rule_from - j.gap <= frag_lo + 0.5) {
+                            rule_from = frag_lo;
+                            rule_start = None;
                         }
                         if rule_to >= frag_hi - 0.5 {
                             rule_to = rule_to.min(frag_hi);
+                            rule_end = None;
+                        } else if !is_multicol && rule_end.is_some_and(|j| rule_to + j.gap >= frag_hi - 0.5) {
+                            rule_to = frag_hi;
                             rule_end = None;
                         }
                     }
