@@ -744,6 +744,7 @@ fn build_inline_layout_with(
     }
     if root_node.data.is_element_with_tag_name(&local_name!("ruby")) {
         annotations.ruby_base_start = Some(builder.text().len());
+        annotations.ruby_base_pending_ws = builder.has_pending_whitespace();
         annotations.ruby = Some(inline_context_root_node_id);
     }
     // The strut goes before the first in-flow inline box: trailing white
@@ -1350,7 +1351,7 @@ fn build_inline_layout_with(
                         } else if annotations.is_ruby_annotation(tag_name) {
                             // pyro: a ruby annotation of the text since its base started, drawn
                             // over that text rather than in the line (`TextAnnotation`).
-                            annotations.annotate_ruby_base(node_id, builder.text().len());
+                            annotations.annotate_ruby_base(node_id, builder.text(), builder.has_pending_whitespace());
                             // pyro: its absolutely positioned descendants (its `::before` and
                             // `::after` too) are no annotation text: they are positioned as out of
                             // flow boxes of this line, at the annotation's place (WPT css-contain
@@ -1441,9 +1442,10 @@ fn build_inline_layout_with(
                                 annotations.enter(node_id, &style);
                             }
                             let is_ruby = *tag_name == local_name!("ruby");
-                            let outer_ruby = (annotations.ruby_base_start, annotations.ruby);
+                            let outer_ruby = (annotations.ruby_base_start, annotations.ruby_base_pending_ws, annotations.ruby);
                             if is_ruby {
                                 annotations.ruby_base_start = Some(builder.text().len());
+                                annotations.ruby_base_pending_ws = builder.has_pending_whitespace();
                                 annotations.ruby = Some(node_id);
                             }
 
@@ -1569,7 +1571,7 @@ fn build_inline_layout_with(
                             }
 
                             if is_ruby {
-                                (annotations.ruby_base_start, annotations.ruby) = outer_ruby;
+                                (annotations.ruby_base_start, annotations.ruby_base_pending_ws, annotations.ruby) = outer_ruby;
                             }
                             // pyro: a span that holds nothing still has its strut in the line (CSS
                             // 2.1 § 10.8: its font and line height count in the line's height).
@@ -1791,6 +1793,9 @@ fn build_inline_layout_with(
 struct FoundAnnotations {
     /// Inside a `<ruby>`: where in the text the base of its next annotation starts.
     ruby_base_start: Option<usize>,
+    /// Whether `builder` had pending collapsible whitespace when `ruby_base_start` was recorded
+    /// (if flushed into the text before the ruby base, that leading space belongs before `<ruby>`).
+    ruby_base_pending_ws: bool,
     /// The innermost `<ruby>` the build is in.
     ruby: Option<NodeId>,
     /// `<rt>`s with the bases they annotate, and elements with `text-emphasis`, in tree order,
@@ -1830,10 +1835,15 @@ impl FoundAnnotations {
         self.ruby_base_start.is_some() && (*tag_name == local_name!("rt") || *tag_name == local_name!("rtc"))
     }
 
-    /// The annotation `node_id` of the text since the base started, up to `end`; the next base
-    /// starts there.
-    fn annotate_ruby_base(&mut self, node_id: NodeId, end: usize) {
-        let start = self.ruby_base_start.replace(end).unwrap_or(end);
+    /// The annotation `node_id` of the text since the base started, up to `text.len()`; the next
+    /// base starts there.
+    fn annotate_ruby_base(&mut self, node_id: NodeId, text: &str, has_pending_ws: bool) {
+        let end = text.len();
+        let mut start = self.ruby_base_start.replace(end).unwrap_or(end);
+        let had_pending = std::mem::replace(&mut self.ruby_base_pending_ws, has_pending_ws);
+        if had_pending && start < end && text.as_bytes()[start] == b' ' {
+            start += 1;
+        }
         let holder = self.ruby.unwrap_or(node_id);
         self.found.push((node_id, TextAnnotationKind::Ruby { base: start..end }, holder));
     }
@@ -1927,7 +1937,7 @@ fn is_fullwidth_opening_punct(ch: char) -> bool {
 
 /// Fullwidth middle dot / colon / semicolon with 0.25em blank space on each side.
 fn is_fullwidth_middle_dot(ch: char) -> bool {
-    matches!(ch, '\u{30FB}' | '\u{FF1A}' | '\u{FF1B}')
+    matches!(ch, '\u{00B7}' | '\u{30FB}' | '\u{FF1A}' | '\u{FF1B}')
 }
 
 /// pyro: computes extra inline-axis start/end space (CSS px) needed for `<ruby>` spans whose
@@ -2004,6 +2014,9 @@ fn ruby_inline_room(
         let ruby_style = nodes[*holder].primary_styles();
         let ruby_align = ruby_style.as_deref().map_or(RubyAlign::SpaceAround, |s| s.get_inherited_text().ruby_align);
         let ruby_overhang = ruby_style.as_deref().map_or(RubyOverhang::Auto, |s| s.get_inherited_text().ruby_overhang);
+        let base_font_size = ruby_style
+            .as_deref()
+            .map_or(0.0, |s| s.get_font().font_size.computed_size().px());
         let rt_font_size = nodes[annotation.node_id]
             .primary_styles()
             .map_or(0.0, |s| s.get_font().font_size.computed_size().px());
@@ -2028,9 +2041,9 @@ fn ruby_inline_room(
                     continue;
                 }
                 if is_fullwidth_closing_punct(ch) {
-                    overhang += *adv * 0.5;
+                    overhang += if base_font_size > 0.0 { (0.5 * base_font_size).min(*adv) } else { *adv * 0.5 };
                 } else if is_fullwidth_middle_dot(ch) {
-                    overhang += *adv * 0.25;
+                    overhang += if base_font_size > 0.0 { (0.25 * base_font_size).min(*adv) } else { *adv * 0.25 };
                 } else if ruby_overhang == RubyOverhang::Auto && !in_any_ruby(range.start) {
                     overhang += (0.5 * rt_font_size).min(*adv);
                 }
@@ -2054,9 +2067,9 @@ fn ruby_inline_room(
                     continue;
                 }
                 if is_fullwidth_opening_punct(ch) {
-                    overhang += *adv * 0.5;
+                    overhang += if base_font_size > 0.0 { (0.5 * base_font_size).min(*adv) } else { *adv * 0.5 };
                 } else if is_fullwidth_middle_dot(ch) {
-                    overhang += *adv * 0.25;
+                    overhang += if base_font_size > 0.0 { (0.25 * base_font_size).min(*adv) } else { *adv * 0.25 };
                 } else if ruby_overhang == RubyOverhang::Auto && !in_any_ruby(range.start) {
                     overhang += (0.5 * rt_font_size).min(*adv);
                 }

@@ -19212,7 +19212,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
              // Bullet glyphs live in the bundled bullet font. The position-outside
              // path already asks for it; without the same span here a marker like
              // disclosure-closed (U+25B8) falls back to the element's own font and
-@@ -76,54 +677,537 @@
+@@ -76,54 +677,538 @@
              Marker::Char(char) => {
                  let mut marker_style = parley_style.clone();
                  marker_style.font_family = BULLET_FONT_FAMILY.into();
@@ -19283,6 +19283,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
 +    }
 +    if root_node.data.is_element_with_tag_name(&local_name!("ruby")) {
 +        annotations.ruby_base_start = Some(builder.text().len());
++        annotations.ruby_base_pending_ws = builder.has_pending_whitespace();
 +        annotations.ruby = Some(inline_context_root_node_id);
 +    }
 +    // The strut goes before the first in-flow inline box: trailing white
@@ -19711,12 +19712,12 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
 +    /// `node_id`'s box) placed them already (`scroll_markers::siblings_of`).
 +    #[allow(clippy::too_many_arguments)]
      fn build_inline_layout_recursive(
-         builder: &mut TreeBuilder<TextBrush>,
-         text_transformer: &mut TextTransformer,
-         nodes: &crate::NodeTree,
++        builder: &mut TreeBuilder<TextBrush>,
++        text_transformer: &mut TextTransformer,
++        nodes: &crate::NodeTree,
 +        container: NodeId,
-         node_id: NodeId,
-         parent_text_transform: &CaseTransform,
++        node_id: NodeId,
++        parent_text_transform: &CaseTransform,
 +        text_nodes: &mut Vec<(NodeId, std::ops::Range<usize>)>,
 +        strut: &mut bool,
 +        first_letter: Option<&FirstLetterSplit>,
@@ -19742,11 +19743,11 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
 +
 +    #[allow(clippy::too_many_arguments)]
 +    fn build_inline_layout_node(
-+        builder: &mut TreeBuilder<TextBrush>,
-+        text_transformer: &mut TextTransformer,
-+        nodes: &crate::NodeTree,
-+        node_id: NodeId,
-+        parent_text_transform: &CaseTransform,
+         builder: &mut TreeBuilder<TextBrush>,
+         text_transformer: &mut TextTransformer,
+         nodes: &crate::NodeTree,
+         node_id: NodeId,
+         parent_text_transform: &CaseTransform,
 +        text_nodes: &mut Vec<(NodeId, std::ops::Range<usize>)>,
 +        strut: &mut bool,
 +        first_letter: Option<&FirstLetterSplit>,
@@ -19756,7 +19757,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
      ) {
          let node = &nodes[node_id];
  
-@@ -143,6 +1227,52 @@
+@@ -143,6 +1228,52 @@
                      }
                  }
  
@@ -19809,7 +19810,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
                  let display = node.display_style().unwrap_or(Display::inline());
                  let position = style
                      .map(|s| s.clone_position())
-@@ -161,41 +1291,44 @@
+@@ -161,41 +1292,44 @@
                          // node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
                      }
                      (DisplayOutside::None, DisplayInside::Contents) => {
@@ -19876,7 +19877,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
                              }
                              builder.push_inline_box(InlineBox {
                                  id: node_id.as_u64(),
-@@ -210,66 +1343,279 @@
+@@ -210,66 +1344,280 @@
                                      .primary_styles()
                                      .map(|s| stylo_to_parley::vertical_align(&s))
                                      .unwrap_or_default(),
@@ -19898,7 +19899,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
 +                        } else if annotations.is_ruby_annotation(tag_name) {
 +                            // pyro: a ruby annotation of the text since its base started, drawn
 +                            // over that text rather than in the line (`TextAnnotation`).
-+                            annotations.annotate_ruby_base(node_id, builder.text().len());
++                            annotations.annotate_ruby_base(node_id, builder.text(), builder.has_pending_whitespace());
 +                            // pyro: its absolutely positioned descendants (its `::before` and
 +                            // `::after` too) are no annotation text: they are positioned as out of
 +                            // flow boxes of this line, at the annotation's place (WPT css-contain
@@ -19990,9 +19991,10 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
 +                                annotations.enter(node_id, &style);
 +                            }
 +                            let is_ruby = *tag_name == local_name!("ruby");
-+                            let outer_ruby = (annotations.ruby_base_start, annotations.ruby);
++                            let outer_ruby = (annotations.ruby_base_start, annotations.ruby_base_pending_ws, annotations.ruby);
 +                            if is_ruby {
 +                                annotations.ruby_base_start = Some(builder.text().len());
++                                annotations.ruby_base_pending_ws = builder.has_pending_whitespace();
 +                                annotations.ruby = Some(node_id);
 +                            }
 +
@@ -20127,7 +20129,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
                              }
  
 +                            if is_ruby {
-+                                (annotations.ruby_base_start, annotations.ruby) = outer_ruby;
++                                (annotations.ruby_base_start, annotations.ruby_base_pending_ws, annotations.ruby) = outer_ruby;
 +                            }
 +                            // pyro: a span that holds nothing still has its strut in the line (CSS
 +                            // 2.1 § 10.8: its font and line height count in the line's height).
@@ -20177,7 +20179,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
                          }
                          builder.push_inline_box(InlineBox {
                              id: node_id.as_u64(),
-@@ -284,17 +1630,152 @@
+@@ -284,17 +1632,152 @@
                                  .primary_styles()
                                  .map(|s| stylo_to_parley::vertical_align(&s))
                                  .unwrap_or_default(),
@@ -20333,7 +20335,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
              }
              NodeData::Comment { .. } => {
                  // node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
-@@ -303,3 +1784,566 @@
+@@ -303,3 +1786,577 @@
          }
      }
  }
@@ -20344,6 +20346,9 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
 +struct FoundAnnotations {
 +    /// Inside a `<ruby>`: where in the text the base of its next annotation starts.
 +    ruby_base_start: Option<usize>,
++    /// Whether `builder` had pending collapsible whitespace when `ruby_base_start` was recorded
++    /// (if flushed into the text before the ruby base, that leading space belongs before `<ruby>`).
++    ruby_base_pending_ws: bool,
 +    /// The innermost `<ruby>` the build is in.
 +    ruby: Option<NodeId>,
 +    /// `<rt>`s with the bases they annotate, and elements with `text-emphasis`, in tree order,
@@ -20383,10 +20388,15 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
 +        self.ruby_base_start.is_some() && (*tag_name == local_name!("rt") || *tag_name == local_name!("rtc"))
 +    }
 +
-+    /// The annotation `node_id` of the text since the base started, up to `end`; the next base
-+    /// starts there.
-+    fn annotate_ruby_base(&mut self, node_id: NodeId, end: usize) {
-+        let start = self.ruby_base_start.replace(end).unwrap_or(end);
++    /// The annotation `node_id` of the text since the base started, up to `text.len()`; the next
++    /// base starts there.
++    fn annotate_ruby_base(&mut self, node_id: NodeId, text: &str, has_pending_ws: bool) {
++        let end = text.len();
++        let mut start = self.ruby_base_start.replace(end).unwrap_or(end);
++        let had_pending = std::mem::replace(&mut self.ruby_base_pending_ws, has_pending_ws);
++        if had_pending && start < end && text.as_bytes()[start] == b' ' {
++            start += 1;
++        }
 +        let holder = self.ruby.unwrap_or(node_id);
 +        self.found.push((node_id, TextAnnotationKind::Ruby { base: start..end }, holder));
 +    }
@@ -20480,7 +20490,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
 +
 +/// Fullwidth middle dot / colon / semicolon with 0.25em blank space on each side.
 +fn is_fullwidth_middle_dot(ch: char) -> bool {
-+    matches!(ch, '\u{30FB}' | '\u{FF1A}' | '\u{FF1B}')
++    matches!(ch, '\u{00B7}' | '\u{30FB}' | '\u{FF1A}' | '\u{FF1B}')
 +}
 +
 +/// pyro: computes extra inline-axis start/end space (CSS px) needed for `<ruby>` spans whose
@@ -20557,6 +20567,9 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
 +        let ruby_style = nodes[*holder].primary_styles();
 +        let ruby_align = ruby_style.as_deref().map_or(RubyAlign::SpaceAround, |s| s.get_inherited_text().ruby_align);
 +        let ruby_overhang = ruby_style.as_deref().map_or(RubyOverhang::Auto, |s| s.get_inherited_text().ruby_overhang);
++        let base_font_size = ruby_style
++            .as_deref()
++            .map_or(0.0, |s| s.get_font().font_size.computed_size().px());
 +        let rt_font_size = nodes[annotation.node_id]
 +            .primary_styles()
 +            .map_or(0.0, |s| s.get_font().font_size.computed_size().px());
@@ -20581,9 +20594,9 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
 +                    continue;
 +                }
 +                if is_fullwidth_closing_punct(ch) {
-+                    overhang += *adv * 0.5;
++                    overhang += if base_font_size > 0.0 { (0.5 * base_font_size).min(*adv) } else { *adv * 0.5 };
 +                } else if is_fullwidth_middle_dot(ch) {
-+                    overhang += *adv * 0.25;
++                    overhang += if base_font_size > 0.0 { (0.25 * base_font_size).min(*adv) } else { *adv * 0.25 };
 +                } else if ruby_overhang == RubyOverhang::Auto && !in_any_ruby(range.start) {
 +                    overhang += (0.5 * rt_font_size).min(*adv);
 +                }
@@ -20607,9 +20620,9 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
 +                    continue;
 +                }
 +                if is_fullwidth_opening_punct(ch) {
-+                    overhang += *adv * 0.5;
++                    overhang += if base_font_size > 0.0 { (0.5 * base_font_size).min(*adv) } else { *adv * 0.5 };
 +                } else if is_fullwidth_middle_dot(ch) {
-+                    overhang += *adv * 0.25;
++                    overhang += if base_font_size > 0.0 { (0.25 * base_font_size).min(*adv) } else { *adv * 0.25 };
 +                } else if ruby_overhang == RubyOverhang::Auto && !in_any_ruby(range.start) {
 +                    overhang += (0.5 * rt_font_size).min(*adv);
 +                }
