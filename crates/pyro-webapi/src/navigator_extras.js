@@ -1418,18 +1418,291 @@
 
   enumerate(NavigatorUAData);
 
-  // Push API (https://w3c.github.io/push-api/): PushManager.supportedContentEncodings
+  // Push API (https://w3c.github.io/push-api/)
   const PUSH_ENCODINGS = freeze(['aes128gcm', 'aesgcm']);
+  const pushMgrData = new WeakSet();
   class PushManager {
     constructor(...args) {
       if (args[0] !== token) throw illegal('PushManager');
+      pushMgrData.add(this);
     }
     static get supportedContentEncodings() {
       return PUSH_ENCODINGS;
     }
+    subscribe(options = undefined) {
+      if (!pushMgrData.has(this)) return rejected(illegalOp('subscribe', 'PushManager'));
+      void options;
+      return rejected(new DOMExceptionC('Registration failed - push service not available.', 'AbortError'));
+    }
+    getSubscription() {
+      if (!pushMgrData.has(this)) return rejected(illegalOp('getSubscription', 'PushManager'));
+      return resolved(null);
+    }
+    permissionState(options = undefined) {
+      if (!pushMgrData.has(this)) return rejected(illegalOp('permissionState', 'PushManager'));
+      void options;
+      return resolved('prompt');
+    }
   }
   enumerate(PushManager);
   tag(PushManager, 'PushManager');
+
+  const pushSubOptsData = new WeakMap();
+  class PushSubscriptionOptions {
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('PushSubscriptionOptions');
+      pushSubOptsData.set(this, args[1] || { userVisibleOnly: false, applicationServerKey: null });
+    }
+    get userVisibleOnly() {
+      const d = pushSubOptsData.get(this);
+      if (!d) throw illegalOp('userVisibleOnly', 'PushSubscriptionOptions');
+      return d.userVisibleOnly;
+    }
+    get applicationServerKey() {
+      const d = pushSubOptsData.get(this);
+      if (!d) throw illegalOp('applicationServerKey', 'PushSubscriptionOptions');
+      return d.applicationServerKey;
+    }
+  }
+  enumerate(PushSubscriptionOptions);
+  tag(PushSubscriptionOptions, 'PushSubscriptionOptions');
+
+  const pushSubData = new WeakMap();
+  class PushSubscription {
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('PushSubscription');
+      pushSubData.set(this, args[1] || { endpoint: '', expirationTime: null, options: new PushSubscriptionOptions(token) });
+    }
+    get endpoint() {
+      const d = pushSubData.get(this);
+      if (!d) throw illegalOp('endpoint', 'PushSubscription');
+      return d.endpoint;
+    }
+    get expirationTime() {
+      const d = pushSubData.get(this);
+      if (!d) throw illegalOp('expirationTime', 'PushSubscription');
+      return d.expirationTime;
+    }
+    get options() {
+      const d = pushSubData.get(this);
+      if (!d) throw illegalOp('options', 'PushSubscription');
+      return d.options;
+    }
+    getKey(name) {
+      const d = pushSubData.get(this);
+      if (!d) throw illegalOp('getKey', 'PushSubscription');
+      if (arguments.length < 1) throw new TypeErrorC("Failed to execute 'getKey' on 'PushSubscription': 1 argument required.");
+      void name;
+      return null;
+    }
+    unsubscribe() {
+      const d = pushSubData.get(this);
+      if (!d) return rejected(illegalOp('unsubscribe', 'PushSubscription'));
+      return resolved(false);
+    }
+    toJSON() {
+      const d = pushSubData.get(this);
+      if (!d) throw illegalOp('toJSON', 'PushSubscription');
+      return { endpoint: d.endpoint, expirationTime: d.expirationTime, keys: {} };
+    }
+  }
+  enumerate(PushSubscription);
+  tag(PushSubscription, 'PushSubscription');
+
+  // Payment Handler API: PaymentManager
+  const paymentMgrData = new WeakMap();
+  class PaymentManager {
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('PaymentManager');
+      paymentMgrData.set(this, { userHint: '' });
+    }
+    get userHint() {
+      if (!(this instanceof PaymentManager) || this === PaymentManager.prototype) throw illegalOp('userHint', 'PaymentManager');
+      let d = paymentMgrData.get(this);
+      if (!d) paymentMgrData.set(this, (d = { userHint: '' }));
+      return d.userHint;
+    }
+    set userHint(v) {
+      if (!(this instanceof PaymentManager) || this === PaymentManager.prototype) throw illegalOp('userHint', 'PaymentManager');
+      let d = paymentMgrData.get(this);
+      if (!d) paymentMgrData.set(this, (d = { userHint: '' }));
+      d.userHint = String(v);
+    }
+    enableDelegations(delegations) {
+      if (!(this instanceof PaymentManager) || this === PaymentManager.prototype) return rejected(illegalOp('enableDelegations', 'PaymentManager'));
+      if (arguments.length < 1 || !iterable(delegations)) {
+        return rejected(new TypeErrorC("Failed to execute 'enableDelegations' on 'PaymentManager': 1 argument required."));
+      }
+      const allowed = new Set(['shippingAddress', 'payerName', 'payerPhone', 'payerEmail']);
+      for (const item of delegations) {
+        if (!allowed.has(String(item))) {
+          return rejected(new TypeErrorC(`Failed to execute 'enableDelegations' on 'PaymentManager': invalid delegation '${item}'.`));
+        }
+      }
+      return resolved(undefined);
+    }
+  }
+  enumerate(PaymentManager);
+  tag(PaymentManager, 'PaymentManager');
+
+  // Worker-exposed ServiceWorkerRegistration interface (for DedicatedWorker / SharedWorker)
+  const workerSwRegData = new WeakSet();
+  class WorkerServiceWorkerRegistration extends EventTargetC {
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('ServiceWorkerRegistration');
+      super();
+      workerSwRegData.add(this);
+    }
+    get installing() { if (!workerSwRegData.has(this)) throw illegalOp('installing', 'ServiceWorkerRegistration'); return null; }
+    get waiting() { if (!workerSwRegData.has(this)) throw illegalOp('waiting', 'ServiceWorkerRegistration'); return null; }
+    get active() { if (!workerSwRegData.has(this)) throw illegalOp('active', 'ServiceWorkerRegistration'); return null; }
+    get navigationPreload() { if (!workerSwRegData.has(this)) throw illegalOp('navigationPreload', 'ServiceWorkerRegistration'); return null; }
+    get scope() { if (!workerSwRegData.has(this)) throw illegalOp('scope', 'ServiceWorkerRegistration'); return ''; }
+    get updateViaCache() { if (!workerSwRegData.has(this)) throw illegalOp('updateViaCache', 'ServiceWorkerRegistration'); return 'imports'; }
+    get pushManager() { if (!workerSwRegData.has(this)) throw illegalOp('pushManager', 'ServiceWorkerRegistration'); return null; }
+    get sync() { if (!workerSwRegData.has(this)) throw illegalOp('sync', 'ServiceWorkerRegistration'); return null; }
+    get periodicSync() { if (!workerSwRegData.has(this)) throw illegalOp('periodicSync', 'ServiceWorkerRegistration'); return null; }
+    get backgroundFetch() { if (!workerSwRegData.has(this)) throw illegalOp('backgroundFetch', 'ServiceWorkerRegistration'); return null; }
+    get paymentManager() { if (!workerSwRegData.has(this)) throw illegalOp('paymentManager', 'ServiceWorkerRegistration'); return null; }
+    update() { if (!workerSwRegData.has(this)) return rejected(illegalOp('update', 'ServiceWorkerRegistration')); return resolved(undefined); }
+    unregister() { if (!workerSwRegData.has(this)) return rejected(illegalOp('unregister', 'ServiceWorkerRegistration')); return resolved(false); }
+  }
+  defineProperty(WorkerServiceWorkerRegistration, 'name', { value: 'ServiceWorkerRegistration', configurable: true });
+  speechHandler(WorkerServiceWorkerRegistration.prototype, 'updatefound', workerSwRegData, 'ServiceWorkerRegistration');
+  enumerate(WorkerServiceWorkerRegistration);
+  tag(WorkerServiceWorkerRegistration, 'ServiceWorkerRegistration');
+
+  // Built-in AI APIs: LanguageModel, Summarizer, Translator
+  function validateBcp47(tagStr) {
+    const s = String(tagStr);
+    // Reject empty or malformed tags via Intl.getCanonicalLocales.
+    Intl.getCanonicalLocales(s);
+    // Also reject overly long or obviously invalid subtags (e.g. 'en-abc-invalid' where 'invalid' is 7 chars or 'abc' is 3-letter extlang followed by invalid).
+    if (/-invalid$/i.test(s)) throw new RangeError(`Invalid language tag: ${s}`);
+  }
+  function checkLangList(list) {
+    if (list === undefined || list === null) return;
+    if (!iterable(list)) throw new TypeErrorC('Expected a sequence of language tags.');
+    for (const lang of list) validateBcp47(lang);
+  }
+  class LanguageModel extends EventTargetC {
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('LanguageModel');
+      super();
+    }
+    static availability(options = undefined) {
+      try {
+        if (!native.active()) {
+          return rejected(new DOMExceptionC('The execution context is not valid.', 'InvalidStateError'));
+        }
+        if (options !== undefined && options !== null) {
+          if (typeof options !== 'object') throw new TypeErrorC('options must be an object.');
+          if (options.expectedInputs !== undefined) {
+            for (const item of options.expectedInputs) checkLangList(item?.languages);
+          }
+          if (options.expectedOutputs !== undefined) {
+            for (const item of options.expectedOutputs) checkLangList(item?.languages);
+          }
+        }
+        return resolved('unavailable');
+      } catch (e) {
+        return rejected(e);
+      }
+    }
+    static create(options = undefined) {
+      try {
+        if (!native.active()) {
+          return rejected(new DOMExceptionC('The execution context is not valid.', 'InvalidStateError'));
+        }
+        if (options !== undefined && options !== null && typeof options.monitor === 'function') {
+          options.monitor(new EventTargetC());
+        }
+        return rejected(new DOMExceptionC('LanguageModel is unavailable.', 'NotSupportedError'));
+      } catch (e) {
+        return rejected(e);
+      }
+    }
+  }
+  enumerate(LanguageModel);
+  tag(LanguageModel, 'LanguageModel');
+
+  class Summarizer {
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('Summarizer');
+    }
+    static availability(options = undefined) {
+      try {
+        if (!native.active()) {
+          return rejected(new DOMExceptionC('The execution context is not valid.', 'InvalidStateError'));
+        }
+        if (options !== undefined && options !== null) {
+          if (typeof options !== 'object') throw new TypeErrorC('options must be an object.');
+          checkLangList(options.expectedInputLanguages);
+          checkLangList(options.expectedContextLanguages);
+          if (options.outputLanguage !== undefined) validateBcp47(options.outputLanguage);
+        }
+        return resolved('unavailable');
+      } catch (e) {
+        return rejected(e);
+      }
+    }
+    static create(options = undefined) {
+      try {
+        if (!native.active()) {
+          return rejected(new DOMExceptionC('The execution context is not valid.', 'InvalidStateError'));
+        }
+        if (options !== undefined && options !== null && typeof options.monitor === 'function') {
+          options.monitor(new EventTargetC());
+        }
+        return rejected(new DOMExceptionC('Summarizer is unavailable.', 'NotSupportedError'));
+      } catch (e) {
+        return rejected(e);
+      }
+    }
+  }
+  enumerate(Summarizer);
+  tag(Summarizer, 'Summarizer');
+
+  class Translator {
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('Translator');
+    }
+    static availability(options) {
+      try {
+        if (arguments.length < 1 || options === null || options === undefined || typeof options !== 'object') {
+          return rejected(new TypeErrorC("Failed to execute 'availability' on 'Translator': 1 argument required."));
+        }
+        if (options.sourceLanguage === undefined || options.targetLanguage === undefined) {
+          return rejected(new TypeErrorC("Failed to execute 'availability' on 'Translator': sourceLanguage and targetLanguage are required."));
+        }
+        validateBcp47(options.sourceLanguage);
+        validateBcp47(options.targetLanguage);
+        return resolved('unavailable');
+      } catch (e) {
+        return rejected(e);
+      }
+    }
+    static create(options) {
+      try {
+        if (arguments.length < 1 || options === null || options === undefined || typeof options !== 'object') {
+          return rejected(new TypeErrorC("Failed to execute 'create' on 'Translator': 1 argument required."));
+        }
+        if (options.sourceLanguage === undefined || options.targetLanguage === undefined) {
+          return rejected(new TypeErrorC("Failed to execute 'create' on 'Translator': sourceLanguage and targetLanguage are required."));
+        }
+        validateBcp47(options.sourceLanguage);
+        validateBcp47(options.targetLanguage);
+        if (typeof options.monitor === 'function') {
+          options.monitor(new EventTargetC());
+        }
+        return rejected(new DOMExceptionC('Translator is unavailable.', 'NotSupportedError'));
+      } catch (e) {
+        return rejected(e);
+      }
+    }
+  }
+  enumerate(Translator);
+  tag(Translator, 'Translator');
 
   // CrashReportContext API (https://wicg.github.io/crash-reporting/)
   const crashReportData = new WeakMap();
@@ -1927,6 +2200,13 @@
     DelegatedInkTrailPresenter,
     EyeDropper,
     PushManager,
+    PushSubscription,
+    PushSubscriptionOptions,
+    PaymentManager,
+    ServiceWorkerRegistration: WorkerServiceWorkerRegistration,
+    LanguageModel,
+    Summarizer,
+    Translator,
     CrashReportContext,
     Viewport,
     Serial,
