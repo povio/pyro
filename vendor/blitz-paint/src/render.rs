@@ -2291,23 +2291,65 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             scene.push_layer(Fill::NonZero, BlendMode::default(), 1.0, transform * *space, clip, None, Some(backdrop));
             scene.pop_layer();
         }
-        for step in steps.iter().rev() {
-            match step {
-                FilterStep::Chain(filter) => scene.push_layer(
-                    Fill::NonZero,
-                    BlendMode::default(),
-                    1.0,
-                    transform,
-                    &bounds,
-                    Some(filter.clone()),
-                    None,
-                ),
-                FilterStep::Graph(graph) => graph.push_layer(scene, transform * user),
+        if let Some(privacy) = self.privacy.as_ref().filter(|_| steps.iter().any(|s| matches!(s, FilterStep::Graph(_)))) {
+            // `reference_graph` already dropped any filter document or `feImage` from an opaque
+            // response when painting for a canvas; record the remaining (same-origin) `feImage`
+            // brushes emitted by `graph.push_layer` as allowed so `subtree_may_taint` does not
+            // falsely taint the canvas.
+            let mut filtered = Scene::new();
+            for step in steps.iter().rev() {
+                match step {
+                    FilterStep::Chain(filter) => filtered.push_layer(
+                        Fill::NonZero,
+                        BlendMode::default(),
+                        1.0,
+                        transform,
+                        &bounds,
+                        Some(filter.clone()),
+                        None,
+                    ),
+                    FilterStep::Graph(graph) => graph.push_layer(&mut filtered, transform * user),
+                }
             }
-        }
-        scene.append_scene(group, Affine::IDENTITY);
-        for _ in &steps {
-            scene.pop_layer();
+            {
+                use anyrender::recording::RenderCommand;
+                let mut allowed = privacy.allowed.borrow_mut();
+                for cmd in &filtered.commands {
+                    let paint = match cmd {
+                        RenderCommand::Fill(f) => Some(&f.brush),
+                        RenderCommand::Stroke(s) => Some(&s.brush),
+                        RenderCommand::GlyphRun(r) => Some(&r.brush),
+                        _ => None,
+                    };
+                    if let Some(anyrender::Paint::Image(brush)) = paint {
+                        allowed.push(brush.image.data.id());
+                    }
+                }
+            }
+            filtered.append_scene(group, Affine::IDENTITY);
+            for _ in &steps {
+                filtered.pop_layer();
+            }
+            scene.append_scene(filtered, Affine::IDENTITY);
+        } else {
+            for step in steps.iter().rev() {
+                match step {
+                    FilterStep::Chain(filter) => scene.push_layer(
+                        Fill::NonZero,
+                        BlendMode::default(),
+                        1.0,
+                        transform,
+                        &bounds,
+                        Some(filter.clone()),
+                        None,
+                    ),
+                    FilterStep::Graph(graph) => graph.push_layer(scene, transform * user),
+                }
+            }
+            scene.append_scene(group, Affine::IDENTITY);
+            for _ in &steps {
+                scene.pop_layer();
+            }
         }
         self.layer_manager.maybe_pop_layer(scene, pushed);
     }

@@ -206,6 +206,10 @@ pub fn run_paint_step(page: &Rc<PageDom>) {
         // the canvas's subtree: the frame element stands for them.
         let mut in_frames: Vec<NodeId> = Vec::new();
         if let Some(list) = touched.as_ref().filter(|list| !list.is_empty() && !state.canvases.is_empty()) {
+            let touched_docs: Vec<NodeId> = list
+                .iter()
+                .filter_map(|(node, _)| dom.owner_document(*node).ok().flatten())
+                .collect();
             for canvas in state.canvases.clone() {
                 let frames: Vec<NodeId> = dom
                     .descendants(canvas)
@@ -214,8 +218,28 @@ pub fn run_paint_step(page: &Rc<PageDom>) {
                     .filter(|&n| dom.element(n).is_ok_and(|e| e.is_html() && &*e.name.local == "iframe"))
                     .collect();
                 for iframe in frames {
-                    let Some(frame_doc) = page.frame_document(iframe) else { continue };
-                    if list.iter().any(|(node, _)| dom.owner_document(*node).ok().flatten() == Some(frame_doc)) {
+                    // Walk this iframe's document and any nested descendant iframes (grandchild iframes).
+                    let mut stack = Vec::new();
+                    if let Some(frame_doc) = page.frame_document(iframe) {
+                        stack.push(frame_doc);
+                    }
+                    let mut changed = false;
+                    while let Some(fdoc) = stack.pop() {
+                        if touched_docs.contains(&fdoc) {
+                            changed = true;
+                            break;
+                        }
+                        if let Ok(desc) = dom.descendants(fdoc) {
+                            for n in desc {
+                                if dom.element(n).is_ok_and(|e| e.is_html() && &*e.name.local == "iframe") {
+                                    if let Some(child_doc) = page.frame_document(n) {
+                                        stack.push(child_doc);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if changed {
                         in_frames.push(iframe);
                     }
                 }
@@ -239,7 +263,12 @@ pub fn run_paint_step(page: &Rc<PageDom>) {
             Some(list) => {
                 for (node, touch) in list {
                     match touch {
-                        Touch::Inserted => state.discover(&dom, node),
+                        Touch::Inserted => {
+                            state.discover(&dom, node);
+                            if dom.is_connected(node).unwrap_or(false) {
+                                state.attribute(&dom, &rendered, node, false);
+                            }
+                        }
                         Touch::Node if dom.element(node).is_ok_and(|e| e.is_html() && &*e.name.local == "canvas") => {
                             if is_drawable_canvas(&dom, node) {
                                 state.discover(&dom, node);
@@ -467,7 +496,7 @@ pub struct ElementSnapshot {
     /// The element's size in CSS px as of the canvas's last paint.
     pub width: f64,
     pub height: f64,
-    pub pixels: Option<(u32, u32, Rc<Vec<u8>>)>,
+    pub pixels: Option<(u32, u32, std::sync::Arc<Vec<u8>>)>,
     pub taints: bool,
     /// `close()` was called.
     pub closed: Cell<bool>,
@@ -528,7 +557,7 @@ pub(crate) fn capture<'s>(s: &Scope<'s>, page: &Rc<PageDom>, canvas: NodeId, ele
     let snapshot = ElementSnapshot {
         width,
         height,
-        pixels: image.pixels.map(|(w, h, data)| (w, h, Rc::new(data))),
+        pixels: image.pixels.map(|(w, h, data)| (w, h, std::sync::Arc::new(data))),
         taints: image.taints,
         closed: Cell::new(false),
         owner: owner_key(page, canvas),
