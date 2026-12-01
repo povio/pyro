@@ -578,6 +578,23 @@ impl DocumentMutator<'_> {
             element.flush_open_state();
         }
 
+        // pyro: `<option label>` changes the option's rendered text and its `<select>`'s intrinsic
+        // width (`option-add-label.html`, `option-label.html`).
+        if element.name.local == local_name!("option")
+            && name.ns == markup5ever::ns!()
+            && name.local == local_name!("label")
+        {
+            let parent_id = node.parent;
+            node.insert_damage(ALL_DAMAGE);
+            if let Some(pid) = parent_id {
+                self.doc.nodes[pid].insert_damage(ALL_DAMAGE);
+                if let Some(gpid) = self.doc.nodes[pid].parent {
+                    self.doc.nodes[gpid].insert_damage(ALL_DAMAGE);
+                }
+            }
+            return;
+        }
+
         let tag = &element.name.local;
         let attr = &name.local;
 
@@ -857,6 +874,23 @@ impl DocumentMutator<'_> {
 
         if name.local == local_name!("open") {
             element.flush_open_state();
+        }
+
+        // pyro: `<option label>` changes the option's rendered text and its `<select>`'s intrinsic
+        // width (`option-add-label.html`, `option-label.html`).
+        if element.name.local == local_name!("option")
+            && name.ns == markup5ever::ns!()
+            && name.local == local_name!("label")
+        {
+            let parent_id = node.parent;
+            node.insert_damage(ALL_DAMAGE);
+            if let Some(pid) = parent_id {
+                self.doc.nodes[pid].insert_damage(ALL_DAMAGE);
+                if let Some(gpid) = self.doc.nodes[pid].parent {
+                    self.doc.nodes[gpid].insert_damage(ALL_DAMAGE);
+                }
+            }
+            return;
         }
 
         // Update text input value

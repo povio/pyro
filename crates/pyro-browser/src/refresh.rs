@@ -155,12 +155,29 @@ impl Browser {
         // does not.
         self.scheduler().set_timer(delay, false, time <= 1, move |b| {
             let Some(doc) = b.doc(page).filter(|d| d.main_frame.loader_id == loader) else { return };
+            let nav = doc.nav.clone();
             let referrer = doc.main_frame.url.clone();
             let initiator = doc.main_frame.origin.clone();
             let initiator_document = doc.main_frame.page_dom.as_ref().map(|dom| dom.id());
             // The document's own policies go to a local-scheme document its refresh navigates to.
             let initiator_csp = doc.main_frame.page_dom.as_ref().and_then(|dom| crate::initiator_csp(&url, dom));
             drop(doc);
+            let is_reload = url == referrer;
+            let (history, nav_type) = if is_reload {
+                (HistoryHandling::Reload, "reload")
+            } else if time <= 1 {
+                (HistoryHandling::Replace, "replace")
+            } else {
+                (HistoryHandling::Push, "push")
+            };
+            match nav.navigate_event(nav_type, &url, true) {
+                crate::nav::NavigateDecision::Cancel => return,
+                crate::nav::NavigateDecision::Intercept => {
+                    nav.commit_intercepted(&url, nav_type);
+                    return;
+                }
+                crate::nav::NavigateDecision::Proceed => {}
+            }
             let opts = NavigateOpts {
                 post: None,
                 url: url.clone(),
@@ -172,7 +189,6 @@ impl Browser {
                 initiator_document,
                 initiator_csp,
             };
-            let history = if time <= 1 { HistoryHandling::Replace } else { HistoryHandling::Push };
             let _ = b.navigate_frame_with_handling(page, opts, history);
         });
     }

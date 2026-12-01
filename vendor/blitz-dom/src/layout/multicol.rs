@@ -899,7 +899,7 @@ impl Multicol {
             gap: style.get_position().column_gap.clone(),
             font_size: style.slow_clone_font_size().used_size().px(),
             fill: column.column_fill,
-            rtl: style.clone_direction() == style::computed_values::direction::T::Rtl,
+            rtl: stylo_taffy::WritingModeExt::direction(style.writing_mode) == taffy::Direction::Rtl,
             height: match column.column_height {
                 LengthPercentageOrAuto::LengthPercentage(height) => Some(height.0.px()),
                 LengthPercentageOrAuto::Auto => None,
@@ -1771,7 +1771,7 @@ impl LayoutPassState<'_> {
                 let left = sink.room().max(1);
                 // pyro: rows of an explicit `column-height` (`slotted`, below).
                 if let Some(rows) = slotted {
-                    let placed = rows.plan(run, row_top, count, left, matches!(multicol.fill, ColumnFill::Balance));
+                    let placed = rows.plan(run, row_top, count, left, part < spanners.len() || matches!(multicol.fill, ColumnFill::Balance));
                     let (top, _) = rows.content_start(row_top);
                     let last_height = placed.last().map_or(0.0, |piece| piece.3);
                     let mut index = 0;
@@ -4173,10 +4173,6 @@ impl BaseDocument {
     ) {
         use style::values::computed::BreakBetween as B;
 
-        let node = &self.nodes[grid_id];
-        let children = node.layout_children.borrow();
-        let Some(children) = children.as_deref() else { return };
-
         let forces = |b: B| matches!(b, B::Column | B::Always);
         let avoids = |b: B| matches!(b, B::Avoid | B::AvoidColumn);
         let contains_layout = grid_style
@@ -4198,60 +4194,75 @@ impl BaseDocument {
         }
 
         let mut items: Vec<GridItem> = Vec::new();
-        for &child_id in children {
-            let child = &self.nodes[child_id];
-            let Some(style) = child.primary_styles() else { continue };
-            if style.get_box().display.is_none() {
-                continue;
-            }
-            if child.is_out_of_flow() {
-                if child.containing_block() == Some(grid_id)
-                    && found.container.is_some_and(|c| c != grid_id)
-                    && fragmentable(child, &style)
-                {
-                    let layout = child.unrounded_layout();
-                    let child_top = top + layout.location.y;
-                    found.bottom = found.bottom.max(child_top + layout.size.height);
-                    crate::util::ensure_stack(|| self.collect_breaks(child_id, child_top, found, None, trims));
+        let mut stack: Vec<(crate::NodeId, f32, Size<f32>)> = vec![(grid_id, top, grid_layout.size)];
+        while let Some((cur_id, cur_top, cur_size)) = stack.pop() {
+            let children_ref = self.nodes[cur_id].layout_children.borrow();
+            let Some(cur_children) = children_ref.as_deref() else { continue };
+            for &child_id in cur_children {
+                let child = &self.nodes[child_id];
+                let Some(style) = child.primary_styles() else { continue };
+                if style.get_box().display.is_none() {
+                    continue;
                 }
-                continue;
-            }
-            let layout = child.unrounded_layout();
-            let relative = match style.get_box().position {
-                style::computed_values::position::T::Relative => {
-                    super::inline::relative::relative_offset(&style, grid_layout.size, false).y
+                if child.is_out_of_flow() {
+                    if child.containing_block() == Some(cur_id)
+                        && found.container.is_some_and(|c| c != cur_id)
+                        && fragmentable(child, &style)
+                    {
+                        let layout = child.unrounded_layout();
+                        let child_top = cur_top + layout.location.y;
+                        found.bottom = found.bottom.max(child_top + layout.size.height);
+                        crate::util::ensure_stack(|| self.collect_breaks(child_id, child_top, found, None, trims));
+                    }
+                    continue;
                 }
-                _ => 0.0,
-            };
-            let item_top = top + layout.location.y - relative;
-            let item_bottom = item_top + layout.size.height;
-            found.bottom = found.bottom.max(item_bottom);
-            let item_contains_layout = style
-                .get_box()
-                .used_containment()
-                .contains(style::values::specified::box_::Contain::LAYOUT);
-            let force_before = forces(style.get_box().break_before)
-                || (!item_contains_layout && self.first_descendant_forces_break(child_id));
-            let force_after = forces(style.get_box().break_after)
-                || (!item_contains_layout && self.last_descendant_forces_break_after(child_id));
-            let avoid_before = avoids(style.get_box().break_before)
-                || (!item_contains_layout && self.first_descendant_avoids_break(child_id));
-            let avoid_after = avoids(style.get_box().break_after)
-                || (!item_contains_layout && self.last_descendant_avoids_break_after(child_id));
-            let leaf = child.layout_children.borrow().as_deref().is_none_or(|c| c.is_empty())
-                && !child.flags.is_inline_root();
-            items.push(GridItem {
-                id: child_id,
-                top: item_top,
-                bottom: item_bottom,
-                margin_top: layout.margin.top,
-                margin_bottom: layout.margin.bottom,
-                force_before,
-                force_after,
-                avoid_before,
-                avoid_after,
-                leaf,
-            });
+                let layout = child.unrounded_layout();
+                let relative = match style.get_box().position {
+                    style::computed_values::position::T::Relative => {
+                        super::inline::relative::relative_offset(&style, cur_size, false).y
+                    }
+                    _ => 0.0,
+                };
+                let item_top = cur_top + layout.location.y - relative;
+                let item_bottom = item_top + layout.size.height;
+                found.bottom = found.bottom.max(item_bottom);
+                // Subgrids in the row axis share the parent's row tracks and do not collapse
+                // the parent's row gaps (css-gaps-1).
+                let is_row_subgrid = child.element_data().is_some_and(|el| {
+                    matches!(&el.detailed_layout_info, taffy::DetailedLayoutInfo::Grid(sub) if sub.rows.subgrid)
+                });
+                if is_row_subgrid && fragmentable_flex_or_grid(child, &style) {
+                    Self::record_fragmentable_decorations(&style, layout, item_top, item_bottom, found);
+                    stack.push((child_id, item_top, layout.size));
+                    continue;
+                }
+                let item_contains_layout = style
+                    .get_box()
+                    .used_containment()
+                    .contains(style::values::specified::box_::Contain::LAYOUT);
+                let force_before = forces(style.get_box().break_before)
+                    || (!item_contains_layout && self.first_descendant_forces_break(child_id));
+                let force_after = forces(style.get_box().break_after)
+                    || (!item_contains_layout && self.last_descendant_forces_break_after(child_id));
+                let avoid_before = avoids(style.get_box().break_before)
+                    || (!item_contains_layout && self.first_descendant_avoids_break(child_id));
+                let avoid_after = avoids(style.get_box().break_after)
+                    || (!item_contains_layout && self.last_descendant_avoids_break_after(child_id));
+                let leaf = child.layout_children.borrow().as_deref().is_none_or(|c| c.is_empty())
+                    && !child.flags.is_inline_root();
+                items.push(GridItem {
+                    id: child_id,
+                    top: item_top,
+                    bottom: item_bottom,
+                    margin_top: layout.margin.top,
+                    margin_bottom: layout.margin.bottom,
+                    force_before,
+                    force_after,
+                    avoid_before,
+                    avoid_after,
+                    leaf,
+                });
+            }
         }
 
         if items.is_empty() {

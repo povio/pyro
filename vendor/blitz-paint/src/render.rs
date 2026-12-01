@@ -642,10 +642,14 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         for &id in &self.top_layer {
             let node = &tree[id];
             // An element not rendered (its own or an ancestor's `display:
-            // none`, which the layout gives no box) has no backdrop either.
+            // none`, or inside a replaced / table-column ancestor that builds
+            // no child boxes) has no backdrop either.
             if matches!(node.taffy_display(), taffy::Display::None)
                 || node.primary_styles().is_none()
                 || !self.rendered(id)
+                || (id != root_id
+                    && node.layout_parent.get().is_none()
+                    && node.oof_containing_block.get().is_none())
             {
                 continue;
             }
@@ -708,11 +712,64 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         if opacity <= 0.0 || (!visible_color && backdrop_filter.is_none()) {
             return;
         }
+        // pyro: `::backdrop` is an absolutely/fixed-positioned box whose containing block is the
+        // initial containing block (Fullscreen / CSS Position 4 § 3.2); resolve its insets and
+        // size against the viewport (`position: static | relative` computes to `absolute`).
+        let pos = style.get_position();
+        let vp_w = self.width as f64 / self.scale;
+        let vp_h = self.height as f64 / self.scale;
+        let resolve_inset = |inset: &style::values::computed::Inset, basis: f64| -> Option<f64> {
+            match inset {
+                style::values::generics::position::Inset::LengthPercentage(lp) => {
+                    Some(lp.resolve(style::values::computed::CSSPixelLength::new(basis as f32)).px() as f64)
+                }
+                _ => None,
+            }
+        };
+        let resolve_size = |size: &style::values::computed::Size, basis: f64| -> Option<f64> {
+            match size {
+                style::values::generics::length::GenericSize::LengthPercentage(lp) => {
+                    Some(lp.0.resolve(style::values::computed::CSSPixelLength::new(basis as f32)).px() as f64)
+                }
+                _ => None,
+            }
+        };
+        let resolve_axis = |start: Option<f64>, end: Option<f64>, size: Option<f64>, vp: f64| -> (f64, f64) {
+            match size {
+                Some(s) => {
+                    let origin = if let Some(l) = start {
+                        l
+                    } else if let Some(r) = end {
+                        vp - r - s
+                    } else {
+                        0.0
+                    };
+                    (origin, s.max(0.0))
+                }
+                None => {
+                    let l = start.unwrap_or(0.0);
+                    let r = end.unwrap_or(0.0);
+                    (l, (vp - l - r).max(0.0))
+                }
+            }
+        };
+        let (x, w) = resolve_axis(
+            resolve_inset(&pos.left, vp_w),
+            resolve_inset(&pos.right, vp_w),
+            resolve_size(&pos.width, vp_w),
+            vp_w,
+        );
+        let (y, h) = resolve_axis(
+            resolve_inset(&pos.top, vp_h),
+            resolve_inset(&pos.bottom, vp_h),
+            resolve_size(&pos.height, vp_h),
+            vp_h,
+        );
         let rect = Rect::new(
-            self.initial_x,
-            self.initial_y,
-            self.initial_x + self.width as f64,
-            self.initial_y + self.height as f64,
+            self.initial_x + x * self.scale,
+            self.initial_y + y * self.scale,
+            self.initial_x + (x + w) * self.scale,
+            self.initial_y + (y + h) * self.scale,
         );
         self.layer_manager.maybe_with_layer(
             scene,
@@ -1170,6 +1227,15 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         // Hide inputs with type=hidden
         // Implemented here rather than using the style engine for performance reasons
         if node.local_name() == "input" && node.attr(local_name!("type")) == Some("hidden") {
+            return;
+        }
+        // pyro: HTML § 4.8.6: an `<embed>` element with neither `src` nor `type` represents
+        // nothing (WPT `embed-represent-nothing-01`, `embed-represent-nothing-02`).
+        if node.local_name() == "embed"
+            && node.element_data().is_some_and(|el| el.name.ns == blitz_dom::ns!(html))
+            && node.attr(local_name!("src")).is_none()
+            && node.attr(local_name!("type")).is_none()
+        {
             return;
         }
 
@@ -2454,11 +2520,33 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
     }
 
     /// pyro: the part of a fieldset's block-start border its rendered legend leaves out, its
-    /// border box's horizontal extent (in the fieldset's border-box space, CSS px).
+    /// border box's horizontal extent (in the fieldset's border-box space, CSS px), before any
+    /// `position: relative` visual offset (HTML § 15.3.13; WPT `legend-position-relative`).
     pub(crate) fn fieldset_legend_gap(&self, fieldset: NodeId) -> Option<(f32, f32)> {
-        let legend = self.dom.as_ref().fieldset_rendered_legend(fieldset)?;
-        let legend = self.dom.as_ref().get_node(legend)?.final_layout();
-        Some((legend.location.x, legend.location.x + legend.size.width))
+        let legend_id = self.dom.as_ref().fieldset_rendered_legend(fieldset)?;
+        let legend_node = self.dom.as_ref().get_node(legend_id)?;
+        let legend = legend_node.final_layout();
+        let mut x = legend.location.x;
+        if let Some(style) = legend_node.primary_styles()
+            && style.get_box().position == style::computed_values::position::T::Relative
+        {
+            let fs_layout = self.dom.as_ref().get_node(fieldset)?.final_layout();
+            let cb_w = (fs_layout.size.width - fs_layout.border.left - fs_layout.border.right - fs_layout.padding.left - fs_layout.padding.right).max(0.0);
+            let pos = style.get_position();
+            let rel_x = match &pos.left {
+                style::values::generics::position::Inset::LengthPercentage(lp) => {
+                    lp.resolve(style::values::computed::CSSPixelLength::new(cb_w)).px()
+                }
+                _ => match &pos.right {
+                    style::values::generics::position::Inset::LengthPercentage(lp) => {
+                        -lp.resolve(style::values::computed::CSSPixelLength::new(cb_w)).px()
+                    }
+                    _ => 0.0,
+                },
+            };
+            x -= rel_x;
+        }
+        Some((x, x + legend.size.width))
     }
 
     fn element_cx(
