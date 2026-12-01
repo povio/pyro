@@ -42,9 +42,13 @@ use crate::PageDom;
 const CALLBACK: &str = "__lpResizeCallback";
 type Stamp = (NodeId, ((u64, u64, u32, u32), u64), Option<u64>);
 
+/// What the observed sizes depend on: the document, its DOM, styles and scroll positions, and
+/// the animated values that can change a box's size (not those only painted: a toast's progress
+/// bar scaling for seconds changes no size, and gathering on each of its frames kept every
+/// settle waiting for it).
 fn observation_stamp(page: &PageDom) -> Stamp {
-    let layout = page.layout();
-    (page.document(), layout.observation_stamp(&page.dom.borrow()), layout.style().animation_stamp())
+    let layout = page.layout().observation_stamp(&page.dom.borrow());
+    (page.document(), layout, page.resize_animation_stamp())
 }
 
 /// Why a gather wake is queued.
@@ -52,10 +56,11 @@ fn observation_stamp(page: &PageDom) -> Stamp {
 enum Wake {
     /// A gather is owed to a layout that changed.
     Owed,
-    /// Nothing is owed: the wake samples a page whose animations keep
-    /// moving. `ending`: one of them ends within the settle limit (a drawer
-    /// sliding in), not only ones that repeat forever or run longer (a
-    /// loading spinner, a toast's progress bar).
+    /// Nothing is owed: the wake samples a page whose animations of values
+    /// that can change a box's size keep moving (painted-only motion, a fade
+    /// or a transform, changes no observed size and is not sampled).
+    /// `ending`: one of them ends within the settle limit (a panel growing
+    /// open), not only ones that repeat forever or run longer.
     Pacing { ending: bool },
 }
 
@@ -126,10 +131,11 @@ impl BindingState {
         !self.observers.borrow().is_empty()
     }
     /// Work a page settling waits for: callbacks queued, a gather owed, or
-    /// the sampling of an animation that ends within the settle limit (its
-    /// last sizes are still to be delivered). Not one that repeats forever or
-    /// runs longer (a spinner, a toast's progress bar): each action would
-    /// wait out the settle limit for nothing.
+    /// the sampling of an animation that can resize a box and ends within the
+    /// settle limit (its last sizes are still to be delivered). Not one that
+    /// repeats forever or runs longer, nor one that is only painted (a
+    /// spinner, a toast's progress bar, even in its last second): each action
+    /// would wait it out for nothing.
     pub(crate) fn pending_work(&self) -> bool {
         self.has_observers()
             && (self.queued.get()
@@ -608,7 +614,7 @@ pub(crate) fn after_task(page: &PageDom) {
     let pending =
         page.resizes.observers.borrow().iter().filter_map(Weak::upgrade).any(|o| !o.records.borrow().is_empty());
     if !page.resizes.pins.borrow().is_empty() && page.resizes.wake_queued.borrow().is_none() {
-        if let Some((interval, ending)) = page.moving_animation_pacing() {
+        if let Some((interval, ending)) = page.resizing_animation_pacing() {
             let remaining = page.resizes.next_gather.get().map_or(Duration::ZERO, |next| next.saturating_duration_since(Instant::now()));
             schedule_gather(&owner, interval.max(remaining), Wake::Pacing { ending });
         }
