@@ -1527,6 +1527,95 @@ impl Browser {
         }
     }
 
+    /// Fetches an external resource referenced by an SVG `<use href="...">` element (SVG 2 § 5.6),
+    /// recording its Resource Timing entry with initiatorType `"other"`.
+    pub(crate) fn svg_use_event(&mut self, page: FrameKey, node: NodeId) {
+        let Some(state) = self.doc(page) else { return };
+        let Some(bindings) = state.main_frame.page_dom.clone() else { return };
+        let frame = state.main_frame.clone();
+        let base = frame.base_url.clone();
+        let url = {
+            let dom = bindings.dom.borrow();
+            if !dom.is_connected(node).unwrap_or(false) {
+                return;
+            }
+            let Some(href) = dom
+                .get_attribute(node, "href")
+                .ok()
+                .flatten()
+                .or_else(|| dom.get_attribute_ns(node, Some("http://www.w3.org/1999/xlink"), "href").ok().flatten())
+            else {
+                return;
+            };
+            let href = href.trim();
+            if href.is_empty() || href.starts_with('#') {
+                return;
+            }
+            let Some(mut resolved) = url::Url::parse(&base).ok().and_then(|b| b.join(href).ok()) else {
+                return;
+            };
+            if !matches!(resolved.scheme(), "http" | "https") {
+                return;
+            }
+            resolved.set_fragment(None);
+            let mut doc_url = url::Url::parse(&base).ok();
+            if let Some(u) = doc_url.as_mut() {
+                u.set_fragment(None);
+            }
+            if doc_url.as_ref() == Some(&resolved) {
+                return;
+            }
+            resolved.to_string()
+        };
+        if state.images.entries.get(&node).is_some_and(|i| i.url == url) {
+            return;
+        }
+        drop(state);
+        let Some(resource_loader) = self.loader_for(page) else { return };
+        if let Some(mut doc) = self.doc_mut(page) {
+            doc.images.entries.insert(
+                node,
+                Image {
+                    _node: None,
+                    url: url.clone(),
+                    src: url.clone(),
+                    density: 1.0,
+                    generation: 0,
+                    pending: false,
+                    blocks_load: false,
+                    cancel: None,
+                    request_state: (0, None, None),
+                    outcome: None,
+                },
+            );
+        }
+        let request = FetchRequest {
+            csp: None,
+            required_csp: None,
+            required_connection_allowlist: None,
+            initiator_origin: None,
+            purpose: None,
+            parser_priority: false,
+            credentials: None,
+            post: None,
+            url,
+            kind: ResourceKind::SvgImage,
+            page: page.page,
+            referrer: Some(base),
+            referrer_policy: None,
+            frame_id: Some(frame.id.0.clone()),
+            loader_id: Some(frame.loader_id.0.clone()),
+            crossorigin: Some("anonymous".to_owned()),
+            initiator: Some(pyro_webapi::resource_timing::Initiator::Other),
+            module: None,
+            part: None,
+            accept_signature: None,
+        };
+        if let Some(cancel) = self.fetch_document_resource(page, &resource_loader, request, Box::new(|_, _| {})) {
+            cancel.disarm();
+        }
+    }
+
     /// Fetches `source` for `node`'s `load` / `error` events only (`<object>`,
     /// SVG `<image>`): a failed fetch or a non-2xx status is `error`, and with
     /// `image` so is a body no image decoder takes (an empty one, or a PNG,
@@ -1693,14 +1782,23 @@ impl Browser {
             let decoded = result.as_ref().ok().is_some_and(|r| (200..300).contains(&r.status));
             bindings.set_svg_image_broken(node, (!decoded).then_some(url.as_str()));
             if let Some(r) = result.as_ref().ok().filter(|r| (200..300).contains(&r.status) && r.body.len() <= MAX_IMAGE_BYTES) {
-                if let Some((w, h)) = pyro_dom::image::dimensions(&r.body) {
+                let raster_dims = pyro_dom::image::dimensions(&r.body).map(|(w, h)| (w as f64, h as f64));
+                let natural = raster_dims.or_else(|| {
+                    (r.mime == "image/svg+xml" || r.body.trim_ascii_start().starts_with(b"<svg"))
+                        .then(|| svg_size(&r.body))
+                        .flatten()
+                });
+                if natural.is_some() {
+                    bindings.dom.borrow_mut().set_natural_size(node, natural);
+                }
+                if let Some((w, h)) = raster_dims {
                     let clean = cors != 0 || r.cors_same_origin || (!r.opaque && self.image_origin_clean(page, &r.url));
                     bindings.remember_available_image(
                         &url,
                         cors,
                         pyro_webapi::AvailableImage {
                             request_referrer: None,
-                            natural: Some((w as f64, h as f64)),
+                            natural: Some((w, h)),
                             reported: None,
                             bytes: bindings.retain_image_source(r.body.clone()).map(|bytes| (bytes, clean)),
                         },

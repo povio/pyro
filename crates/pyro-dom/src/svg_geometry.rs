@@ -300,15 +300,68 @@ fn bounds(dom: &Dom, style: &StyleEngine, animated: &dyn Animated, el: NodeId, d
     }
     let tag = local_name(dom, el)?;
     match tag.as_str() {
-        "rect" | "image" | "foreignObject" | "use" => {
+        "rect" | "foreignObject" => {
             let (w, h) = (num_animated(dom, style, animated, el, "width"), num_animated(dom, style, animated, el, "height"));
             if w < 0.0 || h < 0.0 {
                 return None;
             }
-            if depth > 0 && matches!(tag.as_str(), "image" | "foreignObject") && (w <= 0.0 || h <= 0.0) {
+            if depth > 0 && tag == "foreignObject" && (w <= 0.0 || h <= 0.0) {
                 return None;
             }
             let (x, y) = (num_animated(dom, style, animated, el, "x"), num_animated(dom, style, animated, el, "y"));
+            let mut b = Bounds::point(x, y);
+            b.add(x + w, y + h);
+            Some(b)
+        }
+        "image" => {
+            let natural = dom.natural_size(el);
+            let resolve_dim = |name: &str, nat: Option<f64>| -> f64 {
+                if let Some(a) = animated.number(el, name) {
+                    return a;
+                }
+                if style.computed_value(dom, el, name).as_deref() == Some("auto") {
+                    return nat.unwrap_or(0.0);
+                }
+                len_attr(dom, style, el, name).or(nat).unwrap_or(0.0)
+            };
+            let w = resolve_dim("width", natural.map(|(w, _)| w));
+            let h = resolve_dim("height", natural.map(|(_, h)| h));
+            if w < 0.0 || h < 0.0 {
+                return None;
+            }
+            if depth > 0 && (w <= 0.0 || h <= 0.0) {
+                return None;
+            }
+            let (x, y) = (num_animated(dom, style, animated, el, "x"), num_animated(dom, style, animated, el, "y"));
+            let mut b = Bounds::point(x, y);
+            b.add(x + w, y + h);
+            Some(b)
+        }
+        "use" => {
+            let (x, y) = (num_animated(dom, style, animated, el, "x"), num_animated(dom, style, animated, el, "y"));
+            let xlink = dom.get_attribute_ns(el, Some("http://www.w3.org/1999/xlink"), "href").ok().flatten();
+            let href = dom.get_attribute(el, "href").ok().flatten().or(xlink);
+            let target = href.and_then(|h| h.trim().strip_prefix('#')).and_then(|id| {
+                let root = dom.root_node(el, false).ok()?;
+                dom.get_element_by_id(root, id).ok().flatten()
+            });
+            if let Some(target) = target.filter(|&t| t != el) {
+                if let Some(mut tb) = bounds(dom, style, animated, target, depth + 1) {
+                    if let Some(m) = dom.get_attribute(target, "transform").ok().flatten().and_then(parse_transform) {
+                        tb = transform_bounds(m, tb);
+                    }
+                    return Some(Bounds {
+                        min_x: tb.min_x + x,
+                        min_y: tb.min_y + y,
+                        max_x: tb.max_x + x,
+                        max_y: tb.max_y + y,
+                    });
+                }
+            }
+            let (w, h) = (num_animated(dom, style, animated, el, "width"), num_animated(dom, style, animated, el, "height"));
+            if w < 0.0 || h < 0.0 {
+                return None;
+            }
             let mut b = Bounds::point(x, y);
             b.add(x + w, y + h);
             Some(b)
@@ -883,7 +936,7 @@ fn hit_children(
         let tag = &*element.name.local;
         if !matches!(
             tag,
-            "g" | "a" | "svg" | "rect" | "circle" | "ellipse" | "line" | "polygon" | "polyline" | "path" | "text" | "image"
+            "g" | "a" | "svg" | "use" | "rect" | "circle" | "ellipse" | "line" | "polygon" | "polyline" | "path" | "text" | "image"
         ) {
             continue;
         }
@@ -910,6 +963,31 @@ fn hit_children(
         }
         // The clip covers the element and what it contains (SVG 2: Masking, `clip-path`).
         if clip_url && !inside_clip_path(dom, style, el, &computed, p) {
+            continue;
+        }
+        // A `<use>` instance paints its referenced target translated by `(x, y)` (and hosts a
+        // closed UA shadow tree with the cloned subtree, which is not styled separately by Stylo).
+        // Pointer hit-testing returns the cloned shadow element (so event dispatch runs its
+        // activation behavior and retargets cleanly); `elementsFromPoint` (`all.is_some()`)
+        // reports the `<use>` host in the light tree.
+        if tag == "use" {
+            use style::computed_values::pointer_events::T as Pe;
+            if computed.get_inherited_ui().pointer_events != Pe::None
+                && bounds(dom, style, &Still, el, 0)
+                    .is_some_and(|b| p.x >= b.min_x && p.x <= b.max_x && p.y >= b.min_y && p.y <= b.max_y)
+            {
+                if let Some(list) = all.as_deref_mut() {
+                    list.push(el);
+                } else {
+                    let target = dom
+                        .shadow_root(el)
+                        .ok()
+                        .flatten()
+                        .and_then(|shadow| dom.element_children(shadow).ok()?.into_iter().next())
+                        .unwrap_or(el);
+                    return Some(target);
+                }
+            }
             continue;
         }
         // A nested viewport (SVG 1.1 7.11): its content is placed at (x, y), mapped through its
