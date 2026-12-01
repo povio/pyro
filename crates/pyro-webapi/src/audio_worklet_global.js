@@ -268,6 +268,13 @@
       pending = { port };
       try {
         const processor = Reflect.construct(definition.processorCtor, [copy]);
+        const parameters = {};
+        for (let i = 0; i < definition.parameters.length; i++) {
+          const existing = parameters[definition.parameters[i].name];
+          if (existing !== undefined && (!(existing instanceof F32) || (existing.length !== 1 && existing.length !== renderQuantumSize))) {
+            throw new TypeErrorC('Invalid AudioParam array in AudioWorkletProcessor parameters.');
+          }
+        }
         return { ok: true, handle: { processor }, deliver, error: undefined };
       } catch (error) {
         return { ok: false, handle: undefined, deliver, error };
@@ -297,6 +304,10 @@
         }
         const parameters = {};
         for (let i = 0; i < names.length; i++) {
+          const existing = parameters[names[i]];
+          if (existing !== undefined && (!(existing instanceof F32) || (existing.length !== 1 && existing.length !== renderQuantumSize))) {
+            throw new TypeErrorC('Invalid AudioParam array in AudioWorkletProcessor parameters.');
+          }
           defineProperty(parameters, names[i], { value: new F32(values[i]), writable: true, enumerable: true, configurable: true });
         }
         // `process` is read for every call, as a getter or a property assigned after construction.

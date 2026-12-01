@@ -306,6 +306,12 @@ fn canvas_object(
     if let Some(object) = crate::canvas::canvas_object_of(s, value, transfer)? {
         return Ok(Some(object));
     }
+    if let Some(realm) = value.as_object().and_then(|o| s.object_realm(o)).filter(|r| r.id() != s.realm_id()) {
+        let os = realm.scope()?;
+        if let Some(object) = crate::canvas::canvas_object_of(&os, os.rehome(value), transfer)? {
+            return Ok(Some(object));
+        }
+    }
     let source = CLONE_SOURCE.with(|c| c.borrow().as_ref().and_then(|w| w.upgrade()));
     let Some(source) = source.filter(|r| r.id() != s.realm_id()) else { return Ok(None) };
     let ss = source.scope()?;
@@ -317,6 +323,12 @@ fn canvas_object(
 fn detach_canvas_object(s: &Scope<'_>, value: pyro_js::Value<'_>) -> JsResult<()> {
     if crate::canvas::detach_canvas_object(s, value)? {
         return Ok(());
+    }
+    if let Some(realm) = value.as_object().and_then(|o| s.object_realm(o)).filter(|r| r.id() != s.realm_id()) {
+        let os = realm.scope()?;
+        if crate::canvas::detach_canvas_object(&os, os.rehome(value))? {
+            return Ok(());
+        }
     }
     let source = CLONE_SOURCE.with(|c| c.borrow().as_ref().and_then(|w| w.upgrade()));
     if let Some(source) = source.filter(|r| r.id() != s.realm_id()) {

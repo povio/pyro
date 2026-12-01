@@ -714,6 +714,12 @@
         boundBuf: null, boundRb: null, program: null,
         stencilWriteMask: 0xffffffff >>> 0, stencilBackWriteMask: 0xffffffff >>> 0,
         stencilValueMask: 0xffffffff >>> 0, stencilBackValueMask: 0xffffffff >>> 0,
+        stencilFunc: GL_CONSTS.ALWAYS, stencilBackFunc: GL_CONSTS.ALWAYS,
+        stencilRef: 0, stencilBackRef: 0,
+        stencilFail: GL_CONSTS.KEEP, stencilZFail: GL_CONSTS.KEEP, stencilZPass: GL_CONSTS.KEEP,
+        stencilBackFail: GL_CONSTS.KEEP, stencilBackZFail: GL_CONSTS.KEEP, stencilBackZPass: GL_CONSTS.KEEP,
+        clearColor: [0, 0, 0, 0], clearDepth: 1.0, clearStencil: 0,
+        depthTest: false, stencilTest: false, depthFunc: GL_CONSTS.LESS, depthMask: true,
         unpackAlignment: 4, packAlignment: 4, unpackFlipY: false, unpackPremultiplyAlpha: false,
         enabledExts: new SetC(), vertexAttribs: new MapC(),
         attrs: {
@@ -859,7 +865,16 @@
         const tex = boundTexFor(st, target);
         if (tex) {
           tex._info.levels.set(level, { width, height, compressed: false });
-          if (isTexImageSource(pixels)) uploadTexSource(st, tex, pixels, width, height);
+          if (isTexImageSource(pixels)) {
+            uploadTexSource(st, tex, pixels, width, height);
+          } else if (level === 0 && width > 0 && height > 0) {
+            tex._info.width = width | 0;
+            tex._info.height = height | 0;
+            tex._info.rgba = new Uint8Array((width | 0) * (height | 0) * 4);
+            if (pixels && ArrayBuffer.isView(pixels) && pixels.byteLength >= tex._info.rgba.length) {
+              tex._info.rgba.set(new Uint8Array(pixels.buffer, pixels.byteOffset, tex._info.rgba.length));
+            }
+          }
         }
       }
     }
@@ -896,7 +911,10 @@
     createRenderbuffer() { return new WebGLRenderbuffer(token); }
     deleteRenderbuffer() {}
     bindRenderbuffer(target, rb) { glContexts.get(this).boundRb = rb || null; }
-    renderbufferStorage() {}
+    renderbufferStorage(target, internalformat, width, height) {
+      const rb = glContexts.get(this).boundRb;
+      if (rb instanceof WebGLRenderbuffer) rb._info = { internalformat, width: width | 0, height: height | 0 };
+    }
     createBuffer() { return new WebGLBuffer(token); }
     deleteBuffer() {}
     bindBuffer(target, buf) { glContexts.get(this).boundBuf = buf || null; }
@@ -1006,17 +1024,78 @@
     uniform4f(loc, x, y, z, w) { const p = glContexts.get(this).program; if (p && loc instanceof WebGLUniformLocation) p._uniformValues.set(loc._name, new Float32ArrayC([x, y, z, w])); }
     uniform1iv() {} uniform1fv() {} uniform2fv() {} uniform3fv() {} uniform4fv() {}
     uniformMatrix2fv() {} uniformMatrix3fv() {} uniformMatrix4fv() {}
-    viewport() {} scissor() {} clearColor() {} clearDepth() {} clearStencil() {}
-    clear() {
+    viewport() {} scissor() {}
+    clearColor(r, g, b, a) {
+      const clamp01 = (v) => { const n = +v; return n < 0 ? 0 : n > 1 ? 1 : (n === n ? n : 0); };
+      glContexts.get(this).clearColor = [clamp01(r), clamp01(g), clamp01(b), clamp01(a)];
+    }
+    clearDepth(d) {
+      const n = +d;
+      glContexts.get(this).clearDepth = n < 0 ? 0 : n > 1 ? 1 : (n === n ? n : 0);
+    }
+    clearStencil(s) { glContexts.get(this).clearStencil = s | 0; }
+    clear(mask) {
       const st = glContexts.get(this);
       if (st.boundFb) {
         const fi = glFramebuffers.get(st.boundFb);
         if (fi && fi.opaque && fi.session && !sessions.get(fi.session)?.inAnimFrame) {
           st.error = GL_CONSTS.INVALID_FRAMEBUFFER_OPERATION;
+          return;
+        }
+        if (fi && !fi.opaque) {
+          const colorAtt = fi.attachments.get(GL_CONSTS.COLOR_ATTACHMENT0);
+          const dsAtt = fi.attachments.get(GL_CONSTS.DEPTH_STENCIL_ATTACHMENT);
+          const depthAtt = fi.attachments.get(GL_CONSTS.DEPTH_ATTACHMENT) || dsAtt;
+          const stencilAtt = fi.attachments.get(GL_CONSTS.STENCIL_ATTACHMENT) || dsAtt;
+          const w = (colorAtt instanceof WebGLTexture && colorAtt._info.width) || (dsAtt?._info?.width) || 0;
+          const h = (colorAtt instanceof WebGLTexture && colorAtt._info.height) || (dsAtt?._info?.height) || 0;
+          const count = w * h;
+          if (count > 0) {
+            if (depthAtt && (!fi.depth || fi.depth.length !== count)) {
+              fi.depth = new Float32ArrayC(count);
+              fi.depth.fill(1.0);
+            }
+            if (stencilAtt && (!fi.stencil || fi.stencil.length !== count)) {
+              fi.stencil = new Uint8Array(count);
+            }
+            if ((mask & GL_CONSTS.COLOR_BUFFER_BIT) && colorAtt instanceof WebGLTexture && colorAtt._info.rgba) {
+              const dst = colorAtt._info.rgba;
+              const r = Math.round(st.clearColor[0] * 255);
+              const g = Math.round(st.clearColor[1] * 255);
+              const b = Math.round(st.clearColor[2] * 255);
+              const a = Math.round(st.clearColor[3] * 255);
+              for (let i = 0; i < dst.length; i += 4) {
+                dst[i] = r; dst[i + 1] = g; dst[i + 2] = b; dst[i + 3] = a;
+              }
+            }
+            if ((mask & GL_CONSTS.DEPTH_BUFFER_BIT) && st.depthMask && fi.depth) {
+              fi.depth.fill(st.clearDepth);
+            }
+            if ((mask & GL_CONSTS.STENCIL_BUFFER_BIT) && fi.stencil) {
+              const wm = st.stencilWriteMask & 0xff;
+              const val = st.clearStencil & 0xff;
+              for (let i = 0; i < fi.stencil.length; i++) {
+                fi.stencil[i] = (fi.stencil[i] & ~wm) | (val & wm);
+              }
+            }
+          }
         }
       }
     }
-    enable() {} disable() {} blendFunc() {} depthFunc() {} depthMask() {} colorMask() {} cullFace() {}
+    enable(cap) {
+      const st = glContexts.get(this);
+      if (cap === GL_CONSTS.DEPTH_TEST) st.depthTest = true;
+      else if (cap === GL_CONSTS.STENCIL_TEST) st.stencilTest = true;
+    }
+    disable(cap) {
+      const st = glContexts.get(this);
+      if (cap === GL_CONSTS.DEPTH_TEST) st.depthTest = false;
+      else if (cap === GL_CONSTS.STENCIL_TEST) st.stencilTest = false;
+    }
+    blendFunc() {}
+    depthFunc(func) { glContexts.get(this).depthFunc = func; }
+    depthMask(flag) { glContexts.get(this).depthMask = !!flag; }
+    colorMask() {} cullFace() {}
     stencilMask(mask) {
       const st = glContexts.get(this);
       const m = mask >>> 0;
@@ -1032,22 +1111,117 @@
     stencilFunc(func, ref, mask) {
       const st = glContexts.get(this);
       const m = mask >>> 0;
+      st.stencilFunc = func; st.stencilBackFunc = func;
+      st.stencilRef = ref | 0; st.stencilBackRef = ref | 0;
       st.stencilValueMask = m;
       st.stencilBackValueMask = m;
     }
     stencilFuncSeparate(face, func, ref, mask) {
       const st = glContexts.get(this);
       const m = mask >>> 0;
-      if (face === GL_CONSTS.FRONT || face === GL_CONSTS.FRONT_AND_BACK) st.stencilValueMask = m;
-      if (face === GL_CONSTS.BACK || face === GL_CONSTS.FRONT_AND_BACK) st.stencilBackValueMask = m;
+      if (face === GL_CONSTS.FRONT || face === GL_CONSTS.FRONT_AND_BACK) {
+        st.stencilFunc = func; st.stencilRef = ref | 0; st.stencilValueMask = m;
+      }
+      if (face === GL_CONSTS.BACK || face === GL_CONSTS.FRONT_AND_BACK) {
+        st.stencilBackFunc = func; st.stencilBackRef = ref | 0; st.stencilBackValueMask = m;
+      }
     }
-    stencilOp() {} stencilOpSeparate() {}
-    drawArrays() {
+    stencilOp(fail, zfail, zpass) {
+      const st = glContexts.get(this);
+      st.stencilFail = fail; st.stencilZFail = zfail; st.stencilZPass = zpass;
+      st.stencilBackFail = fail; st.stencilBackZFail = zfail; st.stencilBackZPass = zpass;
+    }
+    stencilOpSeparate(face, fail, zfail, zpass) {
+      const st = glContexts.get(this);
+      if (face === GL_CONSTS.FRONT || face === GL_CONSTS.FRONT_AND_BACK) {
+        st.stencilFail = fail; st.stencilZFail = zfail; st.stencilZPass = zpass;
+      }
+      if (face === GL_CONSTS.BACK || face === GL_CONSTS.FRONT_AND_BACK) {
+        st.stencilBackFail = fail; st.stencilBackZFail = zfail; st.stencilBackZPass = zpass;
+      }
+    }
+    drawArrays(mode, first, count) {
       const st = glContexts.get(this);
       if (st.boundFb) {
         const fi = glFramebuffers.get(st.boundFb);
         if (fi && fi.opaque && fi.session && !sessions.get(fi.session)?.inAnimFrame) {
           st.error = GL_CONSTS.INVALID_FRAMEBUFFER_OPERATION;
+          return;
+        }
+        if (fi && !fi.opaque && (count === undefined || count > 0) && st.program instanceof WebGLProgram) {
+          const colorAtt = fi.attachments.get(GL_CONSTS.COLOR_ATTACHMENT0);
+          if (!(colorAtt instanceof WebGLTexture) || !colorAtt._info.rgba) return;
+          const dsAtt = fi.attachments.get(GL_CONSTS.DEPTH_STENCIL_ATTACHMENT);
+          const depthAtt = fi.attachments.get(GL_CONSTS.DEPTH_ATTACHMENT) || dsAtt;
+          const stencilAtt = fi.attachments.get(GL_CONSTS.STENCIL_ATTACHMENT) || dsAtt;
+          const pixelCount = colorAtt._info.width * colorAtt._info.height;
+          if (pixelCount <= 0) return;
+          if (depthAtt && (!fi.depth || fi.depth.length !== pixelCount)) {
+            fi.depth = new Float32ArrayC(pixelCount);
+            fi.depth.fill(1.0);
+          }
+          if (stencilAtt && (!fi.stencil || fi.stencil.length !== pixelCount)) {
+            fi.stencil = new Uint8Array(pixelCount);
+          }
+          let rgba = [0, 0, 0, 0];
+          for (const sh of st.program._shaders) {
+            if (sh._type === GL_CONSTS.FRAGMENT_SHADER && sh._source) {
+              const m = sh._source.match(/gl_FragColor\s*=\s*vec4\s*\(\s*([^,]+),\s*([^,]+),\s*([^,]+),\s*([^)]+)\)/);
+              if (m) {
+                const c = (v) => { const n = Number(v); return n < 0 ? 0 : n > 1 ? 255 : (n === n ? Math.round(n * 255) : 0); };
+                rgba = [c(m[1]), c(m[2]), c(m[3]), c(m[4])];
+              }
+            }
+          }
+          const cmp = (fn, a, b) => {
+            if (fn === GL_CONSTS.NEVER) return false;
+            if (fn === GL_CONSTS.LESS) return a < b;
+            if (fn === GL_CONSTS.EQUAL) return a === b;
+            if (fn === GL_CONSTS.LEQUAL) return a <= b;
+            if (fn === GL_CONSTS.GREATER) return a > b;
+            if (fn === GL_CONSTS.NOTEQUAL) return a !== b;
+            if (fn === GL_CONSTS.GEQUAL) return a >= b;
+            return true;
+          };
+          const applyOp = (op, cur, ref) => {
+            if (op === GL_CONSTS.ZERO) return 0;
+            if (op === GL_CONSTS.REPLACE) return ref & 0xff;
+            if (op === GL_CONSTS.INCR) return cur < 255 ? cur + 1 : 255;
+            if (op === GL_CONSTS.DECR) return cur > 0 ? cur - 1 : 0;
+            if (op === GL_CONSTS.INVERT) return (~cur) & 0xff;
+            if (op === GL_CONSTS.INCR_WRAP) return (cur + 1) & 0xff;
+            if (op === GL_CONSTS.DECR_WRAP) return (cur - 1) & 0xff;
+            return cur;
+          };
+          const dst = colorAtt._info.rgba;
+          const fragDepth = 0.5;
+          const sMask = st.stencilValueMask & 0xff;
+          const sWriteMask = st.stencilWriteMask & 0xff;
+          const sRef = st.stencilRef & 0xff;
+          for (let i = 0; i < pixelCount; i++) {
+            let sPass = true;
+            if (st.stencilTest && fi.stencil) {
+              sPass = cmp(st.stencilFunc, sRef & sMask, fi.stencil[i] & sMask);
+              if (!sPass) {
+                const next = applyOp(st.stencilFail, fi.stencil[i], sRef);
+                fi.stencil[i] = (fi.stencil[i] & ~sWriteMask) | (next & sWriteMask);
+                continue;
+              }
+            }
+            let dPass = true;
+            if (st.depthTest && fi.depth) {
+              dPass = cmp(st.depthFunc, fragDepth, fi.depth[i]);
+            }
+            if (st.stencilTest && fi.stencil) {
+              const op = dPass ? st.stencilZPass : st.stencilZFail;
+              const next = applyOp(op, fi.stencil[i], sRef);
+              fi.stencil[i] = (fi.stencil[i] & ~sWriteMask) | (next & sWriteMask);
+            }
+            if (!dPass) continue;
+            if (st.depthTest && st.depthMask && fi.depth) fi.depth[i] = fragDepth;
+            const o = i * 4;
+            dst[o] = rgba[0]; dst[o + 1] = rgba[1]; dst[o + 2] = rgba[2]; dst[o + 3] = rgba[3];
+          }
         }
       }
     }
