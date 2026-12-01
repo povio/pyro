@@ -831,15 +831,7 @@ pub(crate) fn network_source(response: Value<'_>, s: &Scope<'_>) -> Option<(Opti
 }
 
 pub(crate) fn filtered_headers(head: &ResponseHead, credentials: Credentials) -> HeadersData {
-    let exposed = head
-        .headers
-        .get_all(pyro_net::http::header::ACCESS_CONTROL_EXPOSE_HEADERS)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(','))
-        .map(|s| s.trim().to_ascii_lowercase())
-        .collect::<Vec<_>>();
-    let wildcard = credentials != Credentials::Include && exposed.iter().any(|n| n == "*");
+    let exposed = pyro_net::cors::exposed_response_headers(&head.headers, credentials);
     let pairs = head
         .headers
         .iter()
@@ -848,19 +840,7 @@ pub(crate) fn filtered_headers(head: &ResponseHead, credentials: Credentials) ->
             if opaque(head.kind) || matches!(name, "set-cookie" | "set-cookie2") {
                 return false;
             }
-            head.kind != ResponseKind::Cors
-                || wildcard
-                || matches!(
-                    name,
-                    "cache-control"
-                        | "content-language"
-                        | "content-length"
-                        | "content-type"
-                        | "expires"
-                        | "last-modified"
-                        | "pragma"
-                )
-                || exposed.iter().any(|n| n == name)
+            head.kind != ResponseKind::Cors || exposed.iter().any(|n| n == name)
         })
         .map(|(name, value)| (name.as_str().to_owned(), value.as_bytes().iter().map(|b| char::from(*b)).collect()));
     HeadersData::from_pairs(pairs, true)

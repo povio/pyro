@@ -2116,6 +2116,22 @@ impl JsClass for Document {
         def.promise_method("hasStorageAccess", 0, |s, n, _a| crate::storage_access::has(s, n.page(), n.id));
         def.promise_method("hasUnpartitionedCookieAccess", 0, |s, n, _a| crate::storage_access::has(s, n.page(), n.id));
         def.promise_method("requestStorageAccess", 0, |s, n, a| crate::storage_access::request(s, n.page(), n.id, a.get(0)));
+        def.promise_method("hasPrivateToken", 1, |s, n, a| {
+            let page = n.page();
+            if n.id != page.document() || !page.is_fully_active() {
+                return Err(JsError::dom("InvalidStateError", "The document is not fully active."));
+            }
+            let issuer = dom_string(a.get(0))?;
+            let url = pyro_net::Url::parse(&issuer)
+                .map_err(|_| JsError::Type(format!("Invalid issuer URL: {issuer}").into()))?;
+            if !pyro_net::is_potentially_trustworthy_url(&url) {
+                return Err(JsError::Type(format!("Issuer URL must be potentially trustworthy: {issuer}").into()));
+            }
+            let d = s.deferred()?;
+            let promise = d.promise.get(s);
+            d.resolve(s, s.boolean(false))?;
+            Ok(promise)
+        });
         crate::html::define_document_reflection(def);
         def.constructor(0, |s, nt, _a| {
             let page = page_of(s)?;

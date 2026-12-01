@@ -323,6 +323,12 @@ fn define_members<C: JsClass<Data = XhrData, Parent = XMLHttpRequestEventTarget>
         );
         Ok(s.undefined())
     });
+    def.method("setPrivateToken", 1, |s, d, args| {
+        args.require(1, "XMLHttpRequest.setPrivateToken")?;
+        d.state.can_send()?;
+        crate::fetch::validate_private_token(s, args.get(0))?;
+        Ok(s.undefined())
+    });
     def.getter("status", |s, d| {
         Ok(s.number(
             d.state

@@ -283,7 +283,7 @@ fn list(headers: &HeaderMap, name: header::HeaderName) -> Vec<String> {
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(','))
-        .map(|s| s.trim().to_owned())
+        .map(|s| s.trim_matches(|c| c == ' ' || c == '\t').to_owned())
         .filter(|s| !s.is_empty())
         .collect()
 }
@@ -409,11 +409,16 @@ pub fn exposed_response_headers(headers: &HeaderMap, credentials: Credentials) -
             .iter()
             .map(|s| s.to_string())
             .collect();
-    let expose = list(headers, header::ACCESS_CONTROL_EXPOSE_HEADERS);
-    if credentials != Credentials::Include && expose.iter().any(|h| h == "*") {
-        out.extend(headers.keys().map(|k| k.as_str().to_owned()));
-    } else {
-        out.extend(expose.into_iter().map(|h| h.to_ascii_lowercase()));
+    // Fetch "CORS-exposed header-name list": every header line must be ASCII and every
+    // comma-separated item must be a valid HTTP token; any invalid item invalidates the list.
+    let all_ascii = headers.get_all(header::ACCESS_CONTROL_EXPOSE_HEADERS).iter().all(|v| v.to_str().is_ok());
+    let expose = if all_ascii { list(headers, header::ACCESS_CONTROL_EXPOSE_HEADERS) } else { Vec::new() };
+    if expose.iter().all(|h| is_token(h)) {
+        if credentials != Credentials::Include && expose.iter().any(|h| h == "*") {
+            out.extend(headers.keys().map(|k| k.as_str().to_owned()));
+        } else {
+            out.extend(expose.into_iter().map(|h| h.to_ascii_lowercase()));
+        }
     }
     out.sort();
     out.dedup();
