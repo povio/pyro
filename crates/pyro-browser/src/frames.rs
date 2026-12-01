@@ -1518,9 +1518,14 @@ impl FrameHost {
             keys.push(k);
             stack.extend(self.child_keys(k));
         }
+        let parent_url = self
+            .frame(key)
+            .and_then(|f| f.parent.and_then(|p| self.key(&p)))
+            .and_then(|pk| self.frame(pk))
+            .map(|f| f.url);
         for k in keys {
             if let Some(nav) = self.nav(k) {
-                nav.navigation_detaching();
+                nav.navigation_detaching(parent_url.as_deref());
             }
         }
     }
@@ -3223,7 +3228,24 @@ impl Browser {
             )
         };
         let result = if let Some(html) = srcdoc {
-            self.begin_srcdoc(key, frame.id.clone(), html, parent.url, HistoryHandling::Replace).map(|_| ())
+            let completely_loaded = queued_completely_loaded
+                && frame.loaded
+                && frame.page_dom.as_ref().is_none_or(|dom| dom.is_completely_loaded());
+            let handling = if completely_loaded { HistoryHandling::Push } else { HistoryHandling::Replace };
+            let mut canceled = false;
+            if parent.origin == frame.origin {
+                if let Some(nav) = host.nav(key) {
+                    let kind = if handling == HistoryHandling::Replace { "replace" } else { "push" };
+                    if matches!(nav.navigate_event(kind, "about:srcdoc", true), crate::nav::NavigateDecision::Cancel) {
+                        canceled = true;
+                    }
+                }
+            }
+            if canceled {
+                Ok(())
+            } else {
+                self.begin_srcdoc(key, frame.id.clone(), html, parent.url, handling).map(|_| ())
+            }
         } else {
             let has_src = src.is_some();
             let raw = src.unwrap_or_default();
