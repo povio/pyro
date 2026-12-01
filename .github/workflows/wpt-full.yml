@@ -278,6 +278,9 @@ jobs:
           merge-multiple: true
       - name: Summary
         run: |
+          # A re-run of this job also downloads what its first attempt uploaded (wpt-full-results,
+          # wpt-full-baselines): only the shards' own files are results.
+          find shards -mindepth 1 -maxdepth 1 ! -name 'wpt-full-*-[0-9]*.json.gz' -exec rm -rf {} +
           gunzip shards/*.json.gz
           bun -e '
             const fs = require("fs");
@@ -308,6 +311,7 @@ jobs:
           path: wpt-full-results.tgz
           retention-days: 30
           compression-level: 0
+          overwrite: true
       # With reruns (every page ran twice), the whole suite's baselines: one directory per kind, one file per top-level
       # WPT directory (lib.mjs readBaselineAt), as bench/wpt/full/ holds them. CI does not commit them: they go to
       # the status site (next job) and are committed from the artifact when the protected set should move.
@@ -333,14 +337,17 @@ jobs:
           name: wpt-full-baselines
           path: full-baselines
           retention-days: 30
+          overwrite: true
 
   # The status site (bench/wpt/status-export.mjs): a main run's whole-suite baselines join the gates' committed ones
   # in that commit's run on the `wpt-results` branch (runs/<sha>.json.gz is replaced with the superset), and the site
   # rebuilds when this workflow completes (docs.yml). A main push's own export (wpt.yml `status`) takes the
   # pages its gates do not run from the newest whole-suite run on that branch.
+  # Only when every shard ran to its end: a run that lost a shard would publish that shard's pages as not run, and
+  # the site would show the loss as the build's. Re-running the lost shard (re-run failed jobs) publishes the run.
   status:
-    needs: results
-    if: ${{ !cancelled() && needs.results.result == 'success' && github.ref == 'refs/heads/main' && (github.event_name != 'workflow_dispatch' || inputs.reruns) }}
+    needs: [full, results]
+    if: ${{ !cancelled() && needs.full.result == 'success' && needs.results.result == 'success' && github.ref == 'refs/heads/main' && (github.event_name != 'workflow_dispatch' || inputs.reruns) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
