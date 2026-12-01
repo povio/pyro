@@ -545,6 +545,9 @@
       if (o.type === 'reload' || o.type === 'traverse') {
         throw invalidState("Failed to execute 'redirect' on 'NavigationPrecommitController': A reload or a traversal cannot be redirected.");
       }
+      if (history === 'push' && typeof document !== 'undefined' && document.prerendering) {
+        throw invalidState("Failed to execute 'redirect' on 'NavigationPrecommitController': Cannot redirect with history 'push' while prerendering.");
+      }
       const target = native.resolve(String(url));
       // HTML: the URL must "can have its URL rewritten" (same components, and the path for a
       // non-http(s) scheme), not merely share an origin (opaque origins differ).
@@ -900,15 +903,18 @@
     return activationEntries[slot];
   };
   const makeActivation = () => {
-    const [type, entryKey, entryId, entryUrl, fromRow] = activationInfo;
     return new NavigationActivation(token, {
       get entry() {
+        const [, entryKey, entryId, entryUrl] = activationInfo;
         return activationEntry('entry', { key: entryKey, id: entryId, url: entryUrl, same: true, state: undefined });
       },
       get from() {
+        const fromRow = activationInfo[4];
         return fromRow === null ? null : activationEntry('from', { key: fromRow[0], id: fromRow[1], url: fromRow[2], same: false, state: fromRow[3] });
       },
-      type,
+      get type() {
+        return activationInfo[0];
+      },
     });
   };
 
@@ -937,7 +943,8 @@
       return transition;
     }
     get activation() {
-      if (activationInfo === null) activationInfo = native.activation();
+      const live = native.activation();
+      if (live !== null) activationInfo = live;
       return activationInfo === null ? null : (activationObject ??= makeActivation());
     }
     updateCurrentEntry(options) {
