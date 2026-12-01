@@ -5665,8 +5665,19 @@ impl ElementCx<'_, '_> {
             // back, or `scrollLeft` moved a control's text twice (WPT css-overflow
             // `scrollable-overflow-input-001`: 80px for 40).
             let scroll = self.node.scroll_offset();
+            let text_indent_px = if !input_data.is_multiline {
+                let ti = &self.style.get_inherited_text().text_indent;
+                if ti.hanging {
+                    0.0
+                } else {
+                    let cb_w = self.node.unrounded_layout().content_box_width();
+                    ti.length.resolve(style::values::computed::Length::new(cb_w)).px() as f64
+                }
+            } else {
+                0.0
+            };
             let content_origin = Point {
-                x: pos.x + scroll.x + subpixel_offset.x as f64 + self.fractional_text_x_of_node() / self.scale,
+                x: pos.x + scroll.x + text_indent_px + subpixel_offset.x as f64 + self.fractional_text_x_of_node() / self.scale,
                 y: pos.y + scroll.y + subpixel_offset.y as f64,
             };
             let pos = Point {

@@ -1325,7 +1325,7 @@ impl LayoutPassState<'_> {
                             .map(|a| a.value.as_str())
                             .filter(|v| !v.is_empty())
                     }) {
-                        return label.trim().chars().count();
+                        return label.chars().count();
                     }
                     c.text_content().trim().chars().count()
                 };
@@ -1706,6 +1706,10 @@ impl LayoutPassState<'_> {
                     let style = node.layout_style();
                     let line_height = select_line.map(|line| line.line_height / scale);
                     let extra = if node.primary_styles().is_some_and(|st| {
+                        *st.get_box().get_appearance() == style::computed_values::appearance::T::None
+                    }) {
+                        0.0
+                    } else if node.primary_styles().is_some_and(|st| {
                         use style::values::computed::font::{GenericFontFamily, SingleFontFamily};
                         let list = &st.get_font().font_family.families;
                         let names: Vec<_> = list.iter().collect();
