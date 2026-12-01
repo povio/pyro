@@ -266,7 +266,7 @@ pub(crate) struct Shared {
 
 /// Work queued on a worker that has not started.
 pub(crate) enum Early {
-    Message(WireMessage),
+    Message(WireMessage, Option<(bool, bool)>),
     Inspect(InspectTask),
     /// A document connects to a shared worker (its port in the message).
     Connect(WireMessage, crate::worker_scope::ConnectCheck),
@@ -382,7 +382,7 @@ impl WorkerInner {
                 track_thread(thread);
                 for item in early {
                     let _ = handle.post(move |state| match item {
-                        Early::Message(message) => state.receive(message),
+                        Early::Message(message, user_activation) => state.receive(message, user_activation),
                         Early::Inspect(task) => state.inspect(task),
                         Early::Connect(message, check) => state.connect(message, check),
                     });
@@ -466,7 +466,7 @@ impl WorkerInner {
                 self.shared.up_bytes.fetch_sub(message.size(), Ordering::AcqRel);
                 let Some(realm) = self.realm.upgrade() else { return };
                 let Ok(s) = realm.scope() else { return };
-                fire_message(&s, &page, self.target.key, &message);
+                fire_message(&s, &page, self.target.key, &message, None);
             }
             Up::Error { message, filename, line, column } => {
                 // HTML "run a worker" / "report an error" for a Worker object: the ErrorEvent's `error` is
@@ -522,8 +522,14 @@ pub(crate) fn stop_thread(shared: &Shared) {
 }
 
 /// Fires `message` or, if it cannot be rebuilt, `messageerror` at `target`.
-pub(crate) fn fire_message(s: &Scope<'_>, page: &Rc<PageDom>, target: TargetKey, message: &WireMessage) {
-    crate::message_channel::fire_wire_message(s, page, target, message, None);
+pub(crate) fn fire_message(
+    s: &Scope<'_>,
+    page: &Rc<PageDom>,
+    target: TargetKey,
+    message: &WireMessage,
+    user_activation: Option<(bool, bool)>,
+) {
+    crate::message_channel::fire_wire_message_with_activation(s, page, target, message, None, None, user_activation);
 }
 
 /// Runs on the page's thread, as a task of its loop.
@@ -779,6 +785,20 @@ impl JsClass for Worker {
         });
         def.method("postMessage", 1, |s, d, a| {
             a.require(1, "Worker.postMessage")?;
+            let include_user_activation = match a.get(1) {
+                v if !v.is_array() => v
+                    .as_object()
+                    .map(|o| o.get_atom("includeUserActivation").map(|f| f.to_bool()))
+                    .transpose()?
+                    .unwrap_or(false),
+                _ => false,
+            };
+            let user_activation = if include_user_activation {
+                let page = crate::target::page_of(s)?;
+                Some((page.has_transient_activation(), page.has_dom_sticky_activation()))
+            } else {
+                None
+            };
             // Clone even when the message will be dropped: errors are reported regardless.
             let message = encode_message(s, a.get(0), a.get(1))?;
             let size = message.size();
@@ -786,14 +806,14 @@ impl JsClass for Worker {
             match &mut *d.0.state.borrow_mut() {
                 State::Held(start) => {
                     shared.down_bytes.fetch_add(size, Ordering::AcqRel);
-                    start.early.push(Early::Message(message));
+                    start.early.push(Early::Message(message, user_activation));
                 }
                 State::Running(handle) => {
                     if shared.down_bytes.load(Ordering::Acquire).saturating_add(size) > MAX_QUEUED_BYTES {
                         return Err(JsError::dom("DataCloneError", "The worker's message queue is full"));
                     }
                     shared.down_bytes.fetch_add(size, Ordering::AcqRel);
-                    let _ = handle.post(move |state| state.receive(message));
+                    let _ = handle.post(move |state| state.receive(message, user_activation));
                 }
                 State::Failed | State::Closed => {}
             }

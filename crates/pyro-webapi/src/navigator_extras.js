@@ -2145,6 +2145,76 @@
   enumerate(PermissionStatus);
 
   // The navigator's [SameObject] members, made when first read.
+  // Web MIDI API (https://webaudio.github.io/web-midi-api/)
+  const midiAccessData = new WeakMap();
+  class MIDIAccess extends EventTargetC {
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('MIDIAccess');
+      super();
+      ownTag(this, 'MIDIAccess');
+      midiAccessData.set(this, { inputs: new Map(), outputs: new Map(), sysexEnabled: !!args[1] });
+    }
+    get inputs() {
+      const s = midiAccessData.get(this);
+      if (!s) throw illegalOp('inputs', 'MIDIAccess');
+      return s.inputs;
+    }
+    get outputs() {
+      const s = midiAccessData.get(this);
+      if (!s) throw illegalOp('outputs', 'MIDIAccess');
+      return s.outputs;
+    }
+    get sysexEnabled() {
+      const s = midiAccessData.get(this);
+      if (!s) throw illegalOp('sysexEnabled', 'MIDIAccess');
+      return s.sysexEnabled;
+    }
+  }
+  speechHandler(MIDIAccess.prototype, 'statechange', midiAccessData, 'MIDIAccess');
+  enumerate(MIDIAccess);
+  tag(MIDIAccess, 'MIDIAccess');
+
+  const midiMessageEventData = new WeakMap();
+  class MIDIMessageEvent extends EventC {
+    constructor(type, init = undefined) {
+      if (arguments.length < 1) throw new TypeErrorC("Failed to construct 'MIDIMessageEvent': 1 argument required, but only 0 present.");
+      if (init !== undefined && init !== null && typeof init !== 'object') {
+        throw new TypeErrorC("Failed to construct 'MIDIMessageEvent': The provided value is not of type 'MIDIMessageEventInit'.");
+      }
+      let data = null;
+      if (init != null && init.data !== undefined && init.data !== null) {
+        const v = init.data;
+        if (!(v instanceof Uint8Array)) {
+          throw new TypeErrorC("Failed to construct 'MIDIMessageEvent': Failed to read the 'data' property from 'MIDIMessageEventInit': Failed to convert value to 'Uint8Array'.");
+        }
+        if (!(v.buffer instanceof ArrayBuffer)) {
+          throw new TypeErrorC("Failed to construct 'MIDIMessageEvent': Failed to read the 'data' property from 'MIDIMessageEventInit': The provided ArrayBufferView value must not be shared.");
+        }
+        data = v;
+      }
+      super(type, init);
+      ownTag(this, 'MIDIMessageEvent');
+      midiMessageEventData.set(this, { data });
+    }
+    get data() {
+      const s = midiMessageEventData.get(this);
+      if (!s) throw illegalOp('data', 'MIDIMessageEvent');
+      return s.data;
+    }
+  }
+  enumerate(MIDIMessageEvent);
+  tag(MIDIMessageEvent, 'MIDIMessageEvent');
+
+  const requestMIDIAccess = (options = undefined) => {
+    if (options !== undefined && options !== null && typeof options !== 'object') {
+      return rejected(new TypeErrorC("Failed to execute 'requestMIDIAccess' on 'Navigator': The provided value is not of type 'MIDIOptions'."));
+    }
+    if (!native.policy('midi')) {
+      return rejected(new DOMExceptionC("Access to the feature 'midi' is disallowed by permissions policy.", 'SecurityError'));
+    }
+    return resolved(new MIDIAccess(token, !!(options && options.sysex)));
+  };
+
   let keyboard = null;
   let virtualKeyboard = null;
   let ink = null;
@@ -2216,6 +2286,9 @@
     Serial,
     SerialPort,
     HID,
+    MIDIAccess,
+    MIDIMessageEvent,
+    requestMIDIAccess,
     NavigatorManagedData,
     SyncManager,
     PeriodicSyncManager,

@@ -512,7 +512,7 @@ impl GraphPhase {
 
 /// What a worker that is still starting was sent.
 enum Held {
-    Message(WireMessage),
+    Message(WireMessage, Option<(bool, bool)>),
     Connect(WireMessage, ConnectCheck),
 }
 
@@ -526,7 +526,7 @@ impl LoopState for WorkerLoop {
         if !self.held.is_empty() && !self.starting.get() {
             for held in std::mem::take(&mut self.held) {
                 match held {
-                    Held::Message(message) => self.receive(message),
+                    Held::Message(message, user_activation) => self.receive(message, user_activation),
                     Held::Connect(message, check) => self.connect(message, check),
                 }
                 self.engine.drain_finalized();
@@ -538,9 +538,9 @@ impl LoopState for WorkerLoop {
 
 impl WorkerLoop {
     /// A message from the page, as its own task.
-    pub(crate) fn receive(&mut self, message: WireMessage) {
+    pub(crate) fn receive(&mut self, message: WireMessage, user_activation: Option<(bool, bool)>) {
         if self.starting.get() {
-            return self.held.push(Held::Message(message));
+            return self.held.push(Held::Message(message, user_activation));
         }
         message_taken(&self.shared, message.size());
         if self.shared.closing.load(Ordering::Acquire) {
@@ -548,7 +548,7 @@ impl WorkerLoop {
         }
         let Ok(s) = self.realm.scope() else { return };
         let Some(target) = self.page.window_target() else { return };
-        fire_message(&s, &self.page, target, &message);
+        fire_message(&s, &self.page, target, &message, user_activation);
     }
 
     /// A document connected to this shared worker: `connect` at the global,
@@ -2485,6 +2485,7 @@ fn register(engine: &Engine, service: bool, shared_worker: bool) -> pyro_js::Cla
     engine.register::<crate::request::Request>();
     engine.register::<WorkerLocation>();
     engine.register::<WorkerNavigator>();
+    engine.register::<crate::user_activation::UserActivation>();
     crate::performance::register_for_worker(engine);
     crate::canvas::register_worker(engine);
     engine.register::<WorkerGlobalScope>();

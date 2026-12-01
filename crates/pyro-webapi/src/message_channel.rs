@@ -674,17 +674,7 @@ pub(crate) fn import_port<'s>(s: &Scope<'s>, transit: &TransitEnd) -> JsResult<(
 /// service worker container or global), its `ports` the MessagePorts it
 /// transferred, or `messageerror` if it cannot be deserialized into `s`'s
 /// realm. Nothing fires once the realm is terminating.
-pub(crate) fn fire_wire_message(
-    s: &Scope<'_>,
-    page: &Rc<PageDom>,
-    target: TargetKey,
-    message: &crate::structured_clone::WireMessage,
-    origin: Option<String>,
-) {
-    fire_wire_message_from(s, page, target, message, origin, None);
-}
-
-/// [`fire_wire_message`] with the `source` window the event reports, resolved in the realm
+/// [`fire_wire_message_with_activation`] with the `source` window the event reports, resolved in the realm
 /// reading `event.source` (`None`: null).
 pub(crate) fn fire_wire_message_from(
     s: &Scope<'_>,
@@ -693,6 +683,19 @@ pub(crate) fn fire_wire_message_from(
     message: &crate::structured_clone::WireMessage,
     origin: Option<String>,
     source: Option<crate::event::MessageSource>,
+) {
+    fire_wire_message_with_activation(s, page, target, message, origin, source, None);
+}
+
+/// [`fire_wire_message_from`] with an optional `UserActivation` snapshot (`(is_active, has_been_active)`).
+pub(crate) fn fire_wire_message_with_activation(
+    s: &Scope<'_>,
+    page: &Rc<PageDom>,
+    target: TargetKey,
+    message: &crate::structured_clone::WireMessage,
+    origin: Option<String>,
+    source: Option<crate::event::MessageSource>,
+    user_activation: Option<(bool, bool)>,
 ) {
     let (ty, payload) = match crate::structured_clone::decode_with_ports(s, message) {
         Ok(payload) => ("message", Some(payload)),
@@ -710,6 +713,11 @@ pub(crate) fn fire_wire_message_from(
             f.set_sender_origin(origin);
         }
         f.message_source_window = source;
+        if let Some((is_active, has_been_active)) = user_activation {
+            if let Ok(ua) = crate::user_activation::snapshot(s, is_active, has_been_active) {
+                f.message_user_activation = Some(Persistent::new(s, ua));
+            }
+        }
     }
     fire(page, target, &ev);
 }

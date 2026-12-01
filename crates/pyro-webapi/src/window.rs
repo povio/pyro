@@ -266,6 +266,8 @@ where
         "Serial",
         "SerialPort",
         "HID",
+        "MIDIAccess",
+        "MIDIMessageEvent",
         "NavigatorManagedData",
         "SyncManager",
         "PeriodicSyncManager",
@@ -891,6 +893,16 @@ impl JsClass for Navigator {
             Ok(s.boolean(p.has_sticky_activation()))
         });
         def.promise_method("requestMediaKeySystemAccess", 2, |s, p, a| crate::eme::request_access(s, p, a.len(), a.get(0), a.get(1)));
+        def.promise_method("requestMIDIAccess", 0, |s, p, a| {
+            let func = crate::navigator_extras::member(s, p, "requestMIDIAccess")?
+                .as_object()
+                .ok_or(JsError::ContextDestroyed)?;
+            let mut args = Vec::with_capacity(a.len());
+            for i in 0..a.len() {
+                args.push(a.get(i));
+            }
+            func.call(None, &args)
+        });
     }
 }
 

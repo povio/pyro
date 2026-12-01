@@ -107,7 +107,7 @@ impl SharedInner {
                 crate::worker::track_thread(thread);
                 for item in early {
                     let _ = handle.post(move |state| match item {
-                        Early::Message(message) => state.receive(message),
+                        Early::Message(message, user_activation) => state.receive(message, user_activation),
                         Early::Inspect(task) => state.inspect(task),
                         Early::Connect(message, check) => state.connect(message, check),
                     });
