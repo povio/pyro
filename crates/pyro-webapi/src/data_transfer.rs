@@ -445,6 +445,11 @@ impl JsClass for DataTransferItem {
             };
             Ok(file.map_or(s.null(), |f| f.value()))
         });
+        def.promise_method("getAsFileSystemHandle", 0, |s, _it, _a| {
+            let promise = s.global().get_atom("Promise")?.as_object().ok_or_else(|| JsError::Type("Promise unavailable".into()))?;
+            let resolve = promise.get_atom("resolve")?.as_object().ok_or_else(|| JsError::Type("Promise.resolve unavailable".into()))?;
+            resolve.call(Some(promise), &[s.null()])
+        });
         def.method("getAsString", 1, |s, it, a| {
             let callback = a.get(0);
             let data = it.with(|e| match &e.kind {

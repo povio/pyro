@@ -304,6 +304,18 @@ where
         crate::navigator_extras::member(s, w.page(), "crashReport")
     });
     def.global_getter("viewport", |s, w| crate::navigator_extras::member(s, w.page(), "viewport"));
+    for name in ["showOpenFilePicker", "showSaveFilePicker", "showDirectoryPicker"] {
+        def.promise_method(name, 0, |s, w, _a| {
+            let page = w.page();
+            if crate::storage::tuple_origin(s, page).is_none() {
+                return Err(JsError::dom("SecurityError", "File picker is unavailable in an opaque origin."));
+            }
+            if !page.has_transient_activation() {
+                return Err(JsError::dom("SecurityError", "Must be handling a user gesture to show a file picker."));
+            }
+            Err(JsError::dom("AbortError", "The user aborted a request."))
+        });
+    }
     // Geolocation interfaces: data properties once read. GeolocationPosition and GeolocationCoordinates are
     // [SecureContext]; the other two are exposed everywhere.
     macro_rules! geolocation_global {

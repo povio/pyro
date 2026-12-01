@@ -2740,7 +2740,19 @@ fn effective_domain(s: &Scope<'_>, n: &NodeData) -> Option<String> {
     }
     let source = match origin {
         Some(origin) => origin.to_string(),
-        None => n.page().dom.borrow().document_data(n.id).ok()?.url.to_string(),
+        None => {
+            let dom = n.page().dom.borrow();
+            let own = dom.document_data(n.id).ok()?.url.to_string();
+            if pyro_net::Url::parse(&own).ok().and_then(|u| u.host_str().map(str::to_owned)).is_some()
+                || n.id == n.page().document()
+            {
+                own
+            } else {
+                // Documents created by parseHTML/parseHTMLUnsafe/createDocument/createHTMLDocument
+                // have URL "about:blank" but inherit the creating document's origin.
+                dom.document_data(n.page().document()).ok()?.url.to_string()
+            }
+        }
     };
     pyro_net::Url::parse(&source).ok()?.host_str().map(str::to_owned)
 }

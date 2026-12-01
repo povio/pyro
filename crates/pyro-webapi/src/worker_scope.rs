@@ -2147,12 +2147,12 @@ impl JsClass for WorkerGlobalScope {
             |s, g| crate::event_source::global(s, &g.target.page, "EventSource"),
             |s, g, value| crate::event_source::replace(s, &g.target.page, "EventSource", value),
         );
-        def.accessor(
+        def.global_value_accessor(
             "NavigatorUAData",
             |s, g| crate::navigator_extras::global(s, &g.target.page, "NavigatorUAData"),
             |s, g, value| crate::lazy_module::replace(s, &g.target.page, "NavigatorUAData", value),
         );
-        def.accessor(
+        def.global_value_accessor(
             "PushManager",
             |s, g| crate::navigator_extras::global(s, &g.target.page, "PushManager"),
             |s, g, value| crate::lazy_module::replace(s, &g.target.page, "PushManager", value),
