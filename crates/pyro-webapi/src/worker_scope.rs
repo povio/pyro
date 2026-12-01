@@ -1236,6 +1236,94 @@ fn run_script(
             },
         };
     }
+    // A module service worker (`on_settled.is_some()`) forbids top-level await (Service Workers
+    // "Run Service Worker"). Load the module graph first, then link/evaluate and detect top-level
+    // await by racing the evaluation promise against an already-resolved sentinel.
+    if let Some(settled) = on_settled {
+        state.starting.set(true);
+        state.graph.loading.set(true);
+        let loaded = match s.load_module_graph(&script.0, &script.1) {
+            Ok(Some(loaded)) => loaded,
+            Ok(None) => {
+                state.starting.set(false);
+                state.graph.loading.set(false);
+                return false;
+            }
+            Err(e) => {
+                state.starting.set(false);
+                state.graph.loading.set(false);
+                s.report_exception(&e);
+                return false;
+            }
+        };
+        let url = script.1.clone();
+        let (started, failed) = (state.starting.clone(), state.starting.clone());
+        let (graph_done, graph_failed) = (state.graph.clone(), state.graph.clone());
+        let (done_settled, failed_settled) = (settled.clone(), settled);
+        let watched = s.then(
+            loaded,
+            move |s, _| {
+                graph_done.loading.set(false);
+                match s.link_and_evaluate_module(&url) {
+                    Ok(promise) => {
+                        let sentinel = s.object().value();
+                        let sentinel_key = Persistent::new(s, sentinel);
+                        let raced = s
+                            .global()
+                            .get("Promise")
+                            .and_then(|p| p.as_object().ok_or_else(|| JsError::Type("Promise missing".into())))
+                            .and_then(|p| p.get("race"))
+                            .and_then(|r| r.as_object().ok_or_else(|| JsError::Type("Promise.race missing".into())))
+                            .and_then(|race_fn| {
+                                let pair = s.array(&[promise, sentinel])?.value();
+                                let p_ctor = s.global().get("Promise")?;
+                                race_fn.call(p_ctor.as_object(), &[pair])
+                            });
+                        let target = raced.unwrap_or(promise);
+                        let (s_ok, s_err) = (started.clone(), started.clone());
+                        let (cb_ok, cb_err) = (done_settled.clone(), done_settled.clone());
+                        if let Err(e) = s.then(
+                            target,
+                            move |s, val| {
+                                s_ok.set(false);
+                                // If the sentinel won the race, `promise` was still pending after
+                                // synchronous link+evaluate => top-level await => reject registration.
+                                let has_tla = val.strict_equals(sentinel_key.get(s));
+                                cb_ok(!has_tla);
+                            },
+                            move |s, error| {
+                                s_err.set(false);
+                                s.report_exception(&JsError::thrown(Persistent::new(s, error)));
+                                cb_err(false);
+                            },
+                        ) {
+                            started.set(false);
+                            s.report_exception(&e);
+                            done_settled(false);
+                        }
+                    }
+                    Err(e) => {
+                        started.set(false);
+                        s.report_exception(&e);
+                        done_settled(false);
+                    }
+                }
+            },
+            move |s, error| {
+                failed.set(false);
+                graph_failed.loading.set(false);
+                s.report_exception(&JsError::thrown(Persistent::new(s, error)));
+                failed_settled(false);
+            },
+        );
+        if let Err(e) = watched {
+            state.starting.set(false);
+            state.graph.loading.set(false);
+            s.report_exception(&e);
+            return false;
+        }
+        return true;
+    }
     // A module's graph loads, then it evaluates: an import that fails or a
     // throw at its top level rejects the evaluation promise, which reports
     // the error (`error` at the Worker).
@@ -1246,24 +1334,17 @@ fn run_script(
     state.graph.mixed.set(true);
     let (started, failed) = (state.starting.clone(), state.starting.clone());
     let (graph_done, graph_failed) = (state.graph.clone(), state.graph.clone());
-    let (done_settled, failed_settled) = (on_settled.clone(), on_settled);
     let evaluated = s.eval_module(&script.0, &script.1).and_then(|promise| {
         s.then(
             promise,
             move |_, _| {
                 started.set(false);
                 graph_done.mixed.set(false);
-                if let Some(settled) = &done_settled {
-                    settled(true);
-                }
             },
             move |s, error| {
                 failed.set(false);
                 graph_failed.mixed.set(false);
                 s.report_exception(&JsError::thrown(pyro_js::Persistent::new(s, error)));
-                if let Some(settled) = &failed_settled {
-                    settled(false);
-                }
             },
         )
     });

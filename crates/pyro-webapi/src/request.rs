@@ -565,6 +565,39 @@ pub(crate) fn cache_key(s: &Scope<'_>, value: Value<'_>) -> Option<(String, Stri
     Some((d.url.clone(), d.method.clone(), d.header_pairs(s)))
 }
 
+pub(crate) fn navigation_flags(s: &Scope<'_>, value: Value<'_>) -> (bool, bool) {
+    s.unwrap::<Request>(value).map_or((false, false), |d| (d.is_reload_navigation, d.is_history_navigation))
+}
+
+pub(crate) fn from_cache<'s>(
+    s: &Scope<'s>,
+    url: &str,
+    method: &str,
+    headers: &[(String, String)],
+    is_reload_navigation: bool,
+    is_history_navigation: bool,
+) -> JsResult<Value<'s>> {
+    let mime = headers.iter().find(|(n, _)| n.eq_ignore_ascii_case("content-type")).map(|(_, v)| v.clone());
+    let headers = HeadersData::from_pairs(headers.to_vec(), false).guard_request(false);
+    let fields = Fields {
+        method: method.to_owned(),
+        url: url.to_owned(),
+        mode: "cors".into(),
+        credentials: "same-origin".into(),
+        cache: "default".into(),
+        redirect: "follow".into(),
+        referrer: "client".into(),
+        referrer_policy: String::new(),
+        integrity: String::new(),
+        keepalive: false,
+        is_reload_navigation,
+        is_history_navigation,
+        destination: String::new(),
+        blob: None,
+    };
+    wrap(s, None, fields, headers, None, mime.unwrap_or_default(), None)
+}
+
 /// The script ReadableStream that is `value`'s body when `value` is a Request made with one.
 pub(crate) fn script_body_stream<'s>(s: &Scope<'s>, value: Value<'s>) -> JsResult<Option<Value<'s>>> {
     match s.unwrap::<Request>(value) {

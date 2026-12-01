@@ -145,7 +145,7 @@
           if (k[1] !== 'GET' && !o.ignoreMethod) return [];
           found = native.keys(h, k[0], k[1], k[2], o.ignoreSearch, o.ignoreMethod, o.ignoreVary);
         }
-        return found.map((k) => native.request(k[0], { method: k[1], headers: k[2] }));
+        return found;
       });
     }
   }
