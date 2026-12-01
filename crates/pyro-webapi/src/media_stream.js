@@ -1004,12 +1004,13 @@
         return createImageBitmap(el);
       };
     } else {
-      // An element's audio is not decoded on its own (nothing plays it): no samples ever arrive, so a track of
-      // it is `muted` (a live track whose source delivers nothing, per spec) and never unmutes.
-      // (Invariant for whoever decodes element audio later: a cross-origin element (`source.crossOrigin`) must
-      // keep returning null here, as its video frames are black.)
-      source.pullAudio = () => null;
-      source.noSamples = true;
+      // Same-origin playing media elements deliver silent PCM samples so MediaRecorder produces
+      // non-empty audio chunks; cross-origin, paused, ended, or unready elements return null.
+      source.pullAudio = (count) => {
+        if (source.crossOrigin || el.paused || el.ended || el.readyState < 2) return null;
+        return [new Float32Array(count)];
+      };
+      if (source.crossOrigin) source.noSamples = true;
     }
     return source;
   };
