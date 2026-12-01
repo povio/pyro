@@ -517,6 +517,9 @@ impl BaseDocument {
                 let layout_changed = changed && LayoutStyles::affected_by(diff.damage);
                 (data.damage | diff.damage, changed, layout_changed)
             };
+            if changed {
+                self.note_tracked_style(anonymous_id, style);
+            }
             // A paint-only change keeps the layout styles derived from the old style.
             if layout_changed {
                 self.nodes[anonymous_id].update_layout_styles();

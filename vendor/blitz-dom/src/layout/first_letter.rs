@@ -657,10 +657,12 @@ fn style_node(doc: &mut BaseDocument, origin_id: NodeId, parent: NodeId, style: 
     let unchanged = node.primary_styles().is_some_and(|old| std::ptr::eq::<ComputedValues>(&**old, &*style));
     if !unchanged {
         let mut data = StyloElementData::default();
+        let tracked_style = style.clone();
         data.styles.primary = Some(style);
         data.set_restyled();
         *node.stylo_element_data_mut().ensure_init_mut() = data;
         node.update_layout_styles();
+        doc.note_tracked_style(node_id, &tracked_style);
         // pyro: its background images load as an element's do.
         doc.pending_style_image_nodes.push(node_id);
     }

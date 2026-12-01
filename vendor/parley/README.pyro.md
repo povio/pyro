@@ -132,8 +132,11 @@ before it. White space collapses through an edge as if it were not there (`tree.
 collapses into it; space kept before an end edge is inside the span, so the edge moves behind it
 (`deferred_edges`, `edge_moves`, `TreeBuilder::finish_tree`); white space before an edge does not hang.
 `TreeBuilder::scale` gives the builder's scale to the caller. blitz-dom pushes the edges
-(see its README). An edge is an inline box to the build cache and to line resume, which both leave out paragraphs with
-inline boxes: a paragraph with an edge is built and broken anew each time. On a reordered line
+(see its README). The build cache includes compact `SpanEdgeKey` descriptors (`build_cache.rs`,
+leaving out `InlineBox::id` and swapping the caller's sorted `inline_boxes` back in on a hit) and
+line-break resume tracks `LineStart::read_item_end` (`layout/resume.rs`, `layout/line_break.rs`),
+so paragraphs whose only inline boxes are span edges get full build-cache hits and (for LTR spans)
+line-break resume. On a reordered line
 the edges are put on their sides (`place_span_edges`, below). Covered by
 `crates/pyro-render/tests/inline_box_decorations.rs`.
 

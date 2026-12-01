@@ -326,6 +326,7 @@ impl BaseDocument {
                 self.nodes[id].layout_parent.set(Some(parent));
                 self.nodes[id].layout_child_of.set(Some(parent));
             }
+            self.note_tracked_style(id, &style);
             self.nodes[id].stylo_element_data_mut().ensure_init_mut().styles.primary = Some(style);
             self.nodes[id].update_layout_styles();
             nodes.push(BoxNode { id, pseudo, declarations, samples:Vec::new(), public_pseudo, only_child });
@@ -508,6 +509,7 @@ impl BaseDocument {
                         self.transition_cascade(*origin, parent, item.pseudo.clone(), item.declarations.as_ref(), item.only_child)
                 {
                     let Some(style) = self.sample_transition_style(*origin,parent,item.pseudo.clone(),style,&item.samples,tree.group_frames.get(&item.id),&mut budget) else { complete = false; break; };
+                    self.note_tracked_style(item.id, &style);
                     self.nodes[item.id].stylo_element_data_mut().ensure_init_mut().styles.primary = Some(style);
                     self.nodes[item.id].update_layout_styles();
                     self.nodes[item.id].clear_layout_cache();

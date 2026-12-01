@@ -121,10 +121,20 @@ pub(crate) struct DocumentEffects {
 }
 
 pub(crate) fn document_effects(dom: &BaseDocument) -> DocumentEffects {
+    let effect_nodes = dom.effect_nodes();
+    if effect_nodes.is_empty() {
+        return DocumentEffects {
+            blend_isolated: HashSet::new(),
+            backdrop_ancestors: HashSet::new(),
+        };
+    }
     let tree = dom.tree();
     let mut contexts = HashSet::new();
     let mut backdrop_ancestors = HashSet::new();
-    for (_, node) in tree.iter() {
+    for &node_id in effect_nodes {
+        let Some(node) = tree.get(node_id) else {
+            continue;
+        };
         let Some(style) = node.primary_styles() else {
             continue;
         };

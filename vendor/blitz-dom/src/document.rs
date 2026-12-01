@@ -643,6 +643,17 @@ pub struct BaseDocument {
     /// style (`BaseDocument::has_sticky`). Entries whose node is gone or no
     /// longer sticky are dropped after each traversal.
     pub(crate) sticky_nodes: HashSet<NodeId>,
+    /// pyro: nodes whose primary style has a non-empty `backdrop-filter` or a
+    /// `mix-blend-mode != normal`. Maintained during style traversal and synthetic
+    /// pseudo-element styling so `blitz-paint`'s `document_effects` is O(1) when empty
+    /// instead of scanning every node in the tree.
+    pub(crate) effect_nodes: HashSet<NodeId>,
+    /// pyro: nodes whose primary style has `ComputedValueFlags::USES_CONTAINER_UNITS`,
+    /// making `has_queried_container_units` O(1) instead of scanning every node.
+    pub(crate) container_unit_nodes: HashSet<NodeId>,
+    /// pyro: whether a restyle since the last layout produced damage reaching layout
+    /// (`layout::damage::reaches_layout`), making `has_layout_damage` O(1) on layout damage.
+    pub(crate) has_layout_damage: bool,
     /// pyro: the elements whose primary style the style traversals
     /// replaced since [`BaseDocument::take_style_changes`], with the style
     /// before and after (a transition's before-change and after-change
@@ -1117,6 +1128,9 @@ impl BaseDocument {
             run_in_targets: std::collections::HashMap::new(),
             oof_hoisted: HashSet::new(),
             sticky_nodes: HashSet::new(),
+            effect_nodes: HashSet::new(),
+            container_unit_nodes: HashSet::new(),
+            has_layout_damage: false,
             style_changes: Vec::new(),
             scroll_group_moves: Vec::new(),
             timeline_scroll: Default::default(),
@@ -2958,6 +2972,24 @@ impl BaseDocument {
             .iter()
             .copied()
             .filter(|id| self.nodes.get(*id).is_some_and(crate::stylo::is_sticky))
+    }
+
+    /// pyro: the nodes whose primary style has a non-empty `backdrop-filter` or
+    /// `mix-blend-mode != normal`.
+    pub fn effect_nodes(&self) -> &HashSet<NodeId> {
+        &self.effect_nodes
+    }
+
+    /// pyro: records `id` in `effect_nodes` / `container_unit_nodes` when a synthetic or
+    /// pseudo-element node receives a primary style outside `RecalcStyle`.
+    #[inline]
+    pub(crate) fn note_tracked_style(&mut self, id: NodeId, style: &style::properties::ComputedValues) {
+        if crate::stylo::has_document_effects(style) {
+            self.effect_nodes.insert(id);
+        }
+        if crate::stylo::uses_container_units(style) {
+            self.container_unit_nodes.insert(id);
+        }
     }
 
     /// pyro: whether a `resolve` could change anything: a resource arrived (it is
