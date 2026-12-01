@@ -28,6 +28,8 @@ test('internal engines', () => {
   expect(p('internal:attr=[placeholder="Search"s]')).toEqual({ placeholder: 'Search', exact: true });
   expect(p('internal:attr=[alt="Logo"i]')).toEqual({ css: '[alt*="Logo" i]' });
   expect(p('internal:testid=[data-testid="total"s]')).toEqual({ testId: 'total' });
+  expect(p('internal:testid=[data-testid=/^admin-/i]')).toEqual({ testId: { regex: '^admin-', flags: 'i' } });
+  expect(p('data-testid=/^row-\\d+$/')).toEqual({ testId: { regex: '^row-\\d+$' }, testIdAttribute: 'data-testid' });
   expect(p('li >> internal:has-text="Banana"i')).toEqual({ css: 'li', filter: { hasText: 'Banana' } });
   expect(p('li >> internal:has="b"')).toEqual({ css: 'li', filter: { has: { css: 'b' } } });
   expect(p('li >> internal:has-not="b"')).toEqual({ css: 'li', filter: { hasNot: { css: 'b' } } });

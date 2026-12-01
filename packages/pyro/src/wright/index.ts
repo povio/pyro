@@ -22,6 +22,7 @@ export {
   ConsoleMessage,
   Keyboard,
   Mouse,
+  Touchscreen,
   Worker,
   FileChooser,
   WebSocket,

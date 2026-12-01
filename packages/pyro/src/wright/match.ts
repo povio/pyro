@@ -409,7 +409,7 @@ function part(prev: LocatorSpec | undefined, sel: string, testIdAttribute: strin
       case 'data-testid':
       case 'data-test-id':
       case 'data-test':
-        return fresh({ testId: value(body).pattern as string, testIdAttribute: name });
+        return fresh({ testId: value(body).pattern, testIdAttribute: name });
       case 'role':
       case 'internal:role': {
         const m = /^([a-z]+)([\s\S]*)$/.exec(body.trim());
@@ -426,7 +426,6 @@ function part(prev: LocatorSpec | undefined, sel: string, testIdAttribute: strin
         const m = /^\[\s*([^=\s]+)\s*=\s*([\s\S]*)\]$/.exec(body.trim());
         if (!m) throw unsupported(`${name}=${body}`);
         const id = value(m[2]).pattern;
-        if (typeof id !== 'string') throw unsupported('a RegExp test id');
         return fresh(m[1] === 'data-testid' ? { testId: id } : { testId: id, testIdAttribute: m[1] });
       }
       case 'xpath':
@@ -455,7 +454,7 @@ function part(prev: LocatorSpec | undefined, sel: string, testIdAttribute: strin
       case 'internal:describe':
         return need();
       default:
-        if (name === testIdAttribute) return fresh({ testId: value(body).pattern as string, testIdAttribute: name });
+        if (name === testIdAttribute) return fresh({ testId: value(body).pattern, testIdAttribute: name });
         if (name.startsWith('internal:')) throw unsupported(`the ${name} selector engine`);
     }
   }

@@ -430,9 +430,8 @@ abstract class Scope {
     return this._child({ placeholder: pattern(text), ...(options.exact ? { exact: true } : {}) }, `getByPlaceholder(${quote(text)}${optsString(options)})`);
   }
   getByTestId(testId: TextMatch): Locator {
-    if (testId instanceof RegExp) throw notSupported('getByTestId with a RegExp');
     const attribute = this._page._testIdAttribute();
-    return this._child({ testId, ...(attribute === 'data-testid' ? {} : { testIdAttribute: attribute }) }, `getByTestId(${quote(testId)})`);
+    return this._child({ testId: pattern(testId), ...(attribute === 'data-testid' ? {} : { testIdAttribute: attribute }) }, `getByTestId(${quote(testId)})`);
   }
   getByAltText(text: TextMatch, options: { exact?: boolean } = {}): Locator {
     return this._child(attrSpec('alt', text, options), `getByAltText(${quote(text)}${optsString(options)})`);
@@ -637,7 +636,10 @@ export class Locator extends Scope {
     await this.evaluate((el: any) => (el.select ? el.select() : getSelection()?.selectAllChildren(el)), undefined, options);
   }
   async scrollIntoViewIfNeeded(options: Timeout = {}): Promise<void> {
-    await this.evaluate((el: Element) => el.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' }), undefined, options);
+    await this.evaluate((el: any) => {
+      if (typeof el.scrollIntoViewIfNeeded === 'function') el.scrollIntoViewIfNeeded(true);
+      else el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+    }, undefined, options);
   }
   async dispatchEvent(type: string, eventInit: Record<string, unknown> = {}, options: Timeout = {}): Promise<void> {
     await this._page._call('locator.dispatchEvent', DISPATCH_EVENT, { locator: this._spec, arg: { type, eventInit }, timeout: options.timeout }, this._desc);
@@ -811,7 +813,7 @@ export class FrameLocator {
   getByPlaceholder(text: TextMatch, options?: { exact?: boolean }): Locator {
     return this.scoped((s) => s.getByPlaceholder(text, options));
   }
-  getByTestId(testId: string): Locator {
+  getByTestId(testId: TextMatch): Locator {
     return this.scoped((s) => s.getByTestId(testId));
   }
   getByAltText(text: TextMatch, options?: { exact?: boolean }): Locator {
@@ -1278,6 +1280,9 @@ export class Keyboard {
   _held(): Modifier[] {
     return MODIFIERS.filter((m) => this.modifiers.has(m));
   }
+  _modifierBits(): number {
+    return modifierBits(this.modifiers);
+  }
   async press(key: string, _options: { delay?: number } = {}): Promise<void> {
     checkChord('press', key);
     await this._page._focused('keyboard.press', 'press', key, this._held());
@@ -1337,10 +1342,31 @@ export class Mouse {
   }
 }
 
+export class Touchscreen {
+  constructor(private _page: Page) {}
+  async tap(x: number, y: number): Promise<void> {
+    if (!this._page.context()._options.hasTouch) {
+      throw new Error('touchscreen.tap: hasTouch must be enabled on the browser context before using the touchscreen.');
+    }
+    const modifiers = this._page.keyboard._modifierBits();
+    await this._page._send('Input.dispatchTouchEvent', {
+      type: 'touchStart',
+      touchPoints: [{ x, y }],
+      modifiers,
+    });
+    await this._page._send('Input.dispatchTouchEvent', {
+      type: 'touchEnd',
+      touchPoints: [],
+      modifiers,
+    });
+  }
+}
+
 export class Page extends Scope {
   readonly _page = this;
   readonly keyboard = new Keyboard(this);
   readonly mouse = new Mouse(this);
+  readonly touchscreen = new Touchscreen(this);
   readonly coverage: Coverage = new Coverage(this);
   /** The context's fake clock. */
   get clock(): Clock {
@@ -2259,15 +2285,15 @@ export class Page extends Scope {
     if (!this._isAttached) this._pendingScripts.push(source);
     else await this._send('Page.addScriptToEvaluateOnNewDocument', { source });
   }
-  async addScriptTag(o: { url?: string; path?: string; content?: string; type?: string }): Promise<null> {
+  async addScriptTag(o: { url?: string; path?: string; content?: string; type?: string }): Promise<ElementHandle<HTMLElement>> {
     const content = o.content ?? (o.path ? readFileSync(o.path, 'utf8') : undefined);
     if (o.url || content === undefined) {
-      await this._call(
+      const h = await this._handleFrom(
         'page.addScriptTag',
-        `({ url, content, type }) => new Promise((resolve, reject) => { const s = document.createElement('script'); if (type) s.type = type; if (url) { s.src = url; s.onload = () => resolve(null); s.onerror = () => reject(new Error('Failed to load script ' + url)); } else { s.textContent = content; } document.head.appendChild(s); if (!url) resolve(null); })`,
+        `({ url, content, type }) => new Promise((resolve, reject) => { const s = document.createElement('script'); if (type) s.type = type; if (url) { s.src = url; s.onload = () => resolve(s); s.onerror = () => reject(new Error('Failed to load script ' + url)); } else { s.textContent = content; } document.head.appendChild(s); if (!url) resolve(s); })`,
         { arg: { url: o.url, content, type: o.type } },
       );
-      return null;
+      return h as ElementHandle<HTMLElement>;
     }
     // Inline content the page's CSP blocks rejects, as Playwright does on Chromium. The violation
     // event (at the script, in a task queued while it was inserted) has run by the second call,
@@ -2276,24 +2302,24 @@ export class Page extends Scope {
     const id = `${Date.now()}-${Math.random()}`;
     await this._call(
       'page.addScriptTag',
-      `({ id, content, type }) => { const store = (globalThis[Symbol.for('pyro.addScriptTag')] ??= new Map()); const s = document.createElement('script'); if (type) s.type = type; const entry = { violation: null }; entry.listener = (e) => { if (e.target === s) entry.violation = e.violatedDirective; }; document.addEventListener('securitypolicyviolation', entry.listener, true); try { s.textContent = content; document.head.appendChild(s); } catch (e) { document.removeEventListener('securitypolicyviolation', entry.listener, true); throw e; } store.set(id, entry); return null; }`,
+      `({ id, content, type }) => { const store = (globalThis[Symbol.for('pyro.addScriptTag')] ??= new Map()); const s = document.createElement('script'); if (type) s.type = type; const entry = { el: s, violation: null }; entry.listener = (e) => { if (e.target === s) entry.violation = e.violatedDirective; }; document.addEventListener('securitypolicyviolation', entry.listener, true); try { s.textContent = content; document.head.appendChild(s); } catch (e) { document.removeEventListener('securitypolicyviolation', entry.listener, true); throw e; } store.set(id, entry); return null; }`,
       { arg: { id, content, type: o.type } },
     );
-    await this._call(
+    const h = await this._handleFrom(
       'page.addScriptTag',
-      `(id) => { const store = globalThis[Symbol.for('pyro.addScriptTag')]; const entry = store?.get(id); if (!entry) return null; store.delete(id); document.removeEventListener('securitypolicyviolation', entry.listener, true); if (entry.violation) throw new Error('Refused to execute inline script because it violates the following Content Security Policy directive: "' + entry.violation + '"'); return null; }`,
+      `(id) => { const store = globalThis[Symbol.for('pyro.addScriptTag')]; const entry = store?.get(id); if (!entry) return null; store.delete(id); document.removeEventListener('securitypolicyviolation', entry.listener, true); if (entry.violation) throw new Error('Refused to execute inline script because it violates the following Content Security Policy directive: "' + entry.violation + '"'); return entry.el; }`,
       { arg: id },
     );
-    return null;
+    return h as ElementHandle<HTMLElement>;
   }
-  async addStyleTag(o: { url?: string; path?: string; content?: string }): Promise<null> {
+  async addStyleTag(o: { url?: string; path?: string; content?: string }): Promise<ElementHandle<HTMLElement>> {
     const content = o.content ?? (o.path ? readFileSync(o.path, 'utf8') : undefined);
-    await this._call(
+    const h = await this._handleFrom(
       'page.addStyleTag',
-      `({ url, content }) => new Promise((resolve, reject) => { if (url) { const l = document.createElement('link'); l.rel = 'stylesheet'; l.href = url; l.onload = () => resolve(null); l.onerror = () => reject(new Error('Failed to load ' + url)); document.head.appendChild(l); } else { const s = document.createElement('style'); s.textContent = content; document.head.appendChild(s); resolve(null); } })`,
+      `({ url, content }) => new Promise((resolve, reject) => { if (url) { const l = document.createElement('link'); l.rel = 'stylesheet'; l.href = url; l.onload = () => resolve(l); l.onerror = () => reject(new Error('Failed to load ' + url)); document.head.appendChild(l); } else { const s = document.createElement('style'); s.textContent = content; document.head.appendChild(s); resolve(s); } })`,
       { arg: { url: o.url, content } },
     );
-    return null;
+    return h as ElementHandle<HTMLElement>;
   }
 
   // ---- viewport, screenshots ----

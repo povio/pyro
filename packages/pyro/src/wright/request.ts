@@ -20,7 +20,12 @@ export function credentialsApply(origin: string | undefined, url: string): boole
 
 const basicAuthorization = (c: HttpCredentials) => `Basic ${Buffer.from(`${c.username}:${c.password}`).toString('base64')}`;
 
-type Cookie = { name: string; value: string; domain: string; path: string; expires: number; httpOnly: boolean; secure: boolean; sameSite: 'Strict' | 'Lax' | 'None' };
+type Cookie = { name: string; value: string; url?: string; domain?: string; path?: string; expires?: number; httpOnly?: boolean; secure?: boolean; sameSite?: 'Strict' | 'Lax' | 'None' };
+export type CookieJarAdapter = {
+  getCookies(url: string): Promise<Cookie[]>;
+  addCookies(cookies: Cookie[]): Promise<void>;
+  storageState?(o?: { path?: string }): Promise<{ cookies: Cookie[]; origins: unknown[] }>;
+};
 type FilePayload = { name: string; mimeType: string; buffer: Buffer };
 export type RequestOptions = {
   method?: string;
@@ -100,9 +105,12 @@ export class APIResponse {
 export class APIRequestContext {
   private cookies: Cookie[] = [];
   private disposed = false;
-  constructor(private o: NewContextOptions = {}) {
+  constructor(
+    private o: NewContextOptions = {},
+    private jar?: CookieJarAdapter,
+  ) {
     const state = o.storageState;
-    if (state) {
+    if (state && !jar) {
       const s = typeof state === 'string' ? JSON.parse(readFileSync(state, 'utf8')) : state;
       for (const c of s.cookies ?? []) this.cookies.push({ path: '/', expires: -1, httpOnly: false, secure: false, sameSite: 'Lax', domain: '', ...c } as Cookie);
     }
@@ -176,47 +184,112 @@ export class APIRequestContext {
       body = fd;
       delete headers['content-type'];
     }
-    const cookie = this.cookieHeader(u);
-    if (cookie && !headers['cookie']) headers['cookie'] = cookie;
     const timeout = o.timeout ?? this.o.timeout ?? 30_000;
     const signal = timeout > 0 ? AbortSignal.timeout(timeout) : undefined;
-    const send = (headers: Record<string, string>) =>
-      fetch(u, {
-        method,
-        headers,
-        body: method === 'GET' || method === 'HEAD' ? undefined : body,
-        redirect: o.maxRedirects === 0 ? 'manual' : 'follow',
+    const maxRedirects = o.maxRedirects ?? 20;
+    let currentUrl = new URL(u.href);
+    let currentMethod = method;
+    let currentBody = body;
+    let currentHeaders: Record<string, string> = { ...headers };
+    let explicitCookie = 'cookie' in headers;
+    let redirects = 0;
+
+    const send = (targetUrl: URL, reqMethod: string, reqHeaders: Record<string, string>, reqBody: BodyInit | undefined) =>
+      fetch(targetUrl, {
+        method: reqMethod,
+        headers: reqHeaders,
+        body: reqMethod === 'GET' || reqMethod === 'HEAD' ? undefined : reqBody,
+        redirect: 'manual',
         signal,
         ...(o.ignoreHTTPSErrors || this.o.ignoreHTTPSErrors ? ({ tls: { rejectUnauthorized: false } } as object) : {}),
       });
-    let r = await send(headers);
-    // A Basic challenge from the credentials' origin: once more with them,
-    // as Playwright (a 401 after a redirect elsewhere is returned as it is).
-    if (r.status === 401 && creds && !headers['authorization'] && /^\s*basic\b/i.test(r.headers.get('www-authenticate') ?? '') && new URL(r.url || u.href).origin === u.origin) {
-      await r.body?.cancel().catch(() => {});
-      r = await send({ ...headers, authorization: basicAuthorization(creds) });
+
+    let r!: Response;
+    while (true) {
+      if (!explicitCookie) {
+        const cookie = await this.cookieHeader(currentUrl);
+        if (cookie) currentHeaders['cookie'] = cookie;
+        else delete currentHeaders['cookie'];
+      }
+      r = await send(currentUrl, currentMethod, currentHeaders, currentBody);
+      // A Basic challenge from the credentials' origin: once more with them,
+      // as Playwright (a 401 after a redirect elsewhere is returned as it is).
+      const hopCreds = this.o.httpCredentials && credentialsApply(this.o.httpCredentials.origin, currentUrl.href) ? this.o.httpCredentials : undefined;
+      if (r.status === 401 && hopCreds && !currentHeaders['authorization'] && /^\s*basic\b/i.test(r.headers.get('www-authenticate') ?? '')) {
+        await r.body?.cancel().catch(() => {});
+        currentHeaders = { ...currentHeaders, authorization: basicAuthorization(hopCreds) };
+        r = await send(currentUrl, currentMethod, currentHeaders, currentBody);
+      }
+      const setCookies: string[] = (r.headers as any).getSetCookie?.() ?? [];
+      if (setCookies.length) await this.storeCookies(currentUrl, setCookies);
+
+      const location = r.headers.get('location');
+      if (maxRedirects > 0 && [301, 302, 303, 307, 308].includes(r.status) && location) {
+        if (redirects >= maxRedirects) {
+          await r.body?.cancel().catch(() => {});
+          throw new Error(`apiRequestContext.${method.toLowerCase()}: Max redirect count exceeded`);
+        }
+        redirects++;
+        await r.body?.cancel().catch(() => {});
+        const nextUrl = new URL(location, currentUrl);
+        if (r.status === 303 || ((r.status === 301 || r.status === 302) && currentMethod === 'POST')) {
+          currentMethod = 'GET';
+          currentBody = undefined;
+          delete currentHeaders['content-type'];
+          delete currentHeaders['content-length'];
+        }
+        if (nextUrl.origin !== currentUrl.origin) {
+          delete currentHeaders['authorization'];
+          if (explicitCookie) {
+            delete currentHeaders['cookie'];
+            explicitCookie = false;
+          }
+        }
+        currentUrl = nextUrl;
+        continue;
+      }
+      break;
     }
+
     const pairs: [string, string][] = [];
     r.headers.forEach((v, k) => pairs.push([k, v]));
-    for (const c of (r.headers as any).getSetCookie?.() ?? []) this.storeCookie(new URL(r.url || u), c);
-    const response = new APIResponse(r.url || u.toString(), r.status, r.statusText, pairs, Buffer.from(await r.arrayBuffer()));
+    const response = new APIResponse(currentUrl.toString(), r.status, r.statusText, pairs, Buffer.from(await r.arrayBuffer()));
     if ((o.failOnStatusCode ?? this.o.failOnStatusCode) && !response.ok()) {
       throw new Error(`apiRequestContext.${method.toLowerCase()}: ${response.status()} ${response.statusText()}\nCall log:\n  - → ${method} ${u}`);
     }
     return response;
   }
 
-  private cookieHeader(u: URL): string {
+  private async cookieHeader(u: URL): Promise<string> {
+    const raw = this.jar ? await this.jar.getCookies(u.href) : this.cookies;
+    const dedup = new Map<string, Cookie>();
+    for (const c of raw) {
+      const domain = (c.domain || (c.url ? safeHostname(c.url) : '')).toLowerCase();
+      const path = c.path || '/';
+      dedup.set(`${c.name}\0${domain}\0${path}`, c);
+    }
     const now = Date.now() / 1000;
-    return this.cookies
-      .filter((c) => (c.expires < 0 || c.expires > now) && (!c.domain || u.hostname === c.domain.replace(/^\./, '') || u.hostname.endsWith(c.domain.startsWith('.') ? c.domain : `.${c.domain}`)) && u.pathname.startsWith(c.path || '/') && (!c.secure || u.protocol === 'https:'))
+    const host = u.hostname.toLowerCase();
+    return [...dedup.values()]
+      .filter((c) => {
+        if (c.expires !== undefined && c.expires >= 0 && c.expires <= now) return false;
+        const domain = (c.domain || (c.url ? safeHostname(c.url) : '')).toLowerCase();
+        if (domain) {
+          const bare = domain.replace(/^\./, '');
+          if (host !== bare && !host.endsWith(`.${bare}`)) return false;
+        }
+        const path = c.path || '/';
+        if (path !== '/' && u.pathname !== path && !u.pathname.startsWith(path.endsWith('/') ? path : `${path}/`)) return false;
+        if (c.secure && u.protocol !== 'https:') return false;
+        return true;
+      })
       .map((c) => `${c.name}=${c.value}`)
       .join('; ');
   }
-  private storeCookie(u: URL, header: string): void {
+  private parseSetCookie(u: URL, header: string): Cookie | null {
     const [pair, ...attrs] = header.split(';').map((s) => s.trim());
     const eq = pair.indexOf('=');
-    if (eq < 0) return;
+    if (eq < 0) return null;
     const c: Cookie = { name: pair.slice(0, eq), value: pair.slice(eq + 1), domain: u.hostname, path: '/', expires: -1, httpOnly: false, secure: false, sameSite: 'Lax' };
     for (const a of attrs) {
       const [k, v = ''] = a.split('=');
@@ -227,13 +300,30 @@ export class APIRequestContext {
       else if (key === 'max-age') c.expires = Date.now() / 1000 + Number(v);
       else if (key === 'httponly') c.httpOnly = true;
       else if (key === 'secure') c.secure = true;
-      else if (key === 'samesite') c.sameSite = (v[0].toUpperCase() + v.slice(1).toLowerCase()) as Cookie['sameSite'];
+      else if (key === 'samesite' && v) c.sameSite = (v[0].toUpperCase() + v.slice(1).toLowerCase()) as Cookie['sameSite'];
     }
-    this.cookies = this.cookies.filter((x) => !(x.name === c.name && x.domain === c.domain && x.path === c.path));
-    if (c.expires < 0 || c.expires > Date.now() / 1000) this.cookies.push(c);
+    return c;
+  }
+  private async storeCookies(u: URL, headers: string[]): Promise<void> {
+    const parsed: Cookie[] = [];
+    for (const h of headers) {
+      const c = this.parseSetCookie(u, h);
+      if (c) parsed.push(c);
+    }
+    if (!parsed.length) return;
+    if (this.jar) {
+      await this.jar.addCookies(parsed);
+      return;
+    }
+    const now = Date.now() / 1000;
+    for (const c of parsed) {
+      this.cookies = this.cookies.filter((x) => !(x.name === c.name && x.domain === c.domain && x.path === c.path));
+      if (c.expires === undefined || c.expires < 0 || c.expires > now) this.cookies.push(c);
+    }
   }
 
-  async storageState(o: { path?: string } = {}): Promise<{ cookies: Cookie[]; origins: never[] }> {
+  async storageState(o: { path?: string } = {}): Promise<{ cookies: Cookie[]; origins: unknown[] }> {
+    if (this.jar?.storageState) return this.jar.storageState(o);
     const state = { cookies: [...this.cookies], origins: [] as never[] };
     if (o.path) writeFileMakingDirs(o.path, JSON.stringify(state, null, 2));
     return state;
@@ -243,6 +333,14 @@ export class APIRequestContext {
   }
   async [Symbol.asyncDispose](): Promise<void> {
     await this.dispose();
+  }
+}
+
+function safeHostname(url: string): string {
+  try {
+    return new URL(url).hostname;
+  } catch {
+    return '';
   }
 }
 

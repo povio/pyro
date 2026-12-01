@@ -780,10 +780,17 @@ export class BrowserContext {
     return this;
   }
   private _request?: APIRequestContext;
-  /** API requests with this context's base URL and extra headers (`context.request`, `page.request`). */
+  /** API requests with this context's base URL, extra headers, and shared cookie jar (`context.request`, `page.request`). */
   get request(): APIRequestContext {
     const o = this._options;
-    return (this._request ??= new APIRequestContext({ baseURL: o.baseURL, extraHTTPHeaders: o.extraHTTPHeaders, httpCredentials: o.httpCredentials, ignoreHTTPSErrors: o.ignoreHTTPSErrors, userAgent: o.userAgent, storageState: o.storageState }));
+    return (this._request ??= new APIRequestContext(
+      { baseURL: o.baseURL, extraHTTPHeaders: o.extraHTTPHeaders, httpCredentials: o.httpCredentials, ignoreHTTPSErrors: o.ignoreHTTPSErrors, userAgent: o.userAgent },
+      {
+        getCookies: (url) => this.cookies([url]),
+        addCookies: (cookies) => this.addCookies(cookies),
+        storageState: (opts) => this.storageState(opts),
+      },
+    ));
   }
   /** A raw CDP session on `page` (pyro's CDP: its commands, not all of Chrome's). */
   async newCDPSession(page: Page | Frame): Promise<CDPSession> {
