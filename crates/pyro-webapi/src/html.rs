@@ -1556,8 +1556,8 @@ fn aria_reference_valid(dom: &Dom, el: NodeId, target: NodeId) -> bool {
 /// whole value is one id).
 fn aria_elements(page: &PageDom, el: NodeId, attr: &'static str, single: bool) -> Vec<NodeId> {
     let dom = page.dom.borrow();
-    let Some(value) = dom.get_attribute(el, attr).ok().flatten().map(str::to_owned) else { return Vec::new() };
-    if value.is_empty() {
+    let value = dom.get_attribute(el, attr).ok().flatten().map(str::to_owned);
+    if value.as_deref().is_none_or(str::is_empty) {
         if let Some(explicit) = page.aria_refs.borrow().get(&(el, attr)).and_then(|r| r.explicit.clone()) {
             return explicit
                 .into_iter()
@@ -1565,6 +1565,7 @@ fn aria_elements(page: &PageDom, el: NodeId, attr: &'static str, single: bool) -
                 .collect();
         }
     }
+    let Some(value) = value else { return Vec::new() };
     let Ok(root) = dom.root_node(el, false) else { return Vec::new() };
     let lookup = |id: &str| dom.get_element_by_id(root, id).ok().flatten();
     if single {
@@ -1617,6 +1618,7 @@ fn reflect_aria_elements(def: &mut ClassDef<Element>) {
             );
         };
     }
+    aria_elements!("ariaActionsElements", "aria-actions");
     aria_elements!("ariaControlsElements", "aria-controls");
     aria_elements!("ariaDescribedByElements", "aria-describedby");
     aria_elements!("ariaDetailsElements", "aria-details");
@@ -1626,15 +1628,26 @@ fn reflect_aria_elements(def: &mut ClassDef<Element>) {
     aria_elements!("ariaOwnsElements", "aria-owns");
 }
 
-/// `FrozenArray<Element>?` getter: null without the attribute; the same frozen array while the
-/// elements stay the same.
+/// `FrozenArray<Element>?` getter: null without the attribute (or explicit IDL elements);
+/// the same frozen array while the elements stay the same.
 fn aria_elements_get<'s>(s: &Scope<'s>, page: &Rc<PageDom>, el: NodeId, attr: &'static str) -> JsResult<Value<'s>> {
-    if page.dom.borrow().get_attribute(el, attr).ok().flatten().is_none() {
+    let has_explicit = page.aria_refs.borrow().get(&(el, attr)).is_some_and(|r| r.explicit.is_some());
+    if !has_explicit && page.dom.borrow().get_attribute(el, attr).ok().flatten().is_none() {
         return Ok(s.null());
     }
     let elements = aria_elements(page, el, attr, false);
+    aria_elements_frozen(s, page, el, attr, elements)
+}
+
+fn aria_elements_frozen<'s>(
+    s: &Scope<'s>,
+    page: &Rc<PageDom>,
+    el: NodeId,
+    key: &'static str,
+    elements: Vec<NodeId>,
+) -> JsResult<Value<'s>> {
     let realm = s.realm_id();
-    if let Some((r, cached, array)) = page.aria_refs.borrow().get(&(el, attr)).and_then(|a| a.cache.as_ref()) {
+    if let Some((r, cached, array)) = page.aria_refs.borrow().get(&(el, key)).and_then(|a| a.cache.as_ref()) {
         if *r == realm && *cached == elements {
             return Ok(array.get(s));
         }
@@ -1646,9 +1659,53 @@ fn aria_elements_get<'s>(s: &Scope<'s>, page: &Rc<PageDom>, el: NodeId, attr: &'
     let array = s.array(&items)?.value();
     let freeze = s.global().get_atom("Object")?.as_object().expect("Object").get_atom("freeze")?;
     let array = freeze.as_object().expect("Object.freeze").call(None, &[array])?;
-    page.aria_refs.borrow_mut().entry((el, attr)).or_default().cache =
+    page.aria_refs.borrow_mut().entry((el, key)).or_default().cache =
         Some((realm, elements, pyro_js::Persistent::new(s, array)));
     Ok(array)
+}
+
+/// `ElementInternals` element-reference reflection (`ariaActionsElements`, etc.):
+/// stores explicit elements without mutating content attributes.
+pub(crate) fn internals_aria_elements_get<'s>(
+    s: &Scope<'s>,
+    page: &Rc<PageDom>,
+    el: NodeId,
+    key: &'static str,
+) -> JsResult<Value<'s>> {
+    let Some(explicit) = page.aria_refs.borrow().get(&(el, key)).and_then(|r| r.explicit.clone()) else {
+        return Ok(s.null());
+    };
+    let elements = {
+        let dom = page.dom.borrow();
+        explicit
+            .into_iter()
+            .filter(|&t| dom.element(t).is_ok() && aria_reference_valid(&dom, el, t))
+            .collect()
+    };
+    aria_elements_frozen(s, page, el, key, elements)
+}
+
+pub(crate) fn internals_aria_elements_set(
+    s: &Scope<'_>,
+    page: &Rc<PageDom>,
+    el: NodeId,
+    key: &'static str,
+    v: Value<'_>,
+) -> JsResult<()> {
+    if v.is_null() || v.is_undefined() {
+        page.aria_refs.borrow_mut().entry((el, key)).or_default().explicit = None;
+        return Ok(());
+    }
+    let list = v
+        .as_object()
+        .ok_or_else(|| JsError::Type("Failed to set the property: the value is not a sequence.".into()))?;
+    let len = to_u32(list.get_atom("length")?)?;
+    let mut elements = Vec::with_capacity(len as usize);
+    for i in 0..len {
+        elements.push(aria_element_arg(s, list.get_index(i)?, page)?);
+    }
+    page.aria_refs.borrow_mut().entry((el, key)).or_default().explicit = Some(elements);
+    Ok(())
 }
 
 fn aria_elements_set(s: &Scope<'_>, page: &Rc<PageDom>, el: NodeId, attr: &'static str, v: Value<'_>) -> JsResult<()> {
