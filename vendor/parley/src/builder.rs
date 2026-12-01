@@ -466,11 +466,19 @@ fn build_into_layout<B: Brush>(
     if only_span_edges && !lcx.inline_boxes.is_empty() {
         lcx.inline_boxes.sort_by_key(|b| b.inline_box.index);
     }
-    let cache_key = line_break_override.filter(|_| only_span_edges).map(|line_break_override| {
-        crate::build_cache::BuildKey::new(&lcx.rcx, &lcx.style_table, &lcx.style_runs, &lcx.inline_boxes, text, options.scale, options.quantize, options.base_direction, line_break_override)
-    });
-    if let Some(key) = &cache_key
-        && let Some(data) = lcx.build_cache.get(key)
+    let cacheable_lbo = line_break_override.filter(|_| only_span_edges);
+    if let Some(lbo) = cacheable_lbo
+        && let Some(data) = lcx.build_cache.get_borrowed(
+            &lcx.rcx,
+            &lcx.style_table,
+            &lcx.style_runs,
+            &lcx.inline_boxes,
+            text,
+            options.scale,
+            options.quantize,
+            options.base_direction,
+            lbo,
+        )
     {
         layout.data.clone_from(data);
         layout.data.styles.clear();
@@ -531,23 +539,23 @@ fn build_into_layout<B: Brush>(
     // (as `TreeBuilder` already does).
     if !only_span_edges {
         lcx.inline_boxes.sort_by_key(|b| b.inline_box.index);
-    }
-    // pyro: glue characters next to in-flow boxes (`LayoutInlineBox::glued_before`).
-    // Of the in-flow boxes at one text position, the first is after the text before them and
-    // the last before the text after them.
-    let in_flow: alloc::vec::Vec<usize> = (0..lcx.inline_boxes.len())
-        .filter(|&i| lcx.inline_boxes[i].inline_box.kind == InlineBoxKind::InFlow)
-        .collect();
-    for (k, &i) in in_flow.iter().enumerate() {
-        let index = lcx.inline_boxes[i].inline_box.index.min(text.len());
-        if !text.is_char_boundary(index) {
-            continue;
+        // pyro: glue characters next to in-flow boxes (`LayoutInlineBox::glued_before`).
+        // Of the in-flow boxes at one text position, the first is after the text before them and
+        // the last before the text after them.
+        let in_flow: alloc::vec::Vec<usize> = (0..lcx.inline_boxes.len())
+            .filter(|&i| lcx.inline_boxes[i].inline_box.kind == InlineBoxKind::InFlow)
+            .collect();
+        for (k, &i) in in_flow.iter().enumerate() {
+            let index = lcx.inline_boxes[i].inline_box.index.min(text.len());
+            if !text.is_char_boundary(index) {
+                continue;
+            }
+            let first = k == 0 || lcx.inline_boxes[in_flow[k - 1]].inline_box.index != lcx.inline_boxes[i].inline_box.index;
+            let last = k + 1 == in_flow.len()
+                || lcx.inline_boxes[in_flow[k + 1]].inline_box.index != lcx.inline_boxes[i].inline_box.index;
+            lcx.inline_boxes[i].glued_before = first && text[..index].chars().next_back().is_some_and(is_line_break_glue);
+            lcx.inline_boxes[i].glued_after = last && text[index..].chars().next().is_some_and(is_line_break_glue);
         }
-        let first = k == 0 || lcx.inline_boxes[in_flow[k - 1]].inline_box.index != lcx.inline_boxes[i].inline_box.index;
-        let last = k + 1 == in_flow.len()
-            || lcx.inline_boxes[in_flow[k + 1]].inline_box.index != lcx.inline_boxes[i].inline_box.index;
-        lcx.inline_boxes[i].glued_before = first && text[..index].chars().next_back().is_some_and(is_line_break_glue);
-        lcx.inline_boxes[i].glued_after = last && text[index..].chars().next().is_some_and(is_line_break_glue);
     }
 
     {
@@ -647,7 +655,18 @@ fn build_into_layout<B: Brush>(
     layout.data.inline_boxes.clear();
     core::mem::swap(&mut layout.data.inline_boxes, &mut lcx.inline_boxes);
 
-    if let Some(key) = cache_key {
+    if let Some(lbo) = cacheable_lbo {
+        let key = crate::build_cache::BuildKey::new(
+            &lcx.rcx,
+            &lcx.style_table,
+            &lcx.style_runs,
+            &layout.data.inline_boxes,
+            text,
+            options.scale,
+            options.quantize,
+            options.base_direction,
+            lbo,
+        );
         lcx.build_cache.insert(key, &layout.data);
     }
 }

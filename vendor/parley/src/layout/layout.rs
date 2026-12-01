@@ -109,6 +109,24 @@ impl<B: Brush> Layout<B> {
         self.data.layout_max_advance
     }
 
+    /// pyro: updates the layout's max advance when line breaking was skipped because
+    /// no line wrapped and every line still fits within `max_advance`.
+    pub fn set_unwrapped_max_advance(&mut self, max_advance: f32) {
+        self.data.layout_max_advance = max_advance;
+        let coord = if max_advance >= f32::MAX {
+            self.data.width
+        } else {
+            max_advance
+        };
+        for line in &mut self.data.lines {
+            line.metrics.inline_max_coord = line.metrics.inline_min_coord + coord;
+        }
+        for start in &mut self.data.line_starts {
+            start.layout_max_advance = max_advance;
+            start.line_max_advance = max_advance;
+        }
+    }
+
     /// Returns the computed width of the layout excluding the width of hanging whitespace.
     pub fn width(&self) -> f32 {
         self.data.width

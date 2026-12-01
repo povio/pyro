@@ -1767,7 +1767,9 @@ impl Node {
         if let Some(flag) = self.damaged_descendants_flag() {
             if flag.swap(true, Ordering::Relaxed) && !self.is_anonymous() {
                 #[cfg(debug_assertions)]
-                self.debug_assert_ancestors_flagged(self);
+                if !style::thread_state::get().contains(style::thread_state::ThreadState::LAYOUT) {
+                    self.debug_assert_ancestors_flagged(self);
+                }
                 return;
             }
         }
@@ -1779,7 +1781,9 @@ impl Node {
             if let Some(flag) = parent.damaged_descendants_flag() {
                 if flag.swap(true, Ordering::Relaxed) && !parent.is_anonymous() {
                     #[cfg(debug_assertions)]
-                    self.debug_assert_ancestors_flagged(parent);
+                    if !style::thread_state::get().contains(style::thread_state::ThreadState::LAYOUT) {
+                        self.debug_assert_ancestors_flagged(parent);
+                    }
                     break;
                 }
             }

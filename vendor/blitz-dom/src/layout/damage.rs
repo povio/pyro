@@ -942,6 +942,8 @@ impl BaseDocument {
         let scale = self.viewport.scale();
         // Fonts or the scale changed: layouts built before are stale.
         self.layout_ctx.clear_build_cache();
+        self.thread_layout_contexts.clear();
+        self.thread_font_contexts.clear();
 
         let font_ctx = &self.font_ctx;
         let layout_ctx = &mut self.layout_ctx;

@@ -474,3 +474,7 @@ Mongolian variation selectors and U+00AD are left out: they choose glyphs and fo
 with `vertical-align: -7.5px` and `margin-bottom: 7.5px` sits on the baseline (WPT CSS2
 `visudet/inline-block-baseline-011`, `-014`). Covered by `a_negative_half_pixel_shift_rounds_up` in
 `crates/pyro-render/tests/alignment_baseline.rs`.
+
+`layout/layout.rs` (`Layout::set_unwrapped_max_advance`): updates `layout_max_advance`, each line's `inline_max_coord`, and recorded `line_starts` when blitz-dom skips line breaking because no line wrapped and every line still fits within the new `max_advance`.
+
+`build_cache.rs` (`BuildCache::get_borrowed`), `builder.rs` (`build_into_layout`): zero-allocation borrowed lookup in `BuildCache` before constructing `BuildKey`, avoiding `String` and `Vec` heap allocations on cache hits; skips the `in_flow` inline-box glue scan when all inline boxes are span edges.

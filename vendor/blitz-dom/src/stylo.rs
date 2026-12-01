@@ -37,6 +37,58 @@ use style::global_style_data::STYLE_THREAD_POOL;
 /// flight on the shared pool at once panic with `already mutably borrowed`
 /// (<https://github.com/DioxusLabs/blitz/issues/430>).
 static PARALLEL_TRAVERSAL_LOCK: Mutex<()> = Mutex::new(());
+
+/// pyro: minimum number of dirty or unstyled elements before Stylo's parallel
+/// traversal pool is used. Below this threshold, sequential traversal avoids
+/// thread-pool wakeup overhead while keeping small mutations fast.
+const PARALLEL_STYLE_THRESHOLD: usize = 256;
+
+/// pyro: returns true if the subtree rooted at `root_id` has at least `limit`
+/// elements that are unstyled or carry a restyle hint. Walks only subtrees
+/// that need styling or have dirty descendants, stopping immediately once
+/// `limit` is reached.
+fn has_at_least_dirty_elements(nodes: &crate::tree::NodeTree, root_id: NodeId, limit: usize) -> bool {
+    if nodes.len() < limit {
+        return false;
+    }
+    let mut stack = Vec::with_capacity(64);
+    stack.push(root_id);
+    let mut count = 0usize;
+    while let Some(id) = stack.pop() {
+        let Some(node) = nodes.get(id) else {
+            continue;
+        };
+        if !node.is_element() {
+            continue;
+        }
+        let needs_self = node
+            .try_stylo_element_data()
+            .and_then(|d| d.get())
+            .is_none_or(|d| !d.hint.is_empty() || d.styles.primary.is_none());
+        let dirty_desc = node.has_dirty_descendants();
+        if needs_self {
+            count += 1;
+            if count >= limit {
+                return true;
+            }
+        }
+        if needs_self || dirty_desc {
+            for &child_id in &node.children {
+                if nodes.get(child_id).is_some_and(|c| c.is_element()) {
+                    stack.push(child_id);
+                }
+            }
+            if let Some(shadow) = node.shadow_root() {
+                for &child_id in &shadow.children {
+                    if nodes.get(child_id).is_some_and(|c| c.is_element()) {
+                        stack.push(child_id);
+                    }
+                }
+            }
+        }
+    }
+    false
+}
 use style::invalidation::element::restyle_hints::RestyleHint;
 use style::properties::ComputedValues;
 use style::properties::{Importance, PropertyDeclaration};
@@ -197,19 +249,37 @@ impl crate::document::BaseDocument {
         let mut first_styled = Vec::new();
         if token.should_traverse() {
             // Style the elements, resolving their data
+            let enough_work = has_at_least_dirty_elements(&self.nodes, root.id, PARALLEL_STYLE_THRESHOLD);
             let mut traverser = RecalcStyle::new(context);
             traverser.track_style_changes = self.track_style_changes;
             traverser.track_counters = self.generated_counters && !self.counters_dirty;
-            // `Sequential` bypasses Stylo's global pool. See `StyleThreading`.
-            let parallel = matches!(self.style_threading, StyleThreading::Parallel);
-            let _traversal_lock = parallel.then(|| {
-                PARALLEL_TRAVERSAL_LOCK
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-            });
+            // pyro: adaptive thresholded Stylo parallelism.
+            // - Below `PARALLEL_STYLE_THRESHOLD` dirty/unstyled elements: always sequential (zero pool wakeup).
+            // - Above threshold with `StyleThreading::Parallel`: acquire the global traversal lock.
+            // - Above threshold with `StyleThreading::Sequential`: `try_lock()` so a single-document
+            //   large layout uses Stylo's parallel pool while concurrent multi-document resolves
+            //   fall back to sequential with zero lock contention.
+            let traversal_lock = if !enough_work {
+                None
+            } else if matches!(self.style_threading, StyleThreading::Parallel) {
+                Some(
+                    PARALLEL_TRAVERSAL_LOCK
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()),
+                )
+            } else {
+                match PARALLEL_TRAVERSAL_LOCK.try_lock() {
+                    Ok(guard) => Some(guard),
+                    Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+                    Err(std::sync::TryLockError::WouldBlock) => None,
+                }
+            };
+            let parallel = traversal_lock.is_some();
             let pool_guard = parallel.then(|| STYLE_THREAD_POOL.pool());
             let rayon_pool = pool_guard.as_ref().and_then(|g| g.as_ref());
             style::driver::traverse_dom(&traverser, token, rayon_pool);
+            drop(pool_guard);
+            drop(traversal_lock);
             nodes_needing_style_image_flush =
                 std::mem::take(traverser.nodes_needing_style_image_flush.get_mut().unwrap());
             self.sticky_nodes
@@ -225,6 +295,20 @@ impl crate::document::BaseDocument {
                 .extend(std::mem::take(traverser.cis_auto_nodes.get_mut().unwrap()));
             style_changes = std::mem::take(traverser.style_changes.get_mut().unwrap());
             first_styled = std::mem::take(traverser.first_styled.get_mut().unwrap());
+            let mut first_letter_changed =
+                std::mem::take(traverser.first_letter_changed.get_mut().unwrap());
+            let mut marker_items_restyled =
+                std::mem::take(traverser.marker_items_restyled.get_mut().unwrap());
+            let mut first_line_changed =
+                std::mem::take(traverser.first_line_changed.get_mut().unwrap());
+            if parallel {
+                nodes_needing_style_image_flush.sort_unstable();
+                style_changes.sort_unstable_by_key(|c| (c.node, c.pseudo));
+                first_styled.sort_unstable();
+                first_letter_changed.sort_unstable();
+                marker_items_restyled.sort_unstable();
+                first_line_changed.sort_unstable();
+            }
             // Sticky: set once an element is styled with a generated
             // `::before` / `::after`, never cleared.
             if traverser.generated_before_after.into_inner() {
@@ -258,14 +342,12 @@ impl crate::document::BaseDocument {
             if traverser.counters_changed.into_inner() {
                 self.counters_dirty = true;
             }
-            self.first_letter_changed
-                .extend(std::mem::take(traverser.first_letter_changed.get_mut().unwrap()));
-            self.marker_items_restyled
-                .extend(std::mem::take(traverser.marker_items_restyled.get_mut().unwrap()));
+            self.first_letter_changed.extend(first_letter_changed);
+            self.marker_items_restyled.extend(marker_items_restyled);
             if traverser.first_line_styles.into_inner() {
                 self.first_line_styles = true;
             }
-            self.first_line_changed.extend(std::mem::take(traverser.first_line_changed.get_mut().unwrap()));
+            self.first_line_changed.extend(first_line_changed);
         }
         // pyro: restyled nodes that stopped being sticky, and
         // removed ones, leave the set (only nodes that were sticky are in it).

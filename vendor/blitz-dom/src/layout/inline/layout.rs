@@ -508,6 +508,7 @@ impl LayoutPassState<'_> {
             super::build_inline_layout_into(nodes, layout_ctx, &mut font_ctx, inline_layout, viewport.scale(), node_id);
             drop(font_ctx);
             inline_layout.last_break = None;
+            inline_layout.last_break_nowrap = None;
             inline_layout.final_lines = None;
             inline_layout.layout.set_text_indent(indent, indent_options);
         };
@@ -1708,12 +1709,15 @@ impl LayoutPassState<'_> {
         #[cfg(feature = "floats")]
         {
             // pyro: breaking again with the inputs of the last break (no floats
-            // involved) gives the same lines.
-            let break_key = {
+            // involved) gives the same lines. When no line wrapped and every
+            // line's advance still fits within the new `max_advance`, breaking
+            // can also be skipped (updating only `inline_max_coord`).
+            let (content_key, break_key) = {
                 use std::hash::{Hash, Hasher};
                 let mut h = std::hash::DefaultHasher::new();
-                max_advance.to_bits().hash(&mut h);
                 resolved_text_indent.to_bits().hash(&mut h);
+                inline_layout.first_line_layout.hash(&mut h);
+                initial_letter.is_some().hash(&mut h);
                 for ibox in inline_layout.layout.inline_boxes() {
                     (ibox.id, ibox.width.to_bits(), ibox.height.to_bits(), ibox.baseline.map(f32::to_bits)).hash(&mut h);
                 }
@@ -1721,14 +1725,35 @@ impl LayoutPassState<'_> {
                 if let Some(fit) = self.nodes[node_id].primary_styles().and_then(|s| stylo_to_parley::text_fit(&s)) {
                     (fit.kind as u8, fit.target as u8, fit.limit.map(f32::to_bits)).hash(&mut h);
                 }
-                h.finish()
+                let content_key = h.finish();
+                max_advance.to_bits().hash(&mut h);
+                (content_key, h.finish())
             };
             let floats_involved = block_ctx.find_content_slot(0.0, 0.0, Clear::None, None).segment_id.is_some()
                 || inline_layout
                     .layout
                     .inline_boxes()
                     .any(|ibox| ibox.kind == parley::InlineBoxKind::CustomOutOfFlow);
-            if floats_involved || inline_layout.last_break != Some(break_key) {
+            let nowrap_reuse = !floats_involved
+                && inline_layout.last_break != Some(break_key)
+                && inline_layout.last_break_nowrap.is_some_and(|(ck, req)| ck == content_key && max_advance >= req);
+            if nowrap_reuse {
+                if inputs.run_mode != RunMode::PerformLayout
+                    && !self.nodes[node_id].flags.contains(NodeFlags::FINAL_LAYOUT_STALE)
+                    && inline_layout.final_lines.is_some_and(|laid_out| {
+                        laid_out.geometry.is_none()
+                            && laid_out.last_break.is_some()
+                            && laid_out.last_break == inline_layout.last_break
+                    })
+                {
+                    let geometry = inline_layout.line_geometry();
+                    if let Some(laid_out) = inline_layout.final_lines.as_mut() {
+                        laid_out.geometry = Some(geometry);
+                    }
+                }
+                inline_layout.layout.set_unwrapped_max_advance(max_advance);
+                inline_layout.last_break = Some(break_key);
+            } else if floats_involved || inline_layout.last_break != Some(break_key) {
                 // pyro: a measuring run breaks the lines of the last final layout again: note where
                 // they are first, to tell whether it leaves them elsewhere (see the end of this run).
                 if inputs.run_mode != RunMode::PerformLayout
@@ -2230,6 +2255,26 @@ impl LayoutPassState<'_> {
                 };
                 inline_layout.br_clears = br_clears;
                 inline_layout.last_break = (!floats_involved).then_some(break_key);
+                inline_layout.last_break_nowrap = if !floats_involved
+                    && !balance_wanted
+                    && text_fit.is_none()
+                    && initial_letter.is_none()
+                    && !inline_layout.first_line_layout
+                    && inline_layout.br_clears.is_empty()
+                    && inline_layout.layout.lines().all(|l| matches!(l.break_reason(), BreakReason::None | BreakReason::Explicit))
+                {
+                    let req = inline_layout
+                        .layout
+                        .lines()
+                        .map(|l| {
+                            let m = l.metrics();
+                            (m.indent + m.advance).max(0.0)
+                        })
+                        .fold(0.0f32, f32::max);
+                    Some((content_key, req))
+                } else {
+                    None
+                };
                 let resumed_at = match kept {
                     0 => 0,
                     kept => inline_layout.layout.get(kept - 1).map_or(0, |line| line.text_range().end),

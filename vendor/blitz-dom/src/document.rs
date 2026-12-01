@@ -79,7 +79,6 @@ fn blitz_dom_privacy_paint() -> bool {
 }
 use web_time::Instant;
 
-#[cfg(feature = "parallel-construct")]
 use thread_local::ThreadLocal;
 
 /// A user-agent stylesheet, parsed with a read-only lock so that it can be shared between documents.
@@ -495,9 +494,10 @@ pub struct BaseDocument {
     // Parley contexts
     /// A Parley font context
     pub(crate) font_ctx: Arc<Mutex<parley::FontContext>>,
-    #[cfg(feature = "parallel-construct")]
-    /// Thread-and-document-local copies to the font context
+    /// Thread-and-document-local copies of the font context (used by parallel inline construction)
     pub(crate) thread_font_contexts: ThreadLocal<RefCell<Box<FontContext>>>,
+    /// Thread-and-document-local Parley layout contexts (used by parallel inline construction)
+    pub(crate) thread_layout_contexts: ThreadLocal<RefCell<Box<parley::LayoutContext<TextBrush>>>>,
     /// A Parley layout context
     pub(crate) layout_ctx: parley::LayoutContext<TextBrush>,
     /// pyro: the `font-family` names `@font-face` rules registered each font file under, by blob
@@ -1081,8 +1081,8 @@ impl BaseDocument {
             font_ctx,
             font_face_families: HashMap::new(),
             square_fonts: HashMap::new(),
-            #[cfg(feature = "parallel-construct")]
             thread_font_contexts: ThreadLocal::new(),
+            thread_layout_contexts: ThreadLocal::new(),
             layout_ctx: {
                 let mut layout_ctx = parley::LayoutContext::new();
                 layout_ctx.set_line_break_override(config.line_break_override);
@@ -3302,19 +3302,11 @@ impl BaseDocument {
                     }
                 }
 
-                #[cfg(feature = "parallel-construct")]
-                {
-                    rayon::broadcast(|_ctx| {
-                        let mut font_ctx = self
-                            .thread_font_contexts
-                            .get_or(|| RefCell::new(Box::new(global_font_ctx.clone())))
-                            .borrow_mut();
-                        font_ctx
-                            .collection
-                            .register_fonts(font.clone(), Some(info_override));
-                    });
-                }
                 drop(global_font_ctx);
+                // pyro: drop per-thread Parley font/layout clones so parallel inline construction
+                // picks up the newly registered font without waking rayon threads here.
+                self.thread_font_contexts.clear();
+                self.thread_layout_contexts.clear();
 
                 // Reshaping updates text advances. Font-relative values in computed
                 // styles (including pseudo-elements) also need the new metrics.
