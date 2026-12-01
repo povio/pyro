@@ -2052,7 +2052,7 @@ impl JsClass for ErrorEvent {
         def.getter("filename", |s, e| Ok(s.string(&e.fields.borrow().filename)));
         def.getter("lineno", |s, e| Ok(s.number(e.fields.borrow().lineno as f64)));
         def.getter("colno", |s, e| Ok(s.number(e.fields.borrow().colno as f64)));
-        def.getter("error", |s, e| Ok(e.fields.borrow().error.as_ref().map_or(s.undefined(), |p| p.get(s))));
+        def.getter("error", |s, e| Ok(e.fields.borrow().error.as_ref().map_or(s.null(), |p| p.get(s))));
     }
 }
 
@@ -2109,7 +2109,17 @@ pub(crate) const REJECTION_HOOKS: pyro_js::RejectionHooks = pyro_js::RejectionHo
     schedule_notify: schedule_rejection_notify,
     unhandled: dispatch_unhandled_rejection,
     handled: schedule_rejection_handled,
+    is_muted: is_rejection_script_muted,
 };
+
+fn is_rejection_script_muted(s: &Scope<'_>) -> bool {
+    let Ok(page) = page_of(s) else { return false };
+    if !page.has_muted_scripts() {
+        return false;
+    }
+    let Some((url, _, _)) = crate::csp::running_script_location(s) else { return false };
+    page.script_errors_muted(&url)
+}
 
 /// The notification task of the promises a microtask checkpoint left without a handler. One
 /// task serves the promises reported one after another with no other task queued between them

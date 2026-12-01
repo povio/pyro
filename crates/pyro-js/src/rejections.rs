@@ -37,6 +37,9 @@ pub struct RejectionHooks {
     /// A handler was added to (promise, reason), reported as unhandled before: queue a task that
     /// fires `rejectionhandled`. Called from inside promise internals: it may not run JavaScript.
     pub handled: for<'s> fn(&Scope<'s>, Persistent, Persistent),
+    /// Whether the currently running script has muted errors (HTML HostPromiseRejectionTracker
+    /// step 2: return early without tracking/reporting for muted classic scripts).
+    pub is_muted: for<'s> fn(&Scope<'s>) -> bool,
 }
 
 thread_local! {
@@ -57,6 +60,8 @@ pub(crate) struct Rejections {
     notifying: Option<(sys::JSValueRef, bool)>,
     /// The outstanding rejected promises weak set.
     outstanding: Vec<sys::JSWeakRef>,
+    /// Promises rejected while a muted classic script was running (suppressed in `about_to_notify`).
+    muted: Vec<sys::JSWeakRef>,
     /// The size at which the dead entries of `outstanding` are swept next.
     sweep_at: usize,
     /// This realm's part of [`TRACKED`].
@@ -70,7 +75,7 @@ impl Rejections {
 
     /// Brings [`TRACKED`] up to date with the lists, after any change of them.
     fn count(&mut self) {
-        let now = self.pending.len() + self.outstanding.len() + usize::from(self.notifying.is_some());
+        let now = self.pending.len() + self.outstanding.len() + self.muted.len() + usize::from(self.notifying.is_some());
         let before = std::mem::replace(&mut self.counted, now);
         TRACKED.with(|tracked| tracked.set(tracked.get() + now - before));
     }
@@ -86,11 +91,12 @@ impl Rejections {
         self.pending.clear();
         self.notifying = None;
         let outstanding = std::mem::take(&mut self.outstanding);
+        let muted = std::mem::take(&mut self.muted);
         self.count();
         if let (Some(release), false) = (sys::spi::get().weak_release, ctx.is_null()) {
             // SAFETY: the realm's context is live while it is disposed; the handles are this set's own.
             let group = unsafe { sys::JSContextGetGroup(ctx) };
-            for weak in outstanding {
+            for weak in outstanding.into_iter().chain(muted) {
                 unsafe { release(group, weak) };
             }
         }
@@ -113,8 +119,8 @@ pub(crate) fn install(ctx: sys::JSGlobalContextRef) {
     }
     if let Some(set) = sys::spi::get().set_promise_rejection_tracker {
         // SAFETY: the realm's live global context; the callback finds the realm by the context
-        // it is called with. Handle alone: JavaScriptCore keeps the rejected promises itself.
-        unsafe { set(ctx, Some(tracker), 1 << HANDLE) };
+        // it is called with.
+        unsafe { set(ctx, Some(tracker), (1 << REJECT) | (1 << HANDLE)) };
     }
 }
 
@@ -126,6 +132,16 @@ pub(crate) fn about_to_notify<'s>(scope: &Scope<'s>, promise: Value<'s>, reason:
         let mut state = scope.realm.rejections.borrow_mut();
         if !state.tracked() {
             return false;
+        }
+        // If this promise was rejected while a muted classic script was running, suppress it.
+        if let (Some(get), Some(release)) = (sys::spi::get().weak_get_object, sys::spi::get().weak_release) {
+            let p_obj = promise.raw as sys::JSObjectRef;
+            if let Some(at) = state.muted.iter().position(|&weak| unsafe { get(weak) } == p_obj) {
+                let weak = state.muted.swap_remove(at);
+                unsafe { release(sys::JSContextGetGroup(scope.ctx), weak) };
+                state.count();
+                return true;
+            }
         }
         let id = state.next_id;
         state.next_id += 1;
@@ -139,17 +155,48 @@ pub(crate) fn about_to_notify<'s>(scope: &Scope<'s>, promise: Value<'s>, reason:
     true
 }
 
-/// The tracker's Handle operation.
+/// The tracker's Reject and Handle operations.
+const REJECT: std::os::raw::c_int = 0;
 const HANDLE: std::os::raw::c_int = 1;
 
-/// The tracker callback. Only Handle matters here: JavaScriptCore keeps the rejected promises
-/// itself until the microtask queue empties.
+/// The tracker callback.
 unsafe extern "C" fn tracker(
     ctx: sys::JSContextRef,
     promise: sys::JSObjectRef,
     reason: sys::JSValueRef,
     operation: std::os::raw::c_int,
 ) {
+    if operation == REJECT {
+        let Some(realm) = crate::realm::realm_for_ctx(ctx) else { return };
+        let is_muted = {
+            let Ok(state) = realm.rejections.try_borrow() else { return };
+            if !state.tracked() {
+                return;
+            }
+            state.hooks.map(|h| h.is_muted)
+        };
+        if let Some(is_muted) = is_muted {
+            if is_muted(&Scope::new(ctx, &realm)) {
+                let Ok(mut state) = realm.rejections.try_borrow_mut() else { return };
+                let spi = sys::spi::get();
+                if let (Some(create), Some(get), Some(release)) = (spi.weak_create, spi.weak_get_object, spi.weak_release) {
+                    let group = unsafe { sys::JSContextGetGroup(ctx) };
+                    if state.muted.len() >= 64 {
+                        state.muted.retain(|&weak| {
+                            let live = !unsafe { get(weak) }.is_null();
+                            if !live {
+                                unsafe { release(group, weak) };
+                            }
+                            live
+                        });
+                    }
+                    state.muted.push(unsafe { create(group, promise) });
+                    state.count();
+                }
+            }
+        }
+        return;
+    }
     if operation != HANDLE || TRACKED.with(std::cell::Cell::get) == 0 {
         return;
     }
@@ -163,6 +210,14 @@ fn handle(ctx: sys::JSContextRef, realm: &std::rc::Rc<RealmInner>, promise: sys:
         let Ok(mut state) = realm.rejections.try_borrow_mut() else { return };
         if !state.tracked() {
             return;
+        }
+        if let (Some(get), Some(release)) = (sys::spi::get().weak_get_object, sys::spi::get().weak_release) {
+            if let Some(at) = state.muted.iter().position(|&weak| unsafe { get(weak) } == promise) {
+                let weak = state.muted.swap_remove(at);
+                unsafe { release(sys::JSContextGetGroup(ctx), weak) };
+                state.count();
+                return;
+            }
         }
         if let Some((current, handled)) = state.notifying.as_mut() {
             if *current == raw {
@@ -182,15 +237,19 @@ fn handle(ctx: sys::JSContextRef, realm: &std::rc::Rc<RealmInner>, promise: sys:
         let weak = state.outstanding.swap_remove(at);
         unsafe { release(sys::JSContextGetGroup(ctx), weak) };
         state.count();
-        state.hooks.map(|hooks| hooks.handled)
+        state.hooks.map(|hooks| (hooks.handled, hooks.is_muted))
     };
-    let Some(handled) = handled else { return };
+    let Some((handled, is_muted)) = handled else { return };
+    let scope = Scope::new(ctx, realm);
+    if is_muted(&scope) {
+        return;
+    }
     // SAFETY: JavaScriptCore passes the live promise and its reason, with the lock held.
     let (Some(promise), Some(reason)) = (unsafe { Persistent::from_raw(ctx, raw) }, unsafe { Persistent::from_raw(ctx, reason) })
     else {
         return;
     };
-    handled(&Scope::new(ctx, realm), promise, reason);
+    handled(&scope, promise, reason);
 }
 
 impl<'s> Scope<'s> {

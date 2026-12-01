@@ -1059,6 +1059,42 @@ fn resolve_raw_handler<'s>(
     }
     let body = dom_string(value)?;
     let value_key = format!("__lpHandler_{ty}");
+    // HTML "getting the current value of the event handler": compile in the element's
+    // node document's realm (and report any syntax error to that document's global).
+    let target_page = if !page.is_window_key(key) {
+        let doc = {
+            let dom = page.dom.borrow();
+            dom.key_node(key).and_then(|n| dom.node_document(n).ok())
+        };
+        match doc {
+            Some(doc) if doc != page.document() => crate::custom::sibling_document_page(page, doc),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let target_realm = target_page
+        .as_deref()
+        .unwrap_or(page)
+        .main_world_realm()
+        .filter(|r| r.id() != s.realm_id());
+    if let Some(realm) = target_realm {
+        let other = realm.scope()?;
+        let compile_page = target_page.as_deref().unwrap_or(page);
+        match crate::handlers::compile_handler(&other, compile_page, key, ty, &body) {
+            Ok(handler) => {
+                let persisted = Persistent::new(&other, handler);
+                let val = persisted.get(s);
+                handler_set(s, object, &value_key, val)?;
+                return Ok(val);
+            }
+            Err(error) => {
+                handler_set(s, object, &value_key, s.null())?;
+                other.report_exception(&error);
+                return Ok(s.null());
+            }
+        }
+    }
     match crate::handlers::compile_handler(s, page, key, ty, &body) {
         Ok(handler) => {
             handler_set(s, object, &value_key, handler)?;
@@ -1170,7 +1206,7 @@ fn store_event_handler(
                 };
                 let cancel = match error_fields {
                     Some((message, filename, lineno, colno, error)) => {
-                        let error = error.as_ref().map_or(s.undefined(), |e| e.get(s));
+                        let error = error.as_ref().map_or(s.null(), |e| e.get(s));
                         let args = [
                             s.string(&message),
                             s.string(&filename),

@@ -261,6 +261,32 @@ impl JsException {
                 value,
             };
         };
+        // Only read Error properties from actual Error objects (avoiding invoking user getters
+        // on plain objects passed to `reportError()` or thrown directly).
+        let is_error = scope
+            .global()
+            .get_atom("Error")
+            .ok()
+            .and_then(|e| e.as_object())
+            .is_some_and(|ctor| {
+                ctor.get_atom("isError")
+                    .ok()
+                    .and_then(|f| f.as_object())
+                    .and_then(|f| f.call(Some(ctor), &[v]).ok())
+                    .map(|r| r.to_bool())
+                    .unwrap_or_else(|| v.instance_of(ctor).unwrap_or(false))
+            });
+        if !is_error {
+            return JsException {
+                message: v.to_string().unwrap_or_default(),
+                name: None,
+                stack: None,
+                line: None,
+                column: None,
+                url: None,
+                value,
+            };
+        }
         let str_prop = |o: &Object<'_>, k: &str| o.get(k).ok().and_then(|p| p.as_string());
         let num_prop = |o: &Object<'_>, k: &str| {
             o.get(k).ok().filter(|p| p.is_number()).and_then(|p| p.to_number().ok()).map(|n| n as u32)

@@ -668,9 +668,24 @@ impl PageHooks for Hooks {
         if let Some(host) = self.frames.upgrade() {
             if host.matches(self.page, &self.loader) {
                 if let Some(frame) = host.frame(self.page) {
-                    crate::loader::prepare_inserted_script(&frame, node);
+                    crate::loader::prepare_inserted_script(&frame, node, &self.sched);
                 }
             }
+        }
+    }
+    fn scroll_frame_into_view(&self) {
+        let Some(host) = self.frames.upgrade() else { return };
+        let mut key = self.page;
+        while key.child.is_some() {
+            let owner = host.frame(key).and_then(|f| f.owner);
+            let parent = host.parent_key(key);
+            if parent == key {
+                break;
+            }
+            if let (Some(owner), Some(parent_dom)) = (owner, host.frame(parent).and_then(|f| f.page_dom)) {
+                pyro_webapi::layout_api::scroll_element_into_view(&parent_dom, owner);
+            }
+            key = parent;
         }
     }
     fn iframe_disconnected(&self, node: pyro_dom::NodeId) {
