@@ -215,6 +215,10 @@ pub struct BlitzDomPainter<'dom, 'a> {
     /// container, the column's strip range (CSS px), its transform and its clip rectangle (the
     /// container's space, device px) for the boxes a break goes through (`draw_paint_child`).
     pub(crate) column_range: std::cell::Cell<Option<(NodeId, f32, f32, Affine, Rect)>>,
+    /// pyro: `box-decoration-break: clone` boxes whose cloned fragment background & border were
+    /// already painted by `draw_clone_fragment` for the current column, so `draw_paint_child`
+    /// does not overwrite them with the uncloned slice.
+    pub(crate) cloned_box_painted: RefCell<Vec<NodeId>>,
     /// pyro: while a multi-column container paints a spanner's row: the container, whose boxes
     /// that carry the spanner do not paint their own box there (the row is no part of them).
     pub(crate) spanner_row_container: std::cell::Cell<Option<NodeId>>,
@@ -394,6 +398,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             column_block_offset: std::cell::Cell::new(0.0),
             column_block_rounding_error: std::cell::Cell::new(0.0),
             column_range: std::cell::Cell::new(None),
+            cloned_box_painted: RefCell::new(Vec::new()),
             spanner_row_container: std::cell::Cell::new(None),
             spanner_row_spanner: std::cell::Cell::new(None),
             spanner_row_except: std::cell::Cell::new(None),
@@ -6637,6 +6642,7 @@ impl ElementCx<'_, '_> {
                         if !border_box {
                             cx.draw_background(scene);
                             cx.draw_border(scene);
+                            self.context.cloned_box_painted.borrow_mut().push(child_id);
                         }
                     } else {
                         if border_box {
@@ -6908,6 +6914,7 @@ impl ElementCx<'_, '_> {
                 ColumnShare::Inside | ColumnShare::Cut => {
                     // pyro: a box of `box-decoration-break: clone` a break goes through has its
                     // fragment's background and borders, all four, here (under its content).
+                    let cloned_mark = self.context.cloned_box_painted.borrow().len();
                     self.draw_clone_fragment(scene, container, child_id, start, end, transform, false);
                     let range = match share {
                         ColumnShare::Inside => {
@@ -6933,6 +6940,7 @@ impl ElementCx<'_, '_> {
                     self.draw_paint_child(scene, child_id, parent_style_transform, clip_rect);
                     self.context.column_range.set(Some((container, start, end, transform, outer_range)));
                     self.context.layer_manager.maybe_pop_layer(scene, pushed);
+                    self.context.cloned_box_painted.borrow_mut().truncate(cloned_mark);
                     // (Repeated borders inside the slice go over its own painting.)
                     self.draw_clone_fragment(scene, container, child_id, start, end, transform, true);
                     return;

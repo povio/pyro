@@ -492,6 +492,9 @@ impl CenterLine {
 impl ElementCx<'_, '_> {
     /// Draw all borders for a node
     pub(crate) fn draw_border(&self, scene: &mut impl PaintScene) {
+        if self.context.cloned_box_painted.borrow().contains(&self.node.id) {
+            return;
+        }
         // pyro: a fieldset's block-start border is not drawn behind its rendered legend (HTML
         // § 15.3.13: the gap is the legend's border box; Chromium).
         if let Some((x0, x1)) = self.context.fieldset_legend_gap(self.node.id).filter(|(x0, x1)| x1 > x0) {

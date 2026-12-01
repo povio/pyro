@@ -184,6 +184,9 @@ impl ElementCx<'_, '_> {
     }
 
     pub(super) fn draw_background(&self, scene: &mut impl PaintScene) {
+        if self.context.cloned_box_painted.borrow().contains(&self.node.id) {
+            return;
+        }
         // pyro: a checkbox, radio button or range input in its native appearance paints no author
         // background (Chromium draws the widget alone; `appearance: none` draws the box).
         use blitz_dom::local_name;
