@@ -864,6 +864,7 @@ pub fn collection<'s>(s: &Scope<'s>, page: &PageDom, root: NodeId, kind: Collect
             ns_name = format!("{ns}\u{0}{n}");
             Some((61, &ns_name))
         }
+        CollectionKind::ClassName(n) => Some((62, n)),
         _ => None,
     };
     let mut key = match named {

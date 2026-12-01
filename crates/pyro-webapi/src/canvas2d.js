@@ -115,9 +115,15 @@
     get top() { return MathC.min(this.#y, this.#y + this.#height); }
     get bottom() { return MathC.max(this.#y, this.#y + this.#height); }
     toJSON() {
-      return { x: this.#x, y: this.#y, width: this.#width, height: this.#height,
-        top: MathC.min(this.#y, this.#y + this.#height), right: MathC.max(this.#x, this.#x + this.#width),
-        bottom: MathC.max(this.#y, this.#y + this.#height), left: MathC.min(this.#x, this.#x + this.#width) };
+      if (#x in this) {
+        return { x: this.#x, y: this.#y, width: this.#width, height: this.#height,
+          top: MathC.min(this.#y, this.#y + this.#height), right: MathC.max(this.#x, this.#x + this.#width),
+          bottom: MathC.max(this.#y, this.#y + this.#height), left: MathC.min(this.#x, this.#x + this.#width) };
+      }
+      const tag = this && typeof this === 'object' ? this[Symbol.toStringTag] : undefined;
+      if (tag !== 'DOMRectReadOnly' && tag !== 'DOMRect') throw new TypeErrorC('Illegal invocation');
+      return { x: this.x, y: this.y, width: this.width, height: this.height,
+        top: this.top, right: this.right, bottom: this.bottom, left: this.left };
     }
     static { rectParts = o => #x in o ? [o.#x, o.#y, o.#width, o.#height] : null; setRect = (rect, key, value) => {
       switch (key) {
@@ -197,7 +203,15 @@
       const x = MathC.min(...xs), y = MathC.min(...ys);
       return new DOMRect(x, y, MathC.max(...xs) - x, MathC.max(...ys) - y);
     }
-    toJSON() { const [p1,p2,p3,p4] = this.#points; return {p1,p2,p3,p4}; }
+    toJSON() {
+      if (#points in this) {
+        const [p1, p2, p3, p4] = this.#points;
+        return { p1, p2, p3, p4 };
+      }
+      const tag = this && typeof this === 'object' ? this[Symbol.toStringTag] : undefined;
+      if (tag !== 'DOMQuad') throw new TypeErrorC('Illegal invocation');
+      return { p1: this.p1, p2: this.p2, p3: this.p3, p4: this.p4 };
+    }
   }
   class DOMRectList {
     #rects;

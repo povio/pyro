@@ -668,7 +668,7 @@ impl PageHooks for Hooks {
         if let Some(host) = self.frames.upgrade() {
             if host.matches(self.page, &self.loader) {
                 if let Some(frame) = host.frame(self.page) {
-                    crate::loader::prepare_inserted_script(&frame, node, &self.sched);
+                    crate::loader::prepare_inserted_script(&frame, self.page, node, &self.sched);
                 }
             }
         }

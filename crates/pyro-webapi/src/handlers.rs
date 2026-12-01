@@ -95,11 +95,19 @@ macro_rules! event_list {
 macro_rules! handler_accessors {
     ($def:expr, $get:expr, [$($ty:literal),* $(,)?]) => {
         $(
-            $def.accessor(
-                concat!("on", $ty),
-                |s, d| event_handler(s, $get(d), $ty),
-                |s, d, v| set_event_handler(s, $get(d), $ty, v),
-            );
+            if matches!($ty, "mouseenter" | "mouseleave") {
+                $def.lenient_accessor(
+                    concat!("on", $ty),
+                    |s, d| event_handler(s, $get(d), $ty),
+                    |s, d, v| set_event_handler(s, $get(d), $ty, v),
+                );
+            } else {
+                $def.accessor(
+                    concat!("on", $ty),
+                    |s, d| event_handler(s, $get(d), $ty),
+                    |s, d, v| set_event_handler(s, $get(d), $ty, v),
+                );
+            }
         )*
     };
 }

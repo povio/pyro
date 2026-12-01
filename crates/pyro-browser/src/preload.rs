@@ -67,6 +67,8 @@ pub(crate) struct Preloads {
     fetched_urls: HashMap<String, u32>,
     /// Bytes of the responses in `fetched`.
     fetched_bytes: usize,
+    /// HTML import map `"integrity"` entries (resolved URL -> integrity metadata string).
+    import_map_integrity: HashMap<String, String>,
 }
 
 /// A preload's response for the one request that takes it ([`Browser::fetch_preload`]).
@@ -453,6 +455,36 @@ impl Preloads {
         self.script_responses.get(request).cloned()
     }
 
+    /// Parses and merges the `"integrity"` map of a `<script type="importmap">` into the
+    /// document's import-map integrity table (HTML "parse an import map string" / "merge existing
+    /// and new import maps").
+    pub(crate) fn merge_import_map_integrity(&mut self, source: &str, base: &str) {
+        let Ok(serde_json::Value::Object(root)) = serde_json::from_str::<serde_json::Value>(source) else {
+            return;
+        };
+        let Some(serde_json::Value::Object(integrity)) = root.get("integrity") else {
+            return;
+        };
+        let base_url = url::Url::parse(base).ok();
+        for (raw_key, raw_val) in integrity {
+            let serde_json::Value::String(val) = raw_val else { continue };
+            let resolved = if let Ok(u) = url::Url::parse(raw_key) {
+                Some(u)
+            } else if raw_key.starts_with('/') || raw_key.starts_with("./") || raw_key.starts_with("../") {
+                base_url.as_ref().and_then(|b| b.join(raw_key).ok())
+            } else {
+                None
+            };
+            if let Some(u) = resolved {
+                self.import_map_integrity.entry(u.to_string()).or_insert_with(|| val.clone());
+            }
+        }
+    }
+
+    pub(crate) fn import_map_integrity(&self, url: &str) -> Option<String> {
+        self.import_map_integrity.get(url).cloned()
+    }
+
     /// HTML "fetch a single module script": a module response's `Referrer-Policy` becomes the
     /// referrer policy of the modules it imports.
     pub(crate) fn note_module_referrer_policy(&mut self, key: String, policy: pyro_net::ReferrerPolicy) {
@@ -647,7 +679,9 @@ impl Browser {
                         }
                         kind
                     };
-                    let integrity = attr("integrity").filter(|v| !pyro_webapi::sri::is_empty(v));
+                    let raw_integrity = attr("integrity");
+                    let has_integrity_attr = raw_integrity.is_some();
+                    let integrity = raw_integrity.filter(|v| !pyro_webapi::sri::is_empty(v));
                     let referrer_policy = crate::loader::element_referrer_policy(&dom, node);
                     // A compression dictionary alone (not also a preload or prefetch).
                     let dictionary = dictionary && kind == ResourceKind::Prefetch && !prefetch;
@@ -658,13 +692,13 @@ impl Browser {
                         Some(a) if a.eq_ignore_ascii_case("style") => pyro_js::ModuleType::Css,
                         _ => pyro_js::ModuleType::JavaScript,
                     });
-                    Some((url, kind, attr("crossorigin"), integrity, referrer_policy, dictionary, module_type))
+                    Some((url, kind, attr("crossorigin"), integrity, has_integrity_attr, referrer_policy, dictionary, module_type))
                 })
                 .flatten()
         };
         let current = state.preloads.entries.get(&node).cloned();
         drop(state);
-        let Some((url, kind, crossorigin, integrity, referrer_policy, dictionary, module_type)) = config else {
+        let Some((url, kind, crossorigin, integrity, has_integrity_attr, referrer_policy, dictionary, module_type)) = config else {
             if let Some(mut doc) = self.doc_mut(page) {
                 doc.preloads.entries.remove(&node);
             }
@@ -699,6 +733,11 @@ impl Browser {
             return;
         }
         let module = kind == ResourceKind::ModuleScript;
+        let integrity = integrity.or_else(|| {
+            (module && !has_integrity_attr)
+                .then(|| self.doc(page).and_then(|p| p.preloads.import_map_integrity(&url)))
+                .flatten()
+        });
         // Integrity Policy: a modulepreload is a script request too (CORS), with the link's own metadata:
         // an unhashed one fails the link (`error`) and fills no module map entry.
         // (`as=json` and `as=style` modulepreloads have other destinations: not governed.)
