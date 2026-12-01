@@ -1456,11 +1456,15 @@ pub(crate) fn window_open<'s>(s: &Scope<'s>, page: &Rc<PageDom>, a: &pyro_js::Ar
     let features = crate::window_features::WindowFeatures::parse(&crate::util::opt_dom_string(a.get(2))?.unwrap_or_default());
     let no_opener = features.noopener;
     let url_given = !url.is_empty();
+    let entry_page = pyro_js::entry_realm()
+        .and_then(|realm| realm.scope().ok().and_then(|scope| crate::target::page_of(&scope).ok()))
+        .unwrap_or_else(|| page.clone());
     let url = if url.is_empty() {
         "about:blank".to_owned()
     } else {
-        let dom = page.dom.borrow();
-        let url = crate::html::resolve_url(&dom, page.document(), &url);
+        // HTML "window open steps": parse `url` relative to the entry settings object.
+        let dom = entry_page.dom.borrow();
+        let url = crate::html::resolve_url(&dom, entry_page.document(), &url);
         if pyro_net::Url::parse(&url).is_err() {
             return Err(JsError::dom("SyntaxError", format!("'{url}' is not a valid URL.")));
         }
@@ -1514,9 +1518,9 @@ pub(crate) fn window_open<'s>(s: &Scope<'s>, page: &Rc<PageDom>, a: &pyro_js::Ar
                 popup.note_navigator(page, &url);
                 page.popup_command(popup.clone(), crate::popup::PopupCommand::OpenNamed {
                     url,
-                    referrer: page.client_referrer().map(Into::into),
-                    policy: page.referrer_policy(),
-                    initiator: page.navigation_initiator_origin(),
+                    referrer: entry_page.client_referrer().map(Into::into),
+                    policy: entry_page.referrer_policy(),
+                    initiator: entry_page.navigation_initiator_origin(),
                 });
             }
             return crate::popup::wrap_popup(s, page, &popup);
@@ -1538,7 +1542,8 @@ pub(crate) fn window_open<'s>(s: &Scope<'s>, page: &Rc<PageDom>, a: &pyro_js::Ar
         (Some(ticket), Some(popup))
     };
     let opener = ticket.is_some();
-    page.navigate(crate::page::NavigationRequest {
+    let nav_source = if same_context { page } else { &entry_page };
+    nav_source.navigate(crate::page::NavigationRequest {
         url,
         target: Some(target.clone()),
         method: "GET".into(),

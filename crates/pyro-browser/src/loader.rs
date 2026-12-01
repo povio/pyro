@@ -5245,7 +5245,14 @@ impl Browser {
             (ScriptType::Module, None) => {
                 // The script's base URL is the document base URL when it is
                 // prepared (a `<base>` before it counts).
-                let script_base = node_base_url(&element.dom.borrow(), node).unwrap_or_else(|| base.clone());
+                let mut script_base = node_base_url(&element.dom.borrow(), node).unwrap_or_else(|| base.clone());
+                if info.crossorigin.as_deref().is_some_and(|c| c.eq_ignore_ascii_case("use-credentials")) {
+                    script_base = format!(
+                        "{}#pyro-inline-script-{}",
+                        script_base.split('#').next().unwrap_or(&script_base),
+                        node.index()
+                    );
+                }
                 let seq = {
                     let mut l = self.load_mut(page).expect("load");
                     l.inline_module_seq += 1;
@@ -6459,6 +6466,9 @@ impl Browser {
         let url = redirected.as_deref().unwrap_or(url);
         // HTML "create a classic script": a cross-origin no-cors classic script has a sanitized
         // (null) base URL for relative `import()`, while still muting uncaught errors.
+        // An inline classic script with `crossorigin="use-credentials"` gets a distinct fragment on
+        // its source URL so dynamic `import()` inside it inherits `Credentials::Include` without
+        // affecting other inline scripts in the same document.
         let sanitized_url = bindings
             .as_ref()
             .filter(|dom| dom.script_url_muted_exact(url))
@@ -6466,6 +6476,24 @@ impl Browser {
                 let s = "https://opaque.invalid/pyro-sanitized".to_owned();
                 dom.set_script_errors_muted(&s, true);
                 s
+            })
+            .or_else(|| {
+                let info = element.dom.try_borrow().ok()?.script_info(element.node).ok()?;
+                if info.src.is_some()
+                    || !info.crossorigin.as_deref().is_some_and(|c| c.eq_ignore_ascii_case("use-credentials"))
+                {
+                    return None;
+                }
+                let options = ScriptFetch::of(&info).module_options(bindings.as_deref());
+                let tagged = format!(
+                    "{}#pyro-inline-script-{}",
+                    url.split('#').next().unwrap_or(url),
+                    element.node.index()
+                );
+                if let Some(mut doc) = self.doc_mut(page) {
+                    doc.preloads.set_module_options(tagged.clone(), options);
+                }
+                Some(tagged)
             });
         let eval_url = sanitized_url.as_deref().unwrap_or(url);
         let outer = bindings.as_ref().and_then(|dom| dom.current_script());
@@ -6747,6 +6775,15 @@ impl Browser {
             Some(ScriptFetch::of(&info).module_options(bindings.as_deref()))
         });
         if let (Some(options), Some(mut doc)) = (options, self.doc_mut(page)) {
+            if !external {
+                // For an inline module script, dynamic `import()` reports the module's source URL
+                // (not its `\u{1}inline-module-N ...` registry key) as the fetch referrer.
+                if let Some((_, source_base)) = url.split_once(' ') {
+                    if source_base.contains("#pyro-inline-script-") {
+                        doc.preloads.set_module_options(source_base.to_owned(), options.clone());
+                    }
+                }
+            }
             doc.preloads.set_module_options(url.to_owned(), options);
         }
         // An inline module's `import()` names the document: its nonce is the document's

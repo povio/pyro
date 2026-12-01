@@ -5911,6 +5911,7 @@ fn open_document(page: &Rc<PageDom>, doc: NodeId) -> JsResult<()> {
     parser.enable_template_patches();
     *page.script_parser.borrow_mut() = Some(parser);
     page.script_parser_active.set(true);
+    page.script_parser_doc.set(Some(doc));
     page.script_parser_close.set(false);
     // The frame's document only: one made with createHTMLDocument (or
     // DOMParser) is no frame's, which neither loads again nor stops being
@@ -5968,7 +5969,7 @@ pub(crate) fn document_write<'s>(s: &Scope<'s>, n: &NodeData, a: Args<'s>, ln: b
     if ln {
         text.push('\n');
     }
-    if !page.script_parser_active.get() && !writes_to_network_parser(page, n.id) {
+    if (!page.script_parser_active.get() || page.script_parser_doc.get() != Some(n.id)) && !writes_to_network_parser(page, n.id) {
         // No insertion point: ignored from an external or module script, else
         // an implicit open on a loaded document.
         if page.ignore_destructive_writes.get() > 0 {
@@ -6005,7 +6006,7 @@ pub(crate) fn document_close<'s>(s: &Scope<'s>, n: &NodeData) -> JsResult<Value<
     let page = n.page();
     html_document(page, n.id)?;
     crate::custom::check_dynamic_markup(page, n.id)?;
-    if !page.script_parser_active.get() {
+    if !page.script_parser_active.get() || page.script_parser_doc.get() != Some(n.id) {
         return Ok(s.undefined());
     }
     if page.script_nesting.get() > 0 || writes_blocked(page, n.id) {
@@ -6030,6 +6031,7 @@ fn close_document(page: &Rc<PageDom>, doc: NodeId) {
     let Some(mut parser) = page.script_parser.borrow_mut().take() else { return };
     parser.end();
     page.script_parser_active.set(false);
+    page.script_parser_doc.set(None);
     crate::lifecycle::set_ready_state(page, doc, "interactive");
     // The frame's document only, as for `document_reopened`.
     if !page.hooks().filter(|_| doc == page.document()).is_some_and(|h| h.document_closed()) {

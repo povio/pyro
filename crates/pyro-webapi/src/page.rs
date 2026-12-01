@@ -519,6 +519,7 @@ pub struct PageDom {
     /// script nesting level.
     pub(crate) script_parser: RefCell<Option<pyro_dom::parse::DocumentParser>>,
     pub(crate) script_parser_active: Cell<bool>,
+    pub(crate) script_parser_doc: Cell<Option<NodeId>>,
     pub(crate) script_parser_close: Cell<bool>,
     pub(crate) script_nesting: Cell<u32>,
     /// The eval/Function Trusted Types enforcement last given to the main realm
@@ -1448,6 +1449,7 @@ impl PageDom {
             typing_values: Default::default(),
             script_parser: RefCell::new(None),
             script_parser_active: Cell::new(false),
+            script_parser_doc: Cell::new(None),
             script_parser_close: Cell::new(false),
             script_nesting: Cell::new(0),
             tt_eval_level: Cell::new(0),
