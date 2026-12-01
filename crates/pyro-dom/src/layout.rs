@@ -2198,9 +2198,23 @@ impl Layout {
         let sticky = self.sticky_map(dom);
         let (wx, wy) = (self.window_scroll.0 as f64, self.window_scroll.1 as f64);
         let mut best: Option<((f64, f64), u32, NodeId, f64)> = None;
+        let shadow_including_contains = |ancestor: NodeId, mut node: NodeId| -> bool {
+            loop {
+                if node == ancestor {
+                    return true;
+                }
+                if let Ok(Some(p)) = dom.parent(node) {
+                    node = p;
+                } else if let Ok(Some(host)) = dom.fragment_host(node) {
+                    node = host;
+                } else {
+                    return false;
+                }
+            }
+        };
         for (i, run) in result.text_runs.iter().enumerate() {
             if !dom.is_connected(run.node).unwrap_or(false)
-                || !dom.contains(within, run.node).unwrap_or(false)
+                || !shadow_including_contains(within, run.node)
                 || !selectable(run.node)
             {
                 continue;

@@ -63,10 +63,12 @@ pub struct Blocked;
 /// `<link` as in Chrome, the dangling-markup case), else empty.
 pub fn element_nonce(page: &PageDom, el: NodeId) -> String {
     let nonce = page.cryptographic_nonce(el);
-    if nonce.is_empty() || !nonceable(page, el) {
+    // CSP3 §6.6.1.1: strip leading and trailing ASCII whitespace from the element's nonce.
+    let trimmed = nonce.trim_matches(|c: char| matches!(c, '\t' | '\n' | '\x0C' | '\r' | ' '));
+    if trimmed.is_empty() || !nonceable(page, el) {
         return String::new();
     }
-    nonce
+    trimmed.to_owned()
 }
 
 fn nonceable(page: &PageDom, el: NodeId) -> bool {
