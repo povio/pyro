@@ -2182,6 +2182,8 @@ impl JsClass for WorkerGlobalScope {
             )+};
         }
         worker_extras_global!(
+            "PushSubscription",
+            "PushSubscriptionOptions",
             "Serial",
             "SerialPort",
             "HID",
@@ -2244,6 +2246,11 @@ impl JsClass for DedicatedWorkerGlobalScope {
             |s, g| crate::target::event_handler(s, &g.target, "messageerror"),
             |s, g, value| crate::target::set_event_handler(s, &g.target, "messageerror", value),
         );
+        def.global_value_accessor(
+            "ServiceWorkerRegistration",
+            |s, g| crate::navigator_extras::global(s, &g.target.page, "ServiceWorkerRegistration"),
+            |s, g, value| crate::lazy_module::replace(s, &g.target.page, "ServiceWorkerRegistration", value),
+        );
     }
 }
 
@@ -2271,6 +2278,11 @@ impl JsClass for SharedWorkerGlobalScope {
             |s, g| crate::target::event_handler(s, &g.target, "connect"),
             |s, g, value| crate::target::set_event_handler(s, &g.target, "connect", value),
         );
+        def.global_value_accessor(
+            "ServiceWorkerRegistration",
+            |s, g| crate::navigator_extras::global(s, &g.target.page, "ServiceWorkerRegistration"),
+            |s, g, value| crate::lazy_module::replace(s, &g.target.page, "ServiceWorkerRegistration", value),
+        );
     }
 }
 
@@ -2297,10 +2309,28 @@ impl JsClass for ServiceWorkerGlobalScope {
                 );
             )+};
         }
+        macro_rules! global_handlers {
+            ($($attr:literal => $name:literal),+) => {$(
+                def.global_accessor(
+                    $attr,
+                    |s, g| crate::target::event_handler(s, &g.target, $name),
+                    |s, g, value| crate::target::set_event_handler(s, &g.target, $name, value),
+                );
+            )+};
+        }
         def.global_getter("cookieStore", |s, g| crate::cookie_store::member(s, &g.target.page, "cookieStore"));
-        def.global_accessor("oncookiechange",
-            |s, g| crate::target::event_handler(s, &g.target, "cookiechange"),
-            |s, g, value| crate::target::set_event_handler(s, &g.target, "cookiechange", value));
+        global_handlers!(
+            "oncookiechange" => "cookiechange",
+            "onbackgroundfetchsuccess" => "backgroundfetchsuccess",
+            "onbackgroundfetchfail" => "backgroundfetchfail",
+            "onbackgroundfetchabort" => "backgroundfetchabort",
+            "onbackgroundfetchclick" => "backgroundfetchclick",
+            "oncanmakepayment" => "canmakepayment",
+            "onpaymentrequest" => "paymentrequest",
+            "onsync" => "sync",
+            "onpush" => "push",
+            "onpushsubscriptionchange" => "pushsubscriptionchange"
+        );
         handlers!("oninstall" => "install", "onactivate" => "activate", "onfetch" => "fetch",
             "onmessage" => "message", "onmessageerror" => "messageerror");
     }

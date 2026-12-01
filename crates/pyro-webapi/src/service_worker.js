@@ -211,7 +211,7 @@
         id: r.id, seq: -1, scope: r.scope, updateViaCache: r.updateViaCache,
         installing: null, waiting: null, active: null, preload: new NavigationPreloadManager(token, r.id),
         notifications: [], pushManager: null, sync: null, periodicSync: null, backgroundFetch: null,
-        bgFetches: new Map(),
+        paymentManager: null, bgFetches: new Map(),
       });
     }
     get scope() {
@@ -435,6 +435,14 @@
         d.backgroundFetch = bfm;
       }
       return d.backgroundFetch;
+    }
+    get paymentManager() {
+      const d = registrationData.get(this);
+      if (!d) throw illegal('ServiceWorkerRegistration.paymentManager');
+      if (!d.paymentManager) {
+        d.paymentManager = Object.create(globalThis.PaymentManager ? globalThis.PaymentManager.prototype : Object.prototype);
+      }
+      return d.paymentManager;
     }
     update() {
       const d = registrationData.get(this);
