@@ -342,7 +342,9 @@ fn decode_all(config: &video::PacketConfig, units: &[&[u8]]) -> Result<Vec<Vec<u
     Ok(pictures
         .into_iter()
         .map(|p| match p.pixels {
-            pyro_media::video::PacketPixels::Rgba(b) | pyro_media::video::PacketPixels::I420LimitedBt709(b) => b,
+            pyro_media::video::PacketPixels::Rgba(b)
+            | pyro_media::video::PacketPixels::I420LimitedBt709(b)
+            | pyro_media::video::PacketPixels::YuvLimitedBt709 { data: b, .. } => b,
         })
         .collect())
 }

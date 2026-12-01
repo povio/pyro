@@ -54,6 +54,7 @@ pub fn decodes(codec: &Codec) -> bool {
 pub(crate) struct Decoded {
     pub tag: u64,
     pub image: Option<(u32, u32, Vec<u8>)>,
+    pub native_yuv: Option<&'static str>,
 }
 
 /// What a decoder did, for tests: how many packets reached the codec library, how many were refused before it, and
