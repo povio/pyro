@@ -216,6 +216,18 @@ where
     );
     def.getter("ClipboardItem", |s, w| crate::navigator_extras::member(s, w.page(), "ClipboardItem"));
     def.getter("Notification", |s, w| crate::navigator_extras::member(s, w.page(), "Notification"));
+    // `[LegacyWindowAlias=webkitURL]` on URL (URL spec "URL class"): a second name for the same interface
+    // object, Window only. Like the interface objects below it is a data property of the global (writable,
+    // configurable, not enumerable) made on first read, so nothing is paid until a page asks for it.
+    def.global_value_accessor(
+        "webkitURL",
+        |s, w| {
+            let value = s.global().get_atom("URL")?;
+            crate::lazy_module::replace(s, w.page(), "webkitURL", value)?;
+            Ok(value)
+        },
+        |s, w, v| crate::lazy_module::replace(s, w.page(), "webkitURL", v),
+    );
     def.getter("Clipboard", |s, w| crate::navigator_extras::member(s, w.page(), "Clipboard"));
     // Interfaces made by navigator_extras.js (Keyboard Lock/Map, the Virtual Keyboard API, Permissions): data
     // properties of the global, made on first read (WebIDL: an interface object has no getter). `Keyboard` and
@@ -604,6 +616,40 @@ pub(crate) fn platform(page: &PageDom) -> String {
         .unwrap_or_else(|| if cfg!(target_os = "macos") { "MacIntel" } else { "Linux x86_64" }.into())
 }
 
+/// HTML "navigator compatibility mode": Chrome if the user agent string contains "Chrome", else WebKit if it
+/// contains "WebKit", else Gecko.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CompatibilityMode {
+    Chrome,
+    WebKit,
+    Gecko,
+}
+
+fn compatibility_mode(user_agent: &str) -> CompatibilityMode {
+    if user_agent.contains("Chrome") {
+        CompatibilityMode::Chrome
+    } else if user_agent.contains("WebKit") {
+        CompatibilityMode::WebKit
+    } else {
+        CompatibilityMode::Gecko
+    }
+}
+
+/// Removes the Gecko-mode-only members (`taintEnabled()`, `oscpu`) from a window whose user agent is in
+/// Chrome or WebKit mode, so `'oscpu' in navigator` is false there. Run when the realm is set up, so a user
+/// agent override (CDP `Emulation.setUserAgentOverride`) applies to the documents loaded after it.
+pub(crate) fn apply_compatibility_mode(s: &Scope<'_>, page: &PageDom) -> JsResult<()> {
+    if compatibility_mode(&user_agent(page)) == CompatibilityMode::Gecko {
+        return Ok(());
+    }
+    if let Some(proto) = s.global().get_atom("Navigator")?.as_object().map(|o| o.get_atom("prototype")).transpose()?.and_then(|p| p.as_object()) {
+        for name in ["taintEnabled", "oscpu"] {
+            proto.delete(name)?;
+        }
+    }
+    Ok(())
+}
+
 pub struct Navigator;
 impl JsClass for Navigator {
     const NAME: &'static str = "Navigator";
@@ -618,8 +664,24 @@ impl JsClass for Navigator {
         def.getter("appName", |s, _p| Ok(s.string("Netscape")));
         def.getter("appCodeName", |s, _p| Ok(s.string("Mozilla")));
         def.getter("product", |s, _p| Ok(s.string("Gecko")));
-        def.getter("productSub", |s, _p| Ok(s.string("20030107")));
-        def.getter("vendor", |s, _p| Ok(s.string("")));
+        // HTML "navigator compatibility mode" (NavigatorID): the mode follows the user agent string, so
+        // a Chrome or WebKit UA gets those engines' constants and a Gecko-mode one Gecko's.
+        def.getter("productSub", |s, p| {
+            Ok(s.string(if compatibility_mode(&user_agent(p)) == CompatibilityMode::Gecko { "20100101" } else { "20030107" }))
+        });
+        def.getter("vendor", |s, p| {
+            Ok(s.string(match compatibility_mode(&user_agent(p)) {
+                CompatibilityMode::Chrome => "Google Inc.",
+                CompatibilityMode::WebKit => "Apple Computer, Inc.",
+                CompatibilityMode::Gecko => "",
+            }))
+        });
+        // Gecko mode only (`apply_compatibility_mode` removes both from the other modes' navigators).
+        def.method("taintEnabled", 0, |s, _p, _a| Ok(s.boolean(false)));
+        def.getter("oscpu", |s, p| {
+            let platform = platform(p);
+            Ok(s.string(if platform.starts_with("Mac") { "Intel Mac OS X 10.15" } else { platform.as_str() }))
+        });
         def.getter("vendorSub", |s, _p| Ok(s.string("")));
         def.getter("platform", |s, p| Ok(s.string(&platform(p))));
         def.getter("language", |s, p| Ok(s.string(&languages(p)[0])));
@@ -1146,6 +1208,10 @@ pub fn css_namespace<'s>(s: &Scope<'s>) -> JsResult<Value<'s>> {
         }
         Ok(s.undefined())
     })?;
+    // registerProperty(PropertyDefinition definition): length 1.
+    let length = s.object();
+    length.set_atom("value", s.number(1.0))?;
+    define.as_object().expect("Object.defineProperty").call(None, &[register.value(), s.string("length"), length.value()])?;
     o.set_atom("registerProperty", register.value())?;
     let page = crate::target::page_of(s)?;
     o.set_atom("highlights", crate::highlights::member(s, &page, "highlights")?)?;
@@ -1314,6 +1380,7 @@ pub(crate) fn window_open<'s>(s: &Scope<'s>, page: &Rc<PageDom>, a: &pyro_js::Ar
         if let Some(popup) = existing {
             // Connection-Allowlist: a refused URL leaves the popup where it is.
             if url_given && !crate::csp::allowlist_refuses_navigation(page, &url) {
+                popup.note_navigator(page, &url);
                 page.popup_command(popup.clone(), crate::popup::PopupCommand::OpenNamed {
                     url,
                     referrer: page.client_referrer().map(Into::into),
@@ -1336,6 +1403,7 @@ pub(crate) fn window_open<'s>(s: &Scope<'s>, page: &Rc<PageDom>, a: &pyro_js::Ar
     } else {
         let name = if named { target.clone() } else { String::new() };
         let (ticket, popup) = crate::popup::PopupTicket::new(name, copy_session_storage(s, page));
+        page.note_kept_opener_popup();
         (Some(ticket), Some(popup))
     };
     let opener = ticket.is_some();

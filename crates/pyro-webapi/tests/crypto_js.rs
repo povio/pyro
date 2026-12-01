@@ -652,3 +652,39 @@ fn file_stream_writes_observe_queued_bytes_and_abort_preserves_the_file() {
         return [beforeClose, final, await root.isSameEntry(await navigator.storage.getDirectory())].join('|');
     "#), "|1,9|true");
 }
+
+/// `crypto.subtle`, `SubtleCrypto` and `CryptoKey` are `[SecureContext]`: absent (not undefined) in a
+/// window that is not secure, present in one that is (WPT WebCryptoAPI/historical.any.js).
+#[test]
+fn subtle_crypto_is_absent_in_insecure_windows_only() {
+    // One engine per thread: the first environment is dropped before the second is made.
+    {
+        let insecure = Env::new("http://subtle.test/");
+        assert_eq!(
+            insecure.eval(r#"['subtle' in crypto, crypto.subtle, 'SubtleCrypto' in globalThis, 'CryptoKey' in globalThis, typeof crypto.getRandomValues].join()"#),
+            "false,,false,false,function"
+        );
+    }
+    let secure = Env::new("https://subtle.test/");
+    assert_eq!(
+        secure.eval(r#"['subtle' in crypto, typeof crypto.subtle, 'SubtleCrypto' in globalThis, 'CryptoKey' in globalThis].join()"#),
+        "true,object,true,true"
+    );
+}
+
+/// The same in a dedicated worker of an insecure page: a worker of a non-secure creator is not a secure context
+/// either (WPT WebCryptoAPI/historical.any.worker.html).
+#[test]
+fn subtle_crypto_is_absent_in_insecure_workers() {
+    let env = Env::new("http://subtle.test/");
+    let script = r#"postMessage(['subtle' in crypto, typeof crypto.subtle, 'SubtleCrypto' in self, 'CryptoKey' in self, typeof SubtleCrypto, typeof CryptoKey, self.isSecureContext].join());"#;
+    env.eval(&format!(
+        "globalThis.msgs=[]; globalThis.w=new Worker(URL.createObjectURL(new Blob([{}],{{type:'text/javascript'}})));
+         w.onmessage=e=>msgs.push(e.data); w.onerror=e=>msgs.push('error:'+e.message);",
+        serde_json_string(script)
+    ));
+    env.until("msgs.length >= 1");
+    assert_eq!(env.eval("msgs[0]"), "false,undefined,false,false,undefined,undefined,false");
+    env.eval("w.terminate()");
+    assert!(join_stopped(Duration::from_secs(5)), "the worker thread ends after terminate()");
+}

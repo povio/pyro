@@ -558,7 +558,13 @@ impl StyleData {
     fn relevant(text: &str, name: &str) -> Option<String> {
         let relevant: Vec<Declaration> =
             parse_declarations(text).into_iter().filter(|d| declarations::overlaps(&d.name, name)).collect();
-        (!relevant.is_empty()).then(|| serialize_declarations(&relevant))
+        (!relevant.is_empty()).then(|| {
+            let mut block = serialize_declarations(&relevant);
+            // No `;` after the last declaration: a url, string or block left open at the end of the source
+            // (`background-image: url(foo`, valid at EOF) would swallow it and read as `url("foo;")`.
+            block.pop();
+            block
+        })
     }
     /// `getPropertyValue(name)`. Only the declarations that can change the
     /// answer are parsed.
@@ -2756,7 +2762,11 @@ impl MediaList {
             // pyro: a detached sheet object's list is no longer its node's.
             SheetOwner::Node(..) if !sh.is_current() => String::new(),
             SheetOwner::Node(h, _) => {
-                media_text(h.page.dom.borrow().get_attribute(h.id, "media").ok().flatten().unwrap_or(""))
+                let dom = h.page.dom.borrow();
+                match dom.pi_stylesheet(h.id) {
+                    Some(pi) => media_text(&pi.media),
+                    None => media_text(dom.get_attribute(h.id, "media").ok().flatten().unwrap_or("")),
+                }
             }
             SheetOwner::Constructed(c) => c.media.borrow().clone(),
         }
@@ -2782,6 +2792,8 @@ impl MediaList {
         match sh {
             // pyro: a detached sheet object's list writes nowhere (never the replacement's media).
             SheetOwner::Node(..) if !sh.is_current() => Ok(()),
+            // An `xml-stylesheet` instruction's media is a pseudo-attribute of its data: not set here.
+            SheetOwner::Node(h, _) if h.page.dom.borrow().pi_stylesheet(h.id).is_some() => Ok(()),
             SheetOwner::Node(h, _) => h.page.dom.borrow_mut().set_attribute(h.id, "media", &text).js(),
             SheetOwner::Constructed(c) => {
                 if c.media.replace(text.clone()) != text {
@@ -2975,6 +2987,10 @@ impl JsClass for StyleSheet {
         def.getter("title", |s, sh| match &sh.owner {
             SheetOwner::Node(h, _) => {
                 let dom = h.page.dom.borrow();
+                // An `xml-stylesheet` instruction's title is a pseudo-attribute.
+                if let Some(pi) = dom.pi_stylesheet(h.id) {
+                    return Ok(if pi.title.is_empty() { s.null() } else { s.string(&pi.title) });
+                }
                 Ok(dom.get_attribute(h.id, "title").js()?.filter(|t| !t.is_empty()).map_or(s.null(), |t| s.string(t)))
             }
             SheetOwner::Constructed(_) => Ok(s.null()),
@@ -3016,6 +3032,9 @@ impl JsClass for StyleSheet {
                     return Ok(s.string(href));
                 }
                 let dom = h.page.dom.borrow();
+                if let Some(pi) = dom.pi_stylesheet(h.id) {
+                    return Ok(s.string(&crate::html::resolve_url(&dom, h.id, &pi.href)));
+                }
                 Ok(match dom.get_attribute(h.id, "href").js()? {
                     Some(href) => s.string(&crate::html::resolve_url(&dom, h.id, href)),
                     None => s.null(),
@@ -3184,6 +3203,10 @@ pub(crate) fn element_sheet<'s>(s: &Scope<'s>, n: &NodeData) -> JsResult<Value<'
     if !connected {
         return Ok(s.null());
     }
+    // `ProcessingInstruction.sheet`: only an `xml-stylesheet` that links CSS has one, once it loaded.
+    if n.page().dom.borrow().node_type(n.id).js()? == pyro_dom::NodeType::ProcessingInstruction {
+        return if pi_sheet_loaded(n.page(), n.id) { sheet_object(s, n.page(), n.id) } else { Ok(s.null()) };
+    }
     // pyro: a link with the `disabled` attribute has no sheet, at once (Chrome); enabled again, it
     // gets a new one (the loader loads it again: a new response, a new sheet object).
     let disabled_link = {
@@ -3203,6 +3226,19 @@ pub(crate) fn element_sheet<'s>(s: &Scope<'s>, n: &NodeData) -> JsResult<Value<'
         return Ok(s.null());
     }
     sheet_object(s, n.page(), n.id)
+}
+
+/// Whether `node`, an `xml-stylesheet` processing instruction linking CSS, has its sheet: the
+/// response is in (`PageDom::set_sheet_response`) and was a style sheet (a failed or refused one
+/// leaves the style engine no sheet of the node).
+fn pi_sheet_loaded(page: &PageDom, node: NodeId) -> bool {
+    pi_sheet_loaded_with(page, &page.dom.borrow(), node)
+}
+
+fn pi_sheet_loaded_with(page: &PageDom, dom: &pyro_dom::Dom, node: NodeId) -> bool {
+    dom.pi_stylesheet(node).is_some()
+        && page.sheet_responses.borrow().contains_key(&node)
+        && page.layout().style().sheet_own_text(node).is_some()
 }
 
 /// The CSSStyleSheet of the connected `<style>` or `<link>` element `owner`.
@@ -3230,6 +3266,10 @@ impl StyleSheetList {
         let Ok(nodes) = dom.descendants(root.id) else { return Vec::new() };
         nodes
             .filter(|&n| {
+                // An `xml-stylesheet` processing instruction in the prolog, once its sheet is there.
+                if dom.pi_stylesheet(n).is_some() {
+                    return pi_sheet_loaded_with(&root.page, &dom, n);
+                }
                 dom.element(n).is_ok_and(|e| match &*e.name.local {
                     // pyro: a `<style>` whose type is not CSS has no sheet.
                     "style" => {

@@ -58,18 +58,30 @@ pub fn is_cors_request(request: &Request) -> bool {
 /// pyro: each parsed style sheet's `Referrer-Policy` (its response's), by the identity of the URL
 /// data it was parsed with (the object, held here, never its URL): a `url()` written in that sheet
 /// names it as its referrer, which finds its policy ([`url_fetch_options`]).
-pub type SheetPolicies = Arc<std::sync::Mutex<std::collections::HashMap<usize, (ServoArc<Url>, String)>>>;
+///
+/// pyro: an entry is an EXTERNAL sheet (inline CSS has none); its value is the response's own
+/// `Referrer-Policy` (`None`: it came without one).
+pub type SheetPolicies = Arc<std::sync::Mutex<std::collections::HashMap<usize, (ServoArc<Url>, Option<String>)>>>;
 
-/// pyro: records `policy` as the policy of the sheet parsed with `url_data`.
+/// pyro: the policy of an external style sheet's own `url()` requests (background, content,
+/// `@font-face`) when its response has no `Referrer-Policy`: the default, never the embedding
+/// document's (the sheet's own policy container; Chrome sends such a `url()` the sheet's origin
+/// across origins whatever the document's policy says). NOT the policy of the sheet's `@import`
+/// requests: an import is a request of the importing sheet's client and goes under its
+/// response's policy if it has one, else the document's (Chrome, measured).
+const SHEET_DEFAULT_POLICY: &str = "strict-origin-when-cross-origin";
+
+/// pyro: records the external sheet parsed with `url_data` and its response's own `policy`
+/// (`None`: none). Inline CSS is recorded nowhere: its `url()`s keep the document's policy.
 pub(crate) fn record_sheet_policy(policies: &SheetPolicies, url_data: &ServoArc<Url>, policy: Option<String>) {
-    let Some(policy) = policy else { return };
     if let Ok(mut map) = policies.lock() {
         map.insert((&**url_data as *const Url) as usize, (url_data.clone(), policy));
     }
 }
 
-/// pyro: the policy of the sheet whose URL data is `url_data` (by identity).
-fn sheet_policy(policies: &SheetPolicies, url_data: &ServoArc<Url>) -> Option<String> {
+/// pyro: the record of the sheet whose URL data is `url_data` (by identity): `None` for a sheet
+/// that is not a recorded external one, else its response's own policy (`Some(None)`: none).
+fn sheet_policy(policies: &SheetPolicies, url_data: &ServoArc<Url>) -> Option<Option<String>> {
     let map = policies.lock().ok()?;
     map.get(&((&**url_data as *const Url) as usize))
         .filter(|(held, _)| ServoArc::ptr_eq(held, url_data))
@@ -103,6 +115,25 @@ pub fn url_fetch_options(
     inline: Option<&InlineUrls>,
     policies: Option<&SheetPolicies>,
 ) -> blitz_traits::net::FetchOptions {
+    fetch_options(modifiers, inline, policies, false)
+}
+
+/// pyro: [`url_fetch_options`] for an `@import` request: under the importing sheet's own
+/// response policy, else the document's (never the default that applies to the sheet's `url()`s).
+pub(crate) fn import_fetch_options(
+    modifiers: Option<&style::url::RequestUrlModifiers>,
+    inline: Option<&InlineUrls>,
+    policies: Option<&SheetPolicies>,
+) -> blitz_traits::net::FetchOptions {
+    fetch_options(modifiers, inline, policies, true)
+}
+
+fn fetch_options(
+    modifiers: Option<&style::url::RequestUrlModifiers>,
+    inline: Option<&InlineUrls>,
+    policies: Option<&SheetPolicies>,
+    import: bool,
+) -> blitz_traits::net::FetchOptions {
     use blitz_traits::net::{CorsCredentials, FetchOptions};
     use style::url::CrossOriginModifier;
     let Some(modifiers) = modifiers else { return FetchOptions::default() };
@@ -115,7 +146,10 @@ pub fn url_fetch_options(
         integrity: modifiers.integrity.clone(),
         referrer_policy: modifiers.referrer_policy.map(|policy| policy.as_str().to_owned()).or_else(|| {
             let sheet = modifiers.referrer.as_ref()?;
-            sheet_policy(policies?, sheet)
+            match sheet_policy(policies?, sheet)? {
+                Some(header) => Some(header),
+                None => (!import).then(|| SHEET_DEFAULT_POLICY.to_owned()),
+            }
         }),
         referrer: modifiers
             .referrer
@@ -429,7 +463,7 @@ impl ServoStylesheetLoader for StylesheetLoader {
         // pyro: as the page sends it (its parent sheet as referrer, unless the document's own CSS),
         // so it is the same request, with the same key, as the page's own fetch of it.
         let modifiers = import.url.modifiers().map(|m| &**m);
-        request.options = url_fetch_options(modifiers, self.inline.as_ref(), Some(&self.policies))
+        request.options = import_fetch_options(modifiers, self.inline.as_ref(), Some(&self.policies))
             .for_destination(blitz_traits::net::Destination::Style);
         // pyro: a frame document's import (nested ones too) is its frame's request.
         if !request.options.is_default() {
@@ -474,6 +508,7 @@ struct NestedStylesheetHandler {
 impl NetHandler for ResourceHandler<NestedStylesheetHandler> {
     fn bytes(self: Box<Self>, resolved_url: String, bytes: Bytes) {
         let base = self.data.url.clone();
+        record_sheet_policy(&self.data.loader.policies, &base, None);
         self.parse_at(resolved_url, base, bytes)
     }
 
@@ -481,6 +516,7 @@ impl NetHandler for ResourceHandler<NestedStylesheetHandler> {
     /// sent with) resolve against its URL after redirects, not the URL the `@import` named.
     fn bytes_at(self: Box<Self>, resolved_url: String, final_url: String, bytes: Bytes) {
         let base = Url::parse(&final_url).map(ServoArc::new).unwrap_or_else(|_| self.data.url.clone());
+        record_sheet_policy(&self.data.loader.policies, &base, None);
         self.parse_at(resolved_url, base, bytes)
     }
 
@@ -523,6 +559,11 @@ impl ResourceHandler<NestedStylesheetHandler> {
             self.data.loader.abort_signal.as_ref(),
             None,
             None,
+            &FontOrigin {
+                inline: self.data.loader.inline.clone(),
+                policies: self.data.loader.policies.clone(),
+                client: self.data.loader.client.clone(),
+            },
         );
 
         let import_rule = self.data.import_rule.clone();
@@ -628,6 +669,7 @@ pub(crate) fn fetch_font_face(
     abort_signal: Option<&AbortSignal>,
     device: Option<&style::device::Device>,
     pending: Option<&mut Vec<PendingFont>>,
+    origin: &FontOrigin,
 ) {
     fetch_font_face_rules(
         sheet.contents(read_guard).rules(read_guard).iter(),
@@ -640,7 +682,33 @@ pub(crate) fn fetch_font_face(
         abort_signal,
         device,
         pending,
+        origin,
     )
+}
+
+/// pyro: what a font request needs to know of where its `@font-face` was written: the font is
+/// requested with the style sheet that holds the rule as referrer, under that sheet's
+/// `Referrer-Policy` (CSS Values 5 § 4.5.4; Blink `FontResource` takes the sheet's referrer like
+/// any `url()`), and as its document's frame's request in a frame.
+#[derive(Clone)]
+pub(crate) struct FontOrigin {
+    /// The document's own CSS (`StylesheetLoader::inline`): its `url()`s leave the referrer to the document.
+    pub(crate) inline: Option<InlineUrls>,
+    /// The document's sheet policies (`SheetPolicies`).
+    pub(crate) policies: SheetPolicies,
+    /// The client of a frame document's requests (`BaseDocument::request_client`).
+    pub(crate) client: Option<String>,
+}
+
+impl FontOrigin {
+    /// How a `src` `url()` with `modifiers` is requested.
+    fn options(&self, modifiers: Option<&style::url::RequestUrlModifiers>) -> blitz_traits::net::FetchOptions {
+        let mut options = url_fetch_options(modifiers, self.inline.as_ref(), Some(&self.policies));
+        if !options.is_default() {
+            options.client = self.client.clone();
+        }
+        options
+    }
 }
 
 /// pyro: a face of an `@font-face` rule with a `unicode-range`, whose fetch waits until some text of
@@ -649,6 +717,8 @@ pub(crate) fn fetch_font_face(
 /// [`BaseDocument::start_pending_fonts`](crate::BaseDocument) starts it.
 pub(crate) struct PendingFont {
     url: Url,
+    /// How it is requested (`FontOrigin::options`).
+    options: blitz_traits::net::FetchOptions,
     format: FontFaceSourceFormatKeyword,
     pub(crate) overrides: FontFaceOverrides,
     pub(crate) node_id: Option<NodeId>,
@@ -669,13 +739,14 @@ impl PendingFont {
         shell_provider: &Arc<dyn ShellProvider>,
         abort_signal: Option<&AbortSignal>,
     ) {
-        fetch_font(self.url, self.format, self.overrides, tx, doc_id, self.node_id, network_provider, shell_provider, abort_signal);
+        fetch_font(self.url, self.options, self.format, self.overrides, tx, doc_id, self.node_id, network_provider, shell_provider, abort_signal);
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn fetch_font(
     url: Url,
+    options: blitz_traits::net::FetchOptions,
     format: FontFaceSourceFormatKeyword,
     overrides: FontFaceOverrides,
     tx: Sender<DocumentEvent>,
@@ -686,7 +757,7 @@ fn fetch_font(
     abort_signal: Option<&AbortSignal>,
 ) {
     let mut request = stamped_request(url, abort_signal);
-    request.options.destination = blitz_traits::net::Destination::Font;
+    request.options = options.for_destination(blitz_traits::net::Destination::Font);
     network_provider.fetch(
         doc_id,
         request,
@@ -707,6 +778,7 @@ pub(crate) fn fetch_font_face_rules<'a>(
     abort_signal: Option<&AbortSignal>,
     device: Option<&style::device::Device>,
     mut pending: Option<&mut Vec<PendingFont>>,
+    origin: &FontOrigin,
 ) {
     // pyro: `@font-face` rules nested in conditional group rules (`@media`, `@supports`) and
     // `@layer` blocks count too (css-conditional at-media-content-002 / at-supports-content-002).
@@ -822,16 +894,17 @@ pub(crate) fn fetch_font_face_rules<'a>(
             _ => None,
         })
         .for_each(|(source_list, overrides)| {
-            if let Some((url, format)) = preferred_font_source(source_list) {
+            if let Some((url, format, modifiers)) = preferred_font_source(source_list) {
+                let options = origin.options(modifiers.as_deref());
                 // pyro: a face of a `unicode-range` is fetched once text needs it, where the caller
                 // keeps the pending faces (`BaseDocument::start_pending_fonts`); else at once.
                 if overrides.unicode_range.is_some() {
                     if let Some(pending) = pending.as_mut() {
-                        pending.push(PendingFont { url, format, overrides, node_id });
+                        pending.push(PendingFont { url, options, format, overrides, node_id });
                         return;
                     }
                 }
-                fetch_font(url, format, overrides, tx.clone(), doc_id, node_id, network_provider, shell_provider, abort_signal);
+                fetch_font(url, options, format, overrides, tx.clone(), doc_id, node_id, network_provider, shell_provider, abort_signal);
             }
         })
 }
@@ -843,7 +916,9 @@ fn unicode_range(ranges: &[cssparser::UnicodeRange]) -> parley::fontique::Unicod
 
 /// The first source in an `@font-face` `src` list that is in a format we
 /// support, with its resolved url and format.
-fn preferred_font_source(source_list: &SourceList) -> Option<(Url, FontFaceSourceFormatKeyword)> {
+fn preferred_font_source(
+    source_list: &SourceList,
+) -> Option<(Url, FontFaceSourceFormatKeyword, Option<ServoArc<style::url::RequestUrlModifiers>>)> {
     source_list.0.iter().find_map(|source| {
         let url_source = match source {
             Source::Url(url_source) => url_source,
@@ -888,7 +963,8 @@ fn preferred_font_source(source_list: &SourceList) -> Option<(Url, FontFaceSourc
             return None;
         }
 
-        Some((url.as_ref().clone(), format))
+        // pyro: with its request URL modifiers, which name the sheet it was written in.
+        Some((url.as_ref().clone(), format, url_source.url.modifiers().cloned()))
     })
 }
 
@@ -1286,7 +1362,7 @@ mod tests {
                 CssRule::FontFace(font_face) => font_face.read_with(&guard).descriptors.src.clone(),
                 _ => None,
             })
-            .map(|src| preferred_font_source(&src).map(|(url, format)| (url.to_string(), format)))
+            .map(|src| preferred_font_source(&src).map(|(url, format, _)| (url.to_string(), format)))
             .collect()
     }
 

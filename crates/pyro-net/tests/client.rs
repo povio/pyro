@@ -153,6 +153,66 @@ fn start_server() -> Server {
                             &[("Content-Type", "text/plain; charset=utf-8".into())],
                             b"hello",
                         ),
+                        (_, "/orb-html") => respond(
+                            &mut stream,
+                            "200 OK",
+                            &[("Content-Type", "text/html".into())],
+                            b"<!DOCTYPE html><title>secret</title>",
+                        ),
+                        (_, "/orb-html-cached") => respond(
+                            &mut stream,
+                            "200 OK",
+                            &[
+                                ("Content-Type", "text/html".into()),
+                                ("Cache-Control", "public, max-age=3600".into()),
+                                ("Access-Control-Allow-Origin", "*".into()),
+                            ],
+                            b"<!DOCTYPE html><title>secret</title>",
+                        ),
+                        // Texts JavaScriptCore's parser takes exponential time and memory on (a syntax error
+                        // under nested `[` or `(a=[`): ORB must decide them without parsing.
+                        (_, "/orb-hostile-brackets") => {
+                            respond(&mut stream, "200 OK", &[("Content-Type", "text/plain".into())], "[".repeat(60_000).as_bytes())
+                        }
+                        (_, "/orb-hostile-arrows") => respond(
+                            &mut stream,
+                            "200 OK",
+                            &[("Content-Type", "application/octet-stream".into())],
+                            "(a=[".repeat(5_000).as_bytes(),
+                        ),
+                        (_, "/orb-hostile-nested") => respond(
+                            &mut stream,
+                            "200 OK",
+                            &[("Content-Type", "text/plain".into())],
+                            format!("{}1{}=>0", "(a=".repeat(60_000), ")".repeat(60_000)).as_bytes(),
+                        ),
+                        (_, "/orb-404-json") => respond(
+                            &mut stream,
+                            "404 Not Found",
+                            &[("Content-Type", "application/json".into())],
+                            b"{\"error\": {\"code\": 404}}",
+                        ),
+                        // A media resource: its start sniffs as audio; a range into it is a 206 that does
+                        // not start at byte 0 and is not media by its own bytes.
+                        (_, "/orb-media") => {
+                            if hv("range").strip_prefix("bytes=").is_some_and(|r| !r.starts_with("0-")) {
+                                respond(&mut stream, "206 Partial Content", &[("Content-Range", "bytes 6-11/12".into())], b"middle")
+                            } else {
+                                respond(&mut stream, "200 OK", &[], b"ID3\x04\0\0middle")
+                            }
+                        }
+                        (_, "/orb-js") => respond(
+                            &mut stream,
+                            "200 OK",
+                            &[("Content-Type", "text/javascript".into())],
+                            b"window.ok = true;",
+                        ),
+                        (_, "/orb-nosniff") => respond(
+                            &mut stream,
+                            "200 OK",
+                            &[("Content-Type", "text/plain".into()), ("X-Content-Type-Options", "nosniff".into())],
+                            b"secret",
+                        ),
                         (_, "/gzip") => {
                             let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
                             e.write_all(&b"zipped ".repeat(1000)).unwrap();
@@ -245,6 +305,25 @@ fn start_server() -> Server {
                             }
                             drop(open);
                             respond(&mut stream, "200 OK", &[], b"released");
+                        }
+                        // A `text/plain` body whose first bytes are sent at once and whose rest waits for
+                        // `open_gate()` (a trickled response): ORB must not hold a no-cors fetch()'s head.
+                        (_, "/orb-trickle") => {
+                            let body = b"words, just words and nothing else";
+                            let head = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(head.as_bytes());
+                            let _ = stream.write_all(&body[..5]);
+                            let _ = stream.flush();
+                            let (open, cv) = &*gate;
+                            let mut open = open.lock().unwrap();
+                            while !*open {
+                                open = cv.wait(open).unwrap();
+                            }
+                            drop(open);
+                            let _ = stream.write_all(&body[5..]);
                         }
                         (_, "/slow") => {
                             std::thread::sleep(Duration::from_secs(5));
@@ -633,6 +712,211 @@ fn regression_nocors_sameorigin_credentials() {
     let (_, _, b, e) = collect(&c, r);
     assert_eq!(e, None);
     assert!(b.is_empty(), "cross-origin SameOrigin credentials sent {}", String::from_utf8_lossy(&b));
+}
+/// Opaque Response Blocking: a no-cors cross-origin response a page would consume as a script,
+/// image or `fetch()` result fails when it is HTML or `nosniff` text, with no response head and
+/// no body delivered; a script and a same-origin response go through, whatever their type.
+#[test]
+fn opaque_response_blocking() {
+    let s = start_server();
+    let c = NetClient::new(NetConfig::default()).unwrap();
+    let cross = |path: &str, destination: Destination| {
+        let mut r = Request::get(url(&s, path), destination);
+        r.origin = Some("http://localhost:1".into());
+        r.mode = RequestMode::NoCors;
+        collect(&c, r)
+    };
+    for destination in [Destination::Script, Destination::Image] {
+        let (kinds, head, body, e) = cross("/orb-html", destination);
+        assert_eq!(e, Some(NetError::Blocked(pyro_net::orb::BLOCKED.into())), "{destination:?} {kinds:?}");
+        assert!(head.is_none() && body.is_empty(), "{destination:?}: a blocked response delivers nothing: {kinds:?}");
+    }
+    let (_, _, _, e) = cross("/orb-nosniff", Destination::Script);
+    assert_eq!(e, Some(NetError::Blocked(pyro_net::orb::BLOCKED.into())));
+    // A blocked `no-cors` fetch() is not an error (Chrome resolves it): an opaque response with an
+    // empty body, so no bytes of the blocked response exist for a service worker to hand on. That
+    // is the HTML, a 404 JSON (wptserve's, for a missing file) and `nosniff` text.
+    for path in ["/orb-html", "/orb-404-json", "/orb-nosniff"] {
+        let (_, head, body, e) = cross(path, Destination::Fetch);
+        assert_eq!(e, None, "{path}");
+        assert_eq!(head.expect("a response").kind, ResponseKind::Opaque, "{path}");
+        assert!(body.is_empty(), "{path}: a blocked fetch keeps no body");
+    }
+    // ... and reports no size: Resource Timing takes `Finished`'s lengths, and the other site's
+    // `Timing-Allow-Origin` would show a blocked response's size (Chrome reports 0, 0, 0).
+    for path in ["/orb-html", "/orb-404-json", "/orb-nosniff"] {
+        let mut r = Request::get(url(&s, path), Destination::Fetch);
+        r.origin = Some("http://localhost:1".into());
+        r.mode = RequestMode::NoCors;
+        let (tx, rx) = mpsc::channel();
+        c.fetch(r, Box::new(move |ev| tx.send(ev).unwrap()));
+        loop {
+            match rx.recv_timeout(Duration::from_secs(10)).expect("event") {
+                ResponseEvent::Finished { encoded_len, decoded_len } => {
+                    assert_eq!((encoded_len, decoded_len), (0, 0), "{path}: a blocked fetch reports no size");
+                    break;
+                }
+                ResponseEvent::Failed(e) => panic!("{path}: {e:?}"),
+                _ => {}
+            }
+        }
+    }
+    // A fetch the check allows keeps its (opaque) bytes for the service worker that relays them.
+    let (_, _, body, e) = cross("/orb-js", Destination::Fetch);
+    assert_eq!((e, body), (None, b"window.ok = true;".to_vec()));
+    // An element's request for an error page: blocked.
+    let (_, _, _, e) = cross("/orb-404-json", Destination::Script);
+    assert_eq!(e, Some(NetError::Blocked(pyro_net::orb::BLOCKED.into())));
+    // JavaScript, and a type that is not protected (`text/plain` that is no markup or JSON).
+    let (_, head, body, e) = cross("/orb-js", Destination::Script);
+    assert_eq!(e, None);
+    assert_eq!(head.expect("a response").kind, ResponseKind::Opaque);
+    assert_eq!(body, b"window.ok = true;");
+    let (_, _, body, e) = cross("/plain", Destination::Fetch);
+    assert_eq!((e, body), (None, b"hello".to_vec()));
+    // An opaque origin ("null": a sandboxed document, a `data:` page) is the same origin as
+    // nothing, not even the server it came from: its no-cors responses are opaque and checked.
+    let opaque_origin = |path: &str| {
+        let mut r = Request::get(url(&s, path), Destination::Script);
+        r.origin = Some("null".into());
+        r.mode = RequestMode::NoCors;
+        collect(&c, r)
+    };
+    let (_, _, _, e) = opaque_origin("/orb-html");
+    assert_eq!(e, Some(NetError::Blocked(pyro_net::orb::BLOCKED.into())));
+    let (_, head, body, e) = opaque_origin("/orb-js");
+    assert_eq!(e, None);
+    assert_eq!(head.expect("a response").kind, ResponseKind::Opaque);
+    assert_eq!(body, b"window.ok = true;");
+    // A request with no initiator at all is the browser's own: nothing to protect.
+    let mut own = Request::get(url(&s, "/orb-html"), Destination::Script);
+    own.mode = RequestMode::NoCors;
+    let (_, _, body, e) = collect(&c, own);
+    assert_eq!(e, None);
+    assert!(!body.is_empty());
+    // Same-origin and CORS responses are not opaque: nothing to block.
+    let mut same = Request::get(url(&s, "/orb-html"), Destination::Script);
+    same.origin = Some(url(&s, "/").origin().ascii_serialization());
+    same.mode = RequestMode::NoCors;
+    let (_, _, body, e) = collect(&c, same);
+    assert_eq!(e, None);
+    assert!(!body.is_empty());
+    // The stored copy of an allowed response is judged again for a request that blocks it: the
+    // page's CORS fetch of a document stores it (`max-age`; the cache is partitioned by the page's
+    // site and origin), and its no-cors `<script>` of the same URL is then served from the cache.
+    let from_page = |destination: Destination, mode: RequestMode| {
+        let mut r = Request::get(url(&s, "/orb-html-cached"), destination);
+        r.top_level_site = Some("http://localhost".into());
+        r.origin = Some("http://localhost:1".into());
+        r.mode = mode;
+        r
+    };
+    let (_, head, body, e) = collect(&c, from_page(Destination::Fetch, RequestMode::Cors));
+    assert_eq!(e, None);
+    assert_eq!(head.expect("a response").kind, ResponseKind::Cors);
+    assert!(!body.is_empty());
+    let (_, head, _, e) = collect(&c, from_page(Destination::Script, RequestMode::NoCors));
+    assert_eq!(e, Some(NetError::Blocked(pyro_net::orb::BLOCKED.into())));
+    assert!(head.is_none());
+    let hits = s.log.lock().unwrap().iter().filter(|l| l.contains("/orb-html-cached")).count();
+    assert_eq!(hits, 1, "the script request was answered from the cache, not the network");
+}
+/// The record of URLs that sniffed as media belongs to one client (one browser context): a
+/// media element's range request into a URL is let through as "subsequent" only where that same
+/// client saw the URL's start sniff as media. Another client's range request for the URL is an
+/// initial one, and a 206 that does not start at byte 0 is blocked.
+#[test]
+fn opaque_response_blocking_media_record_is_per_client() {
+    let s = start_server();
+    let media = |c: &NetClient, range: Option<&str>| {
+        let mut r = Request::get(url(&s, "/orb-media"), Destination::Video);
+        r.origin = Some("http://localhost:1".into());
+        r.mode = RequestMode::NoCors;
+        if let Some(range) = range {
+            r.headers.insert(header::RANGE, HeaderValue::from_str(range).unwrap());
+        }
+        collect(c, r)
+    };
+    let a = NetClient::new(NetConfig::default()).unwrap();
+    let b = NetClient::new(NetConfig::default()).unwrap();
+    // Before A saw the start, its own range request is an initial one too.
+    let (_, _, _, e) = media(&a, Some("bytes=6-"));
+    assert_eq!(e, Some(NetError::Blocked(pyro_net::orb::BLOCKED.into())));
+    let (_, head, body, e) = media(&a, None);
+    assert_eq!(e, None);
+    assert_eq!(head.expect("a response").status.as_u16(), 200);
+    assert_eq!(body, b"ID3\x04\0\0middle");
+    let (_, head, body, e) = media(&a, Some("bytes=6-"));
+    assert_eq!(e, None, "A's range request into the media it started");
+    assert_eq!(head.expect("a response").status.as_u16(), 206);
+    assert_eq!(body, b"middle");
+    // B never saw the start: what A played does not vouch for B's request.
+    let (_, head, body, e) = media(&b, Some("bytes=6-"));
+    assert_eq!(e, Some(NetError::Blocked(pyro_net::orb::BLOCKED.into())));
+    assert!(head.is_none() && body.is_empty());
+    // And still so with A gone and a new client made.
+    drop(a);
+    let c = NetClient::new(NetConfig::default()).unwrap();
+    let (_, _, _, e) = media(&c, Some("bytes=6-"));
+    assert_eq!(e, Some(NetError::Blocked(pyro_net::orb::BLOCKED.into())));
+}
+/// A no-cors `fetch()` of a trickled `text/plain` body gets its (opaque) response before the body
+/// ends, as in Chrome (it resolved after 10 ms where holding the head for a whole-body check took
+/// the whole trickle): asserted by ordering, the server releases the rest only after the head
+/// arrived. A `<script>` of the same response waits for its sniff window, as it must.
+#[test]
+fn opaque_fetch_head_is_not_held_for_the_body() {
+    let s = start_server();
+    let c = NetClient::new(NetConfig::default()).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let mut r = Request::get(url(&s, "/orb-trickle"), Destination::Fetch);
+    r.origin = Some("http://localhost:1".into());
+    r.mode = RequestMode::NoCors;
+    c.fetch(r, Box::new(move |ev| tx.send(ev).unwrap()));
+    match rx.recv_timeout(Duration::from_secs(10)).expect("the head, before the body ends") {
+        ResponseEvent::Response(head) => assert_eq!(head.kind, ResponseKind::Opaque),
+        other => panic!("unexpected {other:?}"),
+    }
+    // The body's rest has not been sent yet: nothing else can have arrived.
+    assert!(rx.try_recv().is_err());
+    s.open_gate();
+    let mut body = Vec::new();
+    loop {
+        match rx.recv_timeout(Duration::from_secs(10)).expect("event") {
+            ResponseEvent::Data(d) => body.extend_from_slice(&d),
+            ResponseEvent::Finished { .. } => break,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert_eq!(body, b"words, just words and nothing else");
+}
+
+/// A cross-origin `text/plain` body that stalls a JavaScript parser (the 180 KB `(a=(a=...=>0` and
+/// the `[` and `(a=[` runs) is decided at once and neither wedges the network thread nor the
+/// decisions after it: an ordinary script and an unrelated request on the same client still
+/// complete (completion is asserted, not time). ORB has no JavaScript parser to stall: it
+/// answers from the first bytes and a bounded JSON check.
+#[test]
+fn opaque_response_blocking_survives_parser_stalling_bodies() {
+    let s = start_server();
+    let c = NetClient::new(NetConfig::default()).unwrap();
+    let cross = |path: &str, destination: Destination| {
+        let mut r = Request::get(url(&s, path), destination);
+        r.origin = Some("http://localhost:1".into());
+        r.mode = RequestMode::NoCors;
+        collect(&c, r)
+    };
+    for path in ["/orb-hostile-brackets", "/orb-hostile-arrows", "/orb-hostile-nested"] {
+        // Not HTML, XML or JSON: decided as a body that is no protected type (allowed, as in Chrome).
+        let (_, head, body, e) = cross(path, Destination::Script);
+        assert_eq!(e, None, "{path}");
+        assert_eq!(head.expect("a response").kind, ResponseKind::Opaque, "{path}");
+        assert!(!body.is_empty(), "{path}");
+        let (_, _, body, e) = cross("/orb-js", Destination::Script);
+        assert_eq!((e, body), (None, b"window.ok = true;".to_vec()), "an ordinary script after {path}");
+        let (_, _, body, e) = collect(&c, Request::get(url(&s, "/plain"), Destination::Fetch));
+        assert_eq!((e, body), (None, b"hello".to_vec()), "an unrelated request after {path}");
+    }
 }
 #[test]
 fn regression_authorization_stripped_on_cross_origin_redirect() {

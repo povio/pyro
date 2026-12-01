@@ -4,6 +4,8 @@
 [workspace]
 resolver = "2"
 members = ["crates/*"]
+# cargo-fuzz targets: their own workspace, never built with the browser.
+exclude = ["fuzz"]
 # Every crate (pyro-render's Blitz lays pages out, so it is no longer optional).
 default-members = [
     "crates/pyro",
@@ -21,6 +23,7 @@ default-members = [
     "crates/pyro-raster",
     "crates/pyro-render",
     "crates/pyro-runtime",
+    "crates/pyro-vpx-sys",
     "crates/pyro-webapi",
 ]
 
@@ -204,8 +207,8 @@ opt-level = 0
 opt-level = 0
 
 # Blitz from upstream main (past 0.3.0-beta.4) with pyro's changes; see
-# vendor/blitz-dom/README.pyro.md. blitz-traits and blitz-html are upstream main
-# unchanged (blitz-dom main needs them); stylo_taffy is patched (its README.pyro.md).
+# vendor/blitz-dom/README.pyro.md. blitz-traits, blitz-html and stylo_taffy are the same
+# checkout with small changes (their README.pyro.md; blitz-dom main needs them).
 [patch.crates-io]
 blitz-dom = { path = "vendor/blitz-dom" }
 blitz-paint = { path = "vendor/blitz-paint" }
@@ -216,6 +219,8 @@ stylo_taffy = { path = "vendor/stylo_taffy" }
 taffy = { path = "vendor/taffy" }
 # Response header values may hold C0 control bytes (Fetch "header value"); see vendor/httparse/README.pyro.md.
 httparse = { path = "vendor/httparse" }
+# `hyper::ext::HeaderCaseMap` public, so a request keeps the header names as the author spelled them; see vendor/hyper/README.pyro.md.
+hyper = { path = "vendor/hyper" }
 # Chromium's ascent for Times/Helvetica/Courier; see vendor/parley_engine/README.pyro.md.
 parley_engine = { path = "vendor/parley_engine" }
 # Built layouts reused for identical text and styles; see vendor/parley/README.pyro.md.
@@ -236,7 +241,7 @@ selectors = { path = "vendor/selectors" }
 stylo_malloc_size_of = { path = "vendor/stylo_malloc_size_of" }
 # ASCII hosts with invalid xn-- labels pass through; see vendor/idna/README.pyro.md.
 idna = { path = "vendor/idna" }
-# WHATWG URL Standard fixes over url 2.5.8; see vendor/url/README.pyro.md.
+# WHATWG URL Standard fixes over url 2.5.9; see vendor/url/README.pyro.md.
 url = { path = "vendor/url" }
 # `<?target data>` in HTML is a processing instruction; see vendor/html5ever/README.pyro.md.
 html5ever = { path = "vendor/html5ever" }

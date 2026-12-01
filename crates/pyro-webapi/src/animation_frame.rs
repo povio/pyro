@@ -199,6 +199,10 @@ pub(crate) fn progress_bounded(timing: &Timing, local: f64, rate: f64, (at_start
     };
     let directed = if forwards { simple } else { 1.0 - simple };
     let before = (phase_before && !backwards) || (phase_after && backwards);
+    // The limit side follows the direction the directed progress runs: out of the active interval a
+    // step easing's discontinuity is approached from the other side when it runs backwards (Web
+    // Animations 1 "calculating the transformed progress"; WPT `effect-value-step-easing-reversed-direction`).
+    let before = if !forwards && (phase_before || phase_after) { !before } else { before };
     // (Infinite after a zero-duration infinite run only: nothing to accumulate there.)
     let iteration = if iteration.is_finite() && iteration > 0.0 { iteration as u64 } else { 0 };
     Some(Progress { progress: directed, before, moving: !phase_after, iteration })
@@ -894,10 +898,12 @@ pub(crate) fn animates(
     el: NodeId,
     pseudo: Option<pyro_dom::style::PseudoElement>,
     longhand: &str,
+    now_ms: f64,
 ) -> bool {
-    // (Animations of the same target: the element, or the same pseudo-element of it.)
+    // (Animations of the same target: the element, or the same pseudo-element of it; one that is
+    // over without a fill animates nothing any more.)
     let css = state.animations().iter().any(|t| {
-        t.is_live() && t.el() == el && t.pseudo() == pseudo && rules.keyframes_declare(t.name(), longhand)
+        t.is_live() && t.el() == el && t.pseudo() == pseudo && !t.is_over_without_fill(now_ms) && rules.keyframes_declare(t.name(), longhand)
     });
     if css {
         return true;
@@ -1216,6 +1222,20 @@ mod tests {
         // A zero duration with `both` fills at its end once started.
         let t = timing(0.0, 0.0, 1.0, Fill::Both, Direction::Normal);
         assert_eq!(progress(&t, 0.0, 1.0).map(|p| p.progress), Some(1.0));
+    }
+
+    /// A step easing's discontinuity is approached from the side the directed progress comes from:
+    /// out of the active interval a reversed effect flips the before/after limit (Web Animations 1,
+    /// "calculating the transformed progress"; WPT `effect-value-step-easing-reversed-direction`).
+    #[test]
+    fn the_easing_limit_side_follows_the_direction() {
+        let before_flag = |direction: Direction, local: f64| progress(&timing(0.0, 1000.0, 1.0, Fill::Both, direction), local, 1.0).map(|p| p.before);
+        assert_eq!(before_flag(Direction::Normal, -1.0), Some(true));
+        assert_eq!(before_flag(Direction::Normal, 1001.0), Some(false));
+        assert_eq!(before_flag(Direction::Reverse, 1001.0), Some(true));
+        assert_eq!(before_flag(Direction::Reverse, -1.0), Some(false));
+        // (In the active interval the flag is not read.)
+        assert_eq!(before_flag(Direction::Reverse, 500.0), Some(false));
     }
 
     /// The current iteration `iterationComposite: accumulate` accumulates: the one the time is in,

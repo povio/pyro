@@ -15,6 +15,9 @@ Push a tag `vX.Y.Z` (or `vX.Y.Z-rc.N`) on the commit to release. The
   JavaScriptCore (`linux-build.yml`), bundles it with its ICU, and runs the
   client suite against each;
 - exports the patched JavaScriptCore source (`scripts/release/jsc-source.sh`);
+- checks every artifact the release job downloads against the `MANIFEST.sha256` (file names, sizes, sha256)
+  its producing job wrote into it (`scripts/release/artifact-manifest.sh`), so a download that ends early fails
+  there and names the file, not later in the assembly;
 - assembles, signs and checks the three archives (`scripts/release/assemble.sh`);
 - tests the client against the extracted ARM64 browsers;
 - publishes the npm package and creates the GitHub release with all six assets

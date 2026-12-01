@@ -12,3 +12,10 @@ is entirely ASCII with no forbidden domain code point, the lower-cased host is r
 `new URL('https://xn--a/')` and `https://xn--ab-j1t/` parse in browsers, and WPT `url/IdnaTestV2`,
 `url/toascii` and `url/url-origin` require it. A host with a non-ASCII character still fails on an invalid
 label (`xn--a.\u00df`). Only the error path changes, so valid hosts cost the same.
+
+## UPSTREAM.patch
+
+`UPSTREAM.patch` is the whole diff between the published `idna` 1.1.0 crate (crates.io, as its `.crate` file has it) and this
+directory, as `git apply` takes it on a copy of that crate: the files this directory has (`Cargo.toml` included, where the
+copy cut the `[dev-dependencies]`, `[[test]]`, `[[bench]]`/`[[example]]` and `[profile.*]` sections of the published manifest). The crate's own metadata and the directories left out of the copy are not in it. `scripts/vendor/regen-patch idna` rewrites it
+and `--check` verifies it (`.github/workflows/vendor-patches.yml`).

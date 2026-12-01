@@ -878,6 +878,31 @@ fn viewport_and_scroll_changes_apply_to_the_persistent_document() {
     }
 }
 
+/// A CSS `scroll(nearest <axis>)` timeline's source: `block` and `inline` are in the writing mode of
+/// the nearest scroll container, and a container that does not scroll along the axis is passed over
+/// (Chrome, 64 nested-scroller configurations; WPT scroll-animations `scroll-timelines/
+/// scroll-timeline-source-single-axis-outer`). The axis is 4 + 0 block, 1 inline, 2 x, 3 y.
+#[test]
+fn a_nearest_scroll_timeline_passes_over_containers_that_do_not_scroll_along_its_axis() {
+    let page = Page::new(
+        "<!doctype html><body style=\"margin: 0\">\
+         <div id=\"outer\" style=\"width: 100px; height: 100px; overflow-x: scroll; overflow-y: clip\">\
+         <div id=\"inner\" style=\"width: 300px; height: 100px; writing-mode: vertical-rl; overflow-y: scroll; overflow-x: clip\">\
+         <div id=\"subject\" style=\"width: 10px; height: 10px\"></div></div></div></body>",
+    );
+    let key = |css: &str| pyro_dom::snapshot::render_key(page.find(css));
+    let (outer, inner, subject) = (key("#outer"), key("#inner"), key("#subject"));
+    let mut r = Renderer::new();
+    let s = page.snapshot(1, page.tree());
+    r.sync_layout(&s, &fetcher()).unwrap();
+    let source = |axis: u8| r.timeline_state(1, Some(subject), None, 0, axis, [(0, 0.0); 2]).map(|t| t.3);
+    // (`#inner` is vertical-rl: its block axis is the horizontal one, which it does not scroll along.)
+    assert_eq!(source(4), Some(Some(outer)), "nearest block");
+    assert_eq!(source(5), Some(Some(inner)), "nearest inline");
+    assert_eq!(source(6), Some(Some(outer)), "nearest x");
+    assert_eq!(source(7), Some(Some(inner)), "nearest y");
+}
+
 /// The scroll offsets a page told for its scroll timelines outlive its document: the page tells
 /// them once per scroll, and a document built again (a sub-resource of any page arrived, a
 /// setting changed) would otherwise sample every scroll timeline at offset 0 until the next

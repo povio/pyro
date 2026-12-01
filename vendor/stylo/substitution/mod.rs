@@ -269,10 +269,16 @@ fn parse_block_tokens<const IF_PRELUDE: bool>(
         }
         let prev_token_type = last_token_type;
         let serialization_type = token.serialization_type();
-        last_token_type = serialization_type;
-        if is_first {
-            first_token_type = last_token_type;
-            is_first = false;
+        // A comment is not a token of the value: it neither starts, ends nor separates one
+        // (css-syntax: comments are dropped by the tokenizer), so the serialization decides on the tokens
+        // beside it (`a/**/var(--b)` needs its separator as `a var(--b)` does).
+        let is_comment = matches!(token, Token::Comment(_));
+        if !is_comment {
+            last_token_type = serialization_type;
+            if is_first {
+                first_token_type = last_token_type;
+                is_first = false;
+            }
         }
 
         macro_rules! nested {
@@ -289,8 +295,10 @@ fn parse_block_tokens<const IF_PRELUDE: bool>(
                 result
             }};
         }
-        if let Some(index) = prev_reference_index.take() {
-            references.refs[index].next_token_type = serialization_type;
+        if !is_comment {
+            if let Some(index) = prev_reference_index.take() {
+                references.refs[index].next_token_type = serialization_type;
+            }
         }
         match *token {
             Token::Comment(_) => {
@@ -412,6 +420,39 @@ fn parse_block_tokens<const IF_PRELUDE: bool>(
         };
     }
     Ok((first_token_type, last_token_type))
+}
+
+/// `text` without the comments at its start (`leading`) and end (`trailing`), where it borders a substituted
+/// value. Only a comment is cut: whitespace and every other token stay.
+fn trim_comment_edges(text: &str, leading: bool, trailing: bool) -> &str {
+    let leading = leading && text.starts_with("/*");
+    let trailing = trailing && text.ends_with("*/");
+    if !leading && !trailing {
+        return text;
+    }
+    let mut input = Parser::new(text);
+    let (mut first, mut last) = (None, 0);
+    loop {
+        let begin = input.position().byte_index();
+        let Ok(token) = input.next_including_whitespace_and_comments() else { break };
+        let (is_comment, opens_block) = (
+            matches!(token, Token::Comment(_)),
+            matches!(token, Token::Function(_) | Token::ParenthesisBlock | Token::SquareBracketBlock | Token::CurlyBracketBlock),
+        );
+        if opens_block {
+            let _ = input.parse_nested_block(|nested| {
+                while nested.next_including_whitespace_and_comments().is_ok() {}
+                Ok::<(), ParseError>(())
+            });
+        }
+        if !is_comment {
+            first.get_or_insert(begin);
+            last = input.position().byte_index();
+        }
+    }
+    let start = if leading { first.unwrap_or(text.len()) } else { 0 };
+    let end = if trailing { last } else { text.len() };
+    text.get(start..end).unwrap_or("")
 }
 
 /// An argument of a substitution function that is parsed as `T` at substitution time.
@@ -952,8 +993,10 @@ impl<'a, 'b, 'c, 't> SubstitutionReplacementContext<'a, 'b, 'c, 't> {
         let mut attr_tainted = false;
         for reference in references {
             if reference.start != cur_pos {
+                // A comment beside a substituted value is not part of the result (its tokens are
+                // serialized apart by `/**/` where they need it); one inside the text stays.
                 substituted.push(
-                    &css[cur_pos..reference.start],
+                    trim_comment_edges(&css[cur_pos..reference.start], cur_pos != start, true),
                     next_token_type,
                     reference.prev_token_type,
                     /* attr_taint */ None,
@@ -986,7 +1029,7 @@ impl<'a, 'b, 'c, 't> SubstitutionReplacementContext<'a, 'b, 'c, 't> {
         // Push the rest of the value if needed.
         if cur_pos != end {
             substituted.push(
-                &css[cur_pos..end],
+                trim_comment_edges(&css[cur_pos..end], true, false),
                 next_token_type,
                 last_token_type,
                 /* attr_taint */ None,

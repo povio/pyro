@@ -94,7 +94,7 @@
     const until = Date.now() + 10000;
     const tick = () => {
       let pending = false;
-      try { pending = (sources || []).some(([kind, url]) => kind === 'url' && urlState(url) === 'loading'); } catch (e) {}
+      try { pending = (sources || []).some(([kind, url, crossorigin, integrity]) => kind === 'url' && urlState(url, crossorigin, integrity) === 'loading'); } catch (e) {}
       if (pending && Date.now() < until) setTimer(tick, 5); else resolve();
     };
     tick();
@@ -198,9 +198,9 @@
       FontFace.#check(this);
       if (this.#status === 'unloaded' && this.#sources && inWindow && (this.#css || setsOf(this).has(documentSet))) {
         // A face the layout engine loads when text uses it.
-        for (const [kind, url] of this.#sources) {
+        for (const [kind, url, crossorigin, integrity] of this.#sources) {
           if (kind !== 'url') continue;
-          const state = urlState(url);
+          const state = urlState(url, crossorigin, integrity);
           if (state !== null) return state;
         }
       }

@@ -65,6 +65,10 @@ impl RequestData {
     pub(crate) fn header_pairs(&self, s: &Scope<'_>) -> Vec<(String, String)> {
         hidden(s, self, HEADERS).ok().and_then(|h| s.unwrap::<Headers>(h).map(|h| h.pairs())).unwrap_or_default()
     }
+    /// The author's spellings of the header names (`HeadersData::spellings`).
+    pub(crate) fn header_spellings(&self, s: &Scope<'_>) -> Vec<(String, String)> {
+        hidden(s, self, HEADERS).ok().and_then(|h| s.unwrap::<Headers>(h).map(|h| h.spellings())).unwrap_or_default()
+    }
     pub(crate) fn signal<'s>(&self, s: &Scope<'s>) -> Option<Value<'s>> {
         hidden(s, self, SIGNAL).ok().filter(|v| !v.is_undefined() && !v.is_null())
     }
@@ -192,7 +196,8 @@ impl JsClass for Request {
                 return Err(JsError::Type("Request body is already used".into()));
             }
             let bytes = if d.body.is_null() { None } else { Some(d.body.constructed_bytes()) };
-            let headers = HeadersData::from_pairs(d.header_pairs(s), false).guard_request(d.mode == "no-cors");
+            let headers =
+                HeadersData::from_pairs(d.header_pairs(s), false).with_spellings(d.header_spellings(s)).guard_request(d.mode == "no-cors");
             let signal = d.signal(s);
             let clone = wrap(s, None, Fields::copy(d), headers, bytes, d.body.mime.borrow().clone(), signal)?;
             if d.script_stream.get() {
@@ -419,8 +424,13 @@ fn construct<'s>(
         }
     }
     let headers_option = option(s, init, "headers")?;
+    // The author's spellings of the names (Chrome writes them on an HTTP/1 request), those of the input
+    // Request unless `init.headers` replaces the list.
+    let mut spellings = input_request.as_ref().map_or_else(Vec::new, |r| r.header_spellings(s));
     if !headers_option.is_undefined() {
-        headers = crate::headers::from_init(s, headers_option)?.pairs();
+        let list = crate::headers::from_init(s, headers_option)?;
+        headers = list.pairs();
+        spellings = list.spellings();
     }
     // The "request" guard: forbidden request headers are dropped; "no-cors"
     // keeps only CORS-safelisted ones.
@@ -507,7 +517,7 @@ fn construct<'s>(
     if stream_body.is_some() && fields.mode == "no-cors" {
         return Err(no_cors_stream());
     }
-    let headers = HeadersData::from_pairs(headers, false).guard_request(fields.mode == "no-cors");
+    let headers = HeadersData::from_pairs(headers, false).with_spellings(spellings).guard_request(fields.mode == "no-cors");
     let request = wrap(s, new_target, fields, headers, body_bytes, body_mime, signal)?;
     if let Some(stream) = stream_body {
         adopt_stream(s, request, stream)?;

@@ -33,6 +33,7 @@ mod move_before_js;
 mod observable_js;
 mod permission_element_js;
 mod popover_dialog_js;
+mod rtc_sdp_js;
 mod show_picker_js;
 mod storage_js;
 mod support;

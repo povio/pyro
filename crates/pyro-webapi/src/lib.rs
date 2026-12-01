@@ -165,6 +165,7 @@ mod service_worker_scope;
 mod smil;
 mod svg_animation_element;
 pub mod smooth_scroll;
+pub mod integrity_policy;
 pub mod signature_sri;
 pub mod sri;
 pub mod storage;
@@ -315,6 +316,7 @@ pub fn register(engine: &pyro_js::Engine) {
     engine.register::<response::Response>();
     engine.register::<request::Request>();
     engine.register::<response::BodySource>();
+    engine.register::<xhr::XMLHttpRequestEventTarget>();
     engine.register::<xhr::XMLHttpRequest>();
     engine.register::<xhr::XMLHttpRequestUpload>();
 }
@@ -457,6 +459,7 @@ pub fn adopt_window(old: &PageDom, new: &Rc<PageDom>, realm: pyro_js::RealmId) -
         (&old.structured_clones, &new.structured_clones),
         (&old.define_properties, &new.define_properties),
         (&old.event_unforgeables, &new.event_unforgeables),
+        (&old.document_unforgeables, &new.document_unforgeables),
     ] {
         let moved = from.borrow_mut().remove(&realm);
         if let Some(moved) = moved {
@@ -509,6 +512,7 @@ fn install_page<'s>(scope: &Scope<'s>, page: Rc<PageDom>) -> JsResult<Object<'s>
     fetch::install_wasm_streaming(scope, helpers.get_atom("wasmStreaming")?)?;
     structured_clone::install(scope, &page, helpers.get_atom("structuredClone")?)?;
     secure_context::hide_if_insecure(scope, &page)?;
+    window::apply_compatibility_mode(scope, &page)?;
     if let Some(define) =
         scope.global().get_atom("Object")?.as_object().map(|o| o.get_atom("defineProperty")).transpose()?
     {

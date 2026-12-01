@@ -339,3 +339,56 @@ fn document_element_head_and_body_are_kept_as_the_tree_changes() {
     assert_eq!((dom.head(d).unwrap(), dom.body(d).unwrap()), (None, Some(ob)));
     verify(&dom);
 }
+
+#[test]
+fn a_base_under_a_base_uri_policy_counts_once_its_check_allowed_it() {
+    let (dom, d) = doc("http://test/dir/page", "<!doctype html><head><base href=/a/></head><body></body>");
+    let mut dom = dom.borrow_mut();
+    assert_eq!(dom.document_base_url(d).unwrap(), "http://test/a/");
+    // A policy with `base-uri` joins: the <base> is ignored until the embedder's check allows it.
+    dom.set_trusted_types_policies(d, "base-uri 'none'", "").unwrap();
+    assert_eq!(dom.document_base_url(d).unwrap(), "http://test/dir/page");
+    let (el, url) = dom.take_pending_base_checks(d).unwrap();
+    assert_eq!(url.as_str(), "http://test/a/");
+    dom.set_base_verdict(d, el, url.as_str(), false);
+    assert_eq!(dom.document_base_url(d).unwrap(), "http://test/dir/page");
+    assert!(dom.take_pending_base_checks(d).is_none(), "one check per element and URL");
+    // A new href is a new check; allowed, it counts.
+    dom.set_attribute(el, "href", "/b/").unwrap();
+    assert_eq!(dom.document_base_url(d).unwrap(), "http://test/dir/page");
+    let (el, url) = dom.take_pending_base_checks(d).unwrap();
+    dom.set_base_verdict(d, el, url.as_str(), true);
+    assert_eq!(dom.document_base_url(d).unwrap(), "http://test/b/");
+    verify(&dom);
+}
+
+/// Removing the first `<base>` of a document with a `base-uri` policy makes the next one its candidate; the
+/// embedder is asked to check that one before the removing call returns (`IframeChange::BaseUri`, the post-connection
+/// step), not the element that is leaving. The notification used to run while the removed `<base>` was still linked
+/// (its connected bit already cleared), so it named the leaving element, which no check wants, and the new candidate got
+/// none; in a build with debug assertions it also tripped `is_connected_idx`'s walk check.
+#[test]
+fn removing_the_first_base_asks_for_the_check_of_the_next_one() {
+    use pyro_dom::iframe::IframeChange;
+    let (dom, d) = doc("http://test/dir/page", "<!doctype html><head><base href=/a/><base href=/b/></head><body></body>");
+    let mut dom = dom.borrow_mut();
+    dom.set_trusted_types_policies(d, "base-uri http://test/", "").unwrap();
+    dom.watch_iframes(d).unwrap();
+    let bases = all(&dom, d, "base");
+    let _ = dom.take_iframe_events(d);
+    let parent = dom.parent(bases[0]).unwrap().unwrap();
+    dom.remove_child(parent, bases[0]).unwrap();
+    let events: Vec<_> = dom.take_iframe_events(d).into_iter().filter(|e| e.change == IframeChange::BaseUri).collect();
+    assert_eq!(events.iter().map(|e| e.node).collect::<Vec<_>>(), vec![bases[1]], "{events:?}");
+    verify(&dom);
+}
+
+#[test]
+fn the_parser_notes_an_element_whose_start_tag_repeated_an_attribute() {
+    let (dom, d) = doc("http://test/", "<!doctype html><body><script a a nonce=x></script><script a b nonce=x></script>");
+    let dom = dom.borrow();
+    let scripts = all(&dom, d, "script");
+    assert_eq!(scripts.len(), 2);
+    assert!(dom.had_duplicate_attributes(scripts[0]));
+    assert!(!dom.had_duplicate_attributes(scripts[1]));
+}

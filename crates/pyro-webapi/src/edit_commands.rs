@@ -534,7 +534,7 @@ fn scope_of(page: &PageDom, node: NodeId) -> Option<NodeId> {
 // ----- text controls ---------------------------------------------------------------
 
 fn control_text(dom: &Dom, el: NodeId) -> Option<(Vec<u16>, bool)> {
-    let v = dom.value(el).ok()?;
+    let v = dom.edit_value(el).ok()?;
     Some((v.encode_utf16().collect(), editing::local(dom, el) == "textarea"))
 }
 
@@ -686,7 +686,7 @@ fn control_select(page: &Rc<PageDom>, el: NodeId, a: u32, b: u32) {
 }
 
 fn control_select_all(page: &Rc<PageDom>, el: NodeId) {
-    let len = page.dom.borrow().value(el).map(|v| pyro_dom::dom::utf16_len(&v)).unwrap_or(0);
+    let len = page.dom.borrow().edit_value(el).map(|v| pyro_dom::dom::utf16_len(&v)).unwrap_or(0);
     control_select(page, el, 0, len);
 }
 
@@ -4329,7 +4329,7 @@ fn restore(page: &Rc<PageDom>, target: NodeId, saved: Saved) {
         Saved::Control { value, selection, .. } => {
             {
                 let mut dom = page.dom.borrow_mut();
-                let len = dom.value(target).map(|v| pyro_dom::dom::utf16_len(&v)).unwrap_or(0);
+                let len = dom.edit_value(target).map(|v| pyro_dom::dom::utf16_len(&v)).unwrap_or(0);
                 let _ = dom.set_selection_range(target, 0, len);
                 let _ = dom.insert_text(target, &value);
                 let _ = dom.set_selection_range(target, selection.range.0, selection.range.1);

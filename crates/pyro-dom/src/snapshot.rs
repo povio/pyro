@@ -272,6 +272,9 @@ enum Step {
     Enter(u32, Scope),
     /// An adopted sheet, as a `<style>` element of that key.
     Adopted(u64, std::rc::Rc<str>),
+    /// pyro: the sheet of an `xml-stylesheet` processing instruction, as a `<style>` element of that
+    /// key (the node's own) with the instruction's `media`.
+    PiSheet(u64, std::rc::Rc<str>, String),
     Close,
     /// Text standing for element `.0`'s children.
     Synthetic(u32, String, TextKind),
@@ -617,6 +620,29 @@ impl Dom {
         }
     }
 
+    /// Pushes the `<style>` steps of the document's `xml-stylesheet` processing instructions that
+    /// have a sheet (`style_text` gives its text), so they render in document order ahead of
+    /// everything in the document element: a processing instruction is in the prolog, before the
+    /// root, so its sheet comes first in the cascade, as in Chrome.
+    fn push_pi_sheets(&self, stack: &mut Vec<Step>, opts: &RenderHtml<'_>, doc: u32) {
+        if doc == NIL || !matches!(self.n(doc).kind, NodeKind::Document(_)) {
+            return;
+        }
+        let mut sheets = Vec::new();
+        for c in self.child_idx_iter(doc) {
+            if !self.is_xml_stylesheet_pi(c) {
+                continue;
+            }
+            let id = self.id_of(c);
+            let Some(sheet) = self.pi_stylesheet(id) else { continue };
+            let Some(text) = (opts.style_text)(id).filter(|text| !text.is_empty()) else { continue };
+            sheets.push((render_key(id), std::rc::Rc::<str>::from(text), sheet.media));
+        }
+        for (key, text, media) in sheets.into_iter().rev() {
+            stack.push(Step::PiSheet(key, text, media));
+        }
+    }
+
     /// The render walk over the subtrees of `roots` (in order), outside any
     /// shadow tree. `root` is the document element (whose rendered children
     /// end with the document's adopted sheets), `NIL` when not walked.
@@ -636,6 +662,8 @@ impl Dom {
         // counted once per parent: one pass over its children, however many it has.
         let mut light_indices: rustc_hash::FxHashMap<u32, usize> = Default::default();
         let mut light_counts: rustc_hash::FxHashMap<u32, usize> = Default::default();
+        // The selected options of each select met, worked out once (see `option_selected_cached`).
+        let mut selected_options: rustc_hash::FxHashMap<u32, rustc_hash::FxHashSet<u32>> = Default::default();
         let mut stack = Vec::new();
         push_children(&mut stack, roots, NONE);
         while let Some(step) = stack.pop() {
@@ -652,6 +680,19 @@ impl Dom {
                 Step::Adopted(key, text) => {
                     let name = QualName::new(None, ns!(html), markup5ever::local_name!("style"));
                     sink.open(key, "style", &name, &[], false, false);
+                    sink.text(key | SYNTHETIC_TEXT, &text, TextKind::Style);
+                    sink.close("style");
+                    continue;
+                }
+                Step::PiSheet(key, text, media) => {
+                    let name = QualName::new(None, ns!(html), markup5ever::local_name!("style"));
+                    let media_attr = [RAttr {
+                        name: Cow::Owned(QualName::new(None, ns!(), "media".into())),
+                        value: Cow::Borrowed(media.as_str()),
+                        valueless: false,
+                    }];
+                    let attrs: &[RAttr<'_>] = if media.is_empty() { &[] } else { &media_attr };
+                    sink.open(key, "style", &name, attrs, false, false);
                     sink.text(key | SYNTHETIC_TEXT, &text, TextKind::Style);
                     sink.close("style");
                     continue;
@@ -881,7 +922,7 @@ impl Dom {
                             });
                         }
                     }
-                    if html && local == "option" && self.option_selected(id).unwrap_or(false) {
+                    if html && local == "option" && self.option_selected_cached(n, &mut selected_options) {
                         attrs.push(RAttr { name: plain("selected"), value: Cow::Borrowed(""), valueless: true });
                     }
                     if let Some(states) = self.render_states(n) {
@@ -1041,6 +1082,9 @@ impl Dom {
                             self.push_adopted(&mut stack, opts, self.n(n).parent, &mut emitted);
                         }
                         push_children(&mut stack, self.child_idx_iter(n).collect(), scope);
+                        if n == root {
+                            self.push_pi_sheets(&mut stack, opts, self.n(n).parent);
+                        }
                     }
                 }
             }
@@ -1061,6 +1105,11 @@ impl Dom {
         if self.shadow_root_count() != 0 || opts.mark.is_some() || opts.adopted.is_some() {
             return None;
         }
+        // The sheets of `xml-stylesheet` instructions are rendered as `<style>`s in the document
+        // element, which a delta of its children would not list (as adopted sheets): the whole tree.
+        if self.child_idx_iter(d).any(|c| self.is_xml_stylesheet_pi(c)) {
+            return None;
+        }
         let mut changed: Vec<u32> = Vec::new();
         // Attribute-only textarea patches do not replace the synthetic value
         // child. A state change in the same interval must keep the fallback.
@@ -1071,7 +1120,16 @@ impl Dom {
         let mut inserted: rustc_hash::FxHashSet<u32> = rustc_hash::FxHashSet::default();
         for c in self.changes_since(since)? {
             match c {
-                Change::Attr(i, _, _) => {
+                Change::Attr(i, hash, _) => {
+                    // An SVG `<style>` whose `type` changed gains or loses its sheet, which is its
+                    // text child in the render tree (the serializer leaves the text out of a
+                    // non-CSS one, see `render_walk_from`): the element alone cannot say that.
+                    if hash == crate::dom::attr_name_hash("type")
+                        && self.slot_live(i)
+                        && self.n(i).element().is_some_and(|e| e.name.ns == ns!(svg) && &*e.name.local == "style")
+                    {
+                        return None;
+                    }
                     if is_textarea(i) {
                         textarea_attributes.entry(i).or_insert(true);
                     }
@@ -1367,9 +1425,11 @@ impl Dom {
         let undefined = !e.is_defined();
         // pyro: the scope of an active element-scoped view transition (`Dom::set_view_transition_scope`).
         let scope = self.view_transition_scope_idx(n);
+        // pyro: a root whose view transition is active, and its types (`Dom::set_view_transition_active`).
+        let vt_active = self.view_transition_active_idx(n);
         let fullscreen = self.is_fullscreen_idx(n);
         let picture_in_picture = self.is_picture_in_picture_idx(n);
-        if !kind && !editable && natural.is_none() && auto_dir.is_none() && !undefined && scope.is_none() && !fullscreen && !picture_in_picture {
+        if !kind && !editable && natural.is_none() && auto_dir.is_none() && !undefined && scope.is_none() && vt_active.is_none() && !fullscreen && !picture_in_picture {
             return None;
         }
         let mut out = String::new();
@@ -1448,6 +1508,26 @@ impl Dom {
                 out.push(' ');
             }
             out.push_str(if contained { "view-transition-scope view-transition-contain" } else { "view-transition-scope" });
+        }
+        if let Some(types) = vt_active {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            // `vt-types=` lists the types percent-encoded (a type may hold whitespace or a comma),
+            // comma-separated; blitz-dom's `:active-view-transition-type()` compares the encoded form.
+            out.push_str("view-transition-active vt-types=");
+            for (k, ty) in types.iter().enumerate() {
+                if k != 0 {
+                    out.push(',');
+                }
+                for b in ty.bytes() {
+                    if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' {
+                        out.push(b as char);
+                    } else {
+                        let _ = std::fmt::Write::write_fmt(&mut out, format_args!("%{b:02X}"));
+                    }
+                }
+            }
         }
         // The top layer's paint order: renderers paint these elements above
         // the document by rank (one empty check without a top layer).

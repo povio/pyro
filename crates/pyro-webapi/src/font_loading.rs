@@ -87,7 +87,10 @@ fn source_list<'s>(s: &Scope<'s>, list: &[pyro_dom::font_face::FontSource]) -> J
     let mut out = Vec::new();
     for source in list {
         out.push(match source {
-            FontSource::Url(url, _) => strings(s, &["url", url])?.value(),
+            // (Its `cross-origin()` and `integrity()` too, empty for none: `urlState` names the request by them.)
+            FontSource::Url(url, _, m) => {
+                strings(s, &["url", url, m.crossorigin.as_deref().unwrap_or(""), m.integrity.as_deref().unwrap_or("")])?.value()
+            }
             FontSource::Local(name) => strings(s, &["local", name])?.value(),
         });
     }
@@ -158,14 +161,22 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         Ok(s.array(&out)?.value())
     })?;
     natives.set_atom("cssFaces", f.value())?;
-    // urlState(url): "loaded" or "loading" when the layout engine has or is fetching the font at
-    // `url`, else null.
+    // urlState(url, crossorigin, integrity): "loaded", "loading" or "error" when the layout engine
+    // has, is fetching or failed to get the font at `url` as the `url()` with that `cross-origin()`
+    // and `integrity()` ("" for none) asks, else null.
     let f = s.function("urlState", |s, _this, a| {
         let page = crate::target::page_of(s)?;
         let url = crate::util::dom_string(a.get(0))?;
-        Ok(match page.font_url_state(&url) {
-            Some(true) => s.string("loaded"),
-            Some(false) => s.string("loading"),
+        let modifier = |i: usize| -> JsResult<Option<String>> {
+            let v = a.get(i);
+            if v.is_undefined() {
+                return Ok(None);
+            }
+            Ok(Some(crate::util::dom_string(v)?).filter(|v| !v.is_empty()))
+        };
+        let modifiers = pyro_dom::font_face::FontRequestModifiers { crossorigin: modifier(1)?, integrity: modifier(2)? };
+        Ok(match page.font_url_status(&url, &modifiers) {
+            Some(status) => s.string(status),
             None => s.null(),
         })
     })?;

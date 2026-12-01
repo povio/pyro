@@ -266,6 +266,37 @@ fn range_text(r: &RangeData, rendered: bool) -> JsResult<String> {
     if rendered {
         if let Some(text) = selected_table_text(&page, &dom, (sn, so), (en, eo)) { return Ok(text); }
     }
+    // Selection.toString of a document (outside shadow trees, which the rendered text walk does not
+    // enter): the text as rendered, as Chrome's text iterator gives it (collapsed white space, line
+    // breaks between blocks, no script/style/hidden/`content-visibility`-skipped/inert/
+    // `user-select: none` text). The range only says which part of which Text node is selected.
+    if rendered && matches!(dom.node_type(root), Ok(NodeType::Document)) {
+        if (sn, so) == (en, eo) {
+            return Ok(String::new());
+        }
+        let mut pieces = rustc_hash::FxHashMap::default();
+        for n in std::iter::once(root).chain(dom.descendants(root).js()?) {
+            match dom.node_type(n) {
+                Ok(NodeType::Text | NodeType::CDataSection) => {
+                    let len = dom.char_length(n).js()?;
+                    if compare_points_in(&dom, (n, len), (sn, so))? <= 0 || compare_points_in(&dom, (n, 0), (en, eo))? >= 0 {
+                        continue;
+                    }
+                    let start = if n == sn { so } else { 0 };
+                    let end = if n == en { eo } else { len };
+                    pieces.insert(n, dom.substring_data(n, start, end.saturating_sub(start)).js()?);
+                }
+                // A `<br>` the range contains is a line break of the selected text.
+                Ok(NodeType::Element) if dom.element(n).is_ok_and(|e| &*e.name.local == "br") => {
+                    if compare_points_in(&dom, (n, 0), (sn, so))? > 0 && compare_points_in(&dom, (n, 0), (en, eo))? < 0 {
+                        pieces.insert(n, String::new());
+                    }
+                }
+                _ => {}
+            }
+        }
+        return dom.rendered_range_text(page.layout().style(), root, &pieces).js();
+    }
     let mut out = String::new();
     for n in std::iter::once(root).chain(dom.descendants(root).js()?) {
         if !matches!(dom.node_type(n), Ok(NodeType::Text | NodeType::CDataSection)) {

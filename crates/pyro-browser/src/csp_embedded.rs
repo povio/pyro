@@ -1267,7 +1267,7 @@ mod tests {
             reporting_endpoints: None, permissions_policy: None,
             connection_allowlist: None,
             link_fetches: Vec::new(),
-            integrity_headers: None,
+            integrity_headers: None, integrity_policy: None,
             x_frame_options: None,
             allow_connection_allowlist_from: None,
             dictionary_links: Vec::new(),

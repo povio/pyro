@@ -180,7 +180,11 @@ test('without --fork a profile sends its userAgent too, from booted and fresh pa
 
 test("what layout, screenshots and PDFs load for a profile's pages goes through its proxy with its userAgent", async () => {
   for (const fork of [true, false]) {
-    const lp = await Pyro.launch({ bin, args: fork ? ['--fork'] : [] });
+    // Without --fork a profile has a pool of booted pages, and by default its replacement boots as soon as
+    // the thread is quiet: that page loads the profile's URL and its images again, some 20 ms after the
+    // page under test goes idle. Here the replacement waits until the page is closed, so every request
+    // the site sees is this page's own.
+    const lp = await Pyro.launch({ bin, args: fork ? ['--fork'] : ['--prepare-refill', 'after-close'] });
     const tag = fork ? 'fork-assets' : 'thread-assets';
     const agent = `Assets/1.0 (${tag})`;
     const dir = `/${tag}/`;
@@ -190,9 +194,21 @@ test("what layout, screenshots and PDFs load for a profile's pages goes through 
       await layOutUntil(page, ['bg.png', 'imported.css', 'imported-bg.png', 'font.ttf', 'img.png'].map((name) => dir + name));
       // A screenshot paints the images the document's layout loaded, without loading them again (as Chrome:
       // Chrome 158 makes no second request for a page's CSS background when Page.captureScreenshot paints it).
-      const before = requests(`${dir}bg.png `).length;
+      // Counted against the loads of the document itself, so that another page of the profile (a pool page)
+      // loading the same document is not mistaken for the screenshot loading the image again.
+      // Such a page may have loaded its document and not yet its image when the count is taken, so both counts
+      // are taken once the site has seen nothing new for a while.
+      const beyondDocuments = () => requests(`${dir}bg.png `).length - requests(`${dir}assets-page `).length;
+      const settled = async () => {
+        for (let seen = -1, quietSince = Date.now(); Date.now() - quietSince < 400; await new Promise((r) => setTimeout(r, 50))) {
+          const now = requests(dir).length;
+          if (now !== seen) [seen, quietSince] = [now, Date.now()];
+        }
+        return beyondDocuments();
+      };
+      const before = await settled();
       expect((await page.send('Page.captureScreenshot', {})).data.length).toBeGreaterThan(0);
-      expect(requests(`${dir}bg.png `).length).toBe(before);
+      expect(await settled()).toBe(before);
       // A PDF of a document nothing laid out yet: its layout loads what it prints first.
       await page.run([goto(`http://site.test${dir}pdf-assets-page`)]);
       expect((await page.send('Page.printToPDF', {})).data.length).toBeGreaterThan(0);

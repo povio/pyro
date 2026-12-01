@@ -1,10 +1,17 @@
-# blitz-html, Blitz main (c27b4ca), unchanged
+# blitz-html, Blitz main (c27b4ca), patched
 
 `packages/blitz-html` of [DioxusLabs/blitz](https://github.com/dioxuslabs/blitz) main at commit
-`c27b4ca14158dc457f35c78eb32b8c4fec906b7e`, as `vendor/blitz-dom` (see its README.pyro.md), which
-needs this version. No local changes: `src/` is upstream's, and `Cargo.toml` is the package manifest with the
-workspace's dependency versions written in. Drop it (and its `[patch.crates-io]` entry) once a Blitz release
-carries these commits.
+`c27b4ca14158dc457f35c78eb32b8c4fec906b7e`, the same checkout as `vendor/blitz-dom` (see its README.pyro.md), which
+needs this version. `Cargo.toml` is the package manifest with the workspace's dependency versions written in (not
+upstream's text, so it is not covered by the patch). Drop the crate (and its `[patch.crates-io]` entry) once a Blitz
+release carries these commits and the changes below are upstream or gone.
+
+`UPSTREAM.patch` (applies with `git apply` from the root of an upstream checkout at that commit) is the whole diff of
+`src/`; `scripts/vendor/regen-patch blitz-html` rewrites it. It is +53 / -3 lines in one file, `src/html_sink.rs`;
+every changed place is a `pyro:` comment.
+
+## The changes
+
 - `html_sink.rs` (`HtmlProvider::parse_svg_document`): parses an SVG image's source as XML (blitz-dom
   `svg_image_documents`).
 

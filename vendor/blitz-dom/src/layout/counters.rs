@@ -56,8 +56,7 @@ impl CounterInputs {
             false => inputs(styles.pseudos.get(&pseudo)),
         };
         let style_contained = styles.primary.as_ref().is_some_and(|style| {
-            style.get_box().used_containment().contains(style::values::specified::box_::Contain::STYLE)
-                || style.get_box().container_type.contains(style::values::specified::ContainerType::ANCHORED)
+            contains_style_of(style.get_box())
         });
         Self([inputs(styles.primary.as_ref()), pseudo(PseudoElement::Before), pseudo(PseudoElement::After)], style_contained)
     }
@@ -82,13 +81,24 @@ impl PartialEq for CounterInputs {
 pub(crate) enum Piece {
     Text(String),
     /// An image's URL and its pixels per CSS px (an `image-set()` option's resolution, as the
-    /// bits of an `f32`: pieces are compared).
-    Image(String, u32),
+    /// bits of an `f32`: pieces are compared), and how it is requested: its `url()` modifiers and
+    /// the style sheet it was written in as referrer (`net::url_fetch_options`).
+    Image(String, u32, blitz_traits::net::FetchOptions),
 }
 
 /// The generated content of an element's `::after` (0) and `::before` (1), the pseudo-element
 /// indices of `Node::pe_by_index`.
 pub(crate) type GeneratedText = [Option<Vec<Piece>>; 2];
+
+/// Whether `contain`, `content-visibility` or `container-type` give this box style containment, which
+/// scopes the counters and quotes of its subtree (CSS Contain 2 § 3.3). A size or inline-size query
+/// container has it too (CSS Conditional 5 § 3.1 `container-type`: layout, style and size containment;
+/// WPT css-conditional `container-queries/container-type-containment`), as an anchored one does.
+pub(crate) fn contains_style_of(b: &style_structs::Box) -> bool {
+    use style::values::specified::{box_::Contain, ContainerType};
+    b.used_containment().contains(Contain::STYLE)
+        || b.container_type.intersects(ContainerType::SIZE | ContainerType::INLINE_SIZE | ContainerType::ANCHORED)
+}
 
 /// Whether `content` in this style reads a counter or a quote.
 pub(crate) fn reads_counters(style: &ComputedValues) -> bool {
@@ -115,8 +125,8 @@ fn generates(style: &ComputedValues) -> bool {
 
 /// The content a pseudo-element generates, evaluated on its own (counters are 0 and quotes at
 /// depth 0): what it is when no counter or quote is in the document.
-pub(crate) fn plain_content(style: &ComputedValues, owner: NodeId) -> Option<Vec<Piece>> {
-    Walk::default().content(style, owner)
+pub(crate) fn plain_content(doc: &BaseDocument, style: &ComputedValues, owner: NodeId) -> Option<Vec<Piece>> {
+    Walk::default().content(doc, style, owner)
 }
 
 /// A counter instance: its value, and the element whose subtree it ends with (the parent of the
@@ -268,7 +278,7 @@ impl Walk {
     /// "name from content" step 2F.ii). `None` when there is none, when it reads no counter (the
     /// computed style's strings are then the whole text) or when it has a quote or image (not
     /// valid there).
-    fn alt_content(&mut self, style: &ComputedValues, owner: NodeId) -> Option<String> {
+    fn alt_content(&mut self, doc: &BaseDocument, style: &ComputedValues, owner: NodeId) -> Option<String> {
         let Content::Items(items) = &style.get_counters().content else {
             return None;
         };
@@ -276,13 +286,14 @@ impl Walk {
         if !alt.iter().any(|item| matches!(item, ContentItem::Counter(..) | ContentItem::Counters(..))) {
             return None;
         }
+        let lookup = Lookup::new(doc, owner);
         let mut text = String::new();
         for item in alt {
             match item {
                 ContentItem::String(string) => text.push_str(string),
                 ContentItem::Counter(name, counter_style) => {
                     let value = self.read(&name.0, owner, pseudo_scope()).value;
-                    text.push_str(&format(value, counter_style));
+                    text.push_str(&format_in(Some(&lookup), value, counter_style));
                 }
                 ContentItem::Counters(name, separator, counter_style) => {
                     self.read(&name.0, owner, pseudo_scope());
@@ -290,7 +301,7 @@ impl Walk {
                         if index > 0 {
                             text.push_str(separator);
                         }
-                        text.push_str(&format(instance.value, counter_style));
+                        text.push_str(&format_in(Some(&lookup), instance.value, counter_style));
                     }
                 }
                 _ => return None,
@@ -301,7 +312,7 @@ impl Walk {
 
     /// The content of a pseudo-element whose originating element is `owner`: its text (strings,
     /// counters and quotes, joined) and images, in order.
-    fn content(&mut self, style: &ComputedValues, owner: NodeId) -> Option<Vec<Piece>> {
+    fn content(&mut self, doc: &BaseDocument, style: &ComputedValues, owner: NodeId) -> Option<Vec<Piece>> {
         let Content::Items(items) = &style.get_counters().content else {
             return None;
         };
@@ -312,12 +323,13 @@ impl Walk {
                 _ => pieces.push(Piece::Text(text.to_string())),
             }
         }
+        let lookup = Lookup::new(doc, owner);
         for item in &items.items[0..items.alt_start] {
             match item {
                 ContentItem::String(string) => push(&mut pieces, string),
                 ContentItem::Counter(name, counter_style) => {
                     let value = self.read(&name.0, owner, pseudo_scope()).value;
-                    push(&mut pieces, &format(value, counter_style));
+                    push(&mut pieces, &format_in(Some(&lookup), value, counter_style));
                 }
                 ContentItem::Counters(name, separator, counter_style) => {
                     self.read(&name.0, owner, pseudo_scope());
@@ -326,7 +338,7 @@ impl Walk {
                         if index > 0 {
                             text.push_str(separator);
                         }
-                        text.push_str(&format(instance.value, counter_style));
+                        text.push_str(&format_in(Some(&lookup), instance.value, counter_style));
                     }
                     push(&mut pieces, &text);
                 }
@@ -353,8 +365,20 @@ impl Walk {
                 }
                 ContentItem::Image(image) => {
                     // pyro: an `image-set()` is the option it selected.
-                    if let Image::Url(ComputedUrl::Valid(url, _)) = crate::util::unfiltered_image(image) {
-                        pieces.push(Piece::Image(url.as_str().to_string(), crate::util::image_resolution(image).to_bits()));
+                    if let Image::Url(ComputedUrl::Valid(url, modifiers)) = crate::util::unfiltered_image(image) {
+                        // (An inline sheet's `url()` leaves the referrer to the document; one of an
+                        // external or imported sheet is requested with that sheet as referrer and
+                        // under its policy, as a background image is.)
+                        let options = doc.request_options(crate::net::url_fetch_options(
+                            modifiers.as_deref(),
+                            Some(&doc.inline_urls),
+                            Some(&doc.sheet_policies),
+                        ));
+                        pieces.push(Piece::Image(
+                            url.as_str().to_string(),
+                            crate::util::image_resolution(image).to_bits(),
+                            options,
+                        ));
                     }
                 }
             }
@@ -489,25 +513,29 @@ impl BaseDocument {
 
 impl BaseDocument {
     /// Fetches the image of a generated `img` box (`content: url()`), as an `<img src>` loads.
-    pub(crate) fn load_generated_image(&mut self, node_id: NodeId, url: &str) {
-        if let Some(image) = self.image_cache.get(url) {
+    /// pyro: `options`: how its `content: url()` asks for it (`net::url_fetch_options`: the sheet
+    /// it was written in as referrer, with that sheet's policy), kept apart from the same URL
+    /// requested otherwise (its cache key), as a background image is.
+    pub(crate) fn load_generated_image(&mut self, node_id: NodeId, url: &str, options: &blitz_traits::net::FetchOptions) {
+        let key = options.cache_key(url);
+        if let Some(image) = self.image_cache.get(&key) {
             let image = Box::new(image.clone());
             if let Some(element) = self.nodes[node_id].element_data_mut() {
                 element.special_data = SpecialElementData::Image(image);
             }
             return;
         }
-        if let Some(waiting) = self.pending_images.get_mut(url) {
+        if let Some(waiting) = self.pending_images.get_mut(&key) {
             waiting.push((node_id, ImageType::Image));
             return;
         }
         let Ok(parsed) = url::Url::parse(url) else {
             return;
         };
-        self.pending_images.insert(url.to_string(), vec![(node_id, ImageType::Image)]);
+        self.pending_images.insert(key, vec![(node_id, ImageType::Image)]);
         let doc_id = self.id();
         let mut request = self.build_request(parsed);
-        request.options.destination = blitz_traits::net::Destination::Image;
+        request.options = options.clone().for_destination(blitz_traits::net::Destination::Image);
         self.net_provider.fetch(
             doc_id,
             request,
@@ -516,7 +544,7 @@ impl BaseDocument {
                 doc_id,
                 None,
                 self.shell_provider.clone(),
-                ImageHandler::new(ImageType::Image, &self.raster_budget).document(&self.url),
+                ImageHandler::new(ImageType::Image, &self.raster_budget).options(options.clone()).document(&self.url),
             ),
         );
     }
@@ -556,7 +584,7 @@ fn walk_element(doc: &BaseDocument, node_id: NodeId, parent: NodeId, walk: &mut 
                     // instantiating the counter on the item itself (WPT css-lists `marker-counter`).
                     walk.apply(&marker, parent, node_id, false, false);
                     let text = walk
-                        .content(&marker, node_id)
+                        .content(doc, &marker, node_id)
                         .unwrap_or_default()
                         .into_iter()
                         .filter_map(|piece| match piece {
@@ -574,8 +602,7 @@ fn walk_element(doc: &BaseDocument, node_id: NodeId, parent: NodeId, walk: &mut 
     // its `::before` and `::after` included (CSS Contain 2 § 3.3); the element's own counter
     // properties (above) are outside it.
     let contains_style = !display.is_contents()
-        && (style.get_box().used_containment().contains(style::values::specified::box_::Contain::STYLE)
-            || style.get_box().container_type.contains(style::values::specified::ContainerType::ANCHORED));
+        && contains_style_of(style.get_box());
     let saved_quote_depth = walk.quote_depth;
     if contains_style {
         let base = walk.counters.iter().map(|(name, stack)| (name.clone(), stack.len())).collect();
@@ -606,8 +633,8 @@ fn walk_element(doc: &BaseDocument, node_id: NodeId, parent: NodeId, walk: &mut 
             walk.pseudo_items.insert((node_id, true), value);
         }
         walk.quote_lang = quote_language(doc, node_id);
-        texts[1] = walk.content(before, scope);
-        if let Some(alt) = walk.alt_content(before, scope) {
+        texts[1] = walk.content(doc, before, scope);
+        if let Some(alt) = walk.alt_content(doc, before, scope) {
             walk.alts.insert((node_id, true), alt);
         }
         walk.leave(pseudo_scope());
@@ -624,8 +651,8 @@ fn walk_element(doc: &BaseDocument, node_id: NodeId, parent: NodeId, walk: &mut 
             walk.pseudo_items.insert((node_id, false), value);
         }
         walk.quote_lang = quote_language(doc, node_id);
-        texts[0] = walk.content(after, scope);
-        if let Some(alt) = walk.alt_content(after, scope) {
+        texts[0] = walk.content(doc, after, scope);
+        if let Some(alt) = walk.alt_content(doc, after, scope) {
             walk.alts.insert((node_id, false), alt);
         }
         walk.leave(pseudo_scope());
@@ -792,8 +819,7 @@ fn scan_reversed_element(
         // pyro: style containment keeps its descendants' counter changes in its subtree
         // (CSS Contain 2 § 3.3; WPT css-contain `contain-style-ol-ordinal-reversed`).
         let contains_style = !display.is_contents()
-            && (style.get_box().used_containment().contains(style::values::specified::box_::Contain::STYLE)
-                || style.get_box().container_type.contains(style::values::specified::ContainerType::ANCHORED));
+            && contains_style_of(style.get_box());
         if contains_style {
             return false;
         }
@@ -886,7 +912,7 @@ fn walk_generated_box(doc: &BaseDocument, scope: NodeId, node: NodeId, walk: &mu
     }
     walk.apply(&style, scope, pseudo_scope(), style.clone_display().is_list_item(), false);
     walk.quote_lang = parent_language(doc, scope);
-    let content = walk.content(&style, scope);
+    let content = walk.content(doc, &style, scope);
     walk.leave(pseudo_scope());
     if content.is_some() {
         walk.texts.insert(node, [None, content]);
@@ -917,32 +943,422 @@ fn parent_language(doc: &BaseDocument, node: NodeId) -> Option<String> {
 }
 
 /// `value` in a counter style (CSS Counter Styles 3: the predefined styles; an unknown name is
-/// `decimal`).
+/// `decimal`). `@counter-style` rules are not consulted: see [`format_in`].
 pub(crate) fn format(value: i32, style: &CounterStyle) -> String {
+    format_in(None, value, style)
+}
+
+/// pyro: `value` in a counter style as `counter()` and `counters()` print it, the `@counter-style`
+/// rules `lookup` finds taking the names before the predefined styles (CSS Counter Styles 3 § 2:
+/// the representation, without the style's prefix and suffix, which only list markers add).
+pub(crate) fn format_in(lookup: Option<&Lookup>, value: i32, style: &CounterStyle) -> String {
     match style {
         CounterStyle::None => String::new(),
         CounterStyle::String(string) => string.as_ref().to_string(),
-        CounterStyle::Name(name) => predefined(value, &name.0),
+        CounterStyle::Name(name) => represent(lookup, &Def::named(lookup, &name.0), value, 0),
         CounterStyle::Symbols { ty, symbols } => {
-            let symbols: Vec<String> = symbols
-                .0
-                .iter()
-                .map(|symbol| match symbol {
-                    Symbol::String(string) => string.to_string(),
-                    Symbol::Ident(ident) => ident.0.to_string(),
-                    Symbol::Image(_) => "\u{fffc}".to_string(),
-                })
-                .collect();
-            let symbols: Vec<&str> = symbols.iter().map(String::as_str).collect();
-            let text = match ty {
-                SymbolsType::Cyclic => cyclic(value, &symbols),
-                SymbolsType::Numeric => numeric(value, &symbols),
-                SymbolsType::Alphabetic => alphabetic(value, &symbols),
-                SymbolsType::Symbolic => symbolic(value, &symbols),
-                SymbolsType::Fixed => fixed(value, &symbols),
+            // `symbols()` is an anonymous style of that system whose other descriptors are
+            // initial: decimal when its algorithm fails (§ 3.5).
+            let symbols: Vec<String> = symbols.0.iter().map(symbol_text).collect();
+            let algo = match ty {
+                SymbolsType::Cyclic => Algo::Cyclic(symbols),
+                SymbolsType::Numeric => Algo::Numeric(symbols),
+                SymbolsType::Alphabetic => Algo::Alphabetic(symbols),
+                SymbolsType::Symbolic => Algo::Symbolic(symbols),
+                SymbolsType::Fixed => Algo::Fixed(1, symbols),
             };
-            text.unwrap_or_else(|| value.to_string())
+            Def::with(algo).representation(value, None).unwrap_or_else(|| value.to_string())
         }
+    }
+}
+
+fn symbol_text(symbol: &Symbol) -> String {
+    match symbol {
+        Symbol::String(string) => string.to_string(),
+        Symbol::Ident(ident) => ident.0.to_string(),
+        Symbol::Image(_) => "\u{fffc}".to_string(),
+    }
+}
+
+/// The most symbols a representation repeats or adds up: a larger one (`symbolic` with one symbol
+/// at a value of two billion) has no representation, so its style's fallback prints instead.
+const MAX_REPEAT: i64 = 1 << 20;
+/// The most bytes a representation may have, with its `negative` sign and `pad`, before a list
+/// marker's prefix and suffix. The symbols are the page's own strings of any length, so a count
+/// of repeats alone does not bound the text (`symbolic` of a 64 KiB symbol at a value of a million
+/// is 64 GiB): a representation that would be longer has none, and its style's fallback prints
+/// instead, as at `MAX_REPEAT`. Chrome stops far lower, at 120 symbols (`symbolic` repeats,
+/// `additive` symbols in all, `pad` minimum length), so no result it gives has this many bytes
+/// unless its symbols average more than 546 bytes. A list marker's prefix and suffix are one copy
+/// of the page's string each, and not counted.
+const MAX_TEXT: usize = 1 << 16;
+/// The font size (px) the font-relative lengths in a descriptor's `calc()` are taken against: a
+/// descriptor has no element, so the initial font (CSS Values 4 § 6.1.1; WPT `descriptor-calc`).
+const MEDIUM: f32 = 16.0;
+/// The longest `pad` minimum length honoured (a page cannot ask for gigabytes of padding).
+const MAX_PAD: usize = 1 << 12;
+
+/// Where `@counter-style` names are looked up: the tree-scoped rules of the shadow trees around
+/// `node`, inside out (CSS Scoping 1 § 3.5; WPT css-shadow `scoped-reference-animation-002`), then
+/// the document's origins, later layers first.
+#[derive(Clone, Copy)]
+pub(crate) struct Lookup<'a> {
+    doc: &'a BaseDocument,
+    /// The element the counter is read on (its writing mode and direction draw disclosure signs).
+    node: NodeId,
+    /// The shadow host whose tree the search starts in (`None`: the document's rules only).
+    from: Option<NodeId>,
+}
+
+/// How a counter style makes its representation (CSS Counter Styles 3 § 3).
+enum Algo {
+    /// A predefined style (§ 6), by name. An unknown name is `decimal`.
+    Pre(Atom),
+    Cyclic(Vec<String>),
+    Numeric(Vec<String>),
+    Alphabetic(Vec<String>),
+    Symbolic(Vec<String>),
+    /// `fixed <first symbol value>`.
+    Fixed(i64, Vec<String>),
+    Additive(Vec<(u32, String)>),
+}
+
+/// A counter style as its rule (and the style it extends) defines it: the descriptors the rule
+/// leaves out are the extended style's (§ 3.1.7), `None` for the system's initial value.
+struct Def {
+    algo: Algo,
+    negative: Option<(String, String)>,
+    pad: Option<(usize, String)>,
+    /// `None` is `auto`.
+    range: Option<Vec<(i64, i64)>>,
+    /// The fallback's name, and where its rule was found: a name is read in the tree scope of the
+    /// rule that names it (WPT `fallbacks-in-shadow-dom`).
+    fallback: Option<(Atom, Option<NodeId>)>,
+    prefix: Option<String>,
+    suffix: Option<String>,
+}
+
+impl Def {
+    fn with(algo: Algo) -> Def {
+        Def { algo, negative: None, pad: None, range: None, fallback: None, prefix: None, suffix: None }
+    }
+
+    /// The style `name` is: a rule's, else the predefined one.
+    fn named(lookup: Option<&Lookup>, name: &Atom) -> Def {
+        lookup.map_or_else(|| Def::with(Algo::Pre(name.clone())), |lookup| lookup.def(name, 0))
+    }
+
+    /// Whether the representation is of the absolute value with the `negative` sign around it
+    /// (§ 3.1: every system but `cyclic` and `fixed`; the bullets are cyclic).
+    fn signed(&self) -> bool {
+        match &self.algo {
+            Algo::Cyclic(_) | Algo::Fixed(..) => false,
+            Algo::Pre(name) => {
+                !matches!(&**name, "none" | "disc" | "circle" | "square" | "disclosure-open" | "disclosure-closed")
+            }
+            _ => true,
+        }
+    }
+
+    /// The range `auto` is (§ 3.1.5).
+    fn auto_range(&self) -> (i64, i64) {
+        match &self.algo {
+            Algo::Cyclic(_) | Algo::Numeric(_) | Algo::Fixed(..) => (i64::MIN, i64::MAX),
+            Algo::Alphabetic(_) | Algo::Symbolic(_) => (1, i64::MAX),
+            Algo::Additive(_) => (0, i64::MAX),
+            Algo::Pre(name) => predef_range(name),
+        }
+    }
+
+    fn in_range(&self, value: i64) -> bool {
+        match &self.range {
+            Some(ranges) => ranges.iter().any(|&(start, end)| (start..=end).contains(&value)),
+            None => {
+                let (start, end) = self.auto_range();
+                (start..=end).contains(&value)
+            }
+        }
+    }
+
+    /// The suffix a list marker has when the rule gives none: the extended predefined style's, else
+    /// `. ` (§ 3.1.4).
+    fn default_suffix(&self) -> &'static str {
+        match &self.algo {
+            Algo::Pre(name) => predef_suffix(name),
+            _ => ". ",
+        }
+    }
+
+    /// § 3.1 "constructing a representation", up to the fallback: `None` when `value` is out of
+    /// the range or the algorithm cannot make it.
+    ///
+    /// `glyph`: the sign a disclosure style (`disclosure-open`, `disclosure-closed`) draws where its
+    /// counter is, which depends on the writing mode and direction there (`Lookup::disclosure`).
+    fn representation(&self, value: i32, glyph: Option<&'static str>) -> Option<String> {
+        let value = i64::from(value);
+        if !self.in_range(value) {
+            return None;
+        }
+        let signed = self.signed();
+        let magnitude = if signed { value.abs() } else { value };
+        let mut text = match &self.algo {
+            Algo::Pre(name) => match glyph {
+                Some(glyph) => glyph.to_string(),
+                None => predef_repr(name, magnitude)?,
+            },
+            Algo::Cyclic(symbols) => cyclic(magnitude, symbols)?,
+            Algo::Numeric(symbols) => numeric(magnitude, symbols)?,
+            Algo::Alphabetic(symbols) => alphabetic(magnitude, symbols)?,
+            Algo::Symbolic(symbols) => symbolic(magnitude, symbols)?,
+            Algo::Fixed(first, symbols) => fixed(magnitude, *first, symbols)?,
+            Algo::Additive(tuples) => additive(magnitude, tuples)?,
+        };
+        let negative = signed && value < 0;
+        let (before, after) = match (&self.negative, &self.algo) {
+            (Some((before, after)), _) => (before.as_str(), after.as_str()),
+            (None, Algo::Pre(name)) => predef_negative(name),
+            (None, _) => ("-", ""),
+        };
+        // The padding counts the negative sign, and goes between it and the digits (WPT
+        // `descriptor-pad`: `-*I` for -1 with `pad: 3 '*'`, Chrome the same).
+        if let Some((minimum, pad)) = &self.pad {
+            let sign = if negative { clusters(before) + clusters(after) } else { 0 };
+            let length = clusters(&text) + sign;
+            if length < *minimum {
+                let count = (*minimum).min(MAX_PAD) - length.min(MAX_PAD);
+                // The pad symbol is the page's string too: the bytes are counted before it is repeated.
+                let bytes = count.checked_mul(pad.len()).and_then(|bytes| bytes.checked_add(text.len()));
+                if bytes.is_none_or(|bytes| bytes > MAX_TEXT) {
+                    return None;
+                }
+                text.insert_str(0, &pad.repeat(count));
+            }
+        }
+        if !negative {
+            return (text.len() <= MAX_TEXT).then_some(text);
+        }
+        let bytes = text.len().saturating_add(before.len()).saturating_add(after.len());
+        (bytes <= MAX_TEXT).then(|| format!("{before}{text}{after}"))
+    }
+}
+
+/// The grapheme clusters in `text` (a pad's length counts them).
+fn clusters(text: &str) -> usize {
+    icu_segmenter::GraphemeClusterSegmenter::new().segment_str(text).count().saturating_sub(1)
+}
+
+/// The representation of `value` in `def`, or in its fallback style (`decimal` by default; the
+/// fallback's own fallback after that, up to 16 deep: a cycle ends in `decimal`).
+fn represent(lookup: Option<&Lookup>, def: &Def, value: i32, depth: u8) -> String {
+    let glyph = match (&def.algo, lookup) {
+        (Algo::Pre(name), Some(lookup)) if matches!(&**name, "disclosure-open" | "disclosure-closed") => {
+            Some(lookup.disclosure(name))
+        }
+        _ => None,
+    };
+    if let Some(text) = def.representation(value, glyph) {
+        return text;
+    }
+    if depth >= 16 {
+        return value.to_string();
+    }
+    let (fallback, from) = match (&def.fallback, &def.algo) {
+        (Some((name, from)), _) => (name.clone(), Some(*from)),
+        (None, Algo::Pre(name)) => (Atom::from(predef_fallback(name)), None),
+        _ => (Atom::from("decimal"), None),
+    };
+    let next = lookup.map(|lookup| match from {
+        Some(from) => lookup.in_scope(from),
+        None => *lookup,
+    });
+    represent(next.as_ref(), &Def::named(next.as_ref(), &fallback), value, depth + 1)
+}
+
+impl<'a> Lookup<'a> {
+    pub(crate) fn new(doc: &'a BaseDocument, node: NodeId) -> Self {
+        let from = doc.nodes.get(node).and_then(|node| node.containing_shadow_host_id());
+        Lookup { doc, node, from }
+    }
+
+    /// The same lookup starting in the tree of shadow host `from` (`None`: the document).
+    fn in_scope(&self, from: Option<NodeId>) -> Lookup<'a> {
+        Lookup { from, ..*self }
+    }
+
+    /// pyro: the sign of the disclosure style `name` for the element the counter is read on: a
+    /// closed one points the way the text flows (right in left-to-right text, left in
+    /// right-to-left text, down or up in vertical text), an open one the way the blocks stack
+    /// (down; right in `vertical-lr`, left in `vertical-rl`): CSS Counter Styles 3 § 6.7, and what
+    /// Chrome draws.
+    fn disclosure(&self, name: &str) -> &'static str {
+        let (vertical, lr, inline_forward) = self
+            .doc
+            .nodes
+            .get(self.node)
+            .and_then(|node| node.primary_styles())
+            .map_or((false, false, true), |style| {
+                let mode = style.writing_mode;
+                let forward = if mode.is_vertical() { mode.is_inline_tb() } else { mode.is_bidi_ltr() };
+                (mode.is_vertical(), mode.is_vertical_lr(), forward)
+            });
+        match (name == "disclosure-open", vertical, inline_forward) {
+            (true, false, _) => "\u{25BE}",
+            (true, true, _) if lr => "\u{25B8}",
+            (true, true, _) => "\u{25C2}",
+            (false, false, true) => "\u{25B8}",
+            (false, false, false) => "\u{25C2}",
+            (false, true, true) => "\u{25BE}",
+            (false, true, false) => "\u{25B4}",
+        }
+    }
+
+    /// The style `name`: its rule's definition, else the predefined style.
+    fn def(&self, name: &Atom, depth: u8) -> Def {
+        self.rule_def(name, depth).unwrap_or_else(|| Def::with(Algo::Pre(name.clone())))
+    }
+
+    /// The text of the list marker of number `value` in the `@counter-style` rule `name`: its
+    /// prefix, the representation and its suffix. `None` when no rule defines `name`.
+    pub(crate) fn marker(&self, name: &Atom, value: i32) -> Option<String> {
+        let def = self.rule_def(name, 0)?;
+        let text = represent(Some(self), &def, value, 0);
+        let prefix = def.prefix.as_deref().unwrap_or("");
+        let suffix = def.suffix.as_deref().unwrap_or_else(|| def.default_suffix());
+        Some(format!("{prefix}{text}{suffix}"))
+    }
+
+    /// The `@counter-style` rule `name` and the shadow host of the tree it is in (`None`: the
+    /// document's). The item's shadow trees come first, inside out, then the document's origins.
+    fn find_rule(
+        &self,
+        name: &Atom,
+    ) -> Option<(style::servo_arc::Arc<style::shared_lock::Locked<style::counter_style::CounterStyleRule>>, Option<NodeId>)>
+    {
+        let doc = self.doc;
+        let mut host = self.from;
+        while let Some(id) = host {
+            let node = &doc.nodes[id];
+            if let Some(rule) = node.shadow_cascade_data().and_then(|data| data.counter_style(name)) {
+                return Some((rule.clone(), Some(id)));
+            }
+            host = node.containing_shadow_host_id();
+        }
+        doc.stylist
+            .iter_extra_data_origins_rev()
+            .find_map(|(data, _)| data.counter_styles.get(name).cloned())
+            .map(|rule| (rule, None))
+    }
+
+    /// The style the `@counter-style` rule `name` extends, if it does.
+    fn extends_of(&self, name: &Atom) -> Option<Atom> {
+        use style::counter_style::System;
+        let (rule, _) = self.find_rule(name)?;
+        let guard = self.doc.guard.read();
+        match rule.read_with(&guard).resolved_system() {
+            System::Extends(base) => Some(base.0.clone()),
+            _ => None,
+        }
+    }
+
+    /// The definition of the `@counter-style` rule `name` (`depth`: how many `extends` led here).
+    fn rule_def(&self, name: &Atom, depth: u8) -> Option<Def> {
+        use style::counter_style::{CounterBound, System};
+        // The styles a rule cannot redefine.
+        if matches!(&**name, "decimal" | "disc" | "circle" | "square" | "disclosure-open" | "disclosure-closed" | "none") {
+            return None;
+        }
+        let doc = self.doc;
+        let (rule, scope) = self.find_rule(name)?;
+        // (Read out of the rule first: the guard is not held while the extended style is found.)
+        let (extends, mut own) = {
+            let guard = doc.guard.read();
+            let rule = rule.read_with(&guard);
+            let descriptors = rule.descriptors();
+            let symbols = || -> Vec<String> {
+                descriptors.symbols.as_ref().map_or(Vec::new(), |symbols| symbols.0.iter().map(symbol_text).collect())
+            };
+            let mut extends = None;
+            let algo = match rule.resolved_system() {
+                System::Extends(base) => {
+                    extends = Some(base.0.clone());
+                    Algo::Pre(Atom::from("decimal"))
+                }
+                System::Cyclic => Algo::Cyclic(symbols()),
+                System::Numeric => Algo::Numeric(symbols()),
+                System::Alphabetic => Algo::Alphabetic(symbols()),
+                System::Symbolic => Algo::Symbolic(symbols()),
+                System::Fixed { first_symbol_value } => {
+                    let first = first_symbol_value.as_ref().and_then(|value| value.resolve_with_font_size(MEDIUM)).map_or(1, i64::from);
+                    Algo::Fixed(first, symbols())
+                }
+                System::Additive => {
+                    let tuples = descriptors.additive_symbols.as_ref().map_or(Vec::new(), |list| {
+                        list.0
+                            .iter()
+                            .filter_map(|tuple| {
+                                Some((u32::try_from(tuple.weight.resolve_with_font_size(MEDIUM)?.max(0)).ok()?, symbol_text(&tuple.symbol)))
+                            })
+                            .collect()
+                    });
+                    Algo::Additive(tuples)
+                }
+            };
+            let mut own = Def::with(algo);
+            if let Some(negative) = &descriptors.negative {
+                own.negative = Some((symbol_text(&negative.0), negative.1.as_ref().map(symbol_text).unwrap_or_default()));
+            }
+            if let Some(pad) = &descriptors.pad {
+                if let Some(minimum) = pad.0.resolve_with_font_size(MEDIUM).and_then(|minimum| usize::try_from(minimum.max(0)).ok()) {
+                    own.pad = Some((minimum, symbol_text(&pad.1)));
+                }
+            }
+            if let Some(ranges) = &descriptors.range {
+                // (An empty list is `auto`.)
+                let bound = |bound: &CounterBound, end: bool| match bound {
+                    CounterBound::Integer(integer) => integer.resolve_with_font_size(MEDIUM).map_or(0, i64::from),
+                    CounterBound::Infinite if end => i64::MAX,
+                    CounterBound::Infinite => i64::MIN,
+                };
+                own.range = (!ranges.0.is_empty()).then(|| {
+                    ranges.0.iter().map(|range| (bound(&range.start, false), bound(&range.end, true))).collect()
+                });
+            }
+            own.fallback = descriptors.fallback.as_ref().map(|fallback| (fallback.0.0.clone(), scope));
+            own.prefix = descriptors.prefix.as_ref().map(symbol_text);
+            own.suffix = descriptors.suffix.as_ref().map(symbol_text);
+            (extends, own)
+        };
+        let Some(base) = extends else {
+            return Some(own);
+        };
+        // The rule's own descriptors replace the extended style's. A chain of `extends` that is
+        // too long, or loops, ends in `decimal`.
+        // A style in a cycle of `extends` extends `decimal` (each member on its own: it keeps its
+        // descriptors and the others' are not inherited; WPT `system-extends-invalid`).
+        let mut cycle = base == *name;
+        let mut walk = base.clone();
+        for _ in 0..16 {
+            if cycle {
+                break;
+            }
+            match self.extends_of(&walk) {
+                Some(next) if next == *name => cycle = true,
+                Some(next) => walk = next,
+                None => break,
+            }
+        }
+        let mut def = if depth >= 16 || cycle {
+            Def::with(Algo::Pre(Atom::from("decimal")))
+        } else {
+            self.in_scope(scope).def(&base, depth + 1)
+        };
+        def.negative = own.negative.take().or(def.negative);
+        def.pad = own.pad.take().or(def.pad);
+        def.range = own.range.take().or(def.range);
+        def.fallback = own.fallback.take().or(def.fallback);
+        def.prefix = own.prefix.take().or(def.prefix);
+        def.suffix = own.suffix.take().or(def.suffix);
+        Some(def)
     }
 }
 
@@ -1054,8 +1470,279 @@ const GEORGIAN: [(u32, u32); 37] = [
     (1, 0x10D0),
 ];
 
-fn predefined(value: i32, name: &Atom) -> String {
-    let in_range = |max: i32| (1..=max).contains(&value);
+/// Chinese, Japanese and Korean numerals (CSS Counter Styles 3 § 7, with the extended range:
+/// the groups of four digits take the markers of 10^4 and 10^8, which is all a counter's `i32`
+/// reaches).
+struct Cjk {
+    /// Zero first.
+    digits: [char; 10],
+    /// 10, 100 and 1000.
+    marks: [char; 3],
+    /// 10^4 and 10^8.
+    groups: [char; 2],
+    drop_ones: DropOnes,
+    /// Whether the zeros between written digits are written as one zero digit (Chinese).
+    zeros: bool,
+    /// Between the groups (Korean).
+    separator: &'static str,
+}
+
+enum DropOnes {
+    /// Every 1 before 10, 100 and 1000 (informal Japanese and Korean).
+    Always,
+    /// And the 1 of a lone 10^4 (`萬`, `萬 一`, but `一億`): informal Korean hanja.
+    AlwaysAndMan,
+    /// A 1 before the 10 that starts a group (informal Chinese: `十一`, `一百一十`).
+    LeadingTen,
+    Never,
+}
+
+fn cjk_style(name: &str) -> Option<Cjk> {
+    use DropOnes::*;
+    let style = |digits: &str, marks: &str, groups: &str, drop_ones, zeros, separator| {
+        let mut digits = digits.chars();
+        let mut marks = marks.chars();
+        let mut groups = groups.chars();
+        Cjk {
+            digits: std::array::from_fn(|_| digits.next().unwrap_or('0')),
+            marks: std::array::from_fn(|_| marks.next().unwrap_or('0')),
+            groups: std::array::from_fn(|_| groups.next().unwrap_or('0')),
+            drop_ones,
+            zeros,
+            separator,
+        }
+    };
+    Some(match name {
+        "simp-chinese-informal" => style("零一二三四五六七八九", "十百千", "万亿", LeadingTen, true, ""),
+        "simp-chinese-formal" => style("零壹贰叁肆伍陆柒捌玖", "拾佰仟", "万亿", Never, true, ""),
+        // `cjk-ideographic` is `trad-chinese-informal`.
+        "trad-chinese-informal" | "cjk-ideographic" => style("零一二三四五六七八九", "十百千", "萬億", LeadingTen, true, ""),
+        "trad-chinese-formal" => style("零壹貳參肆伍陸柒捌玖", "拾佰仟", "萬億", Never, true, ""),
+        "japanese-informal" => style("〇一二三四五六七八九", "十百千", "万億", Always, false, ""),
+        "japanese-formal" => style("零壱弐参四伍六七八九", "拾百阡", "萬億", Never, false, ""),
+        "korean-hangul-formal" => style("영일이삼사오육칠팔구", "십백천", "만억", Never, false, " "),
+        "korean-hanja-formal" => style("零壹貳參四五六七八九", "拾百仟", "萬億", Never, false, " "),
+        "korean-hanja-informal" => style("零一二三四五六七八九", "十百千", "萬億", AlwaysAndMan, false, " "),
+        _ => return None,
+    })
+}
+
+/// `value` (not negative) in a CJK numeral style: its groups of four digits, most significant
+/// first, each with its digit markers and its group marker; a group of zeros is skipped, and
+/// where the style writes zeros, one stands for any run of them between two written digits.
+fn cjk_numeral(style: &Cjk, value: i64) -> Option<String> {
+    if value == 0 {
+        return Some(style.digits[0].to_string());
+    }
+    let mut blocks = Vec::new();
+    let mut rest = value;
+    while rest > 0 {
+        blocks.push(rest % 10000);
+        rest /= 10000;
+    }
+    if blocks.len() > 1 + style.groups.len() {
+        return None;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    let mut written = false;
+    let mut zero_pending = false;
+    for (k, &block) in blocks.iter().enumerate().rev() {
+        if block == 0 {
+            zero_pending = written;
+            continue;
+        }
+        let digits = [block / 1000, block / 100 % 10, block / 10 % 10, block % 10];
+        let mut text = String::new();
+        for (i, &digit) in digits.iter().enumerate() {
+            let position = 3 - i;
+            if digit == 0 {
+                zero_pending |= written;
+                continue;
+            }
+            if zero_pending && style.zeros {
+                text.push(style.digits[0]);
+            }
+            zero_pending = false;
+            let leading = digits[..i].iter().all(|&earlier| earlier == 0);
+            let drop = digit == 1
+                && match style.drop_ones {
+                    DropOnes::Always => position >= 1,
+                    DropOnes::AlwaysAndMan => position >= 1 || (k == 1 && block == 1),
+                    DropOnes::LeadingTen => position == 1 && leading,
+                    DropOnes::Never => false,
+                };
+            if !drop {
+                text.push(style.digits[digit as usize]);
+            }
+            if position >= 1 {
+                text.push(style.marks[position - 1]);
+            }
+            written = true;
+        }
+        // Zeros at the end of a group are part of its marker.
+        zero_pending = false;
+        if k >= 1 {
+            text.push(style.groups[k - 1]);
+        }
+        parts.push(text);
+    }
+    Some(parts.join(style.separator))
+}
+
+/// `ethiopic-numeric` (§ 6.4.2): the groups of four digits take ፼ once per group of 10^4 below
+/// them, each is its hundreds and its tens and ones, a group of exactly one is only the marker,
+/// and a hundred is ፻ with no one before it (`፻፩`, `፲፻`, `፻፼፩`).
+fn ethiopic(value: i64) -> Option<String> {
+    const ONES: [char; 9] = ['፩', '፪', '፫', '፬', '፭', '፮', '፯', '፰', '፱'];
+    const TENS: [char; 9] = ['፲', '፳', '፴', '፵', '፶', '፷', '፸', '፹', '፺'];
+    let pair = |text: &mut String, n: i64| {
+        if n >= 10 {
+            text.push(TENS[(n / 10 - 1) as usize]);
+        }
+        if n % 10 != 0 {
+            text.push(ONES[(n % 10 - 1) as usize]);
+        }
+    };
+    if value < 1 {
+        return None;
+    }
+    let mut blocks = Vec::new();
+    let mut rest = value;
+    while rest > 0 {
+        blocks.push(rest % 10000);
+        rest /= 10000;
+    }
+    let mut text = String::new();
+    for (k, &block) in blocks.iter().enumerate().rev() {
+        if block == 0 {
+            continue;
+        }
+        if k == 0 || block != 1 {
+            let (hundreds, below) = (block / 100, block % 100);
+            if hundreds > 1 {
+                pair(&mut text, hundreds);
+            }
+            if hundreds > 0 {
+                text.push('፻');
+            }
+            pair(&mut text, below);
+        }
+        text.extend(std::iter::repeat_n('፼', k));
+    }
+    Some(text)
+}
+
+const HIRAGANA: &str = "あいうえおかきくけこさしすせそたちつてとなにぬねのはひふへほまみむめもやゆよらりるれろわゐゑをん";
+const HIRAGANA_IROHA: &str = "いろはにほへとちりぬるをわかよたれそつねならむうゐのおくやまけふこえてあさきゆめみしゑひもせす";
+const KATAKANA: &str = "アイウエオカキクケコサシスセソタチツテトナニヌネノハヒフヘホマミムメモヤユヨラリルレロワヰヱヲン";
+const KATAKANA_IROHA: &str = "イロハニホヘトチリヌルヲワカヨタレソツネナラムウヰノオクヤマケフコエテアサキユメミシヱヒモセス";
+const CJK_DECIMAL: &str = "〇一二三四五六七八九";
+const EARTHLY_BRANCH: &str = "子丑寅卯辰巳午未申酉戌亥";
+const HEAVENLY_STEM: &str = "甲乙丙丁戊己庚辛壬癸";
+/// Hebrew by weight (§ 6.1.2): the thousands are the letter and a geresh (U+05F3).
+const HEBREW: [(u32, &str); 37] = [
+    (10000, "י׳"),
+    (9000, "ט׳"),
+    (8000, "ח׳"),
+    (7000, "ז׳"),
+    (6000, "ו׳"),
+    (5000, "ה׳"),
+    (4000, "ד׳"),
+    (3000, "ג׳"),
+    (2000, "ב׳"),
+    (1000, "א׳"),
+    (400, "ת"),
+    (300, "ש"),
+    (200, "ר"),
+    (100, "ק"),
+    (90, "צ"),
+    (80, "פ"),
+    (70, "ע"),
+    (60, "ס"),
+    (50, "נ"),
+    (40, "מ"),
+    (30, "ל"),
+    (20, "כ"),
+    (19, "יט"),
+    (18, "יח"),
+    (17, "יז"),
+    (16, "טז"),
+    (15, "טו"),
+    (10, "י"),
+    (9, "ט"),
+    (8, "ח"),
+    (7, "ז"),
+    (6, "ו"),
+    (5, "ה"),
+    (4, "ד"),
+    (3, "ג"),
+    (2, "ב"),
+    (1, "א"),
+];
+
+/// The symbols of a table of characters, one each.
+fn chars_of(table: &str) -> Vec<String> {
+    table.chars().map(String::from).collect()
+}
+
+/// The range a predefined style's `auto` is (CSS Counter Styles 3 § 6); a value outside it takes
+/// the fallback.
+fn predef_range(name: &str) -> (i64, i64) {
+    match name {
+        "lower-roman" | "upper-roman" => (1, 3999),
+        "lower-alpha" | "lower-latin" | "upper-alpha" | "upper-latin" | "lower-greek" | "hiragana"
+        | "hiragana-iroha" | "katakana" | "katakana-iroha" | "ethiopic-numeric" => (1, i64::MAX),
+        "armenian" | "upper-armenian" | "lower-armenian" => (1, 9999),
+        "georgian" => (1, 19999),
+        "cjk-decimal" => (0, i64::MAX),
+        "cjk-earthly-branch" => (1, 12),
+        "cjk-heavenly-stem" => (1, 10),
+        "hebrew" => (1, 10999),
+        _ => (i64::MIN, i64::MAX),
+    }
+}
+
+/// The `negative` of a predefined style.
+fn predef_negative(name: &str) -> (&'static str, &'static str) {
+    match name {
+        "japanese-informal" | "japanese-formal" => ("マイナス", ""),
+        "korean-hangul-formal" | "korean-hanja-informal" | "korean-hanja-formal" => ("마이너스 ", ""),
+        "simp-chinese-informal" | "simp-chinese-formal" => ("负", ""),
+        "trad-chinese-informal" | "trad-chinese-formal" | "cjk-ideographic" => ("負", ""),
+        _ => ("-", ""),
+    }
+}
+
+/// The `fallback` of a predefined style: `decimal`, but the earthly branches and heavenly stems
+/// and the numerals count past their range in `cjk-decimal` (WPT `dependent-builtin`).
+fn predef_fallback(name: &str) -> &'static str {
+    match name {
+        "cjk-earthly-branch" | "cjk-heavenly-stem" => "cjk-decimal",
+        other if cjk_style(other).is_some() => "cjk-decimal",
+        _ => "decimal",
+    }
+}
+
+/// The `suffix` of a predefined style, which its list markers end with (CSS Counter Styles 3 § 6:
+/// `. ` unless the style says otherwise; the bullets and disclosure signs are followed by a space;
+/// WPT `counter-suffix`).
+pub(super) fn predef_suffix(name: &str) -> &'static str {
+    match name {
+        "disc" | "circle" | "square" | "disclosure-open" | "disclosure-closed" => " ",
+        "cjk-decimal" | "cjk-earthly-branch" | "cjk-heavenly-stem" | "hiragana" | "hiragana-iroha" | "katakana"
+        | "katakana-iroha" | "japanese-informal" | "japanese-formal" | "simp-chinese-informal"
+        | "simp-chinese-formal" | "trad-chinese-informal" | "trad-chinese-formal" | "cjk-ideographic" => "、",
+        "korean-hangul-formal" | "korean-hanja-informal" | "korean-hanja-formal" => ", ",
+        "ethiopic-numeric" => "/ ",
+        _ => ". ",
+    }
+}
+
+/// The representation of `value` in a predefined style, whatever its `auto` range (a rule that
+/// extends the style may widen it: Chrome writes `MMMM` for 4000 in `extends upper-roman` with
+/// `range: 1 infinite`); `value` is a magnitude for the styles that write a sign. None when the
+/// algorithm cannot write it.
+fn predef_repr(name: &str, value: i64) -> Option<String> {
     let by_weight = |table: &[(u32, u32)], lower: bool| {
         let symbols: Vec<(u32, String)> = table
             .iter()
@@ -1065,44 +1752,43 @@ fn predefined(value: i32, name: &Atom) -> String {
                 Some((weight, char::from_u32(code)?.to_string()))
             })
             .collect();
-        let symbols: Vec<(u32, &str)> = symbols.iter().map(|(weight, symbol)| (*weight, symbol.as_str())).collect();
         additive(value, &symbols)
     };
-    let text = match &**name {
-        "decimal" => None,
+    match name {
+        "decimal" => Some(value.to_string()),
         "none" => Some(String::new()),
-        "decimal-leading-zero" => Some(match value {
-            0..=9 => format!("0{value}"),
-            -9..=-1 => format!("-0{}", -value),
-            _ => value.to_string(),
-        }),
-        "lower-roman" if in_range(3999) => additive(value, &ROMAN).map(|text| text.to_ascii_lowercase()),
-        "upper-roman" if in_range(3999) => additive(value, &ROMAN),
+        "decimal-leading-zero" => Some(if (0..=9).contains(&value) { format!("0{value}") } else { value.to_string() }),
+        "lower-roman" => additive(value, &ROMAN).map(|text| text.to_ascii_lowercase()),
+        "upper-roman" => additive(value, &ROMAN),
         "lower-alpha" | "lower-latin" => alphabetic(value, &LOWER_LATIN),
         "upper-alpha" | "upper-latin" => alphabetic(value, &UPPER_LATIN),
         "lower-greek" => alphabetic(value, &LOWER_GREEK),
-        "armenian" | "upper-armenian" if in_range(9999) => by_weight(&ARMENIAN, false),
-        "lower-armenian" if in_range(9999) => by_weight(&ARMENIAN, true),
-        "georgian" if in_range(19999) => by_weight(&GEORGIAN, false),
+        "armenian" | "upper-armenian" => by_weight(&ARMENIAN, false),
+        "lower-armenian" => by_weight(&ARMENIAN, true),
+        "georgian" => by_weight(&GEORGIAN, false),
         "disc" => Some("\u{2022}".into()),
         "circle" => Some("\u{25E6}".into()),
         "square" => Some("\u{25AA}".into()),
+        // pyro: the direction-dependent glyphs of the disclosure styles are `disclosure_glyph`'s.
         "disclosure-open" => Some("\u{25BE}".into()),
         "disclosure-closed" => Some("\u{25B8}".into()),
-        "cjk-decimal" => numeric(
-            value,
-            &[
-                "\u{3007}", "\u{4E00}", "\u{4E8C}", "\u{4E09}", "\u{56DB}", "\u{4E94}", "\u{516D}", "\u{4E03}",
-                "\u{516B}", "\u{4E5D}",
-            ],
-        ),
-        other => digits_from(other).and_then(|zero| {
-            let digits: Vec<String> = (0..10).filter_map(|d| char::from_u32(zero + d)).map(String::from).collect();
-            let digits: Vec<&str> = digits.iter().map(String::as_str).collect();
-            numeric(value, &digits)
-        }),
-    };
-    text.unwrap_or_else(|| value.to_string())
+        "cjk-decimal" => numeric(value, &chars_of(CJK_DECIMAL)),
+        "cjk-earthly-branch" => fixed(value, 1, &chars_of(EARTHLY_BRANCH)),
+        "cjk-heavenly-stem" => fixed(value, 1, &chars_of(HEAVENLY_STEM)),
+        "hiragana" => alphabetic(value, &chars_of(HIRAGANA)),
+        "hiragana-iroha" => alphabetic(value, &chars_of(HIRAGANA_IROHA)),
+        "katakana" => alphabetic(value, &chars_of(KATAKANA)),
+        "katakana-iroha" => alphabetic(value, &chars_of(KATAKANA_IROHA)),
+        "hebrew" => additive(value, &HEBREW),
+        "ethiopic-numeric" => ethiopic(value),
+        other => match digits_from(other) {
+            Some(zero) => {
+                let digits: Vec<String> = (0..10).filter_map(|d| char::from_u32(zero + d)).map(String::from).collect();
+                numeric(value, &digits)
+            }
+            None => cjk_numeral(&cjk_style(other)?, value),
+        },
+    }
 }
 
 /// The zero digit of a predefined numeric style with ten consecutive digits.
@@ -1129,67 +1815,106 @@ fn digits_from(name: &str) -> Option<u32> {
     })
 }
 
-pub(super) fn cyclic(value: i32, symbols: &[&str]) -> Option<String> {
+/// `symbol` as a representation: none when it alone is longer than `MAX_TEXT`.
+fn single(symbol: &str) -> Option<String> {
+    (symbol.len() <= MAX_TEXT).then(|| symbol.to_string())
+}
+
+fn cyclic<S: AsRef<str>>(value: i64, symbols: &[S]) -> Option<String> {
     let n = symbols.len() as i64;
-    (n > 0).then(|| symbols[(i64::from(value) - 1).rem_euclid(n) as usize].to_string())
+    if n == 0 {
+        return None;
+    }
+    single(symbols[(value - 1).rem_euclid(n) as usize].as_ref())
 }
 
-pub(super) fn fixed(value: i32, symbols: &[&str]) -> Option<String> {
-    let index = usize::try_from(i64::from(value) - 1).ok()?;
-    symbols.get(index).map(|symbol| symbol.to_string())
+fn fixed<S: AsRef<str>>(value: i64, first: i64, symbols: &[S]) -> Option<String> {
+    let index = usize::try_from(value.checked_sub(first)?).ok()?;
+    single(symbols.get(index)?.as_ref())
 }
 
-pub(super) fn symbolic(value: i32, symbols: &[&str]) -> Option<String> {
-    let n = symbols.len() as u32;
+fn symbolic<S: AsRef<str>>(value: i64, symbols: &[S]) -> Option<String> {
+    let n = symbols.len() as i64;
     if value < 1 || n == 0 {
         return None;
     }
-    let value = value as u32;
-    let symbol = symbols[((value - 1) % n) as usize];
-    Some(symbol.repeat(value.div_ceil(n) as usize))
+    let times = (value - 1) / n + 1;
+    if times > MAX_REPEAT {
+        return None;
+    }
+    let symbol: &str = symbols[((value - 1) % n) as usize].as_ref();
+    // The bytes are counted before the symbol is repeated (the count alone bounds nothing).
+    if (times as usize).checked_mul(symbol.len())? > MAX_TEXT {
+        return None;
+    }
+    Some(symbol.repeat(times as usize))
 }
 
-pub(super) fn alphabetic(value: i32, symbols: &[&str]) -> Option<String> {
+fn alphabetic<S: AsRef<str>>(value: i64, symbols: &[S]) -> Option<String> {
     let n = symbols.len() as i64;
     if value < 1 || n < 2 {
         return None;
     }
-    let mut value = i64::from(value);
+    let mut value = value;
     let mut parts = Vec::new();
     while value > 0 {
         value -= 1;
-        parts.push(symbols[(value % n) as usize]);
+        parts.push(symbols[(value % n) as usize].as_ref());
         value /= n;
     }
-    Some(parts.into_iter().rev().collect())
+    // (At most 63 digits: the parts are references, the sum is taken before the string is made.)
+    (parts.iter().map(|part| part.len()).sum::<usize>() <= MAX_TEXT).then(|| parts.into_iter().rev().collect())
 }
 
-pub(super) fn numeric(value: i32, symbols: &[&str]) -> Option<String> {
-    let n = symbols.len() as i64;
+/// `value` (not negative: the caller writes the sign) in the positional system of `symbols`.
+fn numeric<S: AsRef<str>>(value: i64, symbols: &[S]) -> Option<String> {
+    let n = symbols.len() as u64;
     if n < 2 {
         return None;
     }
-    let mut magnitude = i64::from(value).abs();
+    let mut magnitude = value.unsigned_abs();
     let mut parts = Vec::new();
     loop {
-        parts.push(symbols[(magnitude % n) as usize]);
+        parts.push(symbols[(magnitude % n) as usize].as_ref());
         magnitude /= n;
         if magnitude == 0 {
             break;
         }
     }
-    let digits: String = parts.into_iter().rev().collect();
-    Some(if value < 0 { format!("-{digits}") } else { digits })
+    (parts.iter().map(|part| part.len()).sum::<usize>() <= MAX_TEXT).then(|| parts.into_iter().rev().collect())
 }
 
-pub(super) fn additive(value: i32, symbols: &[(u32, &str)]) -> Option<String> {
-    let mut value = u32::try_from(value).ok().filter(|&value| value > 0)?;
+/// `value` as a sum of the weights of `tuples` (heaviest first), each as often as it fits; a
+/// weight of 0 is for 0 alone (§ 3.5).
+fn additive<S: AsRef<str>>(value: i64, tuples: &[(u32, S)]) -> Option<String> {
+    if value < 0 {
+        return None;
+    }
+    if value == 0 {
+        return tuples.iter().find(|(weight, _)| *weight == 0).and_then(|(_, symbol)| single(symbol.as_ref()));
+    }
+    let mut value = value;
     let mut text = String::new();
-    for &(weight, symbol) in symbols {
-        while weight > 0 && value >= weight {
-            text.push_str(symbol);
-            value -= weight;
+    let mut count = 0i64;
+    for (weight, symbol) in tuples {
+        let weight = i64::from(*weight);
+        if weight == 0 {
+            continue;
         }
+        let symbol: &str = symbol.as_ref();
+        let times = value / weight;
+        count += times;
+        if count > MAX_REPEAT {
+            return None;
+        }
+        // The bytes of the symbols so far, counted before they are added.
+        if (times as usize).checked_mul(symbol.len()).and_then(|bytes| bytes.checked_add(text.len()))? > MAX_TEXT {
+            return None;
+        }
+        for _ in 0..times {
+            text.push_str(symbol);
+        }
+        value %= weight;
     }
     (value == 0).then_some(text)
 }
@@ -1221,5 +1946,301 @@ mod tests {
         assert_eq!(named(3, "none-such"), "3");
         assert_eq!(format(3, &CounterStyle::None), "");
         assert_eq!(named(3, "none"), "");
+    }
+
+    /// The East Asian, Hebrew and Ethiopic styles at the values the references of WPT
+    /// css-counter-styles (`cjk-decimal` ... `trad-chinese-informal`, extended ranges included)
+    /// list; a value out of a style's range is its fallback's.
+    #[test]
+    fn east_asian_hebrew_ethiopic_styles() {
+    /// (style, value, what the references of WPT css-counter-styles expect, without the suffix).
+    const CASES: &[(&str, i32, &str)] = &[
+        ("simp-chinese-informal", -1, "负一"),
+        ("simp-chinese-informal", 0, "零"),
+        ("simp-chinese-informal", 1, "一"),
+        ("simp-chinese-informal", 101, "一百零一"),
+        ("simp-chinese-informal", 1010, "一千零一十"),
+        ("simp-chinese-informal", 1065, "一千零六十五"),
+        ("simp-chinese-informal", 10001, "一万零一"),
+        ("simp-chinese-informal", 11000, "一万一千"),
+        ("simp-chinese-informal", 12345, "一万二千三百四十五"),
+        ("simp-chinese-informal", 100100000, "一亿零十万"),
+        ("simp-chinese-informal", 2147483647, "二十一亿四千七百四十八万三千六百四十七"),
+        ("simp-chinese-formal", -1, "负壹"),
+        ("simp-chinese-formal", 0, "零"),
+        ("simp-chinese-formal", 1, "壹"),
+        ("simp-chinese-formal", 101, "壹佰零壹"),
+        ("simp-chinese-formal", 10001, "壹万零壹"),
+        ("simp-chinese-formal", 12345, "壹万贰仟叁佰肆拾伍"),
+        ("simp-chinese-formal", 2147483647, "贰拾壹亿肆仟柒佰肆拾捌万叁仟陆佰肆拾柒"),
+        ("trad-chinese-informal", -1, "負一"),
+        ("trad-chinese-informal", 0, "零"),
+        ("trad-chinese-informal", 1, "一"),
+        ("trad-chinese-informal", 101, "一百零一"),
+        ("trad-chinese-informal", 10001, "一萬零一"),
+        ("trad-chinese-informal", 12345, "一萬二千三百四十五"),
+        ("trad-chinese-informal", 2147483647, "二十一億四千七百四十八萬三千六百四十七"),
+        ("trad-chinese-formal", -1, "負壹"),
+        ("trad-chinese-formal", 0, "零"),
+        ("trad-chinese-formal", 1, "壹"),
+        ("trad-chinese-formal", 101, "壹佰零壹"),
+        ("trad-chinese-formal", 1010, "壹仟零壹拾"),
+        ("trad-chinese-formal", 1065, "壹仟零陸拾伍"),
+        ("trad-chinese-formal", 10001, "壹萬零壹"),
+        ("trad-chinese-formal", 11000, "壹萬壹仟"),
+        ("trad-chinese-formal", 12345, "壹萬貳仟參佰肆拾伍"),
+        ("trad-chinese-formal", 100100000, "壹億零壹拾萬"),
+        ("trad-chinese-formal", 2147483647, "貳拾壹億肆仟柒佰肆拾捌萬參仟陸佰肆拾柒"),
+        ("japanese-informal", -1, "マイナス一"),
+        ("japanese-informal", 0, "〇"),
+        ("japanese-informal", 1, "一"),
+        ("japanese-informal", 101, "百一"),
+        ("japanese-formal", -1, "マイナス壱"),
+        ("japanese-formal", 0, "零"),
+        ("japanese-formal", 1, "壱"),
+        ("japanese-formal", 101, "壱百壱"),
+        ("japanese-formal", 1065, "壱阡六拾伍"),
+        ("korean-hangul-formal", -1, "마이너스 일"),
+        ("korean-hangul-formal", 0, "영"),
+        ("korean-hangul-formal", 1, "일"),
+        ("korean-hangul-formal", 101, "일백일"),
+        ("korean-hangul-formal", 1010, "일천일십"),
+        ("korean-hangul-formal", 1065, "일천육십오"),
+        ("korean-hangul-formal", 10001, "일만 일"),
+        ("korean-hangul-formal", 11000, "일만 일천"),
+        ("korean-hangul-formal", 12345, "일만 이천삼백사십오"),
+        ("korean-hangul-formal", 100100000, "일억 일십만"),
+        ("korean-hangul-formal", 2147483647, "이십일억 사천칠백사십팔만 삼천육백사십칠"),
+        ("korean-hanja-formal", -1, "마이너스 壹"),
+        ("korean-hanja-formal", 0, "零"),
+        ("korean-hanja-formal", 1, "壹"),
+        ("korean-hanja-formal", 101, "壹百壹"),
+        ("korean-hanja-formal", 10001, "壹萬 壹"),
+        ("korean-hanja-formal", 12345, "壹萬 貳仟參百四拾五"),
+        ("korean-hanja-formal", 2147483647, "貳拾壹億 四仟七百四拾八萬 參仟六百四拾七"),
+        ("korean-hanja-informal", -1, "마이너스 一"),
+        ("korean-hanja-informal", 0, "零"),
+        ("korean-hanja-informal", 1, "一"),
+        ("korean-hanja-informal", 101, "百一"),
+        ("korean-hanja-informal", 1065, "千六十五"),
+        ("cjk-ideographic", -1, "負一"),
+        ("cjk-ideographic", 0, "零"),
+        ("cjk-ideographic", 1, "一"),
+        ("cjk-ideographic", 101, "一百零一"),
+        ("cjk-ideographic", 1010, "一千零一十"),
+        ("cjk-ideographic", 10001, "一萬零一"),
+        ("cjk-ideographic", 11000, "一萬一千"),
+        ("cjk-ideographic", 12345, "一萬二千三百四十五"),
+        ("cjk-ideographic", 100100000, "一億零十萬"),
+        ("cjk-ideographic", 2147483647, "二十一億四千七百四十八萬三千六百四十七"),
+        ("cjk-decimal", -1, "-1"),
+        ("cjk-decimal", 0, "〇"),
+        ("cjk-decimal", 1, "一"),
+        ("cjk-decimal", 101, "一〇一"),
+        ("cjk-decimal", 1065, "一〇六五"),
+        ("cjk-decimal", 12345, "一二三四五"),
+        ("cjk-earthly-branch", 1, "子"),
+        ("cjk-earthly-branch", 13, "一三"),
+        ("cjk-earthly-branch", 101, "一〇一"),
+        ("cjk-earthly-branch", 1065, "一〇六五"),
+        ("cjk-heavenly-stem", 1, "甲"),
+        ("cjk-heavenly-stem", 101, "一〇一"),
+        ("cjk-heavenly-stem", 1065, "一〇六五"),
+        ("hiragana", 1, "あ"),
+        ("hiragana", 13, "す"),
+        ("hiragana", 49, "ああ"),
+        ("hiragana", 101, "いお"),
+        ("hiragana", 1065, "にけ"),
+        ("hiragana-iroha", 1, "い"),
+        ("hiragana-iroha", 13, "わ"),
+        ("hiragana-iroha", 101, "ろと"),
+        ("hiragana-iroha", 1065, "らけ"),
+        ("katakana", 1, "ア"),
+        ("katakana", 13, "ス"),
+        ("katakana", 49, "アア"),
+        ("katakana", 101, "イオ"),
+        ("katakana", 1065, "ニケ"),
+        ("katakana-iroha", 1, "イ"),
+        ("katakana-iroha", 13, "ワ"),
+        ("katakana-iroha", 101, "ロト"),
+        ("katakana-iroha", 1065, "ラケ"),
+        ("hebrew", 1, "א"),
+        ("hebrew", 13, "יג"),
+        ("hebrew", 101, "קא"),
+        ("hebrew", 555, "תקנה"),
+        ("hebrew", 3256, "ג׳רנו"),
+        ("ethiopic-numeric", -1, "-1"),
+        ("ethiopic-numeric", 0, "0"),
+        ("ethiopic-numeric", 1, "፩"),
+        ("ethiopic-numeric", 101, "፻፩"),
+        ("ethiopic-numeric", 1065, "፲፻፷፭"),
+        ("ethiopic-numeric", 1000001, "፻፼፩"),
+        ("ethiopic-numeric", 78010092, "፸፰፻፩፼፺፪"),
+    ];
+        for &(style, value, expected) in CASES {
+            assert_eq!(named(value, style), expected, "{style} {value}");
+        }
+        // Out of the range: `decimal`, or `cjk-decimal` past the earthly branches.
+        assert_eq!(named(-1, "cjk-decimal"), "-1");
+        assert_eq!(named(13, "cjk-earthly-branch"), "\u{4E00}\u{4E09}");
+        assert_eq!(named(11000, "hebrew"), "11000");
+        assert_eq!(named(0, "hiragana"), "0");
+    }
+
+    #[test]
+    fn suffixes() {
+        use super::predef_suffix;
+        assert_eq!(predef_suffix("decimal"), ". ");
+        assert_eq!(predef_suffix("cjk-decimal"), "\u{3001}");
+        assert_eq!(predef_suffix("korean-hangul-formal"), ", ");
+        assert_eq!(predef_suffix("ethiopic-numeric"), "/ ");
+        assert_eq!(predef_suffix("hebrew"), ". ");
+        assert_eq!(predef_suffix("disc"), " ");
+    }
+}
+
+/// The output cap (`MAX_TEXT`): every case below was a page-sized allocation before it (a
+/// 64 KiB symbol at a value of half a million asked for 32 GiB). Each is checked by the text it
+/// makes, which is the style's fallback (`decimal`) where the representation would be too long;
+/// nothing here allocates what the cap refuses.
+#[cfg(test)]
+mod output_cap_tests {
+    use super::{
+        Algo, Def, LOWER_LATIN, MAX_PAD, MAX_REPEAT, MAX_TEXT, ROMAN, additive, alphabetic, cyclic, fixed, numeric,
+        represent, symbolic,
+    };
+
+    fn text(def: &Def, value: i32) -> String {
+        represent(None, def, value, 0)
+    }
+
+    fn symbols(list: &[&str]) -> Vec<String> {
+        list.iter().map(|symbol| symbol.to_string()).collect()
+    }
+
+    fn long(bytes: usize) -> String {
+        "a".repeat(bytes)
+    }
+
+    #[test]
+    fn ordinary_representations_are_unchanged() {
+        assert_eq!(symbolic(1, &["x", "y"]).as_deref(), Some("x"));
+        assert_eq!(symbolic(2, &["x", "y"]).as_deref(), Some("y"));
+        assert_eq!(symbolic(5, &["x", "y"]).as_deref(), Some("xxx"));
+        assert_eq!(additive(1994, &ROMAN).as_deref(), Some("MCMXCIV"));
+        assert_eq!(additive(7, &[(5, "V"), (1, "I")]).as_deref(), Some("VII"));
+        assert_eq!(additive(0, &[(1, "I"), (0, "nil")]).as_deref(), Some("nil"));
+        assert_eq!(numeric(5, &["0", "1"]).as_deref(), Some("101"));
+        assert_eq!(alphabetic(28, &LOWER_LATIN).as_deref(), Some("ab"));
+        assert_eq!(cyclic(4, &["a", "b", "c"]).as_deref(), Some("a"));
+        assert_eq!(fixed(2, 1, &["a", "b", "c"]).as_deref(), Some("b"));
+        let def = Def { pad: Some((3, "*".into())), ..Def::with(Algo::Symbolic(symbols(&["x"]))) };
+        assert_eq!(text(&def, 1), "**x");
+        let def = Def { negative: Some(("(".into(), ")".into())), ..Def::with(Algo::Numeric(symbols(&["0", "1"]))) };
+        assert_eq!(text(&def, -5), "(101)");
+        // The count cap is what it was: an empty symbol has no bytes, so only the count stops it.
+        assert_eq!(symbolic(MAX_REPEAT, &[""]).as_deref(), Some(""));
+        assert_eq!(symbolic(MAX_REPEAT + 1, &[""]), None);
+    }
+
+    #[test]
+    fn symbolic_stops_at_the_byte_cap_not_the_repeat_count() {
+        // As many bytes as the cap allows, and one more.
+        assert_eq!(symbolic(MAX_TEXT as i64, &["a"]).map(|text| text.len()), Some(MAX_TEXT));
+        assert_eq!(symbolic(MAX_TEXT as i64 + 1, &["a"]), None);
+        // The repeat count is far under MAX_REPEAT in each of these.
+        let symbol = long(1000);
+        assert_eq!(symbolic(2000, &[symbol.as_str()]), None);
+        let def = Def::with(Algo::Symbolic(vec![symbol]));
+        assert_eq!(text(&def, 2000), "2000", "the fallback is decimal");
+        let def = Def::with(Algo::Symbolic(vec![long(MAX_TEXT)]));
+        assert_eq!(symbolic(1 << 19, &[long(MAX_TEXT).as_str()]), None);
+        assert_eq!(text(&def, 1 << 19), (1 << 19).to_string());
+        assert_eq!(text(&def, 1).len(), MAX_TEXT, "one copy of a symbol of the cap's size is still its representation");
+        assert_eq!(text(&def, 2), "2");
+        assert_eq!(text(&def, i32::MAX), i32::MAX.to_string());
+    }
+
+    #[test]
+    fn additive_stops_at_the_byte_cap_not_the_repeat_count() {
+        assert_eq!(additive(MAX_TEXT as i64, &[(1, "a")]).map(|text| text.len()), Some(MAX_TEXT));
+        assert_eq!(additive(MAX_TEXT as i64 + 1, &[(1, "a")]), None);
+        let symbol = long(1000);
+        assert_eq!(additive(100_000, &[(1, symbol.as_str())]), None);
+        let def = Def::with(Algo::Additive(vec![(1, symbol)]));
+        assert_eq!(text(&def, 100_000), "100000");
+        // Over several weights, the bytes of all of them count: 200 copies of 400 bytes.
+        let heavy = long(400);
+        let tuples = [(100, heavy.as_str()), (1, "b")];
+        assert_eq!(additive(250, &tuples).map(|text| text.len()), Some(2 * 400 + 50));
+        assert_eq!(additive(20_000, &tuples), None);
+        // A symbol for 0 is one copy, bounded the same way.
+        let zero = long(MAX_TEXT + 1);
+        assert_eq!(additive(0, &[(1, "I"), (0, zero.as_str())]), None);
+    }
+
+    #[test]
+    fn a_pad_symbol_is_counted_in_bytes() {
+        // 4095 copies of a 64 KiB symbol would be 256 MiB.
+        let def = Def { pad: Some((MAX_PAD, long(MAX_TEXT))), ..Def::with(Algo::Cyclic(symbols(&["x"]))) };
+        assert_eq!(text(&def, 1), "1");
+        // A minimum length over MAX_PAD pads to MAX_PAD, as before.
+        let def = Def { pad: Some((usize::MAX, "*".into())), ..Def::with(Algo::Cyclic(symbols(&["x"]))) };
+        let padded = text(&def, 1);
+        assert_eq!((padded.len(), padded.ends_with('x')), (MAX_PAD, true));
+        // The text and the pad together are counted: 100 copies of a 600-byte pad symbol.
+        let def = Def { pad: Some((101, long(600))), ..Def::with(Algo::Cyclic(symbols(&["x"]))) };
+        assert_eq!(text(&def, 1).len(), 100 * 600 + 1);
+        let def = Def { pad: Some((200, long(600))), ..Def::with(Algo::Cyclic(symbols(&["x"]))) };
+        assert_eq!(text(&def, 1), "1");
+    }
+
+    #[test]
+    fn digits_of_long_symbols_are_counted_in_bytes() {
+        // 31 digits of 20,000 bytes would be 620,000 bytes.
+        let digits = [long(20_000), "b".repeat(20_000)];
+        assert_eq!(numeric(i64::from(i32::MAX), &digits), None);
+        assert_eq!(alphabetic(i64::from(i32::MAX), &digits), None);
+        let def = Def::with(Algo::Numeric(digits.to_vec()));
+        assert_eq!(text(&def, i32::MAX), i32::MAX.to_string());
+        let def = Def::with(Algo::Alphabetic(digits.to_vec()));
+        assert_eq!(text(&def, i32::MAX), i32::MAX.to_string());
+        // Three digits are 60,000 bytes: under the cap.
+        assert_eq!(numeric(5, &digits).map(|text| text.len()), Some(3 * 20_000));
+        assert_eq!(text(&Def::with(Algo::Numeric(digits.to_vec())), 5).len(), 3 * 20_000);
+    }
+
+    #[test]
+    fn one_symbol_longer_than_the_cap_has_no_representation() {
+        let big = long(MAX_TEXT + 1);
+        let fits = long(MAX_TEXT);
+        assert_eq!(cyclic(3, &[big.as_str()]), None);
+        assert_eq!(fixed(1, 1, &[big.as_str()]), None);
+        assert_eq!(text(&Def::with(Algo::Cyclic(vec![big.clone()])), 3), "3");
+        assert_eq!(text(&Def::with(Algo::Fixed(1, vec![big])), 1), "1");
+        assert_eq!(text(&Def::with(Algo::Cyclic(vec![fits.clone()])), 3), fits);
+        assert_eq!(text(&Def::with(Algo::Fixed(1, vec![fits.clone()])), 1), fits);
+    }
+
+    #[test]
+    fn a_long_negative_sign_is_counted() {
+        let digits = symbols(&["0", "1"]);
+        let def = Def { negative: Some((long(MAX_TEXT), String::new())), ..Def::with(Algo::Numeric(digits.clone())) };
+        assert_eq!(text(&def, -5), "-5", "the sign and the digits together are over the cap: decimal");
+        assert_eq!(text(&def, 5), "101", "a positive value has no sign");
+        let def = Def { negative: Some((long(MAX_TEXT - 3), String::new())), ..Def::with(Algo::Numeric(digits)) };
+        assert_eq!(text(&def, -5).len(), MAX_TEXT, "exactly the cap is allowed");
+    }
+
+    #[test]
+    fn a_style_that_cannot_make_the_value_ends_in_decimal() {
+        // No symbols: no representation; the fallback is decimal, and past the 16th fallback of a
+        // chain (`represent` is handed the depth it is at) it stops and writes the number. (A cycle
+        // of rules needs a document: see style_scoping_round4.rs in pyro-render.)
+        let empty = Def::with(Algo::Symbolic(Vec::new()));
+        assert_eq!(text(&empty, 7), "7");
+        assert_eq!(represent(None, &empty, 7, 15), "7");
+        assert_eq!(represent(None, &empty, 7, 16), "7");
+        assert_eq!(represent(None, &empty, -7, 255), "-7");
     }
 }

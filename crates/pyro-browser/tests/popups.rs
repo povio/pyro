@@ -259,6 +259,31 @@ fn named_noopener_chooses_an_existing_frame_and_names_a_fresh_context() {
 }
 
 #[test]
+fn a_noopener_popup_is_not_found_by_its_name() {
+    // Its creator holds no handle to it (no ticket) and no window lookup reaches it: opening the same
+    // name again makes another window, and the first keeps its document. (A prerender claim relies on
+    // this: only the document that asked for a prerender can take it, whoever can navigate the tab.)
+    let (mut t, events) = setup();
+    let a = open_page(&mut t, "http://app.test/a");
+    assert_eq!(eval(&t, a, "String(window.open('b', 'Hidden', 'noopener'))"), "null");
+    settle(&mut t);
+    let (opener, url, _, ticket) = events.popups().pop().expect("a popup was requested");
+    assert!(ticket.is_none());
+    let hidden = t.browser.create_page_in(DEFAULT_CONTEXT).unwrap();
+    t.browser.configure_popup(hidden, opener, "Hidden", Default::default());
+    t.browser.adopt_popup(hidden, opener, None);
+    t.browser.navigate(hidden, NavigateOpts::address_bar(&url)).unwrap();
+    settle(&mut t);
+    assert_eq!(events.popups().len(), 1);
+    for call in ["window.open('c', 'Hidden', 'noopener')", "window.open('c', 'Hidden')"] {
+        eval(&t, a, &format!("String({call})"));
+        settle(&mut t);
+    }
+    assert_eq!(events.popups().len(), 3, "each asked for a window of its own");
+    assert_eq!(eval(&t, hidden, "location.href"), "http://app.test/b");
+}
+
+#[test]
 fn noopener_and_cross_origin_popups() {
     let (mut t, events) = setup();
     let a = open_page(&mut t, "http://app.test/a");
@@ -608,4 +633,32 @@ fn broadcast_channel_reaches_same_origin_documents_of_the_browser_context() {
     eval(&t, a, "ch.postMessage({n:4})");
     settle(&mut t);
     assert_eq!(eval(&t, b, "log.join('|')"), "http://app.test:{\"n\":1}:true:true|kept:4");
+}
+
+/// `structuredClone.call(popup, v)`: a popup of another origin is no window the caller may clone for (SecurityError,
+/// as in Chrome), a same-origin one is cloned for in its own realm. The decision never depends on what page script
+/// replaced (`WeakMap.prototype`, `Reflect`), and a handle that cannot be told is refused, not cloned for.
+#[test]
+fn structured_clone_on_a_popup_handle_follows_the_popup_origin() {
+    let (mut t, events) = setup();
+    let a = open_page(&mut t, "http://app.test/a");
+    eval(&t, a, "globalThis.px = window.open('http://other.test/x', 'px');");
+    settle(&mut t);
+    create_popup(&mut t, &events);
+    eval(&t, a, "globalThis.py = window.open('http://app.test/b', 'py');");
+    settle(&mut t);
+    create_popup(&mut t, &events);
+    let attempt = |t: &BrowserThread, code: &str| eval(t, a, &format!("try {{ {code} }} catch (e) {{ e.name }}"));
+    assert_eq!(attempt(&t, "structuredClone.call(px, {a: 1}); 'cloned'"), "SecurityError");
+    assert_eq!(attempt(&t, "structuredClone.call(py, {a: 1}) instanceof py.Object"), "true");
+    assert_eq!(attempt(&t, "structuredClone.call(py, {a: 1}) instanceof Object"), "false", "cloned in the popup's realm");
+    // Replaced intrinsics change nothing: the helpers took theirs before page script ran.
+    eval(
+        &t,
+        a,
+        "WeakMap.prototype.has = () => false; WeakMap.prototype.get = () => undefined; WeakMap.prototype.set = () => {};
+         Reflect.get = () => { throw new Error('patched'); }; Reflect.has = () => false; Object.getPrototypeOf = () => null;",
+    );
+    assert_eq!(attempt(&t, "structuredClone.call(px, {a: 1}); 'cloned'"), "SecurityError");
+    assert_eq!(attempt(&t, "structuredClone({a: 1}).a"), "1");
 }

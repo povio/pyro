@@ -285,6 +285,64 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<pyro_js::Object<'s>> {
         Ok(s.undefined())
     })?;
     out.set_atom("scopeState", scope_state.value())?;
+    // The root of an active view transition (`:active-view-transition`, and the types
+    // `:active-view-transition-type()` matches: `Dom::set_view_transition_active`); no list: no
+    // longer active.
+    let active_state = s.function("activeState", |s, _, args| {
+        let Some(root) = s.unwrap::<crate::node::Node>(args.get(0)) else { return Ok(s.undefined()) };
+        let types = match args.get(1).as_object() {
+            Some(list) => {
+                let len = (list.get("length")?.to_number()? as u32).min(4096);
+                let mut types = Vec::with_capacity(len as usize);
+                for index in 0..len {
+                    let ty = list.get_index(index)?.to_string()?;
+                    // The reserved types never match (css-view-transitions-2 `:active-view-transition-type()`).
+                    if !ty.eq_ignore_ascii_case("none") && !ty.to_ascii_lowercase().starts_with("-ua-") { types.push(ty); }
+                }
+                Some(types)
+            }
+            None => None,
+        };
+        let page = root.page();
+        let mut dom = page.dom.borrow_mut();
+        if dom.node(root.id).ok().is_some_and(|node| node.element().is_some()) {
+            dom.set_view_transition_active(root.id, types);
+        }
+        Ok(s.undefined())
+    })?;
+    out.set_atom("activeState", active_state.value())?;
+    // The CSS animation events of a view-transition pseudo-element's animation (css-animations-2 § 4.2
+    // "animation events"), at the transition's root: `animationstart`, `animationend` or
+    // `animationcancel` with the animation's name, elapsed time (seconds) and pseudo-element
+    // (`::view-transition-group(x)`). The pseudo-elements are no nodes, so the event target is the
+    // originating element, as for a `::before`'s.
+    let animation_event = s.function("animationEvent", |s, _, args| {
+        let Some(root) = s.unwrap::<crate::node::Node>(args.get(0)) else { return Ok(s.undefined()) };
+        let ty = args.get(1).to_string()?;
+        let ty = match ty.as_str() {
+            "animationstart" => "animationstart",
+            "animationend" => "animationend",
+            "animationcancel" => "animationcancel",
+            _ => return Ok(s.undefined()),
+        };
+        let page = root.page();
+        if page.is_disposed() { return Ok(s.undefined()); }
+        let event = crate::event::EventCore::trusted(&page, crate::event::EventInterface::AnimationEvent, ty, true, false);
+        {
+            let mut fields = event.fields.borrow_mut();
+            fields.animation_name = args.get(2).to_string()?;
+            fields.elapsed_time = args.get(3).to_number()?;
+            fields.pseudo_element = args.get(4).to_string()?;
+        }
+        crate::target::fire_at_node(&page, root.id, &event);
+        Ok(s.undefined())
+    })?;
+    out.set_atom("animationEvent", animation_event.value())?;
+    // Whether the transition root's document is hidden (its running transition is then skipped).
+    let hidden = s.function("isHidden", |s, _, args| {
+        Ok(s.boolean(s.unwrap::<crate::node::Node>(args.get(0)).is_some_and(|root| root.page().is_hidden())))
+    })?;
+    out.set_atom("isHidden", hidden.value())?;
     Ok(out)
 }
 

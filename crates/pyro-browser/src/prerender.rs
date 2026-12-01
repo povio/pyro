@@ -132,6 +132,56 @@ impl TabFingerprint {
     }
 }
 
+/// Whether an activation may start the outbound cross-document view transition of the document it
+/// leaves (css-view-transitions-2 "navigate" steps): the prerender's redirect chain is proven to
+/// have stayed at its origin and in the browsing context group (`chain_proven`:
+/// `view_transition_chain_allowed`, which refuses an empty chain, a hop at another origin and a
+/// group switch), and the navigation is a document's own (HTML: not "browser UI"): the address bar,
+/// an automation client's `Page.navigate` and a history traversal start none. The activated
+/// document must also be of the same non-opaque origin and Document-Isolation-Policy
+/// (`lends_old_state`, checked where the state is handed over).
+fn view_transition_capture_allowed(chain_proven: bool, opts: &NavigateOpts) -> bool {
+    chain_proven
+        && opts.cdp_request_id.is_none()
+        && !matches!(opts.reason, NavigationReason::AddressBar | NavigationReason::History)
+}
+
+/// Whether the tab `old` shares its browsing context group with another window: it was opened by
+/// one that kept its opener (`window.open`, a link with a target) or has opened one, or a window
+/// holds a DOM handle to it. A `noopener` popup (it only has a creator on record, no ticket) has
+/// no such relation: nothing holds a WindowProxy into it.
+fn has_related_windows(browser: &Browser, old: &crate::Page) -> bool {
+    old.frames.popup.borrow().is_some()
+        || old.frames.opener.borrow().is_some()
+        || old.popup.is_some()
+        || old.frames.dom_peers.borrow().iter().any(|w| w.strong_count() > 0)
+        // The opener side exactly (what `sever_openees` scans for): a popup that was adopted without
+        // being made ahead has no DOM peer link, but its `opener` names this tab's host.
+        || browser.pages.iter().any(|other| {
+            other.frames.opener.borrow().as_ref().and_then(std::rc::Weak::upgrade).is_some_and(|host| Rc::ptr_eq(&host, &old.frames))
+        })
+}
+
+/// Whether every cookie of the `Cookie` header `before` (the one a navigation to the URL would send
+/// when the prerender's request went out) is still in `after` (when its response arrived): a cookie
+/// that went away or changed in between (a logout, `Clear-Site-Data: "cookies"`) means the page was
+/// made for a session that is no more. Cookies only added are the response's own `Set-Cookie`s
+/// (or another tab's login, which the response header alone cannot tell apart).
+fn cookies_survive(before: &Option<String>, after: &Option<String>) -> bool {
+    let after: HashSet<&str> = after.as_deref().unwrap_or("").split("; ").collect();
+    before.as_deref().unwrap_or("").split("; ").filter(|c| !c.is_empty()).all(|c| after.contains(c))
+}
+
+/// Whether navigation `opts` was started by the document `initiator_document` (`PageDom::id`),
+/// whose origin is now `initiator_origin`: it names both, and they are that document's. A navigation
+/// that names no document or no origin (a frame's `src`, the embedder's, a traversal) was not
+/// started by it.
+fn names_initiator_document(opts: &NavigateOpts, initiator_document: u64, initiator_origin: Option<&str>) -> bool {
+    opts.initiator_origin.is_some()
+        && opts.initiator_document == Some(initiator_document)
+        && opts.initiator_origin.as_deref() == initiator_origin
+}
+
 impl PrerenderTag {
     /// The initiator's origin, serialized.
     pub(crate) fn origin_text(&self) -> String {
@@ -158,6 +208,9 @@ struct Entry {
     initiator: PageId,
     initiator_loader: String,
     initiator_url: Url,
+    /// `PageDom::id` of the initiator's document: the only document whose navigation may claim this
+    /// entry (its origin alone is shared by every document of the site's origin at the same URL).
+    initiator_document: u64,
     /// The prerender's page.
     page: PageId,
     /// The requested URL without fragment.
@@ -179,6 +232,9 @@ struct Entry {
     tab: TabFingerprint,
     /// The COOP of each response of the prerender's redirect chain.
     coop: Vec<crate::loader::CoopResponse>,
+    /// The prerender's page asked to navigate away (or to another origin) and its discard is queued
+    /// (`prerender_discard_later`): the entry may not be claimed in the meantime.
+    doomed: bool,
 }
 
 /// Counters a test can assert (never wall-clock).
@@ -282,6 +338,7 @@ impl Browser {
     fn start_prerender_of(&mut self, page: FrameKey, candidate: &Candidate, tags: Option<String>) {
         let Some(frame) = self.doc(page).map(|d| d.main_frame.clone()) else { return };
         let Some(context) = self.page(page.page).map(|p| p.context) else { return };
+        let Some(initiator_document) = frame.page_dom.as_ref().map(|dom| dom.id()) else { return };
         if self.prefetch_bypassed(page.page) {
             return;
         }
@@ -393,6 +450,7 @@ impl Browser {
             initiator: page.page,
             initiator_loader: loader,
             initiator_url: initiator_url.clone(),
+            initiator_document,
             page: p,
             url: url.clone(),
             nvs: candidate.expects_no_vary_search.as_deref().map(NoVarySearch::parse).unwrap_or_default(),
@@ -403,6 +461,7 @@ impl Browser {
             cookies,
             tab: tab_state.2.clone(),
             coop: Vec::new(),
+            doomed: false,
         });
         let opts = NavigateOpts {
             post: None,
@@ -412,6 +471,9 @@ impl Browser {
             referrer: Some(initiator_url.to_string()),
             referrer_policy: Some(policy),
             initiator_origin: Some(frame.origin.clone()),
+            initiator_document: Some(initiator_document),
+            // (A prerender's URL is a network one.)
+            initiator_csp: None,
         };
         if self.navigate_frame_with_handling(FrameKey::from(p), opts, HistoryHandling::Push).is_err() {
             self.prerender_discard(id);
@@ -449,11 +511,7 @@ impl Browser {
             entry.coop = r.coop.clone();
             // Only what the response's own `Set-Cookie` added is accepted into the baseline: a
             // cookie that went away between the request and the response (a logout) discards.
-            let kept = |before: &Option<String>, after: &Option<String>| {
-                let after: HashSet<&str> = after.as_deref().unwrap_or("").split("; ").collect();
-                before.as_deref().unwrap_or("").split("; ").filter(|c| !c.is_empty()).all(|c| after.contains(c))
-            };
-            if !kept(&entry.cookies, &now) {
+            if !cookies_survive(&entry.cookies, &now) {
                 self.prerender_discard(id);
                 return None;
             }
@@ -585,11 +643,13 @@ impl Browser {
                 p.prerender.is_some() && p.pending_loader().is_none() && !p.nav.is_initial_blank() && p.main_frame.page_dom.is_some() && p.main_frame.url.starts_with("http")
             })
         };
-        // The navigation must come from the initiator's own document (its origin as the navigation
-        // names it): another same-origin document at the same URL, aiming at the tab by name, is not.
+        // The navigation must come from the initiator's own document: its origin as the navigation
+        // names it AND the document itself (`NavigateOpts::initiator_document`). Another same-origin
+        // document at the same URL (a second window of the page, a same-origin opener) aiming at the
+        // tab by name is not the document the prerender was made for; a navigation that does not name
+        // its document (frame loads, the embedder's) claims nothing.
         let from_initiator = |b: &Browser, e: &Entry| {
-            opts.initiator_origin.is_some()
-                && opts.initiator_origin == b.doc(FrameKey::from(e.initiator)).map(|d| d.main_frame.origin.clone())
+            names_initiator_document(opts, e.initiator_document, b.doc(FrameKey::from(e.initiator)).map(|d| d.main_frame.origin.clone()).as_deref())
         };
         let matching = |b: &Browser, e: &Entry| {
             let initiator = b.page(e.initiator).map(|p| p.id);
@@ -599,6 +659,7 @@ impl Browser {
                 && initiator == Some(page.page)
                 && e.initiator_url == source
                 && e.nvs.equivalent(&e.url, &target)
+                && !e.doomed
                 && committed(b, e)
         };
         let at = self
@@ -607,10 +668,24 @@ impl Browser {
             .iter()
             .position(|e| matching(self, e) && e.url == target)
             .or_else(|| self.prerenders.entries.iter().position(|e| matching(self, e)))?;
-        let entry = &self.prerenders.entries[at];
-        let id = entry.id;
+        let id = self.prerenders.entries[at].id;
+        if self.prerender_refused(&self.prerenders.entries[at], page.page, &opts.url, &target) {
+            self.prerender_discard(id);
+            return None;
+        }
+        Some(at)
+    }
+
+    /// Whether prerender `entry` can no longer be activated into tab `tab` by a navigation to
+    /// `opts_url` (`target`: without its fragment): the checks `claim_prerender` makes, and
+    /// `try_activate_prerender` makes again once `pageswap`'s listeners have run (they are page
+    /// script of the document being left: they may set a cookie, open a popup or change what the
+    /// embedder set on the tab, none of which the prerendered document saw).
+    fn prerender_refused(&self, entry: &Entry, tab: PageId, opts_url: &str, target: &Url) -> bool {
+        // Something that acts on the tab's requests turned on.
+        let mut refuse = self.prefetch_bypassed(tab);
         // Clear-Site-Data named the cache for the origin since it started.
-        let mut refuse = self.prefetch_cleared(entry.context, entry.started, &[&entry.url]);
+        refuse = refuse || self.prefetch_cleared(entry.context, entry.started, &[&entry.url]);
         // Cookies changed since the response (a logout or login elsewhere, `Clear-Site-Data:
         // "cookies"`): the prerendered page is not what a navigation would get now.
         refuse = refuse || self.context_net(entry.context).and_then(|net| net.cookie_fingerprint(&entry.url)) != entry.cookies;
@@ -622,18 +697,18 @@ impl Browser {
         // policy on a tab with an opener or popup relation, would leave the other side holding a
         // WindowProxy into a page that asked to be isolated from it: no activation (Chrome
         // refuses across a group switch), the navigation goes on normally.
-        refuse = refuse || self.prerender_coop_conflicts(page.page, entry.page, &entry.coop);
+        refuse = refuse || self.prerender_coop_conflicts(tab, entry.page, &entry.coop);
+        // A window that has auxiliary browsing contexts (an opener, a popup it opened) is never
+        // activated into, COOP or not: Chrome cancels the prerender then (`PrerenderFinalStatus::
+        // kActivatedWithAuxiliaryBrowsingContexts`) and the navigation loads the page afresh.
+        refuse = refuse || self.page(tab).is_some_and(|old| has_related_windows(self, old));
         // A navigation the activating URL's Connection-Allowlist refuses is not activated.
-        if !refuse && entry.url != target {
-            if let (Some(dom), Ok(url)) = (self.doc(FrameKey::from(entry.initiator)).and_then(|d| d.main_frame.page_dom.clone()), Url::parse(&opts.url)) {
+        if !refuse && entry.url != *target {
+            if let (Some(dom), Ok(url)) = (self.doc(FrameKey::from(entry.initiator)).and_then(|d| d.main_frame.page_dom.clone()), Url::parse(opts_url)) {
                 refuse = pyro_webapi::csp::allowlist_guard(&dom, &url).is_some_and(|g| g.blocks_request());
             }
         }
-        if refuse {
-            self.prerender_discard(id);
-            return None;
-        }
-        Some(at)
+        refuse
     }
 
     /// Whether activating page `prerendered` in tab `tab` would be a browsing context group switch
@@ -642,11 +717,7 @@ impl Browser {
         let (Some(old), Some(new)) = (self.page(tab), self.page(prerendered)) else { return true };
         let entered = new.frames.coop.borrow();
         let any_policy = chain.iter().any(|r| r.enforced.value != crate::loader::CoopValue::UnsafeNone) || entered.value != crate::loader::CoopValue::UnsafeNone;
-        let related = old.frames.popup.borrow().is_some()
-            || old.frames.opener.borrow().is_some()
-            || old.popup.is_some()
-            || old.popup_creator.is_some()
-            || old.frames.dom_peers.borrow().iter().any(|w| w.strong_count() > 0);
+        let related = has_related_windows(self, old);
         // (The whole redirect chain, each hop against the one before it, as navigation does.)
         let switch = old.frames.coop_requires_switch(chain, old.frames.coop.borrow().initial_blank);
         // The left document's reporting endpoints would see the group change too.
@@ -691,7 +762,14 @@ impl Browser {
     /// Discards the prerender whose page is `page` in a task of its own: the navigation that
     /// asks for it may have been made by script of that very page, whose realms must not be
     /// disposed under it.
+    ///
+    /// The entry is marked at once: until that task runs a claim could still take the page (a
+    /// committed document with a navigation of its own on the way, or one that asked for another
+    /// origin), and activate a tab onto something that is leaving.
     fn prerender_discard_later(&mut self, page: PageId) {
+        if let Some(entry) = self.prerenders.entries.iter_mut().find(|e| e.page == page) {
+            entry.doomed = true;
+        }
         self.sched.post(pyro_runtime::TaskSource::Navigation, move |b| {
             if let Some(id) = b.prerenders.entries.iter().find(|e| e.page == page).map(|e| e.id) {
                 b.prerender_discard(id);
@@ -722,9 +800,23 @@ impl Browser {
         // navigation an ordinary one.
         let (id, p) = (self.prerenders.entries[at].id, self.prerenders.entries[at].page);
         let origin = self.page(p)?.main_frame.origin.clone();
-        // (A prerender activation hands over no view transition state in this round: no cross-document
-        // transition for it, so the returned state is dropped.)
-        let _ = self.fire_page_swap(page, &opts.url, history, &origin, false, true);
+        // The outbound cross-document view transition of the document being left: the same rules
+        // as an ordinary navigation (`Browser::commit_document`). The prerender's own redirect
+        // chain must be PROVEN to have stayed at the document's origin (an empty chain proves
+        // nothing: it also leaves `pageswap`'s activation null), and a navigation the user agent
+        // started (the address bar, a traversal, an automation client) starts none. No browsing
+        // context group switch can be pending: `claim_prerender` refused one. The isolation
+        // policy of the document being left is taken now, before activation disposes it.
+        let chain = &self.prerenders.entries[at].coop;
+        let group_switch = self.page(page.page).is_some_and(|old| old.frames.coop_requires_switch(chain, old.frames.coop.borrow().initial_blank));
+        let chain_proven = crate::loader::view_transition_chain_allowed(chain, &origin, group_switch);
+        let capture = view_transition_capture_allowed(chain_proven, opts);
+        // `pageswap`'s activation is null for a chain that is not PROVEN to have stayed at the origin
+        // (an empty one included), as `Browser::commit_document` has it.
+        let left_origin = !crate::loader::view_transition_chain_allowed(chain, &origin, false);
+        let tab_isolation = self.doc(page).and_then(|d| d.main_frame.page_dom.as_ref().map(|d| d.document_isolation()));
+        let popups_before = self.doc(page).and_then(|d| d.main_frame.page_dom.as_ref().map(|d| d.kept_opener_popups()));
+        let outbound = self.fire_page_swap(page, &opts.url, history, &origin, left_origin, !capture);
         // (A script a listener removed takes its rule set, and so its prerender, away now.)
         self.drain_dom_resources(page);
         let at = self.prerenders.entries.iter().position(|e| e.id == id);
@@ -736,9 +828,25 @@ impl Browser {
                 return None;
             }
         };
+        // The claim's checks held before `pageswap`'s listeners ran; those are script of the document
+        // being left (it may set a cookie or open a popup), so the entry is judged again: an opener
+        // relation made now must still meet a COOP-isolated prerender with a refusal, and a cookie
+        // changed now still discards.
+        // (A window the listeners opened with `window.open` is counted by the document itself: its
+        // page does not exist yet, the embedder makes it in a task of its own.)
+        let opened_popup = self.doc(page).and_then(|d| d.main_frame.page_dom.as_ref().map(|d| d.kept_opener_popups())) != popups_before;
+        let stale = opened_popup
+            || Url::parse(&opts.url).map(without_fragment).map_or(true, |target| {
+                self.prerender_refused(&self.prerenders.entries[at], page.page, &opts.url, &target)
+            });
+        if stale {
+            self.prerender_discard(id);
+            self.pageswap_fired = Some(page);
+            return None;
+        }
         let entry = self.prerenders.entries.remove(at);
         let page_id = entry.page;
-        match self.activate_prerender(page, entry, opts, history) {
+        match self.activate_prerender(page, entry, opts, history, outbound, tab_isolation) {
             Some(loader) => {
                 self.prerenders.stats.activated += 1;
                 Some(loader)
@@ -754,7 +862,10 @@ impl Browser {
     }
 
     /// HTML "activate" a prerendering navigable: see the module header.
-    fn activate_prerender(&mut self, page: FrameKey, entry: Entry, opts: &NavigateOpts, history: HistoryHandling) -> Option<LoaderId> {
+    fn activate_prerender(
+        &mut self, page: FrameKey, entry: Entry, opts: &NavigateOpts, history: HistoryHandling,
+        outbound: Option<pyro_webapi::lifecycle::Outbound>, tab_isolation: Option<u8>,
+    ) -> Option<LoaderId> {
         let tab = page.page;
         let p = entry.page;
         // The documents the tab shows leave: `pagehide`, `visibilitychange`, `unload`.
@@ -772,8 +883,27 @@ impl Browser {
         self.aliases.extend(sources.into_iter().map(|s| (s, p)));
         crate::report_as(&self.observer, p, reported);
         self.sync_root(p);
-        // Every document of the tree is no longer prerendering: top-level first, as the tree is listed.
         let host = self.page(p)?.frames.clone();
+        // The old state of the outbound view transition goes to the activated document under the
+        // rules of `lends_old_state` (never to an opaque origin, another origin or another
+        // Document-Isolation-Policy: its images are script-readable there). It is handed over before
+        // the document is told it is no longer prerendering: `resume_frames` below asks for the
+        // frame that reveals it (`pagereveal`) only for a document that has one waiting.
+        if let Some(outbound) = outbound {
+            let state = self.page(p)?;
+            let (actual_origin, opaque) = (state.main_frame.origin.clone(), state.main_frame.sandbox.opaque);
+            let top = host.page_dom(FrameKey::from(p));
+            let lends = top.as_ref().is_some_and(|dom| {
+                crate::lends_old_state(&actual_origin, opaque, outbound.origin(), tab_isolation, dom.document_isolation())
+            });
+            if let (true, Some(dom)) = (lends, top) {
+                dom.set_inbound_transition(outbound);
+                if let Some(realm) = state.main_frame.main_realm().cloned() {
+                    crate::window::expire_inbound_transition(&realm, &dom);
+                }
+            }
+        }
+        // Every document of the tree is no longer prerendering: top-level first, as the tree is listed.
         let hidden = self.page(p).is_some_and(|pg| pg.window_hidden);
         for key in host.keys() {
             let Some(dom) = host.page_dom(key) else { continue };
@@ -917,5 +1047,113 @@ mod tests {
         assert_eq!(crate::reported_page(&other, p), p);
         crate::forget_reported_page(&cell, p);
         assert_eq!(crate::reported_page(&cell, p), p);
+    }
+
+    fn hop(origin: &str) -> crate::loader::CoopResponse {
+        crate::loader::CoopResponse { origin: origin.into(), ..Default::default() }
+    }
+
+    fn script_navigation() -> NavigateOpts {
+        NavigateOpts {
+            post: None,
+            url: "http://a.test/next".into(),
+            reason: NavigationReason::Script,
+            cdp_request_id: None,
+            referrer: Some("http://a.test/init".into()),
+            referrer_policy: None,
+            initiator_origin: Some("http://a.test".into()),
+            initiator_document: Some(1),
+            initiator_csp: None,
+        }
+    }
+
+    // The conditions under which an activation does NOT hand the old document's pixels to the
+    // prerendered document (SECURITY REVIEW NOTES of the lane), one test each.
+
+    #[test]
+    fn a_document_started_script_navigation_over_a_proven_chain_may_transition() {
+        let chain = [hop("http://a.test")];
+        assert!(view_transition_capture_allowed(crate::loader::view_transition_chain_allowed(&chain, "http://a.test", false), &script_navigation()));
+    }
+
+    #[test]
+    fn a_redirect_chain_that_left_the_origin_hands_over_nothing() {
+        let chain = [hop("http://a.test"), hop("http://b.test"), hop("http://a.test")];
+        assert!(!view_transition_capture_allowed(crate::loader::view_transition_chain_allowed(&chain, "http://a.test", false), &script_navigation()));
+        // A chain that proves nothing (no hops recorded) counts as crossing.
+        assert!(!view_transition_capture_allowed(crate::loader::view_transition_chain_allowed(&[], "http://a.test", false), &script_navigation()));
+    }
+
+    #[test]
+    fn a_browsing_context_group_switch_hands_over_nothing() {
+        let chain = [hop("http://a.test")];
+        assert!(!view_transition_capture_allowed(crate::loader::view_transition_chain_allowed(&chain, "http://a.test", true), &script_navigation()));
+    }
+
+    #[test]
+    fn a_chain_ending_at_another_origin_hands_over_nothing() {
+        let chain = [hop("http://b.test")];
+        assert!(!view_transition_capture_allowed(crate::loader::view_transition_chain_allowed(&chain, "http://a.test", false), &script_navigation()));
+    }
+
+    #[test]
+    fn a_navigation_the_user_agent_started_hands_over_nothing() {
+        let mut opts = script_navigation();
+        opts.reason = NavigationReason::AddressBar;
+        assert!(!view_transition_capture_allowed(true, &opts));
+        opts.reason = NavigationReason::History;
+        assert!(!view_transition_capture_allowed(true, &opts));
+        let mut opts = script_navigation();
+        opts.cdp_request_id = Some(1);
+        assert!(!view_transition_capture_allowed(true, &opts));
+        // The ones a document starts all may.
+        for reason in [NavigationReason::Anchor, NavigationReason::FormGet, NavigationReason::Script] {
+            opts = script_navigation();
+            opts.reason = reason;
+            assert!(view_transition_capture_allowed(true, &opts));
+        }
+    }
+
+    #[test]
+    fn a_cookie_that_went_away_or_changed_before_the_response_discards() {
+        let h = |s: &str| Some(s.to_string());
+        assert!(cookies_survive(&None, &None));
+        assert!(cookies_survive(&h("a=1; b=2"), &h("a=1; b=2")));
+        // The response's own Set-Cookie adds one.
+        assert!(cookies_survive(&h("a=1"), &h("a=1; b=2")));
+        assert!(cookies_survive(&None, &h("a=1")));
+        // A logout, a cleared jar, a changed value.
+        assert!(!cookies_survive(&h("a=1"), &None));
+        assert!(!cookies_survive(&h("a=1; b=2"), &h("b=2")));
+        assert!(!cookies_survive(&h("a=1"), &h("a=2")));
+    }
+
+    #[test]
+    fn only_the_initiator_document_itself_claims_its_prerender() {
+        let opts = script_navigation();
+        assert!(names_initiator_document(&opts, 1, Some("http://a.test")));
+        // Another document of the same origin (a second window, a same-origin frame).
+        assert!(!names_initiator_document(&opts, 2, Some("http://a.test")));
+        // Another origin.
+        assert!(!names_initiator_document(&opts, 1, Some("http://b.test")));
+        assert!(!names_initiator_document(&opts, 1, None));
+        // A navigation that names no document, or no origin.
+        let mut anonymous = script_navigation();
+        anonymous.initiator_document = None;
+        assert!(!names_initiator_document(&anonymous, 1, Some("http://a.test")));
+        let mut nobody = script_navigation();
+        nobody.initiator_origin = None;
+        assert!(!names_initiator_document(&nobody, 1, None));
+    }
+
+    #[test]
+    fn an_opaque_other_origin_or_other_isolation_document_takes_no_old_state() {
+        // The activated document's side: `lends_old_state` (a sandboxed response's opaque origin, another
+        // origin, another Document-Isolation-Policy).
+        assert!(crate::lends_old_state("http://a.test", false, "http://a.test", Some(0), 0));
+        assert!(!crate::lends_old_state("null", true, "http://a.test", Some(0), 0));
+        assert!(!crate::lends_old_state("http://a.test", true, "http://a.test", Some(0), 0));
+        assert!(!crate::lends_old_state("http://b.test", false, "http://a.test", Some(0), 0));
+        assert!(!crate::lends_old_state("http://a.test", false, "http://a.test", Some(1), 0));
     }
 }

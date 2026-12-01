@@ -3076,8 +3076,11 @@ fn name_in(
     pseudo_content: &PseudoContent,
     chrome: bool,
 ) -> String {
-    // Playwright's `getElementAccessibleName`: these roles prohibit naming.
-    let prohibits = matches!(
+    // Playwright's `getElementAccessibleName`: these roles prohibit naming. Chrome's tree (and
+    // Firefox's and Safari's: custom-elements/ElementInternals-role) still names `definition`
+    // and `term` from `aria-label`.
+    let chrome_names = chrome && matches!(role_of(dom, id).as_deref(), Some("definition" | "term"));
+    let prohibits = !chrome_names && matches!(
         role_of(dom, id).as_deref(),
         Some(
             "caption"

@@ -70,6 +70,8 @@ pub(crate) struct Speculation {
     /// A scanned `<base href>`, resolved: scanned URLs after it resolve
     /// against it.
     base: Option<String>,
+    /// A `<base href>` was scanned (adopted or not): the first one wins, so no later one counts.
+    base_scanned: bool,
     /// The policy of the last scanned `<meta name=referrer>`: the document's, once the
     /// parser reaches it, for the requests after it.
     referrer_policy: Option<pyro_net::ReferrerPolicy>,
@@ -283,12 +285,13 @@ impl Browser {
             if items.is_empty() {
                 return;
             }
-            let (fallback, document_base) = {
+            let (fallback, document_base, document_url) = {
                 let dom = load.dom.borrow();
                 let doc = parser.document();
                 (
                     dom.document_fallback_base_url(doc).unwrap_or_default().to_owned(),
                     dom.document_base_url(doc).unwrap_or_default().to_owned(),
+                    dom.document_url_parsed(doc).ok().flatten().cloned(),
                 )
             };
             // The base URL, parsed once: the document's (its first <base
@@ -298,13 +301,25 @@ impl Browser {
             for item in items {
                 match item {
                     Prescanned::Base { href } => {
-                        // The document's first <base href> wins; one it already has stays.
-                        if spec.base.is_none() && document_base == fallback {
-                            let new_base = url::Url::parse(&fallback)
-                                .ok()
-                                .and_then(|f| f.join(&href).ok())
-                                .filter(|u| !matches!(u.scheme(), "data" | "javascript"));
-                            if let Some(new_base) = new_base {
+                        // The document's first <base href> wins, whether the base-uri check let it
+                        // stand or not (a refused one is in the DOM already and leaves the fallback).
+                        let (document_has_base, document_policies) = if spec.base_scanned || document_base != fallback {
+                            (true, Vec::new())
+                        } else {
+                            let dom = load.dom.borrow();
+                            let doc = parser.document();
+                            (dom.has_base_href(doc), dom.csp_policies(doc).to_vec())
+                        };
+                        if !spec.base_scanned && !document_has_base && document_base == fallback {
+                            spec.base_scanned = true;
+                            let judged = judge_scanned_base(
+                                document_url.as_ref(),
+                                &fallback,
+                                &href,
+                                &document_policies,
+                                &spec.meta_csp,
+                            );
+                            if let ScannedBase::Adopted(new_base) = judged {
                                 spec.base = Some(new_base.to_string());
                                 base = Some(new_base);
                             }
@@ -684,6 +699,54 @@ impl Browser {
     }
 }
 
+/// What the scan makes of a `<base href>` it found.
+#[derive(Debug, PartialEq)]
+enum ScannedBase {
+    /// No URL the document would take (it does not parse, or is `data:` / `javascript:`).
+    Ignored,
+    /// CSP3 6.3.2 "does a base-uri check pass" failed against the document's policies and the
+    /// `<meta>` ones scanned so far: the document ignores this `<base>`, and so does the scan, or
+    /// the speculative requests after it would go where `base-uri` forbids (a credentialed GET
+    /// with the page's relative URL, secrets included).
+    Refused,
+    /// The base URL the requests after it resolve against.
+    Adopted(url::Url),
+}
+
+/// Judges a scanned `<base href=href>` of a document at `document_url` whose fallback base URL is
+/// `fallback`, under its `document_policies` (header and inserted `<meta>`) and the `scanned_meta`
+/// policies the scan has seen ahead of the parser. A report-only policy never refuses.
+fn judge_scanned_base(
+    document_url: Option<&url::Url>,
+    fallback: &str,
+    href: &str,
+    document_policies: &[pyro_dom::CspPolicy],
+    scanned_meta: &[String],
+) -> ScannedBase {
+    use pyro_net::csp::{Disposition, PolicySource};
+    let Some(new_base) = url::Url::parse(fallback)
+        .ok()
+        .and_then(|f| f.join(href).ok())
+        .filter(|u| !matches!(u.scheme(), "data" | "javascript"))
+    else {
+        return ScannedBase::Ignored;
+    };
+    let mut list = pyro_net::csp::PolicyList::new(document_url);
+    for policy in document_policies {
+        let source = if policy.meta { PolicySource::Meta } else { PolicySource::Header };
+        let disposition = if policy.report_only { Disposition::Report } else { Disposition::Enforce };
+        list.add(&policy.text, source, disposition);
+    }
+    for content in scanned_meta {
+        list.add_meta(content);
+    }
+    if list.base_uri_check(&new_base).blocked {
+        ScannedBase::Refused
+    } else {
+        ScannedBase::Adopted(new_base)
+    }
+}
+
 /// Bytes `from..to` of the concatenated chunks.
 fn copy_range(chunks: &[&str], from: usize, to: usize) -> String {
     let mut out = String::with_capacity(to.saturating_sub(from));
@@ -704,4 +767,58 @@ fn copy_range(chunks: &[&str], from: usize, to: usize) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pyro_dom::CspPolicy;
+
+    fn header(text: &str) -> CspPolicy {
+        CspPolicy { text: text.into(), report_only: false, meta: false }
+    }
+
+    fn judge(policies: &[CspPolicy], meta: &[&str], href: &str) -> ScannedBase {
+        let page = url::Url::parse("https://a.test/dir/page.html").unwrap();
+        let meta: Vec<String> = meta.iter().map(|m| (*m).to_owned()).collect();
+        judge_scanned_base(Some(&page), "https://a.test/dir/page.html", href, policies, &meta)
+    }
+
+    #[test]
+    fn a_scanned_base_is_adopted_without_a_base_uri_policy() {
+        let adopted = judge(&[header("img-src *")], &[], "//b.test/x/");
+        assert_eq!(adopted, ScannedBase::Adopted(url::Url::parse("https://b.test/x/").unwrap()));
+        assert_eq!(judge(&[], &[], "sub/"), ScannedBase::Adopted(url::Url::parse("https://a.test/dir/sub/").unwrap()));
+    }
+
+    #[test]
+    fn a_scanned_base_that_base_uri_refuses_is_not_adopted() {
+        // Header policy: the foreign base is refused, a same-origin one stands.
+        assert_eq!(judge(&[header("base-uri 'self'")], &[], "//b.test/"), ScannedBase::Refused);
+        assert!(matches!(judge(&[header("base-uri 'self'")], &[], "/ok/"), ScannedBase::Adopted(_)));
+        // A `<meta>` the scan found ahead of the parser counts, as the document's inserted one.
+        assert_eq!(judge(&[], &["base-uri 'none'"], "ok/"), ScannedBase::Refused);
+        let inserted = CspPolicy { text: "base-uri 'none'".into(), report_only: false, meta: true };
+        assert_eq!(judge(&[inserted], &[], "ok/"), ScannedBase::Refused);
+        // Report-only reports (at the element) and lets it stand.
+        let report_only = CspPolicy { text: "base-uri 'none'".into(), report_only: true, meta: false };
+        assert!(matches!(judge(&[report_only], &[], "ok/"), ScannedBase::Adopted(_)));
+    }
+
+    #[test]
+    fn a_refused_scanned_base_leaves_later_urls_on_the_document() {
+        // What `speculate_ahead` does with the verdict: only an adopted base changes the base
+        // URL the scanned `<img src=px?token>` resolves against.
+        let mut base = url::Url::parse("https://a.test/dir/page.html").unwrap();
+        if let ScannedBase::Adopted(new_base) = judge(&[header("base-uri 'self'")], &[], "//evil.test/") {
+            base = new_base;
+        }
+        assert_eq!(base.join("px?token=SECRET").unwrap().as_str(), "https://a.test/dir/px?token=SECRET");
+    }
+
+    #[test]
+    fn data_and_unparsable_bases_are_ignored() {
+        assert_eq!(judge(&[], &[], "data:text/html,x"), ScannedBase::Ignored);
+        assert_eq!(judge(&[], &[], "javascript:void(0)"), ScannedBase::Ignored);
+    }
 }

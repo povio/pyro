@@ -371,6 +371,18 @@ fn parse_style_rule(
         Token::Function(_) | Token::ParenthesisBlock | Token::SquareBracketBlock => skip_block(p),
         _ => {}
     }
+    // csswg-drafts#9336: a top-level rule whose prelude opens like a custom property declaration
+    // (`--x:hover { }`) is dropped, not read as a rule for an element named `--x` (a nested one is a
+    // declaration first, handled by `parse_list`).
+    if relative == ParseRelative::No && matches!(first, Token::Ident(name) if name.starts_with("--")) {
+        let state = p.state();
+        let declaration_like = p.expect_colon().is_ok();
+        p.reset(&state);
+        if declaration_like {
+            let _ = parse_prelude_and_block(p, start, raw_block);
+            return None;
+        }
+    }
     let (prelude, block) = parse_prelude_and_block(p, start, raw_block);
     let selector = normalize_relative_selector(&prelude, namespaces, relative)?;
     let mut block = block?;

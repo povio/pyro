@@ -69,6 +69,32 @@ pub(crate) fn matches(dom: &Dom, el: u32, list: &List) -> bool {
     with_cx(dom, el, |cx| dom_apis::element_matches(&SNode::with_cx(cx, el), list, cx.quirks))
 }
 
+/// Whether `el` matches `list` as a rule of the shadow tree whose host is `host` does: `:host`
+/// and `:host-context()` match `host` (CSS Scoping § 3.1; `matches` sets the host only for the
+/// elements inside a shadow tree, which `:host` never matches).
+pub(crate) fn matches_in_host(dom: &Dom, el: u32, list: &List, host: u32) -> bool {
+    use selectors::matching::{
+        self, MatchingContext, MatchingForInvalidation, MatchingMode, NeedsSelectorFlags, SelectorCaches,
+    };
+    with_cx(dom, el, |cx| {
+        let node = SNode::with_cx(cx, el);
+        let mut caches = SelectorCaches::default();
+        let mut context = MatchingContext::new(
+            MatchingMode::Normal,
+            None,
+            &mut caches,
+            cx.quirks,
+            NeedsSelectorFlags::No,
+            MatchingForInvalidation::No,
+        );
+        context.scope_element = Some(selectors::Element::opaque(&node));
+        context.current_host = Some(selectors::Element::opaque(&SNode::with_cx(cx, host)));
+        // The host seen from its shadow tree's rules is featureless: only `:host…` matches it.
+        context.featureless = el == host;
+        matching::matches_selector_list(list, node, &mut context)
+    })
+}
+
 /// `Element.closest`.
 pub(crate) fn closest(dom: &Dom, el: u32, list: &List) -> Option<u32> {
     with_cx(dom, el, |cx| {

@@ -5354,3 +5354,87 @@ fn only_a_scroll_containers_in_flow_bounds_take_boxes_empty_in_one_axis() {
          r:100x350 s:100x350 t:100x350 v:100x350 w:100x350 x:100x350 a2:100x400 d2:100x350 u:100x400 b2:100x400 c2:100x400 n:100x400 o:100x450 q:100x350 p2:100x356"
     );
 }
+
+/// `field-sizing: content` makes a list box as tall as its options, but a `multiple` select of
+/// `size=1` stays the single row Chromium renders it as (WPT the-select-element
+/// `select-multiple-size-1`, a mismatch reftest against `size=4`; widgets `field-sizing-select`).
+#[test]
+fn field_sizing_content_list_box_follows_its_options_except_size_one() {
+    let p = page(
+        r#"<!doctype html><style>select { font: 16px/20px monospace; padding: 0; border: 0 }
+        .c { field-sizing: content }</style>
+        <select id=plain1 multiple size=1><option>one<option>two<option>three</select>
+        <select id=content1 class=c multiple size=1><option>one<option>two<option>three</select>
+        <select id=plain4 multiple size=4><option>one<option>two<option>three</select>
+        <select id=content4 class=c multiple size=4><option>one<option>two<option>three</select>"#,
+    );
+    let height = |id: &str| p.metrics(id)[3];
+    assert_eq!(height("content1"), height("plain1"), "multiple size=1 keeps its one row");
+    assert!(height("content4") < height("plain4"), "three options are shorter than the four rows `size` asks for");
+    assert!(height("content4") > height("content1"), "and taller than one row");
+}
+
+/// `display: inherit` on a child of a select that is not a base-appearance one computes to
+/// `contents` (Chromium; WPT the-select-element `select-option-display-inherit.tentative`); an
+/// explicit `inline-block` stays.
+#[test]
+fn option_display_inherit_under_a_select_computes_contents() {
+    let p = page(
+        r#"<!doctype html><select id=s><option id=a style="display:inherit">a<option id=b style="display:inline-block">b
+        <option id=c>c</select>
+        <select id=m multiple><option id=d style="display:inherit">d</select>
+        <div id=outer style="display:flex"><span id=inner style="display:inherit">x</span></div>"#,
+    );
+    let display = |id: &str| p.layout.style().computed_value(&p.dom, p.id(id), "display").unwrap_or_default();
+    assert_eq!(display("a"), "contents");
+    assert_eq!(display("b"), "inline-block");
+    assert_eq!(display("c"), "block");
+    assert_eq!(display("d"), "contents");
+    assert_eq!(display("inner"), "flex", "outside a select `inherit` is the parent's display");
+}
+
+/// HTML § 15.4.3: `align` on embedded content and images maps `left`/`right` to `float` and
+/// `texttop` to `vertical-align: text-top`; `middle`/`center` to Blink's `-webkit-baseline-middle`;
+/// `baseline`/`bottom` are the initial value. Non-replaced elements take none of it.
+#[test]
+fn align_attribute_on_replaced_elements_maps_float_and_vertical_align() {
+    let mut p = page(r#"<!doctype html><img id=i width=10 height=10><span id=s>x</span>"#);
+    let (i, s) = (p.id("i"), p.id("s"));
+    for (value, property, expected) in [
+        ("left", "float", "left"),
+        ("right", "float", "right"),
+        ("texttop", "vertical-align", "text-top"),
+        ("middle", "vertical-align", "-webkit-baseline-middle"),
+        ("center", "vertical-align", "-webkit-baseline-middle"),
+        ("baseline", "vertical-align", "baseline"),
+        ("bottom", "vertical-align", "baseline"),
+        ("top", "vertical-align", "top"),
+        ("absmiddle", "vertical-align", "middle"),
+    ] {
+        p.dom.set_attribute(i, "align", value).unwrap();
+        p.dom.set_attribute(s, "align", value).unwrap();
+        assert_eq!(p.layout.style().computed_value(&p.dom, i, property).as_deref(), Some(expected), "align={value} on img");
+        let initial = if property == "float" { "none" } else { "baseline" };
+        assert_eq!(p.layout.style().computed_value(&p.dom, s, property).as_deref(), Some(initial), "align={value} on a span");
+    }
+}
+
+/// A textarea's shown placeholder is its content: a nowrap or tall one is scrollable overflow, an
+/// empty value is one line tall at least, and an `<input>`'s placeholder is no overflow (WPT
+/// widgets `placeholder-scroll`, replaced-elements `textarea-placeholder-scroll`,
+/// `textarea-scrollheight-empty`).
+#[test]
+fn textarea_placeholder_and_empty_value_scroll_extents() {
+    let p = page(
+        r#"<!doctype html><style>#i::placeholder, #t::placeholder { white-space: nowrap }</style>
+        <input id=i placeholder="something very very very very long">
+        <textarea id=t placeholder="something very very very very long"></textarea>
+        <textarea id=tall rows=2 placeholder="1&#10;2&#10;3&#10;4&#10;5&#10;6&#10;7&#10;8&#10;9&#10;10"></textarea>
+        <textarea id=a style="height: 1px"></textarea><textarea id=b rows=1></textarea>"#,
+    );
+    let l = &p.layout;
+    assert_eq!(l.scroll_width(&p.dom, p.id("i")), l.client_width(&p.dom, p.id("i")), "no overflow on an input");
+    assert!(l.scroll_width(&p.dom, p.id("t")) > l.client_width(&p.dom, p.id("t")), "nowrap placeholder");
+    assert!(l.scroll_height(&p.dom, p.id("tall")) > l.client_height(&p.dom, p.id("tall")), "ten placeholder lines in two rows");
+    assert_eq!(l.scroll_height(&p.dom, p.id("a")), l.scroll_height(&p.dom, p.id("b")), "an empty value is one line");
+}

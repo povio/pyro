@@ -191,7 +191,7 @@ fn node_list_item_child(
                 None
             }
         },
-        Some(style) => marker_content(style, number),
+        Some(style) => marker_content(doc, child_id, style, number),
         None => None,
     };
     let from_content = content.is_some();
@@ -487,8 +487,14 @@ pub(super) fn marker_reads_counters(style: &style::servo_arc::Arc<style::propert
 /// for `normal` (the marker of `list-style`), empty for `none`, else its strings, the item's
 /// number for `counter(list-item)` and the quotes of the style's `quotes`. Other counters and
 /// images are not supported: with one, the marker stays that of `list-style`.
-fn marker_content(style: &style::servo_arc::Arc<style::properties::ComputedValues>, number: i32) -> Option<String> {
+fn marker_content(
+    doc: &BaseDocument,
+    item: NodeId,
+    style: &style::servo_arc::Arc<style::properties::ComputedValues>,
+    number: i32,
+) -> Option<String> {
     use style::values::generics::counters::{Content, ContentItem};
+    let lookup = super::counters::Lookup::new(doc, item);
     match &style.get_counters().content {
         Content::Normal => None,
         Content::None => Some(String::new()),
@@ -499,7 +505,7 @@ fn marker_content(style: &style::servo_arc::Arc<style::properties::ComputedValue
                 match item {
                     ContentItem::String(string) => text.push_str(string),
                     ContentItem::Counter(name, counter_style) if &*name.0 == "list-item" => {
-                        text.push_str(&super::counters::format(number, counter_style));
+                        text.push_str(&super::counters::format_in(Some(&lookup), number, counter_style));
                     }
                     ContentItem::OpenQuote => {
                         if let Some((open, _)) = super::counters::quote(style, depth, None) {
@@ -563,91 +569,17 @@ fn marker_style_node(
     Some(node_id)
 }
 
-/// pyro: the marker of an item whose `list-style-type` names an `@counter-style` rule that extends
-/// another style (`system: extends <name>`): the item's number in the extended style, with the
-/// rule's `prefix` and `suffix` (the extended style's when it gives none). It is text in the
-/// item's font, also for an extended `disc` (CSS Counter Styles 3: only the predefined bullets
-/// may be drawn otherwise). Rules of the other systems format the number with their own symbols.
+/// pyro: the marker of an item whose `list-style-type` names an `@counter-style` rule: the item's
+/// number in that style (`layout::counters::Lookup`: the rule's system, `range`, `negative`,
+/// `pad` and `fallback`, the extended style's for what it leaves out), with the rule's `prefix`
+/// and `suffix` (CSS Counter Styles 3 § 3.1). It is text in the item's font, also for an extended
+/// `disc` (only the predefined bullets may be drawn otherwise). Overriding a predefined name
+/// (`@counter-style lower-roman { ... }`) is allowed.
 fn custom_counter_marker(doc: &BaseDocument, item: NodeId, list_style_type: &ListStyleType, number: i32) -> Option<Marker> {
-    use style::counter_style::{Symbol, System};
     let CounterStyle::Name(name) = &list_style_type.0 else {
         return None;
     };
-    // The styles a rule cannot redefine.
-    if matches!(
-        &*name.0,
-        "decimal" | "disc" | "circle" | "square" | "disclosure-open" | "disclosure-closed" | "none"
-    ) {
-        return None;
-    }
-    // pyro: the item's shadow trees first, inside out (tree-scoped names, CSS Scoping 1 §3.5;
-    // WPT css-shadow scoped-reference-animation-002), then the document's origins.
-    let scoped = || {
-        let mut host = doc.nodes.get(item)?.containing_shadow_host_id();
-        while let Some(id) = host {
-            let node = &doc.nodes[id];
-            if let Some(rule) = node.shadow_cascade_data().and_then(|data| data.counter_style(&name.0)) {
-                return Some(rule.clone());
-            }
-            host = node.containing_shadow_host_id();
-        }
-        None
-    };
-    let rule = scoped().or_else(|| {
-        doc.stylist
-            .iter_extra_data_origins_rev()
-            .find_map(|(data, _)| data.counter_styles.get(&name.0).cloned())
-    })?;
-    let guard = doc.guard.read();
-    let rule = rule.read_with(&guard);
-    let symbol = |symbol: &Symbol| match symbol {
-        Symbol::String(text) => text.to_string(),
-        Symbol::Ident(ident) => ident.0.to_string(),
-        Symbol::Image(_) => "\u{fffc}".to_string(),
-    };
-    let descriptors = rule.descriptors();
-    let System::Extends(base) = rule.resolved_system() else {
-        // pyro: the other systems format with the rule's own symbols (CSS Counter Styles 3 §3.1);
-        // a value out of their range takes `decimal` (the default `fallback`). Overriding a
-        // predefined name (`@counter-style lower-roman { ... }`) is allowed.
-        use super::counters::{additive, alphabetic, cyclic, fixed, numeric, symbolic};
-        let symbols: Vec<String> = descriptors.symbols.as_ref().map_or(Vec::new(), |s| s.0.iter().map(symbol).collect());
-        let symbols: Vec<&str> = symbols.iter().map(String::as_str).collect();
-        let text = match rule.resolved_system() {
-            System::Cyclic => cyclic(number, &symbols),
-            System::Numeric => numeric(number, &symbols),
-            System::Alphabetic => alphabetic(number, &symbols),
-            System::Symbolic => symbolic(number, &symbols),
-            System::Fixed { first_symbol_value } => {
-                let first = first_symbol_value.as_ref().and_then(|v| v.resolve()).unwrap_or(1);
-                fixed(number.saturating_sub(first - 1), &symbols)
-            }
-            System::Additive => {
-                let tuples: Vec<(u32, String)> = descriptors.additive_symbols.as_ref().map_or(Vec::new(), |list| {
-                    list.0
-                        .iter()
-                        .filter_map(|t| Some((u32::try_from(t.weight.resolve()?).ok()?, symbol(&t.symbol))))
-                        .collect()
-                });
-                let tuples: Vec<(u32, &str)> = tuples.iter().map(|(w, s)| (*w, s.as_str())).collect();
-                additive(number, &tuples)
-            }
-            System::Extends(_) => None,
-        };
-        let text = text.unwrap_or_else(|| number.to_string());
-        let prefix = descriptors.prefix.as_ref().map(symbol).unwrap_or_default();
-        let suffix = descriptors.suffix.as_ref().map(symbol).unwrap_or_else(|| ". ".into());
-        return Some(Marker::String(format!("{prefix}{text}{suffix}")));
-    };
-    let bullet = matches!(&*base.0, "disc" | "circle" | "square" | "disclosure-open" | "disclosure-closed");
-    let prefix = descriptors.prefix.as_ref().map(symbol).unwrap_or_default();
-    let suffix = descriptors
-        .suffix
-        .as_ref()
-        .map(symbol)
-        .unwrap_or_else(|| if bullet { " ".into() } else { ". ".into() });
-    let text = super::counters::format(number, &CounterStyle::Name(base.clone()));
-    Some(Marker::String(format!("{prefix}{text}{suffix}")))
+    super::counters::Lookup::new(doc, item).marker(&name.0, number).map(Marker::String)
 }
 
 // Determine the marker to render for a given list style type
@@ -702,30 +634,18 @@ fn marker_for_style(list_style_type: &ListStyleType, number: i32) -> Option<Mark
             "disclosure-closed" => Marker::Char('▸'),
             // pyro: the other predefined styles (`armenian`, `georgian`, `lower-greek`, ...) as
             // `counter()` formats them, with their `. ` suffix; an unknown name is `decimal`.
+            // pyro: and the suffix of the style (`、` after a CJK numeral).
             _ => Marker::String(format!(
-                "{}. ",
-                super::counters::format(number, &list_style_type.0)
+                "{}{}",
+                super::counters::format(number, &list_style_type.0),
+                super::counters::predef_suffix(&name.0)
             )),
         },
         CounterStyle::String(atom_string) => Marker::String(atom_string.as_ref().to_string()),
-        CounterStyle::Symbols { symbols, .. } => {
-            // Use symbols from counter-style definition
-            let syms = &symbols.0;
-            let len = syms.len();
-            if len == 0 {
-                Marker::Char('•')
-            } else {
-                // Cycle through symbols based on index: 1st, 2nd, 1st, 2nd, etc.
-                let idx = if len > 1 { (number - 1).rem_euclid(len as i32) as usize } else { 0 };
-                // Symbol is String or Ident variant, extract the string value
-                let sym = &syms[idx];
-                let marker_str = match sym {
-                    style::counter_style::Symbol::String(s) => s.to_string(),
-                    style::counter_style::Symbol::Ident(id) => id.0.to_string(),
-                    style::counter_style::Symbol::Image(_) => "\u{fffc}".to_string(),
-                };
-                Marker::String(marker_str)
-            }
+        // pyro: `symbols()` is an anonymous style with the default suffix of a space (CSS Counter
+        // Styles 3 § 3.5); a value its system cannot write is `decimal`.
+        CounterStyle::Symbols { .. } => {
+            Marker::String(format!("{} ", super::counters::format(number, &list_style_type.0)))
         }
     })
 }

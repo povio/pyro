@@ -504,6 +504,12 @@ pub struct BaseDocument {
     /// id: `@font-palette-values` rules name the fonts they apply to by family
     /// (`BaseDocument::font_face_families`).
     pub(crate) font_face_families: HashMap<u64, Vec<String>>,
+    /// pyro: whether a font (its family list, size and weight) has every glyph one em wide, as this
+    /// document's fonts shaped it (the default width of a text field, `square_input_font`): a
+    /// handful of entries, emptied when a font is registered (a family name then means another
+    /// font) and when it grows. The document's own, never shared: another document's font of the
+    /// same name is another font.
+    pub(crate) square_fonts: HashMap<(String, u32, u32), bool>,
 
     /// The real (non-anonymous) node which is currently hovered (if any).
     /// This is never a layout-generated (anonymous) node, so it remains valid
@@ -680,6 +686,8 @@ pub struct BaseDocument {
     /// the size and the parse.
     #[cfg(feature = "svg")]
     pub(crate) viewport_svgs: RefCell<HashMap<NodeId, ((u32, u32), Option<Arc<crate::node::SvgImageData>>)>>,
+    /// pyro (SECURITY): the same for [`BaseDocument::inline_svg_unfiltered`].
+    pub(crate) unfiltered_svgs: RefCell<HashMap<NodeId, ((u32, u32), Option<Arc<crate::node::SvgImageData>>)>>,
     pub(crate) has_svg_image_documents: bool,
     /// A resolve ran since the paint tree was last built: `ensure_paint_tree`
     /// rebuilds the nodes flagged `PAINT_TREE_DIRTY` before the next paint or
@@ -772,6 +780,10 @@ pub struct BaseDocument {
     /// pyro: the elements with scroll pseudo-element boxes (`ElementData::scroll`).
     pub(crate) scroll_pseudo_owners: std::collections::HashSet<NodeId>,
     pub(crate) transition_trees: Option<Box<style::FxHashMap<NodeId, crate::view_transition::Tree>>>,
+    /// pyro: the group styles (`backdrop-filter`, `mix-blend-mode`, ...) of the elements captured in a
+    /// transition's old state, by transition root and participant name, for a group whose element is
+    /// not in the new state (`view_transition::set_transition_old_styles`).
+    pub(crate) transition_group_styles: Option<Box<style::FxHashMap<(NodeId, String), String>>>,
     pub transition_paint: Option<Box<crate::view_transition::PaintState>>,
     /// pyro: each element with `scroll-target-group: auto` and the links in its group.
     pub(crate) scroll_target_groups: Vec<(NodeId, Vec<NodeId>)>,
@@ -990,6 +1002,7 @@ impl BaseDocument {
         // `quirks-mode-stylesheet-dynamic-add-001`).
         let stylist = Stylist::new(device, if nodes.quirks_mode { QuirksMode::Quirks } else { QuirksMode::NoQuirks });
         nodes.base_url = without_fragment(base_url.as_str()).to_owned();
+        nodes.inline_url_data = Some(base_url.inline_url_data().clone());
 
         let net_provider = config
             .net_provider
@@ -1054,6 +1067,7 @@ impl BaseDocument {
             highlight_style_cache: RefCell::new(HashMap::new()),
             font_ctx,
             font_face_families: HashMap::new(),
+            square_fonts: HashMap::new(),
             #[cfg(feature = "parallel-construct")]
             thread_font_contexts: ThreadLocal::new(),
             layout_ctx: {
@@ -1112,6 +1126,7 @@ impl BaseDocument {
             svg_image_documents: HashMap::new(),
             #[cfg(feature = "svg")]
             viewport_svgs: RefCell::new(HashMap::new()),
+            unfiltered_svgs: RefCell::new(HashMap::new()),
             has_svg_image_documents: false,
             paint_tree_dirty: true,
             hit_overflow_dirty: true,
@@ -1153,6 +1168,7 @@ impl BaseDocument {
             scroll_marker_groups: false,
             scroll_pseudo_owners: Default::default(),
             transition_trees: None,
+            transition_group_styles: None,
             transition_paint: None,
             scroll_target_groups: Vec::new(),
             scroll_targets: Default::default(),
@@ -1278,6 +1294,7 @@ impl BaseDocument {
         self.stylist.device_mut().set_document_url(self.fragment_document.as_ref().unwrap_or(&self.url).inline_url_data().clone());
         crate::net::adopt_inline(&self.inline_urls, self.url.inline_url_data());
         self.nodes.base_url = without_fragment(self.url.as_str()).to_owned();
+        self.nodes.inline_url_data = Some(self.url.inline_url_data().clone());
     }
 
     /// The base url used for resolving linked resources (stylesheets, images, fonts, etc)
@@ -2390,7 +2407,7 @@ impl BaseDocument {
                 }
             }
             if let Some((url, _)) = &element.content_image {
-                out.push((url.clone(), Default::default()));
+                out.push((url.clone(), element.content_image_options.clone()));
             }
             for slot in element
                 .background_images
@@ -2451,6 +2468,16 @@ impl BaseDocument {
             options.client = self.request_client();
         }
         options
+    }
+
+    /// pyro: where this document's `@font-face` rules were written, for their requests
+    /// (`net::FontOrigin`).
+    pub(crate) fn font_origin(&self) -> crate::net::FontOrigin {
+        crate::net::FontOrigin {
+            inline: Some(self.inline_urls.clone()),
+            policies: self.sheet_policies.clone(),
+            client: self.request_client(),
+        }
     }
 
     /// pyro: the client this document's requests with other than the defaults name: its frame's
@@ -2589,6 +2616,7 @@ impl BaseDocument {
             self.stylesheet_generation += 1;
         }
         self.remove_shadow_stylesheet(node_id);
+        let font_origin = self.font_origin();
         if let Some(host) = host {
             crate::net::fetch_font_face(
                 self.tx.clone(),
@@ -2601,6 +2629,7 @@ impl BaseDocument {
                 self.abort_signal.as_ref(),
                 Some(self.stylist.device()),
                 Some(&mut self.pending_fonts),
+                &font_origin,
             );
             let element = &mut self.nodes[node_id].element_data_mut().unwrap();
             element.special_data = SpecialElementData::Stylesheet(stylesheet.clone());
@@ -2626,6 +2655,7 @@ impl BaseDocument {
             self.abort_signal.as_ref(),
             Some(self.stylist.device()),
             Some(&mut self.pending_fonts),
+            &font_origin,
         );
 
         // Store data on element
@@ -2896,13 +2926,9 @@ impl BaseDocument {
                 if self.style_change_index.contains_key(&(id, 0)) {
                     continue;
                 }
-                let Some(after) = self.nodes.get(id).and_then(|node| node.primary_styles().map(|s| (*s).clone())) else { continue };
-                if let Some(before) = self.starting_style(id) {
-                    note_style_changes(
-                        &mut self.style_changes,
-                        &mut self.style_change_index,
-                        vec![StyleChange { node: id, pseudo: 0, before, after }],
-                    );
+                let changes = self.starting_style_changes(id);
+                if !changes.is_empty() {
+                    note_style_changes(&mut self.style_changes, &mut self.style_change_index, changes);
                 }
             }
         }
@@ -2970,7 +2996,8 @@ impl BaseDocument {
     pub fn show_image_alt_text(&mut self, node_id: NodeId) {
         let Some(node) = self.nodes.get(node_id) else { return };
         let Some(element) = node.element_data() else { return };
-        if element.name.local != local_name!("img") || element.image_broken {
+        // (An image button, `<input type=image>`, shows its `alt` the same way: HTML rendering "image button".)
+        if (element.name.local != local_name!("img") && !crate::layout::replaced::is_image_input(element)) || element.image_broken {
             return;
         }
         let Some(alt) = element.attr(local_name!("alt")).filter(|alt| !alt.is_empty()).map(str::to_owned) else {
@@ -3232,6 +3259,8 @@ impl BaseDocument {
                 global_font_ctx
                     .collection
                     .register_fonts(font.clone(), Some(info_override));
+                // pyro: a family name may now mean this font: what was shaped before is forgotten.
+                self.square_fonts.clear();
                 if let Some(family) = &overrides.family_name {
                     let families = self.font_face_families.entry(font.id()).or_default();
                     if !families.contains(family) {
@@ -3350,7 +3379,12 @@ impl BaseDocument {
                         continue;
                     }
                     // pyro: the image of its `content: url()` stands for its own (`src`, `poster`).
-                    if element.content_image.as_ref().is_some_and(|(content, _)| content != url) {
+                    // (`url` is the request's key: its URL when asked for with the defaults.)
+                    if element
+                        .content_image
+                        .as_ref()
+                        .is_some_and(|(content, _)| element.content_image_options.cache_key(content) != url)
+                    {
                         continue;
                     }
                     // pyro: an `<object>` shows only some images (`replaced::object_shows_image`).
@@ -4232,8 +4266,15 @@ impl BaseDocument {
 
     pub fn set_viewport(&mut self, viewport: Viewport) {
         let changes = DeviceChanges::from_viewports(&self.viewport, &viewport);
+        // pyro: sampled animations hold their keyframes resolved against the viewport (`vw`, `vh`):
+        // a finished one that fills forwards stays at its end value, which a new size moves (CSS
+        // Animations 1 § fill; WPT css-animations/responsive `fill-forwards-viewport-units`).
+        let resized = self.viewport.window_size != viewport.window_size || self.viewport.zoom() != viewport.zoom();
         self.viewport = viewport;
         self.queue_device_changes(changes);
+        if resized {
+            self.sampled_animations.invalidate_bases();
+        }
     }
 
     /// pyro: an inline `<svg>` whose source depends on its laid-out size (`SvgImageData::viewport_dependent`),
@@ -4257,6 +4298,42 @@ impl BaseDocument {
             Arc::new(svg)
         });
         self.viewport_svgs.borrow_mut().insert(node_id, (key, svg.clone()));
+        svg
+    }
+
+    /// pyro (SECURITY): the `<foreignObject>`s of the inline `<svg>` `svg` (box construction's list).
+    pub fn svg_foreign_object_nodes(&self, svg: NodeId) -> &[NodeId] {
+        self.svg_foreign_objects.get(&svg).map_or(&[], |objects| &objects[..])
+    }
+
+    /// pyro (SECURITY): the inline `<svg>` `node_id` serialized for a content box of `width` x
+    /// `height` CSS px with NO SVG `filter` below its root (attribute, style or `<style>` rule), for
+    /// an `<svg>` with a `<foreignObject>` holding a frame the embedder may not read (blitz-paint
+    /// `filters::svg_holds_unreadable_frame`). Kept until the `<svg>` is built again (as
+    /// [`Self::inline_svg_at_viewport`]'s); whether to use it is asked at each paint. `None` when the
+    /// source does not parse.
+    #[cfg(feature = "svg")]
+    pub fn inline_svg_unfiltered(&self, node_id: NodeId, width: f32, height: f32) -> Option<Arc<crate::node::SvgImageData>> {
+        let key = ((width * 64.0).round() as u32, (height * 64.0).round() as u32);
+        if let Some((size, svg)) = self.unfiltered_svgs.borrow().get(&node_id) {
+            if *size == key {
+                return svg.clone();
+            }
+        }
+        let node = self.get_node(node_id)?;
+        let (source, _) = node.svg_source_without_filters(Some((width as f64, height as f64)));
+        let source = self.with_cross_svg_references(self.with_svg_sprites(source));
+        let svg = crate::util::parse_svg_resources(source.as_bytes(), Some(&self.svg_images_for_paint()), &self.raster_budget).ok().map(|mut svg| {
+            if svg.intrinsic_dimensions.view_box.is_none() {
+                svg.inline_source = crate::util::SvgSource::copy(&source, &self.raster_budget);
+            }
+            Arc::new(svg)
+        });
+        // (Only a success is kept: a failure, e.g. an exhausted raster budget, is tried again at
+        // the next paint, and the caller draws nothing for it.)
+        if svg.is_some() {
+            self.unfiltered_svgs.borrow_mut().insert(node_id, (key, svg.clone()));
+        }
         svg
     }
 
@@ -4422,9 +4499,32 @@ impl BaseDocument {
                 }
             }
         }
+        // pyro: the ids a `<use>` names (`href="#id"` on a `<use>` start tag): its target may be any
+        // SVG element of the page (SVG 2 § 5.6: a `<symbol>` of a hidden `<svg>` of sprites, a `<g>`
+        // or shape), not a resource only.
+        fn use_targets(text: &str, out: &mut Vec<String>) {
+            let mut rest = text;
+            while let Some(start) = rest.find("<use") {
+                let tag = &rest[start..];
+                let end = tag.find('>').unwrap_or(tag.len());
+                let mut attrs = &tag[..end];
+                while let Some(at) = attrs.find("href=\"#") {
+                    let after = &attrs[at + 7..];
+                    let Some(close) = after.find('"') else { break };
+                    let id = after[..close].trim();
+                    if !id.is_empty() && !out.iter().any(|known| known == id) {
+                        out.push(id.to_string());
+                    }
+                    attrs = &after[close..];
+                }
+                rest = &tag[end..];
+            }
+        }
         let defined = |text: &str, id: &str| text.contains(&format!(" id=\"{id}\""));
         let mut ids = Vec::new();
         referenced(&svg, &mut ids);
+        let mut use_ids = Vec::new();
+        use_targets(&svg, &mut use_ids);
         let mut defs = String::new();
         let mut next = 0;
         while next < ids.len() && next < 64 {
@@ -4438,10 +4538,10 @@ impl BaseDocument {
             };
             let resource = node.element_data().is_some_and(|data| {
                 data.name.ns == markup5ever::ns!(svg)
-                    && matches!(
+                    && (matches!(
                         data.name.local.as_ref(),
                         "filter" | "clipPath" | "mask" | "linearGradient" | "radialGradient" | "pattern" | "marker"
-                    )
+                    ) || use_ids.contains(&id))
             });
             // pyro: nor one in contents `content-visibility: hidden` skips (CSS Contain 2 § 4.1:
             // not rendered, its resources neither; WPT css-contain
@@ -4449,9 +4549,17 @@ impl BaseDocument {
             if !resource || self.skipped_by_content_visibility(node.id) {
                 continue;
             }
-            let source = node.svg_source();
+            // A `<use>` target that is no resource is written as a descendant of the `<defs>`.
+            let target = node.element_data().is_some_and(|data| {
+                !matches!(
+                    data.name.local.as_ref(),
+                    "filter" | "clipPath" | "mask" | "linearGradient" | "radialGradient" | "pattern" | "marker"
+                )
+            });
+            let source = if target { node.svg_fragment_source() } else { node.svg_source() };
             if svg.len().saturating_add(defs.len()).saturating_add(source.len()).saturating_add(13) > 8 << 20 { continue; }
             referenced(&source, &mut ids);
+            use_targets(&source, &mut use_ids);
             defs.push_str(&source);
         }
         if let (false, Some(end)) = (defs.is_empty(), svg.find('>')) {

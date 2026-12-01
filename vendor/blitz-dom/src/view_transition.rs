@@ -129,6 +129,33 @@ impl BaseDocument {
         self.build_transition_paint_tree(root);
         true
     }
+    /// The declarations a transition group takes from its element (css-view-transitions-1 § 3.4.2 "setup
+    /// transition pseudo-elements": its `backdrop-filter`, `mix-blend-mode`, `text-orientation` and
+    /// `color-scheme`), the ones that are not their initial value.
+    pub fn group_style_declarations(&self, target: NodeId) -> String {
+        let mut css = String::new();
+        let filter = self.resolved_style_value(target, "backdrop-filter");
+        if !filter.is_empty() && filter != "none" { css.push_str("backdrop-filter:"); css.push_str(&filter); css.push(';'); }
+        for (property, initial) in [("mix-blend-mode", "normal"), ("text-orientation", "mixed"), ("color-scheme", "normal")] {
+            let value = self.resolved_style_value(target, property);
+            if !value.is_empty() && value != initial { css.push_str(property); css.push(':'); css.push_str(&value); css.push(';'); }
+        }
+        css
+    }
+
+    /// Remembers the group styles of the elements captured in the old state of the transition rooted at
+    /// `origin` (`(participant name, declarations)`, [`Self::group_style_declarations`]), for a group whose
+    /// element is gone from the new state.
+    pub fn set_transition_old_styles(&mut self, origin: NodeId, entries: Vec<(String, String)>) {
+        let saved = self.transition_group_styles.get_or_insert_with(Default::default);
+        saved.retain(|(root, _), _| *root != origin);
+        // (Bounded as the participants are: `create_transition_tree` takes 512 at most.)
+        for (name, css) in entries.into_iter().filter(|(_, css)| !css.is_empty()).take(512) {
+            saved.insert((origin, name), css);
+        }
+        if saved.is_empty() { self.transition_group_styles = None; }
+    }
+
     pub fn transition_animation_styles(&self, origin: NodeId) -> Option<Vec<(usize, String, Arc<ComputedValues>)>> {
         let tree = self.transition_trees.as_ref()?.get(&origin)?;
         let mut result = Vec::new();
@@ -179,6 +206,10 @@ impl BaseDocument {
         if trees.is_empty() {
             self.transition_trees = None;
         }
+        if let Some(saved) = self.transition_group_styles.as_mut() {
+            saved.retain(|(root, _), _| *root != origin);
+            if saved.is_empty() { self.transition_group_styles = None; }
+        }
         if let Some(tree) = removed {
             for node in tree.nodes.into_iter().rev() {
                 self.remove_node_from_tree(node.id);
@@ -216,13 +247,13 @@ impl BaseDocument {
             let geometry = part.new.or(part.old)?;
             let mut css = geometry.declarations(scale);
             if let Some(target) = part.target {
-                let filter = self.resolved_style_value(target, "backdrop-filter");
-                if !filter.is_empty() && filter != "none" { css.push_str("backdrop-filter:"); css.push_str(&filter); css.push(';'); }
-                // The group takes these from the element (css-view-transitions-1 § 3.4.2 "setup transition pseudo-elements").
-                for (property, initial) in [("mix-blend-mode", "normal"), ("text-orientation", "mixed"), ("color-scheme", "normal")] {
-                    let value = self.resolved_style_value(target, property);
-                    if !value.is_empty() && value != initial { css.push_str(property); css.push(':'); css.push_str(&value); css.push(';'); }
-                }
+                css.push_str(&self.group_style_declarations(target));
+            } else if let Some(saved) = self.transition_group_styles.as_ref().and_then(|saved| saved.get(&(origin, part.name.clone()))) {
+                // No element of the new state has this name: the group keeps the styles its old element
+                // had when it was captured (css-view-transitions-1 "capture the old state" records them
+                // in the captured element's group styles rule, "update pseudo-element styles" does not
+                // replace them without a new element).
+                css.push_str(saved);
             }
             let both = part.old.is_some() && part.new.is_some();
             if both {
@@ -332,7 +363,7 @@ impl BaseDocument {
     /// `origin` (`pseudo` as script spells it: `::view-transition-group(x)`): the author's
     /// `@keyframes` or, for a group's UA `-ua-view-transition-group-anim-*`, the old state's
     /// declarations (the `to` keyframe is the group's own style, implicit).
-    pub fn transition_animation_frames(&self, origin: NodeId, pseudo: &str, name: &str) -> Option<Vec<(f64, Option<String>, Option<String>, Vec<(String, String, String)>)>> {
+    pub fn transition_animation_frames(&self, origin: NodeId, pseudo: &str, name: &str) -> Option<Vec<crate::animation::KeyframeStep>> {
         let tree = self.transition_trees.as_ref()?.get(&origin)?;
         let item = tree.nodes.iter().find(|item| item.public_pseudo == pseudo)?;
         let node = self.nodes.get(origin)?;

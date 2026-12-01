@@ -442,6 +442,8 @@ struct Shared {
     default_accept_language: Option<HeaderValue>,
     /// Network Error Logging policies and where `Report-To` headers and reports go (`crate::nel`).
     nel: crate::nel::Nel,
+    /// Opaque Response Blocking: the URLs this context's responses sniffed as media (`crate::orb`).
+    orb_media: Arc<crate::orb::MediaSeen>,
     /// The TLS settings and sessions of this context's connections (see [`ContextTls`]).
     tls: ContextTls,
 }
@@ -469,6 +471,8 @@ impl Shared {
         if body.len() > req.max_body.unwrap_or(self.config.max_body) {
             return Err(NetError::TooLarge);
         }
+        // Opaque Response Blocking of a response held whole (an interceptor's, a static file's).
+        let body = if orb_check_whole(&self.orb_media, req, &head, &body)? { Bytes::new() } else { body };
         self.emit(NetEvent::ResponseReceived {
             id,
             head: Box::new(head.clone()),
@@ -923,6 +927,7 @@ impl NetClient {
             ignore_certificate_errors: std::sync::atomic::AtomicBool::new(false),
             proxy,
             nel: Default::default(),
+            orb_media: Default::default(),
             tls: ContextTls::new(),
         });
         let cookies = Arc::new(Mutex::new(CookieJar::new()));
@@ -1620,6 +1625,27 @@ fn http_client(
         .build(connector)
 }
 
+/// Whether a header value holds NUL, CR or LF, the bytes that end or corrupt a header line. A caller that
+/// builds a `HeaderValue` without `from_bytes`' check (Fetch's "header value" lets every other control byte
+/// through) must not reach the wire with one: see `Io::send` and the WebSocket handshake.
+pub(crate) fn has_line_break(headers: &HeaderMap) -> bool {
+    headers.values().any(|v| v.as_bytes().iter().any(|&b| matches!(b, 0 | b'\r' | b'\n')))
+}
+
+/// The map hyper's HTTP/1 writer reads (`vendor/hyper`, `hyper::ext::HeaderCaseMap`) to write a header
+/// name as the author spelled it. A spelling is taken only for a name that is in `headers` and only when
+/// it is that name in other ASCII letter case: a request head can then never gain a byte (no CR, LF, NUL,
+/// colon or space) from it, whatever the caller passes. A name hyper has no entry for is written Title-Case.
+fn header_case_map(headers: &HeaderMap, spelled: &[(http::HeaderName, Bytes)]) -> Option<hyper::ext::HeaderCaseMap> {
+    let mut map = None;
+    for (name, spelling) in spelled {
+        if headers.contains_key(name) && spelling.eq_ignore_ascii_case(name.as_str().as_bytes()) {
+            map.get_or_insert_with(hyper::ext::HeaderCaseMap::new).append(name.clone(), spelling.clone());
+        }
+    }
+    map
+}
+
 /// Every client of the process, for [`suspend_for_fork`].
 static CLIENTS: Mutex<Vec<std::sync::Weak<Inner>>> = Mutex::new(Vec::new());
 
@@ -1952,6 +1978,191 @@ fn deliver(sink: &SharedSink, ev: ResponseEvent) {
     if let Some(s) = sink.borrow_mut().as_mut() {
         s(ev);
     }
+}
+
+/// Opaque Response Blocking (`crate::orb`) of a response being streamed to a sink: the head and
+/// the body's first bytes are held until [`orb::SNIFF_LEN`] decoded bytes (or the end) arrive and
+/// the check decides (a `fetch()`'s head goes out at once: only its body waits, since script never
+/// sees the body of an opaque response and a service worker that relays it must not get it blocked).
+/// Only responses it applies to get one (a `no-cors` cross-origin request of a destination that
+/// a page consumes), so every other response streams as it did.
+struct OrbGate {
+    /// `None` once the response is known to be blocked (`empty`).
+    gate: Option<crate::orb::Gate>,
+    /// The context's record of media URLs, which a response that sniffs as media joins.
+    media: Arc<crate::orb::MediaSeen>,
+    url: String,
+    head: Option<ResponseHead>,
+    held: Vec<Bytes>,
+    len: usize,
+    /// A `fetch()`: a block is an opaque response with an empty body, not a network error.
+    neuter: bool,
+    /// Blocked and neutered: the head went out, the body is dropped as it arrives.
+    empty: bool,
+}
+
+/// What the check makes of a response head.
+enum OrbBegin {
+    /// Not checked, or allowed from the head alone.
+    Pass,
+    /// Needs the body's first bytes.
+    Sniff(crate::orb::Gate),
+    /// Blocked from the head alone, and a `fetch()`: the response with an empty body.
+    Empty,
+}
+
+/// Whether a block of a response to `req` leaves an opaque response with no body instead of a
+/// network error. The draft makes `fetch()` fail; Chrome 158 (headless, measured: it is how its
+/// network service blocks, `OpaqueResponseBlockingErrorsForAllFetches` being off) resolves it as an
+/// opaque response whose body is empty. That keeps wptserve's JSON 404 of a missing file a
+/// resolving no-cors fetch (`unknown-mime-type`, `static-router-subresource`), and the bytes of a
+/// blocked response never exist for a service worker to hand on to a `<script>` or `<img>`.
+fn orb_neuters(req: &Request) -> bool {
+    req.destination == Destination::Fetch
+}
+
+/// A block verdict of `err` that `neuter` turns into an empty body.
+fn orb_is_block(err: &NetError) -> bool {
+    matches!(err, NetError::Blocked(reason) if reason == crate::orb::BLOCKED)
+}
+
+/// The check of the response head `head` to `req`, when it applies: `Err` blocks the response.
+fn orb_begin(seen: &crate::orb::MediaSeen, req: &Request, head: &ResponseHead) -> Result<OrbBegin, NetError> {
+    use crate::orb::{self, Media, Start};
+    // Only what came over HTTP(S): Chrome runs ORB in its network service on those, not on `file:`,
+    // `data:` or `blob:` bodies the browser itself produced.
+    if head.kind != ResponseKind::Opaque
+        || req.mode != RequestMode::NoCors
+        || !req.destination.is_orb_checked()
+        || !matches!(head.url.scheme(), "http" | "https")
+    {
+        return Ok(OrbBegin::Pass);
+    }
+    let media = match req.destination {
+        Destination::Audio | Destination::Video => {
+            // A range request for an offset into a URL whose first response sniffed as media.
+            let ranged = req
+                .headers
+                .get(header::RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.strip_prefix("bytes="))
+                .and_then(|v| v.split('-').next())
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .is_some_and(|start| start > 0);
+            if ranged && seen.verified(head.url.as_str()) {
+                Media::Subsequent
+            } else {
+                Media::Initial
+            }
+        }
+        _ => Media::No,
+    };
+    let (status, nosniff) = (head.status.as_u16(), is_nosniff(&head.headers));
+    match orb::start(status, &head.mime, &head.headers, nosniff, media) {
+        Start::Allow => Ok(OrbBegin::Pass),
+        Start::Block if orb_neuters(req) => Ok(OrbBegin::Empty),
+        Start::Block => Err(NetError::Blocked(orb::BLOCKED.into())),
+        Start::Sniff(gate) => Ok(OrbBegin::Sniff(gate)),
+    }
+}
+
+/// The sniffing stage's verdict on `first` (the body's first bytes, [`orb::SNIFF_LEN`] at most).
+fn orb_sniff(seen: &crate::orb::MediaSeen, gate: &crate::orb::Gate, url: &str, first: &[u8]) -> Result<(), NetError> {
+    use crate::orb::{self, Decision};
+    match gate.finish(first) {
+        Decision::Block => Err(NetError::Blocked(orb::BLOCKED.into())),
+        Decision::AllowMedia => {
+            seen.remember(url);
+            Ok(())
+        }
+        Decision::Allow => Ok(()),
+    }
+}
+
+/// [`orb_begin`] and the stages after it for a response whose whole body is at hand: `Ok(true)`
+/// when the body is to be dropped (a blocked `fetch()`), `Err` when the response fails.
+fn orb_check_whole(seen: &crate::orb::MediaSeen, req: &Request, head: &ResponseHead, body: &[u8]) -> Result<bool, NetError> {
+    let gate = match orb_begin(seen, req, head)? {
+        OrbBegin::Pass => return Ok(false),
+        OrbBegin::Empty => return Ok(true),
+        OrbBegin::Sniff(gate) => gate,
+    };
+    match orb_sniff(seen, &gate, head.url.as_str(), &body[..body.len().min(crate::orb::SNIFF_LEN)]) {
+        Ok(()) => Ok(false),
+        Err(e) if orb_neuters(req) && orb_is_block(&e) => Ok(true),
+        Err(e) => Err(e),
+    }
+}
+
+/// Delivers `data`, or holds it in `orb` until the check can decide.
+fn orb_data(orb: &mut Option<OrbGate>, sink: &SharedSink, data: Bytes) -> Result<(), NetError> {
+    let Some(held) = orb.as_mut() else {
+        deliver(sink, ResponseEvent::Data(data));
+        return Ok(());
+    };
+    if held.empty {
+        return Ok(());
+    }
+    held.len += data.len();
+    held.held.push(data);
+    // The first window decides.
+    if held.len >= crate::orb::SNIFF_LEN {
+        orb_decide(orb, sink, false)?;
+    }
+    Ok(())
+}
+
+/// The body ended: what `orb` holds is all of it.
+fn orb_end(orb: &mut Option<OrbGate>, sink: &SharedSink) -> Result<(), NetError> {
+    if orb.is_some() {
+        orb_decide(orb, sink, true)?;
+    }
+    Ok(())
+}
+
+/// The held bytes' verdict: the first window, which is all the check looks at.
+fn orb_verdict(held: &OrbGate) -> Result<(), NetError> {
+    let Some(gate) = held.gate.as_ref() else { return Ok(()) };
+    let mut first = Vec::with_capacity(held.len.min(crate::orb::SNIFF_LEN));
+    for chunk in &held.held {
+        let room = crate::orb::SNIFF_LEN - first.len();
+        first.extend_from_slice(&chunk[..chunk.len().min(room)]);
+        if first.len() == crate::orb::SNIFF_LEN {
+            break;
+        }
+    }
+    orb_sniff(&held.media, gate, &held.url, &first)
+}
+
+/// Decides on what `orb` holds. A response that passes goes on: its head (unless it went already)
+/// and the held bytes are delivered and `orb` is emptied; a blocked `fetch()` gets no body (`orb`
+/// then drops what follows).
+fn orb_decide(orb: &mut Option<OrbGate>, sink: &SharedSink, _ended: bool) -> Result<(), NetError> {
+    let Some(mut held) = orb.take() else { return Ok(()) };
+    if held.empty {
+        *orb = Some(held);
+        return Ok(());
+    }
+    match orb_verdict(&held) {
+        Ok(()) => {
+            if let Some(head) = held.head.take() {
+                deliver(sink, ResponseEvent::Response(head));
+            }
+            for chunk in held.held {
+                deliver(sink, ResponseEvent::Data(chunk));
+            }
+        }
+        Err(e) if held.neuter && orb_is_block(&e) => {
+            if let Some(head) = held.head.take() {
+                deliver(sink, ResponseEvent::Response(head));
+            }
+            held.held.clear();
+            held.empty = true;
+            *orb = Some(held);
+        }
+        Err(e) => return Err(e),
+    }
+    Ok(())
 }
 
 fn wall_time() -> f64 {
@@ -2308,6 +2519,43 @@ fn nel_failure(e: &SendError) -> Option<(&'static str, &'static str)> {
     }
 }
 
+/// Whether `e` is a connection that ended: the peer reset it or closed it, or hyper found it closed before the
+/// message was complete. A connect failure and a malformed response are not.
+fn connection_ended(e: &hyper_util::client::legacy::Error) -> bool {
+    if e.is_connect() {
+        return false;
+    }
+    let mut src: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(e);
+    while let Some(s) = src {
+        if s.downcast_ref::<hyper::Error>().is_some_and(|h| h.is_incomplete_message()) {
+            return true;
+        }
+        if let Some(io) = s.downcast_ref::<std::io::Error>() {
+            use std::io::ErrorKind::*;
+            if matches!(io.kind(), ConnectionReset | BrokenPipe | ConnectionAborted | UnexpectedEof) {
+                return true;
+            }
+        }
+        src = s.source();
+    }
+    false
+}
+
+/// A response head arrived: its connection has served a request (see `ConnState`).
+fn note_served<E>(result: &Result<http::Response<hyper::body::Incoming>, E>) {
+    if let Some(tag) = result.as_ref().ok().and_then(|r| r.extensions().get::<crate::h2_probe::ConnTag>()) {
+        tag.0.note_response();
+    }
+}
+
+/// The state of the connection a request ran on, from the connection the pool captured for it.
+fn connection_of(captured: &hyper_util::client::legacy::connect::CaptureConnection) -> Option<Arc<crate::h2_probe::ConnState>> {
+    let metadata = captured.connection_metadata();
+    let mut extras = http::Extensions::new();
+    (*metadata).as_ref()?.get_extras(&mut extras);
+    extras.get::<crate::h2_probe::ConnTag>().map(|tag| tag.0.clone())
+}
+
 fn classify(e: &hyper_util::client::legacy::Error) -> SendError {
     let mut src: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(e);
     let mut text = e.to_string();
@@ -2403,6 +2651,9 @@ impl Io {
         method: Method,
         url: &Url,
         mut headers: HeaderMap,
+        // The author's spelling of some header names (`Request::header_case`); `&[]` for requests the
+        // browser builds itself, whose names go out Title-Case.
+        spelled: &[(http::HeaderName, Bytes)],
         body: Option<Bytes>,
     ) -> Result<http::Response<hyper::body::Incoming>, SendError> {
         // On a tunnel the proxy sees this header at CONNECT, and it must not
@@ -2422,12 +2673,47 @@ impl Io {
             stripped = plain;
             &stripped
         };
-        let mut b = http::Request::builder().method(method).uri(url.as_str());
-        if let Some(h) = b.headers_mut() {
-            *h = headers;
+        // The one place every request's header map becomes bytes (fetch, XHR, navigation, a service worker's,
+        // a CDP override): hyper writes a `HeaderValue` as it is, and the web API builds some without
+        // `from_bytes`' check (Fetch lets every byte but NUL, CR and LF through). A line terminator or NUL
+        // here would split the request or inject a header, so the request fails whatever the caller did.
+        if has_line_break(&headers) {
+            return Err(SendError::Net(NetError::Other("request header value with NUL, CR or LF".into())));
         }
-        let r = b.body(Full::new(body.unwrap_or_default())).map_err(|_| SendError::Net(NetError::InvalidUrl))?;
-        self.pooled().0.request(r).await.map_err(|e| classify(&e))
+        let case = header_case_map(&headers, spelled);
+        let build = |headers: HeaderMap, body: Option<Bytes>| {
+            let mut b = http::Request::builder().method(method.clone()).uri(url.as_str());
+            if let Some(h) = b.headers_mut() {
+                *h = headers;
+            }
+            if let Some(case) = &case {
+                b = b.extension(case.clone());
+            }
+            b.body(Full::new(body.unwrap_or_default())).map_err(|_| SendError::Net(NetError::InvalidUrl))
+        };
+        let (client, _) = self.pooled();
+        // A server may close an idle keep-alive connection while the client writes its next request to it, and
+        // the request is then reset, or the connection ends before any byte of an answer. Chrome sends such a
+        // request again on a new connection, once (HttpNetworkTransaction::ShouldResendRequest: the connection
+        // was reused and no response byte came). Here: the connection has carried a response head before, and
+        // no byte was read from it since the request began to be written, so a server that started its answer
+        // (half a status line, a head without its blank line) and then closed is not asked again. A fresh
+        // connection's failure is the server's answer. The same bytes go to the same origin: no header, cookie
+        // or credential is added. (The copy costs one `HeaderMap` and a `Bytes` refcount per request: hyper
+        // consumes the request and hands nothing back on a failure.)
+        let again = (headers.clone(), body.clone());
+        let mut first = build(headers, body)?;
+        let captured = hyper_util::client::legacy::connect::capture_connection(&mut first);
+        let result = client.request(first).await;
+        note_served(&result);
+        let resend = matches!(&result, Err(e) if connection_ended(e))
+            && connection_of(&captured).is_some_and(|state| state.responses() > 0 && state.since_write() == 0);
+        if !resend {
+            return result.map_err(|e| classify(&e));
+        }
+        let result = client.request(build(again.0, again.1)?).await;
+        note_served(&result);
+        result.map_err(|e| classify(&e))
     }
 
     /// The pooled client for the context's current certificate mode, and the
@@ -2717,13 +3003,24 @@ impl Io {
                 let covered = self.preflight.lock().unwrap().covers(&req, &origin);
                 if !covered {
                     let mut ph = cors::preflight_request_headers(&req, &origin);
+                    // The preflight is a browser-made request of the same agent: it carries the agent's default
+                    // `User-Agent` and `Accept-Language` too (Chrome sends both; a server that insists on a user
+                    // agent, as WPT's header-user-agent.py does, answers the OPTIONS with 400 otherwise). A value
+                    // the page set itself stays out of it: the preflight must not carry author-controlled headers.
+                    for name in [header::USER_AGENT, header::ACCEPT_LANGUAGE] {
+                        if !req.headers.contains_key(&name) {
+                            if let Some(v) = headers.get(&name) {
+                                ph.insert(name, v.clone());
+                            }
+                        }
+                    }
                     for name in [header::REFERER, SEC_FETCH_SITE, SEC_FETCH_MODE, SEC_FETCH_DEST] {
                         if let Some(v) = headers.get(&name) {
                             ph.insert(name, v.clone());
                         }
                     }
                     let _permit = self.origin_semaphore(&url).acquire_owned().await;
-                    let resp = self.send(Method::OPTIONS, &url, ph, None).await?;
+                    let resp = self.send(Method::OPTIONS, &url, ph, &[], None).await?;
                     let status = resp.status().as_u16();
                     let rh = resp.headers().clone();
                     // Only the head counts: a preflight body is not waited for (one that never
@@ -2930,9 +3227,9 @@ impl Io {
             let resp = loop {
                 // Ordinary traffic does not need retry copies of the header map.
                 let sent = if auth_interceptor.is_some() || basic_retry {
-                    self.send(method.clone(), &url, headers.clone(), body.clone()).await
+                    self.send(method.clone(), &url, headers.clone(), &req.header_case, body.clone()).await
                 } else {
-                    self.send(method.clone(), &url, std::mem::take(&mut headers), body.take()).await
+                    self.send(method.clone(), &url, std::mem::take(&mut headers), &req.header_case, body.take()).await
                 };
                 // `resp` is None for a 407 to CONNECT: no response to fall back on.
                 let (resp, proxy, scheme, realm) = match sent {
@@ -3506,7 +3803,30 @@ impl Io {
                 loader_id: req.loader_id.clone(),
                 timestamp: self.shared.now(),
             });
-            deliver(sink, ResponseEvent::Response(head));
+            // Opaque Response Blocking: an opaque response to a script, style sheet, image,
+            // media element or no-cors fetch is held back until its first bytes decide.
+            let mut orb = match orb_begin(&self.shared.orb_media, &req, &head)? {
+                OrbBegin::Sniff(gate) => {
+                    let neuter = orb_neuters(&req);
+                    let url = head.url.as_str().to_owned();
+                    // A `fetch()`'s head goes out now (its body is opaque to script), the others wait.
+                    let head = if neuter {
+                        deliver(sink, ResponseEvent::Response(head));
+                        None
+                    } else {
+                        Some(head)
+                    };
+                    Some(OrbGate { gate: Some(gate), media: self.shared.orb_media.clone(), url, head, held: Vec::new(), len: 0, neuter, empty: false })
+                }
+                OrbBegin::Empty => {
+                    deliver(sink, ResponseEvent::Response(head));
+                    Some(OrbGate { gate: None, media: self.shared.orb_media.clone(), url: String::new(), head: None, held: Vec::new(), len: 0, neuter: true, empty: true })
+                }
+                OrbBegin::Pass => {
+                    deliver(sink, ResponseEvent::Response(head));
+                    None
+                }
+            };
 
             // Body.
             let mut body = resp.into_body();
@@ -3542,7 +3862,7 @@ impl Io {
                             dictionary_body = None;
                         }
                     }
-                    deliver(sink, ResponseEvent::Data(out));
+                    orb_data(&mut orb, sink, out)?;
                 }
             }
             let tail = Bytes::copy_from_slice(&decoder.finish()?);
@@ -3566,8 +3886,10 @@ impl Io {
                         dictionary_body = None;
                     }
                 }
-                deliver(sink, ResponseEvent::Data(tail));
+                orb_data(&mut orb, sink, tail)?;
             }
+            // The end of the body ends any wait.
+            orb_end(&mut orb, sink)?;
             drop(permit);
             if let (Some((reg, until)), Some(body)) = (registration, dictionary_body) {
                 let top = req.top_level_site.clone();
@@ -3585,6 +3907,11 @@ impl Io {
                 }
             }
             self.shared.emit(NetEvent::LoadingFinished { id, encoded_len: encoded, timestamp: self.shared.now() });
+            // A blocked `fetch()` (its body dropped) reports no size: Resource Timing would otherwise
+            // show the size of the other site's response when it sends `Timing-Allow-Origin`, which
+            // is a length oracle on a response ORB exists to hide (Chrome reports 0, 0, 0).
+            let blocked = orb.as_ref().is_some_and(|g| g.empty);
+            let (encoded, decoded) = if blocked { (0, 0) } else { (encoded, decoded) };
             deliver(sink, ResponseEvent::Finished { encoded_len: encoded, decoded_len: decoded });
             return Ok(());
         }
@@ -3640,7 +3967,7 @@ impl Io {
             let revalidation = async {
                 let request_time = wall_time();
                 let Ok(_permit) = io.origin_semaphore(&url).acquire_owned().await else { return };
-                let Ok(resp) = io.send(Method::GET, &url, conditional, None).await else { return };
+                let Ok(resp) = io.send(Method::GET, &url, conditional, &req.header_case, None).await else { return };
                 let status = resp.status();
                 let protocol = resp.version();
                 let resp_headers = own_headers(resp.headers());
@@ -3721,6 +4048,9 @@ impl Io {
         crate::timing::note(|t| t.stored_encoded_len = Some(stored));
         let mut head = self.head(url, cached.status, cached.headers, kind, hop.redirected).over(cached.protocol);
         head.from_cache = from_cache;
+        // The stored response may come from a CORS or same-origin request: Opaque Response
+        // Blocking judges it again for this no-cors one.
+        let body = if orb_check_whole(&self.shared.orb_media, req, &head, &body)? { Bytes::new() } else { body };
         self.shared.emit(NetEvent::ResponseReceived {
             id,
             head: Box::new(head.clone()),

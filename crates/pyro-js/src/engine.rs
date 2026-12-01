@@ -207,6 +207,28 @@ pub(crate) struct EngineInner {
     /// [`crate::Scope::agent_value`]'s values by key, made in the root
     /// context and kept for the engine's lifetime.
     pub(crate) agent_values: RefCell<rustc_hash::FxHashMap<&'static str, crate::Persistent>>,
+    /// The addresses (context, global object, its proxy target) of the realms made since this engine was
+    /// made or last recycled, for [`Engine::last_proof_stack_words`]: a word of the thread's stack equal to
+    /// one names a realm that is gone, and keeps its global object alive while the collector scans it.
+    /// Bounded: a diagnostic, never consulted for a decision.
+    realm_addresses: RefCell<rustc_hash::FxHashSet<usize>>,
+    /// What the last proof's stack scan found (see [`Engine::last_proof_stack_words`]).
+    proof_stack_words: Cell<usize>,
+    /// A line naming where those words are, kept for the embedder when the proof refused
+    /// ([`Engine::take_refusal_detail`]).
+    refusal_detail: RefCell<Option<String>>,
+}
+
+/// The most realm addresses [`EngineInner::realm_addresses`] keeps.
+const MAX_REALM_ADDRESSES: usize = 1 << 16;
+
+impl EngineInner {
+    pub(crate) fn note_realm_addresses(&self, addresses: [usize; 3]) {
+        let mut known = self.realm_addresses.borrow_mut();
+        if known.len() + 3 <= MAX_REALM_ADDRESSES {
+            known.extend(addresses.into_iter().filter(|a| *a != 0));
+        }
+    }
 }
 
 /// A script compiled while coverage was on ([`Engine::new_scripts`],
@@ -1012,6 +1034,187 @@ pub fn terminations() -> u64 {
     TERMINATIONS.with(Cell::get)
 }
 
+/// How much of the stack below the caller [`clear_dead_stack`] overwrites: more than the proof's
+/// frames use (browser threads have 8 MiB, test threads 2 MiB).
+const DEAD_STACK_BYTES: usize = 128 * 1024;
+
+/// Overwrites the dead part of this thread's stack, the part the next calls' frames are made
+/// over (see [`Engine::recycle`]).
+#[inline(never)]
+fn clear_dead_stack() {
+    let mut zeroes = [0u8; DEAD_STACK_BYTES];
+    std::hint::black_box(&mut zeroes);
+}
+
+/// A word of the thread's stack that equals the address of a realm this engine made and
+/// disposed ([`Engine::stack_words_naming_realms`]).
+#[derive(Clone, Debug)]
+pub(crate) struct StackWord {
+    /// Bytes above the address the scan started from.
+    pub(crate) offset: usize,
+    /// The address the word holds.
+    pub(crate) value: usize,
+    /// The function whose frame holds the word, as `symbol+offset` of the return address its callee's
+    /// frame record holds (mangled, from the frame-pointer chain); `None` where the chain is not usable.
+    pub(crate) frame: Option<String>,
+}
+
+/// The highest address of the current thread's stack.
+fn thread_stack_high() -> Option<usize> {
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: plain query of the calling thread.
+        let high = unsafe { libc::pthread_get_stackaddr_np(libc::pthread_self()) } as usize;
+        (high != 0).then_some(high)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: an attribute object made, read and destroyed here, for the calling thread.
+        unsafe {
+            let mut attr: libc::pthread_attr_t = std::mem::zeroed();
+            if libc::pthread_getattr_np(libc::pthread_self(), &mut attr) != 0 {
+                return None;
+            }
+            let (mut base, mut size) = (std::ptr::null_mut::<libc::c_void>(), 0usize);
+            let ok = libc::pthread_attr_getstack(&attr, &mut base, &mut size) == 0;
+            libc::pthread_attr_destroy(&mut attr);
+            ok.then(|| base as usize + size)
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        None
+    }
+}
+
+/// The frame pointer of the caller of the function this is inlined into (0 where unknown).
+#[inline(always)]
+fn frame_pointer() -> usize {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let fp: usize;
+        // SAFETY: reads a register.
+        unsafe { std::arch::asm!("mov {}, x29", out(reg) fp, options(nomem, nostack, preserves_flags)) };
+        fp
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let fp: usize;
+        // SAFETY: reads a register.
+        unsafe { std::arch::asm!("mov {}, rbp", out(reg) fp, options(nomem, nostack, preserves_flags)) };
+        fp
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        0
+    }
+}
+
+/// `symbol+offset` of the code address `pc`.
+fn symbolize(pc: usize) -> Option<String> {
+    // SAFETY: `dladdr` only reads the loaded images' tables.
+    unsafe {
+        let mut info: libc::Dl_info = std::mem::zeroed();
+        if libc::dladdr(pc as *const libc::c_void, &mut info) == 0 {
+            return None;
+        }
+        if info.dli_sname.is_null() {
+            return Some(format!("{:#x}", pc.wrapping_sub(info.dli_fbase as usize)));
+        }
+        let name = std::ffi::CStr::from_ptr(info.dli_sname).to_string_lossy();
+        Some(format!("{name}+{:#x}", pc.wrapping_sub(info.dli_saddr as usize)))
+    }
+}
+
+/// The words of this thread's stack from `from` (an address in a frame of the caller) to the stack's
+/// base that are in `known`. Not inlined, so its own frame is below `from`.
+#[inline(never)]
+fn scan_stack_for(from: usize, known: &rustc_hash::FxHashSet<usize>) -> Vec<StackWord> {
+    let mut found = Vec::new();
+    let Some(high) = thread_stack_high() else { return found };
+    let start = (from + 7) & !7;
+    if known.is_empty() || start >= high {
+        return found;
+    }
+    // The chain of frame records (saved frame pointer, return address) from this frame upward.
+    let mut chain: Vec<(usize, usize)> = Vec::new();
+    let mut record = frame_pointer();
+    // A frame pointer register need not hold a frame pointer (a build without frame pointers keeps any
+    // value there): a record is followed only while it lies inside this thread's stack, at or above this
+    // function's stack pointer and wholly below the stack's base, so no address outside the stack is ever read.
+    let low = stack_pointer(); // this function's own frame: the chain starts in it, below the scan's start
+    let inside = |record: usize| record >= low && record % 8 == 0 && record.checked_add(16).is_some_and(|end| end <= high);
+    while inside(record) && chain.len() < 512 {
+        // SAFETY: inside the stack (checked above), aligned: a frame record or, where frames keep no
+        // pointer, some word of the stack (read only; a wrong chain only gives a wrong name).
+        let (next, ret) = unsafe { (std::ptr::read_volatile(record as *const usize), std::ptr::read_volatile((record + 8) as *const usize)) };
+        chain.push((record, ret));
+        if next <= record {
+            break;
+        }
+        record = next;
+    }
+    let mut at = start;
+    while at + 8 <= high {
+        // SAFETY: within this thread's stack, which is mapped to its base.
+        let word = unsafe { std::ptr::read_volatile(at as *const usize) };
+        if known.contains(&word) {
+            let frame = chain
+                .iter()
+                .position(|(record, _)| *record + 16 > at)
+                .and_then(|k| k.checked_sub(1))
+                .and_then(|k| symbolize(chain[k].1));
+            found.push(StackWord { offset: at - from, value: word, frame });
+        }
+        at += 8;
+    }
+    found
+}
+
+/// The stack pointer of the function this is inlined into: everything the function's callees use is below it.
+#[inline(always)]
+fn stack_pointer() -> usize {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let sp: usize;
+        // SAFETY: reads a register.
+        unsafe { std::arch::asm!("mov {}, sp", out(reg) sp, options(nomem, nostack, preserves_flags)) };
+        sp
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let sp: usize;
+        // SAFETY: reads a register.
+        unsafe { std::arch::asm!("mov {}, rsp", out(reg) sp, options(nomem, nostack, preserves_flags)) };
+        sp
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let here = 0u8;
+        std::hint::black_box(&here) as *const u8 as usize
+    }
+}
+
+/// What [`Engine::take_refusal_detail`] says about `words`.
+fn describe_stack_words(words: &[StackWord]) -> String {
+    if words.is_empty() {
+        return "no stack word names a realm of this engine: something else keeps the global object alive".to_owned();
+    }
+    let mut text = format!("{} stack word(s) name a realm of this engine that is gone, keeping its global object alive:", words.len());
+    for w in words.iter().take(8) {
+        text.push_str(&format!(
+            " [{:#x} at +{:#x} in {}]",
+            w.value,
+            w.offset,
+            w.frame.as_deref().unwrap_or("a frame of unknown function")
+        ));
+    }
+    if words.len() > 8 {
+        text.push_str(&format!(" ... and {} more", words.len() - 8));
+    }
+    text
+}
+
 /// The thread's callback state, as a reference that outlives the call. The
 /// cells have no destructor and live as long as the thread, which the caller
 /// is on.
@@ -1114,6 +1317,9 @@ impl Engine {
             bytecode_cache: RefCell::new(crate::bytecode_cache::default()),
             precompiled_from_cache: RefCell::default(),
             agent_values: RefCell::default(),
+            realm_addresses: RefCell::default(),
+            proof_stack_words: Cell::new(0),
+            refusal_detail: RefCell::new(None),
         });
         if caps.termination {
             // Poll the termination flag every 50 ms of continuous JS execution.
@@ -1665,6 +1871,20 @@ impl Engine {
         }
     }
 
+    /// How many words of this thread's stack, from the proof's frame to the stack's base, named a realm of
+    /// this engine that was already disposed when the last [`Engine::recycle`] ran its collections. A
+    /// conservative collector treats each as a reference, so one makes the proof refuse
+    /// ("a global object survived"): the stack of the thread that proves must hold none.
+    pub fn last_proof_stack_words(&self) -> usize {
+        self.inner.proof_stack_words.get()
+    }
+
+    /// Where the words behind the last refusal of [`Engine::recycle`] are: how many, and the functions
+    /// whose frames hold them. Taken: a second call gives `None` until the next refusal.
+    pub fn take_refusal_detail(&self) -> Option<String> {
+        self.inner.refusal_detail.borrow_mut().take()
+    }
+
     /// Whether nothing has used this engine since it was made (or since
     /// [`Engine::recycle`] last succeeded): no realm was created in it and
     /// its time zone is the host's. Class registration does not count.
@@ -1725,7 +1945,22 @@ impl Engine {
     /// does not come soon finds no code either
     /// ([`Engine::settle_idle`]).
     pub fn recycle(&self, clean: Option<HeapCounts>) -> Result<(), &'static str> {
+        // The collector scans this thread's stack conservatively, and the frames of the proof
+        // (this function's callees down to the collector's entry) are made over the memory the
+        // closed pages' calls left words in: a pointer into a dead realm in a slot no frame has
+        // written since keeps its global alive ("a global object survived"). JavaScriptCore
+        // sanitizes the stack below its own entry only, so the memory the proof's Rust frames
+        // use is overwritten first, and `recycle_proof` is called after it.
+        clear_dead_stack();
+        self.recycle_proof(clean)
+    }
+
+    #[inline(never)]
+    fn recycle_proof(&self, clean: Option<HeapCounts>) -> Result<(), &'static str> {
         let inner = &self.inner;
+        // (What an earlier proof found says nothing about this one.)
+        inner.refusal_detail.borrow_mut().take();
+        inner.proof_stack_words.set(0);
         let tls = callback_tls();
         if inner.is_shut_down() || !inner.is_current() {
             return Err("not this thread's live engine");
@@ -1776,6 +2011,7 @@ impl Engine {
             return Err("a handle still refers to the engine");
         }
         inner.next_realm_id.set(1);
+        inner.realm_addresses.borrow_mut().clear();
         inner.coverage_cursor.set(0);
         inner.release_gate.forked();
         Ok(())
@@ -1813,10 +2049,16 @@ impl Engine {
         // scheduled once this has run, JavaScriptCore keeping its timer set till then.)
         self.run_deferred_work();
         let counts = counts.ok_or("no heap statistics")?;
+        // The stack as the collector saw it (this frame and every caller's): a word that names a realm
+        // gone since is a stale copy that kept its global object alive, never a reference of the
+        // engine's (those are counted below).
+        let stack_words = scan_stack_for(stack_pointer(), &inner.realm_addresses.borrow());
+        inner.proof_stack_words.set(stack_words.len());
         if inner.pending_finalizers() != 0 {
             return Err("finalizers still pending");
         }
         if counts.globals != clean.globals || counts.protected_globals != clean.protected_globals {
+            *inner.refusal_detail.borrow_mut() = Some(describe_stack_words(&stack_words));
             return Err("a global object survived");
         }
         if !inner.realms.borrow().is_empty() || !inner.retired_members.borrow().is_empty() {

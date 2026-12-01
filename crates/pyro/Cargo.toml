@@ -10,7 +10,7 @@ name = "pyro"
 path = "src/main.rs"
 
 [features]
-default = ["render", "av1", "h264"]
+default = ["render", "av1", "h264", "vpx"]
 # CDP stage timers (Pyro.perfStats); for profiling builds only.
 perf-trace = ["pyro-cdp/perf-trace"]
 # Sampling profile of the live Rust heap (src/heap_profile.rs,
@@ -22,9 +22,11 @@ render = ["pyro-cdp/render", "dep:pyro-render"]
 # Video decoders for <video> frames, drawImage(video) and
 # requestVideoFrameCallback (pyro-media); canPlayType follows them. AV1 is
 # rav1d (pure Rust). H.264 is OpenH264 built from source (a C++ compiler at
-# build time; see docs/webapi/MEDIA.md for its patent note).
+# build time; see docs/webapi/MEDIA.md for its patent note). VP8 and VP9 are libvpx, built from vendor/libvpx (a C
+# compiler, make and perl; NASM or YASM on x86 for the SIMD).
 av1 = ["pyro-media/av1"]
 h264 = ["pyro-media/h264"]
+vpx = ["pyro-media/vpx"]
 
 [dependencies]
 pyro-js.workspace = true

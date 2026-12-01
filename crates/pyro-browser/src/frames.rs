@@ -1028,15 +1028,28 @@ impl FrameHost {
             origin: None,
         })?;
         shield.set_global_data::<WindowShield>(())?;
-        // The shield lives as long as the proxy that reaches it: it lingers, its global holds the realm's
-        // roots, and the engine disposes it after a collection finds both dead. (First: once the stand-in is
-        // its global's prototype every name is refused, the lingering realm's own bookkeeping included.)
-        if !shield.linger() {
-            return Err(JsError::ContextDestroyed);
-        }
+        // The shield lives as long as the proxy that reaches it: it lingers, and the stand-in in its global's chain
+        // holds the realm's roots (a hidden property of it: not a property of the global, which a holder of the
+        // proxy lists), so the engine disposes it after a collection finds both dead. (The realm lingers before the
+        // stand-in is its global's prototype: from then on every name is refused, the lingering realm's own
+        // bookkeeping included.)
         {
             let scope = shield.scope()?;
             let face = scope.wrap::<CrossWindow>(shield_data(self, child, &kept.key), None)?;
+            if !shield.linger_in(face) {
+                return Err(JsError::ContextDestroyed);
+            }
+            // The shield holds no code of its own: nothing in it compiles a string, whatever page reaches one of its
+            // functions (`Function`, the generator and async constructors, `eval`).
+            // (A JavaScriptCore without the switch, patch 0035, has none to set: the shield is made all the same, as what
+            // keeps a cross-origin holder from the frame's document is the shield, and only this refusal is skipped. It
+            // must never fail the navigation that makes the shield. On such a build a holder can still compile a string
+            // through one of the shield's functions, its own page policy notwithstanding: nothing of another document is
+            // reachable that way, the code sees the shield alone. With the switch, a refusal to set it is an error: the
+            // shield would compile.)
+            if Realm::can_deny_string_compilation() && !shield.deny_string_compilation() {
+                return Err(JsError::Unsupported(&"a shielded WindowProxy (string compilation switch)"));
+            }
             let object_proto = scope
                 .global()
                 .get("Object")?
@@ -1837,7 +1850,9 @@ impl Sandbox {
     pub fn from_csp(csp: &str) -> Option<Self> {
         csp.split(',')
             .filter_map(|policy| {
-                policy.split(';').find_map(|directive| {
+                // CSP3 2.2.1: a directive with a code point outside the grammar is ignored whole (the
+                // next `sandbox` of the policy then counts, as Chrome's).
+                policy.split(';').filter(|d| pyro_net::csp::is_valid_directive_text(d)).find_map(|directive| {
                     let directive = directive.trim();
                     let (name, value) =
                         directive.split_once(|c: char| c.is_ascii_whitespace()).unwrap_or((directive, ""));
@@ -3366,6 +3381,9 @@ impl Browser {
                         referrer_policy,
                         // The embedding document starts a frame's `src` navigation.
                         initiator_origin: Some(parent.origin.clone()),
+                        initiator_document: None,
+                        // (Its policies are the parent's, which a local-scheme document takes by default.)
+                        initiator_csp: None,
                     },
                     handling,
                 )
@@ -3575,6 +3593,8 @@ impl Browser {
             referrer_policy: None,
             // `about:srcdoc` is no request.
             initiator_origin: None,
+            initiator_document: None,
+            initiator_csp: None,
         };
         self.emit(
             key.page,
@@ -3605,7 +3625,7 @@ impl Browser {
             reporting_endpoints: None, permissions_policy: None,
             connection_allowlist: None,
             link_fetches: Vec::new(),
-            integrity_headers: None,
+            integrity_headers: None, integrity_policy: None,
             x_frame_options: None,
             allow_connection_allowlist_from: None,
             dictionary_links: Vec::new(),
@@ -3661,6 +3681,8 @@ impl Browser {
             referrer,
             // The result of a `javascript:` URL replaces the document in place: no request.
             initiator_origin: None,
+            initiator_document: None,
+            initiator_csp: None,
         };
         self.emit(
             key.page,
@@ -3697,7 +3719,7 @@ impl Browser {
                 reporting_endpoints: None, permissions_policy: None,
                 connection_allowlist: None,
                 link_fetches: Vec::new(),
-                integrity_headers: None,
+                integrity_headers: None, integrity_policy: None,
                 x_frame_options: None,
                 allow_connection_allowlist_from: None,
                 dictionary_links: Vec::new(),
@@ -3800,6 +3822,16 @@ mod sandbox_tests {
         assert!(Sandbox::from_csp("default-src 'self'; sandbox").unwrap().presentation_blocked);
         assert!(!Sandbox::from_csp("sandbox allow-presentation").unwrap().presentation_blocked);
         assert!(Sandbox::from_csp("default-src 'self'").is_none());
+    }
+
+    #[test]
+    fn a_csp_sandbox_directive_with_an_out_of_grammar_code_point_is_ignored_whole() {
+        // Chrome ignores the first `sandbox` (U+00A1) and uses the second, which allows scripts.
+        let second = Sandbox::from_csp("sandbox\u{a1}; sandbox allow-scripts").unwrap();
+        assert!(!second.scripts_disabled);
+        // The same directive alone leaves no sandbox at all.
+        assert!(Sandbox::from_csp("sandbox allow-scripts\u{a1}").is_none());
+        assert!(Sandbox::from_csp("sandbox\u{b}").is_none());
     }
 }
 

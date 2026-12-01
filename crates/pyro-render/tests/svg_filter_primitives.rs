@@ -390,3 +390,112 @@ fn a_transparent_flood_is_a_flood() {
     assert_eq!(pixel(&img, 25, 25), WHITE, "moved away");
     assert_eq!(pixel(&img, 75, 25), GREEN);
 }
+
+/// A frame the embedder may not read (here: sandboxed without `allow-same-origin`) is painted as if
+/// its element had no `filter`, whenever the list has an SVG `url()` (Chromium; WPT svg/styling
+/// `svg-filter-render-sandbox-frame`): its pixels are not fed to a filter graph. A same-origin frame
+/// is filtered as before.
+#[test]
+fn an_svg_filter_does_not_apply_to_a_sandboxed_frame() {
+    let frame = |attrs: &str, filter: &str| {
+        render(&format!(
+            "<svg width='0' height='0'><filter id='f'><feGaussianBlur stdDeviation='5'/></filter></svg>\
+             <iframe {attrs} srcdoc=\"&lt;body style='margin:0'&gt;&lt;div style='width:20px;height:20px;background:#000'&gt;&lt;/div&gt;\" \
+              style='position:absolute;left:0;top:0;border:0;width:100px;height:100px;filter:{filter}'></iframe>"
+        ))
+    };
+    // A point on the square's right edge: black when drawn sharp, about half grey when blurred.
+    let (x, y) = (19, 10);
+    assert_eq!(pixel(&frame("sandbox", "url(#f)"), x, y), [0, 0, 0]);
+    // The CSS functions beside the `url()` go with it (as Chromium draws it).
+    assert_eq!(pixel(&frame("sandbox", "blur(5px) url(#f)"), x, y), [0, 0, 0]);
+    // A CSS-only filter still applies, and so does the SVG filter to a frame of the page's origin.
+    assert_ne!(pixel(&frame("sandbox", "blur(5px)"), x, y), [0, 0, 0]);
+    assert_ne!(pixel(&frame("", "url(#f)"), x, y), [0, 0, 0]);
+}
+
+/// The same inside an SVG: a `filter` on a `<g>` (or on the `<foreignObject>`) over a
+/// `<foreignObject>` holding a sandboxed frame is a usvg group filter, not a CSS box's: it is left
+/// out for the frame too, which is drawn sharp as Chromium draws it (SECURITY: a filter graph must
+/// not read the pixels of a frame the embedder may not).
+#[test]
+fn an_svg_filter_does_not_apply_to_a_frame_in_a_foreign_object() {
+    let frame = |attrs: &str, group: &str, object: &str| {
+        render(&format!(
+            "<svg width='200' height='120' style='display:block'>\
+               <filter id='f'><feGaussianBlur stdDeviation='5'/></filter>\
+               <g {group}><foreignObject width='100' height='100' {object}>\
+                 <div xmlns='http://www.w3.org/1999/xhtml'>\
+                   <iframe {attrs} srcdoc=\"&lt;body style='margin:0'&gt;&lt;div style='width:20px;height:20px;background:#000'&gt;&lt;/div&gt;\" \
+                    style='display:block;border:0;width:100px;height:100px'></iframe>\
+                 </div></foreignObject></g></svg>"
+        ))
+    };
+    let (x, y) = (19, 10);
+    assert_eq!(pixel(&frame("sandbox", "filter='url(#f)'", ""), x, y), [0, 0, 0], "filter on the group");
+    assert_eq!(pixel(&frame("sandbox", "style='filter:url(#f)'", ""), x, y), [0, 0, 0], "style on the group");
+    assert_eq!(pixel(&frame("sandbox", "", "filter='url(#f)'"), x, y), [0, 0, 0], "filter on the object");
+    // A frame of the page's origin is filtered, as before.
+    assert_ne!(pixel(&frame("", "filter='url(#f)'", ""), x, y), [0, 0, 0], "a readable frame is filtered");
+}
+
+/// An `<svg>` with a `<foreignObject>` over a frame the embedder may not read has NO SVG filter below
+/// its root, by whichever route one reaches the frame: a `<use>`, `<symbol>` or `<marker>` that
+/// instantiates the object, or an `!important` rule of the `<svg>`'s own `<style>` (usvg lets it beat
+/// the `filter: none` the writer puts in the element's style). A frame of the page's origin is
+/// filtered as before (the control of each case).
+#[test]
+fn no_svg_filter_reaches_an_unreadable_frame_by_use_symbol_marker_or_important() {
+    let frame = |attrs: &str| {
+        format!(
+            "<foreignObject width='100' height='100'><div xmlns='http://www.w3.org/1999/xhtml'>\
+               <iframe {attrs} srcdoc=\"&lt;body style='margin:0'&gt;&lt;div style='width:20px;height:20px;background:#000'&gt;&lt;/div&gt;\" \
+                style='display:block;border:0;width:100px;height:100px'></iframe></div></foreignObject>"
+        )
+    };
+    let page_with = |root: &str, style: &str, body: String| {
+        render(&format!(
+            "<svg width='200' height='120' style='display:block' {root}>{style}\
+               <filter id='f'><feGaussianBlur stdDeviation='5'/></filter>{body}</svg>"
+        ))
+    };
+    let page = |style: &str, body: String| page_with("", style, body);
+    // A point on the black square's right edge: black when sharp, mid grey when blurred.
+    let (x, y) = (19, 10);
+    let cases: [(&str, Box<dyn Fn(&str) -> RgbaImage>); 5] = [
+        // The root's own `filter` ATTRIBUTE (stylo maps no CSS box filter for it, so it would reach
+        // usvg's root group).
+        (
+            "root attribute",
+            Box::new(|a| page_with("filter='url(#f)'", "", format!("<g>{}</g>", frame(a)))),
+        ),
+        ("use", Box::new(|a| page("", format!("<defs><g id='gg'>{}</g></defs><use href='#gg' filter='url(#f)'/>", frame(a))))),
+        ("symbol", Box::new(|a| page("", format!("<symbol id='ss'>{}</symbol><use href='#ss' filter='url(#f)'/>", frame(a))))),
+        (
+            "marker",
+            Box::new(|a| {
+                page(
+                    "",
+                    format!(
+                        "<marker id='mm' markerWidth='100' markerHeight='100' markerUnits='userSpaceOnUse' refX='0' refY='0'>{}</marker>\
+                         <path d='M 0 0 L 1 0' stroke='none' marker-end='url(#mm)' filter='url(#f)'/>",
+                        frame(a)
+                    ),
+                )
+            }),
+        ),
+        (
+            "important",
+            Box::new(|a| page("<style>g { filter: url(#f) !important }</style>", format!("<g>{}</g>", frame(a)))),
+        ),
+    ];
+    for (name, draw) in &cases {
+        // The frame is drawn (its black square) and not filtered: black, not white and not grey.
+        let sharp = pixel(&draw("sandbox"), x, y);
+        assert_eq!(sharp, [0, 0, 0], "{name}: the sandboxed frame is drawn, not filtered");
+        let control = draw("");
+        let seen = pixel(&control, x, y);
+        // A same-origin frame keeps the filter: blurred, a grey (neither the black square nor white).
+        assert!(seen[0] == seen[1] && seen[1] == seen[2] && seen[0] > 10 && seen[0] < 245, "{name}: a readable frame keeps the filter: {seen:?}");
+    }
+}

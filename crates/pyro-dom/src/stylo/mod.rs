@@ -197,6 +197,18 @@ pub fn serialize(style: &ComputedValues, name: &str) -> Option<String> {
                     return Some(out);
                 }
             }
+            // pyro: a computed `outline-offset` length is serialized unzoomed, as every length is
+            // (Chrome: `zoom: 3; outline-offset: 10px` reads `10px`; WPT css-viewport
+            // `zoom/explicit-inherit/all-length-properties`).
+            if name.eq_ignore_ascii_case("outline-offset") {
+                if let style::values::computed::OutlineOffset::Length(length) = style.get_outline().outline_offset {
+                    let mut out = String::new();
+                    let px = style.effective_zoom.unzoom(length.px());
+                    style_traits::ToCss::to_css(&CSSPixelLength::new(px), &mut style_traits::CssWriter::new(&mut out))
+                        .ok()?;
+                    return Some(out);
+                }
+            }
             if name.eq_ignore_ascii_case("shape-outside") {
                 if let Some(value) = shape_outside_with_absolute_path(style) {
                     return Some(value);
@@ -455,13 +467,16 @@ pub fn parse_pseudo_arg(text: &str) -> PseudoArg {
         return PseudoArg::Invalid;
     }
     // `::highlight(<name>)` (CSS Custom Highlight API).
-    if let Some(inner) = text
-        .get(..12)
-        .filter(|head| head.eq_ignore_ascii_case("::highlight("))
-        .and_then(|_| text[12..].strip_suffix(')'))
-    {
-        return style::selector_parser::highlight_selector(&mut cssparser::Parser::new(inner))
-            .map(PseudoArg::Pseudo).unwrap_or(PseudoArg::Invalid);
+    // Tokenised, not cut at a closing parenthesis: a function left open at the end of the input is closed
+    // there (css-syntax "consume a function"), so `::highlight(name` and `::highlight(name\t` parse.
+    if text.get(..12).is_some_and(|head| head.eq_ignore_ascii_case("::highlight(")) {
+        let mut parser = cssparser::Parser::new(&text[2..]);
+        let pseudo = parser
+            .expect_function_matching("highlight")
+            .ok()
+            .and_then(|_| parser.parse_nested_block(|input| style::selector_parser::highlight_selector(input)).ok())
+            .filter(|_| parser.is_exhausted());
+        return pseudo.map(PseudoArg::Pseudo).unwrap_or(PseudoArg::Invalid);
     }
     // `::scroll-button(<direction> | *)` (CSS Overflow 5 § 3.2); keywords are ASCII case-insensitive.
     if let Some(inner) = text
