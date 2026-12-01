@@ -157,6 +157,12 @@ where
         "OffscreenCanvas",
         "createImageBitmap",
     );
+    crate::lazy_module::lazy_globals!(
+        def,
+        crate::webxr::MODULE,
+        "WebGLRenderingContext",
+        "WebGL2RenderingContext",
+    );
 }
 
 pub(crate) fn rect_value<'s>(s: &Scope<'s>, page: &Rc<PageDom>, readonly: bool, rect: pyro_dom::layout::Rect) -> JsResult<Value<'s>> {
@@ -241,6 +247,11 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         Ok(context.value())
     })?;
     natives.set_atom("offscreenContext", offscreen.value())?;
+    let offscreen_webgl = s.function("offscreenWebGLContext", |s, _this, a| {
+        let page = crate::target::page_of(s)?;
+        crate::webxr::webgl_context(s, &page, a.get(0), a.get(1).to_bool(), a.get(2))
+    })?;
+    natives.set_atom("offscreenWebGLContext", offscreen_webgl.value())?;
     // offscreenElementImageSize(placeholder or null, elementImage or element): HTML-in-Canvas
     // `OffscreenCanvas.getElementImageDefaultSize`.
     let element_size = s.function("offscreenElementImageSize", |s, _this, a| {
@@ -2237,7 +2248,7 @@ fn draw_element_image<'s>(s: &Scope<'s>, c: &ContextData, a: Args<'s>) -> JsResu
     let (src, dst) = match v.len() {
         2 => (Rect::new(0.0, 0.0, w, h), Rect::new(v[0], v[1], v[0] + w, v[1] + h)),
         4 => (Rect::new(0.0, 0.0, w, h), Rect::new(v[0], v[1], v[0] + v[2], v[1] + v[3])),
-        6 => (Rect::new(v[0], v[1], v[0] + v[2], v[1] + v[3]), Rect::new(v[4], v[5], v[4] + v[2], v[5] + v[3])),
+        6 => (Rect::new(v[0], v[1], v[0] + v[2], v[1] + v[3]), Rect::new(v[4], v[5], v[4] + v[2].abs(), v[5] + v[3].abs())),
         _ => (Rect::new(v[0], v[1], v[0] + v[2], v[1] + v[3]), Rect::new(v[4], v[5], v[4] + v[6], v[5] + v[7])),
     };
     // A negative width or height moves the rectangle's origin instead of mirroring the element
