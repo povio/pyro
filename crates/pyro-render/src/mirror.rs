@@ -451,6 +451,45 @@ impl Mirror {
         self.keys.get(slot).filter(|(at, _)| *at == id && id != NodeId::default()).map(|&(_, key)| key)
     }
 
+    /// pyro: the key of `id`, or its parent's key tagged with `::before` / `::after` bits.
+    pub(crate) fn key_or_pseudo(&self, id: NodeId) -> Option<u64> {
+        if let Some(key) = self.key_of(id) {
+            return Some(key);
+        }
+        let parent_id = self.doc.get_node(id)?.parent?;
+        let parent_key = self.key_of(parent_id)?;
+        let parent = self.doc.get_node(parent_id)?;
+        if parent.before() == Some(id) {
+            Some(parent_key | (1 << 62))
+        } else if parent.after() == Some(id) {
+            Some(parent_key | (2 << 62))
+        } else {
+            None
+        }
+    }
+
+    /// pyro: installs pre-rendered CSS Painting API (`paint()`) images on the document.
+    pub(crate) fn set_paint_worklets(&mut self, images: &[pyro_dom::geometry::PaintWorkletImage]) {
+        use blitz_dom::node::RasterImageData;
+        if images.is_empty() && self.doc.paint_worklet_images.is_empty() {
+            return;
+        }
+        self.doc.paint_worklet_images.clear();
+        for img in images {
+            let Some(node_id) = self.node(img.key) else { continue };
+            if img.rgba.len() != img.width as usize * img.height as usize * 4 {
+                continue;
+            }
+            let slot = match img.slot {
+                pyro_dom::geometry::PaintWorkletSlot::Background(i) => blitz_dom::PaintWorkletSlot::Background(i),
+                pyro_dom::geometry::PaintWorkletSlot::BorderImage => blitz_dom::PaintWorkletSlot::BorderImage,
+                pyro_dom::geometry::PaintWorkletSlot::Mask(i) => blitz_dom::PaintWorkletSlot::Mask(i),
+            };
+            let raster = Arc::new(RasterImageData::new(img.width, img.height, img.rgba.clone()));
+            self.doc.paint_worklet_images.insert((node_id, slot), raster);
+        }
+    }
+
     /// Checks `keys` against `nodes` (debug builds).
     fn debug_check_keys(&self) {
         if cfg!(debug_assertions) {

@@ -1252,7 +1252,10 @@
   }
   function pseudoElement(value) {
     const s = String(value);
-    if (/^::view-transition(?:$|-)/i.test(s) && native.validViewPseudo(s)) return s;
+    if (/^::view-transition(?:$|-)/i.test(s)) {
+      const normalized = native.validViewPseudo(s);
+      if (normalized !== null) return normalized;
+    }
     if (/^::?(before|after|marker|first-line|first-letter|placeholder|selection|backdrop)$/i.test(s)) {
       return s.startsWith('::') ? s.toLowerCase() : ':' + s.toLowerCase();
     }

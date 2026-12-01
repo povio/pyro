@@ -741,6 +741,51 @@ pub struct ElementImage {
     pub taints: bool,
 }
 
+/// pyro: which CSS image slot a `paint()` invocation belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PaintWorkletSlot {
+    Background(usize),
+    BorderImage,
+    Mask(usize),
+}
+
+/// pyro: a computed property value passed to a CSS Paint API `StylePropertyMapReadOnly`.
+#[derive(Clone, Debug)]
+pub enum PaintWorkletPropValue {
+    /// Standard CSS property value serialized as CSS text.
+    Standard(String),
+    /// Registered custom property components (`(kind, css_text)`), as `registered_value_components` produces.
+    Registered(Vec<(&'static str, String)>),
+    /// Unregistered custom property value (empty string when unset).
+    Custom(String),
+}
+
+/// pyro: one `paint(name, args...)` invocation collected from the laid-out document.
+#[derive(Clone, Debug)]
+pub struct PaintWorkletRequest {
+    pub key: u64,
+    pub slot: PaintWorkletSlot,
+    pub name: String,
+    pub arguments: Vec<String>,
+    /// Concrete object size in CSS px.
+    pub width: f64,
+    pub height: f64,
+    /// Device pixel ratio.
+    pub dpr: f64,
+    /// Computed values for the painter's `inputProperties`.
+    pub properties: Vec<(String, PaintWorkletPropValue)>,
+}
+
+/// pyro: one rendered `paint()` raster bitmap to attach to a `Snapshot`.
+#[derive(Clone, Debug)]
+pub struct PaintWorkletImage {
+    pub key: u64,
+    pub slot: PaintWorkletSlot,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: std::sync::Arc<Vec<u8>>,
+}
+
 /// The engine laying the document out (Blitz in `render` builds).
 pub trait GeometrySource {
     fn set_transition_samples(&self, _root: u64, _values: &[(usize,usize,f64)]) -> bool { true }
@@ -1183,6 +1228,14 @@ pub trait GeometrySource {
     /// running view transition (their originating element), `None` when it is over none of them.
     fn transition_pseudo_owner_at(&self, _x: f64, _y: f64) -> Option<u64> {
         None
+    }
+    /// pyro: collect CSS Painting API (`paint()`) invocation requests from the laid-out document.
+    fn paint_worklet_requests(
+        &self,
+        _dom: &Dom,
+        _input_properties: &rustc_hash::FxHashMap<String, Vec<String>>,
+    ) -> Vec<PaintWorkletRequest> {
+        Vec::new()
     }
     /// The elements running view transitions paint as pseudo-elements instead of themselves.
     fn transition_hidden_elements(&self) -> Vec<u64> {

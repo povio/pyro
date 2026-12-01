@@ -10,11 +10,11 @@ autotests = false
 [dependencies]
 pyro-dom = { workspace = true }
 pyro-render = { workspace = true }
+rustc-hash = "2"
 style = { package = "stylo", version = "0.24.0" }
 url = "2"
 
 [dev-dependencies]
-rustc-hash = "2"
 serde_json.workspace = true
 
 [[test]]

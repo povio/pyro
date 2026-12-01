@@ -55,8 +55,12 @@ impl LazyModule {
 
     /// This realm's module, made on first use.
     pub(crate) fn module<'s>(&self, s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Object<'s>> {
-        let navigator = crate::worker_scope::module_holder(s, page)?;
-        if let Some(module) = s.get_hidden(navigator, self.key)?.and_then(|v| v.as_object()) {
+        let holder = crate::worker_scope::module_holder(s, page).ok();
+        let cached = match holder {
+            Some(nav) => s.get_hidden(nav, self.key)?,
+            None => s.kept_value(self.key),
+        };
+        if let Some(module) = cached.and_then(|v| v.as_object()) {
             return Ok(module);
         }
         let factory = s.eval(self.source, Some(self.url), 1)?;
@@ -65,14 +69,20 @@ impl LazyModule {
             None => s.undefined(),
         };
         let module = factory.as_object().ok_or_else(unavailable)?.call(None, &[natives, intrinsics(s)])?;
-        s.set_hidden(navigator, self.key, module)?;
+        match holder {
+            Some(nav) => s.set_hidden(nav, self.key, module)?,
+            None => s.keep_value(self.key, module),
+        }
         module.as_object().ok_or_else(unavailable)
     }
 
     /// This realm's module if it was made.
     pub(crate) fn existing<'s>(&self, s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Option<Object<'s>>> {
-        let navigator = crate::worker_scope::module_holder(s, page)?;
-        Ok(s.get_hidden(navigator, self.key)?.and_then(|v| v.as_object()))
+        let cached = match crate::worker_scope::module_holder(s, page) {
+            Ok(nav) => s.get_hidden(nav, self.key)?,
+            Err(_) => s.kept_value(self.key),
+        };
+        Ok(cached.and_then(|v| v.as_object()))
     }
 
     /// Calls module helper `name`.

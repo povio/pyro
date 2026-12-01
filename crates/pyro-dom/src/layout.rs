@@ -3347,6 +3347,18 @@ impl Layout {
         crate::geometry::node_of(dom, key).filter(|&owner| !self.style.is_inert(dom, owner))
     }
 
+    /// pyro: collects CSS Painting API (`paint()`) invocation requests from the synced layout.
+    pub fn paint_worklet_requests(
+        &self,
+        dom: &Dom,
+        input_properties: &rustc_hash::FxHashMap<String, Vec<String>>,
+    ) -> Vec<crate::geometry::PaintWorkletRequest> {
+        let Some(source) = self.synced_geometry_source(dom) else {
+            return Vec::new();
+        };
+        source.paint_worklet_requests(dom, input_properties)
+    }
+
     /// pyro: the originating element of the `::scroll-button()` the engine paints on top at
     /// viewport point (`x`, `y`) ([`GeometrySource::scroll_button_owner_at`]): the button's box
     /// is no element's, so the element boxes this hit test reads cannot put it over the

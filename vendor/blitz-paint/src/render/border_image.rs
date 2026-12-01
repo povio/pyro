@@ -122,7 +122,7 @@ struct NinePiece<'a> {
 }
 
 /// The border image area: the border box grown by the outsets, on whole pixels.
-fn image_area(
+pub(super) fn image_area(
     bb: Rect,
     widths: kurbo::Insets,
     scale: f64,
@@ -214,6 +214,10 @@ impl ElementCx<'_, '_> {
         let source = match source_image {
             GenericImage::None => return false,
             GenericImage::Gradient(gradient) => Source::Gradient(gradient),
+            GenericImage::PaintWorklet(_) => match self.dom.paint_worklet_images.get(&(self.node.id, blitz_dom::PaintWorkletSlot::BorderImage)) {
+                Some(raster) => Source::Raster(raster),
+                None => return false,
+            },
             GenericImage::Url(_) => match self.element.border_images.get(values.image) {
                 // pyro: HTML-in-Canvas privacy: an image from an opaque response is left out
                 // (the border shows as it does without the image).

@@ -3145,6 +3145,7 @@ dependencies = [
  "stylo",
  "stylo_dom",
  "stylo_taffy",
+ "stylo_traits",
  "turbojpeg",
  "url",
  "xxhash-rust",

@@ -524,6 +524,7 @@ impl BlitzGeometry {
             animations: None,
             frame_animations: Vec::new(),
             transition_frames: Vec::new(),
+            paint_worklets: Vec::new(),
             content_visibility: None,
             xml_document: dom.is_xml_document(style.document()),
             quirks_mode: dom.is_quirks_mode(style.document()),
@@ -1507,6 +1508,19 @@ impl GeometrySource for BlitzGeometry {
 
     fn transition_pseudo_owner_at(&self, x: f64, y: f64) -> Option<u64> {
         RENDERER.with(|r| r.try_borrow_mut().ok()?.as_mut()?.transition_pseudo_owner_at(self.page, x, y))
+    }
+
+    fn paint_worklet_requests(
+        &self,
+        _dom: &Dom,
+        input_properties: &rustc_hash::FxHashMap<String, Vec<String>>,
+    ) -> Vec<pyro_dom::geometry::PaintWorkletRequest> {
+        RENDERER.with(|r| {
+            r.try_borrow()
+                .ok()
+                .and_then(|r| Some(r.as_ref()?.collect_paint_worklets(self.page, input_properties)))
+                .unwrap_or_default()
+        })
     }
 
     fn transition_hidden_elements(&self) -> Vec<u64> {

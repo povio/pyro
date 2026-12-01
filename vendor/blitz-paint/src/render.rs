@@ -1,4 +1,5 @@
 mod background;
+pub use background::{PaintWorkletBox, collect_paint_worklets};
 mod border;
 mod border_image;
 mod border_shape;
@@ -1599,7 +1600,8 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             scene,
             self.backdrop_ancestors.contains(&node_id)
                 && (crate::layers::backdrop_root(has_clip_path, cx.has_css_mask() || cx.has_mask_border(), &styles.get_box().will_change)
-                    || self.dom.animates_backdrop_root(node_id)),
+                    || self.dom.animates_backdrop_root(node_id)
+                    || &**styles.get_view_transition_name().value.as_atom() != "none"),
             BlendMode::default(),
             1.0,
             Affine::IDENTITY,
@@ -1964,13 +1966,65 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                     if !skipped && content_filter.is_none() {
                         cx.draw_image(scene);
                         if let Some(image) = self.dom.transition_paint.as_deref().and_then(|state| state.images.get(&node.id)) {
-                            let size = node.final_layout().size;
                             let [left, top, right, bottom] = image.ink;
-                            let (width, height) = ((right-left) as u32, (bottom-top) as u32);
+                            let (width, height) = ((right - left) as u32, (bottom - top) as u32);
                             if width != 0 && height != 0 && image.size.0 > 0. && image.size.1 > 0. {
-                                let brush = peniko::ImageBrush::new(ImageData { data: peniko::Blob::new(image.pixels.clone()), format: peniko::ImageFormat::Rgba8, width, height, alpha_type: peniko::ImageAlphaType::AlphaPremultiplied });
-                                let factor = Affine::scale_non_uniform(size.width as f64 * self.scale / image.size.0, size.height as f64 * self.scale / image.size.1);
-                                scene.draw_image(brush.as_ref(), cx.transform * factor * Affine::translate((left,top)));
+                                let content_box = cx.frame.content_box;
+                                let container_size = taffy::Size {
+                                    width: content_box.width() as f32,
+                                    height: content_box.height() as f32,
+                                };
+                                let natural_w = (image.size.0 / self.scale) as f32;
+                                let natural_h = (image.size.1 / self.scale) as f32;
+                                let view = blitz_dom::util::object_view_box(&cx.style, natural_w, natural_h);
+                                let object_size = match view {
+                                    Some((_, _, vw, vh)) => taffy::Size {
+                                        width: vw * self.scale as f32,
+                                        height: vh * self.scale as f32,
+                                    },
+                                    None => taffy::Size {
+                                        width: image.size.0 as f32,
+                                        height: image.size.1 as f32,
+                                    },
+                                };
+                                let object_fit = cx.style.clone_object_fit();
+                                let object_position = &cx.style.get_position().object_position;
+                                let paint_size = compute_object_fit(container_size, Some(object_size), object_fit);
+                                if paint_size.width > 0.0 && paint_size.height > 0.0 && object_size.width > 0.0 && object_size.height > 0.0 {
+                                    let x_offset = object_position.horizontal.resolve(
+                                        CSSPixelLength::new(container_size.width - paint_size.width) / self.scale as f32,
+                                    ) * self.scale as f32;
+                                    let y_offset = object_position.vertical.resolve(
+                                        CSSPixelLength::new(container_size.height - paint_size.height) / self.scale as f32,
+                                    ) * self.scale as f32;
+                                    let x_scale = paint_size.width as f64 / object_size.width as f64;
+                                    let y_scale = paint_size.height as f64 / object_size.height as f64;
+                                    let (view_x, view_y) = view.map_or((0.0, 0.0), |(vx, vy, _, _)| (vx as f64 * self.scale, vy as f64 * self.scale));
+                                    let tx = content_box.x0 + x_offset.px() as f64 - view_x * x_scale;
+                                    let ty = content_box.y0 + y_offset.px() as f64 - view_y * y_scale;
+                                    let brush = peniko::ImageBrush::new(ImageData {
+                                        data: peniko::Blob::new(image.pixels.clone()),
+                                        format: peniko::ImageFormat::Rgba8,
+                                        width,
+                                        height,
+                                        alpha_type: peniko::ImageAlphaType::AlphaPremultiplied,
+                                    });
+                                    let draw_transform = cx.transform
+                                        * Affine::translate((tx, ty))
+                                        * Affine::scale_non_uniform(x_scale, y_scale)
+                                        * Affine::translate((left, top));
+                                    let b = cx.style.get_box();
+                                    let clip_content = !matches!(b.overflow_x, style::values::computed::Overflow::Visible)
+                                        || !matches!(b.overflow_y, style::values::computed::Overflow::Visible)
+                                        || b.used_containment().contains(style::values::specified::box_::Contain::PAINT);
+                                    if clip_content {
+                                        scene.push_clip_layer(Fill::NonZero, cx.transform, &content_box);
+                                        scene.draw_image(brush.as_ref(), draw_transform);
+                                        scene.pop_layer();
+                                    } else {
+                                        scene.draw_image(brush.as_ref(), draw_transform);
+                                    }
+                                }
                             }
                         }
                         cx.draw_selection_tint(scene);
