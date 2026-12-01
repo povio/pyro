@@ -985,7 +985,7 @@
   class OffscreenCanvas {
     constructor(width, height) {
       if (arguments.length < 2) throw new TypeErrorC(`Failed to construct 'OffscreenCanvas': 2 arguments required, but only ${arguments.length} present.`);
-      offscreens.set(this, { width: offscreenSize(width, 'width'), height: offscreenSize(height, 'height'), context: null, renderer: null, detached: false, placeholder: null, lang: natives.inheritedLang(), rtl: false });
+      offscreens.set(this, { width: offscreenSize(width, 'width'), height: offscreenSize(height, 'height'), context: null, renderer: null, webgl: null, webglKind: null, detached: false, placeholder: null, lang: natives.inheritedLang(), rtl: false });
     }
     get width() { return oc(this).width; }
     set width(v) { const o = live(this); o.width = offscreenSize(v, 'width'); if (o.context) natives.resizeContext(o.context, o.width, o.height); }
@@ -1001,11 +1001,18 @@
       if (o.detached) throw domError('InvalidStateError', 'OffscreenCanvas object is detached.');
       // One context per canvas: another type than the first one asked for is null.
       if (type === 'bitmaprenderer') {
-        if (o.context) return null;
+        if (o.context || o.webgl) return null;
         if (!o.renderer) o.renderer = new ImageBitmapRenderingContext(secret, this);
         return o.renderer;
       }
-      if (type !== '2d' || o.renderer) return null;
+      if (type === 'webgl' || type === 'webgl2') {
+        if (o.context || o.renderer) return null;
+        if (o.webgl) return o.webglKind === type ? o.webgl : null;
+        o.webgl = natives.offscreenWebGLContext(this, type === 'webgl2', options);
+        o.webglKind = type;
+        return o.webgl;
+      }
+      if (type !== '2d' || o.renderer || o.webgl) return null;
       // CanvasRenderingContext2DSettings, converted on every call (the
       // argument of a cached context is converted and then ignored).
       const space = contextSettings(options);
@@ -1042,6 +1049,9 @@
         const made = r.image ? [r.image, r.width, r.height] : natives.blankBitmap(o.width, o.height);
         r.image = null;
         return newBitmap(made);
+      }
+      if (o.webgl) {
+        return newBitmap(natives.blankBitmap(o.width, o.height));
       }
       if (!o.context) throw domError('InvalidStateError', 'Cannot transfer an ImageBitmap from an OffscreenCanvas with no context');
       return newBitmap(natives.transferContext(o.context));
@@ -1641,7 +1651,7 @@
       const o = offscreens.get(value);
       if (!o || !transfer) return undefined;
       if (o.detached) throw domError('DataCloneError', 'An OffscreenCanvas is detached and could not be transferred.');
-      if (o.context || o.renderer) throw domError('InvalidStateError', 'An OffscreenCanvas could not be transferred because it had a rendering context.');
+      if (o.context || o.renderer || o.webgl) throw domError('InvalidStateError', 'An OffscreenCanvas could not be transferred because it had a rendering context.');
       return [1, o.width, o.height, o.placeholder, o.lang, o.rtl];
     },
     // A transferred ImageBitmap or OffscreenCanvas: detached here.
