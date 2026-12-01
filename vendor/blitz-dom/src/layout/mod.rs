@@ -3931,6 +3931,15 @@ impl taffy::LayoutBlockContainer for LayoutPassState<'_> {
             // pyro: and a fieldset (HTML rendering §15.3.13), which its parent places beside
             // floats, not over them.
             || self.node_from_id(child_node_id).is_fieldset()
+            // pyro: HTML-in-Canvas: direct children of `<canvas content=drawable>` establish an
+            // independent formatting context so child margins do not collapse out of them.
+            || self
+                .node_from_id(child_node_id)
+                .layout_parent
+                .get()
+                .and_then(|parent| self.nodes.get(parent))
+                .and_then(|parent| parent.element_data())
+                .is_some_and(|parent| parent.is_drawable_canvas())
     }
 
     fn block_child_min_top(&self, child_node_id: NodeId) -> Option<f32> {

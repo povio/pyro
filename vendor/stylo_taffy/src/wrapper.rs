@@ -372,6 +372,19 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
     #[inline]
     fn is_containing_block(&self) -> taffy::ContainingBlockClaims {
         let mut claims = convert::containing_block_claims(&self.style);
+        // pyro: CSS Contain 2 § 2: layout/paint containment applies to atomic inline-level boxes
+        // (replaced elements such as `<canvas content=drawable>`), not only non-inline boxes.
+        if !claims.fixed
+            && self.flags.contains(StyleFlags::IS_REPLACED)
+            && self
+                .style
+                .get_box()
+                .used_containment()
+                .intersects(style::values::specified::box_::Contain::LAYOUT | style::values::specified::box_::Contain::PAINT)
+        {
+            claims.absolute = true;
+            claims.fixed = true;
+        }
         claims.absolute |= self.flags.contains(StyleFlags::SPAN_ABSOLUTE_CB);
         claims.fixed |= self.flags.contains(StyleFlags::SPAN_FIXED_CB);
         claims
