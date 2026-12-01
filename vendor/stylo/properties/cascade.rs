@@ -2441,7 +2441,7 @@ fn substitute_all(
                                     visit_link(VarType::Custom(name), index, references_from_non_custom_properties,
                                         context, lowlink, self_ref);
                                 });
-                                predicate.matches(source, &mut context.replacement_context(property_id), &mut false)
+                                predicate.matches(source, &mut context.replacement_context(property_id), &mut false, &mut false)
                             });
                             if result.to_bool(false) {
                                 queue_references!(&branch.value.references);

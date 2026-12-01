@@ -2133,6 +2133,16 @@
       }
       const values = animatedValues(effect);
       const style = inlineStyle(target);
+      if (values.size === 0) {
+        const seen = new Set();
+        for (const f of effect.frames) {
+          for (const { prop } of f.values.values()) {
+            if (seen.has(prop)) continue;
+            seen.add(prop);
+            apply(setProperty, style, [prop, underlying(target, prop)]);
+          }
+        }
+      }
       for (const [prop, value] of values) {
         // A transform is what the engine interpolated (functions of different kinds meet in
         // `translate()`, `rotate3d()`, `scale3d()`), not the keyframes' numbers.

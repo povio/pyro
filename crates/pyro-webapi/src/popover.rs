@@ -747,10 +747,9 @@ pub(crate) fn source_option<'s>(s: &pyro_js::Scope<'s>, v: pyro_js::Value<'s>) -
 
 // ----- select pickers ------------------------------------------------------------------
 
-/// Whether `select` shows a picker of its own: a customizable select (computed `appearance:
-/// base-select`) rendering as a drop-down box (not `multiple`, display size 1), enabled and
-/// connected.
-pub(crate) fn has_select_picker(page: &PageDom, select: NodeId) -> bool {
+/// Whether `select` renders as a drop-down box (not `multiple`, display size 1), enabled and
+/// connected (so it has a picker that can open and match `:open`).
+pub(crate) fn is_dropdown_select(page: &PageDom, select: NodeId) -> bool {
     let dom = page.dom.borrow();
     if !is_html(&dom, select, "select")
         || !dom.is_connected(select).unwrap_or(false)
@@ -766,16 +765,28 @@ pub(crate) fn has_select_picker(page: &PageDom, select: NodeId) -> bool {
         .and_then(|s| s.trim().parse::<u32>().ok())
         .filter(|&n| n > 0)
         .unwrap_or(if multiple { 4 } else { 1 });
-    size <= 1 && page.layout().computed_style_value(&dom, select, "appearance") == "base-select"
+    size <= 1
 }
 
-/// Opens a customizable select's picker. The picker is an auto popover: auto popovers that do
-/// not hold the select close first, light dismiss, a close request, an auto popover or a dialog
-/// shown later close it. The selected option takes the focus, as in Chromium.
+/// Whether `select` shows a customizable picker of its own (computed `appearance: base-select`)
+/// rendering as a drop-down box (not `multiple`, display size 1), enabled and connected.
+pub(crate) fn has_select_picker(page: &PageDom, select: NodeId) -> bool {
+    if !is_dropdown_select(page, select) {
+        return false;
+    }
+    let dom = page.dom.borrow();
+    page.layout().computed_style_value(&dom, select, "appearance") == "base-select"
+}
+
+/// Opens a select's picker. The picker is an auto popover: auto popovers that do not hold the
+/// select close first, light dismiss, a close request, an auto popover or a dialog shown later
+/// close it. For a customizable (`appearance: base-select`) select, the selected option takes the
+/// focus, as in Chromium.
 pub(crate) fn show_select_picker(page: &Rc<PageDom>, select: NodeId) {
     if page.dom.borrow().is_select_picker_open(select) {
         return;
     }
+    let customizable = has_select_picker(page, select);
     let ancestor = topmost_popover_ancestor(&page.dom.borrow(), select, PopoverStack::Auto, None);
     hide_all_popovers_until(page, ancestor, false, true);
     let previous = focused(page);
@@ -785,6 +796,9 @@ pub(crate) fn show_select_picker(page: &Rc<PageDom>, select: NodeId) {
     page.popover.watchers.establish(Watcher::Element(select));
     if let Some(prev) = previous {
         page.popover.previously_focused.borrow_mut().insert(select, prev);
+    }
+    if !customizable {
+        return;
     }
     let option = {
         let dom = page.dom.borrow();
@@ -878,7 +892,7 @@ pub(crate) fn select_picker_mousedown(page: &Rc<PageDom>, target: NodeId) {
     };
     if page.dom.borrow().is_select_picker_open(select) {
         hide_select_picker(page, select, true);
-    } else if has_select_picker(page, select) {
+    } else if is_dropdown_select(page, select) {
         show_select_picker(page, select);
     }
 }

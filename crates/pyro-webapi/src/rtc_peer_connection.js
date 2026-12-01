@@ -1849,9 +1849,10 @@
       const maxMsg = c.P.sctp ? sctpTransports.get(c.P.sctp).max : SCTP_CAN_SEND;
       let item;
       if (typeof data === 'string') {
-        const size = utf8Enc.encode(data).length;
+        const text = typeof data.toWellFormed === 'function' ? data.toWellFormed() : data;
+        const size = utf8Enc.encode(text).length;
         if (size > maxMsg) throw new TypeErrorC("Failed to execute 'send' on 'RTCDataChannel': Message size exceeds maxMessageSize.");
-        item = { kind: 'string', text: data, size };
+        item = { kind: 'string', text, size };
       } else if (typeof Blob === 'function' && data instanceof Blob) {
         const size = data.size;
         if (size > maxMsg) throw new TypeErrorC("Failed to execute 'send' on 'RTCDataChannel': Message size exceeds maxMessageSize.");
@@ -1867,7 +1868,8 @@
         copy.set(new Uint8Array(data.buffer, data.byteOffset, size));
         item = { kind: 'binary', ab: copy.buffer, size };
       } else {
-        const text = String(data);
+        const raw = String(data);
+        const text = typeof raw.toWellFormed === 'function' ? raw.toWellFormed() : raw;
         const size = utf8Enc.encode(text).length;
         if (size > maxMsg) throw new TypeErrorC("Failed to execute 'send' on 'RTCDataChannel': Message size exceeds maxMessageSize.");
         item = { kind: 'string', text, size };

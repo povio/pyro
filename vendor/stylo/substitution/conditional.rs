@@ -99,11 +99,11 @@ impl IfFunction {
                         let registration = context.stylist.get_custom_property_registration(&name);
                         cyclic |= context.substitution_functions.get_var(registration, &name).is_some_and(|v| v.viewport_dependent);
                     });
-                    let (matched, used) = computed.track_viewport_use(|| predicate.matches(source, context, &mut attr_tainted));
+                    let (matched, used) = computed.track_viewport_use(|| predicate.matches(source, context, &mut attr_tainted, &mut cyclic));
                     cyclic |= used;
                     matched
                 } else {
-                    predicate.matches(source, context, &mut attr_tainted)
+                    predicate.matches(source, context, &mut attr_tainted, &mut cyclic)
                 }
             });
             if cyclic { return Err(()); }

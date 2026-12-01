@@ -1045,6 +1045,17 @@ pub trait ElementContext {
         stylist.iter_extra_data_origins().find_map(|(data, _)| data.functions.get(name).cloned()).map(|rule| (rule, usize::MAX))
     }
 
+    /// Evaluates a `@container` condition for an `@function` invocation on this element.
+    fn matches_container(
+        &self,
+        _stylist: &crate::stylist::Stylist,
+        _condition: &crate::stylesheets::container_rule::ContainerCondition,
+        _originating_element_style: Option<&crate::properties::ComputedValues>,
+        _invalidation_flags: &mut crate::computed_value_flags::ComputedValueFlags,
+    ) -> bool {
+        false
+    }
+
     /// DOM sibling position if a flattened-tree embedder supplies it directly.
     fn original_sibling_position(&self) -> Option<TreeCountingResult> { None }
 
@@ -1080,6 +1091,18 @@ impl<T: TElement> ElementContext for T {
             shadow = root.host().containing_shadow();
         }
         stylist.iter_extra_data_origins().find_map(|(data, _)| data.functions.get(name).cloned()).map(|rule| (rule, usize::MAX))
+    }
+
+    fn matches_container(
+        &self,
+        stylist: &crate::stylist::Stylist,
+        condition: &crate::stylesheets::container_rule::ContainerCondition,
+        originating_element_style: Option<&crate::properties::ComputedValues>,
+        invalidation_flags: &mut crate::computed_value_flags::ComputedValueFlags,
+    ) -> bool {
+        condition
+            .matches(stylist, *self, originating_element_style, invalidation_flags)
+            .to_bool(false)
     }
 
     fn original_sibling_position(&self) -> Option<TreeCountingResult> {

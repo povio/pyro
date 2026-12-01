@@ -3451,7 +3451,7 @@ const ADOPTED_FACTORY: &str = "lpAdoptedSheetsArray";
 const ADOPTED_JS: &str = r#"(function (target, check, sync) {
   'use strict';
   const index = (k) => typeof k === 'string' && String(k >>> 0) === k && (k >>> 0) !== 4294967295;
-  return new Proxy(target, {
+  return new Proxy(target, Object.assign(Object.create(null), {
     set(t, k, v, r) {
       if (index(k)) {
         if (+k > t.length) return false;
@@ -3489,7 +3489,7 @@ const ADOPTED_JS: &str = r#"(function (target, check, sync) {
       }
       return Reflect.deleteProperty(t, k);
     },
-  });
+  }));
 })"#;
 
 /// The constructed sheet `v` is, if `scope` (a document or shadow root) may

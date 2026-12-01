@@ -1348,10 +1348,50 @@ impl Layout {
             let (width, height) = self.untransformed_size(dom, el);
             return if axis == Axis::Width { width } else { height };
         }
-        self.layout_box(dom, el).map_or(0.0, |b| match axis {
+        let b = match self.layout_box(dom, el) {
+            Some(b) => b,
+            None => return 0.0,
+        };
+        let mut size = match axis {
             Axis::Width => b.client_width,
             Axis::Height => b.client_height,
-        })
+        };
+        // CSSOM View / csswg-drafts#13502: a text `<input>` clips its text at the content box in
+        // the inline axis, so `clientWidth` (horizontal) / `clientHeight` (vertical) excludes
+        // inline padding (whereas `<textarea>` keeps its padding box).
+        if let Some(vertical) = self.text_input_vertical(dom, el) {
+            let zoom = if self.is_root_container(dom, el) { 1.0 } else { self.effective_zoom(dom, el) };
+            let inline_axis = (axis == Axis::Height) == vertical;
+            if inline_axis {
+                let pad = if vertical {
+                    (b.padding[TOP] + b.padding[BOTTOM]) / zoom
+                } else {
+                    (b.padding[LEFT] + b.padding[RIGHT]) / zoom
+                };
+                size = (size - round_layout_unit(pad)).max(0.0);
+            }
+        }
+        size
+    }
+
+    fn text_input_vertical(&self, dom: &Dom, el: NodeId) -> Option<bool> {
+        let idx = dom.check(el).ok()?;
+        if self.html_local(dom, idx) != Some("input") {
+            return None;
+        }
+        let ty = dom.get_attribute(el, "type").ok().flatten().unwrap_or_default();
+        let non_text = matches!(
+            ty.to_ascii_lowercase().as_str(),
+            "hidden" | "checkbox" | "radio" | "range" | "button" | "submit" | "reset" | "image" | "color" | "file"
+        );
+        if non_text {
+            return None;
+        }
+        let vertical = self
+            .style
+            .stylo_style(dom, el)
+            .is_some_and(|s| s.writing_mode.is_vertical());
+        Some(vertical)
     }
 
     /// The content box size of `el` (an iframe's: its child document's
@@ -1469,29 +1509,39 @@ impl Layout {
                 source.force_own_hidden_contents(crate::snapshot::render_key(el));
             }
         }
-        let text = if axis == Axis::Width { self.text_control_scroll_width(dom, el) } else { None };
-        self.layout_box(dom, el).map_or(0.0, |b| match axis {
-            Axis::Width => b.scroll_width.max(b.client_width).max(text.unwrap_or(0.0)),
-            Axis::Height => b.scroll_height.max(b.client_height),
+        let text = self.text_control_scroll_size(dom, el, axis);
+        let text_input_vertical = self.text_input_vertical(dom, el);
+        self.layout_box(dom, el).map_or(0.0, |b| {
+            if let Some(vertical) = text_input_vertical {
+                let is_inline = (axis == Axis::Width) != vertical;
+                if is_inline {
+                    let (scroll, client, pad) = match axis {
+                        Axis::Width => (b.scroll_width, b.client_width, b.padding[LEFT] + b.padding[RIGHT]),
+                        Axis::Height => (b.scroll_height, b.client_height, b.padding[TOP] + b.padding[BOTTOM]),
+                    };
+                    let content_client = (client - pad).max(0.0);
+                    let content_scroll = (scroll - pad).max(0.0);
+                    return content_scroll.max(content_client).max(text.unwrap_or(0.0));
+                }
+            }
+            match axis {
+                Axis::Width => b.scroll_width.max(b.client_width).max(text.unwrap_or(0.0)),
+                Axis::Height => b.scroll_height.max(b.client_height).max(text.unwrap_or(0.0)),
+            }
         })
     }
 
-    /// The scrollable width of a single-line text `<input>`: its value's
-    /// width plus the padding. The value sits in an inner editor that
-    /// scrolls horizontally whatever the input's `overflow` is, and the
-    /// input's `scrollLeft` is that editor's (as in Chrome). `None` for
-    /// other elements and an empty value.
-    fn text_control_scroll_width(&self, dom: &Dom, el: NodeId) -> Option<f64> {
-        use crate::forms::InputType as T;
-        let e = dom.element(el).ok()?;
-        if !(e.is_html() && &*e.name.local == "input") {
-            return None;
-        }
-        if !matches!(dom.input_type(el).ok()?, T::Text | T::Search | T::Tel | T::Url | T::Email | T::Password) {
+    /// The scrollable inline size of a single-line text `<input>`: its value's
+    /// inline extent (excluding inline padding, per CSSWG #13502). The value sits
+    /// in an inner editor that scrolls along its inline axis whatever the input's
+    /// `overflow` is, and the input's `scrollLeft`/`scrollTop` is that editor's
+    /// (as in Chrome). `None` for other elements, the block axis, or an empty value.
+    fn text_control_scroll_size(&self, dom: &Dom, el: NodeId, axis: Axis) -> Option<f64> {
+        let vertical = self.text_input_vertical(dom, el)?;
+        if (axis == Axis::Width) == vertical {
             return None;
         }
         let value = dom.value(el).ok().filter(|v| !v.is_empty())?;
-        let b = self.layout_box(dom, el)?;
         let size = self.style.computed_font_size(dom, Some(el));
         // A fractional weight (`350.5`) reads as the default, as its
         // serialization did not parse as an integer.
@@ -1501,7 +1551,7 @@ impl Layout {
             .map(|s| s.get_font().font_weight.value())
             .filter(|w| w.fract() == 0.0)
             .map_or(400, |w| w as u16);
-        Some(crate::text_metrics::text_width(&value, size, weight) + b.padding[LEFT] + b.padding[RIGHT])
+        Some(crate::text_metrics::text_width(&value, size, weight))
     }
 
     /// The client rects of the UTF-16 range `[start, end)` of a text control's value (an
@@ -1571,7 +1621,7 @@ impl Layout {
         }
         // Only scroll containers scroll; others stay at 0 (as in Chrome).
         let clips = self.style.overflow_clip_axes(dom, el);
-        let text_control = axis == Axis::Width && self.text_control_scroll_width(dom, el).is_some();
+        let text_control = self.text_control_scroll_size(dom, el, axis).is_some();
         // A `<textarea>` scrolls its text whatever its `overflow` computes to here (the UA
         // sheet's `overflow: auto` in Chrome): lines that do not wrap scroll sideways.
         let textarea = dom.element(el).is_ok_and(|e| e.is_html() && &*e.name.local == "textarea");
@@ -1770,7 +1820,15 @@ impl Layout {
         }
         // (In the element's own CSS px: less its effective `zoom`.)
         let zoom = if self.is_root_container(dom, el) { 1.0 } else { self.effective_zoom(dom, el) };
-        self.layout_box(dom, el).map_or(0.0, |b| round_layout_unit(b.border[side] / zoom))
+        self.layout_box(dom, el).map_or(0.0, |b| {
+            let mut edge = b.border[side];
+            if let Some(vertical) = self.text_input_vertical(dom, el) {
+                if (side == LEFT && !vertical) || (side == TOP && vertical) {
+                    edge += b.padding[side];
+                }
+            }
+            round_layout_unit(edge / zoom)
+        })
     }
 
     /// `offsetParent`, including positioned ancestors styled through stylesheets.

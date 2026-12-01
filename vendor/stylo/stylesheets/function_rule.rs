@@ -7,10 +7,13 @@
 use crate::Atom;
 use crate::custom_properties::{Name, VariableValue, parse_name};
 use crate::derives::*;
+use crate::media_queries::MediaList;
 use crate::parser::ParserContext;
 use crate::properties_and_values::syntax::Descriptor;
 use crate::properties_and_values::value::SpecifiedValue;
 use crate::shared_lock::{SharedRwLockReadGuard, ToCssWithGuard};
+use crate::stylesheets::container_rule::ContainerCondition;
+use crate::stylesheets::supports_rule::SupportsCondition;
 use cssparser::{
     AtRuleParser, CowRcStr, DeclarationParser, Parser, ParserState, QualifiedRuleParser, RuleBodyItemParser,
     RuleBodyParser, Token,
@@ -19,6 +22,16 @@ use servo_arc::Arc;
 use std::fmt::{self, Write};
 use style_traits::{CssStringWriter, ParseError, StyleParseErrorKind};
 
+/// A statement inside an `@function` body, preserving declaration and conditional rule order.
+#[derive(Clone, Debug, ToShmem)]
+pub(crate) enum FunctionStatement {
+    Local(Name, Arc<VariableValue>),
+    Result(Arc<VariableValue>),
+    Supports(bool, Vec<FunctionStatement>),
+    Media(MediaList, Vec<FunctionStatement>),
+    Container(Vec<Arc<ContainerCondition>>, Vec<FunctionStatement>),
+}
+
 /// A parsed function definition, including its signature and descriptors.
 #[derive(Clone, Debug, ToShmem)]
 pub struct FunctionRule {
@@ -26,8 +39,7 @@ pub struct FunctionRule {
     pub name: Atom,
     pub(crate) parameters: Vec<Parameter>,
     pub(crate) returns: Descriptor,
-    pub(crate) locals: Vec<(Name, Arc<VariableValue>)>,
-    pub(crate) result: Option<Arc<VariableValue>>,
+    pub(crate) statements: Vec<FunctionStatement>,
     text: String,
 }
 
@@ -119,15 +131,25 @@ impl FunctionRule {
             name: Atom::from(name.as_ref()),
             parameters,
             returns,
-            result: None,
-            locals: Vec::new(),
+            statements: Vec::new(),
             text: input.slice_from(start).trim_end().to_owned(),
         })
     }
 
     pub(crate) fn parse_body(mut self, context: &ParserContext, input: &mut Parser) -> Self {
         let start = input.position();
-        for _ in RuleBodyParser::new(input, &mut BodyParser { context, rule: &mut self }) {}
+        let mut ctx = ParserContext::new(
+            context.stylesheet_origin,
+            context.url_data,
+            None,
+            context.parsing_mode,
+            context.quirks_mode,
+            context.namespaces.clone(),
+            None,
+            None,
+            Default::default(),
+        );
+        for _ in RuleBodyParser::new(input, &mut BodyParser { context: &mut ctx, statements: &mut self.statements }) {}
         self.text.push_str(" {");
         self.text.push_str(input.slice_from(start));
         self.text.push('}');
@@ -135,21 +157,66 @@ impl FunctionRule {
     }
 }
 
-struct BodyParser<'a, 'b> {
-    context: &'a ParserContext<'a>,
-    rule: &'b mut FunctionRule,
+enum ConditionalPrelude {
+    Supports(bool),
+    Media(MediaList),
+    Container(Vec<Arc<ContainerCondition>>),
 }
-impl<'i> AtRuleParser<'i> for BodyParser<'_, '_> {
-    type Prelude = ();
+
+struct BodyParser<'a, 'b, 'c> {
+    context: &'a mut ParserContext<'b>,
+    statements: &'c mut Vec<FunctionStatement>,
+}
+impl<'i> AtRuleParser<'i> for BodyParser<'_, '_, '_> {
+    type Prelude = ConditionalPrelude;
     type AtRule = ();
     type Error = StyleParseErrorKind;
+
+    fn parse_prelude(
+        &mut self,
+        name: CowRcStr<'i>,
+        input: &mut Parser<'i>,
+    ) -> Result<Self::Prelude, ParseError> {
+        if name.eq_ignore_ascii_case("supports") {
+            let cond = SupportsCondition::parse(input)?;
+            return Ok(ConditionalPrelude::Supports(cond.eval(self.context)));
+        }
+        if name.eq_ignore_ascii_case("media") {
+            return Ok(ConditionalPrelude::Media(MediaList::parse(self.context, input)));
+        }
+        if name.eq_ignore_ascii_case("container") {
+            let conditions = input.parse_comma_separated(|i| ContainerCondition::parse(self.context, i).map(Arc::new))?;
+            if conditions.is_empty() {
+                return Err(invalid());
+            }
+            return Ok(ConditionalPrelude::Container(conditions));
+        }
+        Err(invalid())
+    }
+
+    fn parse_block(
+        &mut self,
+        prelude: Self::Prelude,
+        _: &ParserState,
+        input: &mut Parser<'i>,
+    ) -> Result<Self::AtRule, ParseError> {
+        let mut nested = Vec::new();
+        for _ in RuleBodyParser::new(input, &mut BodyParser { context: self.context, statements: &mut nested }) {}
+        let stmt = match prelude {
+            ConditionalPrelude::Supports(ok) => FunctionStatement::Supports(ok, nested),
+            ConditionalPrelude::Media(media) => FunctionStatement::Media(media, nested),
+            ConditionalPrelude::Container(conds) => FunctionStatement::Container(conds, nested),
+        };
+        self.statements.push(stmt);
+        Ok(())
+    }
 }
-impl<'i> QualifiedRuleParser<'i> for BodyParser<'_, '_> {
+impl<'i> QualifiedRuleParser<'i> for BodyParser<'_, '_, '_> {
     type Prelude = ();
     type QualifiedRule = ();
     type Error = StyleParseErrorKind;
 }
-impl<'i> RuleBodyItemParser<'i, (), StyleParseErrorKind> for BodyParser<'_, '_> {
+impl<'i> RuleBodyItemParser<'i, (), StyleParseErrorKind> for BodyParser<'_, '_, '_> {
     fn parse_declarations(&self) -> bool {
         true
     }
@@ -157,21 +224,17 @@ impl<'i> RuleBodyItemParser<'i, (), StyleParseErrorKind> for BodyParser<'_, '_> 
         false
     }
 }
-impl<'i> DeclarationParser<'i> for BodyParser<'_, '_> {
+impl<'i> DeclarationParser<'i> for BodyParser<'_, '_, '_> {
     type Declaration = ();
     type Error = StyleParseErrorKind;
     fn parse_value(&mut self, name: CowRcStr<'i>, input: &mut Parser<'i>, _: &ParserState) -> Result<(), ParseError> {
         input.skip_whitespace();
         let value = Arc::new(input.parse_entirely(|i| VariableValue::parse(self.context, i))?);
         if name.eq_ignore_ascii_case("result") {
-            self.rule.result = Some(value);
+            self.statements.push(FunctionStatement::Result(value));
         } else {
             let name = Atom::from(parse_name(&name).map_err(|_| invalid())?);
-            if let Some(local) = self.rule.locals.iter_mut().find(|(n, _)| n == &name) {
-                local.1 = value;
-            } else {
-                self.rule.locals.push((name, value));
-            }
+            self.statements.push(FunctionStatement::Local(name, value));
         }
         Ok(())
     }

@@ -82,6 +82,7 @@ mod media_devices;
 mod media_stream;
 mod media_recorder;
 mod rtc;
+mod webxr;
 mod media_session;
 mod remote_playback;
 mod font_access;

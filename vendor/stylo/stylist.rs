@@ -4610,6 +4610,44 @@ impl CascadeData {
                         .add_font_face(rule, containing_rule_state.layer_id);
                 },
                 CssRule::Function(ref rule) => {
+                    if rebuild_kind.should_rebuild_invalidation() {
+                        fn record_function_media(
+                            stmts: &[crate::stylesheets::function_rule::FunctionStatement],
+                            device: &Device,
+                            quirks_mode: QuirksMode,
+                            custom_media: &CustomMediaMap,
+                            guard: &SharedRwLockReadGuard,
+                            results: &mut EffectiveMediaQueryResults,
+                        ) {
+                            for stmt in stmts {
+                                match stmt {
+                                    crate::stylesheets::function_rule::FunctionStatement::Media(mq, body) => {
+                                        if mq.evaluate(
+                                            device,
+                                            quirks_mode,
+                                            &mut CustomMediaEvaluator::new(custom_media, guard),
+                                        ) {
+                                            results.saw_effective(mq);
+                                        }
+                                        record_function_media(body, device, quirks_mode, custom_media, guard, results);
+                                    },
+                                    crate::stylesheets::function_rule::FunctionStatement::Supports(_, body)
+                                    | crate::stylesheets::function_rule::FunctionStatement::Container(_, body) => {
+                                        record_function_media(body, device, quirks_mode, custom_media, guard, results);
+                                    },
+                                    _ => {},
+                                }
+                            }
+                        }
+                        record_function_media(
+                            &rule.statements,
+                            device,
+                            quirks_mode,
+                            &self.custom_media,
+                            guard,
+                            &mut self.effective_media_query_results,
+                        );
+                    }
                     self.extra_data.functions.try_insert(&rule.name, rule.clone(), containing_rule_state.layer_id)?;
                 },
                 CssRule::FontFeatureValues(ref rule) => {
@@ -5078,7 +5116,6 @@ impl CascadeData {
                 | CssRule::LayerBlock(..)
                 | CssRule::LayerStatement(..)
                 | CssRule::FontPaletteValues(..)
-                | CssRule::Function(..)
                 | CssRule::FontFeatureValues(..)
                 | CssRule::Scope(..)
                 | CssRule::StartingStyle(..)
@@ -5115,6 +5152,53 @@ impl CascadeData {
 
                     if !effective_now {
                         iter.skip_children();
+                    }
+                },
+                CssRule::Function(ref rule) => {
+                    fn function_media_matches(
+                        stmts: &[crate::stylesheets::function_rule::FunctionStatement],
+                        device: &Device,
+                        quirks_mode: QuirksMode,
+                        custom_media: &CustomMediaMap,
+                        guard: &SharedRwLockReadGuard,
+                        results: &EffectiveMediaQueryResults,
+                    ) -> bool {
+                        for stmt in stmts {
+                            match stmt {
+                                crate::stylesheets::function_rule::FunctionStatement::Media(mq, body) => {
+                                    let effective_now = mq.evaluate(
+                                        device,
+                                        quirks_mode,
+                                        &mut CustomMediaEvaluator::new(custom_media, guard),
+                                    );
+                                    let effective_then = results.was_effective(mq);
+                                    if effective_now != effective_then {
+                                        return false;
+                                    }
+                                    if !function_media_matches(body, device, quirks_mode, custom_media, guard, results) {
+                                        return false;
+                                    }
+                                },
+                                crate::stylesheets::function_rule::FunctionStatement::Supports(_, body)
+                                | crate::stylesheets::function_rule::FunctionStatement::Container(_, body) => {
+                                    if !function_media_matches(body, device, quirks_mode, custom_media, guard, results) {
+                                        return false;
+                                    }
+                                },
+                                _ => {},
+                            }
+                        }
+                        true
+                    }
+                    if !function_media_matches(
+                        &rule.statements,
+                        device,
+                        quirks_mode,
+                        &self.custom_media,
+                        guard,
+                        &self.effective_media_query_results,
+                    ) {
+                        return false;
                     }
                 },
                 CssRule::Media(ref media_rule) => {

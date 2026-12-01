@@ -52,7 +52,7 @@ macro_rules! global_events {
             "progress", "ratechange", "reset", "resize", "scroll", "scrollend", "scrollsnapchange", "scrollsnapchanging",
             "securitypolicyviolation", "seeked",
             "seeking", "select", "selectionchange", "selectstart", "slotchange", "stalled", "submit", "suspend",
-            "timeupdate", "toggle", "volumechange", "waiting", "wheel", "pointerdown", "pointerup", "pointermove", "pointerrawupdate",
+            "timeupdate", "toggle", "volumechange", "waiting", "wheel", "mousewheel", "pointerdown", "pointerup", "pointermove", "pointerrawupdate",
             "pointerover", "pointerout", "pointerenter", "pointerleave", "pointercancel", "gotpointercapture",
             "lostpointercapture", "animationstart", "animationend", "animationiteration", "animationcancel",
             "transitionstart", "transitionend", "transitionrun", "transitioncancel", "webkitanimationstart",
@@ -95,11 +95,19 @@ macro_rules! event_list {
 macro_rules! handler_accessors {
     ($def:expr, $get:expr, [$($ty:literal),* $(,)?]) => {
         $(
-            $def.accessor(
-                concat!("on", $ty),
-                |s, d| event_handler(s, $get(d), $ty),
-                |s, d, v| set_event_handler(s, $get(d), $ty, v),
-            );
+            if matches!($ty, "mouseenter" | "mouseleave") {
+                $def.lenient_accessor(
+                    concat!("on", $ty),
+                    |s, d| event_handler(s, $get(d), $ty),
+                    |s, d, v| set_event_handler(s, $get(d), $ty, v),
+                );
+            } else {
+                $def.accessor(
+                    concat!("on", $ty),
+                    |s, d| event_handler(s, $get(d), $ty),
+                    |s, d, v| set_event_handler(s, $get(d), $ty, v),
+                );
+            }
         )*
     };
 }

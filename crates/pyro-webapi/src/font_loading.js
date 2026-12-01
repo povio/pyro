@@ -212,7 +212,13 @@
     }
 
     load() {
-      if (!FontFace.#isFace(this)) return PromiseCtor.reject(new TypeError('Illegal invocation'));
+      if (!FontFace.#isFace(this)) {
+        const proto = this && typeof this === 'object' ? Object.getPrototypeOf(this) : null;
+        if (proto && proto !== FontFace.prototype && this[Symbol.toStringTag] === 'FontFace' && typeof proto.load === 'function') {
+          return apply(proto.load, this, []);
+        }
+        return PromiseCtor.reject(new TypeError('Illegal invocation'));
+      }
       if (this.#started || this.#status !== 'unloaded') return this.#loaded.promise;
       this.#started = true;
       this.#status = 'loading';

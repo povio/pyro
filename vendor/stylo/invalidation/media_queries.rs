@@ -47,6 +47,7 @@ pub trait ToMediaListKey: Sized {
 impl ToMediaListKey for StylesheetContents {}
 impl ToMediaListKey for ImportRule {}
 impl ToMediaListKey for MediaRule {}
+impl ToMediaListKey for crate::media_queries::MediaList {}
 
 /// A struct that holds the result of a media query evaluation pass for the
 /// media queries that evaluated successfully.

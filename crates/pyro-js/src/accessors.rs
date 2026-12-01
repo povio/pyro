@@ -78,6 +78,8 @@ static SETTER_H: [AtomicUsize; SLOTS] = [const { AtomicUsize::new(0) }; SLOTS];
 /// Each pure getter's entry from the JITs (`FastGetterFn`; 0: the shared
 /// [`fast_getter_dispatch`]).
 static FAST: [AtomicUsize; SLOTS] = [const { AtomicUsize::new(0) }; SLOTS];
+/// Whether the attribute is `[LegacyLenientThis]` (incompatible `this` returns `undefined` / no-op).
+static LENIENT: [AtomicBool; SLOTS] = [const { AtomicBool::new(false) }; SLOTS];
 
 /// A pure getter's entry from the JITs (`JSFastGetterCallback`): context,
 /// receiver, the receiver's private data, the getter's context.
@@ -116,6 +118,7 @@ pub(crate) fn slot_for(
     get_h: Option<InvokeHFn>,
     set_h: Option<SetHFn>,
     fast: Option<FastGetterFn>,
+    lenient: bool,
 ) -> Option<u16> {
     if !supported() {
         return None;
@@ -145,6 +148,7 @@ pub(crate) fn slot_for(
     SETTER_H[slot].store(set_h.map_or(0, |f| f as usize), Ordering::Release);
     FAST[slot].store(fast.map_or(0, |f| f as usize), Ordering::Release);
     PURE[slot].store(pure, Ordering::Release);
+    LENIENT[slot].store(lenient, Ordering::Release);
     RESULT[slot].store(
         match result {
             GetterResult::Any => sys::spi::kJSFastGetterResultAny,
@@ -377,7 +381,12 @@ unsafe fn custom_getter_dispatch(
         let candidate = receiver(this).and_then(|o| crate::class::wrapper_realm(o));
         let result = guard_in(ctx, candidate, &mut exc, ptr::null(), |scope| {
             let Some(call) = GETTER_CALLS[slot].load() else { return Err(JsError::Type("Illegal invocation".into())) };
-            let Some(this) = receiver(this) else { return Err(JsError::Type("Illegal invocation".into())) };
+            let Some(this) = receiver(this) else {
+                if LENIENT[slot].load(Ordering::Relaxed) {
+                    return Ok(sys::JSValueMakeUndefined(ctx));
+                }
+                return Err(JsError::Type("Illegal invocation".into()));
+            };
             (call.invoke)(scope, this, Args::from_raw(ctx, 0, ptr::null()), call.f)
         });
         if !exc.is_null() {
@@ -422,7 +431,12 @@ unsafe fn custom_setter_dispatch(
                 }
             }
             let Some(call) = SETTER_CALLS[slot].load() else { return Err(JsError::Type("Illegal invocation".into())) };
-            let Some(this) = receiver(this) else { return Err(JsError::Type("Illegal invocation".into())) };
+            let Some(this) = receiver(this) else {
+                if LENIENT[slot].load(Ordering::Relaxed) {
+                    return Ok(true);
+                }
+                return Err(JsError::Type("Illegal invocation".into()));
+            };
             (call.invoke)(scope, this, Args::from_raw(ctx, 1, &value), call.f)?;
             Ok(true)
         });
