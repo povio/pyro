@@ -3389,14 +3389,19 @@ impl Browser {
             // its URLs are not the parent's to read.
             initiator: (page.child.is_some() && opts.reason == crate::NavigationReason::InitialFrameNavigation).then(|| {
                 // The initiator type is the container's element name: "frame" for a <frame>.
+                // `<object>` and `<embed>` already reported their initial fetch in `images.rs`
+                // before promoting to a child navigable (WPT resource_subframe_self_navigation).
                 let frame = self.doc(page).and_then(|d| d.main_frame.owner).zip(self.page(page.page).map(|p| p.frames.clone()));
                 match frame {
-                    Some((owner, host)) if host.dom.borrow().element(owner).is_ok_and(|e| &*e.name.local == "frame") => {
-                        pyro_webapi::resource_timing::Initiator::Frame
+                    Some((owner, host)) if host.dom.borrow().element(owner).is_ok_and(|e| matches!(&*e.name.local, "object" | "embed")) => {
+                        None
                     }
-                    _ => pyro_webapi::resource_timing::Initiator::Iframe,
+                    Some((owner, host)) if host.dom.borrow().element(owner).is_ok_and(|e| &*e.name.local == "frame") => {
+                        Some(pyro_webapi::resource_timing::Initiator::Frame)
+                    }
+                    _ => Some(pyro_webapi::resource_timing::Initiator::Iframe),
                 }
-            }),
+            }).flatten(),
             module: None,
             part: None,
             accept_signature: None,

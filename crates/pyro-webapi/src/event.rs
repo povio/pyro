@@ -167,6 +167,7 @@ pub struct EventFields {
     pub delta_y: f64,
     pub delta_z: f64,
     pub delta_mode: u32,
+    pub momentum: bool,
     pub length_computable: bool,
     pub loaded: f64,
     pub total: f64,
@@ -898,6 +899,7 @@ fn fill_wheel<'s>(s: &Scope<'s>, f: &mut EventFields, init: Option<Object<'s>>) 
     f.delta_y = get_num(init, "deltaY", 0.0)?;
     f.delta_z = get_num(init, "deltaZ", 0.0)?;
     f.delta_mode = get_num(init, "deltaMode", 0.0)? as u32;
+    f.momentum = get_bool(init, "momentum")?;
     Ok(())
 }
 
@@ -1839,6 +1841,7 @@ impl JsClass for WheelEvent {
         def.getter("deltaY", |s, e| Ok(s.number(e.fields.borrow().delta_y)));
         def.getter("deltaZ", |s, e| Ok(s.number(e.fields.borrow().delta_z)));
         def.getter("deltaMode", |s, e| Ok(s.number(e.fields.borrow().delta_mode as f64)));
+        def.getter("momentum", |s, e| Ok(s.boolean(e.fields.borrow().momentum)));
     }
 }
 

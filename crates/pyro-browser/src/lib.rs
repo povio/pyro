@@ -1890,9 +1890,16 @@ impl Browser {
                 state.main_frame.origin.clone(),
             )
         };
-        // Resource Timing: what a style sheet's `url()` or `@import` fetches has an entry, initiator
-        // type "css" (Paint Timing's contentful paint of a CSS image reads it to know the image arrived).
-        request.initiator = Some(pyro_webapi::resource_timing::Initiator::Css);
+        // Resource Timing: what a same-origin style sheet's `url()` or `@import` fetches has an
+        // entry, initiator type "css"; subresources fetched by a cross-origin stylesheet must not
+        // appear in the timeline (WPT no-entries-for-cross-origin-css-fetched*).
+        let same_origin_css = request
+            .referrer
+            .as_deref()
+            .and_then(|r| pyro_net::Url::parse(r).ok())
+            .and_then(|r| pyro_net::Url::parse(&origin).ok().map(|d| r.origin() == d.origin()))
+            .unwrap_or(true);
+        request.initiator = same_origin_css.then_some(pyro_webapi::resource_timing::Initiator::Css);
         let cors = options.crossorigin.is_some();
         if kind == ResourceKind::Image && options.integrity.is_none() {
             let shape = speculate::Shape::of(self, &request).expect("whole image");

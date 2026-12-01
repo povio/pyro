@@ -91,6 +91,10 @@ fn in_word(units: &[u16], i: usize) -> bool {
             && word_unit(units[i + 1]))
 }
 
+fn is_hangul(u: u16) -> bool {
+    matches!(u, 0xAC00..=0xD7A3 | 0x1100..=0x11FF | 0x3130..=0x318F | 0xA960..=0xA97F | 0xD7B0..=0xD7FF)
+}
+
 /// The end of the next word (symbols and spaces before it are skipped), as
 /// Chromium moves forward by word on macOS and Linux.
 fn word_end(units: &[u16], pos: usize) -> usize {
@@ -98,8 +102,11 @@ fn word_end(units: &[u16], pos: usize) -> usize {
     while i < units.len() && !in_word(units, i) {
         i += 1;
     }
-    while i < units.len() && in_word(units, i) {
-        i += 1;
+    if i < units.len() {
+        let hangul = is_hangul(units[i]);
+        while i < units.len() && in_word(units, i) && is_hangul(units[i]) == hangul {
+            i += 1;
+        }
     }
     i
 }
@@ -110,8 +117,11 @@ fn word_start(units: &[u16], pos: usize) -> usize {
     while i > 0 && !in_word(units, i - 1) {
         i -= 1;
     }
-    while i > 0 && in_word(units, i - 1) {
-        i -= 1;
+    if i > 0 {
+        let hangul = is_hangul(units[i - 1]);
+        while i > 0 && in_word(units, i - 1) && is_hangul(units[i - 1]) == hangul {
+            i -= 1;
+        }
     }
     i
 }

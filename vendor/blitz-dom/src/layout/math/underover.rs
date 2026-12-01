@@ -375,7 +375,7 @@ pub(crate) fn layout(state: &mut LayoutPassState<'_>, node_id: NodeId, kind: Mat
     let expected = if kind == MathKind::UnderOver { 3 } else { 2 };
     if children.len() != expected {
         // (An out-of-flow child took the place of one: the markup is invalid.)
-        return row::layout_row(ctx, children);
+        return row::layout_row_with_spacing(state, ctx, children);
     }
     let base_properties = embellished_operator(state, children[0].id).unwrap_or_default();
 
@@ -447,7 +447,7 @@ pub(crate) fn layout(state: &mut LayoutPassState<'_>, node_id: NodeId, kind: Mat
         let (shift, extra_descender) = if base_properties.largeop {
             (constant(MathConstant::LowerLimitBaselineDropMin).max(constant(MathConstant::LowerLimitGapMin) + under.ascent), 0.0)
         } else if base_properties.stretches_inline() {
-            (constant(MathConstant::StretchStackBottomShiftDown).max(constant(MathConstant::StretchStackGapAboveMin) + under.ascent), 0.0)
+            (constant(MathConstant::StretchStackBottomShiftDown).max(constant(MathConstant::StretchStackGapBelowMin) + under.ascent), 0.0)
         } else {
             let gap = if accent_under { 0.0 } else { constant(MathConstant::UnderbarVerticalGap) };
             (gap + under.ascent, constant(MathConstant::UnderbarExtraDescender))
@@ -460,7 +460,7 @@ pub(crate) fn layout(state: &mut LayoutPassState<'_>, node_id: NodeId, kind: Mat
         let (shift, extra_ascender) = if base_properties.largeop {
             (constant(MathConstant::UpperLimitBaselineRiseMin).max(constant(MathConstant::UpperLimitGapMin) + over.descent), 0.0)
         } else if base_properties.stretches_inline() {
-            (constant(MathConstant::StretchStackTopShiftUp).max(constant(MathConstant::StretchStackGapBelowMin) + over.descent), 0.0)
+            (constant(MathConstant::StretchStackTopShiftUp).max(constant(MathConstant::StretchStackGapAboveMin) + over.descent), 0.0)
         } else {
             let gap = if !accent {
                 constant(MathConstant::OverbarVerticalGap)

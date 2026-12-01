@@ -343,7 +343,9 @@ impl Browser {
                     }
                     item => {
                         let href = match &item {
-                            Prescanned::Script { src, .. } | Prescanned::Image { src, .. } => src.trim(),
+                            Prescanned::Script { src, .. }
+                            | Prescanned::Image { src, .. }
+                            | Prescanned::VideoPoster { src } => src.trim(),
                             Prescanned::Stylesheet { href, .. }
                             | Prescanned::Preload { href, .. }
                             | Prescanned::SvgImage { href, .. } => href.trim(),
@@ -394,6 +396,12 @@ impl Browser {
                     Prescanned::Image { referrer_policy, .. } => {
                         with_policy(requester.request(url, ResourceKind::Image, None, None), referrer_policy)
                     }
+                    Prescanned::VideoPoster { .. } if url.starts_with("blob:") => None,
+                    Prescanned::VideoPoster { .. } => {
+                        let mut request = requester.request(url, ResourceKind::Image, None, None);
+                        request.initiator = Some(pyro_webapi::resource_timing::Initiator::Video);
+                        with_policy(request, None)
+                    }
                     // As `svg_image_event` fetches it (for its `load` and `error` events): an
                     // object-kind request whose CORS mode is its `crossorigin` attribute's.
                     Prescanned::SvgImage { .. } if url.starts_with("blob:") || url.starts_with("about:") => None,
@@ -402,7 +410,7 @@ impl Browser {
                             if value.eq_ignore_ascii_case("use-credentials") { value } else { "anonymous".to_owned() }
                         });
                         let mut request = requester.request(url, ResourceKind::SvgImage, crossorigin, None);
-                        request.initiator = Some(pyro_webapi::resource_timing::Initiator::Other);
+                        request.initiator = Some(pyro_webapi::resource_timing::Initiator::Image);
                         with_policy(request, None)
                     }
                     Prescanned::Base { .. }

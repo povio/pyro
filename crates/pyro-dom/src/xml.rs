@@ -859,7 +859,7 @@ impl Parser<'_> {
 }
 
 /// `encoding="..."` of a leading XML declaration.
-fn declared_encoding(bytes: &[u8]) -> Option<&'static encoding_rs::Encoding> {
+pub fn declared_encoding(bytes: &[u8]) -> Option<&'static encoding_rs::Encoding> {
     let head = bytes.strip_prefix(b"<?xml")?;
     let declaration = &head[..head.iter().position(|&b| b == b'>')?];
     let at = declaration.windows(8).position(|w| w == b"encoding")?;

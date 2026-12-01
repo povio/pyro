@@ -2845,7 +2845,16 @@ impl JsClass for SvgTransform {
         }
         def.getter("type", |s, t| Ok(s.number(f64::from(t.value().kind))));
         def.getter("angle", |s, t| Ok(s.number(t.value().angle)));
-        def.getter("matrix", |s, t| detached_matrix(s, t.value().matrix));
+        def.getter("matrix", |s, t| {
+            // SVG 2: `SVGTransform.matrix` is `[SameObject]` (WPT svg/types/SameObject-identity).
+            let key = IdentityKey((1 << 59) | (7 << 56) | 1, Rc::as_ptr(t) as u64);
+            let matrix = t.value().matrix;
+            let w = s.wrap::<SvgMatrix>(Cell::new(matrix), Some(key))?;
+            if let Some(m) = s.unwrap::<SvgMatrix>(w.value()) {
+                m.set(matrix);
+            }
+            Ok(w.value())
+        });
         def.method("setMatrix", 1, |s, t, a| {
             a.require(1, "SVGTransform.setMatrix")?;
             let matrix = matrix_argument(s, a.get(0))?;

@@ -221,7 +221,7 @@ pub(crate) fn kind_by_name(local: &LocalName) -> Option<MathKind> {
         "mtr" => MathKind::Table(TableKind::Row),
         "mlabeledtr" => MathKind::Table(TableKind::LabeledRow),
         "mtd" => MathKind::Table(TableKind::Cell),
-        "annotation" | "annotation-xml" | "mprescripts" | "none" | "mglyph" | "malignmark" | "maligngroup" => return None,
+        "annotation" | "annotation-xml" | "mglyph" | "malignmark" | "maligngroup" => return None,
         _ => MathKind::Row,
     })
 }
@@ -498,7 +498,7 @@ impl LayoutPassState<'_> {
             MathKind::Table(_) => table::layout(self, dom_id, kind, &ctx, &metrics),
             MathKind::Operator => operator::layout(self, dom_id, kind, &ctx, &metrics),
             // (The fraction has its own `ChildLayout`; a token or space is no math box.)
-            MathKind::Row | MathKind::Fraction | MathKind::Space | MathKind::Token => row::layout_row(&ctx, &metrics),
+            MathKind::Row | MathKind::Fraction | MathKind::Space | MathKind::Token => row::layout_row_with_spacing(self, &ctx, &metrics),
         };
 
         // The box: `width`, `height`, `min-*`, `max-*` and `box-sizing` resolved against the

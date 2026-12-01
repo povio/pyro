@@ -4622,6 +4622,17 @@ simple_class!(SvgSvgElement, "SVGSVGElement", SvgGraphicsElement, |def| {
                 return Err(JsError::Type("The provided float value is non-finite.".into()));
             }
             let mut dom = n.page().dom.borrow_mut();
+            // SVG 2 § 5.1.2: `currentScale` is inert on a non-outermost `<svg>` element
+            // (WPT svg/struct/scripted/currentScale-outermost). An `<svg>` inside a
+            // `<foreignObject>` has an HTML parent and IS an outermost `<svg>`.
+            let outermost = dom
+                .parent_element(n.id)
+                .ok()
+                .flatten()
+                .map_or(true, |p| dom.element(p).map_or(true, |e| e.name.ns != markup5ever::ns!(svg)));
+            if !outermost {
+                return Ok(());
+            }
             let (tx, ty, _) = dom.svg_pan(n.id);
             dom.set_svg_pan(n.id, (tx, ty, scale as f32 as f64));
             Ok(())

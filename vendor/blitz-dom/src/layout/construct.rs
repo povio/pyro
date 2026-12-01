@@ -870,6 +870,26 @@ fn collect_layout_children_with_wrap(
         return;
     }
 
+    // pyro: MathML `<mspace>` and non-rendered SVG containers never lay out their children.
+    if doc.nodes[container_node_id].element_data().is_some_and(|e| {
+        (e.name.ns == markup5ever::ns!(mathml) && &*e.name.local == "mspace")
+            || (e.name.ns == markup5ever::ns!(svg)
+                && matches!(
+                    &*e.name.local,
+                    "defs"
+                        | "symbol"
+                        | "pattern"
+                        | "clipPath"
+                        | "mask"
+                        | "marker"
+                        | "linearGradient"
+                        | "radialGradient"
+                        | "filter"
+                ))
+    }) {
+        return;
+    }
+
     // pyro: a MathML element with a layout algorithm of its own (an ordinary fraction, a row, ...)
     // has its element children as its layout children (`layout::math`).
     if super::math::construct_math(doc, container_node_id, &mut out.children) {

@@ -2538,6 +2538,8 @@ impl Node {
             // parent: hints are cached until the element's attributes change.
             if elem.name.ns == ns!(svg)
                 && attr.name.ns == ns!()
+                && !(*name == local_name!("fill")
+                    && matches!(&**tag, "animate" | "animateMotion" | "animateTransform" | "set"))
                 && (matches!(&**name,
                     "clip-path" | "transform-origin" | "overflow" | "pointer-events"
                     | "fill" | "fill-opacity" | "fill-rule"
@@ -2561,20 +2563,37 @@ impl Node {
             }
 
             // SVG 2 (coords.html#TransformProperty, struct.html#SVGElement): the `transform`
-            // attribute of the outermost `<svg>` is a presentation attribute of its CSS box,
-            // like `style="transform: ..."` (which overrides it); a nested `<svg>` takes none.
-            // The list is flattened to a matrix, as SVG's grammar (unitless angles) is not CSS's.
-            // The parent is read here although hints are cached until the attributes change: an
-            // `<svg>` is styled only once it is in its parent, and moving it is rare.
+            // attribute of SVGGraphicsElements (and outermost `<svg>`) is a presentation attribute.
+            // A nested `<svg>` takes none.
             #[cfg(feature = "svg")]
             {
-                if elem.name.ns == ns!(svg)
-                    && *tag == local_name!("svg")
-                    && attr.name.ns == ns!()
-                    && *name == local_name!("transform")
+                let takes_transform = (*tag == local_name!("svg")
                     && !self.parent.is_some_and(|parent| {
                         self.tree()[parent].element_data().is_some_and(|data| data.name.ns == ns!(svg))
-                    })
+                    }))
+                    || matches!(
+                        &**tag,
+                        "g" | "symbol"
+                            | "rect"
+                            | "circle"
+                            | "ellipse"
+                            | "line"
+                            | "polygon"
+                            | "polyline"
+                            | "path"
+                            | "text"
+                            | "use"
+                            | "image"
+                            | "foreignObject"
+                            | "a"
+                            | "switch"
+                            | "defs"
+                            | "clipPath"
+                    );
+                if elem.name.ns == ns!(svg)
+                    && attr.name.ns == ns!()
+                    && *name == local_name!("transform")
+                    && takes_transform
                     && let Some(matrix) = crate::node::svg_css::transform_attribute_as_css(value)
                 {
                     for declaration in parse_svg_presentation_attr("transform", &matrix) {
@@ -2584,10 +2603,20 @@ impl Node {
             }
 
             // SVG 2 geometry properties (https://svgwg.org/svg2-draft/geometry.html): `cx`, `cy`, `r`,
-            // `rx`, `ry`, `x`, `y`, `width` and `height` are CSS properties with presentation
-            // attributes on the elements they apply to, a bare number a length in user units.
-            // (An `<svg>`'s and a `<foreignObject>`'s `width` and `height` are mapped above.)
+            // `rx`, `ry`, `x`, `y`, `width`, `height`, and `<path d>` are CSS properties with
+            // presentation attributes on the elements they apply to.
             if elem.name.ns == ns!(svg) && attr.name.ns == ns!() {
+                if *tag == local_name!("path") && *name == local_name!("d") {
+                    let trimmed = value.trim();
+                    let css_val = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+                        "none".to_owned()
+                    } else {
+                        format!("path(\"{}\")", trimmed.replace('\\', "\\\\").replace('"', "\\\""))
+                    };
+                    for declaration in parse_svg_presentation_attr("d", &css_val) {
+                        push_style(declaration);
+                    }
+                }
                 let geometry = matches!(
                     (&**tag, &**name),
                     ("circle", "cx" | "cy" | "r")
@@ -2595,6 +2624,9 @@ impl Node {
                         | ("rect", "x" | "y" | "width" | "height" | "rx" | "ry")
                         | ("image", "x" | "y" | "width" | "height")
                         | ("foreignObject", "x" | "y")
+                        | ("use", "x" | "y" | "width" | "height")
+                        | ("svg", "x" | "y")
+                        | ("symbol", "x" | "y" | "width" | "height")
                 );
                 if geometry {
                     for declaration in parse_svg_presentation_attr(&**name, value) {
@@ -3110,23 +3142,9 @@ impl Node {
             push_style(PropertyDeclaration::XLang(XLang(Atom::from(lang))));
         }
 
-        // pyro: an `<mo>` in a row is spaced by its inline-start and inline-end margins
-        // (`mathml_operator`).
-        if let Some(spacing) = crate::mathml_operator::spacing(self, elem) {
-            use crate::mathml_operator::Side;
-            let em = |n: u8| format!("{}em", n as f64 / 18.0);
-            for (property, side) in [("margin-inline-start", spacing.start), ("margin-inline-end", spacing.end)] {
-                let declarations = match side {
-                    Side::Eighteenths(n) => parse_css_declaration(property, &em(n)),
-                    Side::Explicit(value, n) => Some(parse_css_declaration(property, &value))
-                        .filter(|d| !d.is_empty())
-                        .unwrap_or_else(|| parse_css_declaration(property, &em(n))),
-                };
-                for declaration in declarations {
-                    push_style(declaration);
-                }
-            }
-        }
+        // pyro: operator spacing (`lspace`/`rspace`) is applied during row layout
+        // (`layout::math::row::layout_row_with_spacing`) rather than as CSS margins so author
+        // margins add to it and out-of-flow / display:none siblings are excluded.
 
         // A table's `cellpadding` attribute maps to the padding of its cells (not
         // those of nested tables), as a pixel length. The table owns the

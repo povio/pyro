@@ -2442,6 +2442,35 @@ impl Dom {
         self.find_slot(i, false).map(|s| self.id_of(s))
     }
 
+    /// True if `node` participates in the flattened tree rooted at its document.
+    pub fn in_flat_tree(&self, node: NodeId) -> bool {
+        let Ok(mut cur) = self.check(node) else { return false };
+        loop {
+            if let NodeKind::Fragment(f) = &self.n(cur).kind {
+                if f.shadow.is_some() {
+                    if f.host == NIL {
+                        return false;
+                    }
+                    cur = f.host;
+                    continue;
+                }
+            }
+            let parent = self.n(cur).parent;
+            if parent == NIL {
+                return matches!(self.n(cur).kind, NodeKind::Document(_));
+            }
+            if self.n(parent).element().is_some_and(|e| e.shadow_root != NIL) {
+                let Some(slot) = self.find_slot(cur, false) else { return false };
+                cur = slot;
+                continue;
+            }
+            if self.is_slot(parent) && self.in_shadow_tree(parent) && !self.slot_assigned(parent).is_empty() {
+                return false;
+            }
+            cur = parent;
+        }
+    }
+
     pub(crate) fn slot_assigned(&self, slot: u32) -> Vec<u32> {
         let host = match &self.n(self.root_idx(slot)).kind {
             NodeKind::Fragment(f) if f.shadow.is_some() && f.flags & shadow_flags::MANUAL_SLOTS != 0 => {

@@ -748,7 +748,11 @@ impl Browser {
             frame_id: Some(frame.id.0.clone()),
             loader_id: Some(frame.loader_id.0.clone()),
             crossorigin,
-            initiator: Some(pyro_webapi::resource_timing::Initiator::Link),
+            initiator: Some(if module_type.is_some() {
+                pyro_webapi::resource_timing::Initiator::Other
+            } else {
+                pyro_webapi::resource_timing::Initiator::Link
+            }),
             module: module_type,
             part: None,
             accept_signature: None,

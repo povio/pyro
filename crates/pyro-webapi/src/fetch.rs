@@ -968,14 +968,18 @@ pub(crate) fn send_pings(
         request.loader_id = context.loader_id.clone();
         page.apply_request_defaults(&mut request);
         let mut guard = Some(guard);
-        net.fetch(
-            request,
+        let sink = crate::resource_timing::timed_sink(
+            page,
+            crate::resource_timing::Initiator::Ping,
+            &request.url,
+            false,
             Box::new(move |event| {
                 if matches!(event, ResponseEvent::Finished { .. } | ResponseEvent::Failed(_)) {
                     guard.take();
                 }
             }),
         );
+        net.fetch(request, sink);
     }
 }
 

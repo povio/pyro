@@ -1345,6 +1345,9 @@ impl JsClass for Selection {
             let node = node_arg(s, a.get(0), "Selection.containsNode")?;
             let Some(((sn, _), (en, _))) = editing::selection_range(&sel.page) else { return Ok(s.boolean(false)) };
             let dom = sel.page.dom.borrow();
+            if !dom.in_flat_tree(node) {
+                return Ok(s.boolean(false));
+            }
             Ok(s.boolean(dom.contains(sn, node).js()? || dom.contains(en, node).js()?))
         });
         def.method("toString", 0, |s, sel, _a| {

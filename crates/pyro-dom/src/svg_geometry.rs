@@ -114,12 +114,81 @@ pub fn bbox_animated(dom: &Dom, style: &StyleEngine, el: NodeId, animated: &dyn 
     bounds(dom, style, animated, el, 0).map_or(Rect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }, Bounds::rect)
 }
 
+/// Whether an SVG `systemLanguage` attribute value matches the user's language (`en-US`) per
+/// BCP 47 basic filtering (RFC 4647 §3.3.1).
+fn system_language_matches(list: &str) -> bool {
+    list.split(',').map(str::trim).filter(|t| !t.is_empty()).any(|tag| {
+        tag.eq_ignore_ascii_case("en-US")
+            || tag.eq_ignore_ascii_case("en")
+            || (tag.len() > 6 && tag.is_char_boundary(6) && tag[..6].eq_ignore_ascii_case("en-US-"))
+    })
+}
+
+fn passes_conditional_processing(dom: &Dom, node: NodeId) -> bool {
+    match dom.get_attribute(node, "systemLanguage").ok().flatten() {
+        Some(list) => system_language_matches(list),
+        None => true,
+    }
+}
+
+fn is_rendered_svg(dom: &Dom, el: NodeId, svg: NodeId) -> bool {
+    let mut cur = Some(el);
+    while let Some(n) = cur {
+        if matches!(
+            local_name(dom, n).as_deref(),
+            Some(
+                "defs"
+                    | "symbol"
+                    | "pattern"
+                    | "clipPath"
+                    | "mask"
+                    | "marker"
+                    | "linearGradient"
+                    | "radialGradient"
+                    | "filter"
+                    | "metadata"
+                    | "title"
+                    | "desc"
+            )
+        ) {
+            return false;
+        }
+        if !passes_conditional_processing(dom, n) {
+            return false;
+        }
+        if n == svg {
+            break;
+        }
+        let parent = dom.parent_element(n).ok().flatten();
+        if let Some(p) = parent {
+            if local_name(dom, p).as_deref() == Some("switch") {
+                let selected = dom
+                    .children(p)
+                    .ok()
+                    .and_then(|kids| {
+                        kids.into_iter()
+                            .filter(|&k| dom.element(k).is_ok())
+                            .find(|&k| passes_conditional_processing(dom, k))
+                    });
+                if selected != Some(n) {
+                    return false;
+                }
+            }
+        }
+        cur = parent;
+    }
+    true
+}
+
 /// `el`'s bbox mapped into the content box of its `svg` ancestor (CSS px
 /// from the box's content origin): `el`'s own `transform` and those of the
 /// `g`/`a`/`switch` ancestors below `svg` apply, then the svg's `viewBox`
 /// and `preserveAspectRatio` scale into `viewport` (its content-box width
 /// and height). None when `el` has no supported geometry.
 pub fn client_bounds(dom: &Dom, style: &StyleEngine, el: NodeId, svg: NodeId, viewport: (f64, f64)) -> Option<Rect> {
+    if !is_rendered_svg(dom, el, svg) {
+        return None;
+    }
     // A nested `svg` is its viewport (x, y, width, height) in its parent's user space, not the
     // union of what it holds.
     let b = if local_name(dom, el).as_deref() == Some("svg") {
@@ -229,10 +298,14 @@ fn bounds(dom: &Dom, style: &StyleEngine, animated: &dyn Animated, el: NodeId, d
     if depth > 64 {
         return None;
     }
-    match local_name(dom, el)?.as_str() {
+    let tag = local_name(dom, el)?;
+    match tag.as_str() {
         "rect" | "image" | "foreignObject" | "use" => {
             let (w, h) = (num_animated(dom, style, animated, el, "width"), num_animated(dom, style, animated, el, "height"));
             if w < 0.0 || h < 0.0 {
+                return None;
+            }
+            if depth > 0 && matches!(tag.as_str(), "image" | "foreignObject") && (w <= 0.0 || h <= 0.0) {
                 return None;
             }
             let (x, y) = (num_animated(dom, style, animated, el, "x"), num_animated(dom, style, animated, el, "y"));

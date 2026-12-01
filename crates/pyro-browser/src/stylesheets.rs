@@ -306,7 +306,7 @@ impl Browser {
             url,
             kind: ResourceKind::Stylesheet,
             page: page.page,
-            referrer: Some(referrer),
+            referrer: Some(referrer.clone()),
             referrer_policy,
             frame_id: Some(frame.id.0.clone()),
             loader_id: Some(frame.loader_id.0.clone()),
@@ -685,7 +685,7 @@ impl Browser {
             url,
             kind: ResourceKind::Stylesheet,
             page: page.page,
-            referrer: Some(referrer),
+            referrer: Some(referrer.clone()),
             // (Else the parent sheet's `Referrer-Policy`, as Chrome sends a sheet's requests.)
             referrer_policy: import
                 .referrer_policy
@@ -695,7 +695,14 @@ impl Browser {
             frame_id: Some(frame.id.0.clone()),
             loader_id: Some(frame.loader_id.0.clone()),
             crossorigin: import.cross_origin.clone(),
-            initiator: Some(pyro_webapi::resource_timing::Initiator::Css),
+            // Resource Timing: subresources fetched by a cross-origin stylesheet must not be
+            // exposed in the document's timeline (WPT no-entries-for-cross-origin-css-fetched*).
+            initiator: {
+                let same_origin = pyro_net::Url::parse(&referrer)
+                    .and_then(|r| pyro_net::Url::parse(&frame.url).map(|d| r.origin() == d.origin()))
+                    .unwrap_or(true);
+                same_origin.then_some(pyro_webapi::resource_timing::Initiator::Css)
+            },
             module: None,
             part: None,
             accept_signature: None,
