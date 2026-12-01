@@ -90,7 +90,7 @@ pub(super) struct Locator {
     css: Option<String>,
     xpath: Option<String>,
     of: Option<Box<Locator>>,
-    test_id: Option<String>,
+    test_id: Option<Pattern>,
     /// Attribute `testId` matches (default `data-testid`).
     test_id_attribute: Option<String>,
     text: Option<Pattern>,
@@ -1191,7 +1191,7 @@ enum Phase {
     /// (`Browser::request_mark`, taken before the action; 0 for all of them).
     /// `updates`: how many more times it may run the page's rendering update
     /// ahead of the frame interval ([`SETTLE_UPDATES`]).
-    Settle { after: u64, since: Instant, until: Instant, updates: u8 },
+    Settle { after: u64, since: Instant, until: Instant, updates: u8, navigating: bool },
     /// `release` let held replies go straight to the page (`requests`);
     /// waits until they are delivered, at most until `until`. The page then
     /// gets a turn to act on them.
@@ -1693,7 +1693,8 @@ impl Waiter {
 
     fn deadline(&self) -> Instant {
         let step = match &self.phase {
-            Phase::Settle { until, .. } | Phase::Deliver { until, .. } => *until,
+            Phase::Settle { until, navigating, .. } => if *navigating { self.step_deadline } else { *until },
+            Phase::Deliver { until, .. } => *until,
             Phase::Act { hop: None, at, .. } => *at,
             _ => self.step_deadline,
         };
@@ -1972,6 +1973,15 @@ impl Pattern {
         match &self.regex {
             Some(re) => re.find(have).is_some(),
             None => have.contains(&self.text),
+        }
+    }
+
+    /// Against `have` as is: exact equality for a string, or the regex on the
+    /// raw text (e.g. `data-testid` attribute matching).
+    pub(super) fn matches_exact_raw(&self, have: &str) -> bool {
+        match &self.regex {
+            Some(re) => re.find(have).is_some(),
+            None => have == self.text,
         }
     }
 }
@@ -3418,7 +3428,10 @@ impl Locator {
                 .collect();
         } else if let Some(id) = &self.test_id {
             let name = self.test_id_attribute.as_deref().unwrap_or("data-testid");
-            found = elements(&dom, root).filter(inside).filter(|n| attr(&dom, *n, name) == Some(id.as_str())).collect();
+            found = elements(&dom, root)
+                .filter(inside)
+                .filter(|n| attr(&dom, *n, name).is_some_and(|v| id.matches_exact_raw(v)))
+                .collect();
         } else if let Some(text) = &self.text {
             // As Playwright's text engine, the scope element itself is a
             // candidate: `css('td').text('Domestic', exact)` matches the cell.
@@ -5398,7 +5411,7 @@ impl EngineHost {
             let now = Instant::now();
             let pid = w.job.pid;
             match std::mem::replace(&mut w.phase, Phase::Try) {
-                Phase::Settle { after, since, until, mut updates } => {
+                Phase::Settle { after, since, until, mut updates, .. } => {
                     let mut work = self.thread.browser.page_work_since(pid, after);
                     if updates > 0 && now < until && work.is_some_and(|w| w.only_rendering()) {
                         // Only the frame interval holds the page: its
@@ -5410,8 +5423,10 @@ impl EngineHost {
                         work = self.thread.browser.page_work_since(pid, after);
                     }
                     let quiet = work.is_none_or(|w| w.quiet());
-                    if !quiet && now < until {
-                        w.phase = Phase::Settle { after, since, until, updates };
+                    let navigating = work.is_some_and(|w| w.navigations > 0);
+                    let limit = if navigating { w.step_deadline } else { until };
+                    if !quiet && now < limit {
+                        w.phase = Phase::Settle { after, since, until, updates, navigating };
                         return Ok(Drive::Park(Box::new(w)));
                     }
                     w.job.trace_settle(since.elapsed().as_secs_f64() * 1e3, work.as_ref().filter(|_| !quiet));
@@ -5597,7 +5612,7 @@ impl EngineHost {
                     if let Step::Idle = step {
                         w.job.results.push(json!({}));
                         w.phase =
-                            Phase::Settle { after: 0, since: now, until: w.step_deadline, updates: SETTLE_UPDATES };
+                            Phase::Settle { after: 0, since: now, until: w.step_deadline, updates: SETTLE_UPDATES, navigating: false };
                         continue;
                     }
                     if let Step::Reload = step {
@@ -5916,7 +5931,7 @@ impl EngineHost {
             Some(after) => {
                 // Frames the action's follow-up work asks for run once idle.
                 pyro_browser::note_client_activity();
-                w.phase = Phase::Settle { after, since: now, until: now + SETTLE_MAX, updates: SETTLE_UPDATES };
+                w.phase = Phase::Settle { after, since: now, until: now + SETTLE_MAX, updates: SETTLE_UPDATES, navigating: false };
             }
             None if turn && matches!(step, Step::Act { .. } | Step::Eval { .. } | Step::AdvanceTime { .. }) => {
                 // The scroll steps the page owes run in this turn instead of

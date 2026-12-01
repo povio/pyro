@@ -16,7 +16,7 @@ const pattern = (t: TextMatch): Pattern => {
 /** The wire form of a locator (see `crates/pyro-cdp/src/engine/driver.rs`). */
 export type LocatorSpec = {
   css?: string;
-  testId?: string;
+  testId?: Pattern;
   testIdAttribute?: string;
   text?: Pattern;
   role?: string;
@@ -197,8 +197,8 @@ export class Locator {
   placeholder(text: TextMatch, opts: Exact = {}): Locator {
     return this.inner({ placeholder: pattern(text), ...exact(opts) });
   }
-  testId(id: string): Locator {
-    return this.inner({ testId: id });
+  testId(id: TextMatch): Locator {
+    return this.inner({ testId: pattern(id) });
   }
 
   // ---- frames ----
@@ -317,8 +317,8 @@ export class FrameScope {
   placeholder(text: TextMatch, opts: Exact = {}): Locator {
     return new Locator({ placeholder: pattern(text), ...exact(opts) }).inFrame(this.frameLocator);
   }
-  testId(id: string): Locator {
-    return new Locator({ testId: id }).inFrame(this.frameLocator);
+  testId(id: TextMatch): Locator {
+    return new Locator({ testId: pattern(id) }).inFrame(this.frameLocator);
   }
   /** A nested `<iframe>` inside this one. */
   frame(inner: Locator): FrameScope {
@@ -343,8 +343,8 @@ function act(loc: Locator, action: string, value: string | undefined, opts: Reco
 
 const css_ = (selector: string) => new Locator({ css: selector });
 export const css = css_;
-export const testId = (id: string, attribute?: string) =>
-  new Locator(attribute ? { testId: id, testIdAttribute: attribute } : { testId: id });
+export const testId = (id: TextMatch, attribute?: string) =>
+  new Locator(attribute ? { testId: pattern(id), testIdAttribute: attribute } : { testId: pattern(id) });
 export const text = (t: TextMatch, opts: Exact = {}) => new Locator(textSpec(t, opts));
 export const label = (t: TextMatch, opts: Exact = {}) => new Locator({ label: pattern(t), ...exact(opts) });
 export const placeholder = (t: TextMatch, opts: Exact = {}) => new Locator({ placeholder: pattern(t), ...exact(opts) });

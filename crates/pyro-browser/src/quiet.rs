@@ -185,7 +185,7 @@ impl Browser {
                 work.observers += usize::from(page.pending_resize_observer_work());
                 work.scrolls += usize::from(page.pending_scroll_work());
             }
-            if doc.pending_loader.is_some() || !frame.dom_content_loaded {
+            if doc.pending_loader.is_some() || doc.nav.leaving_document() || !frame.dom_content_loaded {
                 work.navigations += 1;
             }
             if let Some(net) = net {

@@ -2634,7 +2634,13 @@ fn derive_computed(
             style::values::generics::position::GenericZIndex::Integer(z) => Some(z),
             style::values::generics::position::GenericZIndex::Auto => None,
         },
-        transformed: !b.transform.0.is_empty(),
+        transformed: !b.transform.0.is_empty()
+            || !matches!(b.translate, style::values::computed::Translate::None)
+            || !matches!(b.rotate, style::values::computed::Rotate::None)
+            || !matches!(b.scale, style::values::computed::Scale::None)
+            || !matches!(b.perspective, style::values::computed::Perspective::None)
+            || !effects.filter.0.is_empty()
+            || !effects.backdrop_filter.0.is_empty(),
         translucent: effects.opacity < 1.0,
         isolated: b.isolation == style::computed_values::isolation::T::Isolate,
         contains_absolute: b.position != PositionProperty::Static || contains_fixed || contains_absolute_only,
