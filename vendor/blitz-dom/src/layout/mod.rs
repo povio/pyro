@@ -3318,8 +3318,16 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
         let area = pos.position_area.to_physical(cb.writing_mode,item.style.writing_mode);
         let (inline,block) = (pos.justify_self.0.value(),pos.align_self.0.value());
         let (x,y) = if cb.writing_mode.is_vertical() {(block,inline)} else {(inline,block)};
-        let center = |value,track| value == AlignFlags::ANCHOR_CENTER || ((value == AlignFlags::NORMAL || value == AlignFlags::AUTO) && track == Some(PositionAreaTrack::SpanAll));
-        let (x,y)=(center(x,area.first.track()),center(y,area.second.track()));
+        let center = |value, track, both_same| {
+            value == AlignFlags::ANCHOR_CENTER
+                || ((value == AlignFlags::NORMAL || value == AlignFlags::AUTO)
+                    && track == Some(PositionAreaTrack::SpanAll)
+                    && both_same)
+        };
+        let (x, y) = (
+            center(x, area.first.track(), pos.left.is_auto() == pos.right.is_auto()),
+            center(y, area.second.track(), pos.top.is_auto() == pos.bottom.is_auto()),
+        );
         if !x && !y {return none;}
         let node = self.node_from_id(id);
         let Some((anchor,point,extent)) = self.default_anchor_rect(node,container,&item.style) else {return none};

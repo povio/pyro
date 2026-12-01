@@ -19337,7 +19337,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
 +    text_layout.split_pieces = std::mem::take(&mut bidi_scan.split_pieces);
 +    text_layout.br_clears = std::mem::take(&mut bidi_scan.br_clears);
 +    text_layout.br_offsets = std::mem::take(&mut bidi_scan.br_offsets);
- 
++
 +    // pyro: the bidi formatting characters change the levels only when some are needed and the
 +    // paragraph has right-to-left content (see `build_inline_layout_with`).
 +    if !bidi
@@ -19346,7 +19346,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
 +    {
 +        return false;
 +    }
-+
+ 
 +    // pyro: `::first-line` styles that change layout apply to the first line's text (CSS Pseudo 4
 +    // § 2.1): its font size, line height, font family, weight and style, letter and word spacing.
 +    text_layout.first_line_layout = false;
@@ -19422,7 +19422,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
 +            Some((build_annotation(nodes, layout_ctx, font_ctx, scale, node_id, kind)?, holder))
 +        })
 +        .collect();
-+    let space = annotation_room(&built, scale);
++    let space = annotation_room(nodes, &built, scale);
 +    let extra = if ruby_extra.is_empty() {
 +        ruby_inline_room(nodes, &mut text_layout.layout, &text_layout.text, &built, scale)
 +    } else {
@@ -20222,7 +20222,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
              }
              NodeData::Comment { .. } => {
                  // node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
-@@ -303,3 +1784,528 @@
+@@ -303,3 +1784,566 @@
          }
      }
  }
@@ -20316,7 +20316,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
 +fn is_ruby_overhang_space(ch: char) -> bool {
 +    matches!(
 +        ch,
-+        ' ' | '\t' | '\u{00A0}' | '\u{1680}' | '\u{2000}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}'
++        ' ' | '\t' | '\n' | '\r' | '\u{00A0}' | '\u{1680}' | '\u{2000}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}'
 +    )
 +}
 +
@@ -20523,14 +20523,52 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
 +/// content area of each annotation (laid out at `scale`), over or under the text as it is drawn, on
 +/// top of those of the annotations before it whose bases overlap its own on the same side (nested
 +/// ruby: an annotation of a base that has one goes outside it).
-+fn annotation_room(built: &[(TextAnnotation, NodeId)], scale: f32) -> Vec<(NodeId, parley::AnnotationSpace)> {
++fn annotation_room(nodes: &crate::NodeTree, built: &[(TextAnnotation, NodeId)], scale: f32) -> Vec<(NodeId, parley::AnnotationSpace)> {
 +    let mut space: Vec<(NodeId, parley::AnnotationSpace)> = Vec::new();
 +    let mut stacked: Vec<f32> = Vec::with_capacity(built.len());
 +    for (index, (annotation, holder)) in built.iter().enumerate() {
-+        let height = annotation.layout.lines().next().map_or(0.0, |line| {
++        let mut height = annotation.layout.lines().next().map_or(0.0, |line| {
 +            let metrics = line.metrics();
 +            (metrics.content_block_max_coord - metrics.content_block_min_coord) / scale
 +        });
++        if matches!(annotation.kind, TextAnnotationKind::Ruby { .. }) {
++            if let Some(style) = nodes[annotation.node_id].primary_styles() {
++                let m = style.get_margin();
++                let p = style.get_padding();
++                let b = style.get_border();
++                let mt = match &m.margin_top {
++                    style::values::generics::length::GenericMargin::LengthPercentage(lp) => {
++                        lp.to_length().map_or(0.0, |l| l.px())
++                    }
++                    _ => 0.0,
++                };
++                let mb = match &m.margin_bottom {
++                    style::values::generics::length::GenericMargin::LengthPercentage(lp) => {
++                        lp.to_length().map_or(0.0, |l| l.px())
++                    }
++                    _ => 0.0,
++                };
++                let pt = p.padding_top.0.to_length().map_or(0.0, |l| l.px());
++                let pb = p.padding_bottom.0.to_length().map_or(0.0, |l| l.px());
++                let bt = if matches!(
++                    b.border_top_style,
++                    style::values::specified::BorderStyle::None | style::values::specified::BorderStyle::Hidden
++                ) {
++                    0.0
++                } else {
++                    b.border_top_width.0.to_f32_px()
++                };
++                let bb = if matches!(
++                    b.border_bottom_style,
++                    style::values::specified::BorderStyle::None | style::values::specified::BorderStyle::Hidden
++                ) {
++                    0.0
++                } else {
++                    b.border_bottom_width.0.to_f32_px()
++                };
++                height += mt + mb + pt + pb + bt + bb;
++            }
++        }
 +        let inside = built[..index]
 +            .iter()
 +            .zip(&stacked)
@@ -31503,7 +31541,8 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
              }
 -            NodeData::Document(_) => compute_block_layout(self, node_id, inputs, None),
 +        }
-+
+ 
+-            _ => taffy::LayoutOutput::HIDDEN,
 +        // Absolutely positioned children take no part in the table grid. Their
 +        // static position is the top-left of the table's content box.
 +        let context = table_wrapper.ctx;
@@ -31537,7 +31576,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
 +                    static_position,
 +                });
 +            }
-+        }
+         }
 +
 +        // pyro: an absolutely positioned box whose containing block is a positioned row or row
 +        // group of this table (they have no boxes of their own) is laid out here, against the
@@ -31570,9 +31609,9 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
 +        );
 +
 +        output
-+    }
-+}
-+
+     }
+ }
+ 
 +impl LayoutPassState<'_> {
 +    /// pyro: lays out the open picker of a customizable select (`construct::is_open_base_select`),
 +    /// whose own box is the leaf `output`: its options, groups and separators (its layout
@@ -31777,8 +31816,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
 +        }
 +        widest
 +    }
- 
--            _ => taffy::LayoutOutput::HIDDEN,
++
 +    /// pyro: lays out a table's captions (`TableContext::captions`) above (`caption-side: top`)
 +    /// and below its grid, each a block as wide as the grid less its margins: the table's box is
 +    /// then its wrapper box, the grid (`output`, laid out) moved down by the captions above it, as
@@ -31951,14 +31989,14 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
 +                self.set_unrounded_layout(taffy_node_id(*caption), &layout);
 +            }
 +            *context.grid_box.borrow_mut() = Some((top, grid_height));
-         }
++        }
 +        output.size.height = top + grid_height + bottom;
 +        output.baselines.first = output.baselines.first.map(|baseline| baseline + top);
 +        output.baselines.last = output.baselines.last.map(|baseline| baseline + top);
 +        top
-     }
- }
- 
++    }
++}
++
 +/// pyro: what [`LayoutPassState::dispatch_child_layout`] runs for a box.
 +enum ChildLayout {
 +    /// A leaf box, laid out.
@@ -32038,7 +32076,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
          compute_cached_layout(self, node_id, inputs, |tree, node_id, inputs| {
              tree.compute_child_layout_internal(node_id, inputs, None)
          })
-@@ -693,22 +3180,452 @@
+@@ -693,22 +3180,460 @@
          Self: 'a;
  
      fn get_oof_item_style(&self, node_id: NodeId) -> Self::OofItemStyle<'_> {
@@ -32181,8 +32219,16 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
 +        let area = pos.position_area.to_physical(cb.writing_mode,item.style.writing_mode);
 +        let (inline,block) = (pos.justify_self.0.value(),pos.align_self.0.value());
 +        let (x,y) = if cb.writing_mode.is_vertical() {(block,inline)} else {(inline,block)};
-+        let center = |value,track| value == AlignFlags::ANCHOR_CENTER || ((value == AlignFlags::NORMAL || value == AlignFlags::AUTO) && track == Some(PositionAreaTrack::SpanAll));
-+        let (x,y)=(center(x,area.first.track()),center(y,area.second.track()));
++        let center = |value, track, both_same| {
++            value == AlignFlags::ANCHOR_CENTER
++                || ((value == AlignFlags::NORMAL || value == AlignFlags::AUTO)
++                    && track == Some(PositionAreaTrack::SpanAll)
++                    && both_same)
++        };
++        let (x, y) = (
++            center(x, area.first.track(), pos.left.is_auto() == pos.right.is_auto()),
++            center(y, area.second.track(), pos.top.is_auto() == pos.bottom.is_auto()),
++        );
 +        if !x && !y {return none;}
 +        let node = self.node_from_id(id);
 +        let Some((anchor,point,extent)) = self.default_anchor_rect(node,container,&item.style) else {return none};
@@ -32494,7 +32540,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
      }
  
      fn add_hoisted_children(&mut self, node_id: NodeId, hoisted: &[NodeId]) {
-@@ -718,9 +3635,24 @@
+@@ -718,9 +3643,24 @@
              .borrow_mut()
              .extend(hoisted.iter().copied().map(dom_node_id));
          for &hoisted_id in hoisted {
@@ -32519,7 +32565,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
          }
      }
  
-@@ -732,6 +3664,148 @@
+@@ -732,6 +3672,148 @@
      }
  }
  
@@ -32668,7 +32714,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
  impl taffy::CacheTree for LayoutPassState<'_> {
      #[inline]
      fn cache_get(
-@@ -739,10 +3813,12 @@
+@@ -739,10 +3821,12 @@
          node_id: NodeId,
          inputs: &taffy::LayoutInput,
      ) -> Option<taffy::LayoutOutput> {
@@ -32685,7 +32731,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
      }
  
      #[inline]
-@@ -752,9 +3828,11 @@
+@@ -752,9 +3836,11 @@
          inputs: &taffy::LayoutInput,
          layout_output: taffy::LayoutOutput,
      ) {
@@ -32700,7 +32746,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
      }
  
      #[inline]
-@@ -782,16 +3860,263 @@
+@@ -782,16 +3868,263 @@
          self.child_layout_style(self.node_from_id(child_node_id))
      }
  
@@ -32968,7 +33014,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
      }
  }
  
-@@ -806,6 +4131,28 @@
+@@ -806,6 +4139,28 @@
      where
          Self: 'a;
  
@@ -32997,7 +33043,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
      fn get_flexbox_container_style(&self, node_id: NodeId) -> Self::FlexboxContainerStyle<'_> {
          self.get_core_container_style(node_id)
      }
-@@ -844,6 +4191,102 @@
+@@ -844,6 +4199,102 @@
              element.detailed_layout_info = DetailedLayoutInfo::Grid(Box::new(detailed_grid_info));
          }
      }
@@ -33100,7 +33146,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
  }
  
  impl RoundTree for LayoutPassState<'_> {
-@@ -852,7 +4295,19 @@
+@@ -852,7 +4303,19 @@
      }
  
      fn set_final_layout(&mut self, node_id: NodeId, layout: &Layout) {
@@ -33121,7 +33167,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
      }
  
      fn is_out_of_flow(&self, node_id: NodeId) -> bool {
-@@ -868,6 +4323,30 @@
+@@ -868,6 +4331,30 @@
      fn get_hoisted_child_id(&self, node_id: NodeId, index: usize) -> NodeId {
          taffy_node_id(self.node_from_id(node_id).hoisted_children.borrow()[index])
      }
@@ -33152,7 +33198,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
  }
  
  pub(crate) struct TaffyDebugTree<'doc>(pub(crate) &'doc BaseDocument);
-@@ -972,3 +4451,247 @@
+@@ -972,3 +4459,247 @@
          })
      }
  }
