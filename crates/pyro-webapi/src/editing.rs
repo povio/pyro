@@ -1163,12 +1163,16 @@ pub fn delete(page: &Rc<PageDom>, host: NodeId, backward: bool) {
         return;
     }
     apply_edit(page, host, input_type, None, None, |page| {
+        let before = selection(page);
         let caret = {
             let mut dom = page.dom.borrow_mut();
             let inline_space = (start == end).then(|| whitespace::delete_inline_space(page, &mut dom, host, from, to)).flatten();
             if let Some(caret) = inline_space.or_else(|| whitespace::delete_after_spaces(page, &mut dom, host, from, to)) {
                 drop(dom);
                 set_selection(page, caret, caret);
+                if before != Some((caret, caret)) {
+                    queue_selectionchange(page);
+                }
                 return;
             }
             let adjacent_text = start == end && from.0 == to.0 && is_text(&dom, from.0)
@@ -1193,6 +1197,9 @@ pub fn delete(page: &Rc<PageDom>, host: NodeId, backward: bool) {
             })
         };
         set_selection(page, caret, caret);
+        if before != Some((caret, caret)) {
+            queue_selectionchange(page);
+        }
     });
 }
 
@@ -1227,7 +1234,7 @@ fn delete_content(
         return from;
     }
     if start == end && from.0 == to.0 && is_text(dom, from.0) {
-        return remove_character(dom, host, from, to);
+        return remove_character(dom, host, start, from, to);
     }
     if let Some(right_list) = adjacent_list_boundary(dom, host, from, to) {
         // Join the two list items across the paragraph boundary. Other
@@ -1272,9 +1279,29 @@ fn adjacent_list_boundary(dom: &Dom, host: NodeId, from: Point, to: Point) -> Op
     [a, b].into_iter().all(|n| n != host && matches!(local(dom, n).as_str(), "dl" | "ul" | "ol")).then_some(b)
 }
 
-fn remove_character(dom: &mut Dom, host: NodeId, from: Point, to: Point) -> Point {
+fn remove_character(dom: &mut Dom, host: NodeId, start: Point, from: Point, to: Point) -> Point {
     let _ = dom.replace_data(from.0, from.1, to.1 - from.1, "");
     let block = block_of(dom, from.0, host);
+    // When deleting across a boundary into an adjacent inline element emptied its sole text node
+    // (e.g. `a[]<span style="white-space:pre;"> </span>b`), prune the empty text node and any
+    // now-empty inline wrappers up to `block`.
+    if from.0 != start.0 && len(dom, from.0) == 0 {
+        if let Ok(Some(parent)) = dom.parent(from.0) {
+            if parent != host && parent != block && !is_block(dom, parent) {
+                let _ = dom.remove_child(parent, from.0);
+                let mut cur = parent;
+                let mut fallback = (parent, 0u32);
+                while cur != host && cur != block && !is_block(dom, cur) && dom.child_count(cur).ok() == Some(0) {
+                    let Ok(Some(gp)) = dom.parent(cur) else { break };
+                    let idx = dom.index_in_parent(cur).unwrap_or(0);
+                    let _ = dom.remove_child(gp, cur);
+                    fallback = (gp, idx);
+                    cur = gp;
+                }
+                return placeholder_if_empty(dom, block).unwrap_or(fallback);
+            }
+        }
+    }
     placeholder_if_empty(dom, block).unwrap_or(from)
 }
 

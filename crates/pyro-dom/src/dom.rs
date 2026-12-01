@@ -277,6 +277,9 @@ pub struct Dom {
     /// Trusted Types' [[ScriptText]] of the `<script>` elements that have one (`Dom::script_text`),
     /// by slot.
     pub(crate) script_texts: rustc_hash::FxHashMap<u32, Box<str>>,
+    /// Explicitly reflected ARIA element references (e.g. `el.ariaLabelledByElements = [...]`)
+    /// mirrored from `PageDom` so accessibility / `id_refs` can read them with `referenceTarget`.
+    pub(crate) aria_explicit_refs: rustc_hash::FxHashMap<(NodeId, &'static str), Vec<NodeId>>,
     /// The document each iframe shows as the renderer paints it (by slot): its render HTML, URL and
     /// scroll position (`set_frame_documents`, snapshot `srcdoc` + `data-pyro-frame-*`).
     pub(crate) frame_documents: rustc_hash::FxHashMap<u32, FrameDocument>,
@@ -446,6 +449,7 @@ impl Dom {
             svg_strings: Default::default(),
             svg_pans: Default::default(),
             script_texts: Default::default(),
+            aria_explicit_refs: Default::default(),
             frame_documents: Default::default(),
             snapshot_nonces: Default::default(),
             sheet_policies: Default::default(),
@@ -4135,7 +4139,30 @@ impl Dom {
                 self.append_attr(i, qn, value);
             }
         }
+        if !self.aria_explicit_refs.is_empty() && name.starts_with("aria-") {
+            self.aria_explicit_refs.retain(|&(nid, attr), _| !(nid == id && attr == &*name));
+        }
         Ok(())
+    }
+
+    /// Stores or clears explicitly reflected ARIA element references for `(id, attr)`.
+    pub fn set_aria_explicit_refs(&mut self, id: NodeId, attr: &'static str, elements: Option<Vec<NodeId>>) {
+        match elements {
+            Some(list) => {
+                self.aria_explicit_refs.insert((id, attr), list);
+            }
+            None => {
+                self.aria_explicit_refs.remove(&(id, attr));
+            }
+        }
+    }
+
+    /// Returns explicitly reflected ARIA element references for `(id, attr)`, if any.
+    pub fn aria_explicit_refs(&self, id: NodeId, attr: &str) -> Option<&[NodeId]> {
+        if self.aria_explicit_refs.is_empty() {
+            return None;
+        }
+        self.aria_explicit_refs.iter().find_map(|(&(nid, a), v)| (nid == id && a == attr).then_some(v.as_slice()))
     }
 
     /// Set both the CSSOM serialization and the style parser's backing in one DOM mutation.
@@ -4451,6 +4478,9 @@ impl Dom {
     /// `removeAttribute(qualifiedName)`. Returns whether an attribute was removed.
     pub fn remove_attribute(&mut self, id: NodeId, name: &str) -> DomResult<bool> {
         let (i, _) = self.el(id)?;
+        if !self.aria_explicit_refs.is_empty() && name.starts_with("aria-") {
+            self.aria_explicit_refs.retain(|&(nid, attr), _| !(nid == id && attr == name));
+        }
         match self.find_attr_qualified(i, name) {
             Some(k) => {
                 self.remove_attr_at(i, k);

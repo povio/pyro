@@ -1576,14 +1576,19 @@ fn aria_elements(page: &PageDom, el: NodeId, attr: &'static str, single: bool) -
 }
 
 fn set_aria_explicit(page: &PageDom, el: NodeId, attr: &'static str, elements: Option<Vec<NodeId>>) -> JsResult<()> {
+    let mirrored = elements.clone();
     let present = elements.is_some();
     page.aria_refs.borrow_mut().entry((el, attr)).or_default().explicit = elements;
     let mut dom = page.dom.borrow_mut();
-    if present {
+    let res = if present {
         dom.set_attribute(el, attr, "").js()
     } else {
         dom.remove_attribute(el, attr).js().map(|_| ())
+    };
+    if res.is_ok() {
+        dom.set_aria_explicit_refs(el, attr, mirrored);
     }
+    res
 }
 
 /// An Element argument of an element-reflecting setter.

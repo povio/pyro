@@ -2035,6 +2035,24 @@ fn has_explicit_name(dom: &Dom, id: NodeId) -> bool {
 /// The elements an IDREF list names, in order, each once (Playwright's
 /// `getIdRefs`), or `None` without the attribute.
 pub(super) fn id_refs(dom: &Dom, doc: NodeId, id: NodeId, name: &str) -> Option<Vec<NodeId>> {
+    if let Some(explicit) = dom.aria_explicit_refs(id, name) {
+        let mut out = Vec::new();
+        for &target in explicit {
+            if !dom.is_connected(target).unwrap_or(false) {
+                continue;
+            }
+            let target = if name == "aria-owns" {
+                target
+            } else {
+                let Some(target) = dom.resolve_reference_target(target).ok().flatten() else { continue };
+                target
+            };
+            if !out.contains(&target) {
+                out.push(target);
+            }
+        }
+        return Some(out);
+    }
     let refs = attr(dom, id, name)?;
     let root = dom.root_node(id, false).unwrap_or(doc);
     let mut out = Vec::new();
