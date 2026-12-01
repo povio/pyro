@@ -141,6 +141,10 @@
       if (live.startContainer !== sc || live.startOffset !== value.startOffset) return null;
     }
     if (live.collapsed) return null;
+    if (!live.startContainer) {
+      // OpaqueRange (input / textarea value range): geometry comes directly from getClientRects().
+      return live;
+    }
     const root = live.startContainer.getRootNode();
     if (root !== document) {
       let shown = false;
@@ -152,6 +156,12 @@
 
   // Whether the point (`x`, `y`) is on the text `live` covers: in the box of one of its characters.
   function hitsText(live, document, x, y) {
+    if (!live.startContainer) {
+      for (const r of live.getClientRects()) {
+        if (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) return true;
+      }
+      return false;
+    }
     const holds = (node) => {
       const start = node === live.startContainer ? live.startOffset : 0;
       const end = node === live.endContainer ? live.endOffset : node.length;

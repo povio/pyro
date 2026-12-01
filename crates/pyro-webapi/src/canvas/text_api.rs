@@ -53,6 +53,7 @@ fn shape_snap(page: &PageDom, snap: &Snap) -> pyro_canvas::text::TextLayout {
         family: &snap.family,
         size: snap.size,
         weight: snap.weight,
+        stretch: 1.0,
         italic: snap.italic,
         letter_spacing: snap.letter_spacing,
         word_spacing: snap.word_spacing,

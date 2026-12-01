@@ -157,7 +157,7 @@ fn font_size_px(v: &str, parent: f64, parent_lh: f64) -> Option<f64> {
         "xx-small" => Some(9.0),
         "x-small" => Some(10.0),
         "small" => Some(13.0),
-        "medium" => Some(16.0),
+        "medium" | "math" => Some(16.0),
         "large" => Some(18.0),
         "x-large" => Some(24.0),
         "xx-large" => Some(32.0),

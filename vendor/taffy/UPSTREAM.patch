@@ -10023,7 +10023,7 @@ index bb954acf..a07ad780 100644
  }
  
 diff --git a/src/compute/oof.rs b/src/compute/oof.rs
-index 2c6179a4..3322c46f 100644
+index 2c6179a4..565fdd3a 100644
 --- a/src/compute/oof.rs
 +++ b/src/compute/oof.rs
 @@ -23,7 +23,9 @@ use crate::{AxisStaticEdge, BoxSizing, Direction};
@@ -10697,13 +10697,13 @@ index 2c6179a4..3322c46f 100644
  }
  
  /// Perform final layout on the out-of-flow candidates for which the current node is the
-@@ -801,7 +1214,24 @@ pub(crate) fn perform_oof_layout(
+@@ -801,7 +1214,23 @@ pub(crate) fn perform_oof_layout(
      #[cfg_attr(not(feature = "content_size"), allow(unused_variables))] reversed: Point<bool>,
      hoisted: &mut Vec<NodeId>,
      unclaimed: &mut OofCandidates,
 +    initial_containing_block: bool,
  ) -> Rect<f32> {
-+    // pyro: a fixed box in the top layer has the initial containing block, whatever its
++    // pyro: any box in the top layer has the initial containing block, whatever its
 +    // ancestors claim (css-position-4 § 3.2): only the root pass lays it out.
 +    fn claimed(
 +        tree: &impl LayoutContainingBlock,
@@ -10716,13 +10716,12 @@ index 2c6179a4..3322c46f 100644
 +            || (claims.for_position(candidate.position)
 +                && (initial_containing_block || !tree.containing_block_passes_over(node_id, candidate.node))
 +                && (initial_containing_block
-+                    || candidate.position != crate::Position::Fixed
 +                    || !tree.static_position_is_containing_block(candidate.node)))
 +    }
      #[cfg_attr(not(feature = "content_size"), allow(unused_mut))]
      let mut absolute_overflow_rect = Rect::ZERO;
      #[cfg(feature = "content_size")]
-@@ -828,7 +1258,8 @@ pub(crate) fn perform_oof_layout(
+@@ -828,7 +1257,8 @@ pub(crate) fn perform_oof_layout(
      // to the work list (Blink-style re-sweep).
      let mut worklist: Vec<OofCandidate> = Vec::new();
      for candidate in candidates {
@@ -10732,7 +10731,7 @@ index 2c6179a4..3322c46f 100644
              worklist.push(*candidate);
          } else {
              unclaimed.push(*candidate);
-@@ -851,17 +1282,22 @@ pub(crate) fn perform_oof_layout(
+@@ -851,17 +1281,22 @@ pub(crate) fn perform_oof_layout(
              overflow,
              #[cfg(feature = "content_size")]
              contain,
@@ -10766,7 +10765,7 @@ index 2c6179a4..3322c46f 100644
          let location = layout.location;
          let final_size = layout.size;
  
-@@ -870,9 +1306,11 @@ pub(crate) fn perform_oof_layout(
+@@ -870,9 +1305,11 @@ pub(crate) fn perform_oof_layout(
          let mut surfaced = surfaced;
          if !surfaced.is_empty() {
              surfaced.translate(location);
@@ -10780,7 +10779,7 @@ index 2c6179a4..3322c46f 100644
                  } else {
                      unclaimed.push(*surfaced_candidate);
                  }
-@@ -900,7 +1338,7 @@ pub(crate) fn perform_oof_layout(
+@@ -900,7 +1337,7 @@ pub(crate) fn perform_oof_layout(
  
  #[cfg(test)]
  mod tests {
@@ -10789,7 +10788,7 @@ index 2c6179a4..3322c46f 100644
      use crate::geometry::{Line, Point, Rect, Size};
      use crate::style::AlignmentSafety;
      use crate::tree::{AxisStaticAlign, AxisStaticEdge, AxisStaticPosition};
-@@ -963,6 +1401,38 @@ mod tests {
+@@ -963,6 +1400,38 @@ mod tests {
          assert_eq!(resolve_x(sp_x, 120.0, NO_MARGIN), -10.0);
      }
  

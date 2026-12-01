@@ -524,6 +524,7 @@ impl BlitzGeometry {
             animations: None,
             frame_animations: Vec::new(),
             transition_frames: Vec::new(),
+            paint_worklets: Vec::new(),
             content_visibility: None,
             xml_document: dom.is_xml_document(style.document()),
             quirks_mode: dom.is_quirks_mode(style.document()),
@@ -568,6 +569,12 @@ impl BlitzGeometry {
                     dom.set_selection_tracked(r.has_content_visibility_auto(self.page));
                     r.set_content_visibility_selection(self.page, selection);
                     r.set_interaction_states(self.page, hovered, focused, active, focus_visible, style_only);
+                    let target_states = r.scroll_target_states(self.page);
+                    dom.set_scroll_target_states(
+                        target_states
+                            .into_iter()
+                            .filter_map(|(key, bits)| Some((pyro_dom::geometry::node_of(dom, key)?, bits))),
+                    );
                 }
             }
         });
@@ -1507,6 +1514,19 @@ impl GeometrySource for BlitzGeometry {
 
     fn transition_pseudo_owner_at(&self, x: f64, y: f64) -> Option<u64> {
         RENDERER.with(|r| r.try_borrow_mut().ok()?.as_mut()?.transition_pseudo_owner_at(self.page, x, y))
+    }
+
+    fn paint_worklet_requests(
+        &self,
+        _dom: &Dom,
+        input_properties: &rustc_hash::FxHashMap<String, Vec<String>>,
+    ) -> Vec<pyro_dom::geometry::PaintWorkletRequest> {
+        RENDERER.with(|r| {
+            r.try_borrow()
+                .ok()
+                .and_then(|r| Some(r.as_ref()?.collect_paint_worklets(self.page, input_properties)))
+                .unwrap_or_default()
+        })
     }
 
     fn transition_hidden_elements(&self) -> Vec<u64> {

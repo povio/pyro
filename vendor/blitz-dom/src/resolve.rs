@@ -1631,6 +1631,27 @@ impl BaseDocument {
         }) && node_id != self.root_element().id
             && !self.body_overflow_goes_to_viewport(node_id))
         .then_some(layout.padding);
+        // pyro: boxes wholly in the unreachable scrollable overflow region of a scroll container
+        // (entirely before the scroll origin in either axis, after transforms / positioning) do not
+        // contribute to scrollable overflow (CSS Overflow 3 § 2.2; WPT css-overflow
+        // `scrollable-overflow-transform-009`, `overflow-outside-padding`).
+        let reversed_scroll = layout.scrollable_overflow_rect.is_reversed();
+        let is_wholly_unreachable = |r: Rect| {
+            if scroll_padding.is_none() {
+                return false;
+            }
+            let ux = if reversed_scroll.x {
+                r.x0 >= scrollport.x1 && r.x1 > scrollport.x1
+            } else {
+                r.x1 <= scrollport.x0 && r.x0 < scrollport.x0
+            };
+            let uy = if reversed_scroll.y {
+                r.y0 >= scrollport.y1 && r.y1 > scrollport.y1
+            } else {
+                r.y1 <= scrollport.y0 && r.y0 < scrollport.y0
+            };
+            ux || uy
+        };
 
         // pyro: a table's cells, transformed again only where its grid placed them or
         // they changed since the last pass (`TableContext::placed`); the others' overflow stands.
@@ -1707,13 +1728,17 @@ impl BaseDocument {
                 } else {
                     child_rect_in_self
                 };
-                overflow = unite_overflow(overflow, child_rect_in_self);
+                if !is_wholly_unreachable(child_rect_in_self) {
+                    overflow = unite_overflow(overflow, child_rect_in_self);
+                }
                 if let Some(padding) = scroll_padding {
                     let padded = self.padded_inflow_box(child_id, children, padding, scale);
                     // (A child empty in both axes adds nothing, before it is mapped into a column.)
                     if padded != Rect::ZERO {
                         let padded = if in_columns { self.nodes[node_id].column_fragments().unwrap().map_child_rect(Some(child_id), padded, scale) } else { padded };
-                        overflow = unite_overflow(overflow, padded.union(scrollport));
+                        if !is_wholly_unreachable(padded) {
+                            overflow = unite_overflow(overflow, padded.union(scrollport));
+                        }
                     }
                 }
             }
@@ -1734,7 +1759,9 @@ impl BaseDocument {
             }
             let child_rect_in_self =
                 if in_columns { self.columns_rect(node_id, child_rect_in_self, scale) } else { child_rect_in_self };
-            overflow = unite_overflow(overflow, child_rect_in_self);
+            if !is_wholly_unreachable(child_rect_in_self) {
+                overflow = unite_overflow(overflow, child_rect_in_self);
+            }
         }
         *self.nodes[node_id].hoisted_children.borrow_mut() = hoisted_children;
         for pseudo in [self.nodes[node_id].before(), self.nodes[node_id].after()] {
@@ -2188,13 +2215,20 @@ impl BaseDocument {
             _ => height,
         };
         // Text controls scroll their value whatever their `overflow`.
+        let single_line_input = editor_layout.is_some() && textarea.is_none();
         let scrolls = editor_layout.is_some()
             || style.as_ref().is_some_and(|s| {
                 s.clone_overflow_x() != style::values::computed::Overflow::Visible
                     || s.clone_overflow_y() != style::values::computed::Overflow::Visible
             });
+        // pyro: a single-line `<input>` does not scroll in the block direction, so block-end
+        // padding inflation must not cause vertical overflow (WPT css-overflow
+        // `scrollable-overflow-padding-input`).
         let (end_x, end_y) = if scrolls {
-            (l.padding.right as f64 * scale, l.padding.bottom as f64 * scale)
+            (
+                l.padding.right as f64 * scale,
+                if single_line_input { 0.0 } else { l.padding.bottom as f64 * scale },
+            )
         } else {
             (0.0, 0.0)
         };
@@ -2207,8 +2241,11 @@ impl BaseDocument {
                 let (b0, b1) = if block_lr {
                     (x0 + offset, x0 + offset + height + end_x)
                 } else {
+                    // pyro: in `vertical-rl`, block-end is the physical left edge (not right,
+                    // which is block-start; WPT css-overflow `scroll-overflow-padding-block-001`).
+                    let end_left = if scrolls { l.padding.left as f64 * scale } else { 0.0 };
                     let start = (l.size.width - l.border.right - l.padding.right - g.right) as f64 * scale - offset;
-                    (start - height - end_x, start)
+                    (start - height - end_left, start)
                 };
                 // pyro: `sideways-lr` lines run up from the content box's bottom, their end padding
                 // (a scroll container's) the top one.
@@ -2267,7 +2304,7 @@ impl BaseDocument {
         let location = layout.location.map(|v| v as f64 * scale);
         if !self.nodes[node_id].layout_data().hit_stale {
             let node = &self.nodes[node_id];
-            let hit = self.overflow_contribution(node_id, *node.hit_overflow(), layout.size, scale);
+            let hit = self.hit_overflow_contribution(node_id, *node.hit_overflow(), layout.size, scale);
             return node.hit_bound_in_parent((location.x, location.y), scale, hit);
         }
 
@@ -2345,7 +2382,7 @@ impl BaseDocument {
         data.hit_overflow = hit;
         data.hit_stale = false;
         let node = &self.nodes[node_id];
-        let hit = self.overflow_contribution(node_id, hit, layout.size, scale);
+        let hit = self.hit_overflow_contribution(node_id, hit, layout.size, scale);
         node.hit_bound_in_parent((location.x, location.y), scale, hit)
     }
 
@@ -2385,6 +2422,25 @@ impl BaseDocument {
     /// on the axes it does not clip. A scroll container keeps its content's
     /// overflow to itself. (The same for its hit bound.)
     pub fn overflow_contribution(&self, node_id: NodeId, overflow: Rect, size: taffy::Size<f32>, scale: f64) -> Rect {
+        self.overflow_contribution_inner(node_id, overflow, size, scale, true)
+    }
+
+    /// pyro: hit-test counterpart of [`Self::overflow_contribution`]: `contain: layout` without
+    /// `contain: paint` turns overflowing descendants into ink overflow rather than clipping them,
+    /// so they remain hit-testable (CSS Contain 2 § 3.2; e.g., `::scroll-marker` boxes overflowing
+    /// a `height: auto` `::scroll-marker-group`, WPT `scroll-marker-click-remove-crash`).
+    fn hit_overflow_contribution(&self, node_id: NodeId, overflow: Rect, size: taffy::Size<f32>, scale: f64) -> Rect {
+        self.overflow_contribution_inner(node_id, overflow, size, scale, false)
+    }
+
+    fn overflow_contribution_inner(
+        &self,
+        node_id: NodeId,
+        overflow: Rect,
+        size: taffy::Size<f32>,
+        scale: f64,
+        clip_layout_containment: bool,
+    ) -> Rect {
         use style::values::computed::Overflow;
         let border_box = Rect::new(0.0, 0.0, size.width as f64 * scale, size.height as f64 * scale);
         let mut out = overflow.union(border_box);
@@ -2402,12 +2458,12 @@ impl BaseDocument {
                 let display = style.clone_display();
                 display.outside() == DisplayOutside::Inline && display.inside() == DisplayInside::Flow
             };
-            let paint_only = contain.contains(Contain::PAINT) && !contain.contains(Contain::LAYOUT) && !inline_flow;
-            if contain.intersects(Contain::LAYOUT | Contain::PAINT) && !paint_only && !inline_flow {
+            let paint_clips = contain.contains(Contain::PAINT) && !inline_flow;
+            if clip_layout_containment && contain.contains(Contain::LAYOUT) && !inline_flow {
                 return border_box;
             }
             let (ox, oy) = (style.clone_overflow_x(), style.clone_overflow_y());
-            let as_clip = |o: Overflow| if paint_only && o == Overflow::Visible { Overflow::Clip } else { o };
+            let as_clip = |o: Overflow| if paint_clips && o == Overflow::Visible { Overflow::Clip } else { o };
             let (ox, oy) = (as_clip(ox), as_clip(oy));
             let (x, y) = (ox != Overflow::Visible, oy != Overflow::Visible);
             if (x || y) && !self.body_overflow_goes_to_viewport(node_id) {

@@ -359,8 +359,7 @@ impl JsClass for Window {
         def.method_this("reportError", 1, |s, _w, this, a| {
             pyro_webapi::report_error::report_error(s, this, &a, "Window", true)
         });
-        // No COOP/COEP isolation here.
-        def.getter("crossOriginIsolated", |s, _w| Ok(s.boolean(false)));
+        def.getter("crossOriginIsolated", |s, w| Ok(s.boolean(w.target.page.is_cross_origin_isolated())));
         // WindowOrWorkerGlobalScope `crossOriginEmbedderPolicy`: the document's own enforced policy.
         def.getter("crossOriginEmbedderPolicy", |s, w| {
             Ok(s.string(pyro_webapi::coep_report::embedder_policy_value(w.target.page.embedder_policy())))
@@ -536,7 +535,7 @@ impl JsClass for Window {
             |s, w| {
                 pyro_webapi::note_window_access(&w.target.page, "length");
                 Ok(s.number(match (w.frames.upgrade(), w.frame) {
-                    (Some(host), Some(key)) if host.owns_realm(key, s.realm().id()) => host.child_keys(key).len() as f64,
+                    (Some(host), Some(key)) if host.owns_realm(key, s.realm().id()) => host.document_tree_child_keys(key).len() as f64,
                     _ => 0.0,
                 }))
             },
@@ -551,7 +550,7 @@ impl JsClass for Window {
         );
         def.indexed(|s, w, index| match (w.frames.upgrade(), w.frame) {
             (Some(host), Some(key)) => {
-                let child = host.child_keys(key).get(index as usize).copied();
+                let child = host.document_tree_child_keys(key).get(index as usize).copied();
                 if child.is_some() {
                     pyro_webapi::note_window_access(&w.target.page, "indexed");
                 }
@@ -1115,6 +1114,9 @@ fn run_animation_frame(scope: &Scope<'_>, browser: &Browser) {
     // earlier, and a client that scrolls and clicks at once must not see the event first.)
     let rendering_only = std::mem::take(&mut w.animation.borrow_mut().rendering_only);
     pyro_webapi::layout_api::run_frame_scroll_steps(&w.target.page, !rendering_only);
+    // HTML "update the rendering" Step 10: evaluate media queries and report changes,
+    // after Step 9 scroll steps and before Step 11 animations.
+    pyro_webapi::PageDom::run_pending_media_queries();
     // pyro: the frame determines `content-visibility: auto` relevance anew (CSS Contain 2 § 4.1).
     pyro_webapi::layout_api::content_visibility_frame(&w.target.page);
     // The style update of the frame before this one, when the document changed since and none
@@ -1124,6 +1126,9 @@ fn run_animation_frame(scope: &Scope<'_>, browser: &Browser) {
     // the document before its first animation frame callback runs. One flag and stamp check
     // for a document that neither animates nor transitions, or did not change.
     w.target.page.update_animations();
+    // HTML "update the rendering" Step 11: update WAAPI animations that finished and drain their
+    // promise reactions before Step 14 animation frame callbacks are snapshotted.
+    pyro_webapi::animations::flush_due_finished(scope, &w.target.page);
     // pyro: the `contentvisibilityautostatechange` events of the relevance the frame determined,
     // before its callbacks (CSS Contain 2 § 4.1; none, and no layout, without a listener).
     pyro_webapi::layout_api::content_visibility_events(&w.target.page);
@@ -1327,7 +1332,7 @@ pub(crate) fn refresh_frame_indices(
     let scope = realm.scope()?;
     let w = scope.global_data::<Window>().ok_or(JsError::ContextDestroyed)?;
     let Some(define) = w.frame_definer.borrow().clone() else { return Ok(()) };
-    let count = host.child_keys(key).len();
+    let count = host.document_tree_child_keys(key).len();
     let old = w.frame_index_count.replace(count);
     for i in count..old {
         scope.global().delete(&i.to_string())?;
@@ -1336,7 +1341,7 @@ pub(crate) fn refresh_frame_indices(
         let host = Rc::downgrade(host);
         let get = scope.function("get frame", move |s, _, _| {
             let Some(host) = host.upgrade() else { return Ok(s.undefined()) };
-            let Some(target) = host.child_keys(key).get(i).copied() else { return Ok(s.undefined()) };
+            let Some(target) = host.document_tree_child_keys(key).get(i).copied() else { return Ok(s.undefined()) };
             host.window_value(s, key, target)
         })?;
         define

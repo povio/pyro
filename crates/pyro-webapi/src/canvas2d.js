@@ -852,6 +852,7 @@
       // ImageBitmap? : null (or undefined) resets the output to transparent black.
       if (bitmap === null || bitmap === undefined) {
         r.image = null;
+        if (natives.updateBitmapRenderer) natives.updateBitmapRenderer(r.canvas, null);
         return;
       }
       const b = bitmaps.get(bitmap);
@@ -862,6 +863,7 @@
       r.height = b.height;
       // The bitmap is transferred: detached (width and height read 0).
       b.image = null;
+      if (natives.updateBitmapRenderer) natives.updateBitmapRenderer(r.canvas, r.image);
     }
   }
   webidl(ImageBitmapRenderingContext, 'ImageBitmapRenderingContext');
@@ -882,11 +884,12 @@
       if (arguments.length < 1) throw new TypeErrorC(`Failed to execute 'createImageBitmap' on 'Window': 1 argument required, but only 0 present.`);
       let crop = null;
       if (arguments.length >= 5) {
-        crop = [+sx, +sy, +sw, +sh];
-        if (crop[2] === 0 || crop[3] === 0) throw new RangeErrorC(`The crop rect ${crop[2] === 0 ? 'width' : 'height'} is 0.`);
-        if (!isFinite(crop[0]) || !isFinite(crop[1]) || !isFinite(crop[2]) || !isFinite(crop[3])) {
+        const raw = [+sx, +sy, +sw, +sh];
+        if (!isFinite(raw[0]) || !isFinite(raw[1]) || !isFinite(raw[2]) || !isFinite(raw[3])) {
           throw new TypeErrorC(`Failed to execute 'createImageBitmap' on 'Window': The provided crop rect is not finite.`);
         }
+        crop = [raw[0] | 0, raw[1] | 0, raw[2] | 0, raw[3] | 0];
+        if (crop[2] === 0 || crop[3] === 0) throw new RangeErrorC(`The crop rect ${crop[2] === 0 ? 'width' : 'height'} is 0.`);
       } else if (arguments.length > 2) {
         throw new TypeErrorC(`Failed to execute 'createImageBitmap' on 'Window': Overload resolution failed.`);
       } else {
@@ -968,7 +971,7 @@
   class OffscreenCanvas {
     constructor(width, height) {
       if (arguments.length < 2) throw new TypeErrorC(`Failed to construct 'OffscreenCanvas': 2 arguments required, but only ${arguments.length} present.`);
-      offscreens.set(this, { width: offscreenSize(width, 'width'), height: offscreenSize(height, 'height'), context: null, renderer: null, detached: false, placeholder: null, lang: natives.inheritedLang() });
+      offscreens.set(this, { width: offscreenSize(width, 'width'), height: offscreenSize(height, 'height'), context: null, renderer: null, detached: false, placeholder: null, lang: natives.inheritedLang(), rtl: false });
     }
     get width() { return oc(this).width; }
     set width(v) { const o = live(this); o.width = offscreenSize(v, 'width'); if (o.context) natives.resizeContext(o.context, o.width, o.height); }
@@ -993,7 +996,7 @@
       // argument of a cached context is converted and then ignored).
       const space = contextSettings(options);
       if (!o.context) {
-        o.context = natives.offscreenContext(this, o.width, o.height, o.placeholder, space, o.lang);
+        o.context = natives.offscreenContext(this, o.width, o.height, o.placeholder, space, o.lang, o.rtl);
       }
       return o.context;
     }
@@ -1003,6 +1006,18 @@
       if (arguments.length < 1) throw new TypeErrorC(`Failed to execute 'getElementImageDefaultSize' on 'OffscreenCanvas': 1 argument required, but only 0 present.`);
       if (o.detached) throw domError('InvalidStateError', 'OffscreenCanvas object is detached.');
       return natives.offscreenElementImageSize(o.placeholder, image);
+    }
+    updateElementGeometry(element, options) {
+      const o = oc(this);
+      if (arguments.length < 1) throw new TypeErrorC(`Failed to execute 'updateElementGeometry' on 'OffscreenCanvas': 1 argument required, but only 0 present.`);
+      if (o.detached) throw domError('InvalidStateError', 'OffscreenCanvas object is detached.');
+      natives.offscreenUpdateElementGeometry(o.placeholder, element, options);
+    }
+    clearElementGeometry(element) {
+      const o = oc(this);
+      if (arguments.length < 1) throw new TypeErrorC(`Failed to execute 'clearElementGeometry' on 'OffscreenCanvas': 1 argument required, but only 0 present.`);
+      if (o.detached) throw domError('InvalidStateError', 'OffscreenCanvas object is detached.');
+      natives.offscreenClearElementGeometry(o.placeholder, element);
     }
     transferToImageBitmap() {
       const o = oc(this);
@@ -1613,7 +1628,7 @@
       if (!o || !transfer) return undefined;
       if (o.detached) throw domError('DataCloneError', 'An OffscreenCanvas is detached and could not be transferred.');
       if (o.context || o.renderer) throw domError('InvalidStateError', 'An OffscreenCanvas could not be transferred because it had a rendering context.');
-      return [1, o.width, o.height, o.placeholder];
+      return [1, o.width, o.height, o.placeholder, o.lang, o.rtl];
     },
     // A transferred ImageBitmap or OffscreenCanvas: detached here.
     detachTransferable(value) {
@@ -1630,10 +1645,11 @@
     // The ImageBitmap of `made` ([handle, width, height]).
     bitmapOf(made) { return newBitmap(made); },
     // An OffscreenCanvas showing on `placeholder` (a native handle or null).
-    offscreenOf(width, height, placeholder, lang) {
+    offscreenOf(width, height, placeholder, lang, rtl) {
       const canvas = new OffscreenCanvas(width, height);
       oc(canvas).placeholder = placeholder;
       if (lang !== undefined) oc(canvas).lang = lang;
+      if (rtl !== undefined) oc(canvas).rtl = Boolean(rtl);
       return canvas;
     },
     // [width, height, data, colorSpace] of an ImageData, or null.

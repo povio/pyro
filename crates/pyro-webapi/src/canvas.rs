@@ -58,6 +58,8 @@ mod text_api;
 const CONTEXT_2D: &str = "__lpCanvas2d";
 /// The hidden slot of a `<canvas>` wrapper holding its `ImageBitmapRenderingContext`.
 const BITMAP_RENDERER: &str = "__lpCanvasBitmapRenderer";
+/// The painted surface updater of a `<canvas>`'s bitmaprenderer context (hidden on the canvas wrapper).
+const BITMAP_RENDERER_SURFACE: &str = "__lpCanvasBitmapRendererSurface";
 /// The OffscreenCanvas of an offscreen context (hidden on its wrapper).
 const OFFSCREEN: &str = "__lpOffscreen";
 
@@ -219,7 +221,8 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         let (w, h) = (a.get(1).to_number()?, a.get(2).to_number()?);
         let (space, float16, opaque) = context_settings(&a.get(4).to_string()?);
         let lang = if a.get(5).is_string() { a.get(5).to_string()? } else { String::new() };
-        let context = new_context(s, &page, Target::Offscreen, size_u32(w), size_u32(h), space, float16, opaque, lang)?;
+        let rtl = a.get(6).to_bool();
+        let context = new_context(s, &page, Target::Offscreen, size_u32(w), size_u32(h), space, float16, opaque, lang, rtl)?;
         s.set_hidden(context, OFFSCREEN, a.get(0))?;
         page.canvas_used.set(true);
         // An OffscreenCanvas of `transferControlToOffscreen`: its frames go
@@ -230,6 +233,7 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
             let mut commits = page.canvas_commits.borrow_mut();
             commits.retain(|c| c.surface.strong_count() > 0);
             c.placeholder_canvas.set(canvas_of_placeholder(&page, &placeholder));
+            c.placeholder_owner.set(placeholder.owner);
             commits.push(FrameCommit { surface: Rc::downgrade(&c.surface), clean: c.clean.clone(), placeholder, committed: Cell::new(None) });
         }
         Ok(context.value())
@@ -243,6 +247,30 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         crate::html_in_canvas::offscreen_default_size(s, &page, canvas, a.get(1))
     })?;
     natives.set_atom("offscreenElementImageSize", element_size.value())?;
+    // offscreenUpdateElementGeometry(placeholder or null, element, options): HTML-in-Canvas
+    // `OffscreenCanvas.updateElementGeometry`.
+    let offscreen_update_geom = s.function("offscreenUpdateElementGeometry", |s, _this, a| {
+        let page = crate::target::page_of(s)?;
+        let Some(canvas) = placeholder_of(a.get(0))?.and_then(|placeholder| canvas_of_placeholder(&page, &placeholder)) else {
+            return Err(JsError::dom("InvalidStateError", "Failed to execute 'updateElementGeometry': The OffscreenCanvas has no placeholder canvas."));
+        };
+        let element = crate::html_in_canvas::geometry_target(s, &page, canvas, a.get(1))?;
+        crate::html_in_canvas::update_geometry(s, &page, canvas, element, a.get(2))?;
+        Ok(s.undefined())
+    })?;
+    natives.set_atom("offscreenUpdateElementGeometry", offscreen_update_geom.value())?;
+    // offscreenClearElementGeometry(placeholder or null, element): HTML-in-Canvas
+    // `OffscreenCanvas.clearElementGeometry`.
+    let offscreen_clear_geom = s.function("offscreenClearElementGeometry", |s, _this, a| {
+        let page = crate::target::page_of(s)?;
+        let Some(canvas) = placeholder_of(a.get(0))?.and_then(|placeholder| canvas_of_placeholder(&page, &placeholder)) else {
+            return Err(JsError::dom("InvalidStateError", "Failed to execute 'clearElementGeometry': The OffscreenCanvas has no placeholder canvas."));
+        };
+        let element = crate::html_in_canvas::geometry_target(s, &page, canvas, a.get(1))?;
+        crate::html_in_canvas::clear_geometry(&page, canvas, element)?;
+        Ok(s.undefined())
+    })?;
+    natives.set_atom("offscreenClearElementGeometry", offscreen_clear_geom.value())?;
     let resize = s.function("resizeContext", |s, _this, a| {
         if let Some(c) = s.unwrap::<OffscreenCanvasRenderingContext2D>(a.get(0)) {
             let (w, h) = (size_u32(a.get(1).to_number()?), size_u32(a.get(2).to_number()?));
@@ -310,6 +338,17 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         crate::file::make_blob(s, bytes.into(), mime.into(), None)
     })?;
     natives.set_atom("encodeImage", encode_image.value())?;
+    // updateBitmapRenderer(canvasEl, handleOrNull): updates the registered Surface of an
+    // HTMLCanvasElement's bitmaprenderer context so the page renderer paints the transferred bitmap.
+    let update_br = s.function("updateBitmapRenderer", |s, _this, a| {
+        let Some(el) = a.get(0).as_object() else { return Ok(s.undefined()) };
+        let Some(updater) = s.get_hidden(el, BITMAP_RENDERER_SURFACE)?.and_then(|v| v.as_object()) else {
+            return Ok(s.undefined());
+        };
+        updater.call(None, &[a.get(1)])?;
+        Ok(s.undefined())
+    })?;
+    natives.set_atom("updateBitmapRenderer", update_br.value())?;
     Ok(natives)
 }
 
@@ -541,6 +580,8 @@ enum Target {
     Element(NodeId),
     /// An `OffscreenCanvas` (hidden on the wrapper as [`OFFSCREEN`]).
     Offscreen,
+    /// A CSS Painting API `PaintRenderingContext2D` scaled by `dpr`.
+    PaintWorklet { dpr: f64 },
 }
 
 pub struct ContextData {
@@ -549,9 +590,13 @@ pub struct ContextData {
     /// An OffscreenCanvas's inherited language, set when it was created (`""`: explicitly
     /// unknown): what `lang = "inherit"` resolves to for it, whatever the document says later.
     inherited_lang: String,
+    /// An OffscreenCanvas's inherited text direction (from `transferControlToOffscreen()`).
+    inherited_rtl: bool,
     /// An OffscreenCanvas of `transferControlToOffscreen`: the placeholder `<canvas>` it draws
     /// for, the canvas whose ElementImages (and only those) it may draw.
     placeholder_canvas: Cell<Option<NodeId>>,
+    /// Owner key of the placeholder `<canvas>` (preserved across worker transfer).
+    placeholder_owner: Cell<Option<(usize, NodeId)>>,
     state: RefCell<State>,
     stack: RefCell<Vec<State>>,
     /// pyro: the layers `beginLayer` opened (innermost last); their pixels are in `surface`.
@@ -580,6 +625,9 @@ struct Layer {
     filter: Option<pyro_canvas::CanvasFilter>,
     /// The filter paints with a color that `:visited` may decide (`canvas_filter`).
     taints: bool,
+    /// The CTM was non-invertible when `beginLayer()` was called: the entire layer
+    /// is non-rasterizable even if `setTransform` restores an invertible matrix inside.
+    non_invertible: bool,
 }
 
 impl ContextData {
@@ -603,8 +651,17 @@ impl ContextData {
         }
     }
 
+    fn base_transform(&self) -> Affine {
+        match self.target {
+            Target::PaintWorklet { dpr } if dpr != 1.0 && dpr.is_finite() && dpr > 0.0 => Affine::scale(dpr),
+            _ => Affine::IDENTITY,
+        }
+    }
+
     fn reset(&self) {
-        *self.state.borrow_mut() = State::new();
+        let mut state = State::new();
+        state.transform = self.base_transform();
+        *self.state.borrow_mut() = state;
         self.stack.borrow_mut().clear();
         // The layers' pixels go with the surface's reset (`Surface::resize`).
         self.layers.borrow_mut().clear();
@@ -769,6 +826,7 @@ fn new_context<'s>(
     float16: bool,
     opaque: bool,
     inherited_lang: String,
+    inherited_rtl: bool,
 ) -> JsResult<Object<'s>> {
     let mut surface = Surface::new(w, h);
     // `alpha: false`: an opaque bitmap, black until drawn on.
@@ -779,7 +837,9 @@ fn new_context<'s>(
         page: page.clone(),
         target,
         inherited_lang,
+        inherited_rtl,
         placeholder_canvas: Cell::new(None),
+        placeholder_owner: Cell::new(None),
         state: RefCell::new(State::new()),
         stack: RefCell::new(Vec::new()),
         layers: RefCell::new(Vec::new()),
@@ -795,7 +855,49 @@ fn new_context<'s>(
             s.wrap::<CanvasRenderingContext2D>(data, None)
         }
         Target::Offscreen => s.wrap::<OffscreenCanvasRenderingContext2D>(data, None),
+        Target::PaintWorklet { .. } => s.wrap::<PaintRenderingContext2D>(data, None),
     }
+}
+
+/// pyro: creates a `PaintRenderingContext2D` for CSS Painting API (`paint()`), returning the
+/// wrapped JS context and its backing `Surface` (so the caller can read the RGBA pixels after
+/// `paint()` returns).
+pub(crate) fn new_paint_context<'s>(
+    s: &Scope<'s>,
+    page: &Rc<PageDom>,
+    w: u32,
+    h: u32,
+    dpr: f64,
+    opaque: bool,
+) -> JsResult<(Object<'s>, Rc<RefCell<Surface>>)> {
+    let mut surface = Surface::new(w, h);
+    if opaque {
+        surface.set_opaque();
+    }
+    let surface_rc = Rc::new(RefCell::new(surface));
+    let mut state = State::new();
+    let target = Target::PaintWorklet { dpr };
+    if dpr != 1.0 && dpr.is_finite() && dpr > 0.0 {
+        state.transform = Affine::scale(dpr);
+    }
+    let data = ContextData {
+        page: page.clone(),
+        target,
+        inherited_lang: String::new(),
+        inherited_rtl: false,
+        placeholder_canvas: Cell::new(None),
+        placeholder_owner: Cell::new(None),
+        state: RefCell::new(state),
+        stack: RefCell::new(Vec::new()),
+        layers: RefCell::new(Vec::new()),
+        path: RefCell::new(Path::default()),
+        surface: surface_rc.clone(),
+        clean: Rc::new(Cell::new(true)),
+        space: Space::Srgb,
+        float16: false,
+    };
+    let obj = s.wrap::<PaintRenderingContext2D>(data, None)?;
+    Ok((obj, surface_rc))
 }
 
 /// `HTMLCanvasElement.getContext(type)`: one 2D context per canvas; other
@@ -824,8 +926,31 @@ pub fn get_context<'s>(
             return Ok(existing);
         }
         let context = MODULE.helper(s, page, "bitmapRenderer", &[element.value()])?;
+        let (w, h) = canvas_size(page, canvas);
+        let surface = Rc::new(RefCell::new(Surface::new(w, h)));
+        page.register_canvas(canvas, Rc::downgrade(&surface), Space::Srgb);
+        let updater = s.function("", move |s, _this, a| {
+            if a.get(0).is_null() || a.get(0).is_undefined() {
+                let mut surf = surface.borrow_mut();
+                let (w, h) = (surf.width(), surf.height());
+                surf.resize(w, h);
+                return Ok(s.undefined());
+            }
+            if let Some(handle) = handle_of(a.get(0))? {
+                let handle = handle_in(handle, Space::Srgb);
+                let mut surf = surface.borrow_mut();
+                surf.resize(handle.width, handle.height);
+                if let Some(image) = &handle.pixmap {
+                    let src = Rect::new(0.0, 0.0, f64::from(image.width()), f64::from(image.height()));
+                    let dst = Rect::new(0.0, 0.0, f64::from(handle.width), f64::from(handle.height));
+                    surf.draw_image(image, src, dst, &State::new().draw_state());
+                }
+            }
+            Ok(s.undefined())
+        })?;
         page.canvas_used.set(true);
         s.set_hidden(element, BITMAP_RENDERER, context)?;
+        s.set_hidden(element, BITMAP_RENDERER_SURFACE, updater.value())?;
         crate::target::pin_wrapper_with_properties(s, element);
         return Ok(context);
     }
@@ -845,7 +970,7 @@ pub fn get_context<'s>(
         return Ok(s.null());
     }
     let (w, h) = canvas_size(page, canvas);
-    let context = new_context(s, page, Target::Element(canvas), w, h, space, float16, opaque, String::new())?;
+    let context = new_context(s, page, Target::Element(canvas), w, h, space, float16, opaque, String::new(), false)?;
     page.canvas_used.set(true);
     s.set_hidden(element, CONTEXT_2D, context.value())?;
     // The context lives on the element's wrapper, and the bitmap with it (the
@@ -949,7 +1074,13 @@ fn encode_canvas(
                 return Err(security_error());
             }
             c.sync_size();
-            c.surface.borrow_mut().encode(encoding)
+            let cicp = match c.space {
+                Space::Srgb => None,
+                Space::SrgbLinear => Some([1, 8, 0, 1]),
+                Space::DisplayP3 => Some([12, 13, 0, 1]),
+                Space::DisplayP3Linear => Some([12, 8, 0, 1]),
+            };
+            c.surface.borrow_mut().encode_with_cicp(encoding, cicp)
         }
         None => {
             let element = node_value(s, page, Some(canvas))?;
@@ -1022,8 +1153,8 @@ pub(crate) fn to_blob<'s>(s: &Scope<'s>, page: &Rc<PageDom>, canvas: NodeId, a: 
                 // Web IDL: a callback's exception is reported in the callback's own realm.
                 let callback_realm = s.object_realm(f).filter(|r| !r.is_disposed());
                 match callback_realm.as_ref().and_then(|r| r.scope().ok()) {
-                    Some(cs) => crate::lifecycle::report_diagnostic(&cs, &e),
-                    None => crate::lifecycle::report_diagnostic(&s, &e),
+                    Some(cs) => cs.report_exception(&e),
+                    None => s.report_exception(&e),
                 }
             }
         }
@@ -1214,8 +1345,18 @@ fn image_source(
                 // orientation shows it, whatever the element's style (WPT
                 // imagebitmap-replication-exif-orientation).
                 let from_image = image_data || {
-                    let dom = source_page.dom.borrow();
-                    source_page.layout.borrow().computed_style_value(&dom, n.id, "image-orientation") != "none"
+                    let src_oriented = {
+                        let dom = source_page.dom.borrow();
+                        source_page.layout.borrow().computed_style_value(&dom, n.id, "image-orientation") != "none"
+                    };
+                    let dst_oriented = match draw_target {
+                        Some(Target::Element(canvas)) => {
+                            let dom = page.dom.borrow();
+                            page.layout.borrow().computed_style_value(&dom, canvas, "image-orientation") != "none"
+                        }
+                        _ => true,
+                    };
+                    src_oriented && dst_oriented
                 };
                 // pyro: an SVG image's size is its natural size, whatever its bitmap's (rasterized
                 // no larger than a fixed number of pixels): the source rectangle maps onto it.
@@ -1224,12 +1365,20 @@ fn image_source(
                     .then(|| source_page.dom.borrow().natural_size(n.id))
                     .flatten()
                     .filter(|(w, h)| *w >= 1.0 && *h >= 1.0);
-                Ok(source_page.image_pixmap(n.id, from_image).map(|(pixmap, clean)| ImageHandle {
-                    width: natural.map_or(u32::from(pixmap.width()), |(w, _)| w.round() as u32),
-                    height: natural.map_or(u32::from(pixmap.height()), |(_, h)| h.round() as u32),
-                    pixmap: Some(pixmap),
-                    clean,
-                    space: Space::Srgb,
+                Ok(source_page.image_pixmap_with_cicp(n.id, from_image).map(|(pixmap, clean, cicp)| {
+                    let space = match cicp {
+                        Some([1, 8, 0, 1]) => Space::SrgbLinear,
+                        Some([12, 13, 0, 1]) => Space::DisplayP3,
+                        Some([12, 8, 0, 1]) => Space::DisplayP3Linear,
+                        _ => Space::Srgb,
+                    };
+                    ImageHandle {
+                        width: natural.map_or(u32::from(pixmap.width()), |(w, _)| w.round() as u32),
+                        height: natural.map_or(u32::from(pixmap.height()), |(_, h)| h.round() as u32),
+                        pixmap: Some(pixmap),
+                        clean,
+                        space,
+                    }
                 }))
             }
             "canvas" => {
@@ -1396,11 +1545,32 @@ fn image_source(
         3 => {
             let blob = s.unwrap::<crate::file::Blob>(desc.get_index(1)?).ok_or_else(not_source)?;
             let budget = page.raster_budget().ok_or_else(|| JsError::dom("InvalidStateError", "No active document."))?;
-            // As its EXIF orientation shows it (imageOrientation "from-image").
-            let pixmap = pyro_canvas::codec::decode_bitmap(&blob.bytes, true, &budget)
-                .ok_or_else(|| JsError::dom("InvalidStateError", "The source image could not be decoded."))?;
+            let cicp = pyro_canvas::codec::png_cicp(&blob.bytes);
+            let (pixmap, space) = match cicp {
+                Some([1, 8, 0, 1]) => (
+                    pyro_canvas::codec::decode_raw_png_bitmap(&blob.bytes, &budget)
+                        .ok_or_else(|| JsError::dom("InvalidStateError", "The source image could not be decoded."))?,
+                    Space::SrgbLinear,
+                ),
+                Some([12, 13, 0, 1]) => (
+                    pyro_canvas::codec::decode_raw_png_bitmap(&blob.bytes, &budget)
+                        .ok_or_else(|| JsError::dom("InvalidStateError", "The source image could not be decoded."))?,
+                    Space::DisplayP3,
+                ),
+                Some([12, 8, 0, 1]) => (
+                    pyro_canvas::codec::decode_raw_png_bitmap(&blob.bytes, &budget)
+                        .ok_or_else(|| JsError::dom("InvalidStateError", "The source image could not be decoded."))?,
+                    Space::DisplayP3Linear,
+                ),
+                _ => (
+                    // As its EXIF orientation shows it (imageOrientation "from-image").
+                    pyro_canvas::codec::decode_bitmap(&blob.bytes, true, &budget)
+                        .ok_or_else(|| JsError::dom("InvalidStateError", "The source image could not be decoded."))?,
+                    Space::Srgb,
+                ),
+            };
             let (w, h) = (u32::from(pixmap.width()), u32::from(pixmap.height()));
-            Ok(Some(ImageHandle { pixmap: Some(pixmap), width: w, height: h, clean: true, space: Space::Srgb }))
+            Ok(Some(ImageHandle { pixmap: Some(pixmap), width: w, height: h, clean: true, space }))
         }
         // pyro: a CSSImageValue: the image of its `url()` from the list of available images
         // (nothing while it is not loaded), shown as its EXIF orientation says.
@@ -1697,17 +1867,45 @@ enum Align {
     Right,
 }
 
+/// Whether `canvas` has right-to-left directionality (computed CSS `direction` when connected,
+/// or walking ancestors' `dir` attribute when disconnected or before layout).
+fn element_is_rtl(page: &PageDom, canvas: NodeId) -> bool {
+    if page.try_layout().is_some_and(|layout| {
+        page.dom.try_borrow().is_ok_and(|dom| layout.computed_style_value(&dom, canvas, "direction") == "rtl")
+    }) {
+        return true;
+    }
+    page.dom.try_borrow().is_ok_and(|dom| {
+        let mut cur = Some(canvas);
+        while let Some(id) = cur {
+            if let Ok(Some(dir)) = dom.get_attribute(id, "dir") {
+                if dir.eq_ignore_ascii_case("rtl") {
+                    return true;
+                }
+                if dir.eq_ignore_ascii_case("ltr") {
+                    return false;
+                }
+            }
+            cur = dom.parent(id).ok().flatten();
+        }
+        false
+    })
+}
+
 /// Whether text is right-to-left: `direction`, where `inherit` is the computed `direction` of a
-/// `<canvas>` (its `dir` or an ancestor's) and left-to-right for an OffscreenCanvas.
+/// `<canvas>` (its `dir` or an ancestor's) and left-to-right for an OffscreenCanvas (or the
+/// placeholder `<canvas>`'s inherited direction if created by `transferControlToOffscreen()`).
 fn is_rtl(c: &ContextData, state: &State) -> bool {
     match state.direction {
         "rtl" => true,
         "ltr" => false,
         _ => match c.target {
-            Target::Element(canvas) => c.page.try_layout().is_some_and(|layout| {
-                c.page.dom.try_borrow().is_ok_and(|dom| layout.computed_style_value(&dom, canvas, "direction") == "rtl")
-            }),
-            Target::Offscreen => false,
+            Target::Element(canvas) => element_is_rtl(&c.page, canvas),
+            Target::Offscreen => match c.placeholder_canvas.get() {
+                Some(canvas) => element_is_rtl(&c.page, canvas),
+                None => c.inherited_rtl,
+            },
+            Target::PaintWorklet { .. } => false,
         },
     }
 }
@@ -1803,7 +2001,7 @@ fn document_language(page: &PageDom) -> Option<String> {
 fn text_lang(c: &ContextData, state: &State) -> Option<String> {
     let lang = match (state.lang.as_str(), c.target) {
         ("inherit", Target::Element(canvas)) => c.page.dom.try_borrow().ok()?.language(canvas).ok()??,
-        ("inherit", Target::Offscreen) => c.inherited_lang.clone(),
+        ("inherit", Target::Offscreen | Target::PaintWorklet { .. }) => c.inherited_lang.clone(),
         (lang, _) => lang.to_owned(),
     };
     (!lang.is_empty()).then_some(lang)
@@ -1817,6 +2015,7 @@ fn layout_text(c: &ContextData, text: &str, state: &State) -> pyro_canvas::text:
         family: &font.family,
         size: font.size as f32,
         weight: f32::from(font.weight),
+        stretch: crate::font_loading::parse_stretch_ratio(font.stretch).unwrap_or(1.0),
         italic: font.style != "normal",
         letter_spacing: spacing_px(&state.letter_spacing, font.size),
         word_spacing: spacing_px(&state.word_spacing, font.size),
@@ -1874,6 +2073,7 @@ pub(crate) fn canvas_web_faces(page: &PageDom, family: &str) -> (u64, Rc<Vec<pyr
     for face in &script {
         face.family.hash(&mut hasher);
         face.data.id().hash(&mut hasher);
+        face.width.map(f32::to_bits).hash(&mut hasher);
     }
     for (family, url, bytes) in &css {
         family.hash(&mut hasher);
@@ -1983,18 +2183,19 @@ fn draw_element_image<'s>(s: &Scope<'s>, c: &ContextData, a: Args<'s>) -> JsResu
     };
     // The canvas an ElementImage must come from: this context's `<canvas>`, or the placeholder
     // of an OffscreenCanvas that took its control. A standalone OffscreenCanvas has none.
-    let owner = match c.target {
-        Target::Element(canvas) => Some(canvas),
-        Target::Offscreen => c.placeholder_canvas.get(),
+    let (canvas, owner_key) = match c.target {
+        Target::Element(canvas) => (Some(canvas), Some(crate::html_in_canvas::owner_key(&c.page, canvas))),
+        Target::Offscreen => (c.placeholder_canvas.get(), c.placeholder_owner.get()),
+        Target::PaintWorklet { .. } => (None, None),
     };
-    let Some(canvas) = owner else {
+    let Some(owner_key) = owner_key else {
         return Err(JsError::dom("InvalidStateError", "Failed to execute 'drawElementImage': The canvas has no drawable content."));
     };
     if element.is_some() && !matches!(c.target, Target::Element(_)) {
         return Err(JsError::dom("InvalidStateError", "Failed to execute 'drawElementImage': An Element can only be drawn by the 2D context of its <canvas>."));
     }
     if let Some(from) = s.unwrap::<crate::html_in_canvas::ElementImageClass>(a.get(0)).map(|image| image.owner) {
-        if from != crate::html_in_canvas::owner_key(&c.page, canvas) {
+        if from != owner_key {
             return Err(JsError::dom("InvalidStateError", "Failed to execute 'drawElementImage': The ElementImage was captured from a different canvas."));
         }
     }
@@ -2003,10 +2204,10 @@ fn draw_element_image<'s>(s: &Scope<'s>, c: &ContextData, a: Args<'s>) -> JsResu
     }
     // WebIDL: the numbers are converted (their valueOf run) before the method's steps can throw.
     let v = finite_args_from(&a, 1, if n >= 9 { 8 } else { n - 1 })?;
-    let image = match (snapshot, element) {
-        (Some(image), _) => image,
-        (None, Some(element)) => crate::html_in_canvas::element_image(&c.page, canvas, element)?,
-        (None, None) => return Ok(s.undefined()),
+    let image = match (snapshot, element, canvas) {
+        (Some(image), _, _) => image,
+        (None, Some(element), Some(canvas)) => crate::html_in_canvas::element_image(&c.page, canvas, element)?,
+        _ => return Ok(s.undefined()),
     };
     let Some(v) = v else { return Ok(s.undefined()) };
     let (w, h) = (image.width, image.height);
@@ -2046,7 +2247,7 @@ fn draw_element_image<'s>(s: &Scope<'s>, c: &ContextData, a: Args<'s>) -> JsResu
     let [ma, mb, mc, md, me, mf] = (state.transform * place).as_coeffs();
     // The element's geometry follows where it was drawn, unless asked to keep it; it is hit
     // testable there, on top of what was drawn before.
-    if let Some(element) = element {
+    if let (Some(element), Some(canvas)) = (element, canvas) {
         if !preserve {
             crate::html_in_canvas::set_drawn_transform(&c.page, canvas, element, vec![ma, mb, mc, md, me, mf]);
         }
@@ -2457,6 +2658,16 @@ impl JsClass for OffscreenCanvasRenderingContext2D {
     }
 }
 
+pub struct PaintRenderingContext2D;
+impl JsClass for PaintRenderingContext2D {
+    const NAME: &'static str = "PaintRenderingContext2D";
+    type Data = ContextData;
+    type Parent = NoParent;
+    fn define(def: &mut ClassDef<Self>) {
+        ContextData::define_members(def);
+    }
+}
+
 impl ContextData {
     /// HTML includes the same drawing mixins on two distinct interfaces.
     /// Register each operation against the brand of its owning prototype.
@@ -2464,6 +2675,7 @@ impl ContextData {
         def.getter_this("canvas", |s, c, this| match c.target {
             Target::Element(canvas) => node_value(s, &c.page, Some(canvas)),
             Target::Offscreen => Ok(s.get_hidden(this, OFFSCREEN)?.unwrap_or_else(|| s.null())),
+            Target::PaintWorklet { .. } => Ok(s.undefined()),
         });
         def.method("getContextAttributes", 0, |s, c, _a| {
             let o = s.object();
@@ -2695,8 +2907,12 @@ impl ContextData {
             let saved = c.state.borrow().clone();
             // The layer is drawn with `filter` of the options, else with the context's.
             let (filter, taints) = option.unwrap_or_else(|| (saved.filter_spec.clone(), saved.filter_taints));
+            let non_invertible = {
+                let det = saved.transform.determinant();
+                !(det != 0.0 && det.is_finite() && saved.transform.as_coeffs().iter().all(|v| v.is_finite()))
+            };
             {
-                // A layer draws with the compositing, shadow and filter of the state that
+                // A layer draws with the compositing, shadow, clip and filter of the state that
                 // opened it once, as a whole (`endLayer`): inside it they start over.
                 let mut state = c.state.borrow_mut();
                 state.global_alpha = 1.0;
@@ -2710,9 +2926,10 @@ impl ContextData {
                 state.filter_spec = None;
                 state.filter_taints = false;
                 state.filter_object = None;
+                state.clip = Rc::new(Vec::new());
             }
             let depth = c.stack.borrow().len();
-            c.layers.borrow_mut().push(Layer { saved, depth, filter, taints });
+            c.layers.borrow_mut().push(Layer { saved, depth, filter, taints, non_invertible });
             c.surface.borrow_mut().begin_layer();
             Ok(s.undefined())
         });
@@ -2730,21 +2947,25 @@ impl ContextData {
             };
             // The state `beginLayer` saved, as `restore()` brings back a saved one.
             *c.state.borrow_mut() = layer.saved;
+            if layer.non_invertible {
+                c.surface.borrow_mut().discard_layer();
+                return Ok(s.undefined());
+            }
             if layer.taints {
                 c.clean.set(false);
             }
             let state = c.state.borrow();
             // The layer is composited with what the state had when it opened: its alpha,
-            // operator and shadow, the layer's filter, and no clip (the layer's pixels were
-            // clipped as they were drawn).
-            let draw = DrawState { clip: &[], filter: layer.filter.as_ref(), ..state.draw_state() };
+            // operator, shadow, outer clip, and the layer's filter.
+            let draw = DrawState { filter: layer.filter.as_ref(), ..state.draw_state() };
             c.surface.borrow_mut().end_layer(&draw);
             Ok(s.undefined())
         });
 
         // Transforms.
         def.method("getTransform", 0, |s, c, _a| {
-            let [a, b, cc, d, e, f] = c.state.borrow().transform.as_coeffs();
+            let t = c.base_transform().inverse() * c.state.borrow().transform;
+            let [a, b, cc, d, e, f] = t.as_coeffs();
             let args = [a, b, cc, d, e, f].map(|v| s.number(v));
             module_helper(s, c, "matrix", &args)
         });
@@ -2764,11 +2985,11 @@ impl ContextData {
                 }
                 m
             };
-            c.state.borrow_mut().transform = Affine::new(m);
+            c.state.borrow_mut().transform = c.base_transform() * Affine::new(m);
             Ok(s.undefined())
         });
         def.method("resetTransform", 0, |s, c, _a| {
-            c.state.borrow_mut().transform = Affine::IDENTITY;
+            c.state.borrow_mut().transform = c.base_transform();
             Ok(s.undefined())
         });
         def.method("transform", 6, |s, c, a| {
@@ -3082,6 +3303,7 @@ pub(crate) fn register(engine: &pyro_js::Engine) {
 
 pub(crate) fn register_worker(engine: &pyro_js::Engine) {
     engine.register::<OffscreenCanvasRenderingContext2D>();
+    engine.register::<PaintRenderingContext2D>();
 }
 
 // ---- Transfer and placeholders ----------------------------------------------
@@ -3093,6 +3315,7 @@ pub(crate) fn register_worker(engine: &pyro_js::Engine) {
 #[derive(Default)]
 pub struct Placeholder {
     frame: Mutex<PlaceholderFrame>,
+    owner: Option<(usize, NodeId)>,
 }
 
 /// A committed frame, premultiplied; its straight-alpha rows are made once
@@ -3276,13 +3499,22 @@ pub(crate) fn transfer_control_to_offscreen<'s>(
         ));
     }
     let (w, h) = canvas_size(page, canvas);
-    let placeholder = Arc::new(Placeholder { frame: Mutex::new(PlaceholderFrame { width: w, height: h, clean: true, ..Default::default() }) });
+    let placeholder = Arc::new(Placeholder {
+        frame: Mutex::new(PlaceholderFrame { width: w, height: h, clean: true, ..Default::default() }),
+        owner: Some(crate::html_in_canvas::owner_key(page, canvas)),
+    });
     page.canvas_placeholders.borrow_mut().push((canvas, placeholder.clone()));
     page.canvas_used.set(true);
     let handle = placeholder_object(s, placeholder)?;
-    // "transferControlToOffscreen" steps: the OffscreenCanvas inherits the canvas's language.
+    // "transferControlToOffscreen" steps: the OffscreenCanvas inherits the canvas's language and direction.
     let lang = page.dom.try_borrow().ok().and_then(|dom| dom.language(canvas).ok().flatten()).unwrap_or_default();
-    MODULE.helper(s, page, "offscreenOf", &[s.number(f64::from(w)), s.number(f64::from(h)), handle, s.string(&lang)])
+    let rtl = element_is_rtl(page, canvas);
+    MODULE.helper(
+        s,
+        page,
+        "offscreenOf",
+        &[s.number(f64::from(w)), s.number(f64::from(h)), handle, s.string(&lang), s.boolean(rtl)],
+    )
 }
 
 /// An `ImageBitmap` or `OffscreenCanvas` on its way to another realm or
@@ -3290,17 +3522,41 @@ pub(crate) fn transfer_control_to_offscreen<'s>(
 #[derive(Clone)]
 pub(crate) enum CanvasObject {
     Bitmap { pixmap: Option<Bitmap>, width: u32, height: u32 },
-    Offscreen { width: f64, height: f64, placeholder: Option<Arc<Placeholder>> },
+    Offscreen { width: f64, height: f64, placeholder: Option<Arc<Placeholder>>, lang: String, rtl: bool },
+    ElementImage {
+        width: f64,
+        height: f64,
+        pixels: Option<(u32, u32, Arc<Vec<u8>>)>,
+        taints: bool,
+        owner: (usize, NodeId),
+        element: NodeId,
+    },
 }
 
 /// The [`CanvasObject`] of `value` if it is an ImageBitmap (or, being
-/// transferred, an OffscreenCanvas) of `s`'s realm. DataCloneError for a
+/// transferred, an OffscreenCanvas or ElementImage) of `s`'s realm. DataCloneError for a
 /// detached one or a bitmap that is not origin-clean; InvalidStateError for
 /// an OffscreenCanvas with a context. A realm that never made a canvas
 /// value costs one lookup.
 pub(crate) fn canvas_object_of(s: &Scope<'_>, value: Value<'_>, transfer: bool) -> JsResult<Option<CanvasObject>> {
     if !value.is_object() {
         return Ok(None);
+    }
+    if let Some(image) = s.unwrap::<crate::html_in_canvas::ElementImageClass>(value) {
+        if !transfer {
+            return Err(JsError::dom("DataCloneError", "ElementImage cannot be cloned, only transferred."));
+        }
+        if image.closed.get() {
+            return Err(JsError::dom("DataCloneError", "Cannot transfer a closed ElementImage."));
+        }
+        return Ok(Some(CanvasObject::ElementImage {
+            width: image.width,
+            height: image.height,
+            pixels: image.pixels.clone(),
+            taints: image.taints,
+            owner: image.owner,
+            element: image.element,
+        }));
     }
     let page = crate::target::page_of(s)?;
     let Some(module) = MODULE.existing(s, &page)? else { return Ok(None) };
@@ -3320,12 +3576,18 @@ pub(crate) fn canvas_object_of(s: &Scope<'_>, value: Value<'_>, transfer: bool) 
         width: parts.get_index(1)?.to_number()?,
         height: parts.get_index(2)?.to_number()?,
         placeholder: placeholder_of(parts.get_index(3)?)?,
+        lang: if parts.get_index(4)?.is_string() { parts.get_index(4)?.to_string()? } else { String::new() },
+        rtl: parts.get_index(5)?.to_bool(),
     }))
 }
 
 /// Detaches a transferred ImageBitmap or OffscreenCanvas of `s`'s realm;
 /// false when `value` is neither.
 pub(crate) fn detach_canvas_object(s: &Scope<'_>, value: Value<'_>) -> JsResult<bool> {
+    if let Some(image) = s.unwrap::<crate::html_in_canvas::ElementImageClass>(value) {
+        image.closed.set(true);
+        return Ok(true);
+    }
     let page = crate::target::page_of(s)?;
     let Some(module) = MODULE.existing(s, &page)? else { return Ok(false) };
     let detach = module.get("detachTransferable")?;
@@ -3344,12 +3606,24 @@ pub(crate) fn make_canvas_object<'s>(s: &Scope<'s>, object: &CanvasObject) -> Js
             let made = bitmap_triple(s, handle)?;
             MODULE.helper(s, &page, "bitmapOf", &[made])
         }
-        CanvasObject::Offscreen { width, height, placeholder } => {
+        CanvasObject::Offscreen { width, height, placeholder, lang, rtl } => {
             let handle = match placeholder {
                 Some(p) => placeholder_object(s, p.clone())?,
                 None => s.null(),
             };
-            MODULE.helper(s, &page, "offscreenOf", &[s.number(*width), s.number(*height), handle])
+            MODULE.helper(s, &page, "offscreenOf", &[s.number(*width), s.number(*height), handle, s.string(lang), s.boolean(*rtl)])
+        }
+        CanvasObject::ElementImage { width, height, pixels, taints, owner, element } => {
+            let snapshot = crate::html_in_canvas::ElementSnapshot {
+                width: *width,
+                height: *height,
+                pixels: pixels.clone(),
+                taints: *taints,
+                closed: Cell::new(false),
+                owner: *owner,
+                element: *element,
+            };
+            Ok(s.wrap::<crate::html_in_canvas::ElementImageClass>(snapshot, None)?.value())
         }
     }
 }

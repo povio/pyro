@@ -72,14 +72,22 @@ pub fn disallowed(ty: ModuleType, window: bool) -> Option<JsError> {
 /// `CSSStyleSheet` of the realm's document (`@import` rules dropped, as
 /// `replaceSync` does).
 pub fn complete(scope: &Scope<'_>, request: ModuleRequest, text: &str) -> JsResult<()> {
+    complete_with_base(scope, request, text, None)
+}
+
+/// Like [`complete`], supplying the response URL as the base URL for CSS modules.
+pub fn complete_with_base(scope: &Scope<'_>, request: ModuleRequest, text: &str, base_url: Option<&str>) -> JsResult<()> {
     match request.module_type() {
         ModuleType::JavaScript => request.resolve(scope, text),
         ModuleType::Json => request.resolve_json(scope, text),
         ModuleType::Text => request.resolve_text(scope, text),
-        ModuleType::Css => match crate::css::module_sheet(scope, text) {
-            Ok(sheet) => request.resolve_object(scope, sheet),
-            Err(e) => request.reject(scope, &e),
-        },
+        ModuleType::Css => {
+            let url = base_url.or_else(|| Some(request.url()));
+            match crate::css::module_sheet(scope, text, url) {
+                Ok(sheet) => request.resolve_object(scope, sheet),
+                Err(e) => request.reject(scope, &e),
+            }
+        }
         ModuleType::Unsupported => {
             request.reject(scope, &JsError::Type("Module type not supported by environment".into()))
         }

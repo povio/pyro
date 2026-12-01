@@ -323,7 +323,11 @@ impl ::selectors::parser::PseudoElement for PseudoElement {
     // does not (`::column:hover` is invalid, Multi-column 2 § 4.8): `::column::scroll-marker:target-current`
     // stays valid because the selector parser lets a stateful pseudo-element clear the flag.
     fn accepts_state_pseudo_classes(&self) -> bool {
-        self.is_in_pseudo_element_tree() || self.is_scroll_marker() || self.is_scroll_button() || matches!(self, Self::UnknownWebkit(_) | Self::FileSelectorButton | Self::WebkitScrollbar | Self::WebkitScrollbarThumb | Self::WebkitScrollbarTrack | Self::WebkitScrollbarTrackPiece | Self::WebkitScrollbarButton | Self::WebkitScrollbarCorner | Self::WebkitResizer)
+        self.is_in_pseudo_element_tree()
+            || self.is_scroll_marker()
+            || *self == Self::ScrollMarkerGroup
+            || self.is_scroll_button()
+            || matches!(self, Self::UnknownWebkit(_) | Self::FileSelectorButton | Self::WebkitScrollbar | Self::WebkitScrollbarThumb | Self::WebkitScrollbarTrack | Self::WebkitScrollbarTrackPiece | Self::WebkitScrollbarButton | Self::WebkitScrollbarCorner | Self::WebkitResizer)
     }
 
     // pyro: `::slotted()` can be followed by a tree-abiding pseudo-element (CSS Scoping 1 § 3.2.2),
@@ -875,6 +879,7 @@ impl ::selectors::parser::NonTSPseudoClass for NonTSPseudoClass {
                 | NonTSPseudoClass::Hover
                 | NonTSPseudoClass::Focus
                 | NonTSPseudoClass::FocusVisible
+                | NonTSPseudoClass::FocusWithin
                 | NonTSPseudoClass::TargetCurrent
                 | NonTSPseudoClass::ScrollbarVertical
                 | NonTSPseudoClass::ScrollbarHorizontal

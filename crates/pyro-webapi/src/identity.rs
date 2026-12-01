@@ -86,6 +86,8 @@ pub(crate) struct IdentityState {
     /// document the one it inherits; a worker's is its owner's (or its script response's).
     embedder_policy: pyro_net::EmbedderPolicy,
     embedder_reporting: pyro_net::EmbedderReporting,
+    /// Whether this document or worker global is cross-origin isolated (COOP `same-origin` + COEP).
+    cross_origin_isolated: bool,
     /// A service worker's page: its requests carry no `Accept-CH` hints of their own.
     no_accept_ch: bool,
     /// [`PageDom::client_hints_meta`]'s parsed result and the stamp of the metas it was made from.
@@ -153,6 +155,14 @@ impl PageDom {
     /// (`RequestDefaults::embedder_policy`).
     pub fn embedder_policy(&self) -> pyro_net::EmbedderPolicy {
         self.identity.borrow().embedder_policy
+    }
+    /// Sets whether this context is cross-origin isolated (HTML `crossOriginIsolated`).
+    pub fn set_cross_origin_isolated(&self, isolated: bool) {
+        self.identity.borrow_mut().cross_origin_isolated = isolated;
+    }
+    /// Whether this context is cross-origin isolated (HTML `crossOriginIsolated`).
+    pub fn is_cross_origin_isolated(&self) -> bool {
+        self.identity.borrow().cross_origin_isolated
     }
     /// Sets the reporting parts of the document's embedder policies (`report-to`, the report-only
     /// policy), as its navigation commits next to `set_embedder_policy`.

@@ -396,6 +396,14 @@ pub struct StyleChange {
     pub after: style::servo_arc::Arc<style::properties::ComputedValues>,
 }
 
+/// pyro: which CSS image property slot a pre-rendered `paint()` image belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PaintWorkletSlot {
+    Background(usize),
+    BorderImage,
+    Mask(usize),
+}
+
 pub struct BaseDocument {
     /// ID of the document
     id: usize,
@@ -787,6 +795,8 @@ pub struct BaseDocument {
     /// not in the new state (`view_transition::set_transition_old_styles`).
     pub(crate) transition_group_styles: Option<Box<style::FxHashMap<(NodeId, String), String>>>,
     pub transition_paint: Option<Box<crate::view_transition::PaintState>>,
+    /// pyro: pre-rendered CSS Painting API (`paint()`) images, keyed by (node id, slot).
+    pub paint_worklet_images: style::FxHashMap<(NodeId, PaintWorkletSlot), Arc<crate::node::RasterImageData>>,
     /// pyro: each element with `scroll-target-group: auto` and the links in its group.
     pub(crate) scroll_target_groups: Vec<(NodeId, Vec<NodeId>)>,
     /// pyro: each scroll container's current scroll target (CSS Overflow 5 § 2.1; the viewport's
@@ -988,6 +998,8 @@ impl BaseDocument {
         nodes.quirks_mode = config.quirks_mode;
         nodes.line_height_quirk = config.line_height_quirk;
         nodes.content_language = config.content_language.map(Into::into);
+        nodes.frame_margin_width = config.frame_margin_width;
+        nodes.frame_margin_height = config.frame_margin_height;
         // pyro: one lock for the thread's documents, so a parsed
         // sheet can serve them all (`make_stylesheet`).
         let guard = crate::util::thread_style_lock();
@@ -1172,6 +1184,7 @@ impl BaseDocument {
             transition_trees: None,
             transition_group_styles: None,
             transition_paint: None,
+            paint_worklet_images: Default::default(),
             scroll_target_groups: Vec::new(),
             scroll_targets: Default::default(),
             scroll_directions: Default::default(),
@@ -4051,8 +4064,10 @@ impl BaseDocument {
         x: f32,
         y: f32,
     ) -> (Option<HitResult>, Option<crate::node::ScrollbarRef>) {
-        // Hit testing walks `paint_children` and the stacking contexts.
+        // Hit testing walks `paint_children` and the stacking contexts, and checks `hit_overflow`
+        // (which includes ink overflow of `contain: layout` boxes such as `::scroll-marker-group`).
         self.ensure_paint_tree();
+        self.ensure_hit_overflow();
         if TDocument::as_node(&self.root_node())
             .first_element_child()
             .is_none()

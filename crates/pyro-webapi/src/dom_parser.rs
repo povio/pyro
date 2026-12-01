@@ -36,6 +36,7 @@ impl JsClass for DomParser {
             } else {
                 pyro_dom::xml::parse_document(&mut page.dom.borrow_mut(), &url, &html, &mime)
             };
+            crate::csp::enforce_domparser_inline_styles(&page, doc);
             Ok(wrap_node(s, &page, doc)?.value())
         });
     }

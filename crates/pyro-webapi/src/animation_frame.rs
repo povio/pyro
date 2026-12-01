@@ -979,7 +979,7 @@ fn walk_motion(page: &PageDom, clock: Clock, transitions: bool, visit: &mut dyn 
 /// timelines' state, and while a value moves with time, the clock in steps of
 /// [`FRAME_MS`]. 0 while nothing animates.
 pub(crate) fn stamp(page: &PageDom, now: f64) -> u64 {
-    let moving = walk(page, now, false, &mut |_, _, _| {});
+    let moving = walk(page, now, true, &mut |_, _, _| {});
     with_frame(generation_stamp(page), moving, now)
 }
 
@@ -1092,7 +1092,7 @@ impl pyro_dom::animation::AnimationSource for Source {
 
     fn frame(&self) -> AnimationFrame {
         match self.page.upgrade() {
-            Some(page) if !page.is_disposed() => frame(&page, self.now(&page), false),
+            Some(page) if !page.is_disposed() => frame(&page, self.now(&page), true),
             _ => AnimationFrame::default(),
         }
     }

@@ -380,10 +380,22 @@ where
     def.getter("outerWidth", |s, w| Ok(s.number(w.page().layout().device_viewport().width as f64)));
     def.getter("outerHeight", |s, w| Ok(s.number(w.page().layout().device_viewport().height as f64)));
     def.getter("devicePixelRatio", |s, w| Ok(s.number(w.page().layout().device_pixel_ratio())));
-    def.getter("scrollX", |s, w| Ok(s.number(w.page().layout.borrow().scroll_x() as f64)));
-    def.getter("scrollY", |s, w| Ok(s.number(w.page().layout.borrow().scroll_y() as f64)));
-    def.getter("pageXOffset", |s, w| Ok(s.number(w.page().layout.borrow().scroll_x() as f64)));
-    def.getter("pageYOffset", |s, w| Ok(s.number(w.page().layout.borrow().scroll_y() as f64)));
+    def.getter("scrollX", |s, w| {
+        crate::animation_events::layout_flush(w.page(), w.page().document());
+        Ok(s.number(w.page().layout.borrow().scroll_x() as f64))
+    });
+    def.getter("scrollY", |s, w| {
+        crate::animation_events::layout_flush(w.page(), w.page().document());
+        Ok(s.number(w.page().layout.borrow().scroll_y() as f64))
+    });
+    def.getter("pageXOffset", |s, w| {
+        crate::animation_events::layout_flush(w.page(), w.page().document());
+        Ok(s.number(w.page().layout.borrow().scroll_x() as f64))
+    });
+    def.getter("pageYOffset", |s, w| {
+        crate::animation_events::layout_flush(w.page(), w.page().document());
+        Ok(s.number(w.page().layout.borrow().scroll_y() as f64))
+    });
     def.getter("screenX", |s, w| Ok(s.number(f64::from(w.page().screen_position().0))));
     def.getter("screenY", |s, w| Ok(s.number(f64::from(w.page().screen_position().1))));
     def.getter("screenLeft", |s, w| Ok(s.number(f64::from(w.page().screen_position().0))));

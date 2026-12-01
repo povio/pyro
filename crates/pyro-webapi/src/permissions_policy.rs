@@ -220,6 +220,8 @@ pub struct Container<'a> {
     pub sandbox_src_origin: Option<&'a str>,
     /// The origin of the URL the child document was loaded from, whatever its own (opaque) origin.
     pub child_precursor: Option<&'a str>,
+    /// The container had a non-empty `src` attribute whose URL has an opaque origin (e.g. `data:`).
+    pub opaque_src: bool,
 }
 
 /// Permissions Policy "define an inherited policy for feature in container at origin", for every
@@ -227,9 +229,13 @@ pub struct Container<'a> {
 /// document is `parent`.
 pub fn inherit(parent: &PageDom, container: &Container<'_>, child_origin: Option<&str>) -> PermissionsPolicy {
     let parent_policy = parent.permissions_policy.borrow();
-    let src_in_sandbox = container.sandboxed.then(|| {
-        child_origin.is_none() && container.sandbox_src_origin.is_some() && container.sandbox_src_origin == container.child_precursor
-    });
+    let src_in_sandbox = if container.sandboxed {
+        Some(child_origin.is_none() && container.sandbox_src_origin.is_some() && container.sandbox_src_origin == container.child_precursor)
+    } else if container.opaque_src && container.declared_origin.is_none() {
+        Some(child_origin.is_none())
+    } else {
+        None
+    };
     let mut disabled = Vec::new();
     let mut delegated = Vec::new();
     for &(name, default) in FEATURES {

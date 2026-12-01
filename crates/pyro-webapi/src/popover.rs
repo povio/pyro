@@ -758,10 +758,14 @@ pub(crate) fn has_select_picker(page: &PageDom, select: NodeId) -> bool {
     {
         return false;
     }
-    if dom.has_attribute(select, "multiple").unwrap_or(false) {
-        return false;
-    }
-    let size = dom.get_attribute(select, "size").ok().flatten().and_then(|s| s.trim().parse::<u32>().ok()).unwrap_or(1);
+    let multiple = dom.has_attribute(select, "multiple").unwrap_or(false);
+    let size = dom
+        .get_attribute(select, "size")
+        .ok()
+        .flatten()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(if multiple { 4 } else { 1 });
     size <= 1 && page.layout().computed_style_value(&dom, select, "appearance") == "base-select"
 }
 
@@ -782,7 +786,19 @@ pub(crate) fn show_select_picker(page: &Rc<PageDom>, select: NodeId) {
     if let Some(prev) = previous {
         page.popover.previously_focused.borrow_mut().insert(select, prev);
     }
-    let option = page.dom.borrow().selected_options(select).ok().and_then(|o| o.first().copied());
+    let option = {
+        let dom = page.dom.borrow();
+        dom.selected_options(select)
+            .ok()
+            .and_then(|o| o.first().copied())
+            .or_else(|| {
+                let layout = page.layout();
+                dom.select_options(select)
+                    .ok()?
+                    .into_iter()
+                    .find(|&o| !dom.is_disabled(o).unwrap_or(true) && layout.computed_style_value(&dom, o, "display") != "none")
+            })
+    };
     if let Some(option) = option {
         // (Focusing an option never scrolls the document: the picker is a popover of the top layer
         // that scrolls inside itself, and the document under it stays where it is; here the

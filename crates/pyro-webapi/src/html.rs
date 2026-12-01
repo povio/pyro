@@ -1933,6 +1933,11 @@ impl JsClass for HtmlElement {
             Ok(s.boolean(crate::editing::in_design_mode_content(&dom, n.id)))
         });
         def.getter("dataset", |s, n| Ok(collections::dataset(s, n.page(), n.id)?.value()));
+        def.accessor(
+            "editContext",
+            |s, n| crate::edit_context::get_element_edit_context(s, n.id),
+            |s, n, v| crate::edit_context::set_element_edit_context(s, n.page(), n.id, v),
+        );
         // [PutForwards=cssText]
         def.put_forwards("style", |s, n| Ok(crate::css::inline_style(s, n.page(), n.id)?.value()), "cssText");
         // CSS Typed OM: the inline declarations as a StylePropertyMap.
@@ -2321,7 +2326,17 @@ simple_class!(HtmlImageElement, "HTMLImageElement", HtmlElement, |def| {
     // pyro: a source in the list of available images is adopted first (`image_complete`).
     def.getter("naturalWidth", |s, n| Ok(s.number({ n.page().image_complete(n.id); n.page().dom.borrow() }.reported_natural_size(n.id).map_or(0.0, |(w, _)| w.trunc()))));
     def.getter("naturalHeight", |s, n| Ok(s.number({ n.page().image_complete(n.id); n.page().dom.borrow() }.reported_natural_size(n.id).map_or(0.0, |(_, h)| h.trunc()))));
-    def.getter("complete", |s, n| Ok(s.boolean(n.page().image_complete(n.id))));
+    def.getter("complete", |s, n| {
+        let owner = n
+            .page()
+            .dom
+            .borrow()
+            .node_document(n.id)
+            .ok()
+            .and_then(|d| crate::custom::document_page(n.page(), d))
+            .unwrap_or_else(|| n.page().clone());
+        Ok(s.boolean(owner.image_complete(n.id)))
+    });
     def.getter("currentSrc", |s, n| {
         // Between a relevant mutation and the microtask it queued, the current request is the
         // one before the mutation (WPT update-the-image-data/current-request-microtask*.html).
@@ -4859,6 +4874,7 @@ static LEN_414: collections::SvgLengthAttr = collections::SvgLengthAttr { attr: 
 simple_class!(SvgImageElement, "SVGImageElement", SvgGraphicsElement, |def| {
     svg_aspect_ratio(def);
     svg_href(def);
+    reflect_cors!(def, "crossOrigin", "crossorigin");
     // As HTMLImageElement's, for the request of its href (SVG 2 / HTML image decode).
     def.method("decode", 0, |s, n, _a| crate::image_decode::decode(s, n.page(), n.id));
     def.getter("x", |s, n| Ok(collections::animated_length(s, n.page(), n.id, &LEN_324)?.value()));

@@ -327,6 +327,9 @@ pub(crate) struct ReportState {
     /// layout engine's later fetch of the same image must not report again
     /// ([`PageDom::note_blocked_image`]), with the `<img>` the note belongs to.
     blocked_images: Vec<(NodeId, String)>,
+    /// Deduplication set of already-sent violation reports for this document (Chrome/CSP3:
+    /// duplicate identical reports from the same document are suppressed).
+    seen_reports: rustc_hash::FxHashSet<u64>,
 }
 
 /// The most blocked-image URLs remembered per document.
@@ -515,6 +518,26 @@ pub fn report_violation_from(page: &Rc<PageDom>, v: &Violation, targets: &Report
     }
     let Some(net) = page.net.borrow().clone() else { return 0 };
     let v = completed(page, v);
+    {
+        use std::hash::{Hash, Hasher};
+        let mut h = rustc_hash::FxHasher::default();
+        v.url.hash(&mut h);
+        v.blocked.hash(&mut h);
+        v.effective_directive.hash(&mut h);
+        v.policy.hash(&mut h);
+        v.report_only.hash(&mut h);
+        v.source_file.hash(&mut h);
+        v.sample.hash(&mut h);
+        v.line.hash(&mut h);
+        v.column.hash(&mut h);
+        targets.group.hash(&mut h);
+        targets.uris.hash(&mut h);
+        let key = h.finish();
+        let mut state = page.csp_reports.borrow_mut();
+        if !state.for_doc(page.document()).seen_reports.insert(key) {
+            return 0;
+        }
+    }
     let mut started = 0;
     for (endpoint, delivery, body) in plan(page, &v, targets) {
         let mut request = report_request(page, endpoint, delivery, body);

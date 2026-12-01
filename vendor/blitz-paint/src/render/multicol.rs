@@ -9,13 +9,11 @@
 //! and under the content.
 
 use super::ElementCx;
-use crate::color::ToColorColor;
 use anyrender::PaintScene;
 use blitz_dom::CopyStyleGetters;
 use kurbo::{Affine, Point, Rect, Vec2};
 use peniko::{BlendMode, Fill};
 use style::values::computed::BorderStyle;
-use style::values::generics::column::RuleEntry;
 
 /// Far enough in every direction to leave a column's content unclipped sideways (device px).
 const UNBOUNDED: f64 = 1e7;
@@ -145,6 +143,27 @@ impl ElementCx<'_, '_> {
                 .context
                 .column_range
                 .replace(unclipped.then_some((self.node.id, fragment.start, fragment.end, transform, range)));
+            if vertical.is_none() && !fragment.spanner && fragment.start.is_finite() {
+                let lead = (fragment.start + fragment.offset.y - fragment.top) as f64;
+                if lead > 0.5 / scale {
+                    let head = Rect::new(-UNBOUNDED, (start - lead) * scale, UNBOUNDED, start * scale);
+                    let shown = (screen * transform).transform_rect_bbox(head);
+                    if clip_rect.overlaps(shown) {
+                        let pushed = self.context.layer_manager.maybe_push_layer(
+                            scene,
+                            true,
+                            BlendMode::default(),
+                            1.0,
+                            transform,
+                            &head,
+                            None,
+                            None,
+                        );
+                        self.draw_broken_boxes_lead(scene, transform, self.node.id, Vec2::ZERO, fragment.start, lead as f32, 0);
+                        self.context.layer_manager.maybe_pop_layer(scene, pushed);
+                    }
+                }
+            }
             self.draw_children(scene, transform, if single || unclipped { clip_rect } else { column_clip });
             self.context.column_range.set(outer_range);
             if let Some((spanner, rest_range)) = last_row_rest {
@@ -216,6 +235,14 @@ impl ElementCx<'_, '_> {
             return;
         }
         let tree = self.context.dom.as_ref().tree();
+        let parent_is_item_container = tree[parent].primary_styles().is_some_and(|style| {
+            matches!(
+                style.clone_display().inside(),
+                style::values::specified::box_::DisplayInside::Flex
+                    | style::values::specified::box_::DisplayInside::Grid
+                    | style::values::specified::box_::DisplayInside::Table
+            )
+        });
         let children = tree[parent].layout_children.borrow();
         for &id in children.iter().flatten() {
             let node = &tree[id];
@@ -226,8 +253,15 @@ impl ElementCx<'_, '_> {
             let display = style.clone_display();
             let block = matches!(
                 display.inside(),
-                style::values::specified::box_::DisplayInside::Flow | style::values::specified::box_::DisplayInside::FlowRoot
-            ) && display.outside() == style::values::specified::box_::DisplayOutside::Block;
+                style::values::specified::box_::DisplayInside::Flow
+                    | style::values::specified::box_::DisplayInside::FlowRoot
+                    | style::values::specified::box_::DisplayInside::Flex
+                    | style::values::specified::box_::DisplayInside::Grid
+                    | style::values::specified::box_::DisplayInside::Table
+                    | style::values::specified::box_::DisplayInside::TableCell
+            ) && (display.outside() == style::values::specified::box_::DisplayOutside::Block
+                || display.inside() == style::values::specified::box_::DisplayInside::TableCell
+                || parent_is_item_container);
             let visible = |o: style::values::computed::Overflow| {
                 matches!(o, style::values::computed::Overflow::Visible | style::values::computed::Overflow::Clip)
             };
@@ -245,8 +279,7 @@ impl ElementCx<'_, '_> {
             // pyro: a box of `box-decoration-break: clone` that holds its content ends its fragment
             // with its own block-end border and padding, drawn by `draw_clone_fragment` (for the
             // container's own children) over that room: a background drawn here would cover them.
-            let cloned = depth == 0
-                && style.get_border().box_decoration_break == style::values::computed::BoxDecorationBreak::Clone
+            let cloned = style.get_border().box_decoration_break == style::values::computed::BoxDecorationBreak::Clone
                 && style.get_position().box_sizing != style::computed_values::box_sizing::T::BorderBox
                 && layout.scrollable_overflow_rect.bottom() <= layout.size.height + 0.01
                 && layout.border.bottom + layout.padding.bottom > 0.0;
@@ -257,8 +290,88 @@ impl ElementCx<'_, '_> {
                 let cx = self.context.element_cx(node, taller, box_transform, None);
                 cx.draw_background(scene);
                 cx.draw_border(scene);
+                if matches!(
+                    display.inside(),
+                    style::values::specified::box_::DisplayInside::Grid
+                        | style::values::specified::box_::DisplayInside::Flex
+                ) && node.paints_gap_rules()
+                {
+                    cx.draw_gap_rules_extension(scene, (at - top) as f64, (at - top + free) as f64);
+                }
             }
             self.draw_broken_boxes(scene, transform, id, at_box, at, free, depth + 1);
+        }
+    }
+
+    /// pyro: paints non-cloned ancestor boxes that straddle `at` over the `lead` strip at the top
+    /// of a column shifted down by a nested `box-decoration-break: clone` box.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_broken_boxes_lead(
+        &self,
+        scene: &mut impl PaintScene,
+        transform: Affine,
+        parent: blitz_dom::NodeId,
+        origin: Vec2,
+        at: f32,
+        lead: f32,
+        depth: usize,
+    ) {
+        if depth > 64 {
+            return;
+        }
+        let tree = self.context.dom.as_ref().tree();
+        let parent_is_item_container = tree[parent].primary_styles().is_some_and(|style| {
+            matches!(
+                style.clone_display().inside(),
+                style::values::specified::box_::DisplayInside::Flex
+                    | style::values::specified::box_::DisplayInside::Grid
+                    | style::values::specified::box_::DisplayInside::Table
+            )
+        });
+        let children = tree[parent].layout_children.borrow();
+        for &id in children.iter().flatten() {
+            let node = &tree[id];
+            let Some(style) = node.primary_styles() else { continue };
+            if node.is_out_of_flow() || node.element_data().is_none() {
+                continue;
+            }
+            let display = style.clone_display();
+            let block = matches!(
+                display.inside(),
+                style::values::specified::box_::DisplayInside::Flow
+                    | style::values::specified::box_::DisplayInside::FlowRoot
+                    | style::values::specified::box_::DisplayInside::Flex
+                    | style::values::specified::box_::DisplayInside::Grid
+                    | style::values::specified::box_::DisplayInside::Table
+                    | style::values::specified::box_::DisplayInside::TableCell
+            ) && (display.outside() == style::values::specified::box_::DisplayOutside::Block
+                || display.inside() == style::values::specified::box_::DisplayInside::TableCell
+                || parent_is_item_container);
+            let visible = |o: style::values::computed::Overflow| {
+                matches!(o, style::values::computed::Overflow::Visible | style::values::computed::Overflow::Clip)
+            };
+            let b = style.get_box();
+            if !block || !visible(b.overflow_x) || !visible(b.overflow_y) || node.column_fragments().is_some() {
+                continue;
+            }
+            let layout = *node.final_layout();
+            let top = origin.y as f32 + layout.location.y;
+            let bottom = top + layout.size.height;
+            if !(top < at - 0.01 && bottom > at + 0.01) {
+                continue;
+            }
+            let at_box = origin + Vec2::new(layout.location.x as f64, layout.location.y as f64);
+            let cloned = style.get_border().box_decoration_break == style::values::computed::BoxDecorationBreak::Clone;
+            if !cloned {
+                let mut taller = layout;
+                taller.size.height += lead;
+                let shifted = Vec2::new(at_box.x, at_box.y - lead as f64);
+                let box_transform = transform.pre_translate(shifted * self.scale);
+                let cx = self.context.element_cx(node, taller, box_transform, None);
+                cx.draw_background(scene);
+                cx.draw_border(scene);
+            }
+            self.draw_broken_boxes_lead(scene, transform, id, at_box, at, lead, depth + 1);
         }
     }
 
@@ -297,152 +410,10 @@ impl ElementCx<'_, '_> {
         out
     }
 
-    /// The column rules of a multi-column container (`column-rule`): one in the middle of the
-    /// gap between each two neighbouring columns of a row, as tall as the columns, snapped to
-    /// whole pixels. `clip_rect` (screen space): what can show; dotted and dashed rules make
-    /// their marks there only.
+    /// The column and row rules of a multi-column container (`column-rule`, `row-rule`, css-gaps-1),
+    /// delegated to `gap_decorations::draw_multicol_gap_rules`.
     pub(super) fn draw_column_rules(&self, scene: &mut impl PaintScene, clip_rect: Rect) {
-        // (Of a vertical writing mode: its columns in its logical axes, and whether its block axis
-        // runs right to left.)
-        let (columns, vertical) = match self.context.dom.column_fragments(self.node.id) {
-            Some(columns) => (columns, None),
-            None => match self.node.vertical_column_fragments() {
-                Some((columns, rl)) => (columns, Some(rl)),
-                None => return,
-            },
-        };
-        if columns.fragments.len() < 2 {
-            return;
-        }
-        let column = self.style.get_column();
-        let scale = self.scale;
-        // The visible part of the element's space (device px), for dotted and dashed rules.
-        let screen = Affine::translate((-self.context.initial_x, -self.context.initial_y));
-        let visible = (screen * self.transform).inverse().transform_rect_bbox(clip_rect);
-        // (An unbounded clip gives no bound, not NaN.)
-        let (seen_from, seen_to) = (
-            if visible.y0.is_nan() { f64::NEG_INFINITY } else { visible.y0 },
-            if visible.y1.is_nan() { f64::INFINITY } else { visible.y1 },
-        );
-        let pairs = columns.fragments.windows(2).filter(|pair| {
-            !pair[0].spanner && !pair[1].spanner && (pair[0].top - pair[1].top).abs() <= 0.5
-        });
-        let total = pairs.clone().count();
-        for (index, pair) in pairs.enumerate() {
-            let (a, b) = (&pair[0], &pair[1]);
-            let style = *column.column_rule_style.for_gap(index, total);
-            if matches!(style, BorderStyle::None | BorderStyle::Hidden) { continue; }
-            let width = column.column_rule_width.for_gap(index, total).0.to_f64_px();
-            let color = column.column_rule_color.for_gap(index, total).resolve_to_absolute(&self.style.clone_color()).as_srgb_color();
-            if width <= 0.0 || color.components[3] <= 0.0 {
-                continue;
-            }
-            let thickness = (width * scale).round().max(1.0);
-            let (left, right) = if a.x <= b.x { (a, b) } else { (b, a) };
-            // pyro: in a vertical writing mode the columns stack down the inline axis (physical
-            // y) and the rule runs across the row's block extent (physical x, from the right
-            // where the block axis runs right to left), in the middle of the gap (WPT
-            // css-multicol `multicol-span-all-rule-002`). (Dotted and dashed ones are not drawn.)
-            if let Some(rl) = vertical {
-                if matches!(style, BorderStyle::Dotted | BorderStyle::Dashed) {
-                    continue;
-                }
-                let width = self.node.final_layout().size.width as f64;
-                let center = ((left.x + left.width) as f64 + right.x as f64) / 2.0 * scale;
-                let y0 = (center - thickness / 2.0).round();
-                let (from, to) = (a.top as f64, (a.top + a.height) as f64);
-                let (from, to) = if rl { (width - to, width - from) } else { (from, to) };
-                let (x0, x1) = ((from * scale).round(), (to * scale).round());
-                if x1 <= x0 {
-                    continue;
-                }
-                let paint = peniko::Color::from(color);
-                PaintScene::fill(scene, Fill::NonZero, self.transform, paint, None, &Rect::new(x0, y0, x1, y0 + thickness));
-                continue;
-            }
-            // pyro: centred in the gap between the columns' unsnapped edges, and snapped outwards:
-            // the content beside it is snapped from those edges in Chromium (a column box at
-            // 47.375..55.5 paints 47..56), here from its own (47..55), which would leave the gap's
-            // partial pixels bare (WPT css-multicol `equal-gap-and-rule`).
-            // (Solid rules only: a dotted or dashed one's marks are sized by its width.)
-            let exact = left.exact_x.is_finite() && right.exact_x.is_finite();
-            let (left_x, right_x) = if exact { (left.exact_x, right.exact_x) } else { (left.x, right.x) };
-            let center = ((left_x + left.width) as f64 + right_x as f64) / 2.0 * scale;
-            let outwards = exact && style == BorderStyle::Solid;
-            let x0 = if outwards { (center - thickness / 2.0).floor() } else { (center - thickness / 2.0).round() };
-            let thickness = if outwards { (center + thickness / 2.0).ceil() - x0 } else { thickness };
-            let y0 = (a.top as f64 * scale).round();
-            let y1 = ((a.top + a.height) as f64 * scale).round();
-            if y1 <= y0 {
-                continue;
-            }
-            let rect = Rect::new(x0, y0, x0 + thickness, y1);
-            self.draw_rule(scene, rect, false, style, color, (seen_from - rect.y0, seen_to - rect.y0));
-        }
-        if vertical.is_none() {
-            self.draw_row_rules(scene);
-        }
-    }
-
-    /// pyro: the row rules of a multi-column container (`row-rule`, css-gaps-1 § 3.2): one in the
-    /// middle of the gap between each two neighbouring rows of columns (`column-wrap: wrap`; a
-    /// column spanner's row has none beside it), across the columns' extent, snapped to whole
-    /// pixels. They paint after the column rules, over them where they cross (`rule-overlap:
-    /// row-over-column`, the initial value). Solid ones only: the other styles are not painted (a
-    /// dotted or double row rule needs the horizontal form of `draw_rule`), and neither are
-    /// `row-rule-break`, `*-visibility-items` or the insets, which stay at their initial values.
-    fn draw_row_rules(&self, scene: &mut impl PaintScene) {
-        let Some(columns) = self.context.dom.column_fragments(self.node.id) else { return };
-        let column = self.style.get_column();
-        // Without a row rule style nothing is painted: no scan of the fragments.
-        if column.row_rule_style.0.iter().all(rule_entry_is_none) {
-            return;
-        }
-        // (top, bottom, left, right) of each row of columns; `None`: a spanner's row.
-        let mut rows: Vec<Option<(f32, f32, f32, f32)>> = Vec::new();
-        for fragment in &columns.fragments {
-            if fragment.spanner {
-                rows.push(None);
-                continue;
-            }
-            let same_row = matches!(rows.last(), Some(Some(row)) if (row.0 - fragment.top).abs() <= 0.5);
-            if let (true, Some(Some(row))) = (same_row, rows.last_mut()) {
-                row.1 = row.1.max(fragment.top + fragment.height);
-                row.2 = row.2.min(fragment.x);
-                row.3 = row.3.max(fragment.x + fragment.width);
-            } else {
-                rows.push(Some((fragment.top, fragment.top + fragment.height, fragment.x, fragment.x + fragment.width)));
-            }
-        }
-        let gaps: Vec<(f32, f32, f32)> = rows
-            .windows(2)
-            .filter_map(|pair| match (pair[0], pair[1]) {
-                // (The rule's middle, and the columns' extent over the two rows.)
-                (Some(above), Some(below)) => Some(((above.1 + below.0) / 2.0, above.2.min(below.2), above.3.max(below.3))),
-                _ => None,
-            })
-            .collect();
-        let total = gaps.len();
-        let scale = self.scale;
-        for (index, &(middle, left, right)) in gaps.iter().enumerate() {
-            let style = *column.row_rule_style.for_gap(index, total);
-            if style != BorderStyle::Solid {
-                continue;
-            }
-            let width = column.row_rule_width.for_gap(index, total).0.to_f64_px();
-            let color = column.row_rule_color.for_gap(index, total).resolve_to_absolute(&self.style.clone_color()).as_srgb_color();
-            if width <= 0.0 || color.components[3] <= 0.0 {
-                continue;
-            }
-            let thickness = (width * scale).round().max(1.0);
-            let y0 = (middle as f64 * scale - thickness / 2.0).round();
-            let (x0, x1) = ((left as f64 * scale).round(), (right as f64 * scale).round());
-            if x1 <= x0 {
-                continue;
-            }
-            let paint = peniko::Color::from(color);
-            PaintScene::fill(scene, Fill::NonZero, self.transform, paint, None, &Rect::new(x0, y0, x1, y0 + thickness));
-        }
+        self.draw_multicol_gap_rules(scene, clip_rect);
     }
 
     /// One rule in `rect` (device px, the element's space), painted as Chromium paints it: as the left
@@ -502,14 +473,6 @@ impl ElementCx<'_, '_> {
             }
             _ => fill(scene, color, &rect),
         }
-    }
-}
-
-/// pyro: whether a `row-rule-style` list entry paints nothing (`none`, `hidden`).
-fn rule_entry_is_none(entry: &RuleEntry<BorderStyle, i32>) -> bool {
-    match entry {
-        RuleEntry::Single(style) => style.none_or_hidden(),
-        RuleEntry::Repeat(_, styles) => styles.iter().all(|style| style.none_or_hidden()),
     }
 }
 

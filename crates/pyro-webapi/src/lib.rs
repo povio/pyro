@@ -19,7 +19,7 @@ mod task_signal;
 pub mod abort;
 mod animation_events;
 mod animation_frame;
-mod animations;
+pub mod animations;
 pub mod bounce_tracking;
 mod cache_storage;
 pub mod coep_report;
@@ -45,6 +45,7 @@ pub mod custom;
 pub mod data_transfer;
 pub mod dom_parser;
 mod edit_commands;
+mod edit_context;
 pub mod editing;
 mod editing_globals;
 mod encoded_chunks;
@@ -107,7 +108,7 @@ mod audio_worklet;
 pub mod test_hooks {
     pub use crate::paint_worklet::force_graph_fallback_for_tests;
 }
-mod secure_context;
+pub mod secure_context;
 pub mod handlers;
 pub mod headers;
 pub mod highlights;
@@ -260,6 +261,7 @@ pub use xhr::XhrLimits;
 pub fn register(engine: &pyro_js::Engine) {
     engine.set_wrapper_property_hook(target::pin_wrapper_with_properties);
     engine.register::<target::EventTarget>();
+    edit_context::register(engine);
     trusted_types::register(engine);
     engine.register::<scheduler::WebScheduler>();
     storage_access::register(engine);
@@ -512,6 +514,17 @@ fn install_page<'s>(scope: &Scope<'s>, page: Rc<PageDom>) -> JsResult<Object<'s>
     fetch::install_wasm_streaming(scope, helpers.get_atom("wasmStreaming")?)?;
     structured_clone::install(scope, &page, helpers.get_atom("structuredClone")?)?;
     secure_context::hide_if_insecure(scope, &page)?;
+    // HTML agent formalism: Window's [[CanBlock]] is false, so Atomics.wait must throw TypeError.
+    let _ = scope.eval(
+        "if (typeof Atomics === 'object' && Atomics !== null && typeof Atomics.wait === 'function') { \
+         const TE = TypeError; \
+         Object.defineProperty(Atomics, 'wait', { \
+           value: function wait() { throw new TE('Atomics.wait cannot be called in this context'); }, \
+           writable: true, enumerable: false, configurable: true \
+         }); }",
+        Some("pyro://internal/can_block.js"),
+        1,
+    );
     window::apply_compatibility_mode(scope, &page)?;
     if let Some(define) =
         scope.global().get_atom("Object")?.as_object().map(|o| o.get_atom("defineProperty")).transpose()?

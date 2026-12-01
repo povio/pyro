@@ -65,6 +65,8 @@ pub enum EventInterface {
     ClipboardEvent,
     /// Gamepad API `GamepadEvent` (constructible only: this browser has no gamepads).
     GamepadEvent,
+    /// EditContext API `TextUpdateEvent`.
+    TextUpdateEvent,
 }
 
 /// One touch point (`Touch`): its target and viewport/screen position.
@@ -226,6 +228,8 @@ pub struct EventFields {
     /// `elapsedTime` (seconds) and `pseudoElement` of both.
     pub elapsed_time: f64,
     pub pseudo_element: String,
+    /// `TextUpdateEvent` payload (EditContext API).
+    pub text_update: Option<crate::edit_context::TextUpdateFields>,
     /// `ToggleEvent.oldState` / `.newState`.
     pub old_state: String,
     pub new_state: String,
@@ -521,6 +525,7 @@ pub fn wrap_event<'s>(s: &Scope<'s>, core: &EventData) -> JsResult<Object<'s>> {
         }
         EventInterface::ClipboardEvent => crate::editing_globals::wrap_clipboard_event(s, d, key),
         EventInterface::GamepadEvent => s.wrap::<GamepadEvent>(d, Some(key)),
+        EventInterface::TextUpdateEvent => s.wrap::<crate::edit_context::TextUpdateEvent>(d, Some(key)),
     }?;
     define_unforgeables(s, &core.page, wrapper)?;
     if !core.page.realms.borrow().contains_key(&s.realm_id()) {
@@ -2052,7 +2057,7 @@ impl JsClass for ErrorEvent {
         def.getter("filename", |s, e| Ok(s.string(&e.fields.borrow().filename)));
         def.getter("lineno", |s, e| Ok(s.number(e.fields.borrow().lineno as f64)));
         def.getter("colno", |s, e| Ok(s.number(e.fields.borrow().colno as f64)));
-        def.getter("error", |s, e| Ok(e.fields.borrow().error.as_ref().map_or(s.undefined(), |p| p.get(s))));
+        def.getter("error", |s, e| Ok(e.fields.borrow().error.as_ref().map_or(s.null(), |p| p.get(s))));
     }
 }
 
@@ -2109,7 +2114,17 @@ pub(crate) const REJECTION_HOOKS: pyro_js::RejectionHooks = pyro_js::RejectionHo
     schedule_notify: schedule_rejection_notify,
     unhandled: dispatch_unhandled_rejection,
     handled: schedule_rejection_handled,
+    is_muted: is_rejection_script_muted,
 };
+
+fn is_rejection_script_muted(s: &Scope<'_>) -> bool {
+    let Ok(page) = page_of(s) else { return false };
+    if !page.has_muted_scripts() {
+        return false;
+    }
+    let Some((url, _, _)) = crate::csp::running_script_location(s) else { return false };
+    page.script_errors_muted(&url)
+}
 
 /// The notification task of the promises a microtask checkpoint left without a handler. One
 /// task serves the promises reported one after another with no other task queued between them
@@ -2933,6 +2948,26 @@ fn fill_touch<'s>(s: &Scope<'s>, f: &mut EventFields, init: Option<Object<'s>>) 
     Ok(())
 }
 
+fn retarget_touches(e: &EventData, points: &[TouchPoint]) -> Vec<TouchPoint> {
+    let cur = e.state.borrow().current_target;
+    let Some(cur) = cur else { return points.to_vec() };
+    let dom = e.page.dom.borrow();
+    let viewer = match cur {
+        TargetKey::Node(_) => cur,
+        _ => dom.node_key(e.page.document()).unwrap_or(cur),
+    };
+    points
+        .iter()
+        .map(|p| {
+            let mut p = p.clone();
+            if let Some(t) = p.target {
+                p.target = Some(dom.retarget_live(t, viewer));
+            }
+            p
+        })
+        .collect()
+}
+
 pub struct TouchEvent;
 impl JsClass for TouchEvent {
     const NAME: &'static str = "TouchEvent";
@@ -2942,15 +2977,18 @@ impl JsClass for TouchEvent {
         def.constructor(1, |s, nt, a| construct::<TouchEvent>(s, nt, a, EventInterface::TouchEvent, fill_touch));
         def.getter("touches", |s, e| {
             let lists = e.fields.borrow().touch.clone().unwrap_or_default();
-            touch_list(s, &e.page, &lists.touches)
+            let points = retarget_touches(e, &lists.touches);
+            touch_list(s, &e.page, &points)
         });
         def.getter("targetTouches", |s, e| {
             let lists = e.fields.borrow().touch.clone().unwrap_or_default();
-            touch_list(s, &e.page, &lists.target_touches)
+            let points = retarget_touches(e, &lists.target_touches);
+            touch_list(s, &e.page, &points)
         });
         def.getter("changedTouches", |s, e| {
             let lists = e.fields.borrow().touch.clone().unwrap_or_default();
-            touch_list(s, &e.page, &lists.changed_touches)
+            let points = retarget_touches(e, &lists.changed_touches);
+            touch_list(s, &e.page, &points)
         });
         def.getter("ctrlKey", |s, e| Ok(s.boolean(e.fields.borrow().ctrl_key)));
         def.getter("shiftKey", |s, e| Ok(s.boolean(e.fields.borrow().shift_key)));

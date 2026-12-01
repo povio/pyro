@@ -24,6 +24,8 @@ pub struct TextStyle<'a> {
     /// px.
     pub size: f32,
     pub weight: f32,
+    /// Font width ratio (`1.0` for `normal`, `0.5` for `ultra-condensed`, `2.0` for `ultra-expanded`).
+    pub stretch: f32,
     pub italic: bool,
     pub letter_spacing: f32,
     pub word_spacing: f32,
@@ -141,6 +143,8 @@ const FACED_CONTEXTS: usize = 4;
 pub struct WebFace {
     pub family: String,
     pub data: parley::fontique::Blob<u8>,
+    /// Optional font width ratio from CSS `font-stretch` / `FontFace.stretch` (`1.0` for normal).
+    pub width: Option<f32>,
 }
 
 impl WebFace {
@@ -151,7 +155,13 @@ impl WebFace {
 
     /// [`WebFace::new`] over bytes held elsewhere too (not copied).
     pub fn shared(family: String, bytes: std::sync::Arc<Vec<u8>>) -> WebFace {
-        WebFace { family, data: parley::fontique::Blob::new(bytes as _) }
+        WebFace { family, data: parley::fontique::Blob::new(bytes as _), width: None }
+    }
+
+    /// Sets the face's width ratio (`font-stretch` descriptor).
+    pub fn with_width(mut self, width: Option<f32>) -> WebFace {
+        self.width = width;
+        self
     }
 }
 
@@ -230,8 +240,11 @@ fn layout_in(original: &str, style: &TextStyle<'_>, key: u64, faces: &[WebFace],
                     let mut fonts = crate::fonts::font_context();
                     for face in faces {
                         // As blitz-dom registers a document's `@font-face` fonts (document.rs).
-                        let info_override =
-                            parley::fontique::FontInfoOverride { family_name: Some(face.family.as_str()), ..Default::default() };
+                        let info_override = parley::fontique::FontInfoOverride {
+                            family_name: Some(face.family.as_str()),
+                            width: face.width.map(parley::fontique::FontWidth::from_ratio),
+                            ..Default::default()
+                        };
                         fonts.collection.register_fonts(face.data.clone(), Some(info_override));
                     }
                     cell.push((key, Context { fonts, layout: LayoutContext::new() }));
@@ -327,6 +340,9 @@ fn shape(cx: &mut Context, text: &str, style: &TextStyle<'_>, want_clusters: boo
     builder.push_default(StyleProperty::FontFamily(FontFamily::Source(Cow::Borrowed(style.family))));
     builder.push_default(StyleProperty::FontSize(size));
     builder.push_default(StyleProperty::FontWeight(FontWeight::new(style.weight.clamp(1.0, 1000.0))));
+    if style.stretch.is_finite() && style.stretch > 0.0 && (style.stretch - 1.0).abs() > f32::EPSILON {
+        builder.push_default(StyleProperty::FontWidth(parley::fontique::FontWidth::from_ratio(style.stretch)));
+    }
     if style.italic {
         builder.push_default(StyleProperty::FontStyle(FontStyle::Italic));
     }
