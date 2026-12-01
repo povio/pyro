@@ -60,21 +60,15 @@ jobs:
           name: patched-jsc-linux-${{ inputs.arch }}
           path: patched-jsc
       - name: Install build dependencies
-        run: scripts/linux/setup.sh
-      - name: Install Rust
-        run: |
-          rustup toolchain install stable --profile minimal --component llvm-tools --no-self-update
-          rustup default stable
-      - uses: Swatinem/rust-cache@v2
+        run: scripts/linux/setup.sh --rust-only
+      - uses: ./.github/actions/rust-setup
         with:
-          shared-key: linux-registry-${{ inputs.arch }}
-          cache-targets: false
-          cache-bin: false
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: mozilla-actions/sccache-action@v0.0.9
+          cache-key: linux-registry-${{ inputs.arch }}
+          save-cache: ${{ github.ref == 'refs/heads/main' }}
+          components: llvm-tools
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: '1.4.0'
+          bun-version: '1.4.4'
       # The x64 runner (2 cores, 7.7 GB, about 30 GB free) was lost in this job's PGO build repeatedly since #310
       # ("The hosted runner lost communication with the server", no log kept), each time at the merge of fork
       # mode's training profiles: llvm-profdata on a damaged file, which scripts/pgo/train.sh now leaves out.
@@ -139,13 +133,16 @@ jobs:
             # The builds and the training run below the runner process's priority (the profile counts calls, not time).
             nice -n 10 scripts/pgo/build.sh --locked
             host="$(rustc -vV | sed -n 's/^host: //p')"
-            # Free the PGO builds' intermediates (not the binary) before the third release build.
+            # Free the PGO builds' intermediates (not the binary) before the comparison worker build.
             rm -rf target/pgo/profraw "target/$host/release-pgo/deps" "target/$host/release-pgo/build"
-            nice -n 10 cargo +stable build --locked --release --package pyro-render
+            nice -n 10 cargo build --locked --release --package pyro-render --target "$host"
+            mkdir -p target/release
             cp "target/$host/release-pgo/pyro" target/release/pyro
+            cp "target/$host/release/pyro-snapshot-compare" target/release/pyro-snapshot-compare
           else
-            nice -n 10 cargo +stable build --locked --release --package pyro --package pyro-render --features render
+            nice -n 10 cargo build --locked --release --package pyro --package pyro-render --features render
           fi
+          sccache --show-stats || true
       - name: Bundle ICU and check the bundle
         env:
           ARCH: ${{ inputs.arch }}

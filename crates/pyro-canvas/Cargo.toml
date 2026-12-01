@@ -4,6 +4,7 @@ description = "Canvas 2D raster surfaces (vello_cpu), canvas text (Parley), imag
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 
 [dependencies]
 pyro-raster = { path = "../pyro-raster" }

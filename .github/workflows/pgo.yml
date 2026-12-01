@@ -8,6 +8,9 @@ name: PGO build
 # the instrumented JavaScriptCore to the cache release tags restore.
 
 on:
+  schedule:
+    # Nightly on main: catches PGO regressions within 24h and keeps the instrumented JSC cache warm for releases.
+    - cron: '37 4 * * *'
   workflow_dispatch:
     inputs:
       linux:
@@ -59,7 +62,7 @@ jobs:
           retention-days: 7
 
   linux:
-    if: inputs.linux
+    if: ${{ github.event_name == 'schedule' || inputs.linux }}
     strategy:
       fail-fast: false
       matrix:

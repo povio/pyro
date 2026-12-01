@@ -38,10 +38,12 @@ jobs:
   check:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           fetch-depth: 2 # HEAD^1
       - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.4.4'
       - name: The revision before the change
         id: base
         env:

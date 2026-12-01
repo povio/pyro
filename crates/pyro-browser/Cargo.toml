@@ -4,6 +4,7 @@ description = "Browser/Session/Page/Frame orchestration, navigation, worlds, win
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 # One integration test binary (tests/integration.rs) instead of one per file.
 autotests = false
 

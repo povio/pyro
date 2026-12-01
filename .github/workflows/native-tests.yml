@@ -1,17 +1,25 @@
 name: Native tests
 
-# `cargo test` over the whole workspace (every crate's unit and integration tests), on every pull request and push to
-# main. Until round 7 (#417) nothing ran them in CI, and about 60 broke unnoticed. Runs on GitHub-hosted Ubuntu, beside
-# wpt.yml, so it doesn't queue behind lp-m1's WPT shards. The patched JavaScriptCore comes from jsc-linux.yml, which
-# restores the archive wpt.yml's Linux jobs cache (a cold build happens only when the JSC patches change). Profile
-# wptiter (release-fast without LTO, as the Linux WPT build): the layout/hit-test suites take minutes in debug.
+# `cargo test` over the whole workspace (every crate's unit and integration tests).
+# On pull requests touching Rust files, compiles all unit and integration tests (`--no-run`) so broken
+# tests cannot rot unnoticed while the remaining 46 macOS-font / engine_reuse tests are being made
+# portable to Linux. Manual (`workflow_dispatch`) runs execute the full suite on Linux.
+# Runs on GitHub-hosted Ubuntu, beside wpt.yml, so it doesn't queue behind lp-m1's WPT shards.
+# The patched JavaScriptCore comes from jsc-linux.yml, which restores the archive wpt.yml's Linux
+# jobs cache (a cold build happens only when the JSC patches change).
 # Tests marked #[ignore] fail on main for known reasons named in their attribute; run them with `-- --ignored`.
 
-# Manual only for now. Its first Linux runs (#417, c8d3ee02b) failed 46 tests that pass on macOS: Chromium-parity
-# layout and text tests whose numbers were measured with macOS fonts, and engine_reuse's fork-based recycling. Until
-# those are portable (font fixtures or macOS gating, and engine_reuse checked on Linux), a pull request trigger would
-# only be red. List: the follow-up issue "make the native tests portable to Linux".
 on:
+  pull_request:
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
+      - .cargo/**
+      - crates/**
+      - vendor/**
+      - .github/workflows/native-tests.yml
+      - .github/actions/rust-setup/**
   workflow_dispatch:
 
 permissions:
@@ -48,7 +56,7 @@ jobs:
           fi
           df -h . /mnt 2>/dev/null || df -h .
       - name: Install build dependencies
-        run: scripts/linux/setup.sh
+        run: scripts/linux/setup.sh --rust-only
       - uses: actions/download-artifact@v4
         with:
           name: patched-jsc-linux-x64
@@ -57,32 +65,27 @@ jobs:
         run: |
           mkdir -p "$HOME/.cache/pyro/jsc"
           mv patched-jsc "$HOME/.cache/pyro/jsc/$JSC_DIR"
-      - name: Install Rust
-        run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/rust-setup
         with:
-          shared-key: wpt-registry-linux-x64
-          cache-targets: false
-          cache-bin: false
-          save-if: ${{ github.ref == 'refs/heads/main' || startsWith(github.head_ref, 'integration/') }}
-      - uses: mozilla-actions/sccache-action@v0.0.9
-      - name: cargo test
+          cache-key: wpt-registry-linux-x64
+          save-cache: ${{ github.ref == 'refs/heads/main' || startsWith(github.head_ref, 'integration/') }}
+      - name: Compile and run native tests
         env:
           SCCACHE_GHA_ENABLED: 'true'
           RUSTC_WRAPPER: sccache
-          CARGO_PROFILE_WPTITER_INHERITS: release-fast
-          CARGO_PROFILE_WPTITER_LTO: 'false'
-          CARGO_PROFILE_WPTITER_CODEGEN_UNITS: '16'
-          CARGO_PROFILE_WPTITER_INCREMENTAL: 'false'
-          CARGO_PROFILE_WPTITER_DEBUG: 'false'
+          EVENT: ${{ github.event_name }}
         run: |
           export PYRO_JSC_DIR="$HOME/.cache/pyro/jsc/$JSC_DIR"
           start=$(date +%s)
           # Libraries, binaries and tests only: some examples are macOS measuring tools (proc_pid_rusage, malloc zones).
           targets=(--lib --bins --tests)
-          cargo +stable test --locked --profile wptiter --workspace "${targets[@]}" --no-run
+          cargo test --locked --profile wptiter --workspace "${targets[@]}" --no-run
           built=$(date +%s)
-          cargo +stable test --locked --profile wptiter --workspace "${targets[@]}" --no-fail-fast
-          cargo +stable test --locked --profile wptiter --workspace --doc --no-fail-fast
-          echo "build $((built - start)) s, run $(( $(date +%s) - built )) s" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "$EVENT" = workflow_dispatch ]; then
+            cargo test --locked --profile wptiter --workspace "${targets[@]}" --no-fail-fast
+            cargo test --locked --profile wptiter --workspace --doc --no-fail-fast
+            echo "build $((built - start)) s, run $(( $(date +%s) - built )) s" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "compile-checked all workspace tests in $((built - start)) s (full execution is workflow_dispatch until Linux-portable)" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
           sccache --show-stats || true

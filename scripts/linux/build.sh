@@ -14,7 +14,8 @@ platform="${PLATFORM:-}"
 arch="${platform#linux/}"; arch="${arch:-native}"
 image="pyro-linux-build:$arch"
 
-docker build ${platform:+--platform "$platform"} -t "$image" "$root/scripts/linux"
+toolchain="$(sed -n 's/^channel = "\(.*\)"/\1/p' "$root/rust-toolchain.toml")"
+docker build ${platform:+--platform "$platform"} --build-arg "RUST_TOOLCHAIN=${toolchain:-stable}" -t "$image" "$root/scripts/linux"
 
 cmd=("$@")
 if [[ ${#cmd[@]} -eq 0 ]]; then
