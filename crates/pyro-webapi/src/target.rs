@@ -658,9 +658,18 @@ impl ListenerInvoker for Invoker<'_> {
         // whether it is fully active (an adopted node follows its new document, not its creation realm).
         let active = match current {
             TargetKey::Node(_) => {
-                let dom = self.page.dom.borrow();
-                match dom.key_node(current).and_then(|id| dom.node_document(id).ok()) {
-                    Some(doc) if doc != self.page.document() => dom.document_data(doc).is_ok_and(|d| d.active),
+                let doc = {
+                    let dom = self.page.dom.borrow();
+                    dom.key_node(current).and_then(|id| dom.node_document(id).ok())
+                };
+                match doc {
+                    Some(doc) if doc != self.page.document() => {
+                        if let Some(doc_page) = crate::custom::sibling_document_page(self.page, doc) {
+                            doc_page.is_fully_active()
+                        } else {
+                            self.page.dom.borrow().document_data(doc).is_ok_and(|d| d.active)
+                        }
+                    }
                     _ => self.page.is_fully_active(),
                 }
             }

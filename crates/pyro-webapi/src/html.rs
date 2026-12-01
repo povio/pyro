@@ -6132,6 +6132,28 @@ fn run_parser_script(page: &Rc<PageDom>, doc: NodeId, node: NodeId) -> JsResult<
             return Ok(());
         }
     }
+    // Trusted Types "prepare the script text" (matching loader.rs): when a parser-inserted
+    // script's child text was mutated by DOM APIs (e.g. during a split `document.write`),
+    // it no longer matches [[ScriptText]] and must pass through the default Trusted Types policy.
+    let mut info = info;
+    if crate::trusted_types::script_source_unverified(page, node, &info.inline_text) {
+        let Some(realm) = page.main_world_realm() else { return Ok(()) };
+        let scope = realm.scope()?;
+        let checked = std::mem::take(&mut info.inline_text);
+        let Some(source) = crate::trusted_types::script_source(&scope, page, node, &checked) else {
+            return Ok(());
+        };
+        let dom = page.dom.borrow();
+        let Ok(fresh) = dom.script_info(node) else { return Ok(()) };
+        if fresh.already_started || !dom.is_connected(node).unwrap_or(false) || fresh.inline_text != checked {
+            return Ok(());
+        }
+        if (fresh.src.is_none() && fresh.inline_text.is_empty()) || fresh.kind == ScriptKind::Data {
+            return Ok(());
+        }
+        info = fresh;
+        info.inline_text = source;
+    }
     let _ = page.dom.borrow_mut().mark_script_started(node);
     // CSP `script-src-elem` for an inline script (its nonce, a hash, 'unsafe-inline'): blocked,
     // it does not run (no event).
