@@ -155,6 +155,18 @@ impl Browser {
         // does not.
         self.scheduler().set_timer(delay, false, time <= 1, move |b| {
             let Some(doc) = b.doc(page).filter(|d| d.main_frame.loader_id == loader) else { return };
+            // HTML "shared declarative refresh steps" -> "navigate" (same-document fragment):
+            // if the target differs only by fragment, perform a same-document fragment navigation
+            // instead of reloading from the network (preserving document.referrer).
+            let nav = doc.nav.clone();
+            if nav.is_fragment_navigation(&url) {
+                drop(doc);
+                let source = crate::nav::NavigateSource { replace: time <= 1, ..Default::default() };
+                if nav.navigate_to_fragment_from(&url, &source) {
+                    return;
+                }
+                return;
+            }
             let referrer = doc.main_frame.url.clone();
             let initiator = doc.main_frame.origin.clone();
             let initiator_document = doc.main_frame.page_dom.as_ref().map(|dom| dom.id());

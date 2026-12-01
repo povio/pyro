@@ -2739,6 +2739,37 @@ impl CrossLocationData {
         // HTML "navigate": a source not allowed by sandboxing to navigate the target throws.
         if let Some((source_host, source)) = self.source.as_ref().and_then(|(h, k)| Some((h.upgrade()?, *k))) {
             let allowed = if Rc::ptr_eq(&source_host, &target_host) {
+                // HTML "allowed to navigate": a non-top-level target can only be navigated by
+                // an ancestor or a document same-origin with its parent/container document.
+                if self.target.child.is_some() {
+                    let is_ancestor = {
+                        let mut cur = self.target;
+                        let mut found = false;
+                        while cur.child.is_some() {
+                            let parent = source_host.parent_key(cur);
+                            if parent == cur {
+                                break;
+                            }
+                            if parent == source {
+                                found = true;
+                                break;
+                            }
+                            cur = parent;
+                        }
+                        found
+                    };
+                    if !is_ancestor {
+                        let parent_origin = source_host.with_frame(source_host.parent_key(self.target), |f| f.origin.clone());
+                        let source_origin = source_host.with_frame(source, |f| f.origin.clone());
+                        let same_parent_origin = matches!((parent_origin, source_origin), (Some(p), Some(s)) if p != "null" && p == s);
+                        if !same_parent_origin {
+                            return Err(JsError::dom(
+                                "SecurityError",
+                                "The frame attempting navigation is not allowed to navigate this cross-origin frame.",
+                            ));
+                        }
+                    }
+                }
                 let activation =
                     source_host.frame(source).and_then(|f| f.page_dom).is_some_and(|d| d.has_transient_activation());
                 source_host.allowed_by_sandboxing(source, self.target, activation)

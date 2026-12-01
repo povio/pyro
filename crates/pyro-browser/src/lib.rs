@@ -1020,6 +1020,10 @@ pub struct Browser {
     local_storage_seed: pyro_webapi::StorageSeed,
     /// Completions of in-flight fetches, keyed by completion id.
     pub(crate) completions: std::collections::HashMap<u64, FetchDone>,
+    /// Fetch id of a streaming HTML document currently being delivered via `fetch_ready`.
+    pub(crate) delivering_stream_id: Option<u64>,
+    /// Active streaming HTML document loads, mapping fetch completion id to its frame.
+    pub(crate) streaming_docs: std::collections::HashMap<u64, FrameKey>,
     ready_responses: loader::ReadyResponses,
     /// The speculation-rules prefetches of this browser's documents (`prefetch`).
     prefetches: prefetch::PrefetchCache,
@@ -1439,6 +1443,8 @@ impl BrowserThread {
             ignore_certificate_errors: false,
             local_storage_seed: Default::default(),
             completions: std::collections::HashMap::new(),
+            delivering_stream_id: None,
+            streaming_docs: std::collections::HashMap::new(),
             ready_responses: Default::default(),
             prefetches: Default::default(),
             csp_inherit_next: None,
@@ -2796,6 +2802,15 @@ impl Browser {
             (self.coop_of_blank_navigation(initiator), initial_blank)
         });
         self.commit_document(page, &opts, loader_id.clone(), "null", history, None)?;
+        if opts.referrer.is_some() {
+            if let Some(dom) = self.doc(page).and_then(|d| d.main_frame.page_dom.clone()) {
+                dom.set_document_referrer(
+                    opts.referrer.as_deref(),
+                    opts.referrer_policy.unwrap_or(pyro_net::ReferrerPolicy::StrictOriginWhenCrossOrigin),
+                    None,
+                );
+            }
+        }
         if let Some((response, initial_blank)) = coop_blank {
             self.commit_blank_coop(page, response, initial_blank);
         }

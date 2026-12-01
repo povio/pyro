@@ -1180,38 +1180,46 @@ impl PageNav {
         // for: a navigation started before the task runs (a link's default action after its onclick set
         // `location = "javascript:..."`) supersedes it, and nothing is evaluated.
         let asked = self.page_dom.borrow().upgrade().map(|dom| dom.navigation_started());
+        self.queue_javascript_url();
         self.sched.post(TaskSource::Navigation, move |b| {
             let Some(key) = b.page(page).and_then(|p| p.frames.key(&frame_id)) else { return };
             let Some(doc) = b.doc(key).filter(|p| p.nav.state.borrow().doc_seq == document) else { return };
+            doc.nav.javascript_url_ran();
             let (realm, page_dom) = (doc.main_frame.main_realm().cloned(), doc.main_frame.page_dom.clone());
             drop(doc);
-            let (Some(realm), Some(page_dom)) = (realm, page_dom) else { return };
+            let finish = |b: &mut Browser| b.maybe_fire_load(key);
+            let (Some(realm), Some(page_dom)) = (realm, page_dom) else { finish(b); return };
             if asked.is_some_and(|asked| page_dom.navigation_started() != asked) {
+                finish(b);
                 return;
             }
             // CSP `script-src-elem` of the initiator for a navigation ('unsafe-inline', or with
             // 'unsafe-hashes' a hash of the whole URL): blocked, nothing runs.
             let initiator = initiator.unwrap_or_else(|| pyro_webapi::csp::NavigationInitiator::of(&page_dom));
             if !initiator.allows_javascript_url(&url) {
+                finish(b);
                 return;
             }
             // The script then runs in the target document: its own policies apply too, after the
             // initiator's (Chrome checks the parent's first; its violation fires in the target).
             if !Rc::ptr_eq(&initiator.page, &page_dom) && !pyro_webapi::csp::NavigationInitiator::of(&page_dom).allows_javascript_url(&url) {
+                finish(b);
                 return;
             }
-            let Ok(scope) = realm.scope() else { return };
-            let Some(source) = pyro_webapi::trusted_types::javascript_url_script(&scope, &page_dom, &source) else { return };
+            let Ok(scope) = realm.scope() else { finish(b); return };
+            let Some(source) = pyro_webapi::trusted_types::javascript_url_script(&scope, &page_dom, &source) else { finish(b); return };
             // HTML "evaluate a javascript: URL": a string result replaces the document
             // (a load the container sees, as for an iframe's src).
             let started = page_dom.navigation_started();
-            let Some(html) = crate::frames::javascript_url_result(&scope, &source) else { return };
+            let Some(html) = crate::frames::javascript_url_result(&scope, &source) else { finish(b); return };
             drop(scope);
             // The script may have navigated or removed the frame meanwhile: a navigation it
             // started (a form's `submit()`, `location`) wins over the result (HTML "navigate to a
             // javascript: URL": the navigable's ongoing navigation changed).
             if page_dom.navigation_started() == started && b.doc(key).is_some_and(|p| p.nav.state.borrow().doc_seq == document) {
                 let _ = b.begin_javascript_result(key, html);
+            } else {
+                finish(b);
             }
         });
     }
@@ -1667,6 +1675,12 @@ impl PageNav {
         }
     }
 
+    /// Whether the current session history entry has `scrollRestoration === "manual"`.
+    pub(crate) fn current_scroll_manual(&self) -> bool {
+        let st = self.state.borrow();
+        st.entries.get(st.index).is_some_and(|e| e.scroll_manual)
+    }
+
     /// HTML "restore persisted state" of a same-document traversal to `entry`: with
     /// `history.scrollRestoration` `auto`, its persisted scroll position; else, without one,
     /// the scroll to its fragment.
@@ -1675,10 +1689,12 @@ impl PageNav {
             let st = self.state.borrow();
             (entry.scroll_manual, st.scroll_positions.get(&entry.id).copied())
         };
+        if manual {
+            return;
+        }
         let Some(page) = self.page_dom.borrow().upgrade() else { return };
         match saved {
-            Some(position) if !manual => pyro_webapi::layout_api::restore_viewport_scroll(&page, position),
-            Some(_) => {}
+            Some(position) => pyro_webapi::layout_api::restore_viewport_scroll(&page, position),
             None => {
                 if let Ok(url) = Url::parse(&entry.url) {
                     self.scroll_to_fragment(&url);
@@ -2415,6 +2431,15 @@ fn assign(s: &Scope<'_>, nav: &PageNav, input: Value<'_>, replace: bool) -> JsRe
     let source = NavSource::of_incumbent(incumbent_page(s), target.as_str());
     if nav.rate_limit_allows() {
         navigate_to_from(nav, target, replace || loading, source, true);
+    } else {
+        // HTML "navigate" cancels any pending lazy-load iframe navigation even if rate-limited.
+        let page = nav.page;
+        let frame_id = nav.frame_id.clone();
+        nav.sched.post(TaskSource::Navigation, move |b| {
+            if let Some(key) = b.page(page).and_then(|p| p.frames.key(&frame_id)) {
+                b.cancel_lazy_frame(key);
+            }
+        });
     }
     Ok(())
 }
