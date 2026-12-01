@@ -584,7 +584,7 @@ impl ResourceLoader for NetLoader {
             ResourceKind::SvgImage => pyro_net::Destination::Image,
             ResourceKind::Fetch => pyro_net::Destination::Fetch,
             // Destination "": `Other` sends `Sec-Fetch-Dest: empty` in no-cors mode.
-            ResourceKind::Prefetch => pyro_net::Destination::Other,
+            ResourceKind::Prefetch => pyro_net::Destination::Prefetch,
             ResourceKind::Dictionary => pyro_net::Destination::CompressionDictionary,
             ResourceKind::SpeculationRules => pyro_net::Destination::SpeculationRules,
         };
@@ -2115,6 +2115,35 @@ impl Browser {
     /// the document. On `Ok` the request carries the guard (so the loader does not check it
     /// again as unattributed) and `done` reports what the guard's redirect and response checks
     /// found; on `Err` (blocked) `done` gets the network error in a later task.
+    pub(crate) fn nonce_csp_check(
+        &mut self,
+        page: FrameKey,
+        request: &mut FetchRequest,
+        nonce: &str,
+        done: FetchDone,
+    ) -> Option<FetchDone> {
+        let Some(dest) = csp_dest(request) else { return Some(done) };
+        let Some(bindings) = self.doc(page).and_then(|p| p.main_frame.page_dom.clone()) else { return Some(done) };
+        let Ok(url) = url::Url::parse(&request.url) else { return Some(done) };
+        let mut check = pyro_net::csp::CspRequest::new(url, dest);
+        check.initiator = pyro_net::csp::ScriptInitiator::Element { nonce: nonce.to_owned(), parser_inserted: false };
+        match pyro_webapi::csp::check_request(&bindings, check, None) {
+            Ok(None) => Some(done),
+            Ok(Some(guard)) => {
+                request.csp = Some(guard.clone());
+                Some(Box::new(move |b: &mut Browser, result| {
+                    pyro_webapi::csp::report_guard(&bindings, Some(&guard), None);
+                    done(b, result)
+                }))
+            }
+            Err(_) => {
+                let error = format!("{} {}", pyro_net::csp::BLOCKED_BY_CSP, request.url);
+                self.scheduler().post(TaskSource::Networking, move |b| done(b, Err(error)));
+                None
+            }
+        }
+    }
+
     pub(crate) fn element_csp_check(
         &mut self,
         page: FrameKey,

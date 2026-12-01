@@ -59,6 +59,19 @@ fn fire_input_event(
     fire(page, key, &ev)
 }
 
+pub(crate) fn fire_text_input(page: &Rc<PageDom>, node: NodeId, text: &str) -> bool {
+    let Some(key) = key_of(page, node) else { return true };
+    if crate::target::unheard_input(page, "textInput", key, true, None) {
+        return true;
+    }
+    let ev = EventCore::trusted(page, EventInterface::TextEvent, "textInput", true, true);
+    {
+        let mut f = ev.fields.borrow_mut();
+        f.data = Some(text.to_owned());
+    }
+    fire(page, key, &ev)
+}
+
 fn fire_focus_event(page: &Rc<PageDom>, node: NodeId, ty: &str, bubbles: bool, related: Option<NodeId>) {
     let Some(key) = key_of(page, node) else { return };
     if crate::target::unheard(page, ty) {
@@ -1861,6 +1874,7 @@ pub fn dispatch_key(page: &Rc<PageDom>, kind: KeyKind, k: &KeyInput) {
                 page.pointer_modality.set(false);
                 let _ = page.dom.borrow_mut().set_focus_visible(doc, true);
             }
+            let down_target = target;
             let ok = crate::target::unheard_input(page, "keydown", tkey, true, Some(k.code.as_str())) || fire(page, tkey, &key_event(page, "keydown", k, 0));
             if !ok || page.document() != doc || !accepts_keyboard(page) {
                 return;
@@ -1871,7 +1885,7 @@ pub fn dispatch_key(page: &Rc<PageDom>, kind: KeyKind, k: &KeyInput) {
             {
                 return;
             }
-            if k.key == " " && space_clickable(&page.dom.borrow(), target) {
+            if k.key == " " && target == down_target && space_clickable(&page.dom.borrow(), target) {
                 // Browsers mark the control active on Space keydown and click
                 // it on the matching keyup (Blink KeyboardClickableInputTypeView).
                 page.space_target.set(Some(target));
@@ -3351,6 +3365,13 @@ fn insert_text_at(page: &Rc<PageDom>, el: NodeId, text: &str) {
     let data = (text != "\n").then_some(text);
     let doc = page.document();
     if !fire_input_event(page, el, "beforeinput", input_type, data, true)
+        || page.document() != doc
+        || !accepts_keyboard(page)
+        || !live_rendered_element(page, doc, el)
+    {
+        return;
+    }
+    if !fire_text_input(page, el, text)
         || page.document() != doc
         || !accepts_keyboard(page)
         || !live_rendered_element(page, doc, el)

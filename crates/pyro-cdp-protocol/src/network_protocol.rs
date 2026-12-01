@@ -534,7 +534,7 @@ pub fn fetch_resource_type(destination: pyro_net::Destination) -> ResourceType {
         D::WebSocket => ResourceType::WebSocket,
         D::Beacon | D::Report => ResourceType::Ping,
         D::WebIdentity => ResourceType::FedCM,
-        D::CompressionDictionary | D::SpeculationRules | D::Object | D::Embed | D::AudioWorklet | D::PaintWorklet | D::Other => {
+        D::CompressionDictionary | D::SpeculationRules | D::Object | D::Embed | D::AudioWorklet | D::PaintWorklet | D::Prefetch | D::Other => {
             ResourceType::Other
         }
     }

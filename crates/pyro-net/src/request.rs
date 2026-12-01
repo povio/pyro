@@ -50,6 +50,8 @@ pub enum Destination {
     CompressionDictionary,
     /// A `Speculation-Rules` header's rule set (`Sec-Fetch-Dest: speculationrules`, CORS mode).
     SpeculationRules,
+    /// `<link rel=prefetch>` (sends the navigation `Accept` header).
+    Prefetch,
     /// An `<object>` element's resource, or the document it shows (`Sec-Fetch-Dest: object`, and
     /// `Sec-Fetch-Mode: navigate`: Chrome treats it as a navigation of a nested context).
     Object,
@@ -122,6 +124,7 @@ impl Destination {
             | Destination::Embed
             | Destination::AudioWorklet
             | Destination::PaintWorklet
+            | Destination::Prefetch
             | Destination::Other => "Other",
         }
     }
