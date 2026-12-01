@@ -210,6 +210,7 @@
       registrationData.set(this, {
         id: r.id, seq: -1, scope: r.scope, updateViaCache: r.updateViaCache,
         installing: null, waiting: null, active: null, preload: new NavigationPreloadManager(token, r.id),
+        notifications: [], pushManager: null,
       });
     }
     get scope() {
@@ -235,6 +236,76 @@
     get navigationPreload() {
       return registrationData.get(this).preload;
     }
+    get pushManager() {
+      const d = registrationData.get(this);
+      if (!d) throw illegal('ServiceWorkerRegistration.pushManager');
+      if (!d.pushManager) {
+        const reg = this;
+        const pm = Object.create(globalThis.PushManager ? globalThis.PushManager.prototype : Object.prototype);
+        defineProperty(pm, 'subscribe', {
+          value: function subscribe(options = undefined) {
+            try {
+              const opts = options === undefined || options === null ? {} : options;
+              if (typeof opts !== 'object') {
+                return PromiseC.reject(new TypeErrorC("Failed to execute 'subscribe' on 'PushManager': parameter 1 is not an object."));
+              }
+              if (opts.applicationServerKey !== undefined && opts.applicationServerKey !== null) {
+                const key = opts.applicationServerKey;
+                let bytes;
+                if (typeof key === 'string') {
+                  if (key.length === 0) {
+                    return PromiseC.reject(new DOMExceptionC("Failed to execute 'subscribe' on 'PushManager': applicationServerKey is empty.", 'InvalidAccessError'));
+                  }
+                  if (!/^[A-Za-z0-9_-]+={0,2}$/.test(key) || key.length % 4 === 1) {
+                    return PromiseC.reject(new DOMExceptionC("Failed to execute 'subscribe' on 'PushManager': applicationServerKey is not valid base64url.", 'InvalidCharacterError'));
+                  }
+                  const b64 = key.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (key.length % 4)) % 4);
+                  let raw;
+                  try {
+                    raw = globalThis.atob(b64);
+                  } catch {
+                    return PromiseC.reject(new DOMExceptionC("Failed to execute 'subscribe' on 'PushManager': applicationServerKey is not valid base64url.", 'InvalidCharacterError'));
+                  }
+                  bytes = new Uint8Array(raw.length);
+                  for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+                } else if (key instanceof ArrayBuffer) {
+                  bytes = new Uint8Array(key);
+                } else if (ArrayBuffer.isView(key)) {
+                  bytes = new Uint8Array(key.buffer, key.byteOffset, key.byteLength);
+                } else {
+                  return PromiseC.reject(new TypeErrorC("Failed to execute 'subscribe' on 'PushManager': invalid applicationServerKey."));
+                }
+                // P-256 uncompressed public key: 65 bytes starting with 0x04.
+                if (bytes.length !== 65 || bytes[0] !== 0x04) {
+                  return PromiseC.reject(new DOMExceptionC("Failed to execute 'subscribe' on 'PushManager': The provided applicationServerKey is not valid.", 'InvalidAccessError'));
+                }
+              }
+              void reg;
+              return PromiseC.reject(new DOMExceptionC("Registration failed - push service not available.", 'AbortError'));
+            } catch (e) {
+              return PromiseC.reject(e);
+            }
+          },
+          configurable: true,
+          writable: true,
+          enumerable: true,
+        });
+        defineProperty(pm, 'getSubscription', {
+          value: function getSubscription() { return PromiseC.resolve(null); },
+          configurable: true,
+          writable: true,
+          enumerable: true,
+        });
+        defineProperty(pm, 'permissionState', {
+          value: function permissionState() { return PromiseC.resolve('prompt'); },
+          configurable: true,
+          writable: true,
+          enumerable: true,
+        });
+        d.pushManager = pm;
+      }
+      return d.pushManager;
+    }
     update() {
       const d = registrationData.get(this);
       if (!d) return PromiseC.reject(new TypeErrorC('Illegal invocation'));
@@ -243,13 +314,47 @@
     unregister() {
       const d = registrationData.get(this);
       if (!d) return PromiseC.reject(new TypeErrorC('Illegal invocation'));
+      d.notifications.length = 0;
       return request('unregister', d.id);
     }
-    showNotification() {
-      return PromiseC.reject(new TypeErrorC("Failed to execute 'showNotification' on 'ServiceWorkerRegistration': No notification permission has been granted for this origin."));
+    showNotification(title, options = undefined) {
+      const d = registrationData.get(this);
+      if (!d) return PromiseC.reject(new TypeErrorC('Illegal invocation'));
+      if (arguments.length < 1) {
+        return PromiseC.reject(new TypeErrorC("Failed to execute 'showNotification' on 'ServiceWorkerRegistration': 1 argument required, but only 0 present."));
+      }
+      if (!globalThis.Notification || globalThis.Notification.permission !== 'granted') {
+        return PromiseC.reject(new TypeErrorC("Failed to execute 'showNotification' on 'ServiceWorkerRegistration': No notification permission has been granted for this origin."));
+      }
+      try {
+        const n = new globalThis.Notification(title, options);
+        const origClose = n.close;
+        defineProperty(n, 'close', {
+          value: function close() {
+            const idx = d.notifications.indexOf(n);
+            if (idx !== -1) d.notifications.splice(idx, 1);
+            if (typeof origClose === 'function') return origClose.call(this);
+          },
+          configurable: true,
+          writable: true,
+        });
+        if (n.tag) {
+          for (let i = d.notifications.length - 1; i >= 0; i--) {
+            if (d.notifications[i].tag === n.tag) d.notifications.splice(i, 1);
+          }
+        }
+        d.notifications.push(n);
+        return PromiseC.resolve(undefined);
+      } catch (e) {
+        return PromiseC.reject(e);
+      }
     }
-    getNotifications() {
-      return PromiseC.resolve([]);
+    getNotifications(filter = undefined) {
+      const d = registrationData.get(this);
+      if (!d) return PromiseC.reject(new TypeErrorC('Illegal invocation'));
+      const tag = filter != null && filter.tag !== undefined ? String(filter.tag) : '';
+      const out = tag ? d.notifications.filter((n) => n.tag === tag) : d.notifications.slice();
+      return PromiseC.resolve(out);
     }
   }
   defineProperty(ServiceWorkerRegistration.prototype, 'cookies', { enumerable: true });
