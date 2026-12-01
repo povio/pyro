@@ -24,7 +24,7 @@ diff --git a/packages/blitz-traits/src/net.rs b/packages/blitz-traits/src/net.rs
  }
  
  /// A type that parses raw bytes from a network request into a Data and then calls
-@@ -34,8 +39,47 @@
+@@ -34,8 +39,57 @@
  pub trait NetHandler: Send + Sync + 'static {
      fn bytes(self: Box<Self>, resolved_url: String, bytes: Bytes);
  
@@ -38,6 +38,16 @@ diff --git a/packages/blitz-traits/src/net.rs b/packages/blitz-traits/src/net.rs
 +
      /// Called when fetching fails, including HTTP error statuses and cancellation.
      fn error(self: Box<Self>, _url: String, _error: String) {}
++
++    /// pyro: work on the response `bytes` that can be done ahead of [`Self::bytes`] and off
++    /// its thread (an image's decode), as a job the provider may run on any thread before it
++    /// delivers the response; the handler then uses what the job made. A provider that holds
++    /// several responses asks their handlers in the order it will deliver them, runs the jobs
++    /// together and delivers as it would have: the handlers' results are those of a delivery
++    /// without the jobs. `None` (the default): nothing to do ahead.
++    fn prepare(&mut self, _bytes: &Bytes) -> Option<Box<dyn FnOnce() + Send>> {
++        None
++    }
 +
 +    /// pyro: [`Self::bytes`] for a response whose URL after redirects is `final_url`;
 +    /// `resolved_url` stays the URL asked for, which the document keys its loads by. A handler
@@ -72,7 +82,7 @@ diff --git a/packages/blitz-traits/src/net.rs b/packages/blitz-traits/src/net.rs
  }
  
  /// A callback which gets called every time a network request completes
-@@ -60,7 +104,115 @@
+@@ -60,7 +114,115 @@
      pub headers: HeaderMap,
      pub body: Body,
      pub signal: Option<AbortSignal>,
@@ -115,7 +125,7 @@ diff --git a/packages/blitz-traits/src/net.rs b/packages/blitz-traits/src/net.rs
 +    /// `data-pyro-sheet`): the renderer serves that sheet's text, by identity, never by URL.
 +    /// Not part of [`Self::is_default`].
 +    pub sheet: Option<String>,
-+}
+ }
 +
 +/// pyro: a request's destination (Fetch § 2.2.5), as the code that makes it knows.
 +#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -131,7 +141,7 @@ diff --git a/packages/blitz-traits/src/net.rs b/packages/blitz-traits/src/net.rs
 +    Style,
 +    /// A frame's document (`iframe`).
 +    Document,
- }
++}
 +
 +impl FetchOptions {
 +    /// Whether these are a sub-resource's defaults (the destination aside).
@@ -188,7 +198,7 @@ diff --git a/packages/blitz-traits/src/net.rs b/packages/blitz-traits/src/net.rs
  impl Request {
      /// A get request to the specified Url and an empty body
      pub fn get(url: Url) -> Self {
-@@ -71,6 +223,7 @@
+@@ -71,6 +233,7 @@
              headers: HeaderMap::new(),
              body: Body::Empty,
              signal: None,

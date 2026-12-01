@@ -144,6 +144,10 @@ impl ResourceCache {
 /// opaque, the body, and whether the render waits for it (counted in `outstanding`).
 type Delivery = (Box<dyn NetHandler>, String, Meta, Bytes, bool);
 
+/// The most threads responses are prepared on ([`Bridge::deliver`]): past these a page of photos
+/// gains little, and pages rendered side by side each take their own.
+const MAX_DECODE_THREADS: usize = 8;
+
 /// pyro: what a response says beyond its body: its URL after redirects, tainting and policy.
 #[derive(Clone, Debug)]
 pub(crate) struct Meta {
@@ -361,6 +365,34 @@ impl Bridge {
     /// fonts, instead of once with fallback fonts and again when they
     /// arrive. Past that wait it lays out with what arrived and goes on
     /// waiting for the rest until `deadline`.
+    /// Hands responses to their handlers, in the order they arrived. What handlers can do ahead
+    /// of that ([`NetHandler::prepare`]: decoding an image) runs first, on several threads when
+    /// there is more than one such job: 100 photos decode in the time of the slowest dozen.
+    fn deliver(&self, mut arrived: Vec<Delivery>) {
+        let jobs: Vec<_> = arrived.iter_mut().filter_map(|(handler, _, _, bytes, _)| handler.prepare(bytes)).collect();
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(MAX_DECODE_THREADS).min(jobs.len());
+        if threads < 2 {
+            jobs.into_iter().for_each(|job| job());
+        } else {
+            let jobs = std::sync::Mutex::new(jobs.into_iter());
+            let next = || jobs.lock().unwrap_or_else(|err| err.into_inner()).next();
+            std::thread::scope(|scope| {
+                for _ in 1..threads {
+                    scope.spawn(|| while let Some(job) = next() { job() });
+                }
+                while let Some(job) = next() {
+                    job()
+                }
+            });
+        }
+        for (handler, url, meta, bytes, counted) in arrived {
+            handler.bytes_meta(url, meta.final_url, meta.opaque, meta.referrer_policy, bytes);
+            if counted {
+                self.outstanding.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+    }
+
     pub(crate) fn settle(
         &self,
         doc: &mut BaseDocument,
@@ -372,12 +404,7 @@ impl Bridge {
         let mut passes = 0;
         let mut first_layout = Some(Instant::now() + first_layout_wait);
         // pyro: what arrived since the last settle, deferred fetches' bytes included.
-        while let Ok((handler, url, meta, bytes, counted)) = self.rx.try_recv() {
-            handler.bytes_meta(url, meta.final_url, meta.opaque, meta.referrer_policy, bytes);
-            if counted {
-                self.outstanding.fetch_sub(1, Ordering::AcqRel);
-            }
-        }
+        self.deliver(self.rx.try_iter().collect());
         loop {
             let wait_until = first_layout.map_or(deadline, |t| t.min(deadline));
             while self.outstanding.load(Ordering::Acquire) > 0 {
@@ -388,12 +415,8 @@ impl Bridge {
                 };
                 waited += t.elapsed();
                 match next {
-                    Ok((handler, url, meta, bytes, counted)) => {
-                        handler.bytes_meta(url, meta.final_url, meta.opaque, meta.referrer_policy, bytes);
-                        if counted {
-                            self.outstanding.fetch_sub(1, Ordering::AcqRel);
-                        }
-                    }
+                    // With whatever else has arrived by now.
+                    Ok(first) => self.deliver(std::iter::once(first).chain(self.rx.try_iter()).collect()),
                     Err(RecvTimeoutError::Timeout) if first_layout.is_some() && Instant::now() < deadline => {
                         // Lay out with what arrived; keep waiting afterwards.
                         break;

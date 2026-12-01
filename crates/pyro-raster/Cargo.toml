@@ -12,6 +12,11 @@ moxcms = "0.8"
 imagesize = "0.14"
 linebender_resource_handle = "0.1.1"
 
+# The digest of every image file keys the decode cache. On arm64 sha2 0.10 uses the CPU's SHA-256
+# instructions only with `asm` (x86-64 detects them without): 10 MB of photos took 38 ms in software.
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+sha2 = { version = "0.10", features = ["asm"] }
+
 [features]
 test-budgets = []
 

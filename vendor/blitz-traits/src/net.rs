@@ -50,6 +50,16 @@ pub trait NetHandler: Send + Sync + 'static {
     /// Called when fetching fails, including HTTP error statuses and cancellation.
     fn error(self: Box<Self>, _url: String, _error: String) {}
 
+    /// pyro: work on the response `bytes` that can be done ahead of [`Self::bytes`] and off
+    /// its thread (an image's decode), as a job the provider may run on any thread before it
+    /// delivers the response; the handler then uses what the job made. A provider that holds
+    /// several responses asks their handlers in the order it will deliver them, runs the jobs
+    /// together and delivers as it would have: the handlers' results are those of a delivery
+    /// without the jobs. `None` (the default): nothing to do ahead.
+    fn prepare(&mut self, _bytes: &Bytes) -> Option<Box<dyn FnOnce() + Send>> {
+        None
+    }
+
     /// pyro: [`Self::bytes`] for a response whose URL after redirects is `final_url`;
     /// `resolved_url` stays the URL asked for, which the document keys its loads by. A handler
     /// that resolves URLs in the body (a style sheet's `@import`s and `url()`s) resolves them
