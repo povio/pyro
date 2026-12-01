@@ -477,6 +477,15 @@ impl Surface {
         }
     }
 
+    /// HTML `endLayer()` when the layer was opened with a non-invertible CTM:
+    /// discards the layer and restores the parent without compositing anything.
+    pub fn discard_layer(&mut self) {
+        let Some((parent_pixmap, parent_batch)) = self.layers.pop() else { return };
+        self.pixmap = parent_pixmap;
+        self.batch = parent_batch;
+        self.straight = None;
+    }
+
     /// Changes whenever the pixels may have.
     pub fn generation(&self) -> u64 {
         self.generation
@@ -864,12 +873,17 @@ impl Surface {
     /// The bitmap in `encoding`; `None` when it has no pixels to encode
     /// (a zero-sized or too large canvas) or the encoder failed.
     pub fn encode(&mut self, encoding: Encoding) -> Option<Vec<u8>> {
+        self.encode_with_cicp(encoding, None)
+    }
+
+    /// [`Surface::encode`] with an optional PNG `cICP` color-space chunk.
+    pub fn encode_with_cicp(&mut self, encoding: Encoding, cicp: Option<[u8; 4]>) -> Option<Vec<u8>> {
         let (w, h) = self.drawable()?;
         let rgba = match self.straight_rgba() {
             Some(data) => data,
             None => Arc::new(vec![0; usize::from(w) * usize::from(h) * 4]),
         };
-        codec::encode(&rgba, u32::from(w), u32::from(h), encoding)
+        codec::encode_with_cicp(&rgba, u32::from(w), u32::from(h), encoding, cicp)
     }
 
     /// One draw: `draw` issues the geometry with the paint set, in the
@@ -901,9 +915,14 @@ impl Surface {
             return;
         }
         self.flush();
+        let alpha = state.alpha.clamp(0.0, 1.0);
+        // HTML canvas drawing model: when a filter is active, globalAlpha applies
+        // to the source before the filter (and its shadow), so e.g. drop-shadow
+        // uses the attenuated alpha and composites the semi-transparent source over it.
+        let (emit_alpha, composite_alpha) = if filter.is_some() { (alpha, 1.0) } else { (1.0, alpha) };
         let mut ctx = settings(w, h);
         let mut resources = Resources::new();
-        emit(&mut ctx, &mut resources, paint, state, geometry, 1.0, &[], (w, h), draw);
+        emit(&mut ctx, &mut resources, paint, state, geometry, emit_alpha, &[], (w, h), draw);
         let mut source = Pixmap::new(w, h);
         ctx.flush();
         ctx.render(&mut source, &mut resources);
@@ -923,7 +942,6 @@ impl Surface {
         };
         let mask = self.clip_mask(state.clip);
         let op = state.composite;
-        let alpha = state.alpha.clamp(0.0, 1.0);
         let Some(pixmap) = self.pixmap_mut() else { return };
         if let Some(shadow) = shadow {
             let shadow = match shadow_source {
@@ -938,9 +956,9 @@ impl Surface {
                 ),
                 None => composite::shadow(source.data_as_u8_slice(), usize::from(w), usize::from(h), &shadow),
             };
-            composite::apply(pixmap.data_as_u8_slice_mut(), &shadow, alpha, op, mask.as_deref());
+            composite::apply(pixmap.data_as_u8_slice_mut(), &shadow, composite_alpha, op, mask.as_deref());
         }
-        composite::apply(pixmap.data_as_u8_slice_mut(), source.data_as_u8_slice(), alpha, op, mask.as_deref());
+        composite::apply(pixmap.data_as_u8_slice_mut(), source.data_as_u8_slice(), composite_alpha, op, mask.as_deref());
         self.force_opaque();
         self.changed();
     }

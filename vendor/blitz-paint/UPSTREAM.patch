@@ -6568,7 +6568,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
              |scene| {
                  // If the element has a CSS `mask`, then push an isolation layer for the
                  // masked content. The mask is applied when the layer is popped below.
-@@ -608,112 +1688,580 @@
+@@ -608,112 +1688,622 @@
                  // Save it so that the mask can be drawn untransformed by scroll offsets.
                  let unscrolled_transform = cx.transform;
  
@@ -7202,23 +7202,65 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +            scene.push_layer(Fill::NonZero, BlendMode::default(), 1.0, transform * *space, clip, None, Some(backdrop));
 +            scene.pop_layer();
 +        }
-+        for step in steps.iter().rev() {
-+            match step {
-+                FilterStep::Chain(filter) => scene.push_layer(
-+                    Fill::NonZero,
-+                    BlendMode::default(),
-+                    1.0,
-+                    transform,
-+                    &bounds,
-+                    Some(filter.clone()),
-+                    None,
-+                ),
-+                FilterStep::Graph(graph) => graph.push_layer(scene, transform * user),
++        if let Some(privacy) = self.privacy.as_ref().filter(|_| steps.iter().any(|s| matches!(s, FilterStep::Graph(_)))) {
++            // `reference_graph` already dropped any filter document or `feImage` from an opaque
++            // response when painting for a canvas; record the remaining (same-origin) `feImage`
++            // brushes emitted by `graph.push_layer` as allowed so `subtree_may_taint` does not
++            // falsely taint the canvas.
++            let mut filtered = Scene::new();
++            for step in steps.iter().rev() {
++                match step {
++                    FilterStep::Chain(filter) => filtered.push_layer(
++                        Fill::NonZero,
++                        BlendMode::default(),
++                        1.0,
++                        transform,
++                        &bounds,
++                        Some(filter.clone()),
++                        None,
++                    ),
++                    FilterStep::Graph(graph) => graph.push_layer(&mut filtered, transform * user),
++                }
 +            }
-+        }
-+        scene.append_scene(group, Affine::IDENTITY);
-+        for _ in &steps {
-+            scene.pop_layer();
++            {
++                use anyrender::recording::RenderCommand;
++                let mut allowed = privacy.allowed.borrow_mut();
++                for cmd in &filtered.commands {
++                    let paint = match cmd {
++                        RenderCommand::Fill(f) => Some(&f.brush),
++                        RenderCommand::Stroke(s) => Some(&s.brush),
++                        RenderCommand::GlyphRun(r) => Some(&r.brush),
++                        _ => None,
++                    };
++                    if let Some(anyrender::Paint::Image(brush)) = paint {
++                        allowed.push(brush.image.data.id());
++                    }
++                }
++            }
++            filtered.append_scene(group, Affine::IDENTITY);
++            for _ in &steps {
++                filtered.pop_layer();
++            }
++            scene.append_scene(filtered, Affine::IDENTITY);
++        } else {
++            for step in steps.iter().rev() {
++                match step {
++                    FilterStep::Chain(filter) => scene.push_layer(
++                        Fill::NonZero,
++                        BlendMode::default(),
++                        1.0,
++                        transform,
++                        &bounds,
++                        Some(filter.clone()),
++                        None,
++                    ),
++                    FilterStep::Graph(graph) => graph.push_layer(scene, transform * user),
++                }
++            }
++            scene.append_scene(group, Affine::IDENTITY);
++            for _ in &steps {
++                scene.pop_layer();
++            }
 +        }
 +        self.layer_manager.maybe_pop_layer(scene, pushed);
 +    }
@@ -7242,7 +7284,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
      fn render_node(
          &self,
          scene: &mut impl PaintScene,
-@@ -722,11 +2270,28 @@
+@@ -722,11 +2312,28 @@
          clip_rect: Rect,
      ) {
          let node = &self.dom.as_ref().tree()[node_id];
@@ -7273,7 +7315,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
              NodeData::Text(TextNodeData { .. }) => {
                  // Text nodes should never be rendered directly
                  // (they should always be rendered as part of an inline layout)
-@@ -738,72 +2303,542 @@
+@@ -738,31 +2345,245 @@
          }
      }
  
@@ -7302,58 +7344,14 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +                const UNBOUNDED: f64 = 1e9;
 +                Rect::new(-UNBOUNDED, (start as f64 * self.scale).max(-UNBOUNDED), UNBOUNDED, (end as f64 * self.scale).min(UNBOUNDED))
              });
--
--        let scale = self.scale;
--
--        // todo: maybe cache this so we don't need to constantly be figuring it out
--        // It is quite a bit of math to calculate during render/traverse
--        // Also! we can cache the bezpaths themselves, saving us a bunch of work
--        let frame = create_css_rect(&style, &layout, scale);
--
--        let element = node.element_data().unwrap();
--
--        ElementCx {
--            context: self,
--            frame,
--            scale,
--            style,
--            node,
--            element,
--            transform,
--            #[cfg(feature = "svg")]
--            svg: match element.image_data() {
--                Some(blitz_dom::node::ImageData::Svg(svg)) => Some(svg),
--                _ => None,
--            },
--            text_input: element.text_input_data(),
--            list_item: element.list_item_data.as_deref(),
--            devtools: self.dom.devtools(),
--            custom_widget_scene,
 +            self.draw_inline_pass_entry_in(scene, span_id, root_id, transform, pos, range);
-         }
-     }
--}
++        }
++    }
  
--fn to_image_quality(image_rendering: ImageRendering) -> peniko::ImageQuality {
--    match image_rendering {
--        ImageRendering::Auto => peniko::ImageQuality::Medium,
--        ImageRendering::CrispEdges => peniko::ImageQuality::Low,
--        ImageRendering::Pixelated => peniko::ImageQuality::Low,
--    }
--}
+-        let scale = self.scale;
  
--/// The transform from an SVG's rendered tree to a viewport of the given size.
--#[cfg(feature = "svg")]
--fn svg_viewport_affine(svg: &blitz_dom::node::SvgImageData, width: f32, height: f32) -> Affine {
--    let t = svg.viewport_transform(width, height);
--    Affine::new([t.sx, t.ky, t.kx, t.sy, t.tx, t.ty].map(f64::from))
--}
- 
--/// Ensure that the `resized_image` field has a correctly sized image
--fn to_peniko_image(image: &RasterImageData, quality: peniko::ImageQuality) -> peniko::ImageBrush {
--    peniko::ImageBrush {
--        image: ImageData {
--            data: image.data.clone(),
+-        // todo: maybe cache this so we don't need to constantly be figuring it out
++
 +    /// pyro: one entry of `draw_inline_pass_entry`: `span_id`'s content laid out by the inline root
 +    /// `root_id` at `transform` and content position `pos`; its lines and atomic inlines clipped to
 +    /// `column` (a column's range of a multi-column container, in `transform`'s space), the
@@ -7514,10 +7512,12 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +        let scale = self.scale;
 +
 +        // todo: maybe cache this so we don't need to constantly be figuring it out
-+        // It is quite a bit of math to calculate during render/traverse
-+        // Also! we can cache the bezpaths themselves, saving us a bunch of work
-+        let element = node.element_data().unwrap();
-+
+         // It is quite a bit of math to calculate during render/traverse
+         // Also! we can cache the bezpaths themselves, saving us a bunch of work
+-        let frame = create_css_rect(&style, &layout, scale);
+-
+         let element = node.element_data().unwrap();
+ 
 +        // pyro: a table with cells in the collapsing border model has the borders its grid was laid
 +        // out with (half of its outer collapsed borders) and no padding: its background is positioned
 +        // in them.
@@ -7576,27 +7576,13 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +            },
 +        };
 +
-+        ElementCx {
-+            context: self,
-+            frame,
-+            scale,
-+            style,
-+            node,
-+            element,
-+            transform,
-+            #[cfg(feature = "svg")]
-+            svg: match element.image_data() {
-+                Some(blitz_dom::node::ImageData::Svg(svg)) => Some(svg),
-+                _ => None,
-+            },
-+            text_input: element.text_input_data(),
-+            list_item: element.list_item_data.as_deref(),
-+            devtools: self.dom.devtools(),
-+            custom_widget_scene,
-+        }
-+    }
-+}
-+
+         ElementCx {
+             context: self,
+             frame,
+@@ -784,6 +2605,203 @@
+     }
+ }
+ 
 +/// pyro: how a column shares a box of its multi-column container (`ElementCx::column_share`).
 +enum ColumnShare {
 +    /// It starts in the column: cut at the column's end only.
@@ -7794,22 +7780,13 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +    Some(body.id)
 +}
 +
-+fn to_image_quality(image_rendering: ImageRendering) -> peniko::ImageQuality {
-+    match image_rendering {
-+        ImageRendering::Auto => peniko::ImageQuality::Medium,
-+        ImageRendering::CrispEdges => peniko::ImageQuality::Low,
-+        ImageRendering::Pixelated => peniko::ImageQuality::Low,
-+    }
-+}
-+
-+/// The transform from an SVG's rendered tree to a viewport of the given size.
-+#[cfg(feature = "svg")]
-+fn svg_viewport_affine(svg: &blitz_dom::node::SvgImageData, width: f32, height: f32) -> Affine {
-+    let t = svg.viewport_transform(width, height);
-+    Affine::new([t.sx, t.ky, t.kx, t.sy, t.tx, t.ty].map(f64::from))
-+}
-+
-+/// Ensure that the `resized_image` field has a correctly sized image
+ fn to_image_quality(image_rendering: ImageRendering) -> peniko::ImageQuality {
+     match image_rendering {
+         ImageRendering::Auto => peniko::ImageQuality::Medium,
+@@ -800,6 +2818,65 @@
+ }
+ 
+ /// Ensure that the `resized_image` field has a correctly sized image
 +/// pyro: HTML-in-Canvas privacy, while `paint_element_subtree` paints an element for a canvas a page
 +/// can read back: images whose response was opaque (another origin without CORS, a redirect through
 +/// one: blitz-dom `net::is_opaque_image`) are left out (CSS image layers, `<img>`), and the pixels of
@@ -7869,14 +7846,10 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +    }
 +}
 +
-+fn to_peniko_image(image: &RasterImageData, quality: peniko::ImageQuality) -> peniko::ImageBrush {
-+    peniko::ImageBrush {
-+        image: ImageData {
-+            data: image.data.clone(),
-             format: peniko::ImageFormat::Rgba8,
-             width: image.width,
-             height: image.height,
-@@ -818,6 +2853,97 @@
+ fn to_peniko_image(image: &RasterImageData, quality: peniko::ImageQuality) -> peniko::ImageBrush {
+     peniko::ImageBrush {
+         image: ImageData {
+@@ -818,6 +2895,97 @@
      }
  }
  
@@ -7974,7 +7947,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
  /// A context of loaded and hot data to draw the element from
  struct ElementCx<'dom, 'a> {
      context: &'dom BlitzDomPainter<'dom, 'a>,
-@@ -836,402 +2962,4632 @@
+@@ -836,402 +3004,4632 @@
      custom_widget_scene: Option<&'a Scene>,
  }
  
@@ -8002,6 +7975,111 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 -            ScrollbarColor::Auto => (None, None),
 -            ScrollbarColor::Colors { thumb, track } => {
 -                (Some(thumb.as_srgb_color()), Some(track.as_srgb_color()))
+-            }
+-        };
+-
+-        let drag_target = self.context.scrollbar_drag_target;
+-        let hovered_thumb = self.context.hovered_scrollbar;
+-
+-        // scrollbar-color doesn't affect overlay visibility: persistence is
+-        // UA policy, not author styling.
+-        let node_id = self.node.id;
+-        let opacity = self.context.dom.scrollbar_opacity(node_id);
+-        if opacity == 0.0 {
+-            return;
+-        }
+-
+-        // Default thumb palette for the used color scheme; thumbs paint as
+-        // fill plus a thin contrast stroke so they read over same-colored
+-        // content.
+-        let dark_scheme =
+-            self.context.dom.viewport().color_scheme == blitz_traits::shell::ColorScheme::Dark;
+-        let (thumb_rest, thumb_hover, thumb_active, stroke_color) = if dark_scheme {
+-            (
+-                Color::from_rgba8(214, 214, 214, 178),
+-                Color::from_rgba8(190, 190, 190, 222),
+-                Color::from_rgba8(172, 172, 172, 255),
+-                Color::from_rgba8(0, 0, 0, 102),
+-            )
+-        } else {
+-            (
+-                Color::from_rgba8(128, 128, 128, 178),
+-                Color::from_rgba8(152, 152, 152, 222),
+-                Color::from_rgba8(170, 170, 170, 255),
+-                Color::from_rgba8(255, 255, 255, 102),
+-            )
+-        };
+-
+-        // Chromium's hovered/pressed scrollbar contrast ratios.
+-        const HOVER_CONTRAST: f32 = 1.8;
+-        const ACTIVE_CONTRAST: f32 = 1.3;
+-
+-        for axis in [AbsoluteAxis::Vertical, AbsoluteAxis::Horizontal] {
+-            if !self.node.wants_scrollbar(axis) {
+-                continue;
+-            }
+-            let Some(thumb) = self.node.scrollbar_thumb(axis) else {
+-                continue;
+-            };
+-
+-            let rect = thumb.scale_from_origin(self.scale);
+-
+-            // Track (only when the author specified a track color)
+-            if let Some(track_color) = custom_track {
+-                let padding_box = self.frame.padding_box;
+-                let track_rect = match axis {
+-                    AbsoluteAxis::Horizontal => {
+-                        Rect::new(padding_box.x0, rect.y0, padding_box.x1, rect.y1)
+-                    }
+-                    AbsoluteAxis::Vertical => {
+-                        Rect::new(rect.x0, padding_box.y0, rect.x1, padding_box.y1)
+-                    }
+-                };
+-                scene.fill(
+-                    Fill::NonZero,
+-                    self.transform,
+-                    track_color.multiply_alpha(opacity),
+-                    None,
+-                    &track_rect,
+-                );
+-            }
+-
+-            let this = ScrollbarRef { node_id, axis };
+-            let is_active = drag_target == Some(this);
+-            let is_hovered = hovered_thumb == Some(this);
+-            let color = match custom_thumb {
+-                Some(base) if is_active => crate::color::blend_for_contrast(base, ACTIVE_CONTRAST),
+-                Some(base) if is_hovered => crate::color::blend_for_contrast(base, HOVER_CONTRAST),
+-                Some(base) => base,
+-                None if is_active => thumb_active,
+-                None if is_hovered => thumb_hover,
+-                None => thumb_rest,
+-            };
+-            let radius = match axis {
+-                AbsoluteAxis::Horizontal => rect.height() / 2.0,
+-                AbsoluteAxis::Vertical => rect.width() / 2.0,
+-            };
+-            scene.fill(
+-                Fill::NonZero,
+-                self.transform,
+-                color.multiply_alpha(opacity),
+-                None,
+-                &rect.to_rounded_rect(radius),
+-            );
+-            // Contrast stroke, default thumbs only: an author-specified
+-            // scrollbar-color is rendered exactly as given.
+-            if custom_thumb.is_none() {
+-                let stroke_width = self.scale;
+-                let stroke_rect = rect.inset(-stroke_width / 2.0);
+-                scene.stroke(
+-                    &Stroke::new(stroke_width),
+-                    self.transform,
+-                    stroke_color.multiply_alpha(opacity),
+-                    None,
+-                    &stroke_rect.to_rounded_rect(radius - stroke_width / 2.0),
+-                );
+-            }
+-        }
 +/// Strokes an inline root's text, each line cut where `text-overflow: ellipsis` cuts it (with the
 +/// ellipsis drawn after what it keeps). pyro: shared by `draw_inline_layout` and the
 +/// `background-clip: text` mask (`draw_text_mask`), which must cut its glyphs alike. `context` has
@@ -8033,7 +8111,45 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +            Some(&text_layout.layout),
 +        );
 +        return;
-+    }
+     }
+-
+-    fn draw_inline_layout(&self, scene: &mut impl PaintScene, pos: Point) {
+-        if self.node.flags.is_inline_root() {
+-            let text_layout = self.element
+-                .inline_layout_data
+-                .as_ref()
+-                .unwrap_or_else(|| {
+-                    panic!("Tried to render node marked as inline root that does not have an inline layout: {:?}", self.node);
+-                });
+-
+-            // Text keeps its unrounded position; only box edges are snapped to whole pixels.
+-            let subpixel_offset = text_layout.content_box_subpixel_offset;
+-            let pos = Point {
+-                x: pos.x + subpixel_offset.x as f64,
+-                y: pos.y + subpixel_offset.y as f64 + text_layout.block_offset as f64,
+-            };
+-            let transform =
+-                self.transform * Affine::translate((pos.x * self.scale, pos.y * self.scale));
+-
+-            // Render inline element backgrounds (e.g. `<span style="background: ...">`)
+-            // behind the text and selection highlight.
+-            crate::text::draw_inline_backgrounds(
+-                scene,
+-                text_layout.layout.lines(),
+-                self.context.dom,
+-                transform,
+-                self.node.id,
+-            );
+-
+-            // Render text selection highlight (if any) using cached selection ranges
+-            if let Some(&(sel_start, sel_end)) = self.context.selection_ranges.get(&self.node.id) {
+-                crate::text::draw_text_selection(
+-                    scene,
+-                    &text_layout.layout,
+-                    transform,
+-                    sel_start,
+-                    sel_end,
+-                );
 +    for (index, line) in text_layout.layout.lines().enumerate() {
 +        // pyro: the lines after a line clamp's are not painted.
 +        if clamp.is_some_and(|clamp| index >= clamp.lines as usize) {
@@ -8084,19 +8200,20 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +                        .and_then(|node| node.primary_styles().map(|style| style.clone_color().as_srgb_color()));
 +                }
              }
--        };
 -
--        let drag_target = self.context.scrollbar_drag_target;
--        let hovered_thumb = self.context.hovered_scrollbar;
--
--        // scrollbar-color doesn't affect overlay visibility: persistence is
--        // UA policy, not author styling.
--        let node_id = self.node.id;
--        let opacity = self.context.dom.scrollbar_opacity(node_id);
--        if opacity == 0.0 {
--            return;
-+            crate::text::stroke_text(
-+                scene,
+-            // Render text
+-            let mut draw_text_context = self.context.draw_text_context.borrow_mut();
+             crate::text::stroke_text(
+                 scene,
+-                text_layout.layout.lines(),
+-                self.context.dom,
+-                transform,
+-                TextPaintOptions {
+-                    scale: self.scale,
+-                    brush_override: None,
+-                },
+-                self.node.id,
+-                &mut draw_text_context,
 +                ellipsis.lines(),
 +                dom,
 +                transform * Affine::translate(offset),
@@ -8106,32 +8223,24 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +                context,
 +                None,
 +                None,
-+            );
+             );
 +            context.line_tops = tops;
 +            context.run_filter = filter;
          }
-+    }
+     }
 +}
  
--        // Default thumb palette for the used color scheme; thumbs paint as
--        // fill plus a thin contrast stroke so they read over same-colored
--        // content.
--        let dark_scheme =
--            self.context.dom.viewport().color_scheme == blitz_traits::shell::ColorScheme::Dark;
--        let (thumb_rest, thumb_hover, thumb_active, stroke_color) = if dark_scheme {
--            (
--                Color::from_rgba8(214, 214, 214, 178),
--                Color::from_rgba8(190, 190, 190, 222),
--                Color::from_rgba8(172, 172, 172, 255),
--                Color::from_rgba8(0, 0, 0, 102),
--            )
--        } else {
--            (
--                Color::from_rgba8(128, 128, 128, 178),
--                Color::from_rgba8(152, 152, 152, 222),
--                Color::from_rgba8(170, 170, 170, 255),
--                Color::from_rgba8(255, 255, 255, 102),
--            )
+-    fn draw_text_input_text(&self, scene: &mut impl PaintScene, pos: Point) {
+-        // Render the text in text inputs
+-        if let Some(input_data) = self.text_input {
+-            // For single-line inputs, add an offset to vertically center the text input layout
+-            // within the content box of it's node.
+-            let y_offset = self.node.text_input_v_centering_offset(self.scale);
+-            let subpixel_offset = input_data.content_box_subpixel_offset;
+-            let pos = Point {
+-                x: pos.x + subpixel_offset.x as f64,
+-                y: pos.y + subpixel_offset.y as f64 + y_offset,
+-            };
 +/// pyro: whether `node` is an in-flow atomic inline of an inline root whose line ends with an
 +/// ellipsis before the box's end edge (its start edge in right-to-left lines).
 +fn hidden_by_ellipsis(dom: &BaseDocument, node: &Node) -> bool {
@@ -8166,15 +8275,21 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +        let keeps_left = match cut.split {
 +            Some(_) => !line.is_rtl(),
 +            None => cut.keep_left,
-         };
++        };
 +        return if keeps_left { ibox.x + ibox.width > cut.edge + scale / 64.0 } else { ibox.x < cut.edge - scale / 64.0 };
 +    }
 +    false
 +}
  
--        // Chromium's hovered/pressed scrollbar contrast ratios.
--        const HOVER_CONTRAST: f32 = 1.8;
--        const ACTIVE_CONTRAST: f32 = 1.3;
+-            // Apply the scroll offset (stored in CSS pixels, scaled here to device pixels) so
+-            // that the caret stays visible. Single-line inputs scroll horizontally; multi-line
+-            // inputs scroll vertically.
+-            let scroll_offset = input_data.scroll_offset as f64 * self.scale;
+-            let (scroll_x, scroll_y) = if input_data.is_multiline {
+-                (0.0, scroll_offset)
+-            } else {
+-                (scroll_offset, 0.0)
+-            };
 +/// pyro: what ends a line short: the atoms cut from it, and the ellipsis drawn at `x` (layout
 +/// coordinates) after those kept.
 +struct LineTruncation<'a> {
@@ -8184,13 +8299,8 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +    text: &'a str,
 +}
  
--        for axis in [AbsoluteAxis::Vertical, AbsoluteAxis::Horizontal] {
--            if !self.node.wants_scrollbar(axis) {
--                continue;
--            }
--            let Some(thumb) = self.node.scrollbar_thumb(axis) else {
--                continue;
--            };
+-            let transform = self.transform
+-                * Affine::translate((pos.x * self.scale - scroll_x, pos.y * self.scale - scroll_y));
 +/// pyro: how line `index` of the inline root `node` ends short, if it does: the line a line
 +/// clamp ends at (`TextLayout::clamp`) always ends with "…"; any other line that overflows the
 +/// content box ends with the `text-overflow` ellipsis (`TextLayout::ellipsis`).
@@ -8220,217 +8330,6 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +    line_truncation_scrolled(text_layout, line, index, scale, width, wraps(node), scrolled)
 +}
  
--            let rect = thumb.scale_from_origin(self.scale);
-+/// pyro: whether the lines of the inline root `node` have soft wrap opportunities: none where
-+/// its `text-wrap-mode` is `nowrap` (`white-space: pre`: WPT css-overflow
-+/// `line-clamp/block-ellipsis-013`) but at a `<wbr>`.
-+fn wraps(node: &Node) -> bool {
-+    node.primary_styles().is_none_or(|style| {
-+        style.get_inherited_text().text_wrap_mode != style::computed_values::text_wrap_mode::T::Nowrap
-+    })
-+}
- 
--            // Track (only when the author specified a track color)
--            if let Some(track_color) = custom_track {
--                let padding_box = self.frame.padding_box;
--                let track_rect = match axis {
--                    AbsoluteAxis::Horizontal => {
--                        Rect::new(padding_box.x0, rect.y0, padding_box.x1, rect.y1)
--                    }
--                    AbsoluteAxis::Vertical => {
--                        Rect::new(rect.x0, padding_box.y0, rect.x1, padding_box.y1)
--                    }
--                };
--                scene.fill(
--                    Fill::NonZero,
--                    self.transform,
--                    track_color.multiply_alpha(opacity),
--                    None,
--                    &track_rect,
--                );
-+/// pyro: whether `node` is in an editing host (`contenteditable` other than `false`, the
-+/// nearest such element up its ancestors) that has the focus.
-+fn editing_host_focused(node: &Node) -> bool {
-+    let mut current = Some(node);
-+    while let Some(n) = current {
-+        if let Some(value) = n.attr(local_name!("contenteditable")) {
-+            if value.eq_ignore_ascii_case("false") {
-+                return false;
-             }
--
--            let this = ScrollbarRef { node_id, axis };
--            let is_active = drag_target == Some(this);
--            let is_hovered = hovered_thumb == Some(this);
--            let color = match custom_thumb {
--                Some(base) if is_active => crate::color::blend_for_contrast(base, ACTIVE_CONTRAST),
--                Some(base) if is_hovered => crate::color::blend_for_contrast(base, HOVER_CONTRAST),
--                Some(base) => base,
--                None if is_active => thumb_active,
--                None if is_hovered => thumb_hover,
--                None => thumb_rest,
--            };
--            let radius = match axis {
--                AbsoluteAxis::Horizontal => rect.height() / 2.0,
--                AbsoluteAxis::Vertical => rect.width() / 2.0,
--            };
--            scene.fill(
--                Fill::NonZero,
--                self.transform,
--                color.multiply_alpha(opacity),
--                None,
--                &rect.to_rounded_rect(radius),
--            );
--            // Contrast stroke, default thumbs only: an author-specified
--            // scrollbar-color is rendered exactly as given.
--            if custom_thumb.is_none() {
--                let stroke_width = self.scale;
--                let stroke_rect = rect.inset(-stroke_width / 2.0);
--                scene.stroke(
--                    &Stroke::new(stroke_width),
--                    self.transform,
--                    stroke_color.multiply_alpha(opacity),
--                    None,
--                    &stroke_rect.to_rounded_rect(radius - stroke_width / 2.0),
--                );
--            }
-+            return n.is_focussed();
-         }
-+        current = n.parent.map(|id| &n.tree()[id]);
-     }
-+    false
-+}
- 
--    fn draw_inline_layout(&self, scene: &mut impl PaintScene, pos: Point) {
--        if self.node.flags.is_inline_root() {
--            let text_layout = self.element
--                .inline_layout_data
--                .as_ref()
--                .unwrap_or_else(|| {
--                    panic!("Tried to render node marked as inline root that does not have an inline layout: {:?}", self.node);
--                });
-+/// pyro: [`line_truncation`] at an inline size `width` (device px).
-+fn line_truncation_at<'a>(
-+    text_layout: &'a blitz_dom::node::TextLayout,
-+    line: &parley::Line<'_, blitz_dom::node::TextBrush>,
-+    index: usize,
-+    scale: f32,
-+    width: f32,
-+    wraps: bool,
-+) -> Option<LineTruncation<'a>> {
-+    line_truncation_scrolled(text_layout, line, index, scale, width, wraps, 0.0)
-+}
- 
--            // Text keeps its unrounded position; only box edges are snapped to whole pixels.
--            let subpixel_offset = text_layout.content_box_subpixel_offset;
--            let pos = Point {
--                x: pos.x + subpixel_offset.x as f64,
--                y: pos.y + subpixel_offset.y as f64 + text_layout.block_offset as f64,
--            };
--            let transform =
--                self.transform * Affine::translate((pos.x * self.scale, pos.y * self.scale));
--
--            // Render inline element backgrounds (e.g. `<span style="background: ...">`)
--            // behind the text and selection highlight.
--            crate::text::draw_inline_backgrounds(
--                scene,
--                text_layout.layout.lines(),
--                self.context.dom,
--                transform,
--                self.node.id,
--            );
--
--            // Render text selection highlight (if any) using cached selection ranges
--            if let Some(&(sel_start, sel_end)) = self.context.selection_ranges.get(&self.node.id) {
--                crate::text::draw_text_selection(
--                    scene,
--                    &text_layout.layout,
--                    transform,
--                    sel_start,
--                    sel_end,
--                );
--            }
--
--            // Render text
--            let mut draw_text_context = self.context.draw_text_context.borrow_mut();
--            crate::text::stroke_text(
--                scene,
--                text_layout.layout.lines(),
--                self.context.dom,
--                transform,
--                TextPaintOptions {
--                    scale: self.scale,
--                    brush_override: None,
--                },
--                self.node.id,
--                &mut draw_text_context,
--            );
-+/// pyro: [`line_truncation_at`] in a box scrolled `scrolled` device px along the line: its end
-+/// edge that much further, past the line's own end (`LineMetrics::inline_max_coord`).
-+fn line_truncation_scrolled<'a>(
-+    text_layout: &'a blitz_dom::node::TextLayout,
-+    line: &parley::Line<'_, blitz_dom::node::TextBrush>,
-+    index: usize,
-+    scale: f32,
-+    width: f32,
-+    wraps: bool,
-+    scrolled: f32,
-+) -> Option<LineTruncation<'a>> {
-+    // pyro: the line's paragraph's direction (`unicode-bidi: plaintext`: WPT css-overflow
-+    // `line-clamp-with-text-overflow-string-009`).
-+    let rtl = line.is_rtl();
-+    let clamp = text_layout.clamp.as_ref().filter(|clamp| index + 1 == clamp.lines as usize);
-+    // pyro: `block-ellipsis: no-ellipsis` leaves the clamp line whole: nothing makes room on it
-+    // (Chromium; WPT css-overflow `line-clamp/block-ellipsis-023`).
-+    if clamp.is_some_and(|clamp| clamp.ellipsis.lines().next().is_none()) {
-+        return None;
-+    }
-+    let (ellipsis, text, forced) = match clamp {
-+        Some(clamp) => (&*clamp.ellipsis, "\u{2026}", true),
-+        None => (text_layout.ellipsis.as_deref()?, text_layout.ellipsis_text.as_str(), false),
-+    };
-+    // pyro: a standard line clamp's ellipsis after the last soft wrap opportunity that leaves
-+    // room for it (CSS Overflow 4 `block-ellipsis`; WPT css-overflow `block-ellipsis-001`).
-+    if let Some(clamp) = clamp.filter(|clamp| clamp.at_soft_wraps) {
-+        let hyphenated = &*clamp.hyphenated_ellipsis;
-+        if let Some((cut, x, at_hyphen)) =
-+            truncate_line_at_soft_wrap(line, ellipsis, hyphenated, width, scale, rtl, wraps, &text_layout.text, scrolled)
-+        {
-+            // (At a soft hyphen, a hyphen shows before the ellipsis.)
-+            return Some(match at_hyphen {
-+                true => LineTruncation { cut, x, ellipsis: hyphenated, text: "-\u{2026}" },
-+                false => LineTruncation { cut, x, ellipsis, text },
-+            });
-         }
-     }
-+    let (cut, x) = truncate_line(line, ellipsis, width, scale, rtl, forced, scrolled)?;
-+    Some(LineTruncation { cut, x, ellipsis, text })
-+}
- 
--    fn draw_text_input_text(&self, scene: &mut impl PaintScene, pos: Point) {
--        // Render the text in text inputs
--        if let Some(input_data) = self.text_input {
--            // For single-line inputs, add an offset to vertically center the text input layout
--            // within the content box of it's node.
--            let y_offset = self.node.text_input_v_centering_offset(self.scale);
--            let subpixel_offset = input_data.content_box_subpixel_offset;
--            let pos = Point {
--                x: pos.x + subpixel_offset.x as f64,
--                y: pos.y + subpixel_offset.y as f64 + y_offset,
--            };
--
--            // Apply the scroll offset (stored in CSS pixels, scaled here to device pixels) so
--            // that the caret stays visible. Single-line inputs scroll horizontally; multi-line
--            // inputs scroll vertically.
--            let scroll_offset = input_data.scroll_offset as f64 * self.scale;
--            let (scroll_x, scroll_y) = if input_data.is_multiline {
--                (0.0, scroll_offset)
--            } else {
--                (scroll_offset, 0.0)
--            };
--
--            let transform = self.transform
--                * Affine::translate((pos.x * self.scale - scroll_x, pos.y * self.scale - scroll_y));
--
 -            if self.node.is_focussed() {
 -                // Render selection/caret
 -                for (rect, _line_idx) in input_data.editor.selection_geometry().iter() {
@@ -8448,7 +8347,15 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 -                        ColorOrAuto::Auto => color,
 -                        ColorOrAuto::Color(caret_color) => caret_color.resolve_to_absolute(&color),
 -                    };
--
++/// pyro: whether the lines of the inline root `node` have soft wrap opportunities: none where
++/// its `text-wrap-mode` is `nowrap` (`white-space: pre`: WPT css-overflow
++/// `line-clamp/block-ellipsis-013`) but at a `<wbr>`.
++fn wraps(node: &Node) -> bool {
++    node.primary_styles().is_none_or(|style| {
++        style.get_inherited_text().text_wrap_mode != style::computed_values::text_wrap_mode::T::Nowrap
++    })
++}
+ 
 -                    scene.fill(
 -                        Fill::NonZero,
 -                        transform,
@@ -8457,7 +8364,15 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 -                        &convert_rect(&cursor),
 -                    );
 -                };
--            }
++/// pyro: whether `node` is in an editing host (`contenteditable` other than `false`, the
++/// nearest such element up its ancestors) that has the focus.
++fn editing_host_focused(node: &Node) -> bool {
++    let mut current = Some(node);
++    while let Some(n) = current {
++        if let Some(value) = n.attr(local_name!("contenteditable")) {
++            if value.eq_ignore_ascii_case("false") {
++                return false;
+             }
 -
 -            // Render text
 -            let mut draw_text_context = self.context.draw_text_context.borrow_mut();
@@ -8473,9 +8388,13 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 -                self.node.id,
 -                &mut draw_text_context,
 -            );
--        }
--    }
--
++            return n.is_focussed();
+         }
++        current = n.parent.map(|id| &n.tree()[id]);
+     }
++    false
++}
+ 
 -    fn draw_marker(&self, scene: &mut impl PaintScene, pos: Point) {
 -        if let Some(ListItemLayout {
 -            marker,
@@ -8495,7 +8414,18 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 -                + x_padding
 -                + item_layout.padding.left
 -                + item_layout.border.left);
--
++/// pyro: [`line_truncation`] at an inline size `width` (device px).
++fn line_truncation_at<'a>(
++    text_layout: &'a blitz_dom::node::TextLayout,
++    line: &parley::Line<'_, blitz_dom::node::TextBrush>,
++    index: usize,
++    scale: f32,
++    width: f32,
++    wraps: bool,
++) -> Option<LineTruncation<'a>> {
++    line_truncation_scrolled(text_layout, line, index, scale, width, wraps, 0.0)
++}
+ 
 -            // Align the marker with the baseline of the first line of text in the list item
 -            let y_offset = if let Some((text_layout, first_text_line)) = &self
 -                .element
@@ -8584,6 +8514,48 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 -                    parent_style_transform
 -                };
 -                self.render_node(scene, *child_id, child_transform, clip_rect);
++/// pyro: [`line_truncation_at`] in a box scrolled `scrolled` device px along the line: its end
++/// edge that much further, past the line's own end (`LineMetrics::inline_max_coord`).
++fn line_truncation_scrolled<'a>(
++    text_layout: &'a blitz_dom::node::TextLayout,
++    line: &parley::Line<'_, blitz_dom::node::TextBrush>,
++    index: usize,
++    scale: f32,
++    width: f32,
++    wraps: bool,
++    scrolled: f32,
++) -> Option<LineTruncation<'a>> {
++    // pyro: the line's paragraph's direction (`unicode-bidi: plaintext`: WPT css-overflow
++    // `line-clamp-with-text-overflow-string-009`).
++    let rtl = line.is_rtl();
++    let clamp = text_layout.clamp.as_ref().filter(|clamp| index + 1 == clamp.lines as usize);
++    // pyro: `block-ellipsis: no-ellipsis` leaves the clamp line whole: nothing makes room on it
++    // (Chromium; WPT css-overflow `line-clamp/block-ellipsis-023`).
++    if clamp.is_some_and(|clamp| clamp.ellipsis.lines().next().is_none()) {
++        return None;
++    }
++    let (ellipsis, text, forced) = match clamp {
++        Some(clamp) => (&*clamp.ellipsis, "\u{2026}", true),
++        None => (text_layout.ellipsis.as_deref()?, text_layout.ellipsis_text.as_str(), false),
++    };
++    // pyro: a standard line clamp's ellipsis after the last soft wrap opportunity that leaves
++    // room for it (CSS Overflow 4 `block-ellipsis`; WPT css-overflow `block-ellipsis-001`).
++    if let Some(clamp) = clamp.filter(|clamp| clamp.at_soft_wraps) {
++        let hyphenated = &*clamp.hyphenated_ellipsis;
++        if let Some((cut, x, at_hyphen)) =
++            truncate_line_at_soft_wrap(line, ellipsis, hyphenated, width, scale, rtl, wraps, &text_layout.text, scrolled)
++        {
++            // (At a soft hyphen, a hyphen shows before the ellipsis.)
++            return Some(match at_hyphen {
++                true => LineTruncation { cut, x, ellipsis: hyphenated, text: "-\u{2026}" },
++                false => LineTruncation { cut, x, ellipsis, text },
++            });
++        }
++    }
++    let (cut, x) = truncate_line(line, ellipsis, width, scale, rtl, forced, scrolled)?;
++    Some(LineTruncation { cut, x, ellipsis, text })
++}
++
 +/// pyro: a line that ends with a standard line clamp's ellipsis: the line keeps what precedes
 +/// (in its paragraph's direction) its last soft wrap opportunity that leaves room for the
 +/// ellipsis (less the spaces before it), and nothing when none does: a word too long to fit
@@ -12985,7 +12957,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
          let svg_size = svg.tree.size();
  
          let x = self.frame.content_box.origin().x;
-@@ -1253,9 +7609,20 @@
+@@ -1253,9 +7651,20 @@
  
          // Apply object-fit algorithm
          let container_size = taffy::Size { width, height };
@@ -13009,7 +12981,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
          };
          let paint_size = compute_object_fit(container_size, Some(object_size), object_fit);
  
-@@ -1266,26 +7633,255 @@
+@@ -1266,26 +7675,255 @@
          let y_offset = object_position.vertical.resolve(
              CSSPixelLength::new(container_size.height - paint_size.height) / self.scale as f32,
          ) * self.scale as f32;
@@ -13267,7 +13239,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
      fn with_replaced_content_clip<S: PaintScene>(
          &self,
          scene: &mut S,
-@@ -1293,15 +7889,38 @@
+@@ -1293,15 +7931,38 @@
          paint_size: taffy::Size<f32>,
          x_offset: f32,
          y_offset: f32,
@@ -13307,7 +13279,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
              BlendMode::default(),
              1.0,
              self.transform,
-@@ -1312,7 +7931,210 @@
+@@ -1312,7 +7973,210 @@
          );
      }
  
@@ -13518,7 +13490,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
          if let Some(image) = self.element.raster_image_data() {
              let width = self.frame.content_box.width() as u32;
              let height = self.frame.content_box.height() as u32;
-@@ -1329,9 +8151,22 @@
+@@ -1329,9 +8193,22 @@
                  width: width as f32,
                  height: height as f32,
              };
@@ -13544,7 +13516,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
              };
              let paint_size = compute_object_fit(container_size, Some(object_size), object_fit);
  
-@@ -1347,10 +8182,28 @@
+@@ -1347,10 +8224,28 @@
  
              let x_scale = paint_size.width as f64 / object_size.width as f64;
              let y_scale = paint_size.height as f64 / object_size.height as f64;
@@ -13573,7 +13545,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
  
              self.with_replaced_content_clip(
                  scene,
-@@ -1358,8 +8211,23 @@
+@@ -1358,8 +8253,23 @@
                  paint_size,
                  x_offset.px(),
                  y_offset.px(),
@@ -13598,7 +13570,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
                  },
              );
          }
-@@ -1379,26 +8247,52 @@
+@@ -1379,26 +8289,52 @@
  
      fn draw_sub_document(&self, scene: &mut impl PaintScene) {
          if let Some(sub_doc) = self.element.sub_doc_data().map(|doc| doc.inner()) {
@@ -13661,7 +13633,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
          }
      }
  
-@@ -1427,6 +8321,32 @@
+@@ -1427,6 +8363,32 @@
      }
  }
  
@@ -13694,7 +13666,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
  fn insets_from_taffy_rect(input: taffy::Rect<f64>) -> Insets {
      Insets {
          x0: input.left,
-@@ -1438,6 +8358,13 @@
+@@ -1438,6 +8400,13 @@
  
  /// Convert Stylo and Taffy types into Kurbo types
  fn create_css_rect(style: &ComputedValues, layout: &Layout, scale: f64) -> CssBox {
@@ -13708,7 +13680,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
      // Resolve and rescale
      // We have to scale since document pixels are not same same as rendered pixels
      let width: f64 = layout.size.width as f64;
-@@ -1457,12 +8384,365 @@
+@@ -1457,12 +8426,365 @@
          }
      };
      let s_border = style.get_border();
