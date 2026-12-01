@@ -404,6 +404,53 @@ fn string_option(s: &Scope<'_>, init: Value<'_>, key: &str, default: &str) -> Js
         dom_string(v)
     }
 }
+
+/// Validates a `PrivateToken` dictionary for `RequestInit.privateToken` and `XMLHttpRequest.setPrivateToken`.
+pub(crate) fn validate_private_token<'s>(s: &Scope<'s>, value: Value<'s>) -> JsResult<()> {
+    let Some(obj) = value.as_object() else {
+        return Err(JsError::Type("PrivateToken must be an object".into()));
+    };
+    let op_val = obj.get("operation")?;
+    let operation = if op_val.is_undefined() {
+        return Err(JsError::Type("PrivateToken requires 'operation'".into()));
+    } else {
+        dom_string(op_val)?
+    };
+    if !matches!(operation.as_str(), "token-request" | "token-redemption" | "send-redemption-record") {
+        return Err(JsError::Type(format!("Invalid PrivateToken operation '{operation}'").into()));
+    }
+    let refresh_val = obj.get("refreshPolicy")?;
+    if !refresh_val.is_undefined() {
+        let refresh = dom_string(refresh_val)?;
+        if !matches!(refresh.as_str(), "none" | "refresh") {
+            return Err(JsError::Type(format!("Invalid PrivateToken refreshPolicy '{refresh}'").into()));
+        }
+    }
+    if operation == "send-redemption-record" {
+        let issuers_val = obj.get("issuers")?;
+        let Some(issuers_obj) = issuers_val.as_object() else {
+            return Err(JsError::Type("PrivateToken 'issuers' must be a sequence of URL strings".into()));
+        };
+        let len_val = issuers_obj.get("length")?;
+        let len = crate::util::to_u32(len_val)? as usize;
+        if len == 0 {
+            return Err(JsError::Type("PrivateToken signing operations require at least one issuer URL".into()));
+        }
+        for i in 0..len {
+            let item = issuers_obj.get(&i.to_string())?;
+            let Some(issuer_str) = item.as_string() else {
+                return Err(JsError::Type("PrivateToken issuer must be a string".into()));
+            };
+            let url = pyro_net::Url::parse(&issuer_str)
+                .map_err(|_| JsError::Type(format!("Invalid PrivateToken issuer URL: {issuer_str}").into()))?;
+            if !pyro_net::is_potentially_trustworthy_url(&url) {
+                return Err(JsError::Type(format!("PrivateToken issuer URL must be potentially trustworthy: {issuer_str}").into()));
+            }
+        }
+    }
+    let _ = s;
+    Ok(())
+}
 pub(crate) fn forbidden_header(name: &str) -> bool {
     matches!(
         name,
@@ -640,6 +687,10 @@ pub(crate) fn parse_request<'s>(
     // RequestInit `priority` is a RequestPriority enum; fetch has no use for it.
     if !matches!(string_option(s, init, "priority", "auto")?.as_str(), "high" | "low" | "auto") {
         return Err(JsError::Type("Invalid fetch priority".into()));
+    }
+    let private_token = option(s, init, "privateToken")?;
+    if !private_token.is_undefined() {
+        validate_private_token(s, private_token)?;
     }
     if request.mode == RequestMode::NoCors && !matches!(request.method, Method::GET | Method::HEAD | Method::POST) {
         return Err(JsError::Type("Invalid no-cors method".into()));

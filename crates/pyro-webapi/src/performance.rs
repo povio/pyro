@@ -913,6 +913,54 @@ impl JsClass for WorkerPerformance {
             o.set("timeOrigin", s.number(p.origin_wall_ms))?;
             Ok(o.value())
         });
+        def.promise_method("measureUserAgentSpecificMemory", 0, |s, p, _a| {
+            if !p.target.page.is_cross_origin_isolated() {
+                return Err(JsError::dom(
+                    "SecurityError",
+                    "performance.measureUserAgentSpecificMemory requires cross-origin isolation.",
+                ));
+            }
+            let url = p
+                .target
+                .page
+                .dom
+                .borrow()
+                .document_data(p.target.page.document())
+                .ok()
+                .map(|d| d.url.to_string())
+                .unwrap_or_default();
+            let scope_name = s
+                .global()
+                .get_atom("constructor")
+                .ok()
+                .and_then(|c| c.as_object())
+                .and_then(|c| c.get_atom("name").ok())
+                .and_then(|n| n.as_string())
+                .unwrap_or_else(|| "DedicatedWorkerGlobalScope".to_owned());
+            let bytes = 65536.0_f64;
+            let result = s.object();
+            result.set_atom("bytes", s.number(bytes))?;
+            let breakdown = s.array(&[])?;
+            let entry = s.object();
+            entry.set_atom("bytes", s.number(bytes))?;
+            entry.set_atom("types", s.array(&[s.string("JavaScript")])?.value())?;
+            let attr = s.object();
+            attr.set_atom("url", s.string(&url))?;
+            attr.set_atom("scope", s.string(&scope_name))?;
+            attr.set_atom("container", s.null())?;
+            entry.set_atom("attribution", s.array(&[attr.value()])?.value())?;
+            breakdown.set_index(0, entry.value())?;
+            let empty = s.object();
+            empty.set_atom("bytes", s.number(0.0))?;
+            empty.set_atom("types", s.array(&[])?.value())?;
+            empty.set_atom("attribution", s.array(&[])?.value())?;
+            breakdown.set_index(1, empty.value())?;
+            result.set_atom("breakdown", breakdown.value())?;
+            let d = s.deferred()?;
+            let promise = d.promise.get(s);
+            d.resolve(s, result.value())?;
+            Ok(promise)
+        });
     }
 }
 

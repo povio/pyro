@@ -978,11 +978,9 @@ fn set_up(event_loop: &EventLoop<WorkerLoop>, start: WorkerStart) -> JsResult<(W
     let secure = pyro_net::is_potentially_trustworthy_url(&url)
         && (start.creator_secure || start.shared_worker || start.service.is_some());
     page.set_cross_origin_isolated(
-        !start.shared_worker
-            && start.service.is_none()
-            && start.creator_cross_origin_isolated
-            && secure
-            && page.embedder_policy() != pyro_net::EmbedderPolicy::UnsafeNone,
+        secure
+            && page.embedder_policy() != pyro_net::EmbedderPolicy::UnsafeNone
+            && (start.service.is_some() || (!start.shared_worker && start.creator_cross_origin_isolated)),
     );
     let step = if page.is_cross_origin_isolated() { 0.0078125 } else { 0.125 };
     let origin_wall_ms = (origin_wall_ms / step).floor() * step;

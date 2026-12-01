@@ -335,6 +335,10 @@ fn construct<'s>(
             ).into()));
         }
     }
+    let private_token = option(s, init, "privateToken")?;
+    if !private_token.is_undefined() {
+        crate::fetch::validate_private_token(s, private_token)?;
+    }
     // RequestInit `duplex` is a RequestDuplex enum: "half" is its only value.
     if let Some(duplex) = string_option(s, init, "duplex")?.filter(|d| d != "half") {
         return Err(JsError::Type(format!(

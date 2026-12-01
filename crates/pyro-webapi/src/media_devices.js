@@ -60,6 +60,45 @@
         return reject(e);
       }
     }
+    setCaptureHandleConfig(config = {}) {
+      if (!devices.has(this)) throw new TypeErrorC("Failed to execute 'setCaptureHandleConfig' on 'MediaDevices': Illegal invocation");
+      if (globalThis.top !== globalThis) {
+        throw new DOMExceptionC("Failed to execute 'setCaptureHandleConfig' on 'MediaDevices': Can only be called from top-level browsing context.", 'InvalidStateError');
+      }
+      if (config !== undefined && config !== null) {
+        if (typeof config !== 'object') {
+          throw new TypeErrorC("Failed to execute 'setCaptureHandleConfig' on 'MediaDevices': parameter 1 is not of type 'CaptureHandleConfig'.");
+        }
+        if (config.handle !== undefined) {
+          const handle = String(config.handle);
+          if (handle.length > 1024) {
+            throw new TypeErrorC("Failed to execute 'setCaptureHandleConfig' on 'MediaDevices': Handle length exceeds 1024 characters.");
+          }
+        }
+        if (config.permittedOrigins !== undefined) {
+          const origins = ArrayC.from(config.permittedOrigins, String);
+          let hasWildcard = false;
+          for (const origin of origins) {
+            if (origin === '*') {
+              if (hasWildcard || origins.length > 1) {
+                throw new DOMExceptionC("Failed to execute 'setCaptureHandleConfig' on 'MediaDevices': Invalid permittedOrigins.", 'NotSupportedError');
+              }
+              hasWildcard = true;
+            } else {
+              let parsed;
+              try {
+                parsed = new URL(origin);
+              } catch (_) {
+                throw new DOMExceptionC("Failed to execute 'setCaptureHandleConfig' on 'MediaDevices': Invalid origin.", 'NotSupportedError');
+              }
+              if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.origin === 'null') {
+                throw new DOMExceptionC("Failed to execute 'setCaptureHandleConfig' on 'MediaDevices': Invalid origin.", 'NotSupportedError');
+              }
+            }
+          }
+        }
+      }
+    }
     get ondevicechange() {
       return handlers.get(this) ?? null;
     }

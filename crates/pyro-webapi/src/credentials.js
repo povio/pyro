@@ -212,7 +212,7 @@
       name: str(required(user.name, 'user.name')),
       displayName: str(required(user.displayName, 'user.displayName')),
     };
-    if (out.user.id.length < 1 || out.user.id.length > 64) throw typeError('The length of user.id must be between 1 and 64 bytes');
+    if (out.user.id.length > 64) throw typeError('The length of user.id must be between 1 and 64 bytes');
     return out;
   };
 
