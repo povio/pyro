@@ -285,6 +285,8 @@ mod tests {
             overflow: ScrollableOverflow::ZERO,
             ascent,
             descent,
+            ink_ascent: ascent,
+            ink_descent: descent,
             italic_correction: 0.0,
             kind: None,
         }

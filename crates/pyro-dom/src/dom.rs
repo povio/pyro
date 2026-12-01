@@ -5619,6 +5619,9 @@ pub struct FrameDocument {
     /// pyro: the texts of this document's own linked sheets, by URL: served to it alone (never
     /// merged with another document's sheets at the same URL).
     pub sheets: std::collections::BTreeMap<String, String>,
+    /// pyro: custom highlights and target-text ranges inside this frame, addressed by 0-based
+    /// preorder text-node index and UTF-16 code-unit offset.
+    pub highlights: Vec<(Option<String>, Vec<((usize, u32), (usize, u32))>)>,
 }
 
 /// pyro: a document's frame table: its frame elements' documents by index, and the nonce its
@@ -5639,6 +5642,7 @@ impl FrameDocument {
         self.document_url.hash(&mut h);
         self.client.hash(&mut h);
         self.sheets.hash(&mut h);
+        self.highlights.hash(&mut h);
         for (index, frame) in &self.frames.entries {
             index.hash(&mut h);
             frame.version().hash(&mut h);

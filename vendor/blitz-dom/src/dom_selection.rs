@@ -316,6 +316,19 @@ impl BaseDocument {
         self.selected_replaced.contains(&node_id)
     }
 
+    /// pyro: custom highlights covering replaced elements, bottom first.
+    pub fn set_highlighted_replaced(&mut self, highlights: Vec<(HighlightName, Vec<NodeId>)>) {
+        self.highlighted_replaced = highlights;
+    }
+
+    /// pyro: the highlight names covering replaced element `node_id`, bottom first.
+    pub fn highlighted_replaced_names(&self, node_id: NodeId) -> impl Iterator<Item = &HighlightName> {
+        self.highlighted_replaced
+            .iter()
+            .filter(move |(_, nodes)| nodes.contains(&node_id))
+            .map(|(name, _)| name)
+    }
+
     /// pyro: the selection painted from now on (`None`: none), in place of blitz's own.
     pub fn set_dom_selection(&mut self, selection: Option<DomSelection>) {
         self.dom_selection = selection;

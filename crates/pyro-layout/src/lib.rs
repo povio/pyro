@@ -204,6 +204,7 @@ pub fn frame_table(table: pyro_dom::FrameTable) -> pyro_render::FrameTable {
                 frames: frame_table(frame.frames),
                 version,
                 sheets: frame.sheets,
+                highlights: frame.highlights,
             };
             (index, content)
         })
@@ -539,6 +540,7 @@ impl BlitzGeometry {
             highlights: Vec::new(),
             control_selection: None,
             selected_replaced: Vec::new(),
+            highlighted_replaced: Vec::new(),
             caret: None,
             // `:target` for computed styles too.
             url_target: dom.url_target_element(style.document()).map(pyro_dom::snapshot::render_key),

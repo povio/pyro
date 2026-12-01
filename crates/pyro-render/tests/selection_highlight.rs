@@ -87,6 +87,7 @@ fn render_highlighted(body: &str, selection: Option<Ends>, highlights: &[(Option
         highlights,
         control_selection: None,
         selected_replaced: Vec::new(),
+        highlighted_replaced: Vec::new(),
         caret: None,
         url_target: None,
         image_time_ms: 0.0,

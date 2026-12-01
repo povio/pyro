@@ -221,7 +221,7 @@ pub(crate) fn kind_by_name(local: &LocalName) -> Option<MathKind> {
         "mtr" => MathKind::Table(TableKind::Row),
         "mlabeledtr" => MathKind::Table(TableKind::LabeledRow),
         "mtd" => MathKind::Table(TableKind::Cell),
-        "annotation" | "annotation-xml" | "mprescripts" | "none" | "mglyph" | "malignmark" | "maligngroup" => return None,
+        "annotation" | "annotation-xml" | "mglyph" | "malignmark" | "maligngroup" => return None,
         _ => MathKind::Row,
     })
 }
@@ -321,7 +321,8 @@ pub(crate) fn construct_math(doc: &mut BaseDocument, node_id: NodeId, children: 
         MathKind::Padded => padded::construct(doc, node_id, kind, children),
         MathKind::Table(_) => table::construct(doc, node_id, kind, children),
         MathKind::Operator => operator::construct(doc, node_id, kind, children),
-        MathKind::Space | MathKind::Token => false,
+        MathKind::Space => true,
+        MathKind::Token => false,
     };
     if built {
         doc.nodes[node_id].flags.insert(NodeFlags::IS_MATH_BOX);
@@ -427,6 +428,7 @@ impl LayoutPassState<'_> {
         let ascent = margin.top + baseline;
         let descent = output.size.height + margin.top + margin.bottom - ascent;
         let element = self.nodes[child].element_data();
+        let (ink_ascent, ink_descent) = token_ink_extents(&self.nodes[child], &margin).unwrap_or((ascent, descent));
         let metrics = ChildMetrics {
             id: child,
             margin,
@@ -434,6 +436,8 @@ impl LayoutPassState<'_> {
             overflow: output.scrollable_overflow_rect,
             ascent,
             descent,
+            ink_ascent,
+            ink_descent,
             italic_correction: element.map_or(0.0, |element| element.math_italic_correction),
             kind: element.and_then(|element| element.math_kind),
         };
@@ -575,6 +579,45 @@ impl LayoutPassState<'_> {
         }
         output
     }
+}
+
+/// MathML Core § 3.2.1: ink ascent and descent of a MathML token element (`mi`, `mn`, `mtext`,
+/// `ms`) from the exact bounding boxes of its shaped glyphs (plus vertical margin), or `None` for
+/// non-token boxes or tokens without glyph outlines.
+fn token_ink_extents(node: &Node, margin: &taffy::Rect<f32>) -> Option<(f32, f32)> {
+    use skrifa::MetadataProvider as _;
+    use skrifa::instance::{LocationRef, Size as SkrifaSize};
+    use skrifa::raw::TableProvider as _;
+    let element = node.element_data()?;
+    if element.name.ns != ns!(mathml) || kind_by_name(&element.name.local) != Some(MathKind::Token) {
+        return None;
+    }
+    let inline = element.inline_layout_data.as_ref()?;
+    let mut max_ascent: f32 = 0.0;
+    let mut max_descent: f32 = 0.0;
+    let mut found = false;
+    for line in inline.layout.lines() {
+        for item in line.items() {
+            let parley::PositionedLayoutItem::GlyphRun(glyph_run) = item else { continue };
+            let run = glyph_run.run();
+            let font = run.font();
+            let font_size = run.font_size();
+            let Ok(font_ref) = skrifa::FontRef::from_index(font.data.as_ref(), font.index) else {
+                continue;
+            };
+            let upem = font_ref.head().ok().map(|h| f32::from(h.units_per_em())).filter(|&u| u > 0.0)?;
+            let scale = font_size / upem;
+            let metrics = font_ref.glyph_metrics(SkrifaSize::unscaled(), LocationRef::default());
+            for glyph in glyph_run.glyphs() {
+                if let Some(bounds) = metrics.bounds(skrifa::GlyphId::new(glyph.id)) {
+                    max_ascent = max_ascent.max((bounds.y_max * scale).max(0.0));
+                    max_descent = max_descent.max((-bounds.y_min * scale).max(0.0));
+                    found = true;
+                }
+            }
+        }
+    }
+    found.then_some((margin.top + max_ascent, margin.bottom + max_descent))
 }
 
 #[cfg(test)]

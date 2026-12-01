@@ -297,6 +297,8 @@ pub struct Snapshot {
     pub control_selection: Option<(u64, u32, u32)>,
     /// The replaced elements the selection holds (their node keys), painted with its tint.
     pub selected_replaced: Vec<u64>,
+    /// Custom highlights covering replaced elements (images, video, canvas), bottom first.
+    pub highlighted_replaced: Vec<(Option<String>, Vec<u64>)>,
     /// The caret of the focused editing host: a text node's key and an offset in UTF-16 code
     /// units of its data, or an element's key and 0 (no text at the caret), painted in
     /// screenshots of a [`Live`] document.
@@ -1701,6 +1703,21 @@ impl Renderer {
                             })
                             .collect();
                         m.doc.set_dom_highlights(highlights);
+                        let highlighted_replaced = snap
+                            .highlighted_replaced
+                            .iter()
+                            .filter(|_| selection_paint)
+                            .filter_map(|(name, keys)| {
+                                let name = match name {
+                                    Some(name) => blitz_dom::HighlightName::Custom(name.clone()),
+                                    None => blitz_dom::HighlightName::TargetText,
+                                };
+                                let nodes: Vec<blitz_dom::NodeId> =
+                                    keys.iter().filter_map(|&k| m.node(k)).collect();
+                                (!nodes.is_empty()).then_some((name, nodes))
+                            })
+                            .collect();
+                        m.doc.set_highlighted_replaced(highlighted_replaced);
                         let clip = live.clip.and_then(|k| m.node(k));
                         if !snap.transition_frames.is_empty() {
                             transition_frame::resolve_document(&snap.transition_frames, m.doc.snapshot_nonce(), |key| m.node(key), &mut transitions);

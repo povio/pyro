@@ -685,6 +685,7 @@ impl EngineHost {
                 .collect(),
             control_selection: s.control_selection,
             selected_replaced: s.selected_replaced,
+            highlighted_replaced: s.highlighted_replaced,
             caret: s.caret,
             url_target: s.url_target,
             image_time_ms: dom.document_now_ms(),

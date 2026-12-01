@@ -47,6 +47,9 @@ pub struct FrameContent {
     pub version: u64,
     /// pyro: the texts of its own linked sheets by URL (the renderer serves them to it alone).
     pub sheets: std::collections::BTreeMap<String, String>,
+    /// pyro: custom highlights and target-text ranges inside this frame, addressed by 0-based
+    /// preorder text-node index and UTF-16 code-unit offset.
+    pub highlights: Vec<(Option<String>, Vec<((usize, u32), (usize, u32))>)>,
 }
 
 /// pyro: a document's frame documents by the index its frame elements' markers name, and the

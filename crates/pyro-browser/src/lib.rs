@@ -921,6 +921,7 @@ pub(crate) fn update_frame_documents_of(frames: &frames::FrameHost, main: Option
             frames: table,
             // pyro: its own sheets, with it (never merged into the page's by URL).
             sheets: snapshot.sheets.into_iter().collect(),
+            highlights: snapshot.frame_highlights,
         };
         if let Ok(mut dom) = page_dom.dom.try_borrow_mut() {
             dom.set_frame_document(owner, Some(document.clone()));
