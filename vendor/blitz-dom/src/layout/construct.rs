@@ -1020,11 +1020,18 @@ fn collect_layout_children_with_wrap(
             }).flatten();
             let mut stack: Vec<NodeId> = doc.nodes[container_node_id].children.iter().rev().copied().collect();
             while let Some(child) = stack.pop() {
+                let is_oof = doc.nodes[child].primary_styles().is_some_and(|s| {
+                    matches!(
+                        s.clone_position(),
+                        style::computed_values::position::T::Absolute | style::computed_values::position::T::Fixed
+                    )
+                });
                 let keep = if open_base {
                     Some(child) != invoker_button && doc.nodes[child].data.downcast_element().is_some()
                 } else {
                     doc.nodes[child].data.downcast_element().is_some_and(|el| {
                         matches!(el.name.local, local_name!("option") | local_name!("optgroup") | local_name!("hr"))
+                            || is_oof
                     })
                 };
                 let display = doc.nodes[child].display_style();
@@ -1033,6 +1040,18 @@ fn collect_layout_children_with_wrap(
                     stack.extend(doc.nodes[child].children.iter().rev().copied());
                 } else if keep && !display.is_some_and(|d| d.is_none()) {
                     out.children.push(child);
+                } else if !open_base
+                    && !display.is_some_and(|d| d.is_none())
+                    && doc.nodes[child]
+                        .data
+                        .downcast_element()
+                        .is_some_and(|el| el.name.local != local_name!("select"))
+                {
+                    // Wrapper elements inside a listbox `<select>` (e.g. `<div><option>`) do not
+                    // generate their own box, but their `<option>`/`<optgroup>`/`<hr>` and
+                    // out-of-flow descendants still render inside the listbox.
+                    doc.nodes[child].remove_damage(CONSTRUCT_BOX | CONSTRUCT_DESCENDENT | CONSTRUCT_FC);
+                    stack.extend(doc.nodes[child].children.iter().rev().copied());
                 } else {
                     doc.iter_subtree_mut(child, |id: NodeId, doc: &mut BaseDocument| {
                         doc.nodes[id].remove_damage(CONSTRUCT_BOX | CONSTRUCT_DESCENDENT | CONSTRUCT_FC);
