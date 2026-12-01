@@ -687,6 +687,12 @@ impl EngineHost {
             selected_replaced: s.selected_replaced,
             caret: s.caret,
             url_target: s.url_target,
+            image_time_ms: dom.document_now_ms(),
+            video_cues: dom
+                .video_cues()
+                .into_iter()
+                .map(|(node, json)| (pyro_dom::snapshot::render_key(node), json))
+                .collect(),
         })
     }
 

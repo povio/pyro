@@ -1620,7 +1620,7 @@ impl ElementCx<'_, '_> {
             return;
         }
 
-        let mut brush = to_peniko_image(image_data, quality);
+        let mut brush = to_peniko_image(image_data, quality, self.context.dom.image_time_ms());
         // pyro: an axis that does not repeat stops at the image's edge, as in Chromium: sampling
         // past it (a scaled image's edge pixels) wrapped the opposite edge's pixels in. `repeat`
         // and `round` tiles are one repeating fill, their seams sampled across (Chromium's image

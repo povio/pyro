@@ -26,6 +26,7 @@ mod hash;
 mod hit;
 mod mirror;
 mod transition_frame;
+mod vtt;
 mod net;
 mod page_box;
 pub mod pdf;
@@ -302,6 +303,10 @@ pub struct Snapshot {
     pub caret: Option<(u64, u32)>,
     /// The element `:target` matches (its key).
     pub url_target: Option<u64>,
+    /// Document timeline time in milliseconds for sampling animated raster images (e.g. APNG).
+    pub image_time_ms: f64,
+    /// Active WebVTT cues JSON per `<video>` element (by render key).
+    pub video_cues: Vec<(u64, String)>,
 }
 
 /// A highlight of a page ([`Snapshot::highlights`]): a custom highlight's name (`None`: the
@@ -1552,6 +1557,7 @@ impl Renderer {
         let mut control = None;
         let mut transitions = Vec::new();
         let mut pseudo_scrolls: Vec<(blitz_dom::NodeId, u8, (f64, f64))> = Vec::new();
+        let mut video_cue_nodes: Vec<(blitz_dom::NodeId, &str)> = Vec::new();
         let (doc, bridge, clip) = match &snap.live {
             Some(live) => {
                 let stats = self.mirror(snap, live, fetcher);
@@ -1648,6 +1654,25 @@ impl Renderer {
                         m.doc.set_dom_caret(caret);
                         let target = snap.url_target.and_then(|key| m.node(key));
                         m.doc.set_url_target(target);
+                        m.doc.set_image_time_ms(snap.image_time_ms);
+                        {
+                            let mut stack = vec![m.doc.root_node().id];
+                            while let Some(id) = stack.pop() {
+                                if let Some(node) = m.doc.get_node_mut(id) {
+                                    stack.extend(node.children.iter().copied());
+                                    if let Some(el) = node.element_data_mut() {
+                                        if el.vtt_overlay.is_some() {
+                                            el.vtt_overlay = None;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        for (key, json) in &snap.video_cues {
+                            if let Some(node_id) = m.node(*key) {
+                                video_cue_nodes.push((node_id, json.as_str()));
+                            }
+                        }
                         // The focused text control's selection.
                         control = snap
                             .control_selection
@@ -1756,6 +1781,56 @@ impl Renderer {
         for scope in &transitions {
             timings.transition_old_images += scope.frame.old.iter().filter(|item| item.rgba.is_some()).count();
             timings.transition_live_targets += scope.targets.iter().flatten().count();
+        }
+        if !video_cue_nodes.is_empty() {
+            let mut doc_css: Vec<String> = Vec::new();
+            // Include all <link rel="stylesheet"> sheets captured in snap.sheets (keyed by sheet_key)
+            // plus all <style> elements in document order.
+            for css in snap.sheets.values() {
+                if !css.is_empty() {
+                    doc_css.push(css.clone());
+                }
+            }
+            let mut stack = vec![doc.root_node().id];
+            while let Some(id) = stack.pop() {
+                let Some(node) = doc.get_node(id) else { continue };
+                for &child in node.children.iter().rev() {
+                    stack.push(child);
+                }
+                if let Some(el) = node.element_data() {
+                    if &*el.name.local == "style" {
+                        let text = node.text_content();
+                        if !text.is_empty() {
+                            doc_css.push(text);
+                        }
+                    }
+                }
+            }
+            let dpr = snap.device_scale_factor.clamp(0.1, 16.0) as f32;
+            for (node_id, json) in video_cue_nodes {
+                let (w, h) = doc
+                    .get_node(node_id)
+                    .map(|n| {
+                        let s = n.final_layout().content_box_size();
+                        (s.width.round().max(0.0) as u32, s.height.round().max(0.0) as u32)
+                    })
+                    .unwrap_or((300, 150));
+                let overlay = vtt::build_overlay(
+                    json,
+                    w,
+                    h,
+                    dpr,
+                    snap,
+                    &doc_css,
+                    self.font_ctx.clone(),
+                    fetcher,
+                    &mut self.resources,
+                    self.fetch_timeout,
+                );
+                if let Some(el) = doc.get_node_mut(node_id).and_then(|n| n.element_data_mut()) {
+                    el.vtt_overlay = overlay;
+                }
+            }
         }
         Ok((doc, clip, transitions))
     }

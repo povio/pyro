@@ -182,6 +182,7 @@ struct Provider {
     clients: Mutex<HashMap<usize, String>>,
     tx: Sender<Delivery>,
     outstanding: Arc<AtomicUsize>,
+    eager: bool,
 }
 
 impl NetProvider for Provider {
@@ -259,8 +260,9 @@ impl NetProvider for Provider {
         let tx = self.tx.clone();
         let cache = self.cache.clone();
         // pyro: a fetch the render need not wait for (`Fetcher::defers`) is not outstanding: its
-        // bytes reach the document at a later settle of it.
-        let counted = inline || !fetcher.defers(&url, &options);
+        // bytes reach the document at a later settle of it. One-shot overlay documents (`eager`)
+        // always wait for every sub-resource since they will not settle again.
+        let counted = self.eager || inline || !fetcher.defers(&url, &options);
         if !counted {
             self.outstanding.fetch_sub(1, Ordering::AcqRel);
         }
@@ -316,6 +318,14 @@ pub(crate) struct Bridge {
 
 impl Bridge {
     pub(crate) fn new(snap: &Snapshot, fetcher: Arc<dyn Fetcher>, cache: Cache) -> Bridge {
+        Self::new_inner(snap, fetcher, cache, false)
+    }
+
+    pub(crate) fn new_eager(snap: &Snapshot, fetcher: Arc<dyn Fetcher>, cache: Cache) -> Bridge {
+        Self::new_inner(snap, fetcher, cache, true)
+    }
+
+    fn new_inner(snap: &Snapshot, fetcher: Arc<dyn Fetcher>, cache: Cache, eager: bool) -> Bridge {
         let (tx, rx) = channel();
         let outstanding = Arc::new(AtomicUsize::new(0));
         let provider = Arc::new(Provider {
@@ -326,6 +336,7 @@ impl Bridge {
             clients: Mutex::default(),
             tx,
             outstanding: outstanding.clone(),
+            eager,
         });
         Bridge { provider, rx, outstanding }
     }
