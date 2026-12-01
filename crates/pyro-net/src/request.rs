@@ -281,6 +281,10 @@ pub struct RequestDefaults {
     /// For a nested navigation: the serialized origin of the page's main frame (`None`: opaque or unknown),
     /// whose persisted hints its frames may draw on.
     pub ch_top_origin: Option<String>,
+    /// The requesting document's viewport `(width, height)` in CSS pixels, for `Sec-CH-Viewport-Width`/`Height`.
+    pub ch_viewport: Option<(u32, u32)>,
+    /// Resource width hint in physical pixels (`ceil(source_size * dpr)`), for `Sec-CH-Width`/`Width`.
+    pub ch_width: Option<u32>,
 }
 
 #[derive(Clone, Debug)]

@@ -108,6 +108,7 @@ pub(crate) struct Shape {
     module: Option<ModuleType>,
     /// The `Accept-Signature` the request sends (SRI signatures): another one is another request.
     accept_signature: Option<String>,
+    ch_width: Option<u32>,
 }
 
 impl Shape {
@@ -143,6 +144,7 @@ impl Shape {
             policy: chain.policy,
             module: request.module,
             accept_signature: request.accept_signature.clone(),
+            ch_width: request.ch_width,
         })
     }
 }
@@ -242,6 +244,7 @@ impl Requester {
             module,
             part: None,
             accept_signature: None,
+            ch_width: None,
             integrity: None,
         }
     }

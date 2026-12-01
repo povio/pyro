@@ -182,6 +182,7 @@ fn subresource_request_with(
         module: None,
         part: None,
         accept_signature: None,
+            ch_width: None,
         integrity: options.integrity.clone(),
     }
 }

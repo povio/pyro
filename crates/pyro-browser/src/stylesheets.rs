@@ -316,6 +316,7 @@ impl Browser {
             module: None,
             part: None,
             accept_signature: None,
+            ch_width: None,
             integrity: req_integrity,
         };
         // CSP `style-src-elem`, with the link's nonce.
@@ -708,6 +709,7 @@ impl Browser {
             module: None,
             part: None,
             accept_signature: None,
+            ch_width: None,
             integrity: import.integrity.clone(),
         };
         *layout_key.borrow_mut() = Some(crate::layout_key_of(&frame, &request, import.integrity.as_deref()));

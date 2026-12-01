@@ -907,7 +907,7 @@ impl Browser {
                     header_csp: None,
                     allow_csp_from: None,
                     refresh: None,
-                    content_language: None,
+                    content_language: None, content_dpr: None,
                     last_modified: None,
                     reporting_endpoints: None, permissions_policy: None,
                     connection_allowlist: None,
@@ -937,6 +937,14 @@ impl Browser {
             return;
         };
         let frame = self.doc(page).expect("page").main_frame.clone();
+        let ch_width = {
+            let vp = bindings.viewport();
+            bindings
+                .dom
+                .borrow()
+                .image_source_size(node, &vp, auto_width)
+                .map(|w| (w * vp.device_scale_factor).ceil().max(0.0) as u32)
+        };
         let request = FetchRequest {
             csp,
             required_csp: None,
@@ -962,6 +970,7 @@ impl Browser {
             module: None,
             part: None,
             accept_signature: None,
+            ch_width,
             integrity: None,
         };
         let key = Shape::of(self, &request);
@@ -995,7 +1004,7 @@ impl Browser {
         let src = image.src.clone();
         let request_url = image.url.clone();
         let cors_state = image.request_state.0;
-        let density = image.density;
+        let density = result.as_ref().ok().and_then(|r| r.content_dpr).unwrap_or(image.density);
         // A CORS request (`crossorigin`): its response passed the CORS check, so its pixels may
         // be read back, which is what the attribute is for (the bytes are kept for a canvas
         // the script makes later).
@@ -1612,6 +1621,7 @@ impl Browser {
             module: None,
             part: None,
             accept_signature: None,
+            ch_width: None,
             integrity: None,
         };
         if let Some(cancel) = self.fetch_document_resource(page, &resource_loader, request, Box::new(|_, _| {})) {
@@ -1701,7 +1711,7 @@ impl Browser {
         if url.starts_with("blob:") || about {
             let ok = about || bindings.blob_url(&url).is_some();
             self.scheduler().post(TaskSource::Networking, move |b| {
-                finish(b, if ok { Ok(Resource { url: String::new(), status: 200, mime: String::new(), charset: None, body: Default::default(), immutable_local: false, content_disposition: None, header_csp: None, allow_csp_from: None, refresh: None, content_language: None, last_modified: None, reporting_endpoints: None, permissions_policy: None, dictionary_links: Vec::new(), speculation_rules: Vec::new(), no_vary_search: None, referrer_policy: None, sent_referrer: None, origin_agent_cluster: false, force_load_at_top: false, js_profiling: false, isolation_policy: 0, ephemeral_jar: false, embedder_policy: pyro_net::EmbedderPolicy::UnsafeNone, embedder_reporting: Default::default(), coop: Vec::new(), timing: None, partial: None, nosniff: false, opaque: false, cors_same_origin: false, connection_allowlist: None, link_fetches: Vec::new(), integrity_headers: None, integrity_policy: None, x_frame_options: None, allow_connection_allowlist_from: None }) } else { Err("revoked or unknown blob URL".into()) })
+                finish(b, if ok { Ok(Resource { url: String::new(), status: 200, mime: String::new(), charset: None, body: Default::default(), immutable_local: false, content_disposition: None, header_csp: None, allow_csp_from: None, refresh: None, content_language: None, content_dpr: None, last_modified: None, reporting_endpoints: None, permissions_policy: None, dictionary_links: Vec::new(), speculation_rules: Vec::new(), no_vary_search: None, referrer_policy: None, sent_referrer: None, origin_agent_cluster: false, force_load_at_top: false, js_profiling: false, isolation_policy: 0, ephemeral_jar: false, embedder_policy: pyro_net::EmbedderPolicy::UnsafeNone, embedder_reporting: Default::default(), coop: Vec::new(), timing: None, partial: None, nosniff: false, opaque: false, cors_same_origin: false, connection_allowlist: None, link_fetches: Vec::new(), integrity_headers: None, integrity_policy: None, x_frame_options: None, allow_connection_allowlist_from: None }) } else { Err("revoked or unknown blob URL".into()) })
             });
             return;
         }
@@ -1739,6 +1749,7 @@ impl Browser {
             module: None,
             part: None,
             accept_signature: None,
+            ch_width: None,
             integrity: None,
         };
         *key.borrow_mut() = Some(crate::layout_key_of(&frame, &request, None));

@@ -204,6 +204,8 @@ pub struct FetchRequest {
     /// The `Accept-Signature` value of a request with Ed25519 integrity metadata (Signature-based
     /// SRI, `pyro_webapi::signature_sri::accept_signature_for`), which the network loader sends.
     pub accept_signature: Option<String>,
+    /// Resource width hint in physical pixels (`ceil(source_size * dpr)`), for `Sec-CH-Width`/`Width`.
+    pub ch_width: Option<u32>,
     /// The request's raw `integrity` attribute / import-map integrity metadata (`Request.integrity`),
     /// forwarded to `pyro_net::Request::integrity` (visible to service worker `FetchEvent.request`).
     pub integrity: Option<String>,
@@ -297,6 +299,8 @@ pub struct Resource {
     /// A document's `Content-Language` response header, if any (its
     /// language when no element or pragma gives one).
     pub content_language: Option<String>,
+    /// An image response's `Content-DPR` header value (positive finite number, last value wins).
+    pub content_dpr: Option<f64>,
     /// A document's `Last-Modified` response header as Unix milliseconds, if valid
     /// (`document.lastModified`).
     pub last_modified: Option<f64>,
@@ -632,6 +636,9 @@ impl ResourceLoader for NetLoader {
                     // Its `<meta http-equiv="Accept-CH">` / `"Delegate-CH"` hints, for this request.
                     req.defaults.ch_meta = d.client_hints_meta();
                     req.defaults.ch_delegation = pyro_webapi::permissions_policy::client_hint_delegation(d);
+                    let vp = d.device_viewport();
+                    req.defaults.ch_viewport = Some((vp.width, vp.height));
+                    req.defaults.ch_width = request.ch_width;
                 }
                 // A credentialless document's requests (and its frames' navigations) use the
                 // cookie jar of its anonymous partition, never the normal one. Taken from the frame
@@ -929,7 +936,7 @@ impl ResourceLoader for NetLoader {
                 header_csp: None,
                 allow_csp_from: None,
                 refresh: None,
-                content_language: None,
+                content_language: None, content_dpr: None,
                 last_modified: None,
                 reporting_endpoints: None, permissions_policy: None,
                 connection_allowlist: None,
@@ -1087,6 +1094,17 @@ impl ResourceLoader for NetLoader {
                     content_language: document
                         .then(|| h.headers.get(http::header::CONTENT_LANGUAGE)?.to_str().ok().map(str::to_owned))
                         .flatten(),
+                    content_dpr: h
+                        .headers
+                        .get_all("content-dpr")
+                        .iter()
+                        .filter_map(|v| v.to_str().ok())
+                        .flat_map(|v| v.split(','))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .last()
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .filter(|v| v.is_finite() && *v > 0.0),
                     last_modified: document
                         .then(|| h.headers.get(http::header::LAST_MODIFIED)?.to_str().ok())
                         .flatten()
@@ -1257,7 +1275,7 @@ impl ResourceLoader for NetLoader {
                         header_csp: None,
                         allow_csp_from: None,
                         refresh: None,
-                        content_language: None,
+                        content_language: None, content_dpr: None,
                         last_modified: None,
                         reporting_endpoints: None, permissions_policy: None,
                         connection_allowlist: None,
@@ -1354,7 +1372,7 @@ impl ResourceLoader for NetLoader {
                     header_csp: None,
                     allow_csp_from: None,
                     refresh: None,
-                    content_language: None,
+                    content_language: None, content_dpr: None,
                     last_modified: None,
                     reporting_endpoints: None, permissions_policy: None,
                     connection_allowlist: None,
@@ -2545,7 +2563,7 @@ impl ResourceLoader for StaticLoader {
                         header_csp: csp.clone(),
                         allow_csp_from: allow_csp_from.clone(),
                         refresh: None,
-                        content_language: None,
+                        content_language: None, content_dpr: None,
                         last_modified: None,
                         reporting_endpoints: None, permissions_policy: None,
                         connection_allowlist: None,
@@ -3562,6 +3580,7 @@ impl Browser {
             module: None,
             part: None,
             accept_signature: None,
+            ch_width: None,
             integrity: None,
         };
         let pending_id = loader_id.clone();
@@ -4083,7 +4102,7 @@ impl Browser {
             header_csp: None,
             allow_csp_from: None,
             refresh: None,
-            content_language: None,
+            content_language: None, content_dpr: None,
             last_modified: None,
             reporting_endpoints: None, permissions_policy: None,
             connection_allowlist: None,
@@ -5524,6 +5543,7 @@ impl Browser {
             module,
             part: None,
             accept_signature: integrity.as_deref().and_then(pyro_webapi::signature_sri::accept_signature_for),
+            ch_width: None,
             integrity: integrity.clone(),
         };
         let cancel = self.fetch_document_resource(
@@ -6139,6 +6159,7 @@ impl Browser {
                     module: None,
                     part: None,
                     accept_signature: None,
+            ch_width: None,
             integrity: None,
                 };
                 loader.fetch(
@@ -7549,7 +7570,7 @@ mod disposition_tests {
             header_csp: None,
             allow_csp_from: None,
             refresh: None,
-            content_language: None,
+            content_language: None, content_dpr: None,
             last_modified: None,
             reporting_endpoints: None, permissions_policy: None,
             connection_allowlist: None,

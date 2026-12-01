@@ -322,11 +322,22 @@ fn grant(s: &Scope<'_>, page: &Rc<PageDom>) -> JsResult<()> {
         match permission(page) {
             PermissionSetting::Granted => {}
             PermissionSetting::Denied => return not_allowed("The storage-access permission was denied."),
-            // No prompt can be shown here: asking would be dismissed, as the denial it is.
-            PermissionSetting::Prompt if !page.has_transient_activation() => {
-                return not_allowed("requestStorageAccess() needs a user gesture or a granted storage-access permission.");
+            PermissionSetting::Prompt => {
+                // FedCM / Storage Access API autogrant: if the embedded origin is a connected FedCM IdP
+                // for the top-level RP origin and the frame has `identity-credentials-get` permission policy,
+                // grant storage access without requiring a user gesture or changing the permission state.
+                let fedcm_ok = crate::permissions_policy::check_feature(s, page, "identity-credentials-get")
+                    && match (page.hooks().and_then(|h| h.top_level_origin()), crate::storage::document_origin(page)) {
+                        (Some(top), Some(own)) => page.context_services().fedcm.borrow().approved(&top, &own, None),
+                        _ => false,
+                    };
+                if !fedcm_ok {
+                    if !page.has_transient_activation() {
+                        return not_allowed("requestStorageAccess() needs a user gesture or a granted storage-access permission.");
+                    }
+                    return not_allowed("The storage-access permission prompt cannot be answered.");
+                }
             }
-            PermissionSetting::Prompt => return not_allowed("The storage-access permission prompt cannot be answered."),
         }
     }
     page.set_storage_access_granted(true);

@@ -38,6 +38,8 @@ const KNOWN: &[&str] = &[
     "viewport-width",
     "sec-ch-viewport-width",
     "sec-ch-viewport-height",
+    "width",
+    "sec-ch-width",
     "rtt",
     "downlink",
     "ect",
@@ -86,12 +88,24 @@ pub(crate) fn low_entropy() -> [(HeaderName, HeaderValue); 3] {
 
 /// The value of one hint of [`KNOWN`]; `ua` is false when the agent is overridden (its own
 /// identity is not the one these values describe: the UA hints are left out).
-fn value(name: &str, ua: bool) -> Option<HeaderValue> {
+fn value(name: &str, ua: bool, viewport: Option<(u32, u32)>, width_hint: Option<u32>) -> Option<HeaderValue> {
+    match name {
+        "viewport-width" | "sec-ch-viewport-width" => {
+            let w = viewport.map_or(800, |(w, _)| w);
+            return HeaderValue::from_str(&w.to_string()).ok();
+        }
+        "sec-ch-viewport-height" => {
+            let h = viewport.map_or(600, |(_, h)| h);
+            return HeaderValue::from_str(&h.to_string()).ok();
+        }
+        "width" | "sec-ch-width" => {
+            return width_hint.and_then(|w| HeaderValue::from_str(&w.to_string()).ok());
+        }
+        _ => {}
+    }
     let v = match name {
         "device-memory" | "sec-ch-device-memory" => "8",
         "dpr" | "sec-ch-dpr" => "1",
-        "viewport-width" | "sec-ch-viewport-width" => "800",
-        "sec-ch-viewport-height" => "600",
         "rtt" => "50",
         "downlink" => "10",
         "ect" => "4g",
@@ -262,7 +276,7 @@ impl Store {
                 && !before.contains(name)
                 && !(ua && matches!(name, "sec-ch-ua" | "sec-ch-ua-mobile" | "sec-ch-ua-platform"))
                 && !denied.iter().any(|f| *f == policy_feature(name))
-                && value(name, ua).is_some()
+                && value(name, ua, None, None).is_some()
         })
     }
 
@@ -274,6 +288,8 @@ impl Store {
         url: &Url,
         delegation: &HintDelegation,
         ua: bool,
+        viewport: Option<(u32, u32)>,
+        width_hint: Option<u32>,
         h: &mut HeaderMap,
     ) {
         let target = url.origin().ascii_serialization();
@@ -283,7 +299,7 @@ impl Store {
         let Some(hints) = self.by_origin.get(&delegation.top_origin) else { return };
         for &name in hints {
             if delegation.allows(&policy_feature(name), &target) {
-                if let Some(v) = value(name, ua) {
+                if let Some(v) = value(name, ua, viewport, width_hint) {
                     h.entry(HeaderName::from_static(name)).or_insert(v);
                 }
             }
@@ -292,18 +308,26 @@ impl Store {
 
     /// Adds the hints `url`'s origin asked for to `h` (a header the request has keeps its value).
     pub(crate) fn add_to(&self, url: &Url, ua: bool, h: &mut HeaderMap) {
-        self.add_to_unless(url, ua, &[], h)
+        self.add_to_unless(url, ua, &[], None, None, h)
     }
 
     /// [`Store::add_to`] without the hints whose Permissions Policy feature (`ch-device-memory` for
     /// `sec-ch-device-memory` and `device-memory`) is in `denied`.
-    pub(crate) fn add_to_unless(&self, url: &Url, ua: bool, denied: &[String], h: &mut HeaderMap) {
+    pub(crate) fn add_to_unless(
+        &self,
+        url: &Url,
+        ua: bool,
+        denied: &[String],
+        viewport: Option<(u32, u32)>,
+        width_hint: Option<u32>,
+        h: &mut HeaderMap,
+    ) {
         let Some(hints) = self.by_origin.get(&url.origin().ascii_serialization()) else { return };
         for &name in hints {
             if denied.iter().any(|f| *f == policy_feature(name)) {
                 continue;
             }
-            if let Some(v) = value(name, ua) {
+            if let Some(v) = value(name, ua, viewport, width_hint) {
                 h.entry(HeaderName::from_static(name)).or_insert(v);
             }
         }
@@ -370,6 +394,8 @@ impl ClientHintsMeta {
         frame: bool,
         ua: bool,
         denied: &[String],
+        viewport: Option<(u32, u32)>,
+        width_hint: Option<u32>,
         h: &mut HeaderMap,
     ) {
         let target = url.origin().ascii_serialization();
@@ -378,7 +404,7 @@ impl ClientHintsMeta {
             if denied.iter().any(|f| *f == policy_feature(name)) {
                 return;
             }
-            if let Some(v) = value(name, ua) {
+            if let Some(v) = value(name, ua, viewport, width_hint) {
                 h.entry(HeaderName::from_static(name)).or_insert(v);
             }
         };
@@ -473,19 +499,19 @@ mod tests {
         // Same-origin subresource: the Accept-CH ones and the delegated-to-self ones.
         let mut h = HeaderMap::new();
         let a = Url::parse("https://a.test/x.js").unwrap();
-        meta.add_to(&a, Some("https://a.test"), true, false, true, &[], &mut h);
+        meta.add_to(&a, Some("https://a.test"), true, false, true, &[], None, None, &mut h);
         assert_eq!(h.get("sec-ch-dpr").unwrap().to_str().unwrap(), "1");
         assert!(h.contains_key("rtt") && h.contains_key("downlink") && h.contains_key("sec-ch-viewport-width"));
         // A same-origin frame navigation gets only what is delegated (the Accept-CH meta skips frames).
         let mut h = HeaderMap::new();
-        meta.add_to(&a, Some("https://a.test"), true, true, true, &[], &mut h);
+        meta.add_to(&a, Some("https://a.test"), true, true, true, &[], None, None, &mut h);
         assert!(!h.contains_key("sec-ch-dpr") && h.contains_key("downlink"));
         // Another origin: only the hints delegated to it; a refused feature drops one.
         let b = Url::parse("https://b.test/y").unwrap();
         let mut h = HeaderMap::new();
-        meta.add_to(&b, Some("https://a.test"), false, false, true, &["ch-viewport-width".to_owned()], &mut h);
+        meta.add_to(&b, Some("https://a.test"), false, false, true, &["ch-viewport-width".to_owned()], None, None, &mut h);
         assert!(h.is_empty());
-        meta.add_to(&b, Some("https://a.test"), false, false, true, &[], &mut h);
+        meta.add_to(&b, Some("https://a.test"), false, false, true, &[], None, None, &mut h);
         assert!(h.contains_key("sec-ch-viewport-width") && !h.contains_key("downlink") && !h.contains_key("sec-ch-dpr"));
     }
 
@@ -503,14 +529,14 @@ mod tests {
         };
         let b = Url::parse("https://b.test/y").unwrap();
         let mut h = HeaderMap::new();
-        store.add_delegated(&b, &delegation, true, &mut h);
+        store.add_delegated(&b, &delegation, true, None, None, &mut h);
         assert!(h.contains_key("sec-ch-device-memory") && !h.contains_key("sec-ch-dpr"));
         let mut h = HeaderMap::new();
-        store.add_delegated(&Url::parse("https://c.test/").unwrap(), &delegation, true, &mut h);
+        store.add_delegated(&Url::parse("https://c.test/").unwrap(), &delegation, true, None, None, &mut h);
         assert!(h.contains_key("sec-ch-dpr"));
         // The top origin itself is the Accept-CH path's, not delegation's.
         let mut h = HeaderMap::new();
-        store.add_delegated(&top, &delegation, true, &mut h);
+        store.add_delegated(&top, &delegation, true, None, None, &mut h);
         assert!(h.is_empty());
     }
 

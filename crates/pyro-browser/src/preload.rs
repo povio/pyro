@@ -821,6 +821,7 @@ impl Browser {
             module: module_type,
             part: None,
             accept_signature: None,
+            ch_width: None,
             integrity: req_integrity,
         };
         // CSP for the preload's destination, with the link's nonce.
@@ -1117,6 +1118,7 @@ impl Browser {
                 module: None,
                 part: None,
                 accept_signature: None,
+            ch_width: None,
                 integrity: link.integrity.clone(),
             };
             if let Some(list) = &eh_csp {
@@ -1285,6 +1287,7 @@ fn dictionary_request(
         module: None,
         part: None,
         accept_signature: None,
+            ch_width: None,
         integrity: None,
     }
 }
@@ -1456,6 +1459,7 @@ impl Browser {
             module: None,
             part: None,
             accept_signature: None,
+            ch_width: None,
             integrity: None,
         };
         let finish = if let Some(nonce) = nonce.filter(|n| !n.is_empty()) {
@@ -1725,6 +1729,7 @@ impl Browser {
             module: None,
             part: None,
             accept_signature: None,
+            ch_width: None,
             integrity: None,
         };
         // CSP: default-src or any fetch directive (`RequestDest::Prefetch`), with the link's
