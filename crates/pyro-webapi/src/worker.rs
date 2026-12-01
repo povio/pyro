@@ -270,6 +270,8 @@ pub(crate) enum Early {
     Inspect(InspectTask),
     /// A document connects to a shared worker (its port in the message).
     Connect(WireMessage, crate::worker_scope::ConnectCheck),
+    /// An `RTCRtpScriptTransform` attaches to this dedicated worker.
+    RtcTransform(WireMessage),
 }
 
 /// Runs on the worker's thread between its tasks.
@@ -385,6 +387,7 @@ impl WorkerInner {
                         Early::Message(message, user_activation) => state.receive(message, user_activation),
                         Early::Inspect(task) => state.inspect(task),
                         Early::Connect(message, check) => state.connect(message, check),
+                        Early::RtcTransform(message) => state.receive_rtc_transform(message),
                     });
                 }
                 *self.state.borrow_mut() = State::Running(handle);
@@ -844,6 +847,36 @@ impl JsClass for Worker {
 /// The worker has taken a message off its queue.
 pub(crate) fn message_taken(shared: &Shared, size: usize) {
     shared.down_bytes.fetch_sub(size, Ordering::AcqRel);
+}
+
+/// Queue an `rtctransform` event payload on a `Worker` instance without firing `onmessage`.
+pub(crate) fn post_rtc_transform<'s>(
+    s: &Scope<'s>,
+    worker_val: pyro_js::Value<'s>,
+    msg_val: pyro_js::Value<'s>,
+    transfer_val: pyro_js::Value<'s>,
+) -> JsResult<()> {
+    let d = s
+        .unwrap::<Worker>(worker_val)
+        .ok_or_else(|| JsError::type_error("Failed to construct 'RTCRtpScriptTransform': parameter 1 is not of type 'Worker'."))?;
+    let message = encode_message(s, msg_val, transfer_val)?;
+    let size = message.size();
+    let shared = &d.0.shared;
+    match &mut *d.0.state.borrow_mut() {
+        State::Held(start) => {
+            shared.down_bytes.fetch_add(size, Ordering::AcqRel);
+            start.early.push(Early::RtcTransform(message));
+        }
+        State::Running(handle) => {
+            if shared.down_bytes.load(Ordering::Acquire).saturating_add(size) > MAX_QUEUED_BYTES {
+                return Err(JsError::dom("DataCloneError", "The worker's message queue is full"));
+            }
+            shared.down_bytes.fetch_add(size, Ordering::AcqRel);
+            let _ = handle.post(move |state| state.receive_rtc_transform(message));
+        }
+        State::Failed | State::Closed => {}
+    }
+    Ok(())
 }
 
 pub(crate) fn register(engine: &pyro_js::Engine) {

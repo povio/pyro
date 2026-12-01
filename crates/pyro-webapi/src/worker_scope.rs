@@ -514,6 +514,7 @@ impl GraphPhase {
 enum Held {
     Message(WireMessage, Option<(bool, bool)>),
     Connect(WireMessage, ConnectCheck),
+    RtcTransform(WireMessage),
 }
 
 impl LoopState for WorkerLoop {
@@ -528,6 +529,7 @@ impl LoopState for WorkerLoop {
                 match held {
                     Held::Message(message, user_activation) => self.receive(message, user_activation),
                     Held::Connect(message, check) => self.connect(message, check),
+                    Held::RtcTransform(message) => self.receive_rtc_transform(message),
                 }
                 self.engine.drain_finalized();
                 self.page.after_task();
@@ -549,6 +551,26 @@ impl WorkerLoop {
         let Ok(s) = self.realm.scope() else { return };
         let Some(target) = self.page.window_target() else { return };
         fire_message(&s, &self.page, target, &message, user_activation);
+    }
+
+    /// An `RTCRtpScriptTransform` attached to this worker: decode `{ port, options }`
+    /// and dispatch `RTCTransformEvent('rtctransform', { transformer })` on `self`.
+    pub(crate) fn receive_rtc_transform(&mut self, message: WireMessage) {
+        if self.starting.get() {
+            return self.held.push(Held::RtcTransform(message));
+        }
+        message_taken(&self.shared, message.size());
+        if self.shared.closing.load(Ordering::Acquire) {
+            return;
+        }
+        let Ok(s) = self.realm.scope() else { return };
+        let Ok(decoded) = crate::structured_clone::decode_message(&s, &message) else { return };
+        let global = s.global();
+        if let Ok(dispatch) = global.get_atom("__pyroDispatchRtcTransform") {
+            if let Some(func) = dispatch.as_object() {
+                let _ = func.call(Some(global), &[decoded]);
+            }
+        }
     }
 
     /// A document connected to this shared worker: `connect` at the global,
@@ -2244,6 +2266,11 @@ impl JsClass for DedicatedWorkerGlobalScope {
             |s, g| crate::target::event_handler(s, &g.target, "messageerror"),
             |s, g, value| crate::target::set_event_handler(s, &g.target, "messageerror", value),
         );
+        def.accessor(
+            "onrtctransform",
+            |s, g| crate::target::event_handler(s, &g.target, "rtctransform"),
+            |s, g, value| crate::target::set_event_handler(s, &g.target, "rtctransform", value),
+        );
         def.global_value_accessor(
             "ServiceWorkerRegistration",
             |s, g| crate::navigator_extras::global(s, &g.target.page, "ServiceWorkerRegistration"),
@@ -2666,6 +2693,136 @@ fn install(s: &Scope<'_>, page: &Rc<PageDom>, global: &str) -> JsResult<()> {
                for (const name of Object.keys(methods)) {
                  Object.defineProperty(g, name, { value: methods[name], writable: true, enumerable: true, configurable: true });
                }
+               const efMap = new WeakMap();
+               const efTok = Symbol('rtcEncodedFrame');
+               class RTCEncodedVideoFrame {
+                 constructor(orig, opts = {}) {
+                   if (orig === efTok) {
+                     efMap.set(this, { kind: 'video', type: opts.type || 'key', data: opts.data || new ArrayBuffer(0), meta: opts.meta || {}, written: false });
+                     return;
+                   }
+                   const fi = efMap.get(orig);
+                   if (!fi || fi.kind !== 'video') throw new TypeError(\"Failed to construct 'RTCEncodedVideoFrame': parameter 1 is not of type 'RTCEncodedVideoFrame'.\");
+                   const meta = Object.assign({}, fi.meta, (opts && opts.metadata) || {});
+                   efMap.set(this, { kind: 'video', type: fi.type, data: fi.data.slice(0), meta, written: false });
+                 }
+                 get type() { const fi = efMap.get(this); if (!fi) throw new TypeError('Illegal invocation'); return fi.type; }
+                 get timestamp() { const fi = efMap.get(this); if (!fi) throw new TypeError('Illegal invocation'); return fi.meta.rtpTimestamp || 0; }
+                 get data() { const fi = efMap.get(this); if (!fi) throw new TypeError('Illegal invocation'); return fi.data; }
+                 set data(v) { const fi = efMap.get(this); if (!fi) throw new TypeError('Illegal invocation'); if (!(v instanceof ArrayBuffer)) throw new TypeError('data must be an ArrayBuffer.'); fi.data = v; }
+                 getMetadata() { const fi = efMap.get(this); if (!fi) throw new TypeError('Illegal invocation'); return Object.assign({}, fi.meta); }
+               }
+               Object.defineProperty(RTCEncodedVideoFrame.prototype, Symbol.toStringTag, { value: 'RTCEncodedVideoFrame', configurable: true });
+               Object.defineProperty(RTCEncodedVideoFrame, '__fromWire', { value: (type, data, meta) => new RTCEncodedVideoFrame(efTok, { type, data, meta }) });
+               class RTCEncodedAudioFrame {
+                 constructor(orig, opts = {}) {
+                   if (orig === efTok) {
+                     efMap.set(this, { kind: 'audio', data: opts.data || new ArrayBuffer(0), meta: opts.meta || {}, written: false });
+                     return;
+                   }
+                   const fi = efMap.get(orig);
+                   if (!fi || fi.kind !== 'audio') throw new TypeError(\"Failed to construct 'RTCEncodedAudioFrame': parameter 1 is not of type 'RTCEncodedAudioFrame'.\");
+                   const meta = Object.assign({}, fi.meta, (opts && opts.metadata) || {});
+                   efMap.set(this, { kind: 'audio', data: fi.data.slice(0), meta, written: false });
+                 }
+                 get timestamp() { const fi = efMap.get(this); if (!fi) throw new TypeError('Illegal invocation'); return fi.meta.rtpTimestamp || 0; }
+                 get data() { const fi = efMap.get(this); if (!fi) throw new TypeError('Illegal invocation'); return fi.data; }
+                 set data(v) { const fi = efMap.get(this); if (!fi) throw new TypeError('Illegal invocation'); if (!(v instanceof ArrayBuffer)) throw new TypeError('data must be an ArrayBuffer.'); fi.data = v; }
+                 getMetadata() { const fi = efMap.get(this); if (!fi) throw new TypeError('Illegal invocation'); return Object.assign({}, fi.meta); }
+               }
+               Object.defineProperty(RTCEncodedAudioFrame.prototype, Symbol.toStringTag, { value: 'RTCEncodedAudioFrame', configurable: true });
+               Object.defineProperty(RTCEncodedAudioFrame, '__fromWire', { value: (data, meta) => new RTCEncodedAudioFrame(efTok, { data, meta }) });
+               class RTCRtpScriptTransformer {
+                 constructor(port, options) {
+                   this._port = port;
+                   this._options = options;
+                   this._role = null;
+                   this._kind = null;
+                   this._wasVideoReceiver = false;
+                   this._readCtrl = null;
+                   this._kfWaiters = [];
+                   this._readable = new ReadableStream({
+                     start: (ctrl) => { this._readCtrl = ctrl; },
+                   });
+                   this._writable = new WritableStream({
+                     write: (chunk) => {
+                       const fi = efMap.get(chunk);
+                       if (!fi || (this._kind && fi.kind !== this._kind)) {
+                         return Promise.reject(new TypeError('Invalid encoded frame chunk.'));
+                       }
+                       if (fi.written) {
+                         return Promise.resolve();
+                       }
+                       fi.written = true;
+                       const outFrame = fi.kind === 'video'
+                         ? new RTCEncodedVideoFrame(efTok, { type: fi.type, data: fi.data.slice(0), meta: Object.assign({}, fi.meta) })
+                         : new RTCEncodedAudioFrame(efTok, { data: fi.data.slice(0), meta: Object.assign({}, fi.meta) });
+                       fi.data = new ArrayBuffer(0);
+                       this._port.postMessage({ __kind: 'frame', frame: outFrame });
+                       return Promise.resolve();
+                     },
+                   });
+                   port.onmessage = (ev) => {
+                     const m = ev.data;
+                     if (!m || typeof m !== 'object') return;
+                     if (m.__ctl === 'attach') {
+                       this._role = m.role;
+                       this._kind = m.kind;
+                       if (m.role === 'receiver' && m.kind === 'video') this._wasVideoReceiver = true;
+                     } else if (m.__ctl === 'detach') {
+                       this._role = null;
+                     } else if (m.__ctl === 'keyframe-ack') {
+                       const w = this._kfWaiters.shift();
+                       if (w) w(m.timestamp);
+                     } else if (m.__kind === 'frame' && m.frame && this._readCtrl) {
+                       try { this._readCtrl.enqueue(m.frame); } catch (_) {}
+                     }
+                   };
+                   port.start();
+                 }
+                 get readable() { return this._readable; }
+                 get writable() { return this._writable; }
+                 get options() { return this._options; }
+                 generateKeyFrame(rid) {
+                   if (this._role !== 'sender' || this._kind !== 'video') {
+                     return Promise.reject(new DOMException('generateKeyFrame is only valid on a video sender.', 'InvalidStateError'));
+                   }
+                   return new Promise((resolve) => {
+                     this._kfWaiters.push(resolve);
+                     this._port.postMessage({ __ctl: 'keyframe', rid: rid === undefined ? null : String(rid) });
+                   });
+                 }
+                 sendKeyFrameRequest() {
+                   if (this._role === 'receiver' && this._kind === 'video') {
+                     this._port.postMessage({ __ctl: 'keyframe-request' });
+                     return Promise.resolve();
+                   }
+                   if (this._wasVideoReceiver && this._role === null) {
+                     return Promise.resolve();
+                   }
+                   return Promise.reject(new DOMException('sendKeyFrameRequest is only valid on a video receiver.', 'InvalidStateError'));
+                 }
+               }
+               Object.defineProperty(RTCRtpScriptTransformer.prototype, Symbol.toStringTag, { value: 'RTCRtpScriptTransformer', configurable: true });
+               class RTCTransformEvent extends Event {
+                 constructor(type, init = {}) {
+                   super(type, init);
+                   this._transformer = init.transformer || null;
+                 }
+                 get transformer() { return this._transformer; }
+               }
+               Object.defineProperty(RTCTransformEvent.prototype, Symbol.toStringTag, { value: 'RTCTransformEvent', configurable: true });
+               for (const [k, v] of [['RTCEncodedVideoFrame', RTCEncodedVideoFrame], ['RTCEncodedAudioFrame', RTCEncodedAudioFrame], ['RTCRtpScriptTransformer', RTCRtpScriptTransformer], ['RTCTransformEvent', RTCTransformEvent]]) {
+                 Object.defineProperty(g, k, { value: v, writable: true, enumerable: false, configurable: true });
+               }
+               Object.defineProperty(g, '__pyroDispatchRtcTransform', {
+                 value: (payload) => {
+                   if (!payload || !payload.port) return;
+                   const transformer = new RTCRtpScriptTransformer(payload.port, payload.options);
+                   g.dispatchEvent(new RTCTransformEvent('rtctransform', { transformer }));
+                 },
+                 configurable: true,
+               });
              })()",
             Some("pyro://internal/worker-scope.js"),
             1,

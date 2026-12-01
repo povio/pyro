@@ -110,6 +110,7 @@ impl SharedInner {
                         Early::Message(message, user_activation) => state.receive(message, user_activation),
                         Early::Inspect(task) => state.inspect(task),
                         Early::Connect(message, check) => state.connect(message, check),
+                        Early::RtcTransform(message) => state.receive_rtc_transform(message),
                     });
                 }
                 *self.state.borrow_mut() = State::Running(handle);

@@ -1197,6 +1197,60 @@
       S.streams = uniqueStreams(streams);
       updateNegotiationNeeded(S.P);
     }
+    get transform() {
+      const S = getSender(this, 'transform');
+      return S.transform || null;
+    }
+    set transform(v) {
+      const S = getSender(this, 'transform');
+      if (v === S.transform) return;
+      if (v !== null && !scriptTransforms.has(v)) {
+        throw new TypeErrorC("Failed to set the 'transform' property on 'RTCRtpSender': The provided value is not of type 'RTCRtpScriptTransform'.");
+      }
+      if (S.transformPort) {
+        try { S.transformPort.postMessage({ __ctl: 'detach' }); } catch (_) {}
+        S.transformPort.onmessage = null;
+        S.transformPort = null;
+      }
+      S.transform = null;
+      if (v === null) return;
+      const st = scriptTransforms.get(v);
+      if (st.attached) throw dom("Failed to set the 'transform' property on 'RTCRtpSender': transform is already in use.", 'InvalidStateError');
+      st.attached = true;
+      S.transform = v;
+      S.transformPort = st.port;
+      st.port.onmessage = (ev) => {
+        const m = ev.data;
+        if (!m || typeof m !== 'object') return;
+        if (m.__ctl === 'keyframe') {
+          S.forceKeyFrame = true;
+          try { st.port.postMessage({ __ctl: 'keyframe-ack', timestamp: MathC.floor(performance.now() * 90) >>> 0 }); } catch (_) {}
+          return;
+        }
+        if (m.__kind === 'frame' && m.frame) {
+          const fi = encodedFrames.get(m.frame);
+          if (!fi || fi.kind !== S.kind) return;
+          const isV = S.kind === 'video';
+          const copyBuf = fi.data.slice(0);
+          const Q = S.P.peer;
+          if (Q && !Q.closed) {
+            const pairs = matchRemoteReceivers(Q, S.t);
+            for (const { RT } of pairs) {
+              const meta = O.assign({}, fi.meta, { receiveTime: performance.now() });
+              const rf = isV ? new RTCEncodedVideoFrame(token, { type: fi.type, data: copyBuf.slice(0), meta })
+                : new RTCEncodedAudioFrame(token, { data: copyBuf.slice(0), meta });
+              if (RT.receiver.transformPort) {
+                try { RT.receiver.transformPort.postMessage({ __kind: 'frame', frame: rf }); } catch (_) {}
+              } else if (RT.receiver.encReadableCtrl) {
+                try { RT.receiver.encReadableCtrl.enqueue(rf); } catch (_) {}
+              }
+            }
+          }
+        }
+      };
+      st.port.start();
+      st.port.postMessage({ __ctl: 'attach', role: 'sender', kind: S.kind });
+    }
     createEncodedStreams() {
       const S = getSender(this, 'createEncodedStreams');
       if (S.encStreams) throw dom('Encoded streams already created.', 'InvalidStateError');
@@ -1249,6 +1303,7 @@
     getMetadata() { const fi = encodedFrames.get(this); if (!fi) throw invocation('getMetadata', 'RTCEncodedVideoFrame'); return O.assign({}, fi.meta); }
   }
   idl(RTCEncodedVideoFrame, 'RTCEncodedVideoFrame');
+  O.defineProperty(RTCEncodedVideoFrame, '__fromWire', { value: (type, data, meta) => new RTCEncodedVideoFrame(token, { type, data, meta }) });
   class RTCEncodedAudioFrame {
     constructor(orig, opts = {}) {
       if (orig === token) {
@@ -1266,6 +1321,22 @@
     getMetadata() { const fi = encodedFrames.get(this); if (!fi) throw invocation('getMetadata', 'RTCEncodedAudioFrame'); return O.assign({}, fi.meta); }
   }
   idl(RTCEncodedAudioFrame, 'RTCEncodedAudioFrame');
+  O.defineProperty(RTCEncodedAudioFrame, '__fromWire', { value: (data, meta) => new RTCEncodedAudioFrame(token, { data, meta }) });
+
+  const scriptTransforms = new WeakMap();
+  class RTCRtpScriptTransform {
+    constructor(worker, options = undefined, transfer = []) {
+      if (arguments.length < 1) throw new TypeErrorC("Failed to construct 'RTCRtpScriptTransform': 1 argument required.");
+      const mc = new MessageChannel();
+      const xfer = [mc.port2];
+      if (transfer !== undefined && transfer !== null) {
+        for (const t of transfer) xfer.push(t);
+      }
+      native.postRtcTransform(worker, { port: mc.port2, options }, xfer);
+      scriptTransforms.set(this, { port: mc.port1, attached: false });
+    }
+  }
+  idl(RTCRtpScriptTransform, 'RTCRtpScriptTransform');
   // The media module's own brand checks (instanceof can be fooled through Symbol.hasInstance).
   const isTrackObj = (v) => ms().isTrack(v);
   const isStreamObj = (v) => ms().isStream(v);
@@ -1409,6 +1480,42 @@
     getSynchronizationSources() {
       const R = getReceiver(this, 'getSynchronizationSources');
       return R.syncSources ? R.syncSources.map((s) => O.assign({}, s)) : [];
+    }
+    get transform() {
+      const R = getReceiver(this, 'transform');
+      return R.transform || null;
+    }
+    set transform(v) {
+      const R = getReceiver(this, 'transform');
+      if (v === R.transform) return;
+      if (v !== null && !scriptTransforms.has(v)) {
+        throw new TypeErrorC("Failed to set the 'transform' property on 'RTCRtpReceiver': The provided value is not of type 'RTCRtpScriptTransform'.");
+      }
+      if (R.transformPort) {
+        try { R.transformPort.postMessage({ __ctl: 'detach' }); } catch (_) {}
+        R.transformPort.onmessage = null;
+        R.transformPort = null;
+      }
+      R.transform = null;
+      if (v === null) return;
+      const st = scriptTransforms.get(v);
+      if (st.attached) throw dom("Failed to set the 'transform' property on 'RTCRtpReceiver': transform is already in use.", 'InvalidStateError');
+      st.attached = true;
+      R.transform = v;
+      R.transformPort = st.port;
+      st.port.onmessage = (ev) => {
+        const m = ev.data;
+        if (!m || typeof m !== 'object') return;
+        if (m.__ctl === 'keyframe-request') {
+          const Q = R.P.peer;
+          if (Q && !Q.closed) {
+            const stx = Q.transceivers.find((x) => !x.stopped && x.mid === R.t.mid);
+            if (stx) stx.sender.forceKeyFrame = true;
+          }
+        }
+      };
+      st.port.start();
+      st.port.postMessage({ __ctl: 'attach', role: 'receiver', kind: R.kind });
     }
     createEncodedStreams() {
       const R = getReceiver(this, 'createEncodedStreams');
@@ -2655,16 +2762,26 @@
               // Encoded transform / createEncodedStreams frame delivery
               const pt = T.currentCodecs && T.currentCodecs.length ? T.currentCodecs[0].pt : (T.kind === 'video' ? 96 : 111);
               const mime = T.currentCodecs && T.currentCodecs.length ? `${T.kind}/${T.currentCodecs[0].name}` : (T.kind === 'video' ? 'video/VP8' : 'audio/opus');
-              const isKey = (T.sender.encFrameSeq = (T.sender.encFrameSeq || 0) + 1) === 1;
+              const isKey = !!T.sender.forceKeyFrame || ((T.sender.encFrameSeq = (T.sender.encFrameSeq || 0) + 1) === 1);
+              T.sender.forceKeyFrame = false;
               const payload = new Uint8Array(64);
               for (let k = 0; k < 64; k++) payload[k] = (k + st.packets) & 0xff;
               const meta = T.kind === 'video'
                 ? { frameId: st.frames, dependencies: isKey ? [] : [MathC.max(0, st.frames - 1)], width: 640, height: 480, spatialIndex: 0, temporalIndex: 0, synchronizationSource: ssrc, payloadType: pt, contributingSources: [], rtpTimestamp: rtpTs, captureTime: performance.now(), mimeType: mime }
                 : { synchronizationSource: ssrc, payloadType: pt, contributingSources: [], sequenceNumber: (RT.receiver.inStats.seq = ((RT.receiver.inStats.seq || 0) + 1) & 0xffff), rtpTimestamp: rtpTs, captureTime: performance.now(), audioLevel: 0.05, mimeType: mime };
-              if (T.sender.encReadableCtrl) {
+              if (T.sender.transformPort) {
+                const sf = T.kind === 'video' ? new RTCEncodedVideoFrame(token, { type: isKey ? 'key' : 'delta', data: payload.buffer.slice(0), meta })
+                  : new RTCEncodedAudioFrame(token, { data: payload.buffer.slice(0), meta });
+                try { T.sender.transformPort.postMessage({ __kind: 'frame', frame: sf }); } catch (_) {}
+              } else if (T.sender.encReadableCtrl) {
                 const sf = T.kind === 'video' ? new RTCEncodedVideoFrame(token, { type: isKey ? 'key' : 'delta', data: payload.buffer.slice(0), meta })
                   : new RTCEncodedAudioFrame(token, { data: payload.buffer.slice(0), meta });
                 try { T.sender.encReadableCtrl.enqueue(sf); } catch (_) {}
+              } else if (RT.receiver.transformPort) {
+                const rMeta = O.assign({}, meta, { receiveTime: performance.now() });
+                const rf = T.kind === 'video' ? new RTCEncodedVideoFrame(token, { type: isKey ? 'key' : 'delta', data: payload.buffer.slice(0), meta: rMeta })
+                  : new RTCEncodedAudioFrame(token, { data: payload.buffer.slice(0), meta: rMeta });
+                try { RT.receiver.transformPort.postMessage({ __kind: 'frame', frame: rf }); } catch (_) {}
               } else if (RT.receiver.encReadableCtrl) {
                 const rMeta = O.assign({}, meta, { receiveTime: performance.now() });
                 const rf = T.kind === 'video' ? new RTCEncodedVideoFrame(token, { type: isKey ? 'key' : 'delta', data: payload.buffer.slice(0), meta: rMeta })
@@ -4083,6 +4200,6 @@
     RTCPeerConnection, RTCSessionDescription, RTCIceCandidate, RTCRtpSender, RTCRtpReceiver, RTCRtpTransceiver, RTCDtlsTransport,
     RTCIceTransport, RTCSctpTransport, RTCDataChannel, RTCDataChannelEvent, RTCTrackEvent, RTCPeerConnectionIceEvent,
     RTCPeerConnectionIceErrorEvent, RTCError, RTCErrorEvent, RTCCertificate, RTCDTMFSender, RTCDTMFToneChangeEvent, MediaStreamEvent, RTCStatsReport,
-    RTCEncodedVideoFrame, RTCEncodedAudioFrame,
+    RTCEncodedVideoFrame, RTCEncodedAudioFrame, RTCRtpScriptTransform,
   };
 });
