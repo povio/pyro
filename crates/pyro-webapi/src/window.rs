@@ -245,7 +245,16 @@ where
             );
         )+};
     }
-    extras_interface!("Keyboard", "KeyboardLayoutMap", "VirtualKeyboard", "Permissions", "PermissionStatus");
+    extras_interface!(
+        "Keyboard",
+        "KeyboardLayoutMap",
+        "VirtualKeyboard",
+        "Permissions",
+        "PermissionStatus",
+        "Ink",
+        "DelegatedInkTrailPresenter",
+        "EyeDropper"
+    );
     // Geolocation interfaces: data properties once read. GeolocationPosition and GeolocationCoordinates are
     // [SecureContext]; the other two are exposed everywhere.
     macro_rules! geolocation_global {
@@ -710,11 +719,13 @@ impl JsClass for Navigator {
         def.getter("onLine", |s, p| Ok(s.boolean(!p.net.borrow().as_ref().is_some_and(|n| n.settings().offline))));
         def.getter("cookieEnabled", |s, _p| Ok(s.boolean(true)));
         def.getter("hardwareConcurrency", |s, _p| Ok(s.number(4.0)));
+        def.getter("cpuPerformance", |s, _p| Ok(s.number(4.0)));
         def.getter("maxTouchPoints", |s, p| Ok(s.number(p.max_touch_points() as f64)));
         def.getter("userAgentData", |s, p| crate::navigator_extras::member(s, p, "userAgentData"));
         def.getter("geolocation", |s, p| crate::navigator_extras::member(s, p, "geolocation"));
         def.getter("permissions", |s, p| crate::navigator_extras::member(s, p, "permissions"));
         def.getter("clipboard", |s, p| crate::navigator_extras::member(s, p, "clipboard"));
+        def.getter("ink", |s, p| crate::navigator_extras::member(s, p, "ink"));
         // [SecureContext, SameObject]: removed from an insecure window's Navigator (secure_context.rs).
         def.getter("keyboard", |s, p| crate::navigator_extras::member(s, p, "keyboard"));
         def.getter("virtualKeyboard", |s, p| crate::navigator_extras::member(s, p, "virtualKeyboard"));
@@ -754,6 +765,8 @@ impl JsClass for Navigator {
         def.method("javaEnabled", 0, |s, _p, _a| Ok(s.boolean(false)));
         // A promise-returning operation: a foreign receiver rejects with the TypeError instead of throwing it.
         def.promise_method("getBattery", 0, |s, p, _a| crate::battery::get_battery(s, p));
+        def.promise_method("setAppBadge", 0, |s, _p, a| set_app_badge(s, a));
+        def.promise_method("clearAppBadge", 0, |s, _p, _a| resolved_undefined(s));
         def.method("sendBeacon", 1, |s, p, a| {
             a.require(1, "Navigator.sendBeacon")?;
             let url = crate::util::dom_string(a.get(0))?;
@@ -1617,4 +1630,23 @@ fn find_text(page: &Rc<PageDom>, needle: &str, case_sensitive: bool, backwards: 
         }
     }
     false
+}
+
+/// Badging API (`navigator.setAppBadge(contents)`): validates `[EnforceRange] unsigned long long`.
+pub(crate) fn set_app_badge<'s>(s: &Scope<'s>, a: pyro_js::Args<'s>) -> JsResult<Value<'s>> {
+    if let Some(arg) = a.opt(0).filter(|v| !v.is_undefined()) {
+        let n = arg.to_number()?;
+        if !n.is_finite() || n < 0.0 || n >= 18446744073709551616.0 {
+            return Err(JsError::Type(
+                "Failed to execute 'setAppBadge' on 'Navigator': Value is outside the 'unsigned long long' value range.".into(),
+            ));
+        }
+    }
+    resolved_undefined(s)
+}
+
+pub(crate) fn resolved_undefined<'s>(s: &Scope<'s>) -> JsResult<Value<'s>> {
+    let promise = s.global().get_atom("Promise")?.as_object().ok_or_else(|| JsError::Type("Promise is not available".into()))?;
+    let resolve = promise.get_atom("resolve")?.as_object().ok_or_else(|| JsError::Type("Promise.resolve is not available".into()))?;
+    resolve.call(Some(promise), &[s.undefined()])
 }

@@ -646,7 +646,7 @@ pub(crate) fn frame_chain_secure(host: &crate::frames::FrameHost, mut key: crate
         }
         let parent = host.parent_key(key);
         if parent == key {
-            return true;
+            return false;
         }
         key = parent;
         let Some(nav) = host.nav(key) else { return false };

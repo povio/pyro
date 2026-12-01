@@ -3266,7 +3266,8 @@ pub struct PerformanceData {
 impl PerformanceData {
     pub(crate) fn new(nav: Rc<PageNav>, page: &Rc<pyro_webapi::PageDom>) -> PerformanceData {
         let now_wall = crate::clock::wall_ms();
-        let origin_wall_ms = now_wall - nav.now_ms();
+        let step = if page.is_cross_origin_isolated() { 0.0078125 } else { 0.125 };
+        let origin_wall_ms = ((now_wall - nav.now_ms()) / step).floor() * step;
         let target = pyro_webapi::EventTargetData::new(page);
         page.resource_timings().add_target(target.key);
         PerformanceData { nav, origin_wall_ms, target, user: UserTiming::default() }
@@ -3608,7 +3609,63 @@ impl JsClass for Performance {
             o.set("navigation", navigation_object(s, p)?)?;
             Ok(o.value())
         });
+        def.promise_method("measureUserAgentSpecificMemory", 0, |s, p, _a| {
+            if !p.target.page.is_cross_origin_isolated() {
+                return Err(JsError::dom(
+                    "SecurityError",
+                    "performance.measureUserAgentSpecificMemory requires cross-origin isolation.",
+                ));
+            }
+            let bytes = process_memory_bytes();
+            let result = s.object();
+            result.set_atom("bytes", s.number(bytes as f64))?;
+            let breakdown = s.array(&[])?;
+            // Entry 0: current window memory attribution.
+            let entry = s.object();
+            entry.set_atom("bytes", s.number(bytes as f64))?;
+            let types = s.array(&[s.string("JavaScript")])?;
+            entry.set_atom("types", types.value())?;
+            let attr = s.object();
+            attr.set_atom("url", s.string(&p.nav.url()))?;
+            attr.set_atom("scope", s.string("Window"))?;
+            let attrs = s.array(&[attr.value()])?;
+            entry.set_atom("attribution", attrs.value())?;
+            breakdown.set_index(0, entry.value())?;
+            // Entry 1: spec-required empty breakdown entry.
+            let empty = s.object();
+            empty.set_atom("bytes", s.number(0.0))?;
+            empty.set_atom("types", s.array(&[])?.value())?;
+            empty.set_atom("attribution", s.array(&[])?.value())?;
+            breakdown.set_index(1, empty.value())?;
+            result.set_atom("breakdown", breakdown.value())?;
+            let promise = s.global().get_atom("Promise")?.as_object().ok_or_else(|| JsError::Type("Promise is not available".into()))?;
+            let resolve = promise.get_atom("resolve")?.as_object().ok_or_else(|| JsError::Type("Promise.resolve is not available".into()))?;
+            resolve.call(Some(promise), &[result.value()])
+        });
     }
+}
+
+#[cfg(unix)]
+fn process_memory_bytes() -> u64 {
+    #[repr(C)]
+    struct Rusage {
+        _time: [i64; 4],
+        ru_maxrss: i64,
+        _rest: [i64; 13],
+    }
+    unsafe extern "C" {
+        fn getrusage(who: i32, usage: *mut Rusage) -> i32;
+    }
+    let mut usage: Rusage = unsafe { std::mem::zeroed() };
+    // SAFETY: getrusage writes into the provided Rusage struct (RUSAGE_SELF == 0).
+    unsafe { getrusage(0, &mut usage) };
+    let rss = usage.ru_maxrss.max(0) as u64;
+    if cfg!(target_os = "macos") { rss } else { rss.saturating_mul(1024) }
+}
+
+#[cfg(not(unix))]
+fn process_memory_bytes() -> u64 {
+    0
 }
 
 /// `performance.timing`: one object per realm.

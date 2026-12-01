@@ -800,7 +800,9 @@ impl Parser<'_> {
                     )?;
                 }
                 Event::Decl(value) => {
-                    if depth > 0 || self.fragment || !first || value.version().map_err(|_| "Invalid XML declaration")? != "1.0" {
+                    let ver = value.version().map_err(|_| "Invalid XML declaration")?;
+                    let valid_ver = ver.strip_prefix("1.").is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()));
+                    if depth > 0 || self.fragment || !first || !valid_ver {
                         return Err("Only XML 1.0 declarations are supported");
                     }
                     if let Some(standalone) = value.standalone() {

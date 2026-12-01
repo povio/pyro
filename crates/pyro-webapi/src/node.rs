@@ -1767,6 +1767,29 @@ impl JsClass for Element {
                 Ok(s.string(&if xml { dom.xml_inner(n.id) } else { dom.inner_html(n.id) }.js()?))
             },
             |s, n, v| {
+                let is_xml = {
+                    let dom = n.page().dom.borrow();
+                    dom.node_document(n.id).is_ok_and(|d| dom.is_xml_document(d))
+                };
+                if is_xml {
+                    if let Ok(js_str) = v.to_js_string() {
+                        let units = js_str.utf16();
+                        let mut i = 0;
+                        while i < units.len() {
+                            let u = units[i];
+                            if (0xD800..=0xDBFF).contains(&u) {
+                                if i + 1 < units.len() && (0xDC00..=0xDFFF).contains(&units[i + 1]) {
+                                    i += 2;
+                                    continue;
+                                }
+                                return Err(JsError::dom("SyntaxError", "Unpaired surrogate in XML innerHTML."));
+                            } else if (0xDC00..=0xDFFF).contains(&u) {
+                                return Err(JsError::dom("SyntaxError", "Unpaired surrogate in XML innerHTML."));
+                            }
+                            i += 1;
+                        }
+                    }
+                }
                 let (html, options) = crate::trusted_types::legacy_html(s, n.page(), v, "Element innerHTML", true, false)?;
                 crate::input::blur_before_removal(n.page(), n.id, true);
                 crate::handlers::drain_inline_before_fragment(n.page());

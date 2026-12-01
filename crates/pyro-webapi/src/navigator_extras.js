@@ -884,12 +884,103 @@
   enumerate(VirtualKeyboard);
   tag(VirtualKeyboard, 'VirtualKeyboard');
 
+  // Delegated Ink Trail API (https://wicg.github.io/ink-enhancement/)
+  const presenterData = new WeakMap();
+  class DelegatedInkTrailPresenter {
+    constructor(t, area) {
+      if (t !== token) throw illegal('DelegatedInkTrailPresenter');
+      ownTag(this, 'DelegatedInkTrailPresenter');
+      presenterData.set(this, { area: area ?? null });
+    }
+    get presentationArea() {
+      const d = presenterData.get(this);
+      if (d === undefined) throw new TypeErrorC("Failed to read the 'presentationArea' property from 'DelegatedInkTrailPresenter': Illegal invocation");
+      return d.area;
+    }
+    get expectedImprovement() {
+      if (!presenterData.has(this)) throw new TypeErrorC("Failed to read the 'expectedImprovement' property from 'DelegatedInkTrailPresenter': Illegal invocation");
+      return 0;
+    }
+    updateInkTrailStartPoint(evt, style) {
+      const d = presenterData.get(this);
+      if (d === undefined) throw illegalOp('updateInkTrailStartPoint', 'DelegatedInkTrailPresenter');
+      if (arguments.length < 2) throw new TypeErrorC("Failed to execute 'updateInkTrailStartPoint' on 'DelegatedInkTrailPresenter': 2 arguments required.");
+      if (!(evt instanceof globalThis.PointerEvent)) {
+        throw new TypeErrorC("Failed to execute 'updateInkTrailStartPoint' on 'DelegatedInkTrailPresenter': parameter 1 is not of type 'PointerEvent'.");
+      }
+      if (!evt.isTrusted) {
+        throw new DOMExceptionC("Failed to execute 'updateInkTrailStartPoint' on 'DelegatedInkTrailPresenter': PointerEvent is not trusted.", 'NotAllowedError');
+      }
+      if (style === null || typeof style !== 'object') {
+        throw new TypeErrorC("Failed to execute 'updateInkTrailStartPoint' on 'DelegatedInkTrailPresenter': parameter 2 is not of type 'InkTrailStyle'.");
+      }
+      const color = style.color === undefined ? '' : String(style.color);
+      const diameter = Number(style.diameter);
+      if (!Number.isFinite(diameter)) {
+        throw new TypeErrorC("Failed to execute 'updateInkTrailStartPoint' on 'DelegatedInkTrailPresenter': diameter is non-finite.");
+      }
+      if (diameter <= 0) {
+        throw new DOMExceptionC("Failed to execute 'updateInkTrailStartPoint' on 'DelegatedInkTrailPresenter': diameter must be greater than 0.", 'NotSupportedError');
+      }
+      if (typeof globalThis.CSS?.supports === 'function' && !globalThis.CSS.supports('color', color)) {
+        throw new TypeErrorC("Failed to execute 'updateInkTrailStartPoint' on 'DelegatedInkTrailPresenter': invalid color.");
+      }
+      if (d.area !== null && !d.area.isConnected) return;
+    }
+  }
+  enumerate(DelegatedInkTrailPresenter);
+  tag(DelegatedInkTrailPresenter, 'DelegatedInkTrailPresenter');
+
+  const inkData = new WeakMap();
+  class Ink {
+    constructor(t) {
+      if (t !== token) throw illegal('Ink');
+      ownTag(this, 'Ink');
+      inkData.set(this, true);
+    }
+    requestPresenter(param) {
+      if (!inkData.has(this)) return rejected(illegalOp('requestPresenter', 'Ink'));
+      if (param !== undefined && param !== null && typeof param !== 'object') {
+        return rejected(new TypeErrorC("Failed to execute 'requestPresenter' on 'Ink': parameter 1 is not an object."));
+      }
+      const area = param == null ? null : (param.presentationArea ?? null);
+      if (area !== null) {
+        if (!(area instanceof globalThis.Element)) {
+          return rejected(new TypeErrorC("Failed to execute 'requestPresenter' on 'Ink': presentationArea is not an Element."));
+        }
+        if (!area.isConnected) {
+          return rejected(new DOMExceptionC("Failed to execute 'requestPresenter' on 'Ink': presentationArea is not connected to the document.", 'NotAllowedError'));
+        }
+      }
+      return resolved(new DelegatedInkTrailPresenter(token, area));
+    }
+  }
+  enumerate(Ink);
+  tag(Ink, 'Ink');
+
+  // EyeDropper API (https://wicg.github.io/eyedropper-api/)
+  class EyeDropper {
+    constructor() {
+      ownTag(this, 'EyeDropper');
+    }
+    open(options = undefined) {
+      if (!(this instanceof EyeDropper)) return rejected(illegalOp('open', 'EyeDropper'));
+      if (options !== undefined && options !== null && typeof options !== 'object') {
+        return rejected(new TypeErrorC("Failed to execute 'open' on 'EyeDropper': parameter 1 is not an object."));
+      }
+      return rejected(new DOMExceptionC('EyeDropper requires user activation.', 'NotAllowedError'));
+    }
+  }
+  enumerate(EyeDropper);
+  tag(EyeDropper, 'EyeDropper');
+
   enumerate(Permissions);
   enumerate(PermissionStatus);
 
   // The navigator's [SameObject] members, made when first read.
   let keyboard = null;
   let virtualKeyboard = null;
+  let ink = null;
   return {
     geolocation: new Geolocation(token),
     Geolocation,
@@ -906,6 +997,9 @@
     get virtualKeyboard() {
       return virtualKeyboard ??= new VirtualKeyboard(token);
     },
+    get ink() {
+      return ink ??= new Ink(token);
+    },
     ClipboardItem,
     Notification,
     Clipboard,
@@ -914,5 +1008,8 @@
     Keyboard,
     KeyboardLayoutMap,
     VirtualKeyboard,
+    Ink,
+    DelegatedInkTrailPresenter,
+    EyeDropper,
   };
 })

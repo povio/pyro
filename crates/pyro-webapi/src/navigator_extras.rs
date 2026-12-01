@@ -617,7 +617,12 @@ fn make<'s>(s: &Scope<'s>) -> JsResult<pyro_js::Object<'s>> {
     })?;
     native.set_atom("clipboardGeneration", generation.value())?;
     // Reading or writing the clipboard from a document that is no longer in a frame does nothing.
-    let detached = s.function("detached", |s, _, _| Ok(s.boolean(crate::target::page_of(s)?.is_detached())))?;
+    // Capture the clipboard's own page (not the caller's realm) so cross-frame calls on a detached
+    // iframe's clipboard detect detachment (WPT clipboard-apis/detached-iframe/*).
+    let own_page = std::rc::Rc::downgrade(&crate::target::page_of(s)?);
+    let detached = s.function("detached", move |s, _, _| {
+        Ok(s.boolean(own_page.upgrade().is_none_or(|p| p.is_detached() || !p.is_fully_active())))
+    })?;
     native.set_atom("detached", detached.value())?;
     // ClipboardItems are shared by same-origin realms: an iframe's clipboard writes its parent's items.
     native.set_atom("itemSlot", crate::streams::shared_slot(s, &*crate::target::page_of(s)?, "ClipboardItem")?)?;
