@@ -2172,6 +2172,25 @@ impl JsClass for WorkerGlobalScope {
             |s, g| crate::navigator_extras::global(s, &g.target.page, "PushManager"),
             |s, g, value| crate::lazy_module::replace(s, &g.target.page, "PushManager", value),
         );
+        macro_rules! worker_extras_global {
+            ($($name:literal),+ $(,)?) => {$(
+                def.global_value_accessor(
+                    $name,
+                    |s, g| crate::navigator_extras::global(s, &g.target.page, $name),
+                    |s, g, value| crate::lazy_module::replace(s, &g.target.page, $name, value),
+                );
+            )+};
+        }
+        worker_extras_global!(
+            "Serial",
+            "SerialPort",
+            "HID",
+            "SyncManager",
+            "PeriodicSyncManager",
+            "BackgroundFetchManager",
+            "BackgroundFetchRegistration",
+            "BackgroundFetchRecord",
+        );
     }
 }
 
@@ -2335,6 +2354,8 @@ impl JsClass for WorkerNavigator {
         def.getter("language", |s, _ua| Ok(s.string("en-US")));
         def.getter("locks", |s, _ua| crate::web_locks::locks(s, &crate::target::page_of(s)?));
         def.getter("usb", |s, _ua| crate::usb::usb(s, &crate::target::page_of(s)?));
+        def.getter("serial", |s, _ua| crate::navigator_extras::member(s, &crate::target::page_of(s)?, "serial"));
+        def.getter("hid", |s, _ua| crate::navigator_extras::member(s, &crate::target::page_of(s)?, "hid"));
         def.getter("storage", |s, _ua| crate::storage_manager::storage(s, &crate::target::page_of(s)?));
         def.getter("permissions", |s, _ua| crate::navigator_extras::member(s, &crate::target::page_of(s)?, "permissions"));
         def.getter("storageBuckets", |s, _ua| crate::storage_buckets::manager(s, &crate::target::page_of(s)?));

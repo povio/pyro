@@ -210,7 +210,8 @@
       registrationData.set(this, {
         id: r.id, seq: -1, scope: r.scope, updateViaCache: r.updateViaCache,
         installing: null, waiting: null, active: null, preload: new NavigationPreloadManager(token, r.id),
-        notifications: [], pushManager: null,
+        notifications: [], pushManager: null, sync: null, periodicSync: null, backgroundFetch: null,
+        bgFetches: new Map(),
       });
     }
     get scope() {
@@ -305,6 +306,135 @@
         d.pushManager = pm;
       }
       return d.pushManager;
+    }
+    get sync() {
+      const d = registrationData.get(this);
+      if (!d) throw illegal('ServiceWorkerRegistration.sync');
+      if (!d.sync) {
+        const sm = Object.create(globalThis.SyncManager ? globalThis.SyncManager.prototype : Object.prototype);
+        defineProperty(sm, 'register', {
+          value: function register(tag) {
+            if (arguments.length < 1) return PromiseC.reject(new TypeErrorC("Failed to execute 'register' on 'SyncManager': 1 argument required."));
+            void String(tag);
+            return PromiseC.resolve(undefined);
+          },
+          configurable: true, writable: true, enumerable: true,
+        });
+        defineProperty(sm, 'getTags', {
+          value: function getTags() { return PromiseC.resolve([]); },
+          configurable: true, writable: true, enumerable: true,
+        });
+        d.sync = sm;
+      }
+      return d.sync;
+    }
+    get periodicSync() {
+      const d = registrationData.get(this);
+      if (!d) throw illegal('ServiceWorkerRegistration.periodicSync');
+      if (!d.periodicSync) {
+        const psm = Object.create(globalThis.PeriodicSyncManager ? globalThis.PeriodicSyncManager.prototype : Object.prototype);
+        defineProperty(psm, 'register', {
+          value: function register(tag, options = undefined) {
+            if (arguments.length < 1) return PromiseC.reject(new TypeErrorC("Failed to execute 'register' on 'PeriodicSyncManager': 1 argument required."));
+            void String(tag);
+            void options;
+            if (d.active === null) {
+              return PromiseC.reject(new DOMExceptionC("Failed to execute 'register' on 'PeriodicSyncManager': No active worker.", 'InvalidStateError'));
+            }
+            return PromiseC.resolve(undefined);
+          },
+          configurable: true, writable: true, enumerable: true,
+        });
+        defineProperty(psm, 'getTags', {
+          value: function getTags() { return PromiseC.resolve([]); },
+          configurable: true, writable: true, enumerable: true,
+        });
+        defineProperty(psm, 'unregister', {
+          value: function unregister(tag) {
+            if (arguments.length < 1) return PromiseC.reject(new TypeErrorC("Failed to execute 'unregister' on 'PeriodicSyncManager': 1 argument required."));
+            void String(tag);
+            return PromiseC.resolve(undefined);
+          },
+          configurable: true, writable: true, enumerable: true,
+        });
+        d.periodicSync = psm;
+      }
+      return d.periodicSync;
+    }
+    get backgroundFetch() {
+      const d = registrationData.get(this);
+      if (!d) throw illegal('ServiceWorkerRegistration.backgroundFetch');
+      if (!d.backgroundFetch) {
+        const bfm = Object.create(globalThis.BackgroundFetchManager ? globalThis.BackgroundFetchManager.prototype : Object.prototype);
+        defineProperty(bfm, 'fetch', {
+          value: function fetch(id, requests, options = undefined) {
+            if (arguments.length < 2) return PromiseC.reject(new TypeErrorC("Failed to execute 'fetch' on 'BackgroundFetchManager': 2 arguments required."));
+            const idStr = String(id);
+            if (!idStr) return PromiseC.reject(new TypeErrorC("Failed to execute 'fetch' on 'BackgroundFetchManager': id cannot be empty."));
+            if (d.active === null) {
+              return PromiseC.reject(new TypeErrorC("Failed to execute 'fetch' on 'BackgroundFetchManager': No active worker."));
+            }
+            const opts = options == null ? {} : options;
+            const downloadTotal = opts.downloadTotal === undefined ? 0 : Number(opts.downloadTotal) || 0;
+            const entry = {
+              id: idStr,
+              uploadTotal: 0,
+              uploaded: 0,
+              downloadTotal,
+              downloaded: 0,
+              result: '',
+              failureReason: '',
+              recordsAvailable: true,
+            };
+            d.bgFetches.set(idStr, entry);
+            const makeReg = () => {
+              const r = Object.create(globalThis.BackgroundFetchRegistration ? globalThis.BackgroundFetchRegistration.prototype : Object.prototype);
+              for (const [k, v] of Object.entries(entry)) {
+                defineProperty(r, k, { get: () => entry[k], enumerable: true, configurable: true });
+              }
+              defineProperty(r, 'abort', {
+                value: () => { d.bgFetches.delete(idStr); return PromiseC.resolve(true); },
+                enumerable: true, configurable: true, writable: true,
+              });
+              defineProperty(r, 'match', { value: () => PromiseC.resolve(undefined), enumerable: true, configurable: true, writable: true });
+              defineProperty(r, 'matchAll', { value: () => PromiseC.resolve([]), enumerable: true, configurable: true, writable: true });
+              return r;
+            };
+            void requests;
+            return PromiseC.resolve(makeReg());
+          },
+          configurable: true, writable: true, enumerable: true,
+        });
+        defineProperty(bfm, 'get', {
+          value: function get(id) {
+            if (arguments.length < 1) return PromiseC.reject(new TypeErrorC("Failed to execute 'get' on 'BackgroundFetchManager': 1 argument required."));
+            const idStr = String(id);
+            if (!idStr) return PromiseC.reject(new TypeErrorC("Failed to execute 'get' on 'BackgroundFetchManager': id cannot be empty."));
+            const entry = d.bgFetches.get(idStr);
+            if (!entry) return PromiseC.resolve(undefined);
+            const r = Object.create(globalThis.BackgroundFetchRegistration ? globalThis.BackgroundFetchRegistration.prototype : Object.prototype);
+            for (const k of Object.keys(entry)) {
+              defineProperty(r, k, { get: () => entry[k], enumerable: true, configurable: true });
+            }
+            defineProperty(r, 'abort', {
+              value: () => { d.bgFetches.delete(idStr); return PromiseC.resolve(true); },
+              enumerable: true, configurable: true, writable: true,
+            });
+            defineProperty(r, 'match', { value: () => PromiseC.resolve(undefined), enumerable: true, configurable: true, writable: true });
+            defineProperty(r, 'matchAll', { value: () => PromiseC.resolve([]), enumerable: true, configurable: true, writable: true });
+            return PromiseC.resolve(r);
+          },
+          configurable: true, writable: true, enumerable: true,
+        });
+        defineProperty(bfm, 'getIds', {
+          value: function getIds() {
+            return PromiseC.resolve(Array.from(d.bgFetches.keys()));
+          },
+          configurable: true, writable: true, enumerable: true,
+        });
+        d.backgroundFetch = bfm;
+      }
+      return d.backgroundFetch;
     }
     update() {
       const d = registrationData.get(this);

@@ -1511,6 +1511,321 @@
   enumerate(Viewport);
   tag(Viewport, 'Viewport');
 
+  // Web Serial API (https://serial.spec.whatwg.org/)
+  const serialPortData = new WeakSet();
+  class SerialPort extends EventTargetC {
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('SerialPort');
+      super();
+      ownTag(this, 'SerialPort');
+      serialPortData.add(this);
+    }
+    get connected() {
+      if (!serialPortData.has(this)) throw illegalOp('connected', 'SerialPort');
+      return false;
+    }
+    get readable() {
+      if (!serialPortData.has(this)) throw illegalOp('readable', 'SerialPort');
+      return null;
+    }
+    get writable() {
+      if (!serialPortData.has(this)) throw illegalOp('writable', 'SerialPort');
+      return null;
+    }
+    getInfo() {
+      if (!serialPortData.has(this)) throw illegalOp('getInfo', 'SerialPort');
+      return {};
+    }
+    open(options) {
+      if (!serialPortData.has(this)) return rejected(illegalOp('open', 'SerialPort'));
+      if (arguments.length < 1 || options === null || options === undefined || typeof options !== 'object') {
+        return rejected(new TypeErrorC("Failed to execute 'open' on 'SerialPort': 1 argument required."));
+      }
+      return rejected(new DOMExceptionC('Port is not available.', 'InvalidStateError'));
+    }
+    setSignals(signals = undefined) {
+      if (!serialPortData.has(this)) return rejected(illegalOp('setSignals', 'SerialPort'));
+      void signals;
+      return rejected(new DOMExceptionC('Port is not open.', 'InvalidStateError'));
+    }
+    getSignals() {
+      if (!serialPortData.has(this)) return rejected(illegalOp('getSignals', 'SerialPort'));
+      return rejected(new DOMExceptionC('Port is not open.', 'InvalidStateError'));
+    }
+    close() {
+      if (!serialPortData.has(this)) return rejected(illegalOp('close', 'SerialPort'));
+      return resolved(undefined);
+    }
+    forget() {
+      if (!serialPortData.has(this)) return rejected(illegalOp('forget', 'SerialPort'));
+      return resolved(undefined);
+    }
+  }
+  speechHandler(SerialPort.prototype, 'connect', serialPortData, 'SerialPort');
+  speechHandler(SerialPort.prototype, 'disconnect', serialPortData, 'SerialPort');
+  enumerate(SerialPort);
+  tag(SerialPort, 'SerialPort');
+
+  const serialData = new WeakSet();
+  class Serial extends EventTargetC {
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('Serial');
+      super();
+      ownTag(this, 'Serial');
+      serialData.add(this);
+    }
+    getPorts() {
+      if (!serialData.has(this)) return rejected(illegalOp('getPorts', 'Serial'));
+      if ((native.topLevel() && !native.hasTupleOrigin()) || !native.policy('serial')) {
+        return rejected(new DOMExceptionC("Access to the feature 'serial' is disallowed by permissions policy.", 'SecurityError'));
+      }
+      return resolved([]);
+    }
+    requestPort(options = undefined) {
+      if (!serialData.has(this)) return rejected(illegalOp('requestPort', 'Serial'));
+      if (options !== undefined && options !== null && typeof options !== 'object') {
+        return rejected(new TypeErrorC("Failed to execute 'requestPort' on 'Serial': parameter 1 is not an object."));
+      }
+      if ((native.topLevel() && !native.hasTupleOrigin()) || !native.policy('serial')) {
+        return rejected(new DOMExceptionC("Access to the feature 'serial' is disallowed by permissions policy.", 'SecurityError'));
+      }
+      if (!native.hasActivation()) {
+        return rejected(new DOMExceptionC("Must be handling a user gesture to show a permission request.", 'SecurityError'));
+      }
+      return rejected(new DOMExceptionC('No port selected by the user.', 'NotFoundError'));
+    }
+  }
+  speechHandler(Serial.prototype, 'connect', serialData, 'Serial');
+  speechHandler(Serial.prototype, 'disconnect', serialData, 'Serial');
+  if (native.worker) {
+    delete Serial.prototype.requestPort;
+  }
+  enumerate(Serial);
+  tag(Serial, 'Serial');
+
+  // WebHID API (https://wicg.github.io/webhid/)
+  const hidData = new WeakSet();
+  class HID extends EventTargetC {
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('HID');
+      super();
+      ownTag(this, 'HID');
+      hidData.add(this);
+    }
+    getDevices() {
+      if (!hidData.has(this)) return rejected(illegalOp('getDevices', 'HID'));
+      if (!native.hasTupleOrigin() || !native.policy('hid')) {
+        return rejected(new DOMExceptionC("Access to the feature 'hid' is disallowed by permissions policy.", 'SecurityError'));
+      }
+      return resolved([]);
+    }
+    requestDevice(options) {
+      if (!hidData.has(this)) return rejected(illegalOp('requestDevice', 'HID'));
+      if (arguments.length < 1 || options === null || options === undefined || typeof options !== 'object') {
+        return rejected(new TypeErrorC("Failed to execute 'requestDevice' on 'HID': 1 argument required."));
+      }
+      if (!native.hasTupleOrigin() || !native.policy('hid')) {
+        return rejected(new DOMExceptionC("Access to the feature 'hid' is disallowed by permissions policy.", 'SecurityError'));
+      }
+      return resolved([]);
+    }
+  }
+  speechHandler(HID.prototype, 'connect', hidData, 'HID');
+  speechHandler(HID.prototype, 'disconnect', hidData, 'HID');
+  enumerate(HID);
+  tag(HID, 'HID');
+
+  // Managed Configuration API (https://wicg.github.io/WebApiDevice/managed_config/)
+  const managedData = new WeakSet();
+  class NavigatorManagedData extends EventTargetC {
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('NavigatorManagedData');
+      super();
+      ownTag(this, 'NavigatorManagedData');
+      managedData.add(this);
+    }
+    getManagedConfiguration(keys) {
+      if (!managedData.has(this)) return rejected(illegalOp('getManagedConfiguration', 'NavigatorManagedData'));
+      if (arguments.length < 1 || !iterable(keys)) {
+        return rejected(new TypeErrorC("Failed to execute 'getManagedConfiguration' on 'NavigatorManagedData': The provided value cannot be converted to a sequence."));
+      }
+      for (const k of keys) String(k);
+      return resolved({});
+    }
+  }
+  speechHandler(NavigatorManagedData.prototype, 'managedconfigurationchange', managedData, 'NavigatorManagedData');
+  enumerate(NavigatorManagedData);
+  tag(NavigatorManagedData, 'NavigatorManagedData');
+
+  // Background Sync / Periodic Background Sync / Background Fetch interfaces
+  const syncData = new WeakSet();
+  class SyncManager {
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('SyncManager');
+      syncData.add(this);
+    }
+    register(tag) {
+      if (!syncData.has(this)) return rejected(illegalOp('register', 'SyncManager'));
+      if (arguments.length < 1) return rejected(new TypeErrorC("Failed to execute 'register' on 'SyncManager': 1 argument required."));
+      void String(tag);
+      return resolved(undefined);
+    }
+    getTags() {
+      if (!syncData.has(this)) return rejected(illegalOp('getTags', 'SyncManager'));
+      return resolved([]);
+    }
+  }
+  enumerate(SyncManager);
+  tag(SyncManager, 'SyncManager');
+
+  const periodicSyncData = new WeakSet();
+  class PeriodicSyncManager {
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('PeriodicSyncManager');
+      periodicSyncData.add(this);
+    }
+    register(tag, options = undefined) {
+      if (!periodicSyncData.has(this)) return rejected(illegalOp('register', 'PeriodicSyncManager'));
+      if (arguments.length < 1) return rejected(new TypeErrorC("Failed to execute 'register' on 'PeriodicSyncManager': 1 argument required."));
+      void String(tag);
+      void options;
+      return resolved(undefined);
+    }
+    getTags() {
+      if (!periodicSyncData.has(this)) return rejected(illegalOp('getTags', 'PeriodicSyncManager'));
+      return resolved([]);
+    }
+    unregister(tag) {
+      if (!periodicSyncData.has(this)) return rejected(illegalOp('unregister', 'PeriodicSyncManager'));
+      if (arguments.length < 1) return rejected(new TypeErrorC("Failed to execute 'unregister' on 'PeriodicSyncManager': 1 argument required."));
+      void String(tag);
+      return resolved(undefined);
+    }
+  }
+  enumerate(PeriodicSyncManager);
+  tag(PeriodicSyncManager, 'PeriodicSyncManager');
+
+  const bgFetchRecordData = new WeakMap();
+  class BackgroundFetchRecord {
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('BackgroundFetchRecord');
+      bgFetchRecordData.set(this, args[1]);
+    }
+    get request() {
+      const d = bgFetchRecordData.get(this);
+      if (!d) throw illegalOp('request', 'BackgroundFetchRecord');
+      return d.request;
+    }
+    get responseReady() {
+      const d = bgFetchRecordData.get(this);
+      if (!d) return rejected(illegalOp('responseReady', 'BackgroundFetchRecord'));
+      return d.responseReady;
+    }
+  }
+  enumerate(BackgroundFetchRecord);
+  tag(BackgroundFetchRecord, 'BackgroundFetchRecord');
+
+  const bgFetchRegData = new WeakMap();
+  class BackgroundFetchRegistration extends EventTargetC {
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('BackgroundFetchRegistration');
+      super();
+      ownTag(this, 'BackgroundFetchRegistration');
+      bgFetchRegData.set(this, args[1]);
+    }
+    get id() {
+      const d = bgFetchRegData.get(this);
+      if (!d) throw illegalOp('id', 'BackgroundFetchRegistration');
+      return d.id;
+    }
+    get uploadTotal() {
+      const d = bgFetchRegData.get(this);
+      if (!d) throw illegalOp('uploadTotal', 'BackgroundFetchRegistration');
+      return d.uploadTotal;
+    }
+    get uploaded() {
+      const d = bgFetchRegData.get(this);
+      if (!d) throw illegalOp('uploaded', 'BackgroundFetchRegistration');
+      return d.uploaded;
+    }
+    get downloadTotal() {
+      const d = bgFetchRegData.get(this);
+      if (!d) throw illegalOp('downloadTotal', 'BackgroundFetchRegistration');
+      return d.downloadTotal;
+    }
+    get downloaded() {
+      const d = bgFetchRegData.get(this);
+      if (!d) throw illegalOp('downloaded', 'BackgroundFetchRegistration');
+      return d.downloaded;
+    }
+    get result() {
+      const d = bgFetchRegData.get(this);
+      if (!d) throw illegalOp('result', 'BackgroundFetchRegistration');
+      return d.result;
+    }
+    get failureReason() {
+      const d = bgFetchRegData.get(this);
+      if (!d) throw illegalOp('failureReason', 'BackgroundFetchRegistration');
+      return d.failureReason;
+    }
+    get recordsAvailable() {
+      const d = bgFetchRegData.get(this);
+      if (!d) throw illegalOp('recordsAvailable', 'BackgroundFetchRegistration');
+      return d.recordsAvailable;
+    }
+    abort() {
+      const d = bgFetchRegData.get(this);
+      if (!d) return rejected(illegalOp('abort', 'BackgroundFetchRegistration'));
+      return resolved(false);
+    }
+    match(request, options = undefined) {
+      const d = bgFetchRegData.get(this);
+      if (!d) return rejected(illegalOp('match', 'BackgroundFetchRegistration'));
+      if (arguments.length < 1) return rejected(new TypeErrorC("Failed to execute 'match' on 'BackgroundFetchRegistration': 1 argument required."));
+      void request;
+      void options;
+      return resolved(undefined);
+    }
+    matchAll(request = undefined, options = undefined) {
+      const d = bgFetchRegData.get(this);
+      if (!d) return rejected(illegalOp('matchAll', 'BackgroundFetchRegistration'));
+      void request;
+      void options;
+      return resolved([]);
+    }
+  }
+  speechHandler(BackgroundFetchRegistration.prototype, 'progress', bgFetchRegData, 'BackgroundFetchRegistration');
+  enumerate(BackgroundFetchRegistration);
+  tag(BackgroundFetchRegistration, 'BackgroundFetchRegistration');
+
+  const bgFetchMgrData = new WeakSet();
+  class BackgroundFetchManager {
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('BackgroundFetchManager');
+      bgFetchMgrData.add(this);
+    }
+    fetch(id, requests, options = undefined) {
+      if (!bgFetchMgrData.has(this)) return rejected(illegalOp('fetch', 'BackgroundFetchManager'));
+      if (arguments.length < 2) return rejected(new TypeErrorC("Failed to execute 'fetch' on 'BackgroundFetchManager': 2 arguments required."));
+      void id;
+      void requests;
+      void options;
+      return rejected(new TypeErrorC('Background fetch is unavailable.'));
+    }
+    get(id) {
+      if (!bgFetchMgrData.has(this)) return rejected(illegalOp('get', 'BackgroundFetchManager'));
+      if (arguments.length < 1) return rejected(new TypeErrorC("Failed to execute 'get' on 'BackgroundFetchManager': 1 argument required."));
+      void id;
+      return resolved(undefined);
+    }
+    getIds() {
+      if (!bgFetchMgrData.has(this)) return rejected(illegalOp('getIds', 'BackgroundFetchManager'));
+      return resolved([]);
+    }
+  }
+  enumerate(BackgroundFetchManager);
+  tag(BackgroundFetchManager, 'BackgroundFetchManager');
+
   enumerate(Permissions);
   enumerate(PermissionStatus);
 
@@ -1520,6 +1835,9 @@
   let ink = null;
   let crashReport = null;
   let viewport = null;
+  let serial = null;
+  let hid = null;
+  let managed = null;
   return {
     geolocation: new Geolocation(token),
     Geolocation,
@@ -1545,6 +1863,15 @@
     get viewport() {
       return viewport ??= new Viewport(token);
     },
+    get serial() {
+      return serial ??= new Serial(token);
+    },
+    get hid() {
+      return hid ??= new HID(token);
+    },
+    get managed() {
+      return managed ??= new NavigatorManagedData(token);
+    },
     ClipboardItem,
     Notification,
     Clipboard,
@@ -1559,6 +1886,15 @@
     PushManager,
     CrashReportContext,
     Viewport,
+    Serial,
+    SerialPort,
+    HID,
+    NavigatorManagedData,
+    SyncManager,
+    PeriodicSyncManager,
+    BackgroundFetchManager,
+    BackgroundFetchRegistration,
+    BackgroundFetchRecord,
     SpeechGrammar,
     SpeechGrammarList,
     SpeechRecognition,
