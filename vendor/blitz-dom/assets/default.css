@@ -236,6 +236,7 @@ button {
 select {
     display: inline-block;
     box-sizing: border-box;
+    color: FieldText;
     border: 1px solid #767676;
     /* The native menulist fixup runs after other properties resolve lh. */
     line-height: normal;
@@ -533,6 +534,11 @@ select[size]:not([size="0"], [size="1"], [size=""]) optgroup option {
     padding-inline-start: 20px;
 }
 
+/* HTML § 4.10.10: `<option>` renders its label text without `<br>` line breaks. */
+select option br {
+    display: none;
+}
+
 /* pyro: `source` is not hidden (HTML § 15.3.1): it computes inline, like `track`, and has no
    content to render. */
 
@@ -794,7 +800,7 @@ th[nowrap] {
      in what authors should expect */
 
 /* Put this first so 'border' and 'frame' rules can override it. */
-table[rules] {
+table:is([rules="none" i], [rules="groups" i], [rules="rows" i], [rules="cols" i], [rules="all" i]) {
     border-width: thin;
     border-style: hidden;
 }
@@ -811,7 +817,7 @@ table:is([border]):where(:not([border^="0"], [border^="+0"], [border^="-0"])) {
     border-style: outset;
 }
 
-table[frame] {
+table:is([frame="void" i], [frame="above" i], [frame="below" i], [frame="hsides" i], [frame="lhs" i], [frame="rhs" i], [frame="vsides" i], [frame="box" i], [frame="border" i]) {
     border: thin hidden;
 }
 
@@ -865,18 +871,18 @@ table:is([border]):where(:not([border^="0"], [border^="+0"], [border^="-0"]))>th
 }
 
 /* collapse only if rules are really specified */
-table[rules]:not([rules="none" i], [rules=""]) {
+table:is([rules="groups" i], [rules="rows" i], [rules="cols" i], [rules="all" i]) {
     border-collapse: collapse;
 }
 
 /* only specified rules override 'border' settings
   (increased specificity to achieve this) */
-table[rules]:not([rules=""])>tr>td,
-table[rules]:not([rules=""])>*>tr>td,
-table[rules]:not([rules=""])>tr>th,
-table[rules]:not([rules=""])>*>tr>th,
-table[rules]:not([rules=""])>td,
-table[rules]:not([rules=""])>th {
+table:is([rules="none" i], [rules="groups" i], [rules="rows" i], [rules="cols" i], [rules="all" i])>tr>td,
+table:is([rules="none" i], [rules="groups" i], [rules="rows" i], [rules="cols" i], [rules="all" i])>*>tr>td,
+table:is([rules="none" i], [rules="groups" i], [rules="rows" i], [rules="cols" i], [rules="all" i])>tr>th,
+table:is([rules="none" i], [rules="groups" i], [rules="rows" i], [rules="cols" i], [rules="all" i])>*>tr>th,
+table:is([rules="none" i], [rules="groups" i], [rules="rows" i], [rules="cols" i], [rules="all" i])>td,
+table:is([rules="none" i], [rules="groups" i], [rules="rows" i], [rules="cols" i], [rules="all" i])>th {
     border-width: thin;
     border-style: none;
 }
@@ -1234,7 +1240,7 @@ img:is([sizes="auto" i], [sizes^="auto," i]) {
 }
 
 frameset {
-    display: block ! important;
+    display: grid ! important;
     overflow: clip;
     position: static ! important;
     float: none ! important;
@@ -1244,7 +1250,19 @@ frameset {
     height: 100vh ! important;
 }
 
+frameset > frameset {
+    width: 100% ! important;
+    height: 100% ! important;
+}
+
 frame {
+    display: block;
+    width: 100%;
+    height: 100%;
+    min-width: 0;
+    min-height: 0;
+    box-sizing: border-box;
+    border: none;
     border-radius: 0 ! important;
 }
 

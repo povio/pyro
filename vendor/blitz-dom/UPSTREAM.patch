@@ -98,8 +98,8 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
 +area:any-link,
 +svg|a:any-link {
 +    cursor: pointer;
- }
- 
++}
++
 +/* pyro: CSS Overflow 5 scroll markers, as Chromium styles them: a group is a block box (its
 +   layout and size containment are forced, `StyleAdjuster`), a marker is styled as a link
 +   (`a[href]` above). A `::scroll-button()` takes the rules for `button`. */
@@ -112,8 +112,8 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
 +    color: LinkText;
 +    text-decoration: underline;
 +    cursor: pointer;
-+}
-+
+ }
+ 
 +/* https://html.spec.whatwg.org/#bidi-rendering */
  input {
      display: inline-block;
@@ -242,7 +242,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  }
  
  input,
-@@ -86,10 +231,78 @@
+@@ -86,10 +231,79 @@
      font-family: system-ui, sans-serif;
  }
  
@@ -251,6 +251,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
 +select {
 +    display: inline-block;
 +    box-sizing: border-box;
++    color: FieldText;
 +    border: 1px solid #767676;
 +    /* The native menulist fixup runs after other properties resolve lh. */
 +    line-height: normal;
@@ -321,7 +322,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  /* https://html.spec.whatwg.org/multipage/rendering.html#form-controls */
  input,
  button,
-@@ -108,6 +321,34 @@
+@@ -108,6 +322,34 @@
      text-shadow: initial;
  }
  
@@ -356,7 +357,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  /* https://html.spec.whatwg.org/multipage/rendering.html#the-select-element-2
     (select only has native appearance here) */
  select {
-@@ -121,17 +362,38 @@
+@@ -121,17 +363,38 @@
      outline: 2px solid #4D90FE;
  }
  
@@ -400,7 +401,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  }
  
  /* Button-flavored inputs clip their contents to the border box and never
-@@ -150,6 +412,42 @@
+@@ -150,6 +413,42 @@
      background-color: transparent;
  }
  
@@ -443,7 +444,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  /* https://html.spec.whatwg.org/#the-fieldset-and-legend-elements */
  fieldset {
      display: block;
-@@ -169,12 +467,81 @@
+@@ -169,14 +468,88 @@
      padding-inline-end: 2px;
  }
  
@@ -489,10 +490,8 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
 +    option:disabled {
 +        color: color-mix(in oklab, currentcolor 50%, transparent);
 +    }
- }
- 
--source {
--    display: none;
++}
++
 +optgroup {
 +    display: block;
 +    font-weight: bolder;
@@ -514,8 +513,14 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
 +select[multiple] optgroup option,
 +select[size]:not([size="0"], [size="1"], [size=""]) optgroup option {
 +    padding-inline-start: 20px;
-+}
-+
+ }
+ 
+-source {
++/* HTML § 4.10.10: `<option>` renders its label text without `<br>` line breaks. */
++select option br {
+     display: none;
+ }
+ 
 +/* pyro: `source` is not hidden (HTML § 15.3.1): it computes inline, like `track`, and has no
 +   content to render. */
 +
@@ -525,10 +530,12 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
 +    display: inline;
 +    height: 0;
 +    width: 0;
- }
- 
++}
++
  /* To ensure http://www.w3.org/TR/REC-html40/struct/dirlang.html#style-bidi:
-@@ -186,13 +553,15 @@
+  *
+  * "When a block element that does not have a dir attribute is transformed to
+@@ -186,13 +559,15 @@
   * inherited value) to the transformed element."
   *
   * and the rules in http://dev.w3.org/html5/spec/rendering.html#rendering
@@ -545,7 +552,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  caption,
  center,
  col,
-@@ -202,7 +571,6 @@
+@@ -202,7 +577,6 @@
  div,
  dl,
  dt,
@@ -553,7 +560,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  figcaption,
  figure,
  footer,
-@@ -216,7 +584,6 @@
+@@ -216,7 +590,6 @@
  header,
  hgroup,
  hr,
@@ -561,7 +568,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  legend,
  li,
  listing,
-@@ -249,15 +616,17 @@
+@@ -249,15 +622,17 @@
      unicode-bidi: isolate;
  }
  
@@ -584,7 +591,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
      unicode-bidi: plaintext;
  }
  
-@@ -287,9 +656,10 @@
+@@ -287,9 +662,10 @@
      margin: 8px;
  }
  
@@ -597,7 +604,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
      display: block;
      margin-block-start: 1em;
      margin-block-end: 1em;
-@@ -397,15 +767,20 @@
+@@ -397,15 +773,20 @@
      text-indent: 0;
  }
  
@@ -620,7 +627,16 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  td[nowrap],
  th[nowrap] {
      white-space: nowrap;
-@@ -428,10 +803,10 @@
+@@ -419,7 +800,7 @@
+      in what authors should expect */
+ 
+ /* Put this first so 'border' and 'frame' rules can override it. */
+-table[rules] {
++table:is([rules="none" i], [rules="groups" i], [rules="rows" i], [rules="cols" i], [rules="all" i]) {
+     border-width: thin;
+     border-style: hidden;
+ }
+@@ -428,49 +809,49 @@
        A border with a given value should, of course, pass that value
        as the border-width in pixels -> attr mapping */
  
@@ -635,7 +651,9 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
      border-width: thin;
      border-style: outset;
  }
-@@ -440,37 +815,37 @@
+ 
+-table[frame] {
++table:is([frame="void" i], [frame="above" i], [frame="below" i], [frame="hsides" i], [frame="lhs" i], [frame="rhs" i], [frame="vsides" i], [frame="box" i], [frame="border" i]) {
      border: thin hidden;
  }
  
@@ -683,7 +701,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
      border-style: outset;
  }
  
-@@ -479,18 +854,18 @@
+@@ -479,56 +860,56 @@
  
  /* 'border' cell borders first */
  
@@ -705,11 +723,26 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  
  /* collapse only if rules are really specified */
 -table[rules]:not([rules="none"], [rules=""]) {
-+table[rules]:not([rules="none" i], [rules=""]) {
++table:is([rules="groups" i], [rules="rows" i], [rules="cols" i], [rules="all" i]) {
      border-collapse: collapse;
  }
  
-@@ -507,28 +882,28 @@
+ /* only specified rules override 'border' settings
+   (increased specificity to achieve this) */
+-table[rules]:not([rules=""])>tr>td,
+-table[rules]:not([rules=""])>*>tr>td,
+-table[rules]:not([rules=""])>tr>th,
+-table[rules]:not([rules=""])>*>tr>th,
+-table[rules]:not([rules=""])>td,
+-table[rules]:not([rules=""])>th {
++table:is([rules="none" i], [rules="groups" i], [rules="rows" i], [rules="cols" i], [rules="all" i])>tr>td,
++table:is([rules="none" i], [rules="groups" i], [rules="rows" i], [rules="cols" i], [rules="all" i])>*>tr>td,
++table:is([rules="none" i], [rules="groups" i], [rules="rows" i], [rules="cols" i], [rules="all" i])>tr>th,
++table:is([rules="none" i], [rules="groups" i], [rules="rows" i], [rules="cols" i], [rules="all" i])>*>tr>th,
++table:is([rules="none" i], [rules="groups" i], [rules="rows" i], [rules="cols" i], [rules="all" i])>td,
++table:is([rules="none" i], [rules="groups" i], [rules="rows" i], [rules="cols" i], [rules="all" i])>th {
+     border-width: thin;
+     border-style: none;
  }
  
  
@@ -752,7 +785,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
      border-block-start-width: thin;
      border-block-end-width: thin;
      border-block-start-style: solid;
-@@ -536,26 +911,26 @@
+@@ -536,26 +917,26 @@
  }
  
  
@@ -787,7 +820,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
      border-block-start-width: thin;
      border-block-end-width: thin;
      border-block-start-style: solid;
-@@ -569,6 +944,19 @@
+@@ -569,6 +950,19 @@
      text-align: center;
  }
  
@@ -807,7 +840,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  table[align="center"]>caption {
      margin-inline-start: auto;
      margin-inline-end: auto;
-@@ -762,6 +1150,17 @@
+@@ -762,6 +1156,17 @@
      text-align: match-parent;
  }
  
@@ -825,7 +858,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  /* nested lists have no top/bottom margins */
  :is(ul, ol, dir, menu, dl) ul,
  :is(ul, ol, dir, menu, dl) ol,
-@@ -807,9 +1206,8 @@
+@@ -807,9 +1212,8 @@
      display: block;
  }
  
@@ -837,7 +870,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  
  /* Note that we only intend for the alt content to show up if the image is
   * broken. But non-broken images/inputs will have a replaced box, and thus we
-@@ -826,22 +1224,64 @@
+@@ -826,22 +1230,76 @@
      color: blue;
  }
  
@@ -851,7 +884,8 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
 +}
 +
  frameset {
-     display: block ! important;
+-    display: block ! important;
++    display: grid ! important;
      overflow: clip;
      position: static ! important;
      float: none ! important;
@@ -859,9 +893,21 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
 +    /* pyro: a frameset is the viewport's size wherever it is, whatever its author size (Chrome). */
 +    width: 100vw ! important;
 +    height: 100vh ! important;
++}
++
++frameset > frameset {
++    width: 100% ! important;
++    height: 100% ! important;
  }
  
  frame {
++    display: block;
++    width: 100%;
++    height: 100%;
++    min-width: 0;
++    min-height: 0;
++    box-sizing: border-box;
++    border: none;
      border-radius: 0 ! important;
  }
  
@@ -902,7 +948,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  spacer {
      position: static ! important;
      float: none ! important;
-@@ -851,8 +1291,34 @@
+@@ -851,8 +1309,34 @@
      user-select: none;
  }
  
@@ -937,7 +983,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  html:focus-visible {
      /* These elements historically don't show outlines when focused by default.
     * We could consider changing that if needed. */
-@@ -886,9 +1352,10 @@
+@@ -886,9 +1370,10 @@
      display: none;
  }
  
@@ -950,7 +996,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  }
  
  iframe:fullscreen {
-@@ -897,6 +1364,34 @@
+@@ -897,6 +1382,34 @@
      padding: unset !important;
  }
  
@@ -985,7 +1031,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  /* Details and summary
   * https://html.spec.whatwg.org/#the-details-and-summary-elements
   *
-@@ -922,6 +1417,11 @@
+@@ -922,6 +1435,11 @@
      display: none !important;
  }
  
@@ -997,7 +1043,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  /* media elements */
  video {
      object-fit: contain;
-@@ -992,12 +1492,23 @@
+@@ -992,12 +1510,23 @@
      height: -moz-fit-content;
  }
  
@@ -1022,7 +1068,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
      position: fixed;
      overflow: auto;
      visibility: visible;
-@@ -1017,6 +1528,10 @@
+@@ -1017,6 +1546,10 @@
      display: inline-block;
      vertical-align: text-bottom;
      text-align: start;
@@ -1033,7 +1079,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  }
  
  marquee:is([direction="up"], [direction="down"]) {
-@@ -1082,9 +1597,9 @@
+@@ -1082,9 +1615,9 @@
      font-size: unset;
  }
  
@@ -1045,7 +1091,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  rtc {
      unicode-bidi: isolate;
  }
-@@ -1128,37 +1643,194 @@
+@@ -1128,37 +1661,194 @@
  }
  
  /* Popover UA style, https://html.spec.whatwg.org/#flow-content-3 */
@@ -1109,7 +1155,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
 +   the sampled transition values rank below important declarations here. */
 +dialog:modal, :popover-open {
 +    overlay: auto;
-+}
+ }
 +
 +:popover-open::backdrop {
 +    position: fixed;
@@ -1180,7 +1226,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
 +   interestfor-user-select). */
 +button[interestfor] {
 +    user-select: none;
- }
++}
 +
 +/* pyro: MathML Core's user agent rules for fractions (MathML Core Appendix A; Chromium's
 + * mathml.css): inline math is compact and display math normal, a fraction's children are a
@@ -40513,15 +40559,16 @@ diff --git a/packages/blitz-dom/src/layout/replaced.rs b/packages/blitz-dom/src/
  use markup5ever::{LocalName, local_name};
  use taffy::{
      AvailableSpace, BoxSizing, CoreStyle, LayoutInput, LayoutOutput, MaybeMath, MaybeResolve,
-@@ -12,10 +13,201 @@
+@@ -12,8 +13,200 @@
          || *tag_name == local_name!("svg")
          || *tag_name == local_name!("canvas")
          || *tag_name == local_name!("video")
 +        || *tag_name == local_name!("audio")
          || *tag_name == local_name!("embed")
          || *tag_name == local_name!("iframe")
- }
- 
++        || *tag_name == local_name!("frame")
++}
++
 +/// Whether `element` is an `<input>` in the Image Button state: the one
 +/// input type that is replaced content, laid out like `<img>` at its
 +/// image's intrinsic size (HTML rendering, "image button"). The type
@@ -40710,12 +40757,10 @@ diff --git a/packages/blitz-dom/src/layout/replaced.rs b/packages/blitz-dom/src/
 +        // pyro: a MathML `math` root and fraction are atomic inlines (`layout::math`; one that is
 +        // not built as a box holds its children's inline layout, as an inline-block would).
 +        || crate::layout::math::is_atomic_inline(element)
-+}
-+
+ }
+ 
  /// The intrinsic dimensions of a replaced element per CSS Images 3
- /// (https://drafts.csswg.org/css-images/#intrinsic-dimensions): an intrinsic
- /// width, an intrinsic height, and an intrinsic aspect ratio, each of which
-@@ -35,6 +227,14 @@
+@@ -35,6 +228,14 @@
      /// used to fill in dimensions the intrinsic sizes leave unresolved. 300x150
      /// for most replaced elements; zero for an image with no loaded resource.
      pub default_object_size: taffy::Size<f32>,
@@ -40730,7 +40775,7 @@ diff --git a/packages/blitz-dom/src/layout/replaced.rs b/packages/blitz-dom/src/
  }
  
  /// Whether a height/width value is violating it's min- and max- constraints
-@@ -51,7 +251,7 @@
+@@ -51,7 +252,7 @@
  
  pub fn compute_replaced_layout(
      inputs: LayoutInput,
@@ -40739,7 +40784,7 @@ diff --git a/packages/blitz-dom/src/layout/replaced.rs b/packages/blitz-dom/src/
      resolve_calc_value: impl Fn(*const (), f32) -> f32,
      context: &ReplacedContext,
  ) -> LayoutOutput {
-@@ -154,6 +354,19 @@
+@@ -154,6 +355,19 @@
      let intrinsic = context.intrinsic_sizes;
      let style_aspect_ratio = style.aspect_ratio().filter(is_usable_ratio);
      let aspect_ratio: Option<f32> = style_aspect_ratio.or(intrinsic.ratio.filter(is_usable_ratio));
@@ -40759,7 +40804,7 @@ diff --git a/packages/blitz-dom/src/layout/replaced.rs b/packages/blitz-dom/src/
  
      // Concrete object size per the CSS default sizing algorithm with no
      // specified size (https://drafts.csswg.org/css-images/#default-sizing):
-@@ -187,10 +400,23 @@
+@@ -187,10 +401,23 @@
                  // A ratio-only replaced element stretches to fit the width it is laid out
                  // in: the available width if definite, else (under a max-content constraint)
                  // its containing block, per CSS2 §10.3.2.
@@ -40785,7 +40830,7 @@ diff --git a/packages/blitz-dom/src/layout/replaced.rs b/packages/blitz-dom/src/
                  };
                  if let Some(width) = stretch_fit_width {
                      Size {
-@@ -212,14 +438,48 @@
+@@ -212,14 +439,48 @@
      // The `aspect-ratio` property coerces the natural height to match the natural width, in the
      // box-sizing box (https://github.com/w3c/csswg-drafts/issues/11236).
      let inherent_size = match style_aspect_ratio {
@@ -40840,7 +40885,7 @@ diff --git a/packages/blitz-dom/src/layout/replaced.rs b/packages/blitz-dom/src/
  
      // Percentages are only resolved against zero in the inline axis.
      // See https://www.w3.org/TR/css-sizing-3/#replaced-percentage-min-contribution
-@@ -251,9 +511,15 @@
+@@ -251,9 +512,15 @@
  
      // Resolve sizes
      let size_style = style.size();
@@ -40859,7 +40904,7 @@ diff --git a/packages/blitz-dom/src/layout/replaced.rs b/packages/blitz-dom/src/
      let style_size = Size {
          width: if size_style.width.is_stretch() {
              stretch_size.width
-@@ -266,15 +532,63 @@
+@@ -266,15 +533,63 @@
              style_size.height
          },
      };
@@ -40932,7 +40977,7 @@ diff --git a/packages/blitz-dom/src/layout/replaced.rs b/packages/blitz-dom/src/
  
      // For ContentSize mode, ignore preferred/min size styles in the axis being measured: the
      // parent layout algorithm applies them itself, and content-based measurement should return
-@@ -286,6 +600,13 @@
+@@ -286,6 +601,13 @@
              RequestedAxis::Horizontal => {
                  style_size.width = None;
                  min_size.width = None;
@@ -40946,7 +40991,7 @@ diff --git a/packages/blitz-dom/src/layout/replaced.rs b/packages/blitz-dom/src/
              }
              RequestedAxis::Vertical => {
                  style_size.height = None;
-@@ -295,22 +616,29 @@
+@@ -295,22 +617,29 @@
          }
      }
  
@@ -40984,7 +41029,7 @@ diff --git a/packages/blitz-dom/src/layout/replaced.rs b/packages/blitz-dom/src/
  
          // Known axes are authoritative (already resolved by the parent); only the axis
          // derived via aspect-ratio transfer (or falling back to the intrinsic size) is
-@@ -322,16 +650,14 @@
+@@ -322,16 +651,14 @@
          return LayoutOutput::from_sizes(size + pb_sum, overflow_rect_for(size));
      }
  
@@ -41007,7 +41052,7 @@ diff --git a/packages/blitz-dom/src/layout/replaced.rs b/packages/blitz-dom/src/
  
      // Violations
      let width_violation = if size.width < min_size.width.unwrap_or(0.0) {
-@@ -355,7 +681,13 @@
+@@ -355,7 +682,13 @@
          let size = size.maybe_clamp(min_size, max_size);
          return LayoutOutput::from_sizes(size + pb_sum, overflow_rect_for(size));
      };
@@ -41022,7 +41067,7 @@ diff --git a/packages/blitz-dom/src/layout/replaced.rs b/packages/blitz-dom/src/
  
      // Clamp following rules in table at
      // https://www.w3.org/TR/CSS22/visudet.html#min-max-widths
-@@ -367,7 +699,7 @@
+@@ -367,7 +700,7 @@
              let max_width = max_size.width.unwrap();
              Size {
                  width: max_width,
@@ -41031,7 +41076,7 @@ diff --git a/packages/blitz-dom/src/layout/replaced.rs b/packages/blitz-dom/src/
              }
          }
          // w < min-width
-@@ -375,14 +707,14 @@
+@@ -375,14 +708,14 @@
              let min_width = min_size.width.unwrap();
              Size {
                  width: min_width,
@@ -41048,7 +41093,7 @@ diff --git a/packages/blitz-dom/src/layout/replaced.rs b/packages/blitz-dom/src/
                  height: max_height,
              }
          }
-@@ -390,7 +722,7 @@
+@@ -390,7 +723,7 @@
          (Violation::None, Violation::Min) => {
              let min_height = min_size.height.unwrap();
              Size {
@@ -41057,7 +41102,7 @@ diff --git a/packages/blitz-dom/src/layout/replaced.rs b/packages/blitz-dom/src/
                  height: min_height,
              }
          }
-@@ -398,14 +730,16 @@
+@@ -398,14 +731,16 @@
          (Violation::Max, Violation::Max) => {
              let max_width = max_size.width.unwrap();
              let max_height = max_size.height.unwrap();
@@ -41077,7 +41122,7 @@ diff --git a/packages/blitz-dom/src/layout/replaced.rs b/packages/blitz-dom/src/
                      height: max_height,
                  }
              }
-@@ -414,15 +748,17 @@
+@@ -414,15 +749,17 @@
          (Violation::Min, Violation::Min) => {
              let min_width = min_size.width.unwrap();
              let min_height = min_size.height.unwrap();
@@ -41098,7 +41143,7 @@ diff --git a/packages/blitz-dom/src/layout/replaced.rs b/packages/blitz-dom/src/
                  }
              }
          }
-@@ -445,6 +781,8 @@
+@@ -445,6 +782,8 @@
              }
          }
      };
@@ -41106,6 +41151,14 @@ diff --git a/packages/blitz-dom/src/layout/replaced.rs b/packages/blitz-dom/src/
 +    let size = size.map(|s| s.max(0.0));
  
      LayoutOutput::from_sizes(size + pb_sum, overflow_rect_for(size))
+ }
+@@ -456,4 +795,7 @@
+         || *tag_name == local_name!("input")
+         || *tag_name == local_name!("textarea")
+         || *tag_name == local_name!("button")
++        || *tag_name == local_name!("select")
++        || *tag_name == local_name!("progress")
++        || *tag_name == local_name!("meter")
  }
 diff --git a/packages/blitz-dom/src/layout/scroll_markers.rs b/packages/blitz-dom/src/layout/scroll_markers.rs
 new file mode 100644
@@ -54399,6 +54452,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
 +                    }
 +                }
                  "img" => self.eager_op_queue.push(SpecialOp::LoadImage(node_id)),
+-                "iframe" => self.eager_op_queue.push(SpecialOp::LoadIframe(node_id)),
 +                // pyro: a `<video>` paints its poster image (no
 +                // video frame is ever decoded).
 +                "video" => self.eager_op_queue.push(SpecialOp::LoadImage(node_id)),
@@ -54418,7 +54472,7 @@ diff --git a/packages/blitz-dom/src/mutator.rs b/packages/blitz-dom/src/mutator.
 +                    self.eager_op_queue.push(SpecialOp::LoadIframe(node_id))
 +                }
 +                "embed" => self.eager_op_queue.push(SpecialOp::LoadImage(node_id)),
-                 "iframe" => self.eager_op_queue.push(SpecialOp::LoadIframe(node_id)),
++                "iframe" | "frame" => self.eager_op_queue.push(SpecialOp::LoadIframe(node_id)),
 +                // pyro: an `<object>` loads the image its `data` names (`load_image`), and is a
 +                // form-associated element like those below.
 +                "object" => {
@@ -73326,7 +73380,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
          // `<input type=image>` is the only input type that is replaced
          // content, and it is the only one that takes the embedded-content
          // presentational attributes. The type attribute is matched ASCII
-@@ -1092,14 +2382,259 @@
+@@ -1092,14 +2382,352 @@
                  attr.name.local == local_name!("type") && attr.value.eq_ignore_ascii_case("image")
              });
  
@@ -73466,6 +73520,99 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
 +            }
 +        }
 +
++        // pyro: HTML § 15.5.2 ("Frames and framesets"): map `<frameset cols/rows>` to CSS grid
++        // track definitions, clamping huge numbers safely in f64 and scaling percentages > 100%.
++        if *tag == local_name!("frameset") && elem.name.ns == ns!(html) {
++            enum Track {
++                Px(f64),
++                Percent(f64),
++                Relative(f64),
++            }
++            let parse_tracks = |val: &str| -> Option<String> {
++                let mut tracks = Vec::new();
++                for raw in val.split(',') {
++                    let s = raw.trim_matches(|c: char| c.is_ascii_whitespace());
++                    if s.is_empty() {
++                        tracks.push(Track::Relative(1.0));
++                        continue;
++                    }
++                    let num_end = s
++                        .find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '+' || c == '-'))
++                        .unwrap_or(s.len());
++                    let num = s[..num_end].parse::<f64>().ok().filter(|n| n.is_finite());
++                    let rest = s[num_end..].trim_matches(|c: char| c.is_ascii_whitespace());
++                    if rest.starts_with('*') {
++                        tracks.push(Track::Relative(num.unwrap_or(1.0).max(0.0)));
++                    } else if rest.starts_with('%') {
++                        tracks.push(Track::Percent(num.unwrap_or(0.0).max(0.0)));
++                    } else if let Some(px) = num {
++                        tracks.push(Track::Px(px.max(0.0)));
++                    } else {
++                        tracks.push(Track::Relative(1.0));
++                    }
++                }
++                if tracks.is_empty() {
++                    return None;
++                }
++                let pct_sum: f64 = tracks
++                    .iter()
++                    .map(|t| match t {
++                        Track::Percent(p) => *p,
++                        _ => 0.0,
++                    })
++                    .sum();
++                let mut out = String::new();
++                for (i, t) in tracks.iter().enumerate() {
++                    if i > 0 {
++                        out.push(' ');
++                    }
++                    match *t {
++                        Track::Percent(p) => {
++                            let eff = if pct_sum > 100.0 && pct_sum.is_finite() {
++                                (p / pct_sum) * 100.0
++                            } else if pct_sum.is_infinite() {
++                                if p.is_infinite() { 100.0 } else { 0.0 }
++                            } else {
++                                p
++                            };
++                            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{eff}%"));
++                        }
++                        Track::Px(px) => {
++                            let clamped = px.min(1e7);
++                            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{clamped}px"));
++                        }
++                        Track::Relative(r) => {
++                            if pct_sum >= 100.0 || r <= 0.0 {
++                                out.push_str("0px");
++                            } else {
++                                let clamped = r.min(1e6);
++                                let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{clamped}fr"));
++                            }
++                        }
++                    }
++                }
++                Some(out)
++            };
++            let cols = elem
++                .attrs()
++                .iter()
++                .find(|a| a.name.ns == ns!() && a.name.local == local_name!("cols"))
++                .and_then(|a| parse_tracks(a.value.as_str()))
++                .unwrap_or_else(|| "1fr".to_string());
++            let rows = elem
++                .attrs()
++                .iter()
++                .find(|a| a.name.ns == ns!() && a.name.local == local_name!("rows"))
++                .and_then(|a| parse_tracks(a.value.as_str()))
++                .unwrap_or_else(|| "1fr".to_string());
++            for decl in parse_svg_presentation_attr("grid-template-columns", &cols) {
++                push_style(decl);
++            }
++            for decl in parse_svg_presentation_attr("grid-template-rows", &rows) {
++                push_style(decl);
++            }
++        }
++
          // https://html.spec.whatwg.org/multipage/#the-lang-and-xml:lang-attributes
 -        let accepts_lang = elem.name.ns == ns!(html) || elem.name.ns == ns!(svg);
 +        let accepts_lang =elem.name.ns == ns!(html) || elem.name.ns == ns!(svg);
@@ -73587,7 +73734,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
              if *name == local_name!("lang") {
                  if attr.name.ns == ns!(xml) {
                      lang = Some(value);
-@@ -1125,12 +2660,42 @@
+@@ -1125,12 +2753,42 @@
                  }
              }
  
@@ -73631,10 +73778,16 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
                      _ => None,
                  };
  
-@@ -1139,6 +2704,79 @@
+@@ -1139,18 +2797,91 @@
                  }
              }
  
+-            // `valign` on HTML table row groups, rows and cells maps to
+-            // `vertical-align`, matched ASCII case-insensitively. `vertical-align`
+-            // is a shorthand in Stylo, so push the three longhands each keyword
+-            // expands to (as `shorthands::vertical_align::parse_value` does).
+-            // https://html.spec.whatwg.org/multipage/rendering.html#tables-2
+-            if *name == local_name!("valign")
 +            // pyro: `align` on embedded content and images (HTML § 15.4.3) maps "left" and "right"
 +            // to `float`, and "top", "absmiddle", "abscenter", "absbottom", "texttop", "middle" and
 +            // "center" (ASCII case-insensitively) to `vertical-align` (top, middle, bottom,
@@ -73642,9 +73795,13 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
 +            // "baseline" and "bottom" are the initial `baseline` (Chromium's computed style for
 +            // each, read on a headless Chrome).
 +            if *name == local_name!("align")
-+                && elem.name.ns == ns!(html)
+                 && elem.name.ns == ns!(html)
+-                && matches!(
 +                && (matches!(
-+                    *tag,
+                     *tag,
+-                    local_name!("thead")
+-                        | local_name!("tbody")
+-                        | local_name!("tfoot")
 +                    local_name!("img") | local_name!("iframe") | local_name!("embed") | local_name!("object")
 +                ) || is_image_input)
 +            {
@@ -73708,10 +73865,22 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
 +                }
 +            }
 +
-             // `valign` on HTML table row groups, rows and cells maps to
-             // `vertical-align`, matched ASCII case-insensitively. `vertical-align`
-             // is a shorthand in Stylo, so push the three longhands each keyword
-@@ -1164,7 +2802,7 @@
++            // `valign` on HTML table row groups, rows and cells maps to
++            // `vertical-align`, matched ASCII case-insensitively. `vertical-align`
++            // is a shorthand in Stylo, so push the three longhands each keyword
++            // expands to (as `shorthands::vertical_align::parse_value` does).
++            // https://html.spec.whatwg.org/multipage/rendering.html#tables-2
++            if *name == local_name!("valign")
++                && elem.name.ns == ns!(html)
++                && matches!(
++                    *tag,
++                    local_name!("thead")
++                        | local_name!("tbody")
++                        | local_name!("tfoot")
+                         | local_name!("tr")
+                         | local_name!("td")
+                         | local_name!("th")
+@@ -1164,7 +2895,7 @@
                          BaselineShift::Keyword(BaselineShiftKeyword::Top),
                      ))
                  } else if value.eq_ignore_ascii_case("middle") {
@@ -73720,7 +73889,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
                  } else if value.eq_ignore_ascii_case("bottom") {
                      Some((
                          AlignmentBaseline::Baseline,
-@@ -1270,7 +2908,9 @@
+@@ -1270,7 +3001,9 @@
              // presentation attributes that map to the CSS `width`/`height`
              // properties, so e.g. `width="1em"` must resolve against the
              // element's font-size like any other CSS length.
@@ -73731,7 +73900,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
                  && (*name == local_name!("width") || *name == local_name!("height"))
              {
                  if let Some(size) = parse_svg_size_attr(value) {
-@@ -1307,45 +2947,54 @@
+@@ -1307,45 +3040,54 @@
                  }
              }
  
@@ -73822,7 +73991,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
              // https://html.spec.whatwg.org/multipage/rendering.html#tables-2
              if *name == local_name!("cellspacing") && *tag == local_name!("table") {
                  if let Ok(px) = style::servo::attr::parse_unsigned_integer(value.chars()) {
-@@ -1358,163 +3007,200 @@
+@@ -1358,163 +3100,200 @@
                  }
              }
  
@@ -74155,7 +74324,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
          None
      }
  }
-@@ -1527,6 +3213,50 @@
+@@ -1527,6 +3306,50 @@
      /// dedicated storage on the node (see `flush_image_layers_from_style`)
      /// because their style changed during this traversal.
      nodes_needing_style_image_flush: Mutex<Vec<NodeId>>,
@@ -74206,7 +74375,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
  }
  
  impl<'a> RecalcStyle<'a> {
-@@ -1534,11 +3264,209 @@
+@@ -1534,11 +3357,209 @@
          RecalcStyle {
              context,
              nodes_needing_style_image_flush: Mutex::new(Vec::new()),
@@ -74416,7 +74585,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
  impl<'dom> DomTraversal<BlitzNode<'dom>> for RecalcStyle<'_> {
      fn process_preorder<F: FnMut(BlitzNode<'dom>)>(
          &self,
-@@ -1546,14 +3474,286 @@
+@@ -1546,14 +3567,286 @@
          node: BlitzNode<'dom>,
          note_child: F,
      ) {
@@ -74703,7 +74872,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
              }
  
              if !data.damage.is_empty() {
-@@ -1597,6 +3797,12 @@
+@@ -1597,6 +3890,12 @@
      }
  }
  
@@ -74716,7 +74885,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
  /// Flush updated pseudo-element (`::before`/`::after`) styles from the owning
  /// element's freshly-computed stylo data to the pseudo-element's anonymous node.
  ///
-@@ -1669,12 +3875,41 @@
+@@ -1669,12 +3968,41 @@
                      .push(pe_node_id);
              }
          }
@@ -74758,7 +74927,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
  /// Whether a node's `background-image`/`mask-image` layers need flushing to
  /// dedicated storage on the node: the URLs referenced by the new style differ
  /// from the image data currently stored on the node.
-@@ -1689,24 +3924,46 @@
+@@ -1689,24 +4017,46 @@
              // (a style list of `none` layers and empty storage are in sync).
              return style_images
                  .iter()
@@ -74813,7 +74982,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
      })
  }
  
-@@ -1737,3 +3994,842 @@
+@@ -1737,3 +4087,842 @@
  
      // let val = CSSInlineStyleDeclaration();
  }

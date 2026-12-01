@@ -2733,31 +2733,15 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
     /// pyro: the part of a fieldset's block-start border its rendered legend leaves out, its
     /// border box's horizontal extent (in the fieldset's border-box space, CSS px), before any
     /// `position: relative` visual offset (HTML § 15.3.13; WPT `legend-position-relative`).
-    pub(crate) fn fieldset_legend_gap(&self, fieldset: NodeId) -> Option<(f32, f32)> {
+    pub(crate) fn fieldset_legend_gap(&self, fieldset: NodeId) -> Option<(f32, f32, f32, f32)> {
         let legend_id = self.dom.as_ref().fieldset_rendered_legend(fieldset)?;
         let legend_node = self.dom.as_ref().get_node(legend_id)?;
         let legend = legend_node.final_layout();
-        let mut x = legend.location.x;
-        if let Some(style) = legend_node.primary_styles()
-            && style.get_box().position == style::computed_values::position::T::Relative
-        {
-            let fs_layout = self.dom.as_ref().get_node(fieldset)?.final_layout();
-            let cb_w = (fs_layout.size.width - fs_layout.border.left - fs_layout.border.right - fs_layout.padding.left - fs_layout.padding.right).max(0.0);
-            let pos = style.get_position();
-            let rel_x = match &pos.left {
-                style::values::generics::position::Inset::LengthPercentage(lp) => {
-                    lp.resolve(style::values::computed::CSSPixelLength::new(cb_w)).px()
-                }
-                _ => match &pos.right {
-                    style::values::generics::position::Inset::LengthPercentage(lp) => {
-                        -lp.resolve(style::values::computed::CSSPixelLength::new(cb_w)).px()
-                    }
-                    _ => 0.0,
-                },
-            };
-            x -= rel_x;
-        }
-        Some((x, x + legend.size.width))
+        // `legend.location` is the legend's static (pre-relative-offset) border-box position in
+        // the fieldset's coordinate space, which is where HTML § 15.3.13 places the border gap.
+        let x0 = legend.location.x;
+        let y0 = legend.location.y;
+        Some((x0, y0, x0 + legend.size.width, y0 + legend.size.height))
     }
 
     fn element_cx(
@@ -5718,6 +5702,17 @@ impl ElementCx<'_, '_> {
                 None => (transform, tops),
             };
 
+            // pyro: `text-overflow` in a text control, as Chromium has it: while the control
+            // is not focused and not scrolled, each line that overflows its content box ends
+            // with the ellipsis (a focused control shows its text clipped, to edit it).
+            let ellipsis = input_data
+                .ellipsis
+                .as_ref()
+                .filter(|_| {
+                    let scroll = self.node.scroll_offset();
+                    !self.node.is_focussed() && input_data.scroll_offset == 0.0 && scroll.x == 0.0 && scroll.y == 0.0
+                });
+
             // pyro: an empty input shows its placeholder, its lines placed as the
             // value's (a single line centred in the content box), under the caret.
             if let Some(placeholder) = input_data.shown_placeholder() {
@@ -5736,6 +5731,11 @@ impl ElementCx<'_, '_> {
                 let mut draw_text_context = self.context.draw_text_context.borrow_mut();
                 // pyro: its lines at whole CSS pixels, as the value's.
                 draw_text_context.line_tops = self.text_placement(y).1;
+                let ph_options = TextPaintOptions {
+                    scale: self.scale,
+                    brush_override: Some(placeholder.color.as_srgb_color()),
+                    shadows: true,
+                };
                 for line in placeholder.layout.lines() {
                     // A wrapped (textarea) placeholder is aligned by its layout.
                     let x = if input_data.is_multiline {
@@ -5743,24 +5743,44 @@ impl ElementCx<'_, '_> {
                     } else {
                         placeholder.line_start(line.metrics().advance, box_width) as f64
                     };
-                    let transform = self.transform
+                    let ph_transform = self.transform
                         * Affine::translate((origin.x * self.scale + x, origin.y * self.scale));
+                    let truncation = ellipsis.and_then(|(el, _)| {
+                        let rtl = placeholder.layout.is_rtl() && line.metrics().offset < 0.0;
+                        truncate_line(&line, el, box_width, self.scale as f32, rtl, false, 0.0)
+                    });
+                    draw_text_context.cut = truncation.map(|(cut, _)| cut);
                     crate::text::stroke_text(
                         scene,
-                        std::iter::once(line),
+                        std::iter::once(line.clone()),
                         self.context.dom,
-                        transform,
-                        TextPaintOptions {
-                            scale: self.scale,
-                            brush_override: Some(placeholder.color.as_srgb_color()),
-                            shadows: true,
-                        },
+                        ph_transform,
+                        ph_options,
                         self.node.id,
                         Some(&placeholder.text),
                         &mut draw_text_context,
                         None,
                         None,
                     );
+                    draw_text_context.cut = None;
+                    if let (Some((el, el_text)), Some((_, ex))) = (ellipsis, truncation) {
+                        let baseline = el.lines().next().map_or(0.0, |l| l.metrics().baseline);
+                        let offset = (ex as f64, (line.metrics().baseline - baseline) as f64);
+                        let saved_tops = draw_text_context.line_tops.take();
+                        crate::text::stroke_text(
+                            scene,
+                            el.lines(),
+                            self.context.dom,
+                            ph_transform * Affine::translate(offset),
+                            ph_options,
+                            self.node.id,
+                            Some(el_text),
+                            &mut draw_text_context,
+                            None,
+                            None,
+                        );
+                        draw_text_context.line_tops = saved_tops;
+                    }
                 }
                 draw_text_context.line_tops = None;
             }
@@ -5796,16 +5816,6 @@ impl ElementCx<'_, '_> {
             draw_text_context.line_tops = tops;
             let options = TextPaintOptions { scale: self.scale, brush_override: None, shadows: true };
             let layout = input_data.editor.try_layout().unwrap();
-            // pyro: `text-overflow` in a text control, as Chromium has it: while the control
-            // is not focused and not scrolled, each line that overflows its content box ends
-            // with the ellipsis (a focused control shows its text clipped, to edit it).
-            let ellipsis = input_data
-                .ellipsis
-                .as_ref()
-                .filter(|_| {
-                    let scroll = self.node.scroll_offset();
-                    !self.node.is_focussed() && input_data.scroll_offset == 0.0 && scroll.x == 0.0 && scroll.y == 0.0
-                });
             // pyro: selected text in the `::selection` colour: the text outside the selection
             // first, then inside it (`control_selection_colors`).
             let selected = self
@@ -5847,7 +5857,8 @@ impl ElementCx<'_, '_> {
                 Some((ellipsis, text)) => {
                     let width = self.node.unrounded_layout().content_box_width() * self.scale as f32;
                     for line in layout.lines() {
-                        let truncation = truncate_line(&line, ellipsis, width, self.scale as f32, layout.is_rtl(), false, 0.0);
+                        let rtl = layout.is_rtl() && line.metrics().offset < 0.0;
+                        let truncation = truncate_line(&line, ellipsis, width, self.scale as f32, rtl, false, 0.0);
                         draw_text_context.cut = truncation.map(|(cut, _)| cut);
                         crate::text::stroke_text(
                             scene,

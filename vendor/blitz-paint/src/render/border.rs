@@ -495,16 +495,18 @@ impl ElementCx<'_, '_> {
         if self.context.cloned_box_painted.borrow().contains(&self.node.id) {
             return;
         }
-        // pyro: a fieldset's block-start border is not drawn behind its rendered legend (HTML
-        // § 15.3.13: the gap is the legend's border box; Chromium).
-        if let Some((x0, x1)) = self.context.fieldset_legend_gap(self.node.id).filter(|(x0, x1)| x1 > x0) {
+        // pyro: a fieldset's border is not drawn behind its rendered legend's border box (HTML
+        // § 15.3.13; Chromium).
+        if let Some((x0, y0, x1, y1)) = self.context.fieldset_legend_gap(self.node.id).filter(|(x0, _, x1, _)| x1 > x0) {
             let bb = self.frame.border_box;
             let top = bb.y0;
             let band = self.frame.border_width.y0.max(1.0);
             let mut clip = kurbo::BezPath::new();
             let whole = bb.inflate(bb.width().max(bb.height()) + 1.0, bb.width().max(bb.height()) + 1.0);
             clip.extend(kurbo::Shape::path_elements(&whole, 0.1));
-            let gap = kurbo::Rect::new(x0 as f64 * self.scale, top - 1.0, x1 as f64 * self.scale, top + band + 1.0);
+            let gap_y0 = (top - 1.0).min(y0 as f64 * self.scale);
+            let gap_y1 = (top + band).max(y1 as f64 * self.scale);
+            let gap = kurbo::Rect::new(x0 as f64 * self.scale, gap_y0, x1 as f64 * self.scale, gap_y1);
             clip.extend(kurbo::Shape::path_elements(&gap, 0.1));
             scene.push_clip_layer(peniko::Fill::EvenOdd, self.transform, &clip);
             self.draw_border_unclipped(scene);
