@@ -2295,6 +2295,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                     cx.draw_math_fraction_bar(scene);
                     cx.draw_math_radical(scene);
                     cx.draw_math_stretch(scene);
+                    cx.draw_permission_icon(scene);
                     #[cfg(feature = "custom-widget")]
                     cx.draw_custom_widget(scene);
                     if !skipped {
@@ -8595,6 +8596,100 @@ impl ElementCx<'_, '_> {
                 None,
                 glyphs,
             );
+        }
+    }
+
+    /// pyro: draws the `::permission-icon` pseudo-element of a PEPC permission element
+    /// (`<geolocation>`, `<install>`, `<usermedia>`, `<camera>`, `<microphone>`), honoring
+    /// `display`, `fill`, `stroke`, `stroke-width`, `height`, `min-height`, `margin-inline-end`,
+    /// and `<geolocation accuracymode="precise">`.
+    fn draw_permission_icon(&self, scene: &mut impl PaintScene) {
+        let tag = self.element.name.local.as_ref();
+        if !matches!(tag, "geolocation" | "install" | "usermedia" | "camera" | "microphone") {
+            return;
+        }
+        if self.style.get_inherited_box().visibility != StyloVisibility::Visible {
+            return;
+        }
+        let Some(icon_style) = self
+            .dom
+            .pseudo_element_style(self.node.id, &style::selector_parser::PseudoElement::PermissionIcon, false)
+        else {
+            return;
+        };
+        if icon_style.get_box().display.is_none() {
+            return;
+        }
+        use style::values::computed::{Margin, Size};
+        use style::values::generics::svg::{SVGLength, SVGPaintKind};
+
+        let em = self.style.get_font().font_size.computed_size().px();
+        let pos = icon_style.get_position();
+        let mut h = match &pos.height {
+            Size::LengthPercentage(lp) => lp.0.to_length().map(|l| l.px()).unwrap_or(em),
+            _ => em,
+        };
+        if let Size::LengthPercentage(lp) = &pos.min_height
+            && let Some(mh) = lp.0.to_length().map(|l| l.px())
+        {
+            h = h.max(mh);
+        }
+        let h = h.clamp(1.0, 200.0);
+
+        let margin_end = match &icon_style.get_margin().margin_right {
+            Margin::LengthPercentage(lp) => lp.to_length().map(|l| l.px()).unwrap_or(0.0),
+            _ => 0.0,
+        };
+
+        let current_color = self.style.clone_color();
+        let svg = icon_style.get_inherited_svg();
+        let fill_color = match &svg.fill.kind {
+            SVGPaintKind::None => None,
+            SVGPaintKind::Color(c) => Some(c.resolve_to_absolute(&current_color).as_srgb_color()),
+            _ => Some(current_color.as_srgb_color()),
+        };
+        let stroke_color = match &svg.stroke.kind {
+            SVGPaintKind::Color(c) => Some(c.resolve_to_absolute(&current_color).as_srgb_color()),
+            _ => None,
+        };
+        let stroke_width = match &svg.stroke_width {
+            SVGLength::LengthPercentage(lp) => lp.0.to_length().map(|l| l.px()).unwrap_or(1.0).max(0.0),
+            _ => 1.0,
+        };
+
+        let scale = self.scale;
+        let cx = self.frame.padding_box.x0 + (6.0 + margin_end as f64 * 0.25) * scale;
+        let cy = (self.frame.content_box.y0 + self.frame.content_box.y1) * 0.5;
+        let r = (h as f64 * 0.35 * scale).max(1.5);
+        let circle = kurbo::Circle::new((cx, cy), r);
+
+        let precise = tag == "geolocation"
+            && self
+                .element
+                .attr(blitz_dom::LocalName::from("accuracymode"))
+                .is_some_and(|v| v.eq_ignore_ascii_case("precise"));
+
+        if precise {
+            // Distinct crosshair ring + center dot for `accuracymode="precise"`.
+            let ring_stroke = Stroke::new((r * 0.25).max(1.0));
+            if let Some(fc) = fill_color {
+                scene.stroke(&ring_stroke, self.transform, fc, None, &circle);
+                scene.fill(Fill::NonZero, self.transform, fc, None, &kurbo::Circle::new((cx, cy), r * 0.4));
+            }
+            if let Some(sc) = stroke_color
+                && stroke_width > 0.0
+            {
+                scene.stroke(&Stroke::new(stroke_width as f64 * scale), self.transform, sc, None, &circle);
+            }
+        } else {
+            if let Some(fc) = fill_color {
+                scene.fill(Fill::NonZero, self.transform, fc, None, &circle);
+            }
+            if let Some(sc) = stroke_color
+                && stroke_width > 0.0
+            {
+                scene.stroke(&Stroke::new(stroke_width as f64 * scale), self.transform, sc, None, &circle);
+            }
         }
     }
 

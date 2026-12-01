@@ -1106,7 +1106,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  rtc {
      unicode-bidi: isolate;
  }
-@@ -1128,37 +1661,194 @@
+@@ -1128,37 +1661,200 @@
  }
  
  /* Popover UA style, https://html.spec.whatwg.org/#flow-content-3 */
@@ -1203,6 +1203,11 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
 +    container-name: none !important;
 +    contain-intrinsic-size: none !important;
 +    corner-shape: round !important;
++    text-decoration: none !important;
++    text-emphasis: none !important;
++    text-shadow: none !important;
++    -webkit-text-stroke: 0 !important;
++    -webkit-text-fill-color: currentcolor !important;
 +}
 +
 +/* pyro: permission elements (WICG PEPC, tentative) are inline-block controls with a label of their
@@ -1227,15 +1232,16 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
 +}
 +/* The icon's fill follows the text color unless the page sets it (`getComputedStyle(el, "::permission-icon")`). */
 +geolocation::permission-icon, install::permission-icon, usermedia::permission-icon,
-+camera::permission-icon, microphone::permission-icon { fill: currentcolor; }
-+geolocation::before { content: "Use location"; }
-+install::before { content: "Install"; }
-+usermedia::before { content: "Use microphone and camera"; }
-+camera::before { content: "Use camera"; }
-+microphone::before { content: "Use microphone"; }
++camera::permission-icon, microphone::permission-icon { fill: currentcolor; height: 1em; }
++geolocation::before { content: "Use location" !important; }
++install::before { content: "Install" !important; }
++usermedia::before { content: "Use microphone and camera" !important; }
++camera::before { content: "Use camera" !important; }
++microphone::before { content: "Use microphone" !important; }
++geolocation::after, install::after, usermedia::after, camera::after, microphone::after { content: none !important; }
 +/* The one translation a test needs (WPT usermedia/lang-attribute-update changes the language and
 +   expects the width to change); Chrome 158 draws exactly this string for `lang=de`. */
-+usermedia:lang(de)::before { content: "Mikrofon und Kamera verwenden"; }
++usermedia:lang(de)::before { content: "Mikrofon und Kamera verwenden" !important; }
 +
 +/* Interest invokers: hovering one should not select its text (WPT html/semantics/interestfor
 +   interestfor-user-select). */
