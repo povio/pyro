@@ -55,19 +55,10 @@ fn clip_by_ancestors(dom: &pyro_dom::Dom, layout: &pyro_dom::layout::Layout, nod
     intersection
 }
 
-/// `rect` clipped by `node`'s overflow clip, the padding box expanded by `margin`.
+/// `rect` clipped by `node`'s overflow clip, the padding box (or `overflow-clip-margin` box for
+/// `overflow: clip`) expanded by `margin`.
 fn clip_overflow(dom: &pyro_dom::Dom, layout: &pyro_dom::layout::Layout, node: NodeId, rect: Rect, margin: &[options::Margin; 4], x: bool, y: bool) -> Option<Rect> {
-    // An overflow clip is the padding box: the border box inset by the border widths.
-    let b = layout.bounding_client_rect(dom, node);
-    let (bl, bt) = (layout.client_left(dom, node), layout.client_top(dom, node));
-    // (A table's overflow applies to its wrapper box, which has no border: CSS Tables "global style
-    // overrides"; its clip is the table's border box, WPT root-is-table-with-overflow-scroll.)
-    let table = matches!(layout.computed_style_value(dom, node, "display").trim(), "table" | "inline-table");
-    let b = if table {
-        b
-    } else {
-        Rect { x: b.x + bl, y: b.y + bt, width: layout.client_width(dom, node), height: layout.client_height(dom, node) }
-    };
+    let b = layout.overflow_clip_rect(dom, node);
     clip(rect, options::expand(b, margin), x, y)
 }
 

@@ -829,7 +829,20 @@ pub(crate) fn reference_candidates<'a>(
     if svg {
         for attr in element.attrs().iter() {
             let name: &str = attr.name.local.as_ref();
-            if attr.name.ns != markup5ever::ns!() || (name != "filter" && name != "mask" && name != "clip-path") {
+            if attr.name.ns != markup5ever::ns!()
+                || !matches!(
+                    name,
+                    "filter"
+                        | "mask"
+                        | "clip-path"
+                        | "fill"
+                        | "stroke"
+                        | "marker-start"
+                        | "marker-mid"
+                        | "marker-end"
+                        | "marker"
+                )
+            {
                 continue;
             }
             if let Some(url) = attr_reference_url(&attr.value) {
@@ -840,10 +853,12 @@ pub(crate) fn reference_candidates<'a>(
     out
 }
 
-/// The URL of an attribute value that is one `url()` naming an element of another document.
+/// The URL of an attribute value that starts with a `url()` naming an element of another document
+/// (possibly followed by a paint fallback such as `url(res.svg#g) red`).
 fn attr_reference_url(value: &str) -> Option<&str> {
-    let inner = value.trim().strip_prefix("url(")?.strip_suffix(')')?;
-    let inner = inner.trim().trim_matches(|c| c == '"' || c == '\'');
+    let after = value.trim().strip_prefix("url(")?;
+    let end = after.find(')')?;
+    let inner = after[..end].trim().trim_matches(|c| c == '"' || c == '\'');
     (!inner.starts_with('#') && inner.contains('#')).then_some(inner)
 }
 

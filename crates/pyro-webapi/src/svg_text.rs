@@ -744,6 +744,7 @@ impl<'a> Builder<'a> {
             family: &st.family,
             size: st.size as f32,
             weight: st.weight,
+            stretch: 1.0,
             italic: st.italic,
             letter_spacing: st.letter_spacing,
             word_spacing: st.word_spacing,

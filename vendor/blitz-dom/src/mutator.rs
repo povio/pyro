@@ -578,6 +578,23 @@ impl DocumentMutator<'_> {
             element.flush_open_state();
         }
 
+        // pyro: `<option label>` changes the option's rendered text and its `<select>`'s intrinsic
+        // width (`option-add-label.html`, `option-label.html`).
+        if element.name.local == local_name!("option")
+            && name.ns == markup5ever::ns!()
+            && name.local == local_name!("label")
+        {
+            let parent_id = node.parent;
+            node.insert_damage(ALL_DAMAGE);
+            if let Some(pid) = parent_id {
+                self.doc.nodes[pid].insert_damage(ALL_DAMAGE);
+                if let Some(gpid) = self.doc.nodes[pid].parent {
+                    self.doc.nodes[gpid].insert_damage(ALL_DAMAGE);
+                }
+            }
+            return;
+        }
+
         let tag = &element.name.local;
         let attr = &name.local;
 
@@ -648,6 +665,13 @@ impl DocumentMutator<'_> {
             // in either order) make ONE request, with all of them.
             self.eager_op_queue.push(SpecialOp::LoadImage(node_id));
         } else if (tag, attr) == tag_and_attr!("embed", "src") {
+            if let Some(element) = self.doc.nodes[node_id].element_data_mut() {
+                if matches!(element.special_data, SpecialElementData::Image(_)) {
+                    element.special_data = SpecialElementData::None;
+                }
+            }
+            self.doc.nodes[node_id].clear_layout_cache();
+            self.doc.nodes[node_id].insert_damage(ALL_DAMAGE);
             self.load_image(node_id);
         } else if matches!((&**tag, &**attr), ("video", "poster" | "referrerpolicy")) {
             // pyro: a poster is requested under the `referrerpolicy` of the batch that set it (queued: see above).
@@ -857,6 +881,23 @@ impl DocumentMutator<'_> {
 
         if name.local == local_name!("open") {
             element.flush_open_state();
+        }
+
+        // pyro: `<option label>` changes the option's rendered text and its `<select>`'s intrinsic
+        // width (`option-add-label.html`, `option-label.html`).
+        if element.name.local == local_name!("option")
+            && name.ns == markup5ever::ns!()
+            && name.local == local_name!("label")
+        {
+            let parent_id = node.parent;
+            node.insert_damage(ALL_DAMAGE);
+            if let Some(pid) = parent_id {
+                self.doc.nodes[pid].insert_damage(ALL_DAMAGE);
+                if let Some(gpid) = self.doc.nodes[pid].parent {
+                    self.doc.nodes[gpid].insert_damage(ALL_DAMAGE);
+                }
+            }
+            return;
         }
 
         // Update text input value

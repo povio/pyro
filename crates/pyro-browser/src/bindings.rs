@@ -668,9 +668,24 @@ impl PageHooks for Hooks {
         if let Some(host) = self.frames.upgrade() {
             if host.matches(self.page, &self.loader) {
                 if let Some(frame) = host.frame(self.page) {
-                    crate::loader::prepare_inserted_script(&frame, node);
+                    crate::loader::prepare_inserted_script(&frame, node, &self.sched);
                 }
             }
+        }
+    }
+    fn scroll_frame_into_view(&self) {
+        let Some(host) = self.frames.upgrade() else { return };
+        let mut key = self.page;
+        while key.child.is_some() {
+            let owner = host.frame(key).and_then(|f| f.owner);
+            let parent = host.parent_key(key);
+            if parent == key {
+                break;
+            }
+            if let (Some(owner), Some(parent_dom)) = (owner, host.frame(parent).and_then(|f| f.page_dom)) {
+                pyro_webapi::layout_api::scroll_element_into_view(&parent_dom, owner);
+            }
+            key = parent;
         }
     }
     fn iframe_disconnected(&self, node: pyro_dom::NodeId) {
@@ -731,6 +746,9 @@ impl PageHooks for Hooks {
     ) -> pyro_js::JsResult<Option<pyro_js::Value<'s>>> {
         let Some(host) = self.frames.upgrade() else { return Ok(Some(scope.null())) };
         let Some(key) = host.owner(node) else { return Ok(Some(scope.null())) };
+        if host.container_removed(key) {
+            return Ok(Some(scope.null()));
+        }
         host.document_value(scope, self.page, key).map(Some)
     }
     fn sibling_realms(&self, scope: &pyro_js::Scope<'_>) -> Vec<pyro_js::Realm> {
@@ -808,6 +826,9 @@ impl PageHooks for Hooks {
             return None;
         }
         let key = host.owner(node)?;
+        if host.container_removed(key) {
+            return None;
+        }
         match host.window_value(scope, self.page, key) {
             Ok(v) => Some(v),
             Err(e) => {
@@ -1111,8 +1132,18 @@ impl Hooks {
                 && host.frame(page).is_some_and(|f| !f.sandbox.popups_blocked);
             if new_context {
                 match host.prebuild_popup(page, ticket.session_storage(), ticket.name().to_owned(), request.window_features) {
-                    Ok(prebuilt) => {
+                    Ok(mut prebuilt) => {
+                        if request.url != "about:blank" && crate::matches_about_blank(&request.url) {
+                            prebuilt.nav.update_initial_blank_url(&request.url);
+                            prebuilt.frame.url = request.url.clone();
+                        }
                         if let Some(dom) = &prebuilt.frame.page_dom {
+                            // `window.open(url)` starts the initial navigation synchronously before
+                            // returning the new WindowProxy, so listeners added after `open()` must
+                            // not observe `beforeunload` for that initial about:blank navigation.
+                            if !request.url.is_empty() && !request.url.eq_ignore_ascii_case("about:blank") {
+                                dom.mark_before_unload_fired(true);
+                            }
                             ticket.attach_page(dom);
                         }
                         ticket.set_prebuilt(Box::new(prebuilt));
@@ -1658,6 +1689,7 @@ fn permissions_policy_in(
             sandboxed: container.sandboxed,
             sandbox_src_origin: container.sandbox_src_origin.as_deref(),
             child_precursor: child_precursor.as_deref(),
+            opaque_src: container.opaque_src,
         },
         child_origin.as_deref(),
     )

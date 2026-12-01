@@ -676,6 +676,29 @@ pub(crate) fn control_insert(page: &Rc<PageDom>, el: NodeId, text: &str, input_t
     control_replace(page, el, None, text, input_type, Some(text))
 }
 
+/// Inserts pasted `text` at a text control's selection, aborting if the clipboard changed
+/// during either the `paste` or `beforeinput` event handler.
+pub(crate) fn control_insert_paste(
+    page: &Rc<PageDom>,
+    el: NodeId,
+    text: &str,
+    input_type: &str,
+    clipboard_seq: u64,
+) -> bool {
+    let doc = page.document();
+    if !crate::show_picker::being_rendered(page, el) {
+        return false;
+    }
+    if !editing::input_event(page, el, "beforeinput", input_type, Some(text), true)
+        || page.document() != doc
+        || !editing::connected(page, el)
+        || crate::clipboard::clipboard_seq() != clipboard_seq
+    {
+        return false;
+    }
+    apply_control_replace(page, el, None, text, input_type, Some(text))
+}
+
 fn control_select(page: &Rc<PageDom>, el: NodeId, a: u32, b: u32) {
     {
         let mut dom = page.dom.borrow_mut();
@@ -2509,7 +2532,17 @@ fn remove_inline(page: &Rc<PageDom>, host: NodeId, names: &[&str], input_type: &
                     let keep_attrs = input_type == "formatStrikeThrough"
                         && matches!(editing::local(&dom, a).as_str(), "s" | "strike")
                         && dom.attributes(a).is_ok_and(|attrs| !attrs.is_empty());
-                    if whole && keep_attrs {
+                    // RemoveFormat on a <span> with non-style attributes (e.g. id, contenteditable)
+                    // clears its inline style instead of removing the element itself.
+                    let keep_span_clear_style = input_type == "formatRemove"
+                        && editing::local(&dom, a) == "span"
+                        && dom.attributes(a).is_ok_and(|attrs| attrs.iter().any(|attr| {
+                            !(attr.name.ns.is_empty() && attr.name.local == markup5ever::local_name!("style"))
+                        }));
+                    if whole && keep_span_clear_style {
+                        let _ = dom.set_attribute(a, "style", "");
+                        break;
+                    } else if whole && keep_attrs {
                         let mut points = [first, last];
                         if indentation::rename(&mut dom, a, "span", &mut points).is_none() { break; }
                     } else if whole {

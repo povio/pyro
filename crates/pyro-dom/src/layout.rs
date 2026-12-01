@@ -2109,6 +2109,66 @@ impl Layout {
         self.for_each_clip(dom, node, &mut out)
     }
 
+    /// Overflow clip rect of `el` in client coordinates, respecting `overflow-clip-margin` on axes
+    /// with `overflow: clip` (or paint containment without layout containment).
+    pub fn overflow_clip_rect(&self, dom: &Dom, el: NodeId) -> Rect {
+        let b = self.bounding_client_rect(dom, el);
+        let Some(lb) = self.layout_box(dom, el) else { return b };
+        let table = matches!(self.computed_style_value(dom, el, "display").trim(), "table" | "inline-table");
+        let base = if table {
+            b
+        } else {
+            Rect {
+                x: b.x + self.client_left(dom, el),
+                y: b.y + self.client_top(dom, el),
+                width: self.client_width(dom, el),
+                height: self.client_height(dom, el),
+            }
+        };
+        self.apply_overflow_clip_margin(dom, el, b, base, &lb)
+    }
+
+    fn apply_overflow_clip_margin(&self, dom: &Dom, el: NodeId, border_box: Rect, padding_box: Rect, lb: &LayoutBox) -> Rect {
+        use style::values::computed::Overflow;
+        use style::values::generics::box_::OverflowClipMarginBox;
+        use style::values::specified::box_::Contain;
+        let Some(s) = self.style.stylo_style(dom, el) else { return padding_box };
+        let contain = s.get_box().used_containment();
+        let paint_only = contain.contains(Contain::PAINT) && !contain.contains(Contain::LAYOUT);
+        let as_clip = |o: Overflow| if paint_only && o == Overflow::Visible { Overflow::Clip } else { o };
+        let (ox, oy) = (as_clip(s.get_box().overflow_x), as_clip(s.get_box().overflow_y));
+        if ox != Overflow::Clip && oy != Overflow::Clip {
+            return padding_box;
+        }
+        let cm = &s.get_margin().overflow_clip_margin;
+        let (il, it, ir, ib) = match cm.visual_box {
+            OverflowClipMarginBox::BorderBox => (0.0, 0.0, 0.0, 0.0),
+            OverflowClipMarginBox::PaddingBox => (lb.border[LEFT], lb.border[TOP], lb.border[RIGHT], lb.border[BOTTOM]),
+            OverflowClipMarginBox::ContentBox => (
+                lb.border[LEFT] + lb.padding[LEFT],
+                lb.border[TOP] + lb.padding[TOP],
+                lb.border[RIGHT] + lb.padding[RIGHT],
+                lb.border[BOTTOM] + lb.padding[BOTTOM],
+            ),
+        };
+        let m = cm.offset.px() as f64;
+        let (x, width) = if ox == Overflow::Clip {
+            let x0 = border_box.x + il - m;
+            let x1 = border_box.x + border_box.width - ir + m;
+            (x0, (x1 - x0).max(0.0))
+        } else {
+            (padding_box.x, padding_box.width)
+        };
+        let (y, height) = if oy == Overflow::Clip {
+            let y0 = border_box.y + it - m;
+            let y1 = border_box.y + border_box.height - ib + m;
+            (y0, (y1 - y0).max(0.0))
+        } else {
+            (padding_box.y, padding_box.height)
+        };
+        Rect { x, y, width, height }
+    }
+
     /// [`Self::clipped_by_ancestor`]'s clips of `node` as hit testing reads
     /// them: computed once per element of `result`.
     fn hit_test_clips(&self, dom: &Dom, result: &LayoutResult, node: NodeId) -> Rc<[(NodeId, ScrollAxes)]> {
@@ -3347,6 +3407,18 @@ impl Layout {
         crate::geometry::node_of(dom, key).filter(|&owner| !self.style.is_inert(dom, owner))
     }
 
+    /// pyro: collects CSS Painting API (`paint()`) invocation requests from the synced layout.
+    pub fn paint_worklet_requests(
+        &self,
+        dom: &Dom,
+        input_properties: &rustc_hash::FxHashMap<String, Vec<String>>,
+    ) -> Vec<crate::geometry::PaintWorkletRequest> {
+        let Some(source) = self.synced_geometry_source(dom) else {
+            return Vec::new();
+        };
+        source.paint_worklet_requests(dom, input_properties)
+    }
+
     /// pyro: the originating element of the `::scroll-button()` the engine paints on top at
     /// viewport point (`x`, `y`) ([`GeometrySource::scroll_button_owner_at`]): the button's box
     /// is no element's, so the element boxes this hit test reads cannot put it over the
@@ -3770,12 +3842,13 @@ impl Layout {
                 }
             }
             let clipped = self.hit_test_clips(dom, result, el).iter().any(|&(a, clips)| {
-                if result.get(a).is_none() {
+                let Some(ab) = result.get(a) else {
                     return false;
-                }
+                };
                 let ar = self.hit_test_client_rect(dom, result, a, geometry);
-                let out_x = clips.x && !ignore_x && (x < ar.x || x > ar.x + ar.width);
-                let out_y = clips.y && (y < ar.y || y > ar.y + ar.height);
+                let clip_rect = self.apply_overflow_clip_margin(dom, a, ar, ar, ab);
+                let out_x = clips.x && !ignore_x && (x < clip_rect.x || x > clip_rect.x + clip_rect.width);
+                let out_y = clips.y && (y < clip_rect.y || y > clip_rect.y + clip_rect.height);
                 out_x || out_y
             });
             if !clipped {
@@ -6603,7 +6676,7 @@ impl Layout {
             || self.in_hidden_contents(dom, el)
     }
 
-    fn in_hidden_contents(&self, dom: &Dom, el: NodeId) -> bool {
+    pub fn in_hidden_contents(&self, dom: &Dom, el: NodeId) -> bool {
         use style::values::specified::box_::ContentVisibility;
         let mut cur = flat_parent_element(dom, el);
         while let Some(node) = cur {
@@ -6769,6 +6842,12 @@ impl Layout {
             if !select || dom.has_attribute(el, "multiple").unwrap_or(false) || size.is_some_and(|s| s > 1) {
                 return String::new();
             }
+        }
+        if pseudo.is_scroll_marker()
+            || *pseudo == style::selector_parser::PseudoElement::ScrollMarkerGroup
+            || pseudo.is_scroll_button()
+        {
+            self.push_scroll();
         }
         let Some(style) = self.style.stylo_pseudo_style(dom, el, pseudo, false) else { return String::new() };
         let name = resolved_property_name(name);

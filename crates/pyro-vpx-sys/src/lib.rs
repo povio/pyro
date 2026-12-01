@@ -136,6 +136,43 @@ extern "C" {
     ) -> vpx_codec_err_t;
 }
 
+/// Opaque encoder wrapper defined in `enc.c`.
+#[repr(C)]
+pub struct PyroVpxEncoder {
+    _opaque: [u8; 0],
+}
+
+extern "C" {
+    pub fn pyro_vpx_enc_open(
+        is_vp9: c_int,
+        profile: c_uint,
+        bit_depth: c_uint,
+        chroma_444: c_int,
+        width: c_uint,
+        height: c_uint,
+        bitrate_kbps: c_uint,
+        rc_mode: c_uint,
+        temporal_layers: c_uint,
+    ) -> *mut PyroVpxEncoder;
+    pub fn pyro_vpx_enc_encode(
+        enc: *mut PyroVpxEncoder,
+        y_plane: *const u8,
+        u_plane: *const u8,
+        v_plane: *const u8,
+        y_stride: c_int,
+        uv_stride: c_int,
+        pts: i64,
+        duration: std::os::raw::c_ulong,
+        force_key: c_int,
+        quantizer: c_int,
+        out_data: *mut *const u8,
+        out_len: *mut usize,
+        out_is_key: *mut c_int,
+        out_temporal_layer: *mut u8,
+    ) -> c_int;
+    pub fn pyro_vpx_enc_close(enc: *mut PyroVpxEncoder);
+}
+
 extern "C" {
     /// `layout.c`: sizes, offsets and constants of the structs above, in the order of `layout_of_rust`.
     static pyro_vpx_layout: [usize; 31];

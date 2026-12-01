@@ -103,9 +103,30 @@ pub(crate) fn hide_subtle_crypto(s: &Scope<'_>) -> JsResult<()> {
     Ok(())
 }
 
+/// Restores `SharedArrayBuffer` onto the global when a document becomes cross-origin isolated
+/// after its initial realm setup (before any document script runs).
+pub fn expose_shared_array_buffer(s: &Scope<'_>) -> JsResult<()> {
+    if let Some(sab) = s.kept_value("shared array buffer") {
+        if !sab.is_undefined() {
+            s.global().set_atom_with("SharedArrayBuffer", sab, pyro_js::sys::kJSPropertyAttributeDontEnum)?;
+        }
+    }
+    Ok(())
+}
+
 /// Removes the `[SecureContext]` members above from a window that is not a secure context. Run
 /// when the realm is set up.
 pub(crate) fn hide_if_insecure(s: &Scope<'_>, page: &PageDom) -> JsResult<()> {
+    // `SharedArrayBuffer` is exposed only in cross-origin isolated contexts (HTML).
+    if !page.is_cross_origin_isolated() {
+        let global = s.global();
+        if let Ok(sab) = global.get_atom("SharedArrayBuffer") {
+            if !sab.is_undefined() {
+                s.keep_value("shared array buffer", sab);
+            }
+        }
+        global.delete("SharedArrayBuffer")?;
+    }
     if secure(s, page) {
         return Ok(());
     }

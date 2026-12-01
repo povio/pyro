@@ -1281,7 +1281,8 @@
       if (typed != null) return [reifyOne(name, typed, false)];
     }
     const text = src.get(name);
-    return text === '' ? [] : reify(name, text, all, src.computed) || [];
+    if (text === '') return src.hasCustomEmpty?.(name) ? [new CSSUnparsedValue([])] : [];
+    return reify(name, text, all, src.computed) || [];
   };
   function parseValues(property, cssText, all, what) {
     const k = kind(property);
@@ -1332,7 +1333,7 @@
       const src = mapSource(this);
       if (arguments.length < 1) throw new TypeError("Failed to execute 'has' on 'StylePropertyMapReadOnly': 1 argument required, but only 0 present.");
       const [name] = nameOf(property, 'has', 'StylePropertyMapReadOnly');
-      return src.get(name) !== '';
+      return src.get(name) !== '' || !!(src.computed && name.startsWith('--') && src.components(name)) || !!src.hasCustomEmpty?.(name);
     }
     get size() { return mapSource(this).names().length; }
     entries() {
@@ -1559,5 +1560,30 @@
     enumerate(cls.prototype, names);
     Object.defineProperty(cls.prototype, Symbol.toStringTag, { value: name, configurable: true });
   }
-  return { ...classes, factories, attributeStyleMap, computedStyleMap, declarationMap };
+  const paintStyleMap = (entries) => {
+    const map = new Map();
+    const order = [];
+    for (const [name, entryKind, value] of entries) {
+      if (!map.has(name)) order.push(name);
+      map.set(name, [entryKind, value]);
+    }
+    return new StylePropertyMapReadOnly(ILLEGAL, {
+      computed: true,
+      components: (name) => {
+        const entry = map.get(name);
+        return entry && entry[0] === 'registered' ? entry[1] : null;
+      },
+      get: (name) => {
+        const entry = map.get(name);
+        if (!entry) return '';
+        return entry[0] === 'registered' ? '' : entry[1];
+      },
+      hasCustomEmpty: (name) => {
+        const entry = map.get(name);
+        return !!(entry && entry[0] === 'custom' && entry[1] === '');
+      },
+      names: () => order.slice(),
+    });
+  };
+  return { ...classes, factories, attributeStyleMap, computedStyleMap, declarationMap, paintStyleMap };
 });

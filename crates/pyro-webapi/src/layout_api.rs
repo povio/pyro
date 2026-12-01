@@ -1080,6 +1080,67 @@ fn scroll_centered(page: &Rc<PageDom>, el: NodeId) {
 /// [`scroll_to_fragment`] that, with `top_if_missing`, also scrolls to the top of the document
 /// when no element is indicated (the Navigation API's "process scroll behavior", which Chrome
 /// does for a missing fragment as for an empty one).
+/// Scrolls an element (such as an `<iframe>` whose document scrolled to a fragment) into view
+/// in its own document (`ScrollAlign::Start`, `ScrollAlign::Nearest`).
+pub fn scroll_element_into_view(page: &Rc<PageDom>, el: NodeId) {
+    use pyro_dom::layout::ScrollAlign;
+    let doc = page.document();
+    crate::animation_events::layout_flush(page, doc);
+    if !page.dom.borrow().is_connected(el).unwrap_or(false) {
+        return;
+    }
+    let mut scrolled = false;
+    perform_scroll(page, ScrollBehavior::Auto, &[], |dom, layout| {
+        let targets: Vec<_> = layout
+            .scroll_into_view_aligned_script_targets(dom, el, ScrollAlign::Start, ScrollAlign::Nearest)
+            .iter()
+            .map(scroll_target_node)
+            .collect();
+        scrolled = !targets.is_empty();
+        targets
+    });
+    if !scrolled {
+        // Fallback for an HTML element (e.g. `<iframe>`) inside an SVG `<foreignObject x y>`:
+        // Taffy may not reflect the SVG `<foreignObject>`'s x/y offset on the child box.
+        let fo_pos = {
+            let dom = page.dom.borrow();
+            let mut cur = Some(el);
+            let mut found = None;
+            while let Some(n) = cur {
+                if let Ok(e) = dom.element(n) {
+                    if &*e.name.ns == "http://www.w3.org/2000/svg"
+                        && str::eq_ignore_ascii_case(&e.name.local, "foreignobject")
+                    {
+                        let x = dom
+                            .get_attribute(n, "x")
+                            .ok()
+                            .flatten()
+                            .and_then(|s| s.trim().parse::<f64>().ok())
+                            .map(|v| v.round() as i32);
+                        let y = dom
+                            .get_attribute(n, "y")
+                            .ok()
+                            .flatten()
+                            .and_then(|s| s.trim().parse::<f64>().ok())
+                            .map(|v| v.round() as i32);
+                        if x.is_some() || y.is_some() {
+                            found = Some((x, y));
+                            break;
+                        }
+                    }
+                }
+                cur = dom.parent(n).ok().flatten();
+            }
+            found
+        };
+        if let Some((x, y)) = fo_pos {
+            perform_scroll(page, ScrollBehavior::Auto, &[None], |dom, layout| {
+                layout.window_scroll_to(dom, x, y).then_some(None).into_iter().collect()
+            });
+        }
+    }
+}
+
 pub fn scroll_to_fragment_or_top(page: &Rc<PageDom>, fragment: &str) {
     scroll_to_fragment_or(page, fragment, true);
 }
@@ -1117,6 +1178,23 @@ fn scroll_to_fragment_or(page: &Rc<PageDom>, fragment: &str, top_if_missing: boo
     // (Scrolled with behavior `auto`: the boxes' `scroll-behavior` decides.)
     match target {
         Some(el) => {
+            // SVG 2 / HTML "scroll to the fragment": scrolling to an SVG element inside an
+            // SVG document does not scroll the SVG document or its ancestor frames (HTML
+            // elements inside `<foreignObject>` still scroll normally).
+            let svg_target_in_svg_doc = {
+                let dom = page.dom.borrow();
+                let is_svg_doc = dom
+                    .document_element(doc)
+                    .ok()
+                    .flatten()
+                    .and_then(|root| dom.element(root).ok())
+                    .is_some_and(|e| &*e.name.ns == "http://www.w3.org/2000/svg");
+                let is_svg_el = dom.element(el).ok().is_some_and(|e| &*e.name.ns == "http://www.w3.org/2000/svg");
+                is_svg_doc && is_svg_el
+            };
+            if svg_target_in_svg_doc {
+                return true;
+            }
             perform_scroll(page, ScrollBehavior::Auto, &[], |dom, layout| {
                 layout
                     .scroll_into_view_aligned_script_targets(dom, el, ScrollAlign::Start, ScrollAlign::Nearest)
@@ -1124,6 +1202,9 @@ fn scroll_to_fragment_or(page: &Rc<PageDom>, fragment: &str, top_if_missing: boo
                     .map(scroll_target_node)
                     .collect()
             });
+            if let Some(hooks) = page.hooks() {
+                hooks.scroll_frame_into_view();
+            }
             // HTML: then "run the focusing steps for target, with the Document's viewport as the
             // fallback target": a focusable target takes focus (focus events fire), else the
             // viewport does, which leaves the document without a focused element (WPT

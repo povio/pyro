@@ -249,6 +249,11 @@ pub fn focus_element_with_options(page: &Rc<PageDom>, el: NodeId, prevent_scroll
             return;
         }
     };
+    let prevent_scroll = prevent_scroll || {
+        let dom = page.dom.borrow();
+        dom.element(el).is_ok_and(|e| e.is_html() && &*e.name.local == "option")
+            && dom.option_nearest_select(el).ok().flatten().is_some_and(|s| dom.is_select_picker_open(s))
+    };
     if let Some(token) = request_focus(page, FocusTarget::Element(el), prevent_scroll) {
         focus_element_with_transition(page, el, &token);
     }
@@ -493,6 +498,12 @@ fn node_focusable(layout: &pyro_dom::layout::Layout, dom: &Dom, el: NodeId) -> b
         let select = dom.element(el).is_ok_and(|e| e.is_html() && &*e.name.local == "select");
         return !(select && !dom.has_attribute(el, "tabindex").unwrap_or(false) && is_base_listbox(layout, dom, el));
     }
+    if dom.is_connected(el).unwrap_or(false)
+        && !dom.is_disabled(el).unwrap_or(true)
+        && crate::edit_context::has_edit_context(el)
+    {
+        return true;
+    }
     dom.is_connected(el).unwrap_or(false)
         && !dom.is_disabled(el).unwrap_or(true)
         && option_base_listbox(layout, dom, el).is_some_and(|s| !dom.is_disabled(s).unwrap_or(true))
@@ -532,10 +543,10 @@ pub(crate) fn is_focusable_area(layout: &pyro_dom::layout::Layout, dom: &Dom, el
         return false;
     }
     if dom.element(el).is_ok_and(|e| e.is_html() && &*e.name.local == "area") {
-        return true;
+        return pyro_dom::image_map::area_has_image(dom, el);
     }
     let opts = pyro_dom::style::CheckVisibilityOptions { check_visibility: true, check_opacity: false };
-    layout.check_visibility(dom, el, opts)
+    layout.check_visibility(dom, el, opts) && !layout.in_hidden_contents(dom, el)
 }
 
 /// A `<details>` with no `<summary>` child, rendered and not inert: Chrome's UA-made default
@@ -547,6 +558,7 @@ fn default_summary_stop(layout: &pyro_dom::layout::Layout, dom: &Dom, el: NodeId
         && dom.is_connected(el).unwrap_or(false)
         && !layout.style().is_inert(dom, el)
         && layout.check_visibility(dom, el, pyro_dom::style::CheckVisibilityOptions { check_visibility: true, check_opacity: false })
+        && !layout.in_hidden_contents(dom, el)
 }
 
 /// Blurs the focused element when it is not a focusable area any more:
@@ -1479,6 +1491,14 @@ fn keyboard_click(page: &Rc<PageDom>, el: NodeId) {
 }
 
 fn follow_hyperlink(page: &Rc<PageDom>, el: NodeId) {
+    let owner = page
+        .dom
+        .borrow()
+        .node_document(el)
+        .ok()
+        .and_then(|d| crate::custom::document_page(page, d))
+        .unwrap_or_else(|| page.clone());
+    let page = &owner;
     let (url, target, noopener, referrer_policy, pings) = {
         let dom = page.dom.borrow();
         // An `<area>` that is not connected is not followed (its activation behavior needs it
@@ -1879,6 +1899,21 @@ pub fn dispatch_key(page: &Rc<PageDom>, kind: KeyKind, k: &KeyInput) {
             if k.text.is_empty() && !k.commands.is_empty() && !extends && space_scrolls(page, target) && keyboard_scroll(page, k) {
                 return;
             }
+            if crate::edit_context::has_edit_context(target)
+                && !(k.modifiers.alt || k.modifiers.ctrl || k.modifiers.meta)
+            {
+                match k.key.as_str() {
+                    "Backspace" => {
+                        crate::edit_context::handle_delete(page, target, true);
+                        return;
+                    }
+                    "Delete" => {
+                        crate::edit_context::handle_delete(page, target, false);
+                        return;
+                    }
+                    _ => {}
+                }
+            }
             if k.text.is_empty()
                 && !k.commands.is_empty()
                 && crate::edit_commands::run_commands(page, target, &k.commands)
@@ -1931,6 +1966,9 @@ fn press_char(page: &Rc<PageDom>, target: NodeId, k: &KeyInput) {
     if k.modifiers.ctrl || k.modifiers.meta {
         return;
     }
+    if crate::edit_context::handle_text_input(page, target, &k.text) {
+        return;
+    }
     if let Some(host) = editing_host_of(page, target) {
         if (k.text == "\r" || k.text == "\n") && k.modifiers.shift {
             crate::editing::insert_line_break(page, host);
@@ -1952,6 +1990,11 @@ fn press_char(page: &Rc<PageDom>, target: NodeId, k: &KeyInput) {
 
 /// The contenteditable host the focused element edits, if any.
 fn editing_host_of(page: &PageDom, target: NodeId) -> Option<NodeId> {
+    // A text control (`<input>` text/password/etc., `<textarea>`) handles typing as a text
+    // control even when it is also an editing host (`contenteditable`).
+    if crate::editing::is_text_entry_control(&page.dom.borrow(), target) {
+        return None;
+    }
     // In a designMode document typing goes where the selection is (the focus stays on the body
     // or the document): the editing host of the selection's start, when it is in the document.
     let design = {
@@ -2025,6 +2068,21 @@ fn default_key_action(page: &Rc<PageDom>, target: NodeId, k: &KeyInput) {
     }
     // Word/line movement and deletion, clipboard and undo shortcuts,
     // Shift+Enter and line keys in editable content.
+    if crate::edit_context::has_edit_context(target) {
+        if !(k.modifiers.alt || k.modifiers.ctrl || k.modifiers.meta) {
+            match k.key.as_str() {
+                "Backspace" => {
+                    crate::edit_context::handle_delete(page, target, true);
+                    return;
+                }
+                "Delete" => {
+                    crate::edit_context::handle_delete(page, target, false);
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
     if crate::edit_commands::key_action(page, target, k) {
         return;
     }
@@ -2478,7 +2536,7 @@ fn control_key_action(page: &Rc<PageDom>, el: NodeId, key: &str) -> bool {
 /// user) unless it is disabled, `input` and `change` fire when the selection changed, and the
 /// picker closes with the select focused.
 fn select_picker_option_release(page: &Rc<PageDom>, target: NodeId) {
-    let (select, index) = {
+    let (select, option, index, multiple) = {
         let dom = page.dom.borrow();
         let mut cur = Some(target);
         let mut option = None;
@@ -2501,15 +2559,24 @@ fn select_picker_option_release(page: &Rc<PageDom>, target: NodeId) {
         let Some(index) = dom.select_options(select).ok().and_then(|o| o.iter().position(|&x| x == option)) else {
             return;
         };
-        (select, index)
+        let multiple = dom.has_attribute(select, "multiple").unwrap_or(false);
+        (select, option, index, multiple)
     };
     let changed = {
         let mut dom = page.dom.borrow_mut();
-        let before = dom.selected_index(select).ok();
-        let _ = dom.set_selected_index(select, index as i32);
-        dom.selected_index(select).ok() != before
+        if multiple {
+            let selected = dom.option_selected(option).unwrap_or(false);
+            let _ = dom.set_option_selected(option, !selected);
+            true
+        } else {
+            let before = dom.selected_index(select).ok();
+            let _ = dom.set_selected_index(select, index as i32);
+            dom.selected_index(select).ok() != before
+        }
     };
-    crate::popover::hide_select_picker(page, select, true);
+    if !multiple {
+        crate::popover::hide_select_picker(page, select, true);
+    }
     if changed {
         fire_control_change(page, select);
     }
@@ -2519,8 +2586,8 @@ fn select_picker_option_release(page: &Rc<PageDom>, target: NodeId) {
 /// `multiple` or a display size above 1), or inside one: as Chromium, the option becomes the only
 /// selected option (selectedness set by the user, so dirty) unless it is disabled or the select
 /// is; `input` and `change` fire when the selection changed.
-fn listbox_option_mousedown(page: &Rc<PageDom>, target: NodeId) {
-    let (select, index) = {
+fn listbox_option_mousedown(page: &Rc<PageDom>, target: NodeId, is_touch: bool) {
+    let (select, option, index, multiple) = {
         let dom = page.dom.borrow();
         let mut cur = Some(target);
         let mut option = None;
@@ -2538,8 +2605,14 @@ fn listbox_option_mousedown(page: &Rc<PageDom>, target: NodeId) {
         let Some(option) = option else { return };
         let Some(select) = dom.option_nearest_select(option).ok().flatten() else { return };
         let multiple = dom.has_attribute(select, "multiple").unwrap_or(false);
-        let size = dom.get_attribute(select, "size").ok().flatten().and_then(|s| s.trim().parse::<u32>().ok());
-        if !multiple && size.is_none_or(|s| s <= 1) {
+        let size = dom
+            .get_attribute(select, "size")
+            .ok()
+            .flatten()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .filter(|&s| s > 0)
+            .unwrap_or(if multiple { 4 } else { 1 });
+        if size <= 1 {
             return;
         }
         if dom.is_disabled(select).unwrap_or(true) || dom.is_disabled(option).unwrap_or(true) {
@@ -2548,13 +2621,19 @@ fn listbox_option_mousedown(page: &Rc<PageDom>, target: NodeId) {
         let Some(index) = dom.select_options(select).ok().and_then(|o| o.iter().position(|&x| x == option)) else {
             return;
         };
-        (select, index)
+        (select, option, index, multiple)
     };
     let changed = {
         let mut dom = page.dom.borrow_mut();
-        let before = dom.selected_options(select).unwrap_or_default();
-        let _ = dom.set_selected_index(select, index as i32);
-        dom.selected_options(select).unwrap_or_default() != before
+        if is_touch && multiple {
+            let selected = dom.option_selected(option).unwrap_or(false);
+            let _ = dom.set_option_selected(option, !selected);
+            true
+        } else {
+            let before = dom.selected_options(select).unwrap_or_default();
+            let _ = dom.set_selected_index(select, index as i32);
+            dom.selected_options(select).unwrap_or_default() != before
+        }
     };
     if changed {
         fire_control_change(page, select);
@@ -2609,16 +2688,25 @@ fn select_picker_key(page: &Rc<PageDom>, target: NodeId, key: &str) -> bool {
     };
     match key {
         "Enter" | " " => {
+            let multiple = page.dom.borrow().has_attribute(select, "multiple").unwrap_or(false);
             let changed = {
                 let mut dom = page.dom.borrow_mut();
-                let before = dom.selected_index(select).ok();
-                let index = dom.select_options(select).ok().and_then(|o| o.iter().position(|&x| x == option));
-                if let Some(index) = index {
-                    let _ = dom.set_selected_index(select, index as i32);
+                if multiple {
+                    let selected = dom.option_selected(option).unwrap_or(false);
+                    let _ = dom.set_option_selected(option, !selected);
+                    true
+                } else {
+                    let before = dom.selected_index(select).ok();
+                    let index = dom.select_options(select).ok().and_then(|o| o.iter().position(|&x| x == option));
+                    if let Some(index) = index {
+                        let _ = dom.set_selected_index(select, index as i32);
+                    }
+                    dom.selected_index(select).ok() != before
                 }
-                dom.selected_index(select).ok() != before
             };
-            crate::popover::hide_select_picker(page, select, true);
+            if !multiple {
+                crate::popover::hide_select_picker(page, select, true);
+            }
             if changed {
                 fire_control_change(page, select);
             }
@@ -2763,12 +2851,13 @@ fn option_typeahead(page: &Rc<PageDom>, option: NodeId, text: &str) -> bool {
     let now = crate::event::page_now_ms(page);
     let search = {
         let mut state = page.option_typeahead.borrow_mut();
-        if now - state.1 > 1000.0 {
-            state.0.clear();
+        if state.0 != Some(select) || now - state.2 > 1000.0 {
+            state.0 = Some(select);
+            state.1.clear();
         }
-        state.0.push_str(&typed);
-        state.1 = now;
-        state.0.clone()
+        state.1.push_str(&typed);
+        state.2 = now;
+        state.1.clone()
     };
     // The same key typed again cycles through the options starting with it.
     let first = search.chars().next().unwrap_or(' ');
@@ -3283,6 +3372,11 @@ pub fn insert_text(page: &Rc<PageDom>, text: &str) {
         return;
     }
     let target = page.dom.borrow().focused(page.document()).ok().flatten();
+    if let Some(t) = target {
+        if !text.is_empty() && crate::edit_context::handle_text_input(page, t, text) {
+            return;
+        }
+    }
     if let Some(host) = target.and_then(|t| editing_host_of(page, t)) {
         if text.is_empty() {
             if crate::editing::selection_range(page).is_some_and(|(s, e)| s != e) {
@@ -3426,15 +3520,24 @@ fn focus_next(page: &Rc<PageDom>, _from: NodeId, backward: bool) {
         Some(n) => {
             // The stop on a default summary is no focusable area for `focus()`: Tab focuses the
             // details through the forced path, as the dialog focusing steps do.
-            let default_stop = {
+            let (default_stop, carousel_stop) = {
                 let layout = page.layout();
                 let dom = page.dom.borrow();
-                !is_focusable_area(&layout, &dom, n) && default_summary_stop(&layout, &dom, n)
+                (
+                    !is_focusable_area(&layout, &dom, n) && default_summary_stop(&layout, &dom, n),
+                    is_carousel_tab_stop(&layout, &dom, n),
+                )
             };
             if default_stop {
                 crate::popover::focus_forced(page, n);
             } else {
                 focus_element(page, n);
+            }
+            if carousel_stop {
+                let doc = page.document();
+                if page.dom.borrow().focused(doc).ok().flatten() == Some(n) {
+                    let _ = page.dom.borrow_mut().set_marker_focus(doc, Some(true));
+                }
             }
         }
         // Past the last (or first) focusable area focus moves to the
@@ -4627,7 +4730,7 @@ fn dispatch_mouse_inner(
             // option of a list box picks it.
             if pd && md && m.button == MouseButton::Left && !page.is_disposed() {
                 crate::popover::select_picker_mousedown(page, target);
-                listbox_option_mousedown(page, target);
+                listbox_option_mousedown(page, target, touch.is_some());
             }
             // Chromium on Linux and macOS opens the context menu on the
             // press, whether or not the page canceled it (Windows waits for

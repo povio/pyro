@@ -120,7 +120,20 @@ fn caret_at(page: &PageDom, x: f64, y: f64) -> Option<(NodeId, u32)> {
     if !x.is_finite() || !y.is_finite() {
         return None;
     }
-    let hit = crate::layout_api::hit_test_box(page, x, y)?;
+    let Some(hit) = crate::layout_api::hit_test_box(page, x, y) else {
+        let (vw, vh) = {
+            let layout = page.layout();
+            let vp = layout.viewport();
+            (vp.width as f64, vp.height as f64)
+        };
+        if x >= 0.0 && y >= 0.0 && x < vw && y < vh {
+            let dom = page.dom.borrow();
+            if let Ok(Some(root)) = dom.document_element(page.document()) {
+                return Some((root, 0));
+            }
+        }
+        return None;
+    };
     let dom = page.dom.borrow();
     if !crate::editing::is_container(&dom, hit)
         || matches!(crate::editing::local(&dom, hit).as_str(), "textarea" | "select" | "button" | "audio")

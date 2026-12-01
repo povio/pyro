@@ -8250,7 +8250,7 @@ diff -ruN a/servo/restyle_damage.rs b/servo/restyle_damage.rs
          !self.transform.0.is_empty()
 diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
 --- a/servo/selector_parser.rs	2026-11-11 19:55:57
-+++ b/servo/selector_parser.rs	2026-11-29 16:23:34
++++ b/servo/selector_parser.rs	2026-12-01 15:42:47
 @@ -24,7 +24,6 @@
  use selectors::attr::{AttrSelectorOperation, CaseSensitivity, NamespaceConstraint};
  use selectors::parser::SelectorParseErrorKind;
@@ -8470,7 +8470,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              ColorSwatch => "::color-swatch",
              FileSelectorButton => "::file-selector-button",
              Placeholder => "::placeholder",
-@@ -113,31 +285,125 @@
+@@ -113,31 +285,129 @@
  }
  
  impl ::selectors::parser::PseudoElement for PseudoElement {
@@ -8512,7 +8512,11 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
 +    // does not (`::column:hover` is invalid, Multi-column 2 § 4.8): `::column::scroll-marker:target-current`
 +    // stays valid because the selector parser lets a stateful pseudo-element clear the flag.
 +    fn accepts_state_pseudo_classes(&self) -> bool {
-+        self.is_in_pseudo_element_tree() || self.is_scroll_marker() || self.is_scroll_button() || matches!(self, Self::UnknownWebkit(_) | Self::FileSelectorButton | Self::WebkitScrollbar | Self::WebkitScrollbarThumb | Self::WebkitScrollbarTrack | Self::WebkitScrollbarTrackPiece | Self::WebkitScrollbarButton | Self::WebkitScrollbarCorner | Self::WebkitResizer)
++        self.is_in_pseudo_element_tree()
++            || self.is_scroll_marker()
++            || *self == Self::ScrollMarkerGroup
++            || self.is_scroll_button()
++            || matches!(self, Self::UnknownWebkit(_) | Self::FileSelectorButton | Self::WebkitScrollbar | Self::WebkitScrollbarThumb | Self::WebkitScrollbarTrack | Self::WebkitScrollbarTrackPiece | Self::WebkitScrollbarButton | Self::WebkitScrollbarCorner | Self::WebkitResizer)
 +    }
 +
 +    // pyro: `::slotted()` can be followed by a tree-abiding pseudo-element (CSS Scoping 1 § 3.2.2),
@@ -8600,7 +8604,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
      }
  
      /// Creates a pseudo-element from an eager index.
-@@ -145,8 +411,18 @@
+@@ -145,8 +415,18 @@
      pub fn from_eager_index(i: usize) -> Self {
          const _: () = assert!(EAGER_PSEUDO_COUNT <= (u8::MAX as usize));
          assert!(i < EAGER_PSEUDO_COUNT);
@@ -8620,7 +8624,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
          result
      }
  
-@@ -159,7 +435,7 @@
+@@ -159,7 +439,7 @@
      /// Whether this is an unknown ::-webkit- pseudo-element.
      #[inline]
      pub fn is_unknown_webkit_pseudo_element(&self) -> bool {
@@ -8629,7 +8633,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
      }
  
      /// Whether this pseudo-element is the ::marker pseudo.
-@@ -168,6 +444,56 @@
+@@ -168,6 +448,56 @@
          *self == PseudoElement::Marker
      }
  
@@ -8686,7 +8690,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
      /// Whether this pseudo-element is the ::selection pseudo.
      #[inline]
      pub fn is_selection(&self) -> bool {
-@@ -249,6 +575,9 @@
+@@ -249,6 +579,9 @@
              | PseudoElement::Before
              | PseudoElement::FirstLetter
              | PseudoElement::FirstLine
@@ -8696,7 +8700,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              | PseudoElement::Selection => PseudoElementCascadeType::Eager,
              PseudoElement::Backdrop
              | PseudoElement::ColorSwatch
-@@ -261,7 +590,36 @@
+@@ -261,7 +594,36 @@
              | PseudoElement::SliderTrack
              | PseudoElement::MozProgressBar
              | PseudoElement::ServoTextControlInnerContainer
@@ -8734,7 +8738,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              PseudoElement::ServoAnonymousBox
              | PseudoElement::ServoAnonymousTable
              | PseudoElement::ServoAnonymousTableCell
-@@ -292,7 +650,10 @@
+@@ -292,7 +654,10 @@
                  PropertyFlags::APPLIES_TO_MARKER
              },
              PseudoElement::Placeholder => PropertyFlags::APPLIES_TO_PLACEHOLDER,
@@ -8746,7 +8750,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              _ => PropertyFlags::empty(),
          }
      }
-@@ -313,19 +674,22 @@
+@@ -313,19 +678,22 @@
  
      /// Whether this pseudo-element is the ::highlight pseudo.
      pub fn is_highlight(&self) -> bool {
@@ -8772,7 +8776,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
      }
  
      /// Whether this is a highlight pseudo-element that is styled lazily during
-@@ -341,7 +705,10 @@
+@@ -341,7 +709,10 @@
      #[inline]
      pub fn is_element_backed(&self) -> bool {
          use selectors::parser::PseudoElement;
@@ -8783,7 +8787,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              || matches!(
                  self,
                  Self::Placeholder
-@@ -357,6 +724,33 @@
+@@ -357,13 +728,59 @@
      }
  }
  
@@ -8817,10 +8821,10 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
  /// The type used for storing `:lang` arguments.
  pub type Lang = Box<str>;
  
-@@ -364,6 +758,25 @@
+ /// The type used to store the state argument to the `:state` pseudo-class.
  #[derive(Clone, Debug, Eq, Hash, MallocSizeOf, PartialEq, ToCss, ToShmem)]
  pub struct CustomState(pub AtomIdent);
- 
++
 +/// pyro: the argument of the functional `:has-slotted()` pseudo-class: the selectors (no
 +/// pseudo-elements) one of a slot's flattened assigned elements must match.
 +#[derive(Clone, Debug, PartialEq, ToShmem)]
@@ -8833,7 +8837,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
 +        self.0.to_css_string().hash(state)
 +    }
 +}
-+
+ 
 +impl malloc_size_of::MallocSizeOf for HasSlottedArgument {
 +    fn size_of(&self, _: &mut malloc_size_of::MallocSizeOfOps) -> usize {
 +        0
@@ -8843,7 +8847,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
  /// A non tree-structural pseudo-class.
  /// See https://drafts.csswg.org/selectors-4/#structural-pseudos
  #[derive(Clone, Debug, Eq, Hash, MallocSizeOf, PartialEq, ToShmem)]
-@@ -373,9 +786,16 @@
+@@ -373,9 +790,16 @@
      AnyLink,
      Autofill,
      Checked,
@@ -8860,7 +8864,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
      Defined,
      Disabled,
      Enabled,
-@@ -395,9 +815,25 @@
+@@ -395,9 +819,25 @@
      MozMeterSubOptimum,
      MozMeterSubSubOptimum,
      MozTopmostModal,
@@ -8886,7 +8890,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
      PlaceholderShown,
      PopoverOpen,
      ReadOnly,
-@@ -405,6 +841,17 @@
+@@ -405,6 +845,17 @@
      Required,
      ServoNonZeroBorder,
      Target,
@@ -8904,7 +8908,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
      UserInvalid,
      UserValid,
      Valid,
-@@ -417,14 +864,32 @@
+@@ -417,14 +868,33 @@
          matches!(*self, NonTSPseudoClass::Active | NonTSPseudoClass::Hover)
      }
  
@@ -8920,6 +8924,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
 +                | NonTSPseudoClass::Hover
 +                | NonTSPseudoClass::Focus
 +                | NonTSPseudoClass::FocusVisible
++                | NonTSPseudoClass::FocusWithin
 +                | NonTSPseudoClass::TargetCurrent
 +                | NonTSPseudoClass::ScrollbarVertical
 +                | NonTSPseudoClass::ScrollbarHorizontal
@@ -8938,11 +8943,10 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
      fn visit<V>(&self, _: &mut V) -> bool {
          true
      }
-@@ -440,6 +905,30 @@
-             dest.write_str(":lang(")?;
+@@ -441,12 +911,37 @@
              serialize_identifier(lang, dest)?;
              return dest.write_char(')');
-+        }
+         }
 +        if let Dir(ref dir) = *self {
 +            dest.write_str(":dir(")?;
 +            serialize_identifier(dir, dest)?;
@@ -8966,10 +8970,10 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
 +                dest.write_char(')')?;
 +            }
 +            return Ok(());
-         }
++        }
  
          dest.write_str(match *self {
-@@ -447,6 +936,7 @@
+             Self::Active => ":active",
              Self::AnyLink => ":any-link",
              Self::Autofill => ":autofill",
              Self::Checked => ":checked",
@@ -8977,7 +8981,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              Self::CustomState(ref state) => {
                  dest.write_str(":state(")?;
                  state.0.to_css(dest)?;
-@@ -471,21 +961,32 @@
+@@ -471,21 +966,32 @@
              Self::MozMeterSubOptimum => ":-moz-meter-sub-optimum",
              Self::MozMeterSubSubOptimum => ":-moz-meter-sub-sub-optimum",
              Self::MozTopmostModal => ":-moz-topmost-modal",
@@ -9011,7 +9015,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
          })
      }
  }
-@@ -518,20 +1019,36 @@
+@@ -518,20 +1024,36 @@
              Self::MozMeterSubOptimum => ElementState::SUB_OPTIMUM,
              Self::MozMeterSubSubOptimum => ElementState::SUB_SUB_OPTIMUM,
              Self::MozTopmostModal => ElementState::TOPMOST_MODAL,
@@ -9049,7 +9053,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
                  ElementState::empty()
              },
          }
-@@ -567,6 +1084,11 @@
+@@ -567,6 +1089,11 @@
      /// The style of the originating element in order to evaluate @container
      /// size queries affecting pseudo-elements.
      pub originating_element_style: Option<&'a ComputedValues>,
@@ -9061,7 +9065,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
  }
  
  impl ::selectors::SelectorImpl for SelectorImpl {
-@@ -620,9 +1142,13 @@
+@@ -620,9 +1147,13 @@
      fn parse_non_ts_pseudo_class(&self, name: &str) -> Result<NonTSPseudoClass, ParseError> {
          let pseudo_class = match_ignore_ascii_case! { &name,
              "active" => NonTSPseudoClass::Active,
@@ -9076,7 +9080,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              "default" => NonTSPseudoClass::Default,
              "defined" => NonTSPseudoClass::Defined,
              "disabled" => NonTSPseudoClass::Disabled,
-@@ -640,12 +1166,22 @@
+@@ -640,12 +1171,22 @@
              "open" => NonTSPseudoClass::Open,
              "optional" => NonTSPseudoClass::Optional,
              "out-of-range" => NonTSPseudoClass::OutOfRange,
@@ -9099,7 +9103,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              "user-invalid" => NonTSPseudoClass::UserInvalid,
              "user-valid" => NonTSPseudoClass::UserValid,
              "valid" => NonTSPseudoClass::Valid,
-@@ -669,6 +1205,14 @@
+@@ -669,6 +1210,14 @@
                  }
                  NonTSPseudoClass::MozTopmostModal
              },
@@ -9114,7 +9118,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              "-servo-nonzero-border" => {
                  if !self.in_user_agent_stylesheet() {
                      return Err(ParseError::custom(
-@@ -687,15 +1231,47 @@
+@@ -687,15 +1236,47 @@
          &self,
          name: &str,
          parser: &mut CssParser<'i>,
@@ -9164,7 +9168,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              },
              _ => return Err(ParseError::custom(SelectorParseErrorKind::UnexpectedIdent)),
          };
-@@ -714,8 +1290,28 @@
+@@ -714,8 +1295,28 @@
              "first-letter" => FirstLetter,
              "first-line" if crate::pref!("layout.css.first-line.enabled") => FirstLine,
              "marker" => Marker,
@@ -9193,7 +9197,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              "placeholder" => Placeholder,
              "-servo-text-control-inner-container" => {
                  if !self.in_user_agent_stylesheet() {
-@@ -769,13 +1365,61 @@
+@@ -769,13 +1370,61 @@
                  }
                  ServoTableWrapper
              },
@@ -9285,13 +9289,11 @@ diff -ruN a/sharing/checks.rs b/sharing/checks.rs
  }
 diff -ruN a/style_adjuster.rs b/style_adjuster.rs
 --- a/style_adjuster.rs	2026-11-11 19:55:57
-+++ b/style_adjuster.rs	2026-11-28 23:39:03
-@@ -184,8 +184,89 @@
-         self.style
-             .mutate_box()
++++ b/style_adjuster.rs	2026-12-01 16:05:31
+@@ -186,6 +186,87 @@
              .set_adjusted_display(new_display, false);
-+    }
-+
+     }
+ 
 +    /// pyro: `display: -webkit-box` in the servo engine, which has no legacy box layout. With
 +    /// `-webkit-box-orient: vertical` and a line clamp the box is a block container whose lines
 +    /// are clamped, as in Blink and Gecko (above); the style keeps that in
@@ -9355,8 +9357,8 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
 +        if clamps {
 +            self.style.add_flags(ComputedValueFlags::WEBKIT_LINE_CLAMP_APPLIES);
 +        }
-     }
- 
++    }
++
 +    /// pyro: a child of a legacy horizontal `-webkit-box` (laid out as flex) flexes by
 +    /// `-webkit-box-flex`, growing and shrinking alike, and its `align-self` does nothing (the
 +    /// box's `-webkit-box-align` aligns it): Blink's `LayoutDeprecatedFlexibleBox`.
@@ -9403,7 +9405,26 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
      /// Whether we should skip any item-based display property blockification on
      /// this element.
      fn skip_item_display_fixup<E>(&self, element: Option<E>) -> bool
-@@ -392,7 +493,8 @@
+@@ -231,8 +332,16 @@
+ 
+         blockify_if!(self.style.is_root_element);
+         if !self.skip_item_display_fixup(element) {
+-            let parent_display = *layout_parent_style.get_box().get_display();
+-            blockify_if!(parent_display.is_item_container());
++            let parent_box = layout_parent_style.get_box();
++            let parent_is_base_select = *parent_box.get_appearance() == crate::values::computed::Appearance::BaseSelect
++                && matches!(
++                    *parent_box.get__moz_default_appearance(),
++                    crate::values::computed::Appearance::Listbox | crate::values::computed::Appearance::Menulist
++                );
++            if !parent_is_base_select {
++                let parent_display = *parent_box.get_display();
++                blockify_if!(parent_display.is_item_container());
++            }
+         }
+ 
+         let is_item_or_root = blockify;
+@@ -392,7 +501,8 @@
          let parent_writing_mode = *layout_parent_style.get_inherited_box().get_writing_mode();
  
          if our_writing_mode != parent_writing_mode
@@ -9413,13 +9434,10 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
          {
              // TODO(emilio): Figure out if we can just set the adjusted display
              // on Gecko too and unify this code path.
-@@ -403,7 +505,52 @@
-             } else {
-                 self.style.mutate_box().set_display(Display::InlineBlock);
-             }
-+        }
-+    }
-+
+@@ -406,6 +516,51 @@
+         }
+     }
+ 
 +    /// pyro: `text-combine-upright: all` on an inline box in a vertical (not sideways) line: its
 +    /// text is combined into one upright 1em square (CSS Writing Modes 4 § 9.1.1). Laid out as an
 +    /// inline-block of `horizontal-tb` writing (`adjust_for_writing_mode` below makes it one), 1em
@@ -9433,7 +9451,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
 +        use crate::values::specified::text::TextWrapMode;
 +        if self.style.get_inherited_text().text_combine_upright != TextCombineUpright::All {
 +            return;
-         }
++        }
 +        let parent = layout_parent_style.writing_mode;
 +        if !parent.is_vertical() || parent.is_sideways() || self.style.get_box().get_display().without_ruby() != Display::Inline {
 +            return;
@@ -9463,10 +9481,12 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
 +        self.style
 +            .mutate_font()
 +            .set_line_height(crate::values::computed::LineHeight::Length(NonNegative(Length::new(em.px()))));
-     }
- 
++    }
++
      /// CSS overflow-x and overflow-y require some fixup as well in some cases.
-@@ -419,9 +566,14 @@
+     /// https://drafts.csswg.org/css-overflow-3/#overflow-properties
+     /// "Computed value: as specified, except with `visible`/`clip` computing to
+@@ -419,9 +574,14 @@
          }
  
          if overflow_x.is_scrollable() != overflow_y.is_scrollable() {
@@ -9483,10 +9503,19 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
          }
      }
  
-@@ -502,6 +654,31 @@
+@@ -493,6 +653,31 @@
+             return;
          }
-     }
  
++        let pos = self.style.mutate_position();
++        if let Some(width) = new_width {
++            pos.set_contain_intrinsic_width(width);
++        }
++        if let Some(height) = new_height {
++            pos.set_contain_intrinsic_height(height);
++        }
++    }
++
 +    /// pyro: the servo build's twin of the gecko adjustment above: `content-visibility: auto`
 +    /// gives `contain-intrinsic-width` and `-height` an `auto` (computed `auto 1000vmax`, not
 +    /// `1000vmax`), whose last remembered size a skipped box then takes (WPT css-sizing
@@ -9503,19 +9532,10 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
 +        if new_width.is_none() && new_height.is_none() {
 +            return;
 +        }
-+        let pos = self.style.mutate_position();
-+        if let Some(width) = new_width {
-+            pos.set_contain_intrinsic_width(width);
-+        }
-+        if let Some(height) = new_height {
-+            pos.set_contain_intrinsic_height(height);
-+        }
-+    }
-+
-     /// Handles the relevant sections in:
-     ///
-     /// https://drafts.csswg.org/css-display/#unbox-html
-@@ -793,7 +970,9 @@
+         let pos = self.style.mutate_position();
+         if let Some(width) = new_width {
+             pos.set_contain_intrinsic_width(width);
+@@ -793,7 +978,9 @@
              a => a,
          };
  
@@ -9526,7 +9546,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
              if *self.style.get_font().get_line_height() == LineHeight::normal() {
                  return;
              }
-@@ -821,6 +1000,200 @@
+@@ -821,6 +1008,200 @@
      /// for web-compat reasons.
      /// We intentionally don't check 'list-style-image' below since we want it to use
      /// the same font as its fallback ('list-style-type') in case it fails to load.
@@ -9727,10 +9747,13 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
      #[cfg(feature = "gecko")]
      fn adjust_for_marker_pseudo(&mut self, author_or_user_specified_properties: &LonghandIdSet) {
          use crate::values::computed::counters::Content;
-@@ -1032,6 +1405,31 @@
-         }
-     }
- 
+@@ -1029,7 +1410,32 @@
+             pos.set_align_self(flipped);
+         } else {
+             pos.set_justify_self(flipped);
++        }
++    }
++
 +    /// pyro: `backface-visibility: hidden` on an element participating in a 3D rendering context
 +    /// (its layout parent `preserve-3d`) makes it the containing block of its absolutely and
 +    /// fixed positioned descendants, as in Chromium (WPT css-transforms
@@ -9752,14 +9775,12 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
 +        let display = *box_style.get_display();
 +        if display.is_none() || display.is_contents() || display.is_inline_flow() {
 +            return;
-+        }
+         }
 +        self.style.mutate_box().will_change.bits |= WillChangeBits::FIXPOS_CB_NON_SVG;
-+    }
-+
+     }
+ 
      /// Adjusts the style to account for various fixups that don't fit naturally into the cascade.
-     #[allow(unused_variables)]
-     pub fn adjust<E>(
-@@ -1064,7 +1462,20 @@
+@@ -1064,7 +1470,20 @@
          //     "Should always have an element around for non-pseudo styles"
          // );
  
@@ -9780,7 +9801,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
          self.adjust_for_prohibited_display_contents(element);
          #[cfg(feature = "gecko")]
          {
-@@ -1072,6 +1483,8 @@
+@@ -1072,6 +1491,8 @@
              self.adjust_for_text_control_editing_root();
          }
          self.adjust_for_top_layer();
@@ -9789,7 +9810,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
          self.blockify_if_necessary(layout_parent_style, element);
          #[cfg(feature = "gecko")]
          self.adjust_for_webkit_line_clamp();
-@@ -1082,14 +1495,25 @@
+@@ -1082,14 +1503,25 @@
              self.adjust_for_contain();
              self.adjust_for_contain_intrinsic_size();
          }

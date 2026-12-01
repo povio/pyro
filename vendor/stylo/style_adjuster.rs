@@ -332,8 +332,16 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
 
         blockify_if!(self.style.is_root_element);
         if !self.skip_item_display_fixup(element) {
-            let parent_display = *layout_parent_style.get_box().get_display();
-            blockify_if!(parent_display.is_item_container());
+            let parent_box = layout_parent_style.get_box();
+            let parent_is_base_select = *parent_box.get_appearance() == crate::values::computed::Appearance::BaseSelect
+                && matches!(
+                    *parent_box.get__moz_default_appearance(),
+                    crate::values::computed::Appearance::Listbox | crate::values::computed::Appearance::Menulist
+                );
+            if !parent_is_base_select {
+                let parent_display = *parent_box.get_display();
+                blockify_if!(parent_display.is_item_container());
+            }
         }
 
         let is_item_or_root = blockify;

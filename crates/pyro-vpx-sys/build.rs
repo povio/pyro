@@ -24,8 +24,6 @@ use std::process::Command;
 /// libvpx's row-multithreading was the site of a 2026 out-of-bounds write), post-processing (two heap overflows fixed in
 /// 1.17.0) and the example/tool/test programs. `--enable-vp9-highbitdepth` and `--enable-runtime-cpu-detect` as chosen.
 const FLAGS: &[&str] = &[
-    "--disable-vp8-encoder",
-    "--disable-vp9-encoder",
     "--disable-examples",
     "--disable-tools",
     "--disable-unit-tests",
@@ -67,6 +65,7 @@ fn main() {
 
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=layout.c");
+    println!("cargo:rerun-if-changed=enc.c");
     // Every file of the vendored tree by name, not the directory: a patched file must rebuild the library (cargo's scan of a
     // directory did not notice a restored or touched file in a fuzz build, which then linked the old objects).
     watch(&src);
@@ -152,6 +151,9 @@ fn main() {
         }
     }
     let Some(dir) = built else { panic!("libvpx did not build: {last_error}") };
+
+    // Encoder shim compiled before linking libvpx so GNU ld resolves libvpx symbols from it.
+    cc::Build::new().file("enc.c").include(&src).warnings(false).compile("pyro_vpx_enc");
 
     println!("cargo:rustc-link-search=native={}", dir.display());
     println!("cargo:rustc-link-lib=static=vpx");

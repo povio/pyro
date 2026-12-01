@@ -351,10 +351,9 @@ pub(crate) fn compile_handler<'s>(
     // The body alone must parse as a function body (a body that closes the function early does
     // not); it passed the Trusted Types attribute check already.
     s.compile_exempt(|| ctor.construct(&args))?;
-    // An anonymous function expression named `on<type>` by its property (HTML creates it with
-    // OrdinaryFunctionCreate: no binding of its own name, so `onclick = null` in the body still
-    // reaches the element's property).
-    let source = format!("({{\"on{ty}\": function ({}) {{\n{body}\n}}}})[\"on{ty}\"]", params.join(", "));
+    // HTML "getting the current value of the event handler": the function's source text is
+    // `function on<type>(<params>) {\n<body>\n}` (WPT event-handler-sourcetext).
+    let source = format!("(function on{ty}({}) {{\n{body}\n}})", params.join(", "));
     // The outer function is evaluated as a script without a URL, laid out as the Function
     // constructor would lay it out (the same lines; unnamed, so it binds no `anonymous`). Through the constructor it would take
     // the source origin of whatever script is running when the handler is first read (an inline

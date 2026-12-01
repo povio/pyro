@@ -667,6 +667,17 @@ fn handle(page: &Rc<PageDom>, event: &MediaEvent) {
                 && !state_in_other_document(page, node)
             {
                 resource_selection(page, node);
+            } else if empty && !state_in_other_document(page, node) {
+                let has_poster = page
+                    .dom
+                    .borrow()
+                    .get_attribute(node, "poster")
+                    .ok()
+                    .flatten()
+                    .is_some_and(|p| !p.trim().is_empty());
+                if has_poster {
+                    defer_lazy(page, node);
+                }
             }
         }
         MediaChange::Removed => {
@@ -1154,6 +1165,9 @@ pub(crate) fn lazy_after_task(page: &Rc<PageDom>) {
         if go {
             page.media.lazy.borrow_mut().retain(|n| *n != node);
             set_poster_deferred(page, node, false);
+            // Flush layout so the renderer sees the un-deferred `poster` attribute immediately
+            // even when the `<video>` has no `src`/`<source>` and no layout query follows.
+            let _ = page.layout().bounding_client_rect(&page.dom.borrow(), node);
             with(page, node, |st| st.lazy_approved = true);
             resource_selection(page, node);
         }

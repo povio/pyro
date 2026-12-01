@@ -31,6 +31,28 @@ pub(crate) fn image_map(dom: &Dom, img: NodeId) -> Option<NodeId> {
     })
 }
 
+/// Whether `area` belongs to a `<map>` referenced by an `<img>` in the same tree
+/// (HTML §4.8.14: an `<area>` is only focusable when associated with a rendered image in its tree).
+pub fn area_has_image(dom: &Dom, area: NodeId) -> bool {
+    if !is_html(dom, area, "area") {
+        return false;
+    }
+    let mut cur = dom.parent(area).ok().flatten();
+    let mut map = None;
+    while let Some(p) = cur {
+        if is_html(dom, p, "map") {
+            map = Some(p);
+            break;
+        }
+        cur = dom.parent(p).ok().flatten();
+    }
+    let Some(map) = map else { return false };
+    let Ok(root) = dom.root_node(map, false) else { return false };
+    dom.descendants(root).ok().is_some_and(|mut it| {
+        it.any(|el| is_html(dom, el, "img") && image_map(dom, el) == Some(map))
+    })
+}
+
 /// The `area` of `map` holding point (`x`, `y`) relative to the image's
 /// content box (`size`: that box's size), the first in tree order.
 pub(crate) fn area_at(dom: &Dom, map: NodeId, x: f64, y: f64, size: (f64, f64)) -> Option<NodeId> {

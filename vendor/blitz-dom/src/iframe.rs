@@ -57,6 +57,16 @@ impl BaseDocument {
     ) -> DocumentConfig {
         // pyro: a render snapshot's frame document is its frame table entry's: the frame it is of
         // (its client) and its own frames come from there, never from an attribute.
+        let frame_attr = |attr_name: &str| -> Option<f32> {
+            let el = self.nodes.get(node_id)?.element_data()?;
+            let val = el.attrs().iter().find(|a| &*a.name.local == attr_name)?.value.as_str();
+            style::servo::attr::parse_integer(val.chars())
+                .ok()
+                .filter(|&n| n >= 0)
+                .map(|n| n as f32)
+        };
+        let frame_margin_width = frame_attr("marginwidth");
+        let frame_margin_height = frame_attr("marginheight");
         DocumentConfig {
             viewport: None,
             base_url,
@@ -86,6 +96,8 @@ impl BaseDocument {
             quirks_mode: false,
             line_height_quirk: false,
             content_language: None,
+            frame_margin_width,
+            frame_margin_height,
             // A sub-document is a separate devtools target with its own provider
             #[cfg(feature = "devtools")]
             devtools_provider: None,

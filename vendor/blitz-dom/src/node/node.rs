@@ -1050,6 +1050,8 @@ impl Node {
             // `backdrop-filter` and the CSS `clip` of a positioned box group too (css-transforms-2
             // "grouping property values"; WPT css-transforms `preserve-3d-flat-grouping-properties`)
             && s.get_effects().backdrop_filter.0.is_empty()
+            // pyro: `view-transition-name` other than `none` is a grouping property (CSS View Transitions 1 § 3.1).
+            && &**s.get_view_transition_name().value.as_atom() == "none"
             && !(matches!(s.get_box().position, Position::Absolute | Position::Fixed)
                 && matches!(s.get_effects().clip, style::values::generics::ClipRectOrAuto::Rect(_)))
     }
@@ -2686,7 +2688,7 @@ impl Node {
                 parent = node.layout_parent.get().or(node.parent);
                 continue;
             }
-            return style.get_box().transform_style == style::computed_values::transform_style::T::Preserve3d;
+            return node.is_preserve_3d();
         }
         false
     }
@@ -2991,9 +2993,11 @@ impl Node {
             None => false,
         };
 
-        // `scrollable_overflow` is stored in device (scaled) pixels, whereas the
-        // coordinates here are in CSS pixels, so unscale it before comparing.
-        let overflow = *self.scrollable_overflow();
+        // `scrollable_overflow` and `hit_overflow` are stored in device (scaled) pixels, whereas
+        // the coordinates here are in CSS pixels, so unscale before comparing. Including
+        // `hit_overflow` ensures ink-overflowing children of `contain: layout` boxes (e.g.
+        // `::scroll-marker` children of a `height: auto` `::scroll-marker-group`) are hit-tested.
+        let overflow = self.scrollable_overflow().union(*self.hit_overflow());
 
         let matches_overflow = x >= (overflow.x0 / scale) as f32
             && x <= (overflow.x1 / scale) as f32

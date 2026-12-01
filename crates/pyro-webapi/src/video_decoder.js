@@ -58,7 +58,7 @@
         if (turns % 2) [displayWidth, displayHeight] = [displayHeight, displayWidth];
         // The ordinary RGBA output has already been converted to sRGB.
         return new Frame(data, { format, codedWidth, codedHeight, timestamp,
-          duration: duration ?? undefined, colorSpace: format === 'I420' ? BT709_LIMITED : undefined, displayWidth, displayHeight, rotation: c.rotation, flip: c.flip });
+          duration: duration ?? undefined, colorSpace: format !== 'RGBA' ? BT709_LIMITED : undefined, displayWidth, displayHeight, rotation: c.rotation, flip: c.flip });
       }
 
       return { readConfig, output, isKey: native.isKeyChunk };

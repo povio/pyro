@@ -663,9 +663,7 @@ impl LayoutPassState<'_> {
             // pyro: a drop-down select is sized as an empty one, by its own leaf layout (its
             // line and arrow stay: `leaf_layout_or_algorithm`).
             let dropdown = node.data.downcast_element().is_some_and(|el| {
-                el.name.local == local_name!("select")
-                    && el.attr(local_name!("multiple")).is_none()
-                    && el.attr(local_name!("size")).and_then(|s| s.trim().parse::<u32>().ok()).is_none_or(|s| s <= 1)
+                el.name.local == local_name!("select") && !construct::select_is_listbox(el)
             });
             if dropdown {
                 return None;
@@ -696,13 +694,30 @@ impl LayoutPassState<'_> {
             #[cfg(not(feature = "writing-mode"))]
             let vertical = false;
             // pyro: "sized as if it had no contents" (css-contain-2 § 3.1) still counts what the
-            // container itself lays out: a grid's tracks of a fixed size and its gaps, the
-            // columns and gaps of a multi-column container (WPT css-contain
-            // `contain-size-grid-002`, `contain-size-multicol-001`; both were 0 wide).
+            // container itself lays out: for a grid container with no `contain-intrinsic-size` or
+            // remembered size, run Taffy's grid sizing algorithm with zero children so `auto-fill`,
+            // `auto-fit`, `minmax`, `min-content`/`max-content`, `min-size`/`max-size`, gaps, and
+            // scrollbar gutters all match an empty grid (WPT css-contain `contain-size-grid-003`,
+            // `-004`, `-006`).
             if !vertical {
                 let none = |size: &style::values::computed::ContainIntrinsicSize| {
                     matches!(size, ContainIntrinsicSize::None | ContainIntrinsicSize::AutoNone)
                 };
+                if display.inside() == DisplayInside::Grid
+                    && remembered[0].is_none()
+                    && remembered[1].is_none()
+                    && none(&position.contain_intrinsic_width)
+                    && none(&position.contain_intrinsic_height)
+                {
+                    drop(styles);
+                    let mut empty = EmptyGridContainer(self);
+                    let out = compute_grid_layout(
+                        &mut empty,
+                        node_id,
+                        taffy::tree::LayoutInput { run_mode: RunMode::ComputeSize, ..inputs },
+                    );
+                    return Some(out.size);
+                }
                 // (Measured for its min-content contribution, a multi-column container has its
                 // min-content width: WPT css-contain `contain-size-multicol-003`.)
                 let min_content = inputs.available_space.width == taffy::AvailableSpace::MinContent;
@@ -1192,8 +1207,7 @@ impl LayoutPassState<'_> {
         let select_label_chars = {
             let n = &self.nodes[dom_node_id(node_id)];
             n.data.downcast_element().filter(|el| el.name.local == local_name!("select")).map(|el| {
-                let listbox = el.attr(local_name!("multiple")).is_some()
-                    || el.attr(local_name!("size")).and_then(|s| s.trim().parse::<u32>().ok()).is_some_and(|s| s > 1);
+                let listbox = construct::select_is_listbox(el);
                 // pyro: a size-contained select is sized as if it had no options (css-contain-2
                 // § 3.1; `size_contained_size` leaves a drop-down to this).
                 if n.primary_styles().is_some_and(|styles| {
@@ -1207,6 +1221,18 @@ impl LayoutPassState<'_> {
                     .iter()
                     .map(|&c| &self.nodes[c])
                     .filter(|c| c.data.downcast_element().is_some_and(|e| e.name.local == local_name!("option")));
+                let option_label_len = |c: &Node| -> usize {
+                    if let Some(label) = c.element_data().and_then(|e| {
+                        e.attrs()
+                            .iter()
+                            .find(|a| a.name.ns == markup5ever::ns!() && a.name.local == local_name!("label"))
+                            .map(|a| a.value.as_str())
+                            .filter(|v| !v.is_empty())
+                    }) {
+                        return label.trim().chars().count();
+                    }
+                    c.text_content().trim().chars().count()
+                };
                 // pyro: `field-sizing: content` sizes a drop-down by the label it shows, the
                 // selected option's (the first when none is), not by its longest (CSS UI 4 § 6.2).
                 if !listbox
@@ -1215,13 +1241,13 @@ impl LayoutPassState<'_> {
                     })
                 {
                     let mut options = options.peekable();
-                    let first = options.peek().map(|c| c.text_content().trim().chars().count());
+                    let first = options.peek().map(|c| option_label_len(c));
                     let selected = options
                         .find(|c| c.data.downcast_element().is_some_and(|e| e.element_state.contains(style_dom::ElementState::CHECKED)))
-                        .map(|c| c.text_content().trim().chars().count());
+                        .map(|c| option_label_len(c));
                     return (listbox, selected.or(first).unwrap_or(0));
                 }
-                let longest = options.map(|c| c.text_content().trim().chars().count()).max().unwrap_or(0);
+                let longest = options.map(option_label_len).max().unwrap_or(0);
                 (listbox, longest)
             })
         };
@@ -1687,6 +1713,14 @@ impl LayoutPassState<'_> {
                             let none = node.primary_styles().is_some_and(|s| {
                                 *s.get_box().get_appearance() == style::computed_values::appearance::T::None
                             });
+                            // pyro: when `appearance: none` has `::before`/`::after` layout children,
+                            // lay them out as normal block/inline content rather than an empty leaf.
+                            if none
+                                && kind != Some("range")
+                                && node.layout_children.borrow().as_ref().is_some_and(|c| !c.is_empty())
+                            {
+                                return ChildLayout::Block;
+                            }
                             let (w, h): (f32, f32) = match kind {
                                 Some("range") => (129.0, 16.0),
                                 _ if none => (0.0, 0.0),
@@ -1940,6 +1974,41 @@ impl LayoutPassState<'_> {
                             }
                             ImageData::None => (IntrinsicSizes::default(), taffy::Size::ZERO),
                         },
+                        SpecialElementData::SubDocument(sub_doc)
+                            if matches!(&*element_data.name.local, "embed" | "object") =>
+                        {
+                            let inner = sub_doc.as_ref().inner();
+                            let root = inner.root_element();
+                            let svg_root = root
+                                .element_data()
+                                .filter(|e| e.name.local == local_name!("svg"));
+                            if let Some(svg) = svg_root {
+                                let parse_len = |name: markup5ever::LocalName| -> Option<f32> {
+                                    let raw = svg.attr(name)?.trim();
+                                    let num = raw.strip_suffix("px").unwrap_or(raw).trim();
+                                    let val = num.parse::<f32>().ok()?;
+                                    (val.is_finite() && val >= 0.0).then_some(val)
+                                };
+                                let width = parse_len(local_name!("width"));
+                                let height = parse_len(local_name!("height"));
+                                let ratio = match (width, height) {
+                                    (Some(w), Some(h)) if w > 0.0 && h > 0.0 => Some(w / h),
+                                    _ => svg.attr(local_name!("viewBox")).and_then(|vb| {
+                                        let mut parts = vb
+                                            .split(|c: char| c.is_ascii_whitespace() || c == ',')
+                                            .filter(|s| !s.is_empty());
+                                        let _x: f32 = parts.next()?.parse().ok()?;
+                                        let _y: f32 = parts.next()?.parse().ok()?;
+                                        let w: f32 = parts.next()?.parse().ok()?;
+                                        let h: f32 = parts.next()?.parse().ok()?;
+                                        (w > 0.0 && h > 0.0).then_some(w / h)
+                                    }),
+                                };
+                                (IntrinsicSizes { width, height, ratio }, DEFAULT_OBJECT_SIZE)
+                            } else {
+                                tag_intrinsic_sizes(element_data, attr_size)
+                            }
+                        }
                         SpecialElementData::Canvas(_)
                         | SpecialElementData::SubDocument(_)
                         | SpecialElementData::None => {
@@ -4021,6 +4090,78 @@ impl taffy::LayoutGridContainer for LayoutPassState<'_> {
         }
         node.layout_data_mut().subgrid = context.map(Box::new);
         node.clear_layout_cache();
+    }
+}
+
+/// pyro: read-only empty-child view of [`LayoutPassState`] so `compute_grid_layout` can size a
+/// `contain: size` grid container as if it had no contents (css-contain-2 § 3.1).
+struct EmptyGridContainer<'a, 'b>(&'a LayoutPassState<'b>);
+
+impl TraversePartialTree for EmptyGridContainer<'_, '_> {
+    type ChildIter<'a>
+        = std::iter::Empty<NodeId>
+    where
+        Self: 'a;
+
+    fn child_ids(&self, _node_id: NodeId) -> Self::ChildIter<'_> {
+        std::iter::empty()
+    }
+
+    fn child_count(&self, _node_id: NodeId) -> usize {
+        0
+    }
+
+    fn get_child_id(&self, _node_id: NodeId, _index: usize) -> NodeId {
+        unreachable!()
+    }
+}
+
+impl LayoutPartialTree for EmptyGridContainer<'_, '_> {
+    type CoreContainerStyle<'a>
+        = TaffyStyloStyle<ComputedStyleRef<'a>>
+    where
+        Self: 'a;
+
+    type CustomIdent = Atom;
+
+    fn get_core_container_style(&self, node_id: NodeId) -> Self::CoreContainerStyle<'_> {
+        self.0.get_core_container_style(node_id)
+    }
+
+    fn set_unrounded_layout(&mut self, _node_id: NodeId, _layout: &Layout) {}
+
+    fn resolve_calc_value(&self, val: *const (), basis: f32) -> f32 {
+        self.0.resolve_calc_value(val, basis)
+    }
+
+    fn compute_child_layout(&mut self, _node_id: NodeId, _inputs: taffy::LayoutInput) -> taffy::LayoutOutput {
+        unreachable!()
+    }
+}
+
+impl taffy::LayoutGridContainer for EmptyGridContainer<'_, '_> {
+    type GridContainerStyle<'a>
+        = TaffyStyloStyle<ComputedStyleRef<'a>>
+    where
+        Self: 'a;
+
+    type GridItemStyle<'a>
+        = TaffyStyloStyle<ComputedStyleRef<'a>>
+    where
+        Self: 'a;
+
+    fn get_grid_container_style(&self, node_id: NodeId) -> Self::GridContainerStyle<'_> {
+        self.0.get_grid_container_style(node_id)
+    }
+
+    fn get_grid_child_style(&self, child_node_id: NodeId) -> Self::GridItemStyle<'_> {
+        self.0.get_grid_child_style(child_node_id)
+    }
+
+    fn set_detailed_grid_info(&mut self, _node_id: NodeId, _detailed_grid_info: taffy::DetailedGridInfo<Atom>) {}
+
+    fn subgrid_context(&self, node_id: NodeId) -> Option<taffy::SubgridContext<Atom>> {
+        self.0.subgrid_context(node_id)
     }
 }
 

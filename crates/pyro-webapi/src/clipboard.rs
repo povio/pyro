@@ -113,7 +113,14 @@ pub(crate) fn focused_control_selection(page: &Rc<PageDom>) -> Option<String> {
     }
 }
 
+static CLIPBOARD_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn clipboard_seq() -> u64 {
+    CLIPBOARD_SEQ.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 fn write(page: &PageDom, items: Vec<(String, String)>) {
+    CLIPBOARD_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     page.context_services().write_clipboard_strings(items);
 }
 
@@ -133,7 +140,11 @@ pub(crate) fn run(page: &Rc<PageDom>, action: Action, origin: EditSource) -> boo
     let src = source(page);
     let Some(target) = event_target(page, &src) else { return false };
     let paste = matches!(action, Action::Paste | Action::PastePlain);
-    let clipboard = if paste { page.context_services().clipboard_strings() } else { Vec::new() };
+    let seq_before = clipboard_seq();
+    let mut clipboard = if paste { page.context_services().clipboard_strings() } else { Vec::new() };
+    if action == Action::PastePlain {
+        clipboard.retain(|(t, _)| t == "text/plain");
+    }
     let transfer =
         NativeTransfer::new(page, &clipboard, "uninitialized", if paste { Mode::ReadOnly } else { Mode::ReadWrite });
     let ty = match action {
@@ -188,7 +199,7 @@ pub(crate) fn run(page: &Rc<PageDom>, action: Action, origin: EditSource) -> boo
                     .filter(|_| action == Action::Paste);
                 match src {
                     Source::Control(c) if !text.is_empty() => {
-                        crate::edit_commands::control_insert(page, c, text, "insertFromPaste");
+                        crate::edit_commands::control_insert_paste(page, c, text, "insertFromPaste", seq_before);
                     }
                     Source::Host(h) if !text.is_empty() || html.is_some() => {
                         let plaintext_only = page
@@ -199,7 +210,7 @@ pub(crate) fn run(page: &Rc<PageDom>, action: Action, origin: EditSource) -> boo
                             .flatten()
                             .is_some_and(|v| v.eq_ignore_ascii_case("plaintext-only"));
                         let html = html.filter(|_| !plaintext_only);
-                        editing::insert_pasted(page, h, text, html, transfer.as_ref());
+                        editing::insert_pasted(page, h, text, html, transfer.as_ref(), seq_before);
                     }
                     _ => {}
                 }

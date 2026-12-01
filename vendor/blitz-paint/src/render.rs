@@ -1,4 +1,5 @@
 mod background;
+pub use background::{PaintWorkletBox, collect_paint_worklets};
 mod border;
 mod border_image;
 mod border_shape;
@@ -642,10 +643,14 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         for &id in &self.top_layer {
             let node = &tree[id];
             // An element not rendered (its own or an ancestor's `display:
-            // none`, which the layout gives no box) has no backdrop either.
+            // none`, or inside a replaced / table-column ancestor that builds
+            // no child boxes) has no backdrop either.
             if matches!(node.taffy_display(), taffy::Display::None)
                 || node.primary_styles().is_none()
                 || !self.rendered(id)
+                || (id != root_id
+                    && node.layout_parent.get().is_none()
+                    && node.oof_containing_block.get().is_none())
             {
                 continue;
             }
@@ -708,11 +713,64 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         if opacity <= 0.0 || (!visible_color && backdrop_filter.is_none()) {
             return;
         }
+        // pyro: `::backdrop` is an absolutely/fixed-positioned box whose containing block is the
+        // initial containing block (Fullscreen / CSS Position 4 § 3.2); resolve its insets and
+        // size against the viewport (`position: static | relative` computes to `absolute`).
+        let pos = style.get_position();
+        let vp_w = self.width as f64 / self.scale;
+        let vp_h = self.height as f64 / self.scale;
+        let resolve_inset = |inset: &style::values::computed::Inset, basis: f64| -> Option<f64> {
+            match inset {
+                style::values::generics::position::Inset::LengthPercentage(lp) => {
+                    Some(lp.resolve(style::values::computed::CSSPixelLength::new(basis as f32)).px() as f64)
+                }
+                _ => None,
+            }
+        };
+        let resolve_size = |size: &style::values::computed::Size, basis: f64| -> Option<f64> {
+            match size {
+                style::values::generics::length::GenericSize::LengthPercentage(lp) => {
+                    Some(lp.0.resolve(style::values::computed::CSSPixelLength::new(basis as f32)).px() as f64)
+                }
+                _ => None,
+            }
+        };
+        let resolve_axis = |start: Option<f64>, end: Option<f64>, size: Option<f64>, vp: f64| -> (f64, f64) {
+            match size {
+                Some(s) => {
+                    let origin = if let Some(l) = start {
+                        l
+                    } else if let Some(r) = end {
+                        vp - r - s
+                    } else {
+                        0.0
+                    };
+                    (origin, s.max(0.0))
+                }
+                None => {
+                    let l = start.unwrap_or(0.0);
+                    let r = end.unwrap_or(0.0);
+                    (l, (vp - l - r).max(0.0))
+                }
+            }
+        };
+        let (x, w) = resolve_axis(
+            resolve_inset(&pos.left, vp_w),
+            resolve_inset(&pos.right, vp_w),
+            resolve_size(&pos.width, vp_w),
+            vp_w,
+        );
+        let (y, h) = resolve_axis(
+            resolve_inset(&pos.top, vp_h),
+            resolve_inset(&pos.bottom, vp_h),
+            resolve_size(&pos.height, vp_h),
+            vp_h,
+        );
         let rect = Rect::new(
-            self.initial_x,
-            self.initial_y,
-            self.initial_x + self.width as f64,
-            self.initial_y + self.height as f64,
+            self.initial_x + x * self.scale,
+            self.initial_y + y * self.scale,
+            self.initial_x + (x + w) * self.scale,
+            self.initial_y + (y + h) * self.scale,
         );
         self.layer_manager.maybe_with_layer(
             scene,
@@ -1172,6 +1230,15 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         if node.local_name() == "input" && node.attr(local_name!("type")) == Some("hidden") {
             return;
         }
+        // pyro: HTML § 4.8.6: an `<embed>` element with neither `src` nor `type` represents
+        // nothing (WPT `embed-represent-nothing-01`, `embed-represent-nothing-02`).
+        if node.local_name() == "embed"
+            && node.element_data().is_some_and(|el| el.name.ns == blitz_dom::ns!(html))
+            && node.attr(local_name!("src")).is_none()
+            && node.attr(local_name!("type")).is_none()
+        {
+            return;
+        }
 
         // pyro: `visibility` other than `visible` hides what the element paints itself (its box,
         // its own text and content); its descendants that are `visible` again still paint (CSS 2.1
@@ -1599,7 +1666,8 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             scene,
             self.backdrop_ancestors.contains(&node_id)
                 && (crate::layers::backdrop_root(has_clip_path, cx.has_css_mask() || cx.has_mask_border(), &styles.get_box().will_change)
-                    || self.dom.animates_backdrop_root(node_id)),
+                    || self.dom.animates_backdrop_root(node_id)
+                    || &**styles.get_view_transition_name().value.as_atom() != "none"),
             BlendMode::default(),
             1.0,
             Affine::IDENTITY,
@@ -1964,13 +2032,65 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                     if !skipped && content_filter.is_none() {
                         cx.draw_image(scene);
                         if let Some(image) = self.dom.transition_paint.as_deref().and_then(|state| state.images.get(&node.id)) {
-                            let size = node.final_layout().size;
                             let [left, top, right, bottom] = image.ink;
-                            let (width, height) = ((right-left) as u32, (bottom-top) as u32);
+                            let (width, height) = ((right - left) as u32, (bottom - top) as u32);
                             if width != 0 && height != 0 && image.size.0 > 0. && image.size.1 > 0. {
-                                let brush = peniko::ImageBrush::new(ImageData { data: peniko::Blob::new(image.pixels.clone()), format: peniko::ImageFormat::Rgba8, width, height, alpha_type: peniko::ImageAlphaType::AlphaPremultiplied });
-                                let factor = Affine::scale_non_uniform(size.width as f64 * self.scale / image.size.0, size.height as f64 * self.scale / image.size.1);
-                                scene.draw_image(brush.as_ref(), cx.transform * factor * Affine::translate((left,top)));
+                                let content_box = cx.frame.content_box;
+                                let container_size = taffy::Size {
+                                    width: content_box.width() as f32,
+                                    height: content_box.height() as f32,
+                                };
+                                let natural_w = (image.size.0 / self.scale) as f32;
+                                let natural_h = (image.size.1 / self.scale) as f32;
+                                let view = blitz_dom::util::object_view_box(&cx.style, natural_w, natural_h);
+                                let object_size = match view {
+                                    Some((_, _, vw, vh)) => taffy::Size {
+                                        width: vw * self.scale as f32,
+                                        height: vh * self.scale as f32,
+                                    },
+                                    None => taffy::Size {
+                                        width: image.size.0 as f32,
+                                        height: image.size.1 as f32,
+                                    },
+                                };
+                                let object_fit = cx.style.clone_object_fit();
+                                let object_position = &cx.style.get_position().object_position;
+                                let paint_size = compute_object_fit(container_size, Some(object_size), object_fit);
+                                if paint_size.width > 0.0 && paint_size.height > 0.0 && object_size.width > 0.0 && object_size.height > 0.0 {
+                                    let x_offset = object_position.horizontal.resolve(
+                                        CSSPixelLength::new(container_size.width - paint_size.width) / self.scale as f32,
+                                    ) * self.scale as f32;
+                                    let y_offset = object_position.vertical.resolve(
+                                        CSSPixelLength::new(container_size.height - paint_size.height) / self.scale as f32,
+                                    ) * self.scale as f32;
+                                    let x_scale = paint_size.width as f64 / object_size.width as f64;
+                                    let y_scale = paint_size.height as f64 / object_size.height as f64;
+                                    let (view_x, view_y) = view.map_or((0.0, 0.0), |(vx, vy, _, _)| (vx as f64 * self.scale, vy as f64 * self.scale));
+                                    let tx = content_box.x0 + x_offset.px() as f64 - view_x * x_scale;
+                                    let ty = content_box.y0 + y_offset.px() as f64 - view_y * y_scale;
+                                    let brush = peniko::ImageBrush::new(ImageData {
+                                        data: peniko::Blob::new(image.pixels.clone()),
+                                        format: peniko::ImageFormat::Rgba8,
+                                        width,
+                                        height,
+                                        alpha_type: peniko::ImageAlphaType::AlphaPremultiplied,
+                                    });
+                                    let draw_transform = cx.transform
+                                        * Affine::translate((tx, ty))
+                                        * Affine::scale_non_uniform(x_scale, y_scale)
+                                        * Affine::translate((left, top));
+                                    let b = cx.style.get_box();
+                                    let clip_content = !matches!(b.overflow_x, style::values::computed::Overflow::Visible)
+                                        || !matches!(b.overflow_y, style::values::computed::Overflow::Visible)
+                                        || b.used_containment().contains(style::values::specified::box_::Contain::PAINT);
+                                    if clip_content {
+                                        scene.push_clip_layer(Fill::NonZero, cx.transform, &content_box);
+                                        scene.draw_image(brush.as_ref(), draw_transform);
+                                        scene.pop_layer();
+                                    } else {
+                                        scene.draw_image(brush.as_ref(), draw_transform);
+                                    }
+                                }
                             }
                         }
                         cx.draw_selection_tint(scene);
@@ -2225,23 +2345,65 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             scene.push_layer(Fill::NonZero, BlendMode::default(), 1.0, transform * *space, clip, None, Some(backdrop));
             scene.pop_layer();
         }
-        for step in steps.iter().rev() {
-            match step {
-                FilterStep::Chain(filter) => scene.push_layer(
-                    Fill::NonZero,
-                    BlendMode::default(),
-                    1.0,
-                    transform,
-                    &bounds,
-                    Some(filter.clone()),
-                    None,
-                ),
-                FilterStep::Graph(graph) => graph.push_layer(scene, transform * user),
+        if let Some(privacy) = self.privacy.as_ref().filter(|_| steps.iter().any(|s| matches!(s, FilterStep::Graph(_)))) {
+            // `reference_graph` already dropped any filter document or `feImage` from an opaque
+            // response when painting for a canvas; record the remaining (same-origin) `feImage`
+            // brushes emitted by `graph.push_layer` as allowed so `subtree_may_taint` does not
+            // falsely taint the canvas.
+            let mut filtered = Scene::new();
+            for step in steps.iter().rev() {
+                match step {
+                    FilterStep::Chain(filter) => filtered.push_layer(
+                        Fill::NonZero,
+                        BlendMode::default(),
+                        1.0,
+                        transform,
+                        &bounds,
+                        Some(filter.clone()),
+                        None,
+                    ),
+                    FilterStep::Graph(graph) => graph.push_layer(&mut filtered, transform * user),
+                }
             }
-        }
-        scene.append_scene(group, Affine::IDENTITY);
-        for _ in &steps {
-            scene.pop_layer();
+            {
+                use anyrender::recording::RenderCommand;
+                let mut allowed = privacy.allowed.borrow_mut();
+                for cmd in &filtered.commands {
+                    let paint = match cmd {
+                        RenderCommand::Fill(f) => Some(&f.brush),
+                        RenderCommand::Stroke(s) => Some(&s.brush),
+                        RenderCommand::GlyphRun(r) => Some(&r.brush),
+                        _ => None,
+                    };
+                    if let Some(anyrender::Paint::Image(brush)) = paint {
+                        allowed.push(brush.image.data.id());
+                    }
+                }
+            }
+            filtered.append_scene(group, Affine::IDENTITY);
+            for _ in &steps {
+                filtered.pop_layer();
+            }
+            scene.append_scene(filtered, Affine::IDENTITY);
+        } else {
+            for step in steps.iter().rev() {
+                match step {
+                    FilterStep::Chain(filter) => scene.push_layer(
+                        Fill::NonZero,
+                        BlendMode::default(),
+                        1.0,
+                        transform,
+                        &bounds,
+                        Some(filter.clone()),
+                        None,
+                    ),
+                    FilterStep::Graph(graph) => graph.push_layer(scene, transform * user),
+                }
+            }
+            scene.append_scene(group, Affine::IDENTITY);
+            for _ in &steps {
+                scene.pop_layer();
+            }
         }
         self.layer_manager.maybe_pop_layer(scene, pushed);
     }
@@ -2454,11 +2616,33 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
     }
 
     /// pyro: the part of a fieldset's block-start border its rendered legend leaves out, its
-    /// border box's horizontal extent (in the fieldset's border-box space, CSS px).
+    /// border box's horizontal extent (in the fieldset's border-box space, CSS px), before any
+    /// `position: relative` visual offset (HTML § 15.3.13; WPT `legend-position-relative`).
     pub(crate) fn fieldset_legend_gap(&self, fieldset: NodeId) -> Option<(f32, f32)> {
-        let legend = self.dom.as_ref().fieldset_rendered_legend(fieldset)?;
-        let legend = self.dom.as_ref().get_node(legend)?.final_layout();
-        Some((legend.location.x, legend.location.x + legend.size.width))
+        let legend_id = self.dom.as_ref().fieldset_rendered_legend(fieldset)?;
+        let legend_node = self.dom.as_ref().get_node(legend_id)?;
+        let legend = legend_node.final_layout();
+        let mut x = legend.location.x;
+        if let Some(style) = legend_node.primary_styles()
+            && style.get_box().position == style::computed_values::position::T::Relative
+        {
+            let fs_layout = self.dom.as_ref().get_node(fieldset)?.final_layout();
+            let cb_w = (fs_layout.size.width - fs_layout.border.left - fs_layout.border.right - fs_layout.padding.left - fs_layout.padding.right).max(0.0);
+            let pos = style.get_position();
+            let rel_x = match &pos.left {
+                style::values::generics::position::Inset::LengthPercentage(lp) => {
+                    lp.resolve(style::values::computed::CSSPixelLength::new(cb_w)).px()
+                }
+                _ => match &pos.right {
+                    style::values::generics::position::Inset::LengthPercentage(lp) => {
+                        -lp.resolve(style::values::computed::CSSPixelLength::new(cb_w)).px()
+                    }
+                    _ => 0.0,
+                },
+            };
+            x -= rel_x;
+        }
+        Some((x, x + legend.size.width))
     }
 
     fn element_cx(
@@ -6387,6 +6571,14 @@ impl ElementCx<'_, '_> {
     /// the background they enclose.
     #[allow(clippy::too_many_arguments)]
     fn draw_clone_fragment(&self, scene: &mut impl PaintScene, container: NodeId, child_id: NodeId, start: f32, end: f32, transform: Affine, after: bool) {
+        self.draw_clone_fragment_inner(scene, container, child_id, start, end, transform, after, 0);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_clone_fragment_inner(&self, scene: &mut impl PaintScene, container: NodeId, child_id: NodeId, start: f32, end: f32, transform: Affine, after: bool, depth: usize) {
+        if depth > 32 {
+            return;
+        }
         let tree = self.context.dom.as_ref().tree();
         let child = &tree[child_id];
         let Some(style) = child.primary_styles() else { return };
@@ -6396,51 +6588,76 @@ impl ElementCx<'_, '_> {
         // (So are a nested multi-column container's: its rows leave room for them.)
         let border_box = style.get_position().box_sizing == style::computed_values::box_sizing::T::BorderBox
             || child.column_fragments().is_some_and(|columns| columns.nested.is_some());
+        let nested_multicol = child.column_fragments().is_some();
         drop(style);
         let layout = *child.final_layout();
-        // (Not one whose content overflows it: `Breaks::clones`.)
-        if !clone || child.element_data().is_none() || layout.scrollable_overflow_rect.bottom() > layout.size.height + 0.01 {
-            return;
-        }
-        let mut origin = Vec2::new(layout.location.x as f64, layout.location.y as f64);
-        let mut at = child.layout_parent.get();
-        let mut steps = 0;
-        while let Some(parent) = at.filter(|&p| p != container) {
-            steps += 1;
-            if steps > 64 {
-                return;
+        if clone && child.element_data().is_some() && layout.scrollable_overflow_rect.bottom() <= layout.size.height + 0.01 {
+            let mut origin = Vec2::new(layout.location.x as f64, layout.location.y as f64);
+            let mut at = child.layout_parent.get();
+            let mut steps = 0;
+            while let Some(parent) = at.filter(|&p| p != container) {
+                steps += 1;
+                if steps > 64 {
+                    break;
+                }
+                let location = tree[parent].final_layout().location;
+                origin += Vec2::new(location.x as f64, location.y as f64);
+                at = tree[parent].layout_parent.get();
             }
-            let location = tree[parent].final_layout().location;
-            origin += Vec2::new(location.x as f64, location.y as f64);
-            at = tree[parent].layout_parent.get();
+            if at.is_some() && steps <= 64 {
+                let (top, bottom) = (origin.y as f32, origin.y as f32 + layout.size.height);
+                let (cut_start, cut_end) = (top < start - 0.01, bottom > end + 0.01);
+                if (cut_start || cut_end) && bottom > start + 0.01 && top < end - 0.01 {
+                    let (above, below) = if border_box {
+                        (0.0, 0.0)
+                    } else {
+                        (layout.border.top + layout.padding.top, layout.border.bottom + layout.padding.bottom)
+                    };
+                    let from = if cut_start { start - above } else { top };
+                    let col_bottom = tree[container]
+                        .column_fragments()
+                        .and_then(|cols| cols.fragments.iter().find(|f| !f.spanner && f.start == start && f.end == end))
+                        .map(|f| f.top + f.height - f.extended - f.offset.y);
+                    let to = if cut_end {
+                        let base = end + below;
+                        if !border_box {
+                            col_bottom.map_or(base, |cb| base.max(cb)).min(bottom + below)
+                        } else {
+                            base
+                        }
+                    } else {
+                        bottom
+                    };
+                    let mut piece = layout;
+                    piece.size.height = (to - from).max(0.0);
+                    let box_transform = transform.pre_translate(Vec2::new(origin.x * self.scale, from as f64 * self.scale));
+                    let cx = self.context.element_cx(child, piece, box_transform, None);
+                    if !after {
+                        cx.draw_outset_box_shadow(scene);
+                        if !border_box {
+                            cx.draw_background(scene);
+                            cx.draw_border(scene);
+                        }
+                    } else {
+                        if border_box {
+                            cx.draw_border(scene);
+                        }
+                        cx.draw_outline(scene);
+                    }
+                }
+            }
         }
-        if at.is_none() {
-            return;
+        // Recurse into in-flow children so nested `box-decoration-break: clone` boxes (flex/grid
+        // items, blocks inside flow-root, etc.) also paint their cloned fragment decorations.
+        if !nested_multicol {
+            let children = child.layout_children.borrow();
+            for &grandchild_id in children.iter().flatten() {
+                let gc = &tree[grandchild_id];
+                if !gc.is_out_of_flow() && gc.element_data().is_some() {
+                    self.draw_clone_fragment_inner(scene, container, grandchild_id, start, end, transform, after, depth + 1);
+                }
+            }
         }
-        let (top, bottom) = (origin.y as f32, origin.y as f32 + layout.size.height);
-        // (Its border box, not what overflows it, is in the column and a break goes through it.)
-        let (cut_start, cut_end) = (top < start - 0.01, bottom > end + 0.01);
-        if (!cut_start && !cut_end) || bottom <= start + 0.01 || top >= end - 0.01 {
-            return;
-        }
-        let (above, below) = if border_box {
-            (0.0, 0.0)
-        } else {
-            (layout.border.top + layout.padding.top, layout.border.bottom + layout.padding.bottom)
-        };
-        let from = if cut_start { start - above } else { top };
-        let to = if cut_end { end + below } else { bottom };
-        let mut piece = layout;
-        piece.size.height = (to - from).max(0.0);
-        let box_transform = transform.pre_translate(Vec2::new(origin.x * self.scale, from as f64 * self.scale));
-        let cx = self.context.element_cx(child, piece, box_transform, None);
-        if after != border_box {
-            return;
-        }
-        if !border_box {
-            cx.draw_background(scene);
-        }
-        cx.draw_border(scene);
     }
 
     /// pyro: how a column with strip range `start..end` of multi-column container `container`

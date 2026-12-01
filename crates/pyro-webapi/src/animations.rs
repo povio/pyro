@@ -105,6 +105,15 @@ fn existing<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Option<Object<'s>
     Ok(s.get_hidden(navigator, KEY)?.and_then(|v| v.as_object()))
 }
 
+/// HTML "update the rendering" Step 11: finishes WAAPI animations that reached their end time
+/// so their `finished` promise reactions (and any `requestAnimationFrame` they schedule) run
+/// before Step 14's animation frame callbacks.
+pub fn flush_due_finished(s: &Scope<'_>, page: &Rc<PageDom>) {
+    if let Ok(Some(module)) = existing(s, page) {
+        let _ = call(module, "flushDueFinished", &[]);
+    }
+}
+
 fn call<'s>(module: Object<'s>, name: &str, args: &[Value<'s>]) -> JsResult<Value<'s>> {
     module.get(name)?.as_object().ok_or_else(unavailable)?.call(None, args)
 }
@@ -118,6 +127,13 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         Ok(s.number(page.timeline_now_ms()))
     })?;
     natives.set_atom("now", now.value())?;
+    let req_render = s.function("requestRenderingUpdate", |s, _this, _a| {
+        if let Ok(page) = page_of(s) {
+            page.request_rendering_update();
+        }
+        Ok(s.undefined())
+    })?;
+    natives.set_atom("requestRenderingUpdate", req_render.value())?;
     // Capture the native endpoints once when constructing the transition's script object.
     // The object can outlive its run or lose its target.
     let animation_frames = s.function("animationFrames", |s, _, args| {
@@ -242,8 +258,15 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     })?;
     natives.set_atom("computedList", computed_list.value())?;
     let valid_pseudo = s.function("validViewPseudo", |s, _, args| {
+        use cssparser::ToCss;
         let text = args.get(0).to_string()?;
-        Ok(s.boolean(text.len() <= 4096 && matches!(pyro_dom::stylo::parse_pseudo_arg(&text), pyro_dom::stylo::PseudoArg::Pseudo(_))))
+        if text.len() > 4096 {
+            return Ok(s.null());
+        }
+        match pyro_dom::stylo::parse_pseudo_arg(&text) {
+            pyro_dom::stylo::PseudoArg::Pseudo(pseudo) => Ok(s.string(&pseudo.to_css_string())),
+            _ => Ok(s.null()),
+        }
     })?;
     natives.set_atom("validViewPseudo", valid_pseudo.value())?;
     // `fireCssEvent(id, type)`: the animation event of a scroll-driven CSS animation whose phase

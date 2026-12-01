@@ -121,8 +121,59 @@ pub fn decode_bitmap(bytes: &[u8], oriented: bool, page: &pyro_raster::PageRaste
     Some(bitmap)
 }
 
+/// Reads a PNG's 4-byte `cICP` chunk (`[primaries, transfer, matrix, full_range]`) if present
+/// before the first `IDAT` chunk.
+pub fn png_cicp(bytes: &[u8]) -> Option<[u8; 4]> {
+    let mut rest = bytes.strip_prefix(b"\x89PNG\r\n\x1a\n")?;
+    while rest.len() >= 12 {
+        let length = u32::from_be_bytes(rest[..4].try_into().ok()?) as usize;
+        let kind = &rest[4..8];
+        if kind == b"IDAT" {
+            return None;
+        }
+        let data = rest.get(8..8usize.checked_add(length)?)?;
+        if kind == b"cICP" && data.len() == 4 {
+            return Some([data[0], data[1], data[2], data[3]]);
+        }
+        rest = rest.get(12usize.checked_add(length)?..)?;
+    }
+    None
+}
+
+/// Decodes a PNG's raw pixel values without applying ICC/cICP color-space conversion to sRGB,
+/// preserving wide-gamut / linear-light channels for callers that track the cICP color space.
+pub fn decode_raw_png_bitmap(bytes: &[u8], page: &pyro_raster::PageRasters) -> Option<crate::Bitmap> {
+    let reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?;
+    let (w, h) = reader.into_dimensions().ok()?;
+    if !valid_size(w, h) {
+        return None;
+    }
+    let charge = page.reserve(w as usize * h as usize * 4).ok()?;
+    let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(MAX_DECODE_BYTES);
+    reader.limits(limits);
+    let rgba = reader.decode().ok()?.into_rgba8();
+    let (w, h) = rgba.dimensions();
+    let pixmap = crate::pixmap_from_straight(rgba.into_raw(), w, h)?;
+    let mut bitmap = crate::Bitmap::new(pixmap)?;
+    bitmap.page_charge = Some(std::sync::Arc::new(charge));
+    Some(bitmap)
+}
+
 /// Straight RGBA rows (`width` by `height`) in `encoding`.
 pub fn encode(rgba: &[u8], width: u32, height: u32, encoding: Encoding) -> Option<Vec<u8>> {
+    encode_with_cicp(rgba, width, height, encoding, None)
+}
+
+/// [`encode`] with an optional PNG `cICP` chunk (`[primaries, transfer, matrix, full_range]`).
+pub fn encode_with_cicp(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    encoding: Encoding,
+    cicp: Option<[u8; 4]>,
+) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     match encoding {
         Encoding::Png => {
@@ -131,6 +182,9 @@ pub fn encode(rgba: &[u8], width: u32, height: u32, encoding: Encoding) -> Optio
             enc.set_depth(png::BitDepth::Eight);
             enc.set_compression(png::Compression::Fast);
             let mut w = enc.write_header().ok()?;
+            if let Some(cicp) = cicp {
+                w.write_chunk(png::chunk::ChunkType(*b"cICP"), &cicp).ok()?;
+            }
             w.write_image_data(rgba).ok()?;
             w.finish().ok()?;
         }
