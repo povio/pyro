@@ -549,6 +549,7 @@ export class Locator extends Scope {
       ...(o.button && o.button !== 'left' ? { button: o.button } : {}),
       ...(o.position ? { position: o.position } : {}),
       ...(o.force ? { force: true } : {}),
+      ...(o.noWaitAfter ? { settle: false } : {}),
     };
   }
   async click(options: ClickOptions = {}): Promise<void> {
@@ -653,6 +654,11 @@ export class Locator extends Scope {
     const r = await this._page._run(`locator.${api}`, [step], this._desc);
     return r.reads.v;
   }
+  private async readAll<T = any>(api: string, read: string, property?: string): Promise<T[]> {
+    const step = { read: { locator: this._spec, read, as: 'v', all: true, ...(property ? { property } : {}), timeout: 0 } };
+    const r = await this._page._run(`locator.${api}`, [step], this._desc);
+    return r.reads.v as T[];
+  }
   async count(): Promise<number> {
     return this.read('count', 'count', 0);
   }
@@ -676,35 +682,35 @@ export class Locator extends Scope {
     return tree as AriaNode;
   }
   async textContent(options: Timeout = {}): Promise<string | null> {
-    return this.evaluate((el: Node) => el.textContent, undefined, options);
+    return this.read('textContent', 'textContent', options.timeout);
   }
   async innerText(options: Timeout = {}): Promise<string> {
-    return this.evaluate((el: HTMLElement) => el.innerText ?? el.textContent ?? '', undefined, options);
+    return this.read('innerText', 'innerText', options.timeout);
   }
   async innerHTML(options: Timeout = {}): Promise<string> {
-    return this.evaluate((el: Element) => el.innerHTML, undefined, options);
+    return this.read('innerHTML', 'innerHTML', options.timeout);
   }
   async inputValue(options: Timeout = {}): Promise<string> {
     return this.read('inputValue', 'value', options.timeout);
   }
   async getAttribute(name: string, options: Timeout = {}): Promise<string | null> {
-    return this.evaluate((el: Element, n: string) => el.getAttribute(n), name, options);
+    return this.read('getAttribute', 'attribute', options.timeout, name);
   }
   async allTextContents(): Promise<string[]> {
-    return this.evaluateAll((els: Node[]) => els.map((e) => e.textContent ?? ''));
+    const arr = await this.readAll<string | null>('allTextContents', 'textContent');
+    return arr.map((s) => s ?? '');
   }
   async allInnerTexts(): Promise<string[]> {
-    return this.evaluateAll((els: HTMLElement[]) => els.map((e) => e.innerText ?? e.textContent ?? ''));
+    return this.readAll<string>('allInnerTexts', 'innerText');
   }
   /**
    * Like Playwright: no waiting; `false` when nothing matches. `timeout` is
    * Playwright's deprecated option, ignored as there.
    */
   async isVisible(_options: Timeout = {}): Promise<boolean> {
-    return this._evaluateAll<boolean | 'strict'>(IS_VISIBLE).then((v) => {
-      if (v === 'strict') throw new Error(`locator.isVisible: strict mode violation: ${this._desc} resolved to several elements`);
-      return v as boolean;
-    });
+    const arr = await this.readAll<boolean>('isVisible', 'visible');
+    if (arr.length > 1) throw new Error(`locator.isVisible: strict mode violation: ${this._desc} resolved to several elements`);
+    return arr[0] ?? false;
   }
   /** Like Playwright: no waiting; `timeout` (deprecated) is ignored. */
   async isHidden(_options: Timeout = {}): Promise<boolean> {
@@ -717,12 +723,12 @@ export class Locator extends Scope {
     return !(await this.isEnabled(options));
   }
   async isChecked(options: Timeout = {}): Promise<boolean> {
-    const v = await this._page._call<boolean | 'mixed' | null>('locator.isChecked', CHECKED_STATE, { locator: this._spec, timeout: options.timeout }, this._desc);
+    const v = await this.read('isChecked', 'checked', options.timeout);
     if (v === null) throw new Error(`locator.isChecked: Error: Not a checkbox or radio button`);
     return v === true;
   }
   async isEditable(options: Timeout = {}): Promise<boolean> {
-    return this._page._call('locator.isEditable', IS_EDITABLE, { locator: this._spec, timeout: options.timeout }, this._desc);
+    return this.read('isEditable', 'editable', options.timeout);
   }
   async boundingBox(options: Timeout = {}): Promise<{ x: number; y: number; width: number; height: number } | null> {
     return this.read('boundingBox', 'box', options.timeout);
@@ -900,21 +906,46 @@ export type ExpectOptions = {
 };
 export type ExpectResult = { matches: boolean; received?: any; log?: string[]; timedOut?: boolean; errorMessage?: string };
 
+/** Encodes a single ExpectedText as a native Rust expected value (string or `{ regex, flags }`). */
+function expectedPattern(t: ExpectedText | undefined): { value: unknown; ignoreCase?: boolean } | null {
+  if (!t) return null;
+  if (t.regexSource !== undefined) {
+    const flags = t.ignoreCase && !(t.regexFlags ?? '').includes('i') ? `${t.regexFlags ?? ''}i` : t.regexFlags;
+    return { value: { regex: t.regexSource, ...(flags ? { flags } : {}) } };
+  }
+  if (t.string !== undefined) {
+    return { value: t.string, ...(t.ignoreCase ? { ignoreCase: true } : {}) };
+  }
+  return null;
+}
+
 /** A check step that is exactly this expectation, when pyro has one. */
 function nativeCheck(expression: string, o: ExpectOptions): Record<string, unknown> | null {
   const one = o.expectedText?.length === 1 ? o.expectedText[0] : undefined;
-  const plain = one && one.string !== undefined && !one.ignoreCase ? one.string : undefined;
+  const pat = expectedPattern(one);
   switch (expression) {
     case 'to.be.visible':
       return { assert: 'visible' };
     case 'to.be.hidden':
       return { assert: 'hidden' };
+    case 'to.be.attached':
+      return { assert: 'attached', expected: true };
+    case 'to.be.detached':
+      return { assert: 'attached', expected: false };
     case 'to.be.enabled':
       return { assert: 'enabled', expected: true };
     case 'to.be.disabled':
       return { assert: 'enabled', expected: false };
+    case 'to.be.editable':
+      return { assert: 'editable', expected: true };
+    case 'to.be.readonly':
+      return { assert: 'editable', expected: false };
+    case 'to.be.empty':
+      return { assert: 'empty', expected: true };
     case 'to.be.focused':
       return { assert: 'focused', expected: true };
+    case 'to.be.in.viewport':
+      return { assert: 'inViewport', expected: o.expectedNumber ?? 0 };
     case 'to.be.checked': {
       const v = o.expectedValue ?? {};
       return { assert: 'checked', expected: v.indeterminate ? 'mixed' : v.checked === false ? false : true };
@@ -922,16 +953,52 @@ function nativeCheck(expression: string, o: ExpectOptions): Record<string, unkno
     case 'to.have.count':
       return { assert: 'count', expected: o.expectedNumber };
     case 'to.have.text':
-      if (plain === undefined || o.useInnerText || !one!.normalizeWhiteSpace) return null;
-      return { assert: one!.matchSubstring ? 'containsText' : 'text', expected: plain };
+      if (!pat || !one!.normalizeWhiteSpace) return null;
+      return {
+        assert: one!.matchSubstring ? 'containsText' : 'text',
+        expected: pat.value,
+        ...(pat.ignoreCase ? { ignoreCase: true } : {}),
+        ...(o.useInnerText ? { useInnerText: true } : {}),
+      };
     case 'to.have.value':
-      return plain !== undefined && !one!.normalizeWhiteSpace && !one!.matchSubstring ? { assert: 'value', expected: plain } : null;
+      if (!pat || one!.normalizeWhiteSpace || one!.matchSubstring) return null;
+      return { assert: 'value', expected: pat.value, ...(pat.ignoreCase ? { ignoreCase: true } : {}) };
     case 'to.have.accessible.name':
-      return plain !== undefined && !one!.matchSubstring ? { assert: 'name', expected: plain } : null;
+      if (!pat || one!.matchSubstring) return null;
+      return { assert: 'name', expected: pat.value, ...(pat.ignoreCase ? { ignoreCase: true } : {}) };
+    case 'to.have.accessible.description':
+      if (!pat || one!.matchSubstring) return null;
+      return { assert: 'description', expected: pat.value, ...(pat.ignoreCase ? { ignoreCase: true } : {}) };
+    case 'to.have.attribute':
+      return { assert: 'attribute', property: String(o.expressionArg), expected: true };
     case 'to.have.attribute.value':
-      return plain !== undefined && !one!.matchSubstring && !one!.normalizeWhiteSpace
-        ? { assert: 'attribute', property: String(o.expressionArg), expected: plain }
-        : null;
+      if (!pat || one!.matchSubstring || one!.normalizeWhiteSpace) return null;
+      return {
+        assert: 'attribute',
+        property: String(o.expressionArg),
+        expected: pat.value,
+        ...(pat.ignoreCase ? { ignoreCase: true } : {}),
+      };
+    case 'to.have.css':
+      if (!pat || one!.matchSubstring || one!.normalizeWhiteSpace) return null;
+      return {
+        assert: 'css',
+        property: String(o.expressionArg),
+        expected: pat.value,
+        ...(pat.ignoreCase ? { ignoreCase: true } : {}),
+      };
+    case 'to.have.class':
+      if (!pat || one!.matchSubstring || one!.normalizeWhiteSpace) return null;
+      return { assert: 'class', expected: pat.value, ...(pat.ignoreCase ? { ignoreCase: true } : {}) };
+    case 'to.contain.class':
+      if (one?.string === undefined || one.ignoreCase) return null;
+      return { assert: 'containsClass', expected: one.string };
+    case 'to.have.id':
+      if (!pat || one!.matchSubstring || one!.normalizeWhiteSpace) return null;
+      return { assert: 'id', expected: pat.value, ...(pat.ignoreCase ? { ignoreCase: true } : {}) };
+    case 'to.have.role':
+      if (one?.string === undefined) return null;
+      return { assert: 'role', expected: one.string };
     default:
       return null;
   }
@@ -1764,11 +1831,10 @@ export class Page extends Scope {
     return r.reads.v;
   }
 
-  /** A key press on the focused element (the body when nothing has focus), with `modifiers` held. */
+  /** A key press or text typed at the focused element (native `Step::Keyboard`, 1 RTT). */
   async _focused(api: string, action: string, value: string, modifiers: string[] = []): Promise<void> {
-    const focused = await this._call<boolean>(api, '() => !!document.activeElement && document.activeElement !== document.body', {});
-    const locator = focused ? { css: ':focus' } : { css: 'body' };
-    await this._run(api, [{ act: { locator, action, value, ...(modifiers.length ? { modifiers } : {}), timeout: this._timeout() } }]);
+    const key = action === 'press' ? { press: value } : { text: value };
+    await this._run(api, [{ keyboard: { ...key, ...(modifiers.length ? { modifiers } : {}), timeout: this._timeout() } }]);
   }
 
   /**

@@ -121,6 +121,15 @@ pub(super) struct Locator {
     /// snapshot used the `f1` prefix).
     #[serde(skip_serializing_if = "Option::is_none")]
     aria_ref: Option<String>,
+    /// Native `Runtime.RemoteObjectId` of an element handle (avoids DOM marker mutations).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    object_id: Option<String>,
+    /// Native `DOM.BackendNodeId` of an element.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    backend_node_id: Option<i64>,
+    /// Pre-resolved `(doc, node_id)` for `object_id` / `backend_node_id`, bound on command entry.
+    #[serde(skip)]
+    resolved_node: Option<(Weak<PageDom>, NodeId)>,
     /// Whole-string, case-sensitive match for text, name, label and
     /// placeholder (after whitespace normalization); otherwise a
     /// case-insensitive substring. A `{"regex"}` pattern ignores it.
@@ -332,22 +341,44 @@ enum Assert {
     Value,
     Count,
     Checked,
-    /// A computed style property (`property`) equals `expected`.
+    /// A computed style property (`property`) equals `expected` (string or regex).
     Css,
     Attribute,
     Description,
     /// The element is the document's focused element.
     Focused,
-    /// The accessible name equals `expected` (whitespace-normalized).
+    /// The accessible name equals `expected` (whitespace-normalized string or regex).
     Name,
     /// The element is not disabled (`expected: false` for disabled).
     Enabled,
+    /// Exact `class` attribute match (string or regex).
+    Class,
+    /// Whitespace-separated class token containment.
+    ContainsClass,
+    /// Exact `id` attribute match (string or regex).
+    Id,
+    /// Computed ARIA role equals `expected`.
+    Role,
+    /// At least one element matches (`expected: false` for detached).
+    Attached,
+    /// Element is editable (`expected: false` for readonly).
+    Editable,
+    /// Form control has empty value, or element has whitespace-only textContent.
+    Empty,
+    /// Intersection ratio with viewport exceeds `expected` (default 0).
+    InViewport,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Read {
     Count,
     Text,
+    TextContent,
+    InnerText,
+    InnerHtml,
+    Attribute,
+    Checked,
+    Editable,
     Value,
     Visible,
     Box,
@@ -675,15 +706,19 @@ enum Step {
         assert: Assert,
         expected: Value,
         not: bool,
-        /// `css`: the property name.
+        /// `css` / `attribute`: the property or attribute name.
         property: Option<String>,
+        ignore_case: bool,
+        use_inner_text: bool,
     },
     Read {
         locator: Locator,
         read: Read,
         key: Option<String>,
-        /// `css`: the property name.
+        /// `css` / `attribute`: the property or attribute name.
         property: Option<String>,
+        /// Return an array over all matching elements without waiting.
+        all: bool,
         /// `aria` in AI mode: frame seqs by frame id (`QueryParams`).
         ai: Option<Box<std::collections::HashMap<String, u32>>>,
     },
@@ -1282,6 +1317,46 @@ struct PointerStability {
     /// How long the box must stay the same: [`STABLE_SPAN`] before the first
     /// move, nothing beyond two frames alike before the press after it.
     span: Duration,
+    /// Set when `Moved` is dispatched while `ready` is true: holds
+    /// `(dom.tree_version(), layout.scroll_generation(), browser.work_stamp())`
+    /// captured before `Moved` so `Pressed` can skip re-stabilizing only when
+    /// no DOM tree change, scroll, timer/rAF work, animation, or box shift occurred.
+    verify_after_move: Option<(u64, u64, Option<pyro_browser::WorkStamp>)>,
+}
+
+struct CachedTarget {
+    point: (f64, f64),
+    dom_version: u64,
+    scroll_gen: u64,
+    viewport: (u32, u32),
+}
+
+impl CachedTarget {
+    fn capture(page: &PageDom, point: (f64, f64)) -> Option<Self> {
+        if page.moving_animation_frame_interval().is_some() {
+            return None;
+        }
+        let dom_version = page.dom.borrow().version();
+        let layout = page.layout();
+        Some(Self {
+            point,
+            dom_version,
+            scroll_gen: layout.scroll_generation(),
+            viewport: (layout.inner_width(), layout.inner_height()),
+        })
+    }
+
+    fn matches(&self, page: &PageDom) -> bool {
+        if page.moving_animation_frame_interval().is_some() {
+            return false;
+        }
+        if page.dom.borrow().version() != self.dom_version {
+            return false;
+        }
+        let layout = page.layout();
+        layout.scroll_generation() == self.scroll_gen
+            && (layout.inner_width(), layout.inner_height()) == self.viewport
+    }
 }
 
 impl PointerStability {
@@ -1312,6 +1387,7 @@ pub(super) struct Sequence {
     events: std::collections::VecDeque<Input>,
     drag: Option<DragSeq>,
     stability: Option<PointerStability>,
+    cached_target: Option<CachedTarget>,
     /// The ResizeObserver deliveries counted when the press first waited on
     /// resize work.
     resize_round: Option<u64>,
@@ -1333,13 +1409,14 @@ impl Sequence {
             events: events.into_iter().collect(),
             drag: None,
             stability: None,
+            cached_target: None,
             resize_round: None,
         }
     }
 
     /// Dispatches the next event. `Ok(None)`: more follow; `Ok(Some)`: the
     /// action's result. `Err`: why the step must be tried again.
-    fn advance(&mut self) -> Result<Option<Value>, String> {
+    fn advance(&mut self, work_stamp: Option<pyro_browser::WorkStamp>) -> Result<Option<Value>, String> {
         let page = self.page.clone();
         if page.is_disposed() {
             return Err("document is gone".into());
@@ -1366,14 +1443,20 @@ impl Sequence {
         if matches!(
             self.events.front(),
             Some(Input::Mouse { kind: MouseKind::Moved | MouseKind::Pressed, at: At::Element, .. })
-        ) && !self.stable_before_press()?
+        ) && !self.stable_before_press(work_stamp)?
         {
             return Ok(None);
         }
         let Some(next) = self.events.pop_front() else { return Ok(Some(self.result())) };
         if matches!(next, Input::Mouse { kind: MouseKind::Moved, at: At::Element, .. }) {
             if let Some(stability) = &mut self.stability {
-                *stability = PointerStability::default();
+                if stability.ready {
+                    let tv = page.dom.borrow().tree_version();
+                    let sg = page.layout().scroll_generation();
+                    stability.verify_after_move = Some((tv, sg, work_stamp));
+                } else {
+                    *stability = PointerStability::default();
+                }
             }
         }
         // The driver is the client driving the page: frames stay on the
@@ -1383,27 +1466,47 @@ impl Sequence {
             Input::Mouse { kind, button, buttons, count, at } => {
                 match at {
                     At::Element => {
-                        let connected = page.dom.borrow().is_connected(self.id).unwrap_or(false);
-                        if connected {
-                            let (x, y) = pointer_target(&page, self.id, self.opts).map_err(|retry| match retry {
-                                Attempt::Retry(reason) => reason,
-                                _ => "element moved".to_owned(),
-                            })?;
-                            self.m.x = x;
-                            self.m.y = y;
+                        if let Some(cached) = &self.cached_target {
+                            if cached.matches(&page) {
+                                self.m.x = cached.point.0;
+                                self.m.y = cached.point.1;
+                            } else {
+                                self.cached_target = None;
+                            }
+                        }
+                        if self.cached_target.is_none() {
+                            let connected = page.dom.borrow().is_connected(self.id).unwrap_or(false);
+                            if connected {
+                                let (x, y) = pointer_target(&page, self.id, self.opts).map_err(|retry| match retry {
+                                    Attempt::Retry(reason) => reason,
+                                    _ => "element moved".to_owned(),
+                                })?;
+                                self.m.x = x;
+                                self.m.y = y;
+                                self.cached_target = CachedTarget::capture(&page, (x, y));
+                            }
                         }
                     }
                     At::Here => {}
                     At::Release => {
-                        let connected = page.dom.borrow().is_connected(self.id).unwrap_or(false);
-                        // Hit testing lays the page out: no DOM borrow across it.
-                        let hit =
-                            if connected { pyro_webapi::layout_api::hit_test(&page, self.m.x, self.m.y) } else { None };
-                        let moved = connected && !hit.is_some_and(|hit| contains(&page.dom.borrow(), self.id, hit));
-                        if moved {
-                            if let Ok((x, y)) = pointer_target(&page, self.id, self.opts) {
-                                self.m.x = x;
-                                self.m.y = y;
+                        let unchanged = self
+                            .cached_target
+                            .as_ref()
+                            .is_some_and(|c| c.matches(&page) && c.point == (self.m.x, self.m.y));
+                        if !unchanged {
+                            let connected = page.dom.borrow().is_connected(self.id).unwrap_or(false);
+                            // Hit testing lays the page out: no DOM borrow across it.
+                            let hit = if connected {
+                                pyro_webapi::layout_api::hit_test(&page, self.m.x, self.m.y)
+                            } else {
+                                None
+                            };
+                            let moved = connected && !hit.is_some_and(|hit| contains(&page.dom.borrow(), self.id, hit));
+                            if moved {
+                                if let Ok((x, y)) = pointer_target(&page, self.id, self.opts) {
+                                    self.m.x = x;
+                                    self.m.y = y;
+                                }
                             }
                         }
                     }
@@ -1455,10 +1558,32 @@ impl Sequence {
         Ok(if self.events.is_empty() { Some(self.result()) } else { None })
     }
 
-    fn stable_before_press(&mut self) -> Result<bool, String> {
+    fn stable_before_press(&mut self, work_stamp: Option<pyro_browser::WorkStamp>) -> Result<bool, String> {
         let Some(stability) = &mut self.stability else { return Ok(true) };
-        if stability.ready || self.opts.force {
+        if self.opts.force {
             return Ok(true);
+        }
+        if stability.ready {
+            if let Some((tv, sg, stamp_before)) = stability.verify_after_move.take() {
+                let dom_unchanged = {
+                    let dom = self.page.dom.borrow();
+                    dom.tree_version() == tv && dom.is_connected(self.id).unwrap_or(false)
+                };
+                let scroll_unchanged = self.page.layout().scroll_generation() == sg;
+                let work_unchanged = stamp_before.is_some() && work_stamp == stamp_before;
+                let animating = self.page.moving_animation_frame_interval().is_some();
+                let same_bounds = dom_unchanged
+                    && scroll_unchanged
+                    && work_unchanged
+                    && !animating
+                    && stability.previous.is_some_and(|(prev, _)| visible_box(&self.page, self.id) == Some(prev));
+                if same_bounds {
+                    return Ok(true);
+                }
+                *stability = PointerStability::default();
+            } else {
+                return Ok(true);
+            }
         }
         if let Some(frame) = &stability.frame {
             if !frame.get() {
@@ -2261,35 +2386,48 @@ fn pw_focusable(dom: &Dom, id: NodeId) -> bool {
 /// way to the implicit role on a focusable element or one with a global
 /// `aria-*` attribute (`hasPresentationConflictResolution`).
 pub(super) fn role_of(dom: &Dom, id: NodeId) -> Option<String> {
-    let explicit = aria_attr(dom, id, "role").and_then(|r| r.split(' ').map(str::trim).find(|t| VALID_ROLES.contains(t)));
+    role_of_str(dom, id).map(str::to_owned)
+}
+
+/// Zero-allocation variant of [`role_of`].
+pub(super) fn role_of_str(dom: &Dom, id: NodeId) -> Option<&'static str> {
+    let explicit = aria_attr(dom, id, "role")
+        .and_then(|r| r.split(' ').map(str::trim).find_map(|t| VALID_ROLES.iter().copied().find(|&v| v == t)));
     match explicit {
         Some(r @ ("none" | "presentation")) => {
-            let implicit = implicit_role(dom, id);
-            let conflict = implicit.as_deref().unwrap_or("");
+            let implicit = implicit_role_str(dom, id);
+            let conflict = implicit.unwrap_or("");
             if has_global_aria(dom, id, conflict) || pw_focusable(dom, id) {
                 implicit
             } else {
-                Some(r.into())
+                Some(r)
             }
         }
-        Some(r) => Some(r.into()),
+        Some(r) => Some(r),
         // HTML-AAM: an element with the `popover` attribute and no other role is a `group`.
-        None => implicit_role(dom, id).or_else(|| attr(dom, id, "popover").map(|_| "group".to_owned())),
+        None => implicit_role_str(dom, id).or_else(|| attr(dom, id, "popover").map(|_| "group")),
     }
 }
 
 /// Implicit ARIA role, by Playwright's `kImplicitRoleByTagName`.
 pub(super) fn implicit_role(dom: &Dom, id: NodeId) -> Option<String> {
-    let ty = || attr(dom, id, "type").unwrap_or("").to_ascii_lowercase();
+    implicit_role_str(dom, id).map(str::to_owned)
+}
+
+/// Zero-allocation variant of [`implicit_role`].
+pub(super) fn implicit_role_str(dom: &Dom, id: NodeId) -> Option<&'static str> {
     // `<header>`/`<footer>` are landmarks only outside sectioning content.
     let in_sectioning = || {
         self_and_ancestors(dom, id).skip(1).any(|a| {
             (matches!(local(dom, a), Some("article" | "aside" | "main" | "nav" | "section"))
                 && attr(dom, a, "role").is_none())
-                || matches!(
-                    attr(dom, a, "role").map(|r| r.to_ascii_lowercase()).as_deref(),
-                    Some("article" | "complementary" | "main" | "navigation" | "region")
-                )
+                || attr(dom, a, "role").is_some_and(|r| {
+                    r.eq_ignore_ascii_case("article")
+                        || r.eq_ignore_ascii_case("complementary")
+                        || r.eq_ignore_ascii_case("main")
+                        || r.eq_ignore_ascii_case("navigation")
+                        || r.eq_ignore_ascii_case("region")
+                })
         })
     };
     let role = match local(dom, id)? {
@@ -2343,10 +2481,16 @@ pub(super) fn implicit_role(dom: &Dom, id: NodeId) -> Option<String> {
                 "img"
             }
         }
-        "input" => match ty().as_str() {
-            "search" if attr(dom, id, "list").is_some() => "combobox",
-            "search" => "searchbox",
-            "email" | "tel" | "text" | "url" | "" => {
+        "input" => {
+            let raw = attr(dom, id, "type").unwrap_or("");
+            if raw.eq_ignore_ascii_case("search") {
+                if attr(dom, id, "list").is_some() { "combobox" } else { "searchbox" }
+            } else if raw.is_empty()
+                || raw.eq_ignore_ascii_case("text")
+                || raw.eq_ignore_ascii_case("email")
+                || raw.eq_ignore_ascii_case("tel")
+                || raw.eq_ignore_ascii_case("url")
+            {
                 let doc = dom.root_node(id, true).unwrap_or(id);
                 let list = id_refs(dom, doc, id, "list").and_then(|l| l.first().copied());
                 if list.is_some_and(|l| local(dom, l) == Some("datalist")) {
@@ -2354,17 +2498,35 @@ pub(super) fn implicit_role(dom: &Dom, id: NodeId) -> Option<String> {
                 } else {
                     "textbox"
                 }
+            } else if raw.eq_ignore_ascii_case("hidden")
+                || raw.eq_ignore_ascii_case("color")
+                || raw.eq_ignore_ascii_case("date")
+                || raw.eq_ignore_ascii_case("datetime-local")
+                || raw.eq_ignore_ascii_case("month")
+                || raw.eq_ignore_ascii_case("time")
+                || raw.eq_ignore_ascii_case("week")
+            {
+                return None;
+            } else if raw.eq_ignore_ascii_case("button")
+                || raw.eq_ignore_ascii_case("submit")
+                || raw.eq_ignore_ascii_case("reset")
+                || raw.eq_ignore_ascii_case("image")
+                || raw.eq_ignore_ascii_case("file")
+            {
+                // Playwright: "All browsers report it as a button" (named "Choose File").
+                "button"
+            } else if raw.eq_ignore_ascii_case("checkbox") {
+                "checkbox"
+            } else if raw.eq_ignore_ascii_case("radio") {
+                "radio"
+            } else if raw.eq_ignore_ascii_case("range") {
+                "slider"
+            } else if raw.eq_ignore_ascii_case("number") {
+                "spinbutton"
+            } else {
+                "textbox"
             }
-            "hidden" => return None,
-            // Playwright: "All browsers report it as a button" (named "Choose File").
-            "button" | "submit" | "reset" | "image" | "file" => "button",
-            "checkbox" => "checkbox",
-            "radio" => "radio",
-            "range" => "slider",
-            "number" => "spinbutton",
-            "color" | "date" | "datetime-local" | "month" | "time" | "week" => return None,
-            _ => "textbox",
-        },
+        }
         "ins" => "insertion",
         "li" => "listitem",
         "main" => "main",
@@ -2396,8 +2558,10 @@ pub(super) fn implicit_role(dom: &Dom, id: NodeId) -> Option<String> {
         "tbody" | "tfoot" | "thead" => "rowgroup",
         "td" => {
             let table = self_and_ancestors(dom, id).find(|a| local(dom, *a) == Some("table"));
-            let table_role = table.and_then(|t| attr(dom, t, "role")).map(|r| r.to_ascii_lowercase());
-            if matches!(table_role.as_deref(), Some("grid" | "treegrid")) {
+            let is_grid = table
+                .and_then(|t| attr(dom, t, "role"))
+                .is_some_and(|r| r.eq_ignore_ascii_case("grid") || r.eq_ignore_ascii_case("treegrid"));
+            if is_grid {
                 "gridcell"
             } else {
                 "cell"
@@ -2417,7 +2581,7 @@ pub(super) fn implicit_role(dom: &Dom, id: NodeId) -> Option<String> {
         "tr" => "row",
         _ => return None,
     };
-    Some(role.into())
+    Some(role)
 }
 
 /// Playwright's `allowsNameFromContent`: roles always named from content,
@@ -2475,37 +2639,10 @@ fn allows_name_from_content(role: &str, descendant: bool) -> bool {
             ))
 }
 
-/// Labelable elements (HTML `labels`).
-fn labelable(dom: &Dom, id: NodeId) -> bool {
-    match local(dom, id) {
-        Some("input") => !attr(dom, id, "type").is_some_and(|t| t.eq_ignore_ascii_case("hidden")),
-        Some("button" | "meter" | "output" | "progress" | "select" | "textarea") => true,
-        _ => false,
-    }
-}
-
-/// The `<label>`s of a form control: `label[for=id]` in document order and
-/// the nearest enclosing label without `for` whose labeled control it is (its
-/// first labelable descendant, HTML §4.10.4): a button after the checkbox a
-/// label wraps is not named by that label.
-pub(super) fn labels(dom: &Dom, doc: NodeId, id: NodeId) -> Vec<NodeId> {
-    let mut out = Vec::new();
-    if !labelable(dom, id) {
-        return out;
-    }
-    if let Some(own) = attr(dom, id, "id").filter(|v| !v.is_empty()) {
-        for label in elements(dom, doc) {
-            if local(dom, label) == Some("label") && attr(dom, label, "for") == Some(own) {
-                out.push(label);
-            }
-        }
-    }
-    if let Some(p) = self_and_ancestors(dom, id).skip(1).find(|p| local(dom, *p) == Some("label")) {
-        if attr(dom, p, "for").is_none() && !out.contains(&p) && dom.labeled_control(p).ok().flatten() == Some(id) {
-            out.push(p);
-        }
-    }
-    out
+/// The `<label>`s of a form control in tree order, delegating to `Dom::labels`
+/// (which uses `ScopeIndex::labels_for` in O(1)).
+pub(super) fn labels(dom: &Dom, _doc: NodeId, id: NodeId) -> Vec<NodeId> {
+    dom.labels(id).unwrap_or_default()
 }
 
 /// Text of the `<label>`s of a form control, for the `label` locator.
@@ -2628,13 +2765,44 @@ impl NameOpts {
     }
 }
 
+/// Fast non-cryptographic hasher for NodeId sets during locator queries.
+#[derive(Default)]
+struct FxHasher(u64);
+
+impl std::hash::Hasher for FxHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ (b as u64)).wrapping_mul(0x517cc1b727220a95);
+        }
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517cc1b727220a95);
+    }
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.write_u64(i as u64);
+    }
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.write_u64(i as u64);
+    }
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+type FxHashSet<T> = HashSet<T, std::hash::BuildHasherDefault<FxHasher>>;
+
 /// Accessible name computation (accname 1.2 as Playwright's
 /// `getTextAlternativeInternal` implements it).
 struct Names<'a> {
     dom: &'a Dom,
     layout: &'a Layout,
     doc: NodeId,
-    visited: RefCell<HashSet<NodeId>>,
+    visited: RefCell<FxHashSet<NodeId>>,
     /// Whether any element may have a generated `::before` / `::after`
     /// (asked on first use, once per [`PseudoContent`] scope: `false` skips
     /// the per-element lookups).
@@ -2703,7 +2871,7 @@ impl Names<'_> {
                 }
             }
         }
-        let role = role_of(dom, id).unwrap_or_default();
+        let role = role_of_str(dom, id).unwrap_or("");
         let tag = local(dom, id).unwrap_or("");
         // 2C: an embedded control contributes its value (not the control
         // whose own label or reference this is).
@@ -2711,7 +2879,7 @@ impl Names<'_> {
             let own_label = opts.label.is_some_and(|l| labels(dom, self.doc, id).contains(&l));
             let own_ref = opts.labelledby.is_some_and(|r| labelledby.as_ref().is_some_and(|refs| refs.contains(&r)));
             if !own_label && !own_ref {
-                match role.as_str() {
+                match role {
                     "textbox" => {
                         self.visited.borrow_mut().insert(id);
                         return match tag {
@@ -2729,7 +2897,7 @@ impl Names<'_> {
                             s
                         } else {
                             let listbox = if role == "combobox" {
-                                self.aria_owned(id).into_iter().find(|l| role_of(dom, *l).as_deref() == Some("listbox"))
+                                self.aria_owned(id).into_iter().find(|l| role_of_str(dom, *l) == Some("listbox"))
                             } else {
                                 Some(id)
                             };
@@ -2739,7 +2907,7 @@ impl Names<'_> {
                                         .into_iter()
                                         .filter(|o| {
                                             attr(dom, *o, "aria-selected") == Some("true")
-                                                && role_of(dom, *o).as_deref() == Some("option")
+                                                && role_of_str(dom, *o) == Some("option")
                                         })
                                         .collect()
                                 })
@@ -2784,15 +2952,15 @@ impl Names<'_> {
         if matches!(tag, "input" | "textarea" | "select" | "button" | "output") {
             self.visited.borrow_mut().insert(id);
         }
-        if !matches!(role.as_str(), "presentation" | "none") {
+        if !matches!(role, "presentation" | "none") {
             if let Some(name) = self.native_alternative(id, tag, labelledby.is_some(), opts, child_opts) {
                 self.visited.borrow_mut().insert(id);
                 return name;
             }
         }
         // 2F, 2H: content.
-        let summary = tag == "summary" && !matches!(role.as_str(), "presentation" | "none");
-        if allows_name_from_content(&role, opts.target == Target::Descendant) || summary || opts.embedded() {
+        let summary = tag == "summary" && !matches!(role, "presentation" | "none");
+        if allows_name_from_content(role, opts.target == Target::Descendant) || summary || opts.embedded() {
             self.visited.borrow_mut().insert(id);
             // The targets of the host's `aria-actions` are its actions, not part of its name.
             if self.chrome {
@@ -2810,7 +2978,7 @@ impl Names<'_> {
         }
         // 2I: title.
         self.visited.borrow_mut().insert(id);
-        if !matches!(role.as_str(), "presentation" | "none") || tag == "iframe" {
+        if !matches!(role, "presentation" | "none") || tag == "iframe" {
             if let Some(title) = attr(dom, id, "title").filter(|t| !self.blank(t)) {
                 return title.to_owned();
             }
@@ -3078,6 +3246,73 @@ pub(super) fn ax_name_in(
     name_in(dom, layout, doc, id, pseudo_content, true)
 }
 
+fn name_prohibited(role: Option<&str>, chrome: bool) -> bool {
+    let chrome_names = chrome && matches!(role, Some("definition" | "term"));
+    !chrome_names
+        && matches!(
+            role,
+            Some(
+                "caption"
+                    | "code"
+                    | "definition"
+                    | "deletion"
+                    | "emphasis"
+                    | "generic"
+                    | "insertion"
+                    | "mark"
+                    | "paragraph"
+                    | "presentation"
+                    | "strong"
+                    | "subscript"
+                    | "suggestion"
+                    | "superscript"
+                    | "term"
+                    | "time"
+            )
+        )
+}
+
+impl Names<'_> {
+    /// Compute accessible name for `id`, reusing `self.visited` across calls
+    /// and fast-pathing simple leaf text elements without touching `visited`.
+    fn name_for(&self, id: NodeId, role: Option<&str>, known_visible: bool) -> String {
+        if name_prohibited(role, self.chrome) {
+            return String::new();
+        }
+        // Fast path for simple leaf text elements (e.g. `<button>Submit</button>`,
+        // `<a>Home</a>`, `<td>42</td>`, `<h1>Title</h1>`, `<li>Item</li>`) when
+        // already known visible and no generated `::before`/`::after` exist.
+        if known_visible && !self.chrome {
+            let dom = self.dom;
+            let role_s = role.unwrap_or("");
+            let tag = local(dom, id).unwrap_or("");
+            if allows_name_from_content(role_s, false)
+                && !matches!(tag, "input" | "textarea" | "select" | "output" | "fieldset" | "table" | "figure" | "img" | "area" | "svg" | "button")
+                && aria_attr(dom, id, "aria-labelledby").is_none()
+                && aria_attr(dom, id, "aria-label").is_none()
+                && dom.shadow_root(id).ok().flatten().is_none()
+                && !*self.pseudo_content.get_or_init(|| self.layout.style().may_have_generated_before_after(dom))
+            {
+                let mut children = dom.children(id).into_iter().flatten();
+                if let (Some(c), None) = (children.next(), children.next()) {
+                    if let Ok(NodeKind::Text(t)) = dom.node(c).map(|n| &n.kind) {
+                        if !t.trim().is_empty() {
+                            return normalize(t);
+                        }
+                    }
+                }
+            }
+        }
+        self.visited.borrow_mut().clear();
+        let name = self.alternative(id, NameOpts { target: Target::Own, ..NameOpts::default() });
+        if self.chrome {
+            name.split_ascii_whitespace().collect::<Vec<_>>().join(" ")
+        } else {
+            normalize(&name)
+        }
+    }
+}
+
 fn name_in(
     dom: &Dom,
     layout: &Layout,
@@ -3086,41 +3321,12 @@ fn name_in(
     pseudo_content: &PseudoContent,
     chrome: bool,
 ) -> String {
-    // Playwright's `getElementAccessibleName`: these roles prohibit naming. Chrome's tree (and
-    // Firefox's and Safari's: custom-elements/ElementInternals-role) still names `definition`
-    // and `term` from `aria-label`.
-    let chrome_names = chrome && matches!(role_of(dom, id).as_deref(), Some("definition" | "term"));
-    let prohibits = !chrome_names && matches!(
-        role_of(dom, id).as_deref(),
-        Some(
-            "caption"
-                | "code"
-                | "definition"
-                | "deletion"
-                | "emphasis"
-                | "generic"
-                | "insertion"
-                | "mark"
-                | "paragraph"
-                | "presentation"
-                | "strong"
-                | "subscript"
-                | "suggestion"
-                | "superscript"
-                | "term"
-                | "time"
-        )
-    );
-    if prohibits {
+    let role = role_of_str(dom, id);
+    if name_prohibited(role, chrome) {
         return String::new();
     }
-    let names = Names { dom, layout, doc, visited: RefCell::new(HashSet::new()), pseudo_content, chrome };
-    let name = names.alternative(id, NameOpts { target: Target::Own, ..NameOpts::default() });
-    if chrome {
-        name.split_ascii_whitespace().collect::<Vec<_>>().join(" ")
-    } else {
-        normalize(&name)
-    }
+    let names = Names { dom, layout, doc, visited: RefCell::new(FxHashSet::default()), pseudo_content, chrome };
+    names.name_for(id, role, false)
 }
 
 /// Playwright's `shouldSkipForTextMatching`: script, noscript and style
@@ -3142,12 +3348,21 @@ struct ElementText {
     immediate: Vec<String>,
 }
 
+type FxHashMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<FxHasher>>;
+
 #[derive(Default)]
-struct TextCache(HashMap<NodeId, Rc<ElementText>>);
+struct TextCache {
+    entries: FxHashMap<NodeId, Rc<ElementText>>,
+    need_immediate: bool,
+}
 
 impl TextCache {
+    fn new(need_immediate: bool) -> Self {
+        Self { entries: FxHashMap::default(), need_immediate }
+    }
+
     fn get(&mut self, dom: &Dom, id: NodeId) -> Rc<ElementText> {
-        if let Some(t) = self.0.get(&id) {
+        if let Some(t) = self.entries.get(&id) {
             return t.clone();
         }
         let mut value = ElementText::default();
@@ -3162,7 +3377,9 @@ impl TextCache {
                 );
             if input_button {
                 let v = dom.value(id).unwrap_or_default();
-                value.immediate = vec![v.clone()];
+                if self.need_immediate {
+                    value.immediate = vec![v.clone()];
+                }
                 value.full = v;
             } else {
                 let mut run = String::new();
@@ -3170,12 +3387,14 @@ impl TextCache {
                     match dom.node(c).map(|n| &n.kind) {
                         Ok(NodeKind::Text(t) | NodeKind::CData(t)) => {
                             value.full.push_str(t);
-                            run.push_str(t);
+                            if self.need_immediate {
+                                run.push_str(t);
+                            }
                         }
                         Ok(NodeKind::Comment(_)) => {}
                         Ok(kind) => {
                             let element = matches!(kind, NodeKind::Element(_));
-                            if !run.is_empty() {
+                            if self.need_immediate && !run.is_empty() {
                                 value.immediate.push(std::mem::take(&mut run));
                             }
                             if element {
@@ -3186,7 +3405,7 @@ impl TextCache {
                         Err(_) => {}
                     }
                 }
-                if !run.is_empty() {
+                if self.need_immediate && !run.is_empty() {
                     value.immediate.push(run);
                 }
                 if is_element {
@@ -3199,9 +3418,34 @@ impl TextCache {
             value.normalized = normalize(&value.full);
         }
         let value = Rc::new(value);
-        self.0.insert(id, value.clone());
+        self.entries.insert(id, value.clone());
         value
     }
+}
+
+/// Zero-allocation ASCII case-insensitive substring check (`needle` is already lowercase ASCII).
+#[inline]
+fn contains_ascii_icase(haystack: &str, needle: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    if nb.len() > hb.len() {
+        return false;
+    }
+    let first = nb[0];
+    let end = hb.len() - nb.len();
+    let mut i = 0;
+    while i <= end {
+        if hb[i].to_ascii_lowercase() == first
+            && hb[i + 1..i + nb.len()].iter().zip(&nb[1..]).all(|(a, b)| a.to_ascii_lowercase() == *b)
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 fn open_shadow_root(dom: &Dom, host: NodeId) -> Option<NodeId> {
@@ -3241,6 +3485,9 @@ impl<'a> TextMatcher<'a> {
             return re.find(&t.normalized).is_some();
         }
         if !self.strict {
+            if self.normalized_want.is_ascii() {
+                return contains_ascii_icase(&t.normalized, &self.normalized_want);
+            }
             return t.normalized.to_lowercase().contains(&self.normalized_want);
         }
         if !self.legacy {
@@ -3278,25 +3525,56 @@ fn element_matches_text(dom: &Dom, cache: &mut TextCache, id: NodeId, m: &TextMa
     TextHit::OnlySelf
 }
 
+/// Pushes element children of `parent` onto `stack` in reverse document order
+/// so popping visits them in document pre-order without extra allocation.
+#[inline]
+fn push_element_children_rev(dom: &Dom, parent: NodeId, stack: &mut Vec<NodeId>) {
+    if let Ok(children) = dom.children(parent) {
+        let base = stack.len();
+        for c in children {
+            if dom.element(c).is_ok() {
+                stack.push(c);
+            }
+        }
+        stack[base..].reverse();
+    }
+}
+
 /// Playwright's text engine over `root` (a candidate itself) and the
 /// elements inside it: an element matches when its text does and no child
 /// element's text does (the legacy `text="…"` engine also keeps strict
-/// matches whose children match too). Lax matching skips the subtrees of
-/// elements that do not match.
+/// matches whose children match too). Uses top-down DFS to prune skipped
+/// and non-matching subtrees directly without ancestor walks.
 fn by_text(dom: &Dom, root: NodeId, want: &Pattern, exact: bool, legacy: bool, out: &mut Vec<NodeId>) {
     let m = TextMatcher::new(want, exact, legacy);
-    let mut cache = TextCache::default();
-    let mut last_miss: Option<NodeId> = None;
-    for el in std::iter::once(root).chain(elements(dom, root).filter(|n| *n != root)) {
-        if m.lax() && last_miss.is_some_and(|miss| contains(dom, miss, el)) {
+    let mut cache = TextCache::new(m.strict && legacy);
+    let lax = m.lax();
+    let mut stack = Vec::with_capacity(64);
+    stack.push(root);
+    while let Some(el) = stack.pop() {
+        if matches!(local(dom, el), Some("script" | "noscript" | "style" | "head")) {
             continue;
         }
-        match element_matches_text(dom, &mut cache, el, &m) {
-            TextHit::None => last_miss = Some(el),
-            TextHit::OnlySelf => out.push(el),
-            TextHit::SelfAndChildren if m.strict && legacy => out.push(el),
-            TextHit::SelfAndChildren => {}
+        let hit = element_matches_text(dom, &mut cache, el, &m);
+        match hit {
+            TextHit::None => {
+                if lax {
+                    continue;
+                }
+            }
+            TextHit::OnlySelf => {
+                out.push(el);
+                if lax {
+                    continue;
+                }
+            }
+            TextHit::SelfAndChildren => {
+                if m.strict && legacy {
+                    out.push(el);
+                }
+            }
         }
+        push_element_children_rev(dom, el, &mut stack);
     }
 }
 
@@ -3329,10 +3607,12 @@ impl Locator {
             self.label.is_some(),
             self.placeholder.is_some(),
             self.aria_ref.is_some(),
+            self.object_id.is_some(),
+            self.backend_node_id.is_some(),
         ];
         if kinds.iter().filter(|k| **k).count() != 1 {
             return Err(CdpError::invalid_params(
-                "locator needs exactly one of css, xpath, testId, text, role, label, placeholder, ariaRef, of",
+                "locator needs exactly one of css, xpath, testId, text, role, label, placeholder, ariaRef, objectId, backendNodeId, of",
             ));
         }
         if self.has_role_states() && self.role.is_none() {
@@ -3376,12 +3656,26 @@ impl Locator {
             }
         }
         if !self.or.is_empty() {
-            let mut all: HashSet<NodeId> = found.iter().copied().collect();
+            let mut all: FxHashSet<NodeId> = found.iter().copied().collect();
             for other in &self.or {
                 all.extend(other.resolve_at(page, selectors, base)?);
             }
             let dom = page.dom.borrow();
-            found = dom.descendants(base).into_iter().flatten().filter(|n| all.contains(n)).collect();
+            found = all.into_iter().collect();
+            found.sort_unstable_by(|&a, &b| {
+                if a == b {
+                    std::cmp::Ordering::Equal
+                } else {
+                    let pos = dom.compare_document_position(a, b).unwrap_or(0);
+                    if pos & 4 != 0 {
+                        std::cmp::Ordering::Less
+                    } else if pos & 2 != 0 {
+                        std::cmp::Ordering::Greater
+                    } else {
+                        std::cmp::Ordering::Equal
+                    }
+                }
+            });
         }
         for other in &self.and {
             let keep: HashSet<NodeId> = other.resolve_at(page, selectors, base)?.into_iter().collect();
@@ -3445,19 +3739,69 @@ impl Locator {
         } else if let Some(role) = &self.role {
             let role = role.to_ascii_lowercase();
             let layout = page.layout();
+            let style = layout.style();
             let pseudo_content = PseudoContent::new();
-            found = elements(&dom, root)
-                .filter(inside)
-                .filter(|n| role_of(&dom, *n).as_deref() == Some(role.as_str()))
-                .filter(|n| self.include_hidden || !hidden_for_aria(&dom, &layout, *n, true))
-                .filter(|n| self.role_states_hold(&dom, *n))
-                .filter(|n| match &self.name {
-                    Some(want) => {
-                        want.matches(&accessible_name_in(&dom, &layout, doc, *n, &pseudo_content), self.exact)
+            let names = Names {
+                dom: &dom,
+                layout: &layout,
+                doc,
+                visited: RefCell::new(FxHashSet::default()),
+                pseudo_content: &pseudo_content,
+                chrome: false,
+            };
+            // Top-down DFS with hidden-subtree pruning so we never descend into
+            // `display: none`, `aria-hidden="true"`, `<script>/<style>/<noscript>/<template>`,
+            // or non-slotted light-DOM subtrees, avoiding O(depth) ancestor walks per element.
+            let root_hidden = !self.include_hidden
+                && root != doc
+                && dom.element(root).is_ok()
+                && aria_ancestors(&dom, root).any(|a| {
+                    matches!(local(&dom, a), Some("style" | "script" | "noscript" | "template"))
+                        || style.has_display_none(&dom, a)
+                        || aria_true(&dom, a, "aria-hidden")
+                        || non_slotted(&dom, a)
+                });
+            if !root_hidden {
+                let mut stack: Vec<NodeId> = Vec::with_capacity(64);
+                push_element_children_rev(&dom, root, &mut stack);
+                while let Some(el) = stack.pop() {
+                    if !self.include_hidden {
+                        let tag = local(&dom, el);
+                        if matches!(tag, Some("style" | "script" | "noscript" | "template"))
+                            || style.has_display_none(&dom, el)
+                            || aria_true(&dom, el, "aria-hidden")
+                            || non_slotted(&dom, el)
+                        {
+                            continue;
+                        }
                     }
-                    None => true,
-                })
-                .collect();
+                    push_element_children_rev(&dom, el, &mut stack);
+                    if role_of_str(&dom, el) != Some(role.as_str()) {
+                        continue;
+                    }
+                    if !self.include_hidden {
+                        let is_select_option = local(&dom, el) == Some("option")
+                            && self_and_ancestors(&dom, el).skip(1).any(|a| local(&dom, a) == Some("select"));
+                        if !is_select_option
+                            && ((local(&dom, el) == Some("optgroup") && closed_select(&dom, el))
+                                || !layout.is_visible(&dom, el)
+                                || style.has_visibility_hidden_inherited(&dom, el))
+                        {
+                            continue;
+                        }
+                    }
+                    if !self.role_states_hold(&dom, el) {
+                        continue;
+                    }
+                    if let Some(want) = &self.name {
+                        let got = names.name_for(el, Some(role.as_str()), !self.include_hidden);
+                        if !want.matches(&got, self.exact) {
+                            continue;
+                        }
+                    }
+                    found.push(el);
+                }
+            }
         } else if let Some(want) = &self.label {
             for n in elements(&dom, root).filter(inside) {
                 let control = matches!(local(&dom, n), Some("input" | "textarea" | "select" | "button"));
@@ -3478,8 +3822,123 @@ impl Locator {
             // the ref names the element.
             drop(dom);
             found = super::aria_snapshot::ref_node(page, r).into_iter().collect();
+        } else if self.object_id.is_some() || self.backend_node_id.is_some() {
+            if let Some((weak_doc, id)) = &self.resolved_node {
+                if weak_doc.upgrade().is_some_and(|d| std::ptr::eq(&*d as *const PageDom, page as *const PageDom))
+                    && dom.element(*id).is_ok()
+                    && dom.is_connected(*id).unwrap_or(false)
+                {
+                    found.push(*id);
+                }
+            }
         }
         Ok(found)
+    }
+
+    /// Short-circuiting existence check for `Filter::has` / `Filter::has_not`:
+    /// stops on the first matching element instead of collecting all matches.
+    fn exists_at(&self, page: &PageDom, selectors: &RefCell<SelectorCache>, base: NodeId) -> CdpResult<bool> {
+        if self.within.is_none()
+            && self.of.is_none()
+            && self.or.is_empty()
+            && self.and.is_empty()
+            && self.filter.is_none()
+            && self.nth.is_none()
+        {
+            let dom = page.dom.borrow();
+            let doc = page.document();
+            let inside = |n: &NodeId| *n != base;
+            if let Some(css) = &self.css {
+                let sel = selectors.borrow_mut().get(css).map_err(|_| CdpError::invalid_params("invalid css selector"))?;
+                return Ok(dom.query_first(base, &sel).map_err(|e| CdpError::server(format!("{e:?}")))?.is_some());
+            }
+            if let Some(id) = &self.test_id {
+                let name = self.test_id_attribute.as_deref().unwrap_or("data-testid");
+                return Ok(elements(&dom, base)
+                    .filter(inside)
+                    .any(|n| attr(&dom, n, name).is_some_and(|v| id.matches_exact_raw(v))));
+            }
+            if let Some(want) = &self.placeholder {
+                return Ok(elements(&dom, base)
+                    .filter(inside)
+                    .filter(|n| matches!(local(&dom, *n), Some("input" | "textarea")))
+                    .any(|n| attr(&dom, n, "placeholder").is_some_and(|p| want.matches(p, self.exact))));
+            }
+            if let Some(want) = &self.label {
+                return Ok(elements(&dom, base).filter(inside).any(|n| {
+                    let control = matches!(local(&dom, n), Some("input" | "textarea" | "select" | "button"));
+                    attr(&dom, n, "aria-label").is_some_and(|l| want.matches(l, self.exact))
+                        || (control && label_text(&dom, doc, n).is_some_and(|l| want.matches(&l, self.exact)))
+                }));
+            }
+            if let Some(role) = &self.role {
+                let role = role.to_ascii_lowercase();
+                let layout = page.layout();
+                let style = layout.style();
+                let pseudo_content = PseudoContent::new();
+                let names = Names {
+                    dom: &dom,
+                    layout: &layout,
+                    doc,
+                    visited: RefCell::new(FxHashSet::default()),
+                    pseudo_content: &pseudo_content,
+                    chrome: false,
+                };
+                let root_hidden = !self.include_hidden
+                    && base != doc
+                    && dom.element(base).is_ok()
+                    && aria_ancestors(&dom, base).any(|a| {
+                        matches!(local(&dom, a), Some("style" | "script" | "noscript" | "template"))
+                            || style.has_display_none(&dom, a)
+                            || aria_true(&dom, a, "aria-hidden")
+                            || non_slotted(&dom, a)
+                    });
+                if root_hidden {
+                    return Ok(false);
+                }
+                let mut stack: Vec<NodeId> = Vec::with_capacity(32);
+                push_element_children_rev(&dom, base, &mut stack);
+                while let Some(el) = stack.pop() {
+                    if !self.include_hidden {
+                        let tag = local(&dom, el);
+                        if matches!(tag, Some("style" | "script" | "noscript" | "template"))
+                            || style.has_display_none(&dom, el)
+                            || aria_true(&dom, el, "aria-hidden")
+                            || non_slotted(&dom, el)
+                        {
+                            continue;
+                        }
+                    }
+                    push_element_children_rev(&dom, el, &mut stack);
+                    if role_of_str(&dom, el) != Some(role.as_str()) {
+                        continue;
+                    }
+                    if !self.include_hidden {
+                        let is_select_option = local(&dom, el) == Some("option")
+                            && self_and_ancestors(&dom, el).skip(1).any(|a| local(&dom, a) == Some("select"));
+                        if !is_select_option
+                            && ((local(&dom, el) == Some("optgroup") && closed_select(&dom, el))
+                                || !layout.is_visible(&dom, el)
+                                || style.has_visibility_hidden_inherited(&dom, el))
+                        {
+                            continue;
+                        }
+                    }
+                    if !self.role_states_hold(&dom, el) {
+                        continue;
+                    }
+                    if let Some(want) = &self.name {
+                        let got = names.name_for(el, Some(role.as_str()), !self.include_hidden);
+                        if !want.matches(&got, self.exact) {
+                            continue;
+                        }
+                    }
+                    return Ok(true);
+                }
+                return Ok(false);
+            }
+        }
+        Ok(!self.resolve_at(page, selectors, base)?.is_empty())
     }
 }
 
@@ -3500,7 +3959,7 @@ impl Filter {
         }
         for (inner, want) in [(&self.has, true), (&self.has_not, false)] {
             if let Some(inner) = inner {
-                if inner.resolve_at(page, selectors, n)?.is_empty() == want {
+                if inner.exists_at(page, selectors, n)? != want {
                     return Ok(false);
                 }
             }
@@ -3567,6 +4026,24 @@ fn disabled(dom: &Dom, id: NodeId) -> bool {
     dom.is_disabled(id).unwrap_or(false) || attr(dom, id, "aria-disabled") == Some("true")
 }
 
+fn is_content_editable(dom: &Dom, id: NodeId) -> bool {
+    for a in self_and_ancestors(dom, id) {
+        if let Some(v) = attr(dom, a, "contenteditable") {
+            return !v.eq_ignore_ascii_case("false");
+        }
+    }
+    false
+}
+
+fn is_editable(dom: &Dom, id: NodeId) -> bool {
+    if disabled(dom, id) || attr(dom, id, "readonly").is_some() || attr(dom, id, "aria-readonly") == Some("true") {
+        return false;
+    }
+    matches!(local(dom, id), Some("input" | "textarea" | "select"))
+        || is_content_editable(dom, id)
+        || matches!(attr(dom, id, "role"), Some("textbox" | "searchbox" | "combobox" | "spinbutton"))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Checked {
     Yes,
@@ -3597,9 +4074,9 @@ fn checked_state(dom: &Dom, id: NodeId, allow_mixed: bool) -> Option<Checked> {
     if native {
         return Some(if dom.checked(id).unwrap_or(false) { Checked::Yes } else { Checked::No });
     }
-    let role = role_of(dom, id)?;
+    let role = role_of_str(dom, id)?;
     if !matches!(
-        role.as_str(),
+        role,
         "checkbox" | "menuitemcheckbox" | "option" | "radio" | "switch" | "menuitemradio" | "treeitem"
     ) {
         return None;
@@ -3647,14 +4124,26 @@ fn act(page: &Rc<PageDom>, id: NodeId, action: Action, value: &str, opts: Pointe
         }
     }
     // Not visible to Playwright: no area, or `visibility: hidden` (a forced
-    // action only needs the box to aim at).
-    if visible_box(page, id).is_none() || (!opts.force && !is_visible(page, id)) {
-        let rect = page.layout().client_rect(&page.dom.borrow(), id);
-        let detail = match rect {
-            Some(r) => format!(" (box {:.1},{:.1} {:.1}x{:.1})", r.x, r.y, r.width, r.height),
-            None => " (not rendered)".into(),
-        };
-        return Attempt::Retry(format!("element is not visible{detail}"));
+    // action only needs the box to aim at). Single layout query fuses
+    // `visible_box` + `is_visible` + error-detail rect.
+    let visible_err = {
+        let dom = page.dom.borrow();
+        let layout = page.layout();
+        let rect = layout.client_rect(&dom, id);
+        let has_area = rect.is_some_and(|r| r.width > 0.0 && r.height > 0.0);
+        let ok = has_area && (opts.force || super::aria_snapshot::box_visible_with_rect(&dom, &layout, id, rect));
+        if ok {
+            None
+        } else {
+            let detail = match rect {
+                Some(r) => format!(" (box {:.1},{:.1} {:.1}x{:.1})", r.x, r.y, r.width, r.height),
+                None => " (not rendered)".into(),
+            };
+            Some(format!("element is not visible{detail}"))
+        }
+    };
+    if let Some(reason) = visible_err {
+        return Attempt::Retry(reason);
     }
     if action.needs_enabled() && !opts.force && disabled(&page.dom.borrow(), id) {
         return Attempt::Retry("element is disabled".into());
@@ -3921,6 +4410,7 @@ fn pointer(page: &Rc<PageDom>, id: NodeId, what: Pointer, opts: PointerOpts) -> 
         Input::Mouse { kind, button, buttons, count, at }
     });
     let mut sequence = Sequence::new(page, id, opts, m, events);
+    sequence.cached_target = CachedTarget::capture(page, (x, y));
     if matches!(what, Pointer::Click | Pointer::DblClick | Pointer::Hover) {
         sequence.stability = Some(PointerStability::before_move());
     }
@@ -3930,7 +4420,7 @@ fn pointer(page: &Rc<PageDom>, id: NodeId, what: Pointer, opts: PointerOpts) -> 
 /// Dispatches a sequence's first event now; the rest follow one per
 /// event-loop turn.
 fn start(mut seq: Sequence) -> Attempt {
-    match seq.advance() {
+    match seq.advance(None) {
         Ok(Some(value)) => Attempt::Done(value),
         Ok(None) => Attempt::Continue(Box::new(seq)),
         Err(reason) => Attempt::Retry(reason),
@@ -4094,19 +4584,38 @@ fn expect(
     expected: &Value,
     not: bool,
     property: Option<&str>,
+    ignore_case: bool,
+    use_inner_text: bool,
 ) -> CdpResult<Attempt> {
     let dom = page.dom.borrow();
     let (holds, actual) = match assert {
-        Assert::Css | Assert::Attribute | Assert::Description | Assert::Focused | Assert::Name | Assert::Enabled => {
+        Assert::Css
+        | Assert::Attribute
+        | Assert::Description
+        | Assert::Focused
+        | Assert::Name
+        | Assert::Enabled
+        | Assert::Class
+        | Assert::ContainsClass
+        | Assert::Id
+        | Assert::Role
+        | Assert::Editable
+        | Assert::Empty
+        | Assert::InViewport => {
             let Some(el) = single(found, &dom, locator)? else {
                 return Ok(Attempt::Retry(format!("{} matched no element", locator.describe())));
             };
             match assert {
                 Assert::Css => {
                     let property = property.ok_or_else(|| CdpError::invalid_params("css needs a property"))?;
-                    let want = expected.as_str().ok_or_else(|| CdpError::invalid_params("css needs a string"))?;
                     let have = page.layout().computed_style_value(&dom, el, &css_property(property));
-                    (have == want, json!(have))
+                    let ok = match expected {
+                        Value::String(want) => {
+                            if ignore_case { have.eq_ignore_ascii_case(want) } else { have == *want }
+                        }
+                        _ => check_regex(expected, "css")?.matches_raw(&have),
+                    };
+                    (ok, json!(have))
                 }
                 Assert::Attribute | Assert::Description => {
                     let have = if assert == Assert::Attribute {
@@ -4131,16 +4640,30 @@ fn expect(
                     };
                     let holds = if expected.is_null() {
                         have.is_none()
+                    } else if assert == Assert::Attribute && expected.as_bool() == Some(true) {
+                        have.is_some()
                     } else {
-                        let pattern: Pattern = serde_json::from_value(expected.clone())
-                            .map_err(|e| CdpError::invalid_params(e.to_string()))?;
-                        have.as_deref().is_some_and(|value| {
-                            if assert == Assert::Attribute {
-                                expected.as_str().map_or_else(|| pattern.matches_raw(value), |want| value == want)
-                            } else {
-                                pattern.matches(value, true)
+                        match expected {
+                            Value::String(want) => have.as_deref().is_some_and(|value| {
+                                if assert == Assert::Attribute {
+                                    if ignore_case { value.eq_ignore_ascii_case(want) } else { value == want }
+                                } else {
+                                    let (a, b) = (normalize(value), normalize(want));
+                                    if ignore_case { a.to_lowercase() == b.to_lowercase() } else { a == b }
+                                }
+                            }),
+                            _ => {
+                                let pattern: Pattern = serde_json::from_value(expected.clone())
+                                    .map_err(|e| CdpError::invalid_params(e.to_string()))?;
+                                have.as_deref().is_some_and(|value| {
+                                    if assert == Assert::Attribute {
+                                        pattern.matches_raw(value)
+                                    } else {
+                                        pattern.matches(value, true)
+                                    }
+                                })
                             }
-                        })
+                        }
                     };
                     (holds, json!(have))
                 }
@@ -4152,12 +4675,81 @@ fn expect(
                     let enabled = !disabled(&dom, el);
                     (enabled == expected.as_bool().unwrap_or(true), json!(enabled))
                 }
+                Assert::Editable => {
+                    let editable = is_editable(&dom, el);
+                    (editable == expected.as_bool().unwrap_or(true), json!(editable))
+                }
+                Assert::Empty => {
+                    let empty = match local(&dom, el) {
+                        Some("input" | "textarea") => dom.value(el).unwrap_or_default().is_empty(),
+                        _ => dom.text_content(el).ok().flatten().unwrap_or_default().trim().is_empty(),
+                    };
+                    (empty == expected.as_bool().unwrap_or(true), json!(empty))
+                }
+                Assert::Class => {
+                    let have = attr(&dom, el, "class").unwrap_or("");
+                    let ok = match expected {
+                        Value::String(want) => {
+                            if ignore_case { have.eq_ignore_ascii_case(want) } else { have == want }
+                        }
+                        _ => check_regex(expected, "class")?.matches_raw(have),
+                    };
+                    (ok, json!(have))
+                }
+                Assert::ContainsClass => {
+                    let have = attr(&dom, el, "class").unwrap_or("");
+                    let want = expected.as_str().ok_or_else(|| CdpError::invalid_params("containsClass needs a string"))?;
+                    let tokens: Vec<&str> = have.split_whitespace().collect();
+                    let ok = want.split_whitespace().all(|c| tokens.contains(&c));
+                    (ok, json!(have))
+                }
+                Assert::Id => {
+                    let have = attr(&dom, el, "id").unwrap_or("");
+                    let ok = match expected {
+                        Value::String(want) => {
+                            if ignore_case { have.eq_ignore_ascii_case(want) } else { have == want }
+                        }
+                        _ => check_regex(expected, "id")?.matches_raw(have),
+                    };
+                    (ok, json!(have))
+                }
+                Assert::Role => {
+                    let have = role_of_str(&dom, el).unwrap_or("");
+                    let want = expected.as_str().ok_or_else(|| CdpError::invalid_params("role needs a string"))?;
+                    (have.eq_ignore_ascii_case(want), json!(have))
+                }
+                Assert::InViewport => {
+                    let min_ratio = expected.as_f64().unwrap_or(0.0);
+                    let layout = page.layout();
+                    let ratio = layout.client_rect(&dom, el).map_or(0.0, |r| {
+                        let area = r.width * r.height;
+                        if area <= 0.0 {
+                            return 0.0;
+                        }
+                        let vw = layout.inner_width() as f64;
+                        let vh = layout.inner_height() as f64;
+                        let w = ((r.x + r.width).min(vw) - r.x.max(0.0)).max(0.0);
+                        let h = ((r.y + r.height).min(vh) - r.y.max(0.0)).max(0.0);
+                        (w * h) / area
+                    });
+                    (ratio > 0.0 && ratio > min_ratio - 1e-9, json!(ratio))
+                }
                 _ => {
-                    let want = expected.as_str().ok_or_else(|| CdpError::invalid_params("name needs a string"))?;
                     let have = accessible_name(&dom, &page.layout(), page.document(), el);
-                    (have == normalize(want), json!(have))
+                    let ok = match expected {
+                        Value::String(want) => {
+                            let w = normalize(want);
+                            if ignore_case { have.to_lowercase() == w.to_lowercase() } else { have == w }
+                        }
+                        _ => check_regex(expected, "name")?.matches(&have, false),
+                    };
+                    (ok, json!(have))
                 }
             }
+        }
+        Assert::Attached => {
+            let attached = !found.is_empty();
+            (attached == expected.as_bool().unwrap_or(true), json!(attached))
         }
         Assert::Count => {
             let want = expected.as_u64().ok_or_else(|| CdpError::invalid_params("count needs a number"))?;
@@ -4193,16 +4785,34 @@ fn expect(
                 Assert::Value => {
                     let have = dom.value(el).unwrap_or_default();
                     let ok = match expected {
-                        Value::String(want) => have == *want,
+                        Value::String(want) => {
+                            if ignore_case { have.to_lowercase() == want.to_lowercase() } else { have == *want }
+                        }
                         _ => check_regex(expected, "value")?.matches_raw(&have),
                     };
                     (ok, json!(have))
                 }
                 _ => {
-                    let have = normalize(&text_of(&dom, el));
+                    let raw = if use_inner_text {
+                        dom.inner_text(page.layout().style(), el)
+                            .unwrap_or_else(|_| dom.text_content(el).ok().flatten().unwrap_or_default())
+                    } else {
+                        text_of(&dom, el)
+                    };
+                    let have = normalize(&raw);
                     let ok = match expected {
-                        Value::String(want) if assert == Assert::Text => have == normalize(want),
-                        Value::String(want) => have.contains(&normalize(want)),
+                        Value::String(want) if assert == Assert::Text => {
+                            let w = normalize(want);
+                            if ignore_case { have.to_lowercase() == w.to_lowercase() } else { have == w }
+                        }
+                        Value::String(want) => {
+                            let w = normalize(want);
+                            if ignore_case {
+                                have.to_lowercase().contains(&w.to_lowercase())
+                            } else {
+                                have.contains(&w)
+                            }
+                        }
                         _ => check_regex(expected, "text")?.matches(&have, false),
                     };
                     (ok, json!(have))
@@ -4425,8 +5035,12 @@ struct ExpectParams {
     expected: Value,
     #[serde(default)]
     not: bool,
-    /// `css`: the property name (`background-color`).
+    /// `css` / `attribute`: the property or attribute name (`background-color`).
     property: Option<String>,
+    #[serde(default)]
+    ignore_case: bool,
+    #[serde(default)]
+    use_inner_text: bool,
     timeout: Option<u64>,
 }
 
@@ -4438,8 +5052,11 @@ struct QueryParams {
     /// Key of the value in the run's `reads`.
     #[serde(rename = "as")]
     key: Option<String>,
-    /// `css`: the property name.
+    /// `css` / `attribute`: the property or attribute name.
     property: Option<String>,
+    /// Read from every matching element into an array (no waiting).
+    #[serde(default)]
+    all: bool,
     /// `aria`: `"ai"` for Playwright's AI snapshot (`"default"` otherwise).
     mode: Option<String>,
     /// `aria` in AI mode: each frame's Playwright `seq` by frame id; refs
@@ -4917,9 +5534,17 @@ impl ExpectParams {
             "focused" => Assert::Focused,
             "name" => Assert::Name,
             "enabled" => Assert::Enabled,
+            "class" => Assert::Class,
+            "containsClass" => Assert::ContainsClass,
+            "id" => Assert::Id,
+            "role" => Assert::Role,
+            "attached" => Assert::Attached,
+            "editable" => Assert::Editable,
+            "empty" => Assert::Empty,
+            "inViewport" => Assert::InViewport,
             _ => {
                 return Err(CdpError::invalid_params(
-                    "assert must be visible, hidden, text, containsText, value, count, checked, css, focused, name or enabled",
+                    "assert must be visible, hidden, text, containsText, value, count, checked, css, attribute, description, focused, name, enabled, class, containsClass, id, role, attached, editable, empty or inViewport",
                 ));
             }
         };
@@ -4933,6 +5558,8 @@ impl ExpectParams {
                 expected: self.expected,
                 not: self.not,
                 property: self.property,
+                ignore_case: self.ignore_case,
+                use_inner_text: self.use_inner_text,
             },
             self.timeout,
         ))
@@ -4945,6 +5572,17 @@ impl QueryParams {
         Ok(match self.read.as_str() {
             "count" => Read::Count,
             "text" => Read::Text,
+            "textContent" => Read::TextContent,
+            "innerText" => Read::InnerText,
+            "innerHTML" | "innerHtml" => Read::InnerHtml,
+            "attribute" => {
+                if self.property.is_none() {
+                    return Err(CdpError::invalid_params("attribute needs a property"));
+                }
+                Read::Attribute
+            }
+            "checked" => Read::Checked,
+            "editable" => Read::Editable,
             "value" => Read::Value,
             "visible" => Read::Visible,
             "box" => Read::Box,
@@ -4960,7 +5598,7 @@ impl QueryParams {
             "aria" => Read::Aria,
             _ => {
                 return Err(CdpError::invalid_params(
-                    "read must be count, text, value, visible, box, css, name, focused, enabled or aria",
+                    "read must be count, text, textContent, innerText, innerHTML, attribute, checked, editable, value, visible, box, css, name, focused, enabled or aria",
                 ));
             }
         })
@@ -5030,7 +5668,10 @@ impl StepParams {
                     Some("ai") if read == Read::Aria => Some(Box::new(p.frame_seqs.unwrap_or_default())),
                     Some(_) => return Err(CdpError::invalid_params("mode must be default, or ai for an aria read")),
                 };
-                Ok((Step::Read { locator: p.locator, read, key: p.key, property: p.property, ai }, p.timeout))
+                Ok((
+                    Step::Read { locator: p.locator, read, key: p.key, property: p.property, all: p.all, ai },
+                    p.timeout,
+                ))
             }
         }
     }
@@ -5071,6 +5712,21 @@ fn read_value(page: &PageDom, el: NodeId, read: Read, property: Option<&str>) ->
             Err(e) => json!({ "error": e }),
         },
         Read::Text => json!(normalize(&text_of(&page.dom.borrow(), el))),
+        Read::TextContent => json!(page.dom.borrow().text_content(el).ok().flatten()),
+        Read::InnerText => {
+            let dom = page.dom.borrow();
+            let text = dom
+                .inner_text(page.layout().style(), el)
+                .unwrap_or_else(|_| dom.text_content(el).ok().flatten().unwrap_or_default());
+            json!(text)
+        }
+        Read::InnerHtml => json!(page.dom.borrow().inner_html(el).unwrap_or_default()),
+        Read::Attribute => match property {
+            Some(p) => json!(attr(&page.dom.borrow(), el, p)),
+            None => Value::Null,
+        },
+        Read::Checked => checked_state(&page.dom.borrow(), el, true).map_or(Value::Null, Checked::to_json),
+        Read::Editable => json!(is_editable(&page.dom.borrow(), el)),
         Read::Value => json!(page.dom.borrow().value(el).unwrap_or_default()),
         Read::Visible => json!(is_visible(page, el)),
         Read::Box => match visible_box(page, el) {
@@ -5255,14 +5911,29 @@ impl EngineHost {
                 }
                 Ok(result)
             }
-            Step::Check { locator, assert, expected, not, property } => {
+            Step::Check { locator, assert, expected, not, property, ignore_case, use_inner_text } => {
                 let found = locator.resolve(page, &self.waiters.selectors)?;
-                expect(page, &found, locator, *assert, expected, *not, property.as_deref())
+                expect(
+                    page,
+                    &found,
+                    locator,
+                    *assert,
+                    expected,
+                    *not,
+                    property.as_deref(),
+                    *ignore_case,
+                    *use_inner_text,
+                )
             }
-            Step::Read { locator, read, property, .. } => {
+            Step::Read { locator, read, property, all, .. } => {
                 let found = locator.resolve(page, &self.waiters.selectors)?;
                 if *read == Read::Count {
                     return Ok(Attempt::Done(json!(found.len())));
+                }
+                if *all {
+                    let values: Vec<Value> =
+                        found.iter().map(|&el| read_value(page, el, *read, property.as_deref())).collect();
+                    return Ok(Attempt::Done(json!(values)));
                 }
                 let Some(el) = single(&found, &page.dom.borrow(), locator)? else { return Ok(no_match(locator)) };
                 Ok(Attempt::Done(read_value(page, el, *read, property.as_deref())))
@@ -5275,8 +5946,83 @@ impl EngineHost {
         Err(CdpError::server("matchScreenshot: pyro was built without the render feature"))
     }
 
+    /// Binds any `objectId` / `backendNodeId` locator references against the
+    /// session's handle table or DOM node registry on command entry.
+    fn bind_locator(&mut self, cmd: &PageCommand<'_, '_>, loc: &mut Locator) -> CdpResult<()> {
+        if let Some(object_id) = &loc.object_id {
+            let handles = self
+                .sessions
+                .get(cmd.session_id)
+                .ok_or_else(|| CdpError::server("session is gone"))?
+                .handles
+                .clone();
+            let (context, object) = {
+                let table = handles.borrow();
+                let (context, object) = table.get(object_id)?;
+                (context, object.clone())
+            };
+            let realm = self.target_realm(cmd.page, Some(context))?;
+            let scope = realm.scope().map_err(super::remote::js_to_cdp)?;
+            let data = scope
+                .unwrap::<pyro_webapi::node::Node>(object.get(&scope))
+                .ok_or_else(|| CdpError::server("Object is not a DOM node"))?;
+            let doc = data.page().clone();
+            loc.resolved_node = Some((Rc::downgrade(&doc), data.id));
+        } else if loc.backend_node_id.is_some() {
+            return Err(CdpError::unsupported("backendNodeId in locator (use objectId)"));
+        }
+        if let Some(w) = loc.within.as_deref_mut() {
+            self.bind_locator(cmd, w)?;
+        }
+        if let Some(o) = loc.of.as_deref_mut() {
+            self.bind_locator(cmd, o)?;
+        }
+        if let Some(f) = loc.frame.as_deref_mut() {
+            self.bind_locator(cmd, f)?;
+        }
+        for l in &mut loc.or {
+            self.bind_locator(cmd, l)?;
+        }
+        for l in &mut loc.and {
+            self.bind_locator(cmd, l)?;
+        }
+        if let Some(f) = &mut loc.filter {
+            if let Some(h) = &mut f.has {
+                self.bind_locator(cmd, h)?;
+            }
+            if let Some(h) = &mut f.has_not {
+                self.bind_locator(cmd, h)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn bind_step(&mut self, cmd: &PageCommand<'_, '_>, step: &mut Step) -> CdpResult<()> {
+        match step {
+            Step::Act { locator, to, .. } => {
+                self.bind_locator(cmd, locator)?;
+                if let Some(to) = to {
+                    self.bind_locator(cmd, to)?;
+                }
+            }
+            Step::Check { locator, .. } | Step::Read { locator, .. } => self.bind_locator(cmd, locator)?,
+            Step::Eval { call: Some(c), .. } => {
+                if let Some(loc) = &mut c.locator {
+                    self.bind_locator(cmd, loc)?;
+                }
+            }
+            Step::MatchScreenshot(shot) => {
+                if let Some(loc) = &mut shot.locator {
+                    self.bind_locator(cmd, loc)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     pub(super) fn driver_domain(&mut self, action: &str, cmd: &PageCommand<'_, '_>) -> CdpResult<Option<Value>> {
-        let (steps, single) = match action {
+        let (mut steps, single) = match action {
             "act" => {
                 let (step, timeout) = cmd.command.params::<ActParams>()?.step(false)?;
                 (vec![(step, timeout_of(timeout, None))], true)
@@ -5321,6 +6067,9 @@ impl EngineHost {
             }
             _ => return Err(CdpError::unsupported(&cmd.command.method)),
         };
+        for (step, _) in &mut steps {
+            self.bind_step(cmd, step)?;
+        }
         if !single {
             // Requests the net thread announced before the run are not its own.
             self.flush_network();
@@ -5522,7 +6271,8 @@ impl EngineHost {
                             reason.into()
                         })
                     } else {
-                        seq.advance()
+                        let work_stamp = self.thread.browser.work_stamp(pid);
+                        seq.advance(work_stamp)
                     };
                     self.thread.browser.checkpoint();
                     match advanced {
@@ -5882,7 +6632,11 @@ impl EngineHost {
                     match attempt {
                         Attempt::Done(value) => self.finish_step(&mut w, &step, value, before, turn),
                         Attempt::Continue(seq) => {
-                            w.phase = Phase::Act { seq: Some(seq), before, hop: None, at: self.turn_end(pid) };
+                            let (hop, at) = match seq.stability_frame() {
+                                Some(frame) => (Some(frame), now),
+                                None => (None, self.turn_end(pid)),
+                            };
+                            w.phase = Phase::Act { seq: Some(seq), before, hop, at };
                             return Ok(Drive::Park(Box::new(w)));
                         }
                         Attempt::RetrySoon(reason) => {
@@ -6204,12 +6958,6 @@ impl EngineHost {
         let value = {
             let scope = realm.scope().map_err(super::remote::js_to_cdp)?;
             let threw = |scope: &pyro_js::Scope<'_>, e: pyro_js::JsError| self.script_error(scope, e);
-            let f = scope
-                .compile_exempt(|| scope.eval(&format!("({src}\n)"), Some("pyro-run"), 1))
-                .map_err(|e| threw(&scope, e))?;
-            let Some(f) = f.as_object().filter(|f| f.is_function()) else {
-                return Err(CdpError::invalid_params("eval: the expression is not a function"));
-            };
             let mut args = pyro_js::RootedVec::new();
             if call.locator.is_some() {
                 if call.all {
@@ -6229,7 +6977,14 @@ impl EngineHost {
                 None => scope.undefined(),
             };
             args.push(&scope, arg);
-            let v = scope.compile_exempt(|| f.call_rooted(None, &args)).map_err(|e| threw(&scope, e))?;
+            // Uses pyro-js's per-realm compiled function cache (`realm.fn_cache`),
+            // which respects `is_lingering()` and cleans up on realm teardown.
+            let v = scope.compile_exempt(|| scope.call_function_rooted(src, None, &args)).map_err(|e| match &e {
+                pyro_js::JsError::Type(m) if m == "Given expression does not evaluate to a function" => {
+                    CdpError::invalid_params("eval: the expression is not a function")
+                }
+                _ => threw(&scope, e),
+            })?;
             if super::runtime::is_thenable(v) {
                 let settled: Settlement = Rc::new(RefCell::new(None));
                 let (ok, err) = (settled.clone(), settled.clone());
@@ -6374,8 +7129,9 @@ impl EngineHost {
     }
 
     fn driver_query(&mut self, cmd: &PageCommand<'_, '_>) -> CdpResult<Value> {
-        let p: QueryParams = cmd.command.params()?;
+        let mut p: QueryParams = cmd.command.params()?;
         let read = p.read()?;
+        self.bind_locator(cmd, &mut p.locator)?;
         let page = self.main_document(cmd.page)?;
         match p.mode.as_deref() {
             None | Some("default") => {}
@@ -6391,6 +7147,11 @@ impl EngineHost {
         let found = p.locator.resolve(&page, &self.waiters.selectors)?;
         if read == Read::Count {
             return Ok(json!({ "value": found.len() }));
+        }
+        if p.all {
+            let values: Vec<Value> =
+                found.iter().map(|&el| read_value(&page, el, read, p.property.as_deref())).collect();
+            return Ok(json!({ "value": values }));
         }
         let el = single(&found, &page.dom.borrow(), &p.locator)?
             .ok_or_else(|| CdpError::server(format!("{} matched no element", p.locator.describe())))?;
