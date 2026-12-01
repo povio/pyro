@@ -293,8 +293,19 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
         if element.implemented_pseudo_element().is_some() {
             return;
         }
-        if element.is_mathml_element() || element.traversal_parent().is_some_and(|parent| parent.is_mathml_element()) {
-            self.style.mutate_box().set_float(Float::None);
+        // MathML Core § 2.1: `float` applies to a MathML element in a non-MathML container (e.g.
+        // `<math style="float: left">` in HTML) and to children of a non-`<math>` MathML element
+        // whose `display` was overridden to a CSS block/flow-root box, but is ignored on children
+        // of MathML layout boxes.
+        if let Some(parent) = element.traversal_parent().filter(|parent| parent.is_mathml_element()) {
+            use crate::values::specified::box_::{DisplayInside, DisplayOutside};
+            let parent_display = self.style.get_parent_box().display;
+            let parent_is_css_block = &**parent.local_name() != "math"
+                && matches!(parent_display.inside(), DisplayInside::Flow | DisplayInside::FlowRoot)
+                && (parent_display.outside() == DisplayOutside::Block || parent_display.inside() == DisplayInside::FlowRoot);
+            if !parent_is_css_block {
+                self.style.mutate_box().set_float(Float::None);
+            }
         }
     }
 

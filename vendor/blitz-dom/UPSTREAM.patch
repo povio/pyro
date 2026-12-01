@@ -25917,7 +25917,7 @@ diff --git a/packages/blitz-dom/src/layout/math/mod.rs b/packages/blitz-dom/src/
 new file mode 100644
 --- /dev/null
 +++ b/packages/blitz-dom/src/layout/math/mod.rs
-@@ -0,0 +1,711 @@
+@@ -0,0 +1,714 @@
 +//! pyro: MathML layout (MathML Core § 3): a box class for the MathML elements that have a layout
 +//! algorithm of their own (`NodeFlags::IS_MATH_BOX`), a `MathKind` dispatch, and the OpenType
 +//! MATH constants the algorithms read. An element without one is built and laid out as it was
@@ -26291,6 +26291,9 @@ new file mode 100644
 +                    continue;
 +                }
 +                if display.is_contents() {
++                    return false;
++                }
++                if child.primary_styles().is_some_and(|s| s.get_box().float.is_floating()) {
 +                    return false;
 +                }
 +                if display.outside() == DisplayOutside::Inline && child.is_or_contains_block() {
