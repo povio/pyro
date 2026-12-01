@@ -326,6 +326,7 @@ pub fn focus_element_with_transition(page: &Rc<PageDom>, el: NodeId, token: &Foc
     page.caret_hidden.set(false);
     crate::editing::caret_on_focus(page, el);
     page.remember_focus_value(el);
+    multifield_on_focus(page, el);
     let scrolled = if token.prevents_scroll() {
         Vec::new()
     } else {
@@ -1884,6 +1885,12 @@ pub fn dispatch_key(page: &Rc<PageDom>, kind: KeyKind, k: &KeyInput) {
                 return;
             }
             let Some(target) = key_target(page) else { return };
+            if accesskey_action(page, doc, k) {
+                return;
+            }
+            if !(k.modifiers.ctrl || k.modifiers.meta || k.modifiers.alt) && multifield_key_action(page, target, k) {
+                return;
+            }
             if !(k.modifiers.ctrl || k.modifiers.meta || k.modifiers.alt)
                 && (select_picker_key(page, target, &k.key) || base_listbox_key(page, target, &k.key))
             {
@@ -2001,6 +2008,8 @@ fn press_char(page: &Rc<PageDom>, target: NodeId, k: &KeyInput) {
     }
     if k.text == "\r" || k.text == "\n" {
         enter_key(page, target);
+    } else if is_multifield_input(&page.dom.borrow(), target) {
+        return;
     } else if !select_typeahead(page, target, &k.text) && !(k.key == " " && space_scrolls(page, target) && keyboard_scroll(page, k)) {
         // (Space that activates nothing and is no text scrolls by a page: Chrome's
         // `DefaultSpaceEventHandler`, a keypress default action.)
@@ -2914,6 +2923,7 @@ fn fire_control_change(page: &Rc<PageDom>, el: NodeId) {
     fire_user_change(page, el);
     if page.focus_values.borrow().contains_key(&el) {
         page.remember_focus_value(el);
+    multifield_on_focus(page, el);
     }
 }
 
@@ -6375,6 +6385,220 @@ fn common_ancestor(dom: &Dom, a: NodeId, b: NodeId) -> Option<NodeId> {
         cur = dom.parent(c).ok().flatten();
     }
     None
+}
+
+/// HTML `accesskey` keyboard activation (`Ctrl+Alt+<key>` on macOS, `Shift+Alt+<key>` elsewhere).
+fn accesskey_action(page: &Rc<PageDom>, doc: NodeId, k: &KeyInput) -> bool {
+    if !(k.modifiers.alt && (k.modifiers.ctrl || k.modifiers.shift) && !k.modifiers.meta) {
+        return false;
+    }
+    let mut chars = k.key.chars();
+    let (Some(ch), None) = (chars.next(), chars.next()) else {
+        return false;
+    };
+    let found = {
+        let dom = page.dom.borrow();
+        let Ok(nodes) = dom.descendants(doc) else { return false };
+        nodes.into_iter().find(|&id| {
+            let Ok(Some(ak)) = dom.get_attribute(id, "accesskey") else { return false };
+            if dom.is_disabled(id).unwrap_or(false) {
+                return false;
+            }
+            ak.split_ascii_whitespace().any(|tok| {
+                let mut tc = tok.chars();
+                match (tc.next(), tc.next()) {
+                    (Some(c), None) => c == ch || (c.is_ascii() && ch.is_ascii() && c.eq_ignore_ascii_case(&ch)),
+                    _ => false,
+                }
+            })
+        })
+    };
+    let Some(el) = found else { return false };
+    page.pointer_modality.set(false);
+    focus_element(page, el);
+    true
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct MultiFieldState {
+    focused_field: usize,
+    fields: [Option<String>; 6],
+}
+
+fn multifield_kind(dom: &Dom, el: NodeId) -> Option<InputType> {
+    if local(dom, el).as_deref() != Some("input") {
+        return None;
+    }
+    match dom.input_type(el).ok()? {
+        t @ (InputType::Date | InputType::Time | InputType::DateTimeLocal) => Some(t),
+        _ => None,
+    }
+}
+
+fn is_multifield_input(dom: &Dom, el: NodeId) -> bool {
+    multifield_kind(dom, el).is_some()
+}
+
+fn multifield_count(kind: InputType) -> usize {
+    match kind {
+        InputType::Date | InputType::Time => 3,
+        InputType::DateTimeLocal => 6,
+        _ => 0,
+    }
+}
+
+fn multifield_parse_value(kind: InputType, val: &str) -> [Option<String>; 6] {
+    let mut f: [Option<String>; 6] = Default::default();
+    let parse_date = |s: &str, f: &mut [Option<String>; 6]| {
+        let mut parts = s.split('-');
+        if let (Some(y), Some(m), Some(d)) = (parts.next(), parts.next(), parts.next()) {
+            f[0] = Some(m.to_owned());
+            f[1] = Some(d.to_owned());
+            f[2] = Some(y.to_owned());
+        }
+    };
+    let parse_time = |s: &str, f: &mut [Option<String>; 6], base: usize| {
+        let mut parts = s.split(':');
+        if let (Some(hh), Some(mm)) = (parts.next(), parts.next()) {
+            if let Ok(h24) = hh.parse::<u32>() {
+                let (h12, ampm) = match h24 {
+                    0 => (12, "AM"),
+                    1..=11 => (h24, "AM"),
+                    12 => (12, "PM"),
+                    _ => (h24 - 12, "PM"),
+                };
+                f[base] = Some(format!("{h12:02}"));
+                f[base + 1] = Some(mm.to_owned());
+                f[base + 2] = Some(ampm.to_owned());
+            }
+        }
+    };
+    match kind {
+        InputType::Date => parse_date(val, &mut f),
+        InputType::Time => parse_time(val, &mut f, 0),
+        InputType::DateTimeLocal => {
+            if let Some((d, t)) = val.split_once('T') {
+                parse_date(d, &mut f);
+                parse_time(t, &mut f, 3);
+            }
+        }
+        _ => {}
+    }
+    f
+}
+
+fn multifield_format(kind: InputType, f: &[Option<String>; 6]) -> Option<String> {
+    let fmt_date = || -> Option<String> {
+        let m: u32 = f[0].as_deref()?.parse().ok()?;
+        let d: u32 = f[1].as_deref()?.parse().ok()?;
+        let y: u32 = f[2].as_deref()?.parse().ok()?;
+        if !(1..=12).contains(&m) || !(1..=31).contains(&d) || y == 0 {
+            return None;
+        }
+        Some(format!("{y:04}-{m:02}-{d:02}"))
+    };
+    let fmt_time = |base: usize| -> Option<String> {
+        let h: u32 = f[base].as_deref()?.parse().ok()?;
+        let m: u32 = f[base + 1].as_deref()?.parse().ok()?;
+        let ampm = f[base + 2].as_deref()?;
+        if !(1..=12).contains(&h) || m > 59 {
+            return None;
+        }
+        let h24 = match (h, ampm) {
+            (12, "AM") => 0,
+            (1..=11, "AM") => h,
+            (12, "PM") => 12,
+            (1..=11, "PM") => h + 12,
+            _ => return None,
+        };
+        Some(format!("{h24:02}:{m:02}"))
+    };
+    match kind {
+        InputType::Date => fmt_date(),
+        InputType::Time => fmt_time(0),
+        InputType::DateTimeLocal => Some(format!("{}T{}", fmt_date()?, fmt_time(3)?)),
+        _ => None,
+    }
+}
+
+fn multifield_on_focus(page: &PageDom, el: NodeId) {
+    let info = {
+        let dom = page.dom.borrow();
+        multifield_kind(&dom, el).map(|k| (k, dom.value(el).unwrap_or_default()))
+    };
+    if let Some((kind, val)) = info {
+        let fields = if val.is_empty() { Default::default() } else { multifield_parse_value(kind, &val) };
+        page.multifield_inputs.borrow_mut().insert(el, MultiFieldState { focused_field: 0, fields });
+    }
+}
+
+fn multifield_key_action(page: &Rc<PageDom>, el: NodeId, k: &KeyInput) -> bool {
+    let kind = {
+        let dom = page.dom.borrow();
+        let Some(kind) = multifield_kind(&dom, el) else { return false };
+        if dom.is_disabled(el).unwrap_or(false) || dom.has_attribute(el, "readonly").unwrap_or(false) {
+            return false;
+        }
+        kind
+    };
+    let count = multifield_count(kind);
+    let mut map = page.multifield_inputs.borrow_mut();
+    let st = map.entry(el).or_default();
+    if k.key == "Tab" {
+        if k.modifiers.shift {
+            if st.focused_field > 0 {
+                st.focused_field -= 1;
+                return true;
+            }
+            return false;
+        }
+        if st.focused_field + 1 < count {
+            st.focused_field += 1;
+            return true;
+        }
+        return false;
+    }
+    if k.key == "Backspace" || k.key == "Delete" {
+        st.fields[st.focused_field] = None;
+        drop(map);
+        let had_value = page.dom.borrow().value(el).is_ok_and(|v| !v.is_empty());
+        if had_value {
+            let mut dom = page.dom.borrow_mut();
+            let _ = dom.set_value(el, "");
+            let _ = dom.set_user_validity(el, true);
+        }
+        return true;
+    }
+    let idx = st.focused_field;
+    let is_ampm = (kind == InputType::Time && idx == 2) || (kind == InputType::DateTimeLocal && idx == 5);
+    let mut chs = k.key.chars();
+    let (Some(ch), None) = (chs.next(), chs.next()) else {
+        return false;
+    };
+    if is_ampm {
+        match ch.to_ascii_lowercase() {
+            'a' => st.fields[idx] = Some("AM".into()),
+            'p' => st.fields[idx] = Some("PM".into()),
+            _ => return true,
+        }
+    } else if ch.is_ascii_digit() {
+        let max_len = if (kind == InputType::Date || kind == InputType::DateTimeLocal) && idx == 2 { 4 } else { 2 };
+        let entry = st.fields[idx].get_or_insert_with(String::new);
+        if entry.len() >= max_len {
+            entry.clear();
+        }
+        entry.push(ch);
+    } else {
+        return false;
+    }
+    let formatted = multifield_format(kind, &st.fields);
+    drop(map);
+    if let Some(val) = formatted {
+        let mut dom = page.dom.borrow_mut();
+        let _ = dom.set_value(el, &val);
+        let _ = dom.set_user_validity(el, true);
+    }
+    true
 }
 
 /// [`crate::thread_state::reset_thread`]'s part: [`focus_element_from_script`] restores the

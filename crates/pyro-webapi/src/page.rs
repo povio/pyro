@@ -415,6 +415,8 @@ pub struct PageDom {
     /// Scoped focusgroup memory: per owner, the item focused last (the
     /// group's tab stop on re-entry unless the owner says `nomemory`).
     pub(crate) focusgroup_memory: RefCell<FxHashMap<NodeId, NodeId>>,
+    /// Multi-field keyboard input state for `<input type="date"|"time"|"datetime-local">`.
+    pub(crate) multifield_inputs: RefCell<FxHashMap<NodeId, crate::input::MultiFieldState>>,
     /// HTML-in-Canvas: drawable canvases and the `paint` events they owe.
     pub(crate) html_in_canvas: crate::html_in_canvas::Shared,
     /// ARIA element reflection (`ariaLabelledByElements`, ...): per element and attribute, the
@@ -1401,6 +1403,7 @@ impl PageDom {
             resource_timings: Default::default(),
             focus_values: RefCell::new(FxHashMap::default()),
             focusgroup_memory: RefCell::new(FxHashMap::default()),
+            multifield_inputs: RefCell::new(FxHashMap::default()),
             html_in_canvas: Default::default(),
             aria_refs: RefCell::new(FxHashMap::default()),
             focus_transition: RefCell::new(None),
