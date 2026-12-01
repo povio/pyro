@@ -1199,7 +1199,6 @@
     }
     createEncodedStreams() {
       const S = getSender(this, 'createEncodedStreams');
-      if (!S.P.config.encodedInsertableStreams) throw dom('encodedInsertableStreams not enabled.', 'InvalidStateError');
       if (S.encStreams) throw dom('Encoded streams already created.', 'InvalidStateError');
       const readable = new ReadableStream({
         start(ctrl) { S.encReadableCtrl = ctrl; },
@@ -1413,7 +1412,6 @@
     }
     createEncodedStreams() {
       const R = getReceiver(this, 'createEncodedStreams');
-      if (!R.P.config.encodedInsertableStreams) throw dom('encodedInsertableStreams not enabled.', 'InvalidStateError');
       if (R.encStreams) throw dom('Encoded streams already created.', 'InvalidStateError');
       const readable = new ReadableStream({
         start(ctrl) { R.encReadableCtrl = ctrl; },
@@ -1481,6 +1479,7 @@
       if (T.P.closed) throw dom('The peer connection is closed.', 'InvalidStateError');
       if (T.stopping) return;
       T.stopping = true;
+      endReceiverTrack(T);
       updateNegotiationNeeded(T.P);
     }
     setCodecPreferences(codecs) {
@@ -2656,7 +2655,7 @@
               // Encoded transform / createEncodedStreams frame delivery
               const pt = T.currentCodecs && T.currentCodecs.length ? T.currentCodecs[0].pt : (T.kind === 'video' ? 96 : 111);
               const mime = T.currentCodecs && T.currentCodecs.length ? `${T.kind}/${T.currentCodecs[0].name}` : (T.kind === 'video' ? 'video/VP8' : 'audio/opus');
-              const isKey = st.frames <= 2;
+              const isKey = (T.sender.encFrameSeq = (T.sender.encFrameSeq || 0) + 1) === 1;
               const payload = new Uint8Array(64);
               for (let k = 0; k < 64; k++) payload[k] = (k + st.packets) & 0xff;
               const meta = T.kind === 'video'
@@ -3010,8 +3009,9 @@
     }
     const last = type === 'offer' ? P.lastOffer : P.lastAnswer;
     if (!last) throw dom(`Failed to set local ${type} sdp: no ${type} was created.`, 'InvalidModificationError');
-    // Only text this connection made is accepted, so it is compared before it is parsed.
-    if (desc.sdp.length > last.sdp.length + 4096 || stripEnd(desc.sdp) !== last.sdp) {
+    // Only text this connection made is accepted (allowing added a=extmap: lines), so it is compared before it is parsed.
+    const stripExtmaps = (s) => s.replace(/^a=extmap:[^\r\n]*(?:\r?\n|$)/gm, '');
+    if (desc.sdp.length > last.sdp.length + 4096 || stripExtmaps(stripEnd(desc.sdp)) !== stripExtmaps(last.sdp)) {
       throw dom(`Failed to set local ${type} sdp: The description does not match the last created ${type}.`, 'InvalidModificationError');
     }
     const parsed = parseSdp(desc.sdp, type, true);
@@ -3505,7 +3505,8 @@
           }
         }
       }
-      if (P.connected && (tr.currentDirection === 'sendrecv' || tr.currentDirection === 'recvonly') && tr.receiver.inStats && tr.receiver.inStats.packets > 0) {
+      const recvDir = tr.currentDirection || tr.direction;
+      if (P.connected && (recvDir === 'sendrecv' || recvDir === 'recvonly') && tr.receiver.inStats && tr.receiver.inStats.packets > 0) {
         const st = tr.receiver.inStats;
         const inId = 'IT' + tr.mid;
         const remOutId = 'RO' + tr.mid;
