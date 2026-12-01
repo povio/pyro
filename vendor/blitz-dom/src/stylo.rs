@@ -2470,6 +2470,48 @@ impl Node {
             }
         }
 
+        // pyro: HTML § 15.3.1 ("The page"): `body` legacy margin attributes and container
+        // `<iframe>`/`<frame>` `marginwidth`/`marginheight`. Horizontal margins come from
+        // `marginwidth`, else `leftmargin`, else container `marginwidth`; vertical margins come
+        // from `marginheight`, else `topmargin`, else container `marginheight`. `rightmargin` and
+        // `bottommargin` are deliberately ignored (body-margin-3a/3b).
+        if *tag == local_name!("body") && elem.name.ns == ns!(html) {
+            let body_margin = |attr_name: &str| -> Option<f32> {
+                let val = elem
+                    .attrs()
+                    .iter()
+                    .find(|a| a.name.ns == ns!() && &*a.name.local == attr_name)?
+                    .value
+                    .as_str();
+                style::servo::attr::parse_integer(val.chars())
+                    .ok()
+                    .filter(|&n| n >= 0)
+                    .map(|n| n as f32)
+            };
+            let horiz = body_margin("marginwidth")
+                .or_else(|| body_margin("leftmargin"))
+                .or(self.tree().frame_margin_width);
+            let vert = body_margin("marginheight")
+                .or_else(|| body_margin("topmargin"))
+                .or(self.tree().frame_margin_height);
+            use style::values::generics::length::GenericMargin;
+            use style::values::specified::{LengthPercentage, NoCalcLength};
+            if let Some(px) = horiz {
+                let margin = GenericMargin::LengthPercentage(LengthPercentage::Length(
+                    NoCalcLength::from_px(px),
+                ));
+                push_style(PropertyDeclaration::MarginLeft(margin.clone()));
+                push_style(PropertyDeclaration::MarginRight(margin));
+            }
+            if let Some(px) = vert {
+                let margin = GenericMargin::LengthPercentage(LengthPercentage::Length(
+                    NoCalcLength::from_px(px),
+                ));
+                push_style(PropertyDeclaration::MarginTop(margin.clone()));
+                push_style(PropertyDeclaration::MarginBottom(margin));
+            }
+        }
+
         // https://html.spec.whatwg.org/multipage/#the-lang-and-xml:lang-attributes
         let accepts_lang =elem.name.ns == ns!(html) || elem.name.ns == ns!(svg);
         let mut lang = None;
@@ -2598,7 +2640,7 @@ impl Node {
                 }
             }
 
-            if *name == local_name!("align") {
+            if *name == local_name!("align") && !(*tag == local_name!("table") && elem.name.ns == ns!(html)) {
                 use style::values::specified::TextAlign;
                 // The HTML rendering rules for divs, table row groups, rows and
                 // cells also accept "middle" and "justify", case-insensitively.
@@ -2868,17 +2910,33 @@ impl Node {
             }
 
             // HTML § 15.3.9: a table's `border` attribute is the width of its four borders, in px:
-            // the rules for parsing a non-negative integer; an empty or invalid value is 1 (Chrome's
-            // `ParseBorderWidthAttribute`). Their style comes from the UA sheet
-            // (`table[border]:not([border^="0"])`: `outset`, and `inset` on the cells).
+            // the rules for parsing a non-negative integer (which accept `-0` as 0); an empty or
+            // invalid value is 1 (Chrome's `ParseBorderWidthAttribute`). Their style comes from the
+            // UA sheet (`table:is([border]):where(:not(...))`: `outset`, and `inset` on the cells).
             if *name == local_name!("border") && *tag == local_name!("table") && elem.name.ns == ns!(html) {
                 use style::values::specified::BorderSideWidth;
-                let px = style::servo::attr::parse_unsigned_integer(value.chars()).unwrap_or(1);
+                let px = style::servo::attr::parse_integer(value.chars())
+                    .ok()
+                    .filter(|&n| n >= 0)
+                    .unwrap_or(1);
                 let width = BorderSideWidth::from_px(px as f32);
                 push_style(PropertyDeclaration::BorderTopWidth(width.clone()));
                 push_style(PropertyDeclaration::BorderRightWidth(width.clone()));
                 push_style(PropertyDeclaration::BorderBottomWidth(width.clone()));
                 push_style(PropertyDeclaration::BorderLeftWidth(width));
+            }
+
+            // pyro: HTML § 15.3.9: a table's `bordercolor` attribute maps to `border-color`
+            // (parsed with the rules for parsing a legacy color value).
+            if &**name == "bordercolor" && *tag == local_name!("table") && elem.name.ns == ns!(html) {
+                use style::values::specified::Color;
+                if let Ok(color) = style::servo::attr::parse_legacy_color(value) {
+                    let color = Color::from_absolute_color(color);
+                    push_style(PropertyDeclaration::BorderTopColor(color.clone()));
+                    push_style(PropertyDeclaration::BorderRightColor(color.clone()));
+                    push_style(PropertyDeclaration::BorderBottomColor(color.clone()));
+                    push_style(PropertyDeclaration::BorderLeftColor(color));
+                }
             }
 
             // pyro: HTML § 15.4.1: an iframe whose `frameborder` parses (rules for parsing
@@ -2896,44 +2954,8 @@ impl Node {
                 push_style(PropertyDeclaration::BorderLeftWidth(width));
             }
 
-            // `body` carries four legacy margin attributes, as pixel lengths:
-            // marginwidth and marginheight set both sides of an axis, and
-            // leftmargin and topmargin set one side each.
-            //
-            // There is deliberately no `rightmargin` or `bottommargin`. They
-            // look like the obvious counterparts to the two that exist, but
-            // the spec does not define them and browsers ignore them in both
-            // standards and quirks mode -- body-margin-3a/3b assert exactly
-            // that.
-            if *tag == local_name!("body") {
-                // Matched as strings: these are not in the static atom set,
-                // so `local_name!` will not compile for them.
-                let sides: &[u8] = match &**name {
-                    "marginwidth" => b"lr",
-                    "marginheight" => b"tb",
-                    "leftmargin" => b"l",
-                    "topmargin" => b"t",
-                    _ => b"",
-                };
-                if !sides.is_empty() {
-                    if let Ok(px) = style::servo::attr::parse_unsigned_integer(value.chars()) {
-                        use style::values::generics::length::GenericMargin;
-                        use style::values::specified::{LengthPercentage, NoCalcLength};
-                        let margin = GenericMargin::LengthPercentage(LengthPercentage::Length(
-                            NoCalcLength::from_px(px as f32),
-                        ));
-                        for side in sides {
-                            push_style(match side {
-                                b'l' => PropertyDeclaration::MarginLeft(margin.clone()),
-                                b'r' => PropertyDeclaration::MarginRight(margin.clone()),
-                                b't' => PropertyDeclaration::MarginTop(margin.clone()),
-                                b'b' => PropertyDeclaration::MarginBottom(margin.clone()),
-                                _ => unreachable!("side table above only yields lrtb"),
-                            });
-                        }
-                    }
-                }
-            }
+            // (`body` marginwidth/leftmargin/marginheight/topmargin and container frame
+            // marginwidth/marginheight are handled once outside the attribute loop.)
 
             // https://html.spec.whatwg.org/multipage/rendering.html#tables-2
             if *name == local_name!("cellspacing") && *tag == local_name!("table") {
@@ -3025,7 +3047,11 @@ impl Node {
 
             if *name == local_name!("bgcolor") {
                 use style::values::specified::Color;
-                if let Some((r, g, b, a)) = parse_color_attr(value) {
+                if let Ok(color) = style::servo::attr::parse_legacy_color(value) {
+                    push_style(PropertyDeclaration::BackgroundColor(
+                        Color::from_absolute_color(color),
+                    ));
+                } else if let Some((r, g, b, a)) = parse_color_attr(value) {
                     push_style(PropertyDeclaration::BackgroundColor(
                         Color::from_absolute_color(AbsoluteColor::srgb_legacy(r, g, b, a)),
                     ));

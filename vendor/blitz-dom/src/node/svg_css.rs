@@ -1323,10 +1323,17 @@ impl<'a> Writer<'a> {
                 let dashed = dash_scale.is_some()
                     && matches!(id, LonghandId::StrokeDasharray | LonghandId::StrokeDashoffset);
                 if author.contains(&id) || dashed {
-                    let value = computed_value(style, id);
-                    let value = match dash_scale {
-                        Some(factor) if dashed => scale_dash(id, value, factor),
-                        _ => value,
+                    let value = if matches!(id, LonghandId::StrokeDasharray | LonghandId::StrokeDashoffset) {
+                        self.resolved_dash(id, style, dash_scale)
+                            .unwrap_or_else(|| {
+                                let v = computed_value(style, id);
+                                match dash_scale {
+                                    Some(factor) if dashed => scale_dash(id, v, factor),
+                                    _ => v,
+                                }
+                            })
+                    } else {
+                        computed_value(style, id)
                     };
                     // pyro: usvg reads these keywords only in their SVG spelling, which
                     // Stylo serializes in lower case.
@@ -1423,7 +1430,7 @@ impl<'a> Writer<'a> {
                 rewrites.retain(|r| r.name != "filter");
                 rewrites.push(Rewrite { name: "filter", value: None, in_style: true });
             }
-            self.external_reference_rewrites(data, &mut rewrites);
+            self.external_reference_rewrites(data, &mut declarations, &mut rewrites);
             self.invalid_reference_rewrites(data, &mut rewrites);
             // The transform of a paint server is the attribute when it is a (non-blank)
             // transform list, else the template's: usvg takes no template's.
@@ -1819,6 +1826,71 @@ impl<'a> Writer<'a> {
             (_, true) => (sx.max(sy), sx.max(sy)),
             (_, false) => (sx.min(sy), sx.min(sy)),
         })
+    }
+
+    /// pyro: resolve `stroke-dasharray` / `stroke-dashoffset` lengths, percentages, and `calc()`
+    /// against the current SVG viewport's normalized diagonal (`sqrt((w^2 + h^2) / 2)`, SVG 2 § 7.10),
+    /// applying `dash_scale` (`pathLength`) when present. usvg cannot parse `calc(...)` in dash
+    /// properties and needs user-unit numbers when `viewBox` updates dynamically.
+    fn resolved_dash(
+        &mut self,
+        id: LonghandId,
+        style: &ComputedValues,
+        dash_scale: Option<f64>,
+    ) -> Option<String> {
+        use style::values::computed::CSSPixelLength;
+        use style::values::generics::svg::{GenericSVGLength, GenericSVGStrokeDashArray};
+
+        let factor = dash_scale.unwrap_or(1.0);
+        if !factor.is_finite() {
+            return Some(if id == LonghandId::StrokeDashoffset { "0".to_string() } else { "none".to_string() });
+        }
+        let (vw, vh) = self.viewports.last().copied().unwrap_or((300.0, 150.0));
+        let diag = ((vw * vw + vh * vh) / 2.0).sqrt();
+        let zoom = f64::from(style.effective_zoom.value());
+        let basis = CSSPixelLength::new((diag * zoom) as f32);
+        let svg = style.get_inherited_svg();
+        let resolve_len = |len: &style::values::computed::SVGLength, guessed: &mut bool| -> Option<f64> {
+            match len {
+                GenericSVGLength::LengthPercentage(lp) => {
+                    if lp.has_percentage() {
+                        *guessed = true;
+                    }
+                    Some(f64::from(lp.resolve(basis).px()) / zoom * factor)
+                }
+                GenericSVGLength::ContextValue => None,
+            }
+        };
+        let mut used_pct = false;
+        let out = match id {
+            LonghandId::StrokeDashoffset => {
+                let v = resolve_len(&svg.stroke_dashoffset, &mut used_pct)?;
+                Some(num(v))
+            }
+            LonghandId::StrokeDasharray => match &svg.stroke_dasharray {
+                GenericSVGStrokeDashArray::Values(values) => {
+                    if values.is_empty() {
+                        Some("none".to_string())
+                    } else {
+                        let mut parts = Vec::with_capacity(values.len());
+                        for item in values.iter() {
+                            if item.0.has_percentage() {
+                                used_pct = true;
+                            }
+                            let v = f64::from(item.0.resolve(basis).px()) / zoom * factor;
+                            parts.push(num(v));
+                        }
+                        Some(parts.join(","))
+                    }
+                }
+                GenericSVGStrokeDashArray::ContextValue => None,
+            },
+            _ => None,
+        };
+        if used_pct && self.viewport_guessed.last().copied().unwrap_or(false) {
+            VIEWPORT_DEPENDENT.with(|d| d.set(true));
+        }
+        out
     }
 
     /// The size, and whether it is the root's CSS box guessed before layout (see `viewport_guessed`).
@@ -2475,7 +2547,12 @@ impl<'a> Writer<'a> {
     /// (`clip-path="url(shapes.svg#clip)"`, a `data:` URL too), which usvg does not load: the
     /// documents the element has loaded (`ElementData::reference_images`) are written into
     /// `defs`, and the references name their elements by fragment.
-    fn external_reference_rewrites(&mut self, data: &ElementData, rewrites: &mut Vec<Rewrite>) {
+    fn external_reference_rewrites(
+        &mut self,
+        data: &ElementData,
+        declarations: &mut String,
+        rewrites: &mut Vec<Rewrite>,
+    ) {
         use crate::node::{ImageData, Status};
         let mut any = false;
         for reference in data.reference_images.iter().flatten() {
@@ -2492,7 +2569,20 @@ impl<'a> Writer<'a> {
         if !any {
             return;
         }
-        for name in ["clip-path", "filter", "mask"] {
+        if declarations.contains("url(") {
+            *declarations = local_urls(declarations);
+        }
+        for name in [
+            "clip-path",
+            "filter",
+            "mask",
+            "fill",
+            "stroke",
+            "marker-start",
+            "marker-mid",
+            "marker-end",
+            "marker",
+        ] {
             let existing = rewrites.iter().find(|r| r.name == name).map(|r| (r.value.clone(), r.in_style));
             let (value, in_style) = match existing {
                 Some((value, in_style)) => (value, in_style),

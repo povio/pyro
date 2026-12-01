@@ -805,11 +805,27 @@ fn build_inline_layout_with(
             &mut bidi_scan,
         );
     }
+    // pyro: an `<option>` with a non-empty null-namespace `label` attribute displays that label
+    // instead of its descendant text (HTML § 4.10.10).
+    let option_label_text = root_node.element_data().and_then(|el| {
+        if el.name.ns == markup5ever::ns!(html) && el.name.local == local_name!("option") {
+            el.attrs()
+                .iter()
+                .find(|a| a.name.ns == markup5ever::ns!() && a.name.local == local_name!("label"))
+                .map(|a| a.value.as_str())
+                .filter(|v| !v.is_empty())
+        } else {
+            None
+        }
+    });
     let child_count = root_node.children.len();
     // pyro: the `display: contents` elements whose content an anonymous root holds, open as spans
     // (outermost first): their text takes their styles (`contents_ancestors`).
     let container = root_node.is_anonymous().then_some(root_node.parent).flatten();
     let mut open_contents: Vec<NodeId> = Vec::new();
+    if let Some(label) = option_label_text {
+        builder.push_text(label);
+    } else {
     for (index, child_id) in root_node.children.iter().copied().enumerate() {
         if container.is_some() {
             let chain = contents_ancestors(nodes, child_id, container);
@@ -856,6 +872,7 @@ fn build_inline_layout_with(
             bidi,
             &mut bidi_scan,
         );
+    }
     }
     for _ in open_contents.drain(..) {
         builder.pop_style_span();
