@@ -442,22 +442,43 @@ pub(crate) fn layout(state: &mut LayoutPassState<'_>, node_id: NodeId, kind: Mat
         return scripts::layout(state, node_id, as_scripts, ctx, children);
     }
 
-    // § 3.4.2.2: the horizontally stretchy children take the width of the widest other child.
+    // § 3.4.2.2: the horizontally stretchy children take the width of the widest non-stretchy
+    // child (or the widest unstretched child if all children are stretchy).
     let mut metrics: Vec<ChildMetrics> = children.to_vec();
-    let stretchy: Vec<bool> = children
+    let stretchy: Vec<Option<NodeId>> = children
         .iter()
-        .map(|child| embellished_operator(state, child.id).is_some_and(|properties| properties.stretches_inline()))
+        .map(|child| {
+            embellished_operator(state, child.id)
+                .filter(|properties| properties.stretches_inline())
+                .and_then(|_| core_operator(state, child.id))
+        })
         .collect();
-    if stretchy.iter().any(|&stretch| stretch) {
-        let target = children
-            .iter()
-            .zip(&stretchy)
-            .filter(|(_, stretch)| !**stretch)
-            .fold(0.0f32, |widest, (child, _)| widest.max(child.margin_box_width()));
-        for (slot, _) in metrics.iter_mut().zip(&stretchy).filter(|(_, stretch)| **stretch) {
-            if target > slot.margin_box_width() {
-                let width = (target - slot.margin.left - slot.margin.right).max(0.0);
-                *slot = state.measure_math_child(slot.id, Size { width: Some(width), height: None });
+    if stretchy.iter().any(Option::is_some) {
+        let target = if stretchy.iter().all(Option::is_some) {
+            children.iter().fold(0.0f32, |widest, child| widest.max(child.margin_box_width()))
+        } else {
+            children
+                .iter()
+                .zip(&stretchy)
+                .filter(|(_, core)| core.is_none())
+                .fold(0.0f32, |widest, (child, _)| widest.max(child.margin_box_width()))
+        };
+        for (slot, core) in metrics.iter_mut().zip(&stretchy) {
+            let Some(core) = *core else { continue };
+            let outer_inline = state.math_stretch.filter(|t| t.core == core).and_then(|t| t.inline).unwrap_or(0.0);
+            let stretch_target = target.max(outer_inline);
+            if stretch_target > 0.0 {
+                if core != slot.id {
+                    super::operator::forget_layouts(state, slot.id, core);
+                }
+                let previous = state.math_stretch.replace(super::operator::StretchTarget {
+                    core,
+                    ascent: 0.0,
+                    descent: 0.0,
+                    inline: Some(stretch_target),
+                });
+                *slot = state.measure_math_child(slot.id, Size::NONE);
+                state.math_stretch = previous;
             }
         }
     }

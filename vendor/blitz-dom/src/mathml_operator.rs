@@ -251,9 +251,19 @@ pub(crate) fn spacing(node: &Node, elem: &ElementData) -> Option<Spacing> {
         return None;
     }
     let core_elem = core.data.downcast_element()?;
-    let form = explicit_form(core_elem).unwrap_or_else(|| row_form(parent, parent_elem, node.id));
-    let text = core.text_content();
-    let found = entry(text.trim_matches(|c: char| c.is_ascii_whitespace()), form);
+    // MathML Core § 3.2.4: an `<mo>` with any element child uses the default operator properties
+    // rather than looking up the operator dictionary.
+    let has_element_child = core.children.iter().any(|&c| core.with(c).is_element());
+    let found = if has_element_child {
+        Entry { lspace: DEFAULT_SPACING.0, rspace: DEFAULT_SPACING.1, flags: 0 }
+    } else {
+        let text = core.text_content();
+        let trimmed = text.trim_matches(|c: char| c.is_ascii_whitespace());
+        match explicit_form(core_elem) {
+            Some(form) => entry_exact(trimmed, form),
+            None => entry(trimmed, row_form(parent, parent_elem, node.id)),
+        }
+    };
     let side = |attr: &str, default: u8| {
         core_elem
             .attrs()
@@ -342,6 +352,26 @@ pub(crate) fn operator_form(node: &Node) -> Form {
 /// back to the dictionary).
 fn valid_space(value: &str) -> bool {
     !value.is_empty() && !value.starts_with('-') && !value.contains('%')
+}
+
+/// Like [`entry`], but for an explicit `form` attribute on `<mo>`: MathML Core § 3.2.4.1 looks up
+/// `(content, form)` only and falls back to the default (5/18 em, no properties) if absent rather
+/// than trying other forms.
+pub(crate) fn entry_exact(content: &str, form: Form) -> Entry {
+    let find = |content: &str| {
+        DICTIONARY
+            .binary_search_by(|(c, f, ..)| c.as_bytes().cmp(content.as_bytes()).then(f.cmp(&form)))
+            .ok()
+            .map(|i| Entry { lspace: DICTIONARY[i].2, rspace: DICTIONARY[i].3, flags: DICTIONARY[i].4 })
+    };
+    find(content)
+        .or_else(|| {
+            let mut chars = content.chars();
+            chars.next_back().filter(|c| matches!(c, '\u{338}' | '\u{20D2}'))?;
+            let base = chars.as_str();
+            if base.chars().count() == 1 { find(base) } else { None }
+        })
+        .unwrap_or(Entry { lspace: DEFAULT_SPACING.0, rspace: DEFAULT_SPACING.1, flags: 0 })
 }
 
 /// MathML Core § 3.2.4.1, "Dictionary-based attributes": the entry for (content, form), else for
