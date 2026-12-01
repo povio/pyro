@@ -396,6 +396,14 @@ pub struct StyleChange {
     pub after: style::servo_arc::Arc<style::properties::ComputedValues>,
 }
 
+/// pyro: which CSS image property slot a pre-rendered `paint()` image belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PaintWorkletSlot {
+    Background(usize),
+    BorderImage,
+    Mask(usize),
+}
+
 pub struct BaseDocument {
     /// ID of the document
     id: usize,
@@ -787,6 +795,8 @@ pub struct BaseDocument {
     /// not in the new state (`view_transition::set_transition_old_styles`).
     pub(crate) transition_group_styles: Option<Box<style::FxHashMap<(NodeId, String), String>>>,
     pub transition_paint: Option<Box<crate::view_transition::PaintState>>,
+    /// pyro: pre-rendered CSS Painting API (`paint()`) images, keyed by (node id, slot).
+    pub paint_worklet_images: style::FxHashMap<(NodeId, PaintWorkletSlot), Arc<crate::node::RasterImageData>>,
     /// pyro: each element with `scroll-target-group: auto` and the links in its group.
     pub(crate) scroll_target_groups: Vec<(NodeId, Vec<NodeId>)>,
     /// pyro: each scroll container's current scroll target (CSS Overflow 5 § 2.1; the viewport's
@@ -1174,6 +1184,7 @@ impl BaseDocument {
             transition_trees: None,
             transition_group_styles: None,
             transition_paint: None,
+            paint_worklet_images: Default::default(),
             scroll_target_groups: Vec::new(),
             scroll_targets: Default::default(),
             scroll_directions: Default::default(),

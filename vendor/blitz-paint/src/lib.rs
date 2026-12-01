@@ -21,7 +21,7 @@ mod render;
 mod sizing;
 mod text;
 pub use text::with_glyph_grid;
-pub use render::HitShape;
+pub use render::{HitShape, PaintWorkletBox, collect_paint_worklets};
 
 /// pyro: whether the point (`x`, `y`) (CSS px in the element's own coordinates: from its border
 /// box's origin) is inside the shape `shape` of the element `id` as it is painted (see

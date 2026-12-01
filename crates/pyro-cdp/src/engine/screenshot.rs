@@ -610,11 +610,13 @@ impl EngineHost {
         let frames = pyro_layout::frame_table(table);
         dom.transition_frames(&frames.nonce, &mut transition_frames);
         dom.reserve_transition_job(&frames.nonce, &mut transition_frames);
+        let paint_worklets = dom.render_paint_worklets();
         let raster_budget = dom.dom.borrow().document_data(dom.document())
             .map_err(|_| CdpError::server("page has no document"))?.raster_budget.clone();
         Ok(Snapshot {
             raster_budget,
             transition_frames,
+            paint_worklets,
             html: String::new(),
             frames,
             document_url: (frame.url != base_url).then(|| frame.url.clone()),

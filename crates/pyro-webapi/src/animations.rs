@@ -258,8 +258,15 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     })?;
     natives.set_atom("computedList", computed_list.value())?;
     let valid_pseudo = s.function("validViewPseudo", |s, _, args| {
+        use cssparser::ToCss;
         let text = args.get(0).to_string()?;
-        Ok(s.boolean(text.len() <= 4096 && matches!(pyro_dom::stylo::parse_pseudo_arg(&text), pyro_dom::stylo::PseudoArg::Pseudo(_))))
+        if text.len() > 4096 {
+            return Ok(s.null());
+        }
+        match pyro_dom::stylo::parse_pseudo_arg(&text) {
+            pyro_dom::stylo::PseudoArg::Pseudo(pseudo) => Ok(s.string(&pseudo.to_css_string())),
+            _ => Ok(s.null()),
+        }
     })?;
     natives.set_atom("validViewPseudo", valid_pseudo.value())?;
     // `fireCssEvent(id, type)`: the animation event of a scroll-driven CSS animation whose phase

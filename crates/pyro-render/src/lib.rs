@@ -203,6 +203,7 @@ pub const MAX_WIDTH: u32 = 16_384;
 pub struct Snapshot {
     pub raster_budget: pyro_raster::PageRasters,
     pub transition_frames: Vec<pyro_dom::geometry::TransitionFrame>,
+    pub paint_worklets: Vec<pyro_dom::geometry::PaintWorkletImage>,
     /// The document as HTML: current DOM, form state written into
     /// attributes, `<style>` text from the style engine (CSSOM edits
     /// included), no scripts.
@@ -1622,6 +1623,7 @@ impl Renderer {
                             m.set_scroll_targets(targets);
                         }
                         m.set_canvases(&snap.canvases);
+                        m.set_paint_worklets(&snap.paint_worklets);
                         m.set_popover_anchors(&snap.popover_anchors);
                         // The selection's text nodes, both in the document.
                         let selection_paint = selection;
@@ -2447,6 +2449,100 @@ impl Renderer {
     pub fn sampled_calc_size(&self, page: u64, key: u64, width: bool, style: &style::properties::ComputedValues) -> Option<f32> {
         let mirror = self.mirrors.get(&page)?;
         mirror.doc.sampled_calc_size(mirror.node(key)?, width, style)
+    }
+
+    /// pyro: collects CSS Painting API (`paint()`) invocation requests from `page`'s laid-out
+    /// document, along with the computed values for each painter's `inputProperties`.
+    pub fn collect_paint_worklets(
+        &self,
+        page: u64,
+        input_properties: &rustc_hash::FxHashMap<String, Vec<String>>,
+    ) -> Vec<pyro_dom::geometry::PaintWorkletRequest> {
+        use pyro_dom::geometry::{PaintWorkletPropValue, PaintWorkletRequest, PaintWorkletSlot};
+        use style::properties::PropertyId;
+        use style::properties_and_values::value::ComputedValueComponent as C;
+        use style::values::resolved::{Context, ToResolvedValue};
+        use style_traits::ToCss;
+
+        let Some(mirror) = self.mirrors.get(&page) else {
+            return Vec::new();
+        };
+        let dpr = mirror.doc.viewport().scale_f64();
+        let boxes = blitz_paint::collect_paint_worklets(&mirror.doc);
+        let mut out = Vec::with_capacity(boxes.len());
+        for bx in boxes {
+            let Some(key) = mirror.key_or_pseudo(bx.node_id) else {
+                continue;
+            };
+            let Some(style) = mirror.doc.get_node(bx.node_id).and_then(|n| n.primary_styles()) else {
+                continue;
+            };
+            let mut properties = Vec::new();
+            if let Some(prop_names) = input_properties.get(&bx.name) {
+                let custom = style.custom_properties();
+                for prop_name in prop_names {
+                    if prop_name.starts_with("--") {
+                        if let Ok(parsed) = style::custom_properties::parse_name(prop_name) {
+                            let atom = style::Atom::from(parsed);
+                            let val = custom.inherited.get(&atom).or_else(|| custom.non_inherited.get(&atom));
+                            if let Some(v) = val {
+                                if let Some(parts) = v.components() {
+                                    let context = Context {
+                                        style: &style,
+                                        for_property: PropertyId::Custom(atom),
+                                        current_longhand: None,
+                                    };
+                                    let comps = parts
+                                        .iter()
+                                        .map(|component| {
+                                            let kind = match component {
+                                                C::CustomIdent(_) => "keyword",
+                                                C::Image(_) => "image",
+                                                C::TransformFunction(_) => "transform-function",
+                                                C::TransformList(_) => "transform",
+                                                C::Url(_) | C::Color(_) | C::String(_) => "plain",
+                                                C::Length(_)
+                                                | C::LengthPercentage(_)
+                                                | C::Number(_)
+                                                | C::Integer(_)
+                                                | C::Percentage(_)
+                                                | C::Angle(_)
+                                                | C::Time(_)
+                                                | C::Resolution(_) => "numeric",
+                                            };
+                                            (kind, component.clone().to_resolved_value(&context).to_css_string())
+                                        })
+                                        .collect();
+                                    properties.push((prop_name.clone(), PaintWorkletPropValue::Registered(comps)));
+                                } else {
+                                    properties.push((prop_name.clone(), PaintWorkletPropValue::Custom(v.to_css_string())));
+                                }
+                            } else {
+                                properties.push((prop_name.clone(), PaintWorkletPropValue::Custom(String::new())));
+                            }
+                        }
+                    } else if let Some(serialized) = pyro_dom::stylo::serialize(&style, prop_name) {
+                        properties.push((prop_name.clone(), PaintWorkletPropValue::Standard(serialized)));
+                    }
+                }
+            }
+            let slot = match bx.slot {
+                blitz_dom::PaintWorkletSlot::Background(i) => PaintWorkletSlot::Background(i),
+                blitz_dom::PaintWorkletSlot::BorderImage => PaintWorkletSlot::BorderImage,
+                blitz_dom::PaintWorkletSlot::Mask(i) => PaintWorkletSlot::Mask(i),
+            };
+            out.push(PaintWorkletRequest {
+                key,
+                slot,
+                name: bx.name,
+                arguments: bx.arguments,
+                width: bx.width,
+                height: bx.height,
+                dpr,
+                properties,
+            });
+        }
+        out
     }
 
     /// The computed style of the element keyed `key` in `page`'s persistent
