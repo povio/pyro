@@ -315,6 +315,9 @@ pub struct Dom {
     /// journaled (it tracks such an element: otherwise a selection change costs no sync).
     pub(crate) selection_hint: Option<std::rc::Weak<crate::live_range::LiveRange>>,
     pub(crate) selection_tracked: std::cell::Cell<bool>,
+    /// pyro: `:target-current` (bit 0), `:target-before` (bit 1), `:target-after` (bit 2) states
+    /// synced from the layout engine for `scroll-target-group: auto` links.
+    pub(crate) scroll_target_states: std::cell::RefCell<rustc_hash::FxHashMap<NodeId, u8>>,
     /// Only controls with registered ranges have an entry. Weak references
     /// let unobserved ranges die independently of their control.
     pub(crate) value_ranges: rustc_hash::FxHashMap<u32, Vec<std::rc::Weak<crate::forms::OpaqueRange>>>,
@@ -469,6 +472,7 @@ impl Dom {
             live_ranges: Vec::new(),
             selection_hint: None,
             selection_tracked: std::cell::Cell::new(false),
+            scroll_target_states: std::cell::RefCell::new(rustc_hash::FxHashMap::default()),
             value_ranges: Default::default(),
             pending_input_value_attr: None,
             selectedcontent_seen: false,

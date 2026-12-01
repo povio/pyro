@@ -541,7 +541,7 @@ pub(crate) fn is_focusable_area(layout: &pyro_dom::layout::Layout, dom: &Dom, el
         return pyro_dom::image_map::area_has_image(dom, el);
     }
     let opts = pyro_dom::style::CheckVisibilityOptions { check_visibility: true, check_opacity: false };
-    layout.check_visibility(dom, el, opts)
+    layout.check_visibility(dom, el, opts) && !layout.in_hidden_contents(dom, el)
 }
 
 /// A `<details>` with no `<summary>` child, rendered and not inert: Chrome's UA-made default
@@ -553,6 +553,7 @@ fn default_summary_stop(layout: &pyro_dom::layout::Layout, dom: &Dom, el: NodeId
         && dom.is_connected(el).unwrap_or(false)
         && !layout.style().is_inert(dom, el)
         && layout.check_visibility(dom, el, pyro_dom::style::CheckVisibilityOptions { check_visibility: true, check_opacity: false })
+        && !layout.in_hidden_contents(dom, el)
 }
 
 /// Blurs the focused element when it is not a focusable area any more:
@@ -3475,15 +3476,24 @@ fn focus_next(page: &Rc<PageDom>, _from: NodeId, backward: bool) {
         Some(n) => {
             // The stop on a default summary is no focusable area for `focus()`: Tab focuses the
             // details through the forced path, as the dialog focusing steps do.
-            let default_stop = {
+            let (default_stop, carousel_stop) = {
                 let layout = page.layout();
                 let dom = page.dom.borrow();
-                !is_focusable_area(&layout, &dom, n) && default_summary_stop(&layout, &dom, n)
+                (
+                    !is_focusable_area(&layout, &dom, n) && default_summary_stop(&layout, &dom, n),
+                    is_carousel_tab_stop(&layout, &dom, n),
+                )
             };
             if default_stop {
                 crate::popover::focus_forced(page, n);
             } else {
                 focus_element(page, n);
+            }
+            if carousel_stop {
+                let doc = page.document();
+                if page.dom.borrow().focused(doc).ok().flatten() == Some(n) {
+                    let _ = page.dom.borrow_mut().set_marker_focus(doc, Some(true));
+                }
             }
         }
         // Past the last (or first) focusable area focus moves to the

@@ -1298,6 +1298,17 @@ impl Renderer {
         Some((targets.into_iter().map(|t| t.and_then(|(id, column)| Some((m.key_of(id)?, column)))).collect(), active))
     }
 
+    /// pyro: the `scroll-target-group: auto` links of `page` that currently match `:target-current`
+    /// (bit 0), `:target-before` (bit 1), or `:target-after` (bit 2).
+    pub fn scroll_target_states(&self, page: u64) -> Vec<(u64, u8)> {
+        let Some(m) = self.mirrors.get(&page) else { return Vec::new() };
+        m.doc
+            .scroll_target_states()
+            .into_iter()
+            .filter_map(|(id, bits)| Some((m.key_of(id)?, bits)))
+            .collect()
+    }
+
     pub fn set_timeline_scroll(&mut self, page: u64, elements: Vec<(u64, (f64, f64))>, viewport: (f64, f64)) -> bool {
         // A document that exists takes them now: the animated values of the next sync are computed
         // (from its scroll timelines) before that sync applies anything.
@@ -2057,11 +2068,11 @@ impl Renderer {
             let generation = m.doc.root_node().tree().geometry_generation();
             m.doc.resolve_style(0.0);
             if m.doc.root_node().tree().geometry_generation() != generation {
-                self.geometry.entry(page).or_default();
+                self.geometry.insert(page, Default::default());
             }
         } else if changed {
             m.doc.resolve(0.0);
-            self.geometry.entry(page).or_default();
+            self.geometry.insert(page, Default::default());
         }
     }
 
