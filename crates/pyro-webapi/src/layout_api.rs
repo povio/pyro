@@ -669,7 +669,7 @@ pub fn run_frame_scroll_steps(page: &Rc<PageDom>, deliver_scrolls: bool) {
     // frames (WPT scroll-anchoring `after-scrollable-range-shrinkage-*`).
     let owed = {
         let (checked, queued) = page.scroll_clamp.get();
-        queued || (page.dom.try_borrow().is_ok_and(|dom| checked != Some(dom.version())) && page.layout.try_borrow().is_ok_and(|layout| layout.has_scroll_offsets()))
+        queued || (page.dom.try_borrow().is_ok_and(|dom| checked != Some(dom.version_raw())) && page.layout.try_borrow().is_ok_and(|layout| layout.has_scroll_offsets()))
     };
     if owed {
         let (checked, _) = page.scroll_clamp.get();
@@ -916,7 +916,7 @@ pub(crate) fn schedule_scroll_clamp(page: &Rc<PageDom>) {
     if !owed {
         return;
     }
-    if checked == Some(page.dom.borrow().version()) {
+    if checked == Some(page.dom.borrow().version_raw()) {
         return;
     }
     page.scroll_clamp.set((checked, true));

@@ -272,21 +272,21 @@ impl Dom {
         self.resources.events = kept;
     }
 
+    #[inline]
     pub(crate) fn resource_kind(&self, idx: u32) -> Option<ResourceKind> {
         let Some(e) = self.n(idx).element() else {
             // An `xml-stylesheet` processing instruction is a stylesheet owner like a link.
             return self.is_xml_stylesheet_pi(idx).then_some(ResourceKind::Stylesheet);
         };
-        if e.name.ns == ns!(svg) && e.name.local == local_name!("script") {
-            return Some(ResourceKind::Script);
-        }
-        if e.name.ns == ns!(svg) && e.name.local == local_name!("use") {
-            return Some(ResourceKind::SvgUse);
-        }
-        if e.name.ns == ns!(svg) && e.name.local == local_name!("image") {
-            return Some(ResourceKind::SvgImage);
-        }
         if !e.is_html() {
+            if e.name.ns == ns!(svg) {
+                return match e.name.local {
+                    local_name!("script") => Some(ResourceKind::Script),
+                    local_name!("use") => Some(ResourceKind::SvgUse),
+                    local_name!("image") => Some(ResourceKind::SvgImage),
+                    _ => None,
+                };
+            }
             return None;
         }
         // Atoms compare as integers: no string comparison per name.
@@ -361,7 +361,7 @@ impl Dom {
             return;
         }
         let parent = self.n(node).parent;
-        if parent != NIL && self.resource_kind(parent) == Some(ResourceKind::StyleText) {
+        if parent != NIL && self.n(parent).element().is_some_and(|e| e.is_html() && e.name.local == local_name!("style")) {
             self.push_resource(parent, ResourceKind::StyleText, ResourceReason::ChildrenChanged);
         }
         self.scan_subtree(node, ResourceReason::Connected);
@@ -416,7 +416,7 @@ impl Dom {
             return;
         }
         let parent = self.n(node).parent;
-        if parent != NIL && self.resource_kind(parent) == Some(ResourceKind::StyleText) {
+        if parent != NIL && self.n(parent).element().is_some_and(|e| e.is_html() && e.name.local == local_name!("style")) {
             self.push_resource(parent, ResourceKind::StyleText, ResourceReason::ChildrenChanged);
         }
         if let Some(k) = self.resource_kind(node) {
@@ -452,7 +452,7 @@ impl Dom {
             return;
         }
         let parent = self.n(node).parent;
-        if parent != NIL && self.resource_kind(parent) == Some(ResourceKind::StyleText) {
+        if parent != NIL && self.n(parent).element().is_some_and(|e| e.is_html() && e.name.local == local_name!("style")) {
             self.push_resource(parent, ResourceKind::StyleText, ResourceReason::ChildrenChanged);
         }
         // Only stylesheet owners need removal notifications.
