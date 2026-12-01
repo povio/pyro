@@ -861,11 +861,77 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             };
             Vec2::new(snap(sticky.x, unrounded.x, location.x), snap(sticky.y, unrounded.y, location.y))
         };
+        let css_transform = self
+            .fragment_node_transform(node)
+            .or_else(|| node.transform().as_deref().copied())
+            .unwrap_or_default();
         parent
             * self.table_part_transform(node)
             * Affine::translate(Vec2::new(location.x as f64, location.y as f64) * self.scale + sticky)
-            * node.transform().as_deref().copied().unwrap_or_default()
+            * css_transform
             * self.combined_text_compression(node)
+    }
+
+    /// pyro: per-fragment 2D CSS transform for a transformed element inside a horizontal
+    /// multi-column container (CSS Break 3 §5.4: each fragment is transformed individually
+    /// around its own fragment border box; a non-existing fragment in a later column that
+    /// still paints overflowing/out-of-flow descendants has block-size 0 at the column start).
+    fn fragment_node_transform(&self, node: &Node) -> Option<Affine> {
+        let (container, start, end) = self.inline_column_range.get()?;
+        if node.id == container || node.transform().is_none() {
+            return None;
+        }
+        let tree = self.dom.tree();
+        let sy = static_top_in_container(tree, container, node.id, false)?;
+        let size = node.final_layout().size;
+        let h = size.height;
+        let frag_top = if sy + h <= start {
+            start
+        } else if sy >= end {
+            end
+        } else {
+            sy.max(start)
+        };
+        let frag_bottom = (sy + h).min(end);
+        let local_frag_top = frag_top - sy;
+        let frag_h = (frag_bottom - frag_top).max(0.0);
+        if local_frag_top.abs() < 1e-4 && (frag_h - h).abs() < 1e-4 {
+            return None;
+        }
+        let styles = node.primary_styles()?;
+        let t = blitz_dom::resolve_2d_transform_for_size(styles.get_box(), size.width, frag_h)
+            .unwrap_or(Affine::IDENTITY);
+        let shift = Vec2::new(0.0, local_frag_top as f64);
+        let shifted = Affine::translate(shift) * t * Affine::translate(-shift);
+        let [a, b, c, d, e, f] = shifted.as_coeffs();
+        Some(Affine::new([a, b, c, d, e * self.scale, f * self.scale]))
+    }
+
+    /// pyro: local device-px clip rect for `id` corresponding to column strip `[start, end]`
+    /// of horizontal multi-column `container`, in `id`'s own coordinate space (after relative
+    /// offset / transform).
+    fn post_frag_local_clip(
+        &self,
+        container: NodeId,
+        id: NodeId,
+        start: f32,
+        end: f32,
+        unclipped_top: bool,
+    ) -> Option<Rect> {
+        const CLIP_EXTENT: f64 = 1e4;
+        let tree = self.dom.tree();
+        let sy = static_top_in_container(tree, container, id, false)?;
+        let y0 = if unclipped_top || !start.is_finite() {
+            -CLIP_EXTENT
+        } else {
+            (start - sy) as f64 * self.scale
+        };
+        let y1 = if end.is_finite() {
+            (end - sy) as f64 * self.scale
+        } else {
+            CLIP_EXTENT
+        };
+        Some(Rect::new(-CLIP_EXTENT, y0, CLIP_EXTENT, y1))
     }
 
     /// pyro: whether inline box `id` (inside inline root `stop_at`) is skipped because it is
@@ -1956,6 +2022,15 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         if let Some((_, _, _, transform, rect)) = wrapper_clip {
             scene.push_clip_layer(Fill::NonZero, transform, &rect);
         }
+        // pyro: when `post_frag_clip` is deferred to a descendant with a relative offset or
+        // transform, this ancestor's own box decorations (background, border, shadows) still
+        // clip to the column strip in this ancestor's own space.
+        let post_frag_own_clip = self.post_frag_clip.get().and_then(|(container, start, end, unclipped_top)| {
+            self.post_frag_local_clip(container, node.id, start, end, unclipped_top)
+        });
+        if let Some(rect) = post_frag_own_clip {
+            scene.push_clip_layer(Fill::NonZero, cx.transform, &rect);
+        }
         if paints_own_box {
             // pyro: the root element paints the canvas background, under its own shadow, in
             // place of its background; the body whose background that is paints none.
@@ -2010,6 +2085,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         if !hidden {
             cx.stroke_devtools(scene);
         }
+        if post_frag_own_clip.is_some() { scene.pop_layer(); }
         if wrapper_clip.is_some() { scene.pop_layer(); }
         if handed.is_some() {
             scene.pop_layer();
@@ -7134,21 +7210,8 @@ impl ElementCx<'_, '_> {
         {
             let tree = self.context.dom.as_ref().tree();
             if !subtree_has_post_frag_offset(tree, child_id, false) {
-                if let Some(sy) = static_top_in_container(tree, container, child_id, false) {
-                    let y0 = if unclipped_top {
-                        -1e9
-                    } else if start.is_finite() {
-                        (start - sy) as f64 * self.scale
-                    } else {
-                        -1e9
-                    };
-                    let y1 = if end.is_finite() {
-                        (end - sy) as f64 * self.scale
-                    } else {
-                        1e9
-                    };
+                if let Some(local_clip) = self.context.post_frag_local_clip(container, child_id, start, end, unclipped_top) {
                     let child_transform = self.context.node_transform(&tree[child_id], parent_style_transform);
-                    let local_clip = Rect::new(-1e9, y0, 1e9, y1);
                     let pushed = self.context.layer_manager.maybe_push_layer(
                         scene,
                         true,
