@@ -1402,7 +1402,11 @@ impl JsClass for ShadowRoot {
             "innerHTML",
             |s, n| Ok(s.string(&n.page().dom.borrow().inner_html(n.id).js()?)),
             |s, n, v| {
-                let (html, options) = crate::trusted_types::legacy_html(s, n.page(), v, "ShadowRoot innerHTML", true, false)?;
+                let is_xml = {
+                    let dom = n.page().dom.borrow();
+                    dom.node_document(n.id).is_ok_and(|d| dom.is_xml_document(d))
+                };
+                let (html, options) = crate::trusted_types::legacy_html(s, n.page(), v, "ShadowRoot innerHTML", true, false, is_xml)?;
                 crate::handlers::drain_inline_before_fragment(n.page());
                 {
                     let mut dom = n.page().dom.borrow_mut();
@@ -1790,7 +1794,11 @@ impl JsClass for Element {
                         }
                     }
                 }
-                let (html, options) = crate::trusted_types::legacy_html(s, n.page(), v, "Element innerHTML", true, false)?;
+                let is_xml = {
+                    let dom = n.page().dom.borrow();
+                    dom.node_document(n.id).is_ok_and(|d| dom.is_xml_document(d))
+                };
+                let (html, options) = crate::trusted_types::legacy_html(s, n.page(), v, "Element innerHTML", true, false, is_xml)?;
                 crate::input::blur_before_removal(n.page(), n.id, true);
                 crate::handlers::drain_inline_before_fragment(n.page());
                 pyro_dom::parse::set_inner_html_with(&mut n.page().dom.borrow_mut(), n.id, &html, options.run_scripts, options.filter).js()?;
@@ -1807,7 +1815,11 @@ impl JsClass for Element {
                 Ok(s.string(&if xml { dom.xml_serialize(n.id) } else { dom.outer_html(n.id) }.js()?))
             },
             |s, n, v| {
-                let (html, options) = crate::trusted_types::legacy_html(s, n.page(), v, "Element outerHTML", true, false)?;
+                let is_xml = {
+                    let dom = n.page().dom.borrow();
+                    dom.node_document(n.id).is_ok_and(|d| dom.is_xml_document(d))
+                };
+                let (html, options) = crate::trusted_types::legacy_html(s, n.page(), v, "Element outerHTML", true, false, is_xml)?;
                 let has_parent = n.page().dom.borrow().parent(n.id).js()?.is_some();
                 if has_parent {
                     crate::input::blur_before_removal(n.page(), n.id, false);
@@ -1834,7 +1846,11 @@ impl JsClass for Element {
         def.method("insertAdjacentHTML", 2, |s, n, a| {
             a.require(2, "Element.insertAdjacentHTML")?;
             let pos = dom_string(a.get(0))?.to_ascii_lowercase();
-            let (html, options) = crate::trusted_types::legacy_html(s, n.page(), a.get(1), "Element insertAdjacentHTML", false, false)?;
+            let is_xml = {
+                let dom = n.page().dom.borrow();
+                dom.node_document(n.id).is_ok_and(|d| dom.is_xml_document(d))
+            };
+            let (html, options) = crate::trusted_types::legacy_html(s, n.page(), a.get(1), "Element insertAdjacentHTML", false, false, is_xml)?;
             let mut dom = n.page().dom.borrow_mut();
             let parent = dom.parent(n.id).js()?;
             let ctx = match pos.as_str() {
@@ -2246,8 +2262,11 @@ impl JsClass for Document {
         def.getter("inputEncoding", |s, n| Ok(s.string(n.page().dom.borrow().document_data(n.id).js()?.charset)));
         def.getter("contentType", |s, n| Ok(s.string(&n.page().dom.borrow().document_data(n.id).js()?.content_type)));
         def.getter("readyState", |s, n| Ok(s.string(crate::html::ready_state(n.page(), n.id))));
-        def.getter("visibilityState", |s, n| Ok(s.string(if n.page().is_hidden() { "hidden" } else { "visible" })));
-        def.getter("hidden", |s, n| Ok(s.boolean(n.page().is_hidden())));
+        def.getter("visibilityState", |s, n| {
+            let hidden = n.page().document() != n.id || n.page().is_hidden();
+            Ok(s.string(if hidden { "hidden" } else { "visible" }))
+        });
+        def.getter("hidden", |s, n| Ok(s.boolean(n.page().document() != n.id || n.page().is_hidden())));
         // HTML "prerendering": true until a prerendered document is activated.
         def.getter("prerendering", |s, n| Ok(s.boolean(n.page().is_prerendering())));
         // A document its frame navigated away from, or whose frame was removed (its iframe left the

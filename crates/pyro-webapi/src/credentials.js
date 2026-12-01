@@ -1102,7 +1102,8 @@
   for (const C of [Credential, PasswordCredential, FederatedCredential, IdentityCredential, DigitalCredential, AuthenticatorResponse, AuthenticatorAttestationResponse, AuthenticatorAssertionResponse, PublicKeyCredential, CredentialsContainer]) {
     for (const target of [C.prototype, C]) {
       for (const k of O.getOwnPropertyNames(target)) {
-        if (k === 'constructor' || k === 'prototype' || k === 'length' || k === 'name') continue;
+        if (k === 'constructor' || k === 'prototype') continue;
+        if (target === C && (k === 'length' || k === 'name')) continue;
         const d = O.getOwnPropertyDescriptor(target, k);
         d.enumerable = true;
         O.defineProperty(target, k, d);

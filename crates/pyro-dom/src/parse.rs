@@ -1927,8 +1927,9 @@ pub fn parse_contextual_fragment(dom: &mut Dom, context: NodeId, html: &str) -> 
 /// `createParserOptions` can give it: without `run_scripts` the scripts stay "already started"
 /// and never run; `filter` is a sanitizer.
 pub fn parse_contextual_fragment_with(dom: &mut Dom, context: NodeId, html: &str, run_scripts: bool, filter: Option<Rc<FragmentFilter>>) -> DomResult<NodeId> {
-    let frag = parse_fragment_with(dom, context, context, html, FragmentMode::Range, false, filter)?;
-    if !run_scripts {
+    let frag = parse_fragment_with(dom, context, context, html, FragmentMode::Range, run_scripts, filter)?;
+    let is_xml = dom.node_document(context).is_ok_and(|d| dom.is_xml_document(d));
+    if !run_scripts || !is_xml {
         return Ok(frag);
     }
     let scripts: Vec<u32> = dom

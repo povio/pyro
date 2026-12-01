@@ -34,6 +34,21 @@ impl RangeOwner {
         drop(dom);
         set.map(|()| owner)
     }
+
+    /// Converts a `StaticRange` to a live `RangeOwner`, throwing `IndexSizeError` /
+    /// `InvalidNodeTypeError` when its boundary points are not valid for a live `Range`
+    /// (matching Blink's `InputEvent` constructor validation for `targetRanges`).
+    pub(crate) fn from_static(data: &StaticRangeData) -> JsResult<Rc<RangeOwner>> {
+        let (start, end) = data.points();
+        let end = {
+            let dom = data.start.page.dom.borrow();
+            check_point(&dom, start.0, start.1)?;
+            check_point(&dom, end.0, end.1)?;
+            let same_root = dom.root_node(start.0, false).js()? == dom.root_node(end.0, false).js()?;
+            if !same_root || compare_points_in(&dom, start, end)? > 0 { start } else { end }
+        };
+        Self::new(&data.start.page, start, end)
+    }
 }
 
 impl Drop for RangeOwner {
@@ -708,8 +723,12 @@ impl JsClass for Range {
         def.method("createContextualFragment", 1, |s, r, a| {
             a.require(1, "Range.createContextualFragment")?;
             let page = r.page();
+            let is_xml = {
+                let dom = page.dom.borrow();
+                dom.node_document(points(r).0).is_ok_and(|d| dom.is_xml_document(d))
+            };
             // Trusted Types: the markup is a TrustedHTML sink ("Range createContextualFragment").
-            let (html, options) = crate::trusted_types::legacy_html(s, &page, a.get(0), "Range createContextualFragment", false, true)?;
+            let (html, options) = crate::trusted_types::legacy_html(s, &page, a.get(0), "Range createContextualFragment", false, true, is_xml)?;
             let ctx = {
                 let dom = page.dom.borrow();
                 let sn = points(r).0;

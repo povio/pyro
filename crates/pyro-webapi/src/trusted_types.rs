@@ -609,6 +609,7 @@ pub(crate) fn legacy_html(
     sink: &str,
     null_is_empty: bool,
     initial_run_scripts: bool,
+    is_xml: bool,
 ) -> JsResult<(String, ParserOptions)> {
     let defaults = ParserOptions { run_scripts: initial_run_scripts, ..ParserOptions::default() };
     if !requires_for_script(page) {
@@ -616,6 +617,9 @@ pub(crate) fn legacy_html(
         return Ok((html, defaults));
     }
     let input = if null_is_empty && value.is_null() { HtmlInput::String(String::new()) } else { HtmlInput::convert(s, value)? };
+    if is_xml {
+        return Ok((input.compliant(s, page, sink)?, defaults));
+    }
     let (options, vetted) = parser_options_inner(s, page, s.undefined(), sink, false, ParseMode::Unsafe, Some(initial_run_scripts))?;
     if vetted {
         return Ok((match input { HtmlInput::Trusted(html) | HtmlInput::String(html) => html }, options));
