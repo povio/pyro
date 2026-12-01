@@ -60,6 +60,8 @@ const CONTEXT_2D: &str = "__lpCanvas2d";
 const BITMAP_RENDERER: &str = "__lpCanvasBitmapRenderer";
 /// The painted surface updater of a `<canvas>`'s bitmaprenderer context (hidden on the canvas wrapper).
 const BITMAP_RENDERER_SURFACE: &str = "__lpCanvasBitmapRendererSurface";
+const CONTEXT_WEBGL: &str = "__lpCanvasWebGL";
+const CONTEXT_WEBGL_KIND: &str = "__lpCanvasWebGLKind";
 /// The OffscreenCanvas of an offscreen context (hidden on its wrapper).
 const OFFSCREEN: &str = "__lpOffscreen";
 
@@ -919,7 +921,7 @@ pub fn get_context<'s>(
     if kind == "bitmaprenderer" {
         let element = node_value(s, page, Some(canvas))?;
         let element = element.as_object().ok_or(JsError::ContextDestroyed)?;
-        if s.get_hidden(element, CONTEXT_2D)?.is_some() {
+        if s.get_hidden(element, CONTEXT_2D)?.is_some() || s.get_hidden(element, CONTEXT_WEBGL)?.is_some() {
             return Ok(s.null());
         }
         if let Some(existing) = s.get_hidden(element, BITMAP_RENDERER)? {
@@ -954,6 +956,27 @@ pub fn get_context<'s>(
         crate::target::pin_wrapper_with_properties(s, element);
         return Ok(context);
     }
+    if kind == "webgl" || kind == "experimental-webgl" || kind == "webgl2" {
+        let is_v2 = kind == "webgl2";
+        let norm = if is_v2 { "webgl2" } else { "webgl" };
+        let element = node_value(s, page, Some(canvas))?;
+        let element = element.as_object().ok_or(JsError::ContextDestroyed)?;
+        if s.get_hidden(element, CONTEXT_2D)?.is_some() || s.get_hidden(element, BITMAP_RENDERER)?.is_some() {
+            return Ok(s.null());
+        }
+        if let Some(existing) = s.get_hidden(element, CONTEXT_WEBGL)? {
+            let prev_kind = s.get_hidden(element, CONTEXT_WEBGL_KIND)?.and_then(|v| v.to_string().ok());
+            if prev_kind.as_deref() == Some(norm) {
+                return Ok(existing);
+            }
+            return Ok(s.null());
+        }
+        let ctx = crate::webxr::webgl_context(s, page, element.value(), is_v2, settings)?;
+        s.set_hidden(element, CONTEXT_WEBGL, ctx)?;
+        s.set_hidden(element, CONTEXT_WEBGL_KIND, s.string(norm))?;
+        crate::target::pin_wrapper_with_properties(s, element);
+        return Ok(ctx);
+    }
     if kind != "2d" {
         return Ok(s.null());
     }
@@ -966,7 +989,7 @@ pub fn get_context<'s>(
     if let Some(existing) = s.get_hidden(element, CONTEXT_2D)? {
         return Ok(existing);
     }
-    if s.get_hidden(element, BITMAP_RENDERER)?.is_some() {
+    if s.get_hidden(element, BITMAP_RENDERER)?.is_some() || s.get_hidden(element, CONTEXT_WEBGL)?.is_some() {
         return Ok(s.null());
     }
     let (w, h) = canvas_size(page, canvas);
