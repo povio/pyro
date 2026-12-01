@@ -169,7 +169,15 @@
     }
     if (live.collapsed) return null;
     if (!live.startContainer) {
-      // OpaqueRange (input / textarea value range): geometry comes directly from getClientRects().
+      // OpaqueRange (input / textarea value range): geometry comes directly from getClientRects(),
+      // gated on the control's tree root (document or an allowed shadow root).
+      const root = natives.opaqueRangeRoot(live);
+      if (root === null) return null;
+      if (root !== document) {
+        let shown = false;
+        for (const shadow of allowed) if (shadow === root) shown = true;
+        if (!shown) return null;
+      }
       return live;
     }
     const root = live.startContainer.getRootNode();

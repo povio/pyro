@@ -4738,16 +4738,34 @@ fn dispatch_mouse_inner(
                 let focus_target = {
                     let layout = page.layout();
                     let dom = page.dom.borrow();
-                    let mut cur = Some(target);
                     let mut found = None;
-                    while let Some(c) = cur {
-                        // A host that delegates focus takes it for a press
-                        // anywhere in it (its delegate, see focus()).
-                        if node_focusable(&layout, &dom, c) || dom.is_delegates_focus_host(c) {
-                            found = Some(c);
-                            break;
+                    // When the hit target is inside an editing host (`contenteditable`), prefer a
+                    // focusable ancestor in its own tree up to and including that editing host
+                    // rather than jumping across a slot into a focusable shadow-DOM wrapper.
+                    if let Some(host) = crate::editing::editing_host(&dom, target) {
+                        let mut cur = Some(target);
+                        while let Some(c) = cur {
+                            if node_focusable(&layout, &dom, c) || dom.is_delegates_focus_host(c) {
+                                found = Some(c);
+                                break;
+                            }
+                            if c == host {
+                                break;
+                            }
+                            cur = dom.parent_element(c).ok().flatten();
                         }
-                        cur = flat_parent_element(&dom, c);
+                    }
+                    if found.is_none() {
+                        let mut cur = Some(target);
+                        while let Some(c) = cur {
+                            // A host that delegates focus takes it for a press
+                            // anywhere in it (its delegate, see focus()).
+                            if node_focusable(&layout, &dom, c) || dom.is_delegates_focus_host(c) {
+                                found = Some(c);
+                                break;
+                            }
+                            cur = flat_parent_element(&dom, c);
+                        }
                     }
                     found
                 };
@@ -4815,6 +4833,22 @@ fn dispatch_mouse_inner(
             page.text_drag.set(None);
             if place_caret && source.is_none() {
                 text_select_press(page, target, m);
+                // `text_select_press` skips editable content so plain clicks keep `caret_on_press`,
+                // but dragging inside a `contenteditable` host still extends a selection from the
+                // press point (WPT shadow-dom/focus/click-focus-slot-ancestor.html).
+                if page.text_drag.get().is_none() {
+                    if let Some(anchor) = crate::editing::caret_at_point(page, target, m.x, m.y) {
+                        let (parent, index) = {
+                            let dom = page.dom.borrow();
+                            let parent = dom.parent_element(anchor.0).ok().flatten();
+                            let index = parent
+                                .and_then(|p| dom.children(p).ok().and_then(|mut c| c.position(|n| n == anchor.0)))
+                                .unwrap_or(0) as u32;
+                            (parent, index)
+                        };
+                        page.text_drag.set(Some(TextDrag { anchor, parent, index, started: false }));
+                    }
+                }
             }
             // A double press selects a word, a triple one a line or block.
             if place_caret && source.is_none() && m.click_count >= 2 && !page.is_disposed() {

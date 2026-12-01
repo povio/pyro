@@ -475,6 +475,26 @@ fn plan(page: &PageDom, v: &Violation, targets: &ReportTargets) -> Vec<Planned> 
         return vec![(endpoint, Delivery::ReportingApi, serialize_reporting_api(v, &user_agent))];
     }
     let Some(base) = Url::parse(&v.url).ok() else { return Vec::new() };
+    // A `blob:` URL (e.g. a blob: dedicated worker inheriting its creator's CSP) is cannot-be-a-base,
+    // so relative `report-uri` values must resolve against the embedded creator origin URL (or
+    // document base URL) rather than failing `Url::join`.
+    let base = if base.cannot_be_a_base() {
+        (base.scheme() == "blob")
+            .then(|| Url::parse(base.path()).ok())
+            .flatten()
+            .filter(|u| !u.cannot_be_a_base())
+            .or_else(|| {
+                page.dom
+                    .borrow()
+                    .document_base_url(page.document())
+                    .ok()
+                    .and_then(|u| Url::parse(u).ok())
+                    .filter(|u| !u.cannot_be_a_base())
+            })
+            .unwrap_or(base)
+    } else {
+        base
+    };
     let mut planned = Vec::new();
     for uri in &targets.uris {
         let Ok(endpoint) = base.join(uri) else { continue };
