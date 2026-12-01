@@ -1381,14 +1381,19 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
 
         // pyro: HTML-in-Canvas: a child of a canvas with content=drawable is laid out but not
         // painted in place (only `drawElementImage` paints it, as the root of the paint:
-        // `paint_element_subtree`). Other elements are unaffected.
+        // `paint_element_subtree`). Similarly, a nested `[drawable]` descendant is skipped when
+        // painting an ancestor drawable element; it is only painted when drawn itself.
         if self.top_layer_root.get() != Some(node_id)
-            && node
-            .layout_parent
-            .get()
-            .and_then(|parent| self.dom.as_ref().tree().get(parent))
-            .and_then(|parent| parent.element_data())
-            .is_some_and(|parent| parent.is_drawable_canvas())
+            && (node
+                .layout_parent
+                .get()
+                .and_then(|parent| self.dom.as_ref().tree().get(parent))
+                .and_then(|parent| parent.element_data())
+                .is_some_and(|parent| parent.is_drawable_canvas())
+                || (self.privacy.is_some()
+                    && node
+                        .element_data()
+                        .is_some_and(|el| el.attr(blitz_dom::LocalName::from("drawable")).is_some())))
         {
             return;
         }

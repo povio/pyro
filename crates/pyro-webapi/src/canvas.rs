@@ -2302,6 +2302,7 @@ fn draw_element_image<'s>(s: &Scope<'s>, c: &ContextData, a: Args<'s>) -> JsResu
             height: image.height,
             pixels: image.pixels.as_ref().map(|(w, h, data)| (*w, *h, (**data).clone())),
             taints: image.taints,
+            blend_mode: image.blend_mode.clone(),
         }
     });
     let element = match snapshot {
@@ -2343,10 +2344,14 @@ fn draw_element_image<'s>(s: &Scope<'s>, c: &ContextData, a: Args<'s>) -> JsResu
     };
     let Some(v) = v else { return Ok(s.undefined()) };
     let (w, h) = (image.width, image.height);
+    let (gx, gy) = match (v.len(), canvas) {
+        (2 | 6, Some(canvas)) => crate::html_in_canvas::canvas_grid_scale(&c.page, canvas),
+        _ => (1.0, 1.0),
+    };
     let (src, dst) = match v.len() {
-        2 => (Rect::new(0.0, 0.0, w, h), Rect::new(v[0], v[1], v[0] + w, v[1] + h)),
+        2 => (Rect::new(0.0, 0.0, w, h), Rect::new(v[0], v[1], v[0] + w * gx, v[1] + h * gy)),
         4 => (Rect::new(0.0, 0.0, w, h), Rect::new(v[0], v[1], v[0] + v[2], v[1] + v[3])),
-        6 => (Rect::new(v[0], v[1], v[0] + v[2], v[1] + v[3]), Rect::new(v[4], v[5], v[4] + v[2].abs(), v[5] + v[3].abs())),
+        6 => (Rect::new(v[0], v[1], v[0] + v[2], v[1] + v[3]), Rect::new(v[4], v[5], v[4] + v[2].abs() * gx, v[5] + v[3].abs() * gy)),
         _ => (Rect::new(v[0], v[1], v[0] + v[2], v[1] + v[3]), Rect::new(v[4], v[5], v[4] + v[6], v[5] + v[7])),
     };
     // A negative width or height moves the rectangle's origin instead of mirroring the element
@@ -2369,7 +2374,13 @@ fn draw_element_image<'s>(s: &Scope<'s>, c: &ContextData, a: Args<'s>) -> JsResu
         if let Some(bitmap) = bitmap {
             let (px, py) = (f64::from(pw) / w.max(1.0), f64::from(ph) / h.max(1.0));
             let src = Rect::new(src.x0 * px, src.y0 * py, src.x1 * px, src.y1 * py);
-            c.surface.borrow_mut().draw_image(&bitmap, src, dst, &state.draw_state());
+            let mut draw_state = state.draw_state();
+            if draw_state.composite == Composite::SourceOver {
+                if let Some(blend) = image.blend_mode.as_deref().and_then(Composite::from_name) {
+                    draw_state.composite = blend;
+                }
+            }
+            c.surface.borrow_mut().draw_image(&bitmap, src, dst, &draw_state);
         }
     }
     let scale = |to: f64, from: f64| if from != 0.0 { to / from } else { 1.0 };
@@ -3660,6 +3671,7 @@ pub(crate) enum CanvasObject {
         height: f64,
         pixels: Option<(u32, u32, Arc<Vec<u8>>)>,
         taints: bool,
+        blend_mode: Option<String>,
         owner: (usize, NodeId),
         element: NodeId,
     },
@@ -3686,6 +3698,7 @@ pub(crate) fn canvas_object_of(s: &Scope<'_>, value: Value<'_>, transfer: bool) 
             height: image.height,
             pixels: image.pixels.clone(),
             taints: image.taints,
+            blend_mode: image.blend_mode.clone(),
             owner: image.owner,
             element: image.element,
         }));
@@ -3745,12 +3758,13 @@ pub(crate) fn make_canvas_object<'s>(s: &Scope<'s>, object: &CanvasObject) -> Js
             };
             MODULE.helper(s, &page, "offscreenOf", &[s.number(*width), s.number(*height), handle, s.string(lang), s.boolean(*rtl)])
         }
-        CanvasObject::ElementImage { width, height, pixels, taints, owner, element } => {
+        CanvasObject::ElementImage { width, height, pixels, taints, blend_mode, owner, element } => {
             let snapshot = crate::html_in_canvas::ElementSnapshot {
                 width: *width,
                 height: *height,
                 pixels: pixels.clone(),
                 taints: *taints,
+                blend_mode: blend_mode.clone(),
                 closed: Cell::new(false),
                 owner: *owner,
                 element: *element,

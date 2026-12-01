@@ -32857,7 +32857,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
      }
  
      #[inline]
-@@ -782,16 +3889,263 @@
+@@ -782,16 +3889,272 @@
          self.child_layout_style(self.node_from_id(child_node_id))
      }
  
@@ -32900,6 +32900,15 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
 +            // pyro: and a fieldset (HTML rendering §15.3.13), which its parent places beside
 +            // floats, not over them.
 +            || self.node_from_id(child_node_id).is_fieldset()
++            // pyro: HTML-in-Canvas: direct children of `<canvas content=drawable>` establish an
++            // independent formatting context so child margins do not collapse out of them.
++            || self
++                .node_from_id(child_node_id)
++                .layout_parent
++                .get()
++                .and_then(|parent| self.nodes.get(parent))
++                .and_then(|parent| parent.element_data())
++                .is_some_and(|parent| parent.is_drawable_canvas())
 +    }
 +
 +    fn block_child_min_top(&self, child_node_id: NodeId) -> Option<f32> {
@@ -33125,7 +33134,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
      }
  }
  
-@@ -806,6 +4160,28 @@
+@@ -806,6 +4169,28 @@
      where
          Self: 'a;
  
@@ -33154,7 +33163,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
      fn get_flexbox_container_style(&self, node_id: NodeId) -> Self::FlexboxContainerStyle<'_> {
          self.get_core_container_style(node_id)
      }
-@@ -844,6 +4220,102 @@
+@@ -844,6 +4229,102 @@
              element.detailed_layout_info = DetailedLayoutInfo::Grid(Box::new(detailed_grid_info));
          }
      }
@@ -33257,7 +33266,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
  }
  
  impl RoundTree for LayoutPassState<'_> {
-@@ -852,7 +4324,19 @@
+@@ -852,7 +4333,19 @@
      }
  
      fn set_final_layout(&mut self, node_id: NodeId, layout: &Layout) {
@@ -33278,7 +33287,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
      }
  
      fn is_out_of_flow(&self, node_id: NodeId) -> bool {
-@@ -868,6 +4352,30 @@
+@@ -868,6 +4361,30 @@
      fn get_hoisted_child_id(&self, node_id: NodeId, index: usize) -> NodeId {
          taffy_node_id(self.node_from_id(node_id).hoisted_children.borrow()[index])
      }
@@ -33309,7 +33318,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
  }
  
  pub(crate) struct TaffyDebugTree<'doc>(pub(crate) &'doc BaseDocument);
-@@ -972,3 +4480,247 @@
+@@ -972,3 +4489,247 @@
          })
      }
  }
