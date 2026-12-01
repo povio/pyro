@@ -2133,6 +2133,8 @@
       }
       const values = animatedValues(effect);
       const style = inlineStyle(target);
+      const beforeAttr = target.getAttribute('style');
+      let wrote = false;
       if (values.size === 0) {
         const seen = new Set();
         for (const f of effect.frames) {
@@ -2140,6 +2142,7 @@
             if (seen.has(prop)) continue;
             seen.add(prop);
             apply(setProperty, style, [prop, underlying(target, prop)]);
+            wrote = true;
           }
         }
       }
@@ -2148,6 +2151,10 @@
         // `translate()`, `rotate3d()`, `scale3d()`), not the keyframes' numbers.
         const sampled = prop === 'transform' ? native.computedList(target, prop) : null;
         apply(setProperty, style, [prop, sampled !== null && sampled !== 'none' ? sampled : value]);
+        wrote = true;
+      }
+      if (wrote && beforeAttr !== null && target.getAttribute('style') === beforeAttr) {
+        target.setAttribute('style', beforeAttr);
       }
     }
   }
