@@ -1611,6 +1611,23 @@ impl<'a> Writer<'a> {
                 self.write_attr(&attr.name, &format!("pyro-unoriented:{}", attr.value), None);
                 continue;
             }
+            if is_svg && attr.name.ns == ns!() && local == "requiredExtensions" {
+                // pyro: SVG 2 § 5.8.2: usvg drops any element with `requiredExtensions`. Strip it
+                // when every listed extension URI is supported (XHTML, MathML, SVG).
+                let mut tokens = attr.value.split_ascii_whitespace().peekable();
+                if tokens.peek().is_some()
+                    && tokens.all(|u| {
+                        matches!(
+                            u,
+                            "http://www.w3.org/1999/xhtml"
+                                | "http://www.w3.org/1998/Math/MathML"
+                                | "http://www.w3.org/2000/svg"
+                        )
+                    })
+                {
+                    continue;
+                }
+            }
             if attr.name.ns == ns!() && local == "style" && is_svg {
                 style_attr = data.inline_declarations();
                 continue;
