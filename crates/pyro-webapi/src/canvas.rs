@@ -2300,6 +2300,8 @@ fn draw_element_image<'s>(s: &Scope<'s>, c: &ContextData, a: Args<'s>) -> JsResu
         crate::html_in_canvas::ElementImage {
             width: image.width,
             height: image.height,
+            offset_x: image.offset_x,
+            offset_y: image.offset_y,
             pixels: image.pixels.as_ref().map(|(w, h, data)| (*w, *h, (**data).clone())),
             taints: image.taints,
             blend_mode: image.blend_mode.clone(),
@@ -2372,8 +2374,12 @@ fn draw_element_image<'s>(s: &Scope<'s>, c: &ContextData, a: Args<'s>) -> JsResu
             .and_then(Bitmap::new)
             .and_then(|bitmap| convert_bitmap(bitmap, Space::Srgb, c.space));
         if let Some(bitmap) = bitmap {
-            let (px, py) = (f64::from(pw) / w.max(1.0), f64::from(ph) / h.max(1.0));
-            let src = Rect::new(src.x0 * px, src.y0 * py, src.x1 * px, src.y1 * py);
+            let src = Rect::new(
+                src.x0 - image.offset_x,
+                src.y0 - image.offset_y,
+                src.x1 - image.offset_x,
+                src.y1 - image.offset_y,
+            );
             let mut draw_state = state.draw_state();
             if draw_state.composite == Composite::SourceOver {
                 if let Some(blend) = image.blend_mode.as_deref().and_then(Composite::from_name) {
@@ -3669,6 +3675,8 @@ pub(crate) enum CanvasObject {
     ElementImage {
         width: f64,
         height: f64,
+        offset_x: f64,
+        offset_y: f64,
         pixels: Option<(u32, u32, Arc<Vec<u8>>)>,
         taints: bool,
         blend_mode: Option<String>,
@@ -3696,6 +3704,8 @@ pub(crate) fn canvas_object_of(s: &Scope<'_>, value: Value<'_>, transfer: bool) 
         return Ok(Some(CanvasObject::ElementImage {
             width: image.width,
             height: image.height,
+            offset_x: image.offset_x,
+            offset_y: image.offset_y,
             pixels: image.pixels.clone(),
             taints: image.taints,
             blend_mode: image.blend_mode.clone(),
@@ -3758,10 +3768,12 @@ pub(crate) fn make_canvas_object<'s>(s: &Scope<'s>, object: &CanvasObject) -> Js
             };
             MODULE.helper(s, &page, "offscreenOf", &[s.number(*width), s.number(*height), handle, s.string(lang), s.boolean(*rtl)])
         }
-        CanvasObject::ElementImage { width, height, pixels, taints, blend_mode, owner, element } => {
+        CanvasObject::ElementImage { width, height, offset_x, offset_y, pixels, taints, blend_mode, owner, element } => {
             let snapshot = crate::html_in_canvas::ElementSnapshot {
                 width: *width,
                 height: *height,
+                offset_x: *offset_x,
+                offset_y: *offset_y,
                 pixels: pixels.clone(),
                 taints: *taints,
                 blend_mode: blend_mode.clone(),

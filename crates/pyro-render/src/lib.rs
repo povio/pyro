@@ -3633,28 +3633,60 @@ impl Renderer {
         write_pdf(paint, &mut self.pdf_cache)
     }
 
+    /// pyro: HTML-in-Canvas: pushes updated `<canvas>` bitmaps into `page`'s live mirror so a
+    /// synchronous `drawElementImage` of a nested canvas sees what was just drawn into it.
+    pub fn set_page_canvases(&mut self, page: u64, canvases: &[CanvasImage]) {
+        if let Some(m) = self.mirrors.get_mut(&page) {
+            m.set_canvases(canvases);
+        }
+    }
+
     /// pyro: HTML-in-Canvas `drawElementImage`: the element with render key `key` in page `page`'s
-    /// live document, painted alone (blitz-paint `paint_element_subtree`: its subtree only, its own
-    /// transform cancelled, its border box's top left at the origin) and rasterised on the CPU, as
-    /// straight-alpha RGBA at `scale` device pixels per CSS px, with whether it may hold content
-    /// a page must not read back (blitz-paint `subtree_may_taint`) and its border box in CSS px.
+    /// live document, painted alone (blitz-paint `paint_element_subtree`: its subtree only, its
+    /// layout position cancelled with its border box's top left at the origin and its own CSS
+    /// transform preserved) and rasterised on the CPU over its full ink bounds, as straight-alpha
+    /// RGBA at `scale` device pixels per CSS px, with whether it may hold content a page must not
+    /// read back (blitz-paint `subtree_may_taint`), its border box in CSS px, and the raster
+    /// origin offset in CSS px relative to the border box.
     /// Text is drawn as screenshots draw it (the same text threshold and glyph grid). `None` for an
     /// unknown page or element, or one without an area to paint.
-    pub fn paint_element(&mut self, page: u64, key: u64, scale: f64) -> Option<(RgbaImage, bool, (f64, f64))> {
+    pub fn paint_element(&mut self, page: u64, key: u64, scale: f64) -> Option<(RgbaImage, bool, (f64, f64), (f64, f64))> {
         let scale = scale.clamp(0.1, 16.0);
         let threshold = (!self.text_antialiasing).then_some(TEXT_ALIASING_THRESHOLD);
         let subpixel = self.subpixel_text_positioning;
         let m = self.mirrors.get_mut(&page)?;
         let id = m.node(key)?;
-        let (scene, size, taints) = anyrender_svg::with_text_threshold(threshold, || {
+        let (scene, size, ink, taints) = anyrender_svg::with_text_threshold(threshold, || {
             blitz_paint::with_glyph_grid(Affine::IDENTITY, subpixel, || blitz_paint::paint_element_subtree(&mut m.doc, id, scale))
         })?;
-        let (width, height) = (size.width.ceil() as u32, size.height.ceil() as u32);
-        if width == 0 || height == 0 || width > MAX_WIDTH || height > MAX_HEIGHT {
+        let border_w = size.width.ceil().max(0.0) as u32;
+        let border_h = size.height.ceil().max(0.0) as u32;
+        if border_w == 0 || border_h == 0 || border_w > MAX_WIDTH || border_h > MAX_HEIGHT {
             return None;
         }
+        let ink_x0 = ink.x0.floor();
+        let ink_y0 = ink.y0.floor();
+        let ink_w = (ink.x1.ceil() - ink_x0).max(0.0) as u32;
+        let ink_h = (ink.y1.ceil() - ink_y0).max(0.0) as u32;
+        let (ox, oy, width, height) = if ink_w > 0 && ink_h > 0 && ink_w <= MAX_WIDTH && ink_h <= MAX_HEIGHT {
+            (ink_x0, ink_y0, ink_w, ink_h)
+        } else {
+            (0.0, 0.0, border_w, border_h)
+        };
+        let scene = if ox != 0.0 || oy != 0.0 {
+            let mut shifted = Scene::new();
+            shifted.append_scene(scene, Affine::translate((-ox, -oy)));
+            shifted
+        } else {
+            scene
+        };
         let painted = Painted { scene, opaque: false, hash: 0, width, height, timings: Timings::default() };
-        Some((self.raster(painted, Backend::Cpu).0, taints, (size.width / scale, size.height / scale)))
+        Some((
+            self.raster(painted, Backend::Cpu).0,
+            taints,
+            (size.width / scale, size.height / scale),
+            (ox / scale, oy / scale),
+        ))
     }
 
     /// Stage 3.

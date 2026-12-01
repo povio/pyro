@@ -1212,16 +1212,38 @@ impl GeometrySource for BlitzGeometry {
     }
 
     fn element_image(&self, key: u64, scale: f64) -> Option<pyro_dom::geometry::ElementImage> {
-        let (image, taints, (width, height)) =
+        let (image, taints, (width, height), (offset_x, offset_y)) =
             RENDERER.with(|r| r.try_borrow_mut().ok()?.as_mut()?.paint_element(self.page, key, scale))?;
         Some(pyro_dom::geometry::ElementImage {
             width,
             height,
+            offset_x,
+            offset_y,
             pixel_width: image.width,
             pixel_height: image.height,
             rgba: image.data,
             taints,
         })
+    }
+
+    fn set_canvases(&self, canvases: &[(u64, u32, u32, std::sync::Arc<Vec<u8>>)]) {
+        let imgs: Vec<pyro_render::CanvasImage> = canvases
+            .iter()
+            .map(|(key, width, height, rgba)| pyro_render::CanvasImage {
+                key: *key,
+                width: *width,
+                height: *height,
+                rgba: rgba.clone(),
+                tainting: false,
+            })
+            .collect();
+        RENDERER.with(|r| {
+            if let Ok(mut r) = r.try_borrow_mut() {
+                if let Some(r) = r.as_mut() {
+                    r.set_page_canvases(self.page, &imgs);
+                }
+            }
+        });
     }
 
     fn geometry(&self) -> Option<ExternalGeometry> {
