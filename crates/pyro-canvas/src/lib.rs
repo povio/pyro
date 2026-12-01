@@ -956,9 +956,17 @@ impl Surface {
                 ),
                 None => composite::shadow(source.data_as_u8_slice(), usize::from(w), usize::from(h), &shadow),
             };
-            composite::apply(pixmap.data_as_u8_slice_mut(), &shadow, composite_alpha, op, mask.as_deref());
+            composite::apply_with_shadow(
+                pixmap.data_as_u8_slice_mut(),
+                &shadow,
+                source.data_as_u8_slice(),
+                composite_alpha,
+                op,
+                mask.as_deref(),
+            );
+        } else {
+            composite::apply(pixmap.data_as_u8_slice_mut(), source.data_as_u8_slice(), composite_alpha, op, mask.as_deref());
         }
-        composite::apply(pixmap.data_as_u8_slice_mut(), source.data_as_u8_slice(), composite_alpha, op, mask.as_deref());
         self.force_opaque();
         self.changed();
     }
