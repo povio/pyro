@@ -776,9 +776,16 @@ fn scroll_of(doc: &BaseDocument, source: Option<NodeId>, vertical: bool) -> Opti
                 Some((elements, _)) => elements.get(&id).copied().unwrap_or((0.0, 0.0)),
                 None => own,
             };
-            // pyro: a horizontal origin at the right edge (`direction: rtl`, `vertical-rl`) scrolls to
-            // negative offsets: progress counts from that origin (as the viewport's, below).
-            let offset = if vertical { page.1 } else if origin_at_right(doc, Some(n)) { -page.0 } else { page.0 };
+            // pyro: a scroll origin at the right edge (`direction: rtl`, `vertical-rl`) or bottom
+            // edge (`sideways-lr` inline axis) scrolls to negative offsets: progress counts from
+            // that origin (as the viewport's, below).
+            let offset = if vertical {
+                if n.final_layout().scrollable_overflow_rect.is_reversed().y { -page.1 } else { page.1 }
+            } else if origin_at_right(doc, Some(n)) {
+                -page.0
+            } else {
+                page.0
+            };
             let (client, size) = if vertical {
                 (n.client_height() as f64, n.scroll_height() as f64)
             } else {

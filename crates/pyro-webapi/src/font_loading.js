@@ -220,6 +220,25 @@
         return PromiseCtor.reject(new TypeError('Illegal invocation'));
       }
       if (this.#started || this.#status !== 'unloaded') return this.#loaded.promise;
+      if (inWindow && this.#css && this.#sources) {
+        let sawUrl = false, allErrored = true;
+        for (const [kind, url, crossorigin, integrity] of this.#sources) {
+          if (kind !== 'url') continue;
+          sawUrl = true;
+          const st = urlState(url, crossorigin, integrity);
+          if (st === 'loaded') {
+            this.#started = true;
+            this.#succeed();
+            return this.#loaded.promise;
+          }
+          if (st !== 'error') allErrored = false;
+        }
+        if (sawUrl && allErrored) {
+          this.#started = true;
+          this.#fail(networkError());
+          return this.#loaded.promise;
+        }
+      }
       this.#started = true;
       this.#status = 'loading';
       for (const set of setsOf(this)) setLoading(set, this);

@@ -175,6 +175,9 @@ pub struct PageDom {
     /// URLs of the classic scripts this document fetched CORS-cross-origin (tainting "opaque"):
     /// their errors are muted (HTML "muted errors": "Script error.", no location, no error).
     muted_scripts: RefCell<FxHashSet<String>>,
+    /// Synthetic `https://opaque.invalid/pyro-sanitized/<id>` eval URLs mapped back to their real
+    /// script URLs so CSP / Trusted Types violation reports still report the real `sourceFile`.
+    sanitized_script_urls: RefCell<FxHashMap<String, String>>,
     /// URLs of the classic scripts this document fetched (muted or not): what a `Profiler` of it may show of a
     /// cross-origin script (`crate::profiler`).
     fetched_scripts: RefCell<FxHashSet<String>>,
@@ -1318,6 +1321,7 @@ impl PageDom {
             render_blocking: Default::default(),
             connected_iframes: RefCell::new(FxHashSet::default()),
             muted_scripts: RefCell::new(FxHashSet::default()),
+            sanitized_script_urls: RefCell::new(FxHashMap::default()),
             fetched_scripts: RefCell::new(FxHashSet::default()),
             js_profiling: Cell::new(false),
             revealed: Cell::new(false),
@@ -2182,6 +2186,24 @@ impl PageDom {
     /// whether a classic script's base URL for `import()` is sanitized.
     pub fn script_url_muted_exact(&self, url: &str) -> bool {
         self.muted_scripts.borrow().contains(url)
+    }
+
+    /// Registers a synthetic `https://opaque.invalid/pyro-sanitized/<n>` eval URL for a muted
+    /// cross-origin classic script so relative `import()` has a null base URL while CSP / Trusted
+    /// Types reports can still resolve the real `sourceFile`.
+    pub fn register_sanitized_script_url(&self, real_url: &str) -> String {
+        let mut map = self.sanitized_script_urls.borrow_mut();
+        let key = format!("https://opaque.invalid/pyro-sanitized/{}", map.len());
+        map.insert(key.clone(), real_url.to_owned());
+        drop(map);
+        self.set_script_errors_muted(&key, true);
+        key
+    }
+
+    /// Resolves a synthetic `https://opaque.invalid/pyro-sanitized/<n>` eval URL back to the real
+    /// script URL for CSP / Trusted Types violation reporting.
+    pub fn resolve_sanitized_script_url(&self, url: &str) -> Option<String> {
+        self.sanitized_script_urls.borrow().get(url).cloned()
     }
 
     /// The document's `Document-Policy: js-profiling` is in effect (JS Self-Profiling: a `Profiler` may be
