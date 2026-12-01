@@ -338,7 +338,8 @@ pub struct FragmentData {
 
 impl FragmentData {
     pub(crate) fn new(host: u32, shadow: Option<ShadowRootMode>, flags: u8) -> Self {
-        FragmentData { host, shadow, flags, reference_target: None, ids: None }
+        let ids = shadow.map(|_| Box::default());
+        FragmentData { host, shadow, flags, reference_target: None, ids }
     }
 }
 

@@ -194,6 +194,19 @@ impl InvokerTarget {
     }
 }
 
+/// Recording state of the DOM's change/render journal.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum JournalMode {
+    /// No consumer has queried `version()` yet: skip journal pushes during initial
+    /// parsing/construction, and auto-activate on the first `version()` call.
+    Lazy,
+    /// Actively recording `Change` entries into `Dom::journal`.
+    Active,
+    /// Explicitly disabled via `Dom::set_journal_enabled(false)` (e.g. headless/layout-free
+    /// pages with no render observer attached).
+    Disabled,
+}
+
 pub struct Dom {
     pub(crate) blob_hyperlinks: Option<Box<crate::blob_hyperlinks::BlobHyperlinks>>,
     /// Process-unique id (caches keyed by DOM identity and `version`).
@@ -201,6 +214,11 @@ pub struct Dom {
     slots: Vec<Slot>,
     /// One [`Walk`] per slot, kept in step with the node in it.
     walk: Vec<Walk>,
+    /// Lazily-built Euler-tour `(enter, exit)` + `subtree_mask` cache (`select_query::EulerWalk`).
+    pub(crate) euler_cache: std::cell::RefCell<Option<crate::select_query::EulerWalk>>,
+    /// True once any tree scope has lazily materialized its [`SemanticIndex`].
+    /// False by default so non-semantic pages pay a single bool check on mutations.
+    pub(crate) has_semantic_index: std::cell::Cell<bool>,
     free: Vec<u32>,
     /// The generation a new slot starts at: above that of every slot the
     /// store gave back (`release_free_tail`), so a `NodeId` of a node that
@@ -290,12 +308,16 @@ pub struct Dom {
     /// renderer samples them into the frame's document (`data-pyro-key` elements).
     pub frame_animations: rustc_hash::FxHashMap<String, std::sync::Arc<crate::animation::AnimationFrame>>,
     /// Versions at or below this have no complete journal.
-    journal_floor: u64,
+    journal_floor: std::cell::Cell<u64>,
+    /// Lazy/Active/Disabled state of the change journal.
+    journal_mode: std::cell::Cell<JournalMode>,
     /// Old values of attributes selectors read, from their first change
     /// since the style cascade last read styles (Stylo's invalidation
     /// snapshots). `None` until a cascade asks for them, so a page that
     /// never reads styles pays nothing.
     style_snapshots: std::cell::RefCell<Option<StyleSnapshots>>,
+    /// Fast guard avoiding `RefCell::borrow_mut()` in `note_style_attr` when `style_snapshots` is `None`.
+    has_style_snapshots: std::cell::Cell<bool>,
     /// Custom element names whose definitions disable shadow roots.
     shadow_disabled: Vec<(Option<NodeId>, RegistryAssociation, LocalName, LocalName)>,
     scoped_registry_docs: rustc_hash::FxHashMap<u64, Vec<(u64, NodeId)>>,
@@ -421,6 +443,8 @@ impl Dom {
             uid: NEXT_UID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             slots: Vec::new(),
             walk: Vec::new(),
+            euler_cache: std::cell::RefCell::new(None),
+            has_semantic_index: std::cell::Cell::new(false),
             free: Vec::new(),
             version: 0,
             tree_version: 0,
@@ -448,8 +472,10 @@ impl Dom {
             sheet_policies: Default::default(),
             sheet_tainted: Default::default(),
             frame_animations: Default::default(),
-            journal_floor: 0,
+            journal_floor: std::cell::Cell::new(0),
+            journal_mode: std::cell::Cell::new(JournalMode::Lazy),
             style_snapshots: Default::default(),
+            has_style_snapshots: std::cell::Cell::new(false),
             shadow_disabled: Vec::new(),
             scoped_registry_docs: Default::default(),
             registry_associations: Default::default(),
@@ -528,6 +554,10 @@ impl Dom {
             );
         }
         w
+    }
+    #[inline(always)]
+    pub(crate) fn walk_slice(&self) -> &[Walk] {
+        &self.walk
     }
     /// Recomputes element `idx`'s [`summary`] after its classes changed.
     pub(crate) fn resummarize(&mut self, idx: u32) {
@@ -683,9 +713,46 @@ impl Dom {
             self.note(Change::Attr(i, 0, false));
         }
     }
+    #[inline]
     pub fn version(&self) -> u64 {
+        if self.journal_mode.get() == JournalMode::Lazy {
+            self.journal_mode.set(JournalMode::Active);
+            self.journal_floor.set(self.version);
+        }
         self.version
     }
+
+    /// Enables or disables recording into the DOM change/render journal.
+    ///
+    /// When disabled (e.g. on pages with no layout or render mirror attached),
+    /// mutations still bump `version` / `tree_version` but skip allocating or
+    /// pushing `Change` entries; `changes_since` / `render_delta` safely return
+    /// `None` until re-enabled.
+    pub fn set_journal_enabled(&mut self, enabled: bool) {
+        if enabled {
+            if self.journal_mode.get() != JournalMode::Active {
+                self.journal_mode.set(JournalMode::Active);
+                self.journal_floor.set(self.version);
+            }
+        } else {
+            self.journal_mode.set(JournalMode::Disabled);
+            self.journal.clear();
+            self.journal_floor.set(self.version);
+        }
+    }
+
+    /// Whether the DOM change/render journal is currently recording mutations.
+    #[inline]
+    pub fn journal_enabled(&self) -> bool {
+        self.journal_mode.get() == JournalMode::Active
+    }
+
+    /// Number of entries currently buffered in the change journal.
+    #[inline]
+    pub fn journal_len(&self) -> usize {
+        self.journal.len()
+    }
+
     /// See the `hook_epoch` field: changes whenever a queue the
     /// post-callback hook drains may have work (conservative; never misses
     /// one). Work that follows any mutation follows `version` instead.
@@ -701,11 +768,16 @@ impl Dom {
         self.uid
     }
     #[track_caller]
+    #[inline]
     pub(crate) fn bump(&mut self) {
         self.version = self.version.wrapping_add(1);
-        // Unknown until a precise `note` refines it: an un-annotated bump
-        // (forms, parser, script state) makes consumers invalidate fully.
-        self.push_change(Change::Unknown(std::panic::Location::caller()));
+        if self.journal_mode.get() == JournalMode::Active {
+            // Unknown until a precise `note` refines it: an un-annotated bump
+            // (forms, parser, script state) makes consumers invalidate fully.
+            self.push_change(Change::Unknown(std::panic::Location::caller()));
+        } else {
+            self.journal_floor.set(self.version);
+        }
     }
     /// Bumped only by node insertion/removal, attribute changes and
     /// character-data changes (not by form-control state, focus or hover),
@@ -732,6 +804,9 @@ impl Dom {
     /// style read costs a lookup.
     #[inline]
     pub(crate) fn note_style_attr(&self, i: u32, name: &QualName, old: Option<&str>) {
+        if !self.has_style_snapshots.get() {
+            return;
+        }
         let mut all = self.style_snapshots.borrow_mut();
         let Some(state) = all.as_mut() else { return };
         let local = &name.local;
@@ -760,7 +835,7 @@ impl Dom {
             // Entries share a version within one bump: cut at a version
             // boundary so a version is either fully covered or not at all.
             let cut_version = self.journal[drop - 1].0;
-            self.journal_floor = cut_version;
+            self.journal_floor.set(cut_version);
             if cut_version == self.version {
                 // One bump filled the journal: it cannot cover its version.
                 self.journal.clear();
@@ -829,19 +904,25 @@ impl Dom {
 
     /// Refines what the latest `version` bump changed (replacing its
     /// `Unknown` entry).
+    #[inline]
     pub(crate) fn note(&mut self, change: Change) {
         // Before the journal: an overflow may have cleared it.
         self.note_style_text(change);
-        match self.journal.last_mut() {
-            Some((v, c)) if *v == self.version => *c = change,
-            _ => {}
+        if self.journal_mode.get() == JournalMode::Active {
+            match self.journal.last_mut() {
+                Some((v, c)) if *v == self.version => *c = change,
+                _ => {}
+            }
         }
     }
 
     /// Adds another change to the latest `version` bump (after `note`).
+    #[inline]
     fn note_more(&mut self, change: Change) {
         self.note_style_text(change);
-        if self.journal.last().is_some_and(|(v, _)| *v == self.version) {
+        if self.journal_mode.get() == JournalMode::Active
+            && self.journal.last().is_some_and(|(v, _)| *v == self.version)
+        {
             self.push_change(change);
         }
     }
@@ -849,7 +930,7 @@ impl Dom {
     /// The changes made after `version`, in order, or None when the journal
     /// no longer covers it (overflow): the caller must invalidate fully.
     pub fn changes_since(&self, version: u64) -> Option<impl Iterator<Item = Change> + '_> {
-        if version < self.journal_floor || version > self.version {
+        if version < self.journal_floor.get() || version > self.version {
             return None;
         }
         let start = self.journal.partition_point(|(v, _)| *v <= version);
@@ -1006,9 +1087,12 @@ impl Dom {
     }
 
     /// Parser allocation: no collection candidate (node is linked at once).
+    #[inline]
     pub(crate) fn alloc_raw(&mut self, kind: NodeKind, owner_doc: u32) -> u32 {
         let i = self.alloc(kind, owner_doc);
-        self.capture_hyperlink_blob(i);
+        if self.blob_hyperlinks.is_some() {
+            self.capture_hyperlink_blob(i);
+        }
         i
     }
     pub(crate) fn link_raw(&mut self, node: u32, parent: u32, before: u32) {
@@ -1830,7 +1914,11 @@ impl Dom {
         if self.doc_data(doc).has_global_registry { RegistryAssociation::Default } else { RegistryAssociation::Null }
     }
 
+    #[inline]
     pub(crate) fn registry_idx(&self, node: u32) -> RegistryAssociation {
+        if self.registry_associations.is_empty() {
+            return self.implicit_registry(node);
+        }
         self.registry_associations.get(&node).copied().unwrap_or_else(|| self.implicit_registry(node))
     }
 
@@ -1947,7 +2035,9 @@ impl Dom {
         }
         self.selectedcontent_seen |= name.ns == ns!(html) && &*name.local == "selectedcontent";
         let idx = self.alloc_raw(NodeKind::Element(Box::new(ElementData::new(name))), owner);
-        self.set_registry_idx(idx, self.registry_idx(owner));
+        if !self.registry_associations.is_empty() {
+            self.set_registry_idx(idx, self.registry_idx(owner));
+        }
         if is_template {
             let inert = self.inert_doc_for(owner);
             let frag = self.alloc(NodeKind::Fragment(FragmentData::new(idx, None, 0)), inert);
@@ -3300,7 +3390,9 @@ impl Dom {
         let prev = if child == NIL { self.n(parent).last_child } else { self.n(child).prev };
         let doc = self.n(parent).owner_doc;
         for &k in nodes {
-            self.adopt_idx(k, doc);
+            if self.n(k).owner_doc != doc {
+                self.adopt_idx(k, doc);
+            }
             self.link(k, parent, child);
         }
         let connected = self.is_connected_idx(parent);
@@ -4166,7 +4258,7 @@ impl Dom {
                 self.svg_strings.remove(&(i, kind));
             }
         }
-        let tracked_input = plain && self.value_ranges.contains_key(&i)
+        let tracked_input = plain && !self.value_ranges.is_empty() && self.value_ranges.contains_key(&i)
             && self.html_local(i) == Some(&local_name!("input"));
         let old_range_type = (tracked_input && name.local == local_name!("type")).then(|| self.input_type_idx(i));
         let type_change = (plain && name.local == local_name!("type") && self.html_local(i) == Some(&local_name!("input")))
@@ -4174,6 +4266,7 @@ impl Dom {
         let old_range_value = (tracked_input && name.local == local_name!("value"))
             .then(|| self.value(self.id_of(i)).ok()).flatten();
         let track_href = self.blob_hyperlinks.is_some() && name.local == local_name!("href") && (plain || name.ns == ns!(xlink));
+        let semantic_snap = if plain { self.semantic_before_attr(i, &name.local) } else { None };
         let el = self.n_mut(i).element_mut().expect("element");
         let old_id = (plain && name.local == local_name!("id")).then(|| el.id_atom().cloned());
         let old_for = (plain && name.local == local_name!("for") && el.is_html() && el.name.local == local_name!("label"))
@@ -4234,6 +4327,9 @@ impl Dom {
         }
         if let Some(old) = old_for {
             self.label_for_attr_changed(i, old);
+        }
+        if let Some(snap) = semantic_snap {
+            self.semantic_after_attr(i, snap);
         }
         if base && self.n(i).in_document_tree() {
             let doc = self.n(i).owner_doc;
@@ -4321,30 +4417,50 @@ impl Dom {
     }
 
     pub(crate) fn change_attr(&mut self, i: u32, k: usize, value: &str) {
-        let el = self.n(i).element().unwrap();
-        let name = el.attrs[k].name.clone();
-        let old = self.edit_attrs(i, &name, |el| el.replace_attr_value(k, value.into()));
-        if *old != *value {
+        let unchanged = self.svg_strings.is_empty()
+            && self.invoker_targets.is_empty()
+            && self.svg_points.is_empty()
+            && self.svg_numbers.is_empty()
+            && self.svg_lengths.is_empty()
+            && self.svg_transforms.is_empty()
+            && {
+                let el = self.n(i).element().unwrap();
+                *el.attrs[k].value == *value
+            };
+        if unchanged {
+            // Same value: avoid allocating a new `Box<str>` or running `edit_attrs`,
+            // while still preserving CSP style checks, `tree_version`, mutation records,
+            // custom element reactions, named items, and resource hooks.
+            let name = self.n(i).element().unwrap().attrs[k].name.clone();
             if name.ns == ns!() && name.local == local_name!("style") {
-                let el = self.n_mut(i).element_mut().unwrap();
-                el.semantic_style = None;
-                el.checked_style_backing = false;
+                self.note_inline_style(i);
             }
-            self.note_style_attr(i, &name, Some(&old));
+            self.tree_version = self.tree_version.wrapping_add(1);
+            self.queue_attribute(i, &name, Some(value));
+            self.attribute_changed(i, &name, Some(value), Some(value));
+            if self.internals.faces != 0 {
+                self.faces_after_attr(&name);
+            }
+            self.announce_named_attr(i, &name);
+            if drives_element_behaviour(&name) {
+                self.resources_after_attr(i, &name.local, false);
+            }
+            return;
         }
+        let name = self.n(i).element().unwrap().attrs[k].name.clone();
+        let old = self.edit_attrs(i, &name, |el| el.replace_attr_value(k, value.into()));
+        if name.ns == ns!() && name.local == local_name!("style") {
+            let el = self.n_mut(i).element_mut().unwrap();
+            el.semantic_style = None;
+            el.checked_style_backing = false;
+        }
+        self.note_style_attr(i, &name, Some(&old));
         // pyro: CSP checks every write of a `style` attribute (Chrome: also an unchanged value).
         if name.ns == ns!() && name.local == local_name!("style") {
             self.note_inline_style(i);
         }
-        if *old == *value {
-            // Same value: still an attribute mutation (records, XPath
-            // iterators), but nothing that styles or geometry depend on
-            // changed, so caches keyed by `version` stay valid.
-            self.tree_version = self.tree_version.wrapping_add(1);
-        } else {
-            self.bump_tree();
-            self.note(Change::attr(i, &name));
-        }
+        self.bump_tree();
+        self.note(Change::attr(i, &name));
         self.queue_attribute(i, &name, Some(&old));
         self.attribute_changed(i, &name, Some(&old), Some(value));
         if self.internals.faces != 0 {
@@ -4355,10 +4471,8 @@ impl Dom {
             return;
         }
         self.resources_after_attr(i, &name.local, false);
-        if *old != *value {
-            self.slots_after_attr_change(i, &name.local);
-            self.details_after_attr(i, &name, None);
-        }
+        self.slots_after_attr_change(i, &name.local);
+        self.details_after_attr(i, &name, None);
     }
     pub(crate) fn append_attr(&mut self, i: u32, name: QualName, value: &str) {
         self.note_style_attr(i, &name, None);
@@ -5142,9 +5256,10 @@ impl Dom {
         // The journal of the documents that ended: what reads it starts over
         // on a new document anyway.
         if self.journal.capacity() > keep * 2 {
-            self.journal_floor = self.version;
+            self.journal_floor.set(self.version);
             self.journal = Vec::new();
         }
+        self.euler_cache.borrow_mut().take();
     }
 
     fn free_slot(&mut self, i: u32, component_root: u32) {

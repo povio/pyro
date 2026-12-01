@@ -7,12 +7,455 @@
 //! context, selector caches and trait dispatch per element), and a query
 //! whose selector names an id walks only the subtree that can match.
 
-use markup5ever::{ns, LocalName};
+use markup5ever::{local_name, ns, LocalName};
 use selectors::attr::{AttrSelectorOperator, CaseSensitivity, ParsedCaseSensitivity};
 use selectors::parser::{Combinator, Component, SelectorImpl, SelectorList};
 
 use crate::dom::Dom;
-use crate::node::{Atom, DocumentKind, ElementData, Node, NodeKind, QuirksMode, NIL};
+use crate::error::DomResult;
+use crate::node::{Atom, DocumentKind, ElementData, Node, NodeId, NodeKind, QuirksMode, NIL};
+
+// ============================================================================
+// Euler-tour intervals `(enter, exit)` + 64-bit `subtree_mask` on `Walk`
+// ============================================================================
+
+/// 64-bit feature bits OR'd bottom-up into [`EulerEntry::subtree_mask`].
+///
+/// Any subtree whose `(entry.subtree_mask & required) == 0` is guaranteed to
+/// contain zero nodes with those features and can be skipped in O(1) via
+/// [`EulerWalk::skip_subtree`].
+pub mod subtree_bits {
+    /// Any element node.
+    pub const HAS_ELEMENT: u64 = 1 << 0;
+    /// A non-empty `Text` or `CData` node.
+    pub const HAS_TEXT: u64 = 1 << 1;
+    /// An element with an explicit `role` attribute.
+    pub const HAS_ROLE_ATTR: u64 = 1 << 2;
+    /// An element with a `data-testid` attribute.
+    pub const HAS_TESTID: u64 = 1 << 3;
+    /// An interactive element (`a`, `area`, `button`, `input`, `select`,
+    /// `textarea`, `summary`, `details`, `option`, or `tabindex` / `contenteditable`).
+    pub const HAS_INTERACTIVE: u64 = 1 << 4;
+    /// A `<label>` element or an element with `aria-label` / `aria-labelledby`.
+    pub const HAS_LABEL: u64 = 1 << 5;
+    /// An element with `aria-hidden="true"`.
+    pub const HAS_ARIA_HIDDEN: u64 = 1 << 6;
+    /// An element hosting an attached shadow root.
+    pub const HAS_SHADOW: u64 = 1 << 7;
+    /// An element with a non-empty `id` attribute.
+    pub const HAS_ID: u64 = 1 << 8;
+    /// An element with an `href` attribute.
+    pub const HAS_HREF: u64 = 1 << 9;
+    /// An element with a `placeholder` attribute.
+    pub const HAS_PLACEHOLDER: u64 = 1 << 10;
+    /// An element with an `alt` attribute.
+    pub const HAS_ALT: u64 = 1 << 11;
+    /// An element with a `title` attribute.
+    pub const HAS_TITLE: u64 = 1 << 12;
+    /// A form-control element (`input`, `select`, `textarea`, `button`, `fieldset`, `output`, `meter`, `progress`).
+    pub const HAS_FORM_CONTROL: u64 = 1 << 13;
+    /// A heading element (`h1`..`h6`).
+    pub const HAS_HEADING: u64 = 1 << 14;
+    /// An image element (`img`, `svg`).
+    pub const HAS_IMG: u64 = 1 << 15;
+    /// A table structure element (`table`, `tr`, `td`, `th`, `thead`, `tbody`, `tfoot`, `caption`).
+    pub const HAS_TABLE: u64 = 1 << 16;
+    /// A list element (`ul`, `ol`, `menu`, `li`).
+    pub const HAS_LIST: u64 = 1 << 17;
+    /// Any element carrying an `aria-*` attribute.
+    pub const HAS_ARIA_ATTR: u64 = 1 << 18;
+}
+
+/// Flow control returned by [`Dom::walk_filtered`] visitors.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum WalkControl {
+    /// Continue into this node's children.
+    Continue,
+    /// Skip this node's entire subtree in O(1) and jump to its next sibling / ancestor's next sibling.
+    SkipSubtree,
+    /// Stop the traversal immediately.
+    Stop,
+}
+
+/// Euler-tour interval and bottom-up feature summary for one DOM slot (16 bytes: 4 per cache line).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct EulerEntry {
+    /// DFS pre-order entry index within `EulerWalk::pre_order` (`u32::MAX` if absent).
+    pub enter: u32,
+    /// Exclusive DFS exit index: the node's entire subtree occupies `enter..exit` in `pre_order`.
+    pub exit: u32,
+    /// Bottom-up OR of [`subtree_bits`] across this node and all its descendants.
+    pub subtree_mask: u64,
+}
+
+impl Default for EulerEntry {
+    #[inline]
+    fn default() -> Self {
+        EulerEntry { enter: NIL, exit: 0, subtree_mask: 0 }
+    }
+}
+
+impl EulerEntry {
+    /// Whether this slot was visited in the rooted walk.
+    #[inline(always)]
+    pub fn is_present(self) -> bool {
+        self.enter != NIL
+    }
+
+    /// O(1) strict ancestry test: `self` is a proper ancestor of `desc`.
+    #[inline(always)]
+    pub fn is_ancestor_of(self, desc: EulerEntry) -> bool {
+        self.enter != NIL && desc.enter != NIL && self.enter < desc.enter && desc.exit <= self.exit
+    }
+
+    /// O(1) inclusive ancestry test: `self` is `desc` or an ancestor of `desc`.
+    #[inline(always)]
+    pub fn is_inclusive_ancestor_of(self, desc: EulerEntry) -> bool {
+        self.enter != NIL && desc.enter != NIL && self.enter <= desc.enter && desc.exit <= self.exit
+    }
+
+    /// Number of nodes in this node's inclusive subtree (0 if absent).
+    #[inline(always)]
+    pub fn subtree_len(self) -> u32 {
+        if self.enter != NIL {
+            self.exit - self.enter
+        } else {
+            0
+        }
+    }
+}
+
+/// Lazily-built Euler-tour + `subtree_mask` index over a rooted DOM subtree.
+///
+/// Rebuilt automatically when `tree_version` changes or a different root is queried,
+/// so pages that never call Euler-tour queries pay **zero** memory and **zero** mutation cost.
+#[derive(Debug)]
+pub struct EulerWalk {
+    pub(crate) root: u32,
+    pub(crate) tree_version: u64,
+    entries: Vec<EulerEntry>,
+    pre_order: Vec<u32>,
+}
+
+impl EulerWalk {
+    /// Builds an `EulerWalk` rooted at `root` in a single iterative O(N) DFS pass.
+    pub(crate) fn build(dom: &Dom, root: u32) -> EulerWalk {
+        let slot_count = dom.slot_count() as usize;
+        let mut entries = vec![EulerEntry::default(); slot_count];
+        let mut pre_order = Vec::with_capacity(slot_count.min(256));
+        let mut stack: Vec<(u32, u32)> = Vec::with_capacity(64);
+
+        // Push root.
+        let root_enter = 0u32;
+        pre_order.push(root);
+        entries[root as usize] = EulerEntry {
+            enter: root_enter,
+            exit: 0,
+            subtree_mask: compute_node_mask(dom.n(root)),
+        };
+        stack.push((root, dom.w(root).first_child));
+
+        while let Some((cur, next_child)) = stack.last_mut() {
+            let child = *next_child;
+            if child != NIL {
+                // Advance parent's child cursor before descending.
+                let w_child = dom.w(child);
+                *next_child = w_child.next;
+
+                let enter = pre_order.len() as u32;
+                pre_order.push(child);
+                entries[child as usize] = EulerEntry {
+                    enter,
+                    exit: 0,
+                    subtree_mask: compute_node_mask(dom.n(child)),
+                };
+                if w_child.first_child != NIL {
+                    stack.push((child, w_child.first_child));
+                } else {
+                    // Leaf fast path: finalize exit and propagate mask immediately without stack push/pop.
+                    let exit = pre_order.len() as u32;
+                    let mask = entries[child as usize].subtree_mask;
+                    entries[child as usize].exit = exit;
+                    entries[*cur as usize].subtree_mask |= mask;
+                }
+            } else {
+                let done = *cur;
+                stack.pop();
+                entries[done as usize].exit = pre_order.len() as u32;
+                let mask = entries[done as usize].subtree_mask;
+                if let Some(&(parent, _)) = stack.last() {
+                    entries[parent as usize].subtree_mask |= mask;
+                }
+            }
+        }
+
+        EulerWalk { root, tree_version: dom.tree_version(), entries, pre_order }
+    }
+
+    /// Number of nodes in the rooted walk.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.pre_order.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.pre_order.is_empty()
+    }
+
+    /// Raw slot indices in DFS pre-order.
+    #[inline]
+    pub fn pre_order_slots(&self) -> &[u32] {
+        &self.pre_order
+    }
+
+    /// The [`EulerEntry`] for raw slot `idx`, if in bounds and present in this walk.
+    #[inline(always)]
+    pub fn entry_by_idx(&self, idx: u32) -> Option<EulerEntry> {
+        let e = *self.entries.get(idx as usize)?;
+        e.is_present().then_some(e)
+    }
+
+    /// The [`EulerEntry`] for `node`, if present in this walk.
+    #[inline(always)]
+    pub fn entry(&self, node: NodeId) -> Option<EulerEntry> {
+        self.entry_by_idx(node.idx)
+    }
+
+    /// O(1) strict ancestry check: `anc` is a proper ancestor of `desc` in this walk.
+    #[inline(always)]
+    pub fn is_ancestor(&self, anc: NodeId, desc: NodeId) -> bool {
+        match (self.entry_by_idx(anc.idx), self.entry_by_idx(desc.idx)) {
+            (Some(a), Some(d)) => a.is_ancestor_of(d),
+            _ => false,
+        }
+    }
+
+    /// O(1) inclusive ancestry check: `anc` is `desc` or an ancestor of `desc` in this walk.
+    #[inline(always)]
+    pub fn is_inclusive_ancestor(&self, anc: NodeId, desc: NodeId) -> bool {
+        match (self.entry_by_idx(anc.idx), self.entry_by_idx(desc.idx)) {
+            (Some(a), Some(d)) => a.is_inclusive_ancestor_of(d),
+            _ => false,
+        }
+    }
+
+    /// O(1) DFS pre-order index (`enter`) of `node`, suitable for `O(k log k)` document-order sorting.
+    #[inline(always)]
+    pub fn walk_order(&self, node: NodeId) -> Option<u32> {
+        self.entry_by_idx(node.idx).map(|e| e.enter)
+    }
+
+    /// O(1) DFS pre-order index of raw slot `idx`, or `u32::MAX` if absent.
+    #[inline(always)]
+    pub fn walk_order_idx(&self, idx: u32) -> u32 {
+        self.entries.get(idx as usize).map_or(NIL, |e| e.enter)
+    }
+
+    /// O(1) 64-bit `subtree_mask` of `node` (0 if absent).
+    #[inline(always)]
+    pub fn subtree_mask(&self, node: NodeId) -> u64 {
+        self.entry_by_idx(node.idx).map_or(0, |e| e.subtree_mask)
+    }
+
+    /// O(1) subtree-skipping jump: given position `pos` in `pre_order`, returns the
+    /// index of the first node *after* `pre_order[pos]`'s entire subtree.
+    #[inline(always)]
+    pub fn skip_subtree(&self, pos: usize) -> usize {
+        if let Some(&slot) = self.pre_order.get(pos) {
+            self.entries[slot as usize].exit as usize
+        } else {
+            self.pre_order.len()
+        }
+    }
+
+    /// O(1) subtree-skipping jump by raw slot index.
+    #[inline(always)]
+    pub fn skip_subtree_idx(&self, idx: u32) -> usize {
+        self.entries.get(idx as usize).filter(|e| e.is_present()).map_or(self.pre_order.len(), |e| e.exit as usize)
+    }
+}
+
+/// Computes the own-node `subtree_bits` mask for `node`.
+#[inline]
+fn compute_node_mask(node: &Node) -> u64 {
+    match &node.kind {
+        NodeKind::Text(s) | NodeKind::CData(s) => {
+            if s.is_empty() { 0 } else { subtree_bits::HAS_TEXT }
+        }
+        NodeKind::Element(e) => {
+            let mut m = subtree_bits::HAS_ELEMENT;
+            if e.shadow_root != NIL {
+                m |= subtree_bits::HAS_SHADOW;
+            }
+            if e.id_atom().is_some_and(|id| !id.is_empty()) {
+                m |= subtree_bits::HAS_ID;
+            }
+            if e.is_html() {
+                match e.name.local {
+                    local_name!("a") | local_name!("area") | local_name!("summary") | local_name!("details") | local_name!("option") => {
+                        m |= subtree_bits::HAS_INTERACTIVE;
+                    }
+                    local_name!("button") | local_name!("input") | local_name!("select") | local_name!("textarea") => {
+                        m |= subtree_bits::HAS_INTERACTIVE | subtree_bits::HAS_FORM_CONTROL;
+                    }
+                    local_name!("fieldset") | local_name!("output") | local_name!("meter") | local_name!("progress") => {
+                        m |= subtree_bits::HAS_FORM_CONTROL;
+                    }
+                    local_name!("label") => {
+                        m |= subtree_bits::HAS_LABEL;
+                    }
+                    local_name!("h1") | local_name!("h2") | local_name!("h3") | local_name!("h4") | local_name!("h5") | local_name!("h6") => {
+                        m |= subtree_bits::HAS_HEADING;
+                    }
+                    local_name!("img") => {
+                        m |= subtree_bits::HAS_IMG;
+                    }
+                    local_name!("table")
+                    | local_name!("tr")
+                    | local_name!("td")
+                    | local_name!("th")
+                    | local_name!("thead")
+                    | local_name!("tbody")
+                    | local_name!("tfoot")
+                    | local_name!("caption") => {
+                        m |= subtree_bits::HAS_TABLE;
+                    }
+                    local_name!("ul") | local_name!("ol") | local_name!("menu") | local_name!("li") => {
+                        m |= subtree_bits::HAS_LIST;
+                    }
+                    _ => {}
+                }
+            } else if e.name.ns == ns!(svg) && e.name.local == local_name!("svg") {
+                m |= subtree_bits::HAS_IMG;
+            }
+            for a in &e.attrs {
+                if a.name.ns != ns!() {
+                    continue;
+                }
+                let local = &*a.name.local;
+                match local {
+                    "role" => m |= subtree_bits::HAS_ROLE_ATTR,
+                    "data-testid" => m |= subtree_bits::HAS_TESTID,
+                    "href" => m |= subtree_bits::HAS_HREF,
+                    "placeholder" => m |= subtree_bits::HAS_PLACEHOLDER,
+                    "alt" => m |= subtree_bits::HAS_ALT,
+                    "title" => m |= subtree_bits::HAS_TITLE,
+                    "tabindex" | "contenteditable" => m |= subtree_bits::HAS_INTERACTIVE,
+                    "aria-label" | "aria-labelledby" => m |= subtree_bits::HAS_LABEL | subtree_bits::HAS_ARIA_ATTR,
+                    "aria-hidden" => {
+                        m |= subtree_bits::HAS_ARIA_ATTR;
+                        if a.value.eq_ignore_ascii_case("true") {
+                            m |= subtree_bits::HAS_ARIA_HIDDEN;
+                        }
+                    }
+                    _ if local.starts_with("aria-") => m |= subtree_bits::HAS_ARIA_ATTR,
+                    _ => {}
+                }
+            }
+            m
+        }
+        _ => 0,
+    }
+}
+
+impl Dom {
+    /// Returns a borrowed reference to the cached [`EulerWalk`] rooted at `root`,
+    /// building it lazily in O(N) if absent or stale (`tree_version` changed).
+    pub fn euler_walk(&self, root: NodeId) -> DomResult<std::cell::Ref<'_, EulerWalk>> {
+        let r = self.check(root)?;
+        let tv = self.tree_version();
+        let needs_build = {
+            let guard = self.euler_cache.borrow();
+            !matches!(&*guard, Some(w) if w.root == r && w.tree_version == tv)
+        };
+        if needs_build {
+            let built = EulerWalk::build(self, r);
+            *self.euler_cache.borrow_mut() = Some(built);
+        }
+        Ok(std::cell::Ref::map(self.euler_cache.borrow(), |opt| opt.as_ref().unwrap()))
+    }
+
+    /// O(1) strict ancestry check within `root`'s Euler-tour walk:
+    /// `anc.enter < desc.enter && desc.exit <= anc.exit`.
+    pub fn is_ancestor_in_walk(&self, root: NodeId, anc: NodeId, desc: NodeId) -> DomResult<bool> {
+        let _ = self.check(anc)?;
+        let _ = self.check(desc)?;
+        let walk = self.euler_walk(root)?;
+        Ok(walk.is_ancestor(anc, desc))
+    }
+
+    /// O(1) inclusive ancestry check within `root`'s Euler-tour walk:
+    /// `anc.enter <= desc.enter && desc.exit <= anc.exit`.
+    pub fn is_inclusive_ancestor_in_walk(&self, root: NodeId, anc: NodeId, desc: NodeId) -> DomResult<bool> {
+        let _ = self.check(anc)?;
+        let _ = self.check(desc)?;
+        let walk = self.euler_walk(root)?;
+        Ok(walk.is_inclusive_ancestor(anc, desc))
+    }
+
+    /// O(1) DFS pre-order index (`enter`) of `node` within `root` (for `O(k log k)` document-order sorting).
+    pub fn walk_order(&self, root: NodeId, node: NodeId) -> DomResult<Option<u32>> {
+        let _ = self.check(node)?;
+        let walk = self.euler_walk(root)?;
+        Ok(walk.walk_order(node))
+    }
+
+    /// O(1) 64-bit `subtree_mask` of `node` within `root`.
+    pub fn subtree_mask(&self, root: NodeId, node: NodeId) -> DomResult<u64> {
+        let _ = self.check(node)?;
+        let walk = self.euler_walk(root)?;
+        Ok(walk.subtree_mask(node))
+    }
+
+    /// Sorts `nodes` into DFS document order within `root` in `O(k log k)` using Euler-tour `enter` ranks.
+    pub fn sort_in_walk_order(&self, root: NodeId, nodes: &mut [NodeId]) -> DomResult<()> {
+        if nodes.len() <= 1 {
+            return Ok(());
+        }
+        let walk = self.euler_walk(root)?;
+        nodes.sort_unstable_by_key(|&n| walk.walk_order_idx(n.idx));
+        Ok(())
+    }
+
+    /// Subtree-skipping DFS traversal over `root`'s descendants (excluding `root` itself).
+    ///
+    /// Any subtree whose `(subtree_mask & required_mask) == 0` is skipped in O(1) without
+    /// visiting its children or calling `visit`. Returning [`WalkControl::SkipSubtree`]
+    /// from `visit` also jumps over the current node's subtree in O(1).
+    pub fn walk_filtered(
+        &self,
+        root: NodeId,
+        required_mask: u64,
+        mut visit: impl FnMut(NodeId, u64) -> WalkControl,
+    ) -> DomResult<()> {
+        let walk = self.euler_walk(root)?;
+        let pre = walk.pre_order_slots();
+        let len = pre.len();
+        if len <= 1 {
+            return Ok(());
+        }
+        // Check root's own subtree_mask first: if nothing below matches, bail in O(1).
+        if required_mask != 0 && (walk.entries[pre[0] as usize].subtree_mask & required_mask) == 0 {
+            return Ok(());
+        }
+        let mut pos = 1usize;
+        while pos < len {
+            let slot = pre[pos];
+            let entry = walk.entries[slot as usize];
+            if required_mask != 0 && (entry.subtree_mask & required_mask) == 0 {
+                pos = entry.exit as usize;
+                continue;
+            }
+            match visit(self.id_of(slot), entry.subtree_mask) {
+                WalkControl::Continue => pos += 1,
+                WalkControl::SkipSubtree => pos = entry.exit as usize,
+                WalkControl::Stop => break,
+            }
+        }
+        Ok(())
+    }
+}
 
 /// A selector implementation whose parsed selectors this module compiles:
 /// pyro-dom's and Stylo's, which store the same atoms.
@@ -108,6 +551,20 @@ struct Complex {
     compounds: Box<[Compound]>,
 }
 
+/// Specialized fast dispatch for single-selector `FastList`s (the 99% `querySelectorAll` case),
+/// avoiding slice loops, `Option` checks, and `quirks` branches inside the per-node walk loop.
+enum SingleFast {
+    None,
+    /// Single selector, single compound, pure non-mixed-case tag (e.g. `div`, `li`).
+    TagOnly { sum_name: u32, local: LocalName },
+    /// Single selector, single compound, pure single class (e.g. `.item`).
+    ClassOnly { sum_class: u32, class: Atom },
+    /// Single selector, single compound, non-mixed-case tag + single class (e.g. `div.item`).
+    TagAndClass { sum_name: u32, sum_class: u32, local: LocalName, class: Atom },
+    /// Any other single selector: subject summary hoisted into registers.
+    SingleGeneral { sum_name: u32, sum_classes: u32 },
+}
+
 /// A compiled selector list (see the module documentation).
 pub struct FastList {
     selectors: Box<[Complex]>,
@@ -117,6 +574,57 @@ pub struct FastList {
     /// One selector with an id: the subtree a query walks follows from the
     /// element with it (`subject`: the subject compound has it).
     anchor: Option<(Atom, bool)>,
+    /// Specialized fast path for single-selector lists in non-quirks mode.
+    single_fast: SingleFast,
+    /// Intersection of `subtree_bits::*` guaranteed to be set on any matching element
+    /// (used for O(1) subtree skipping when an `EulerWalk` is already warm).
+    required_mask: u64,
+}
+
+fn compound_required_mask(c: &Compound) -> u64 {
+    let mut m = subtree_bits::HAS_ELEMENT;
+    if c.id.is_some() {
+        m |= subtree_bits::HAS_ID;
+    }
+    if let Some(local) = &c.local {
+        if !local.mixed_case {
+            match &*local.lower {
+                "a" | "area" | "summary" | "details" | "option" => m |= subtree_bits::HAS_INTERACTIVE,
+                "button" | "input" | "select" | "textarea" => {
+                    m |= subtree_bits::HAS_INTERACTIVE | subtree_bits::HAS_FORM_CONTROL;
+                }
+                "fieldset" | "output" | "meter" | "progress" => m |= subtree_bits::HAS_FORM_CONTROL,
+                "label" => m |= subtree_bits::HAS_LABEL,
+                "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => m |= subtree_bits::HAS_HEADING,
+                "img" | "svg" => m |= subtree_bits::HAS_IMG,
+                "table" | "tr" | "td" | "th" | "thead" | "tbody" | "tfoot" | "caption" => {
+                    m |= subtree_bits::HAS_TABLE;
+                }
+                "ul" | "ol" | "menu" | "li" => m |= subtree_bits::HAS_LIST,
+                _ => {}
+            }
+        }
+    }
+    for a in &*c.attrs {
+        let local = match a {
+            AttrTest::Exists(n) if !n.mixed_case => &*n.lower,
+            AttrTest::Value { name, .. } => &**name,
+            _ => continue,
+        };
+        match local {
+            "role" => m |= subtree_bits::HAS_ROLE_ATTR,
+            "data-testid" => m |= subtree_bits::HAS_TESTID,
+            "href" => m |= subtree_bits::HAS_HREF,
+            "placeholder" => m |= subtree_bits::HAS_PLACEHOLDER,
+            "alt" => m |= subtree_bits::HAS_ALT,
+            "title" => m |= subtree_bits::HAS_TITLE,
+            "tabindex" | "contenteditable" => m |= subtree_bits::HAS_INTERACTIVE,
+            "aria-label" | "aria-labelledby" => m |= subtree_bits::HAS_LABEL | subtree_bits::HAS_ARIA_ATTR,
+            _ if local.starts_with("aria-") => m |= subtree_bits::HAS_ARIA_ATTR,
+            _ => {}
+        }
+    }
+    m
 }
 
 /// Compiles `list` when every selector in it is of the supported form.
@@ -182,7 +690,51 @@ pub(crate) fn compile<I: Source>(list: &SelectorList<I>) -> Option<FastList> {
         [one] => one.compounds.iter().enumerate().find_map(|(k, c)| Some((c.id.clone()?, k == 0))),
         _ => None,
     };
-    Some(FastList { selectors: selectors.into(), needs_doc, anchor })
+    let single_fast = match &selectors[..] {
+        [one] => match &one.compounds[..] {
+            [subj] if subj.id.is_none() && subj.attrs.is_empty() => {
+                match (&subj.local, &*subj.classes) {
+                    (Some(n), []) if !n.mixed_case => {
+                        SingleFast::TagOnly { sum_name: subj.sum_name.unwrap_or(0), local: n.lower.clone() }
+                    }
+                    (None, [cls]) => {
+                        SingleFast::ClassOnly { sum_class: subj.sum_classes, class: cls.clone() }
+                    }
+                    (Some(n), [cls]) if !n.mixed_case => SingleFast::TagAndClass {
+                        sum_name: subj.sum_name.unwrap_or(0),
+                        sum_class: subj.sum_classes,
+                        local: n.lower.clone(),
+                        class: cls.clone(),
+                    },
+                    _ => SingleFast::SingleGeneral {
+                        sum_name: subj.sum_name.unwrap_or(0),
+                        sum_classes: subj.sum_classes,
+                    },
+                }
+            }
+            [subj, ..] => SingleFast::SingleGeneral {
+                sum_name: subj.sum_name.unwrap_or(0),
+                sum_classes: subj.sum_classes,
+            },
+            [] => SingleFast::None,
+        },
+        _ => SingleFast::None,
+    };
+    // Intersection of required masks across all selectors in the list (excluding the universal HAS_ELEMENT bit).
+    let mut required_mask = u64::MAX;
+    for sel in &selectors {
+        let mut sel_mask = 0u64;
+        if let Some(subj) = sel.compounds.first() {
+            sel_mask = compound_required_mask(subj);
+        }
+        required_mask &= sel_mask;
+    }
+    if selectors.is_empty() {
+        required_mask = 0;
+    } else {
+        required_mask &= !subtree_bits::HAS_ELEMENT;
+    }
+    Some(FastList { selectors: selectors.into(), needs_doc, anchor, single_fast, required_mask })
 }
 
 /// What one call's tests need from the document, read once.
@@ -410,11 +962,123 @@ impl Dom {
                 Some(_) => {}
             }
         }
-        // The walk reads the dense walk array (`crate::dom::Walk`), and a
+        // If an `EulerWalk` is already warm for `start` at the current `tree_version` and
+        // `list.required_mask` can prune subtrees, skip entire non-matching subtrees in O(1).
+        if list.required_mask != 0 {
+            let tv = self.tree_version();
+            let euler_guard = self.euler_cache.borrow();
+            if let Some(euler) = euler_guard.as_ref().filter(|w| w.root == start && w.tree_version == tv) {
+                let req = list.required_mask;
+                let pre = euler.pre_order_slots();
+                let len = pre.len();
+                if len <= 1 || (euler.entries[pre[0] as usize].subtree_mask & req) == 0 {
+                    return;
+                }
+                let walk = self.walk_slice();
+                let mut pos = 1usize;
+                while pos < len {
+                    let cur = pre[pos];
+                    let entry = euler.entries[cur as usize];
+                    if (entry.subtree_mask & req) == 0 {
+                        pos = entry.exit as usize;
+                        continue;
+                    }
+                    let w = walk[cur as usize];
+                    if w.sum != 0 && !cx.rejects_all(list, w.sum) {
+                        let n = self.n(cur);
+                        if let NodeKind::Element(e) = &n.kind {
+                            if cx.matches(list, n, e) && !found(cur) {
+                                return;
+                            }
+                        }
+                    }
+                    pos += 1;
+                }
+                return;
+            }
+        }
+
+        // The walk reads the dense 16-byte walk array (`crate::dom::Walk`), and a
         // node only when it is an element its summary does not rule out.
-        let mut cur = self.w(start).first_child;
+        let walk = self.walk_slice();
+        let mut cur = walk[start as usize].first_child;
+        if cur == NIL {
+            return;
+        }
+        if !cx.quirks {
+            match &list.single_fast {
+                SingleFast::TagOnly { sum_name, local } => {
+                    let sum_name = *sum_name;
+                    while cur != NIL {
+                        let w = walk[cur as usize];
+                        if (w.sum & crate::dom::SUM_NAME) == sum_name {
+                            if let NodeKind::Element(e) = &self.n(cur).kind {
+                                if e.name.local == *local && !found(cur) {
+                                    return;
+                                }
+                            }
+                        }
+                        cur = next_in_walk(walk, cur, w, start);
+                    }
+                    return;
+                }
+                SingleFast::ClassOnly { sum_class, class } => {
+                    let sum_class = *sum_class;
+                    while cur != NIL {
+                        let w = walk[cur as usize];
+                        if w.sum != 0 && (w.sum & sum_class) == sum_class {
+                            if let NodeKind::Element(e) = &self.n(cur).kind {
+                                if e.classes().contains(class) && !found(cur) {
+                                    return;
+                                }
+                            }
+                        }
+                        cur = next_in_walk(walk, cur, w, start);
+                    }
+                    return;
+                }
+                SingleFast::TagAndClass { sum_name, sum_class, local, class } => {
+                    let sum_name = *sum_name;
+                    let sum_class = *sum_class;
+                    while cur != NIL {
+                        let w = walk[cur as usize];
+                        if (w.sum & crate::dom::SUM_NAME) == sum_name && (w.sum & sum_class) == sum_class {
+                            if let NodeKind::Element(e) = &self.n(cur).kind {
+                                if e.name.local == *local && e.classes().contains(class) && !found(cur) {
+                                    return;
+                                }
+                            }
+                        }
+                        cur = next_in_walk(walk, cur, w, start);
+                    }
+                    return;
+                }
+                SingleFast::SingleGeneral { sum_name, sum_classes } => {
+                    let sum_name = *sum_name;
+                    let sum_classes = *sum_classes;
+                    let sel = &list.selectors[0];
+                    while cur != NIL {
+                        let w = walk[cur as usize];
+                        if w.sum != 0
+                            && (sum_name == 0 || (w.sum & crate::dom::SUM_NAME) == sum_name)
+                            && (w.sum & sum_classes) == sum_classes
+                        {
+                            let n = self.n(cur);
+                            if let NodeKind::Element(e) = &n.kind {
+                                if cx.complex(sel, n, e) && !found(cur) {
+                                    return;
+                                }
+                            }
+                        }
+                        cur = next_in_walk(walk, cur, w, start);
+                    }
+                    return;
+                }
+                SingleFast::None => {}
+            }
+        }
         while cur != NIL {
-            let w = self.w(cur);
+            let w = walk[cur as usize];
             if w.sum != 0 && !cx.rejects_all(list, w.sum) {
                 let n = self.n(cur);
                 if let NodeKind::Element(e) = &n.kind {
@@ -423,26 +1087,30 @@ impl Dom {
                     }
                 }
             }
-            // The pre-order successor within `start`, from the entry in hand.
-            if w.first_child != NIL {
-                cur = w.first_child;
-                continue;
-            }
-            let mut c = cur;
-            let mut cw = w;
-            cur = loop {
-                if c == start {
-                    break NIL;
-                }
-                if cw.next != NIL {
-                    break cw.next;
-                }
-                c = cw.parent;
-                if c == NIL {
-                    break NIL;
-                }
-                cw = self.w(c);
-            };
+            cur = next_in_walk(walk, cur, w, start);
         }
+    }
+}
+
+/// Pre-order successor of `cur` within `start`, reading only the dense 16-byte `Walk` slice.
+#[inline(always)]
+fn next_in_walk(walk: &[crate::dom::Walk], cur: u32, w: crate::dom::Walk, start: u32) -> u32 {
+    if w.first_child != NIL {
+        return w.first_child;
+    }
+    let mut c = cur;
+    let mut cw = w;
+    loop {
+        if c == start {
+            return NIL;
+        }
+        if cw.next != NIL {
+            return cw.next;
+        }
+        c = cw.parent;
+        if c == NIL {
+            return NIL;
+        }
+        cw = walk[c as usize];
     }
 }

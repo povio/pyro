@@ -49,7 +49,7 @@ pub mod node;
 pub mod parse;
 pub mod script;
 pub mod select;
-mod select_query;
+pub mod select_query;
 mod selectedcontent;
 pub mod serialize;
 mod slots;
@@ -70,6 +70,8 @@ pub mod xml;
 pub mod xpath;
 
 pub use dom::{attr_name_hash, position, CollectionWatch, Dom, FrameDocument, FrameTable, ScriptName};
+pub use select_query::{subtree_bits, EulerEntry, EulerWalk, WalkControl};
+pub use tree_scope::RoleId;
 pub use top_layer::{PopoverStack, PopoverType};
 pub use window_names::window_name_hash;
 pub use error::{DomError, DomErrorKind, DomResult};
