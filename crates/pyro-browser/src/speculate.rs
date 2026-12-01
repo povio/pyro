@@ -116,6 +116,15 @@ impl Shape {
         &self.url
     }
 
+    /// Whether `other` matches this Early Hints preload's key (URL, destination, CORS mode,
+    /// credentials — ignoring referrer/policy which may differ between 103 and the final document).
+    pub(crate) fn matches_early_hints(&self, other: &Shape) -> bool {
+        self.url == other.url
+            && self.kind == other.kind
+            && self.cors == other.cors
+            && self.credentials == other.credentials
+    }
+
     pub(crate) fn of(browser: &Browser, request: &FetchRequest) -> Option<Shape> {
         if request.post.is_some() || request.part.is_some() {
             return None;

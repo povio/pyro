@@ -421,6 +421,7 @@ pub(crate) fn collect(
     let mut body = Vec::new();
     loop {
         match rx.recv_timeout(Duration::from_secs(10)).expect("event") {
+            ResponseEvent::EarlyHints { .. } => {}
             ResponseEvent::Redirect { to, .. } => kinds.push(format!("redirect {}", to.path())),
             ResponseEvent::Response(h) => {
                 kinds.push(format!("response {}", h.status.as_u16()));

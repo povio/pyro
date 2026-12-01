@@ -570,6 +570,7 @@ pub(crate) fn fetch(task: &Rc<Task>, kind: Kind, url: &Url, body: Option<String>
                 return;
             }
             let result: Fetched = match event {
+                ResponseEvent::EarlyHints { .. } => return,
                 ResponseEvent::Response(h) => {
                     head = Some((h.status.as_u16(), h.mime.clone()));
                     return;

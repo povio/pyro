@@ -253,9 +253,11 @@ impl LayoutPassState<'_> {
 
         // Each child at its max-content size, as an independent formatting context (an `mspace`'s
         // depth lowers its baseline: `measure_math_child`).
+        // MathML Core § 3.3.2: fraction gap calculations use the numerator's and denominator's ink
+        // ascent/descent (for token elements, their glyph ink bounds).
         let num = self.measure_math_child(numerator, Size::NONE);
         let den = self.measure_math_child(denominator, Size::NONE);
-        let (up, down) = params.shifts((num.ascent, num.descent), (den.ascent, den.descent));
+        let (up, down) = params.shifts((num.ink_ascent, num.ink_descent), (den.ink_ascent, den.ink_descent));
         let ascent = (up + num.ascent).max(den.ascent - down);
         let descent = (num.descent - up).max(down + den.descent);
         let content_width = num.margin_box_width().max(den.margin_box_width());

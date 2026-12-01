@@ -3130,11 +3130,17 @@ impl Node {
                 }
             }
 
-            // pyro: not an `embed`, which HTML keeps inline at 0x0 when hidden (the UA sheet's
-            // `embed[hidden]`; WPT html/rendering hidden-elements).
-            if *name == local_name!("hidden") && *tag != local_name!("embed") {
-                use style::values::specified::Display;
-                push_style(PropertyDeclaration::Display(Display::None));
+            // pyro: HTML `[hidden]` (HTML § 15.3.1): applies only to HTML elements (not SVG);
+            // `hidden="until-found"` maps to `content-visibility: hidden`, otherwise `display: none`
+            // (not `<embed>`, which HTML keeps inline at 0x0 via the UA sheet's `embed[hidden]`).
+            if *name == local_name!("hidden") && elem.name.ns == ns!(html) {
+                if value.eq_ignore_ascii_case("until-found") {
+                    use style::values::specified::box_::ContentVisibility;
+                    push_style(PropertyDeclaration::ContentVisibility(ContentVisibility::Hidden));
+                } else if *tag != local_name!("embed") {
+                    use style::values::specified::Display;
+                    push_style(PropertyDeclaration::Display(Display::None));
+                }
             }
         }
 

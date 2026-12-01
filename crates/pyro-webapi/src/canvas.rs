@@ -580,6 +580,8 @@ enum Target {
     Element(NodeId),
     /// An `OffscreenCanvas` (hidden on the wrapper as [`OFFSCREEN`]).
     Offscreen,
+    /// A CSS Painting API `PaintRenderingContext2D` scaled by `dpr`.
+    PaintWorklet { dpr: f64 },
 }
 
 pub struct ContextData {
@@ -649,8 +651,17 @@ impl ContextData {
         }
     }
 
+    fn base_transform(&self) -> Affine {
+        match self.target {
+            Target::PaintWorklet { dpr } if dpr != 1.0 && dpr.is_finite() && dpr > 0.0 => Affine::scale(dpr),
+            _ => Affine::IDENTITY,
+        }
+    }
+
     fn reset(&self) {
-        *self.state.borrow_mut() = State::new();
+        let mut state = State::new();
+        state.transform = self.base_transform();
+        *self.state.borrow_mut() = state;
         self.stack.borrow_mut().clear();
         // The layers' pixels go with the surface's reset (`Surface::resize`).
         self.layers.borrow_mut().clear();
@@ -844,7 +855,49 @@ fn new_context<'s>(
             s.wrap::<CanvasRenderingContext2D>(data, None)
         }
         Target::Offscreen => s.wrap::<OffscreenCanvasRenderingContext2D>(data, None),
+        Target::PaintWorklet { .. } => s.wrap::<PaintRenderingContext2D>(data, None),
     }
+}
+
+/// pyro: creates a `PaintRenderingContext2D` for CSS Painting API (`paint()`), returning the
+/// wrapped JS context and its backing `Surface` (so the caller can read the RGBA pixels after
+/// `paint()` returns).
+pub(crate) fn new_paint_context<'s>(
+    s: &Scope<'s>,
+    page: &Rc<PageDom>,
+    w: u32,
+    h: u32,
+    dpr: f64,
+    opaque: bool,
+) -> JsResult<(Object<'s>, Rc<RefCell<Surface>>)> {
+    let mut surface = Surface::new(w, h);
+    if opaque {
+        surface.set_opaque();
+    }
+    let surface_rc = Rc::new(RefCell::new(surface));
+    let mut state = State::new();
+    let target = Target::PaintWorklet { dpr };
+    if dpr != 1.0 && dpr.is_finite() && dpr > 0.0 {
+        state.transform = Affine::scale(dpr);
+    }
+    let data = ContextData {
+        page: page.clone(),
+        target,
+        inherited_lang: String::new(),
+        inherited_rtl: false,
+        placeholder_canvas: Cell::new(None),
+        placeholder_owner: Cell::new(None),
+        state: RefCell::new(state),
+        stack: RefCell::new(Vec::new()),
+        layers: RefCell::new(Vec::new()),
+        path: RefCell::new(Path::default()),
+        surface: surface_rc.clone(),
+        clean: Rc::new(Cell::new(true)),
+        space: Space::Srgb,
+        float16: false,
+    };
+    let obj = s.wrap::<PaintRenderingContext2D>(data, None)?;
+    Ok((obj, surface_rc))
 }
 
 /// `HTMLCanvasElement.getContext(type)`: one 2D context per canvas; other
@@ -1100,8 +1153,8 @@ pub(crate) fn to_blob<'s>(s: &Scope<'s>, page: &Rc<PageDom>, canvas: NodeId, a: 
                 // Web IDL: a callback's exception is reported in the callback's own realm.
                 let callback_realm = s.object_realm(f).filter(|r| !r.is_disposed());
                 match callback_realm.as_ref().and_then(|r| r.scope().ok()) {
-                    Some(cs) => crate::lifecycle::report_diagnostic(&cs, &e),
-                    None => crate::lifecycle::report_diagnostic(&s, &e),
+                    Some(cs) => cs.report_exception(&e),
+                    None => s.report_exception(&e),
                 }
             }
         }
@@ -1852,6 +1905,7 @@ fn is_rtl(c: &ContextData, state: &State) -> bool {
                 Some(canvas) => element_is_rtl(&c.page, canvas),
                 None => c.inherited_rtl,
             },
+            Target::PaintWorklet { .. } => false,
         },
     }
 }
@@ -1947,7 +2001,7 @@ fn document_language(page: &PageDom) -> Option<String> {
 fn text_lang(c: &ContextData, state: &State) -> Option<String> {
     let lang = match (state.lang.as_str(), c.target) {
         ("inherit", Target::Element(canvas)) => c.page.dom.try_borrow().ok()?.language(canvas).ok()??,
-        ("inherit", Target::Offscreen) => c.inherited_lang.clone(),
+        ("inherit", Target::Offscreen | Target::PaintWorklet { .. }) => c.inherited_lang.clone(),
         (lang, _) => lang.to_owned(),
     };
     (!lang.is_empty()).then_some(lang)
@@ -2132,6 +2186,7 @@ fn draw_element_image<'s>(s: &Scope<'s>, c: &ContextData, a: Args<'s>) -> JsResu
     let (canvas, owner_key) = match c.target {
         Target::Element(canvas) => (Some(canvas), Some(crate::html_in_canvas::owner_key(&c.page, canvas))),
         Target::Offscreen => (c.placeholder_canvas.get(), c.placeholder_owner.get()),
+        Target::PaintWorklet { .. } => (None, None),
     };
     let Some(owner_key) = owner_key else {
         return Err(JsError::dom("InvalidStateError", "Failed to execute 'drawElementImage': The canvas has no drawable content."));
@@ -2603,6 +2658,16 @@ impl JsClass for OffscreenCanvasRenderingContext2D {
     }
 }
 
+pub struct PaintRenderingContext2D;
+impl JsClass for PaintRenderingContext2D {
+    const NAME: &'static str = "PaintRenderingContext2D";
+    type Data = ContextData;
+    type Parent = NoParent;
+    fn define(def: &mut ClassDef<Self>) {
+        ContextData::define_members(def);
+    }
+}
+
 impl ContextData {
     /// HTML includes the same drawing mixins on two distinct interfaces.
     /// Register each operation against the brand of its owning prototype.
@@ -2610,6 +2675,7 @@ impl ContextData {
         def.getter_this("canvas", |s, c, this| match c.target {
             Target::Element(canvas) => node_value(s, &c.page, Some(canvas)),
             Target::Offscreen => Ok(s.get_hidden(this, OFFSCREEN)?.unwrap_or_else(|| s.null())),
+            Target::PaintWorklet { .. } => Ok(s.undefined()),
         });
         def.method("getContextAttributes", 0, |s, c, _a| {
             let o = s.object();
@@ -2898,7 +2964,8 @@ impl ContextData {
 
         // Transforms.
         def.method("getTransform", 0, |s, c, _a| {
-            let [a, b, cc, d, e, f] = c.state.borrow().transform.as_coeffs();
+            let t = c.base_transform().inverse() * c.state.borrow().transform;
+            let [a, b, cc, d, e, f] = t.as_coeffs();
             let args = [a, b, cc, d, e, f].map(|v| s.number(v));
             module_helper(s, c, "matrix", &args)
         });
@@ -2918,11 +2985,11 @@ impl ContextData {
                 }
                 m
             };
-            c.state.borrow_mut().transform = Affine::new(m);
+            c.state.borrow_mut().transform = c.base_transform() * Affine::new(m);
             Ok(s.undefined())
         });
         def.method("resetTransform", 0, |s, c, _a| {
-            c.state.borrow_mut().transform = Affine::IDENTITY;
+            c.state.borrow_mut().transform = c.base_transform();
             Ok(s.undefined())
         });
         def.method("transform", 6, |s, c, a| {
@@ -3236,6 +3303,7 @@ pub(crate) fn register(engine: &pyro_js::Engine) {
 
 pub(crate) fn register_worker(engine: &pyro_js::Engine) {
     engine.register::<OffscreenCanvasRenderingContext2D>();
+    engine.register::<PaintRenderingContext2D>();
 }
 
 // ---- Transfer and placeholders ----------------------------------------------

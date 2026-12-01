@@ -208,6 +208,9 @@ bitflags! {
         /// pyro: the node is a MathML box with a layout of its own (a row, scripts, ...) whose
         /// element children are its layout children (`layout::math`). Set by its construction.
         const IS_MATH_BOX = 1 << 43;
+        /// pyro: the node is a live participant of an active view transition (remains grouping
+        /// even if `view-transition-name` is removed during the animation).
+        const IN_VIEW_TRANSITION = 1 << 44;
     }
 }
 
@@ -691,7 +694,11 @@ impl Node {
 
     pub(crate) fn nearest_anchor_scrollport(&self, horizontal: bool) -> Option<NodeId> {
         let tree = self.tree();
-        let mut cursor = self.containing_block();
+        let mut cursor = if self.inline_fragment_boxes().is_some() {
+            self.inline_root_ancestor().map(|n| n.id)
+        } else {
+            self.containing_block().or_else(|| self.inline_root_ancestor().map(|n| n.id))
+        };
         for _ in 0..tree.len() {
             let node = tree.get(cursor?)?;
             let (x, y) = node.anchor_scrollable_axes();
@@ -713,6 +720,17 @@ impl Node {
     }
 
     fn anchor_adjustment(&self, container: Option<NodeId>, mut scroll: impl FnMut(Option<NodeId>) -> crate::Point<f64>, mut sticky_of: impl FnMut(&Self) -> crate::Point<f64>) -> crate::Point<f64> {
+        self.anchor_adjustment_depth(container, &mut scroll, &mut sticky_of, 0)
+    }
+
+    fn anchor_adjustment_depth(
+        &self,
+        container: Option<NodeId>,
+        scroll: &mut impl FnMut(Option<NodeId>) -> crate::Point<f64>,
+        sticky_of: &mut impl FnMut(&Self) -> crate::Point<f64>,
+        depth: u8,
+    ) -> crate::Point<f64> {
+        if depth >= 16 { return crate::Point::ZERO; }
         let (anchor_x, anchor_y) = self.anchor_scroll_axes.get();
         if anchor_x.is_none() && anchor_y.is_none() { return crate::Point::ZERO; }
         let tree = self.tree();
@@ -746,8 +764,17 @@ impl Node {
                 let sticky = sticky_of(node);
                 offset.x += sticky.x;
                 offset.y += sticky.y;
+                if node.id != self.id && node.anchor_scroll_axes.get() != (None, None) {
+                    let chained = node.anchor_adjustment_depth(node.containing_block(), scroll, sticky_of, depth + 1);
+                    offset.x += chained.x;
+                    offset.y += chained.y;
+                }
                 if node.taffy_position() == taffy::Position::Fixed && node.containing_block().and_then(|cb| tree.get(cb)).is_some_and(|cb| cb.is_root_element() && !cb.root_contains_fixed()) { break; }
-                cursor = node.containing_block();
+                cursor = if node.id == id && node.inline_fragment_boxes().is_some() {
+                    node.inline_root_ancestor().map(|n| n.id)
+                } else {
+                    node.containing_block().or_else(|| node.inline_root_ancestor().map(|n| n.id))
+                };
             }
             offset
         };
@@ -1050,6 +1077,10 @@ impl Node {
             // `backdrop-filter` and the CSS `clip` of a positioned box group too (css-transforms-2
             // "grouping property values"; WPT css-transforms `preserve-3d-flat-grouping-properties`)
             && s.get_effects().backdrop_filter.0.is_empty()
+            // pyro: `view-transition-name` other than `none`, or an active view transition participant,
+            // is a grouping property (CSS View Transitions 1 § 3.1).
+            && &**s.get_view_transition_name().value.as_atom() == "none"
+            && !self.flags.contains(NodeFlags::IN_VIEW_TRANSITION)
             && !(matches!(s.get_box().position, Position::Absolute | Position::Fixed)
                 && matches!(s.get_effects().clip, style::values::generics::ClipRectOrAuto::Rect(_)))
     }
@@ -2686,7 +2717,7 @@ impl Node {
                 parent = node.layout_parent.get().or(node.parent);
                 continue;
             }
-            return style.get_box().transform_style == style::computed_values::transform_style::T::Preserve3d;
+            return node.is_preserve_3d();
         }
         false
     }
@@ -2720,7 +2751,10 @@ impl Node {
         let position = style.clone_position();
         let has_z_index = !style.clone_z_index().is_auto();
 
-        if style.clone_opacity() != 1.0 || &**style.get_view_transition_name().value.as_atom() != "none" {
+        if style.clone_opacity() != 1.0
+            || &**style.get_view_transition_name().value.as_atom() != "none"
+            || self.flags.contains(NodeFlags::IN_VIEW_TRANSITION)
+        {
             return true;
         }
 

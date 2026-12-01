@@ -42,29 +42,33 @@
   // `on<type>` attributes: the stored handler runs from one listener.
   const handlers = new WeakMap();
   const handler = (C, type) => {
+    const get = function () {
+      if (!(this instanceof C)) throw new TypeErrorC('Illegal invocation');
+      const map = handlers.get(this);
+      return (map && map[type]) || null;
+    };
+    const set = function (value) {
+      if (!(this instanceof C)) throw new TypeErrorC('Illegal invocation');
+      let map = handlers.get(this);
+      if (!map) handlers.set(this, (map = {}));
+      const had = type in map;
+      map[type] = typeof value === 'function' || (value !== null && typeof value === 'object') ? value : null;
+      if (!had) {
+        addListener.call(this, type, (event) => {
+          const f = map[type];
+          if (typeof f === 'function') {
+            const result = f.call(this, event);
+            if (result === false) event.preventDefault();
+          }
+        });
+      }
+      if (C === ServiceWorkerContainer && type === 'message' && map[type] !== null) startMessages();
+    };
+    defineProperty(get, 'name', { value: 'get on' + type, configurable: true });
+    defineProperty(set, 'name', { value: 'set on' + type, configurable: true });
     defineProperty(C.prototype, 'on' + type, {
-      get() {
-        if (!(this instanceof C)) throw new TypeErrorC('Illegal invocation');
-        const map = handlers.get(this);
-        return (map && map[type]) || null;
-      },
-      set(value) {
-        if (!(this instanceof C)) throw new TypeErrorC('Illegal invocation');
-        let map = handlers.get(this);
-        if (!map) handlers.set(this, (map = {}));
-        const had = type in map;
-        map[type] = typeof value === 'function' || (value !== null && typeof value === 'object') ? value : null;
-        if (!had) {
-          addListener.call(this, type, (event) => {
-            const f = map[type];
-            if (typeof f === 'function') {
-              const result = f.call(this, event);
-              if (result === false) event.preventDefault();
-            }
-          });
-        }
-        if (C === ServiceWorkerContainer && type === 'message' && map[type] !== null) startMessages();
-      },
+      get,
+      set,
       enumerable: true,
       configurable: true,
     });
@@ -115,7 +119,7 @@
     get state() {
       return workerData.get(this).state;
     }
-    postMessage(message, options) {
+    postMessage(message, options = undefined) {
       if (arguments.length === 0) {
         throw new TypeErrorC("Failed to execute 'postMessage' on 'ServiceWorker': 1 argument required, but only 0 present.");
       }
@@ -232,10 +236,14 @@
       return registrationData.get(this).preload;
     }
     update() {
-      return request('update', registrationData.get(this).id);
+      const d = registrationData.get(this);
+      if (!d) return PromiseC.reject(new TypeErrorC('Illegal invocation'));
+      return request('update', d.id);
     }
     unregister() {
-      return request('unregister', registrationData.get(this).id);
+      const d = registrationData.get(this);
+      if (!d) return PromiseC.reject(new TypeErrorC('Illegal invocation'));
+      return request('unregister', d.id);
     }
     showNotification() {
       return PromiseC.reject(new TypeErrorC("Failed to execute 'showNotification' on 'ServiceWorkerRegistration': No notification permission has been granted for this origin."));
@@ -258,6 +266,7 @@
     const d = registrationData.get(registration);
     if (r.seq > d.seq) {
       d.seq = r.seq;
+      d.updateViaCache = r.updateViaCache;
       d.installing = workerOf(r.installing);
       d.waiting = workerOf(r.waiting);
       d.active = workerOf(r.active);
@@ -318,48 +327,74 @@
       if (this !== container) return PromiseC.reject(new TypeErrorC('Illegal invocation'));
       return ready;
     }
-    register(scriptURL, options) {
-      // What Playwright's `serviceWorkers: 'block'` init script makes
-      // `register` in Chrome: no checks, a warning, undefined.
-      if (native.blocked()) {
-        return (async () => {
-          console.warn('Service Worker registration blocked by Playwright');
-        })();
+    register(scriptURL, options = undefined) {
+      if (this !== container) {
+        const other = native.containers.get(this);
+        if (!other) return PromiseC.reject(new TypeErrorC('Illegal invocation'));
+        return other.register(scriptURL, options, arguments.length);
       }
-      if (arguments.length === 0) {
-        return PromiseC.reject(new TypeErrorC("Failed to execute 'register' on 'ServiceWorkerContainer': 1 argument required, but only 0 present."));
-      }
-      const o = options === undefined || options === null ? {} : options;
-      if (typeof o !== 'object' && typeof o !== 'function') {
-        return PromiseC.reject(new TypeErrorC("Failed to execute 'register' on 'ServiceWorkerContainer': The provided value is not of type 'RegistrationOptions'."));
-      }
-      try {
-        const scope = o.scope === undefined ? undefined : String(o.scope);
-        const type = o.type === undefined ? 'classic' : String(o.type);
-        if (type !== 'classic' && type !== 'module') {
-          throw new TypeErrorC(`Failed to execute 'register' on 'ServiceWorkerContainer': The provided value '${type}' is not a valid enum value of type WorkerType.`);
-        }
-        const updateViaCache = o.updateViaCache === undefined ? 'imports' : String(o.updateViaCache);
-        if (!['imports', 'all', 'none'].includes(updateViaCache)) {
-          throw new TypeErrorC(`Failed to execute 'register' on 'ServiceWorkerContainer': The provided value '${updateViaCache}' is not a valid enum value of type ServiceWorkerUpdateViaCache.`);
-        }
-        return request('register', native.trustedScriptURL(scriptURL), scope, type, updateViaCache);
-      } catch (e) {
-        return PromiseC.reject(e);
-      }
+      return registerHere(scriptURL, options, arguments.length);
     }
-    getRegistration(clientURL) {
-      try {
-        return request('getRegistration', clientURL === undefined ? undefined : String(clientURL));
-      } catch (e) {
-        return PromiseC.reject(e);
+    getRegistration(clientURL = undefined) {
+      if (this !== container) {
+        const other = native.containers.get(this);
+        if (!other) return PromiseC.reject(new TypeErrorC('Illegal invocation'));
+        return other.getRegistration(clientURL);
       }
+      return getRegistrationHere(clientURL);
     }
     getRegistrations() {
+      if (this !== container) {
+        const other = native.containers.get(this);
+        if (!other) return PromiseC.reject(new TypeErrorC('Illegal invocation'));
+        return other.getRegistrations();
+      }
       return request('getRegistrations');
     }
     startMessages() {
+      if (this !== container) {
+        const other = native.containers.get(this);
+        if (!other) throw new TypeErrorC('Illegal invocation');
+        return other.startMessages();
+      }
       startMessages();
+    }
+  }
+  function registerHere(scriptURL, options, argc) {
+    // What Playwright's `serviceWorkers: 'block'` init script makes
+    // `register` in Chrome: no checks, a warning, undefined.
+    if (native.blocked()) {
+      return (async () => {
+        console.warn('Service Worker registration blocked by Playwright');
+      })();
+    }
+    if (argc === 0) {
+      return PromiseC.reject(new TypeErrorC("Failed to execute 'register' on 'ServiceWorkerContainer': 1 argument required, but only 0 present."));
+    }
+    const o = options === undefined || options === null ? {} : options;
+    if (typeof o !== 'object' && typeof o !== 'function') {
+      return PromiseC.reject(new TypeErrorC("Failed to execute 'register' on 'ServiceWorkerContainer': The provided value is not of type 'RegistrationOptions'."));
+    }
+    try {
+      const scope = o.scope === undefined ? undefined : String(o.scope);
+      const type = o.type === undefined ? 'classic' : String(o.type);
+      if (type !== 'classic' && type !== 'module') {
+        throw new TypeErrorC(`Failed to execute 'register' on 'ServiceWorkerContainer': The provided value '${type}' is not a valid enum value of type WorkerType.`);
+      }
+      const updateViaCache = o.updateViaCache === undefined ? 'imports' : String(o.updateViaCache);
+      if (!['imports', 'all', 'none'].includes(updateViaCache)) {
+        throw new TypeErrorC(`Failed to execute 'register' on 'ServiceWorkerContainer': The provided value '${updateViaCache}' is not a valid enum value of type ServiceWorkerUpdateViaCache.`);
+      }
+      return request('register', native.trustedScriptURL(scriptURL), scope, type, updateViaCache);
+    } catch (e) {
+      return PromiseC.reject(e);
+    }
+  }
+  function getRegistrationHere(clientURL) {
+    try {
+      return request('getRegistration', clientURL === undefined ? undefined : String(clientURL));
+    } catch (e) {
+      return PromiseC.reject(e);
     }
   }
   tag(ServiceWorkerContainer, 'ServiceWorkerContainer');
@@ -367,6 +402,12 @@
   handler(ServiceWorkerContainer, 'message');
   handler(ServiceWorkerContainer, 'messageerror');
   const container = new ServiceWorkerContainer(token);
+  native.containers.set(container, {
+    register: registerHere,
+    getRegistration: getRegistrationHere,
+    getRegistrations: () => request('getRegistrations'),
+    startMessages,
+  });
 
   if (initial.controller !== null) controller = workerOf(parse(initial.controller));
   if (initial.ready !== null) registrationOf(parse(initial.ready), false);

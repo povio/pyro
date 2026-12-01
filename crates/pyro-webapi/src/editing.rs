@@ -124,6 +124,15 @@ pub fn selection_range(page: &PageDom) -> Option<(Point, Point)> {
     Some(if compare(page, a, f) <= 0 { (a, f) } else { (f, a) })
 }
 
+/// (start, end) in composed (flat-tree) order, preserving cross-shadow-boundary selections for painting.
+pub fn composed_selection_range(page: &PageDom) -> Option<(Point, Point)> {
+    let (a, f) = composed_points(page)?;
+    let dom = page.dom.borrow();
+    let order = crate::range::composed_order(&dom, a, f)
+        .unwrap_or_else(|_| crate::range::compare_boundary_points_dom(&dom, a, f));
+    Some(if order <= 0 { (a, f) } else { (f, a) })
+}
+
 /// Selects from `anchor` to `focus` with a new range (as `collapse()` and
 /// `extend()` do).
 pub fn set_selection(page: &Rc<PageDom>, anchor: Point, focus: Point) {

@@ -237,6 +237,9 @@ struct NavState {
     /// (`None` for the initial about:blank document). Fixed when the document commits;
     /// same-document navigations leave it alone.
     activation: Option<Activation>,
+    /// Initiator entry seeded for a prerendering page so `navigation.activation.from` is populated
+    /// before activation.
+    prerender_from: Option<(u64, u64, String, Option<String>)>,
 }
 
 /// A document's NavigationActivation data: its navigation type, the document's first session
@@ -260,7 +263,7 @@ impl NavState {
 /// Per-page navigation state shared by the page and its windows.
 pub struct PageNav {
     /// Random per frame: mixed into the Navigation API entry keys and ids (`uuid_of`).
-    salt: u64,
+    salt: Cell<u64>,
     page: PageId,
     frame_id: FrameId,
     observer: ObserverCell,
@@ -424,7 +427,7 @@ impl PageNav {
         joint: Rc<JointHistory>,
     ) -> Rc<PageNav> {
         let nav = Rc::new(PageNav {
-            salt: pyro_webapi::crypto::random_u64(),
+            salt: Cell::new(pyro_webapi::crypto::random_u64()),
             page,
             frame_id,
             observer,
@@ -444,6 +447,7 @@ impl PageNav {
                 stops: 0,
                 aborts: 0,
                 activation: None,
+                prerender_from: None,
             }),
             document: RefCell::new(None),
             page_dom: RefCell::new(std::rc::Weak::new()),
@@ -832,7 +836,19 @@ impl PageNav {
         st.url = url.to_string();
         // `from` is null across origins (and for an opaque origin such as about:blank's): the
         // Navigation API shows only the same-origin entries around the current one.
+        let prerender_from = st.prerender_from.take();
         let activation = st.entries.get(st.index).and_then(|entry| {
+            let origin = |url: &str| Url::parse(url).ok().map(|u| u.origin());
+            let here = origin(&entry.url);
+            if let Some((fk, fid, furl, fstate)) = prerender_from {
+                let from = (here.as_ref().is_some_and(|o| o.is_tuple()) && origin(&furl) == here)
+                    .then_some((fk, fid, Some(furl), fstate));
+                return Some(Activation {
+                    ty: "push",
+                    entry: (entry.key, entry.id, entry.url.clone()),
+                    from,
+                });
+            }
             // A push the initial about:blank document or a same-URL entry takes is a replace.
             let ty = match history {
                 HistoryHandling::Push if initial || same_url => "replace",
@@ -841,8 +857,6 @@ impl PageNav {
                 HistoryHandling::Traverse => "traverse",
                 HistoryHandling::Reload => "reload",
             };
-            let origin = |url: &str| Url::parse(url).ok().map(|u| u.origin());
-            let here = origin(&entry.url);
             let from = left.as_ref().filter(|left| {
                 if !here.as_ref().is_some_and(|o| o.is_tuple()) || origin(&left.url) != here {
                     return false;
@@ -940,6 +954,21 @@ impl PageNav {
     /// entry of the activated document at `url` (a replace takes the current entry's place), and
     /// the document's URL is `url` (the navigation's, not the prerender request's), with
     /// `navigation.activation` a push or a replace.
+    /// Seeds a prerendering page's navigation state from its initiator tab so
+    /// `navigation.activation.from` matches the initiator's current entry before activation and
+    /// entry UUIDs stay identical across activation.
+    pub(crate) fn seed_prerender_from(&self, initiator: &PageNav) {
+        self.salt.set(initiator.salt.get());
+        let init_st = initiator.state.borrow();
+        let mut st = self.state.borrow_mut();
+        st.entry_seq = init_st.entry_seq.saturating_add(1000);
+        st.prerender_from = init_st
+            .entries
+            .get(init_st.index)
+            .filter(|_| !init_st.initial)
+            .map(|e| (e.key, e.id, e.url.clone(), e.nav_state.clone()));
+    }
+
     pub(crate) fn adopt_prerender_history(&self, old: &PageNav, url: &str, history: HistoryHandling) {
         let (old_origin, old_no_referrer) = old
             .page_dom
@@ -963,15 +992,16 @@ impl PageNav {
                 }
             }
             let left = entries.get(index).cloned().filter(|_| !initial);
-            // The entry ids, keys and document numbers of the two pages are unrelated counters.
+            // The entry ids, keys and document numbers of the two pages are unrelated counters;
+            // keep the prerendered entry's own `id` (and `key` on push) so JS references to
+            // `navigation.currentEntry` before activation keep object identity after activation.
             let doc_seq = old_st.doc_seq.max(st.doc_seq) + 1;
-            let mut seq = old_st.entry_seq.max(st.entry_seq) + 1;
             let Some(mut entry) = st.entries.get(st.index).cloned() else { return };
+            let mut seq = old_st.entry_seq.max(st.entry_seq).max(entry.id).max(entry.key) + 1;
             entry.url = url.to_string();
             entry.state = None;
             entry.nav_state = None;
             entry.doc = doc_seq;
-            entry.id = seq;
             let same_url = left.as_ref().is_some_and(|e| e.url == url);
             // (A navigation that leaves the initial about:blank document replaces its entry.)
             let replaces = matches!(history, HistoryHandling::Replace) || same_url || initial || entries.is_empty();
@@ -995,8 +1025,6 @@ impl PageNav {
                 }
                 st.index = index;
             } else {
-                seq += 1;
-                entry.key = seq;
                 let (from, step) = self.joint.begin_push();
                 entry.step = step;
                 pushed_from = Some(from);
@@ -1638,7 +1666,7 @@ impl PageNav {
                 let st = self_nav.state.borrow();
                 st.entries
                     .iter()
-                    .position(|e| uuid_of(self_nav.salt, e.key) == key_uuid)
+                    .position(|e| uuid_of(self_nav.salt.get(), e.key) == key_uuid)
                     .map(|i| {
                         let next_step = if i < st.index { st.entries.get(i + 1).map(|e| e.step) } else { None };
                         (i, st.index, st.entries[i].step, next_step)
@@ -2191,7 +2219,7 @@ impl PageNav {
                 s.boolean(hash_change),
                 s.boolean(cancelable),
                 s.boolean(can_intercept),
-                s.string(&key.map(|k| uuid_of(self.salt, k)).unwrap_or_default()),
+                s.string(&key.map(|k| uuid_of(self.salt.get(), k)).unwrap_or_default()),
                 form_data,
                 element,
                 s.boolean(source.user_initiated),
@@ -3712,7 +3740,7 @@ pub(crate) fn navigation_module<'s>(s: &Scope<'s>, nav: &Rc<PageNav>) -> JsResul
             let state = e.nav_state.as_deref().map_or(s.undefined(), |j| s.string(j));
             // The URL of a no-referrer document's entry is hidden once that document was left.
             let url = if e.facts.no_referrer && e.doc != current.doc { s.null() } else { s.string(&e.url) };
-            let row = [s.string(&uuid_of(nav.salt, e.key)), s.string(&uuid_of(nav.salt, e.id)), url, s.boolean(e.doc == current.doc), state];
+            let row = [s.string(&uuid_of(nav.salt.get(), e.key)), s.string(&uuid_of(nav.salt.get(), e.id)), url, s.boolean(e.doc == current.doc), state];
             values.push(s.array(&row)?.value());
         }
         Ok(s.array(&values)?.value())
@@ -3727,13 +3755,13 @@ pub(crate) fn navigation_module<'s>(s: &Scope<'s>, nav: &Rc<PageNav>) -> JsResul
             Some((key, id, url, state)) => {
                 let state = state.as_deref().map_or(s.undefined(), |j| s.string(j));
                 let url = url.as_deref().map_or(s.null(), |u| s.string(u));
-                s.array(&[s.string(&uuid_of(nav.salt, *key)), s.string(&uuid_of(nav.salt, *id)), url, state])?.value()
+                s.array(&[s.string(&uuid_of(nav.salt.get(), *key)), s.string(&uuid_of(nav.salt.get(), *id)), url, state])?.value()
             }
         };
         let row = [
             s.string(act.ty),
-            s.string(&uuid_of(nav.salt, act.entry.0)),
-            s.string(&uuid_of(nav.salt, act.entry.1)),
+            s.string(&uuid_of(nav.salt.get(), act.entry.0)),
+            s.string(&uuid_of(nav.salt.get(), act.entry.1)),
             s.string(&act.entry.2),
             from,
         ];
@@ -3866,7 +3894,7 @@ pub(crate) fn navigation_module<'s>(s: &Scope<'s>, nav: &Rc<PageNav>) -> JsResul
         let key = a.get(0).to_string()?;
         let delta = {
             let st = nav.state.borrow();
-            st.entries.iter().position(|e| uuid_of(nav.salt, e.key) == key).map(|i| i as i64 - st.index as i64)
+            st.entries.iter().position(|e| uuid_of(nav.salt.get(), e.key) == key).map(|i| i as i64 - st.index as i64)
         };
         Ok(s.string(match delta {
             None => "missing",
@@ -3931,7 +3959,7 @@ pub(crate) fn navigation_module<'s>(s: &Scope<'s>, nav: &Rc<PageNav>) -> JsResul
         match a.opt(1).filter(|v| !v.is_undefined()).map(|v| v.to_string()).transpose()? {
             Some(id) => {
                 let mut st = nav.state.borrow_mut();
-                if let Some(entry) = st.entries.iter_mut().find(|e| uuid_of(nav.salt, e.id) == id) {
+                if let Some(entry) = st.entries.iter_mut().find(|e| uuid_of(nav.salt.get(), e.id) == id) {
                     entry.nav_state = state;
                 }
             }

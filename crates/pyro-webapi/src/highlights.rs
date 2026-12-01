@@ -58,8 +58,9 @@ pub(crate) fn module<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Object<'
         Ok(s.boolean(s.unwrap::<crate::range::Range>(v).is_some() || s.unwrap::<crate::range::StaticRange>(v).is_some() || s.unwrap::<crate::range::OpaqueRange>(v).is_some()))
     })?;
     natives.set_atom("isRange", is_range.value())?;
-    let sync = s.function("sync", |s, _this, a| {
-        let page = crate::target::page_of(s)?;
+    let sync_page = Rc::clone(page);
+    let sync = s.function("sync", move |s, _this, a| {
+        let page = &sync_page;
         let entries = a.get(0).as_object().ok_or_else(unavailable)?;
         let count = entries.get("length")?.to_number()? as u32;
         let mut highlights = Vec::new();

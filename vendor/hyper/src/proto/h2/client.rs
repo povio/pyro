@@ -420,6 +420,7 @@ where
     body_tx: SendStream<SendBuf<B::Data>>,
     body: B,
     cb: Callback<Request<B>, Response<IncomingBody>>,
+    on_informational: Option<crate::ext::OnInformational>,
 }
 
 impl<B: Body> Unpin for FutCtx<B> {}
@@ -575,6 +576,7 @@ where
                     send_stream: Some(send_stream),
                     exec: self.executor.clone(),
                     cancel_tx: Some(cancel_tx),
+                    on_informational: f.on_informational,
                 },
                 call_back: Some(f.cb),
             },
@@ -596,6 +598,7 @@ pin_project! {
         send_stream: Option<Option<SendStream<SendBuf<<B as Body>::Data>>>>,
         exec: E,
         cancel_tx: Option<oneshot::Sender<()>>,
+        on_informational: Option<crate::ext::OnInformational>,
     }
 }
 
@@ -617,6 +620,15 @@ where
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let mut this = self.as_mut().project();
+
+        if let Some(cb) = this.on_informational.as_ref() {
+            while let Poll::Ready(Some(res)) = this.fut.as_mut().poll_informational(cx) {
+                match res {
+                    Ok(res) => cb.call(res),
+                    Err(_) => break,
+                }
+            }
+        }
 
         let result = ready!(this.fut.poll(cx));
 
@@ -777,6 +789,7 @@ where
                         continue;
                     }
 
+                    let on_informational = req.extensions_mut().remove::<crate::ext::OnInformational>();
                     if let Some(protocol) = req.extensions_mut().remove::<Protocol>() {
                         req.extensions_mut().insert(protocol.into_inner());
                     }
@@ -801,6 +814,7 @@ where
                         body_tx,
                         body,
                         cb,
+                        on_informational,
                     };
 
                     // Check poll_ready() again.

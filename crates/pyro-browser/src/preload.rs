@@ -84,6 +84,18 @@ struct PreloadSlot {
     /// The document's service worker controller epoch when the fetch started: another controller
     /// (`clients.claim()`) would have answered it differently, so the response is not reused.
     epoch: u32,
+    /// Started from an HTTP 103 Early Hints response: matched by (URL, kind, CORS, credentials)
+    /// without requiring exact referrer/policy match, and allowed under final document CSP if
+    /// the document's CSP permits the request.
+    early_hints: bool,
+}
+
+/// Pending HTTP 103 Early Hints preloads and timing entries for an in-flight navigation.
+#[derive(Default)]
+pub(crate) struct EarlyHintsBundle {
+    pub(crate) preloads: Preloads,
+    pub(crate) timing_reports: Vec<pyro_webapi::resource_timing::FetchReport>,
+    pub(crate) committed_dom: Option<Rc<pyro_webapi::PageDom>>,
 }
 
 impl Preloads {
@@ -91,6 +103,16 @@ impl Preloads {
     /// leave it to the element ([`Browser::claim_preload`]).
     pub(crate) fn holds(&self, url: &str) -> bool {
         self.fetched_urls.contains_key(url)
+    }
+
+    fn find_early_hints(&self, shape: &crate::speculate::Shape) -> Option<(crate::speculate::Shape, Rc<RefCell<PreloadSlot>>)> {
+        if !self.fetched_urls.contains_key(shape.url()) {
+            return None;
+        }
+        self.fetched
+            .iter()
+            .find(|(k, v)| v.borrow().early_hints && k.matches_early_hints(shape))
+            .map(|(k, v)| (k.clone(), v.clone()))
     }
 
     fn add_fetched(&mut self, shape: crate::speculate::Shape, slot: Rc<RefCell<PreloadSlot>>) {
@@ -787,7 +809,13 @@ impl Browser {
             let Some(mut doc) = self.doc_mut(page) else { return None };
             // A link of the same shape already preloads (or holds) it: this one waits for that
             // fetch's outcome (or takes a copy of what it holds) instead of fetching again.
-            if let Some(first) = doc.preloads.fetched.get(&shape).cloned() {
+            if let Some(first) = doc
+                .preloads
+                .fetched
+                .get(&shape)
+                .cloned()
+                .or_else(|| doc.preloads.find_early_hints(&shape).map(|(_, s)| s))
+            {
                 let held = first.borrow().result.clone();
                 match held {
                     Some(resource) => {
@@ -890,12 +918,22 @@ impl Browser {
         if self.doc(page).is_none_or(|d| !d.preloads.fetched_urls.contains_key(&request.url)) {
             return Err(done);
         }
-        if self.preload_governed(page, request) {
+        let Some(shape) = crate::speculate::Shape::of(self, request) else { return Err(done) };
+        let governed = self.preload_governed(page, request);
+        let (matched_shape, slot) = {
+            let Some(doc) = self.doc(page) else { return Err(done) };
+            let exact = (!governed).then(|| doc.preloads.fetched.get(&shape).map(|s| (shape.clone(), s.clone()))).flatten();
+            let found = exact.or_else(|| doc.preloads.find_early_hints(&shape));
+            let Some(found) = found else { return Err(done) };
+            found
+        };
+        // If this is an Early Hints preload and the final document has CSP, check whether the
+        // document's CSP actually blocks the request: if allowed, consume the Early Hints preload;
+        // if blocked, fall through to the normal loader so CSP blocks and reports the violation.
+        if slot.borrow().early_hints && governed && self.early_hints_csp_blocks(page, request) {
             return Err(done);
         }
-        let Some(shape) = crate::speculate::Shape::of(self, request) else { return Err(done) };
         let Some(mut doc) = self.doc_mut(page) else { return Err(done) };
-        let Some(slot) = doc.preloads.fetched.get(&shape).cloned() else { return Err(done) };
         if slot.borrow().consumed {
             return Err(done);
         }
@@ -904,14 +942,14 @@ impl Browser {
         if slot.borrow().epoch != epoch {
             let held = slot.borrow_mut().result.take().map_or(0, |r| r.body.len());
             doc.preloads.fetched_bytes = doc.preloads.fetched_bytes.saturating_sub(held);
-            doc.preloads.remove_fetched(&shape);
+            doc.preloads.remove_fetched(&matched_shape);
             return Err(done);
         }
         let kept = slot.borrow_mut().result.take();
         match kept {
             // Complete: delivered as a task, and gone from the table.
             Some(resource) => {
-                doc.preloads.remove_fetched(&shape);
+                doc.preloads.remove_fetched(&matched_shape);
                 doc.preloads.fetched_bytes = doc.preloads.fetched_bytes.saturating_sub(resource.body.len());
                 drop(doc);
                 self.scheduler().post(TaskSource::Networking, move |b| done(b, Ok(resource)));
@@ -933,6 +971,230 @@ impl Browser {
                     }
                 })))
             }
+        }
+    }
+
+    /// Whether the committed document's CSP blocks `request` (used when checking if an Early Hints
+    /// preload may be consumed by the committed document).
+    fn early_hints_csp_blocks(&self, page: FrameKey, request: &FetchRequest) -> bool {
+        let Some(bindings) = self.doc(page).and_then(|p| p.main_frame.page_dom.clone()) else { return true };
+        let Some(list) = pyro_webapi::csp::policy_list(&bindings) else { return false };
+        if list.has_allowlist() || pyro_webapi::csp::rewrites_requests(&bindings) {
+            return true;
+        }
+        let Some(dest) = crate::loader::csp_dest(request) else { return false };
+        let Ok(url) = url::Url::parse(&request.url) else { return true };
+        let check = pyro_net::csp::CspRequest::new(url, dest);
+        list.pre_request(&check).blocked
+    }
+
+    /// Discards any pending Early Hints preloads for `(page_id, frame_id, loader_id)` (e.g. on a
+    /// cross-origin redirect before the final response).
+    pub(crate) fn discard_early_hints(&mut self, page_id: crate::PageId, frame_id: &str, loader_id: &str) {
+        let Some(frame_key) = self.page(page_id).and_then(|p| p.frames.key_of(frame_id)) else { return };
+        self.early_hints.remove(&(frame_key, loader_id.to_owned()));
+    }
+
+    /// Processes an HTTP 103 Early Hints response for an in-flight document navigation: starts
+    /// preloads and modulepreloads immediately (enforcing any CSP and Referrer-Policy in the 103
+    /// response) and holds them in `self.early_hints` until `adopt_early_hints` at commit.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn handle_early_hints(
+        &mut self,
+        page_id: crate::PageId,
+        frame_id: String,
+        loader_id: String,
+        eh_url: url::Url,
+        links: Vec<LinkFetch>,
+        csp_headers: Vec<String>,
+        referrer_policy: Option<pyro_net::ReferrerPolicy>,
+    ) {
+        let Some(frame_key) = self.page(page_id).and_then(|p| p.frames.key_of(&frame_id)) else { return };
+        if !self.doc(frame_key).is_some_and(|d| d.pending_loader.as_ref().is_some_and(|l| l.0 == loader_id)) {
+            return;
+        }
+        let Some(resource_loader) = self.loader_for(frame_key) else { return };
+        let eh_csp = if csp_headers.is_empty() {
+            None
+        } else {
+            let mut policies = Vec::new();
+            for h in &csp_headers {
+                for part in h.split(',') {
+                    let part = part.trim();
+                    if !part.is_empty() {
+                        policies.push(pyro_net::csp::Policy::parse(
+                            part,
+                            pyro_net::csp::PolicySource::Header,
+                            pyro_net::csp::Disposition::Enforce,
+                        ));
+                    }
+                }
+            }
+            Some(std::sync::Arc::new(pyro_net::csp::PolicyList {
+                policies,
+                self_origin: pyro_net::csp::SelfOrigin::parse(&eh_url.origin().ascii_serialization()),
+                allowlist: None,
+            }))
+        };
+        let bundle = Rc::new(RefCell::new(EarlyHintsBundle::default()));
+        self.early_hints.insert((frame_key, loader_id.clone()), bundle.clone());
+        let policy = referrer_policy.unwrap_or(pyro_net::ReferrerPolicy::StrictOriginWhenCrossOrigin);
+        let origin_str = eh_url.origin().ascii_serialization();
+        for link in links.into_iter().take(MAX_PRELOADS) {
+            if link.kind == ResourceKind::Prefetch {
+                continue;
+            }
+            let Some(url) = link
+                .href
+                .as_deref()
+                .and_then(|t| eh_url.join(t.trim()).ok())
+                .map(|u| u.to_string())
+            else {
+                continue;
+            };
+            let mut request = FetchRequest {
+                purpose: None,
+                csp: None,
+                required_csp: None,
+                required_connection_allowlist: None,
+                initiator_origin: Some(origin_str.clone()),
+                parser_priority: false,
+                credentials: None,
+                post: None,
+                url: url.clone(),
+                kind: link.kind,
+                page: frame_key.page,
+                referrer: Some(eh_url.to_string()),
+                referrer_policy: Some(policy),
+                frame_id: Some(frame_id.clone()),
+                loader_id: Some(loader_id.clone()),
+                crossorigin: link.crossorigin.clone(),
+                initiator: Some(pyro_webapi::resource_timing::Initiator::EarlyHints),
+                module: None,
+                part: None,
+                accept_signature: None,
+            };
+            if let Some(list) = &eh_csp {
+                if let (Some(dest), Ok(parsed)) = (crate::loader::csp_dest(&request), url::Url::parse(&url)) {
+                    let check = pyro_net::csp::CspRequest::new(parsed, dest);
+                    if list.pre_request(&check).blocked {
+                        continue;
+                    }
+                    request.csp = Some(pyro_net::csp::RequestCsp::new(list.clone(), check));
+                }
+            }
+            if link.kind == ResourceKind::ModuleScript {
+                {
+                    let mut b = bundle.borrow_mut();
+                    if b.preloads.modules.contains_key(&url) {
+                        continue;
+                    }
+                    b.preloads.modules.insert(url.clone(), ModuleEntry::Pending(Vec::new()));
+                }
+                let bundle_cb = bundle.clone();
+                let finish_url = url.clone();
+                let integrity = link.integrity.clone();
+                let lid = loader_id.clone();
+                let done: crate::loader::FetchDone = Box::new(move |b: &mut Browser, mut result| {
+                    if let Ok(r) = &mut result {
+                        if let Some(report) = r.timing.take() {
+                            let committed = bundle_cb.borrow().committed_dom.clone();
+                            if let Some(dom) = committed {
+                                dom.queue_resource_timing(*report);
+                            } else {
+                                bundle_cb.borrow_mut().timing_reports.push(*report);
+                            }
+                        }
+                    }
+                    let outcome = preload_outcome(b, frame_key, result, integrity.as_deref(), true, Some(pyro_js::ModuleType::JavaScript));
+                    if bundle_cb.borrow().committed_dom.is_some() {
+                        if b.doc(frame_key).is_some_and(|d| d.main_frame.loader_id.0 == lid) {
+                            b.module_preloaded(frame_key, &finish_url, outcome);
+                        }
+                    } else {
+                        let mut bd = bundle_cb.borrow_mut();
+                        match outcome {
+                            Ok(source) => {
+                                bd.preloads.modules.insert(finish_url, ModuleEntry::Done(source));
+                            }
+                            Err(_) => {
+                                bd.preloads.modules.remove(&finish_url);
+                            }
+                        }
+                    }
+                });
+                resource_loader.fetch(self, request, done);
+            } else {
+                let Some(shape) = crate::speculate::Shape::of(self, &request) else { continue };
+                let slot = Rc::new(RefCell::new(PreloadSlot { early_hints: true, ..PreloadSlot::default() }));
+                {
+                    let mut bd = bundle.borrow_mut();
+                    if bd.preloads.fetched.contains_key(&shape) || bd.preloads.fetched.len() >= MAX_PRELOADS {
+                        continue;
+                    }
+                    bd.preloads.add_fetched(shape.clone(), slot.clone());
+                }
+                let weak = Rc::downgrade(&slot);
+                let bundle_cb = bundle.clone();
+                let shape_cb = shape.clone();
+                let done: crate::loader::FetchDone = Box::new(move |b: &mut Browser, mut result| {
+                    if let Ok(r) = &mut result {
+                        if let Some(report) = r.timing.take() {
+                            let committed = bundle_cb.borrow().committed_dom.clone();
+                            if let Some(dom) = committed {
+                                dom.queue_resource_timing(*report);
+                            } else {
+                                bundle_cb.borrow_mut().timing_reports.push(*report);
+                            }
+                        }
+                    }
+                    if bundle_cb.borrow().committed_dom.is_some() {
+                        b.preload_fetched(frame_key, shape_cb, weak, &result);
+                    } else if let Some(slot) = weak.upgrade() {
+                        let mut bd = bundle_cb.borrow_mut();
+                        let listed = bd.preloads.fetched.get(&shape_cb).is_some_and(|s| Rc::ptr_eq(s, &slot));
+                        match result {
+                            Ok(r) if listed && bd.preloads.fetched_bytes + r.body.len() <= MAX_PRELOADED_BYTES => {
+                                bd.preloads.fetched_bytes += r.body.len();
+                                slot.borrow_mut().result = Some(r);
+                            }
+                            _ if listed => bd.preloads.remove_fetched(&shape_cb),
+                            _ => {}
+                        }
+                    }
+                });
+                resource_loader.fetch(self, request, done);
+            }
+        }
+    }
+
+    /// Transfers any pending Early Hints preloads and ResourceTiming entries for `(page, loader_id)`
+    /// into the newly committed document.
+    pub(crate) fn adopt_early_hints(&mut self, page: FrameKey, loader_id: &str, page_dom: &Rc<pyro_webapi::PageDom>) {
+        let Some(bundle) = self.early_hints.remove(&(page, loader_id.to_owned())) else { return };
+        let epoch = page_dom.service_worker_epoch();
+        let (fetched, fetched_bytes, modules, reports) = {
+            let mut bd = bundle.borrow_mut();
+            bd.committed_dom = Some(page_dom.clone());
+            let fetched = std::mem::take(&mut bd.preloads.fetched);
+            let fetched_bytes = std::mem::replace(&mut bd.preloads.fetched_bytes, 0);
+            bd.preloads.fetched_urls.clear();
+            let modules = std::mem::take(&mut bd.preloads.modules);
+            let reports = std::mem::take(&mut bd.timing_reports);
+            (fetched, fetched_bytes, modules, reports)
+        };
+        if let Some(mut doc) = self.doc_mut(page) {
+            for (shape, slot) in fetched {
+                slot.borrow_mut().epoch = epoch;
+                doc.preloads.add_fetched(shape, slot);
+            }
+            doc.preloads.fetched_bytes += fetched_bytes;
+            for (url, entry) in modules {
+                doc.preloads.modules.entry(url).or_insert(entry);
+            }
+        }
+        for report in reports {
+            page_dom.queue_resource_timing(report);
         }
     }
 }

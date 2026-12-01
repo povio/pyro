@@ -667,6 +667,17 @@ fn handle(page: &Rc<PageDom>, event: &MediaEvent) {
                 && !state_in_other_document(page, node)
             {
                 resource_selection(page, node);
+            } else if empty && !state_in_other_document(page, node) {
+                let has_poster = page
+                    .dom
+                    .borrow()
+                    .get_attribute(node, "poster")
+                    .ok()
+                    .flatten()
+                    .is_some_and(|p| !p.trim().is_empty());
+                if has_poster {
+                    defer_lazy(page, node);
+                }
             }
         }
         MediaChange::Removed => {
@@ -1154,6 +1165,9 @@ pub(crate) fn lazy_after_task(page: &Rc<PageDom>) {
         if go {
             page.media.lazy.borrow_mut().retain(|n| *n != node);
             set_poster_deferred(page, node, false);
+            // Flush layout so the renderer sees the un-deferred `poster` attribute immediately
+            // even when the `<video>` has no `src`/`<source>` and no layout query follows.
+            let _ = page.layout().bounding_client_rect(&page.dom.borrow(), node);
             with(page, node, |st| st.lazy_approved = true);
             resource_selection(page, node);
         }
@@ -1646,18 +1660,31 @@ fn past_current_data(page: &Rc<PageDom>, node: NodeId, generation: u32) {
         if !fire(page, node, generation, "canplaythrough") {
             return;
         }
-        // HTML: autoplay once enough data is there.
+        // HTML: autoplay once enough data is there (deferred while prerendering).
         let autoplay =
             peek(page, node, |st| st.can_autoplay && st.paused) && attr(page, node, "autoplay") && may_play(page, node);
         if autoplay {
-            with(page, node, |st| {
-                st.paused = false;
-                st.show_poster = false;
-            });
-            update_pin(page, node);
-            sync_clock(page, node);
-            if fire(page, node, generation, "play") {
-                notify_playing(page, node, generation);
+            let start_autoplay = move |page: &Rc<PageDom>| {
+                if !peek(page, node, |st| st.can_autoplay && st.paused) || !attr(page, node, "autoplay") {
+                    return;
+                }
+                with(page, node, |st| {
+                    st.paused = false;
+                    st.show_poster = false;
+                });
+                update_pin(page, node);
+                sync_clock(page, node);
+                if fire(page, node, generation, "play") {
+                    notify_playing(page, node, generation);
+                }
+            };
+            if page.is_prerendering() {
+                let page_cb = page.clone();
+                if let Some(work) = page.when_activated(Box::new(move || start_autoplay(&page_cb))) {
+                    work();
+                }
+            } else {
+                start_autoplay(page);
             }
         }
     });
@@ -1799,6 +1826,32 @@ impl PageDom {
     /// `Arc`. Documents that never loaded a video pay one map scan.
     pub fn video_bitmaps(&self) -> Vec<crate::canvas::CanvasBitmap> {
         self.video_frames().into_iter().map(|(bitmap, _)| bitmap).collect()
+    }
+
+    /// Active WebVTT cues JSON for each `<video>` element that has showing text tracks.
+    pub fn video_cues(self: &Rc<Self>) -> Vec<(NodeId, String)> {
+        let nodes: Vec<NodeId> = {
+            let elements = self.media.elements.borrow();
+            if elements.is_empty() {
+                return Vec::new();
+            }
+            elements.keys().copied().collect()
+        };
+        let mut out = Vec::new();
+        for node in nodes {
+            let is_video = {
+                let dom = self.dom.borrow();
+                dom.is_connected(node).unwrap_or(false)
+                    && dom.element(node).is_ok_and(|e| e.is_html() && &*e.name.local == "video")
+            };
+            if !is_video {
+                continue;
+            }
+            if let Some(json) = crate::text_tracks::active_cues_json(self, node) {
+                out.push((node, json));
+            }
+        }
+        out
     }
 
     /// [`PageDom::video_bitmaps`], each with whether its pixels may be read back (`current_frame`'s

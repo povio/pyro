@@ -64,7 +64,7 @@ pub(super) fn receive(
             return;
         }
         let notify = match event {
-            ResponseEvent::Redirect { .. } => false,
+            ResponseEvent::Redirect { .. } | ResponseEvent::EarlyHints { .. } => false,
             ResponseEvent::Response(head) => {
                 wire.frontier.response = true;
                 wire.head = Some(head);

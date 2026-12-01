@@ -855,7 +855,7 @@ fn stylesheet_mime_ok(r: &Resource, quirks: bool, document_url: &str) -> bool {
         return true;
     }
     let origin = |u: &str| url::Url::parse(u).ok().map(|u| u.origin());
-    quirks && origin(&r.url).is_some_and(|o| Some(o) == origin(document_url))
+    !r.opaque && quirks && origin(&r.url).is_some_and(|o| Some(o) == origin(document_url))
 }
 
 /// pyro: `imports` with their URLs resolved against `base` (those that do not resolve dropped).

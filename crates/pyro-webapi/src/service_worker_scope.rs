@@ -48,6 +48,7 @@ pub(crate) struct ServiceStart {
     /// object's CSP list": a service worker does not inherit its registrant's).
     pub(crate) csp_enforce: String,
     pub(crate) csp_report_only: String,
+    pub(crate) referrer_policy: Option<pyro_net::ReferrerPolicy>,
     /// The registration's snapshot (`Registration::json`) when the version started: what
     /// `self.registration` shows while the script evaluates.
     pub(crate) registration_state: String,
@@ -398,7 +399,11 @@ pub(crate) fn install(s: &Scope<'_>, start: &ServiceStart, poster: RemotePoster,
     let p = poster.clone();
     let done = s.function("done", move |s, _, a| {
         let kind = if a.get(0).to_string()? == "install" { Lifecycle::Install } else { Lifecycle::Activate };
-        up(&p, SwUp::Done { kind, ok: a.get(1).to_bool() });
+        let ok = a.get(1).to_bool();
+        if matches!(kind, Lifecycle::Install) && ok {
+            crate::worker_scope::mark_sw_installed(s);
+        }
+        up(&p, SwUp::Done { kind, ok });
         Ok(s.undefined())
     })?;
     native.set_atom("done", done.value())?;
@@ -509,7 +514,7 @@ pub(crate) fn install(s: &Scope<'_>, start: &ServiceStart, poster: RemotePoster,
                 let finished = {
                     let mut buffer = sink_buffer.lock().unwrap_or_else(PoisonError::into_inner);
                     match event {
-                        ResponseEvent::Redirect { .. } => false,
+                        ResponseEvent::Redirect { .. } | ResponseEvent::EarlyHints { .. } => false,
                         ResponseEvent::Response(head) => {
                             buffer.head = Some(head);
                             false
@@ -807,13 +812,40 @@ fn respond_head(job: &mut FetchJob, info: &crate::response::RespondInfo, relay: 
         .and_then(|v| v.to_str().ok())
         .map(pyro_net::parse_content_type)
         .unwrap_or_default();
-    // A navigation's document is of the type the network decided for the internal response (which
-    // may carry two `Content-Type` lines), not of the first of them.
-    if navigation {
+    // A navigation's document (and an opaque subresource's MIME check) uses the internal response's MIME.
+    if navigation || kind == ResponseKind::Opaque {
         if let Some((internal_mime, internal_charset)) = &info.internal_mime {
             mime = internal_mime.clone();
             charset = internal_charset.clone();
         }
+    }
+    // Timing-Allow-Origin check for filtered (opaque / CORS) responses returned by a service worker.
+    let mut timing = pyro_net::NetTiming { response_start: Some(std::time::Instant::now()), ..Default::default() };
+    if matches!(kind, ResponseKind::Opaque | ResponseKind::Cors) {
+        let mut internal_map = HeaderMap::new();
+        let tao_headers = if let Some(internal) = &info.internal_headers {
+            for (name, value) in internal {
+                if let (Ok(n), Ok(v)) = (HeaderName::from_bytes(name.as_bytes()), HeaderValue::from_str(value)) {
+                    internal_map.append(n, v);
+                }
+            }
+            &internal_map
+        } else {
+            &headers
+        };
+        let check_url = checked.as_ref().unwrap_or(&request.url);
+        let req_origin = request.timing_origin.as_deref().or(request.origin.as_deref()).unwrap_or("null");
+        let tao_ok = pyro_net::timing_allowed(check_url, tao_headers, req_origin);
+        timing.timing_allow_checked = true;
+        timing.timing_allow_failed = !tao_ok;
+        if tao_ok && kind == ResponseKind::Opaque {
+            for value in internal_map.get_all("server-timing") {
+                headers.append(HeaderName::from_static("server-timing"), value.clone());
+            }
+        }
+    } else if kind == ResponseKind::Basic {
+        timing.timing_allow_checked = true;
+        timing.timing_allow_failed = false;
     }
     let head = ResponseHead {
         url: url.unwrap_or_else(|| request.url.clone()),
@@ -830,7 +862,7 @@ fn respond_head(job: &mut FetchJob, info: &crate::response::RespondInfo, relay: 
         protocol: pyro_net::http::Version::HTTP_11,
         // Made by the worker, not the network: no connection phases, and the head is the
         // response's start (Resource Timing: a delay in the handler shows at `responseStart`).
-        timing: pyro_net::NetTiming { response_start: Some(std::time::Instant::now()), ..Default::default() },
+        timing,
     };
     sink(ResponseEvent::Response(head));
     job.sink = Some(sink);
@@ -972,7 +1004,13 @@ pub(crate) fn fetch(s: &Scope<'_>, mut job: FetchJob) {
         referrer_policy: request.referrer_policy.as_str().to_owned(),
         integrity: request.integrity.clone(),
         keepalive: request.keepalive,
-        destination: destination_name(request.destination),
+        is_reload_navigation: request.is_reload_navigation,
+        is_history_navigation: request.is_history_navigation,
+        destination: if request.destination == pyro_net::Destination::Iframe && request.is_frame_element {
+            "frame"
+        } else {
+            destination_name(request.destination)
+        },
         headers,
         body: request.body.clone(),
     };

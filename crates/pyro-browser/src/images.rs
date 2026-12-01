@@ -402,9 +402,9 @@ impl Browser {
     /// html/semantics/embedded-content/the-img-element/image-base-url.html). `srcset`,
     /// `<picture>` and lazy images select again as before.
     pub(crate) fn image_inserted(&mut self, page: FrameKey, node: NodeId) {
-        let keeps = self.doc(page).is_some_and(|state| {
-            let Some(bindings) = state.main_frame.page_dom.clone() else { return false };
-            let Some(entry) = state.images.entries.get(&node) else { return false };
+        let (keeps, reject_decodes) = self.doc(page).map_or((false, false), |state| {
+            let Some(bindings) = state.main_frame.page_dom.clone() else { return (false, false) };
+            let entry = state.images.entries.get(&node);
             let dom = bindings.dom.borrow();
             let attr = |name: &str| dom.get_attribute(node, name).ok().flatten().map(str::to_owned);
             let in_picture = dom
@@ -412,11 +412,42 @@ impl Browser {
                 .ok()
                 .flatten()
                 .is_some_and(|p| dom.element(p).is_ok_and(|e| &*e.name.local == "picture"));
-            attr("src").is_some_and(|src| src == entry.src)
-                && attr("srcset").is_none()
-                && attr("loading").is_none_or(|l| !l.eq_ignore_ascii_case("lazy"))
-                && !in_picture
+            let keeps = entry.is_some_and(|entry| {
+                attr("src").is_some_and(|src| src == entry.src)
+                    && attr("srcset").is_none()
+                    && attr("loading").is_none_or(|l| !l.eq_ignore_ascii_case("lazy"))
+                    && !in_picture
+            });
+            // HTML "update the image data": inserting an `<img>` into a `<picture>` is a relevant
+            // mutation that restarts image selection and rejects pending `decode()` promises unless
+            // the image was already completely available in the available-images cache.
+            let reject_decodes = if in_picture && bindings.has_pending_decode(node) && entry.is_none_or(|e| e.pending) {
+                let base = state.main_frame.base_url.clone();
+                let srcset = attr("srcset").is_some_and(|s| !s.trim().is_empty());
+                let cached = !srcset
+                    && attr("src")
+                        .filter(|v| !v.trim().is_empty())
+                        .and_then(|v| {
+                            let b = crate::loader::node_base_url(&dom, node).unwrap_or(base.clone());
+                            url::Url::parse(&b).ok()?.join(v.trim()).ok()
+                        })
+                        .is_some_and(|u| {
+                            let policy = crate::loader::element_referrer_policy(&dom, node)
+                                .unwrap_or_else(|| bindings.referrer_policy());
+                            let cors = image_cors(&dom, node);
+                            bindings.available_html_image(u.as_str(), cors, policy, url::Url::parse(&base).ok()).is_some()
+                        });
+                !cached
+            } else {
+                false
+            };
+            (keeps, reject_decodes)
         });
+        if reject_decodes {
+            if let Some(bindings) = self.doc(page).and_then(|s| s.main_frame.page_dom.clone()) {
+                bindings.reject_image_decodes(node);
+            }
+        }
         if !keeps {
             self.image_event_with(page, node, false);
         }
@@ -716,10 +747,12 @@ impl Browser {
                 if invalid {
                     bindings.settle_image_decodes(node);
                 }
-                bindings.keep_loading_image(node, false);
                 { let mut dom = bindings.dom.borrow_mut(); dom.set_natural_size(node, None); dom.set_reported_natural_size(node, None); }
                 if invalid {
+                    bindings.keep_loading_image(node, true);
                     self.image_error_task(page, loader, &bindings, node);
+                } else {
+                    bindings.keep_loading_image(node, false);
                 }
                 return;
             }
@@ -828,7 +861,7 @@ impl Browser {
                     sent_referrer: None,
                     timing: None,
                     partial: None,
-                nosniff: false, opaque: false,
+                nosniff: false, opaque: false, cors_same_origin: false,
                 })
                 .ok_or_else(|| "revoked or unknown blob URL".to_owned());
             self.scheduler().post(TaskSource::Networking, move |b| finish(b, result, None));
@@ -997,7 +1030,7 @@ impl Browser {
         }
         // pyro: a no-cors response is clean only if its tainting is "basic": not one whose redirect
         // chain went to another origin, though it ended at the document's.
-        let clean = raster.as_ref().is_some_and(|r| cors || (!r.opaque && self.image_origin_clean(page, &r.url)));
+        let clean = raster.as_ref().is_some_and(|r| cors || r.cors_same_origin || (!r.opaque && self.image_origin_clean(page, &r.url)));
         if outcome.is_some() && density == 1.0 {
             bindings.remember_available_image(
                 &request_url,
@@ -1060,7 +1093,8 @@ impl Browser {
         // in a `display: none` subtree neither loads nor delays the window's `load`).
         let rendered = connected && {
             let dom = bindings.dom.borrow();
-            rendered_as_laid_out(&bindings.layout(), &dom, node) != Some(false)
+            rendered_as_laid_out(&bindings.layout(), &dom, node)
+                .unwrap_or_else(|| bindings.layout().check_visibility(&dom, node, Default::default()))
         };
         if connected && !rendered && data.is_some() {
             self.note_hidden_object(page, node);
@@ -1340,7 +1374,8 @@ impl Browser {
         };
         let rendered = connected && {
             let dom = bindings.dom.borrow();
-            rendered_as_laid_out(&bindings.layout(), &dom, node) != Some(false)
+            rendered_as_laid_out(&bindings.layout(), &dom, node)
+                .unwrap_or_else(|| bindings.layout().check_visibility(&dom, node, Default::default()))
         };
         if connected && !rendered && src.is_some() {
             self.note_hidden_object(page, node);
@@ -1504,7 +1539,7 @@ impl Browser {
         if url.starts_with("blob:") || about {
             let ok = about || bindings.blob_url(&url).is_some();
             self.scheduler().post(TaskSource::Networking, move |b| {
-                finish(b, if ok { Ok(Resource { url: String::new(), status: 200, mime: String::new(), charset: None, body: Default::default(), immutable_local: false, content_disposition: None, header_csp: None, allow_csp_from: None, refresh: None, content_language: None, last_modified: None, reporting_endpoints: None, permissions_policy: None, dictionary_links: Vec::new(), speculation_rules: Vec::new(), no_vary_search: None, referrer_policy: None, sent_referrer: None, origin_agent_cluster: false, force_load_at_top: false, js_profiling: false, isolation_policy: 0, ephemeral_jar: false, embedder_policy: pyro_net::EmbedderPolicy::UnsafeNone, embedder_reporting: Default::default(), coop: Vec::new(), timing: None, partial: None, nosniff: false, opaque: false, connection_allowlist: None, link_fetches: Vec::new(), integrity_headers: None, integrity_policy: None, x_frame_options: None, allow_connection_allowlist_from: None }) } else { Err("revoked or unknown blob URL".into()) })
+                finish(b, if ok { Ok(Resource { url: String::new(), status: 200, mime: String::new(), charset: None, body: Default::default(), immutable_local: false, content_disposition: None, header_csp: None, allow_csp_from: None, refresh: None, content_language: None, last_modified: None, reporting_endpoints: None, permissions_policy: None, dictionary_links: Vec::new(), speculation_rules: Vec::new(), no_vary_search: None, referrer_policy: None, sent_referrer: None, origin_agent_cluster: false, force_load_at_top: false, js_profiling: false, isolation_policy: 0, ephemeral_jar: false, embedder_policy: pyro_net::EmbedderPolicy::UnsafeNone, embedder_reporting: Default::default(), coop: Vec::new(), timing: None, partial: None, nosniff: false, opaque: false, cors_same_origin: false, connection_allowlist: None, link_fetches: Vec::new(), integrity_headers: None, integrity_policy: None, x_frame_options: None, allow_connection_allowlist_from: None }) } else { Err("revoked or unknown blob URL".into()) })
             });
             return;
         }
@@ -1589,7 +1624,7 @@ impl Browser {
             bindings.set_svg_image_broken(node, (!decoded).then_some(url.as_str()));
             if let Some(r) = result.as_ref().ok().filter(|r| (200..300).contains(&r.status) && r.body.len() <= MAX_IMAGE_BYTES) {
                 if let Some((w, h)) = pyro_dom::image::dimensions(&r.body) {
-                    let clean = cors != 0 || (!r.opaque && self.image_origin_clean(page, &r.url));
+                    let clean = cors != 0 || r.cors_same_origin || (!r.opaque && self.image_origin_clean(page, &r.url));
                     bindings.remember_available_image(
                         &url,
                         cors,
@@ -1632,10 +1667,12 @@ impl Browser {
             if let Some(r) = result.as_ref().ok().filter(|r| (200..300).contains(&r.status)) {
                 let essence = r.mime.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
                 // Without a Content-Type, the element's `type` or URL says.
-                let document = if essence.is_empty() {
+                let document = if url.eq_ignore_ascii_case("about:blank") {
+                    true
+                } else if essence.is_empty() {
                     bindings.dom.borrow().element(node).is_ok_and(pyro_dom::iframe::object_hosts_document)
                 } else {
-                    matches!(essence.as_str(), "text/html" | "application/xhtml+xml")
+                    matches!(essence.as_str(), "text/html" | "application/xhtml+xml" | "image/svg+xml")
                 };
                 if document {
                     // A later fetch of the same URL (after a `type` change) runs again.
@@ -1683,6 +1720,7 @@ impl Browser {
             if b.doc(page).is_some_and(|p| p.main_frame.loader_id == loader) {
                 if let Some(bindings) = weak.upgrade() {
                     pyro_webapi::lifecycle::resource_loaded(&bindings, hold.node, false);
+                    bindings.keep_loading_image(hold.node, false);
                 }
             }
         });

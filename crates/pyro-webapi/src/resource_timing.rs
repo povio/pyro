@@ -57,6 +57,7 @@ pub enum Initiator {
     Track,
     Ping,
     Body,
+    EarlyHints,
     Other,
 }
 
@@ -81,6 +82,7 @@ impl Initiator {
             Initiator::Track => "track",
             Initiator::Ping => "ping",
             Initiator::Body => "body",
+            Initiator::EarlyHints => "early-hints",
             Initiator::Other => "other",
         }
     }
@@ -230,6 +232,8 @@ pub struct ResourceEntry {
     pub connect_end: f64,
     pub secure_connection_start: f64,
     pub request_start: f64,
+    pub first_interim_response_start: f64,
+    pub final_response_headers_start: f64,
     pub response_start: f64,
     pub response_end: f64,
     pub transfer_size: u64,
@@ -296,7 +300,7 @@ fn entry_with_clock(report: &FetchReport, ms: impl Fn(Instant) -> f64) -> Resour
     // A service worker's fetch handling: `workerStart` lies between `startTime` and `fetchStart`
     // (and `redirectStart`), and is exposed whatever the Timing-Allow-Origin check says.
     if let Some(worker) = t.worker_start {
-        e.worker_start = ms(worker).max(start);
+        e.worker_start = ms(worker).max(start).max(0.1);
         e.fetch_start = e.worker_start;
     }
     if t.redirect_count > 0 {
@@ -312,7 +316,7 @@ fn entry_with_clock(report: &FetchReport, ms: impl Fn(Instant) -> f64) -> Resour
         e.fetch_start = after(e.fetch_start.max(e.critical_ch_restart + 0.1), t.fetch_start);
     }
     e.response_status = if r.opaque { 0 } else { r.status };
-    e.content_type = r.mime.clone();
+    e.content_type = if r.opaque { String::new() } else { r.mime.clone() };
     e.content_encoding = r.content_encoding;
     if t.timing_allow_failed {
         // Opaque timing (Resource Timing "mark resource timing" / Fetch "create an opaque timing info"): the page
@@ -350,8 +354,18 @@ fn entry_with_clock(report: &FetchReport, ms: impl Fn(Instant) -> f64) -> Resour
         }
     }
     e.request_start = after(e.connect_end, t.request_start);
-    e.response_start = after(e.request_start, t.response_start);
-    e.response_end = e.response_end.max(e.response_start);
+    let final_start = after(e.request_start, t.response_start);
+    if let Some(interim) = t.first_interim_response_start {
+        let interim_ms = after(e.request_start, Some(interim));
+        e.first_interim_response_start = interim_ms;
+        e.final_response_headers_start = final_start.max(interim_ms);
+        e.response_start = interim_ms;
+    } else {
+        e.first_interim_response_start = 0.0;
+        e.final_response_headers_start = final_start;
+        e.response_start = final_start;
+    }
+    e.response_end = e.response_end.max(e.final_response_headers_start);
     // A stored response (a hit, or a 304's) reports the size it had when it came over the network;
     // `transferSize` counts only what this fetch moved (nothing for a hit, headers for a 304).
     e.encoded_body_size = t.stored_encoded_len.unwrap_or(r.encoded);
@@ -706,7 +720,7 @@ fn timed_sink_with(
                     }
                 }
             }
-            ResponseEvent::Redirect { .. } | ResponseEvent::Data(_) => {}
+            ResponseEvent::Redirect { .. } | ResponseEvent::EarlyHints { .. } | ResponseEvent::Data(_) => {}
         }
         sink(event)
     })

@@ -26,6 +26,7 @@ mod hash;
 mod hit;
 mod mirror;
 mod transition_frame;
+mod vtt;
 mod net;
 mod page_box;
 pub mod pdf;
@@ -203,6 +204,7 @@ pub const MAX_WIDTH: u32 = 16_384;
 pub struct Snapshot {
     pub raster_budget: pyro_raster::PageRasters,
     pub transition_frames: Vec<pyro_dom::geometry::TransitionFrame>,
+    pub paint_worklets: Vec<pyro_dom::geometry::PaintWorkletImage>,
     /// The document as HTML: current DOM, form state written into
     /// attributes, `<style>` text from the style engine (CSSOM edits
     /// included), no scripts.
@@ -295,12 +297,18 @@ pub struct Snapshot {
     pub control_selection: Option<(u64, u32, u32)>,
     /// The replaced elements the selection holds (their node keys), painted with its tint.
     pub selected_replaced: Vec<u64>,
+    /// Custom highlights covering replaced elements (images, video, canvas), bottom first.
+    pub highlighted_replaced: Vec<(Option<String>, Vec<u64>)>,
     /// The caret of the focused editing host: a text node's key and an offset in UTF-16 code
     /// units of its data, or an element's key and 0 (no text at the caret), painted in
     /// screenshots of a [`Live`] document.
     pub caret: Option<(u64, u32)>,
     /// The element `:target` matches (its key).
     pub url_target: Option<u64>,
+    /// Document timeline time in milliseconds for sampling animated raster images (e.g. APNG).
+    pub image_time_ms: f64,
+    /// Active WebVTT cues JSON per `<video>` element (by render key).
+    pub video_cues: Vec<(u64, String)>,
 }
 
 /// A highlight of a page ([`Snapshot::highlights`]): a custom highlight's name (`None`: the
@@ -1551,6 +1559,7 @@ impl Renderer {
         let mut control = None;
         let mut transitions = Vec::new();
         let mut pseudo_scrolls: Vec<(blitz_dom::NodeId, u8, (f64, f64))> = Vec::new();
+        let mut video_cue_nodes: Vec<(blitz_dom::NodeId, &str)> = Vec::new();
         let (doc, bridge, clip) = match &snap.live {
             Some(live) => {
                 let stats = self.mirror(snap, live, fetcher);
@@ -1622,6 +1631,7 @@ impl Renderer {
                             m.set_scroll_targets(targets);
                         }
                         m.set_canvases(&snap.canvases);
+                        m.set_paint_worklets(&snap.paint_worklets);
                         m.set_popover_anchors(&snap.popover_anchors);
                         // The selection's text nodes, both in the document.
                         let selection_paint = selection;
@@ -1646,6 +1656,25 @@ impl Renderer {
                         m.doc.set_dom_caret(caret);
                         let target = snap.url_target.and_then(|key| m.node(key));
                         m.doc.set_url_target(target);
+                        m.doc.set_image_time_ms(snap.image_time_ms);
+                        {
+                            let mut stack = vec![m.doc.root_node().id];
+                            while let Some(id) = stack.pop() {
+                                if let Some(node) = m.doc.get_node_mut(id) {
+                                    stack.extend(node.children.iter().copied());
+                                    if let Some(el) = node.element_data_mut() {
+                                        if el.vtt_overlay.is_some() {
+                                            el.vtt_overlay = None;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        for (key, json) in &snap.video_cues {
+                            if let Some(node_id) = m.node(*key) {
+                                video_cue_nodes.push((node_id, json.as_str()));
+                            }
+                        }
                         // The focused text control's selection.
                         control = snap
                             .control_selection
@@ -1674,6 +1703,21 @@ impl Renderer {
                             })
                             .collect();
                         m.doc.set_dom_highlights(highlights);
+                        let highlighted_replaced = snap
+                            .highlighted_replaced
+                            .iter()
+                            .filter(|_| selection_paint)
+                            .filter_map(|(name, keys)| {
+                                let name = match name {
+                                    Some(name) => blitz_dom::HighlightName::Custom(name.clone()),
+                                    None => blitz_dom::HighlightName::TargetText,
+                                };
+                                let nodes: Vec<blitz_dom::NodeId> =
+                                    keys.iter().filter_map(|&k| m.node(k)).collect();
+                                (!nodes.is_empty()).then_some((name, nodes))
+                            })
+                            .collect();
+                        m.doc.set_highlighted_replaced(highlighted_replaced);
                         let clip = live.clip.and_then(|k| m.node(k));
                         if !snap.transition_frames.is_empty() {
                             transition_frame::resolve_document(&snap.transition_frames, m.doc.snapshot_nonce(), |key| m.node(key), &mut transitions);
@@ -1754,6 +1798,56 @@ impl Renderer {
         for scope in &transitions {
             timings.transition_old_images += scope.frame.old.iter().filter(|item| item.rgba.is_some()).count();
             timings.transition_live_targets += scope.targets.iter().flatten().count();
+        }
+        if !video_cue_nodes.is_empty() {
+            let mut doc_css: Vec<String> = Vec::new();
+            // Include all <link rel="stylesheet"> sheets captured in snap.sheets (keyed by sheet_key)
+            // plus all <style> elements in document order.
+            for css in snap.sheets.values() {
+                if !css.is_empty() {
+                    doc_css.push(css.clone());
+                }
+            }
+            let mut stack = vec![doc.root_node().id];
+            while let Some(id) = stack.pop() {
+                let Some(node) = doc.get_node(id) else { continue };
+                for &child in node.children.iter().rev() {
+                    stack.push(child);
+                }
+                if let Some(el) = node.element_data() {
+                    if &*el.name.local == "style" {
+                        let text = node.text_content();
+                        if !text.is_empty() {
+                            doc_css.push(text);
+                        }
+                    }
+                }
+            }
+            let dpr = snap.device_scale_factor.clamp(0.1, 16.0) as f32;
+            for (node_id, json) in video_cue_nodes {
+                let (w, h) = doc
+                    .get_node(node_id)
+                    .map(|n| {
+                        let s = n.final_layout().content_box_size();
+                        (s.width.round().max(0.0) as u32, s.height.round().max(0.0) as u32)
+                    })
+                    .unwrap_or((300, 150));
+                let overlay = vtt::build_overlay(
+                    json,
+                    w,
+                    h,
+                    dpr,
+                    snap,
+                    &doc_css,
+                    self.font_ctx.clone(),
+                    fetcher,
+                    &mut self.resources,
+                    self.fetch_timeout,
+                );
+                if let Some(el) = doc.get_node_mut(node_id).and_then(|n| n.element_data_mut()) {
+                    el.vtt_overlay = overlay;
+                }
+            }
         }
         Ok((doc, clip, transitions))
     }
@@ -2191,6 +2285,10 @@ impl Renderer {
         self.mirrors.get_mut(&page).and_then(|mirror| Some(mirror.doc.set_transition_samples(mirror.node(root)?,values))).unwrap_or(false)
     }
 
+    pub fn set_transition_scripted(&mut self, page: u64, root: u64, values: &[(String, String)]) -> bool {
+        self.mirrors.get_mut(&page).and_then(|mirror| Some(mirror.doc.set_transition_scripted(mirror.node(root)?, values))).unwrap_or(false)
+    }
+
     pub fn transition_animation_styles(&self, page: u64, root: u64) -> Option<Vec<(usize,String, style::servo_arc::Arc<style::properties::ComputedValues>)>> {
         if self.element_displayed(page, root) == Some(false) { return None; }
         let mirror = self.mirrors.get(&page)?;
@@ -2236,8 +2334,9 @@ impl Renderer {
         let viewport_size = (f64::from(viewport_width), f64::from(viewport_height));
         let scope = mirror.node(root).filter(|id| Some(*id) != document_root);
         *work = work.checked_sub(doc.tree().len() as u64)?;
-        // The old state's group styles by participant name (`BaseDocument::set_transition_old_styles`).
+        // The old state's group styles and classes by participant name (`BaseDocument::set_transition_old_styles`).
         let mut group_styles: Vec<(String, String)> = Vec::new();
+        let mut group_classes: Vec<(String, Vec<style::Atom>)> = Vec::new();
         let (valid, _) = self.collect_transition_boxes(page, root, |id, key, name| {
             if name.len() > 1024 { return false; }
             let Some(node) = doc.get_node(id) else { return false; };
@@ -2255,7 +2354,21 @@ impl Renderer {
                 current = ancestor.containing_block();
             }
             let scroll = doc.viewport_scroll();
-            if scope.is_none() {
+            if let Some(scope_id) = scope {
+                if id != scope_id {
+                    if let Some(scope_node) = doc.get_node(scope_id) {
+                        let border = scope_node.final_layout().border;
+                        let s_scroll = scope_node.scroll_offset();
+                        transform = Affine::translate((
+                            -(border.left as f64 + s_scroll.x) * scale,
+                            -(border.top as f64 + s_scroll.y) * scale,
+                        )) * transform;
+                    }
+                } else {
+                    let border = node.final_layout().border;
+                    transform = Affine::translate((-(border.left as f64) * scale, -(border.top as f64) * scale));
+                }
+            } else {
                 let (x,y) = self.timeline_scroll.get(&page).map_or((scroll.x,scroll.y), |state|state.viewport);
                 transform = Affine::translate((-x * scale, -y * scale)) * transform;
             }
@@ -2263,7 +2376,22 @@ impl Renderer {
             let size = if Some(id) == document_root { viewport_size } else { (size.width as f64 * scale, size.height as f64 * scale) };
             boxes.push(TransitionBox { key, name: name.to_owned(), size, transform: transform.as_coeffs(), ink: [0.0, 0.0, size.0, size.1], image: None });
             ids.push(id);
-            if old { group_styles.push((if name == "match-element" { format!("-ua-vt-{key}") } else { name.to_owned() }, doc.group_style_declarations(id))); }
+            if old {
+                let effective = if name == "match-element" { format!("-ua-vt-{key}") } else { name.to_owned() };
+                group_styles.push((effective.clone(), doc.group_style_declarations(id)));
+                if let Some(classes) = node.primary_styles().map(|s| {
+                    s.get_view_transition_class()
+                        .value
+                        .iter()
+                        .take(33)
+                        .map(|item| item.0.clone())
+                        .collect::<Vec<_>>()
+                }) {
+                    if !classes.is_empty() {
+                        group_classes.push((effective, classes));
+                    }
+                }
+            }
             true
         });
         if !valid { return None; }
@@ -2310,7 +2438,10 @@ impl Renderer {
         }
         if old {
             if let Some(mirror) = self.mirrors.get_mut(&page) {
-                if let Some(origin) = mirror.node(root) { mirror.doc.set_transition_old_styles(origin, group_styles); }
+                if let Some(origin) = mirror.node(root) {
+                    mirror.doc.set_transition_old_styles(origin, group_styles);
+                    mirror.doc.set_transition_old_classes(origin, group_classes);
+                }
             }
         }
         Some(boxes)
@@ -2447,6 +2578,104 @@ impl Renderer {
     pub fn sampled_calc_size(&self, page: u64, key: u64, width: bool, style: &style::properties::ComputedValues) -> Option<f32> {
         let mirror = self.mirrors.get(&page)?;
         mirror.doc.sampled_calc_size(mirror.node(key)?, width, style)
+    }
+
+    /// pyro: collects CSS Painting API (`paint()`) invocation requests from `page`'s laid-out
+    /// document, along with the computed values for each painter's `inputProperties`.
+    pub fn collect_paint_worklets(
+        &self,
+        page: u64,
+        input_properties: &rustc_hash::FxHashMap<String, Vec<String>>,
+    ) -> Vec<pyro_dom::geometry::PaintWorkletRequest> {
+        use pyro_dom::geometry::{PaintWorkletPropValue, PaintWorkletRequest, PaintWorkletSlot};
+        use style::properties::PropertyId;
+        use style::properties_and_values::value::ComputedValueComponent as C;
+        use style::values::resolved::{Context, ToResolvedValue};
+        use style_traits::ToCss;
+
+        let Some(mirror) = self.mirrors.get(&page) else {
+            return Vec::new();
+        };
+        let dpr = mirror.doc.viewport().scale_f64();
+        let boxes = blitz_paint::collect_paint_worklets(&mirror.doc);
+        let mut out = Vec::with_capacity(boxes.len());
+        for bx in boxes {
+            let Some(key) = mirror.key_or_pseudo(bx.node_id) else {
+                continue;
+            };
+            let Some(style) = mirror.doc.get_node(bx.node_id).and_then(|n| n.primary_styles()) else {
+                continue;
+            };
+            let mut properties = Vec::new();
+            if let Some(prop_names) = input_properties.get(&bx.name) {
+                let custom = style.custom_properties();
+                for prop_name in prop_names {
+                    if prop_name.starts_with("--") {
+                        if let Ok(parsed) = style::custom_properties::parse_name(prop_name) {
+                            let atom = style::Atom::from(parsed);
+                            let val = custom.inherited.get(&atom).or_else(|| custom.non_inherited.get(&atom));
+                            if let Some(v) = val {
+                                if let Some(parts) = v.components() {
+                                    let context = Context {
+                                        style: &style,
+                                        for_property: PropertyId::Custom(atom),
+                                        current_longhand: None,
+                                    };
+                                    let comps = parts
+                                        .iter()
+                                        .map(|component| {
+                                            let kind = match component {
+                                                C::CustomIdent(_) => "keyword",
+                                                C::Image(_) => "image",
+                                                C::TransformFunction(_) => "transform-function",
+                                                C::TransformList(_) => "transform",
+                                                C::Url(_) | C::Color(_) | C::String(_) => "plain",
+                                                C::Length(_)
+                                                | C::LengthPercentage(_)
+                                                | C::Number(_)
+                                                | C::Integer(_)
+                                                | C::Percentage(_)
+                                                | C::Angle(_)
+                                                | C::Time(_)
+                                                | C::Resolution(_) => "numeric",
+                                            };
+                                            let serialized = match component {
+                                                C::Image(_) => component.to_css_string(),
+                                                _ => component.clone().to_resolved_value(&context).to_css_string(),
+                                            };
+                                            (kind, serialized)
+                                        })
+                                        .collect();
+                                    properties.push((prop_name.clone(), PaintWorkletPropValue::Registered(comps)));
+                                } else {
+                                    properties.push((prop_name.clone(), PaintWorkletPropValue::Custom(v.to_css_string())));
+                                }
+                            } else {
+                                properties.push((prop_name.clone(), PaintWorkletPropValue::Custom(String::new())));
+                            }
+                        }
+                    } else if let Some(serialized) = pyro_dom::stylo::serialize(&style, prop_name) {
+                        properties.push((prop_name.clone(), PaintWorkletPropValue::Standard(serialized)));
+                    }
+                }
+            }
+            let slot = match bx.slot {
+                blitz_dom::PaintWorkletSlot::Background(i) => PaintWorkletSlot::Background(i),
+                blitz_dom::PaintWorkletSlot::BorderImage => PaintWorkletSlot::BorderImage,
+                blitz_dom::PaintWorkletSlot::Mask(i) => PaintWorkletSlot::Mask(i),
+            };
+            out.push(PaintWorkletRequest {
+                key,
+                slot,
+                name: bx.name,
+                arguments: bx.arguments,
+                width: bx.width,
+                height: bx.height,
+                dpr,
+                properties,
+            });
+        }
+        out
     }
 
     /// The computed style of the element keyed `key` in `page`'s persistent
@@ -2621,12 +2850,7 @@ impl Renderer {
             if id != start
                 && !blitz_dom::is_open_base_select(node)
                 && node.data.downcast_element().is_some_and(|el| {
-                    &*el.name.local == "select"
-                        && el.attr(blitz_dom::local_name!("multiple")).is_none()
-                        && !el
-                            .attr(blitz_dom::local_name!("size"))
-                            .and_then(|s| s.trim().parse::<u32>().ok())
-                            .is_some_and(|s| s > 1)
+                    &*el.name.local == "select" && !blitz_dom::select_is_listbox(el)
                 })
             {
                 return Some(false);

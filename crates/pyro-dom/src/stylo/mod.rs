@@ -259,6 +259,16 @@ fn shape_outside_with_absolute_path(style: &ComputedValues) -> Option<String> {
 /// Preserve the DOM double carried by a CSSUnitValue across the text bridge to Typed OM.
 pub(crate) fn precise_typed_numeric(style: &ComputedValues, name: &str, css: &str) -> Option<String> {
     use style::typed_om::{NumericValue, TypedValue};
+    if name == "offset-rotate" {
+        let rot = &style.get_box().offset_rotate;
+        if !rot.auto {
+            let deg = rot.angle.degrees();
+            if deg.is_finite() {
+                return Some(format!("{}deg", f64::from(deg)));
+            }
+        }
+        return None;
+    }
     let id = property_id(name)?;
     let longhand = id.longhand_id()?;
     let border_width = longhand.logical_group() == Some(style::properties::LogicalGroupId::BorderWidth);

@@ -542,10 +542,19 @@
       }
     }
   }
-  // Lifetime promises, including ones added while they settle.
+  // Lifetime promises, including ones added while they settle: wait for ALL to settle
+  // before deciding whether any rejected (SW spec "Wait Until").
   const settled = (d) => {
-    const count = d.promises.length;
-    return all(d.promises).then(() => (d.promises.length > count ? settled(d) : undefined));
+    const check = (idx, failed) => {
+      if (idx >= d.promises.length) {
+        return failed ? PromiseC.reject() : resolved(undefined);
+      }
+      const batch = d.promises.slice(idx);
+      let anyFailed = failed;
+      return all(batch.map(p => p.then(() => {}, () => { anyFailed = true; })))
+        .then(() => check(idx + batch.length, anyFailed));
+    };
+    return check(0, false);
   };
 
   function lifecycle(kind) {

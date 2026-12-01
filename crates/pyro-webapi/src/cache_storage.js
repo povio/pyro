@@ -76,14 +76,14 @@
       if (t !== token) throw illegal('Cache');
       handles.set(this, h);
     }
-    match(request, opts) {
+    match(request, opts = undefined) {
       return run(() => {
         const h = handle(this);
         need(arguments.length, 1, 'Cache', 'match');
         return lookup(h, request, options(opts), true)[0];
       });
     }
-    matchAll(request, opts) {
+    matchAll(request = undefined, opts = undefined) {
       return run(() => lookup(handle(this), request, options(opts), false));
     }
     add(request) {
@@ -123,7 +123,7 @@
         });
       });
     }
-    delete(request, opts) {
+    delete(request, opts = undefined) {
       return run(() => {
         const h = handle(this);
         need(arguments.length, 1, 'Cache', 'delete');
@@ -133,7 +133,7 @@
         return native.batch(h, [['delete', k[0], k[1], k[2], o.ignoreSearch, o.ignoreMethod, o.ignoreVary]])[0];
       });
     }
-    keys(request, opts) {
+    keys(request = undefined, opts = undefined) {
       return run(() => {
         const h = handle(this);
         const o = options(opts);
@@ -170,7 +170,7 @@
       if (t !== token) throw illegal('CacheStorage');
       stores.set(this, backend[0]);
     }
-    match(request, opts) {
+    match(request, opts = undefined) {
       return run(() => {
         const backend = storeOf(this);
         need(arguments.length, 1, 'CacheStorage', 'match');

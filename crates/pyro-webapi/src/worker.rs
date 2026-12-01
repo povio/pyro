@@ -193,6 +193,7 @@ pub fn release_after_fork() {
 /// outlasts `timeout`, this thread's own included, stays in `ORPHANS` for a
 /// later call. Whether every thread finished.
 pub fn join_stopped(timeout: Duration) -> bool {
+    crate::shared_worker::finish_extended();
     let deadline = Instant::now() + timeout;
     let threads = THREADS.with(|t| std::mem::take(&mut *t.borrow_mut()));
     let own = join_until(threads, deadline);
@@ -635,8 +636,22 @@ impl JsClass for Worker {
             let input = crate::trusted_types::compliant_string(s, &page, crate::trusted_types::Kind::ScriptUrl, a.get(0), "Worker constructor", false)?;
             let mut name = String::new();
             let mut module = false;
+            let mut credentials = pyro_net::Credentials::SameOrigin;
             let options = a.get(1);
             if let Some(options) = options.as_object() {
+                let value = options.get_atom("credentials")?;
+                if !value.is_undefined() {
+                    credentials = match dom_string(value)?.as_str() {
+                        "omit" => pyro_net::Credentials::Omit,
+                        "same-origin" => pyro_net::Credentials::SameOrigin,
+                        "include" => pyro_net::Credentials::Include,
+                        other => {
+                            return Err(JsError::Type(format!(
+                                "Failed to construct 'Worker': '{other}' is not a valid RequestCredentials."
+                            ).into()))
+                        }
+                    };
+                }
                 let kind = options.get_atom("type")?;
                 if !kind.is_undefined() {
                     match dom_string(kind)?.as_str() {
@@ -719,6 +734,7 @@ impl JsClass for Worker {
             let blocked = csp.is_err();
             let start = WorkerStart::new(id, &page, s, url, name, shared.clone()).filter(|_| !blocked).map(|mut start| {
                 start.module = module;
+                start.credentials = credentials;
                 start.referrer = referrer;
                 start.nested = slot;
                 start.csp = csp.unwrap_or_default();

@@ -1,4 +1,5 @@
 mod background;
+pub use background::{PaintWorkletBox, collect_paint_worklets};
 mod border;
 mod border_image;
 mod border_shape;
@@ -214,6 +215,10 @@ pub struct BlitzDomPainter<'dom, 'a> {
     /// container, the column's strip range (CSS px), its transform and its clip rectangle (the
     /// container's space, device px) for the boxes a break goes through (`draw_paint_child`).
     pub(crate) column_range: std::cell::Cell<Option<(NodeId, f32, f32, Affine, Rect)>>,
+    /// pyro: `box-decoration-break: clone` boxes whose cloned fragment background & border were
+    /// already painted by `draw_clone_fragment` for the current column, so `draw_paint_child`
+    /// does not overwrite them with the uncloned slice.
+    pub(crate) cloned_box_painted: RefCell<Vec<NodeId>>,
     /// pyro: while a multi-column container paints a spanner's row: the container, whose boxes
     /// that carry the spanner do not paint their own box there (the row is no part of them).
     pub(crate) spanner_row_container: std::cell::Cell<Option<NodeId>>,
@@ -393,6 +398,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             column_block_offset: std::cell::Cell::new(0.0),
             column_block_rounding_error: std::cell::Cell::new(0.0),
             column_range: std::cell::Cell::new(None),
+            cloned_box_painted: RefCell::new(Vec::new()),
             spanner_row_container: std::cell::Cell::new(None),
             spanner_row_spanner: std::cell::Cell::new(None),
             spanner_row_except: std::cell::Cell::new(None),
@@ -1665,7 +1671,9 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             scene,
             self.backdrop_ancestors.contains(&node_id)
                 && (crate::layers::backdrop_root(has_clip_path, cx.has_css_mask() || cx.has_mask_border(), &styles.get_box().will_change)
-                    || self.dom.animates_backdrop_root(node_id)),
+                    || self.dom.animates_backdrop_root(node_id)
+                    || &**styles.get_view_transition_name().value.as_atom() != "none"
+                    || node.flags.contains(blitz_dom::node::NodeFlags::IN_VIEW_TRANSITION)),
             BlendMode::default(),
             1.0,
             Affine::IDENTITY,
@@ -2030,13 +2038,67 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                     if !skipped && content_filter.is_none() {
                         cx.draw_image(scene);
                         if let Some(image) = self.dom.transition_paint.as_deref().and_then(|state| state.images.get(&node.id)) {
-                            let size = node.final_layout().size;
                             let [left, top, right, bottom] = image.ink;
-                            let (width, height) = ((right-left) as u32, (bottom-top) as u32);
+                            let (width, height) = ((right - left) as u32, (bottom - top) as u32);
                             if width != 0 && height != 0 && image.size.0 > 0. && image.size.1 > 0. {
-                                let brush = peniko::ImageBrush::new(ImageData { data: peniko::Blob::new(image.pixels.clone()), format: peniko::ImageFormat::Rgba8, width, height, alpha_type: peniko::ImageAlphaType::AlphaPremultiplied });
-                                let factor = Affine::scale_non_uniform(size.width as f64 * self.scale / image.size.0, size.height as f64 * self.scale / image.size.1);
-                                scene.draw_image(brush.as_ref(), cx.transform * factor * Affine::translate((left,top)));
+                                let content_box = cx.frame.content_box;
+                                let container_size = taffy::Size {
+                                    width: content_box.width() as f32,
+                                    height: content_box.height() as f32,
+                                };
+                                let natural_w = (image.size.0 / self.scale) as f32;
+                                let natural_h = (image.size.1 / self.scale) as f32;
+                                let view = blitz_dom::util::object_view_box(&cx.style, natural_w, natural_h);
+                                let object_size = match view {
+                                    Some((_, _, vw, vh)) => taffy::Size {
+                                        width: vw * self.scale as f32,
+                                        height: vh * self.scale as f32,
+                                    },
+                                    None => taffy::Size {
+                                        width: image.size.0 as f32,
+                                        height: image.size.1 as f32,
+                                    },
+                                };
+                                let object_fit = cx.style.clone_object_fit();
+                                let object_position = &cx.style.get_position().object_position;
+                                let paint_size = compute_object_fit(container_size, Some(object_size), object_fit);
+                                if paint_size.width > 0.0 && paint_size.height > 0.0 && object_size.width > 0.0 && object_size.height > 0.0 {
+                                    let x_offset = object_position.horizontal.resolve(
+                                        CSSPixelLength::new(container_size.width - paint_size.width) / self.scale as f32,
+                                    ) * self.scale as f32;
+                                    let y_offset = object_position.vertical.resolve(
+                                        CSSPixelLength::new(container_size.height - paint_size.height) / self.scale as f32,
+                                    ) * self.scale as f32;
+                                    let x_scale = paint_size.width as f64 / object_size.width as f64;
+                                    let y_scale = paint_size.height as f64 / object_size.height as f64;
+                                    let (view_x, view_y) = view.map_or((0.0, 0.0), |(vx, vy, _, _)| (vx as f64 * self.scale, vy as f64 * self.scale));
+                                    let tx = content_box.x0 + x_offset.px() as f64 - view_x * x_scale;
+                                    let ty = content_box.y0 + y_offset.px() as f64 - view_y * y_scale;
+                                    let mut brush = peniko::ImageBrush::new(ImageData {
+                                        data: peniko::Blob::new(image.pixels.clone()),
+                                        format: peniko::ImageFormat::Rgba8,
+                                        width,
+                                        height,
+                                        alpha_type: peniko::ImageAlphaType::AlphaPremultiplied,
+                                    });
+                                    brush.sampler.x_extend = peniko::Extend::Pad;
+                                    brush.sampler.y_extend = peniko::Extend::Pad;
+                                    let draw_transform = cx.transform
+                                        * Affine::translate((tx, ty))
+                                        * Affine::scale_non_uniform(x_scale, y_scale)
+                                        * Affine::translate((left, top));
+                                    let b = cx.style.get_box();
+                                    let clip_content = !matches!(b.overflow_x, style::values::computed::Overflow::Visible)
+                                        || !matches!(b.overflow_y, style::values::computed::Overflow::Visible)
+                                        || b.used_containment().contains(style::values::specified::box_::Contain::PAINT);
+                                    if clip_content {
+                                        scene.push_clip_layer(Fill::NonZero, cx.transform, &content_box);
+                                        scene.draw_image(brush.as_ref(), draw_transform);
+                                        scene.pop_layer();
+                                    } else {
+                                        scene.draw_image(brush.as_ref(), draw_transform);
+                                    }
+                                }
                             }
                         }
                         cx.draw_selection_tint(scene);
@@ -2101,7 +2163,8 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                 }
         }
         if !node.is_root_element() && let Some(root) = self.dom.transition_paint.as_deref().and_then(|state| state.roots.get(&node.id)) {
-            self.render_element(scene, *root, cx.transform, child_clip_rect);
+            let vt_transform = unscrolled_transform * Affine::translate((cx.frame.border_width.x0, cx.frame.border_width.y0));
+            self.render_element(scene, *root, vt_transform, child_clip_rect);
         }
         if wrapper_content_clip.is_some() {
             scene.pop_layer();
@@ -2965,10 +3028,10 @@ impl Privacy {
     }
 }
 
-fn to_peniko_image(image: &RasterImageData, quality: peniko::ImageQuality) -> peniko::ImageBrush {
+fn to_peniko_image(image: &RasterImageData, quality: peniko::ImageQuality, elapsed_ms: f64) -> peniko::ImageBrush {
     peniko::ImageBrush {
         image: ImageData {
-            data: image.data.clone(),
+            data: image.frame_at(elapsed_ms),
             format: peniko::ImageFormat::Rgba8,
             width: image.width,
             height: image.height,
@@ -5756,7 +5819,7 @@ impl ElementCx<'_, '_> {
                     f64::from(height) * self.scale / f64::from(shown_height),
                 );
                 let unturn = if unoriented { Affine::new(raster.unturn()) } else { Affine::IDENTITY };
-                scene.draw_image(to_peniko_image(raster, quality).as_ref(), self.transform * origin * size * unturn);
+                scene.draw_image(to_peniko_image(raster, quality, self.context.dom.image_time_ms()).as_ref(), self.transform * origin * size * unturn);
             }
             #[cfg(feature = "svg")]
             blitz_dom::node::ImageData::Svg(svg) => {
@@ -6200,7 +6263,7 @@ impl ElementCx<'_, '_> {
                     f64::from(height) * self.scale / f64::from(shown_height),
                 );
                 let unturn = if unoriented { Affine::new(raster.unturn()) } else { Affine::IDENTITY };
-                scene.draw_image(to_peniko_image(raster, quality).as_ref(), self.transform * origin * size * unturn);
+                scene.draw_image(to_peniko_image(raster, quality, self.context.dom.image_time_ms()).as_ref(), self.transform * origin * size * unturn);
             }
             #[cfg(feature = "svg")]
             blitz_dom::node::ImageData::Svg(svg) => {
@@ -6583,6 +6646,7 @@ impl ElementCx<'_, '_> {
                         if !border_box {
                             cx.draw_background(scene);
                             cx.draw_border(scene);
+                            self.context.cloned_box_painted.borrow_mut().push(child_id);
                         }
                     } else {
                         if border_box {
@@ -6854,6 +6918,7 @@ impl ElementCx<'_, '_> {
                 ColumnShare::Inside | ColumnShare::Cut => {
                     // pyro: a box of `box-decoration-break: clone` a break goes through has its
                     // fragment's background and borders, all four, here (under its content).
+                    let cloned_mark = self.context.cloned_box_painted.borrow().len();
                     self.draw_clone_fragment(scene, container, child_id, start, end, transform, false);
                     let range = match share {
                         ColumnShare::Inside => {
@@ -6879,6 +6944,7 @@ impl ElementCx<'_, '_> {
                     self.draw_paint_child(scene, child_id, parent_style_transform, clip_rect);
                     self.context.column_range.set(Some((container, start, end, transform, outer_range)));
                     self.context.layer_manager.maybe_pop_layer(scene, pushed);
+                    self.context.cloned_box_painted.borrow_mut().truncate(cloned_mark);
                     // (Repeated borders inside the slice go over its own painting.)
                     self.draw_clone_fragment(scene, container, child_id, start, end, transform, true);
                     return;
@@ -8230,16 +8296,30 @@ impl ElementCx<'_, '_> {
     /// painted over with its `::selection` background, an opaque one made translucent as Blink's
     /// `Color::BlendWithWhite` (WPT css-pseudo `active-selection-041`).
     fn draw_selection_tint(&self, scene: &mut impl PaintScene) {
-        if !self.context.dom.is_selected_replaced(self.node.id) || self.context.draw_text_context.borrow().runs.is_some() {
+        if self.context.draw_text_context.borrow().runs.is_some() {
             return;
         }
         let text = self.style.get_inherited_text().color.as_srgb_color();
+        let rect = self.frame.content_box;
+        let mut current_color = text;
+        for name in self.context.dom.highlighted_replaced_names(self.node.id) {
+            let (bg, layer_color) =
+                crate::highlight::named_highlight_colors(self.context.dom, self.node.id, name, current_color);
+            if bg.components[3] > 0.0 {
+                scene.fill(Fill::NonZero, self.transform, bg, None, &rect);
+            }
+            if let Some(c) = layer_color {
+                current_color = c;
+            }
+        }
+        if !self.context.dom.is_selected_replaced(self.node.id) {
+            return;
+        }
         let (background, _) = crate::highlight::control_selection_colors(self.context.dom, self.node.id, text);
         let tint = blend_with_white(background);
         if tint.components[3] <= 0.0 {
             return;
         }
-        let rect = self.frame.content_box;
         scene.fill(Fill::NonZero, self.transform, tint, None, &rect);
     }
 
@@ -8385,7 +8465,7 @@ impl ElementCx<'_, '_> {
                     // blending its edge with the opposite one, as a repeating background's
                     // tiles do across their seams (WPT `background-repeat-round`,
                     // `background-size-cover`, whose references are scaled `<img>`s).
-                    let mut brush = to_peniko_image(image, quality);
+                    let mut brush = to_peniko_image(image, quality, self.context.dom.image_time_ms());
                     if quality == peniko::ImageQuality::Low {
                         brush.sampler.x_extend = peniko::Extend::Pad;
                         brush.sampler.y_extend = peniko::Extend::Pad;
@@ -8394,6 +8474,46 @@ impl ElementCx<'_, '_> {
                 },
             );
         }
+        if let Some(overlay) = self.element.vtt_overlay.as_deref() {
+            self.paint_overlay_document(overlay, scene);
+        }
+    }
+
+    fn paint_overlay_document(&self, sub_doc: &BaseDocument, scene: &mut impl PaintScene) {
+        let scale = self.scale;
+        let width = self.frame.content_box.width() as u32;
+        let height = self.frame.content_box.height() as u32;
+        if width == 0 || height == 0 {
+            return;
+        }
+        let origin = self.frame.content_box.origin();
+        let transform = self.transform * Affine::translate((origin.x, origin.y));
+        if self.capture_budget.is_some_and(|budget| !budget.take(1)) {
+            return;
+        }
+        let mut painter = BlitzDomPainter::new(
+            sub_doc,
+            scale,
+            width,
+            height,
+            0.0,
+            0.0,
+            self.custom_widget_scenes,
+        );
+        let mut recording = anyrender::recording::Scene::new();
+        if let Some(budget) = self.capture_budget {
+            painter.capture_budget = Some(budget);
+            painter.paint_scene(&mut crate::capture::Recording(&mut recording, budget));
+            if budget.exhausted.get() {
+                return;
+            }
+        } else {
+            painter.paint_scene(&mut recording);
+        }
+        let clip = Rect::new(0.0, 0.0, width as f64, height as f64);
+        scene.push_clip_layer(Fill::NonZero, transform, &clip);
+        scene.append_scene(recording, transform);
+        scene.pop_layer();
     }
 
     #[cfg(feature = "custom-widget")]
@@ -8415,7 +8535,7 @@ impl ElementCx<'_, '_> {
             if self.context.privacy.is_some() && !Privacy::same_origin_frame(self.context.dom, &sub_doc, self.element) {
                 return;
             }
-            let scale = self.scale;
+            let scale = sub_doc.viewport().scale() as f64;
             let width = self.frame.content_box.width() as u32;
             let height = self.frame.content_box.height() as u32;
 

@@ -1,0 +1,366 @@
+//! Animated PNG (APNG, PNG Third Edition) frame decoding, compositing, and playback timing.
+
+use std::io::Cursor;
+use std::sync::Arc;
+
+use image::{ImageError, ImageResult};
+use linebender_resource_handle::Blob;
+
+use crate::{PageRasters, Pixels, Raster, Reservation, icc, limit, rgba_bytes};
+
+/// A single composited full-canvas frame of an animated raster image.
+#[derive(Clone, Debug)]
+pub struct AnimatedFrame {
+    pub blob: Blob<u8>,
+    pub delay_ms: u32,
+}
+
+/// Decoded animation frames and playback metadata for an animated raster image.
+#[derive(Clone, Debug)]
+pub struct AnimatedRaster {
+    pub frames: Vec<AnimatedFrame>,
+    /// Number of times to loop the animation; `0` means infinite looping.
+    pub num_plays: u32,
+    pub total_duration_ms: u64,
+}
+
+impl PartialEq for AnimatedRaster {
+    fn eq(&self, other: &Self) -> bool {
+        self.num_plays == other.num_plays
+            && self.total_duration_ms == other.total_duration_ms
+            && self.frames.len() == other.frames.len()
+            && self.frames.iter().zip(&other.frames).all(|(a, b)| {
+                a.delay_ms == b.delay_ms && a.blob.id() == b.blob.id()
+            })
+    }
+}
+
+impl AnimatedRaster {
+    /// Returns the composited frame blob to display at `elapsed_ms` since animation start.
+    pub fn frame_at(&self, elapsed_ms: f64) -> &Blob<u8> {
+        debug_assert!(!self.frames.is_empty());
+        if self.frames.len() <= 1 || !elapsed_ms.is_finite() || elapsed_ms <= 0.0 {
+            return &self.frames[0].blob;
+        }
+        let total = self.total_duration_ms as f64;
+        if self.num_plays > 0 {
+            if total <= 0.0 || elapsed_ms >= total * f64::from(self.num_plays) {
+                return &self.frames.last().unwrap().blob;
+            }
+        }
+        if total <= 0.0 {
+            return &self.frames.last().unwrap().blob;
+        }
+        let mut pos = elapsed_ms % total;
+        for frame in &self.frames {
+            let delay = f64::from(frame.delay_ms);
+            if pos < delay {
+                return &frame.blob;
+            }
+            pos -= delay;
+        }
+        &self.frames.last().unwrap().blob
+    }
+}
+
+/// Quick header check: returns `true` when `bytes` is a PNG containing a valid `acTL` chunk
+/// before the first `IDAT` chunk with at least 1 animation frame.
+pub(crate) fn is_apng(bytes: &[u8]) -> bool {
+    let Some(mut rest) = bytes.strip_prefix(b"\x89PNG\r\n\x1a\n") else {
+        return false;
+    };
+    while rest.len() >= 12 {
+        let length = u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]) as usize;
+        let kind = &rest[4..8];
+        if kind == b"IDAT" {
+            return false;
+        }
+        let Some(chunk_end) = 12usize.checked_add(length) else {
+            return false;
+        };
+        if chunk_end > rest.len() {
+            return false;
+        }
+        if kind == b"acTL" && length == 8 {
+            let num_frames = u32::from_be_bytes([rest[8], rest[9], rest[10], rest[11]]);
+            return num_frames >= 1;
+        }
+        rest = &rest[chunk_end..];
+    }
+    false
+}
+
+/// Maximum number of frames we pre-composite for a single APNG so hostile files cannot exhaust
+/// the page raster budget.
+const MAX_APNG_FRAMES: u32 = 256;
+
+fn decode_error(msg: impl Into<String>) -> ImageError {
+    ImageError::Decoding(image::error::DecodingError::new(
+        image::ImageFormat::Png.into(),
+        msg.into(),
+    ))
+}
+
+/// Decodes an APNG into a `Raster` whose `blob` is frame 0 and `animation` holds all composited
+/// frames. Returns `Ok(None)` if the PNG is not actually animated (e.g. missing `acTL`).
+pub(crate) fn decode_apng(
+    bytes: &[u8],
+    first_charge: &mut Option<Reservation>,
+) -> ImageResult<Option<Raster>> {
+    let mut decoder = png::Decoder::new(Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().map_err(|e| decode_error(e.to_string()))?;
+
+    let (canvas_w, canvas_h, num_frames, num_plays, idat_is_frame, icc_profile) = {
+        let info = reader.info();
+        let Some(ac) = info.animation_control() else {
+            return Ok(None);
+        };
+        if ac.num_frames == 0 || ac.num_frames > MAX_APNG_FRAMES {
+            return Ok(None);
+        }
+        (
+            info.width,
+            info.height,
+            ac.num_frames,
+            ac.num_plays,
+            info.frame_control().is_some(),
+            info.icc_profile.as_deref().map(|b| b.to_vec()),
+        )
+    };
+
+    let frame_bytes = rgba_bytes(u64::from(canvas_w), u64::from(canvas_h))?;
+    let charge_ref = first_charge.as_ref().ok_or_else(limit)?;
+    if frame_bytes != charge_ref.1 {
+        return Err(limit());
+    }
+
+    let profile = icc::png_cicp_profile(bytes).or(icc_profile);
+    let page = PageRasters { used: charge_ref.0.clone(), ..Default::default() };
+
+    // Allocate decode buffer big enough for a full canvas frame.
+    let buf_size = reader.output_buffer_size().ok_or_else(limit)?;
+    let mut raw_buf = vec![0u8; buf_size];
+
+    // If IDAT is not part of the animation, skip the default image so the next call decodes
+    // the first animated frame (fcTL + fdAT).
+    if !idat_is_frame {
+        reader.next_frame(&mut raw_buf).map_err(|e| decode_error(e.to_string()))?;
+    }
+
+    let mut canvas = vec![0u8; frame_bytes];
+    let mut frames: Vec<AnimatedFrame> = Vec::with_capacity(num_frames as usize);
+    let mut total_duration_ms: u64 = 0;
+
+    for frame_idx in 0..num_frames {
+        // Ensure raw_buf is large enough for this frame (subframes are <= canvas size).
+        if let Some(needed) = reader.output_buffer_size() {
+            if raw_buf.len() < needed {
+                raw_buf.resize(needed, 0);
+            }
+        }
+        let output_info = match reader.next_frame(&mut raw_buf) {
+            Ok(info) => info,
+            Err(_) if !frames.is_empty() => break,
+            Err(e) => return Err(decode_error(e.to_string())),
+        };
+        let fc = match reader.info().frame_control() {
+            Some(fc) => *fc,
+            None => return Err(decode_error("missing fcTL for APNG frame")),
+        };
+
+        let fw = output_info.width;
+        let fh = output_info.height;
+        let fx = fc.x_offset;
+        let fy = fc.y_offset;
+        if fx.saturating_add(fw) > canvas_w || fy.saturating_add(fh) > canvas_h {
+            return Err(decode_error("APNG frame exceeds canvas bounds"));
+        }
+
+        // Save previous canvas region if dispose_op is Previous (and not frame 0, where
+        // Previous is equivalent to Background per APNG spec).
+        let saved_prev = if fc.dispose_op == png::DisposeOp::Previous && frame_idx > 0 {
+            Some(extract_region(&canvas, canvas_w, fx, fy, fw, fh))
+        } else {
+            None
+        };
+
+        // Decode subframe pixels to RGBA8 and blend onto canvas.
+        let src = &raw_buf[..output_info.buffer_size()];
+        blend_subframe(
+            &mut canvas,
+            canvas_w,
+            src,
+            output_info.color_type,
+            fx,
+            fy,
+            fw,
+            fh,
+            fc.blend_op,
+        )?;
+
+        // Snapshot composited canvas for this frame, applying cICP / ICC color conversion.
+        let mut frame_pixels = canvas.clone();
+        if let Some(profile) = &profile {
+            icc::to_srgb(profile, &mut frame_pixels);
+        }
+
+        let charge = match first_charge.take() {
+            Some(c) => c,
+            None => page.reserve(frame_pixels.capacity())?,
+        };
+        let pixels = Arc::new(Pixels(frame_pixels, charge, Default::default()));
+        let blob = Blob::new(pixels);
+
+        let den = if fc.delay_den == 0 { 100u64 } else { u64::from(fc.delay_den) };
+        let delay_ms = if fc.delay_num == 0 {
+            0u32
+        } else {
+            ((u64::from(fc.delay_num) * 1000 + den / 2) / den).min(u64::from(u32::MAX)) as u32
+        };
+        total_duration_ms = total_duration_ms.saturating_add(u64::from(delay_ms));
+        frames.push(AnimatedFrame { blob, delay_ms });
+
+        // Apply disposal operation to the canvas for the NEXT frame.
+        match fc.dispose_op {
+            png::DisposeOp::None => {}
+            png::DisposeOp::Background => {
+                clear_region(&mut canvas, canvas_w, fx, fy, fw, fh);
+            }
+            png::DisposeOp::Previous => {
+                if let Some(prev) = saved_prev {
+                    restore_region(&mut canvas, canvas_w, fx, fy, fw, fh, &prev);
+                } else {
+                    clear_region(&mut canvas, canvas_w, fx, fy, fw, fh);
+                }
+            }
+        }
+    }
+
+    if frames.is_empty() {
+        return Ok(None);
+    }
+
+    let first_blob = frames[0].blob.clone();
+    let animation = if frames.len() > 1 {
+        Some(Arc::new(AnimatedRaster { frames, num_plays, total_duration_ms }))
+    } else {
+        None
+    };
+
+    Ok(Some(Raster {
+        width: canvas_w,
+        height: canvas_h,
+        blob: first_blob,
+        orientation: 1,
+        animation,
+    }))
+}
+
+fn extract_region(canvas: &[u8], canvas_w: u32, fx: u32, fy: u32, fw: u32, fh: u32) -> Vec<u8> {
+    let row_bytes = (fw as usize) * 4;
+    let mut out = vec![0u8; row_bytes * (fh as usize)];
+    for y in 0..fh {
+        let src_off = (((fy + y) as usize) * (canvas_w as usize) + (fx as usize)) * 4;
+        let dst_off = (y as usize) * row_bytes;
+        out[dst_off..dst_off + row_bytes].copy_from_slice(&canvas[src_off..src_off + row_bytes]);
+    }
+    out
+}
+
+fn restore_region(canvas: &mut [u8], canvas_w: u32, fx: u32, fy: u32, fw: u32, fh: u32, saved: &[u8]) {
+    let row_bytes = (fw as usize) * 4;
+    for y in 0..fh {
+        let dst_off = (((fy + y) as usize) * (canvas_w as usize) + (fx as usize)) * 4;
+        let src_off = (y as usize) * row_bytes;
+        canvas[dst_off..dst_off + row_bytes].copy_from_slice(&saved[src_off..src_off + row_bytes]);
+    }
+}
+
+fn clear_region(canvas: &mut [u8], canvas_w: u32, fx: u32, fy: u32, fw: u32, fh: u32) {
+    let row_bytes = (fw as usize) * 4;
+    for y in 0..fh {
+        let dst_off = (((fy + y) as usize) * (canvas_w as usize) + (fx as usize)) * 4;
+        canvas[dst_off..dst_off + row_bytes].fill(0);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blend_subframe(
+    canvas: &mut [u8],
+    canvas_w: u32,
+    src: &[u8],
+    color_type: png::ColorType,
+    fx: u32,
+    fy: u32,
+    fw: u32,
+    fh: u32,
+    blend_op: png::BlendOp,
+) -> ImageResult<()> {
+    let channels: usize = match color_type {
+        png::ColorType::Grayscale => 1,
+        png::ColorType::GrayscaleAlpha => 2,
+        png::ColorType::Rgb => 3,
+        png::ColorType::Rgba => 4,
+        png::ColorType::Indexed => return Err(decode_error("unexpected unexpanded indexed APNG")),
+    };
+    let expected = (fw as usize) * (fh as usize) * channels;
+    if src.len() < expected {
+        return Err(decode_error("truncated APNG subframe"));
+    }
+
+    for y in 0..fh {
+        let src_row = (y as usize) * (fw as usize) * channels;
+        let dst_row = (((fy + y) as usize) * (canvas_w as usize) + (fx as usize)) * 4;
+        for x in 0..fw {
+            let si = src_row + (x as usize) * channels;
+            let [sr, sg, sb, sa] = match color_type {
+                png::ColorType::Grayscale => [src[si], src[si], src[si], 255],
+                png::ColorType::GrayscaleAlpha => [src[si], src[si], src[si], src[si + 1]],
+                png::ColorType::Rgb => [src[si], src[si + 1], src[si + 2], 255],
+                png::ColorType::Rgba => [src[si], src[si + 1], src[si + 2], src[si + 3]],
+                png::ColorType::Indexed => unreachable!(),
+            };
+            let di = dst_row + (x as usize) * 4;
+            match blend_op {
+                png::BlendOp::Source => {
+                    canvas[di] = sr;
+                    canvas[di + 1] = sg;
+                    canvas[di + 2] = sb;
+                    canvas[di + 3] = sa;
+                }
+                png::BlendOp::Over => {
+                    if sa == 0 {
+                        continue;
+                    }
+                    let da = canvas[di + 3];
+                    if sa == 255 || da == 0 {
+                        canvas[di] = sr;
+                        canvas[di + 1] = sg;
+                        canvas[di + 2] = sb;
+                        canvas[di + 3] = sa;
+                    } else {
+                        let sa_f = f64::from(sa) / 255.0;
+                        let da_f = f64::from(da) / 255.0;
+                        let inv_sa = 1.0 - sa_f;
+                        let out_a = sa_f + da_f * inv_sa;
+                        let dr = f64::from(canvas[di]);
+                        let dg = f64::from(canvas[di + 1]);
+                        let db = f64::from(canvas[di + 2]);
+                        canvas[di] = ((f64::from(sr) * sa_f + dr * da_f * inv_sa) / out_a)
+                            .round()
+                            .clamp(0.0, 255.0) as u8;
+                        canvas[di + 1] = ((f64::from(sg) * sa_f + dg * da_f * inv_sa) / out_a)
+                            .round()
+                            .clamp(0.0, 255.0) as u8;
+                        canvas[di + 2] = ((f64::from(sb) * sa_f + db * da_f * inv_sa) / out_a)
+                            .round()
+                            .clamp(0.0, 255.0) as u8;
+                        canvas[di + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}

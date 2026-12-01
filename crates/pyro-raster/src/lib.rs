@@ -1,3 +1,5 @@
+mod apng;
+pub use apng::{AnimatedFrame, AnimatedRaster};
 pub mod capture;
 mod gif;
 mod icc;
@@ -127,6 +129,7 @@ pub struct Raster {
     pub height: u32,
     pub blob: linebender_resource_handle::Blob<u8>,
     pub orientation: u8,
+    pub animation: Option<Arc<AnimatedRaster>>,
 }
 
 #[derive(Clone, Default, Debug)]
@@ -369,6 +372,15 @@ fn demand(format: image::ImageFormat, bytes: &[u8]) -> ImageResult<(usize, usize
 }
 
 fn decode_reserved(format: image::ImageFormat, bytes: &[u8], charge: Reservation, scratch: &Reservation) -> ImageResult<Raster> {
+    let mut charge_slot = Some(charge);
+    if format == image::ImageFormat::Png && apng::is_apng(bytes) {
+        #[cfg(any(test, feature = "test-budgets"))]
+        PIXEL_DECODES.update(|count| count + 1);
+        if let Ok(Some(raster)) = contained(format, || apng::decode_apng(bytes, &mut charge_slot)) {
+            return Ok(raster);
+        }
+    }
+    let charge = charge_slot.ok_or_else(limit)?;
     let available = charge.1;
     let mut source = None;
     let (mut image, profile, orientation) = if bytes.starts_with(&[0xff, 0xd8]) {
@@ -423,7 +435,7 @@ fn decode_reserved(format: image::ImageFormat, bytes: &[u8], charge: Reservation
         let _ = pixels.2.set(blob.id());
         jpeg_source::keep(blob.id(), source, charge);
     }
-    Ok(Raster { width, height, blob, orientation: orientation.to_exif() })
+    Ok(Raster { width, height, blob, orientation: orientation.to_exif(), animation: None })
 }
 
 /// Progressive fallback for truncated Adam7-interlaced PNGs (PNG 3rd ed. § 13 "Progressive

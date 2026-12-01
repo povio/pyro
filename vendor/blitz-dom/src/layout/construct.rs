@@ -796,6 +796,17 @@ fn place_inside_marker(doc: &mut BaseDocument, item: NodeId, out: &mut LayoutChi
     }
 }
 
+/// HTML display size of a `<select>`: `size` attribute when > 0, else 4 if `multiple`, else 1.
+pub fn select_is_listbox(el: &crate::node::ElementData) -> bool {
+    let multiple = el.attr(local_name!("multiple")).is_some();
+    let size = el
+        .attr(local_name!("size"))
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .filter(|&s| s > 0)
+        .unwrap_or(if multiple { 4 } else { 1 });
+    size > 1
+}
+
 /// pyro: whether `node` is a drop-down select of base appearance (`appearance: base-select`,
 /// a customizable select) whose picker is open (`:open`, from pyro-dom's state tokens): its
 /// options, groups and separators have boxes, laid out below the select.
@@ -803,8 +814,7 @@ pub fn is_open_base_select(node: &crate::node::Node) -> bool {
     node.element_data().is_some_and(|el| {
         el.name.local == local_name!("select")
             && el.element_state.contains(style_dom::ElementState::OPEN)
-            && el.attr(local_name!("multiple")).is_none()
-            && el.attr(local_name!("size")).and_then(|s| s.trim().parse::<u32>().ok()).is_none_or(|s| s <= 1)
+            && !select_is_listbox(el)
     }) && node
         .primary_styles()
         .is_some_and(|s| *s.get_box().get_appearance() == style::computed_values::appearance::T::BaseSelect)
@@ -928,9 +938,7 @@ fn collect_layout_children_with_wrap(
     // construct damage cleared (below); as a list box they must build their
     // boxes again.
     let listbox_select = doc.nodes[container_node_id].data.downcast_element().is_some_and(|el| {
-        el.name.local == local_name!("select")
-            && (el.attr(local_name!("multiple")).is_some()
-                || el.attr(local_name!("size")).and_then(|s| s.trim().parse::<u32>().ok()).is_some_and(|s| s > 1))
+        el.name.local == local_name!("select") && select_is_listbox(el)
     }) || is_open_base_select(&doc.nodes[container_node_id]);
     if listbox_select {
         doc.iter_subtree_mut(container_node_id, |id: NodeId, doc: &mut BaseDocument| {
@@ -984,30 +992,41 @@ fn collect_layout_children_with_wrap(
         // generate no boxes (their computed `display` stays `block`). A list
         // box (`multiple`, or `size` above 1) lays its options out.
         if tag_name == "select" {
-            let listbox = el.attr(local_name!("multiple")).is_some()
-                || el
-                    .attr(local_name!("size"))
-                    .and_then(|s| s.trim().parse::<u32>().ok())
-                    .is_some_and(|s| s > 1);
+            let listbox = select_is_listbox(el);
+            let open_base = is_open_base_select(&doc.nodes[container_node_id]);
             // pyro: an open customizable select's picker shows its options as a list box does
             // (laid out below the select: `BaseDocument::lay_out_select_picker`).
-            if !listbox && !is_open_base_select(&doc.nodes[container_node_id]) {
+            if !listbox && !open_base {
                 doc.iter_subtree_mut(container_node_id, |id: NodeId, doc: &mut BaseDocument| {
                     doc.nodes[id].remove_damage(CONSTRUCT_BOX | CONSTRUCT_DESCENDENT | CONSTRUCT_FC);
                 });
                 return;
             }
-            // pyro: a list box lays out its options, groups and separators only: text and other
-            // children of the select have no box (Chromium's `LayoutListBox`; WPT css-display
-            // `select-4-option-optgroup-display-none`).
-            // (A `display: contents` one is replaced by its own children, kept as these are, and a
-            // `display: none` one has none: its text is never a layout child, which nothing lays
-            // out or rounds; WPT selection/crashtests `selection-modify-extend-forward-on-option`.)
+            // For an open base-select picker, the first child `<button>` is the invoker button
+            // (not inside the picker); all other element children (options, optgroups, hr, buttons,
+            // inputs, divs, etc.) are laid out inside the picker.
+            let invoker_button = open_base.then(|| {
+                doc.nodes[container_node_id]
+                    .children
+                    .iter()
+                    .copied()
+                    .find(|&c| doc.nodes[c].data.downcast_element().is_some())
+                    .filter(|&c| {
+                        doc.nodes[c]
+                            .data
+                            .downcast_element()
+                            .is_some_and(|e| e.name.local == local_name!("button"))
+                    })
+            }).flatten();
             let mut stack: Vec<NodeId> = doc.nodes[container_node_id].children.iter().rev().copied().collect();
             while let Some(child) = stack.pop() {
-                let keep = doc.nodes[child].data.downcast_element().is_some_and(|el| {
-                    matches!(el.name.local, local_name!("option") | local_name!("optgroup") | local_name!("hr"))
-                });
+                let keep = if open_base {
+                    Some(child) != invoker_button && doc.nodes[child].data.downcast_element().is_some()
+                } else {
+                    doc.nodes[child].data.downcast_element().is_some_and(|el| {
+                        matches!(el.name.local, local_name!("option") | local_name!("optgroup") | local_name!("hr"))
+                    })
+                };
                 let display = doc.nodes[child].display_style();
                 if keep && display.is_some_and(|d| d.is_contents()) {
                     doc.nodes[child].remove_damage(CONSTRUCT_BOX | CONSTRUCT_DESCENDENT | CONSTRUCT_FC);

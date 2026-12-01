@@ -1197,6 +1197,10 @@ impl Source {
                 Some(pseudo) => style.style().pseudo_style(&dom, el, pseudo, false),
             };
             if let Some(current) = current {
+                let current = match style.style().anchor_used(el) {
+                    Some(px) => pyro_dom::animation::with_anchor_px(&current, &px, |_| true).unwrap_or(current),
+                    None => current,
+                };
                 if !pyro_dom::animation::same_computed_value(longhand, &current, after) {
                     return None;
                 }

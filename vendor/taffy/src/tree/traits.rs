@@ -240,6 +240,7 @@ pub trait LayoutContainingBlock: LayoutPartialTree {
     fn selected_option_this_flush(&self, _node: NodeId) -> Option<Option<usize>> { None }
     fn record_fitting_option(&mut self, _node: NodeId, _option: Option<usize>) {}
     fn uses_anchor_queries(&self, _node: NodeId) -> bool { false }
+    fn uses_calc_size(&self, _node: NodeId) -> bool { false }
     fn checks_position_overflow(&self, _node: NodeId) -> bool { false }
     fn position_try_scroll_offset(&self, _node: NodeId, _container: NodeId) -> crate::Point<f32> { crate::Point::ZERO }
     /// [`Self::position_try_scroll_offset`] in the axes the out-of-flow pass lays out in (a vertical writing

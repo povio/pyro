@@ -665,6 +665,13 @@ impl DocumentMutator<'_> {
             // in either order) make ONE request, with all of them.
             self.eager_op_queue.push(SpecialOp::LoadImage(node_id));
         } else if (tag, attr) == tag_and_attr!("embed", "src") {
+            if let Some(element) = self.doc.nodes[node_id].element_data_mut() {
+                if matches!(element.special_data, SpecialElementData::Image(_)) {
+                    element.special_data = SpecialElementData::None;
+                }
+            }
+            self.doc.nodes[node_id].clear_layout_cache();
+            self.doc.nodes[node_id].insert_damage(ALL_DAMAGE);
             self.load_image(node_id);
         } else if matches!((&**tag, &**attr), ("video", "poster" | "referrerpolicy")) {
             // pyro: a poster is requested under the `referrerpolicy` of the batch that set it (queued: see above).

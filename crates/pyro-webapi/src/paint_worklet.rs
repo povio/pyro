@@ -21,14 +21,26 @@ pub(crate) static MODULE: LazyModule = LazyModule {
     natives: Some(natives),
 };
 
-/// The worklet global's own members: `registerPaint` (validated, recorded) and `devicePixelRatio`.
-const PRELUDE: &str = r#"(function (global) {
+/// The worklet global's own members: `registerPaint` (validated, recorded), `devicePixelRatio`,
+/// `PaintSize`, and internal helpers for invoking registered painters during rendering.
+const PRELUDE: &str = r#"(function (global, getDpr) {
   'use strict';
   const definitions = new Map();
   const TypeErrorC = TypeError;
+  const illegalToken = Symbol('PaintSize');
+  // The worklet global has a lightweight DOMException so Typed OM and Canvas2D helpers work.
+  if (typeof global.DOMException !== 'function') {
+    class DOMException extends Error {
+      constructor(message = '', name = 'Error') {
+        super(String(message));
+        this.name = String(name);
+      }
+    }
+    Object.defineProperty(global, 'DOMException', { value: DOMException, writable: true, configurable: true });
+  }
   const toSequence = (value, what) => {
     if (value === undefined) return [];
-    if (value === null || typeof value[Symbol.iterator] !== 'function') {
+    if (value === null || (typeof value !== 'object' && typeof value !== 'function') || typeof value[Symbol.iterator] !== 'function') {
       throw new TypeErrorC(`Failed to execute 'registerPaint' on 'PaintWorkletGlobalScope': The '${what}' property is not iterable.`);
     }
     return Array.from(value, String);
@@ -37,18 +49,32 @@ const PRELUDE: &str = r#"(function (global) {
     if (typeof f !== 'function') return false;
     try { Reflect.construct(String, [], f); return true; } catch { return false; }
   };
+  class PaintSize {
+    #w; #h;
+    constructor(token, w, h) {
+      if (token !== illegalToken) throw new TypeErrorC('Illegal constructor');
+      this.#w = w;
+      this.#h = h;
+    }
+    get width() { return this.#w; }
+    get height() { return this.#h; }
+  }
+  Object.defineProperty(global, 'PaintSize', { value: PaintSize, writable: true, configurable: true });
   Object.defineProperty(global, 'registerPaint', {
     value: function registerPaint(name, paintCtor) {
       if (arguments.length < 2) throw new TypeErrorC(`Failed to execute 'registerPaint' on 'PaintWorkletGlobalScope': 2 arguments required, but only ${arguments.length} present.`);
       name = String(name);
       if (name === '') throw new TypeErrorC("Failed to execute 'registerPaint' on 'PaintWorkletGlobalScope': The empty string is not a valid name.");
       if (definitions.has(name)) {
-        throw new DOMExceptionLike(`A class with name:'${name}' is already registered.`, 'InvalidModificationError');
+        throw new global.DOMException(`A class with name:'${name}' is already registered.`, 'InvalidModificationError');
       }
       if (typeof paintCtor !== 'function') throw new TypeErrorC("Failed to execute 'registerPaint' on 'PaintWorkletGlobalScope': The provided callback is not a function.");
       const inputProperties = toSequence(paintCtor.inputProperties, 'inputProperties');
       const inputArguments = toSequence(paintCtor.inputArguments, 'inputArguments');
       const contextOptions = paintCtor.contextOptions;
+      if (contextOptions !== undefined && contextOptions !== null && typeof contextOptions !== 'object' && typeof contextOptions !== 'function') {
+        throw new TypeErrorC("Failed to execute 'registerPaint' on 'PaintWorkletGlobalScope': The 'contextOptions' property is not an object.");
+      }
       const alpha = contextOptions == null || contextOptions.alpha === undefined ? true : !!contextOptions.alpha;
       if (!isConstructor(paintCtor)) throw new TypeErrorC("Failed to execute 'registerPaint' on 'PaintWorkletGlobalScope': The provided callback is not a constructor.");
       const prototype = paintCtor.prototype;
@@ -58,14 +84,42 @@ const PRELUDE: &str = r#"(function (global) {
       if (typeof prototype.paint !== 'function') {
         throw new TypeErrorC("Failed to execute 'registerPaint' on 'PaintWorkletGlobalScope': The 'paint' function on the prototype does not exist.");
       }
-      definitions.set(name, { paintCtor, inputProperties, inputArguments, alpha });
+      definitions.set(name, { paintCtor, inputProperties, inputArguments, alpha, paintFn: prototype.paint, instance: undefined, invalid: false });
     },
     writable: true, configurable: true,
   });
-  // The worklet global has no DOMException interface of its own here: an Error with its name.
-  function DOMExceptionLike(message, name) { const e = new Error(message); e.name = name; return e; }
-  Object.defineProperty(global, 'devicePixelRatio', { get() { return 1; }, configurable: true, enumerable: true });
-})(globalThis);"#;
+  Object.defineProperty(global, 'devicePixelRatio', { get() { return getDpr(); }, configurable: true, enumerable: true });
+  return {
+    listDefinitions() {
+      const out = [];
+      for (const [name, def] of definitions) {
+        out.push([name, def.inputProperties, def.alpha]);
+      }
+      return out;
+    },
+    invoke(name, ctx, w, h, styleMap, args) {
+      const def = definitions.get(name);
+      if (!def || def.invalid) return false;
+      if (def.instance === undefined) {
+        try {
+          def.instance = new def.paintCtor();
+        } catch {
+          def.invalid = true;
+          return false;
+        }
+      }
+      try {
+        const size = new PaintSize(illegalToken, w, h);
+        def.paintFn.call(def.instance, ctx, size, styleMap, args);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+  };
+})"#;
+
+const PAINT_HELPER_KEY: &str = "__lpPaintWorkletHelper";
 
 fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     let native = s.object();
@@ -142,7 +196,41 @@ fn evaluate<'s>(
             })?;
             {
                 let ws = realm.scope()?;
-                ws.eval(PRELUDE, Some("pyro://internal/paint-worklet-global.js"), 1)?;
+                let page_for_dpr = Rc::downgrade(page);
+                let get_dpr = ws.function("getDpr", move |ws, _, _| {
+                    let dpr = page_for_dpr
+                        .upgrade()
+                        .and_then(|p| p.try_layout().map(|l| l.viewport().device_scale_factor))
+                        .unwrap_or(1.0);
+                    Ok(ws.number(dpr))
+                })?;
+                let init = ws.eval(PRELUDE, Some("pyro://internal/paint-worklet-global.js"), 1)?;
+                if let Some(init_fn) = init.as_object() {
+                    let helper = init_fn.call(None, &[ws.global().value(), get_dpr.value()])?;
+                    ws.keep_value(PAINT_HELPER_KEY, helper);
+                }
+                // Expose Path2D / DOMMatrix / DOMPoint and CSS Typed OM value classes on the worklet global.
+                if let Ok(c2d) = crate::canvas::MODULE.module(&ws, page) {
+                    for name in ["DOMMatrix", "DOMMatrixReadOnly", "DOMPoint", "DOMPointReadOnly", "Path2D", "CanvasGradient", "CanvasPattern"] {
+                        if let Ok(v) = c2d.get(name) {
+                            let _ = ws.global().set_atom(name, v);
+                        }
+                    }
+                }
+                if let Ok(tom) = crate::typed_om::MODULE.module(&ws, page) {
+                    for name in [
+                        "CSSStyleValue", "CSSUnparsedValue", "CSSVariableReferenceValue", "CSSKeywordValue",
+                        "CSSNumericValue", "CSSUnitValue", "CSSMathValue", "CSSMathSum", "CSSMathProduct",
+                        "CSSMathNegate", "CSSMathInvert", "CSSMathMin", "CSSMathMax", "CSSMathClamp",
+                        "CSSNumericArray", "StylePropertyMapReadOnly", "CSSTransformValue", "CSSTransformComponent",
+                        "CSSTranslate", "CSSRotate", "CSSScale", "CSSSkew", "CSSSkewX", "CSSSkewY",
+                        "CSSPerspective", "CSSMatrixComponent", "CSSImageValue",
+                    ] {
+                        if let Ok(v) = tom.get(name) {
+                            let _ = ws.global().set_atom(name, v);
+                        }
+                    }
+                }
             }
             *slot = Some(Rc::new(realm));
         }
@@ -400,4 +488,178 @@ where
         },
         |s, w, value| crate::lazy_module::replace(s, crate::window::WindowHost::page(w), "Worklet", value),
     );
+}
+
+impl PageDom {
+    /// pyro: invokes registered CSS Painting API (`paint()`) painters for every element/pseudo-element
+    /// using `paint(...)` in the laid-out document, returning raster bitmaps for the renderer.
+    pub fn render_paint_worklets(self: &Rc<Self>) -> Vec<pyro_dom::geometry::PaintWorkletImage> {
+        use pyro_dom::geometry::{PaintWorkletImage, PaintWorkletPropValue};
+        use rustc_hash::FxHashMap;
+
+        let Some(realm) = self.paint_worklet.borrow().clone() else {
+            return Vec::new();
+        };
+        let Ok(ws) = realm.scope() else {
+            return Vec::new();
+        };
+        let Some(helper) = ws.kept_value(PAINT_HELPER_KEY).and_then(|v| v.as_object()) else {
+            return Vec::new();
+        };
+        let Ok(list_fn) = helper.get_atom("listDefinitions") else {
+            return Vec::new();
+        };
+        let Some(list_fn) = list_fn.as_object() else {
+            return Vec::new();
+        };
+        let Ok(defs_val) = list_fn.call(Some(helper), &[]) else {
+            return Vec::new();
+        };
+        let Some(defs_arr) = defs_val.as_object() else {
+            return Vec::new();
+        };
+        let def_len = defs_arr.get_atom("length").ok().and_then(|v| v.to_number().ok()).unwrap_or(0.0) as u32;
+        if def_len == 0 {
+            return Vec::new();
+        }
+
+        let mut input_properties: FxHashMap<String, Vec<String>> = FxHashMap::default();
+        let mut alphas: FxHashMap<String, bool> = FxHashMap::default();
+        for i in 0..def_len {
+            let Ok(entry) = defs_arr.get_index(i) else { continue };
+            let Some(entry) = entry.as_object() else { continue };
+            let Ok(name) = entry.get_index(0).and_then(|v| v.to_string()) else { continue };
+            let alpha = entry.get_index(2).map(|v| v.to_bool()).unwrap_or(true);
+            let mut props = Vec::new();
+            if let Ok(p_arr) = entry.get_index(1) {
+                if let Some(p_arr) = p_arr.as_object() {
+                    let plen = p_arr.get_atom("length").ok().and_then(|v| v.to_number().ok()).unwrap_or(0.0) as u32;
+                    for j in 0..plen {
+                        if let Ok(p) = p_arr.get_index(j).and_then(|v| v.to_string()) {
+                            props.push(p);
+                        }
+                    }
+                }
+            }
+            input_properties.insert(name.clone(), props);
+            alphas.insert(name, alpha);
+        }
+
+        let requests = {
+            let Ok(dom) = self.dom.try_borrow() else { return Vec::new() };
+            let Some(layout) = self.try_layout() else { return Vec::new() };
+            layout.paint_worklet_requests(&dom, &input_properties)
+        };
+        if requests.is_empty() {
+            return Vec::new();
+        }
+
+        let Ok(invoke_fn) = helper.get_atom("invoke") else {
+            return Vec::new();
+        };
+        let Some(invoke_fn) = invoke_fn.as_object() else {
+            return Vec::new();
+        };
+
+        let mut out = Vec::with_capacity(requests.len());
+        for req in requests {
+            let Some(&alpha) = alphas.get(&req.name) else {
+                continue;
+            };
+            let css_w = req.width.round();
+            let css_h = req.height.round();
+            if !(css_w > 0.0 && css_h > 0.0 && css_w.is_finite() && css_h.is_finite()) {
+                continue;
+            }
+            let dpr = if req.dpr.is_finite() && req.dpr > 0.0 { req.dpr } else { 1.0 };
+            let px_w = (css_w * dpr).round().max(1.0) as u32;
+            let px_h = (css_h * dpr).round().max(1.0) as u32;
+            if !pyro_canvas::valid_size(px_w, px_h) {
+                continue;
+            }
+            let Ok((ctx_obj, surface_rc)) = crate::canvas::new_paint_context(&ws, self, px_w, px_h, dpr, !alpha) else {
+                continue;
+            };
+
+            // Build StylePropertyMapReadOnly entries: [name, kind, value].
+            let mut prop_entries = Vec::with_capacity(req.properties.len());
+            for (prop_name, prop_val) in &req.properties {
+                let entry_val = match prop_val {
+                    PaintWorkletPropValue::Standard(text) => {
+                        ws.array(&[ws.string(prop_name), ws.string("standard"), ws.string(text)])
+                    }
+                    PaintWorkletPropValue::Custom(text) => {
+                        ws.array(&[ws.string(prop_name), ws.string("custom"), ws.string(text)])
+                    }
+                    PaintWorkletPropValue::Registered(comps) => {
+                        let mut comp_vals = Vec::with_capacity(comps.len());
+                        for (kind, text) in comps {
+                            if let Ok(pair) = ws.array(&[ws.string(kind), ws.string(text)]) {
+                                comp_vals.push(pair.value());
+                            }
+                        }
+                        ws.array(&comp_vals).and_then(|arr| {
+                            ws.array(&[ws.string(prop_name), ws.string("registered"), arr.value()])
+                        })
+                    }
+                };
+                if let Ok(e) = entry_val {
+                    prop_entries.push(e.value());
+                }
+            }
+            let Ok(entries_arr) = ws.array(&prop_entries) else { continue };
+            let Ok(style_map) = crate::typed_om::MODULE.helper(&ws, self, "paintStyleMap", &[entries_arr.value()]) else {
+                continue;
+            };
+
+            // Build input arguments array (CSSUnparsedValue / plain strings for now).
+            let mut arg_vals = Vec::with_capacity(req.arguments.len());
+            for raw in &req.arguments {
+                arg_vals.push(ws.string(raw));
+            }
+            let Ok(args_arr) = ws.array(&arg_vals) else { continue };
+
+            let ok = invoke_fn
+                .call(
+                    Some(helper),
+                    &[
+                        ws.string(&req.name),
+                        ctx_obj.value(),
+                        ws.number(css_w),
+                        ws.number(css_h),
+                        style_map,
+                        args_arr.value(),
+                    ],
+                )
+                .map(|v| v.to_bool())
+                .unwrap_or(false);
+            if !ok {
+                continue;
+            }
+
+            let mut surface = surface_rc.borrow_mut();
+            let rgba = if surface.is_allocated() {
+                surface.straight_rgba()
+            } else if !alpha {
+                // Opaque context with nothing drawn: solid opaque black.
+                let mut black = vec![0u8; px_w as usize * px_h as usize * 4];
+                for px in black.chunks_exact_mut(4) {
+                    px[3] = 255;
+                }
+                Some(std::sync::Arc::new(black))
+            } else {
+                None
+            };
+            if let Some(rgba) = rgba {
+                out.push(PaintWorkletImage {
+                    key: req.key,
+                    slot: req.slot,
+                    width: px_w,
+                    height: px_h,
+                    rgba,
+                });
+            }
+        }
+        out
+    }
 }

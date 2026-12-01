@@ -325,6 +325,25 @@ fn named_style(doc: &BaseDocument, node_id: NodeId, name: &blitz_dom::HighlightN
     Some(resolve_layer(doc, node_id, style_of, defaults))
 }
 
+/// pyro: the background colour and resolved text colour (`Some` if declared) a custom/target
+/// highlight paints over a replaced element (`<img>`, `<video>`, `<canvas>`), resolving
+/// `currentColor` against `current_color` (the previous layer's resolved colour, or the host's).
+pub(crate) fn named_highlight_colors(
+    doc: &BaseDocument,
+    node_id: NodeId,
+    name: &blitz_dom::HighlightName,
+    current_color: Color,
+) -> (Color, Option<Color>) {
+    let Some(layer) = named_style(doc, node_id, name) else {
+        return (Color::TRANSPARENT, None);
+    };
+    let bg = match layer.background {
+        Background::Color(color) => color,
+        Background::Current => layer.color.unwrap_or(current_color),
+    };
+    (bg, layer.color)
+}
+
 /// A highlighted stretch of a line: from `x0` to `x1` (layout x), across `top..bottom` (layout
 /// y: the line box, grown to the content areas of its runs), with the highlights over it
 /// (`mask`) and their backgrounds, bottom first.

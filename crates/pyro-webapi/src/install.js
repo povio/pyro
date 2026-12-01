@@ -324,7 +324,9 @@
     const buffer = apply(viewBuffer, view, []);
     try {
       apply(bufferLength, buffer, []);
-      return view;
+      const copy = new Uint8Array_(apply(viewLength, view, []));
+      apply(byteSet, copy, [view]);
+      return copy;
     } catch (_) {
       const length = apply(viewLength, view, []);
       const copy = new Uint8Array_(length);

@@ -2087,7 +2087,8 @@ fn schedule(page: &Rc<PageDom>, planned: Vec<Planned>, defer: bool) {
         Err(_) => (true, true),
     };
     for event in planned {
-        if !(if event.transition { transition_heard } else { animation_heard }) {
+        let heard = if event.transition { transition_heard } else { animation_heard };
+        if !heard && !(event.transition && !event.after.is_zero()) {
             continue;
         }
         let delay = event.after;

@@ -204,6 +204,7 @@ pub fn frame_table(table: pyro_dom::FrameTable) -> pyro_render::FrameTable {
                 frames: frame_table(frame.frames),
                 version,
                 sheets: frame.sheets,
+                highlights: frame.highlights,
             };
             (index, content)
         })
@@ -524,6 +525,7 @@ impl BlitzGeometry {
             animations: None,
             frame_animations: Vec::new(),
             transition_frames: Vec::new(),
+            paint_worklets: Vec::new(),
             content_visibility: None,
             xml_document: dom.is_xml_document(style.document()),
             quirks_mode: dom.is_quirks_mode(style.document()),
@@ -538,9 +540,12 @@ impl BlitzGeometry {
             highlights: Vec::new(),
             control_selection: None,
             selected_replaced: Vec::new(),
+            highlighted_replaced: Vec::new(),
             caret: None,
             // `:target` for computed styles too.
             url_target: dom.url_target_element(style.document()).map(pyro_dom::snapshot::render_key),
+            image_time_ms: 0.0,
+            video_cues: Vec::new(),
         };
         if let Some(t) = t {
             SNAPSHOT_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -1389,6 +1394,10 @@ impl GeometrySource for BlitzGeometry {
         RENDERER.with(|renderer| Some(renderer.try_borrow_mut().ok()?.as_mut()?.set_transition_samples(self.page,root,values))).unwrap_or(false)
     }
 
+    fn set_transition_scripted(&self, root: u64, values: &[(String, String)]) -> bool {
+        RENDERER.with(|renderer| Some(renderer.try_borrow_mut().ok()?.as_mut()?.set_transition_scripted(self.page, root, values))).unwrap_or(false)
+    }
+
     fn transition_animation_styles(&self, root: u64) -> Option<Vec<(usize,String, style::servo_arc::Arc<style::properties::ComputedValues>)>> {
         RENDERER.with(|renderer| renderer.try_borrow().ok()?.as_ref()?.transition_animation_styles(self.page, root))
     }
@@ -1513,6 +1522,19 @@ impl GeometrySource for BlitzGeometry {
 
     fn transition_pseudo_owner_at(&self, x: f64, y: f64) -> Option<u64> {
         RENDERER.with(|r| r.try_borrow_mut().ok()?.as_mut()?.transition_pseudo_owner_at(self.page, x, y))
+    }
+
+    fn paint_worklet_requests(
+        &self,
+        _dom: &Dom,
+        input_properties: &rustc_hash::FxHashMap<String, Vec<String>>,
+    ) -> Vec<pyro_dom::geometry::PaintWorkletRequest> {
+        RENDERER.with(|r| {
+            r.try_borrow()
+                .ok()
+                .and_then(|r| Some(r.as_ref()?.collect_paint_worklets(self.page, input_properties)))
+                .unwrap_or_default()
+        })
     }
 
     fn transition_hidden_elements(&self) -> Vec<u64> {

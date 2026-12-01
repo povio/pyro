@@ -409,6 +409,9 @@ pub enum PageEvent {
         referrer_policy: Option<pyro_net::ReferrerPolicy>,
         /// The serialized origin ("null" when opaque) of the document that called `window.open`.
         initiator_origin: String,
+        /// The `PageDom::id` of the document that requested the popup (for `target_hint: "_blank"`
+        /// prerender activation).
+        initiator_document: Option<u64>,
         /// The popup sandboxing flag set the new window takes (`Sandbox::to_bits`, 0: none), a
         /// window with no opener (`noopener`, no ticket) included.
         sandbox_bits: u32,
@@ -921,6 +924,7 @@ pub(crate) fn update_frame_documents_of(frames: &frames::FrameHost, main: Option
             frames: table,
             // pyro: its own sheets, with it (never merged into the page's by URL).
             sheets: snapshot.sheets.into_iter().collect(),
+            highlights: snapshot.frame_highlights,
         };
         if let Ok(mut dom) = page_dom.dom.try_borrow_mut() {
             dom.set_frame_document(owner, Some(document.clone()));
@@ -1063,6 +1067,11 @@ pub struct Browser {
     pub(crate) document_rules: speculation_document_rules::DocumentRulesState,
     /// The speculation-rules prerenders of this browser's documents (`prerender`).
     prerenders: prerender::PrerenderCache,
+    /// Pending HTTP 103 Early Hints preloads for in-flight document navigations, keyed by `(frame, loader_id)`.
+    early_hints: std::collections::HashMap<(frames::FrameKey, String), std::rc::Rc<std::cell::RefCell<preload::EarlyHintsBundle>>>,
+    /// Cross-origin child frames whose initial navigation was delayed by `prerender_gate` and
+    /// must still send `Sec-Purpose: prefetch;prerender` once released on activation.
+    delayed_prerender_frames: std::collections::HashSet<frames::FrameKey>,
     /// `(P, E)`: the page `P` a prerender was made as is the tab `E` now (`prerender.rs`): every
     /// lookup of `P` (the closures and tasks of its documents) finds `E`'s page.
     aliases: Vec<(PageId, PageId)>,
@@ -1457,6 +1466,8 @@ impl BrowserThread {
             blank_initiator: None,
             document_rules: Default::default(),
             prerenders: Default::default(),
+            early_hints: std::collections::HashMap::new(),
+            delayed_prerender_frames: std::collections::HashSet::new(),
             aliases: Vec::new(),
             pageswap_fired: None,
         };
@@ -1918,7 +1929,9 @@ impl Browser {
             return;
         };
         let environment = self.frame_document_encoding(frame);
-        let completion: FetchDone = Box::new(move |_, result| {
+        let req_url = request.url.clone();
+        let loader_id = loader.clone();
+        let completion: FetchDone = Box::new(move |browser, result| {
                 done(result.and_then(|r| {
                     // pyro: a response that fails its integrity check (`integrity()`) is an error.
                     if let Some(message) = loader::integrity_error(&r, integrity.as_deref(), cors, &origin) {
@@ -1928,6 +1941,24 @@ impl Browser {
                         // pyro: the body with its URL after redirects (a sheet resolves its URLs
                         // against it), its tainting and its status, together, after the checks.
                         200..=299 => {
+                            if kind == ResourceKind::Image && r.body.len() <= 64 * 1024 * 1024 {
+                                if browser.doc(frame).is_some_and(|s| s.main_frame.loader_id == loader_id) {
+                                    if let Some(bindings) = browser.page(frame.page).and_then(|p| p.frames.page_dom(frame)) {
+                                        let clean = cors || (!r.opaque && browser.image_origin_clean(frame, &r.url));
+                                        let natural = pyro_dom::image::dimensions(&r.body).map(|(w, h)| (w as f64, h as f64));
+                                        bindings.remember_available_image(
+                                            &req_url,
+                                            0,
+                                            pyro_webapi::AvailableImage {
+                                                request_referrer: None,
+                                                natural,
+                                                reported: None,
+                                                bytes: bindings.retain_image_source(r.body.clone()).map(|bytes| (bytes, clean)),
+                                            },
+                                        );
+                                    }
+                                }
+                            }
                             let (final_url, opaque, status) = (r.url.clone(), loader::is_opaque(&r, cors, &origin), r.status);
                             let referrer_policy = r.referrer_policy.map(|p| p.as_str().to_owned());
                             let bytes = if kind == ResourceKind::Image { r.body } else { std::sync::Arc::new(r.render_body(environment.as_slice())) };
