@@ -170,7 +170,7 @@ jobs:
             echo "linux-browser-cached=$(cached "$linux_browser_key")"
             echo "linux-baseline=$linux_baseline"
           } | tee -a "$GITHUB_OUTPUT"
-      # Four balanced shards use the expanded macOS pool; hosted runners remain an explicit manual option.
+      # Two balanced shards match the 2-worker lp-m1 pool without 4-way FIFO queue interleaving; hosted runners remain an explicit manual option.
       - name: Reftest shards
         id: reftest
         env:
@@ -180,7 +180,7 @@ jobs:
           runner="${RUNNER:-default}"
           if [ "$runner" = default ]; then runner=lp-m1; fi
           if [ "$SUITES" = testharness ] || [ "$SUITES" = crashtest ]; then shards='[]'
-          else shards='[0, 1, 2, 3]'; fi
+          else shards='[0, 1]'; fi
           { echo "runner=$runner"; echo "shards=$shards"; } | tee -a "$GITHUB_OUTPUT"
 
   # The patched JavaScriptCore, built (about 7 minutes) only when neither it nor the browser is cached.
