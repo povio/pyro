@@ -444,6 +444,7 @@ impl Mirror {
         // top two bits (pyro-dom `snapshot::pseudo_render_key`).
         let element = self.nodes.get(&(key & !(3 << 62)))?.id;
         let node = self.doc.get_node(element)?;
+        node.element_data()?;
         match key >> 62 {
             1 => node.before(),
             2 => node.after(),
