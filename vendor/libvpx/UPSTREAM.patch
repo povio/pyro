@@ -1,0 +1,198 @@
+diff --git a/vp8/common/reconinter.c b/vp8/common/reconinter.c
+index 2cb0709..143d685 100644
+--- a/vp8/common/reconinter.c
++++ b/vp8/common/reconinter.c
+@@ -333,12 +333,10 @@ void vp8_build_inter16x16_predictors_mb(MACROBLOCKD *x, unsigned char *dst_y,
+   _16x16mv.as_mv.row &= x->fullpixel_mask;
+   _16x16mv.as_mv.col &= x->fullpixel_mask;
+ 
+-  if (2 * _16x16mv.as_mv.col < (x->mb_to_left_edge - (19 << 3)) ||
+-      2 * _16x16mv.as_mv.col > x->mb_to_right_edge + (18 << 3) ||
+-      2 * _16x16mv.as_mv.row < (x->mb_to_top_edge - (19 << 3)) ||
+-      2 * _16x16mv.as_mv.row > x->mb_to_bottom_edge + (18 << 3)) {
+-    return;
+-  }
++  /* Rounding to full-pel can move the chroma MV outside the border tap
++   * window even though the luma MV was already clamped, so clamp again to
++   * keep the reference read in bounds and ensure dst_u/dst_v are written. */
++  clamp_uvmv_to_umv_border(&_16x16mv.as_mv, x);
+ 
+   pre_stride >>= 1;
+   offset = (_16x16mv.as_mv.row >> 3) * pre_stride + (_16x16mv.as_mv.col >> 3);
+diff --git a/vp9/decoder/vp9_decoder.c b/vp9/decoder/vp9_decoder.c
+index 1554361..a4aa04f 100644
+--- a/vp9/decoder/vp9_decoder.c
++++ b/vp9/decoder/vp9_decoder.c
+@@ -55,7 +55,7 @@ static void vp9_dec_setup_mi(VP9_COMMON *cm) {
+   cm->mi = cm->mip + cm->mi_stride + 1;
+   cm->mi_grid_visible = cm->mi_grid_base + cm->mi_stride + 1;
+   memset(cm->mi_grid_base, 0,
+-         cm->mi_stride * (cm->mi_rows + 1) * sizeof(*cm->mi_grid_base));
++         cm->mi_stride * calc_mi_size(cm->mi_rows) * sizeof(*cm->mi_grid_base));
+ }
+ 
+ void vp9_dec_alloc_row_mt_mem(RowMTWorkerData *row_mt_worker_data,
+diff --git a/vp9/encoder/vp9_encoder.c b/vp9/encoder/vp9_encoder.c
+index 5a7e949..646a98e 100644
+--- a/vp9/encoder/vp9_encoder.c
++++ b/vp9/encoder/vp9_encoder.c
+@@ -865,6 +865,7 @@ static void setup_frame(VP9_COMP *cpi) {
+ 
+ static void vp9_enc_setup_mi(VP9_COMMON *cm) {
+   int i;
++  const int mi_grid_size = cm->mi_stride * calc_mi_size(cm->mi_rows);
+   cm->mi = cm->mip + cm->mi_stride + 1;
+   memset(cm->mip, 0, cm->mi_stride * (cm->mi_rows + 1) * sizeof(*cm->mip));
+   cm->prev_mi = cm->prev_mip + cm->mi_stride + 1;
+@@ -877,8 +878,9 @@ static void vp9_enc_setup_mi(VP9_COMMON *cm) {
+   cm->mi_grid_visible = cm->mi_grid_base + cm->mi_stride + 1;
+   cm->prev_mi_grid_visible = cm->prev_mi_grid_base + cm->mi_stride + 1;
+ 
+-  memset(cm->mi_grid_base, 0,
+-         cm->mi_stride * (cm->mi_rows + 1) * sizeof(*cm->mi_grid_base));
++  memset(cm->mi_grid_base, 0, mi_grid_size * sizeof(*cm->mi_grid_base));
++  memset(cm->prev_mi_grid_base, 0,
++         mi_grid_size * sizeof(*cm->prev_mi_grid_base));
+ }
+ 
+ static int vp9_enc_alloc_mi(VP9_COMMON *cm, int mi_size) {
+diff --git a/vpx_dsp/x86/vpx_subpixel_8t_intrin_avx2.c b/vpx_dsp/x86/vpx_subpixel_8t_intrin_avx2.c
+index 526c283..27504ca 100644
+--- a/vpx_dsp/x86/vpx_subpixel_8t_intrin_avx2.c
++++ b/vpx_dsp/x86/vpx_subpixel_8t_intrin_avx2.c
+@@ -899,100 +899,6 @@ static void vpx_filter_block1d4_v4_avx2(const uint8_t *src_ptr,
+   }
+ }
+ 
+-static void vpx_filter_block1d8_v8_avx2(
+-    const uint8_t *src_ptr, ptrdiff_t src_pitch, uint8_t *output_ptr,
+-    ptrdiff_t out_pitch, uint32_t output_height, const int16_t *filter) {
+-  __m256i f[4], ss[4];
+-  __m256i r[8];
+-  __m128i s[9];
+-
+-  unsigned int y = output_height;
+-  // Multiply the size of the source stride by two
+-  const ptrdiff_t src_stride = src_pitch << 1;
+-
+-  // The output_height is always a multiple of two.
+-  assert(!(output_height & 1));
+-
+-  shuffle_filter_avx2(filter, f);
+-  s[0] = _mm_loadl_epi64((const __m128i *)(src_ptr + 0 * src_pitch));
+-  s[1] = _mm_loadl_epi64((const __m128i *)(src_ptr + 1 * src_pitch));
+-  s[2] = _mm_loadl_epi64((const __m128i *)(src_ptr + 2 * src_pitch));
+-  s[3] = _mm_loadl_epi64((const __m128i *)(src_ptr + 3 * src_pitch));
+-  s[4] = _mm_loadl_epi64((const __m128i *)(src_ptr + 4 * src_pitch));
+-  s[5] = _mm_loadl_epi64((const __m128i *)(src_ptr + 5 * src_pitch));
+-  s[6] = _mm_loadl_epi64((const __m128i *)(src_ptr + 6 * src_pitch));
+-
+-  // merge the result together
+-  // r[0]:    0 0 0 0 0 0 0 0 r17 r16 r15 r14 r13 r12 r11 r10 | 0 0 0 0 0 0 0 0
+-  // r07 r06 r05 r04 r03 r02 r01 r00
+-  r[0] = _mm256_inserti128_si256(_mm256_castsi128_si256(s[0]), s[1], 1);
+-
+-  // r[1]:    0 0 0 0 0 0 0 0 r27 r26 r25 r24 r23 r22 r21 r20 | 0 0 0 0 0 0 0 0
+-  // r17 r16 r15 r14 r13 r12 r11 r10
+-  r[1] = _mm256_inserti128_si256(_mm256_castsi128_si256(s[1]), s[2], 1);
+-
+-  // r[2]:    0 0 0 0 0 0 0 0 r37 r36 r35 r34 r33 r32 r31 r30 | 0 0 0 0 0 0 0 0
+-  // r27 r26 r25 r24 r23 r22 r21 r20
+-  r[2] = _mm256_inserti128_si256(_mm256_castsi128_si256(s[2]), s[3], 1);
+-
+-  // r[3]:    0 0 0 0 0 0 0 0 r47 r46 r45 r44 r43 r42 r41 r40 | 0 0 0 0 0 0 0 0
+-  // r37 r36 r35 r34 r33 r32 r31 r30
+-  r[3] = _mm256_inserti128_si256(_mm256_castsi128_si256(s[3]), s[4], 1);
+-
+-  // r[4]:    0 0 0 0 0 0 0 0 r57 r56 r55 r54 r53 r52 r51 r50 | 0 0 0 0 0 0 0 0
+-  // r47 r46 r45 r44 r43 r42 r41 r40
+-  r[4] = _mm256_inserti128_si256(_mm256_castsi128_si256(s[4]), s[5], 1);
+-
+-  // r[5]:    0 0 0 0 0 0 0 0 r67 r66 r65 r64 r63 r62 r61 r60 | 0 0 0 0 0 0 0 0
+-  // r57 r56 r55 r54 r53 r52 r51 r50
+-  r[5] = _mm256_inserti128_si256(_mm256_castsi128_si256(s[5]), s[6], 1);
+-
+-  // Merge together
+-  // ss[0]: |r27 r17|.......|r21 r11|r20 r10 || r17 r07|.....|r12 r02|r11
+-  // r01|r10 r00|
+-  ss[0] = _mm256_unpacklo_epi8(r[0], r[1]);
+-
+-  // ss[0]: |r47 r37|.......|r41 r31|r40 r30 || r37 r27|.....|r32 r22|r31
+-  // r21|r30 r20|
+-  ss[1] = _mm256_unpacklo_epi8(r[2], r[3]);
+-
+-  // ss[2]: |r67 r57|.......|r61 r51|r60 r50 || r57 r47|.....|r52 r42|r51
+-  // r41|r50 r40|
+-  ss[2] = _mm256_unpacklo_epi8(r[4], r[5]);
+-
+-  // Process 2 rows at a time
+-  do {
+-    s[7] = _mm_loadl_epi64((const __m128i *)(src_ptr + 7 * src_pitch));
+-    s[8] = _mm_loadl_epi64((const __m128i *)(src_ptr + 8 * src_pitch));
+-
+-    // r[6]:    0 0 0 0 0 0 0 0 r77 r76 r75 r74 r73 r72 r71 r70 | 0 0 0 0 0 0 0
+-    // 0 r67 r66 r65 r64 r63 r62 r61 r60
+-    r[6] = _mm256_inserti128_si256(_mm256_castsi128_si256(s[6]), s[7], 1);
+-    // r[7]:    0 0 0 0 0 0 0 0 r87 r86 r85 r84 r83 r82 r81 r80 | 0 0 0 0 0 0 0
+-    // 0 r77 r76 r75 r74 r73 r72 r71 r70
+-    r[7] = _mm256_inserti128_si256(_mm256_castsi128_si256(s[7]), s[8], 1);
+-
+-    // ss[3] : | r87 r77 | .......| r81 r71 | r80 r70 || r77 r67 | .....| r72
+-    // r62 | r71 r61|r70 r60|
+-    ss[3] = _mm256_unpacklo_epi8(r[6], r[7]);
+-    ss[0] = convolve8_16_avx2(ss, f);
+-    ss[0] = _mm256_packus_epi16(ss[0], ss[0]);
+-    src_ptr += src_stride;
+-
+-    /* shift down two rows */
+-    s[6] = s[8];
+-    _mm_storel_epi64((__m128i *)&output_ptr[0], _mm256_castsi256_si128(ss[0]));
+-    output_ptr += out_pitch;
+-    _mm_storel_epi64((__m128i *)&output_ptr[0],
+-                     _mm256_extractf128_si256(ss[0], 1));
+-    output_ptr += out_pitch;
+-    ss[0] = ss[1];
+-    ss[1] = ss[2];
+-    ss[2] = ss[3];
+-    y -= 2;
+-  } while (y > 1);
+-}
+-
+ static void vpx_filter_block1d4_h8_avx2(
+     const uint8_t *src_ptr, ptrdiff_t src_pitch, uint8_t *output_ptr,
+     ptrdiff_t output_pitch, uint32_t output_height, const int16_t *filter) {
+@@ -1288,10 +1194,12 @@ static void vpx_filter_block1d4_v8_avx2(
+ filter8_1dfunction vpx_filter_block1d8_v8_intrin_ssse3;
+ filter8_1dfunction vpx_filter_block1d8_h8_intrin_ssse3;
+ filter8_1dfunction vpx_filter_block1d4_h8_intrin_ssse3;
+-#else   // VPX_ARCH_X86
++#define vpx_filter_block1d8_v8_avx2 vpx_filter_block1d8_v8_intrin_ssse3
++#else  // VPX_ARCH_X86
+ filter8_1dfunction vpx_filter_block1d8_v8_ssse3;
+ filter8_1dfunction vpx_filter_block1d8_h8_ssse3;
+ filter8_1dfunction vpx_filter_block1d4_h8_ssse3;
++#define vpx_filter_block1d8_v8_avx2 vpx_filter_block1d8_v8_ssse3
+ #endif  // VPX_ARCH_X86_64
+ filter8_1dfunction vpx_filter_block1d8_v8_avg_ssse3;
+ filter8_1dfunction vpx_filter_block1d8_h8_avg_ssse3;
+diff --git a/vpx_scale/generic/yv12config.c b/vpx_scale/generic/yv12config.c
+index 07deeb2..38c4996 100644
+--- a/vpx_scale/generic/yv12config.c
++++ b/vpx_scale/generic/yv12config.c
+@@ -69,14 +69,9 @@ int vp8_yv12_realloc_frame_buffer(YV12_BUFFER_CONFIG *ybf, int width,
+         ybf->buffer_alloc_sz = 0;
+         return -1;
+       }
+-#if defined(__has_feature)
+-#if __has_feature(memory_sanitizer)
+-      // This memset is needed for fixing the issue of using uninitialized
+-      // value in msan test. It will cause a perf loss, so only do this for
+-      // msan test.
++      // Pyro: zeroed always, not only under MSan, so that the decoder never returns memory it did not write.
++      // This runs once per allocation (a key frame that changes the size), not per frame.
+       memset(ybf->buffer_alloc, 0, frame_size);
+-#endif
+-#endif
+       ybf->buffer_alloc_sz = frame_size;
+     }
+ 

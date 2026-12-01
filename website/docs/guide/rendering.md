@@ -98,7 +98,7 @@ Variable fonts are embedded once per instance a run used, so a `font-weight: 700
 
 - Fonts come from `@font-face` rules the page loads, then from the system. `@font-face` `unicode-range` decides which face draws each character.
 - **Google Fonts serves different files by User-Agent.** Pyro's default page User-Agent is `Mozilla/5.0 (compatible; pyro/<version>)`. For it, Google Fonts returns one TrueType file per weight with no `unicode-range`. For a Chrome User-Agent it returns variable WOFF2 files split into script subsets. To render with the same font files Chrome gets, set a Chrome User-Agent before navigating (Playwright's `userAgent` context option, or CDP `Emulation.setUserAgentOverride`).
-- On Linux, system fonts are found through fontconfig. A minimal container may have no fonts at all; see [Installation](/guide/installation#ci).
+- On Linux, system fonts are found through fontconfig, which is inside the browser. It reads the system's configuration (`/etc/fonts/fonts.conf`) when there is one, and otherwise a built-in one with the usual font directories, generic families and stand-ins (Liberation Sans for Arial). A minimal container may have no fonts at all; see [Installation](/guide/installation#ci).
 
 ## Line breaks between a hyphen and a digit
 

@@ -328,3 +328,29 @@ fn url_conformance_upstream_wpt_data() {
     let Some(unexpected) = run_dir("upstream", &dir) else { return };
     assert!(unexpected.is_empty(), "{} unexpected failures:\n{}", unexpected.len(), unexpected.join("\n"));
 }
+
+/// An opaque path's runs of plain characters are copied whole (the parser's fast path for a
+/// `data:` URL of 100 KB of base64): the result is the one the character-by-character path
+/// gives, which a parse with a syntax violation callback still takes, for every ASCII byte and a
+/// non-ASCII character at every place in a block and across the blocks' edges.
+#[test]
+fn opaque_path_runs_parse_as_their_characters_do() {
+    let slow = |input: &str| {
+        let ignore = |_| {};
+        Url::options().syntax_violation_callback(Some(&ignore)).parse(input).map(String::from)
+    };
+    let fast = |input: &str| Url::parse(input).map(String::from);
+    let filler = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=";
+    let long: String = filler.chars().cycle().take(300).collect();
+    assert_eq!(fast(&format!("data:image/jpeg;base64,{long}")).unwrap(), format!("data:image/jpeg;base64,{long}"));
+    let mut specials: Vec<String> = (0u8..128).map(|b| char::from(b).to_string()).collect();
+    specials.extend(["\u{e9}", "\u{1f600}", " ?", " #", "%zz", "  "].map(String::from));
+    for special in &specials {
+        for at in [0, 1, 40, 62, 63, 64, 65, 127, 128, 129, 200, 299, 300] {
+            let input = format!("data:{}{special}{}", &long[..at], &long[at..]);
+            assert_eq!(fast(&input), slow(&input), "{special:?} at {at}");
+            let input = format!("{special}data:x,{}{special}", &long[..at]);
+            assert_eq!(fast(&input), slow(&input), "{special:?} around {at}");
+        }
+    }
+}

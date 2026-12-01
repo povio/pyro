@@ -152,6 +152,12 @@ pub(super) struct RequestLog {
     reported_through: usize,
 }
 
+/// The most of an inline resource's `data:` URL a report carries (`urlTruncated` past it). A page
+/// of 100 photos given as `data:` URLs listed 14 MB of them in every run's reply, which the server
+/// wrote and the client parsed to tell the caller what it had just sent. A document's own URL is
+/// whole whatever its length: a navigation is matched to its request by it.
+const MAX_REPORTED_DATA_URL: usize = 1024;
+
 /// Longest request body a logged request keeps (`postDataTruncated` past it).
 const MAX_LOGGED_POST_DATA: usize = 1024 * 1024;
 
@@ -170,6 +176,8 @@ pub(super) struct LoggedRequest {
     /// The request body, at most `MAX_LOGGED_POST_DATA` bytes of it.
     pub(super) post_data: Option<Bytes>,
     post_data_truncated: bool,
+    /// A `data:` URL that is not a document's: reported cut to [`MAX_REPORTED_DATA_URL`].
+    inline_resource: bool,
     /// The response headers once the head arrived.
     pub(super) response_headers: Option<http::HeaderMap>,
     /// The response body, when the log keeps bodies (`capture_bodies`).
@@ -241,15 +249,26 @@ impl LoggedRequest {
     }
 
     pub(super) fn to_json(&self) -> Value {
+        let cut = self.inline_resource && self.url.len() > MAX_REPORTED_DATA_URL;
+        let url = match cut {
+            true => {
+                let end = (0..=MAX_REPORTED_DATA_URL).rev().find(|&i| self.url.is_char_boundary(i)).unwrap_or(0);
+                &self.url[..end]
+            }
+            false => self.url.as_str(),
+        };
         let mut v = json!({
             "method": self.method,
-            "url": self.url,
+            "url": url,
             "status": self.status,
             "error": self.error,
             "ms": self.end.map(|e| (e - self.start) * 1e3),
             "requestHeaders": diagnostic_headers(&self.request_headers),
             "responseHeaders": self.response_headers.as_ref().map(diagnostic_headers),
         });
+        if cut {
+            v["urlTruncated"] = json!(true);
+        }
         if let Some(body) = &self.post_data {
             match std::str::from_utf8(body) {
                 Ok(text) => v["postData"] = json!(text),
@@ -386,6 +405,8 @@ impl RequestLog {
                     request_headers: request.headers.clone(),
                     post_data,
                     post_data_truncated,
+                    inline_resource: request.url.as_str().starts_with("data:")
+                        && !matches!(request.destination, pyro_net::Destination::Document | pyro_net::Destination::Iframe),
                     response_headers: None,
                     response_body: None,
                 };

@@ -18,8 +18,32 @@ pub fn parse(url: &Url) -> Option<(String, Bytes)> {
 /// run to megabytes).
 pub fn parse_str(s: &str) -> Option<(String, Bytes)> {
     let url = DataUrl::process(s).ok()?;
+    if let Some(body) = plain_base64(s) {
+        return Some((url.mime_type().to_string(), Bytes::from(body)));
+    }
     let (body, _fragment) = url.decode_to_vec().ok()?;
     Some((url.mime_type().to_string(), Bytes::from(body)))
+}
+
+/// The body of a `data:` URL whose header ends in `;base64` and whose body is base64 as an
+/// encoder writes it (whole quads of the alphabet, `=` padding only at the end): decoded in one
+/// pass, several times the speed of the forgiving decoder, which takes every other URL (white
+/// space, percent escapes, missing padding, a fragment). `None`: not such a URL, the forgiving
+/// decoder decides. A photo given as a `data:` URL is 100 KB of it.
+fn plain_base64(s: &str) -> Option<Vec<u8>> {
+    use base64::engine::{general_purpose, DecodePaddingMode, Engine as _, GeneralPurpose};
+    // Unused bits of the last quad are dropped, as forgiving-base64 drops them.
+    const ENGINE: GeneralPurpose = GeneralPurpose::new(
+        &base64::alphabet::STANDARD,
+        general_purpose::GeneralPurposeConfig::new()
+            .with_decode_allow_trailing_bits(true)
+            .with_decode_padding_mode(DecodePaddingMode::RequireCanonical),
+    );
+    let (header, body) = s.strip_prefix("data:")?.split_once(',')?;
+    if !header.ends_with(";base64") || header.contains('#') || body.len() % 4 != 0 {
+        return None;
+    }
+    ENGINE.decode(body).ok()
 }
 
 #[cfg(test)]
@@ -47,6 +71,35 @@ mod tests {
         let (mime, bytes) = parse_str("data:not-a-type,one?two#three").unwrap();
         assert_eq!(mime, "text/plain;charset=US-ASCII");
         assert_eq!(bytes.as_ref(), b"one?two");
+    }
+
+    /// The one-pass decoder gives what the forgiving one does wherever it answers, and leaves
+    /// the rest to it.
+    #[test]
+    fn plain_base64_bodies_decode_as_the_forgiving_decoder_decodes_them() {
+        let forgiving = |s: &str| DataUrl::process(s).ok()?.decode_to_vec().ok().map(|(body, _)| body);
+        let bytes: Vec<u8> = (0..=255u8).cycle().take(1000).collect();
+        for len in [0, 1, 2, 3, 4, 5, 6, 255, 999, 1000] {
+            use base64::Engine as _;
+            let body = base64::engine::general_purpose::STANDARD.encode(&bytes[..len]);
+            let url = format!("data:image/jpeg;base64,{body}");
+            assert_eq!(plain_base64(&url).as_deref(), Some(&bytes[..len]), "{len}");
+            assert_eq!(parse_str(&url).unwrap().1.as_ref(), &bytes[..len], "{len}");
+            assert_eq!(forgiving(&url).as_deref(), Some(&bytes[..len]), "{len}");
+        }
+        // Taken by the one-pass decoder only when it agrees; every answer is the forgiving one's.
+        for url in [
+            "data:;base64,YR==", "data:;base64,YQ==", "data:;base64,YWJj", "data:;base64,YQ=a", "data:;base64,Y===",
+            "data:;base64,====", "data:;base64,YWJ=", "data:;base64,Y Q=", "data:;base64,YQ%3D", "data:;base64,YWJj#abc",
+            "data:;base64,YW-j", "data:;BASE64,YWJj", "data:;base64 ,YWJj", "data:text/plain,YWJj", "data:;base64,YWJjZA",
+            "data:x;base64;base64,YWJj", "data:#;base64,YWJj",
+        ] {
+            let expected = forgiving(url);
+            assert_eq!(parse_str(url).map(|(_, body)| body.to_vec()), expected, "{url}");
+            if let Some(body) = plain_base64(url) {
+                assert_eq!(Some(body), expected, "{url}");
+            }
+        }
     }
 
     #[test]

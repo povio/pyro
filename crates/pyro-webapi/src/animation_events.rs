@@ -368,6 +368,12 @@ impl State {
         style.set_animation_source(Some(crate::animation_frame::source(page)));
     }
 
+    /// The rules [`Self::rules`] read last (`None` before it ever did): those
+    /// the running CSS animations started under, without reading the sheets.
+    pub(crate) fn last_rules(&self) -> Option<Rc<TimingRules>> {
+        self.rules.try_borrow().ok()?.clone()
+    }
+
     /// The rules of the document's sheets (the style engine's, read again
     /// only when the sheets changed), looked up once per observation stamp.
     fn rules(&self, dom: &pyro_dom::Dom, style: &pyro_dom::style::StyleEngine) -> Rc<TimingRules> {

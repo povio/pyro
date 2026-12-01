@@ -99,6 +99,9 @@ jobs:
       linux-browser-key: ${{ steps.keys.outputs.linux-browser-key }}
       linux-browser-cached: ${{ steps.keys.outputs.linux-browser-cached }}
       linux-baseline: ${{ steps.keys.outputs.linux-baseline }}
+      system-jsc-browser-key: ${{ steps.keys.outputs.system-jsc-browser-key }}
+      system-jsc-browser-cached: ${{ steps.keys.outputs.system-jsc-browser-cached }}
+      system-jsc-baseline: ${{ steps.keys.outputs.system-jsc-baseline }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -131,27 +134,34 @@ jobs:
           BASE_REF: ${{ github.base_ref }}
         run: |
           jsc_dir="$(scripts/jsc/cache-key.sh)"
-          # Every input of the browser build, by git object id: sources, build configuration, the bundling script and
-          # this workflow (its build steps); plus the stable toolchain (its manifest's hash) and the JavaScriptCore.
-          inputs="$(git rev-parse HEAD:crates HEAD:vendor HEAD:Cargo.toml HEAD:Cargo.lock HEAD:.cargo HEAD:scripts/macos \
-            HEAD:.github/workflows/wpt.yml)"
-          toolchain="$(curl -fsS --retry 3 https://static.rust-lang.org/dist/channel-rust-stable.toml.sha256)" || toolchain=unknown
-          browser_key="wpt-browser-macos-arm64-$(printf '%s\n' "$inputs" "${toolchain%% *}" "$jsc_dir" | sha256sum | cut -c1-16)"
+          # Every input of the browser build, by git object id: sources, build configuration, pinned toolchain,
+          # shared Rust setup action and the macOS linker wrapper (not wpt.yml itself, so unrelated CI edits do
+          # not invalidate browser caches).
+          inputs="$(git rev-parse HEAD:crates HEAD:vendor HEAD:Cargo.toml HEAD:Cargo.lock HEAD:.cargo HEAD:rust-toolchain.toml \
+            HEAD:scripts/macos HEAD:.github/actions/rust-setup)"
+          browser_key="wpt-browser-macos-arm64-v2-$(printf '%s\n' "$inputs" "$jsc_dir" | sha256sum | cut -c1-16)"
+          # System-JSC browser does not link patched WebKit, so its cache key excludes $jsc_dir.
+          system_jsc_browser_key="wpt-browser-macos-arm64-system-jsc-v2-$(printf '%s\n' "$inputs" | sha256sum | cut -c1-16)"
           # An entry this run can restore: saved on its own ref, its base branch or main. A failed lookup is a miss.
           cached() {
             gh cache list --repo "$GITHUB_REPOSITORY" --key "$1" --limit 100 --json key,ref \
               --jq ".[] | select(.key == \"$1\") | .ref" 2>/dev/null \
               | grep -qxF -e "$GITHUB_REF" -e "refs/heads/${BASE_REF:-main}" -e refs/heads/main && echo true || echo false
           }
+          system_jsc_baseline=false
+          if [ -f bench/wpt/baseline-system-jsc.json ]; then system_jsc_baseline=true; fi
           {
             echo "jsc-dir=$jsc_dir"
             echo "jsc-cached=$(cached "patched-jsc-static-macos-arm64-v2-$jsc_dir")"
             echo "browser-key=$browser_key"
             echo "browser-cached=$(cached "$browser_key")"
+            echo "system-jsc-browser-key=$system_jsc_browser_key"
+            echo "system-jsc-browser-cached=$(cached "$system_jsc_browser_key")"
+            echo "system-jsc-baseline=$system_jsc_baseline"
           } | tee -a "$GITHUB_OUTPUT"
           # The Linux x64 browser for testharness pages (jsc-linux.yml uses the same JSC cache key).
           linux_jsc_key="patched-jsc-static-linux-x64-$jsc_dir-$(sha256sum scripts/linux/setup.sh | cut -c1-8)"
-          linux_browser_key="wpt-browser-linux-x64-$(printf '%s\n' "$inputs" "${toolchain%% *}" "$linux_jsc_key" ubuntu-24.04 | sha256sum | cut -c1-16)"
+          linux_browser_key="wpt-browser-linux-x64-v2-$(printf '%s\n' "$inputs" "$linux_jsc_key" "$(sha256sum scripts/linux/static-fontconfig.sh | cut -c1-8)" ubuntu-24.04 | sha256sum | cut -c1-16)"
           # Once bench/wpt/baseline-linux.json is committed, the testharness gate runs on Linux only (see `wpt-linux`).
           linux_baseline=false
           if [ -f bench/wpt/baseline-linux.json ]; then linux_baseline=true; fi
@@ -211,49 +221,22 @@ jobs:
           path: jsc/${{ needs.prepare.outputs.jsc-dir }}
           key: patched-jsc-static-macos-arm64-v2-${{ needs.prepare.outputs.jsc-dir }}
           fail-on-cache-miss: true
-      - name: Install Rust
-        run: rustup toolchain install stable --profile minimal --no-self-update
-      # Registry/git downloads only: target archives took minutes to save and do not retain workspace/path crates.
-      # sccache below covers compiler objects, including vendored path dependencies.
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/rust-setup
+        id: rust
         with:
-          shared-key: wpt-registry-macos-arm64
-          cache-targets: false
-          # Its post step deletes binaries it does not know from ~/.cargo/bin, rustup among them, which
-          # broke the Rust install of the self-hosted runner (lp-m1).
-          cache-bin: false
-          # Also the integration pull requests (integration/*), whose runs rebuild most often.
-          save-if: ${{ github.ref == 'refs/heads/main' || startsWith(github.head_ref, 'integration/') }}
-      - name: Isolate the compiler-cache server
-        # Separate sockets keep concurrent registrations on one Mac in their own job/token scopes.
-        run: |
-          socket_dir=$(mktemp -d "$RUNNER_TEMP/sccache.XXXXXX")
-          echo "SCCACHE_SERVER_UDS=$socket_dir/sock" >> "$GITHUB_ENV"
-      - uses: mozilla-actions/sccache-action@v0.0.9
-        id: sccache
-        with:
-          # Stats and cleanup run below, before the post phase; do not restart a stopped server there.
-          disable_annotations: 'true'
-      # wptiter: release-fast (Cargo.toml) without LTO and with 16 codegen units, defined here so Cargo.toml and the
-      # release workflows keep their profiles. Same reftest results as release-fast (2026-11-18, at 1363c0eb9: the 792
-      # css-backgrounds and compositing reftests, 774 pass and 18 fail with either binary) and a much faster build,
-      # since every workspace and vendored crate rebuilds each run.
+          cache-key: wpt-registry-macos-arm64
+          save-cache: ${{ github.ref == 'refs/heads/main' || startsWith(github.head_ref, 'integration/') }}
       - name: Build the browser against the patched JavaScriptCore
         env:
           SCCACHE_GHA_ENABLED: 'true'
           RUSTC_WRAPPER: sccache
-          CARGO_PROFILE_WPTITER_DEBUG: 'false'
-          CARGO_PROFILE_WPTITER_INHERITS: release-fast
-          CARGO_PROFILE_WPTITER_LTO: 'false'
-          CARGO_PROFILE_WPTITER_CODEGEN_UNITS: '16'
-          CARGO_PROFILE_WPTITER_INCREMENTAL: 'false'
         run: |
           export PYRO_JSC_DIR="$GITHUB_WORKSPACE/jsc/$JSC_DIR"
           # Artifact consumers use their workspace: multiple runner registrations can share one Mac's home.
           if [ -d patched-jsc ]; then export PYRO_JSC_DIR="$GITHUB_WORKSPACE/patched-jsc"; fi
-          cargo +stable build --locked --profile wptiter --package pyro
+          cargo build --locked --profile wptiter --package pyro
       - name: Compiler-cache stats and shutdown
-        if: always() && steps.sccache.outcome == 'success'
+        if: always() && steps.rust.outcome == 'success'
         run: |
           sccache --show-stats || true
           sccache --stop-server || true
@@ -303,7 +286,7 @@ jobs:
           sparse-checkout: bench
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: '1.4.3'
+          bun-version: '1.4.4'
       - name: Install the runner's dependencies
         working-directory: bench
         run: bun install --frozen-lockfile
@@ -368,7 +351,7 @@ jobs:
       - uses: actions/checkout@v6
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: '1.4.3'
+          bun-version: '1.4.4'
       - uses: actions/download-artifact@v4
         if: needs.build.result == 'success'
         with:
@@ -408,7 +391,9 @@ jobs:
   # "Report that there is no baseline yet").
   wpt-system-jsc:
     needs: prepare
-    if: ${{ !cancelled() && !failure() && inputs.suites != 'reftest' && inputs.suites != 'crashtest' }}
+    # Report-only until bench/wpt/baseline-system-jsc.json exists: skip on ordinary PRs to avoid
+    # monopolizing lp-m1, while still running on main pushes, manual runs, JSC/Linux changes, or once gated.
+    if: ${{ !cancelled() && !failure() && inputs.suites != 'reftest' && inputs.suites != 'crashtest' && (needs.prepare.outputs.system-jsc-baseline == 'true' || github.event_name == 'push' || github.event_name == 'workflow_dispatch' || needs.prepare.outputs.linux-check == 'true') }}
     runs-on: lp-m1
     timeout-minutes: 60
     concurrency:
@@ -434,39 +419,20 @@ jobs:
           PATH: /usr/bin:/bin:/usr/sbin:/sbin
         with:
           path: browser-system-jsc.tgz
-          key: ${{ needs.prepare.outputs.browser-key }}-system-jsc
-      - name: Install Rust
+          key: ${{ needs.prepare.outputs.system-jsc-browser-key }}
+      - uses: ./.github/actions/rust-setup
         if: steps.cache.outputs.cache-hit != 'true'
-        run: rustup toolchain install stable --profile minimal --no-self-update
-      - uses: Swatinem/rust-cache@v2
-        if: steps.cache.outputs.cache-hit != 'true'
+        id: rust
         with:
-          shared-key: wpt-registry-macos-arm64
-          cache-targets: false
-          cache-bin: false
-          save-if: false
-      - name: Isolate the compiler-cache server
-        if: steps.cache.outputs.cache-hit != 'true'
-        run: |
-          socket_dir=$(mktemp -d "$RUNNER_TEMP/sccache.XXXXXX")
-          echo "SCCACHE_SERVER_UDS=$socket_dir/sock" >> "$GITHUB_ENV"
-      - uses: mozilla-actions/sccache-action@v0.0.9
-        if: steps.cache.outputs.cache-hit != 'true'
-        id: sccache
-        with:
-          disable_annotations: 'true'
+          cache-key: wpt-registry-macos-arm64
+          save-cache: 'false'
       # The `build` job's wptiter profile, against the system framework.
       - name: Build the browser against the system JavaScriptCore
         if: steps.cache.outputs.cache-hit != 'true'
         env:
           SCCACHE_GHA_ENABLED: 'true'
           RUSTC_WRAPPER: sccache
-          CARGO_PROFILE_WPTITER_DEBUG: 'false'
-          CARGO_PROFILE_WPTITER_INHERITS: release-fast
-          CARGO_PROFILE_WPTITER_LTO: 'false'
-          CARGO_PROFILE_WPTITER_CODEGEN_UNITS: '16'
-          CARGO_PROFILE_WPTITER_INCREMENTAL: 'false'
-        run: cargo +stable build --locked --profile wptiter --package pyro
+        run: cargo build --locked --profile wptiter --package pyro
       # What the frame-window fix guarantees on this engine, which has no kept-window stand-in: the tests of
       # crates/pyro-browser/tests/frame_window_identity.rs that are compiled for PYRO_JSC=system (the ones that need
       # the stand-in report as ignored). With the browser build above, so only when the browser key changed.
@@ -475,14 +441,9 @@ jobs:
         env:
           SCCACHE_GHA_ENABLED: 'true'
           RUSTC_WRAPPER: sccache
-          CARGO_PROFILE_WPTITER_DEBUG: 'false'
-          CARGO_PROFILE_WPTITER_INHERITS: release-fast
-          CARGO_PROFILE_WPTITER_LTO: 'false'
-          CARGO_PROFILE_WPTITER_CODEGEN_UNITS: '16'
-          CARGO_PROFILE_WPTITER_INCREMENTAL: 'false'
-        run: cargo +stable test --locked --profile wptiter --package pyro-browser --test integration frame_window_identity
+        run: cargo test --locked --profile wptiter --package pyro-browser --test integration frame_window_identity
       - name: Compiler-cache stats and shutdown
-        if: always() && steps.sccache.outcome == 'success'
+        if: always() && steps.rust.outcome == 'success'
         run: |
           sccache --show-stats || true
           sccache --stop-server || true
@@ -502,13 +463,13 @@ jobs:
           PATH: /usr/bin:/bin:/usr/sbin:/sbin
         with:
           path: browser-system-jsc.tgz
-          key: ${{ needs.prepare.outputs.browser-key }}-system-jsc
+          key: ${{ needs.prepare.outputs.system-jsc-browser-key }}
       - name: Unpack the cached browser
         if: steps.cache.outputs.cache-hit == 'true'
         run: tar -xzf browser-system-jsc.tgz
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: '1.4.3'
+          bun-version: '1.4.4'
       - name: Install the runner's dependencies
         working-directory: bench
         run: bun install --frozen-lockfile
@@ -594,7 +555,7 @@ jobs:
           fetch-depth: 2
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: '1.4.3'
+          bun-version: '1.4.4'
       - uses: actions/download-artifact@v4
         with:
           pattern: wpt-shard-*
@@ -742,7 +703,7 @@ jobs:
           fi
           df -h . /mnt 2>/dev/null || df -h .
       - name: Install build dependencies
-        run: scripts/linux/setup.sh
+        run: scripts/linux/setup.sh --rust-only
       # Shared with the Linux release-profile/PGO check in this run.
       - uses: actions/download-artifact@v4
         with:
@@ -752,37 +713,26 @@ jobs:
         run: |
           mkdir -p "$HOME/.cache/pyro/jsc"
           mv patched-jsc "$HOME/.cache/pyro/jsc/$JSC_DIR"
-      - name: Install Rust
-        run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/rust-setup
         with:
-          shared-key: wpt-registry-linux-x64
-          cache-targets: false
-          cache-bin: false
-          save-if: ${{ github.ref == 'refs/heads/main' || startsWith(github.head_ref, 'integration/') }}
-      # sccache on the Actions cache: the vendored crates are path dependencies, which rust-cache does not keep.
-      - uses: mozilla-actions/sccache-action@v0.0.9
+          cache-key: wpt-registry-linux-x64
+          save-cache: ${{ github.ref == 'refs/heads/main' || startsWith(github.head_ref, 'integration/') }}
       - name: Build the browser (profile wptiter)
         env:
           SCCACHE_GHA_ENABLED: 'true'
           RUSTC_WRAPPER: sccache
-          # wptiter: release-fast without LTO, 16 codegen units (as ~/Library/Caches/lightningpanda/bin/pyro-build
-          # --iter, minus incremental, which sccache cannot cache). Defined here so Cargo.toml and release builds stay.
-          CARGO_PROFILE_WPTITER_INHERITS: release-fast
-          CARGO_PROFILE_WPTITER_LTO: 'false'
-          CARGO_PROFILE_WPTITER_CODEGEN_UNITS: '16'
-          CARGO_PROFILE_WPTITER_INCREMENTAL: 'false'
-          CARGO_PROFILE_WPTITER_DEBUG: 'false'
         run: |
           export PYRO_JSC_DIR="$HOME/.cache/pyro/jsc/$JSC_DIR"
-          cargo +stable build --locked --profile wptiter --package pyro
+          # As the released browser is linked (linux-build.yml): fontconfig inside it.
+          eval "$(scripts/linux/static-fontconfig.sh "$RUNNER_TEMP/fontconfig-static")"
+          cargo build --locked --profile wptiter --package pyro
           sccache --show-stats || true
       - name: Stage and check the browser
         run: |
           mkdir browser
           cp target/wptiter/pyro browser/
           scripts/release/bundle-icu-linux.sh browser
-          if ldd browser/pyro | grep -E 'not found|libJavaScriptCore'; then exit 1; fi
+          if ldd browser/pyro | grep -E 'not found|libJavaScriptCore|libfontconfig'; then exit 1; fi
           browser/pyro version | grep -q 'fork: true'
           browser/pyro eval -e 'console.log("ok")' | grep -Fx ok
           tar -czf browser-linux.tgz browser
@@ -817,7 +767,7 @@ jobs:
           sparse-checkout: bench
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: '1.4.3'
+          bun-version: '1.4.4'
       - name: Install the runner's dependencies
         working-directory: bench
         run: bun install --frozen-lockfile
@@ -887,7 +837,7 @@ jobs:
           fetch-depth: 2
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: '1.4.3'
+          bun-version: '1.4.4'
       - uses: actions/download-artifact@v4
         with:
           pattern: wpt-linux-shard-*
@@ -984,7 +934,7 @@ jobs:
           sparse-checkout: bench
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: '1.4.3'
+          bun-version: '1.4.4'
       - name: Install the runner's dependencies
         working-directory: bench
         run: bun install --frozen-lockfile
@@ -1070,7 +1020,7 @@ jobs:
           fetch-depth: 2
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: '1.4.3'
+          bun-version: '1.4.4'
       - uses: actions/download-artifact@v4
         with:
           pattern: wpt-reftest-shard-*
@@ -1154,7 +1104,7 @@ jobs:
           fetch-depth: 2
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: '1.4.3'
+          bun-version: '1.4.4'
       - name: Install the runner's dependencies
         working-directory: bench
         run: bun install --frozen-lockfile
@@ -1274,8 +1224,10 @@ jobs:
       group: wpt-results
       cancel-in-progress: false
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.4.4'
       - name: Export the results to the wpt-results branch
         env:
           SHA: ${{ github.sha }}

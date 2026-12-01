@@ -974,13 +974,18 @@ fn codec_support(family: Family, codec: &str) -> (CanPlay, bool) {
             _ => No,
         }))
     };
-    // Video codecs answer as this build decodes them (pyro-media): H.264 and
-    // AV1 with their cargo features; VP8, VP9 and HEVC never.
+    // Video codecs answer as this build decodes them (pyro-media): H.264, AV1, and VP8 and VP9 (libvpx) with their
+    // cargo features; HEVC never. A `vp09.` string is the one WebCodecs accepts (the strings
+    // `PacketConfig::parse` takes); the short names `vp8`, `vp9` and their `.0` forms Chrome also answers for.
     let video_decodes = |c: &str| {
         if c.starts_with("avc") {
             pyro_media::video::H264
         } else if c.starts_with("av01") {
             pyro_media::video::AV1
+        } else if c.starts_with("vp09.") {
+            pyro_media::video::PacketConfig::parse(c, None).is_some()
+        } else if c.starts_with("vp") {
+            pyro_media::video::VPX
         } else {
             false
         }
@@ -1419,10 +1424,17 @@ pub(crate) mod tests {
         assert_eq!(t("audio/MP3"), "probably");
         assert_eq!(t("audio/wav"), "maybe");
         assert_eq!(t("audio/wav; codecs=\"1\""), "probably");
-        // No VP8/VP9/HEVC decoder: those codecs are not playable.
-        assert_eq!(t("video/webm; codecs=\"vp8, vorbis\""), "");
-        assert_eq!(t("video/webm; codecs=\"vp9, opus\""), "");
-        assert_eq!(t("video/webm; codecs=\"vp09.00.10.08\""), "");
+        // VP8 and VP9 play through libvpx (`vpx` feature, on in the tests); there is no HEVC decoder.
+        assert_eq!(t("video/webm; codecs=\"vp8, vorbis\""), "probably");
+        assert_eq!(t("video/webm; codecs=\"vp9, opus\""), "probably");
+        assert_eq!(t("video/webm; codecs=\"vp09.00.10.08\""), "probably");
+        assert_eq!(t("video/mp4; codecs=\"vp09.00.10.08\""), "probably");
+        // Profiles 2 and 3 (10 and 12-bit) decode; HDR colour descriptions and incomplete strings do not.
+        assert_eq!(t("video/webm; codecs=\"vp09.02.10.10\""), "probably");
+        assert_eq!(t("video/webm; codecs=\"vp09.00.10.09\""), "");
+        assert_eq!(t("video/webm; codecs=\"vp09.00.10.10\""), "");
+        assert_eq!(t("video/webm; codecs=\"vp09.00.10.08.01.01.16.09.00\""), "");
+        assert_eq!(t("video/webm; codecs=\"vp09.00.10\""), "");
         assert_eq!(t("video/mp4; codecs=\"hvc1.1.6.L93.B0\""), "");
         assert_eq!(t("video/webm; codecs=\"av01.0.04M.08\""), "probably");
         assert_eq!(t("video/mp4; codecs=\"av01.0.04M.08, opus\""), "probably");

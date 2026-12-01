@@ -14,11 +14,13 @@ platform="${PLATFORM:-}"
 arch="${platform#linux/}"; arch="${arch:-native}"
 image="pyro-linux-build:$arch"
 
-docker build ${platform:+--platform "$platform"} -t "$image" "$root/scripts/linux"
+toolchain="$(sed -n 's/^channel = "\(.*\)"/\1/p' "$root/rust-toolchain.toml")"
+docker build ${platform:+--platform "$platform"} --build-arg "RUST_TOOLCHAIN=${toolchain:-stable}" -t "$image" "$root/scripts/linux"
 
 cmd=("$@")
 if [[ ${#cmd[@]} -eq 0 ]]; then
-    cmd=(bash -c 'scripts/jsc/build.sh && cargo build --release -p pyro')
+    # fontconfig inside the browser, as CI links it (scripts/linux/static-fontconfig.sh).
+    cmd=(bash -c 'scripts/jsc/build.sh && eval "$(scripts/linux/static-fontconfig.sh /target/fontconfig-static)" && cargo build --release -p pyro')
 fi
 
 docker run --rm ${platform:+--platform "$platform"} \

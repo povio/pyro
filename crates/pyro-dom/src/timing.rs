@@ -640,6 +640,12 @@ impl TimingRules {
         self.keyframe_longhands.get(name).is_some_and(|l| l.contains(longhand))
     }
 
+    /// The longhands the `@keyframes` rule `name` declares (`--*` for custom
+    /// properties); `None` for a name no rule has.
+    pub fn keyframes_longhands(&self, name: &str) -> Option<&FxHashSet<&'static str>> {
+        self.keyframe_longhands.get(name)
+    }
+
     pub fn may_sample_display(&self, effect: &crate::animation::Effect) -> bool {
         match &effect.keyframes {
             crate::animation::Keyframes::Css { name, .. } => {

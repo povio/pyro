@@ -1,16 +1,20 @@
 [package]
 name = "pyro-media"
-description = "Audio and video decoding for media elements, Web Audio and canvas (symphonia, rav1d, openh264)."
+description = "Audio and video decoding for media elements, Web Audio and canvas (symphonia, rav1d, openh264, libvpx)."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 
 [features]
-default = ["av1", "h264"]
+default = ["av1", "h264", "vpx"]
 # AV1 video through rav1d (pure Rust).
 av1 = ["dep:rav1d", "dep:libc"]
 # H.264 video through OpenH264 built from source (needs a C++ compiler).
 h264 = ["dep:openh264", "dep:openh264-sys2"]
+# VP8 and VP9 video through libvpx, built from vendor/libvpx by pyro-vpx-sys (needs a C compiler, make and perl; NASM or
+# YASM on x86 for the SIMD, without them it is plain C).
+vpx = ["dep:pyro-vpx-sys"]
 
 [dependencies]
 bytes = "1"
@@ -25,6 +29,7 @@ opus-pure = "0.2.2"
 # medium videos fast enough for screenshots.
 rav1d = { version = "1.1.0", default-features = false, features = ["bitdepth_8", "bitdepth_16"], optional = true }
 libc = { version = "0.2", optional = true }
+pyro-vpx-sys = { path = "../pyro-vpx-sys", optional = true }
 openh264 = { version = "0.9.9", default-features = false, features = ["source"], optional = true }
 openh264-sys2 = { version = "0.9.9", default-features = false, features = ["source"], optional = true }
 

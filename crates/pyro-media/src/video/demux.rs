@@ -13,8 +13,12 @@ pub enum Codec {
         length_size: usize,
         parameter_sets: Vec<u8>,
     },
-    /// A codec without a decoder here (VP8, VP9, HEVC, ...): its four-cc
-    /// or Matroska codec ID.
+    /// VP8 (`vp08` in MP4, `V_VP8` in Matroska). Frame size, colour and everything else is in each frame's own header.
+    Vp8,
+    /// VP9 (`vp09` in MP4, `V_VP9` in Matroska). The `vpcC` box and Matroska's CodecPrivate (profile, level, bit depth,
+    /// chroma subsampling) repeat what every key frame says, and are not read.
+    Vp9,
+    /// A codec without a decoder here (HEVC, ...): its four-cc or Matroska codec ID.
     Other(String),
 }
 
@@ -144,6 +148,8 @@ fn mp4_track(file: &[u8], trak: &[u8], mdia: &[u8], movie_scale: Option<u32>) ->
     let children = entry.get(78..).unwrap_or(&[]);
     let codec = match entry_kind {
         b"av01" => Codec::Av1,
+        b"vp08" => Codec::Vp8,
+        b"vp09" => Codec::Vp9,
         b"avc1" | b"avc3" => match child(children, b"avcC").and_then(avc_config) {
             Some((length_size, parameter_sets)) => Codec::H264 { length_size, parameter_sets },
             None => Codec::Other(String::from_utf8_lossy(entry_kind).into_owned()),
@@ -446,6 +452,8 @@ fn matroska_track(b: &[u8], start: usize, end: usize) -> Option<(u64, Codec, u32
         }
         let codec = match codec.as_str() {
             "V_AV1" => Codec::Av1,
+            "V_VP8" => Codec::Vp8,
+            "V_VP9" => Codec::Vp9,
             "V_MPEG4/ISO/AVC" => match avc_config(private) {
                 Some((length_size, parameter_sets)) => Codec::H264 { length_size, parameter_sets },
                 None => Codec::Other(codec),

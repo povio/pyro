@@ -4,6 +4,8 @@
 [workspace]
 resolver = "2"
 members = ["crates/*"]
+# cargo-fuzz targets: their own workspace, never built with the browser.
+exclude = ["fuzz"]
 # Every crate (pyro-render's Blitz lays pages out, so it is no longer optional).
 default-members = [
     "crates/pyro",
@@ -21,6 +23,7 @@ default-members = [
     "crates/pyro-raster",
     "crates/pyro-render",
     "crates/pyro-runtime",
+    "crates/pyro-vpx-sys",
     "crates/pyro-webapi",
 ]
 
@@ -138,6 +141,19 @@ codegen-units = 64
 [profile.test-fast.package.pyro-psl]
 opt-level = 0
 
+# CI WPT and native-test profile: release-fast without LTO, non-incremental so sccache can cache
+# every object, and without debug info. Defined here instead of repeating CARGO_PROFILE_WPTITER_*
+# env vars across workflows. Same reftest results as release-fast.
+[profile.wptiter]
+inherits = "release-fast"
+lto = "off"
+codegen-units = 16
+incremental = false
+debug = false
+
+[profile.wptiter.package.pyro-psl]
+opt-level = 0
+
 [profile.dev]
 # Backtraces keep file:line; debuggers lose local variables. Cuts clean builds
 # and target/ size; incremental rebuilds are unaffected.
@@ -238,7 +254,7 @@ selectors = { path = "vendor/selectors" }
 stylo_malloc_size_of = { path = "vendor/stylo_malloc_size_of" }
 # ASCII hosts with invalid xn-- labels pass through; see vendor/idna/README.pyro.md.
 idna = { path = "vendor/idna" }
-# WHATWG URL Standard fixes over url 2.5.8; see vendor/url/README.pyro.md.
+# WHATWG URL Standard fixes over url 2.5.9; see vendor/url/README.pyro.md.
 url = { path = "vendor/url" }
 # `<?target data>` in HTML is a processing instruction; see vendor/html5ever/README.pyro.md.
 html5ever = { path = "vendor/html5ever" }

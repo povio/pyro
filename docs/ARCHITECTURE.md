@@ -567,6 +567,14 @@ Copy-on-write page snapshots: an app's startup (parsing and running its JavaScri
   (`pyro_webapi::hold_for_fork`, `release_after_fork`). A thread entering a VM in a child cannot register with JSC's
   mach exception port, which a fork does not inherit, so a template runs with `JSC_useMachForExceptions=false`: faults
   go through POSIX signal handlers, which a fork does inherit.
+- A child needs the template's JIT code at the same addresses: its heap is full of pointers into the pool. macOS
+  copies a `MAP_JIT` region during `fork()`, page by page, in a wait a signal may end (`vm_map_fork_copy`,
+  `vm_object_copy_slowly` with `THREAD_ABORTSAFE`); when it ends so, the kernel leaves the region out of the child
+  and `fork()` still succeeds. A template gets SIGCHLD whenever a child exits, so now and then a child came up
+  without the pool and died on its first JavaScript call (SIGSEGV, PC in no region; its client saw a closed
+  connection). `fork_call::fork` blocks every signal on the forking thread across the call, and the child checks
+  that it has the regions before it goes on: one without them is thrown away and forked again. With four threads
+  reading the region and one signalling the forking thread, a bare `fork()` lost it in about one child in ten.
 - The source JavaScriptCore's timers run on WTF's run loop, so the CoreFoundation run-loop service
   (`enable_native_runloop_service`) is off with it; CoreFoundation must not be used in a fork child.
 - **What a forked page costs** (`PYRO_FORK_STATS=<file>` logs each fork, each child's CPU, page faults

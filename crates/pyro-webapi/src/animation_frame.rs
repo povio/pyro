@@ -646,11 +646,114 @@ fn walk_at(page: &PageDom, clock: Clock, transitions: bool, visit: &mut dyn FnMu
 struct Motion {
     /// A value moves with time.
     moving: bool,
-    /// One of the moving values ends within [`ENDING_HORIZON_MS`] (a drawer
-    /// sliding in). Not one that repeats forever (a loading spinner) or runs
-    /// longer (a toast's 2.5 s progress bar): an action's settle could not
-    /// wait those out (the driver's limit is a second), only lose its time.
-    ending: bool,
+    /// [`Self::moving`], of a value that can change the size of a box: not
+    /// only properties that are painted ([`paints_only`]).
+    resizing: bool,
+    /// One of those values ends within [`ENDING_HORIZON_MS`] (a panel growing
+    /// open). Not one that repeats forever or runs longer: an action's settle
+    /// could not wait those out (the driver's limit is a second), only lose
+    /// its time.
+    resizing_ending: bool,
+}
+
+impl Motion {
+    /// One more effect: whether it `moves`, how long it has `left`, and
+    /// whether what it animates can `resize` a box (asked only of one that
+    /// moves).
+    fn add(&mut self, moves: bool, left: f64, resize: impl FnOnce() -> bool) {
+        if !moves {
+            return;
+        }
+        let ending = left <= ENDING_HORIZON_MS;
+        self.moving = true;
+        if !(self.resizing && (self.resizing_ending || !ending)) && resize() {
+            self.resizing = true;
+            self.resizing_ending |= ending;
+        }
+    }
+}
+
+/// Longhands whose values are only painted: they move no box and change no
+/// box's size (a transform moves the painted box; layout and every box
+/// ResizeObserver measures stay put, RO § 1: "Observation will not be
+/// triggered by CSS transforms"). An animation of these alone (a toast's
+/// progress bar scaling, a popover fading in, a chevron turning) is nothing
+/// a ResizeObserver could see change. Anything not listed counts as able to
+/// resize (custom properties too: a `var()` can size a box).
+fn paints_only(longhand: &str) -> bool {
+    matches!(
+        longhand,
+        "opacity"
+            | "transform"
+            | "translate"
+            | "rotate"
+            | "scale"
+            | "transform-origin"
+            | "transform-style"
+            | "perspective"
+            | "perspective-origin"
+            | "backface-visibility"
+            | "offset-path"
+            | "offset-distance"
+            | "offset-rotate"
+            | "offset-anchor"
+            | "offset-position"
+            | "color"
+            | "caret-color"
+            | "accent-color"
+            | "box-shadow"
+            | "text-shadow"
+            | "filter"
+            | "backdrop-filter"
+            | "clip-path"
+            | "mix-blend-mode"
+            | "isolation"
+            | "z-index"
+            | "cursor"
+            | "pointer-events"
+            | "will-change"
+            | "outline-color"
+            | "outline-style"
+            | "outline-width"
+            | "outline-offset"
+            | "text-decoration-color"
+            | "text-emphasis-color"
+            | "column-rule-color"
+            | "scrollbar-color"
+            | "-webkit-text-fill-color"
+            | "-webkit-text-stroke-color"
+            | "fill"
+            | "fill-opacity"
+            | "stroke"
+            | "stroke-opacity"
+            | "stroke-width"
+            | "stroke-dasharray"
+            | "stroke-dashoffset"
+            | "stop-color"
+            | "stop-opacity"
+            | "flood-color"
+            | "flood-opacity"
+            | "lighting-color"
+    ) || longhand.starts_with("background-")
+        || longhand.starts_with("mask-")
+        || (longhand.starts_with("border-") && (longhand.ends_with("-color") || longhand.ends_with("-radius")))
+}
+
+/// [`paints_only`] for a property as keyframes name it (a shorthand: all of its longhands).
+fn paints_only_property(name: &str) -> bool {
+    let name = name.trim().to_ascii_lowercase();
+    match pyro_dom::animation::shorthand_longhands(&name) {
+        Some(longhands) => longhands.iter().all(|l| paints_only(l)),
+        None => paints_only(&name),
+    }
+}
+
+/// Whether keyframes given as text (script's, or script's for a CSS object)
+/// animate a property that can change a box's size.
+fn keyframes_resize(keyframes: &TextKeyframes) -> bool {
+    keyframes.frames.iter().any(|frame| {
+        pyro_dom::style::parse_declarations(&frame.declarations).iter().any(|decl| !paints_only_property(&decl.name))
+    })
 }
 
 /// How soon a moving value must end for settling to wait for it: the driver's
@@ -679,8 +782,9 @@ fn walk_motion(page: &PageDom, clock: Clock, transitions: bool, visit: &mut dyn 
     let Ok(scripted) = state.scripted.try_borrow() else { return Motion::default() };
     let Some((animations, transition_list)) = state.try_timelines() else { return Motion::default() };
     let overrides: FxHashMap<u64, &Scripted> = scripted.values().filter_map(|s| Some((s.css?, s))).collect();
-    let mut moving = false;
-    let mut ending = false;
+    let mut motion = Motion::default();
+    // (The `@keyframes` CSS animations run, as last read: the rules they started under.)
+    let rules = state.last_rules();
     // Transitions, in the order they started (none when settled: finished;
     // none for the layout engine, which samples no transitions).
     for t in transition_list.iter().filter(|t| transitions && !settled && t.is_live()) {
@@ -694,8 +798,10 @@ fn walk_motion(page: &PageDom, clock: Clock, transitions: bool, visit: &mut dyn 
         };
         let Some(p) = progress(&timing, local, rate) else { continue };
         let moves = p.moving && overrides.get(&t.id()).is_none_or(|s| s.hold.is_none() && s.rate != 0.0);
-        moving |= moves;
-        ending |= moves && remaining_ms(&timing, local, rate) <= ENDING_HORIZON_MS;
+        motion.add(moves, remaining_ms(&timing, local, rate), || match overrides.get(&t.id()) {
+            Some(s) if !s.keyframes.frames.is_empty() => keyframes_resize(&s.keyframes),
+            _ => !paints_only(t.name()),
+        });
         // An effect script gave the object replaces the transition's.
         let (el, keyframes) = match overrides.get(&t.id()) {
             Some(s) if !s.keyframes.frames.is_empty() => (s.el.unwrap_or(t.el()), s.keyframes.clone()),
@@ -720,8 +826,7 @@ fn walk_motion(page: &PageDom, clock: Clock, transitions: bool, visit: &mut dyn 
     // SMIL `<animate>` elements, under the CSS animations of their targets.
     let now_or_settled = (!settled).then_some(now);
     let smil = crate::smil::walk(page, now_or_settled, &mut |el, effect| visit(el, Level::Animation, effect));
-    moving |= smil;
-    ending |= smil;
+    motion.add(smil, 0.0, || true);
     // CSS animations, in each element's `animation-name` order.
     for t in animations.iter().filter(|t| t.is_live()) {
         let Some((own_timing, style)) = css_animation_timing(t) else { continue };
@@ -786,8 +891,12 @@ fn walk_motion(page: &PageDom, clock: Clock, transitions: bool, visit: &mut dyn 
         let bounds = overrides.get(&t.id()).and_then(|s| s.scroll.as_ref()).map_or((false, false), |r| scroll_bounds(page, r));
         let Some((p, level)) = in_effect_or_current_bounded(&timing, local, rate, settled, bounds) else { continue };
         let moves = p.moving && !held;
-        moving |= moves;
-        ending |= moves && remaining_ms(&timing, local, rate) <= ENDING_HORIZON_MS;
+        motion.add(moves, remaining_ms(&timing, local, rate), || match overrides.get(&t.id()) {
+            Some(s) if !s.keyframes.frames.is_empty() => keyframes_resize(&s.keyframes),
+            _ => rules.as_ref().and_then(|rules| rules.keyframes_longhands(t.name())).is_none_or(|longhands| {
+                longhands.iter().any(|l| !paints_only(l))
+            }),
+        });
         let effect = match overrides.get(&t.id()) {
             // An effect script gave the object replaces the `@keyframes`.
             Some(s) if !s.keyframes.frames.is_empty() => Effect {
@@ -841,8 +950,7 @@ fn walk_motion(page: &PageDom, clock: Clock, transitions: bool, visit: &mut dyn 
         let Some((p, level)) = in_effect_or_current_bounded(&s.timing, local, s.rate, settled, bounds) else { continue };
         // (One on a progress-based timeline moves with scrolling: the stamp follows the scroll.)
         let moves = p.moving && s.hold.is_none() && s.rate != 0.0 && s.scroll.is_none();
-        moving |= moves;
-        ending |= moves && remaining_ms(&s.timing, local, s.rate) <= ENDING_HORIZON_MS;
+        motion.add(moves, remaining_ms(&s.timing, local, s.rate), || keyframes_resize(&s.keyframes));
         let effect = Effect {
             keyframes: Keyframes::Text(s.keyframes.clone()),
             progress: p.progress,
@@ -864,7 +972,7 @@ fn walk_motion(page: &PageDom, clock: Clock, transitions: bool, visit: &mut dyn 
         };
         visit(el, level, effect);
     }
-    Motion { moving, ending }
+    motion
 }
 
 /// Changes whenever the frame at `now` could differ from an earlier one: the
@@ -872,7 +980,31 @@ fn walk_motion(page: &PageDom, clock: Clock, transitions: bool, visit: &mut dyn 
 /// [`FRAME_MS`]. 0 while nothing animates.
 pub(crate) fn stamp(page: &PageDom, now: f64) -> u64 {
     let moving = walk(page, now, false, &mut |_, _, _| {});
-    // The `<animate>` elements as last read (after the walk read them).
+    with_frame(generation_stamp(page), moving, now)
+}
+
+/// [`stamp`] for what a ResizeObserver measures: it moves with the clock
+/// only while a value that can change a box's size moves ([`Motion::resizing`],
+/// transitions included), not with an animation that is only painted (a
+/// toast's progress bar running for seconds would have every observer
+/// gather, and a settle wait, on every frame of it).
+pub(crate) fn resize_stamp(page: &PageDom, now: f64) -> u64 {
+    let motion = walk_motion(page, Clock::At(now), true, &mut |_, _, _| {});
+    with_frame(generation_stamp(page), motion.resizing, now)
+}
+
+fn with_frame(generation: u64, moving: bool, now: f64) -> u64 {
+    if moving {
+        generation ^ ((now / FRAME_MS).floor() as i64 as u64).wrapping_add(1)
+    } else {
+        generation
+    }
+}
+
+/// The part of [`stamp`] that does not move with the clock: the timelines'
+/// state (after a walk read the `<animate>` elements) and, for scroll-driven
+/// animations, the scroll position.
+fn generation_stamp(page: &PageDom) -> u64 {
     let generation = page.animation_events.generation.get() ^ crate::smil::version(page).rotate_left(29);
     let mut generation = generation.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(17);
     // Scroll-driven animations move with the scroll position: each scroll is a new frame.
@@ -883,11 +1015,7 @@ pub(crate) fn stamp(page: &PageDom, now: f64) -> u64 {
             generation ^= layout.timeline_scroll_generation().wrapping_mul(0xD6E8_FEB8_6659_FD93).rotate_left(7);
         }
     }
-    if moving {
-        generation ^ ((now / FRAME_MS).floor() as i64 as u64).wrapping_add(1)
-    } else {
-        generation
-    }
+    generation
 }
 
 /// Whether a CSS or script animation of `el` animates `longhand` (no
@@ -1104,11 +1232,23 @@ impl PageDom {
             .then(|| std::time::Duration::from_millis(FRAME_MS as u64))
     }
 
-    /// [`Self::moving_animation_frame_interval`], and whether a moving value
-    /// ends soon enough for settling to wait for it ([`Motion::ending`]).
-    pub(crate) fn moving_animation_pacing(&self) -> Option<(std::time::Duration, bool)> {
+    /// The frame interval while a value that can change a box's size moves
+    /// ([`Motion::resizing`]): ResizeObservers sample such motion. And whether
+    /// one ends soon enough for settling to wait for it ([`Motion::resizing_ending`]).
+    /// Motion that is only painted (opacity, transforms, colors) changes no
+    /// observed size, so neither samples nor holds a settle.
+    pub(crate) fn resizing_animation_pacing(&self) -> Option<(std::time::Duration, bool)> {
         let motion = walk_motion(self, Clock::At(crate::event::page_now_ms(self)), true, &mut |_, _, _| {});
-        motion.moving.then(|| (std::time::Duration::from_millis(FRAME_MS as u64), motion.ending))
+        motion.resizing.then(|| (std::time::Duration::from_millis(FRAME_MS as u64), motion.resizing_ending))
+    }
+
+    /// [`resize_stamp`] now, `None` before the document has an animation
+    /// source (as [`pyro_dom::style::StyleEngine::animation_stamp`]). On the
+    /// clock the layout samples animations at ([`Source`]'s): a value is over
+    /// here when the sizes measured show its end.
+    pub(crate) fn resize_animation_stamp(&self) -> Option<u64> {
+        self.layout().style().animation_stamp()?;
+        Some(resize_stamp(self, self.animation_events.task_now(self)))
     }
 
     /// The style update at the end of an animation frame (after its

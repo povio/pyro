@@ -4,6 +4,7 @@ description = "JavaScript bindings for DOM/network WebAPIs over pyro-js (worker 
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 # One integration test binary (tests/integration.rs) instead of one per file.
 autotests = false
 
@@ -89,7 +90,7 @@ path = "tests/payload_cycles.rs"
 
 [dev-dependencies]
 # Every codec in this crate's tests.
-pyro-media = { workspace = true, features = ["av1", "h264"] }
+pyro-media = { workspace = true, features = ["av1", "h264", "vpx"] }
 # Geometry for the layout tests (Blitz).
 pyro-layout = { workspace = true }
 pyro-render = { workspace = true }

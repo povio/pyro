@@ -157,3 +157,57 @@ test('the whole suite\'s split baselines fill in the pages the gates do not run;
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('a push export carries the pages the gates do not run from the newest whole-suite run, never from a carried one', async () => {
+  const { latestWholeSuite, carryWholeSuite, writeRun } = await import('./status-export.mjs');
+  const data = fs.mkdtempSync(path.join(os.tmpdir(), 'status-carry-'));
+  try {
+    const kinds = (a, extra) => ({ testharness: { 'dom/a.html': a, ...extra } });
+    const whole = { v: 1, sha: 'w1', date: '2026-01-01', source: 'ci', wpt: null, kinds: kinds(['complete', 1, 2], { 'fetch/b.html': ['complete', 1, 1] }) };
+    await writeRun(data, whole, { whole: true });
+    // A later push: its gates ran dom/a.html only.
+    const push = { v: 1, sha: 'p2', date: '2026-01-02', source: 'ci', wpt: null, kinds: kinds(['complete', 2, 2]) };
+    expect(latestWholeSuite(data, null, 'p2').sha).toBe('w1');
+    const carried = carryWholeSuite(push, whole);
+    expect(carried.kinds.testharness).toEqual({ 'dom/a.html': ['complete', 2, 2], 'fetch/b.html': ['complete', 1, 1] });
+    await writeRun(data, carried, { whole: false, carried: 'w1' });
+    // The next push still takes w1, not the carried p2; a run never stands in for itself; another revision has none.
+    expect(latestWholeSuite(data, null, 'p3').sha).toBe('w1');
+    expect(latestWholeSuite(data, null, 'w1')).toBe(null);
+    expect(latestWholeSuite(data, 'other', 'p3')).toBe(null);
+    const index = JSON.parse(fs.readFileSync(path.join(data, 'index.json'), 'utf8'));
+    expect(index.runs.map((r) => [r.sha, r.whole, r.carried, r.totals.testharness.slice(0, 3)])).toEqual([
+      ['w1', true, undefined, [2, 2, 1]],
+      ['p2', false, 'w1', [2, 2, 2]],
+    ]);
+  } finally {
+    fs.rmSync(data, { recursive: true, force: true });
+  }
+});
+
+test('runs from before the whole mark: the newest that ran about as many pages as the largest', async () => {
+  const { latestWholeSuite } = await import('./status-export.mjs');
+  const data = fs.mkdtempSync(path.join(os.tmpdir(), 'status-carry-'));
+  try {
+    const entry = (sha, date, ran) => ({ sha, date, wpt: 'rev', totals: { testharness: [100, ran, 1, 1, 1] } });
+    fs.mkdirSync(path.join(data, 'runs'));
+    for (const sha of ['a', 'b', 'c']) fs.writeFileSync(path.join(data, 'runs', `${sha}.json.gz`), '');
+    fs.writeFileSync(path.join(data, 'index.json'), JSON.stringify({ v: 1, runs: [entry('a', '1', 99), entry('b', '2', 100), entry('c', '3', 70)] }));
+    expect(latestWholeSuite(data, 'rev', 'd').sha).toBe('b');
+  } finally {
+    fs.rmSync(data, { recursive: true, force: true });
+  }
+});
+
+test('the testharness gate baseline is the Linux one when it exists', async () => {
+  const { gateBaselines } = await import('./status-export.mjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'status-gate-'));
+  try {
+    fs.writeFileSync(path.join(dir, 'baseline.json'), JSON.stringify({ tests: { 'dom/old.html': {} } }));
+    expect(Object.keys(gateBaselines(dir).testharness.tests)).toEqual(['dom/old.html']);
+    fs.writeFileSync(path.join(dir, 'baseline-linux.json'), JSON.stringify({ tests: { 'dom/new.html': {} } }));
+    expect(Object.keys(gateBaselines(dir).testharness.tests)).toEqual(['dom/new.html']);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

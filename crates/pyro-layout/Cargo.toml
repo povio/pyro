@@ -4,6 +4,7 @@ description = "pyro-dom's layout queries answered from a persistent Blitz docume
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 autotests = false
 
 [dependencies]

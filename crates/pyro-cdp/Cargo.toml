@@ -4,6 +4,7 @@ description = "Chrome DevTools Protocol server and domains (worker 3)."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 # One integration test binary (tests/integration.rs) instead of one per file.
 autotests = false
 rust-version.workspace = true

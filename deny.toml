@@ -69,16 +69,16 @@ exceptions = [
     { allow = ["AGPL-3.0-only"], crate = "pyro-raster" },
     { allow = ["AGPL-3.0-only"], crate = "pyro-render" },
     { allow = ["AGPL-3.0-only"], crate = "pyro-runtime" },
+    { allow = ["AGPL-3.0-only"], crate = "pyro-vpx-sys" },
     { allow = ["AGPL-3.0-only"], crate = "pyro-webapi" },
 ]
 
 [bans]
 # The tree has many duplicate versions (RustCrypto 0.10/0.11, windows-sys, syn 2/3, ...): report, don't fail.
 multiple-versions = "warn"
-# Wanted: "deny". Today every wildcard cargo-deny finds (14 crates, 0 from crates.io) is a path dependency without a
-# version between the workspace crates and vendor/ (`pyro-psl = { path = "crates/pyro-psl" }`): cargo-deny treats a
-# crate without `publish = false` as public and then rejects path dependencies even with allow-wildcard-paths, so
-# "deny" is red on main. TODO: add `publish = false` to the workspace and vendor crates, then set wildcards = "deny".
+# Wanted: "deny". Workspace crates have `publish = false`, leaving only the 3 vendored crates
+# (anyrender_svg, blitz-dom, blitz-paint) that reference `pyro-raster` by path without a version.
+# Set wildcards = "deny" once those vendor manifests also set `publish = false` (via UPSTREAM.patch).
 wildcards = "warn"
 allow-wildcard-paths = true
 

@@ -5765,6 +5765,30 @@ const DRIVER_API_PAGE: &str = r#"<!doctype html><body><p id="out"></p>
 const PATCH_CALL: &str = "call('/api', {method: 'PATCH', headers: {'x-idempotency-key': 'k1', \
                           'content-type': 'application/json'}, body: JSON.stringify({remarks: 'x'})}); 1";
 
+/// A run's `requests` report a subresource's long `data:` URL cut to 1,024 bytes
+/// (`urlTruncated`): a page of photos given as `data:` URLs would list megabytes of them. A
+/// document's own `data:` URL is whole, however long.
+#[test]
+fn driver_run_requests_cut_long_data_urls_of_subresources() {
+    let mut h = Harness::new();
+    let image = format!("data:image/png;base64,{}", "A".repeat(5000));
+    let short = "data:image/png;base64,AAAA";
+    let document = format!("data:text/html,<img src='{image}'><img src='{short}'><p>{}</p>", "x".repeat(3000));
+    let r = h.page("Pyro.run", json!({"steps": [{"goto": {"url": document}}]}));
+    assert!(r.get("error").is_none(), "{r}");
+    let requests = r["result"]["requests"].as_array().unwrap_or_else(|| panic!("{r}"));
+    let of = |start: &str| {
+        requests.iter().find(|q| q["url"].as_str().is_some_and(|u| u.starts_with(start))).unwrap_or_else(|| panic!("{start}: {r}"))
+    };
+    let cut = of("data:image/png;base64,AAAAA");
+    assert_eq!(cut["url"].as_str().unwrap(), &image[..1024], "{r}");
+    assert_eq!(cut["urlTruncated"], true, "{r}");
+    let whole = requests.iter().find(|q| q["url"] == short).unwrap_or_else(|| panic!("{r}"));
+    assert!(whole.get("urlTruncated").is_none(), "{r}");
+    let doc = of("data:text/html,");
+    assert!(doc["url"].as_str().unwrap().len() > 8000 && doc.get("urlTruncated").is_none(), "{r}");
+}
+
 /// `Pyro.run`'s request log carries each request's headers and body, and
 /// `request` steps match on them (`body` pattern, `bodyJson`, `bodyKeys`,
 /// `headers`).
@@ -7068,6 +7092,90 @@ fn settle_does_not_wait_out_its_limit_for_a_spinner_or_a_long_animation() {
             assert!(click["settleMs"].as_f64().unwrap() < 500.0, "{animation}: {r}");
         }
     }
+}
+
+/// Motion that is only painted changes no size a ResizeObserver measures
+/// (RO § 1: transforms do not trigger observations), so it holds no settle:
+/// an action while a toast's progress bar (a `transform` animation) is in its
+/// last second, or while a popover fades and scales, settles at once. Every
+/// action of a SloSki form waited out the toast's last second (about 0.9 s,
+/// `pending: {"observers": 1}`) although nothing else was left to do.
+#[test]
+fn settle_does_not_wait_for_motion_that_resizes_nothing() {
+    let effects = [
+        // react-toastify's progress bar: the toast's lifetime, left running.
+        ("progress", "#m.on { transform-origin: left; animation: track 1500ms linear forwards }"),
+        // A popover's transition (react-aria, Tailwind `transition-[opacity,scale]`).
+        ("popover", "#m { transition: opacity 1500ms, scale 1500ms } #m.on { opacity: 0; scale: .96 }"),
+    ];
+    for (name, css) in effects {
+        let mut h = Harness::new();
+        load_html(
+            &mut h,
+            &format!(
+                r#"<!doctype html><style>
+  @keyframes track {{ from {{ transform: scaleX(1) }} to {{ transform: scaleX(0) }} }}
+  #m {{ width: 200px; height: 6px }} {css}
+</style>
+<div id="t" style="width:100px;height:20px"></div><div id="m"></div><button id="b">Go</button>
+<script>
+  window.sizes = [];
+  new ResizeObserver((entries) => sizes.push(entries[0].contentRect.width)).observe(document.getElementById('t'));
+</script>"#
+            ),
+        );
+        let r = h.page(
+            "Pyro.run",
+            json!({"timeout": 5000, "steps": [
+                {"idle": {}},
+                {"eval": {"expression": "document.getElementById('m').className = 'on'"}},
+                // Into the effect's last second.
+                {"eval": {"expression": "new Promise((resolve) => setTimeout(resolve, 700))"}},
+                {"act": {"locator": {"css": "#b"}, "action": "click"}},
+                {"eval": {"expression": "[document.getAnimations().filter(a => a.playState === 'running').length > 0, sizes.join()].join(' ')", "as": "state"}},
+            ]}),
+        );
+        assert!(r.get("error").is_none(), "{name}: {r}");
+        // Still running when the next step starts: the settle did not wait it out.
+        assert_eq!(r["result"]["reads"]["state"], "true 100", "{name}: {r}");
+        let click = &r["result"]["results"][3];
+        assert!(click.get("settled").is_none(), "{name}: {r}");
+        assert!(click["settleMs"].as_f64().unwrap() < 100.0, "{name}: {r}");
+    }
+}
+
+/// A value that changes a box's size and ends within the settle limit still
+/// holds an action's settle, and the observer is told the size it ends at.
+#[test]
+fn settle_waits_for_an_animation_that_resizes_an_observed_box() {
+    let mut h = Harness::new();
+    load_html(
+        &mut h,
+        r#"<!doctype html><style>
+  @keyframes grow { from { width: 100px } to { width: 180px } }
+  #t { width: 100px; height: 20px } #t.on { width: 180px; animation: grow 600ms linear }
+</style>
+<div id="t"></div><button id="b">Go</button>
+<script>
+  window.sizes = [];
+  new ResizeObserver((entries) => sizes.push(entries[0].contentRect.width)).observe(document.getElementById('t'));
+</script>"#,
+    );
+    let r = h.page(
+        "Pyro.run",
+        json!({"timeout": 3000, "steps": [
+            {"idle": {}},
+            {"eval": {"expression": "document.getElementById('t').className = 'on'"}},
+            {"eval": {"expression": "new Promise((resolve) => setTimeout(resolve, 100))"}},
+            {"act": {"locator": {"css": "#b"}, "action": "click"}},
+            {"eval": {"expression": "[document.getAnimations().length, sizes.at(-1)].join(' ')", "as": "state"}},
+        ]}),
+    );
+    assert!(r.get("error").is_none(), "{r}");
+    assert_eq!(r["result"]["reads"]["state"], "0 180", "{r}");
+    let click = &r["result"]["results"][3];
+    assert!(click.get("settled").is_none(), "{r}");
+    assert!(click["settleMs"].as_f64().unwrap() >= 300.0, "{r}");
 }
 
 /// Playwright's visibility: `visibility: hidden` or `collapse` (own or

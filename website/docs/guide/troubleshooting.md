@@ -21,7 +21,7 @@ bunx pyro version
 bunx pyro serve --port 9222
 ```
 
-On Linux, an error such as `version 'GLIBC_2.39' not found` means the system's glibc is too old. Use Ubuntu 24.04, Debian 13 or newer. An error about `libfontconfig.so.1` means fontconfig is missing: install `libfontconfig1` (Debian, Ubuntu).
+On Linux, an error such as `version 'GLIBC_2.39' not found` means the system's glibc is too old. Use Ubuntu 24.04, Debian 13 or newer. An error about `libfontconfig.so.1` comes from a version up to 0.0.50-rc.17, which loads fontconfig from the system: install `libfontconfig1` (Debian, Ubuntu) or update.
 
 ### `pyro run: needs Bun (https://bun.sh) on PATH`
 
@@ -116,7 +116,7 @@ Text uses system fonts when the page does not load its own, and machines have di
 
 ### Text is missing from screenshots or PDFs on Linux
 
-The container has no fonts. Install fontconfig and a font package (for example `libfontconfig1 fonts-dejavu-core`).
+The container has no fonts. Install a font package (for example `fonts-dejavu-core`). The browser looks in `/usr/share/fonts`, `/usr/local/share/fonts`, `~/.local/share/fonts` and `~/.fonts`, or where the system's fontconfig configuration says.
 
 ### PDF ignores my print styles
 

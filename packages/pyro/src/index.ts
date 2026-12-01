@@ -138,7 +138,9 @@ export type RunResult = {
    */
   requests: {
     method: string;
+    /** A subresource's `data:` URL is cut to its first 1,024 bytes (`urlTruncated`). */
     url: string;
+    urlTruncated?: true;
     status: number | null;
     error: string | null;
     ms: number | null;

@@ -600,6 +600,47 @@ pub(crate) struct SystemFonts {
 
 unsafe impl Send for SystemFonts {}
 
+/// pyro: fontconfig's configuration for a system that has none: `fontconfig_builtin.conf`, read
+/// from memory. `None` when the system has its own (`/etc/fonts/fonts.conf`, or one the
+/// environment names), which fontconfig then loads as ever.
+///
+/// Pyro's Linux browser has fontconfig linked into it (scripts/linux/static-fontconfig.sh), so it
+/// runs where the distribution's fontconfig packages are not installed, and there
+/// `FcInitLoadConfig` finds no `fonts.conf`: it prints "Fontconfig error: Cannot load default
+/// config file" and falls back to the font directories alone, with no rule for what `serif` or
+/// `Arial` stand for. The built-in file has those rules and reads what font packages put under
+/// `/etc/fonts/conf.d`.
+///
+/// The check is on the file, not `FcConfigFilename`: that call loads the default configuration
+/// itself (for its sysroot) and prints the error. The configuration is also made the current
+/// one, so that nothing in fontconfig that reaches for the current configuration loads the
+/// missing default later.
+#[cfg(all(target_os = "linux", not(feature = "fontconfig-dlopen")))]
+unsafe fn builtin_config() -> Option<*mut FcConfig> {
+    use fontconfig_sys::{FcBool, FcConfigCreate, FcConfigSetCurrent};
+    unsafe extern "C" {
+        // fontconfig 2.12.5 (2017); not among fontconfig-sys's declarations.
+        fn FcConfigParseAndLoadFromMemory(config: *mut FcConfig, buffer: *const FcChar8, complain: FcBool) -> FcBool;
+    }
+    const BUILT_IN: &str = concat!(include_str!("fontconfig_builtin.conf"), "\0");
+    let named = ["FONTCONFIG_FILE", "FONTCONFIG_PATH", "FONTCONFIG_SYSROOT"].iter().any(|name| std::env::var_os(name).is_some());
+    if named || std::path::Path::new("/etc/fonts/fonts.conf").exists() {
+        return None;
+    }
+    unsafe {
+        let config = FcConfigCreate();
+        if config.is_null() {
+            return None;
+        }
+        if FcConfigParseAndLoadFromMemory(config, BUILT_IN.as_ptr(), 0) == 0 {
+            FcConfigDestroy(config);
+            return None;
+        }
+        FcConfigSetCurrent(config);
+        Some(config)
+    }
+}
+
 impl SystemFonts {
     pub(crate) fn new() -> Self {
         // We couldn't find the fontconfig library; maybe it doesn't exist. Just
@@ -612,6 +653,10 @@ impl SystemFonts {
         }
 
         // Initialize the config
+        // pyro: the built-in one on a system with none of its own (`builtin_config`).
+        #[cfg(all(target_os = "linux", not(feature = "fontconfig-dlopen")))]
+        let config = unsafe { builtin_config() }.unwrap_or_else(|| unsafe { FcInitLoadConfig() });
+        #[cfg(not(all(target_os = "linux", not(feature = "fontconfig-dlopen"))))]
         let config =
             unsafe { ffi_dispatch!(feature = "fontconfig-dlopen", LIB, FcInitLoadConfig,) };
         // fontconfig returns a new config object each time we call FcInitLoadConfig
