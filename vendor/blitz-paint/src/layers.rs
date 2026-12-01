@@ -118,6 +118,8 @@ pub(crate) struct DocumentEffects {
     /// matters, and are marked as one ([`backdrop_root`]; the layer that marks one costs a
     /// composite, which vello_cpu's u8 math rounds).
     pub(crate) backdrop_ancestors: HashSet<NodeId>,
+    /// Whether any element in the document has a `backdrop-filter`.
+    pub(crate) has_backdrop_filter: bool,
 }
 
 pub(crate) fn document_effects(dom: &BaseDocument) -> DocumentEffects {
@@ -126,11 +128,13 @@ pub(crate) fn document_effects(dom: &BaseDocument) -> DocumentEffects {
         return DocumentEffects {
             blend_isolated: HashSet::new(),
             backdrop_ancestors: HashSet::new(),
+            has_backdrop_filter: false,
         };
     }
     let tree = dom.tree();
     let mut contexts = HashSet::new();
     let mut backdrop_ancestors = HashSet::new();
+    let mut has_backdrop_filter = false;
     for &node_id in effect_nodes {
         let Some(node) = tree.get(node_id) else {
             continue;
@@ -140,6 +144,7 @@ pub(crate) fn document_effects(dom: &BaseDocument) -> DocumentEffects {
         };
         let effects = style.get_effects();
         if !effects.backdrop_filter.0.is_empty() {
+            has_backdrop_filter = true;
             let mut ancestor = node.parent;
             while let Some(id) = ancestor
                 && backdrop_ancestors.insert(id)
@@ -170,7 +175,7 @@ pub(crate) fn document_effects(dom: &BaseDocument) -> DocumentEffects {
             ancestor = candidate.parent;
         }
     }
-    DocumentEffects { blend_isolated: contexts, backdrop_ancestors }
+    DocumentEffects { blend_isolated: contexts, backdrop_ancestors, has_backdrop_filter }
 }
 
 /// pyro: whether an element is a backdrop root (Filter Effects 2) that none of its own layers marks

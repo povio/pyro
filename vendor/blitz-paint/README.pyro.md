@@ -1169,3 +1169,13 @@ text split by position, not by the box's edge. Covered by `crates/pyro-render/te
 `draw_math_fraction_bar` fills the bar an ordinary `<mfrac>`'s layout recorded (`ElementData::math_fraction_bar`,
 blitz-dom `layout/math.rs`) across the fraction's content box in its `color`, after its content image and before
 its children (Chromium's `MathMLPainter::PaintFractionBar`). Tests: `crates/pyro-render/tests/mathml_fraction.rs`.
+
+## Explicit clip-rect paint culling
+
+- `src/lib.rs` (`paint_scene_for_device_clipped`), `src/layers.rs` (`DocumentEffects::has_backdrop_filter`),
+  `src/render.rs` (`BlitzDomPainter::clip_rect`, `element_ink_outset`): accepts an explicit screen-space
+  `clip_rect` in device pixels so deep-Y `Area::Clip`, `Area::Element`, and dirty-rect partial paints cull
+  subtrees completely outside the target region instead of painting `0..origin_y + height`. Falls back to
+  the full `(0, 0, width, height)` rect when any element in the document uses `backdrop-filter`, never culls
+  the root element (preserving canvas background and hoisted fixed boxes), and checks `element_ink_outset`
+  (outset `box-shadow`, `outline`, `text-shadow`, `border-image-outset`) before culling.

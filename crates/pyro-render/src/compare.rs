@@ -26,7 +26,7 @@ fn worker_pool() -> &'static Arc<SharedPool> {
     static POOL: OnceLock<Arc<SharedPool>> = OnceLock::new();
     POOL.get_or_init(|| {
         let pool = Arc::new(SharedPool { queue: Mutex::new(VecDeque::new()), wake: Condvar::new() });
-        let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(BANDS).saturating_sub(1);
+        let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(PNG_BANDS).saturating_sub(1);
         for i in 0..workers {
             let p = pool.clone();
             let _ = std::thread::Builder::new().name(format!("pyro-pool-{i}")).spawn(move || loop {
@@ -146,21 +146,478 @@ where
     !panicked.load(Ordering::Acquire)
 }
 
-/// PNG at `Compression::Fast` with the `Sub` row filter: encoding is the
-/// largest cost of a classic screenshot after layout, and the `png` crate's
-/// default `Adaptive` filter tries all five filters per row (three quarters
-/// of the encode) for a few percent of size on rendered pages.
+/// Minimum pixel count to use the parallel multi-band PNG encoder (~2 M px:
+/// 1280x720 stays single-threaded in ~0.55 ms without thread-wakeup overhead,
+/// while full-page and 4K captures scale across up to [`PNG_BANDS`] threads).
+const PNG_PARALLEL_PIXELS: usize = 2_000_000;
+/// Up to 8 horizontal bands for large PNGs (e.g. 54 MB full-page captures).
+const PNG_BANDS: usize = 8;
+
+/// Lossless RGBA8 PNG encoder.
+///
+/// Images of [`PNG_PARALLEL_PIXELS`] or more are Sub-filtered, compressed with
+/// a PNG-tuned dynamic Huffman + zero-run RLE deflate encoder (identical tables
+/// to `fdeflate`), Adler-32 checksummed, and CRC-32 framed in parallel
+/// horizontal bands on [`worker_pool`] (one `IDAT` chunk per band, byte-aligned
+/// via `Z_SYNC_FLUSH`, with `adler32_combine`). Smaller images use
+/// `png::Encoder` with `Compression::Fastest` (`fdeflate`) + `Filter::Sub`.
 pub fn encode_png(img: &RgbaImage) -> Vec<u8> {
+    let pixels = img.width as usize * img.height as usize;
+    if pixels >= PNG_PARALLEL_PIXELS && img.width > 0 && img.height > 0 {
+        let bands = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(PNG_BANDS)
+            .min(img.height as usize);
+        if bands >= 2 {
+            return encode_png_parallel(img, bands);
+        }
+    }
+    encode_png_single(img)
+}
+
+fn encode_png_single(img: &RgbaImage) -> Vec<u8> {
     let mut out = Vec::with_capacity(img.data.len() / 8);
     let mut enc = png::Encoder::new(&mut out, img.width, img.height);
     enc.set_color(png::ColorType::Rgba);
     enc.set_depth(png::BitDepth::Eight);
-    enc.set_compression(png::Compression::Fast);
+    enc.set_compression(png::Compression::Fastest);
     enc.set_filter(png::Filter::Sub);
     // In-memory writes of a well-formed image cannot fail.
     let mut w = enc.write_header().expect("png header");
     w.write_image_data(&img.data).expect("png data");
     w.finish().expect("png finish");
+    out
+}
+
+const PNG_SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
+const IEND_CHUNK: [u8; 12] = [0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82];
+
+/// Slice-by-4 CRC-32 lookup tables (IEEE 802.3 polynomial).
+const CRC32_TABLES: [[u32; 256]; 4] = {
+    let mut t = [[0u32; 256]; 4];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut k = 0;
+        while k < 8 {
+            c = if (c & 1) != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+            k += 1;
+        }
+        t[0][i] = c;
+        i += 1;
+    }
+    let mut i = 0usize;
+    while i < 256 {
+        let mut c = t[0][i];
+        let mut k = 1;
+        while k < 4 {
+            c = t[0][(c & 0xFF) as usize] ^ (c >> 8);
+            t[k][i] = c;
+            k += 1;
+        }
+        i += 1;
+    }
+    t
+};
+
+#[inline]
+fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
+    crc = !crc;
+    let mut chunks = data.chunks_exact(4);
+    for chunk in &mut chunks {
+        crc ^= u32::from_le_bytes(chunk.try_into().unwrap());
+        crc = CRC32_TABLES[3][(crc & 0xFF) as usize]
+            ^ CRC32_TABLES[2][((crc >> 8) & 0xFF) as usize]
+            ^ CRC32_TABLES[1][((crc >> 16) & 0xFF) as usize]
+            ^ CRC32_TABLES[0][(crc >> 24) as usize];
+    }
+    for &b in chunks.remainder() {
+        crc = CRC32_TABLES[0][((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);
+    }
+    !crc
+}
+
+#[inline]
+fn adler32_update(adler: u32, mut data: &[u8]) -> u32 {
+    const BASE: u32 = 65521;
+    // 5552 is the largest n such that 255*n*(n+1)/2 + (n+1)*(BASE-1) <= u32::MAX.
+    const NMAX: usize = 5552;
+    let mut s1 = adler & 0xFFFF;
+    let mut s2 = adler >> 16;
+    while !data.is_empty() {
+        let n = data.len().min(NMAX);
+        let (chunk, rest) = data.split_at(n);
+        let mut blocks = chunk.chunks_exact(16);
+        for b in &mut blocks {
+            s2 += s1 * 16
+                + (b[0] as u32) * 16
+                + (b[1] as u32) * 15
+                + (b[2] as u32) * 14
+                + (b[3] as u32) * 13
+                + (b[4] as u32) * 12
+                + (b[5] as u32) * 11
+                + (b[6] as u32) * 10
+                + (b[7] as u32) * 9
+                + (b[8] as u32) * 8
+                + (b[9] as u32) * 7
+                + (b[10] as u32) * 6
+                + (b[11] as u32) * 5
+                + (b[12] as u32) * 4
+                + (b[13] as u32) * 3
+                + (b[14] as u32) * 2
+                + (b[15] as u32);
+            s1 += b[0] as u32
+                + b[1] as u32
+                + b[2] as u32
+                + b[3] as u32
+                + b[4] as u32
+                + b[5] as u32
+                + b[6] as u32
+                + b[7] as u32
+                + b[8] as u32
+                + b[9] as u32
+                + b[10] as u32
+                + b[11] as u32
+                + b[12] as u32
+                + b[13] as u32
+                + b[14] as u32
+                + b[15] as u32;
+        }
+        for &b in blocks.remainder() {
+            s1 += b as u32;
+            s2 += s1;
+        }
+        s1 %= BASE;
+        s2 %= BASE;
+        data = rest;
+    }
+    (s2 << 16) | s1
+}
+
+#[inline]
+fn adler32_combine(adler1: u32, adler2: u32, len2: usize) -> u32 {
+    const BASE: u64 = 65521;
+    let rem = (len2 as u64) % BASE;
+    let mut sum1 = (adler1 & 0xFFFF) as u64;
+    let mut sum2 = (rem * sum1) % BASE;
+    sum1 += (adler2 & 0xFFFF) as u64 + BASE - 1;
+    sum2 += (adler1 >> 16) as u64 + (adler2 >> 16) as u64 + BASE - rem;
+    if sum1 >= BASE {
+        sum1 -= BASE;
+    }
+    if sum1 >= BASE {
+        sum1 -= BASE;
+    }
+    if sum2 >= (BASE << 1) {
+        sum2 -= BASE << 1;
+    }
+    if sum2 >= BASE {
+        sum2 -= BASE;
+    }
+    ((sum2 << 16) | sum1) as u32
+}
+
+const fn bit_reverse(mut v: u16, bits: u8) -> u16 {
+    let mut out = 0u16;
+    let mut i = 0;
+    while i < bits {
+        out = (out << 1) | (v & 1);
+        v >>= 1;
+        i += 1;
+    }
+    out
+}
+
+/// PNG-tuned dynamic Huffman code lengths (same distribution as `fdeflate`:
+/// 2-bit `0x00`, 3-bit `0x01`/`0xFF`, 1-bit distance-1 code).
+const PNG_HUFFMAN_LENGTHS: [u8; 286] = [
+    2, 3, 4, 5, 5, 6, 6, 7, 7, 7, 8, 8, 8, 8, 8, 9, 9, 9, 9, 9, 9, 9, 10, 10, 10, 10, 10, 10, 10,
+    10, 10, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12,
+    12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12,
+    12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12,
+    12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12,
+    12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12,
+    12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12,
+    12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12,
+    12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 11, 11, 11, 11, 11, 11, 11,
+    11, 11, 11, 10, 11, 10, 10, 10, 10, 10, 10, 10, 10, 10, 9, 9, 9, 9, 9, 8, 9, 8, 8, 8, 8, 8, 7,
+    7, 7, 6, 6, 6, 5, 4, 3, 12, 12, 12, 9, 9, 11, 10, 11, 11, 10, 11, 11, 11, 11, 11, 11, 12, 11,
+    12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 9,
+];
+
+/// Canonical bit-reversed Huffman codes for [`PNG_HUFFMAN_LENGTHS`].
+const PNG_HUFFMAN_CODES: [u16; 286] = {
+    let mut bl_count = [0u16; 16];
+    let mut i = 0;
+    while i < 286 {
+        bl_count[PNG_HUFFMAN_LENGTHS[i] as usize] += 1;
+        i += 1;
+    }
+    let mut next_code = [0u16; 16];
+    let mut code = 0u16;
+    let mut bits = 1;
+    while bits < 16 {
+        code = (code + bl_count[bits - 1]) << 1;
+        next_code[bits] = code;
+        bits += 1;
+    }
+    let mut codes = [0u16; 286];
+    let mut i = 0;
+    while i < 286 {
+        let len = PNG_HUFFMAN_LENGTHS[i];
+        if len > 0 {
+            codes[i] = bit_reverse(next_code[len as usize], len);
+            next_code[len as usize] += 1;
+        }
+        i += 1;
+    }
+    codes
+};
+
+/// Dynamic Huffman deflate block header for [`PNG_HUFFMAN_LENGTHS`] (51 bytes +
+/// 5 bits; byte 0 has `BFINAL=1`, cleared to `BFINAL=0` for non-final bands).
+const PNG_DEFLATE_BLOCK_HEADER: [u8; 52] = [
+    237, 192, 3, 160, 36, 89, 150, 198, 241, 255, 119, 238, 141, 200, 204, 167, 114, 75, 99, 174,
+    109, 219, 182, 109, 219, 182, 109, 219, 182, 109, 105, 140, 158, 150, 74, 175, 158, 50, 51, 34,
+    238, 249, 118, 183, 106, 122, 166, 135, 59, 107, 213, 15,
+];
+
+struct FastDeflateWriter {
+    out: Vec<u8>,
+    buf: u64,
+    nbits: u8,
+}
+
+impl FastDeflateWriter {
+    fn new(capacity: usize, write_zlib_header: bool, is_last_block: bool) -> Self {
+        let mut out = Vec::with_capacity(capacity);
+        if write_zlib_header {
+            // CMF=0x78 (deflate, 32K window), FLG=0x01 (check bits valid, no dict).
+            out.extend_from_slice(&[0x78, 0x01]);
+        }
+        let mut header = PNG_DEFLATE_BLOCK_HEADER;
+        if !is_last_block {
+            header[0] &= !1; // Clear BFINAL bit for non-last bands.
+        }
+        out.extend_from_slice(&header[..51]);
+        let mut w = Self { out, buf: 0, nbits: 0 };
+        w.write_bits(header[51] as u64, 5);
+        w
+    }
+
+    #[inline(always)]
+    fn write_bits(&mut self, bits: u64, nbits: u8) {
+        self.buf |= bits << self.nbits;
+        self.nbits += nbits;
+        if self.nbits >= 64 {
+            self.out.extend_from_slice(&self.buf.to_le_bytes());
+            self.nbits -= 64;
+            self.buf = bits.checked_shr((nbits - self.nbits) as u32).unwrap_or(0);
+        }
+    }
+
+    #[inline]
+    fn write_zero_run(&mut self, mut run: usize) {
+        // Emit one literal 0x00 first so distance=1 always stays inside this band.
+        self.write_bits(PNG_HUFFMAN_CODES[0] as u64, PNG_HUFFMAN_LENGTHS[0]);
+        run -= 1;
+        while run >= 258 {
+            // Length 258 (sym 285) + distance 1 (1 zero bit in this table).
+            self.write_bits(PNG_HUFFMAN_CODES[285] as u64, PNG_HUFFMAN_LENGTHS[285] + 1);
+            run -= 258;
+        }
+        if run > 4 {
+            let (sym, extra_bits, extra_val) = match run {
+                5..=10 => (257 + (run - 3), 0u8, 0u64),
+                11..=18 => (265 + ((run - 11) >> 1), 1, ((run - 11) & 1) as u64),
+                19..=34 => (269 + ((run - 19) >> 2), 2, ((run - 19) & 3) as u64),
+                35..=66 => (273 + ((run - 35) >> 3), 3, ((run - 35) & 7) as u64),
+                67..=130 => (277 + ((run - 67) >> 4), 4, ((run - 67) & 15) as u64),
+                _ => (281 + ((run - 131) >> 5), 5, ((run - 131) & 31) as u64),
+            };
+            let code_len = PNG_HUFFMAN_LENGTHS[sym];
+            let bits = (PNG_HUFFMAN_CODES[sym] as u64) | (extra_val << code_len);
+            // Distance 1 is 1 zero bit right after extra_val.
+            self.write_bits(bits, code_len + extra_bits + 1);
+        } else if run > 0 {
+            // PNG_HUFFMAN_CODES[0] == 0, length == 2 bits.
+            self.write_bits(0, (run as u8) * PNG_HUFFMAN_LENGTHS[0]);
+        }
+    }
+
+    fn write_row(&mut self, data: &[u8]) {
+        let mut run = 0usize;
+        let mut chunks = data.chunks_exact(8);
+        for chunk in &mut chunks {
+            let word = u64::from_le_bytes(chunk.try_into().unwrap());
+            if word == 0 {
+                run += 8;
+                continue;
+            }
+            if run > 0 {
+                let extra = (word.trailing_zeros() / 8) as usize;
+                self.write_zero_run(run + extra);
+                run = 0;
+                if extra > 0 {
+                    let tail = (word.leading_zeros() / 8) as usize;
+                    for &b in &chunk[extra..8 - tail] {
+                        self.write_bits(PNG_HUFFMAN_CODES[b as usize] as u64, PNG_HUFFMAN_LENGTHS[b as usize]);
+                    }
+                    run = tail;
+                    continue;
+                }
+            }
+            let tail = (word.leading_zeros() / 8) as usize;
+            if tail > 0 {
+                for &b in &chunk[..8 - tail] {
+                    self.write_bits(PNG_HUFFMAN_CODES[b as usize] as u64, PNG_HUFFMAN_LENGTHS[b as usize]);
+                }
+                run = tail;
+                continue;
+            }
+            // Max 4 * 12 = 48 bits per write_bits call (<= 64).
+            let n0 = PNG_HUFFMAN_LENGTHS[chunk[0] as usize];
+            let n1 = PNG_HUFFMAN_LENGTHS[chunk[1] as usize];
+            let n2 = PNG_HUFFMAN_LENGTHS[chunk[2] as usize];
+            let n3 = PNG_HUFFMAN_LENGTHS[chunk[3] as usize];
+            let b0 = (PNG_HUFFMAN_CODES[chunk[0] as usize] as u64)
+                | ((PNG_HUFFMAN_CODES[chunk[1] as usize] as u64) << n0)
+                | ((PNG_HUFFMAN_CODES[chunk[2] as usize] as u64) << (n0 + n1))
+                | ((PNG_HUFFMAN_CODES[chunk[3] as usize] as u64) << (n0 + n1 + n2));
+            self.write_bits(b0, n0 + n1 + n2 + n3);
+
+            let n4 = PNG_HUFFMAN_LENGTHS[chunk[4] as usize];
+            let n5 = PNG_HUFFMAN_LENGTHS[chunk[5] as usize];
+            let n6 = PNG_HUFFMAN_LENGTHS[chunk[6] as usize];
+            let n7 = PNG_HUFFMAN_LENGTHS[chunk[7] as usize];
+            let b1 = (PNG_HUFFMAN_CODES[chunk[4] as usize] as u64)
+                | ((PNG_HUFFMAN_CODES[chunk[5] as usize] as u64) << n4)
+                | ((PNG_HUFFMAN_CODES[chunk[6] as usize] as u64) << (n4 + n5))
+                | ((PNG_HUFFMAN_CODES[chunk[7] as usize] as u64) << (n4 + n5 + n6));
+            self.write_bits(b1, n4 + n5 + n6 + n7);
+        }
+        if run > 0 {
+            self.write_zero_run(run);
+        }
+        for &b in chunks.remainder() {
+            self.write_bits(PNG_HUFFMAN_CODES[b as usize] as u64, PNG_HUFFMAN_LENGTHS[b as usize]);
+        }
+    }
+
+    fn finish(mut self, sync_flush: bool) -> Vec<u8> {
+        // End-of-block (symbol 256).
+        self.write_bits(PNG_HUFFMAN_CODES[256] as u64, PNG_HUFFMAN_LENGTHS[256]);
+        if sync_flush {
+            // Non-final stored block header: 3 zero bits, pad to byte, LEN=0, NLEN=0xFFFF.
+            self.write_bits(0, 3);
+        }
+        if self.nbits % 8 != 0 {
+            self.write_bits(0, 8 - (self.nbits % 8));
+        }
+        if self.nbits > 0 {
+            let nbytes = (self.nbits / 8) as usize;
+            self.out.extend_from_slice(&self.buf.to_le_bytes()[..nbytes]);
+        }
+        if sync_flush {
+            self.out.extend_from_slice(&[0x00, 0x00, 0xFF, 0xFF]);
+        }
+        self.out
+    }
+}
+
+struct PngBand {
+    payload: Vec<u8>,
+    adler: u32,
+    raw_len: usize,
+    crc: u32,
+}
+
+fn encode_png_band(rgba: &[u8], width: usize, is_first: bool, is_last: bool) -> PngBand {
+    let stride = width * 4;
+    let rows = rgba.len() / stride;
+    let mut row_buf = vec![0u8; stride + 1];
+    row_buf[0] = 1; // Filter::Sub
+    let mut writer = FastDeflateWriter::new(rgba.len() / 8 + 128, is_first, is_last);
+    let mut adler = 1u32;
+
+    for row in rgba.chunks_exact(stride) {
+        let dst = &mut row_buf[1..];
+        if stride >= 4 {
+            dst[..4].copy_from_slice(&row[..4]);
+            for ((d, &cur), &prev) in dst[4..].iter_mut().zip(&row[4..]).zip(&row[..stride - 4]) {
+                *d = cur.wrapping_sub(prev);
+            }
+        } else {
+            dst.copy_from_slice(row);
+        }
+        adler = adler32_update(adler, &row_buf);
+        writer.write_row(&row_buf);
+    }
+
+    let payload = writer.finish(!is_last);
+    let crc = if is_last {
+        0 // Computed after appending combined Adler-32.
+    } else {
+        crc32_update(crc32_update(0, b"IDAT"), &payload)
+    };
+    PngBand { payload, adler, raw_len: rows * (stride + 1), crc }
+}
+
+fn encode_png_parallel(img: &RgbaImage, bands: usize) -> Vec<u8> {
+    let width = img.width as usize;
+    let height = img.height as usize;
+    let stride = width * 4;
+    let rows_per_band = height.div_ceil(bands);
+    let chunks: Vec<&[u8]> = img.data.chunks(rows_per_band * stride).collect();
+    let n = chunks.len();
+    let mut results: Vec<Option<PngBand>> = (0..n).map(|_| None).collect();
+    let tasks: Vec<_> = chunks
+        .into_iter()
+        .zip(results.iter_mut())
+        .enumerate()
+        .map(|(i, (band, slot))| {
+            let is_first = i == 0;
+            let is_last = i + 1 == n;
+            move || {
+                *slot = Some(encode_png_band(band, width, is_first, is_last));
+            }
+        })
+        .collect();
+    run_parallel(tasks);
+
+    let mut parts: Vec<PngBand> = results.into_iter().map(|r| r.expect("png band")).collect();
+    let mut combined_adler = parts[0].adler;
+    for part in &parts[1..] {
+        combined_adler = adler32_combine(combined_adler, part.adler, part.raw_len);
+    }
+    if let Some(last) = parts.last_mut() {
+        last.payload.extend_from_slice(&combined_adler.to_be_bytes());
+        last.crc = crc32_update(crc32_update(0, b"IDAT"), &last.payload);
+    }
+
+    let total_idat: usize = parts.iter().map(|p| 12 + p.payload.len()).sum();
+    let mut out = Vec::with_capacity(8 + 25 + total_idat + 12);
+    out.extend_from_slice(&PNG_SIGNATURE);
+
+    // IHDR chunk (13 bytes payload).
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&img.width.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&img.height.to_be_bytes());
+    ihdr[8] = 8; // bit depth
+    ihdr[9] = 6; // RGBA
+    let ihdr_crc = crc32_update(crc32_update(0, b"IHDR"), &ihdr);
+    out.extend_from_slice(&13u32.to_be_bytes());
+    out.extend_from_slice(b"IHDR");
+    out.extend_from_slice(&ihdr);
+    out.extend_from_slice(&ihdr_crc.to_be_bytes());
+
+    for part in parts {
+        out.extend_from_slice(&(part.payload.len() as u32).to_be_bytes());
+        out.extend_from_slice(b"IDAT");
+        out.extend_from_slice(&part.payload);
+        out.extend_from_slice(&part.crc.to_be_bytes());
+    }
+    out.extend_from_slice(&IEND_CHUNK);
     out
 }
 
@@ -582,5 +1039,32 @@ mod tests {
         let (us, vs) = uv.split_at_mut(cw * ch);
         yuv420p_band(&img, w, h, 0, ys, us, vs);
         assert!(banded == one, "bands differ from one conversion");
+    }
+
+    #[test]
+    fn png_parallel_bands_roundtrip_bit_exact() {
+        for (w, h) in [(333, 250), (64, 17), (1000, 49), (600, 500)] {
+            let img = busy(w, h);
+            for bands in [2, 3, 4] {
+                let encoded = encode_png_parallel(&img, bands);
+                let decoded = decode_png(&encoded).expect("decode_png parallel");
+                assert_eq!(decoded, img, "busy {w}x{h} in {bands} bands");
+                let via_image = image::load_from_memory_with_format(&encoded, image::ImageFormat::Png)
+                    .expect("image crate decode")
+                    .to_rgba8();
+                assert_eq!(via_image.as_raw(), &img.data, "image crate {w}x{h} in {bands} bands");
+            }
+        }
+        // Solid flat image exercises long zero runs (> 258 bytes) across multiple bands.
+        let solid = RgbaImage { width: 640, height: 480, data: [240, 244, 248, 255].repeat(640 * 480) };
+        let encoded = encode_png(&solid);
+        assert_eq!(decode_png(&encoded).expect("solid decode"), solid);
+        // Translucent image exercises non-255 alpha preservation.
+        let mut alpha = busy(512, 512);
+        for (i, p) in alpha.data.chunks_exact_mut(4).enumerate() {
+            p[3] = (i % 256) as u8;
+        }
+        let encoded = encode_png(&alpha);
+        assert_eq!(decode_png(&encoded).expect("alpha decode"), alpha);
     }
 }
