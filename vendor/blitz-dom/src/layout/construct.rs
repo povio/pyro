@@ -941,6 +941,20 @@ fn collect_layout_children_with_wrap(
                 return;
             } else if matches!(type_attr, Some("checkbox" | "radio")) {
                 create_checkbox_input(doc, container_node_id);
+                // pyro: with `appearance: none`, checkbox/radio inputs can render `::before` and
+                // `::after` pseudo-elements (WPT `input-checkbox-no-centering`, `input-radio-no-centering`).
+                let node = &doc.nodes[container_node_id];
+                if node
+                    .primary_styles()
+                    .is_some_and(|s| *s.get_box().get_appearance() == style::computed_values::appearance::T::None)
+                {
+                    if let Some(before) = node.before() {
+                        out.children.push(before);
+                    }
+                    if let Some(after) = node.after() {
+                        out.children.push(after);
+                    }
+                }
                 return;
             }
         }
@@ -1068,7 +1082,7 @@ fn collect_layout_children_with_wrap(
                 el.attr_parsed(local_name!("start"))
                     .map(|start: usize| start - 1)
                     .unwrap_or(0),
-                el.attr_parsed(local_name!("reversed")).unwrap_or(false),
+                el.has_attr(local_name!("reversed")),
             )
         } else {
             (0, false)
@@ -1100,6 +1114,18 @@ fn collect_layout_children_with_wrap(
             crate::node::ListItemLayoutPosition::Outside(_) => true,
         });
 
+    // pyro: an `<option>` with a non-empty null-namespace `label` attribute renders that label
+    // instead of its child text (HTML § 15.5.4 / § 4.10.10).
+    let option_label = doc.nodes[container_node_id]
+        .element_data()
+        .is_some_and(|el| {
+            el.name.ns == ns!(html)
+                && el.name.local == local_name!("option")
+                && el.attrs().iter().any(|a| {
+                    a.name.ns == ns!() && a.name.local == local_name!("label") && !a.value.is_empty()
+                })
+        });
+
     // Skip further construction if the node has no children or psuedo-children
     {
         let node = &doc.nodes[container_node_id];
@@ -1107,6 +1133,7 @@ fn collect_layout_children_with_wrap(
             && node.before().is_none()
             && node.after().is_none()
             && !inside_marker
+            && !option_label
             // pyro: a block a run-in runs into has it (`resolve_run_ins`).
             && run_in_into(doc, container_node_id).is_none()
         {
@@ -1209,7 +1236,11 @@ fn collect_layout_children_with_wrap(
                 return;
             }
             let mut classification = FlowClassification::default();
-            classify_flow_children(doc, container_node_id, &mut classification);
+            if option_label {
+                classification.all_inline = true;
+            } else {
+                classify_flow_children(doc, container_node_id, &mut classification);
+            }
 
             // pyro: HTML-in-Canvas: a drawable canvas is a replaced (atomic inline) box whose
             // children are laid out inside it (`layout_drawable_canvas_children`): it is no inline
@@ -1246,6 +1277,7 @@ fn collect_layout_children_with_wrap(
 
             if classification.all_out_of_flow
                 && !inside_marker
+                && !option_label
                 && !indents_inline_level_abspos(doc, container_node_id)
             {
                 // Contents-transparent: a display:contents child may be

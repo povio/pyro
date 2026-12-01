@@ -1197,7 +1197,7 @@ pub(crate) fn perform_oof_layout(
     unclaimed: &mut OofCandidates,
     initial_containing_block: bool,
 ) -> Rect<f32> {
-    // pyro: a fixed box in the top layer has the initial containing block, whatever its
+    // pyro: any box in the top layer has the initial containing block, whatever its
     // ancestors claim (css-position-4 § 3.2): only the root pass lays it out.
     fn claimed(
         tree: &impl LayoutContainingBlock,
@@ -1210,7 +1210,6 @@ pub(crate) fn perform_oof_layout(
             || (claims.for_position(candidate.position)
                 && (initial_containing_block || !tree.containing_block_passes_over(node_id, candidate.node))
                 && (initial_containing_block
-                    || candidate.position != crate::Position::Fixed
                     || !tree.static_position_is_containing_block(candidate.node)))
     }
     #[cfg_attr(not(feature = "content_size"), allow(unused_mut))]

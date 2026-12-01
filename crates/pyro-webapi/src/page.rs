@@ -17,6 +17,9 @@ thread_local! {
     /// Child frames whose `resize` is queued, for the next rendering update's resize steps
     /// ([`PageDom::run_pending_frame_resizes`]).
     static PENDING_FRAME_RESIZES: RefCell<Vec<std::rc::Weak<PageDom>>> = const { RefCell::new(Vec::new()) };
+    /// Child frames whose media query `change` events are queued for Step 10 of the rendering
+    /// update ([`PageDom::run_pending_media_queries`]), after Step 9 scroll steps.
+    static PENDING_MEDIA_QUERIES: RefCell<Vec<std::rc::Weak<PageDom>>> = const { RefCell::new(Vec::new()) };
 }
 
 static NEXT_PAGE: AtomicU64 = AtomicU64::new(1);
@@ -1005,6 +1008,9 @@ pub trait PageHooks {
     fn post_delayed_task(&self, _delay: std::time::Duration, task: Box<dyn FnOnce()>) {
         self.post_task(task)
     }
+    /// Scrolls this frame's container element (e.g. `<iframe>`) into view in its parent document,
+    /// recursively up ancestor frames (HTML "scroll to the fragment").
+    fn scroll_frame_into_view(&self) {}
     /// Fetches a media element's resource. `done` runs as a later task on
     /// the owner thread, without binding borrows. Dropping the returned
     /// handle cancels the request (`done` may then never run).
@@ -2133,6 +2139,10 @@ impl PageDom {
     /// that name too: a script with a query string is muted whatever the exception calls it, and a
     /// script that shares its name with a muted one (another query) is muted as well, never the other
     /// way round.
+    pub fn has_muted_scripts(&self) -> bool {
+        !self.muted_scripts.borrow().is_empty()
+    }
+
     pub fn script_errors_muted(&self, url: &str) -> bool {
         let muted = self.muted_scripts.borrow();
         if muted.contains(url) {
@@ -2970,36 +2980,39 @@ impl PageDom {
         let resized = self.frame_sized.replace(true) && old != (viewport.width, viewport.height);
         if resized && !self.frame_resize_queued.replace(true) {
             PENDING_FRAME_RESIZES.with(|p| p.borrow_mut().push(self.this.clone()));
-            let page = self.this.clone();
-            self.post_task(Box::new(move || {
-                // Off the resize steps' list: nothing keeps the page alive for them now.
-                PENDING_FRAME_RESIZES.with(|p| p.borrow_mut().retain(|w| !w.ptr_eq(&page)));
-                if let Some(page) = page.upgrade() {
-                    // The resize steps of a rendering update may have fired it already.
-                    if page.frame_resize_queued.replace(false) {
-                        page.fire_frame_resize();
-                    }
-                }
-            }));
-        }
-    }
-
-    /// HTML "run the resize steps" of a rendering update for the child frames resized since the
-    /// last one: their `resize` fires now, before the update's animation frame callbacks, rather
-    /// than in the task queued for it (WPT webappapis/scripting/event-loops
-    /// update-the-rendering-resize-autofocus: an autofocus focus listener resizes an iframe).
-    pub fn run_pending_frame_resizes() {
-        let pending = PENDING_FRAME_RESIZES.with(|p| std::mem::take(&mut *p.borrow_mut()));
-        for page in pending.into_iter().filter_map(|p| p.upgrade()) {
-            if page.frame_resize_queued.replace(false) {
-                page.fire_frame_resize();
+            if let Some(page) = self.this.upgrade() {
+                page.request_rendering_update();
             }
         }
     }
 
-    /// The child window's `resize` (and its visual viewport's), then the
-    /// media query lists whose `matches` flipped.
-    fn fire_frame_resize(self: &Rc<Self>) {
+    /// HTML "run the resize steps" (Step 8) of a rendering update for the child frames resized
+    /// since the last one: fires `resize` now, deferring media query `change` events to Step 10
+    /// ([`PageDom::run_pending_media_queries`]) so Step 9 scroll events run in between.
+    pub fn run_pending_frame_resizes() {
+        let pending = PENDING_FRAME_RESIZES.with(|p| std::mem::take(&mut *p.borrow_mut()));
+        for page in pending.into_iter().filter_map(|p| p.upgrade()) {
+            if page.frame_resize_queued.replace(false) {
+                page.fire_frame_resize_only();
+                PENDING_MEDIA_QUERIES.with(|m| m.borrow_mut().push(Rc::downgrade(&page)));
+            }
+        }
+    }
+
+    /// HTML "evaluate media queries and report changes" (Step 10) of a rendering update,
+    /// after Step 9 scroll steps and before Step 11 animations.
+    pub fn run_pending_media_queries() {
+        let pending = PENDING_MEDIA_QUERIES.with(|p| std::mem::take(&mut *p.borrow_mut()));
+        for page in pending.into_iter().filter_map(|p| p.upgrade()) {
+            if !page.is_disposed() {
+                for (target, query, matches) in page.media_query_changes() {
+                    page.fire_media_query_change(target, &query, matches);
+                }
+            }
+        }
+    }
+
+    fn fire_frame_resize_only(self: &Rc<Self>) {
         if self.is_disposed() {
             return;
         }
@@ -3012,9 +3025,6 @@ impl PageDom {
             let event =
                 crate::event::EventCore::trusted(self, crate::event::EventInterface::Event, "resize", false, false);
             crate::target::fire(self, target, &event);
-        }
-        for (target, query, matches) in self.media_query_changes() {
-            self.fire_media_query_change(target, &query, matches);
         }
     }
 
@@ -4245,6 +4255,33 @@ impl PageDom {
             entry.decoded = Some(Some(bitmap.clone()));
         }
         Some((bitmap, entry.clean))
+    }
+
+    /// Like [`PageDom::image_pixmap`], but when the image is a PNG carrying a `cICP` chunk for a
+    /// wide-gamut or linear canvas color space (`srgb-linear`, `display-p3`, `display-p3-linear`),
+    /// decodes the raw PNG channels without clamping to sRGB and returns the `cICP` bytes.
+    pub(crate) fn image_pixmap_with_cicp(
+        &self,
+        node: NodeId,
+        oriented: bool,
+    ) -> Option<(pyro_canvas::Bitmap, bool, Option<[u8; 4]>)> {
+        let cicp_raw = {
+            let images = self.image_bytes.borrow();
+            let entry = images.get(&node)?;
+            let cicp = pyro_canvas::codec::png_cicp(entry.bytes.bytes());
+            match cicp {
+                Some([1, 8, 0, 1] | [12, 13, 0, 1] | [12, 8, 0, 1]) => {
+                    let budget = self.raster_budget()?;
+                    let bitmap = pyro_canvas::codec::decode_raw_png_bitmap(entry.bytes.bytes(), &budget)?;
+                    Some((bitmap, entry.clean, cicp))
+                }
+                _ => None,
+            }
+        };
+        if cicp_raw.is_some() {
+            return cicp_raw;
+        }
+        self.image_pixmap(node, oriented).map(|(b, clean)| (b, clean, None))
     }
     /// Records the committed document response's `Last-Modified` time (Unix milliseconds;
     /// `None`: no valid header).

@@ -63,6 +63,7 @@ fn fragmented_video_decodes_two_color_segments() {
                     assert!(u > 200 && v < 130);
                 }
             }
+            PacketPixels::YuvLimitedBt709 { .. } => panic!("unexpected non-I420 YUV"),
         }
     }
 }

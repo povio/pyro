@@ -97,7 +97,7 @@ impl Order {
                 for ancestor in path {
                     claims.insert((ancestor, fixed), cursor);
                 }
-                parent = if fixed && doc.is_in_top_layer(id) { Some(doc.root_element().id) } else { cursor };
+                parent = if doc.is_in_top_layer(id) { Some(doc.root_element().id) } else { cursor };
             }
             if let Some(parent) = parent {
                 children.entry(parent).or_default().push(id);

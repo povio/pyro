@@ -1737,8 +1737,32 @@
     schedule(0, () => { apply(dispatch, a.self, [event]); });
   }
 
+  const dueFinished = new Set();
+  function flushDueFinished() {
+    if (dueFinished.size === 0) return;
+    const list = Array.from(dueFinished);
+    dueFinished.clear();
+    for (let i = 0; i < list.length; i++) {
+      const entry = list[i];
+      if (entry.a.timerGen !== entry.gen) continue;
+      updateFinished(entry.a, false, false);
+      if (entry.a.timerGen === entry.gen + 1 && playStateOf(entry.a) === 'running') {
+        const left = (entry.target - currentTimeOf(entry.a)) / entry.a.rate;
+        if (left >= 0 && left < 1) {
+          schedule(1, () => {
+            if (entry.a.timerGen === entry.gen + 1) {
+              dueFinished.add({ a: entry.a, gen: entry.gen + 1, target: entry.target });
+              native.requestRenderingUpdate();
+            }
+          });
+        }
+      }
+    }
+  }
+
   // One timer at the moment a playing animation reaches its end (or start,
-  // backwards), so its finished state updates then; none otherwise.
+  // backwards), so its finished state updates in the rendering update's Step 11
+  // (before Step 14 animation frame callbacks).
   function plan(a) {
     const gen = ++a.timerGen;
     if (a.pending !== null || a.holdTime !== null || a.startTime === null || a.rate === 0) return;
@@ -1751,12 +1775,8 @@
     if (!(ms >= 0) || ms === Infinity) return;
     schedule(ms, () => {
       if (a.timerGen !== gen) return;
-      updateFinished(a, false, false);
-      // The clock's resolution may put the timer a little early.
-      if (a.timerGen === gen + 1 && playStateOf(a) === 'running') {
-        const left = (target - currentTimeOf(a)) / a.rate;
-        if (left >= 0 && left < 1) schedule(1, () => { if (a.timerGen === gen + 1) updateFinished(a, false, false); });
-      }
+      dueFinished.add({ a, gen, target });
+      native.requestRenderingUpdate();
     });
   }
 
@@ -3053,6 +3073,6 @@
         throw new TypeError(transition ? 'Expected a CSSTransition' : 'Expected a CSSAnimation');
     },
     cssObject: id => cssRuns.get(id) ?? null,
-    animate, elementAnimations, rootAnimations, cssSync, viewRuns, timeline: () => documentTimeline,
+    animate, elementAnimations, rootAnimations, cssSync, viewRuns, flushDueFinished, timeline: () => documentTimeline,
   };
 })

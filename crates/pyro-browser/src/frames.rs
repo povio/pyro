@@ -1518,9 +1518,14 @@ impl FrameHost {
             keys.push(k);
             stack.extend(self.child_keys(k));
         }
+        let parent_url = self
+            .frame(key)
+            .and_then(|f| f.parent.and_then(|p| self.key(&p)))
+            .and_then(|pk| self.frame(pk))
+            .map(|f| f.url);
         for k in keys {
             if let Some(nav) = self.nav(k) {
-                nav.navigation_detaching();
+                nav.navigation_detaching(parent_url.as_deref());
             }
         }
     }
@@ -2739,6 +2744,37 @@ impl CrossLocationData {
         // HTML "navigate": a source not allowed by sandboxing to navigate the target throws.
         if let Some((source_host, source)) = self.source.as_ref().and_then(|(h, k)| Some((h.upgrade()?, *k))) {
             let allowed = if Rc::ptr_eq(&source_host, &target_host) {
+                // HTML "allowed to navigate": a non-top-level target can only be navigated by
+                // an ancestor or a document same-origin with its parent/container document.
+                if self.target.child.is_some() {
+                    let is_ancestor = {
+                        let mut cur = self.target;
+                        let mut found = false;
+                        while cur.child.is_some() {
+                            let parent = source_host.parent_key(cur);
+                            if parent == cur {
+                                break;
+                            }
+                            if parent == source {
+                                found = true;
+                                break;
+                            }
+                            cur = parent;
+                        }
+                        found
+                    };
+                    if !is_ancestor {
+                        let parent_origin = source_host.with_frame(source_host.parent_key(self.target), |f| f.origin.clone());
+                        let source_origin = source_host.with_frame(source, |f| f.origin.clone());
+                        let same_parent_origin = matches!((parent_origin, source_origin), (Some(p), Some(s)) if p != "null" && p == s);
+                        if !same_parent_origin {
+                            return Err(JsError::dom(
+                                "SecurityError",
+                                "The frame attempting navigation is not allowed to navigate this cross-origin frame.",
+                            ));
+                        }
+                    }
+                }
                 let activation =
                     source_host.frame(source).and_then(|f| f.page_dom).is_some_and(|d| d.has_transient_activation());
                 source_host.allowed_by_sandboxing(source, self.target, activation)
@@ -3223,7 +3259,24 @@ impl Browser {
             )
         };
         let result = if let Some(html) = srcdoc {
-            self.begin_srcdoc(key, frame.id.clone(), html, parent.url, HistoryHandling::Replace).map(|_| ())
+            let completely_loaded = queued_completely_loaded
+                && frame.loaded
+                && frame.page_dom.as_ref().is_none_or(|dom| dom.is_completely_loaded());
+            let handling = if completely_loaded { HistoryHandling::Push } else { HistoryHandling::Replace };
+            let mut canceled = false;
+            if parent.origin == frame.origin {
+                if let Some(nav) = host.nav(key) {
+                    let kind = if handling == HistoryHandling::Replace { "replace" } else { "push" };
+                    if matches!(nav.navigate_event(kind, "about:srcdoc", true), crate::nav::NavigateDecision::Cancel) {
+                        canceled = true;
+                    }
+                }
+            }
+            if canceled {
+                Ok(())
+            } else {
+                self.begin_srcdoc(key, frame.id.clone(), html, parent.url, handling).map(|_| ())
+            }
         } else {
             let has_src = src.is_some();
             let raw = src.unwrap_or_default();

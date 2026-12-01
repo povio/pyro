@@ -1,6 +1,17 @@
-//! Low-delay baseline AVC access units from packed, limited-range BT.709 I420.
-//! One input produces one access unit. OpenH264 uses no B pictures or delayed
-//! output in this configuration, so draining requires no extra codec call.
+//! Low-delay video access unit encoding:
+//! - AVC (`avc1.*` / `avc3.*`) through OpenH264 (packed limited-range BT.709 I420).
+//! - VP8 (`vp8`) and VP9 (`vp09.*`, profiles 0-3, 8/10/12-bit, 4:2:0/4:4:4) through libvpx.
+//! One input produces one access unit (lag-in-frames = 0), so draining requires no extra codec call.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PixelLayout {
+    I420,
+    I444,
+    I420P10,
+    I420P12,
+    I444P10,
+    I444P12,
+}
 
 pub struct EncoderConfig {
     pub codec: String,
@@ -23,34 +34,53 @@ pub struct EncodedPacket {
     pub temporal_layer: u8,
 }
 
-pub struct PacketEncoder {
+enum Inner {
     #[cfg(feature = "h264")]
-    inner: avc::Encoder,
+    Avc(avc::Encoder),
+    #[cfg(feature = "vpx")]
+    Vpx(vpx::Encoder),
+}
+
+pub struct PacketEncoder {
+    inner: Inner,
+    layout: PixelLayout,
 }
 
 impl PacketEncoder {
     pub fn supports(config: &EncoderConfig) -> bool {
+        Self::input_layout_for(config).is_some()
+    }
+
+    pub fn input_layout_for(config: &EncoderConfig) -> Option<PixelLayout> {
         #[cfg(feature = "h264")]
-        {
-            avc::settings(config).is_some()
+        if avc::settings(config).is_some() {
+            return Some(PixelLayout::I420);
         }
-        #[cfg(not(feature = "h264"))]
-        {
-            let _ = config;
-            false
+        #[cfg(feature = "vpx")]
+        if let Some(s) = vpx::settings(config) {
+            return Some(s.layout());
         }
+        let _ = config;
+        None
+    }
+
+    pub fn input_layout(&self) -> PixelLayout {
+        self.layout
     }
 
     pub fn new(config: &EncoderConfig) -> Result<Self, String> {
         #[cfg(feature = "h264")]
-        {
-            Ok(Self { inner: avc::Encoder::new(config)? })
+        if config.codec.starts_with("avc1.") || config.codec.starts_with("avc3.") {
+            return Ok(Self { inner: Inner::Avc(avc::Encoder::new(config)?), layout: PixelLayout::I420 });
         }
-        #[cfg(not(feature = "h264"))]
-        {
-            let _ = config;
-            Err("AVC encoder unavailable".into())
+        #[cfg(feature = "vpx")]
+        if config.codec == "vp8" || config.codec.starts_with("vp09.") {
+            let enc = vpx::Encoder::new(config)?;
+            let layout = enc.layout;
+            return Ok(Self { inner: Inner::Vpx(enc), layout });
         }
+        let _ = config;
+        Err("unsupported video encoder configuration".into())
     }
 
     pub fn encode(
@@ -58,16 +88,261 @@ impl PacketEncoder {
         timestamp: i64,
         duration: Option<u64>,
         key: bool,
-        i420: &[u8],
+        pixels: &[u8],
     ) -> Result<EncodedPacket, String> {
-        #[cfg(feature = "h264")]
-        {
-            self.inner.encode(timestamp, duration, key, i420)
+        self.encode_with_qp(timestamp, duration, key, None, pixels)
+    }
+
+    pub fn encode_with_qp(
+        &mut self,
+        timestamp: i64,
+        duration: Option<u64>,
+        key: bool,
+        quantizer: Option<u16>,
+        pixels: &[u8],
+    ) -> Result<EncodedPacket, String> {
+        match &mut self.inner {
+            #[cfg(feature = "h264")]
+            Inner::Avc(enc) => {
+                let _ = quantizer;
+                enc.encode(timestamp, duration, key, pixels)
+            }
+            #[cfg(feature = "vpx")]
+            Inner::Vpx(enc) => enc.encode(timestamp, duration, key, quantizer, pixels),
         }
-        #[cfg(not(feature = "h264"))]
+    }
+}
+
+#[cfg(feature = "vpx")]
+mod vpx {
+    use super::{EncodedPacket, EncoderConfig, PixelLayout};
+    use pyro_vpx_sys as sys;
+    use std::ptr;
+
+    pub(super) struct Settings {
+        pub is_vp9: bool,
+        pub profile: u32,
+        pub bit_depth: u32,
+        pub chroma_444: bool,
+        pub width: u32,
+        pub height: u32,
+        pub bitrate_kbps: u32,
+        pub rc_mode: u32,
+        pub temporal_layers: u32,
+    }
+
+    impl Settings {
+        pub(super) fn layout(&self) -> PixelLayout {
+            match (self.chroma_444, self.bit_depth) {
+                (false, 8) => PixelLayout::I420,
+                (true, 8) => PixelLayout::I444,
+                (false, 10) => PixelLayout::I420P10,
+                (false, 12) => PixelLayout::I420P12,
+                (true, 10) => PixelLayout::I444P10,
+                (true, 12) => PixelLayout::I444P12,
+                _ => PixelLayout::I420,
+            }
+        }
+    }
+
+    fn parse_vp09(rest: &str) -> Option<(u32, u32, bool)> {
+        let number = |field: Option<&str>| -> Option<Option<u32>> {
+            match field {
+                None => Some(None),
+                Some(f) if (1..=3).contains(&f.len()) && f.bytes().all(|b| b.is_ascii_digit()) => Some(f.parse().ok()),
+                Some(_) => None,
+            }
+        };
+        let mut fields = rest.split('.');
+        let profile = number(fields.next())??;
+        let level = number(fields.next())??;
+        let depth = number(fields.next())??;
+        if profile > 3 || !matches!(level, 10 | 11 | 20 | 21 | 30 | 31 | 40 | 41 | 50 | 51 | 52 | 60 | 61 | 62) {
+            return None;
+        }
+        if !(if profile < 2 { depth == 8 } else { matches!(depth, 10 | 12) }) {
+            return None;
+        }
+        let chroma = number(fields.next())?;
+        let primaries = number(fields.next())?;
+        let transfer = number(fields.next())?;
+        let matrix = number(fields.next())?;
+        let full_range = number(fields.next())?;
+        if fields.next().is_some() {
+            return None;
+        }
+        // Optional fields may only be omitted from the end.
+        let tails = [chroma.is_some(), primaries.is_some(), transfer.is_some(), matrix.is_some(), full_range.is_some()];
+        if tails.windows(2).any(|w| !w[0] && w[1]) {
+            return None;
+        }
+        if let Some(c) = chroma {
+            let valid = if profile == 0 || profile == 2 { c <= 1 } else { c == 3 };
+            if !valid {
+                return None;
+            }
+        }
+        if !primaries.is_none_or(|p| matches!(p, 1 | 2 | 4..=9))
+            || !transfer.is_none_or(|t| matches!(t, 1 | 2 | 4..=8 | 13..=18))
+            || !matrix.is_none_or(|m| matches!(m, 0..=2 | 5..=10))
+            || !full_range.is_none_or(|r| r <= 1)
         {
-            let _ = (timestamp, duration, key, i420);
-            Err("AVC encoder unavailable".into())
+            return None;
+        }
+        let chroma_444 = matches!(profile, 1 | 3);
+        Some((profile, depth, chroma_444))
+    }
+
+    pub(super) fn settings(c: &EncoderConfig) -> Option<Settings> {
+        let (is_vp9, profile, bit_depth, chroma_444) = if c.codec == "vp8" {
+            (false, 0, 8, false)
+        } else if let Some(rest) = c.codec.strip_prefix("vp09.") {
+            let (p, d, c444) = parse_vp09(rest)?;
+            (true, p, d, c444)
+        } else {
+            return None;
+        };
+        if c.width == 0
+            || c.height == 0
+            || c.width > 8192
+            || c.height > 8192
+            || u64::from(c.width) * u64::from(c.height) > 4096 * 2304
+            || c.temporal_layers > 3
+        {
+            return None;
+        }
+        let rc_mode = match c.bitrate_mode.as_str() {
+            "variable" => 0,
+            "constant" => 1,
+            "quantizer" => 2,
+            _ => return None,
+        };
+        if let Some(fps) = c.framerate {
+            if !(fps.is_finite() && fps > 0.0 && fps <= 240.0) {
+                return None;
+            }
+        }
+        let default_bps = (u64::from(c.width) * u64::from(c.height) * 3).clamp(64_000, 50_000_000) as u32;
+        let bps = c.bitrate.unwrap_or(default_bps);
+        let bitrate_kbps = (bps / 1000).max(1);
+        Some(Settings {
+            is_vp9,
+            profile,
+            bit_depth,
+            chroma_444,
+            width: c.width,
+            height: c.height,
+            bitrate_kbps,
+            rc_mode,
+            temporal_layers: u32::from(c.temporal_layers),
+        })
+    }
+
+    pub(super) struct Encoder {
+        raw: *mut sys::PyroVpxEncoder,
+        width: usize,
+        height: usize,
+        pub(super) layout: PixelLayout,
+        first_timestamp: Option<i64>,
+    }
+
+    impl Drop for Encoder {
+        fn drop(&mut self) {
+            if !self.raw.is_null() {
+                // SAFETY: `self.raw` was returned by `pyro_vpx_enc_open` and is closed once here.
+                unsafe { sys::pyro_vpx_enc_close(self.raw) };
+                self.raw = ptr::null_mut();
+            }
+        }
+    }
+
+    impl Encoder {
+        pub(super) fn new(c: &EncoderConfig) -> Result<Self, String> {
+            let s = settings(c).ok_or("unsupported VPX encoder configuration")?;
+            let layout = s.layout();
+            // SAFETY: FFI call with validated scalar parameters; returns null on failure.
+            let raw = unsafe {
+                sys::pyro_vpx_enc_open(
+                    i32::from(s.is_vp9),
+                    s.profile,
+                    s.bit_depth,
+                    i32::from(s.chroma_444),
+                    s.width,
+                    s.height,
+                    s.bitrate_kbps,
+                    s.rc_mode,
+                    s.temporal_layers,
+                )
+            };
+            if raw.is_null() {
+                return Err("libvpx encoder initialization failed".into());
+            }
+            Ok(Self { raw, width: s.width as usize, height: s.height as usize, layout, first_timestamp: None })
+        }
+
+        pub(super) fn encode(
+            &mut self,
+            timestamp: i64,
+            duration: Option<u64>,
+            key: bool,
+            quantizer: Option<u16>,
+            pixels: &[u8],
+        ) -> Result<EncodedPacket, String> {
+            let (cw, ch, bpp) = match self.layout {
+                PixelLayout::I420 => (self.width.div_ceil(2), self.height.div_ceil(2), 1usize),
+                PixelLayout::I444 => (self.width, self.height, 1usize),
+                PixelLayout::I420P10 | PixelLayout::I420P12 => (self.width.div_ceil(2), self.height.div_ceil(2), 2usize),
+                PixelLayout::I444P10 | PixelLayout::I444P12 => (self.width, self.height, 2usize),
+            };
+            let y_bytes = self.width * self.height * bpp;
+            let uv_bytes = cw * ch * bpp;
+            if pixels.len() != y_bytes + 2 * uv_bytes {
+                return Err("pixel buffer size mismatch for VPX encoder".into());
+            }
+            let y = pixels.as_ptr();
+            let u = unsafe { y.add(y_bytes) };
+            let v = unsafe { u.add(uv_bytes) };
+            let origin = *self.first_timestamp.get_or_insert(timestamp);
+            let pts = (i128::from(timestamp) - i128::from(origin)).clamp(0, i128::from(i64::MAX)) as i64;
+            let dur = duration.unwrap_or(33_333).max(1) as std::os::raw::c_ulong;
+            let qp = quantizer.map_or(-1, i32::from);
+
+            let mut out_ptr: *const u8 = ptr::null();
+            let mut out_len: usize = 0;
+            let mut out_key: i32 = 0;
+            let mut out_tl: u8 = 0;
+            // SAFETY: `self.raw` is valid and `y/u/v` point to `pixels` with validated byte lengths.
+            let rc = unsafe {
+                sys::pyro_vpx_enc_encode(
+                    self.raw,
+                    y,
+                    u,
+                    v,
+                    (self.width * bpp) as i32,
+                    (cw * bpp) as i32,
+                    pts,
+                    dur,
+                    i32::from(key),
+                    qp,
+                    &mut out_ptr,
+                    &mut out_len,
+                    &mut out_key,
+                    &mut out_tl,
+                )
+            };
+            if rc != 0 || out_ptr.is_null() || out_len == 0 {
+                return Err(format!("libvpx encode failed ({rc})"));
+            }
+            // SAFETY: `out_ptr` points to `out_len` valid bytes owned by `self.raw` until next call.
+            let data = unsafe { std::slice::from_raw_parts(out_ptr, out_len) }.to_vec();
+            Ok(EncodedPacket {
+                data,
+                key: out_key != 0,
+                timestamp,
+                duration,
+                description: None,
+                temporal_layer: out_tl,
+            })
         }
     }
 }

@@ -71,7 +71,11 @@ pub(crate) fn dispatch_trusted(s: &Scope<'_>, receiver: Value<'_>, event: Value<
         s.unwrap::<EventTarget>(receiver).map(|t| t.key)
     }
     .ok_or(JsError::ContextDestroyed)?;
-    dispatch_at(s, &page, key, event)
+    let root = Persistent::new(s, event);
+    let data = s.unwrap::<Event>(root.get(s)).ok_or(JsError::ContextDestroyed)?.clone();
+    data.state.borrow_mut().is_trusted = true;
+    target::fire_with_object(s, &page, key, receiver, &data);
+    Ok(())
 }
 
 fn dispatch_at(s: &Scope<'_>, page: &PageDom, key: TargetKey, event: Value<'_>) -> JsResult<()> {

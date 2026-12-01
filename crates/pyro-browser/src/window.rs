@@ -359,8 +359,7 @@ impl JsClass for Window {
         def.method_this("reportError", 1, |s, _w, this, a| {
             pyro_webapi::report_error::report_error(s, this, &a, "Window", true)
         });
-        // No COOP/COEP isolation here.
-        def.getter("crossOriginIsolated", |s, _w| Ok(s.boolean(false)));
+        def.getter("crossOriginIsolated", |s, w| Ok(s.boolean(w.target.page.is_cross_origin_isolated())));
         // WindowOrWorkerGlobalScope `crossOriginEmbedderPolicy`: the document's own enforced policy.
         def.getter("crossOriginEmbedderPolicy", |s, w| {
             Ok(s.string(pyro_webapi::coep_report::embedder_policy_value(w.target.page.embedder_policy())))
@@ -1115,6 +1114,9 @@ fn run_animation_frame(scope: &Scope<'_>, browser: &Browser) {
     // earlier, and a client that scrolls and clicks at once must not see the event first.)
     let rendering_only = std::mem::take(&mut w.animation.borrow_mut().rendering_only);
     pyro_webapi::layout_api::run_frame_scroll_steps(&w.target.page, !rendering_only);
+    // HTML "update the rendering" Step 10: evaluate media queries and report changes,
+    // after Step 9 scroll steps and before Step 11 animations.
+    pyro_webapi::PageDom::run_pending_media_queries();
     // pyro: the frame determines `content-visibility: auto` relevance anew (CSS Contain 2 § 4.1).
     pyro_webapi::layout_api::content_visibility_frame(&w.target.page);
     // The style update of the frame before this one, when the document changed since and none
@@ -1124,6 +1126,9 @@ fn run_animation_frame(scope: &Scope<'_>, browser: &Browser) {
     // the document before its first animation frame callback runs. One flag and stamp check
     // for a document that neither animates nor transitions, or did not change.
     w.target.page.update_animations();
+    // HTML "update the rendering" Step 11: update WAAPI animations that finished and drain their
+    // promise reactions before Step 14 animation frame callbacks are snapshotted.
+    pyro_webapi::animations::flush_due_finished(scope, &w.target.page);
     // pyro: the `contentvisibilityautostatechange` events of the relevance the frame determined,
     // before its callbacks (CSS Contain 2 § 4.1; none, and no layout, without a listener).
     pyro_webapi::layout_api::content_visibility_events(&w.target.page);

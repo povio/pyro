@@ -92,6 +92,10 @@ pub struct NodeTree {
     pub(crate) line_height_quirk: bool,
     /// pyro: [`crate::DocumentConfig::content_language`].
     pub(crate) content_language: Option<Box<str>>,
+    /// pyro: [`crate::DocumentConfig::frame_margin_width`].
+    pub(crate) frame_margin_width: Option<f32>,
+    /// pyro: [`crate::DocumentConfig::frame_margin_height`].
+    pub(crate) frame_margin_height: Option<f32>,
     /// pyro: the styles of each shadow root, by host (`crate::shadow`).
     pub(crate) shadow_roots: HashMap<NodeId, crate::shadow::ShadowStyles>,
     /// pyro: an element of this tree has been a shadow host (`crate::shadow`): until then,
@@ -129,6 +133,8 @@ impl NodeTree {
             quirks_mode: false,
             line_height_quirk: false,
             content_language: None,
+            frame_margin_width: None,
+            frame_margin_height: None,
             shadow_roots: HashMap::new(),
             has_shadow_hosts: false,
             base_url: String::new(),

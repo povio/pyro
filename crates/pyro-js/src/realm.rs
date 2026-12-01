@@ -2938,11 +2938,10 @@ impl<'s> Scope<'s> {
         Ok((!v.is_null()).then(|| unsafe { Value::from_raw(self.ctx, v) }))
     }
 
-    /// Reports an uncaught exception: first to the realm's
-    /// [`ExceptionReporter`] (a Window fires its `error` event, which may
-    /// run script), then, unless that handled it, to the engine hooks
-    /// (console/CDP). Termination is not an exception and is not reported.
-    pub fn report_exception(&self, error: &JsError) {
+    /// Like [`Scope::report_exception`], appending the module root URL to
+    /// generic SyntaxError messages (e.g. linking/instantiation errors) so
+    /// distinct root scripts produce distinct ErrorEvent messages.
+    pub fn report_module_exception(&self, error: &JsError, root_url: &str) {
         if matches!(error, JsError::Terminated) {
             return;
         }
@@ -2951,7 +2950,54 @@ impl<'s> Scope<'s> {
         if hooks.is_none() && reporter.is_none() {
             return;
         }
-        let details = error.details(self);
+        let mut details = error.details(self);
+        if details.name.as_deref() == Some("SyntaxError") && !details.message.contains(root_url) {
+            details.message = format!("{} ({root_url})", details.message);
+        }
+        if let Some(reporter) = reporter {
+            if reporter(self, &details) {
+                return;
+            }
+        }
+        if let Some(h) = hooks {
+            h.exception_thrown(&self.realm(), &details);
+        }
+    }
+
+    /// Reports an uncaught exception: first to the realm's
+    /// [`ExceptionReporter`] (a Window fires its `error` event, which may
+    /// run script), then, unless that handled it, to the engine hooks
+    /// (console/CDP). Termination is not an exception and is not reported.
+    pub fn report_exception(&self, error: &JsError) {
+        self.report_exception_with_source(error, None, None);
+    }
+
+    /// Like [`Scope::report_exception`], supplying a fallback script URL and
+    /// 1-based line number for thrown non-Error values (e.g. `throw "bar"`),
+    /// which carry no `sourceURL`/`line`/`column` properties of their own.
+    pub fn report_exception_with_source(&self, error: &JsError, url: Option<&str>, line: Option<u32>) {
+        if matches!(error, JsError::Terminated) {
+            return;
+        }
+        let hooks = self.realm.engine.hooks();
+        let reporter = self.realm.exception_reporter.get();
+        if hooks.is_none() && reporter.is_none() {
+            return;
+        }
+        let mut details = error.details(self);
+        if details.url.is_none() {
+            if let Some(u) = url {
+                details.url = Some(u.to_owned());
+            }
+        }
+        if details.line.is_none() {
+            if let Some(l) = line {
+                details.line = Some(l.max(1));
+                if details.column.is_none() {
+                    details.column = Some(1);
+                }
+            }
+        }
         if let Some(reporter) = reporter {
             if reporter(self, &details) {
                 return;

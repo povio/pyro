@@ -998,6 +998,8 @@ impl BaseDocument {
         nodes.quirks_mode = config.quirks_mode;
         nodes.line_height_quirk = config.line_height_quirk;
         nodes.content_language = config.content_language.map(Into::into);
+        nodes.frame_margin_width = config.frame_margin_width;
+        nodes.frame_margin_height = config.frame_margin_height;
         // pyro: one lock for the thread's documents, so a parsed
         // sheet can serve them all (`make_stylesheet`).
         let guard = crate::util::thread_style_lock();

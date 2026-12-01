@@ -2339,6 +2339,7 @@ pub fn configure_process() {
                 ("JSC_heapGrowthMaxIncrease", "1"),
                 ("JSC_smallHeapSize", "4194304"),
                 ("JSC_sampleInterval", "10000"),
+                ("JSC_useSharedArrayBuffer", "true"),
             ]
         {
             if std::env::var_os(name).is_none() {

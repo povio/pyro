@@ -668,9 +668,24 @@ impl PageHooks for Hooks {
         if let Some(host) = self.frames.upgrade() {
             if host.matches(self.page, &self.loader) {
                 if let Some(frame) = host.frame(self.page) {
-                    crate::loader::prepare_inserted_script(&frame, node);
+                    crate::loader::prepare_inserted_script(&frame, node, &self.sched);
                 }
             }
+        }
+    }
+    fn scroll_frame_into_view(&self) {
+        let Some(host) = self.frames.upgrade() else { return };
+        let mut key = self.page;
+        while key.child.is_some() {
+            let owner = host.frame(key).and_then(|f| f.owner);
+            let parent = host.parent_key(key);
+            if parent == key {
+                break;
+            }
+            if let (Some(owner), Some(parent_dom)) = (owner, host.frame(parent).and_then(|f| f.page_dom)) {
+                pyro_webapi::layout_api::scroll_element_into_view(&parent_dom, owner);
+            }
+            key = parent;
         }
     }
     fn iframe_disconnected(&self, node: pyro_dom::NodeId) {
@@ -1111,7 +1126,11 @@ impl Hooks {
                 && host.frame(page).is_some_and(|f| !f.sandbox.popups_blocked);
             if new_context {
                 match host.prebuild_popup(page, ticket.session_storage(), ticket.name().to_owned(), request.window_features) {
-                    Ok(prebuilt) => {
+                    Ok(mut prebuilt) => {
+                        if request.url != "about:blank" && crate::matches_about_blank(&request.url) {
+                            prebuilt.nav.update_initial_blank_url(&request.url);
+                            prebuilt.frame.url = request.url.clone();
+                        }
                         if let Some(dom) = &prebuilt.frame.page_dom {
                             ticket.attach_page(dom);
                         }

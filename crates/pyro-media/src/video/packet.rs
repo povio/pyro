@@ -16,7 +16,7 @@ enum Format {
     Av1(Option<Av1Color>),
     Avc { length_size: usize, parameter_sets: Vec<u8>, limited_bt709: bool, webcodecs: bool, low_latency: bool },
     /// VP8 or VP9 (libvpx); `color`: what a `vp09` string with a colour description declares.
-    Vpx { vp9: bool, color: Option<Av1Color> },
+    Vpx { vp9: bool, color: Option<Av1Color>, limited_bt709: bool, webcodecs: bool },
 }
 
 /// Explicit SDR codec parameters used when the AV1 sequence (or a VP9 frame header) leaves a
@@ -30,6 +30,7 @@ pub(super) struct Av1Color {
 pub enum PacketPixels {
     Rgba(Vec<u8>),
     I420LimitedBt709(Vec<u8>),
+    YuvLimitedBt709 { format: &'static str, data: Vec<u8> },
 }
 
 pub struct PacketFrame {
@@ -147,7 +148,7 @@ fn vp09_codec(rest: &str) -> Option<Format> {
     }
     // The matrix a stream that does not say takes: BT.709 (Chrome), BT.601 only when the string says so.
     let color = matrix.map(|m| Av1Color { srgb_transfer: transfer == Some(13), bt709_matrix: matches!(m, 1 | 2) });
-    Some(Format::Vpx { vp9: true, color })
+    Some(Format::Vpx { vp9: true, color, limited_bt709: false, webcodecs: false })
 }
 
 impl PacketConfig {
@@ -159,7 +160,7 @@ impl PacketConfig {
             return av1_codec(codec).filter(|_| super::AV1).map(Self);
         }
         if matches!(codec, "vp8" | "vp8.0") {
-            return super::VPX.then_some(Self(Format::Vpx { vp9: false, color: None }));
+            return super::VPX.then_some(Self(Format::Vpx { vp9: false, color: None, limited_bt709: false, webcodecs: false }));
         }
         if let Some(rest) = codec.strip_prefix("vp09.") {
             return vp09_codec(rest).filter(|_| super::VPX).map(Self);
@@ -194,18 +195,37 @@ impl PacketConfig {
 
     /// Keep native AVC planes for an explicit limited-range BT.709 override.
     pub fn with_limited_bt709(mut self) -> Option<Self> {
-        let Format::Avc { limited_bt709, .. } = &mut self.0 else { return None };
-        *limited_bt709 = true;
+        match &mut self.0 {
+            Format::Avc { limited_bt709, .. } => *limited_bt709 = true,
+            Format::Vpx { color, limited_bt709, .. } => {
+                *limited_bt709 = true;
+                if color.is_none() {
+                    *color = Some(Av1Color { srgb_transfer: false, bt709_matrix: true });
+                }
+            }
+            Format::Av1(color) => {
+                if color.is_none() {
+                    *color = Some(Av1Color { srgb_transfer: false, bt709_matrix: true });
+                }
+            }
+        }
         Some(self)
     }
 
-    /// WebCodecs output rules for H.264: a stream whose SPS signals limited-range BT.709 keeps its native
-    /// planes and the frame reports that colour space; with `low_latency` (`optimizeForLatency`) a stream
-    /// without reordering is output picture by picture. Media Source decoding does not use this.
+    /// WebCodecs output rules for H.264 and VPX: a stream whose bitstream or config signals
+    /// limited-range BT.709 keeps its native planes and the frame reports that colour space;
+    /// with `low_latency` (`optimizeForLatency`) an H.264 stream without reordering is output
+    /// picture by picture. Media Source decoding does not use this.
     pub fn for_webcodecs(mut self, low_latency: bool) -> Self {
-        if let Format::Avc { webcodecs, low_latency: latency, .. } = &mut self.0 {
-            *webcodecs = true;
-            *latency = low_latency;
+        match &mut self.0 {
+            Format::Avc { webcodecs, low_latency: latency, .. } => {
+                *webcodecs = true;
+                *latency = low_latency;
+            }
+            Format::Vpx { webcodecs, .. } => {
+                *webcodecs = true;
+            }
+            Format::Av1(_) => {}
         }
         self
     }
@@ -223,8 +243,8 @@ impl PacketConfig {
                 Some(Box::new(super::h264::H264::packets(*length_size, parameter_sets.clone(), *limited_bt709, *webcodecs, *low_latency)?))
             }
             #[cfg(feature = "vpx")]
-            Format::Vpx { vp9, color } => {
-                Some(Box::new(super::vpx::Vpx::new(*vp9, u64::from(MAX_PICTURE_PIXELS), Some(*color))?))
+            Format::Vpx { vp9, color, limited_bt709, webcodecs } => {
+                Some(Box::new(super::vpx::Vpx::new_webcodecs(*vp9, u64::from(MAX_PICTURE_PIXELS), *color, *limited_bt709, *webcodecs)?))
             }
             #[allow(unreachable_patterns)]
             _ => None,
@@ -465,7 +485,12 @@ fn packet_frames(native: bool, decoded: Vec<Decoded>) -> Result<Vec<PacketFrame>
         .into_iter()
         .map(|frame| {
             let (width, height, bytes) = frame.image.ok_or("Unsupported video picture or output size")?;
-            let pixels = if native { PacketPixels::I420LimitedBt709(bytes) } else { PacketPixels::Rgba(bytes) };
+            let pixels = match frame.native_yuv {
+                Some("I420") => PacketPixels::I420LimitedBt709(bytes),
+                Some(format) => PacketPixels::YuvLimitedBt709 { format, data: bytes },
+                None if native => PacketPixels::I420LimitedBt709(bytes),
+                None => PacketPixels::Rgba(bytes),
+            };
             Ok(PacketFrame { tag: frame.tag, width, height, pixels })
         })
         .collect()

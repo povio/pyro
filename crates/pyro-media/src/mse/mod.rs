@@ -7,6 +7,8 @@ use crate::cenc::{Protection, SampleEnc};
 
 mod fragment;
 mod init;
+pub mod webm;
+pub use webm::WebmParser;
 
 const MAX_BOX: usize = 32 << 20;
 const MAX_SAMPLES: usize = 65536;

@@ -265,6 +265,10 @@ pub struct DocumentConfig {
     /// pyro: the document's language from the protocol (HTTP `Content-Language`), the last
     /// fallback for `:lang()` when no element and no `<meta http-equiv>` pragma gives one.
     pub content_language: Option<String>,
+    /// pyro: HTML § 15.3.1: container `<iframe>`/`<frame>` `marginwidth` / `marginheight`
+    /// attributes propagated to the child document's `<body>` as fallback presentational hints.
+    pub frame_margin_width: Option<f32>,
+    pub frame_margin_height: Option<f32>,
     /// Devtools provider notified of DOM mutations (e.g. by a remote inspector)
     #[cfg(feature = "devtools")]
     pub devtools_provider: Option<Arc<dyn DevtoolsProvider>>,
@@ -296,6 +300,8 @@ impl Default for DocumentConfig {
             quirks_mode: false,
             line_height_quirk: false,
             content_language: None,
+            frame_margin_width: None,
+            frame_margin_height: None,
             #[cfg(feature = "devtools")]
             devtools_provider: None,
         }
