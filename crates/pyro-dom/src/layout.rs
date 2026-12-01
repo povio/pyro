@@ -3275,6 +3275,105 @@ impl Layout {
         key
     }
 
+    /// Paint-order key for a `::before` / `::after` pseudo-element of `el`, stepping `el`'s
+    /// [`Self::paint_chain`] with the pseudo-element's own positioning and stacking-context style.
+    fn pseudo_paint_key(
+        &self,
+        dom: &Dom,
+        result: &LayoutResult,
+        el: NodeId,
+        order: u32,
+        pstyle: &style::properties::ComputedValues,
+    ) -> Rc<[PaintEntry]> {
+        let mut state = self.paint_chain(dom, result, el);
+        let pos = pstyle.get_box().position;
+        let positioned = pos != PositionProperty::Static;
+        let z = if positioned {
+            match pstyle.get_position().z_index {
+                style::values::computed::ZIndex::Integer(n) => Some(n),
+                style::values::computed::ZIndex::Auto => None,
+            }
+        } else {
+            None
+        };
+        let transformed = !pstyle.get_box().transform.0.is_empty();
+        let translucent = pstyle.get_effects().opacity < 1.0;
+        let isolated = pstyle.get_box().isolation == style::computed_values::isolation::T::Isolate;
+        let context = matches!(pos, PositionProperty::Fixed | PositionProperty::Sticky)
+            || z.is_some()
+            || transformed
+            || translucent
+            || isolated;
+        if context {
+            let z = z.unwrap_or(0);
+            let layer = match z {
+                z if z < 0 => 1,
+                z if z > 0 => 4,
+                _ => 3,
+            };
+            let mut contexts = state.contexts.to_vec();
+            contexts.push((layer, z, order));
+            state.contexts = contexts.into();
+            state.positioned_layer = None;
+            state.own_layer = true;
+            state.flow_phase = 0;
+        } else if positioned {
+            state.positioned_layer = Some((3, 0, order));
+            state.own_layer = true;
+            state.flow_phase = 0;
+        } else {
+            state.own_layer = false;
+        }
+        let mut key: Vec<PaintEntry> = state.contexts.to_vec();
+        if let Some(layer) = state.positioned_layer {
+            key.push(layer);
+        }
+        let own = state.own_layer;
+        key.push((if own { 0 } else { 2 }, if own { 0 } else { state.flow_phase }, if own { 0 } else { order }));
+        key.into()
+    }
+
+    /// If `el` has a direct non-whitespace text child whose line boxes hold `(x, y)`, returns the
+    /// inline-content-phase paint key for that text (CSS 2.1 Appendix E: inline text paints over
+    /// non-positioned block descendants' backgrounds).
+    fn inline_text_paint_key(
+        &self,
+        dom: &Dom,
+        result: &LayoutResult,
+        el: NodeId,
+        x: f64,
+        y: f64,
+        ignore_x: bool,
+    ) -> Option<Rc<[PaintEntry]>> {
+        let mut child = dom.first_child(el).ok().flatten();
+        let mut hit_text = false;
+        while let Some(id) = child {
+            child = dom.next_sibling(id).ok().flatten();
+            if dom.node_type(id) != Ok(crate::NodeType::Text) {
+                continue;
+            }
+            if !dom.char_data(id).is_ok_and(|d| !d.trim().is_empty()) {
+                continue;
+            }
+            if let Some(tr) = self.text_rect(dom, id) {
+                if (ignore_x || (x >= tr.x && x < tr.x + tr.width)) && y >= tr.y && y < tr.y + tr.height {
+                    hit_text = true;
+                    break;
+                }
+            }
+        }
+        if !hit_text {
+            return None;
+        }
+        let chain = self.paint_chain(dom, result, el);
+        let mut key: Vec<PaintEntry> = chain.contexts.to_vec();
+        if let Some(layer) = chain.positioned_layer {
+            key.push(layer);
+        }
+        key.push((2, 1, result.get(el).map_or(0, |b| b.order)));
+        Some(key.into())
+    }
+
     /// The paint-order state after `el`'s ancestor chain (up
     /// `parentElement`, itself included): each box of the chain enters a
     /// stacking context, joins a z-auto positioned layer or paints in flow.
@@ -3986,7 +4085,14 @@ impl Layout {
             }) {
                 continue;
             }
-            let key = self.paint_key(dom, result, el);
+            let mut key = self.paint_key(dom, result, el);
+            if all.is_none() && self_hit && !svg_viewport {
+                if let Some(tkey) = self.inline_text_paint_key(dom, result, el, x, y, ignore_x) {
+                    if tkey > key {
+                        key = tkey;
+                    }
+                }
+            }
             if let (None, Some((top_key, top_node))) = (&all, &best) {
                 match depth_over(plane_depth, best_depth) {
                     Some(true) => {}
@@ -4064,6 +4170,54 @@ impl Layout {
                 if let Some(target) = target.or_else(|| self_hit.then_some(el)) {
                     best = Some((key, target));
                     best_depth = plane_depth;
+                }
+                if !ignore_x && !svg_viewport {
+                    for (which, pseudo) in [
+                        (1u8, style::selector_parser::PseudoElement::Before),
+                        (2u8, style::selector_parser::PseudoElement::After),
+                    ] {
+                        let Some(prect) = self.pseudo_client_rect(dom, el, which) else { continue };
+                        if !inside(&prect) {
+                            continue;
+                        }
+                        let Some(pstyle) = self.style.stylo_pseudo_style(dom, el, &pseudo, false) else { continue };
+                        if pstyle.get_inherited_ui().pointer_events == style::computed_values::pointer_events::T::None
+                            || pstyle.get_inherited_box().visibility != style::computed_values::visibility::T::Visible
+                        {
+                            continue;
+                        }
+                        let pkey = self.pseudo_paint_key(dom, result, el, b.order, &pstyle);
+                        if let Some(list) = all.as_deref_mut() {
+                            let at = list
+                                .iter()
+                                .position(|e| {
+                                    if let Some(over) = depth_over(plane_depth, e.depth) {
+                                        return over;
+                                    }
+                                    let same_layer = same_paint_layer(&pkey, &e.key);
+                                    !(same_layer && dom.shadow_including_contains(el, e.el))
+                                        && (pkey >= e.key || (same_layer && dom.shadow_including_contains(e.el, el)))
+                                })
+                                .unwrap_or(list.len());
+                            list.insert(at, ListHit { key: pkey.clone(), el, chain: vec![el], depth: plane_depth });
+                        } else {
+                            let wins = match &best {
+                                None => true,
+                                Some((top_key, top_node)) => match depth_over(plane_depth, best_depth) {
+                                    Some(over) => over,
+                                    None => {
+                                        let same_layer = same_paint_layer(&pkey, top_key);
+                                        !(same_layer && dom.shadow_including_contains(el, *top_node))
+                                            && (pkey >= *top_key || (same_layer && dom.shadow_including_contains(*top_node, el)))
+                                    }
+                                },
+                            };
+                            if wins {
+                                best = Some((pkey, el));
+                                best_depth = plane_depth;
+                            }
+                        }
+                    }
                 }
             }
         }

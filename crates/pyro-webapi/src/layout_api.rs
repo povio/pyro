@@ -1617,7 +1617,7 @@ pub(crate) fn elements_from_point<'s>(s: &Scope<'s>, n: &NodeData, a: Args<'s>) 
         let mut out: Vec<NodeId> = Vec::with_capacity(ids.len());
         for id in ids.drain(..) {
             if let Some(r) = dom.retarget_node(id, n.id) {
-                if !out.contains(&r) {
+                if out.last() != Some(&r) {
                     out.push(r);
                 }
             }
