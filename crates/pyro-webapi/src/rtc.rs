@@ -51,6 +51,8 @@ where
         "RTCDTMFToneChangeEvent",
         "MediaStreamEvent",
         "RTCStatsReport",
+        "RTCEncodedVideoFrame",
+        "RTCEncodedAudioFrame",
     );
 }
 
