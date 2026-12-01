@@ -31,7 +31,7 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     })?;
     native.set_atom("consumeActivation", consume_activation.value())?;
     let notify_activation = s.function("notifyActivation", |s, _, _| {
-        crate::target::page_of(s)?.notify_user_activation();
+        crate::target::page_of(s)?.notify_input_activation();
         Ok(s.undefined())
     })?;
     native.set_atom("notifyActivation", notify_activation.value())?;
