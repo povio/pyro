@@ -118,6 +118,8 @@ pub struct PageDom {
     /// The sandboxed `document.domain` browsing context flag (any sandbox): setting
     /// `document.domain` throws. Set by the embedder.
     document_domain_sandboxed: Cell<bool>,
+    /// Explicit domain set via `document.domain = ...` (`None` until set).
+    document_domain: RefCell<Option<String>>,
     /// The sandboxed forms browsing context flag (no `allow-forms`): forms submit nothing.
     /// Set by the embedder.
     forms_sandboxed: Cell<bool>,
@@ -528,7 +530,7 @@ pub struct PageDom {
     pub(crate) space_target: Cell<Option<NodeId>>,
     /// Keys typed to search an option of an open picker or a base-appearance listbox by its label, and
     /// the time (ms) of the last: the search restarts after a second (`input::option_typeahead`).
-    pub(crate) option_typeahead: RefCell<(String, f64)>,
+    pub(crate) option_typeahead: RefCell<(Option<NodeId>, String, f64)>,
     /// The last input that can move focus was a pointer press (a key press
     /// clears it): Chrome's `:focus-visible` modality.
     pub(crate) pointer_modality: Cell<bool>,
@@ -1272,6 +1274,7 @@ impl PageDom {
             popups_sandboxed: Cell::new(false),
             navigation_sandboxed: Cell::new(false),
             document_domain_sandboxed: Cell::new(false),
+            document_domain: RefCell::new(None),
             forms_sandboxed: Cell::new(false),
             storage_access_sandboxed: Cell::new(false),
             presentation_sandboxed: Cell::new(false),
@@ -1439,7 +1442,7 @@ impl PageDom {
             written_pending: Cell::new(None),
             ignore_destructive_writes: Cell::new(0),
             space_target: Cell::new(None),
-            option_typeahead: RefCell::new((String::new(), 0.0)),
+            option_typeahead: RefCell::new((None, String::new(), 0.0)),
             pointer_modality: Cell::new(false),
             mouse_capture: Cell::new(Default::default()),
             dialog_returns: RefCell::new(FxHashMap::default()),
@@ -2028,6 +2031,12 @@ impl PageDom {
     }
     pub fn document_domain_sandboxed(&self) -> bool {
         self.document_domain_sandboxed.get()
+    }
+    pub fn set_document_domain(&self, domain: String) {
+        *self.document_domain.borrow_mut() = Some(domain);
+    }
+    pub fn document_domain(&self) -> Option<String> {
+        self.document_domain.borrow().clone()
     }
     /// Browser-owned sandbox policy: the sandboxed forms browsing context flag.
     pub fn set_storage_access_sandboxed(&self, sandboxed: bool) {

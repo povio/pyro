@@ -1551,6 +1551,7 @@ impl FrameHost {
         // A `document.open()` on the frame's document from now on stops the navigation the
         // attributes start (a javascript: src).
         let stops = nav.stop_count();
+        let nav_seq = self.page_dom(key).map(|dom| dom.navigation_started());
         // HTML "process the iframe attributes" navigates with history handling "replace" when
         // the content document is not completely loaded when the attribute changes (a `src` set
         // from its `load` or `pageshow` handler), not when the queued task runs.
@@ -1571,7 +1572,7 @@ impl FrameHost {
                 doc.pending_frame_attributes -= 1;
                 doc.nav.attributes_run.set(doc.nav.attributes_run.get() + 1);
             }
-            b.process_iframe_attributes(key, &loader, stops, completely_loaded);
+            b.process_iframe_attributes(key, &loader, stops, nav_seq, completely_loaded);
             b.maybe_fire_load(parent);
         });
     }
@@ -1708,6 +1709,8 @@ pub(crate) struct FullscreenContainer {
     /// The `credentialless` attribute (HTML "anonymous iframe"): the frame's documents are in the
     /// anonymous partition of the top-level document (`pyro_webapi::credentialless`).
     pub credentialless: bool,
+    /// True when the container had a non-empty `src` URL whose origin is opaque (e.g. `data:`).
+    pub opaque_src: bool,
 }
 
 /// `parent_origin`: the container document's origin as its frame has it (an about:blank or
@@ -1720,11 +1723,19 @@ pub(crate) fn fullscreen_container(dom: &pyro_dom::Dom, owner: NodeId, parent_or
     };
     let parent_origin = || parent_origin.map(str::to_owned);
     let sandboxed = attr("sandbox").is_some_and(|v| !v.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case("allow-same-origin")));
+    let mut opaque_src = false;
     let declared_origin = if attr("srcdoc").is_some() {
         parent_origin()
     } else {
         match attr("src").filter(|v| !v.trim().is_empty()) {
-            Some(src) => url::Url::parse(&pyro_webapi::html::resolve_url(dom, owner, &src)).ok().as_ref().and_then(tuple),
+            Some(src) => {
+                let parsed = url::Url::parse(&pyro_webapi::html::resolve_url(dom, owner, &src)).ok();
+                let origin = parsed.as_ref().and_then(tuple);
+                if parsed.is_some() && origin.is_none() {
+                    opaque_src = true;
+                }
+                origin
+            }
             None => parent_origin(),
         }
     };
@@ -1738,6 +1749,7 @@ pub(crate) fn fullscreen_container(dom: &pyro_dom::Dom, owner: NodeId, parent_or
         sandbox_src_origin,
         declared_origin,
         credentialless: attr("credentialless").is_some(),
+        opaque_src,
     }
 }
 
@@ -1894,6 +1906,10 @@ impl FrameHost {
     pub(crate) fn same_origin(&self, a: FrameKey, b: FrameKey) -> bool {
         let (Some(a), Some(b)) = (self.frame(a), self.frame(b)) else { return false };
         frames_same_origin(&a, &b)
+    }
+    pub(crate) fn same_origin_domain(&self, a: FrameKey, b: FrameKey) -> bool {
+        let (Some(a), Some(b)) = (self.frame(a), self.frame(b)) else { return false };
+        frames_same_origin_domain(&a, &b)
     }
     /// The iframe a navigation `target` from `source` names, if `source` may
     /// navigate it: its own subtree first, then same-origin frames of the page
@@ -2199,7 +2215,7 @@ impl FrameHost {
         source: FrameKey,
         target: FrameKey,
     ) -> pyro_js::JsResult<pyro_js::Value<'s>> {
-        if !self.same_origin(source, target) {
+        if !self.same_origin_domain(source, target) {
             return Ok(s.null());
         }
         let name = self.world_of(source, s.realm().id())?;
@@ -2346,8 +2362,10 @@ impl FrameHost {
             let Some((owner, parent)) = self.with_frame(key, |f| (f.owner, f.parent.clone())) else { return true };
             let (Some(owner), Some(parent)) = (owner, parent.and_then(|id| self.key(&id))) else { return false };
             let Some(dom) = self.page_dom(parent) else { return false };
-            let connected = dom.dom.try_borrow().ok().and_then(|d| d.is_connected(owner).ok());
-            if connected == Some(false) {
+            let still_in_parent = dom.dom.try_borrow().ok().and_then(|d| {
+                Some(d.is_connected(owner).ok()? && d.owner_document(owner).ok().flatten() == Some(dom.document()))
+            });
+            if still_in_parent == Some(false) {
                 return true;
             }
             key = parent;
@@ -2386,6 +2404,26 @@ pub(crate) fn frames_same_origin(a: &Frame, b: &Frame) -> bool {
         a.origin == b.origin && a.opaque_origin == b.opaque_origin
     } else {
         a.origin == b.origin
+    }
+}
+
+/// HTML "same origin-domain" check: if either document has set `document.domain`,
+/// both must have set it to the same value and share the same scheme; otherwise
+/// falls back to `frames_same_origin`.
+pub(crate) fn frames_same_origin_domain(a: &Frame, b: &Frame) -> bool {
+    if isolation_of(a) != isolation_of(b) {
+        return false;
+    }
+    let da = a.page_dom.as_ref().and_then(|p| p.document_domain());
+    let db = b.page_dom.as_ref().and_then(|p| p.document_domain());
+    match (da, db) {
+        (Some(da), Some(db)) => {
+            let sa = a.origin.split_once("://").map(|(s, _)| s);
+            let sb = b.origin.split_once("://").map(|(s, _)| s);
+            sa.is_some() && sa == sb && da == db
+        }
+        (None, None) => frames_same_origin(a, b),
+        _ => false,
     }
 }
 
@@ -3184,7 +3222,7 @@ impl Browser {
         );
         self.maybe_fire_load(key);
     }
-    pub(crate) fn process_iframe_attributes(&mut self, key: FrameKey, loader: &LoaderId, stops: u64, queued_completely_loaded: bool) {
+    pub(crate) fn process_iframe_attributes(&mut self, key: FrameKey, loader: &LoaderId, stops: u64, queued_nav_seq: Option<u64>, queued_completely_loaded: bool) {
         let Some(host) = self.page(key.page).map(|p| p.frames.clone()) else { return };
         // The cancel marker belongs to this queued processing: taken before any early return, so
         // a stale one cannot swallow a later lazy navigation of the frame.
@@ -3240,6 +3278,13 @@ impl Browser {
             // A lazy iframe the check let go navigates to what its attributes said when processed.
             let url = lazy_request.as_ref().map_or(url, |r| r.url.clone());
             if let Some(source) = crate::bindings::javascript_url_source(&url) {
+                // If another navigation (e.g. a form submission targeting this iframe) was already
+                // started after these attributes were queued, cancel this `javascript:` navigation.
+                if queued_nav_seq.is_some()
+                    && self.doc(key).and_then(|d| d.main_frame.page_dom.as_ref().map(|dom| dom.navigation_started())) != queued_nav_seq
+                {
+                    return;
+                }
                 // HTML "navigate to a javascript: URL" with initialInsertion: a task runs the
                 // Trusted Types pre-navigation check and the script in the frame's initial
                 // document, which stays; its load follows. Author code in that check (a default
@@ -3255,6 +3300,9 @@ impl Browser {
                 if let Some(mut doc) = self.doc_mut(key) {
                     doc.pending_frame_attributes += 1;
                 }
+                let nav_seq = self
+                    .doc(key)
+                    .and_then(|d| d.main_frame.page_dom.as_ref().map(|dom| dom.navigation_started()));
                 // `document.open()` on the frame's document since the attributes were queued stops
                 // loading: the javascript: URL is dropped (WPT
                 // document-open-cancels-javascript-url-navigation). One before then does not.
@@ -3262,7 +3310,10 @@ impl Browser {
                     if let Some(mut doc) = b.doc_mut(key) {
                         doc.pending_frame_attributes = doc.pending_frame_attributes.saturating_sub(1);
                     }
-                    if b.doc(key).is_some_and(|d| d.nav.stop_count() != stops) {
+                    if b.doc(key).is_some_and(|d| {
+                        d.nav.stop_count() != stops
+                            || d.main_frame.page_dom.as_ref().map(|dom| dom.navigation_started()) != nav_seq
+                    }) {
                         return;
                     }
                     let connected = |b: &Browser| {

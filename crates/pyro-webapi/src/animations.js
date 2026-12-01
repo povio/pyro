@@ -1256,6 +1256,9 @@
     if (/^::?(before|after|marker|first-line|first-letter|placeholder|selection|backdrop)$/i.test(s)) {
       return s.startsWith('::') ? s.toLowerCase() : ':' + s.toLowerCase();
     }
+    if (/^::(checkmark|picker-icon|picker\([a-z-]+\))$/i.test(s)) {
+      return s.toLowerCase();
+    }
     throw new DOMEx(`'${s}' is not a valid pseudo-element.`, 'SyntaxError');
   }
   for (const [cls, name] of [[AnimationEffect, 'AnimationEffect'], [KeyframeEffect, 'KeyframeEffect']]) {

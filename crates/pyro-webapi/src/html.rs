@@ -2321,7 +2321,17 @@ simple_class!(HtmlImageElement, "HTMLImageElement", HtmlElement, |def| {
     // pyro: a source in the list of available images is adopted first (`image_complete`).
     def.getter("naturalWidth", |s, n| Ok(s.number({ n.page().image_complete(n.id); n.page().dom.borrow() }.reported_natural_size(n.id).map_or(0.0, |(w, _)| w.trunc()))));
     def.getter("naturalHeight", |s, n| Ok(s.number({ n.page().image_complete(n.id); n.page().dom.borrow() }.reported_natural_size(n.id).map_or(0.0, |(_, h)| h.trunc()))));
-    def.getter("complete", |s, n| Ok(s.boolean(n.page().image_complete(n.id))));
+    def.getter("complete", |s, n| {
+        let owner = n
+            .page()
+            .dom
+            .borrow()
+            .node_document(n.id)
+            .ok()
+            .and_then(|d| crate::custom::document_page(n.page(), d))
+            .unwrap_or_else(|| n.page().clone());
+        Ok(s.boolean(owner.image_complete(n.id)))
+    });
     def.getter("currentSrc", |s, n| {
         // Between a relevant mutation and the microtask it queued, the current request is the
         // one before the mutation (WPT update-the-image-data/current-request-microtask*.html).

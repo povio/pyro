@@ -2376,7 +2376,10 @@ impl JsClass for Document {
         // default; `Origin-Agent-Cluster: ?0` is not modelled).
         def.accessor(
             "domain",
-            |s, n| Ok(s.string(effective_domain(s, n).as_deref().unwrap_or(""))),
+            |s, n| {
+                let d = n.page().document_domain().or_else(|| effective_domain(s, n));
+                Ok(s.string(d.as_deref().unwrap_or("")))
+            },
             |s, n, v| {
                 let value = dom_string(v)?;
                 let security = |m: &str| JsError::dom("SecurityError", format!("Failed to set the 'domain' property on 'Document': {m}"));
@@ -2386,13 +2389,13 @@ impl JsClass for Document {
                 if n.page().document_domain_sandboxed() {
                     return Err(security("Assignment is forbidden for sandboxed iframes."));
                 }
-                let Some(effective) = effective_domain(s, n) else {
+                let Some(effective) = n.page().document_domain().or_else(|| effective_domain(s, n)) else {
                     return Err(security("Assignment is forbidden for documents with an opaque origin."));
                 };
                 if !registrable_domain_suffix_or_equal(&value, &effective) {
                     return Err(security(&format!("'{value}' is not a suffix of '{effective}'.")));
                 }
-                // The surrounding agent's agent cluster is origin-keyed: nothing changes.
+                n.page().set_document_domain(value.to_ascii_lowercase());
                 Ok(())
             },
         );

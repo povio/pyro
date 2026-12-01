@@ -2610,12 +2610,7 @@ impl Renderer {
             if id != start
                 && !blitz_dom::is_open_base_select(node)
                 && node.data.downcast_element().is_some_and(|el| {
-                    &*el.name.local == "select"
-                        && el.attr(blitz_dom::local_name!("multiple")).is_none()
-                        && !el
-                            .attr(blitz_dom::local_name!("size"))
-                            .and_then(|s| s.trim().parse::<u32>().ok())
-                            .is_some_and(|s| s > 1)
+                    &*el.name.local == "select" && !blitz_dom::select_is_listbox(el)
                 })
             {
                 return Some(false);
