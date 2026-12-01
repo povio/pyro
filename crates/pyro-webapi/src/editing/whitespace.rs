@@ -369,6 +369,19 @@ pub(super) fn delete_after_spaces(
         dom.replace_data(node, begin, to.1 - begin, " ").ok()?;
         return Some((node, begin + 1));
     }
+    if begin == 0 {
+        let preceded_by_visible = match adjacent(page, dom, host, node, false) {
+            Next::Text(prev) | Next::PreservedText(prev) => {
+                dom.char_data(prev).ok().is_some_and(|s| !s.is_empty() && !s.ends_with(char::is_whitespace))
+            }
+            Next::Content => true,
+            _ => false,
+        };
+        if preceded_by_visible {
+            dom.replace_data(node, 0, to.1, " ").ok()?;
+            return Some((node, 1));
+        }
+    }
     if begin != 0 || !matches!(adjacent(page, dom, host, node, false), Next::Boundary | Next::Break) {
         return None;
     }

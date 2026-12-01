@@ -2612,6 +2612,31 @@ fn remove_inline(page: &Rc<PageDom>, host: NodeId, names: &[&str], input_type: &
                     "formatItalic" => Some(FontToggle::Italic),
                     _ => None,
                 };
+                if input_type == "formatUnderline" && rich_node(&dom, t) {
+                    let block = editing::block_of(&dom, t, owner);
+                    if block != owner {
+                        let block_texts = texts_in(&dom, owner, (block, 0), (block, editing::len(&dom, block)));
+                        if !block_texts.is_empty() && block_texts.iter().all(|bt| texts.contains(bt)) {
+                            if let Ok(Some(raw)) = dom.get_attribute(block, "style") {
+                                let mut style = pyro_dom::stylo::declarations::DeclarationBlock::parse(raw);
+                                let mut changed = false;
+                                if style.value("text-decoration").split_whitespace().any(|v| v.eq_ignore_ascii_case("underline")) {
+                                    changed |= style.remove("text-decoration");
+                                }
+                                if style.value("text-decoration-line").split_whitespace().any(|v| v.eq_ignore_ascii_case("underline")) {
+                                    changed |= style.remove("text-decoration-line");
+                                }
+                                if changed {
+                                    if style.is_empty() {
+                                        let _ = dom.remove_attribute(block, "style");
+                                    } else {
+                                        let _ = dom.set_attribute(block, "style", &style.css_text());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 if let Some(font) = font.filter(|_| rich_node(&dom, t)) {
                     if input_type == "formatItalic" && texts.len() > 1 {
                         if let Some(el) = dom.parent_element(t).ok().flatten().filter(|&el| semantic_italic_tag(&dom, el)
