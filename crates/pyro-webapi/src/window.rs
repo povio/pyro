@@ -783,6 +783,7 @@ impl JsClass for Navigator {
         // [SecureContext, SameObject]: removed from an insecure window's Navigator (secure_context.rs).
         def.getter("keyboard", |s, p| crate::navigator_extras::member(s, p, "keyboard"));
         def.getter("virtualKeyboard", |s, p| crate::navigator_extras::member(s, p, "virtualKeyboard"));
+        def.getter("windowControlsOverlay", |s, p| crate::navigator_extras::member(s, p, "windowControlsOverlay"));
         def.getter("devicePosture", |s, p| {
             let key = viewport_identity(p, ViewportTarget::DevicePosture);
             same_object(s, p, key, || s.wrap::<DevicePosture>(ViewportTargetData::new(p, ViewportTarget::DevicePosture), Some(key)))

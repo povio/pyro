@@ -1079,15 +1079,20 @@ pub(crate) fn close_request(page: &Rc<PageDom>) -> bool {
 }
 
 /// Whether the element watcher `w` takes part in a close request: an auto or hint popover, a
-/// select picker, or a dialog whose `closedby` listens to close requests.
+/// select picker, a modal dialog (even with `closedby="none"`, which absorbs Escape instead of
+/// letting it fall through to an underlying popover/dialog), or a dialog whose `closedby` listens
+/// to close requests.
 pub(crate) fn listens_for_close_request(page: &PageDom, w: NodeId) -> bool {
     let dom = page.dom.borrow();
-    dom.is_popover_showing(w) || dom.is_select_picker_open(w) || closed_by(&dom, w) != ClosedBy::None
+    dom.is_popover_showing(w)
+        || dom.is_select_picker_open(w)
+        || dom.is_modal(w)
+        || closed_by(&dom, w) != ClosedBy::None
 }
 
 /// HTML "request to close" for an element's close watcher: a popover or select picker closes, a
 /// dialog fires `cancel` (cancelable when `can_prevent`) and closes unless it was canceled.
-/// Returns false when it was canceled.
+/// Returns false when it was canceled (or blocked by `closedby="none"`).
 pub(crate) fn request_close_element(page: &Rc<PageDom>, w: NodeId, can_prevent: bool) -> bool {
     if page.dom.borrow().is_select_picker_open(w) {
         hide_select_picker(page, w, true);
@@ -1098,6 +1103,8 @@ pub(crate) fn request_close_element(page: &Rc<PageDom>, w: NodeId, can_prevent: 
             remove_watcher(page, w);
         }
         true
+    } else if closed_by(&page.dom.borrow(), w) == ClosedBy::None {
+        false
     } else {
         request_close_dialog_with(page, w, None, None, can_prevent)
     }

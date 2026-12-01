@@ -79,7 +79,11 @@
       // Chrome reports the keys in sorted order.
       const out = {};
       for (const key of O.keys(values).sort()) out[key] = values[key];
-      return resolved(out);
+      // UA-CH: resolve getHighEntropyValues in a queued task (not a microtask).
+      return new PromiseC((resolve) => {
+        if (typeof setTimeout === 'function') setTimeout(() => resolve(out), 0);
+        else resolve(out);
+      });
     }
     toJSON() {
       if (!uaDataSet.has(this)) throw illegalOp('toJSON', 'NavigatorUAData');
@@ -1511,6 +1515,40 @@
   enumerate(Viewport);
   tag(Viewport, 'Viewport');
 
+  const wcoSet = new WeakSet();
+  const wcoHandler = new WeakMap();
+  class WindowControlsOverlay extends EventTargetC {
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('WindowControlsOverlay');
+      super();
+      wcoSet.add(this);
+      wcoHandler.set(this, null);
+      ownTag(this, 'WindowControlsOverlay');
+    }
+    get visible() {
+      if (!wcoSet.has(this)) throw illegalOp('visible', 'WindowControlsOverlay');
+      return false;
+    }
+    getTitlebarAreaRect() {
+      if (!wcoSet.has(this)) throw illegalOp('getTitlebarAreaRect', 'WindowControlsOverlay');
+      return new DOMRect(0, 0, 0, 0);
+    }
+    get ongeometrychange() {
+      if (!wcoSet.has(this)) throw illegalOp('ongeometrychange', 'WindowControlsOverlay');
+      return wcoHandler.get(this);
+    }
+    set ongeometrychange(fn) {
+      if (!wcoSet.has(this)) throw illegalOp('ongeometrychange', 'WindowControlsOverlay');
+      const prev = wcoHandler.get(this);
+      if (prev) this.removeEventListener('geometrychange', prev);
+      const next = typeof fn === 'function' ? fn : null;
+      wcoHandler.set(this, next);
+      if (next) this.addEventListener('geometrychange', next);
+    }
+  }
+  enumerate(WindowControlsOverlay);
+  tag(WindowControlsOverlay, 'WindowControlsOverlay');
+
   enumerate(Permissions);
   enumerate(PermissionStatus);
 
@@ -1520,6 +1558,7 @@
   let ink = null;
   let crashReport = null;
   let viewport = null;
+  let windowControlsOverlay = null;
   return {
     geolocation: new Geolocation(token),
     Geolocation,
@@ -1545,6 +1584,10 @@
     get viewport() {
       return viewport ??= new Viewport(token);
     },
+    get windowControlsOverlay() {
+      return windowControlsOverlay ??= new WindowControlsOverlay(token);
+    },
+    WindowControlsOverlay,
     ClipboardItem,
     Notification,
     Clipboard,

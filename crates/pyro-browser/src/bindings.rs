@@ -1723,7 +1723,10 @@ pub(crate) fn create(
     dom.borrow_mut().set_allow_declarative_shadow_roots(doc, true).map_err(|e| JsError::type_error(format!("{e:?}")))?;
     dom.borrow_mut().set_resource_tracking(true);
     dom.borrow_mut()
-        .set_document_base_url(doc, matches!(url, "about:blank" | "about:srcdoc").then_some(frame.base_url.as_str()))
+        .set_document_base_url(
+            doc,
+            (crate::matches_about_blank(url) || url == "about:srcdoc").then_some(frame.base_url.as_str()),
+        )
         .map_err(|e| JsError::type_error(format!("{e:?}")))?;
     let bindings = PageDom::new(dom, doc);
     // Before anything lays the document out: what its layout loads goes out
