@@ -1460,6 +1460,36 @@ fn input_mouse_hit_tests_and_runs_trusted_checkbox_activation() {
 }
 
 #[test]
+fn input_click_reaches_a_button_inside_scrolled_details_content() {
+    let mut h = Harness::new();
+    let point = eval_value(&mut h, r#"
+        document.body.innerHTML = `<style>
+          body { margin: 0 }
+          main { height: 400px; overflow: auto }
+          header { height: 800px }
+          button { width: 200px; height: 40px }
+          footer { height: 500px }
+        </style><main><header></header><details open><summary>History</summary>
+          <button id="target">Open document</button>
+        </details><footer></footer></main>`;
+        globalThis.clicks = [];
+        const button = document.getElementById('target');
+        button.addEventListener('click', e => clicks.push([e.target.id, e.isTrusted]));
+        document.querySelector('main').scrollTop = 700;
+        const rect = button.getBoundingClientRect();
+        [rect.x + rect.width / 2, rect.y + rect.height / 2];
+    "#);
+    for (kind, buttons) in [("mousePressed", 1), ("mouseReleased", 0)] {
+        let response = h.page("Input.dispatchMouseEvent", json!({
+            "type": kind, "x": point[0], "y": point[1], "button": "left",
+            "buttons": buttons, "clickCount": 1,
+        }));
+        assert_eq!(response["result"], json!({}), "{response}");
+    }
+    assert_eq!(eval_value(&mut h, "clicks"), json!([["target", true]]));
+}
+
+#[test]
 fn a_scroller_whose_content_ends_a_layout_unit_short_of_a_pixel_scrolls_to_that_pixel() {
     let mut h = Harness::new();
     // Measured in Chrome 156: content of 217.984375px (a layout unit short of

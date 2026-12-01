@@ -332,7 +332,12 @@ impl Descent<'_> {
             // cut at the breaks, `resolve.rs`) missed content the scan of every box reached
             // (`hit_adversarial`'s interleaved-mutations page 26).
             let in_columns = self.columns.contains(&id) || (self.multicol && node.columns_with_axes().is_some());
-            let cull = if in_columns || node.is_split_inline() { None } else { self.bound(id).map(|(r, _)| r) };
+            // The synthetic ::details-content slot has no pyro-dom node, so `offset`
+            // cannot report the scroll/sticky shift its children inherit. Its unshifted
+            // bound must not prune those children; their own boxes have real keys and
+            // apply the correct shift below.
+            let synthetic_shift = self.shifting && node.is_details_content_slot();
+            let cull = if in_columns || node.is_split_inline() || synthetic_shift { None } else { self.bound(id).map(|(r, _)| r) };
             let may_hit_text = (w == 0.0 || h == 0.0) && (node.flags.is_inline_root() || !node.anonymous_blocks.is_empty());
             (candidate || (may_hit_text && cull.is_none_or(|r| self.contains_any(&r, shift))), cull)
         } else if is_table_part {

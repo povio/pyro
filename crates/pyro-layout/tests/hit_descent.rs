@@ -508,3 +508,27 @@ fn elements_from_point_lists_every_svg_shape_under_the_point() {
     assert_eq!(ids(220.0, 20.0), vec![n1, n, s, bd, h], "a nested svg that hits by its bounding box");
     assert_eq!(ids(150.0, 150.0).first().copied(), p.layout.element_from_point(&p.dom, 150.0, 150.0));
 }
+
+#[test]
+fn scrolled_details_content_hit_matches_scan() {
+    let mut p = page(r#"<!doctype html><style>
+      body { margin: 0 }
+      main { height: 400px; overflow: auto }
+      header { height: 800px }
+      button { width: 200px; height: 40px }
+      footer { height: 500px }
+    </style><main id=scroller><header></header>
+      <details open><summary>History</summary><button id=target>Open document</button></details>
+      <footer></footer>
+    </main>"#);
+    p.layout.set_scroll_top(&p.dom, p.id("scroller"), 700);
+    let target = p.id("target");
+    let r = p.layout.bounding_client_rect(&p.dom, target);
+    let (x, y) = (r.x + r.width / 2., r.y + r.height / 2.);
+    let scan = p.layout.element_from_point_scan(&p.dom, x, y);
+    assert_eq!(scan, Some(target));
+    assert_eq!(p.layout.element_from_point(&p.dom, x, y), scan);
+    assert_eq!(p.layout.element_from_point_descent(&p.dom, x, y), scan);
+    assert_eq!(p.layout.element_from_point_indexed(&p.dom, x, y), scan);
+    p.compare("scrolled details content");
+}
