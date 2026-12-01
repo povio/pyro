@@ -79080,7 +79080,7 @@ diff --git a/packages/blitz-dom/src/util.rs b/packages/blitz-dom/src/util.rs
  // Debug print an RcDom
  pub fn walk_tree(indent: usize, node: &Node) {
      // Skip all-whitespace text nodes entirely
-@@ -154,13 +481,240 @@
+@@ -154,13 +481,508 @@
  }
  
  /// Parse an SVG image.
@@ -79097,7 +79097,8 @@ diff --git a/packages/blitz-dom/src/util.rs b/packages/blitz-dom/src/util.rs
 +#[cfg(feature = "svg")]
 +type RasterConstructor = fn(Arc<Vec<u8>>) -> usvg::ImageKind;
 +
-+#[cfg(feature = "svg")]
+ #[cfg(feature = "svg")]
+-pub(crate) fn parse_svg_image(source: &[u8]) -> Result<crate::node::SvgImageData, usvg::Error> {
 +pub(crate) fn bounded_svgz(data: &[u8], page: &pyro_raster::PageRasters) -> Result<(Vec<u8>, pyro_raster::Reservation), usvg::Error> {
 +    use std::io::Read;
 +    let footer = data.last_chunk::<4>().ok_or(usvg::Error::MalformedGZip)?;
@@ -79119,6 +79120,245 @@ diff --git a/packages/blitz-dom/src/util.rs b/packages/blitz-dom/src/util.rs
 +}
 +
 +#[cfg(feature = "svg")]
++fn parse_svg_dim(val: &str, basis: f32) -> Option<f32> {
++    let s = val.trim();
++    if let Some(pct) = s.strip_suffix('%') {
++        let n = pct.trim().parse::<f32>().ok()?;
++        return (n.is_finite() && n > 0.0).then_some(n / 100.0 * basis);
++    }
++    let num = s.strip_suffix("px").unwrap_or(s).trim().parse::<f32>().ok()?;
++    (num.is_finite() && num > 0.0).then_some(num)
++}
++
++#[cfg(feature = "svg")]
++fn svg_root_viewport_size(source: &[u8]) -> Option<usvg::Size> {
++    let text = std::str::from_utf8(source).ok()?;
++    let doc = usvg::roxmltree::Document::parse_with_options(
++        text,
++        usvg::roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() },
++    )
++    .ok()?;
++    let root = doc.root_element();
++    if root.tag_name().name() != "svg" {
++        return None;
++    }
++    let w = root.attribute("width").and_then(|v| {
++        let s = v.trim();
++        (!s.ends_with('%')).then(|| parse_svg_dim(s, 100.0)).flatten()
++    })?;
++    let h = root.attribute("height").and_then(|v| {
++        let s = v.trim();
++        (!s.ends_with('%')).then(|| parse_svg_dim(s, 100.0)).flatten()
++    })?;
++    usvg::Size::from_wh(w, h)
++}
++
++/// Resolves CSS viewport units (`vw`, `vh`, `vmin`, `vmax`) inside an embedded `data:image/svg+xml`
++/// document against its `<image>` viewport `(vw, vh)`, and promotes inline `style` `width`/`height`
++/// declarations onto XML attributes so `usvg` applies SVG 2 geometry properties.
++#[cfg(feature = "svg")]
++fn resolve_svg_viewport_units(svg: &str, vw: f32, vh: f32) -> Option<String> {
++    let lower = svg.to_ascii_lowercase();
++    if !(lower.contains("vw") || lower.contains("vh") || lower.contains("vmin") || lower.contains("vmax")) {
++        return None;
++    }
++    let bytes = svg.as_bytes();
++    let mut out = String::with_capacity(svg.len() + 32);
++    let mut i = 0;
++    let mut changed = false;
++    while i < bytes.len() {
++        let prev_is_ident = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_' || bytes[i - 1] == b'-');
++        if !prev_is_ident && (bytes[i].is_ascii_digit() || (bytes[i] == b'.' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit())) {
++            let start = i;
++            let mut dot = false;
++            while i < bytes.len() && (bytes[i].is_ascii_digit() || (!dot && bytes[i] == b'.')) {
++                if bytes[i] == b'.' { dot = true; }
++                i += 1;
++            }
++            let num_str = &svg[start..i];
++            let rest = &lower[i..];
++            let unit = if rest.starts_with("vmin") {
++                Some((4usize, vw.min(vh)))
++            } else if rest.starts_with("vmax") {
++                Some((4usize, vw.max(vh)))
++            } else if rest.starts_with("vw") {
++                Some((2usize, vw))
++            } else if rest.starts_with("vh") {
++                Some((2usize, vh))
++            } else {
++                None
++            };
++            if let Some((ulen, basis)) = unit {
++                let after = i + ulen;
++                let next_is_ident = after < bytes.len() && (bytes[after].is_ascii_alphanumeric() || bytes[after] == b'_' || bytes[after] == b'-');
++                if !next_is_ident && let Ok(n) = num_str.parse::<f32>() {
++                    use std::fmt::Write;
++                    let _ = write!(out, "{}", n * basis / 100.0);
++                    i = after;
++                    changed = true;
++                    continue;
++                }
++            }
++            out.push_str(num_str);
++            continue;
++        }
++        let ch = svg[i..].chars().next().unwrap();
++        out.push(ch);
++        i += ch.len_utf8();
++    }
++    if !changed {
++        return None;
++    }
++    // Promote `width`/`height` from inline `style="..."` / `style='...'` onto XML attributes
++    // because usvg only reads SVG 1.1 presentation properties from `style`.
++    if let Ok(doc) = usvg::roxmltree::Document::parse_with_options(
++        &out,
++        usvg::roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() },
++    ) {
++        let mut edits: Vec<(usize, String)> = Vec::new();
++        for node in doc.descendants().filter(|n| n.is_element()) {
++            let Some(style_attr) = node.attributes().find(|a| a.name() == "style") else { continue };
++            let mut extra = String::new();
++            for decl in style_attr.value().split(';') {
++                let Some((k, v)) = decl.split_once(':') else { continue };
++                let k = k.trim();
++                let v = v.trim();
++                if matches!(k, "width" | "height" | "x" | "y" | "rx" | "ry" | "cx" | "cy" | "r")
++                    && !v.is_empty()
++                    && node.attribute(k).is_none()
++                {
++                    use std::fmt::Write;
++                    let _ = write!(extra, " {k}=\"{v}\"");
++                }
++            }
++            if !extra.is_empty() {
++                edits.push((style_attr.range().end, extra));
++            }
++        }
++        if !edits.is_empty() {
++            edits.sort_by_key(|(pos, _)| *pos);
++            let mut promoted = String::with_capacity(out.len() + 32);
++            let mut pos = 0;
++            for (at, extra) in edits {
++                if at >= pos && at <= out.len() {
++                    promoted.push_str(&out[pos..at]);
++                    promoted.push_str(&extra);
++                    pos = at;
++                }
++            }
++            promoted.push_str(&out[pos..]);
++            return Some(promoted);
++        }
++    }
++    Some(out)
++}
++
++/// Gives an embedded `<svg>` without `width`/`height`/`viewBox` explicit `width`/`height`
++/// matching its `<image>` viewport so `usvg` does not fall back to its 100x100 default viewBox.
++#[cfg(feature = "svg")]
++fn inject_svg_viewport_size(svg: &str, vw: f32, vh: f32) -> Option<String> {
++    let doc = usvg::roxmltree::Document::parse_with_options(
++        svg,
++        usvg::roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() },
++    )
++    .ok()?;
++    let root = doc.root_element();
++    if root.tag_name().name() != "svg"
++        || root.attribute("viewBox").is_some()
++        || (root.attribute("width").is_some() && root.attribute("height").is_some())
++    {
++        return None;
++    }
++    let start = root.range().start;
++    let rest = &svg[start..];
++    if !rest.starts_with("<svg") {
++        return None;
++    }
++    let next = rest.as_bytes().get(4).copied()?;
++    if !(next.is_ascii_whitespace() || next == b'>' || next == b'/') {
++        return None;
++    }
++    let mut extra = String::new();
++    use std::fmt::Write;
++    if root.attribute("width").is_none() {
++        let _ = write!(extra, " width=\"{vw}\"");
++    }
++    if root.attribute("height").is_none() {
++        let _ = write!(extra, " height=\"{vh}\"");
++    }
++    let mut out = String::with_capacity(svg.len() + extra.len());
++    out.push_str(&svg[..start + 4]);
++    out.push_str(&extra);
++    out.push_str(&svg[start + 4..]);
++    Some(out)
++}
++
++#[cfg(feature = "svg")]
++fn bind_inline_svg_images(source: &[u8], fallback: usvg::Size) -> Option<(String, String, Vec<(Arc<Vec<u8>>, usvg::Size)>)> {
++    if !source.windows(18).any(|w| w.eq_ignore_ascii_case(b"data:image/svg+xml")) {
++        return None;
++    }
++    let text = std::str::from_utf8(source).ok()?;
++    let doc = usvg::roxmltree::Document::parse_with_options(
++        text,
++        usvg::roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() },
++    )
++    .ok()?;
++    let root_size = svg_root_viewport_size(source).unwrap_or(fallback);
++    let mut nonce = [0u8; 16];
++    getrandom::fill(&mut nonce).ok()?;
++    let prefix = format!("pyro-inline-svg-{:032x}:", u128::from_ne_bytes(nonce));
++    let mut out = String::new();
++    let mut pos = 0usize;
++    let mut entries: Vec<(Arc<Vec<u8>>, usvg::Size)> = Vec::new();
++    for node in doc.descendants().filter(|n| {
++        n.is_element()
++            && n.tag_name().namespace() == Some("http://www.w3.org/2000/svg")
++            && matches!(n.tag_name().name(), "image" | "feImage")
++    }) {
++        for href in node.attributes().filter(|a| {
++            a.name() == "href" && matches!(a.namespace(), None | Some("http://www.w3.org/1999/xlink"))
++        }) {
++            let range = href.range_value();
++            if range.start < pos {
++                continue;
++            }
++            let Ok(url) = data_url::DataUrl::process(href.value()) else { continue };
++            let mime = url.mime_type();
++            if mime.type_ != "image" || mime.subtype != "svg+xml" {
++                continue;
++            }
++            let Ok((mut decoded, _)) = url.decode_to_vec() else { continue };
++            let w = node.attribute("width").and_then(|v| parse_svg_dim(v, root_size.width())).unwrap_or(root_size.width());
++            let h = node.attribute("height").and_then(|v| parse_svg_dim(v, root_size.height())).unwrap_or(root_size.height());
++            let size = usvg::Size::from_wh(w, h).unwrap_or(root_size);
++            if let Ok(svg_str) = std::str::from_utf8(&decoded) {
++                let mut current = std::borrow::Cow::Borrowed(svg_str);
++                if let Some(rewritten) = resolve_svg_viewport_units(&current, size.width(), size.height()) {
++                    current = std::borrow::Cow::Owned(rewritten);
++                }
++                if let Some(sized_svg) = inject_svg_viewport_size(&current, size.width(), size.height()) {
++                    current = std::borrow::Cow::Owned(sized_svg);
++                }
++                if let std::borrow::Cow::Owned(s) = current {
++                    decoded = s.into_bytes();
++                }
++            }
++            out.push_str(&text[pos..range.start]);
++            use std::fmt::Write;
++            let _ = write!(out, "{prefix}{}", entries.len());
++            pos = range.end;
++            entries.push((Arc::new(decoded), size));
++        }
++    }
++    if entries.is_empty() {
++        return None;
++    }
++    out.push_str(&text[pos..]);
++    Some((out, prefix, entries))
++}
++
++#[cfg(feature = "svg")]
 +fn svg_data_kind(mime: &str, bytes: Arc<Vec<u8>>, options: &usvg::Options, page: &pyro_raster::PageRasters, owners: &std::sync::Mutex<Vec<Arc<SvgResource>>>, depth: usize) -> Option<usvg::ImageKind> {
 +    let nested = mime == "image/svg+xml" || (mime == "text/plain" && !matches!(image::guess_format(&bytes), Ok(image::ImageFormat::Png | image::ImageFormat::WebP | image::ImageFormat::Jpeg | image::ImageFormat::Gif)));
 +    if !nested { return usvg::ImageHrefResolver::default_data_resolver()(mime, bytes, options); }
@@ -79130,6 +79370,8 @@ diff --git a/packages/blitz-dom/src/util.rs b/packages/blitz-dom/src/util.rs
 +    } else { bytes.as_slice() };
 +    let _scratch = page.reserve(source.len().checked_mul(3)?).ok()?;
 +    let inline = bind_inline_rasters(source, page).ok()?;
++    let after_rasters = inline.as_ref().map_or(source, |entry| entry.0.as_bytes());
++    let inline_svgs = bind_inline_svg_images(after_rasters, options.default_size);
 +    let nested_options = usvg::Options {
 +        fontdb: options.fontdb.clone(), dpi: options.dpi, font_family: options.font_family.clone(), font_size: options.font_size,
 +        languages: options.languages.clone(), shape_rendering: options.shape_rendering, text_rendering: options.text_rendering,
@@ -79141,7 +79383,19 @@ diff --git a/packages/blitz-dom/src/util.rs b/packages/blitz-dom/src/util.rs
 +                if !matches!(kind, usvg::ImageKind::SVG(_)) { owners.lock().ok()?.push(resource); }
 +                Some(kind)
 +            }),
-+            resolve_string: Box::new(|href, _| {
++            resolve_string: Box::new(|href, opt| {
++                if let Some((_, prefix, entries)) = inline_svgs.as_ref()
++                    && let Some(index) = href.strip_prefix(prefix).and_then(|k| k.parse::<usize>().ok())
++                    && let Some((bytes, size)) = entries.get(index)
++                {
++                    let mut sized = usvg::Options {
++                        fontdb: opt.fontdb.clone(), dpi: opt.dpi, font_family: opt.font_family.clone(), font_size: opt.font_size,
++                        languages: opt.languages.clone(), shape_rendering: opt.shape_rendering, text_rendering: opt.text_rendering,
++                        image_rendering: opt.image_rendering, default_size: *size, ..Default::default()
++                    };
++                    sized.default_size = *size;
++                    return svg_data_kind("image/svg+xml", bytes.clone(), &sized, page, owners, depth + 1);
++                }
 +                let (_, prefix, handles, _) = inline.as_ref()?;
 +                let index = href.strip_prefix(prefix)?.parse::<usize>().ok()?;
 +                let (resource, kind) = handles.get(index)?;
@@ -79149,7 +79403,7 @@ diff --git a/packages/blitz-dom/src/util.rs b/packages/blitz-dom/src/util.rs
 +            }),
 +        }, ..Default::default()
 +    };
-+    let text = inline.as_ref().map_or(source, |entry| entry.0.as_bytes());
++    let text = inline_svgs.as_ref().map_or(after_rasters, |entry| entry.0.as_bytes());
 +    let checked = crate::svg_refs::break_reference_cycles(text);
 +    let tree = usvg::Tree::from_str(std::str::from_utf8(&checked).ok()?, &nested_options).ok()?;
 +    drop(nested_options);
@@ -79157,8 +79411,7 @@ diff --git a/packages/blitz-dom/src/util.rs b/packages/blitz-dom/src/util.rs
 +    Some(usvg::ImageKind::SVG(tree))
 +}
 +
- #[cfg(feature = "svg")]
--pub(crate) fn parse_svg_image(source: &[u8]) -> Result<crate::node::SvgImageData, usvg::Error> {
++#[cfg(feature = "svg")]
 +fn bind_inline_rasters(source: &[u8], page: &pyro_raster::PageRasters) -> Result<Option<(String, String, Vec<(Arc<SvgResource>, RasterConstructor)>, pyro_raster::Reservation)>, usvg::Error> {
 +    if !source.windows(5).any(|v| v.eq_ignore_ascii_case(b"data:")) { return Ok(None); }
 +    let text = std::str::from_utf8(source).map_err(|_| usvg::Error::NotAnUtf8Str)?;
@@ -79249,9 +79502,13 @@ diff --git a/packages/blitz-dom/src/util.rs b/packages/blitz-dom/src/util.rs
 +    let embedded = std::sync::Mutex::new(Vec::new());
 +    let _scratch = page.reserve(source.len().checked_mul(3).ok_or(usvg::Error::ElementsLimitReached)?).map_err(|_| usvg::Error::ElementsLimitReached)?;
 +    let inline = bind_inline_rasters(source, page)?;
++    let default_size = svg_root_viewport_size(source).unwrap_or(usvg::Options::default().default_size);
++    let after_rasters = inline.as_ref().map_or(source, |entry| entry.0.as_bytes());
++    let inline_svgs = bind_inline_svg_images(after_rasters, default_size);
      let options = usvg::Options {
 -        fontdb: Arc::clone(&*FONT_DB),
 +        fontdb,
++        default_size,
 +        image_href_resolver: usvg::ImageHrefResolver {
 +            resolve_data: Box::new(|mime, bytes, options| {
 +                let charge = page.reserve(bytes.capacity()).ok()?;
@@ -79262,6 +79519,17 @@ diff --git a/packages/blitz-dom/src/util.rs b/packages/blitz-dom/src/util.rs
 +                Some(kind)
 +            }),
 +            resolve_string: Box::new(|href, options| {
++                if let Some((_, prefix, entries)) = &inline_svgs
++                    && let Some(key) = href.strip_prefix(prefix.as_str())
++                    && let Some((bytes, size)) = entries.get(key.parse::<usize>().ok()?)
++                {
++                    let sized = usvg::Options {
++                        fontdb: options.fontdb.clone(), dpi: options.dpi, font_family: options.font_family.clone(), font_size: options.font_size,
++                        languages: options.languages.clone(), shape_rendering: options.shape_rendering, text_rendering: options.text_rendering,
++                        image_rendering: options.image_rendering, default_size: *size, ..Default::default()
++                    };
++                    return svg_data_kind("image/svg+xml", bytes.clone(), &sized, page, &external_images, 0);
++                }
 +                if let Some((_, prefix, handles, _)) = &inline && let Some(key) = href.strip_prefix(prefix.as_str()) {
 +                    let (resource, kind) = handles.get(key.parse::<usize>().ok()?)?;
 +                    return Some(kind(resource.bytes.clone()));
@@ -79293,7 +79561,7 @@ diff --git a/packages/blitz-dom/src/util.rs b/packages/blitz-dom/src/util.rs
      };
 -    crate::node::SvgImageData::from_data(source, &options)
 +    // pyro: a reference cycle usvg would follow without end (`crate::svg_refs`).
-+    let checked = crate::svg_refs::break_reference_cycles(inline.as_ref().map_or(source, |entry| entry.0.as_bytes()));
++    let checked = crate::svg_refs::break_reference_cycles(inline_svgs.as_ref().map_or(after_rasters, |entry| entry.0.as_bytes()));
 +    // pyro: `feConvolveMatrix divisor="0"` is its default, as in Chromium (`crate::svg_refs`).
 +    let defaulted = crate::svg_refs::default_zero_divisors(&checked);
 +    let defaulted = defaulted.as_deref().unwrap_or(&checked);
@@ -79324,7 +79592,7 @@ diff --git a/packages/blitz-dom/src/util.rs b/packages/blitz-dom/src/util.rs
  }
  
  pub trait ToColorColor {
-@@ -254,3 +808,108 @@
+@@ -254,3 +1076,108 @@
          }
      };
  }
