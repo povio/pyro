@@ -13,7 +13,7 @@
   const dispatch = (target, event) => apply(EventTarget.prototype.dispatchEvent, target, [event]);
   const abByteLength = get(ArrayBuffer.prototype, 'byteLength').get;
   const KEY_SYSTEM = 'org.w3.clearkey';
-  const INIT_DATA_TYPES = ['keyids', 'cenc'];
+  const INIT_DATA_TYPES = ['keyids', 'cenc', 'webm'];
   const SCHEMES = ['cenc', 'cbcs', 'cbcs-1-9'];
   const MAX_INIT_DATA = 65536, MAX_LICENSE = 65536, MAX_KEY_ID = 512;
   // The Common SystemID: the only pssh box Clear Key reads key IDs from.

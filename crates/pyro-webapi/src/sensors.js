@@ -269,6 +269,18 @@
     get z() { return xyz(need(this, 'z'), 2); }
   }
 
+  class Magnetometer extends Sensor {
+    constructor(init = {}) {
+      const s = setup(null, 'magnetometer', 'xyz', ['magnetometer'], init);
+      constructing = true;
+      super();
+      make(this, 'magnetometer', 'xyz', s.features, ['magnetometer'], s.opts);
+    }
+    get x() { return xyz(need(this, 'x'), 0); }
+    get y() { return xyz(need(this, 'y'), 1); }
+    get z() { return xyz(need(this, 'z'), 2); }
+  }
+
   class AmbientLightSensor extends Sensor {
     constructor(init = {}) {
       const s = setup(null, 'ambient-light', 'single', ['ambient-light-sensor'], init);
@@ -371,6 +383,7 @@
   finish(LinearAccelerationSensor, 'LinearAccelerationSensor');
   finish(GravitySensor, 'GravitySensor');
   finish(Gyroscope, 'Gyroscope');
+  finish(Magnetometer, 'Magnetometer');
   finish(AmbientLightSensor, 'AmbientLightSensor');
   finish(OrientationSensor, 'OrientationSensor');
   finish(AbsoluteOrientationSensor, 'AbsoluteOrientationSensor');
@@ -378,6 +391,6 @@
 
   return {
     Sensor, SensorErrorEvent, Accelerometer, LinearAccelerationSensor, GravitySensor, Gyroscope,
-    AmbientLightSensor, OrientationSensor, AbsoluteOrientationSensor, RelativeOrientationSensor,
+    Magnetometer, AmbientLightSensor, OrientationSensor, AbsoluteOrientationSensor, RelativeOrientationSensor,
   };
 });

@@ -775,6 +775,7 @@ where
         "LinearAccelerationSensor",
         "GravitySensor",
         "Gyroscope",
+        "Magnetometer",
         "AmbientLightSensor",
         "OrientationSensor",
         "AbsoluteOrientationSensor",
