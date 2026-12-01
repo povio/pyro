@@ -1958,6 +1958,7 @@
     if (sp.kind === 'input-ray') {
       const src = sp.ctrl;
       if (!src || !src.connected || !src.pointerOrigin) return null;
+      if (src.targetRayMode === 'tracked-pointer' && !src.gripOrigin) return null;
       return src.pointerOrigin;
     }
     if (sp.kind === 'input-grip') {
@@ -2013,10 +2014,10 @@
     const ss = sessions.get(f.session);
     const world = ss.device && ss.device.world;
     if (!world || !world.hitTestRegions) return [];
-    const allowed = entityTypes && entityTypes.length ? new SetC(entityTypes) : null;
+    const allowed = new SetC(entityTypes && entityTypes.length ? entityTypes : ['plane']);
     const hits = [];
     for (const reg of world.hitTestRegions) {
-      if (allowed && reg.type && !allowed.has(reg.type)) continue;
+      if (reg.type && !allowed.has(reg.type)) continue;
       for (const face of reg.faces || []) {
         const vs = face.vertices;
         if (!vs || vs.length < 3) continue;
@@ -2034,18 +2035,31 @@
     for (const h of hits) {
       if (!dedup.length || MathC.abs(h.t - dedup[dedup.length - 1].t) > 1e-4) dedup.push(h);
     }
+    const rLen = MathC.hypot(rayDir[0], rayDir[1], rayDir[2]) || 1;
+    const toRayOrigin = [-rayDir[0] / rLen, -rayDir[1] / rLen, -rayDir[2] / rLen];
     return dedup.map((h) => {
-      // Y-up aligned to triangle face normal
-      const ny = h.normal;
-      let x;
-      if (MathC.abs(ny[1]) > 0.99) {
-        x = [1, 0, 0];
-      } else {
-        const rx = ny[2], ry = 0, rz = -ny[0]; // cross([0,1,0], ny)
-        const rl = MathC.hypot(rx, ry, rz) || 1;
-        x = [rx/rl, ry/rl, rz/rl];
+      // Y axis is surface normal facing towards ray origin
+      let ny = h.normal.slice();
+      if (ny[0] * rayDir[0] + ny[1] * rayDir[1] + ny[2] * rayDir[2] > 0) {
+        ny = [-ny[0], -ny[1], -ny[2]];
       }
-      const z = [x[1]*ny[2]-x[2]*ny[1], x[2]*ny[0]-x[0]*ny[2], x[0]*ny[1]-x[1]*ny[0]];
+      // Z candidate is towards ray origin; fallback to up [0,1,0], then right [1,0,0] if parallel to Y
+      let zCand = toRayOrigin;
+      if (MathC.abs(ny[0] * zCand[0] + ny[1] * zCand[1] + ny[2] * zCand[2]) > 0.999) {
+        zCand = [0, 1, 0];
+        if (MathC.abs(ny[1]) > 0.999) zCand = [1, 0, 0];
+      }
+      // X = normalize(cross(Y, Z_cand)), Z = normalize(cross(X, Y))
+      const rx = ny[1] * zCand[2] - ny[2] * zCand[1];
+      const ry = ny[2] * zCand[0] - ny[0] * zCand[2];
+      const rz = ny[0] * zCand[1] - ny[1] * zCand[0];
+      const rl = MathC.hypot(rx, ry, rz) || 1;
+      const x = [rx / rl, ry / rl, rz / rl];
+      const zx = x[1] * ny[2] - x[2] * ny[1];
+      const zy = x[2] * ny[0] - x[0] * ny[2];
+      const zz = x[0] * ny[1] - x[1] * ny[0];
+      const zl = MathC.hypot(zx, zy, zz) || 1;
+      const z = [zx / zl, zy / zl, zz / zl];
       const m = new Float32ArrayC([
         x[0], x[1], x[2], 0,
         ny[0], ny[1], ny[2], 0,
