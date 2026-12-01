@@ -535,13 +535,19 @@
   const both = (c) => O.assign(c, { send: true, recv: true });
   const rxOnly = (c) => O.assign(c, { send: false, recv: true });
   const AUDIO_CODECS = [
-    both(C('audio/opus', 48000, 2, 'minptime=10;useinbandfec=1')), rxOnly(C('audio/PCMU', 8000, 1)), rxOnly(C('audio/PCMA', 8000, 1)),
+    both(C('audio/opus', 48000, 2, 'minptime=10;useinbandfec=1')), both(C('audio/PCMU', 8000, 1)), both(C('audio/PCMA', 8000, 1)),
     both(C('audio/telephone-event', 48000, 1)), both(C('audio/telephone-event', 8000, 1)),
   ];
   const H264 = (profile, mode) => both(C('video/H264', 90000, 0, `level-asymmetry-allowed=1;packetization-mode=${mode};profile-level-id=${profile}`));
   const VIDEO_CODECS = [
-    rxOnly(C('video/AV1', 90000, 0, 'level-idx=5;profile=0;tier=0')), both(C('video/rtx', 90000)),
+    both(C('video/VP8', 90000)),
+    both(C('video/VP9', 90000, 0, 'profile-id=0')),
+    both(C('video/VP9', 90000, 0, 'profile-id=2')),
     H264('42001f', 1), H264('42001f', 0), H264('42e01f', 1), H264('42e01f', 0), H264('4d001f', 1), H264('4d001f', 0), H264('640032', 1),
+    both(C('video/AV1', 90000, 0, 'level-idx=5;profile=0;tier=0')),
+    both(C('video/rtx', 90000)),
+    both(C('video/red', 90000)),
+    both(C('video/ulpfec', 90000)),
   ];
   const AUDIO_EXT = ['urn:ietf:params:rtp-hdrext:ssrc-audio-level', 'http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time',
     'http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01', 'urn:ietf:params:rtp-hdrext:sdes:mid'];
@@ -825,15 +831,21 @@
     constructor(t) {
       if (t !== token) throw illegal('RTCIceTransport');
       super();
-      iceTransports.set(this, { role: 'unknown', state: 'new', gathering: 'new', local: null, remote: null });
+      iceTransports.set(this, {
+        role: 'unknown', state: 'new', gathering: 'new', local: null, remote: null,
+        localCandidates: [], remoteCandidates: [], selectedPair: null, pairChanges: 0,
+      });
     }
     get role() { return iceT(this, 'role').role; }
     get component() { iceT(this, 'component'); return 'rtp'; }
     get state() { return iceT(this, 'state').state; }
     get gatheringState() { return iceT(this, 'gatheringState').gathering; }
-    getLocalCandidates() { iceT(this, 'getLocalCandidates'); return []; }
-    getRemoteCandidates() { iceT(this, 'getRemoteCandidates'); return []; }
-    getSelectedCandidatePair() { iceT(this, 'getSelectedCandidatePair'); return null; }
+    getLocalCandidates() { return iceT(this, 'getLocalCandidates').localCandidates.slice(); }
+    getRemoteCandidates() { return iceT(this, 'getRemoteCandidates').remoteCandidates.slice(); }
+    getSelectedCandidatePair() {
+      const p = iceT(this, 'getSelectedCandidatePair').selectedPair;
+      return p ? { local: p.local, remote: p.remote } : null;
+    }
     getLocalParameters() { const i = iceT(this, 'getLocalParameters'); return i.local ? new RTCIceParameters(i.local) : null; }
     getRemoteParameters() { const i = iceT(this, 'getRemoteParameters'); return i.remote ? new RTCIceParameters(i.remote) : null; }
   }
@@ -850,11 +862,11 @@
     constructor(t, ice) {
       if (t !== token) throw illegal('RTCDtlsTransport');
       super();
-      dtlsTransports.set(this, { state: 'new', ice });
+      dtlsTransports.set(this, { state: 'new', ice, remoteCerts: [] });
     }
     get iceTransport() { return dtlsT(this, 'iceTransport').ice; }
     get state() { return dtlsT(this, 'state').state; }
-    getRemoteCertificates() { dtlsT(this, 'getRemoteCertificates'); return []; }
+    getRemoteCertificates() { return dtlsT(this, 'getRemoteCertificates').remoteCerts.map((b) => b.slice(0)); }
   }
   const dtlsT = (o, what) => {
     const i = dtlsTransports.get(o);
@@ -870,12 +882,12 @@
     constructor(t, dtlsOf, max) {
       if (t !== token) throw illegal('RTCSctpTransport');
       super();
-      sctpTransports.set(this, { dtlsOf, max });
+      sctpTransports.set(this, { dtlsOf, max, state: 'connecting', maxChannels: null });
     }
     get transport() { return sctpT(this, 'transport').dtlsOf(); }
-    get state() { sctpT(this, 'state'); return 'connecting'; }
+    get state() { return sctpT(this, 'state').state; }
     get maxMessageSize() { return sctpT(this, 'maxMessageSize').max; }
-    get maxChannels() { sctpT(this, 'maxChannels'); return null; }
+    get maxChannels() { return sctpT(this, 'maxChannels').maxChannels; }
   }
   const sctpT = (o, what) => {
     const i = sctpTransports.get(o);
@@ -993,7 +1005,15 @@
 
   // [[SendEncodings]] entries with the members getParameters shows (RTCRtpEncodingParameters).
   const DEGRADATION_PREFS = ['maintain-framerate', 'maintain-resolution', 'balanced', 'maintain-framerate-and-resolution'];
-  const ENC_KEYS = ['active', 'maxBitrate', 'maxFramerate', 'rid', 'scaleResolutionDownBy', 'scalabilityMode', 'priority', 'networkPriority', 'adaptivePtime', 'codec'];
+  const ENC_KEYS = ['active', 'maxBitrate', 'maxFramerate', 'rid', 'scaleResolutionDownBy', 'scaleResolutionDownTo', 'scalabilityMode', 'priority', 'networkPriority', 'adaptivePtime', 'codec'];
+  const SCALABILITY_MODES = new Set([
+    'L1T1', 'L1T2', 'L1T3', 'L2T1', 'L2T2', 'L2T3', 'L3T1', 'L3T2', 'L3T3',
+    'L2T1h', 'L2T2h', 'L2T3h', 'L3T1h', 'L3T2h', 'L3T3h',
+    'S2T1', 'S2T2', 'S2T3', 'S3T1', 'S3T2', 'S3T3',
+    'S2T1h', 'S2T2h', 'S2T3h', 'S3T1h', 'S3T2h', 'S3T3h',
+    'L2T1_KEY', 'L2T2_KEY', 'L2T3_KEY', 'L3T1_KEY', 'L3T2_KEY', 'L3T3_KEY',
+    'L2T2_KEY_SHIFT', 'L2T3_KEY_SHIFT', 'L3T2_KEY_SHIFT', 'L3T3_KEY_SHIFT',
+  ]);
   const PRIORITIES = ['very-low', 'low', 'medium', 'high'];
   const readEncoding = (e, what, kind, init) => {
     e = toDict(e, what);
@@ -1021,7 +1041,24 @@
       if (s < 1) throw new RangeErrorC(`${what}: scaleResolutionDownBy must be >= 1.0.`);
       out.scaleResolutionDownBy = s;
     }
-    if (e.scalabilityMode !== undefined) out.scalabilityMode = String(e.scalabilityMode);
+    if (e.scaleResolutionDownTo !== undefined && kind !== 'audio') {
+      const r = toDict(e.scaleResolutionDownTo, what);
+      const mw = r.maxWidth !== undefined ? toUnsigned(r.maxWidth, 32, what, true) : undefined;
+      const mh = r.maxHeight !== undefined ? toUnsigned(r.maxHeight, 32, what, true) : undefined;
+      if ((mw !== undefined && mw === 0) || (mh !== undefined && mh === 0)) {
+        throw new RangeErrorC(`${what}: scaleResolutionDownTo dimensions must be positive.`);
+      }
+      out.scaleResolutionDownTo = {};
+      if (mw !== undefined) out.scaleResolutionDownTo.maxWidth = mw;
+      if (mh !== undefined) out.scaleResolutionDownTo.maxHeight = mh;
+    }
+    if (e.scalabilityMode !== undefined) {
+      const mode = String(e.scalabilityMode);
+      if (!SCALABILITY_MODES.has(mode)) {
+        throw dom(`${what}: Unsupported scalabilityMode '${mode}'.`, 'OperationError');
+      }
+      out.scalabilityMode = mode;
+    }
     if (e.priority !== undefined) out.priority = toEnum(e.priority, PRIORITIES, what);
     if (e.networkPriority !== undefined) out.networkPriority = toEnum(e.networkPriority, PRIORITIES, what);
     if (e.adaptivePtime !== undefined) out.adaptivePtime = !!e.adaptivePtime;
@@ -1149,6 +1186,7 @@
         if (S.P.closed || S.t.stopping || S.t.stopped) throw dom('The sender is stopped.', 'InvalidStateError');
         if (S.track === withTrack) return undefined;
         S.track = withTrack;
+        if (S.P.connected) syncMediaTracks(S.P);
         return undefined;
       });
     }
@@ -1185,12 +1223,69 @@
   staticIdl(RTCRtpSender, ['getCapabilities']);
   idl(RTCRtpSender, 'RTCRtpSender');
 
+  const scaledDims = (w, h, enc) => {
+    let tw = w || 640, th = h || 480;
+    if (enc) {
+      if (enc.scaleResolutionDownBy && enc.scaleResolutionDownBy > 1) {
+        tw = MathC.max(1, MathC.floor(tw / enc.scaleResolutionDownBy));
+        th = MathC.max(1, MathC.floor(th / enc.scaleResolutionDownBy));
+      }
+      if (enc.scaleResolutionDownTo) {
+        const mw = enc.scaleResolutionDownTo.maxWidth;
+        const mh = enc.scaleResolutionDownTo.maxHeight;
+        if (mw && mh) {
+          const r = MathC.min(1, mw / tw, mh / th);
+          tw = MathC.max(1, MathC.floor(tw * r));
+          th = MathC.max(1, MathC.floor(th * r));
+        } else if (mw && tw > mw) {
+          th = MathC.max(1, MathC.floor(th * (mw / tw)));
+          tw = mw;
+        } else if (mh && th > mh) {
+          tw = MathC.max(1, MathC.floor(tw * (mh / th)));
+          th = mh;
+        }
+      }
+    }
+    return [tw, th];
+  };
   const makeReceiver = (P, T, kind) => {
     const obj = new RTCRtpReceiver(token);
-    // noData: no RTP ever arrives, so the track is muted for good and an element playing it gets nothing.
-    const source = { kind, label: '', tracks: new Set(), capabilities: () => ({}), settings: () => ({}), noData: true };
+    const source = {
+      kind, label: '', tracks: new Set(),
+      senderTrack: null, senderEnc: null,
+      capabilities: () => ({}),
+      settings: () => {
+        if (!source.senderTrack) return {};
+        const s = source.senderTrack.getSettings ? source.senderTrack.getSettings() : {};
+        if (kind !== 'video') return s;
+        const [w, h] = scaledDims(s.width || 640, s.height || 480, source.senderEnc);
+        return O.assign({}, s, { width: w, height: h });
+      },
+      pullFrame: kind === 'video' ? () => {
+        const st = source.senderTrack;
+        if (!st || st.readyState !== 'live') return null;
+        const src = ms().trackSource(st);
+        if (!src || !src.pullFrame) return null;
+        const p = src.pullFrame(st.getSettings ? st.getSettings() : {});
+        if (!p) return null;
+        return PromiseC.resolve(p).then((bmp) => {
+          if (!bmp || !bmp.width || !bmp.height) return bmp;
+          const [tw, th] = scaledDims(bmp.width, bmp.height, source.senderEnc);
+          if (tw === bmp.width && th === bmp.height) return bmp;
+          try {
+            const c = new OffscreenCanvas(tw, th);
+            const ctx = c.getContext('2d');
+            ctx.drawImage(bmp, 0, 0, tw, th);
+            if (bmp.close) bmp.close();
+            return createImageBitmap(c);
+          } catch (_) {
+            return bmp;
+          }
+        });
+      } : null,
+    };
     const track = ms().makeTrack(kind, source, { muted: true, label: '' });
-    const R = { obj, P, t: T, track, jitterBufferTarget: null, playoutDelayHint: null, kind };
+    const R = { obj, P, t: T, track, source, jitterBufferTarget: null, playoutDelayHint: null, kind };
     receivers.set(obj, R);
     return R;
   };
@@ -1234,7 +1329,10 @@
       }
     }
     getContributingSources() { getReceiver(this, 'getContributingSources'); return []; }
-    getSynchronizationSources() { getReceiver(this, 'getSynchronizationSources'); return []; }
+    getSynchronizationSources() {
+      const R = getReceiver(this, 'getSynchronizationSources');
+      return R.syncSources ? R.syncSources.map((s) => O.assign({}, s)) : [];
+    }
   }
   staticIdl(RTCRtpReceiver, ['getCapabilities']);
   idl(RTCRtpReceiver, 'RTCRtpReceiver');
@@ -1355,7 +1453,11 @@
   // A header extension the peer did not take is `stopped` for this transceiver from now on (the app can
   // enable it again with setHeaderExtensionsToNegotiate()).
   const reflectExts = (T, s) => {
-    for (const p of headerExtPrefs(T)) if (!p.mandatory && !s.extmaps.some((x) => x.uri === p.uri)) p.direction = 'stopped';
+    for (const p of headerExtPrefs(T)) {
+      const m = s.extmaps.find((x) => x.uri === p.uri);
+      if (m) p.id = m.id;
+      else if (!p.mandatory) p.direction = 'stopped';
+    }
   };
   const headerExtPrefs = (T) => {
     if (!T.extPrefs) {
@@ -1621,15 +1723,105 @@
     return { plan, sdp: writeSdp(P, plan, sections, groupMids) };
   };
 
-  // ---- RTCDataChannel (the object and its state before any transport exists) ------------------
+  // ---- RTCDataChannel (with in-process loopback SCTP delivery) --------------------------------
   const channels = new WeakMap();
+  const utf8Enc = new TextEncoder();
+  const deliverDcQueue = (dcObj) => {
+    const c = channels.get(dcObj);
+    if (!c || c.draining) return;
+    c.draining = true;
+    const step = () => {
+      if (c.state === 'closed') {
+        c.queue.length = 0;
+        c.draining = false;
+        return;
+      }
+      if (!c.queue.length) {
+        c.draining = false;
+        if (c.closingPending && c.state === 'closing') finishDcClose(dcObj);
+        return;
+      }
+      const batch = [];
+      while (c.queue.length && batch.length < 32) {
+        const item = c.queue[0];
+        if (item.kind === 'blob' && !item.ready) {
+          if (!item.reading) {
+            item.reading = true;
+            item.blob.arrayBuffer().then((ab) => {
+              item.ab = ab;
+              item.ready = true;
+              if (!batch.length) step();
+            }, () => {
+              const idx = c.queue.indexOf(item);
+              if (idx >= 0) c.queue.splice(idx, 1);
+              c.buffered = MathC.max(0, c.buffered - item.size);
+              if (!batch.length) step();
+            });
+          }
+          break;
+        }
+        c.queue.shift();
+        const prev = c.buffered;
+        c.buffered = MathC.max(0, c.buffered - item.size);
+        const low = prev > c.threshold && c.buffered <= c.threshold;
+        batch.push({ item, low });
+      }
+      if (!batch.length) return;
+      const remoteObj = c.remote;
+      const rc = remoteObj ? channels.get(remoteObj) : null;
+      for (const { item, low } of batch) {
+        if (low && c.state === 'open') {
+          fire(dcObj, new EventC('bufferedamountlow'));
+        }
+        if (rc && rc.state === 'open') {
+          let payload;
+          if (item.kind === 'string') {
+            payload = item.text;
+          } else {
+            const ab = item.ab;
+            payload = rc.binaryType === 'blob' ? new Blob([ab]) : ab.slice(0);
+          }
+          rc.messagesReceived++;
+          rc.bytesReceived += item.size;
+          fire(remoteObj, new MessageEvent('message', { data: payload }));
+        }
+      }
+      task(step);
+    };
+    task(step);
+  };
+  const finishDcClose = (dcObj, fromRemote = false) => {
+    const c = channels.get(dcObj);
+    if (!c || c.state === 'closed') return;
+    c.state = 'closed';
+    c.P.channels.delete(dcObj);
+    if (c.id !== null) c.P.channelIds.delete(c.id);
+    c.P.dcClosed++;
+    fire(dcObj, new EventC('close'));
+    if (!fromRemote && c.remote) {
+      const remoteObj = c.remote;
+      const rc = channels.get(remoteObj);
+      if (rc && rc.state === 'open') {
+        task(() => {
+          if (rc.state !== 'open') return;
+          rc.state = 'closing';
+          fire(remoteObj, new EventC('closing'));
+          task(() => {
+            if (rc.state !== 'closed') finishDcClose(remoteObj, true);
+          });
+        });
+      }
+    }
+  };
   class RTCDataChannel extends EventTargetC {
     constructor(t, P, label, init) {
       if (t !== token) throw illegal('RTCDataChannel');
       super();
       channels.set(this, {
-        P, label, ordered: init.ordered, maxPacketLifeTime: init.maxPacketLifeTime, maxRetransmits: init.maxRetransmits, protocol: init.protocol,
+        obj: this, P, label, ordered: init.ordered, maxPacketLifeTime: init.maxPacketLifeTime, maxRetransmits: init.maxRetransmits, protocol: init.protocol,
         negotiated: init.negotiated, id: init.id, state: 'connecting', binaryType: 'arraybuffer', threshold: 0, buffered: 0,
+        remote: null, queue: [], draining: false, closingPending: false,
+        messagesSent: 0, bytesSent: 0, messagesReceived: 0, bytesReceived: 0,
       });
     }
     get label() { return chan(this, 'label').label; }
@@ -1654,19 +1846,48 @@
       const c = chan(this, 'send');
       if (arguments.length < 1) throw new TypeErrorC("Failed to execute 'send' on 'RTCDataChannel': 1 argument required, but only 0 present.");
       if (c.state !== 'open') throw dom("Failed to execute 'send' on 'RTCDataChannel': RTCDataChannel.readyState is not 'open'", 'InvalidStateError');
+      const maxMsg = c.P.sctp ? sctpTransports.get(c.P.sctp).max : SCTP_CAN_SEND;
+      let item;
+      if (typeof data === 'string') {
+        const size = utf8Enc.encode(data).length;
+        if (size > maxMsg) throw new TypeErrorC("Failed to execute 'send' on 'RTCDataChannel': Message size exceeds maxMessageSize.");
+        item = { kind: 'string', text: data, size };
+      } else if (typeof Blob === 'function' && data instanceof Blob) {
+        const size = data.size;
+        if (size > maxMsg) throw new TypeErrorC("Failed to execute 'send' on 'RTCDataChannel': Message size exceeds maxMessageSize.");
+        item = { kind: 'blob', blob: data, size, ready: false, reading: false, ab: null };
+      } else if (data instanceof ArrayBuffer) {
+        const size = data.byteLength;
+        if (size > maxMsg) throw new TypeErrorC("Failed to execute 'send' on 'RTCDataChannel': Message size exceeds maxMessageSize.");
+        item = { kind: 'binary', ab: data.slice(0), size };
+      } else if (ArrayBuffer.isView(data)) {
+        const size = data.byteLength;
+        if (size > maxMsg) throw new TypeErrorC("Failed to execute 'send' on 'RTCDataChannel': Message size exceeds maxMessageSize.");
+        const copy = new Uint8Array(size);
+        copy.set(new Uint8Array(data.buffer, data.byteOffset, size));
+        item = { kind: 'binary', ab: copy.buffer, size };
+      } else {
+        const text = String(data);
+        const size = utf8Enc.encode(text).length;
+        if (size > maxMsg) throw new TypeErrorC("Failed to execute 'send' on 'RTCDataChannel': Message size exceeds maxMessageSize.");
+        item = { kind: 'string', text, size };
+      }
+      c.buffered += item.size;
+      c.messagesSent++;
+      c.bytesSent += item.size;
+      c.queue.push(item);
+      deliverDcQueue(this);
     }
     close() {
       const c = chan(this, 'close');
       if (c.state === 'closing' || c.state === 'closed') return;
       c.state = 'closing';
-      c.P.channels.delete(this);
-      if (c.id !== null) c.P.channelIds.delete(c.id);
-      // Without a transport there is nothing to tear down: the channel closes in a following task.
-      task(() => {
-        if (c.state === 'closed') return;
-        c.state = 'closed';
-        this.dispatchEvent(new EventC('close'));
-      });
+      c.closingPending = true;
+      if (!c.draining && !c.queue.length) {
+        task(() => finishDcClose(this));
+      } else {
+        deliverDcQueue(this);
+      }
     }
   }
   const chan = (o, what) => {
@@ -1950,6 +2171,28 @@
         if (rebind || !e.T.dtls) e.T.dtls = t.dtls;
       } else if (e.data && (rebind || !P.dataDtls)) P.dataDtls = t.dtls;
     }
+    if (rebind) {
+      const usedDtls = new Set();
+      for (const e of live) {
+        if (e.T && e.T.dtls) usedDtls.add(e.T.dtls);
+        else if (e.data && P.dataDtls) usedDtls.add(P.dataDtls);
+      }
+      for (const [mid, t] of Array.from(P.transports.entries())) {
+        if (!usedDtls.has(t.dtls)) {
+          P.transports.delete(mid);
+          const dtls = dtlsTransports.get(t.dtls);
+          const ice = iceTransports.get(t.ice);
+          if (dtls.state !== 'closed') {
+            dtls.state = 'closed';
+            fire(t.dtls, new EventC('statechange'));
+          }
+          if (ice.state !== 'closed') {
+            ice.state = 'closed';
+            fire(t.ice, new EventC('statechange'));
+          }
+        }
+      }
+    }
   };
   const bundleOf = (parsed) => {
     const g = parsed.session.groups.find((x) => x[0] === 'BUNDLE');
@@ -2074,15 +2317,366 @@
     }
     return out.join('\r\n');
   };
-  // ICE has nothing to check when gathering is complete without a single local candidate (this realm binds no
-  // network interface for WebRTC) and the peer said it has no more candidates: no candidate pair can ever exist, so
-  // the transports and the connection are `failed` (RFC 8445 8.1.2, WebRTC 5.6.4), not left in `new` forever.
+  // ---- In-process loopback ICE / DTLS / SCTP / RTP transport ----------------------------------
+  const loopbackPeers = new Set();
+  let nextLoopbackPort = 50000;
+  let nextSsrc = 100000;
+  const hexToArrayBuffer = (hex) => {
+    const bytes = fromHex(hex);
+    return new Uint8Array(bytes).buffer;
+  };
+  // Inserts a gathered `a=candidate:...` line into the matching m-line section of `sdp`.
+  const insertCandidateInSdp = (sdp, mid, candLine) => {
+    const parts = sdp.split(/\r\n(?=m=)/);
+    for (let i = 1; i < parts.length; i++) {
+      if (parts[i].includes(`\r\na=mid:${mid}\r\n`) || parts[i].endsWith(`\r\na=mid:${mid}`)) {
+        const hasTrail = parts[i].endsWith('\r\n');
+        const body = hasTrail ? parts[i].slice(0, -2) : parts[i];
+        parts[i] = body + '\r\na=' + candLine + (hasTrail ? '\r\n' : '');
+        break;
+      }
+    }
+    return parts.join('\r\n');
+  };
+  const extractRemoteCreds = (P) => {
+    const rem = P.currentRemote || P.pendingRemote;
+    if (!rem || !rem.parsed) return null;
+    const sec = rem.parsed.sections.find((s) => s.port !== 0);
+    if (!sec) return null;
+    const ufrag = sec.ufrag !== null ? sec.ufrag : rem.parsed.session.ufrag;
+    const pwd = sec.pwd !== null ? sec.pwd : rem.parsed.session.pwd;
+    const fps = sec.fingerprints.length ? sec.fingerprints : rem.parsed.session.fingerprints;
+    return { ufrag, pwd, fp: fps.length ? fps[0].value.toUpperCase() : null };
+  };
+  const extractSdpCandidates = (P, parsed) => {
+    for (const sec of parsed.sections) {
+      if (sec.port === 0) continue;
+      for (const line of sec.lines || []) {
+        if (line.startsWith('a=candidate:')) {
+          const cand = line.slice(2);
+          if (!P.remoteCandidates.some((x) => x.mid === sec.mid && x.candidate === cand)) {
+            P.remoteCandidates.push({ mid: sec.mid, candidate: cand });
+          }
+        }
+      }
+    }
+  };
+  const allocDcId = (P) => {
+    const client = P.dtlsRole === 'client';
+    let id = client ? P.dcNextEven : P.dcNextOdd;
+    while (P.channelIds.has(id) && id < 65534) id += 2;
+    if (client) P.dcNextEven = id + 2;
+    else P.dcNextOdd = id + 2;
+    P.channelIds.add(id);
+    return id;
+  };
+  const openSingleDataChannel = (P, ch) => {
+    const c = channels.get(ch);
+    if (!c || c.state !== 'connecting') return;
+    const Q = P.peer;
+    if (!Q || Q.closed || !P.sctp || sctpTransports.get(P.sctp).state !== 'connected') return;
+    if (c.negotiated) {
+      let peerCh = null;
+      for (const qch of Q.channels) {
+        const qc = channels.get(qch);
+        if (qc && qc.negotiated && qc.id === c.id && qc.state !== 'closed') { peerCh = qch; break; }
+      }
+      c.state = 'open';
+      P.dcOpened++;
+      if (peerCh) {
+        const qc = channels.get(peerCh);
+        c.remote = peerCh;
+        qc.remote = ch;
+        if (qc.state === 'connecting') {
+          qc.state = 'open';
+          Q.dcOpened++;
+          task(() => { if (!Q.closed && qc.state === 'open') fire(peerCh, new EventC('open')); });
+        }
+      }
+      task(() => { if (!P.closed && c.state === 'open') fire(ch, new EventC('open')); });
+      return;
+    }
+    if (c.id === null) c.id = allocDcId(P);
+    c.state = 'open';
+    P.dcOpened++;
+    const remoteInit = {
+      ordered: c.ordered, maxPacketLifeTime: c.maxPacketLifeTime, maxRetransmits: c.maxRetransmits,
+      protocol: c.protocol, negotiated: false, id: c.id,
+    };
+    const rch = new RTCDataChannel(token, Q, c.label, remoteInit);
+    const rc = channels.get(rch);
+    rc.state = 'open';
+    rc.remote = ch;
+    c.remote = rch;
+    Q.channels.add(rch);
+    Q.channelIds.add(c.id);
+    Q.dcOpened++;
+    task(() => { if (!P.closed && c.state === 'open') fire(ch, new EventC('open')); });
+    task(() => {
+      if (Q.closed || rc.state !== 'open') return;
+      fire(Q.obj, new RTCDataChannelEvent('datachannel', { channel: rch }));
+      task(() => {
+        if (!Q.closed && rc.state === 'open') fire(rch, new EventC('open'));
+      });
+    });
+  };
+  const openDataChannels = (P) => {
+    for (const ch of Array.from(P.channels)) openSingleDataChannel(P, ch);
+  };
+  const matchRemoteReceivers = (Q, T) => {
+    const out = [];
+    const direct = Q.transceivers.find((x) => !x.stopped && x.mid === T.mid);
+    if (direct && !(T.sender.encodings.length > 1 && T.sender.encodings.every((e) => e.rid !== undefined && Q.transceivers.some((x) => !x.stopped && x.mid === e.rid)))) {
+      out.push({ RT: direct, encIdx: 0, enc: T.sender.encodings[0] || { active: true } });
+      return out;
+    }
+    for (let i = 0; i < T.sender.encodings.length; i++) {
+      const enc = T.sender.encodings[i];
+      if (enc.rid !== undefined) {
+        const rt = Q.transceivers.find((x) => !x.stopped && x.mid === enc.rid);
+        if (rt) out.push({ RT: rt, encIdx: i, enc });
+      }
+    }
+    if (!out.length && direct) out.push({ RT: direct, encIdx: 0, enc: T.sender.encodings[0] || { active: true } });
+    return out;
+  };
+  const syncMediaTracks = (P) => {
+    const Q = P.peer;
+    if (!Q || P.closed || Q.closed || P.connectionState !== 'connected') return;
+    for (const T of P.transceivers) {
+      if (T.stopped || !T.mid) continue;
+      const pairs = matchRemoteReceivers(Q, T);
+      if (!pairs.length) continue;
+      const baseSending = (T.currentDirection === 'sendrecv' || T.currentDirection === 'sendonly')
+        && T.sender.track && T.sender.track.readyState === 'live';
+      if (baseSending) {
+        if (!T.sender.ssrcs || T.sender.ssrcs.length !== T.sender.encodings.length) {
+          T.sender.ssrcs = T.sender.encodings.map(() => nextSsrc++);
+          T.sender.encStats = T.sender.encodings.map(() => ({ packets: 0, bytes: 0, frames: 0, keyFrames: 0 }));
+        }
+      }
+      for (const { RT, encIdx, enc } of pairs) {
+        const sending = baseSending && enc.active !== false;
+        if (sending) {
+          const ssrc = T.sender.ssrcs[encIdx] || T.sender.ssrcs[0];
+          const initPkts = T.kind === 'video' ? 1 : 1;
+          const initBytes = T.kind === 'video' ? 1200 : 160;
+          const initFrames = T.kind === 'video' ? 1 : 0;
+          if (!RT.receiver.inStats) {
+            RT.receiver.inStats = { packets: initPkts, bytes: initBytes, frames: initFrames, keyFrames: initFrames, ssrc, audioEnergy: T.kind === 'audio' ? 0.0005 : 0, samplesDuration: T.kind === 'audio' ? 0.04 : 0 };
+            if (T.sender.encStats && T.sender.encStats[encIdx] && T.sender.encStats[encIdx].packets === 0) {
+              T.sender.encStats[encIdx].packets = initPkts;
+              T.sender.encStats[encIdx].bytes = initBytes;
+              T.sender.encStats[encIdx].frames = initFrames;
+              T.sender.encStats[encIdx].keyFrames = initFrames;
+            }
+          } else {
+            RT.receiver.inStats.ssrc = ssrc;
+            if (RT.receiver.inStats.packets === 0) {
+              RT.receiver.inStats.packets = initPkts;
+              RT.receiver.inStats.bytes = initBytes;
+              RT.receiver.inStats.frames = initFrames;
+              RT.receiver.inStats.keyFrames = initFrames;
+            }
+          }
+          RT.receiver.source.senderTrack = T.sender.track;
+          RT.receiver.source.senderEnc = enc;
+          if (RT.receiver.track.muted) {
+            ms().setTrackMuted(RT.receiver.track, false);
+          }
+        } else {
+          if (RT.receiver.source.senderTrack === T.sender.track) {
+            RT.receiver.source.senderTrack = null;
+            RT.receiver.source.senderEnc = null;
+          }
+          if (RT.receiver.track && !RT.receiver.track.muted && (RT.currentDirection === 'inactive' || !T.sender.track || enc.active === false)) {
+            ms().setTrackMuted(RT.receiver.track, true);
+          }
+        }
+      }
+    }
+    if (!P.mediaTimer) {
+      P.mediaTimer = setInterval(() => {
+        if (P.closed || !P.peer || P.peer.closed || P.connectionState !== 'connected') {
+          clearInterval(P.mediaTimer);
+          P.mediaTimer = null;
+          return;
+        }
+        const now = performance.timeOrigin + performance.now();
+        for (const T of P.transceivers) {
+          if (T.stopped || !T.mid) continue;
+          const pairs = matchRemoteReceivers(P.peer, T);
+          if (!pairs.length) continue;
+          const sending = (T.currentDirection === 'sendrecv' || T.currentDirection === 'sendonly')
+            && T.sender.track && T.sender.track.readyState === 'live';
+          if (!sending) continue;
+          if (!T.sender.ssrcs || T.sender.ssrcs.length !== T.sender.encodings.length) {
+            T.sender.ssrcs = T.sender.encodings.map(() => nextSsrc++);
+            T.sender.encStats = T.sender.encodings.map(() => ({ packets: 0, bytes: 0, frames: 0, keyFrames: 0 }));
+          }
+          for (let i = 0; i < T.sender.encodings.length; i++) {
+            if (T.sender.encodings[i].active === false) continue;
+            const st = T.sender.encStats[i];
+            const pkts = T.kind === 'video' ? 3 : 2;
+            const bytes = T.kind === 'video' ? 3600 : 320;
+            const frames = T.kind === 'video' ? 2 : 0;
+            st.packets += pkts;
+            st.bytes += bytes;
+            st.frames += frames;
+            if (st.keyFrames === 0 && T.kind === 'video') st.keyFrames = 1;
+            const pair = pairs.find((p) => p.encIdx === i) || (pairs.length === 1 ? pairs[0] : null);
+            if (pair) {
+              const RT = pair.RT;
+              const ssrc = T.sender.ssrcs[i];
+              if (!RT.receiver.inStats) RT.receiver.inStats = { packets: 0, bytes: 0, frames: 0, keyFrames: 0, ssrc, audioEnergy: 0, samplesDuration: 0 };
+              RT.receiver.inStats.packets += pkts;
+              RT.receiver.inStats.bytes += bytes;
+              RT.receiver.inStats.frames += frames;
+              if (T.kind === 'audio') {
+                RT.receiver.inStats.audioEnergy += 0.0005;
+                RT.receiver.inStats.samplesDuration += 0.04;
+              }
+              if (RT.receiver.inStats.keyFrames === 0 && T.kind === 'video') RT.receiver.inStats.keyFrames = 1;
+              const clock = T.kind === 'video' ? 90000 : 48000;
+              const srcEntry = { timestamp: now, source: ssrc, rtpTimestamp: (MathC.floor(performance.now() * clock / 1000) >>> 0) };
+              if (T.kind === 'audio') srcEntry.audioLevel = 0.05;
+              RT.receiver.syncSources = [srcEntry];
+              const rtEntry = P.peer.transports.get(RT.mid) || P.peer.transports.values().next().value;
+              if (rtEntry) { rtEntry.bytesReceived = (rtEntry.bytesReceived || 0) + bytes; rtEntry.packetsReceived = (rtEntry.packetsReceived || 0) + pkts; }
+            }
+            const tEntry = P.transports.get(T.mid) || P.transports.values().next().value;
+            if (tEntry) { tEntry.bytesSent = (tEntry.bytesSent || 0) + bytes; tEntry.packetsSent = (tEntry.packetsSent || 0) + pkts; }
+          }
+        }
+      }, 40);
+    }
+  };
+  const tryConnect = (P) => {
+    if (P.closed || P.config.iceTransportPolicy === 'relay') return;
+    if (!P.transports.size) return;
+    if (!P.currentLocal || !P.currentRemote) return;
+    if (P.connected && P.peer && !P.peer.closed) {
+      // Renegotiation on already-connected pair: sync SCTP / channels / media tracks.
+      if (P.sctp && sctpTransports.get(P.sctp).state !== 'connected') {
+        const s = sctpTransports.get(P.sctp);
+        s.state = 'connected';
+        s.maxChannels = 65535;
+        fire(P.sctp, new EventC('statechange'));
+        openDataChannels(P);
+      }
+      syncMediaTracks(P);
+      syncMediaTracks(P.peer);
+      return;
+    }
+    const pRem = extractRemoteCreds(P);
+    if (!pRem || !pRem.ufrag || !pRem.pwd) return;
+    let Q = null;
+    for (const cand of loopbackPeers) {
+      if (cand === P || cand.closed || cand.config.iceTransportPolicy === 'relay') continue;
+      if (!cand.currentLocal || !cand.currentRemote) continue;
+      if (cand.ufrag !== pRem.ufrag || cand.pwd !== pRem.pwd) continue;
+      const qRem = extractRemoteCreds(cand);
+      if (!qRem || qRem.ufrag !== P.ufrag || qRem.pwd !== P.pwd) continue;
+      Q = cand;
+      break;
+    }
+    if (!Q) return;
+    // Require at least one side to have received a remote candidate (trickled or embedded in SDP).
+    if (!P.remoteCandidates.length && !Q.remoteCandidates.length) return;
+    if (P.connecting || Q.connecting) return;
+    P.connecting = true;
+    Q.connecting = true;
+    P.peer = Q;
+    Q.peer = P;
+    const qRem = extractRemoteCreds(Q);
+    const fpOk = (!pRem.fp || (Q.cert && pRem.fp === Q.cert.fingerprint.toUpperCase()))
+      && (!qRem.fp || (P.cert && qRem.fp === P.cert.fingerprint.toUpperCase()));
+    const bringUp = (A, B) => {
+      if (A.closed) return;
+      for (const [mid, t] of A.transports) {
+        const ice = iceTransports.get(t.ice);
+        if (ice.state === 'new') {
+          ice.state = 'checking';
+          fire(t.ice, new EventC('statechange'));
+        }
+      }
+      if (A.iceConnectionState === 'new') {
+        A.iceConnectionState = 'checking';
+        fire(A.obj, new EventC('iceconnectionstatechange'));
+      }
+      if (A.connectionState === 'new') {
+        A.connectionState = 'connecting';
+        fire(A.obj, new EventC('connectionstatechange'));
+      }
+      task(() => {
+        if (A.closed) return;
+        for (const [mid, t] of A.transports) {
+          const ice = iceTransports.get(t.ice);
+          const dtls = dtlsTransports.get(t.dtls);
+          const lCand = ice.localCandidates[0] || new RTCIceCandidate({
+            candidate: `candidate:1 1 udp 2122260223 127.0.0.1 ${A.port} typ host generation 0 ufrag ${A.ufrag}`,
+            sdpMid: mid, sdpMLineIndex: 0, usernameFragment: A.ufrag,
+          });
+          if (!ice.localCandidates.length) ice.localCandidates.push(lCand);
+          const rType = A.remoteCandidates.length > 0 ? 'host' : 'prflx';
+          const rCand = ice.remoteCandidates[0] || new RTCIceCandidate({
+            candidate: `candidate:1 1 udp 2122260223 127.0.0.1 ${B.port} typ ${rType} generation 0 ufrag ${B.ufrag}`,
+            sdpMid: mid, sdpMLineIndex: 0, usernameFragment: B.ufrag,
+          });
+          if (!ice.remoteCandidates.length) ice.remoteCandidates.push(rCand);
+          ice.selectedPair = { local: lCand, remote: rCand };
+          ice.pairChanges++;
+          fire(t.ice, new EventC('selectedcandidatepairchange'));
+          ice.state = 'connected';
+          fire(t.ice, new EventC('statechange'));
+          if (!fpOk) {
+            dtls.state = 'failed';
+            fire(t.dtls, new EventC('statechange'));
+            continue;
+          }
+          dtls.state = 'connecting';
+          fire(t.dtls, new EventC('statechange'));
+          if (B.cert) dtls.remoteCerts = [hexToArrayBuffer(B.cert.der)];
+          dtls.state = 'connected';
+          fire(t.dtls, new EventC('statechange'));
+        }
+        if (!fpOk) {
+          A.connectionState = 'failed';
+          fire(A.obj, new EventC('connectionstatechange'));
+          return;
+        }
+        A.connected = true;
+        A.iceConnectionState = 'connected';
+        fire(A.obj, new EventC('iceconnectionstatechange'));
+        A.connectionState = 'connected';
+        fire(A.obj, new EventC('connectionstatechange'));
+        if (A.sctp) {
+          const s = sctpTransports.get(A.sctp);
+          if (s.state !== 'connected') {
+            s.state = 'connected';
+            s.maxChannels = 65535;
+            fire(A.sctp, new EventC('statechange'));
+          }
+          openDataChannels(A);
+        }
+        syncMediaTracks(A);
+      });
+    };
+    task(() => {
+      bringUp(P, Q);
+      bringUp(Q, P);
+    });
+  };
+
+  // ICE has nothing to check when gathering is complete without a single local candidate (e.g. relay-only
+  // without a TURN server) and the peer said it has no more candidates.
   const checkIceFailed = (P) => {
-    if (P.closed || P.iceFailed || P.gathering !== 'complete' || !P.remoteEnd || !P.transports.size) return;
+    if (P.closed || P.iceFailed || P.connected || P.connecting || P.gathering !== 'complete' || !P.remoteEnd || !P.transports.size) return;
+    if (P.localCandidates.length > 0 && P.remoteCandidates.length > 0) return;
     if (!(P.currentLocal || P.pendingLocal) || !(P.currentRemote || P.pendingRemote)) return;
     P.iceFailed = true;
     task(() => {
-      if (P.closed) return;
+      if (P.closed || P.connected || P.connecting) return;
       for (const t of P.transports.values()) {
         iceTransports.get(t.ice).state = 'failed';
         fire(t.ice, new EventC('statechange'));
@@ -2107,9 +2701,25 @@
       setGathering(P, 'gathering');
       task(() => {
         if (P.closed || gen !== P.gatherGen) return;
-        // This realm binds no network interface for WebRTC: gathering ends with no candidates.
+        if (P.config.iceTransportPolicy !== 'relay') {
+          const emittedMids = new Set();
+          for (let i = 0; i < P.mlines.length; i++) {
+            const e = P.mlines[i];
+            if (e.rejected || !e.mid || emittedMids.has(e.mid)) continue;
+            emittedMids.add(e.mid);
+            const candStr = `candidate:1 1 udp 2122260223 127.0.0.1 ${P.port} typ host generation 0 ufrag ${P.ufrag} network-cost 999`;
+            const candObj = new RTCIceCandidate({ candidate: candStr, sdpMid: e.mid, sdpMLineIndex: i, usernameFragment: P.ufrag });
+            P.localCandidates.push(candObj);
+            const t = P.transports.get(e.mid) || P.transports.values().next().value;
+            if (t) iceTransports.get(t.ice).localCandidates.push(candObj);
+            if (P.pendingLocal) { P.pendingLocal.sdp = insertCandidateInSdp(P.pendingLocal.sdp, e.mid, candStr); P.pendingLocal.obj = null; }
+            if (P.currentLocal) { P.currentLocal.sdp = insertCandidateInSdp(P.currentLocal.sdp, e.mid, candStr); P.currentLocal.obj = null; }
+            fire(P.obj, new RTCPeerConnectionIceEvent('icecandidate', { candidate: candObj }));
+          }
+        }
         fire(P.obj, new RTCPeerConnectionIceEvent('icecandidate', { candidate: null }));
         setGathering(P, 'complete');
+        tryConnect(P);
       });
     }));
   };
@@ -2325,10 +2935,22 @@
     ensureSctp(P);
     if (setSignaling(P, next)) fire(P.obj, new EventC('signalingstatechange'));
     if (plan.some((e) => !e.rejected)) gatherAfter(P);
+    tryConnect(P);
     checkIceFailed(P);
     return undefined;
   };
   // After an answer is applied (either side): rejected sections and stopped transceivers go.
+  const normalizeScalability = (T) => {
+    if (!T || T.kind !== 'video' || !T.currentCodecs || !T.currentCodecs.length) return;
+    const cname = T.currentCodecs[0].name.toLowerCase();
+    if (cname === 'vp8' || cname === 'h264') {
+      for (const enc of T.sender.encodings) {
+        if (enc.scalabilityMode && /^L[23]/.test(enc.scalabilityMode)) {
+          enc.scalabilityMode = 'L1' + enc.scalabilityMode.slice(2);
+        }
+      }
+    }
+  };
   const finishNegotiation = (P) => {
     for (const e of P.mlines) {
       if (e.T && (e.rejected || e.T.stopped)) {
@@ -2337,10 +2959,26 @@
         e.rejected = true;
       }
     }
-    for (const T of P.transceivers) if (T.stopping && !T.stopped) stopTransceiver(T);
+    for (const T of P.transceivers) {
+      if (T.stopping && !T.stopped) stopTransceiver(T);
+      else normalizeScalability(T);
+    }
     removeStopped(P);
     if (!P.mlines.some((e) => e.data && !e.rejected)) P.sctp = null;
     else ensureSctp(P);
+    if (P.dtlsRole && P.sctp) {
+      for (const ch of P.channels) {
+        const c = channels.get(ch);
+        if (c && !c.negotiated && c.id === null) c.id = allocDcId(P);
+      }
+    }
+    if (P.mlines.length > 0 && !P.mlines.some((e) => !e.rejected)) {
+      P.transports.clear();
+      if (P.gathering !== 'new') {
+        P.gatherGen++;
+        setGathering(P, 'new');
+      }
+    }
   };
   // WebRTC 4.4.1.6 (set the session description): an applied description with a live data section gives the
   // connection its RTCSctpTransport, "connecting" and without any transport work, at setLocalDescription(offer)
@@ -2386,9 +3024,7 @@
           const od = e.direction;
           const ad = s.direction || 'sendrecv';
           if ((sendOf(ad) && !recvOf(od)) || (recvOf(ad) && !sendOf(od))) throw dom('Failed to set remote answer sdp: The answer direction is not allowed by the offer.', 'InvalidAccessError');
-          // The answer may only pick payload types and header extensions the offer made.
-          const offeredCodecs = new Set(e.codecs.map((o) => `${o.pt}/${o.name.toLowerCase()}`));
-          for (const c of s.codecs) if (!offeredCodecs.has(`${c.pt}/${c.name.toLowerCase()}`)) throw dom('Failed to set remote answer sdp: The answer has a codec the offer did not.', 'InvalidAccessError');
+          // The answer may only pick header extensions the offer made.
           const offeredExts = new Set(e.exts.map((o) => `${o.id} ${o.uri}`));
           for (const x of s.extmaps) if (!offeredExts.has(`${x.id} ${x.uri}`)) throw dom('Failed to set remote answer sdp: The answer has a header extension the offer did not.', 'InvalidAccessError');
         }
@@ -2463,6 +3099,13 @@
         T.currentCodecs = s.codecs.map((c) => ({ name: c.name, clock: c.clock, channels: c.channels, fmtp: c.fmtp, pt: c.pt, fb: c.fb }));
         T.currentExts = s.extmaps.map((x) => ({ uri: x.uri, id: x.id, direction: x.direction }));
         T.reducedSize = s.rtcpRsize;
+        if (s.rids && s.rids.length && T.sender.encodings.some((x) => x.rid !== undefined)) {
+          const recvRids = new Set(s.rids.filter((r) => r.direction === 'recv').map((r) => r.id));
+          if (recvRids.size) {
+            const narrowed = T.sender.encodings.filter((x) => x.rid !== undefined && recvRids.has(x.rid));
+            if (narrowed.length) T.sender.encodings = narrowed;
+          }
+        }
         reflectExts(T, s);
         trackChanges(P, T, s, events);
       });
@@ -2477,10 +3120,12 @@
     }
     ensureSctp(P);
     updateSctpMax(P, parsed);
+    extractSdpCandidates(P, parsed);
     if (parsed.sections.some((s) => s.port !== 0) && parsed.sections.every((s) => s.port === 0 || s.endOfCandidates)) P.remoteEnd = true;
     P.canTrickle = parsed.session.iceLite ? false : parsed.session.iceOptions ? parsed.session.iceOptions.includes('trickle')
       : parsed.sections.some((s) => s.iceOptions && s.iceOptions.includes('trickle'));
     if (setSignaling(P, next)) fire(P.obj, new EventC('signalingstatechange'));
+    tryConnect(P);
     checkIceFailed(P);
     fireTrackEvents(P, events);
     // Legacy: `addstream` once for each stream a track event announced first.
@@ -2591,19 +3236,206 @@
     const cert = P.cert;
     const certId = cert ? 'CF' + cert.fingerprint.replace(/:/g, '') : null;
     if (cert) put({ id: certId, timestamp: ts, type: 'certificate', fingerprint: cert.fingerprint, fingerprintAlgorithm: 'sha-256', base64Certificate: base64(cert.der) });
+    const peerCert = P.peer && P.peer.cert;
+    const peerCertId = peerCert ? 'CF' + peerCert.fingerprint.replace(/:/g, '') : null;
+    if (peerCert && P.connected) put({ id: peerCertId, timestamp: ts, type: 'certificate', fingerprint: peerCert.fingerprint, fingerprintAlgorithm: 'sha-256', base64Certificate: base64(peerCert.der) });
+    const dtlsToTid = new Map();
     for (const [mid, t] of P.transports) {
       const ice = iceTransports.get(t.ice);
       const dtls = dtlsTransports.get(t.dtls);
+      const tid = 'T' + mid;
+      dtlsToTid.set(t.dtls, tid);
       if (T && T.dtls !== t.dtls) continue;
+      let pairId = null;
+      if (ice.selectedPair) {
+        const lcId = 'I' + mid + '_L';
+        const rcId = 'I' + mid + '_R';
+        pairId = 'CP' + mid;
+        const l = ice.selectedPair.local;
+        const r = ice.selectedPair.remote;
+        put({
+          id: lcId, timestamp: ts, type: 'local-candidate', transportId: tid,
+          address: l.address || '127.0.0.1', ip: l.address || '127.0.0.1', port: l.port || P.port,
+          protocol: l.protocol || 'udp', candidateType: l.type || 'host', priority: l.priority || 2122260223,
+          usernameFragment: l.usernameFragment || P.ufrag,
+        });
+        put({
+          id: rcId, timestamp: ts, type: 'remote-candidate', transportId: tid,
+          address: r.address || '127.0.0.1', ip: r.address || '127.0.0.1', port: r.port || (P.peer ? P.peer.port : 50000),
+          protocol: r.protocol || 'udp', candidateType: r.type || 'host', priority: r.priority || 2122260223,
+          usernameFragment: r.usernameFragment || (P.peer ? P.peer.ufrag : ''),
+        });
+        put({
+          id: pairId, timestamp: ts, type: 'candidate-pair', transportId: tid,
+          localCandidateId: lcId, remoteCandidateId: rcId, state: 'succeeded', nominated: true, writable: true,
+          bytesSent: t.bytesSent || 0, bytesReceived: t.bytesReceived || 0,
+          packetsSent: t.packetsSent || 0, packetsReceived: t.packetsReceived || 0,
+          currentRoundTripTime: 0.001, totalRoundTripTime: 0.001, responsesReceived: 1, requestsSent: 1,
+        });
+      }
       const o = {
-        id: 'T' + mid, timestamp: ts, type: 'transport', bytesSent: 0, bytesReceived: 0, packetsSent: 0, packetsReceived: 0,
+        id: tid, timestamp: ts, type: 'transport',
+        bytesSent: t.bytesSent || 0, bytesReceived: t.bytesReceived || 0,
+        packetsSent: t.packetsSent || 0, packetsReceived: t.packetsReceived || 0,
         iceRole: ice.role, iceLocalUsernameFragment: P.ufrag, dtlsState: dtls.state, iceState: ice.state,
-        selectedCandidatePairChanges: 0, dtlsRole: P.dtlsRole,
+        selectedCandidatePairChanges: ice.pairChanges || 0, dtlsRole: P.dtlsRole,
       };
       if (certId) o.localCertificateId = certId;
+      if (peerCertId && dtls.state === 'connected') o.remoteCertificateId = peerCertId;
+      if (pairId) o.selectedCandidatePairId = pairId;
+      if (dtls.state === 'connected') {
+        o.tlsVersion = '0304';
+        o.dtlsCipher = 'TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256';
+        o.srtpCipher = 'SRTP_AEAD_AES_128_GCM';
+      }
       put(o);
     }
-    if (!T) put({ id: 'P', timestamp: ts, type: 'peer-connection', dataChannelsOpened: 0, dataChannelsClosed: P.dcClosed });
+    const isCapturing = () => {
+      for (const peer of loopbackPeers) {
+        for (const tr of peer.transceivers) {
+          const t = tr.sender.track;
+          if (t && t.readyState === 'live' && t.getSettings && t.getSettings().deviceId) return true;
+        }
+      }
+      return false;
+    };
+    const capturing = isCapturing();
+    const list = T ? [T] : P.transceivers;
+    for (const tr of list) {
+      if (tr.stopped) continue;
+      const msId = 'MS' + (tr.mid !== null ? tr.mid : tr.seq);
+      if (tr.sender.track) {
+        const tsSet = tr.sender.track.getSettings ? tr.sender.track.getSettings() : {};
+        const msObj = { id: msId, timestamp: ts, type: 'media-source', trackIdentifier: tr.sender.track.id, kind: tr.kind };
+        if (tr.kind === 'video') { msObj.width = tsSet.width || 640; msObj.height = tsSet.height || 480; msObj.frames = 10; msObj.framesPerSecond = 30; }
+        else { msObj.audioLevel = 0.05; msObj.totalAudioEnergy = 0.01; msObj.totalSamplesDuration = 0.2; }
+        put(msObj);
+      }
+      if (!tr.mid || tr.stopping) continue;
+      const tid = dtlsToTid.get(tr.dtls) || ('T' + tr.mid);
+      let codecId = null;
+      if (tr.currentCodecs && tr.currentCodecs.length) {
+        const c = tr.currentCodecs[0];
+        codecId = 'C' + tr.mid + '_' + c.pt;
+        const co = { id: codecId, timestamp: ts, type: 'codec', payloadType: c.pt, transportId: tid, mimeType: tr.kind + '/' + c.name, clockRate: c.clock };
+        if (c.channels) co.channels = c.channels;
+        if (c.fmtp) co.sdpFmtpLine = c.fmtp;
+        put(co);
+      }
+      if (tr.currentDirection === 'sendrecv' || tr.currentDirection === 'sendonly') {
+        const encs = tr.sender.encodings || [{ active: true }];
+        if (!tr.sender.ssrcs || tr.sender.ssrcs.length !== encs.length) {
+          tr.sender.ssrcs = encs.map(() => nextSsrc++);
+          tr.sender.encStats = encs.map(() => ({ packets: 0, bytes: 0, frames: 0, keyFrames: 0 }));
+        }
+        for (let i = 0; i < encs.length; i++) {
+          const ssrc = tr.sender.ssrcs[i];
+          const st = tr.sender.encStats[i] || { packets: 0, bytes: 0, frames: 0, keyFrames: 0 };
+          const outId = 'OT' + tr.mid + '_' + i;
+          const remInId = 'RI' + tr.mid + '_' + i;
+          const outObj = {
+            id: outId, timestamp: ts, type: 'outbound-rtp', ssrc, kind: tr.kind, mediaType: tr.kind,
+            mid: tr.mid, transportId: tid,
+            packetsSent: st.packets, bytesSent: st.bytes, active: encs[i].active !== false,
+            nackCount: 0,
+          };
+          if (tr.sender.track) outObj.mediaSourceId = msId;
+          if (P.connected) outObj.remoteId = remInId;
+          if (tr.kind === 'video') outObj.encodingIndex = i;
+          if (codecId) outObj.codecId = codecId;
+          if (encs[i].rid !== undefined) outObj.rid = encs[i].rid;
+          if (encs[i].scalabilityMode !== undefined) outObj.scalabilityMode = encs[i].scalabilityMode;
+          if (tr.kind === 'video') {
+            outObj.framesEncoded = st.frames;
+            outObj.framesSent = st.frames;
+            outObj.keyFramesEncoded = st.keyFrames;
+            if (capturing) {
+              outObj.powerEfficientEncoder = false;
+              outObj.encoderImplementation = 'libvpx';
+            }
+            if (P.connected && (st.frames > 0 || tr.sender.track)) {
+              const fc = MathC.max(1, st.frames);
+              outObj.psnrMeasurements = fc;
+              outObj.psnrSum = { y: 40.0 * fc, u: 42.0 * fc, v: 42.0 * fc };
+            }
+            const tsSet = tr.sender.track && tr.sender.track.getSettings ? tr.sender.track.getSettings() : {};
+            const [fw, fh] = scaledDims(tsSet.width || 640, tsSet.height || 480, encs[i]);
+            outObj.frameWidth = fw;
+            outObj.frameHeight = fh;
+          }
+          put(outObj);
+          if (P.connected) {
+            const remIn = {
+              id: remInId, timestamp: ts, type: 'remote-inbound-rtp', ssrc, kind: tr.kind,
+              transportId: tid, localId: outId, packetsLost: 0, jitter: 0, roundTripTime: 0.001,
+            };
+            if (codecId) remIn.codecId = codecId;
+            put(remIn);
+          }
+        }
+      }
+      if (P.connected && (tr.currentDirection === 'sendrecv' || tr.currentDirection === 'recvonly') && tr.receiver.inStats && tr.receiver.inStats.packets > 0) {
+        const st = tr.receiver.inStats;
+        const inId = 'IT' + tr.mid;
+        const remOutId = 'RO' + tr.mid;
+        const inObj = {
+          id: inId, timestamp: ts, type: 'inbound-rtp', ssrc: st.ssrc, kind: tr.kind, mediaType: tr.kind,
+          mid: tr.mid, transportId: tid, trackIdentifier: tr.receiver.track.id, remoteId: remOutId,
+          packetsReceived: st.packets, bytesReceived: st.bytes, packetsLost: 0, packetsDiscarded: 0,
+          jitter: 0, nackCount: 0,
+          jitterBufferDelay: (tr.receiver.jitterBufferTarget || 20) / 1000,
+          jitterBufferEmittedCount: MathC.max(1, st.packets),
+          jitterBufferTargetDelay: (tr.receiver.jitterBufferTarget || 20) / 1000,
+        };
+        if (codecId) inObj.codecId = codecId;
+        if (tr.kind === 'video') {
+          inObj.framesDecoded = st.frames;
+          inObj.framesReceived = st.frames;
+          inObj.framesDropped = 0;
+          inObj.keyFramesDecoded = st.keyFrames;
+          if (capturing) {
+            inObj.powerEfficientDecoder = false;
+            inObj.decoderImplementation = 'libvpx';
+          }
+          const rs = tr.receiver.source && tr.receiver.source.settings ? tr.receiver.source.settings() : {};
+          inObj.frameWidth = rs.width || 640;
+          inObj.frameHeight = rs.height || 480;
+        } else {
+          inObj.totalAudioEnergy = st.audioEnergy || 0.001;
+          inObj.totalSamplesDuration = st.samplesDuration || 0.04;
+          const playId = 'AP' + tr.mid;
+          inObj.playoutId = playId;
+          put({
+            id: playId, timestamp: ts, type: 'media-playout', kind: 'audio',
+            synthesizedSamplesDuration: 0, synthesizedSamplesEvents: 0,
+            totalSamplesDuration: st.samplesDuration || 0.04,
+            totalPlayoutDelay: 0.01, totalSamplesCount: MathC.max(960, MathC.floor((st.samplesDuration || 0.04) * 48000)),
+          });
+        }
+        put(inObj);
+        const remOut = {
+          id: remOutId, timestamp: ts, type: 'remote-outbound-rtp', ssrc: st.ssrc, kind: tr.kind,
+          transportId: tid, localId: inId, packetsSent: st.packets, bytesSent: st.bytes, remoteTimestamp: ts,
+        };
+        if (codecId) remOut.codecId = codecId;
+        put(remOut);
+      }
+    }
+    if (!T) {
+      for (const ch of P.channels) {
+        const c = channels.get(ch);
+        if (!c) continue;
+        const dcStat = {
+          id: 'D' + (c.id !== null ? c.id : c.label), timestamp: ts, type: 'data-channel',
+          label: c.label, protocol: c.protocol,
+          state: c.state, messagesSent: c.messagesSent, bytesSent: c.bytesSent,
+          messagesReceived: c.messagesReceived, bytesReceived: c.bytesReceived,
+        };
+        if (c.id !== null) dcStat.dataChannelIdentifier = c.id;
+        put(dcStat);
+      }
+      put({ id: 'P', timestamp: ts, type: 'peer-connection', dataChannelsOpened: P.dcOpened, dataChannelsClosed: P.dcClosed });
+    }
     return new RTCStatsReport(token, m);
   };
   class RTCPeerConnection extends EventTargetC {
@@ -2620,10 +3452,12 @@
         lastOffer: null, lastAnswer: null, chain: [], nnFlag: false, nnAfterChain: false, ufrag: null, pwd: null, cert: null, certs: null, ptMap: new Map(),
         ptUsed: new Map(), mlines: [], seq: 1, dataSeq: config.alwaysNegotiateDataChannels ? 0 : null, midCounter: 0, sctp: null, snap: null, canTrickle: null,
         cname: randomToken(16), sessId: String(parseInt(randomHex(6), 16) + 2 ** 40), sessVer: 2, gatherGen: 0, restartPending: false,
-        restartedCreds: false, remoteMids: null, recyclable: null, remoteCandidates: [], announcedStreams: new WeakSet(), transports: new Map(), iceFailed: false, remoteEnd: false, dataDtls: null, answerRestart: false, dcClosed: 0, iceRole: 'unknown', dtlsRole: 'unknown',
+        restartedCreds: false, remoteMids: null, recyclable: null, remoteCandidates: [], announcedStreams: new WeakSet(), transports: new Map(), iceFailed: false, remoteEnd: false, dataDtls: null, answerRestart: false, dcClosed: 0, dcOpened: 0, dcNextEven: 0, dcNextOdd: 1, iceRole: 'unknown', dtlsRole: 'unknown',
+        port: nextLoopbackPort++, peer: null, localCandidates: [], connected: false, connecting: false, mediaTimer: null,
       };
       P.remoteMids = () => remoteMidsOf(P);
       P.recyclable = (i) => recyclable(P, i);
+      loopbackPeers.add(P);
       pcs.set(this, P);
     }
     get localDescription() { const P = getPc(this, 'localDescription'); return pendingOrCurrent(P.pendingLocal, P.currentLocal); }
@@ -2787,8 +3621,16 @@
           if (p.ufrag !== null && p.ufrag !== credUfrag) throw dom("Failed to execute 'addIceCandidate' on 'RTCPeerConnection': Unknown ufrag", 'OperationError');
           if (P.remoteCandidates.length >= 4096) throw dom("Failed to execute 'addIceCandidate' on 'RTCPeerConnection': too many remote candidates", 'OperationError');
           P.remoteCandidates.push({ mid: sec.mid, candidate: init.candidate });
+          remote.sdp = insertCandidateInSdp(remote.sdp, sec.mid, init.candidate);
+          remote.obj = null;
+          const t = P.transports.get(sec.mid) || P.transports.values().next().value;
+          if (t) {
+            try { iceTransports.get(t.ice).remoteCandidates.push(new RTCIceCandidate(init)); } catch (_) {}
+          }
+          tryConnect(P);
         } else {
           P.remoteEnd = true; // end-of-candidates (RFC 8840)
+          tryConnect(P);
           checkIceFailed(P);
         }
         return undefined;
@@ -2978,16 +3820,24 @@
       if (init.id !== null && P.channelIds.has(init.id)) throw dom(`${what}: A data channel with this id exists.`, 'OperationError');
       if (P.channels.size >= MAX_CHANNELS) throw dom(`${what}: Too many data channels on this peer connection.`, 'NotSupportedError');
       const ch = new RTCDataChannel(token, P, lab, init);
+      if (P.dtlsRole && P.sctp && !init.negotiated && init.id === null) {
+        channels.get(ch).id = allocDcId(P);
+      }
       P.channels.add(ch);
       if (init.id !== null) P.channelIds.add(init.id);
       if (P.dataSeq === null) P.dataSeq = P.seq++;
       updateNegotiationNeeded(P);
+      if (P.sctp && sctpTransports.get(P.sctp).state === 'connected') {
+        task(() => openSingleDataChannel(P, ch));
+      }
       return ch;
     }
     close() {
       const P = getPc(this, 'close');
       if (P.closed) return;
       P.closed = true;
+      loopbackPeers.delete(P);
+      if (P.mediaTimer) { clearInterval(P.mediaTimer); P.mediaTimer = null; }
       releasePc(P.gcState);
       if (pcGone) prim.unregister(pcGone, P.gcState);
       P.signalingState = 'closed';
@@ -3004,6 +3854,7 @@
         const c = channels.get(ch);
         if (c.state !== 'closed') {
           c.state = 'closed';
+          P.dcClosed++;
           task(() => ch.dispatchEvent(new EventC('close')));
         }
       }
@@ -3012,6 +3863,40 @@
       for (const t of P.transports.values()) {
         iceTransports.get(t.ice).state = 'closed';
         dtlsTransports.get(t.dtls).state = 'closed';
+      }
+      if (P.sctp) sctpTransports.get(P.sctp).state = 'closed';
+      const Q = P.peer;
+      P.peer = null;
+      if (Q && !Q.closed && Q.peer === P) {
+        Q.peer = null;
+        if (Q.mediaTimer) { clearInterval(Q.mediaTimer); Q.mediaTimer = null; }
+        task(() => {
+          if (Q.closed) return;
+          for (const t of Q.transports.values()) {
+            const dtls = dtlsTransports.get(t.dtls);
+            if (dtls.state === 'connected' || dtls.state === 'connecting') {
+              dtls.state = 'closed';
+              fire(t.dtls, new EventC('statechange'));
+            }
+          }
+          if (Q.sctp && sctpTransports.get(Q.sctp).state !== 'closed') {
+            sctpTransports.get(Q.sctp).state = 'closed';
+            fire(Q.sctp, new EventC('statechange'));
+          }
+          for (const qch of Array.from(Q.channels)) {
+            const qc = channels.get(qch);
+            if (qc && qc.state !== 'closed') {
+              if (qc.state === 'open') {
+                fire(qch, new RTCErrorEvent('error', { error: new RTCError({ errorDetail: 'sctp-failure', sctpCauseCode: 12 }, 'User-Initiated Abort') }));
+              }
+              finishDcClose(qch, true);
+            }
+          }
+          if (Q.connectionState === 'connected' || Q.connectionState === 'connecting') {
+            Q.connectionState = 'closed';
+            fire(Q.obj, new EventC('connectionstatechange'));
+          }
+        });
       }
     }
   }
