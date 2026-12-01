@@ -2682,6 +2682,28 @@ impl Names<'_> {
             || matches!(local(dom, id), Some("style" | "script" | "noscript" | "template"))
         {
             self.visited.borrow_mut().insert(id);
+            let style = self.layout.style();
+            let only_visibility_hidden = !opts.allow_hidden
+                && style.has_visibility_hidden_inherited(dom, id)
+                && !style.has_display_none(dom, id)
+                && !aria_true(dom, id, "aria-hidden")
+                && !non_slotted(dom, id)
+                && !matches!(local(dom, id), Some("style" | "script" | "noscript" | "template"))
+                && !(local(dom, id) == Some("optgroup") && closed_select(dom, id));
+            if only_visibility_hidden {
+                // AccName 2A: a `visibility: hidden` element hides its own text,
+                // but a descendant with `visibility: visible` still contributes.
+                let mut parts = Vec::new();
+                for child in dom.children(id).ok().into_iter().flatten() {
+                    if dom.node_type(child).ok() == Some(pyro_dom::NodeType::Element) {
+                        let s = self.alternative(child, child_opts);
+                        if !self.blank(&s) {
+                            parts.push(s);
+                        }
+                    }
+                }
+                return parts.join(" ");
+            }
             return String::new();
         }
         // Playwright's `getAriaLabelledByElements`: no resolvable IDREF is no
