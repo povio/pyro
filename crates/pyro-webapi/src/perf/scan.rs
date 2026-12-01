@@ -475,14 +475,21 @@ fn walk(page: &Rc<PageDom>, frame: &FrameInfo, roots: Option<&[NodeId]>) -> Fram
             Found::Image(el, Kind::VideoPoster) => {
                 let Some(poster) = dom.get_attribute(el, "poster").ok().flatten() else { continue };
                 let url = crate::html::resolve_url(&dom, el, poster);
-                let Some(load_time) = finished.get(&url).copied().or_else(|| url.starts_with("data:").then_some(0.0)) else {
+                let natural = page.css_image_dimensions(&url).map(|(w, h)| (w as f64, h as f64));
+                let load_time = if url.starts_with("data:") {
+                    Some(0.0)
+                } else if natural.is_none() {
+                    None
+                } else {
+                    finished.get(&url).copied()
+                };
+                let Some(load_time) = load_time else {
                     waiting |= !failed.contains(&url);
                     continue;
                 };
                 if !visible_el(el) {
                     continue;
                 }
-                let natural = page.css_image_dimensions(&url).map(|(w, h)| (w as f64, h as f64));
                 let border_box = layout.laid_out_client_rect(&dom, el);
                 let Some(visible) = visible_rect(&dom, &layout, el, border_box, view) else { continue };
                 candidates.push(Candidate { node: el, kind: Kind::VideoPoster, url: Some(url), natural, border_box, visible, area: visible.width * visible.height, load_time: Some(load_time), first_painted: 0.0 });
