@@ -156,7 +156,7 @@ index 3f990eb..1a9dd31 100644
          } else {
              self.host_end
 diff --git a/src/parser.rs b/src/parser.rs
-index 3a12d90..5fe8ff5 100644
+index 3a12d90..3ccd6c8 100644
 --- a/src/parser.rs
 +++ b/src/parser.rs
 @@ -498,6 +498,11 @@ impl Parser<'_> {
@@ -649,7 +649,33 @@ index 3a12d90..5fe8ff5 100644
      }
  
      /// https://url.spec.whatwg.org/#pop-a-urls-path
-@@ -1421,6 +1287,14 @@ impl Parser<'_> {
+@@ -1416,11 +1282,40 @@ impl Parser<'_> {
+ 
+     pub fn parse_cannot_be_a_base_path<'i>(&mut self, mut input: Input<'i>) -> Input<'i> {
+         loop {
++            // pyro: a run of printable ASCII that is neither a delimiter nor a space goes in as
++            // it is (nothing in it is encoded, removed or ends the path): a `data:` URL of a
++            // photo is 100 KB of base64, and a page parses each several times.
++            if self.violation_fn.is_none() {
++                let rest = input.chars.as_str();
++                let plain = |b: u8| matches!(b, 0x21..=0x7e) & (b != b'?') & (b != b'#');
++                // Whole blocks first (a loop without branches, which the compiler vectorizes).
++                let blocks = rest
++                    .as_bytes()
++                    .chunks_exact(64)
++                    .take_while(|block| block.iter().fold(true, |all, &b| all & plain(b)))
++                    .count();
++                let run = rest.as_bytes()[blocks * 64..]
++                    .iter()
++                    .position(|&b| !plain(b))
++                    .map_or(rest.len(), |at| blocks * 64 + at);
++                if run > 0 {
++                    self.serialization.push_str(&rest[..run]);
++                    input.chars = rest[run..].chars();
++                }
++            }
+             let input_before_c = input.clone();
+             match input.next_utf8() {
                  Some(('?', _)) | Some(('#', _)) if self.context == Context::UrlParser => {
                      return input_before_c
                  }
@@ -664,7 +690,7 @@ index 3a12d90..5fe8ff5 100644
                  Some((c, utf8_c)) => {
                      self.check_url_code_point(c, &input);
                      self.serialization
-@@ -1768,16 +1642,6 @@ pub fn is_windows_drive_letter(segment: &str) -> bool {
+@@ -1768,16 +1663,6 @@ pub fn is_windows_drive_letter(segment: &str) -> bool {
      segment.len() == 2 && starts_with_windows_drive_letter(segment)
  }
  

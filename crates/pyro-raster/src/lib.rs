@@ -1,6 +1,8 @@
 pub mod capture;
 mod gif;
 mod icc;
+mod jpeg_source;
+pub use jpeg_source::jpeg_source;
 pub use icc::to_srgb as apply_icc_to_srgb;
 mod webp;
 
@@ -83,6 +85,13 @@ pub fn unturn(orientation: u8, width: u32, height: u32) -> [f64; 6] {
 /// Decode stored JPEG pixels within the caller's scratch budget. Orientation
 /// is returned separately; color conversion can be disabled by WebCodecs.
 pub fn decode_jpeg_with_budget(bytes: &[u8], available: usize, color_convert: bool) -> ImageResult<(image::DynamicImage, Orientation)> {
+    decode_jpeg_noting(bytes, available, color_convert).map(|(image, orientation, _)| (image, orientation))
+}
+
+/// [`decode_jpeg_with_budget`], and whether the pixels are the file's own: decoded without a
+/// warning (a truncated or damaged file decodes to what a lenient decoder makes of it) and not
+/// converted from another colour space by an embedded profile.
+fn decode_jpeg_noting(bytes: &[u8], available: usize, color_convert: bool) -> ImageResult<(image::DynamicImage, Orientation, bool)> {
     use libjpeg_turbo_rs::{DecodeLimits, Decoder, PixelFormat};
     let limits = DecodeLimits { max_memory: Some((available as u64).min(Limits::default().max_alloc.unwrap_or(u64::MAX))), ..Default::default() };
     let error = |err| ImageError::Decoding(image::error::DecodingError::new(image::ImageFormat::Jpeg.into(), err));
@@ -103,12 +112,13 @@ pub fn decode_jpeg_with_budget(bytes: &[u8], available: usize, color_convert: bo
     let orientation = decoded.exif_orientation().and_then(Orientation::from_exif).unwrap_or(Orientation::NoTransforms);
     let mut pixels =
         image::RgbaImage::from_raw(decoded.width as u32, decoded.height as u32, decoded.data).ok_or_else(limit)?;
+    let mut own = decoded.warnings.is_empty();
     if color_convert {
         if let Some(profile) = decoded.icc_profile {
-            icc::to_srgb(&profile, &mut pixels);
+            own &= !icc::to_srgb(&profile, &mut pixels);
         }
     }
-    Ok((pixels.into(), orientation))
+    Ok((pixels.into(), orientation, own))
 }
 
 #[derive(Clone, Debug)]
@@ -181,7 +191,17 @@ impl Drop for Reservation {
     fn drop(&mut self) { self.0.fetch_sub(self.1, Ordering::AcqRel); }
 }
 
-struct Pixels(Vec<u8>, #[allow(dead_code)] Reservation);
+/// A decoded image's pixels and their charge; the third field is the blob id its JPEG source is
+/// kept under ([`jpeg_source`]), which goes with the pixels.
+struct Pixels(Vec<u8>, #[allow(dead_code)] Reservation, std::sync::OnceLock<u64>);
+
+impl Drop for Pixels {
+    fn drop(&mut self) {
+        if let Some(id) = self.2.get() {
+            jpeg_source::forget(*id);
+        }
+    }
+}
 
 impl AsRef<[u8]> for Pixels {
     fn as_ref(&self) -> &[u8] { &self.0 }
@@ -257,9 +277,13 @@ impl PageRasters {
 
 fn decode_reserved(format: image::ImageFormat, bytes: &[u8], charge: Reservation, scratch: &Reservation) -> ImageResult<Raster> {
     let available = charge.1;
+    let mut source = None;
     let (mut image, profile, orientation) = if bytes.starts_with(&[0xff, 0xd8]) {
-        let (image, orientation) = decode_jpeg_with_budget(bytes, available + scratch.1, true)?;
+        let (image, orientation, own) = decode_jpeg_noting(bytes, available + scratch.1, true)?;
         if rgba_bytes(image.width().into(), image.height().into())? != available { return Err(limit()); }
+        if own && orientation == Orientation::NoTransforms {
+            source = jpeg_source::embeddable(bytes, image.width(), image.height());
+        }
         (image, None, orientation)
     } else {
         let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
@@ -287,13 +311,19 @@ fn decode_reserved(format: image::ImageFormat, bytes: &[u8], charge: Reservation
         icc::to_srgb(&profile, &mut pixels);
     }
     if pixels.capacity() != charge.1 { return Err(limit()); }
-    let raster = Raster {
-        width,
-        height,
-        blob: linebender_resource_handle::Blob::new(Arc::new(Pixels(pixels, charge))),
-        orientation: orientation.to_exif(),
-    };
-    Ok(raster)
+    // The source is charged to the page the pixels are (it is freed with them); a page with no
+    // room for it prints the pixels.
+    let source = source.and_then(|source| {
+        let page = PageRasters { used: charge.0.clone(), ..Default::default() };
+        Some((page.reserve(source.capacity()).ok()?, source))
+    });
+    let pixels = Arc::new(Pixels(pixels, charge, Default::default()));
+    let blob = linebender_resource_handle::Blob::new(pixels.clone());
+    if let Some((charge, source)) = source {
+        let _ = pixels.2.set(blob.id());
+        jpeg_source::keep(blob.id(), source, charge);
+    }
+    Ok(Raster { width, height, blob, orientation: orientation.to_exif() })
 }
 
 #[cfg(test)]
@@ -376,6 +406,8 @@ mod tests {
             assert_eq!(actual.blob.id(), expected.blob.id());
         }
         assert_eq!(PIXEL_DECODES.get() - before, 1);
-        assert_eq!(budget.used(), expected.blob.len() + std::mem::size_of::<Entry>());
+        // The pixels, the file they print as in a PDF, and the cache's key.
+        let source = jpeg_source(expected.blob.id()).unwrap().capacity();
+        assert_eq!(budget.used(), expected.blob.len() + source + std::mem::size_of::<Entry>());
     }
 }

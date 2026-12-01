@@ -41,6 +41,16 @@ older one. Each changed place carries a `pyro:` comment. Upstream 2.5.9 took ove
   or starts with a non-digit, leaves the URL unchanged.
 - `set_pathname`: an empty pathname leaves a non-special URL with an empty host (`foo://`) with an empty path.
 
+## Speed
+
+`src/parser.rs`
+- `parse_cannot_be_a_base_path`: without a syntax violation callback, a run of printable ASCII other than `?`, `#`
+  and the space is appended whole (64 bytes at a time, then by byte) instead of character by character through the
+  percent-encoder, which leaves all of it as it is. A `data:` URL of a 105 KB photo parsed in about 1.4 ms and a
+  page parses each of its images' URLs several times: 100 such images cost a second of every load.
+  `opaque_path_runs_parse_as_their_characters_do` (`crates/pyro-webapi/tests/url_conformance.rs`) holds the two
+  paths to the same result.
+
 ## Cost
 
 The changes are on the file, opaque-path, relative-slash and setter paths. For http(s) the path loop does
