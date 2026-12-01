@@ -321,6 +321,25 @@ fn natives<'s>(s: &Scope<'s>, page: &PageDom) -> JsResult<Object<'s>> {
         access(s, &a)?.borrow_mut().abort().map_err(js_error)?;
         Ok(s.undefined())
     });
+    operation!("nextTask", |s, _, a| {
+        let page = crate::target::page_of(s)?;
+        let Some(cb) = a.get(0).as_object() else { return Ok(s.undefined()) };
+        let realm = s.realm().downgrade();
+        let cb = Persistent::new(s, cb.value());
+        let weak = Rc::downgrade(&page);
+        page.post_task(Box::new(move || {
+            let Some(page) = weak.upgrade().filter(|p| !p.is_disposed()) else { return };
+            let Some(realm) = realm.upgrade() else { return };
+            let Ok(s) = realm.scope() else { return };
+            if let Some(f) = cb.get(&s).as_object() {
+                if let Err(e) = f.call(None, &[]) {
+                    s.report_exception(&e);
+                }
+            }
+            let _ = page;
+        }));
+        Ok(s.undefined())
+    });
     Ok(native)
 }
 

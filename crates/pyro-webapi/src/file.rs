@@ -277,6 +277,7 @@ impl JsClass for FileList {
     fn define(def: &mut ClassDef<Self>) {
         def.getter("length", |s, l| Ok(s.number(l.len.get() as f64)));
         def.pure_method("item", 1, |s, l, a| {
+            a.require(1, "FileList.item")?;
             let i = to_u32(a.get(0))? as usize;
             Ok(l.get(s, i)?.unwrap_or(s.null()))
         });

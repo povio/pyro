@@ -143,7 +143,7 @@
         for (let i = 0; i < ports.length; ++i) put(keep, keep.length, ports[i]);
         for (let i = 0; i < streams.length; ++i) put(keep, keep.length, streams[i]);
         for (let i = 0; i < resources.length; ++i) put(keep, keep.length, resources[i]);
-        const copy = clone(value, undefined, undefined, keep.length ? keep : undefined, undefined, undefined, forStorage);
+        const copy = clone(value, undefined, undefined, keep.length ? keep : undefined, undefined, undefined, forStorage, true);
         // Only a message that transfers something pays for these lookups.
         const portIndex = ports.length ? new M() : undefined;
         const streamTrees = streams.length ? new M() : undefined;

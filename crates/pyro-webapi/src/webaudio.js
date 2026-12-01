@@ -16,7 +16,7 @@
 // clock skips ahead. The destination result is dropped.
 (natives => {
   'use strict';
-  const { decode, activated, timer, clearTimer: clearClock, audioWorklet: makeAudioWorklet, secureContext, mediaBlocked, fullyActive, foreignOutputTimestamp, makeAudioTrack, streamTrackSource, outputDeviceIds } = natives;
+  const { decode, activated, timer, clearTimer: clearClock, audioWorklet: makeAudioWorklet, secureContext, mediaBlocked, fullyActive, foreignOutputTimestamp, makeAudioTrack, streamTrackSource, outputDeviceIds, speakerSelectionAllowed } = natives;
   const apply = Reflect.apply;
   const ET = EventTarget;
   const dispatch = ET.prototype.dispatchEvent;
@@ -2900,6 +2900,9 @@
       if (detached !== null) return detached;
       let value;
       try { value = readSink(sinkId); } catch (error) { return PromiseC.reject(error); }
+      if (!speakerSelectionAllowed()) {
+        return PromiseC.reject(new DE("Failed to execute 'setSinkId' on 'AudioContext': Access to the feature \"speaker-selection\" is disallowed by permissions policy.", 'NotAllowedError'));
+      }
       if (c.state === 'closed') return PromiseC.reject(new DE("Failed to execute 'setSinkId' on 'AudioContext': Cannot set the sink of a closed context.", 'InvalidStateError'));
       if (typeof value === 'string' && value !== '' && !outputDeviceIds().includes(value)) {
         return PromiseC.reject(new DE("Failed to execute 'setSinkId' on 'AudioContext': the device was not found.", 'NotFoundError'));

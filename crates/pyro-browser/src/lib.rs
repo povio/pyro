@@ -1961,6 +1961,16 @@ impl Browser {
                             }
                             let (final_url, opaque, status) = (r.url.clone(), loader::is_opaque(&r, cors, &origin), r.status);
                             let referrer_policy = r.referrer_policy.map(|p| p.as_str().to_owned());
+                            if kind == ResourceKind::Image {
+                                let dims = pyro_dom::image::dimensions(&r.body)
+                                    .map_or((0.0, 0.0), |(w, h)| (f64::from(w), f64::from(h)));
+                                if let Some(bindings) = browser.page(frame.page).and_then(|p| p.frames.page_dom(frame)) {
+                                    bindings.record_css_image_dimensions(&req_url, dims);
+                                    if final_url != req_url {
+                                        bindings.record_css_image_dimensions(&final_url, dims);
+                                    }
+                                }
+                            }
                             let bytes = if kind == ResourceKind::Image { r.body } else { std::sync::Arc::new(r.render_body(environment.as_slice())) };
                             Ok(pyro_dom::layout::LayoutBody { image_lease: None, bytes, final_url, opaque, status, referrer_policy })
                         }

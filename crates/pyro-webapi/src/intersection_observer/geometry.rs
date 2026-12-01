@@ -472,7 +472,7 @@ fn measure_geometry(_page: &PageDom, options: &options::Options, target_page: &P
                 let content = Rect { x, y, width: w, height: h };
                 intersection = intersection
                     .map(|r| Rect { x: r.x + x, y: r.y + y, ..r })
-                    .and_then(|r| clip(r, content, true, true))
+                    .and_then(|r| clip(r, scrolled(content), true, true))
                     .and_then(|r| clip_by_ancestors(&pdom, &playout, owner, None, r, &options.scroll_margin));
                 if !playout.is_visible(&pdom, owner) || !pdom.is_connected(owner).unwrap_or(false) {
                     intersection = None;
