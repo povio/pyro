@@ -3314,6 +3314,13 @@ pub struct RecalcStyle<'a> {
     /// any (`counters_changed`).
     track_counters: bool,
     counters_changed: std::sync::atomic::AtomicBool,
+    /// pyro: per-worker traversal-scoped cache of `LayoutStyles::derive` keyed by
+    /// `(primary_style_ptr, collapsed_border_bits, is_fieldset)`. Reuses `Arc`-wrapped
+    /// `table_part` and `cell` styles across elements that Stylo's style-sharing cache
+    /// already gave the same `Arc<ComputedValues>` (e.g. hundreds of table cells/rows).
+    layout_styles_cache: thread_local::ThreadLocal<
+        std::cell::RefCell<rustc_hash::FxHashMap<(usize, Option<[u32; 4]>, bool), LayoutStyles>>,
+    >,
 }
 
 impl<'a> RecalcStyle<'a> {
@@ -3343,6 +3350,7 @@ impl<'a> RecalcStyle<'a> {
             scroll_initial_target_styles: std::sync::atomic::AtomicBool::new(false),
             track_counters: false,
             counters_changed: std::sync::atomic::AtomicBool::new(false),
+            layout_styles_cache: thread_local::ThreadLocal::new(),
         }
     }
 }
@@ -3680,7 +3688,20 @@ impl<'dom> DomTraversal<BlitzNode<'dom>> for RecalcStyle<'_> {
             drop(old_primary);
             if derive {
                 let derived = match new_primary {
-                    Some(style) => LayoutStyles::derive(style, el.collapsed_border(), el.is_fieldset()),
+                    Some(style) => {
+                        let collapsed = el.collapsed_border();
+                        let fieldset = el.is_fieldset();
+                        let key = (
+                            (&**style) as *const ComputedValues as usize,
+                            collapsed.map(|b| [b[0].to_bits(), b[1].to_bits(), b[2].to_bits(), b[3].to_bits()]),
+                            fieldset,
+                        );
+                        let mut cache = self.layout_styles_cache.get_or_default().borrow_mut();
+                        cache
+                            .entry(key)
+                            .or_insert_with(|| LayoutStyles::derive(style, collapsed, fieldset))
+                            .clone()
+                    }
                     None => LayoutStyles::default(),
                 };
                 // SAFETY: the traversal has exclusive access to `el`, and nothing reads its

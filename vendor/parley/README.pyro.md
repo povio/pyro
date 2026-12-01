@@ -478,3 +478,5 @@ with `vertical-align: -7.5px` and `margin-bottom: 7.5px` sits on the baseline (W
 `layout/layout.rs` (`Layout::set_unwrapped_max_advance`): updates `layout_max_advance`, each line's `inline_max_coord`, and recorded `line_starts` when blitz-dom skips line breaking because no line wrapped and every line still fits within the new `max_advance`.
 
 `build_cache.rs` (`BuildCache::get_borrowed`), `builder.rs` (`build_into_layout`): zero-allocation borrowed lookup in `BuildCache` before constructing `BuildKey`, avoiding `String` and `Vec` heap allocations on cache hits; skips the `in_flow` inline-box glue scan when all inline boxes are span edges.
+
+`layout/data.rs` (`LayoutData::shaped_text`, `LayoutData::clone_from_cached`), `builder.rs` (`build_into_layout`), `shape/`, `layout/line_break.rs`: wrap `LayoutData::shaped_text` in `Arc<ShapedText>` with copy-on-write `shaped_text_mut()` at rare mutation sites, and add `clone_from_cached()` so `BuildCache` hits share immutable shaped text in O(1) and skip cloning `styles`, `inline_boxes`, and empty line vectors.

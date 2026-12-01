@@ -480,7 +480,7 @@ fn build_into_layout<B: Brush>(
             lbo,
         )
     {
-        layout.data.clone_from(data);
+        layout.data.clone_from_cached(data);
         layout.data.styles.clear();
         layout
             .data

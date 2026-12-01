@@ -29,7 +29,7 @@ use crate::{
         },
         damage::{ALL_DAMAGE, CONSTRUCT_BOX, CONSTRUCT_DESCENDENT, CONSTRUCT_FC},
         LayoutPassState,
-        inline::build_inline_layout_into,
+        inline::{build_inline_layout_into, prebreak_unwrapped_inline_layout},
     },
     node::{NodeFlags, TextBrush, TextLayout, TransformContext},
     BaseDocument,
@@ -2829,51 +2829,70 @@ impl BaseDocument {
             let line_break_override = self.layout_ctx.line_break_override();
             let scale = self.viewport.scale();
             let nodes = &self.nodes;
-            let font_ctx_shared = &self.font_ctx;
+            // pyro: acquire the shared FontContext lock once up front so rayon workers
+            // clone their per-thread FontContext in parallel with zero mutex contention.
+            let base_font_ctx = self.font_ctx.lock().unwrap();
+            let base_font_ctx_ref: &parley::FontContext = &base_font_ctx;
             let thread_font_contexts = &self.thread_font_contexts;
             let thread_layout_contexts = &self.thread_layout_contexts;
-            deferred_construction_nodes
-                .into_par_iter()
-                .map(|task: ConstructionTask| match task.data {
-                    ConstructionTaskData::InlineLayout(mut layout) => {
-                        let mut layout_ctx = thread_layout_contexts
-                            .get_or(|| {
-                                let mut ctx = Box::new(LayoutContext::new());
-                                ctx.set_line_break_override(line_break_override);
-                                RefCell::new(ctx)
-                            })
-                            .borrow_mut();
-                        layout_ctx.set_line_break_override(line_break_override);
+            // pyro: chunk deferred inline roots so rayon steals coarse batches instead of
+            // individual 1-word cells, and each worker borrows its thread-local `LayoutContext`
+            // and `FontContext` once per chunk instead of once per cell.
+            let num_threads = rayon::current_num_threads().max(1);
+            let chunk_size = (deferred_construction_nodes.len() / (num_threads * 2)).clamp(16, 128);
+            let mut task_slots: Vec<Option<ConstructionTask>> =
+                deferred_construction_nodes.into_iter().map(Some).collect();
+            let mut result_slots: Vec<Option<ConstructionTaskResult>> =
+                (0..task_slots.len()).map(|_| None).collect();
+            task_slots
+                .par_chunks_mut(chunk_size)
+                .zip(result_slots.par_chunks_mut(chunk_size))
+                .for_each(|(tasks, out)| {
+                    let mut layout_ctx = thread_layout_contexts
+                        .get_or(|| {
+                            let mut ctx = Box::new(LayoutContext::new());
+                            ctx.set_line_break_override(line_break_override);
+                            RefCell::new(ctx)
+                        })
+                        .borrow_mut();
+                    layout_ctx.set_line_break_override(line_break_override);
 
-                        let mut font_ctx = thread_font_contexts
-                            .get_or(|| RefCell::new(Box::new(font_ctx_shared.lock().unwrap().clone())))
-                            .borrow_mut();
+                    let mut font_ctx = thread_font_contexts
+                        .get_or(|| RefCell::new(Box::new(base_font_ctx_ref.clone())))
+                        .borrow_mut();
 
-                        // Only the parley layout carries over (see `build_inline_layout_into`).
-                        *layout = TextLayout {
-                            layout: std::mem::take(&mut layout.layout),
-                            first_letter: layout.first_letter.take(),
-                            first_line: layout.first_line.take(),
-                            first_line_styles: std::mem::take(&mut layout.first_line_styles),
-                            ..TextLayout::new()
-                        };
-                        build_inline_layout_into(
-                            nodes,
-                            &mut layout_ctx,
-                            &mut font_ctx,
-                            &mut layout,
-                            scale,
-                            task.node_id,
-                        );
-                        phase_profile::rebuilt(layout.text.len());
+                    for (slot, out_slot) in tasks.iter_mut().zip(out.iter_mut()) {
+                        let task = slot.take().unwrap();
+                        match task.data {
+                            ConstructionTaskData::InlineLayout(mut layout) => {
+                                // Only the parley layout carries over (see `build_inline_layout_into`).
+                                *layout = TextLayout {
+                                    layout: std::mem::take(&mut layout.layout),
+                                    first_letter: layout.first_letter.take(),
+                                    first_line: layout.first_line.take(),
+                                    first_line_styles: std::mem::take(&mut layout.first_line_styles),
+                                    ..TextLayout::new()
+                                };
+                                build_inline_layout_into(
+                                    nodes,
+                                    &mut layout_ctx,
+                                    &mut font_ctx,
+                                    &mut layout,
+                                    scale,
+                                    task.node_id,
+                                );
+                                prebreak_unwrapped_inline_layout(nodes, task.node_id, &mut layout);
+                                phase_profile::rebuilt(layout.text.len());
 
-                        ConstructionTaskResult {
-                            node_id: task.node_id,
-                            data: ConstructionTaskResultData::InlineLayout(layout),
+                                *out_slot = Some(ConstructionTaskResult {
+                                    node_id: task.node_id,
+                                    data: ConstructionTaskResultData::InlineLayout(layout),
+                                });
+                            }
                         }
                     }
-                })
-                .collect()
+                });
+            result_slots.into_iter().map(Option::unwrap).collect()
         } else {
             let scale = self.viewport.scale();
             let mut font_ctx = self.font_ctx.lock().unwrap();

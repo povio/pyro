@@ -1,9 +1,14 @@
 use std::fmt;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use stylo_taffy::CopyStyleGetters;
 use std::ops::Deref;
 use std::{cell::UnsafeCell, ops::DerefMut};
 use style::data::{ElementDataMut, ElementDataRef, ElementDataWrapper};
 use style::servo_arc::Arc;
+
+/// pyro: count of live `UnvisitedPaint` guards across all threads. When zero
+/// (all normal layout/style passes), `primary_styles()` skips the TLS read.
+static UNVISITED_PAINT_ACTIVE: AtomicUsize = AtomicUsize::new(0);
 
 use crate::layout::damage::ALL_DAMAGE;
 
@@ -37,16 +42,24 @@ impl Default for StyloData {
 /// that reaches layout ([`LayoutStyles::affected_by`]); `Node::update_layout_styles` wherever a
 /// primary style is set outside the traversal; and `Node::set_collapsed_border` a cell's
 /// [`LayoutStyles::cell`] when table construction changes its collapsed borders.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct LayoutStyles {
     /// The physical Taffy style of a table, table row, column or cell
     /// ([`stylo_taffy::to_taffy_style`]), which table construction places cells and sizes tracks
-    /// from.
-    pub(crate) table_part: Option<Box<taffy::Style<style::Atom>>>,
+    /// from. Stored in an `Arc` so elements sharing a `ComputedValues` during style traversal
+    /// reuse one converted `taffy::Style`.
+    pub(crate) table_part: Option<std::sync::Arc<taffy::Style<style::Atom>>>,
     /// A table cell's style as its own layout reads it, where that differs from the primary
-    /// style (see [`cell_layout_style`]).
-    pub(crate) cell: Option<Box<style::properties::ComputedValues>>,
+    /// style (see [`cell_layout_style`]). Stored in an `Arc` so table cells with identical
+    /// primary styles and collapsed borders can share one derived `ComputedValues`.
+    pub(crate) cell: Option<Arc<style::properties::ComputedValues>>,
 }
+
+// SAFETY: `table_part` holds a `taffy::Style<Atom>` whose only non-Send/Sync field is
+// `CompactLength`'s opaque calc pointer into the immutable `ComputedValues` (which is
+// itself `Send + Sync`), identical to `Node`'s `Send + Sync` impl.
+unsafe impl Send for LayoutStyles {}
+unsafe impl Sync for LayoutStyles {}
 
 impl LayoutStyles {
     /// The layout styles of a node whose primary style is `style` and whose half collapsed
@@ -91,7 +104,7 @@ impl LayoutStyles {
             self.table_part, fresh.table_part,
             "stale table-part Taffy style on node {node_id:?}"
         );
-        let as_taffy = |cell: &Option<Box<style::properties::ComputedValues>>| {
+        let as_taffy = |cell: &Option<Arc<style::properties::ComputedValues>>| {
             cell.as_deref().map(stylo_taffy::to_taffy_style)
         };
         assert_eq!(
@@ -104,7 +117,7 @@ impl LayoutStyles {
 
 /// The physical Taffy style of a table part (table, row, column or cell) whose primary style is
 /// `style`, or `None` for any other box. Stored as [`LayoutStyles::table_part`].
-fn table_part_style(style: &style::properties::ComputedValues) -> Option<Box<taffy::Style<style::Atom>>> {
+fn table_part_style(style: &style::properties::ComputedValues) -> Option<std::sync::Arc<taffy::Style<style::Atom>>> {
     use style::values::specified::box_::DisplayInside;
     matches!(
         style.clone_display().inside(),
@@ -113,7 +126,7 @@ fn table_part_style(style: &style::properties::ComputedValues) -> Option<Box<taf
             | DisplayInside::TableColumn
             | DisplayInside::TableCell
     )
-    .then(|| Box::new(stylo_taffy::to_taffy_style(style)))
+    .then(|| std::sync::Arc::new(stylo_taffy::to_taffy_style(style)))
 }
 
 impl fmt::Debug for StyloData {
@@ -158,26 +171,18 @@ impl StyloData {
         unsafe { self.ensure_init() }
     }
 
+    #[inline]
     pub fn primary_styles(&self) -> Option<StyleDataRef<'_>> {
-        let stylo_element_data = self.get();
-        if stylo_element_data
-            .as_ref()
-            .and_then(|d| d.styles.get_primary())
-            .is_some()
-        {
-            let data = self.get().unwrap();
-            // pyro: HTML-in-Canvas privacy: while an element is painted for a canvas
-            // ([`UnvisitedPaint`]), a visited link and its contents read the visited-dependent
-            // properties (colours) as unvisited.
-            let unvisited = if UNVISITED_PAINT.get() {
-                data.styles.get_primary().unwrap().pyro_unvisited_view().map(Arc::new)
+        let data = self.get()?;
+        let unvisited = {
+            let primary = data.styles.get_primary()?;
+            if UNVISITED_PAINT_ACTIVE.load(Ordering::Relaxed) != 0 && UNVISITED_PAINT.get() {
+                primary.pyro_unvisited_view().map(Arc::new)
             } else {
                 None
-            };
-            Some(StyleDataRef(data, unvisited))
-        } else {
-            None
-        }
+            }
+        };
+        Some(StyleDataRef(data, unvisited))
     }
 
     /// Borrow the primary computed style directly (rather than the `Arc` containing it).
@@ -272,14 +277,16 @@ pub struct UnvisitedPaint(bool);
 
 impl UnvisitedPaint {
     pub fn enter() -> Self {
+        UNVISITED_PAINT_ACTIVE.fetch_add(1, Ordering::Relaxed);
         Self(UNVISITED_PAINT.replace(true))
     }
 
     /// Whether a guard lives on this thread: what is being painted is for a canvas a page can read
     /// back (HTML-in-Canvas privacy), so it must leave out what shows another origin's content
     /// or whether a link was visited.
+    #[inline]
     pub fn active() -> bool {
-        UNVISITED_PAINT.get()
+        UNVISITED_PAINT_ACTIVE.load(Ordering::Relaxed) != 0 && UNVISITED_PAINT.get()
     }
 
     /// `style` as the privacy paint reads it: while a guard lives, a style that took visited
@@ -314,6 +321,7 @@ impl UnvisitedPaint {
 impl Drop for UnvisitedPaint {
     fn drop(&mut self) {
         UNVISITED_PAINT.set(self.0);
+        UNVISITED_PAINT_ACTIVE.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -338,7 +346,7 @@ impl<'a> ComputedStyleRef<'a> {
 pub(crate) fn cell_layout_style(
     style: &style::properties::ComputedValues,
     collapsed_border: Option<[f32; 4]>,
-) -> Option<Box<style::properties::ComputedValues>> {
+) -> Option<Arc<style::properties::ComputedValues>> {
     use style::computed_values::border_collapse::T as BorderCollapse;
     use style::values::specified::box_::DisplayInside;
     let inside = style.clone_display().inside();
@@ -356,7 +364,7 @@ pub(crate) fn cell_layout_style(
         {
             return None;
         }
-        let mut derived = Box::new(style.clone());
+        let mut derived = style.clone();
         let padding = derived.mutate_padding();
         let none: style::values::computed::NonNegativeLengthPercentage = style::values::generics::NonNegative(
             style::values::computed::LengthPercentage::new_length(style::values::computed::Length::new(0.0)),
@@ -365,7 +373,7 @@ pub(crate) fn cell_layout_style(
         padding.padding_right = none.clone();
         padding.padding_bottom = none.clone();
         padding.padding_left = none;
-        return Some(derived);
+        return Some(Arc::new(derived));
     }
     if inside != DisplayInside::TableCell {
         return None;
@@ -384,7 +392,7 @@ pub(crate) fn cell_layout_style(
         return None;
     }
     {
-        let mut derived = Box::new(style.clone());
+        let mut derived = style.clone();
         // TableCell retains this length as an intrinsic border-box minimum.
         // A definite height here would prevent the cell from growing to fit.
         if numeric_height {
@@ -416,7 +424,7 @@ pub(crate) fn cell_layout_style(
                 border.border_left_style = BorderStyle::Solid;
             }
         }
-        Some(derived)
+        Some(Arc::new(derived))
     }
 }
 

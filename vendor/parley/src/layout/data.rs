@@ -14,6 +14,7 @@ use crate::{
 };
 use core::ops::Range;
 
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use parlance::BidiLevel;
 use parley_engine::shape::Whitespace;
@@ -243,8 +244,10 @@ pub(crate) struct LayoutData<B: Brush> {
     pub(crate) text_fit_scale: Option<f32>,
     pub(crate) inline_boxes: Vec<LayoutInlineBox>,
 
-    // Output of shaping (input to line breaking)
-    pub(crate) shaped_text: ShapedText,
+    // Output of shaping (input to line breaking).
+    // pyro: stored in an `Arc` so `BuildCache` hits share immutable shaped text in O(1)
+    // instead of cloning 8 heap-allocated `Vec`s per hit; rare mutation sites use `shaped_text_mut`.
+    pub(crate) shaped_text: Arc<ShapedText>,
     pub(crate) runs: Vec<RunData>,
     pub(crate) items: Vec<LayoutItem>,
 
@@ -331,7 +334,7 @@ impl<B: Brush> Default for LayoutData<B> {
             text_fit: crate::style::TextFit::default(),
             text_fit_scale: None,
             inline_boxes: Vec::new(),
-            shaped_text: ShapedText::new(),
+            shaped_text: Arc::new(ShapedText::new()),
             runs: Vec::new(),
             items: Vec::new(),
             lines: Vec::new(),
@@ -437,7 +440,11 @@ impl<B: Brush> LayoutData<B> {
         self.text_fit = crate::style::TextFit::default();
         self.text_fit_scale = None;
         self.inline_boxes.clear();
-        self.shaped_text.clear();
+        if let Some(shaped) = Arc::get_mut(&mut self.shaped_text) {
+            shaped.clear();
+        } else {
+            self.shaped_text = Arc::new(ShapedText::new());
+        }
         self.runs.clear();
         self.items.clear();
         self.lines.clear();
@@ -459,16 +466,90 @@ impl<B: Brush> LayoutData<B> {
             .map_or(0.0, |found| self.autospace[found].1)
     }
 
+    /// pyro: mutable access to `shaped_text` (copy-on-write when shared with `BuildCache`).
+    #[inline]
+    pub(crate) fn shaped_text_mut(&mut self) -> &mut ShapedText {
+        Arc::make_mut(&mut self.shaped_text)
+    }
+
+    /// pyro: fast `BuildCache` hit copy. Shares `shaped_text` via `Arc::clone`, skips
+    /// `styles` and `inline_boxes` (immediately overwritten by the caller), and clears
+    /// line-breaking outputs without cloning empty vectors.
+    pub(crate) fn clone_from_cached(&mut self, cached: &Self) {
+        self.scale = cached.scale;
+        self.quantize = cached.quantize;
+        self.base_level = cached.base_level;
+        if cached.paragraph_levels.is_empty() {
+            self.paragraph_levels.clear();
+        } else {
+            self.paragraph_levels.clone_from(&cached.paragraph_levels);
+        }
+        self.first_line_root = cached.first_line_root;
+        self.text_len = cached.text_len;
+        self.style_metrics.clone_from(&cached.style_metrics);
+        self.line_style_metrics.clear();
+        self.text_fit = cached.text_fit;
+        self.text_fit_scale = None;
+        self.shaped_text = Arc::clone(&cached.shaped_text);
+        self.runs.clone_from(&cached.runs);
+        self.items.clone_from(&cached.items);
+        self.lines.clear();
+        self.line_items.clear();
+        self.aligned_subtree_offsets.clear();
+        self.line_starts.clear();
+        self.adopted.clear();
+        self.layout_max_advance = 0.0;
+        self.width = 0.0;
+        self.full_width = 0.0;
+        self.height = 0.0;
+        self.alignment = None;
+        self.indent_amount = cached.indent_amount;
+        self.first_line_limit = cached.first_line_limit;
+        self.indent_options = cached.indent_options;
+        self.tab_space = cached.tab_space;
+        if cached.hang_classes.is_empty() {
+            self.hang_classes.clear();
+        } else {
+            self.hang_classes.clone_from(&cached.hang_classes);
+        }
+        self.last_content_cluster = cached.last_content_cluster;
+        self.tab_min_advance = cached.tab_min_advance;
+        self.line_height_quirk = cached.line_height_quirk;
+        self.central_baseline = cached.central_baseline;
+        self.shown_hyphens.clear();
+        if cached.replacements.is_empty() {
+            self.replacements.clear();
+        } else {
+            self.replacements.clone_from(&cached.replacements);
+        }
+        if cached.broken_forms.is_empty() {
+            self.broken_forms.clear();
+        } else {
+            self.broken_forms.clone_from(&cached.broken_forms);
+        }
+        self.active_forms.clear();
+        self.edge_clusters.clear();
+        if cached.autospace.is_empty() {
+            self.autospace.clear();
+        } else {
+            self.autospace.clone_from(&cached.autospace);
+        }
+    }
+
     /// pyro: gives the clusters that lines' edges changed back what they were shaped with.
     pub(crate) fn restore_edge_clusters(&mut self) {
+        if self.edge_clusters.is_empty() {
+            return;
+        }
+        let shaped = Arc::make_mut(&mut self.shaped_text);
         for (cluster, x, advance) in self.edge_clusters.drain(..) {
-            self.shaped_text.unshift_cluster(cluster, x, advance);
+            shaped.unshift_cluster(cluster, x, advance);
         }
     }
 
     /// pyro: changes a line's edge cluster (see [`Self::edge_clusters`]).
     pub(crate) fn shift_edge_cluster(&mut self, cluster: u32, dx: f32, d_advance: f32) {
-        if let Some((x, advance)) = self.shaped_text.shift_cluster(cluster, dx, d_advance) {
+        if let Some((x, advance)) = Arc::make_mut(&mut self.shaped_text).shift_cluster(cluster, dx, d_advance) {
             self.edge_clusters.push((cluster, x, advance));
         }
     }
@@ -595,11 +676,17 @@ impl<B: Brush> LayoutData<B> {
 
     /// Start measurements and new line breaks from the original shaped clusters.
     pub(crate) fn restore_shown_hyphens(&mut self) {
-        for (cluster, saved, _) in self.shown_hyphens.drain(..) {
-            self.shaped_text.restore_cluster(cluster, saved);
+        if !self.shown_hyphens.is_empty() {
+            let shaped = Arc::make_mut(&mut self.shaped_text);
+            for (cluster, saved, _) in self.shown_hyphens.drain(..) {
+                shaped.restore_cluster(cluster, saved);
+            }
         }
-        for (_, index, saved) in self.active_forms.drain(..).rev() {
-            self.shaped_text.restore_cluster(self.broken_forms[index].clusters.start, saved);
+        if !self.active_forms.is_empty() {
+            let shaped = Arc::make_mut(&mut self.shaped_text);
+            for (_, index, saved) in self.active_forms.drain(..).rev() {
+                shaped.restore_cluster(self.broken_forms[index].clusters.start, saved);
+            }
         }
     }
 
