@@ -1634,7 +1634,17 @@
       // Chrome) reads its computed value from the engine too.
       get: (name) => {
         const resolved = RESOLVED.test(name) ? computedValue(name) : null;
-        if (resolved !== null) return resolved;
+        if (resolved !== null) {
+          if (name === 'offset-rotate' && /^-?\d+(?:\.\d+)?deg$/.test(resolved)) {
+            const inline = declOf(el).getPropertyValue('offset-rotate');
+            const parsed = inline ? parseNumeric(inline) : null;
+            if (isUnit(parsed) && unitInfo(parsed.unit)?.type === 'angle') {
+              const deg = parsed.to('deg').value;
+              if (Math.abs(deg - parseFloat(resolved)) < 1e-3) return `${deg}deg`;
+            }
+          }
+          return resolved;
+        }
         const s = cs();
         if (name === 'background') {
           const color = s.getPropertyValue('background-color');

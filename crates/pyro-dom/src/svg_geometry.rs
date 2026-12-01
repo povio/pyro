@@ -936,7 +936,7 @@ fn hit_children(
         let tag = &*element.name.local;
         if !matches!(
             tag,
-            "g" | "a" | "svg" | "use" | "rect" | "circle" | "ellipse" | "line" | "polygon" | "polyline" | "path" | "text" | "image"
+            "g" | "a" | "svg" | "use" | "rect" | "circle" | "ellipse" | "line" | "polygon" | "polyline" | "path" | "text" | "image" | "foreignObject"
         ) {
             continue;
         }
@@ -1023,12 +1023,31 @@ fn hit_children(
             }
             continue;
         }
+        if tag == "foreignObject" {
+            use style::computed_values::pointer_events::T as Pe;
+            let (x0, y0) = (num(dom, el, "x"), num(dom, el, "y"));
+            let (w, h) = (attr(dom, el, "width").unwrap_or(0.0), attr(dom, el, "height").unwrap_or(0.0));
+            if w > 0.0 && h > 0.0 && p.x >= x0 && p.x < x0 + w && p.y >= y0 && p.y < y0 + h {
+                let local = kurbo::Point::new(p.x - x0, p.y - y0);
+                if let Some(hit) = hit_foreign_object_children(dom, style, el, local, (w, h), all.as_deref_mut()) {
+                    return Some(hit);
+                }
+                let pe = computed.get_inherited_ui().pointer_events;
+                if pe != Pe::None
+                    && (computed.get_inherited_box().visibility == style::computed_values::visibility::T::Visible
+                        || !matches!(pe, Pe::Auto | Pe::Visiblepainted | Pe::Visiblefill | Pe::Visiblestroke | Pe::Visible))
+                {
+                    found!(el);
+                }
+            }
+            continue;
+        }
         // The characters of a `<text>` are hit one by one, each under the style of the element that
         // holds it (a `<tspan>` can paint where its `<text>` does not).
         if tag == "text" {
             if let Some(text) = text {
-                if let Some(hit) = hit_text(dom, style, &computed, el, p, text) {
-                    found!(hit);
+                if let Some(hit) = hit_text(dom, style, &computed, el, p, text, all.as_deref_mut()) {
+                    return Some(hit);
                 }
                 continue;
             }
@@ -1207,6 +1226,57 @@ fn inside_clip_path(dom: &Dom, style: &StyleEngine, el: NodeId, computed: &style
     false
 }
 
+/// Hit-test HTML descendants inside an SVG `<foreignObject>` in its local coordinate space.
+fn hit_foreign_object_children(
+    dom: &Dom,
+    style: &StyleEngine,
+    parent: NodeId,
+    p: kurbo::Point,
+    size: (f64, f64),
+    mut all: Option<&mut Vec<NodeId>>,
+) -> Option<NodeId> {
+    use style::computed_values::pointer_events::T as Pe;
+    let mut child = dom.last_child(parent).ok().flatten();
+    while let Some(el) = child {
+        child = dom.prev_sibling(el).ok().flatten();
+        if dom.element(el).is_err() {
+            continue;
+        }
+        let Some(computed) = style.stylo_style(dom, el) else { continue };
+        if computed.get_box().display.is_none() {
+            continue;
+        }
+        let resolve_dim = |sz: &style::values::computed::Size, fallback: f64| match sz {
+            style::values::computed::Size::LengthPercentage(lp) => {
+                lp.0.to_length().map_or(fallback, |l| l.px() as f64)
+            }
+            _ => fallback,
+        };
+        let cw = resolve_dim(&computed.get_position().width, size.0);
+        let ch = resolve_dim(&computed.get_position().height, size.1);
+        if cw > 0.0 && ch > 0.0 && p.x >= 0.0 && p.x < cw && p.y >= 0.0 && p.y < ch {
+            if let Some(hit) = hit_foreign_object_children(dom, style, el, p, (cw, ch), all.as_deref_mut()) {
+                return Some(hit);
+            }
+            let pe = computed.get_inherited_ui().pointer_events;
+            if pe != Pe::None
+                && (computed.get_inherited_box().visibility == style::computed_values::visibility::T::Visible
+                    || !matches!(pe, Pe::Auto | Pe::Visiblepainted | Pe::Visiblefill | Pe::Visiblestroke | Pe::Visible))
+            {
+                match all.as_deref_mut() {
+                    Some(list) => {
+                        if !list.contains(&el) {
+                            list.push(el);
+                        }
+                    }
+                    None => return Some(el),
+                }
+            }
+        }
+    }
+    None
+}
+
 /// The element of the `<text>` `el` whose character cell holds `p` (in the text's user space), the
 /// topmost (later in document order) first; for `pointer-events: bounding-box` the text itself where
 /// `p` is in the box of all its cells.
@@ -1217,6 +1287,7 @@ fn hit_text(
     el: NodeId,
     p: kurbo::Point,
     text: &TextHit<'_>,
+    mut all: Option<&mut Vec<NodeId>>,
 ) -> Option<NodeId> {
     use style::computed_values::pointer_events::T as Pe;
     let cells = text.source.cells(dom, text.layout, el);
@@ -1230,7 +1301,14 @@ fn hit_text(
             continue;
         }
         if style.stylo_style(dom, cell.owner).is_some_and(|owner| text_cell_hittable(&owner)) {
-            return Some(cell.owner);
+            match all.as_deref_mut() {
+                Some(list) => {
+                    if !list.contains(&cell.owner) {
+                        list.push(cell.owner);
+                    }
+                }
+                None => return Some(cell.owner),
+            }
         }
     }
     if computed.get_inherited_ui().pointer_events == Pe::BoundingBox {
@@ -1242,7 +1320,14 @@ fn hit_text(
             b = Some(Bounds::union(b, cb));
         }
         if b.is_some_and(|b| p.x >= b.min_x && p.x <= b.max_x && p.y >= b.min_y && p.y <= b.max_y) {
-            return Some(el);
+            match all.as_deref_mut() {
+                Some(list) => {
+                    if !list.contains(&el) {
+                        list.push(el);
+                    }
+                }
+                None => return Some(el),
+            }
         }
     }
     None
