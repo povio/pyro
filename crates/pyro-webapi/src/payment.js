@@ -108,7 +108,7 @@
   function methodData(v) {
     const what = "Failed to construct 'PaymentRequest': PaymentMethodData";
     const d = requiredDict(v, what);
-    const identifier = str(required(d, 'supportedMethods', what), what);
+    const identifier = str(required(d, 'supportedMethods', what), what, MAX_URL);
     const data = d.data;
     return { identifier, data, dataText: serializeData(data, what) };
   }
@@ -375,7 +375,17 @@
       const r = state(requests, self);
       if (!native.active()) throw dom('The document is not active.', 'InvalidStateError');
       if (r.phase !== 'created') throw dom('The payment request is not in the created state.', 'InvalidStateError');
-      return PromiseC.resolve(r.spc !== null && native.hasCredential(r.spc.rpId, r.spc.credentialIds));
+      if (r.spc !== null) {
+        return PromiseC.resolve(native.hasCredential(r.spc.rpId, r.spc.credentialIds));
+      }
+      const urls = [];
+      for (const m of r.methods) {
+        if (m.identifier.startsWith('https://')) urls.push(m.identifier);
+      }
+      if (urls.length > 0) {
+        return new PromiseC((resolve) => native.fetchManifests(urls, () => resolve(false)));
+      }
+      return PromiseC.resolve(false);
     } catch (e) { return reject(e); }
   }
 

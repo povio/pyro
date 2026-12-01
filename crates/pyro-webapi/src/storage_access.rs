@@ -327,8 +327,8 @@ fn grant(s: &Scope<'_>, page: &Rc<PageDom>) -> JsResult<()> {
                 // for the top-level RP origin and the frame has `identity-credentials-get` permission policy,
                 // grant storage access without requiring a user gesture or changing the permission state.
                 let fedcm_ok = crate::permissions_policy::check_feature(s, page, "identity-credentials-get")
-                    && match (page.hooks().and_then(|h| h.top_level_origin()), crate::storage::document_origin(page)) {
-                        (Some(top), Some(own)) => page.context_services().fedcm.borrow().approved(&top, &own, None),
+                    && match (page.hooks().and_then(|h| h.top_level_origin()), own_site(page)) {
+                        (Some(top), Some(site)) => page.context_services().fedcm.borrow().approved_site(&top, &site),
                         _ => false,
                     };
                 if !fedcm_ok {
