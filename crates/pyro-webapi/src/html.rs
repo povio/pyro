@@ -1933,6 +1933,11 @@ impl JsClass for HtmlElement {
             Ok(s.boolean(crate::editing::in_design_mode_content(&dom, n.id)))
         });
         def.getter("dataset", |s, n| Ok(collections::dataset(s, n.page(), n.id)?.value()));
+        def.accessor(
+            "editContext",
+            |s, n| crate::edit_context::get_element_edit_context(s, n.id),
+            |s, n, v| crate::edit_context::set_element_edit_context(s, n.page(), n.id, v),
+        );
         // [PutForwards=cssText]
         def.put_forwards("style", |s, n| Ok(crate::css::inline_style(s, n.page(), n.id)?.value()), "cssText");
         // CSS Typed OM: the inline declarations as a StylePropertyMap.

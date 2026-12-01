@@ -686,22 +686,38 @@ impl Dom {
     /// Parser hook: an element was closed (end tag / EOF). `<style>` content
     /// is complete at this point.
     pub(crate) fn resources_element_popped(&mut self, idx: u32) {
-        let mut script = false;
         if let Some(e) = self.n_mut(idx).element_mut() {
             e.flags &= !element_flags::STYLE_PARSING;
-            script = &*e.name.local == "script" && (e.is_html() || e.namespace() == &ns!(svg));
-        }
-        // Trusted Types: the parser trusts a script with the text it parsed into it.
-        if script {
-            let id = self.id_of(idx);
-            let text = self.child_text_content(id).into_owned();
-            self.set_script_text(id, &text);
         }
         if self.resources.enabled
             && self.resource_kind(idx) == Some(ResourceKind::StyleText)
             && self.connected_for_resources(idx)
         {
             self.push_resource(idx, ResourceKind::StyleText, ResourceReason::ChildrenChanged);
+        }
+    }
+
+    /// Appends parser-inserted text to the `<script>` element's [[ScriptText]] internal slot.
+    pub(crate) fn append_script_text(&mut self, idx: u32, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let is_script = self.n(idx).element().is_some_and(|e| {
+            &*e.name.local == "script" && (e.is_html() || e.namespace() == &ns!(svg))
+        });
+        if !is_script {
+            return;
+        }
+        match self.script_texts.get_mut(&idx) {
+            Some(existing) => {
+                let mut combined = String::with_capacity(existing.len() + text.len());
+                combined.push_str(existing);
+                combined.push_str(text);
+                *existing = combined.into_boxed_str();
+            }
+            None => {
+                self.script_texts.insert(idx, text.into());
+            }
         }
     }
 

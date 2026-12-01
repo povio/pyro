@@ -1535,7 +1535,9 @@
     const ct = currentTimeOf(a);
     const end = endOf(a);
     // (A progress-based timeline's play always aligns the start time with the timeline.)
+    const wasAutoAlign = a.autoAlign;
     if (progressBased(a) && autoRewind) a.autoAlign = true;
+    const realign = progressBased(a) && a.autoAlign && !wasAutoAlign && a.startTime !== null;
     if (autoRewind && rate >= 0 && (ct === null || ct < 0 || ct >= end)) seek = 0;
     else if (autoRewind && rate < 0 && (ct === null || ct <= 0 || ct > end)) {
       if (end === Infinity) throw invalidState('Cannot play reversed Animation with infinite target effect end.');
@@ -1547,12 +1549,12 @@
     // view-timeline-on-display-none-element.)
     const aligning = progressBased(a) && a.autoAlign && seek !== null;
     if (seek !== null) a.holdTime = aligning ? null : seek;
-    if (a.holdTime !== null || aligning) a.startTime = null;
+    if (a.holdTime !== null || aligning || realign) a.startTime = null;
     if (a.pending !== null) {
       cancelPending(a);
       hasPendingReady = true;
     }
-    if (a.holdTime === null && seek === null && !abortedPause && a.pendingRate === null) return;
+    if (a.holdTime === null && seek === null && !abortedPause && a.pendingRate === null && !realign) return;
     if (!hasPendingReady) a.ready = deferred();
     schedulePending(a, 'play');
     track(a);
@@ -1599,9 +1601,9 @@
     if (unconstrained !== null && a.startTime !== null && a.pending === null) {
       const end = endOf(a);
       if (a.rate > 0 && unconstrained >= end) {
-        a.holdTime = didSeek ? unconstrained : (a.previousTime === null ? end : Math.max(a.previousTime, end));
+        a.holdTime = didSeek ? unconstrained : (progressBased(a) || a.previousTime === null ? end : Math.max(a.previousTime, end));
       } else if (a.rate < 0 && unconstrained <= 0) {
-        a.holdTime = (didSeek ? unconstrained : (a.previousTime === null ? 0 : Math.min(a.previousTime, 0))) + 0;
+        a.holdTime = (didSeek ? unconstrained : (progressBased(a) || a.previousTime === null ? 0 : Math.min(a.previousTime, 0))) + 0;
       } else if (a.rate !== 0 && timelineTime(a.timeline) !== null) {
         if (didSeek && a.holdTime !== null) a.startTime = timelineTime(a.timeline) - a.holdTime / a.rate;
         a.holdTime = null;
@@ -1952,6 +1954,13 @@
     }
     get currentTime() {
       const a = brand(animations, this, 'an Animation');
+      if (progressBased(a) && a.holdTime === null && a.startTime !== null && a.pending === null) {
+        const t = timelineTime(a.timeline);
+        if (t !== null) {
+          const u = (t - a.startTime) * a.rate;
+          if ((a.rate > 0 && u >= endOf(a)) || (a.rate < 0 && u <= 0)) updateFinished(a, false, false);
+        }
+      }
       const ct = currentTimeOf(a);
       return progressBased(a) && ct !== null ? percent(ct) : ct;
     }
@@ -2959,10 +2968,16 @@
   // A new range on a progress-based timeline: an auto-aligned start time follows it.
   function rangeChanged(a) {
     // (A script animation's start time that is still the one the range gave it follows the range.)
-    if (progressBased(a) && a.startTime !== null && a.holdTime === null && (!a.scripted || a.alignedStart === a.startTime)) {
-      const range = rangeOffsets(a) || [0, 100];
-      a.startTime = a.rate >= 0 ? range[0] : range[1];
-      if (a.alignedStart !== undefined) a.alignedStart = a.startTime;
+    if (progressBased(a) && a.startTime !== null) {
+      if (a.holdTime !== null && a.pending === null && timelineTime(a.timeline) !== null) {
+        a.holdTime = null;
+      }
+      if (a.holdTime === null && (!a.scripted || a.alignedStart === a.startTime)) {
+        const range = rangeOffsets(a) || [0, 100];
+        a.startTime = a.rate >= 0 ? range[0] : range[1];
+        if (a.alignedStart !== undefined) a.alignedStart = a.startTime;
+      }
+      a.previousTime = null;
     }
     updateFinished(a, false, false);
   }

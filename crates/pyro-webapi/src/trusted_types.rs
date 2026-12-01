@@ -70,10 +70,13 @@ where
     W: pyro_js::JsClass,
     W::Data: crate::window::WindowHost,
 {
+    def.global_getter("trustedTypes", |s, w| {
+        let page = crate::window::WindowHost::page(w);
+        MODULE.module(s, page)?.get("trustedTypes")
+    });
     crate::lazy_module::lazy_globals!(
         def,
         MODULE,
-        "trustedTypes",
         "TrustedHTML",
         "TrustedScript",
         "TrustedScriptURL",
@@ -213,12 +216,10 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
                     // (reported, located at the caller), unless Trusted Types are enforced and the policy has
                     // 'trusted-types-eval'. A refusal throws: returning null would make `eval(obj)` return `obj`.
                     if let Ok(page) = crate::target::page_of(s) {
-                        if !(tt_level(&page) == 2 && crate::csp::trusted_types_eval_allows(&page)) {
-                            let location =
-                                if crate::csp::has_policies(&page) { crate::csp::SourceLocation::running(s) } else { None };
-                            if !crate::csp::eval_allowed_at(&page, &text, location.as_ref()) {
-                                return Err(eval_refused(s, eval_error.as_ref()));
-                            }
+                        let location =
+                            if crate::csp::has_policies(&page) { crate::csp::SourceLocation::running(s) } else { None };
+                        if !crate::csp::eval_allowed_at_tt(&page, &text, location.as_ref(), tt_level(&page) == 2) {
+                            return Err(eval_refused(s, eval_error.as_ref()));
                         }
                     }
                     s.string(&text)
@@ -275,13 +276,13 @@ fn eval_refused(s: &Scope<'_>, eval_error: Option<&pyro_js::Persistent>) -> JsEr
 
 /// The eval/Function enforcement the document's policies ask for: Trusted Types' level
 /// ([`tt_level`]) or CSP's (`'unsafe-eval'` missing, `crate::csp::eval_level`), the higher.
-fn eval_level(page: &PageDom) -> u8 {
+pub(crate) fn eval_level(page: &PageDom) -> u8 {
     tt_level(page).max(crate::csp::eval_level(page))
 }
 
 /// Trusted Types' part of [`eval_level`]: 2 when an enforced policy has
 /// `require-trusted-types-for 'script'`, 1 when only report-only ones do, else 0.
-fn tt_level(page: &PageDom) -> u8 {
+pub(crate) fn tt_level(page: &PageDom) -> u8 {
     let dom = page.dom.borrow();
     let mut level = 0;
     for policy in dom.trusted_types_policies(page.document()) {
@@ -331,13 +332,9 @@ pub fn policy_added(page: &Rc<PageDom>) {
 /// the timer is cleared right away). `None`: blocked, the timer is not set (it returns 0).
 pub fn timer_handler_source(s: &Scope<'_>, page: &Rc<PageDom>, handler: Value<'_>, sink: &str) -> JsResult<Option<String>> {
     let code = compliant_string(s, page, Kind::Script, handler, sink, false)?;
-    // CSP3 'trusted-types-eval': with Trusted Types enforced, what passed them compiles.
-    if tt_level(page) == 2 && crate::csp::trusted_types_eval_allows(page) {
-        return Ok(Some(code));
-    }
     // Its violation is located at the script that set the timer.
     let location = if crate::csp::has_policies(page) { crate::csp::SourceLocation::running(s) } else { None };
-    Ok(crate::csp::eval_allowed_at(page, &code, location.as_ref()).then_some(code))
+    Ok(crate::csp::eval_allowed_at_tt(page, &code, location.as_ref(), tt_level(page) == 2).then_some(code))
 }
 
 /// Whether the document's policies have `require-trusted-types-for 'script'`: the script sinks
@@ -723,7 +720,7 @@ pub(crate) fn compliant_string_in(
     if result.is_null() || result.is_undefined() {
         // A violation, reported to every policy that requires Trusted Types; blocked when one
         // of them is enforced (report-only ones let the string through).
-        let enforced = sink_violation(s, page, sink, &input)?;
+        let enforced = sink_violation_in(s, page, doc, sink, &input)?;
         if enforced {
             return Err(JsError::Type(format!("Failed to set '{sink}': This document requires '{name}' assignment.").into()));
         }
@@ -837,12 +834,9 @@ fn can_compile(s: &Scope<'_>, page: &Rc<PageDom>, kind: &str, code: &str, rest: 
         return Ok(false);
     }
     // A violation is reported otherwise, located at the script that called eval or Function. Asked after Trusted
-    // Types passed `code`: with them enforced, CSP3 `'trusted-types-eval'` lets it compile, as for a timer's string handler.
-    if tt_level(page) == 2 && crate::csp::trusted_types_eval_allows(page) {
-        return Ok(true);
-    }
+    // Types passed `code`: with them enforced, CSP3 `'trusted-types-eval'` lets a policy allow compilation.
     let location = if crate::csp::has_policies(page) { crate::csp::SourceLocation::running(s) } else { None };
-    Ok(crate::csp::eval_allowed_at(page, code, location.as_ref()))
+    Ok(crate::csp::eval_allowed_at_tt(page, code, location.as_ref(), tt_level(page) == 2))
 }
 
 /// Trusted Types' HostEnsureCanCompileStrings: a Function made of TrustedScripts only passes; else the default
@@ -889,8 +883,19 @@ fn trusted_types_can_compile(
 /// mismatch violation be blocked by Content Security Policy?"): every policy with `require-trusted-types-for
 /// 'script'` gets the violation; an enforced one blocks.
 pub(crate) fn sink_violation(s: &Scope<'_>, page: &Rc<PageDom>, sink: &str, input: &str) -> JsResult<bool> {
+    sink_violation_in(s, page, page.document(), sink, input)
+}
+
+pub(crate) fn sink_violation_in(
+    s: &Scope<'_>,
+    page: &Rc<PageDom>,
+    doc: pyro_dom::NodeId,
+    sink: &str,
+    input: &str,
+) -> JsResult<bool> {
     let mut enforced = false;
-    for policy in policies_of(page) {
+    let policies = page.dom.borrow().trusted_types_policies(doc).to_vec();
+    for policy in policies {
         if !requires_script(&policy.text) {
             continue;
         }

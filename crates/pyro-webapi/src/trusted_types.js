@@ -31,6 +31,16 @@
     if (text === null) throw new TypeError_(`Failed to execute '${what}' on '${Ctor.name}': Illegal invocation`);
     return text;
   }
+  function makeEnumerable(proto, names) {
+    for (let i = 0; i < names.length; i++) {
+      const k = names[i];
+      const d = getOwnPropertyDescriptor(proto, k);
+      if (d) {
+        d.enumerable = true;
+        defineProperty(proto, k, d);
+      }
+    }
+  }
   function trustedClass(name) {
     const Ctor = {
       [name]: class {
@@ -39,6 +49,7 @@
         toJSON() { return dataOf(Ctor, this, 'toJSON'); }
       },
     }[name];
+    makeEnumerable(Ctor.prototype, ['toString', 'toJSON']);
     defineProperty(Ctor.prototype, symbolToStringTag, { __proto__: null, value: name, configurable: true });
     return Ctor;
   }
@@ -72,10 +83,23 @@
   const TrustedTypePolicy = class TrustedTypePolicy {
     constructor() { throw illegal(); }
     get name() { return policyOf(this, 'name').name; }
-    createHTML(input, ...args) { return create(policyOf(this, 'createHTML'), TrustedHTML, 'createHTML', input, args); }
-    createScript(input, ...args) { return create(policyOf(this, 'createScript'), TrustedScript, 'createScript', input, args); }
-    createScriptURL(input, ...args) { return create(policyOf(this, 'createScriptURL'), TrustedScriptURL, 'createScriptURL', input, args); }
+    createHTML(input, ...args) {
+      const p = policyOf(this, 'createHTML');
+      if (arguments.length < 1) throw new TypeError_("Failed to execute 'createHTML' on 'TrustedTypePolicy': 1 argument required, but only 0 present.");
+      return create(p, TrustedHTML, 'createHTML', input, args);
+    }
+    createScript(input, ...args) {
+      const p = policyOf(this, 'createScript');
+      if (arguments.length < 1) throw new TypeError_("Failed to execute 'createScript' on 'TrustedTypePolicy': 1 argument required, but only 0 present.");
+      return create(p, TrustedScript, 'createScript', input, args);
+    }
+    createScriptURL(input, ...args) {
+      const p = policyOf(this, 'createScriptURL');
+      if (arguments.length < 1) throw new TypeError_("Failed to execute 'createScriptURL' on 'TrustedTypePolicy': 1 argument required, but only 0 present.");
+      return create(p, TrustedScriptURL, 'createScriptURL', input, args);
+    }
   };
+  makeEnumerable(TrustedTypePolicy.prototype, ['name', 'createHTML', 'createScript', 'createScriptURL']);
   if (native.windowRealm) {
     defineProperty(TrustedTypePolicy.prototype, 'createParserOptions', {
       __proto__: null,
@@ -135,7 +159,7 @@
   let emptyScript = null;
   const TrustedTypePolicyFactory = class TrustedTypePolicyFactory {
     constructor(token = undefined) { if (token !== ILLEGAL) throw illegal(); }
-    createPolicy(policyName, policyOptions) {
+    createPolicy(policyName, policyOptions = undefined) {
       self_(this, 'createPolicy');
       if (arguments.length < 1) throw new TypeError_("Failed to execute 'createPolicy' on 'TrustedTypePolicyFactory': 1 argument required, but only 0 present.");
       const name = String_(policyName);
@@ -170,21 +194,40 @@
       }
       return policy;
     }
-    isHTML(value) { self_(this, 'isHTML'); return native.trustedText('html', value) !== null; }
-    isScript(value) { self_(this, 'isScript'); return native.trustedText('script', value) !== null; }
-    isScriptURL(value) { self_(this, 'isScriptURL'); return native.trustedText('scriptURL', value) !== null; }
+    isHTML(value) {
+      self_(this, 'isHTML');
+      if (arguments.length < 1) throw new TypeError_("Failed to execute 'isHTML' on 'TrustedTypePolicyFactory': 1 argument required, but only 0 present.");
+      return native.trustedText('html', value) !== null;
+    }
+    isScript(value) {
+      self_(this, 'isScript');
+      if (arguments.length < 1) throw new TypeError_("Failed to execute 'isScript' on 'TrustedTypePolicyFactory': 1 argument required, but only 0 present.");
+      return native.trustedText('script', value) !== null;
+    }
+    isScriptURL(value) {
+      self_(this, 'isScriptURL');
+      if (arguments.length < 1) throw new TypeError_("Failed to execute 'isScriptURL' on 'TrustedTypePolicyFactory': 1 argument required, but only 0 present.");
+      return native.trustedText('scriptURL', value) !== null;
+    }
     get emptyHTML() { self_(this, 'emptyHTML'); return emptyHTML ??= freeze(makeTrusted(TrustedHTML, '')); }
     get emptyScript() { self_(this, 'emptyScript'); return emptyScript ??= freeze(makeTrusted(TrustedScript, '')); }
     get defaultPolicy() { self_(this, 'defaultPolicy'); return defaultPolicy; }
     getAttributeType(tagName, attribute, elementNs = '', attrNs = '') {
       self_(this, 'getAttributeType');
+      if (arguments.length < 2) throw new TypeError_(`Failed to execute 'getAttributeType' on 'TrustedTypePolicyFactory': 2 arguments required, but only ${arguments.length} present.`);
       return attributeType(lower(tagName), lower(attribute), nsOf(elementNs), nsOf(attrNs));
     }
     getPropertyType(tagName, property, elementNs = '') {
       self_(this, 'getPropertyType');
+      if (arguments.length < 2) throw new TypeError_(`Failed to execute 'getPropertyType' on 'TrustedTypePolicyFactory': 2 arguments required, but only ${arguments.length} present.`);
       return propertyType(lower(tagName), String_(property), nsOf(elementNs));
     }
   };
+  makeEnumerable(TrustedTypePolicyFactory.prototype, [
+    'createPolicy', 'isHTML', 'isScript', 'isScriptURL',
+    'emptyHTML', 'emptyScript', 'defaultPolicy',
+    'getAttributeType', 'getPropertyType',
+  ]);
   defineProperty(TrustedTypePolicyFactory.prototype, symbolToStringTag, { __proto__: null, value: 'TrustedTypePolicyFactory', configurable: true });
   const factory = construct(TrustedTypePolicyFactory, [ILLEGAL], TrustedTypePolicyFactory);
   const lower = (value) => apply(strToLowerCase, String_(value), []);

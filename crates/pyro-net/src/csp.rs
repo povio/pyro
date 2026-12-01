@@ -649,7 +649,16 @@ impl PolicyList {
     /// CSP3 §4.4 "EnsureCSPDoesNotBlockStringCompilation": `eval`, `Function`, string timers.
     /// `source` is the compiled string (the sample).
     pub fn eval_check(&self, source: &str) -> CheckOutcome {
-        self.compile_check(source, "eval", &["'unsafe-eval'"])
+        self.eval_check_with_trusted_types(source, false)
+    }
+
+    /// [`Self::eval_check`], allowing `'trusted-types-eval'` per policy when `trusted_types_enforced` is true.
+    pub fn eval_check_with_trusted_types(&self, source: &str, trusted_types_enforced: bool) -> CheckOutcome {
+        if trusted_types_enforced {
+            self.compile_check(source, "eval", &["'unsafe-eval'", "'trusted-types-eval'"])
+        } else {
+            self.compile_check(source, "eval", &["'unsafe-eval'"])
+        }
     }
 
     /// CSP3 §4.5 "EnsureCSPDoesNotBlockWasmByteCompilation".

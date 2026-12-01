@@ -615,9 +615,19 @@ fn is_revoked_proxy(s: &Scope<'_>, value: Value<'_>) -> bool {
 
 impl ListenerInvoker for Invoker<'_> {
     fn invoke(&mut self, callback: ListenerHandle, current: TargetKey, _target: TargetKey) {
-        // HTML "check if we can run script": not in a document that is no longer fully active (its
-        // frame was removed); scripting disabled is checked below, for the callback's realm.
-        if !self.page.is_fully_active() {
+        // HTML "check if we can run script": for a DOM node, its node document's global determines
+        // whether it is fully active (an adopted node follows its new document, not its creation realm).
+        let active = match current {
+            TargetKey::Node(_) => {
+                let dom = self.page.dom.borrow();
+                match dom.key_node(current).and_then(|id| dom.node_document(id).ok()) {
+                    Some(doc) if doc != self.page.document() => dom.document_data(doc).is_ok_and(|d| d.active),
+                    _ => self.page.is_fully_active(),
+                }
+            }
+            _ => self.page.is_fully_active(),
+        };
+        if !active {
             return;
         }
         // The relatedTarget as this invocation target sees it (DOM "invoke").

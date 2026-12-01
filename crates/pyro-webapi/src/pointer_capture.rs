@@ -29,6 +29,9 @@ pub struct MouseCapture {
     /// The `pointerId` of the mouse-like pointer driving the page (the mouse's, or a pen's); 0
     /// until the first mouse input.
     pub(crate) pointer_id: i32,
+    /// `Dom::removal_count()` when `pending` was set, so a removal (including `insertBefore`
+    /// re-insertion, unlike `moveBefore`) releases capture.
+    pub(crate) pending_removals: u64,
 }
 
 const MOUSE_POINTER_ID: i32 = 1;
@@ -223,7 +226,8 @@ pub(crate) fn set_pointer_capture<'s>(s: &Scope<'s>, n: &NodeData, a: Args<'s>) 
     }
     let c = page.mouse_capture.get();
     if id == mouse && c.buttons_down && capture_connected(page, n.id) {
-        page.mouse_capture.set(MouseCapture { pending: Some(n.id), ..c });
+        let removals = page.dom.borrow().removal_count();
+        page.mouse_capture.set(MouseCapture { pending: Some(n.id), pending_removals: removals, ..c });
     }
     Ok(s.undefined())
 }
@@ -253,7 +257,24 @@ pub(crate) fn has_pointer_capture<'s>(s: &Scope<'s>, n: &NodeData, a: Args<'s>) 
     let id = crate::util::to_i32(a.get(0))?;
     let page = n.page();
     let has = if id == mouse_pointer_id(page) {
-        page.mouse_capture.get().pending == Some(n.id)
+        let mut c = page.mouse_capture.get();
+        if c.pending == Some(n.id) {
+            let dom = page.dom.borrow();
+            let removed = dom.removal_count() != c.pending_removals
+                && dom.nodes_removed_since(c.pending_removals).map_or(
+                    !dom.is_connected(n.id).unwrap_or(false),
+                    |nodes| nodes.contains(&n.id),
+                );
+            if removed {
+                c.pending = None;
+                page.mouse_capture.set(c);
+                false
+            } else {
+                true
+            }
+        } else {
+            false
+        }
     } else {
         touch_capture(page, id).is_some_and(|c| c.pending == Some(n.id))
     };
