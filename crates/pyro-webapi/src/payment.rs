@@ -610,6 +610,37 @@ fn fetch_pmm(net: NetClient, pmm_url: Url, pmi_url: Url, on_done: Box<dyn FnOnce
                     cb();
                     return;
                 };
+                if let Some(origins_val) = map.get("supported_origins") {
+                    let Some(arr) = origins_val.as_array() else {
+                        cb();
+                        return;
+                    };
+                    if arr.is_empty() {
+                        cb();
+                        return;
+                    }
+                    for item in arr {
+                        let Some(s) = item.as_str() else {
+                            cb();
+                            return;
+                        };
+                        let Ok(u) = Url::parse(s) else {
+                            cb();
+                            return;
+                        };
+                        let rest = s.strip_prefix("https://");
+                        let valid_origin = u.scheme() == "https"
+                            && u.username().is_empty()
+                            && u.password().is_none()
+                            && u.query().is_none()
+                            && u.fragment().is_none()
+                            && rest.is_some_and(|r| !r.contains('/') && !r.contains('?') && !r.contains('#'));
+                        if !valid_origin {
+                            cb();
+                            return;
+                        }
+                    }
+                }
                 let Some(apps_val) = map.get("default_applications") else {
                     cb();
                     return;
