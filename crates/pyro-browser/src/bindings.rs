@@ -1480,6 +1480,7 @@ fn run_navigation(b: &mut Browser, task: NavigationTask, stops: Option<u64>, mut
                     referrer_policy: request.referrer_policy.or_else(|| b.doc(page)?.main_frame.page_dom.as_ref().map(|d| d.referrer_policy())),
                     // The opener's document started it, opaque or not (a referrer says nothing for an opaque one).
                     initiator_origin: b.doc(page).map_or_else(|| "null".into(), |p| p.main_frame.origin.clone()),
+                    initiator_document: b.doc(page).and_then(|p| p.main_frame.page_dom.as_ref().map(|d| d.id())),
                     sandbox_bits,
                 },
             );

@@ -444,6 +444,14 @@ impl Browser {
             state.frames.cluster_group.set(initiator_host.cluster_group.get());
             state.frames.share_origin_keying(&initiator_host);
         }
+        if candidate.target_hint != Some(TargetHint::Blank) {
+            if let (Some(init_nav), Some(pre_nav)) = (
+                self.doc(page).map(|d| d.nav.clone()),
+                self.page(p).map(|st| st.document.nav.clone()),
+            ) {
+                pre_nav.seed_prerender_from(&init_nav);
+            }
+        }
         self.prerenders.entries.push(Entry {
             id,
             context,
@@ -651,12 +659,19 @@ impl Browser {
         let from_initiator = |b: &Browser, e: &Entry| {
             names_initiator_document(opts, e.initiator_document, b.doc(FrameKey::from(e.initiator)).map(|d| d.main_frame.origin.clone()).as_deref())
         };
+        let creator = self.page(page.page).and_then(|p| p.popup_creator).and_then(|c| self.page(c).map(|p| p.id));
+        let is_initial_popup = creator.is_some() && self.page(page.page).is_some_and(|p| p.nav.is_initial_blank());
         let matching = |b: &Browser, e: &Entry| {
             let initiator = b.page(e.initiator).map(|p| p.id);
+            let target_matches = if is_initial_popup {
+                e.target_hint == Some(TargetHint::Blank) && creator == initiator
+            } else {
+                e.target_hint != Some(TargetHint::Blank) && initiator == Some(page.page)
+            };
             from_initiator(b, e)
                 && e.context == context
                 && initiator.is_some()
-                && initiator == Some(page.page)
+                && target_matches
                 && e.initiator_url == source
                 && e.nvs.equivalent(&e.url, &target)
                 && !e.doomed
@@ -749,6 +764,7 @@ impl Browser {
         let (sched, key, held) = (self.sched.clone(), page, opts.clone());
         let work: Box<dyn FnOnce()> = Box::new(move || {
             sched.post(pyro_runtime::TaskSource::Navigation, move |b| {
+                b.delayed_prerender_frames.insert(key);
                 let _ = b.navigate_frame_with_handling(key, held, history);
             });
         });

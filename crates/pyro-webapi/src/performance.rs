@@ -232,8 +232,8 @@ pub const RESOURCE_TIMES: [(&str, FetchValue); 14] = [
     ("secureConnectionStart", |f| f.secure_connection_start),
     ("requestStart", |f| f.request_start),
     ("responseStart", |f| f.response_start),
-    ("firstInterimResponseStart", |_| 0.0),
-    ("finalResponseHeadersStart", |f| f.response_start),
+    ("firstInterimResponseStart", |f| f.first_interim_response_start),
+    ("finalResponseHeadersStart", |f| f.final_response_headers_start),
     ("responseEnd", |f| f.response_end),
 ];
 /// Sizes and status.

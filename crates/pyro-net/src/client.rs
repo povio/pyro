@@ -656,7 +656,12 @@ impl Shared {
         if crate::cookies::is_trustworthy(&req.url) {
             h.insert(SEC_FETCH_SITE, HeaderValue::from_static(site.as_str()));
             h.insert(SEC_FETCH_MODE, HeaderValue::from_static(crate::referrer::fetch_mode(req.mode, req.destination)));
-            h.insert(SEC_FETCH_DEST, HeaderValue::from_static(crate::referrer::fetch_dest(req.destination)));
+            let dest = if req.destination == Destination::Iframe && req.is_frame_element {
+                "frame"
+            } else {
+                crate::referrer::fetch_dest(req.destination)
+            };
+            h.insert(SEC_FETCH_DEST, HeaderValue::from_static(dest));
             // (A prefetch is not a user's navigation: no `Sec-Fetch-User`.)
             if site == FetchSite::None && req.destination == Destination::Document && !h.contains_key(SEC_PURPOSE) {
                 h.insert(SEC_FETCH_USER, HeaderValue::from_static("?1"));
@@ -1267,7 +1272,7 @@ impl NetClient {
             match rx.recv() {
                 Ok(ResponseEvent::Response(h)) => head = Some(h),
                 Ok(ResponseEvent::Data(d)) => body.extend_from_slice(&d),
-                Ok(ResponseEvent::Redirect { .. }) => {}
+                Ok(ResponseEvent::Redirect { .. } | ResponseEvent::EarlyHints { .. }) => {}
                 Ok(ResponseEvent::Finished { .. }) => {
                     return head.map(|h| (h, body.freeze())).ok_or(NetError::Other("no response".into()))
                 }
@@ -2650,11 +2655,23 @@ impl Io {
         &self,
         method: Method,
         url: &Url,
+        headers: HeaderMap,
+        spelled: &[(http::HeaderName, Bytes)],
+        body: Option<Bytes>,
+    ) -> Result<http::Response<hyper::body::Incoming>, SendError> {
+        self.send_with_hints(method, url, headers, spelled, body, None).await
+    }
+
+    async fn send_with_hints(
+        &self,
+        method: Method,
+        url: &Url,
         mut headers: HeaderMap,
         // The author's spelling of some header names (`Request::header_case`); `&[]` for requests the
         // browser builds itself, whose names go out Title-Case.
         spelled: &[(http::HeaderName, Bytes)],
         body: Option<Bytes>,
+        mut on_early_hints: Option<&mut (dyn FnMut(HeaderMap) + '_)>,
     ) -> Result<http::Response<hyper::body::Incoming>, SendError> {
         // On a tunnel the proxy sees this header at CONNECT, and it must not
         // reach the target. An absolute-form request carries it itself.
@@ -2703,17 +2720,84 @@ impl Io {
         // consumes the request and hands nothing back on a failure.)
         let again = (headers.clone(), body.clone());
         let mut first = build(headers, body)?;
+        let (interim_tx, mut interim_rx) = tokio::sync::mpsc::unbounded_channel::<(StatusCode, HeaderMap, Instant)>();
+        hyper::ext::on_informational(&mut first, move |resp| {
+            let _ = interim_tx.send((resp.status(), resp.headers().clone(), Instant::now()));
+        });
         let captured = hyper_util::client::legacy::connect::capture_connection(&mut first);
-        let result = client.request(first).await;
-        note_served(&result);
-        let resend = matches!(&result, Err(e) if connection_ended(e))
-            && connection_of(&captured).is_some_and(|state| state.responses() > 0 && state.since_write() == 0);
-        if !resend {
-            return result.map_err(|e| classify(&e));
+        let fut = client.request(first);
+        tokio::pin!(fut);
+        let result = loop {
+            tokio::select! {
+                biased;
+                Some((status, hdrs, when)) = interim_rx.recv() => {
+                    crate::timing::note(|t| { t.first_interim_response_start.get_or_insert(when); });
+                    if status == StatusCode::EARLY_HINTS {
+                        if let Some(cb) = on_early_hints.as_deref_mut() {
+                            cb(hdrs);
+                        }
+                    }
+                }
+                res = &mut fut => break res,
+            }
+        };
+        while let Ok((status, hdrs, when)) = interim_rx.try_recv() {
+            crate::timing::note(|t| { t.first_interim_response_start.get_or_insert(when); });
+            if status == StatusCode::EARLY_HINTS {
+                if let Some(cb) = on_early_hints.as_deref_mut() {
+                    cb(hdrs);
+                }
+            }
         }
-        let result = client.request(build(again.0, again.1)?).await;
         note_served(&result);
-        result.map_err(|e| classify(&e))
+        let resend_421 = matches!(&result, Ok(resp) if resp.status() == StatusCode::MISDIRECTED_REQUEST);
+        let resend = resend_421
+            || (matches!(&result, Err(e) if connection_ended(e))
+                && connection_of(&captured).is_some_and(|state| state.responses() > 0 && state.since_write() == 0));
+        if !resend {
+            let resp = result.map_err(|e| classify(&e))?;
+            if resp.headers().values().any(|v| v.as_bytes().contains(&0)) {
+                return Err(SendError::Net(NetError::Other("response header value contains NUL byte".into())));
+            }
+            return Ok(resp);
+        }
+        // Keep the 421 response alive while retrying so hyper's pool opens a fresh connection.
+        let _held_421 = result.ok();
+        let mut retry = build(again.0, again.1)?;
+        let (interim_tx, mut interim_rx) = tokio::sync::mpsc::unbounded_channel::<(StatusCode, HeaderMap, Instant)>();
+        hyper::ext::on_informational(&mut retry, move |resp| {
+            let _ = interim_tx.send((resp.status(), resp.headers().clone(), Instant::now()));
+        });
+        let fut = client.request(retry);
+        tokio::pin!(fut);
+        let result = loop {
+            tokio::select! {
+                biased;
+                Some((status, hdrs, when)) = interim_rx.recv() => {
+                    crate::timing::note(|t| { t.first_interim_response_start.get_or_insert(when); });
+                    if status == StatusCode::EARLY_HINTS {
+                        if let Some(cb) = on_early_hints.as_deref_mut() {
+                            cb(hdrs);
+                        }
+                    }
+                }
+                res = &mut fut => break res,
+            }
+        };
+        while let Ok((status, hdrs, when)) = interim_rx.try_recv() {
+            crate::timing::note(|t| { t.first_interim_response_start.get_or_insert(when); });
+            if status == StatusCode::EARLY_HINTS {
+                if let Some(cb) = on_early_hints.as_deref_mut() {
+                    cb(hdrs);
+                }
+            }
+        }
+        note_served(&result);
+        let resp = result.map_err(|e| classify(&e))?;
+        if resp.headers().values().any(|v| v.as_bytes().contains(&0)) {
+            return Err(SendError::Net(NetError::Other("response header value contains NUL byte".into())));
+        }
+        Ok(resp)
     }
 
     /// The pooled client for the context's current certificate mode, and the
@@ -2787,6 +2871,7 @@ impl Io {
                 t.fetch_start = if redirects == 0 && critical_restarts.is_empty() { t.start } else { Some(Instant::now()) };
                 t.connection = None;
                 t.request_start = None;
+                t.first_interim_response_start = None;
                 t.response_start = None;
             });
             if tainted {
@@ -3226,10 +3311,13 @@ impl Io {
                 .then(|| self.shared.client_hints.lock().unwrap().hints_of(&url));
             let resp = loop {
                 // Ordinary traffic does not need retry copies of the header map.
+                let mut deliver_hints = |hdrs: HeaderMap| {
+                    deliver(sink, ResponseEvent::EarlyHints { url: url.clone(), headers: hdrs });
+                };
                 let sent = if auth_interceptor.is_some() || basic_retry {
-                    self.send(method.clone(), &url, headers.clone(), &req.header_case, body.clone()).await
+                    self.send_with_hints(method.clone(), &url, headers.clone(), &req.header_case, body.clone(), Some(&mut deliver_hints)).await
                 } else {
-                    self.send(method.clone(), &url, std::mem::take(&mut headers), &req.header_case, body.take()).await
+                    self.send_with_hints(method.clone(), &url, std::mem::take(&mut headers), &req.header_case, body.take(), Some(&mut deliver_hints)).await
                 };
                 // `resp` is None for a 407 to CONNECT: no response to fall back on.
                 let (resp, proxy, scheme, realm) = match sent {
@@ -4457,7 +4545,7 @@ impl NetClient {
                     destination,
                     timestamp,
                 }),
-                ResponseEvent::Redirect { .. } => {}
+                ResponseEvent::Redirect { .. } | ResponseEvent::EarlyHints { .. } => {}
             }
             sink(event);
         })

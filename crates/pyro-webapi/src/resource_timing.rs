@@ -55,6 +55,7 @@ pub enum Initiator {
     Video,
     Audio,
     Track,
+    EarlyHints,
     Other,
 }
 
@@ -77,6 +78,7 @@ impl Initiator {
             Initiator::Video => "video",
             Initiator::Audio => "audio",
             Initiator::Track => "track",
+            Initiator::EarlyHints => "early-hints",
             Initiator::Other => "other",
         }
     }
@@ -226,6 +228,8 @@ pub struct ResourceEntry {
     pub connect_end: f64,
     pub secure_connection_start: f64,
     pub request_start: f64,
+    pub first_interim_response_start: f64,
+    pub final_response_headers_start: f64,
     pub response_start: f64,
     pub response_end: f64,
     pub transfer_size: u64,
@@ -346,8 +350,18 @@ fn entry_with_clock(report: &FetchReport, ms: impl Fn(Instant) -> f64) -> Resour
         }
     }
     e.request_start = after(e.connect_end, t.request_start);
-    e.response_start = after(e.request_start, t.response_start);
-    e.response_end = e.response_end.max(e.response_start);
+    let final_start = after(e.request_start, t.response_start);
+    if let Some(interim) = t.first_interim_response_start {
+        let interim_ms = after(e.request_start, Some(interim));
+        e.first_interim_response_start = interim_ms;
+        e.final_response_headers_start = final_start.max(interim_ms);
+        e.response_start = interim_ms;
+    } else {
+        e.first_interim_response_start = 0.0;
+        e.final_response_headers_start = final_start;
+        e.response_start = final_start;
+    }
+    e.response_end = e.response_end.max(e.final_response_headers_start);
     // A stored response (a hit, or a 304's) reports the size it had when it came over the network;
     // `transferSize` counts only what this fetch moved (nothing for a hit, headers for a 304).
     e.encoded_body_size = t.stored_encoded_len.unwrap_or(r.encoded);
@@ -684,7 +698,7 @@ fn timed_sink_with(
                     }
                 }
             }
-            ResponseEvent::Redirect { .. } | ResponseEvent::Data(_) => {}
+            ResponseEvent::Redirect { .. } | ResponseEvent::EarlyHints { .. } | ResponseEvent::Data(_) => {}
         }
         sink(event)
     })

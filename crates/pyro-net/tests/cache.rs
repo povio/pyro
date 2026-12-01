@@ -197,7 +197,7 @@ fn fetch(client: &NetClient, req: Request) -> Got {
                 got.error = Some(e);
                 return got;
             }
-            ResponseEvent::Redirect { .. } => {}
+            ResponseEvent::Redirect { .. } | ResponseEvent::EarlyHints { .. } => {}
         }
     }
 }

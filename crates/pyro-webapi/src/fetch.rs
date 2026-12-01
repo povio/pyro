@@ -745,6 +745,12 @@ pub(crate) fn parse_request<'s>(
         None if request.referrer.is_some() => page.referrer_policy(),
         None => Default::default(),
     };
+    if page.is_prerendering() {
+        request.headers.insert(
+            pyro_net::http::HeaderName::from_static("sec-purpose"),
+            pyro_net::http::HeaderValue::from_static("prefetch;prerender"),
+        );
+    }
     let integrity = match option(s, init, "integrity")? {
         v if v.is_undefined() => request_input.as_ref().map(|r| r.integrity.clone()).unwrap_or_default(),
         v => dom_string(v)?,
@@ -1219,7 +1225,7 @@ fn receive(
             return;
         }
         let notify = match event {
-            ResponseEvent::Redirect { .. } => false,
+            ResponseEvent::Redirect { .. } | ResponseEvent::EarlyHints { .. } => false,
             ResponseEvent::Response(head) => {
                 wire.frontier.response = true;
                 let opaque = head.kind == pyro_net::ResponseKind::Opaque;

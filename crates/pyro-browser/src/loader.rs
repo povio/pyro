@@ -131,6 +131,13 @@ pub enum Purpose {
         cookies: std::sync::Arc<pyro_net::DeferredCookies>,
         head: std::sync::Arc<PrefetchedHead>,
     },
+    /// Extra metadata carried by a frame navigation request (`isReloadNavigation`,
+    /// `isHistoryNavigation`, or a cross-origin iframe delayed during prerendering).
+    Navigation {
+        reload: bool,
+        history: bool,
+        prerender: bool,
+    },
 }
 
 /// The response head of a speculation-rules prefetch, left by the loader for the prefetch cache.
@@ -577,7 +584,8 @@ impl ResourceLoader for NetLoader {
             }
             _ => destination,
         };
-        let timed = request.initiator.zip(document.clone());
+        let early_hints_fetch = request.initiator == Some(pyro_webapi::resource_timing::Initiator::EarlyHints);
+        let timed = (!early_hints_fetch).then_some(request.initiator).flatten().zip(document.clone());
         let render_blocking = request.kind == ResourceKind::Stylesheet;
         let priority = request.loader_id.as_ref().filter(|_| request.parser_priority || request.kind == ResourceKind::Image)
             .map(|document| (document.clone(), request.parser_priority));
@@ -696,13 +704,11 @@ impl ResourceLoader for NetLoader {
         let referrer = request_referrer(browser, &request);
         req.referrer = referrer.referrer;
         req.referrer_policy = referrer.policy;
-        // The navigation requests of a speculation-rules prerender's documents (its own and its
-        // frames', on every hop: the client keeps a request's headers across redirects) say so; the
-        // first document request also names its tags. (Not the subresources: a `Sec-Purpose`
-        // header would make their cross-origin CORS requests preflight.)
+        // All requests of a speculation-rules prerender's documents (its own, its frames' and its
+        // subresources', on every hop) carry `Sec-Purpose: prefetch;prerender`; the first document
+        // request also names its tags.
         if let Some(tag) = browser
             .page(request.page)
-            .filter(|_| matches!(request.kind, ResourceKind::Document | ResourceKind::Iframe))
             .and_then(|p| p.prerender.as_ref())
         {
             req.headers.insert(pyro_net::http::HeaderName::from_static("sec-purpose"), pyro_net::http::HeaderValue::from_static("prefetch;prerender"));
@@ -727,8 +733,20 @@ impl ResourceLoader for NetLoader {
         }
         let prefetch_head = match &request.purpose {
             Some(Purpose::Prefetch { head, .. }) => Some(head.clone()),
-            None => None,
+            _ => None,
         };
+        if let Some(Purpose::Navigation { reload, history, prerender }) = &request.purpose {
+            req.is_reload_navigation = *reload;
+            req.is_history_navigation = *history;
+            if *prerender {
+                req.headers.insert(
+                    pyro_net::http::HeaderName::from_static("sec-purpose"),
+                    pyro_net::http::HeaderValue::from_static("prefetch;prerender"),
+                );
+            }
+        }
+        req.is_frame_element = request.kind == ResourceKind::Iframe
+            && request.initiator == Some(pyro_webapi::resource_timing::Initiator::Frame);
         let part = request.part;
         // HTML "sandboxed downloads browsing context flag": a navigation of a frame sandboxed
         // without `allow-downloads` that turns out to be a download (`Content-Disposition:
@@ -946,9 +964,13 @@ impl ResourceLoader for NetLoader {
         // client sends it: the last hop's is `document.referrer`.
         let mut chain =
             document.then(|| pyro_net::referrer::ReferrerChain::new(req.referrer.clone(), req.referrer_policy));
-        // Navigation Timing of the document this fetch commits.
+        // Navigation Timing of the document this fetch commits (or ResourceTiming of an Early Hints preload).
         let start = std::time::Instant::now();
-        let navigation_url = document.then(|| req.url.as_str().to_owned());
+        let navigation_url = (document || early_hints_fetch).then(|| req.url.as_str().to_owned());
+        let eh_page = request.page;
+        let eh_frame = req.frame_id.clone();
+        let eh_loader = req.loader_id.clone();
+        let mut early_hints_seen = false;
         let url = req.url.clone();
         let native_id = self.client.next_request_id();
         // A `part` fetch: the length of the whole body, when known; when
@@ -963,8 +985,38 @@ impl ResourceLoader for NetLoader {
             // A cut body was delivered: the rest (and the cancellation's
             // failure) is dropped.
             _ if cut => {}
-            pyro_net::ResponseEvent::Redirect { from, headers, .. } => {
+            pyro_net::ResponseEvent::EarlyHints { url: eh_url, headers: eh_headers } => {
+                if document && !early_hints_seen {
+                    early_hints_seen = true;
+                    let links = crate::preload::link_header_fetches(
+                        eh_headers.get_all(http::header::LINK).iter().filter_map(|v| v.to_str().ok()),
+                        &eh_url,
+                    );
+                    let csp_headers: Vec<String> = eh_headers
+                        .get_all("content-security-policy")
+                        .iter()
+                        .filter_map(|v| v.to_str().ok().map(str::to_owned))
+                        .collect();
+                    let referrer_policy = pyro_net::ReferrerPolicy::from_header(
+                        eh_headers.get_all("referrer-policy").iter().filter_map(|v| v.to_str().ok()),
+                    );
+                    if let (Some(fid), Some(lid)) = (eh_frame.clone(), eh_loader.clone()) {
+                        let _ = handle.post(move |b: &mut Browser| {
+                            b.handle_early_hints(eh_page, fid, lid, eh_url, links, csp_headers, referrer_policy);
+                        });
+                    }
+                }
+            }
+            pyro_net::ResponseEvent::Redirect { from, to, headers, .. } => {
                 if document {
+                    if from.origin() != to.origin() {
+                        early_hints_seen = false;
+                        if let (Some(fid), Some(lid)) = (eh_frame.clone(), eh_loader.clone()) {
+                            let _ = handle.post(move |b: &mut Browser| {
+                                b.discard_early_hints(eh_page, &fid, &lid);
+                            });
+                        }
+                    }
                     coop_responses.push(coop_response(&headers, &from, true));
                     let tao = headers
                         .get_all("timing-allow-origin")
@@ -1079,6 +1131,19 @@ impl ResourceLoader for NetLoader {
             pyro_net::ResponseEvent::Finished { encoded_len, decoded_len } => {
                 let timing = |h: &pyro_net::ResponseHead| {
                     let url = navigation_url.clone()?;
+                    if early_hints_fetch {
+                        let mut response = pyro_webapi::resource_timing::ReportedResponse::of(h);
+                        response.encoded = encoded_len;
+                        response.decoded = decoded_len;
+                        return Some(Box::new(pyro_webapi::resource_timing::FetchReport {
+                            url,
+                            initiator: pyro_webapi::resource_timing::Initiator::EarlyHints,
+                            start,
+                            end: std::time::Instant::now(),
+                            response: Some(response),
+                            render_blocking: false,
+                        }));
+                    }
                     let mut response = pyro_webapi::resource_timing::ReportedResponse::for_navigation(h);
                     response.encoded = encoded_len;
                     response.decoded = decoded_len;
@@ -1997,7 +2062,7 @@ impl Browser {
 /// silently (its element, if any, reports for itself), and blocked when a policy blocks it.
 /// `None` when blocked: `done` then gets a network error in a later task.
 fn csp_precheck(browser: &mut Browser, mut request: FetchRequest, done: FetchDone) -> Option<(FetchRequest, FetchDone)> {
-    if request.csp.is_some() {
+    if request.csp.is_some() || request.initiator == Some(pyro_webapi::resource_timing::Initiator::EarlyHints) {
         return Some((request, done));
     }
     let Some(dest) = csp_dest(&request) else { return Some((request, done)) };
@@ -3283,12 +3348,17 @@ impl Browser {
         // A prerender's first request: the initiator's CSP and allowlist guard from its start.
         let nav_guard = self.take_prerender_guard(page).or(nav_guard);
         let nav_guard = nav_guard.or_else(|| self.take_popup_guard(page, &opts.url));
+        let delayed_prerender = self.delayed_prerender_frames.remove(&page);
         let req = FetchRequest {
             csp: nav_guard.as_ref().map(|(_, guard)| guard.clone()),
             required_csp: requirement.as_ref().map(|r| r.policy.clone()),
             required_connection_allowlist: required_allowlist.clone(),
             initiator_origin: opts.initiator_origin.clone(),
-            purpose: None,
+            purpose: Some(Purpose::Navigation {
+                reload: matches!(history, HistoryHandling::Reload),
+                history: opts.reason == crate::NavigationReason::History || matches!(history, HistoryHandling::Traverse),
+                prerender: delayed_prerender,
+            }),
             parser_priority: false,
             credentials: None,
             post: opts.post.clone(),
@@ -4472,6 +4542,7 @@ impl Browser {
         if !resource.dictionary_links.is_empty() {
             self.dictionary_headers(page, resource.dictionary_links.clone());
         }
+        self.adopt_early_hints(page, &loader_id.0, &page_dom);
         if !resource.link_fetches.is_empty() {
             self.link_headers(page, resource.link_fetches.clone());
         }
