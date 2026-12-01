@@ -94,7 +94,7 @@
 
   const NAMES = new Set([
     'accelerometer', 'ambient-light-sensor', 'background-fetch', 'background-sync', 'camera', 'captured-surface-control',
-    'clipboard-read', 'clipboard-write', 'display-capture', 'geolocation', 'gyroscope', 'idle-detection',
+    'clipboard-read', 'clipboard-write', 'display-capture', 'fullscreen', 'geolocation', 'gyroscope', 'idle-detection',
     'keyboard-lock', 'local-fonts', 'magnetometer', 'microphone', 'midi', 'nfc', 'notifications',
     'payment-handler', 'periodic-background-sync', 'persistent-storage', 'pointer-lock', 'push',
     'screen-wake-lock', 'speaker-selection', 'storage-access', 'system-wake-lock',
@@ -189,8 +189,12 @@
       let typed = descriptor;
       if (String(name) === 'midi') typed = { name: descriptor.name, sysex: !!descriptor.sysex };
       else if (String(name) === 'push') typed = { name: descriptor.name, userVisibleOnly: !!descriptor.userVisibleOnly };
+      else if (String(name) === 'fullscreen') typed = { name: descriptor.name, allowWithoutGesture: !!descriptor.allowWithoutGesture };
       if (String(name) === 'push' && !typed.userVisibleOnly) {
         return rejected(new DOMExceptionC("Failed to execute 'query' on 'Permissions': Push Permission without userVisibleOnly:true isn't supported yet.", 'NotSupportedError'));
+      }
+      if (String(name) === 'fullscreen' && !typed.allowWithoutGesture) {
+        return rejected(queryError("Fullscreen Permission without allowWithoutGesture:true isn't supported."));
       }
       return resolved(new PermissionStatus(token, String(name)));
     }

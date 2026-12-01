@@ -246,6 +246,10 @@ impl PageHooks for Hooks {
         self.frames.upgrade().is_some_and(|host| host.is_focused(self.page, &self.loader))
     }
 
+    fn window_has_focus(&self) -> bool {
+        self.frames.upgrade().is_some_and(|host| host.window_has_focus())
+    }
+
     fn request_focus(&self, target: pyro_webapi::FocusTarget, token: &pyro_webapi::FocusTransition) -> bool {
         self.frames.upgrade().is_some_and(|host| host.request_focus(self.page, &self.loader, target, token))
     }

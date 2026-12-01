@@ -992,6 +992,11 @@ pub trait PageHooks {
     fn is_focused(&self) -> bool {
         true
     }
+    /// Whether this top-level browsing context currently has system/window focus
+    /// (HTML `document.hasFocus()`).
+    fn window_has_focus(&self) -> bool {
+        true
+    }
 
     /// Schedules `task` on the page's event loop as a separate task.
     fn post_task(&self, task: Box<dyn FnOnce()>);

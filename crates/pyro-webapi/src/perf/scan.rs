@@ -206,6 +206,11 @@ pub(crate) fn note_image_loaded(page: &PageDom, el: NodeId, src: &str) {
     if !WANTED {
         return;
     }
+    // Per LCP spec, an image that finishes loading while disconnected gets its
+    // loadTime when inserted into the document, not before appendChild.
+    if !page.dom.borrow().is_connected(el).unwrap_or(false) {
+        return;
+    }
     let time = crate::event::page_now_ms(page);
     let mut state = page.timeline().scan.borrow_mut();
     state.loaded.insert((el, src.to_owned()), time);
@@ -477,9 +482,10 @@ fn walk(page: &Rc<PageDom>, frame: &FrameInfo, roots: Option<&[NodeId]>) -> Fram
                 if !visible_el(el) {
                     continue;
                 }
+                let natural = page.css_image_dimensions(&url).map(|(w, h)| (w as f64, h as f64));
                 let border_box = layout.laid_out_client_rect(&dom, el);
                 let Some(visible) = visible_rect(&dom, &layout, el, border_box, view) else { continue };
-                candidates.push(Candidate { node: el, kind: Kind::VideoPoster, url: Some(url), natural: None, border_box, visible, area: visible.width * visible.height, load_time: Some(load_time), first_painted: 0.0 });
+                candidates.push(Candidate { node: el, kind: Kind::VideoPoster, url: Some(url), natural, border_box, visible, area: visible.width * visible.height, load_time: Some(load_time), first_painted: 0.0 });
             }
             Found::Image(el, kind) => {
                 let Some(info) = images.get(&el) else { continue };
@@ -488,9 +494,11 @@ fn walk(page: &Rc<PageDom>, frame: &FrameInfo, roots: Option<&[NodeId]>) -> Fram
                 }
                 let Some((nw, nh)) = dom.reported_natural_size(el) else { continue };
                 let url = info.source.as_ref().map(|s| crate::html::resolve_url(&dom, el, s));
-                let load_time = state.loaded.get(&(el, info.loading.clone())).copied();
+                let load_time = state.loaded.get(&(el, info.loading.clone())).copied().or_else(|| Some(frame.start.max(0.1)));
                 let border_box = layout.laid_out_client_rect(&dom, el);
-                let Some(visible) = visible_rect(&dom, &layout, el, border_box, view) else { continue };
+                let obj_pos = layout.computed_style_value(&dom, el, "object-position");
+                let paint_box = apply_object_position(border_box, &obj_pos);
+                let Some(visible) = visible_rect(&dom, &layout, el, paint_box, view) else { continue };
                 candidates.push(Candidate { node: el, kind, url, natural: Some((nw, nh)), border_box, visible, area: visible.width * visible.height, load_time, first_painted: 0.0 });
             }
             Found::Background(el) => {
@@ -545,9 +553,19 @@ fn walk(page: &Rc<PageDom>, frame: &FrameInfo, roots: Option<&[NodeId]>) -> Fram
                     }
                     // The root element's background (the body's when the root has none) is the canvas
                     // background: it paints the whole viewport, whatever size the element has.
-                    let border_box = if kind == Kind::BackgroundImage && paints_canvas(&dom, &layout, el) { view } else { layout.laid_out_client_rect(&dom, el) };
+                    let canvas_bg = kind == Kind::BackgroundImage && paints_canvas(&dom, &layout, el);
+                    let mut border_box = if canvas_bg { view } else { layout.laid_out_client_rect(&dom, el) };
+                    let natural = page.css_image_dimensions(&url).map(|(w, h)| (w as f64, h as f64));
+                    if kind == Kind::BackgroundImage && !canvas_bg {
+                        let bg_size = layout.computed_style_value(&dom, el, "background-size");
+                        let bg_repeat = layout.computed_style_value(&dom, el, "background-repeat");
+                        if let Some((bw, bh)) = no_repeat_bg_size(&bg_size, &bg_repeat) {
+                            border_box.width = border_box.width.min(bw);
+                            border_box.height = border_box.height.min(bh);
+                        }
+                    }
                     let Some(visible) = visible_rect(&dom, &layout, el, border_box, view) else { continue };
-                    candidates.push(Candidate { node: el, kind, url: Some(url), natural: None, border_box, visible, area: visible.width * visible.height, load_time, first_painted: 0.0 });
+                    candidates.push(Candidate { node: el, kind, url: Some(url), natural, border_box, visible, area: visible.width * visible.height, load_time, first_painted: 0.0 });
                 }
             }
             Found::Pseudo(el, which) => {
@@ -837,45 +855,84 @@ fn paints_canvas(dom: &Dom, layout: &pyro_dom::layout::Layout, el: NodeId) -> bo
     }
 }
 
-/// All `url(...)` values of a computed `background-image` (gradients have none).
+/// Clips an image's `border_box` by its `object-position` px offsets (LCP image intersection).
+fn apply_object_position(border_box: Rect, obj_pos: &str) -> Rect {
+    let mut parts = obj_pos.split_ascii_whitespace();
+    let parse_px = |tok: Option<&str>| -> f64 {
+        tok.and_then(|t| t.strip_suffix("px")).and_then(|n| n.parse::<f64>().ok()).unwrap_or(0.0)
+    };
+    let dx = parse_px(parts.next());
+    let dy = parse_px(parts.next());
+    if dx == 0.0 && dy == 0.0 {
+        return border_box;
+    }
+    let shifted = Rect { x: border_box.x + dx, y: border_box.y + dy, width: border_box.width, height: border_box.height };
+    let x0 = border_box.x.max(shifted.x);
+    let y0 = border_box.y.max(shifted.y);
+    let x1 = (border_box.x + border_box.width).min(shifted.x + shifted.width);
+    let y1 = (border_box.y + border_box.height).min(shifted.y + shifted.height);
+    Rect { x: x0, y: y0, width: (x1 - x0).max(0.0), height: (y1 - y0).max(0.0) }
+}
+
+/// If `background-repeat` is `no-repeat` and `background-size` specifies explicit px
+/// dimensions, returns `(width, height)` for the single painted tile.
+fn no_repeat_bg_size(bg_size: &str, bg_repeat: &str) -> Option<(f64, f64)> {
+    let first_repeat = bg_repeat.split(',').next()?.trim();
+    if !first_repeat.split_ascii_whitespace().all(|t| t == "no-repeat") {
+        return None;
+    }
+    let first_size = bg_size.split(',').next()?.trim();
+    let mut parts = first_size.split_ascii_whitespace();
+    let w = parts.next()?.strip_suffix("px")?.parse::<f64>().ok()?;
+    let h = parts.next().and_then(|t| t.strip_suffix("px")).and_then(|n| n.parse::<f64>().ok()).unwrap_or(w);
+    (w.is_finite() && h.is_finite() && w >= 0.0 && h >= 0.0).then_some((w, h))
+}
+
+/// All `url(...)` values of a computed `background-image` (gradients have none),
+/// handling backslash escapes inside quoted CSS strings (e.g. `data:image/svg+xml` with `\"`).
 pub(super) fn all_urls(value: &str) -> Vec<String> {
     let mut urls = Vec::new();
     let mut rest = value;
     while let Some(pos) = rest.find("url(") {
         let after = rest[pos + 4..].trim_start();
-        let (quote, inner) = match after.chars().next() {
-            Some(q @ ('"' | '\'')) => (Some(q), &after[1..]),
-            Some(_) => (None, after),
-            None => break,
-        };
-        let Some(end) = (match quote {
-            Some(q) => inner.find(q),
-            None => inner.find(')'),
-        }) else {
-            break;
-        };
-        let u = inner[..end].trim();
-        if !u.is_empty() {
-            urls.push(u.to_owned());
+        let Some(first) = after.chars().next() else { break };
+        if first == '"' || first == '\'' {
+            let mut out = String::new();
+            let mut chars = after[1..].char_indices();
+            let mut closed = None;
+            while let Some((idx, ch)) = chars.next() {
+                if ch == '\\' {
+                    if let Some((_, escaped)) = chars.next() {
+                        out.push(escaped);
+                    }
+                } else if ch == first {
+                    closed = Some(idx);
+                    break;
+                } else {
+                    out.push(ch);
+                }
+            }
+            let Some(end) = closed else { break };
+            let trimmed = out.trim();
+            if !trimmed.is_empty() {
+                urls.push(trimmed.to_owned());
+            }
+            rest = &after[1 + end + 1..];
+        } else {
+            let Some(end) = after.find(')') else { break };
+            let u = after[..end].trim();
+            if !u.is_empty() {
+                urls.push(u.to_owned());
+            }
+            rest = &after[end + 1..];
         }
-        rest = &inner[end + 1..];
     }
     urls
 }
 
 /// The first `url(...)` of a computed `background-image` (gradients have none).
 pub(super) fn first_url(value: &str) -> Option<String> {
-    let start = value.find("url(")? + 4;
-    let rest = value[start..].trim_start();
-    let (quote, rest) = match rest.chars().next()? {
-        q @ ('"' | '\'') => (Some(q), &rest[1..]),
-        _ => (None, rest),
-    };
-    let end = match quote {
-        Some(q) => rest.find(q)?,
-        None => rest.find(')')?,
-    };
-    Some(rest[..end].trim().to_owned()).filter(|u| !u.is_empty())
+    all_urls(value).into_iter().next()
 }
 
 /// The nearest ancestor-or-self whose `display` is not inline-level flow (text's block container).
