@@ -48,6 +48,7 @@ where
         "CredentialsContainer",
         "PasswordCredential",
         "FederatedCredential",
+        "OTPCredential",
         "IdentityCredential",
         "DigitalCredential",
         "PublicKeyCredential",

@@ -2405,12 +2405,16 @@ pub(super) fn implicit_role(dom: &Dom, id: NodeId) -> Option<String> {
         }
         "textarea" => "textbox",
         "th" => {
-            if attr(dom, id, "scope")
-                .is_some_and(|s| s.eq_ignore_ascii_case("row") || s.eq_ignore_ascii_case("rowgroup"))
-            {
+            let scope = attr(dom, id, "scope");
+            if scope.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("row") || s.eq_ignore_ascii_case("rowgroup")) {
                 "rowheader"
-            } else {
+            } else if scope.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("col") || s.eq_ignore_ascii_case("colgroup")) {
                 "columnheader"
+            } else {
+                let has_td_sibling = dom.parent(id).ok().flatten().is_some_and(|tr| {
+                    dom.children(tr).ok().into_iter().flatten().any(|c| local(dom, c) == Some("td"))
+                });
+                if has_td_sibling { "rowheader" } else { "columnheader" }
             }
         }
         "time" => "time",

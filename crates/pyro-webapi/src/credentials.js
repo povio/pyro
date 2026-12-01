@@ -503,6 +503,16 @@
   }
   tag(FederatedCredential, 'FederatedCredential');
 
+  class OTPCredential extends Credential {
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('OTPCredential');
+      super(token);
+      credentialSlots.set(this, { id: '', type: 'otp', code: args[1]?.code ?? '' });
+    }
+    get code() { return slotOf(this).code; }
+  }
+  tag(OTPCredential, 'OTPCredential');
+
   // FedCM (fedcm.js): the credential an identity provider issued. `token` is whatever JSON value the IdP's ID
   // assertion endpoint returned.
   class IdentityCredential extends Credential {
@@ -1099,7 +1109,7 @@
   tag(CredentialsContainer, 'CredentialsContainer');
 
   // WebIDL: operations and attributes are enumerable.
-  for (const C of [Credential, PasswordCredential, FederatedCredential, IdentityCredential, DigitalCredential, AuthenticatorResponse, AuthenticatorAttestationResponse, AuthenticatorAssertionResponse, PublicKeyCredential, CredentialsContainer]) {
+  for (const C of [Credential, PasswordCredential, FederatedCredential, OTPCredential, IdentityCredential, DigitalCredential, AuthenticatorResponse, AuthenticatorAttestationResponse, AuthenticatorAssertionResponse, PublicKeyCredential, CredentialsContainer]) {
     for (const target of [C.prototype, C]) {
       for (const k of O.getOwnPropertyNames(target)) {
         if (k === 'constructor' || k === 'prototype') continue;
@@ -1116,6 +1126,7 @@
     CredentialsContainer,
     PasswordCredential,
     FederatedCredential,
+    OTPCredential,
     IdentityCredential,
     DigitalCredential,
     PublicKeyCredential,

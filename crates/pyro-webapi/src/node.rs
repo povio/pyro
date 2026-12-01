@@ -2267,6 +2267,17 @@ impl JsClass for Document {
             Ok(s.string(if hidden { "hidden" } else { "visible" }))
         });
         def.getter("hidden", |s, n| Ok(s.boolean(n.page().document() != n.id || n.page().is_hidden())));
+        def.getter("wasDiscarded", |s, _n| Ok(s.boolean(false)));
+        def.accessor(
+            "onfreeze",
+            |s, n| crate::target::event_handler(s, &n.target, "freeze"),
+            |s, n, v| crate::target::set_event_handler(s, &n.target, "freeze", v),
+        );
+        def.accessor(
+            "onresume",
+            |s, n| crate::target::event_handler(s, &n.target, "resume"),
+            |s, n, v| crate::target::set_event_handler(s, &n.target, "resume", v),
+        );
         // HTML "prerendering": true until a prerendered document is activated.
         def.getter("prerendering", |s, n| Ok(s.boolean(n.page().is_prerendering())));
         // A document its frame navigated away from, or whose frame was removed (its iframe left the

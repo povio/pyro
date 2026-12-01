@@ -2071,6 +2071,11 @@ impl JsClass for WorkerGlobalScope {
             |s, g| crate::navigator_extras::global(s, &g.target.page, "NavigatorUAData"),
             |s, g, value| crate::lazy_module::replace(s, &g.target.page, "NavigatorUAData", value),
         );
+        def.accessor(
+            "PushManager",
+            |s, g| crate::navigator_extras::global(s, &g.target.page, "PushManager"),
+            |s, g, value| crate::lazy_module::replace(s, &g.target.page, "PushManager", value),
+        );
     }
 }
 
