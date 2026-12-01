@@ -2281,12 +2281,13 @@ impl BaseDocument {
                     || s.clone_overflow_y() != style::values::computed::Overflow::Visible
             });
         // pyro: a single-line `<input>` does not scroll in the block direction, so block-end
-        // padding inflation must not cause vertical overflow (WPT css-overflow
-        // `scrollable-overflow-padding-input`).
+        // padding inflation must not cause block-axis overflow (WPT css-overflow
+        // `scrollable-overflow-padding-input`, cssom-view `client-scroll-props-input`).
+        let vertical = self.nodes[node_id].vertical_block_axis().is_some();
         let (end_x, end_y) = if scrolls {
             (
-                l.padding.right as f64 * scale,
-                if single_line_input { 0.0 } else { l.padding.bottom as f64 * scale },
+                if single_line_input && vertical { 0.0 } else { l.padding.right as f64 * scale },
+                if single_line_input && !vertical { 0.0 } else { l.padding.bottom as f64 * scale },
             )
         } else {
             (0.0, 0.0)
@@ -2302,7 +2303,7 @@ impl BaseDocument {
                 } else {
                     // pyro: in `vertical-rl`, block-end is the physical left edge (not right,
                     // which is block-start; WPT css-overflow `scroll-overflow-padding-block-001`).
-                    let end_left = if scrolls { l.padding.left as f64 * scale } else { 0.0 };
+                    let end_left = if scrolls && !single_line_input { l.padding.left as f64 * scale } else { 0.0 };
                     let start = (l.size.width - l.border.right - l.padding.right - g.right) as f64 * scale - offset;
                     (start - height - end_left, start)
                 };
