@@ -453,6 +453,7 @@
       const d = registrationData.get(this);
       if (!d) return PromiseC.reject(new TypeErrorC('Illegal invocation'));
       d.notifications.length = 0;
+      native.clearNotifications(d.id);
       return request('unregister', d.id);
     }
     showNotification(title, options = undefined) {
@@ -466,22 +467,19 @@
       }
       try {
         const n = new globalThis.Notification(title, options);
-        const origClose = n.close;
-        defineProperty(n, 'close', {
-          value: function close() {
-            const idx = d.notifications.indexOf(n);
-            if (idx !== -1) d.notifications.splice(idx, 1);
-            if (typeof origClose === 'function') return origClose.call(this);
-          },
-          configurable: true,
-          writable: true,
-        });
-        if (n.tag) {
-          for (let i = d.notifications.length - 1; i >= 0; i--) {
-            if (d.notifications[i].tag === n.tag) d.notifications.splice(i, 1);
-          }
+        const opts = {
+          dir: n.dir, lang: n.lang, body: n.body, tag: n.tag,
+          timestamp: n.timestamp, renotify: n.renotify, silent: n.silent,
+          requireInteraction: n.requireInteraction,
+        };
+        if (n.image) opts.image = n.image;
+        if (n.icon) opts.icon = n.icon;
+        if (n.badge) opts.badge = n.badge;
+        if (n.vibrate && n.vibrate.length) opts.vibrate = Array.from(n.vibrate);
+        if (n.data !== null && n.data !== undefined) {
+          try { opts.data = JSON.parse(JSON.stringify(n.data)); } catch (_) {}
         }
-        d.notifications.push(n);
+        native.addNotification(d.id, n.title, n.tag, JSON.stringify(opts));
         for (const url of [n.icon, n.image, n.badge]) {
           if (url) {
             PromiseC.resolve(native.fetchImage(url, { mode: 'no-cors', credentials: 'include' })).catch(() => {});
@@ -496,7 +494,20 @@
       const d = registrationData.get(this);
       if (!d) return PromiseC.reject(new TypeErrorC('Illegal invocation'));
       const tag = filter != null && filter.tag !== undefined ? String(filter.tag) : '';
-      const out = tag ? d.notifications.filter((n) => n.tag === tag) : d.notifications.slice();
+      const stored = JSON.parse(native.listNotifications(d.id, tag));
+      const out = stored.map((item) => {
+        const n = new globalThis.Notification(item.title, item.options);
+        const origClose = n.close;
+        defineProperty(n, 'close', {
+          value: function close() {
+            native.removeNotification(d.id, item.id);
+            if (typeof origClose === 'function') return origClose.call(this);
+          },
+          configurable: true,
+          writable: true,
+        });
+        return n;
+      });
       return PromiseC.resolve(out);
     }
   }

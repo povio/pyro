@@ -917,12 +917,13 @@ impl<'a> Builder<'a> {
     fn generic(&self, el: NodeId) -> Class {
         let dom = self.dom;
         let Ok(e) = dom.element(el) else { return Class::Flatten };
-        let keep = e.attrs.iter().any(|a| {
-            let n = &*a.name.local;
-            matches!(n, "id" | "title" | "tabindex")
-                || n == "contenteditable" && !a.value.eq_ignore_ascii_case("false")
-                || n.starts_with("aria-") && n != "aria-hidden"
-        });
+        let keep = (local(dom, el) == Some("input") && !dom.input_type(el).is_ok_and(|t| t == InputType::Hidden))
+            || e.attrs.iter().any(|a| {
+                let n = &*a.name.local;
+                matches!(n, "id" | "title" | "tabindex")
+                    || n == "contenteditable" && !a.value.eq_ignore_ascii_case("false")
+                    || n.starts_with("aria-") && n != "aria-hidden"
+            });
         if keep {
             return node("generic");
         }
@@ -985,6 +986,7 @@ impl<'a> Builder<'a> {
             "row" | "generic" | "figure"
                 if aria_attr(dom, el, "aria-label").is_none()
                     && aria_attr(dom, el, "aria-labelledby").is_none()
+                    && tag != Some("input")
                     && !(attr(dom, el, "title").is_some() && matches!(tag, Some("figure" | "section"))) =>
             {
                 String::new()

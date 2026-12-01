@@ -221,6 +221,24 @@ impl Registry {
     }
 
     /// "Match service worker registration": the longest scope that prefixes `url`.
+    /// Estimated storage usage in bytes for active/installing/waiting service worker registrations
+    /// matching `(origin, partition)` (`navigator.storage.estimate().usageDetails.serviceWorkerRegistrations`).
+    pub(crate) fn storage_usage(&self, origin: &str, partition: Option<&str>) -> u64 {
+        self.registrations
+            .borrow()
+            .iter()
+            .filter(|r| !r.uninstalling.get() && r.origin == origin && r.partition.as_deref() == partition)
+            .map(|r| {
+                let script_bytes: usize = [r.active.borrow().clone(), r.waiting.borrow().clone(), r.installing.borrow().clone()]
+                    .into_iter()
+                    .flatten()
+                    .map(|v| v.script.len())
+                    .sum();
+                1024 + script_bytes as u64
+            })
+            .sum()
+    }
+
     fn matching(&self, url: &str, partition: Option<&str>, site: SiteContext) -> Option<Rc<Registration>> {
         let url = url.split('#').next().unwrap_or(url);
         self.registrations
@@ -497,6 +515,16 @@ pub(crate) struct Registration {
     /// `update()` from `activate` would otherwise install a new version as fast as the network
     /// answers (Chrome limits it too: 4 fetches in 4 s where this made 398).
     last_worker_update: Cell<Option<std::time::Instant>>,
+    /// Persistent notifications shown on this registration (`showNotification` / `getNotifications`),
+    /// shared across all windows/iframes of the registration and preserved across reloads.
+    notifications: RefCell<Vec<StoredNotification>>,
+}
+
+struct StoredNotification {
+    id: u64,
+    title: String,
+    tag: String,
+    options_json: String,
 }
 
 /// The least time between two update jobs the workers of one registration start.
@@ -1843,6 +1871,7 @@ fn register(
                 preload_enabled: Cell::new(false),
                 preload_header: RefCell::new("true".to_owned()),
                 last_worker_update: Cell::new(None),
+                notifications: RefCell::new(Vec::new()),
             });
             registry.registrations.borrow_mut().push(registration.clone());
             registration
@@ -2544,6 +2573,59 @@ fn module<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Object<'s>> {
     })?;
     native.set_atom("postMessage", f.value())?;
     native.set_atom("fetchImage", crate::fetch::internal_fetch(s, pyro_net::csp::RequestDest::Image)?.value())?;
+    let add_notif = s.function("addNotification", |s, _, a| {
+        let page = crate::target::page_of(s)?;
+        let reg_id = a.get(0).to_number()? as u64;
+        let title = a.get(1).to_string()?;
+        let tag = a.get(2).to_string()?;
+        let options_json = a.get(3).to_string()?;
+        let nid = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        if let Some(reg) = same_origin_registration(&page, reg_id) {
+            let mut list = reg.notifications.borrow_mut();
+            if !tag.is_empty() {
+                list.retain(|n| n.tag != tag);
+            }
+            list.push(StoredNotification { id: nid, title, tag, options_json });
+        }
+        Ok(s.number(nid as f64))
+    })?;
+    native.set_atom("addNotification", add_notif.value())?;
+    let list_notifs = s.function("listNotifications", |s, _, a| {
+        let page = crate::target::page_of(s)?;
+        let reg_id = a.get(0).to_number()? as u64;
+        let tag = a.get(1).to_string()?;
+        let mut out = Vec::new();
+        if let Some(reg) = same_origin_registration(&page, reg_id) {
+            for n in reg.notifications.borrow().iter() {
+                if !tag.is_empty() && n.tag != tag {
+                    continue;
+                }
+                let opts = serde_json::from_str::<serde_json::Value>(&n.options_json).unwrap_or_else(|_| serde_json::json!({}));
+                out.push(serde_json::json!({ "id": n.id, "title": n.title, "options": opts }));
+            }
+        }
+        Ok(s.string(&serde_json::Value::Array(out).to_string()))
+    })?;
+    native.set_atom("listNotifications", list_notifs.value())?;
+    let remove_notif = s.function("removeNotification", |s, _, a| {
+        let page = crate::target::page_of(s)?;
+        let reg_id = a.get(0).to_number()? as u64;
+        let nid = a.get(1).to_number()? as u64;
+        if let Some(reg) = same_origin_registration(&page, reg_id) {
+            reg.notifications.borrow_mut().retain(|n| n.id != nid);
+        }
+        Ok(s.undefined())
+    })?;
+    native.set_atom("removeNotification", remove_notif.value())?;
+    let clear_notifs = s.function("clearNotifications", |s, _, a| {
+        let page = crate::target::page_of(s)?;
+        let reg_id = a.get(0).to_number()? as u64;
+        if let Some(reg) = same_origin_registration(&page, reg_id) {
+            reg.notifications.borrow_mut().clear();
+        }
+        Ok(s.undefined())
+    })?;
+    native.set_atom("clearNotifications", clear_notifs.value())?;
     let initial = s.object();
     let controller = client.as_ref().and_then(|c| c.controller.borrow().clone());
     initial.set_atom("controller", controller.map_or_else(|| s.null(), |v| s.string(&v.json())))?;
