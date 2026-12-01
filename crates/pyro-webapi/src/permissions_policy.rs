@@ -100,6 +100,8 @@ const FEATURES: &[(&str, DefaultAllowlist)] = {
         ("midi", SelfOrigin),
         ("payment", SelfOrigin),
         ("picture-in-picture", Star),
+        ("private-state-token-issuance", Star),
+        ("private-state-token-redemption", Star),
         ("publickey-credentials-create", SelfOrigin),
         ("publickey-credentials-get", SelfOrigin),
         ("screen-wake-lock", SelfOrigin),
