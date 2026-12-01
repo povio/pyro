@@ -948,7 +948,7 @@ pub(crate) fn send_beacon(s: &Scope<'_>, page: &Rc<PageDom>, url: pyro_net::Url,
     let Ok(csp) = crate::csp::check_request(page, check, None) else { return Ok(true) };
     let Some(guard) = reserve_keepalive(&page.fetch_state.keepalive_bytes, body.len()) else { return Ok(false) };
     let mut request = Request::get(url, Destination::Beacon);
-    request.csp = csp;
+    request.csp = csp.clone();
     request.method = Method::POST;
     request.credentials = Credentials::Include;
     request.mode = RequestMode::NoCors;
@@ -971,9 +971,26 @@ pub(crate) fn send_beacon(s: &Scope<'_>, page: &Rc<PageDom>, url: pyro_net::Url,
     request.loader_id = context.loader_id;
     page.apply_request_defaults(&mut request);
     let mut guard = Some(guard);
+    let mut csp_reporter = match (csp, page.remote_poster()) {
+        (Some(csp_guard), Some(poster)) => {
+            let page_id = page.id();
+            PAGES.with(|pages| pages.borrow_mut().insert(page_id, Rc::downgrade(page)));
+            Some((csp_guard, poster, page_id))
+        }
+        _ => None,
+    };
     let sink: pyro_net::ResponseSink = Box::new(move |event| {
         if matches!(event, ResponseEvent::Finished { .. } | ResponseEvent::Failed(_)) {
             guard.take();
+            if let Some((csp_guard, poster, page_id)) = csp_reporter.take() {
+                poster(Box::new(move || {
+                    if let Some(p) = PAGES.with(|pages| pages.borrow().get(&page_id).and_then(Weak::upgrade)) {
+                        if !p.is_disposed() {
+                            crate::csp::report_guard(&p, Some(&csp_guard), None);
+                        }
+                    }
+                }));
+            }
         }
     });
     let sink =
