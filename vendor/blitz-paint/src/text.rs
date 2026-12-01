@@ -2601,7 +2601,20 @@ fn draw_annotation<S: PaintScene>(
     } else {
         content.0 - (content_max - baseline)
     };
-    let x = (base.0 + base.1) / 2.0 - f64::from(annotation.layout.width()) * fit / 2.0;
+    let ruby_align = matches!(annotation.kind, TextAnnotationKind::Ruby { .. })
+        .then(|| {
+            doc.get_node(annotation.node_id)
+                .and_then(|node| node.parent)
+                .and_then(|parent| doc.get_node(parent))
+                .and_then(|parent| parent.primary_styles())
+                .map(|s| s.get_inherited_text().ruby_align)
+        })
+        .flatten();
+    let rt_width = f64::from(annotation.layout.width()) * fit;
+    let x = match ruby_align {
+        Some(style::values::specified::text::RubyAlign::Start) => base.0,
+        _ => (base.0 + base.1) / 2.0 - rt_width / 2.0,
+    };
     let transform = transform * Affine::translate((x, y - baseline)) * Affine::scale(fit);
     for item in line.items() {
         let PositionedLayoutItem::GlyphRun(glyph_run) = item else {

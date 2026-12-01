@@ -427,6 +427,8 @@ pub struct BaseDocument {
     pub(crate) pending_device_changes: DeviceChanges,
     /// pyro: the page's supported color schemes, from its first valid `<meta name=color-scheme>`.
     pub(crate) page_color_scheme: style::values::specified::color::ColorSchemeFlags,
+    /// pyro: document timeline time in milliseconds for sampling animated images (e.g. APNG).
+    pub(crate) image_time_ms: f64,
     /// pyro: the `<meta>` elements made in this document (removed ones drop out when looked at).
     pub(crate) meta_nodes: Vec<NodeId>,
     /// pyro: the root's available space in the last layout pass.
@@ -1041,6 +1043,7 @@ impl BaseDocument {
             privacy_svg_images: Default::default(),
             pending_device_changes: DeviceChanges::empty(),
             page_color_scheme: style::values::specified::color::ColorSchemeFlags::empty(),
+            image_time_ms: 0.0,
             meta_nodes: Default::default(),
             last_layout_space: None,
             viewport_scrollbars: ViewportScrollbars::default(),
@@ -3195,9 +3198,9 @@ impl BaseDocument {
                 self.stylist
                     .force_stylesheet_origins_dirty(style::stylesheets::OriginSet::all());
             }
-            Resource::Image(_kind, width, height, image_data, orientation) => {
+            Resource::Image(_kind, width, height, image_data, orientation, animation) => {
                 // Create the ImageData and cache it
-                let raster = RasterImageData { width, height, data: image_data, orientation, tainting: false };
+                let raster = RasterImageData { width, height, data: image_data, orientation, tainting: false, animation };
                 let image = ImageData::Raster(raster);
 
                 let Some(url) = res.resolved_url.as_ref() else {
@@ -4141,6 +4144,16 @@ impl BaseDocument {
     /// pointer itself. `None` clears hover.
     /// pyro: the element `:target` matches from now on (the embedder's indicated element, from
     /// the document URL's fragment): its `URLTARGET` state. Whether it changed.
+    /// pyro: sets the document timeline time in milliseconds for animated images (e.g. APNG).
+    pub fn set_image_time_ms(&mut self, ms: f64) {
+        self.image_time_ms = ms;
+    }
+
+    /// pyro: document timeline time in milliseconds for sampling animated images.
+    pub fn image_time_ms(&self) -> f64 {
+        self.image_time_ms
+    }
+
     pub fn set_url_target(&mut self, node: Option<NodeId>) -> bool {
         if node == self.url_target {
             return false;

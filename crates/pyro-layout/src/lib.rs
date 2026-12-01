@@ -541,6 +541,8 @@ impl BlitzGeometry {
             caret: None,
             // `:target` for computed styles too.
             url_target: dom.url_target_element(style.document()).map(pyro_dom::snapshot::render_key),
+            image_time_ms: 0.0,
+            video_cues: Vec::new(),
         };
         if let Some(t) = t {
             SNAPSHOT_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);

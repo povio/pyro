@@ -2835,10 +2835,10 @@ impl Privacy {
     }
 }
 
-fn to_peniko_image(image: &RasterImageData, quality: peniko::ImageQuality) -> peniko::ImageBrush {
+fn to_peniko_image(image: &RasterImageData, quality: peniko::ImageQuality, elapsed_ms: f64) -> peniko::ImageBrush {
     peniko::ImageBrush {
         image: ImageData {
-            data: image.data.clone(),
+            data: image.frame_at(elapsed_ms),
             format: peniko::ImageFormat::Rgba8,
             width: image.width,
             height: image.height,
@@ -5626,7 +5626,7 @@ impl ElementCx<'_, '_> {
                     f64::from(height) * self.scale / f64::from(shown_height),
                 );
                 let unturn = if unoriented { Affine::new(raster.unturn()) } else { Affine::IDENTITY };
-                scene.draw_image(to_peniko_image(raster, quality).as_ref(), self.transform * origin * size * unturn);
+                scene.draw_image(to_peniko_image(raster, quality, self.context.dom.image_time_ms()).as_ref(), self.transform * origin * size * unturn);
             }
             #[cfg(feature = "svg")]
             blitz_dom::node::ImageData::Svg(svg) => {
@@ -6070,7 +6070,7 @@ impl ElementCx<'_, '_> {
                     f64::from(height) * self.scale / f64::from(shown_height),
                 );
                 let unturn = if unoriented { Affine::new(raster.unturn()) } else { Affine::IDENTITY };
-                scene.draw_image(to_peniko_image(raster, quality).as_ref(), self.transform * origin * size * unturn);
+                scene.draw_image(to_peniko_image(raster, quality, self.context.dom.image_time_ms()).as_ref(), self.transform * origin * size * unturn);
             }
             #[cfg(feature = "svg")]
             blitz_dom::node::ImageData::Svg(svg) => {
@@ -8222,7 +8222,7 @@ impl ElementCx<'_, '_> {
                     // blending its edge with the opposite one, as a repeating background's
                     // tiles do across their seams (WPT `background-repeat-round`,
                     // `background-size-cover`, whose references are scaled `<img>`s).
-                    let mut brush = to_peniko_image(image, quality);
+                    let mut brush = to_peniko_image(image, quality, self.context.dom.image_time_ms());
                     if quality == peniko::ImageQuality::Low {
                         brush.sampler.x_extend = peniko::Extend::Pad;
                         brush.sampler.y_extend = peniko::Extend::Pad;
@@ -8231,6 +8231,46 @@ impl ElementCx<'_, '_> {
                 },
             );
         }
+        if let Some(overlay) = self.element.vtt_overlay.as_deref() {
+            self.paint_overlay_document(overlay, scene);
+        }
+    }
+
+    fn paint_overlay_document(&self, sub_doc: &BaseDocument, scene: &mut impl PaintScene) {
+        let scale = self.scale;
+        let width = self.frame.content_box.width() as u32;
+        let height = self.frame.content_box.height() as u32;
+        if width == 0 || height == 0 {
+            return;
+        }
+        let origin = self.frame.content_box.origin();
+        let transform = self.transform * Affine::translate((origin.x, origin.y));
+        if self.capture_budget.is_some_and(|budget| !budget.take(1)) {
+            return;
+        }
+        let mut painter = BlitzDomPainter::new(
+            sub_doc,
+            scale,
+            width,
+            height,
+            0.0,
+            0.0,
+            self.custom_widget_scenes,
+        );
+        let mut recording = anyrender::recording::Scene::new();
+        if let Some(budget) = self.capture_budget {
+            painter.capture_budget = Some(budget);
+            painter.paint_scene(&mut crate::capture::Recording(&mut recording, budget));
+            if budget.exhausted.get() {
+                return;
+            }
+        } else {
+            painter.paint_scene(&mut recording);
+        }
+        let clip = Rect::new(0.0, 0.0, width as f64, height as f64);
+        scene.push_clip_layer(Fill::NonZero, transform, &clip);
+        scene.append_scene(recording, transform);
+        scene.pop_layer();
     }
 
     #[cfg(feature = "custom-widget")]

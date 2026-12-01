@@ -131,6 +131,8 @@ pub struct ElementData {
     ///   - The parley Layout for inline roots.
     ///   - The text editor for input/textarea elements
     pub special_data: SpecialElementData,
+    /// pyro: WebVTT cue overlay document painted on top of a `<video>` element's content box.
+    pub vtt_overlay: Option<Box<crate::BaseDocument>>,
 
     pub background_images: ThinVec<Option<ImageResourceData>>,
 
@@ -525,6 +527,7 @@ impl Clone for ElementData {
             is_focussable: self.is_focussable,
             style_attribute: self.style_attribute.clone(),
             special_data: self.special_data.clone(),
+            vtt_overlay: None,
             background_images: self.background_images.clone(),
             mask_images: self.mask_images.clone(),
             border_images: self.border_images.clone(),
@@ -672,6 +675,7 @@ impl ElementData {
             inline_layout_data: None,
             list_item_data: None,
             special_data: SpecialElementData::None,
+            vtt_overlay: None,
             template_contents: None,
             background_images: ThinVec::new(),
             mask_images: ThinVec::new(),
@@ -1218,6 +1222,8 @@ pub struct RasterImageData {
     /// `Privacy::admit`). False for every image from a response (those are classified by
     /// `net::is_opaque_image`).
     pub tainting: bool,
+    /// pyro: animated raster frames (e.g. APNG), if the image has more than one frame.
+    pub animation: Option<Arc<pyro_raster::AnimatedRaster>>,
 }
 impl RasterImageData {
     pub fn new(width: u32, height: u32, data: Arc<Vec<u8>>) -> Self {
@@ -1227,6 +1233,15 @@ impl RasterImageData {
             data: Blob::new(data),
             orientation: 1,
             tainting: false,
+            animation: None,
+        }
+    }
+
+    /// pyro: returns the RGBA8 pixel blob for this image at `elapsed_ms`.
+    pub fn frame_at(&self, elapsed_ms: f64) -> Blob<u8> {
+        match &self.animation {
+            Some(anim) => anim.frame_at(elapsed_ms).clone(),
+            None => self.data.clone(),
         }
     }
 

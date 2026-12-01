@@ -3386,6 +3386,11 @@ impl PageDom {
         self.resizes.pins.borrow().len()
     }
 
+    /// Document clock in milliseconds since navigation start (for animated images, etc.).
+    pub fn document_now_ms(&self) -> f64 {
+        crate::event::page_now_ms(self)
+    }
+
     /// The document timeline's current time: the document's clock as the running task first
     /// read it (see `timeline_time`).
     pub(crate) fn timeline_now_ms(&self) -> f64 {

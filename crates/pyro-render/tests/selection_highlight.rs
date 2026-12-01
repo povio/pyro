@@ -89,6 +89,8 @@ fn render_highlighted(body: &str, selection: Option<Ends>, highlights: &[(Option
         selected_replaced: Vec::new(),
         caret: None,
         url_target: None,
+        image_time_ms: 0.0,
+        video_cues: Vec::new(),
         ..Default::default()
     };
     let fetcher: Arc<dyn Fetcher> = Arc::new(AhemFetch);

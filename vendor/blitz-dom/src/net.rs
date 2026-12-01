@@ -235,8 +235,15 @@ pub struct FontFaceOverrides {
 
 #[derive(Clone, Debug)]
 pub enum Resource {
-    /// pyro: the last field is the EXIF orientation (1 to 8) the pixels were turned by.
-    Image(ImageType, u32, u32, linebender_resource_handle::Blob<u8>, u8),
+    /// pyro: the last fields are the EXIF orientation (1 to 8) and optional animation frames.
+    Image(
+        ImageType,
+        u32,
+        u32,
+        linebender_resource_handle::Blob<u8>,
+        u8,
+        Option<Arc<pyro_raster::AnimatedRaster>>,
+    ),
     #[cfg(feature = "svg")]
     Svg(ImageType, crate::node::SvgImageData),
     /// The sheet, and its text when it has `@page` rules (see `BaseDocument::linked_page_css`).
@@ -1139,7 +1146,7 @@ impl NetHandler for ResourceHandler<ImageHandler> {
         // the orientation, never inferred from the final URL.
         let opaque = self.data.options.cors.is_none() && tainted;
         if opaque {
-            if let Ok(Resource::Image(_, _, _, _, orientation)) = &mut result {
+            if let Ok(Resource::Image(_, _, _, _, orientation, _)) = &mut result {
                 *orientation = 1;
             }
         }
@@ -1153,7 +1160,7 @@ impl NetHandler for ResourceHandler<ImageHandler> {
             };
         if opaque || redirected {
             match &result {
-                Ok(Resource::Image(_, _, _, pixels, _)) => {
+                Ok(Resource::Image(_, _, _, pixels, _, _)) => {
                     let weak = pixels.downgrade();
                     note_opaque_image(image_key(pixels), Box::new(move || weak.upgrade().is_some()));
                 }
@@ -1231,7 +1238,7 @@ impl ImageHandler {
     fn parse(&self, url: &str, bytes: Bytes) -> Result<Resource, String> {
         let prepared = self.prepared.as_ref().and_then(|slot| slot.lock().unwrap_or_else(|err| err.into_inner()).take());
         let image_err = match self.budget.decode_prepared(&bytes, prepared) {
-            Ok(image) => return Ok(Resource::Image(self.kind, image.width, image.height, image.blob, image.orientation)),
+            Ok(image) => return Ok(Resource::Image(self.kind, image.width, image.height, image.blob, image.orientation, image.animation)),
             Err(error) => error.to_string(),
         };
 

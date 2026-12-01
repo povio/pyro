@@ -1801,6 +1801,32 @@ impl PageDom {
         self.video_frames().into_iter().map(|(bitmap, _)| bitmap).collect()
     }
 
+    /// Active WebVTT cues JSON for each `<video>` element that has showing text tracks.
+    pub fn video_cues(self: &Rc<Self>) -> Vec<(NodeId, String)> {
+        let nodes: Vec<NodeId> = {
+            let elements = self.media.elements.borrow();
+            if elements.is_empty() {
+                return Vec::new();
+            }
+            elements.keys().copied().collect()
+        };
+        let mut out = Vec::new();
+        for node in nodes {
+            let is_video = {
+                let dom = self.dom.borrow();
+                dom.is_connected(node).unwrap_or(false)
+                    && dom.element(node).is_ok_and(|e| e.is_html() && &*e.name.local == "video")
+            };
+            if !is_video {
+                continue;
+            }
+            if let Some(json) = crate::text_tracks::active_cues_json(self, node) {
+                out.push((node, json));
+            }
+        }
+        out
+    }
+
     /// [`PageDom::video_bitmaps`], each with whether its pixels may be read back (`current_frame`'s
     /// `clean`: false for media of another origin without CORS), which the HTML-in-Canvas privacy
     /// paint needs to taint the canvas.
