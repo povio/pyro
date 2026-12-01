@@ -336,8 +336,8 @@ jobs:
 
   # The status site (bench/wpt/status-export.mjs): a main run's whole-suite baselines join the gates' committed ones
   # in that commit's run on the `wpt-results` branch (runs/<sha>.json.gz is replaced with the superset), and the site
-  # rebuilds when this workflow completes (docs.yml). A main push's own export (wpt.yml `status`) reads the
-  # whole-suite baselines committed in bench/wpt/full/.
+  # rebuilds when this workflow completes (docs.yml). A main push's own export (wpt.yml `status`) takes the
+  # pages its gates do not run from the newest whole-suite run on that branch.
   status:
     needs: results
     if: ${{ !cancelled() && needs.results.result == 'success' && github.ref == 'refs/heads/main' && (github.event_name != 'workflow_dispatch' || inputs.reruns) }}
