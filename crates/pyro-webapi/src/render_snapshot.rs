@@ -182,7 +182,11 @@ impl PageDom {
         let selection = crate::editing::composed_selection_range(self);
         let dom = self.dom.borrow();
         let selected_replaced = selection.map_or_else(Vec::new, |range| replaced_in(&dom, self.document(), range));
-        let caret = selection.and_then(|range| caret_point(&dom, self.document(), range));
+        let caret = if self.caret_hidden.get() {
+            None
+        } else {
+            selection.and_then(|range| caret_point(&dom, self.document(), range))
+        };
         let selection = selection.and_then(|range| text_selection(&dom, self.document(), range));
         let mut highlights = Vec::new();
         let mut highlighted_replaced = Vec::new();

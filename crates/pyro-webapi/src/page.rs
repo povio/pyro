@@ -422,6 +422,8 @@ pub struct PageDom {
     pub(crate) aria_refs: RefCell<FxHashMap<(NodeId, &'static str), crate::html::AriaRefs>>,
     pub(crate) focus_transition: RefCell<Option<FocusTransition>>,
     pub(crate) editing_target: Cell<Option<NodeId>>,
+    /// Set when an editing host is blurred so the caret is hidden until refocused.
+    pub(crate) caret_hidden: Cell<bool>,
     clicking: RefCell<Vec<NodeId>>,
     submitting: RefCell<Vec<NodeId>>,
     hovered: Cell<Option<NodeId>>,
@@ -1401,6 +1403,7 @@ impl PageDom {
             aria_refs: RefCell::new(FxHashMap::default()),
             focus_transition: RefCell::new(None),
             editing_target: Cell::new(None),
+            caret_hidden: Cell::new(false),
             clicking: RefCell::new(Vec::new()),
             submitting: RefCell::new(Vec::new()),
             hovered: Cell::new(None),

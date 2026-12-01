@@ -1203,7 +1203,7 @@ impl Geometry {
         }
     }
 
-    fn inline_union(&self, doc: &BaseDocument, id: NodeId) -> Option<Rect> {
+    pub(crate) fn inline_union(&self, doc: &BaseDocument, id: NodeId) -> Option<Rect> {
         let (top, bottom) = inline_block_growth(doc, id);
         let mut acc: Option<Rect> = None;
         self.inline_items(doc, id, &mut |origin, _, r| {

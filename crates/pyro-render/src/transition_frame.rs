@@ -145,19 +145,33 @@ fn record_live(doc: &mut BaseDocument, targets: &[Option<NodeId>], phases:&[(f64
     let root = doc.try_root_element().map(|node|node.id);
     let scale = doc.viewport().scale_f64();
     let viewport = doc.viewport().window_size;
+    let geom = super::geometry::Geometry::default();
     let mut sizes = FxHashMap::default();
+    let mut inline_rects = Vec::with_capacity(ids.len());
     for id in &ids {
         let bounds = doc.get_node(*id)?.final_layout().size;
-        let size = if Some(*id) == root { (viewport.0 as f64, viewport.1 as f64) } else {(bounds.width as f64 * scale, bounds.height as f64 * scale)};
+        let inline_rect = if bounds.width == 0.0 && bounds.height == 0.0 && Some(*id) != root {
+            geom.inline_union(doc, *id).filter(|r| r.width() > 0.0 || r.height() > 0.0)
+        } else {
+            None
+        };
+        let size = if Some(*id) == root {
+            (viewport.0 as f64, viewport.1 as f64)
+        } else if let Some(r) = inline_rect {
+            (r.width() * scale, r.height() * scale)
+        } else {
+            (bounds.width as f64 * scale, bounds.height as f64 * scale)
+        };
         if !size.0.is_finite() || !size.1.is_finite() { return None; }
         let area = (size.0.ceil() as u64).checked_mul(size.1.ceil() as u64)?;
         budget.pixels = budget.pixels.checked_sub(area)?;
         sizes.insert(*id,(size,area));
+        inline_rects.push(inline_rect);
     }
     let mut images = FxHashMap::default();
     let mut offsets = phases.iter().zip(transforms);
     let window = (viewport.0 as f64, viewport.1 as f64);
-    blitz_paint::record_transition_boxes(doc,&ids,phases,recordings,&mut budget.work,|id,scene,ink| {
+    blitz_paint::record_transition_boxes(doc,&ids,phases,&inline_rects,recordings,&mut budget.work,|id,scene,ink| {
         let (phase, transform) = offsets.next()?;
         let (size, reserved) = sizes.remove(&id)?;
         let ink = if Some(id) == root { Rect::new(0.,0.,size.0,size.1) } else { super::clamp_transition_ink(ink, *phase, *transform, window) };

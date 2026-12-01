@@ -2214,6 +2214,7 @@ impl Renderer {
         let Some(root) = mirror.node(root) else { return (false, 0) };
         let mut pending = vec![root];
         let mut names = std::collections::HashSet::new();
+        let mut collected: Vec<(blitz_dom::NodeId, u64, style::Atom)> = Vec::new();
         let mut count = 0;
         let mut visited = 0;
         while let Some(id) = pending.pop() {
@@ -2229,12 +2230,33 @@ impl Renderer {
                 if count > MAX_NAMES || (&**name != "match-element" && !names.insert(name.clone())) {
                     return (false, visited);
                 }
-                if !mirror.key_of(id).is_some_and(|key| accept(id, key, name)) { return (false, visited); }
+                let Some(key) = mirror.key_of(id) else { return (false, visited) };
+                collected.push((id, key, name.clone()));
             }
             if style.get_box().slow_clone_content_visibility() != ContentVisibility::Hidden {
                 if node.children.len() > MAX_NODES - visited - pending.len() { return (false, visited) }
                 pending.extend(node.children.iter().rev().copied());
             }
+        }
+        // CSS View Transitions 1: named elements generate pseudo-elements in paint order.
+        if collected.len() > 1 {
+            let mut rank = HashMap::new();
+            let mut stack = vec![root];
+            let mut order = 0usize;
+            while let Some(id) = stack.pop() {
+                if rank.insert(id, order).is_some() { continue }
+                order += 1;
+                if order > MAX_NODES { break }
+                if let Some(node) = mirror.doc.get_node(id) {
+                    if let Some(children) = node.paint_children.borrow().as_ref() {
+                        stack.extend(children.iter().rev().copied());
+                    }
+                }
+            }
+            collected.sort_by_key(|(id, _, _)| (if *id == root { 0 } else { 1 }, rank.get(id).copied().unwrap_or(usize::MAX)));
+        }
+        for (id, key, name) in &collected {
+            if !accept(*id, *key, name) { return (false, visited); }
         }
         (true, visited)
     }
@@ -2323,9 +2345,12 @@ impl Renderer {
 
     fn capture_scrolled_transition(&mut self, page: u64, root: u64, old: bool, remaining_pixels: u64, work: &mut u64, recordings: &mut usize) -> Option<Vec<TransitionBox>> {
         let mut ids = Vec::new();
+        let mut inline_rects = Vec::new();
         let mut boxes = Vec::new();
+        self.mirrors.get_mut(&page)?.doc.ensure_paint_tree();
         let mirror = self.mirrors.get(&page)?;
         let doc = &mirror.doc;
+        let geom = geometry::Geometry::default();
         let scale = doc.viewport().scale_f64();
         let mut remaining = remaining_pixels.min(SVG_CANVAS_MAX_PIXELS as u64);
         if *work == 0 || (old && remaining == 0) { return None; }
@@ -2341,17 +2366,26 @@ impl Renderer {
             if name.len() > 1024 { return false; }
             let Some(node) = doc.get_node(id) else { return false; };
             let size = node.final_layout().size;
+            let inline_rect = if size.width == 0.0 && size.height == 0.0 && Some(id) != document_root {
+                geom.inline_union(doc, id).filter(|r| r.width() > 0.0 || r.height() > 0.0)
+            } else {
+                None
+            };
             let mut transform = Affine::IDENTITY;
-            let mut current = Some(id);
-            while let Some(ancestor) = current.and_then(|id| doc.get_node(id)) {
-                if Some(ancestor.id) == scope { break; }
-                let Some(left) = work.checked_sub(1) else { return false; };
-                *work = left;
-                let location = ancestor.final_layout().location;
-                let scroll = ancestor.scroll_offset();
-                let offset = if ancestor.id == id { Affine::IDENTITY } else { Affine::translate((-scroll.x * scale, -scroll.y * scale)) };
-                transform = Affine::translate((location.x as f64 * scale, location.y as f64 * scale)) * ancestor.transform().as_deref().copied().unwrap_or_default() * offset * transform;
-                current = ancestor.containing_block();
+            if let Some(r) = inline_rect {
+                transform = Affine::translate((r.x0 * scale, r.y0 * scale));
+            } else {
+                let mut current = Some(id);
+                while let Some(ancestor) = current.and_then(|id| doc.get_node(id)) {
+                    if Some(ancestor.id) == scope { break; }
+                    let Some(left) = work.checked_sub(1) else { return false; };
+                    *work = left;
+                    let location = ancestor.final_layout().location;
+                    let scroll = ancestor.scroll_offset();
+                    let offset = if ancestor.id == id { Affine::IDENTITY } else { Affine::translate((-scroll.x * scale, -scroll.y * scale)) };
+                    transform = Affine::translate((location.x as f64 * scale, location.y as f64 * scale)) * ancestor.transform().as_deref().copied().unwrap_or_default() * offset * transform;
+                    current = ancestor.containing_block();
+                }
             }
             let scroll = doc.viewport_scroll();
             if let Some(scope_id) = scope {
@@ -2373,9 +2407,16 @@ impl Renderer {
                 transform = Affine::translate((-x * scale, -y * scale)) * transform;
             }
             if !transform.is_finite() { return false; }
-            let size = if Some(id) == document_root { viewport_size } else { (size.width as f64 * scale, size.height as f64 * scale) };
+            let size = if Some(id) == document_root {
+                viewport_size
+            } else if let Some(r) = inline_rect {
+                (r.width() * scale, r.height() * scale)
+            } else {
+                (size.width as f64 * scale, size.height as f64 * scale)
+            };
             boxes.push(TransitionBox { key, name: name.to_owned(), size, transform: transform.as_coeffs(), ink: [0.0, 0.0, size.0, size.1], image: None });
             ids.push(id);
+            inline_rects.push(inline_rect);
             if old {
                 let effective = if name == "match-element" { format!("-ua-vt-{key}") } else { name.to_owned() };
                 group_styles.push((effective.clone(), doc.group_style_declarations(id)));
@@ -2413,7 +2454,7 @@ impl Renderer {
             let mut records = boxes.iter_mut().zip(&phases);
             let doc = &mut self.mirrors.get_mut(&page)?.doc;
             let threshold = (!self.text_antialiasing).then_some(TEXT_ALIASING_THRESHOLD);
-            anyrender_svg::with_text_threshold(threshold, || blitz_paint::with_glyph_grid(Affine::IDENTITY,self.subpixel_text_positioning, || blitz_paint::record_transition_boxes(doc, &ids, &phases, recordings, work, |id, scene, ink| {
+            anyrender_svg::with_text_threshold(threshold, || blitz_paint::with_glyph_grid(Affine::IDENTITY,self.subpixel_text_positioning, || blitz_paint::record_transition_boxes(doc, &ids, &phases, &inline_rects, recordings, work, |id, scene, ink| {
                 let (record, phase) = records.next()?;
                 let minimum = minimum_area(record)?;
                 remaining += minimum;
@@ -2597,7 +2638,10 @@ impl Renderer {
             return Vec::new();
         };
         let dpr = mirror.doc.viewport().scale_f64();
-        let boxes = blitz_paint::collect_paint_worklets(&mirror.doc);
+        let geom = geometry::Geometry::default();
+        let boxes = blitz_paint::collect_paint_worklets(&mirror.doc, |id| {
+            geom.inline_union(&mirror.doc, id).map(|r| (r.width(), r.height()))
+        });
         let mut out = Vec::with_capacity(boxes.len());
         for bx in boxes {
             let Some(key) = mirror.key_or_pseudo(bx.node_id) else {
