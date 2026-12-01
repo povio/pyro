@@ -507,6 +507,7 @@ impl JsClass for Window {
                     None => {
                         // The root frame mirrors the page's main frame: name both.
                         host.root.borrow_mut().name.clone_from(&name);
+                        w.target.page.set_window_name(&name);
                         let page = host.page;
                         w.sched.post(pyro_runtime::TaskSource::DomManipulation, move |browser: &mut Browser| {
                             if let Some(p) = browser.page_mut(page) {

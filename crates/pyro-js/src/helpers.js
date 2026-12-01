@@ -749,6 +749,10 @@
       const wrappedStandIn = new WeakMapC();
       const wrap = (fn, self) => {
         if (typeof fn !== 'function') return fn;
+        // Constructors (DOMException, Promise, Array, page functions, etc.) must keep their identity
+        // across the WindowProxy (e.g. `e.constructor === popup.DOMException`, `p.constructor === popup.Promise`);
+        // only non-constructor methods (Window/EventTarget operations) need `proxy` rewritten to `self()`.
+        if (self !== standInSelf && reflectGOPD(fn, 'prototype') !== undefined) return fn;
         const unbound = self === standInSelf;
         const cache = unbound ? wrappedStandIn : wrapped;
         let w = apply(wmGet, cache, [fn]);

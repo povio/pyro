@@ -1542,13 +1542,11 @@ pub(crate) fn window_open<'s>(s: &Scope<'s>, page: &Rc<PageDom>, a: &pyro_js::Ar
         }
     }
     if named && !no_opener {
-        let existing =
-            page.popups.borrow().iter().find(|(n, p)| *n == target && !p.is_closed()).map(|(_, p)| p.clone());
-        if let Some(popup) = existing {
+        if let Some((owner, popup)) = crate::popup::find_named_popup(page, &target) {
             // Connection-Allowlist: a refused URL leaves the popup where it is.
             if url_given && !crate::csp::allowlist_refuses_navigation(page, &url) {
                 popup.note_navigator(page, &url);
-                page.popup_command(popup.clone(), crate::popup::PopupCommand::OpenNamed {
+                owner.popup_command(popup.clone(), crate::popup::PopupCommand::OpenNamed {
                     url,
                     referrer: entry_page.client_referrer().map(Into::into),
                     policy: entry_page.referrer_policy(),
@@ -1603,11 +1601,9 @@ pub(crate) fn window_open<'s>(s: &Scope<'s>, page: &Rc<PageDom>, a: &pyro_js::Ar
     }
     match popup {
         Some(popup) => {
-            if named {
-                let mut popups = page.popups.borrow_mut();
-                popups.retain(|(n, p)| *n != target && !p.is_closed());
-                popups.push((target, popup.clone()));
-            }
+            let mut popups = page.popups.borrow_mut();
+            popups.retain(|(n, p)| !p.is_closed() && (!named || *n != target));
+            popups.push((if named { target } else { String::new() }, popup.clone()));
             crate::popup::wrap_popup(s, page, &popup)
         }
         None if same_context => Ok(s.global().value()),
