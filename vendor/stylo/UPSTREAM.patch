@@ -9364,11 +9364,13 @@ diff -ruN a/sharing/checks.rs b/sharing/checks.rs
  }
 diff -ruN a/style_adjuster.rs b/style_adjuster.rs
 --- a/style_adjuster.rs	2026-11-11 19:55:57
-+++ b/style_adjuster.rs	2026-12-01 19:14:01
-@@ -186,6 +186,87 @@
++++ b/style_adjuster.rs	2026-12-01 23:17:22
+@@ -184,8 +184,89 @@
+         self.style
+             .mutate_box()
              .set_adjusted_display(new_display, false);
-     }
- 
++    }
++
 +    /// pyro: `display: -webkit-box` in the servo engine, which has no legacy box layout. With
 +    /// `-webkit-box-orient: vertical` and a line clamp the box is a block container whose lines
 +    /// are clamped, as in Blink and Gecko (above); the style keeps that in
@@ -9432,8 +9434,8 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
 +        if clamps {
 +            self.style.add_flags(ComputedValueFlags::WEBKIT_LINE_CLAMP_APPLIES);
 +        }
-+    }
-+
+     }
+ 
 +    /// pyro: a child of a legacy horizontal `-webkit-box` (laid out as flex) flexes by
 +    /// `-webkit-box-flex`, growing and shrinking alike, and its `align-self` does nothing (the
 +    /// box's `-webkit-box-align` aligns it): Blink's `LayoutDeprecatedFlexibleBox`.
@@ -9453,7 +9455,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
      /// CSS 2.1 section 9.7:
      ///
      ///    If 'position' has the value 'absolute' or 'fixed', [...] the computed
-@@ -197,6 +278,26 @@
+@@ -197,6 +278,37 @@
          }
      }
  
@@ -9472,15 +9474,26 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
 +        if element.implemented_pseudo_element().is_some() {
 +            return;
 +        }
-+        if element.is_mathml_element() || element.traversal_parent().is_some_and(|parent| parent.is_mathml_element()) {
-+            self.style.mutate_box().set_float(Float::None);
++        // MathML Core § 2.1: `float` applies to a MathML element in a non-MathML container (e.g.
++        // `<math style="float: left">` in HTML) and to children of a non-`<math>` MathML element
++        // whose `display` was overridden to a CSS block/flow-root box, but is ignored on children
++        // of MathML layout boxes.
++        if let Some(parent) = element.traversal_parent().filter(|parent| parent.is_mathml_element()) {
++            use crate::values::specified::box_::{DisplayInside, DisplayOutside};
++            let parent_display = self.style.get_parent_box().display;
++            let parent_is_css_block = &**parent.local_name() != "math"
++                && matches!(parent_display.inside(), DisplayInside::Flow | DisplayInside::FlowRoot)
++                && (parent_display.outside() == DisplayOutside::Block || parent_display.inside() == DisplayInside::FlowRoot);
++            if !parent_is_css_block {
++                self.style.mutate_box().set_float(Float::None);
++            }
 +        }
 +    }
 +
      /// Whether we should skip any item-based display property blockification on
      /// this element.
      fn skip_item_display_fixup<E>(&self, element: Option<E>) -> bool
-@@ -231,8 +332,16 @@
+@@ -231,8 +343,16 @@
  
          blockify_if!(self.style.is_root_element);
          if !self.skip_item_display_fixup(element) {
@@ -9499,7 +9512,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
          }
  
          let is_item_or_root = blockify;
-@@ -240,12 +349,19 @@
+@@ -240,12 +360,19 @@
          blockify_if!(self.style.is_floating());
          blockify_if!(self.style.is_absolutely_positioned());
  
@@ -9520,7 +9533,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
          if display != blockified_display {
              self.style
                  .mutate_box()
-@@ -392,7 +508,8 @@
+@@ -392,7 +519,8 @@
          let parent_writing_mode = *layout_parent_style.get_inherited_box().get_writing_mode();
  
          if our_writing_mode != parent_writing_mode
@@ -9530,7 +9543,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
          {
              // TODO(emilio): Figure out if we can just set the adjusted display
              // on Gecko too and unify this code path.
-@@ -406,6 +523,51 @@
+@@ -406,6 +534,51 @@
          }
      }
  
@@ -9582,7 +9595,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
      /// CSS overflow-x and overflow-y require some fixup as well in some cases.
      /// https://drafts.csswg.org/css-overflow-3/#overflow-properties
      /// "Computed value: as specified, except with `visible`/`clip` computing to
-@@ -419,9 +581,14 @@
+@@ -419,9 +592,14 @@
          }
  
          if overflow_x.is_scrollable() != overflow_y.is_scrollable() {
@@ -9599,19 +9612,10 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
          }
      }
  
-@@ -493,6 +660,31 @@
-             return;
+@@ -502,6 +680,31 @@
          }
+     }
  
-+        let pos = self.style.mutate_position();
-+        if let Some(width) = new_width {
-+            pos.set_contain_intrinsic_width(width);
-+        }
-+        if let Some(height) = new_height {
-+            pos.set_contain_intrinsic_height(height);
-+        }
-+    }
-+
 +    /// pyro: the servo build's twin of the gecko adjustment above: `content-visibility: auto`
 +    /// gives `contain-intrinsic-width` and `-height` an `auto` (computed `auto 1000vmax`, not
 +    /// `1000vmax`), whose last remembered size a skipped box then takes (WPT css-sizing
@@ -9628,10 +9632,19 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
 +        if new_width.is_none() && new_height.is_none() {
 +            return;
 +        }
-         let pos = self.style.mutate_position();
-         if let Some(width) = new_width {
-             pos.set_contain_intrinsic_width(width);
-@@ -793,7 +985,9 @@
++        let pos = self.style.mutate_position();
++        if let Some(width) = new_width {
++            pos.set_contain_intrinsic_width(width);
++        }
++        if let Some(height) = new_height {
++            pos.set_contain_intrinsic_height(height);
++        }
++    }
++
+     /// Handles the relevant sections in:
+     ///
+     /// https://drafts.csswg.org/css-display/#unbox-html
+@@ -793,7 +996,9 @@
              a => a,
          };
  
@@ -9642,7 +9655,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
              if *self.style.get_font().get_line_height() == LineHeight::normal() {
                  return;
              }
-@@ -821,6 +1015,200 @@
+@@ -821,6 +1026,200 @@
      /// for web-compat reasons.
      /// We intentionally don't check 'list-style-image' below since we want it to use
      /// the same font as its fallback ('list-style-type') in case it fails to load.
@@ -9843,7 +9856,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
      #[cfg(feature = "gecko")]
      fn adjust_for_marker_pseudo(&mut self, author_or_user_specified_properties: &LonghandIdSet) {
          use crate::values::computed::counters::Content;
-@@ -1032,6 +1420,31 @@
+@@ -1032,6 +1431,31 @@
          }
      }
  
@@ -9875,7 +9888,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
      /// Adjusts the style to account for various fixups that don't fit naturally into the cascade.
      #[allow(unused_variables)]
      pub fn adjust<E>(
-@@ -1064,7 +1477,20 @@
+@@ -1064,7 +1488,20 @@
          //     "Should always have an element around for non-pseudo styles"
          // );
  
@@ -9896,7 +9909,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
          self.adjust_for_prohibited_display_contents(element);
          #[cfg(feature = "gecko")]
          {
-@@ -1072,6 +1498,8 @@
+@@ -1072,6 +1509,8 @@
              self.adjust_for_text_control_editing_root();
          }
          self.adjust_for_top_layer();
@@ -9905,7 +9918,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
          self.blockify_if_necessary(layout_parent_style, element);
          #[cfg(feature = "gecko")]
          self.adjust_for_webkit_line_clamp();
-@@ -1082,14 +1510,25 @@
+@@ -1082,14 +1521,25 @@
              self.adjust_for_contain();
              self.adjust_for_contain_intrinsic_size();
          }

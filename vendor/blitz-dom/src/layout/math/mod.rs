@@ -373,6 +373,9 @@ pub(crate) fn build_children_in(doc: &BaseDocument, node_id: NodeId, children: &
                 if display.is_contents() {
                     return false;
                 }
+                if child.primary_styles().is_some_and(|s| s.get_box().float.is_floating()) {
+                    return false;
+                }
                 if display.outside() == DisplayOutside::Inline && child.is_or_contains_block() {
                     return false;
                 }
