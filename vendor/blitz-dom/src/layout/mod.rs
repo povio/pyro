@@ -1077,7 +1077,7 @@ impl LayoutPassState<'_> {
                 first = Some(c);
                 break;
             }
-            if e.name.local == local_name!("optgroup") {
+            if e.name.local != local_name!("select") {
                 stack.extend(n.children.iter().rev().copied());
             }
         }

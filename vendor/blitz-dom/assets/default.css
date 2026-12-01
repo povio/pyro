@@ -1429,15 +1429,15 @@ details[open]>summary:first-of-type {
     list-style-type: disclosure-open;
 }
 
-/* When a <details> is closed, only its first <summary> is shown. Everything
- * else (including any additional summaries) is hidden. */
-details:not([open])>:not(summary:first-of-type) {
-    display: none !important;
-}
-
-/* pyro: the slot its content renders in (its user-agent shadow tree's, as Chromium has it). */
+/* pyro: the slot its content renders in (its user-agent shadow tree's, as Chromium has it).
+ * Closed <details> hides its content slot via content-visibility: hidden per HTML § 15.5.5
+ * so author styles on ::details-content can override it. */
 details::details-content {
     display: block;
+}
+
+details:not([open])::details-content {
+    content-visibility: hidden;
 }
 
 /* media elements */
