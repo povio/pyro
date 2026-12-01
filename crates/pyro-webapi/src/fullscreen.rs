@@ -313,9 +313,12 @@ pub(crate) fn request<'s>(s: &Scope<'s>, page: &Rc<PageDom>, el: NodeId) -> JsRe
     // A document the policy refuses (or report-only would) reports the violation, whatever else
     // the request lacks (`ready` refuses it below).
     crate::permissions_policy::check_feature(s, page, "fullscreen");
-    // The request is denied unless the element is ready and the window has transient
-    // activation, which a granted request consumes.
-    let granted = ready(page, el) && page.has_transient_activation();
+    // The request is denied unless the element is ready and the window (or its already-fullscreen
+    // top-level ancestor, e.g. transitioning from one fullscreen iframe to a sibling iframe) has
+    // transient activation, which a granted request consumes.
+    let activated = page.has_transient_activation()
+        || ancestors(page).last().is_some_and(|(top, _)| element(top).is_some() && top.has_transient_activation());
+    let granted = ready(page, el) && activated;
     if granted {
         page.consume_transient_activation();
     }

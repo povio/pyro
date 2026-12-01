@@ -268,11 +268,13 @@
     return undefined;
   };
 
+  const clipboards = new WeakSet();
   class Clipboard extends EventTargetC {
     constructor(t) {
       if (t !== token) throw illegal('Clipboard');
       super();
       ownTag(this, 'Clipboard');
+      clipboards.add(this);
     }
     readText() {
       if (native.detached()) return resolved(undefined);
@@ -354,6 +356,27 @@
       return PromiseC.all(pending).then((entries) => store('write', entries));
     }
   }
+  const clipboardHandlers = new WeakMap();
+  defineProperty(Clipboard.prototype, 'onclipboardchange', {
+    get() {
+      if (!clipboards.has(this)) throw new TypeErrorC('Illegal invocation');
+      return clipboardHandlers.get(this) ?? null;
+    },
+    set(value) {
+      if (!clipboards.has(this)) throw new TypeErrorC('Illegal invocation');
+      const prev = clipboardHandlers.get(this);
+      if (prev) this.removeEventListener('clipboardchange', prev);
+      const next = typeof value === 'function' ? value : null;
+      if (next) {
+        clipboardHandlers.set(this, next);
+        this.addEventListener('clipboardchange', next);
+      } else {
+        clipboardHandlers.delete(this);
+      }
+    },
+    enumerable: true,
+    configurable: true,
+  });
   tag(Clipboard, 'Clipboard');
 
   // No location source of its own: without a granted permission the request
@@ -2232,6 +2255,13 @@
     return resolved(new MIDIAccess(token, !!(options && options.sysex)));
   };
 
+  const clipboardInstance = new Clipboard(token);
+  const fireClipboardChange = (types) => {
+    const ev = new EventC('clipboardchange');
+    defineProperty(ev, 'types', { value: freeze(types), enumerable: true, configurable: true });
+    clipboardInstance.dispatchEvent(ev);
+  };
+
   let keyboard = null;
   let virtualKeyboard = null;
   let ink = null;
@@ -2250,7 +2280,8 @@
     userAgentData: new NavigatorUAData(token),
     NavigatorUAData,
     permissions: new Permissions(token),
-    clipboard: new Clipboard(token),
+    clipboard: clipboardInstance,
+    fireClipboardChange,
     get keyboard() {
       return keyboard ??= new Keyboard(token);
     },

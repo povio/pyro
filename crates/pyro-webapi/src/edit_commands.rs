@@ -663,18 +663,20 @@ pub(crate) enum EditSource {
 pub(crate) fn control_delete(
     page: &Rc<PageDom>, el: NodeId, forward: bool, gran: Gran, input_type: Option<&str>, source: EditSource,
 ) {
-    let range = {
+    let (range, non_collapsed) = {
         let dom = page.dom.borrow();
         let Some((units, multiline)) = control_text(&dom, el) else { return };
         let Ok((s, e)) = dom.selection(el) else { return };
         if s != e {
-            (s, e)
+            ((s, e), true)
         } else {
             let t = control_target(&units, multiline, s as usize, forward, gran) as u32;
-            (s.min(t), s.max(t))
+            ((s.min(t), s.max(t)), false)
         }
     };
-    let input_type = input_type.unwrap_or_else(|| deletion_input_type(forward, gran));
+    let input_type = input_type.unwrap_or_else(|| {
+        deletion_input_type(forward, if non_collapsed { Gran::Character } else { gran })
+    });
     match source {
         EditSource::User => control_replace(page, el, Some(range), "", input_type, None),
         EditSource::Script => apply_control_replace(page, el, Some(range), "", input_type, None),
@@ -775,7 +777,8 @@ pub(crate) fn host_delete(page: &Rc<PageDom>, host: NodeId, forward: bool, gran:
         return;
     }
     let (start, end) = editing::host_range(page, host);
-    let (a, b) = if start != end {
+    let non_collapsed = start != end;
+    let (a, b) = if non_collapsed {
         (start, end)
     } else {
         let flat = Flat::build(page, host);
@@ -788,7 +791,8 @@ pub(crate) fn host_delete(page: &Rc<PageDom>, host: NodeId, forward: bool, gran:
             (start, p)
         }
     };
-    editing::delete_span(page, host, deletion_input_type(forward, gran), a, b);
+    let input_type = deletion_input_type(forward, if non_collapsed { Gran::Character } else { gran });
+    editing::delete_span(page, host, input_type, a, b);
 }
 
 /// `Selection.modify(alter, direction, granularity)`.
