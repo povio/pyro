@@ -7185,7 +7185,7 @@ impl ElementCx<'_, '_> {
                         self.draw_clone_fragment(scene, container, child_id, start, end, transform, true);
                         return;
                     }
-                    let range = match share {
+                    let mut range = match share {
                         ColumnShare::Inside => {
                             let device_axes = Affine::scale(self.scale) * axes;
                             let mut logical = device_axes.inverse().transform_rect_bbox(range);
@@ -7194,6 +7194,43 @@ impl ElementCx<'_, '_> {
                         }
                         _ => range,
                     };
+                    // pyro: a box whose border box ends at or before an early column break
+                    // (e.g. because the next sibling broke to the next column) continues its
+                    // visual overflow into the remaining space of that column (CSS Break 3 §5.1).
+                    if !vertical {
+                        let tree = self.context.dom.as_ref().tree();
+                        if let Some(child_top) = static_top_in_container(tree, container, child_id, false) {
+                            let child_layout = tree[child_id].final_layout();
+                            let child_border_end = child_top + child_layout.size.height;
+                            let child_overflow_end = child_top + child_layout.size.height.max(child_layout.scrollable_overflow_rect.bottom().abs());
+                            let row_height_of = |frag: &blitz_dom::ColumnFragment| -> f32 {
+                                columns.fragments.iter()
+                                    .filter(|f| !f.spanner && (f.top - frag.top).abs() < 0.5)
+                                    .map(|f| f.height)
+                                    .fold(frag.height, f32::max)
+                            };
+                            if start.is_finite()
+                                && (child_border_end - start).abs() <= 0.5
+                                && let Some(prev) = columns.fragments.iter().find(|f| !f.spanner && (f.end - start).abs() < 0.01)
+                            {
+                                let prev_col_bottom = prev.top + row_height_of(prev) - prev.offset.y;
+                                if prev_col_bottom > start + 0.5 && child_overflow_end <= prev_col_bottom + 0.01 {
+                                    self.context.cloned_box_painted.borrow_mut().truncate(cloned_mark);
+                                    return;
+                                }
+                            }
+                            if end.is_finite()
+                                && (child_border_end - end).abs() <= 0.5
+                                && child_overflow_end > end + 0.01
+                                && let Some(frag) = columns.fragments.iter().find(|f| !f.spanner && f.start == start && f.end == end)
+                            {
+                                let col_bottom = frag.top + row_height_of(frag) - frag.offset.y;
+                                if col_bottom > end + 0.5 {
+                                    range.y1 = range.y1.max(col_bottom as f64 * self.scale);
+                                }
+                            }
+                        }
+                    }
                     let pushed = self.context.layer_manager.maybe_push_layer(
                         scene,
                         true,
