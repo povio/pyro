@@ -1282,6 +1282,27 @@ impl Parser<'_> {
 
     pub fn parse_cannot_be_a_base_path<'i>(&mut self, mut input: Input<'i>) -> Input<'i> {
         loop {
+            // pyro: a run of printable ASCII that is neither a delimiter nor a space goes in as
+            // it is (nothing in it is encoded, removed or ends the path): a `data:` URL of a
+            // photo is 100 KB of base64, and a page parses each several times.
+            if self.violation_fn.is_none() {
+                let rest = input.chars.as_str();
+                let plain = |b: u8| matches!(b, 0x21..=0x7e) & (b != b'?') & (b != b'#');
+                // Whole blocks first (a loop without branches, which the compiler vectorizes).
+                let blocks = rest
+                    .as_bytes()
+                    .chunks_exact(64)
+                    .take_while(|block| block.iter().fold(true, |all, &b| all & plain(b)))
+                    .count();
+                let run = rest.as_bytes()[blocks * 64..]
+                    .iter()
+                    .position(|&b| !plain(b))
+                    .map_or(rest.len(), |at| blocks * 64 + at);
+                if run > 0 {
+                    self.serialization.push_str(&rest[..run]);
+                    input.chars = rest[run..].chars();
+                }
+            }
             let input_before_c = input.clone();
             match input.next_utf8() {
                 Some(('?', _)) | Some(('#', _)) if self.context == Context::UrlParser => {

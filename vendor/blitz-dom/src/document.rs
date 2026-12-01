@@ -710,12 +710,14 @@ pub struct BaseDocument {
 
     /// Cache of loaded images, keyed by URL. Allows reusing images across multiple
     /// elements without re-fetching from the network.
-    pub(crate) image_cache: HashMap<String, ImageData>,
+    // pyro: keyed by URL, and a `data:` URL of a photo is 100 KB: hashed with Fx, several
+    // times SipHash's speed on a long key (as `pending_images`).
+    pub(crate) image_cache: HashMap<String, ImageData, rustc_hash::FxBuildHasher>,
 
     /// Tracks in-flight image requests. When an image is being fetched, additional
     /// requests for the same URL are queued here instead of starting new fetches.
     /// Value is a list of (node_id, image_type) pairs waiting for the image.
-    pub(crate) pending_images: HashMap<String, Vec<(NodeId, ImageType)>>,
+    pub(crate) pending_images: HashMap<String, Vec<(NodeId, ImageType)>, rustc_hash::FxBuildHasher>,
 
     /// Nodes whose `background-image`/`mask-image` layers need flushing to
     /// dedicated storage on the node because their style changed (populated by
@@ -1131,8 +1133,8 @@ impl BaseDocument {
             paint_tree_dirty: true,
             hit_overflow_dirty: true,
             has_multicol: false,
-            image_cache: HashMap::new(),
-            pending_images: HashMap::new(),
+            image_cache: HashMap::default(),
+            pending_images: HashMap::default(),
             pending_style_image_nodes: Vec::new(),
             generated_before_after: false,
             first_letter_styles: false,

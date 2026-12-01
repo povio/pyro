@@ -227,6 +227,14 @@ impl PdfCache {
             .entry(image.data.id())
             .or_insert_with(|| {
                 let (w, h) = (image.width, image.height);
+                // A JPEG a PDF reader shows as these pixels goes in as the file it is (a
+                // `/DCTDecode` stream): a tenth of the bytes, and nothing to deflate.
+                if let Some(jpeg) = pyro_raster::jpeg_source(image.data.id()) {
+                    let jpeg = krilla::image::Image::from_jpeg(krilla::Data::from(jpeg), false).ok();
+                    if let Some(jpeg) = jpeg.filter(|jpeg| jpeg.size() == (w, h)) {
+                        return Some(jpeg);
+                    }
+                }
                 let src = image.data.data();
                 if w == 0 || h == 0 || src.len() < (w * h * 4) as usize {
                     return None;

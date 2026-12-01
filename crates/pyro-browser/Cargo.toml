@@ -8,6 +8,7 @@ license.workspace = true
 autotests = false
 
 [dependencies]
+rustc-hash = "2"
 pyro-js.workspace = true
 pyro-runtime.workspace = true
 pyro-dom.workspace = true

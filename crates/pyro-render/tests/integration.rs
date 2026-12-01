@@ -108,6 +108,7 @@ mod opacity_group;
 mod out_of_flow_boundary;
 mod overflow_clip;
 mod pdf_fidelity;
+mod pdf_jpeg_images;
 mod pdf_variable_fonts;
 mod phantom_line_boxes;
 mod profiling_timers;

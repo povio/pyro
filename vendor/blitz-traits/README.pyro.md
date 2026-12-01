@@ -21,6 +21,9 @@ upstream line is removed); the rest of `src/` is upstream's.
     opaque) and `bytes_meta` (and the `Referrer-Policy` it came with); each forwards to the one before it, so a
     handler written for `bytes` keeps working. `block_period` (a `font-display: optional` face's block period) is a
     default method too.
+  - `NetHandler::prepare(&mut self, bytes)`: work on a response that can be done ahead of its delivery and off its
+    thread (an image's decode), as a job the provider may run on any thread first; default: none. pyro-render's
+    provider runs the jobs of the responses it holds on several threads and then delivers in order.
   - `NetProvider::document_client(doc_id, client)`: the document is a frame's; default: nothing.
 - `src/navigation.rs`: `NavigationOptions::into_request` fills the new `options` field with its default.
 - `src/shell.rs`: `Pointer` and `InputCapabilities` (the primary pointer and hover capability CSS interaction media

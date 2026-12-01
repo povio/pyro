@@ -118,7 +118,9 @@ fn image_cors(dom: &pyro_dom::Dom, node: NodeId) -> u8 {
 
 #[derive(Default)]
 pub(crate) struct Images {
-    flights: Rc<RefCell<HashMap<Shape, Rc<RefCell<ImageFlight>>>>>,
+    /// (By URL, and a `data:` URL of a photo is 100 KB: hashed with Fx, several times SipHash's
+    /// speed on a long key; as `requested`.)
+    flights: Rc<RefCell<HashMap<Shape, Rc<RefCell<ImageFlight>>, rustc_hash::FxBuildHasher>>>,
     offers: VecDeque<(Shape, NodeId, Resource, std::sync::Arc<pyro_raster::SourceLease>)>,
     offers_tree_version: Option<u64>,
     /// The failures of connected `<img>` requests in a document a service worker controls (a CORS
@@ -130,7 +132,7 @@ pub(crate) struct Images {
     /// pyro: every URL the document's elements requested as images (`<img>`, SVG `<image>`,
     /// `<object>`), kept after the request ends (a loaded `<img>`'s entry goes): a capture
     /// waits for those, the document fetched them (`Images::urls`).
-    requested: HashSet<String>,
+    requested: HashSet<String, rustc_hash::FxBuildHasher>,
     /// Lazy images whose source was selected while they were not being rendered (detached, or
     /// `display: none`): their fetch waits (HTML: they never intersect the viewport) until they
     /// are rendered, or until `loading` stops being lazy, which fetches the source selected then.
