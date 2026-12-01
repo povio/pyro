@@ -292,6 +292,7 @@ where
     crate::media_stream::define_globals(def);
     crate::media_recorder::define_globals(def);
     crate::rtc::define_globals(def);
+    crate::webxr::define_globals(def);
     crate::media_session::define_globals(def);
     crate::remote_playback::define_globals(def);
     crate::font_access::define_globals(def);
@@ -738,6 +739,7 @@ impl JsClass for Navigator {
         // [SecureContext] (Device Memory API); removed from a non-secure window by `secure_context`.
         def.getter("deviceMemory", |s, _p| Ok(s.number(crate::network_information::device_memory())));
         def.getter("ml", |s, p| crate::webnn::ml(s, p));
+        def.getter("xr", |s, p| crate::webxr::xr(s, p));
         def.getter("userActivation", |s, p| crate::user_activation::user_activation(s, p));
         def.getter("webdriver", |s, _p| Ok(s.boolean(true)));
         def.getter("doNotTrack", |s, _p| Ok(s.null()));
